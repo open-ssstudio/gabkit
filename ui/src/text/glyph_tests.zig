@@ -64,27 +64,70 @@ test "a truncated glyph atlas is corrupt at every length" {
     }
 }
 
-test "a corrupted glyph atlas never crashes the parser, and metadata flips are caught or harmless" {
+/// Bytes whose value the parser cannot check on its own (any value, or any finite positive float, is valid): the
+/// header hashes, a face's content hash, index, weight and width, a glyph's id and size (checked only by sort order)
+/// and its bearing. The pack's payload hash covers them, and the strings and pixels.
+fn freeValued(view: file.View, at: usize) bool {
+    if (at < file.header_size) return at >= file.h.raster_hash and at < file.h.page_size;
+    if (at < view.glyphs_off) return (at - view.faces_off) % file.face_size < file.f.italic;
+    const field = (at - view.glyphs_off) % file.glyph_size;
+    const record = view.glyph(@intCast((at - view.glyphs_off) / file.glyph_size));
+    return field < file.g.face or (!record.empty and field >= file.g.left and field < file.g.reserved);
+}
+
+test "a corrupted glyph atlas never crashes the parser, and every checked metadata byte is caught" {
     const a = t.allocator;
     const copy = try a.dupe(u8, fixture);
     defer a.free(copy);
     const view = try file.parse(fixture);
-    var caught: usize = 0;
+    const records_end = view.glyphs_off + view.glyph_count * file.glyph_size;
     for (0..copy.len) |i| {
         copy[i] ^= 0xa5;
         defer copy[i] ^= 0xa5;
         if (file.parse(copy)) |changed| {
-            // A metadata flip that still parses names valid ranges only.
+            // A flip that still parses names valid ranges only.
             for (0..changed.glyph_count) |g| _ = changed.glyph(@intCast(g));
             for (0..changed.face_count) |f| _ = changed.face(@intCast(f));
             for (0..changed.page_count) |p| _ = changed.page(@intCast(p));
-        } else |_| {
-            caught += 1;
-        }
+            if (i < records_end and !freeValued(view, i)) {
+                std.debug.print("byte {d} flipped and still parses\n", .{i});
+                return error.TestUnexpectedResult;
+            }
+        } else |_| {}
     }
-    // Every header, face and glyph record byte outside free-valued fields is checked; pixels are covered by the
-    // pack's payload hash.
-    try t.expect(caught > view.pages_off / 4);
+}
+
+test "every corrupted glyph atlas that still parses loads and draws inside its pages" {
+    const a = t.allocator;
+    const copy = try a.dupe(u8, fixture);
+    defer a.free(copy);
+    const view = try file.parse(fixture);
+    // Small pages, as the fixture's: enough of them that the runtime path never runs out.
+    var engine = try text.Engine.init(a, t.io, .{ .atlas = .{ .page_size = view.page_size, .sdf_pages = 32 }, .raster_threads = 0 });
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const body = try api.style("body");
+    var loaded: usize = 0;
+    // Pixels are opaque to the loader; flip every metadata and string byte.
+    for (0..view.pages_off) |i| {
+        copy[i] ^= 0xa5;
+        defer copy[i] ^= 0xa5;
+        const load = try engine.loadGlyphAtlas(copy);
+        loaded += @intFromBool(load.status == .loaded);
+        const layout = try api.layout(&.{ .style = body, .text = "Gabkit 09", .max_width = null });
+        for (engine.glyphs(layout.id)) |quad| {
+            const info = engine.atlasInfo(quad.atlas);
+            try t.expect(quad.src.x >= 0 and quad.src.y >= 0);
+            try t.expect(quad.src.x + quad.src.w <= @as(f32, @floatFromInt(info.w)) and quad.src.y + quad.src.h <= @as(f32, @floatFromInt(info.h)));
+        }
+        api.release(layout.id);
+        if (load.status == .loaded) try t.expect(engine.unloadGlyphAtlas(copy));
+        _ = engine.takeUploads();
+        _ = engine.takeUploads();
+        try t.expect(!engine.glyphAtlasBorrows(copy));
+    }
+    try t.expect(loaded > 0);
 }
 
 test "baking is deterministic and independent of the harvest order" {
@@ -333,8 +376,11 @@ test "switching glyph atlases retires the old set once nothing pins it, then reu
     try t.expectEqual(@as(usize, 1024 * 1024), uploads[0].pixels.len);
     try t.expectEqual(@as(usize, 0), engine.stats().rasterized);
 
-    // Switch while a layout still draws from the Latin set.
+    // Switch while a layout still draws from the Latin set: load the new blob, then unload the old one.
     try t.expectEqual(text.GlyphAtlasLoad.Status.loaded, (try engine.loadGlyphAtlas(japanese)).status);
+    try t.expect(engine.unloadGlyphAtlas(latin));
+    try t.expect(!engine.unloadGlyphAtlas(latin));
+    try t.expect(!engine.glyphAtlasLoaded(latin) and engine.glyphAtlasLoaded(japanese));
     _ = engine.takeUploads();
     try t.expect(engine.glyphAtlasBorrows(latin));
     for (engine.glyphs(first.id)) |quad| try t.expectEqual(latin_page, quad.atlas);
@@ -361,11 +407,166 @@ test "switching glyph atlases retires the old set once nothing pins it, then reu
     const reload = engine.takeUploads();
     try t.expectEqual(@as(usize, 1), reload.len);
     try t.expectEqual(latin_page, reload[0].atlas);
+    try t.expect(engine.unloadGlyphAtlas(japanese));
     _ = engine.takeUploads();
     try t.expect(!engine.glyphAtlasBorrows(japanese));
-    engine.unloadGlyphAtlas();
+    engine.unloadGlyphAtlases();
     _ = engine.takeUploads();
     try t.expect(!engine.glyphAtlasBorrows(latin));
+}
+
+fn sizedEngine(a: std.mem.Allocator, page_size: u16) !text.Engine {
+    var engine = try text.Engine.init(a, t.io, .{ .atlas = .{ .page_size = page_size }, .raster_threads = 0 });
+    errdefer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    return engine;
+}
+
+fn layoutCounts(engine: *text.Engine, sample: Sample) !struct { rasterized: usize, baked: usize } {
+    const api = engine.apiEngine();
+    const before = engine.stats();
+    const layout = try api.layout(&.{ .style = try api.style(sample.style), .text = sample.text, .lang = sample.lang, .max_width = null });
+    api.release(layout.id);
+    _ = engine.takeUploads();
+    const after = engine.stats();
+    return .{ .rasterized = after.rasterized - before.rasterized, .baked = after.baked_hits - before.baked_hits };
+}
+
+test "two UI bundles' atlases are live at once, and unloading one keeps serving what the other holds" {
+    const a = t.allocator;
+    // The HUD bundle shares Latin letters with the menu bundle.
+    const menu = try bakeSamples(a, samples[0..1], 256);
+    defer a.free(menu);
+    const hud = try bakeSamples(a, samples[1..3], 256);
+    defer a.free(hud);
+    var engine = try sizedEngine(a, 256);
+    defer engine.deinit();
+    try t.expectEqual(text.GlyphAtlasLoad.Status.loaded, (try engine.loadGlyphAtlas(menu)).status);
+    try t.expectEqual(text.GlyphAtlasLoad.Status.loaded, (try engine.loadGlyphAtlas(hud)).status);
+    for (samples[0..3]) |sample| {
+        const counts = try layoutCounts(&engine, sample);
+        try t.expectEqual(@as(usize, 0), counts.rasterized);
+        try t.expect(counts.baked > 0);
+    }
+    try t.expect(engine.unloadGlyphAtlas(menu));
+    // Letters only the menu held rasterize again; the HUD's strings, shared letters included, still do not.
+    try t.expect((try layoutCounts(&engine, samples[0])).rasterized > 0);
+    for (samples[1..3]) |sample| try t.expectEqual(@as(usize, 0), (try layoutCounts(&engine, sample)).rasterized);
+    _ = engine.takeUploads();
+    try t.expect(!engine.glyphAtlasBorrows(menu) and engine.glyphAtlasBorrows(hud));
+}
+
+test "a load past the set limit changes nothing, and a layout that is never released keeps its set's slot" {
+    const a = t.allocator;
+    const blob = try bakeSamples(a, samples[0..1], 256);
+    defer a.free(blob);
+    var copies: [text.max_glyph_atlas_sets + 1][]u8 = undefined;
+    for (&copies) |*copy| copy.* = try a.dupe(u8, blob);
+    defer for (copies) |copy| a.free(copy);
+    var engine = try sizedEngine(a, 256);
+    defer engine.deinit();
+    const api = engine.apiEngine();
+    for (copies[0..text.max_glyph_atlas_sets]) |copy| {
+        try t.expectEqual(text.GlyphAtlasLoad.Status.loaded, (try engine.loadGlyphAtlas(copy)).status);
+    }
+    const extra = copies[text.max_glyph_atlas_sets];
+    const kept = try api.layout(&.{ .style = try api.style("body"), .text = samples[0].text, .max_width = null });
+    _ = engine.takeUploads();
+    try t.expectEqual(text.GlyphAtlasLoad.Status.too_many_sets, (try engine.loadGlyphAtlas(extra)).status);
+    for (copies[0..text.max_glyph_atlas_sets]) |copy| try t.expect(engine.glyphAtlasLoaded(copy));
+    try t.expect(!engine.glyphAtlasBorrows(extra));
+    try t.expectEqual(@as(usize, 0), (try layoutCounts(&engine, samples[0])).rasterized);
+
+    // The kept layout drew from the first copy: unloaded, that set still holds its slot.
+    try t.expect(engine.unloadGlyphAtlas(copies[0]));
+    _ = engine.takeUploads();
+    _ = engine.takeUploads();
+    try t.expect(engine.glyphAtlasBorrows(copies[0]));
+    try t.expectEqual(text.GlyphAtlasLoad.Status.too_many_sets, (try engine.loadGlyphAtlas(extra)).status);
+    api.release(kept.id);
+    _ = engine.takeUploads();
+    _ = engine.takeUploads();
+    try t.expect(!engine.glyphAtlasBorrows(copies[0]));
+    try t.expectEqual(text.GlyphAtlasLoad.Status.loaded, (try engine.loadGlyphAtlas(extra)).status);
+}
+
+/// `blob` with every glyph turned to bitmap mode (pixels unchanged): a blob whose page is a bitmap page.
+fn asBitmap(a: std.mem.Allocator, blob: []const u8) ![]u8 {
+    const view = try file.parse(blob);
+    const faces = try a.alloc(file.Face, view.face_count);
+    defer a.free(faces);
+    for (faces, 0..) |*face, i| face.* = view.face(@intCast(i));
+    const glyphs = try a.alloc(file.Glyph, view.glyph_count);
+    defer a.free(glyphs);
+    for (glyphs, 0..) |*glyph, i| {
+        glyph.* = view.glyph(@intCast(i));
+        glyph.mode = .bitmap;
+    }
+    const pages = try a.alloc([]const u8, view.page_count);
+    defer a.free(pages);
+    for (pages, 0..) |*page, i| page.* = view.page(@intCast(i));
+    return file.write(a, .{ .raster_hash = view.raster_hash, .style_set_hash = view.style_set_hash, .locale_hash = view.locale_hash, .page_size = view.page_size, .locale = view.locale, .faces = faces, .glyphs = glyphs, .pages = pages });
+}
+
+fn uploadedPages(engine: *text.Engine, out: []u16) []u16 {
+    const uploads = engine.takeUploads();
+    for (uploads, out[0..uploads.len]) |upload, *id| id.* = upload.atlas;
+    return out[0..uploads.len];
+}
+
+test "a freed baked page id is reused only for a page of its mode" {
+    const a = t.allocator;
+    const sdf = try bakeSamples(a, samples[0..1], 256);
+    defer a.free(sdf);
+    const bitmap = try asBitmap(a, sdf);
+    defer a.free(bitmap);
+    var engine = try sizedEngine(a, 256);
+    defer engine.deinit();
+    var buf: [3][16]u16 = undefined;
+
+    try t.expectEqual(text.GlyphAtlasLoad.Status.loaded, (try engine.loadGlyphAtlas(sdf)).status);
+    const sdf_pages = uploadedPages(&engine, &buf[0]);
+    try t.expect(sdf_pages.len >= 1);
+    for (sdf_pages) |id| try t.expectEqual(text.api.GlyphMode.sdf, engine.atlasInfo(id).mode);
+    try t.expect(engine.unloadGlyphAtlas(sdf));
+    _ = engine.takeUploads();
+    try t.expect(!engine.glyphAtlasBorrows(sdf));
+
+    // The freed SDF ids are not lent to bitmap pages.
+    try t.expectEqual(text.GlyphAtlasLoad.Status.loaded, (try engine.loadGlyphAtlas(bitmap)).status);
+    const bitmap_pages = uploadedPages(&engine, &buf[1]);
+    try t.expectEqual(sdf_pages.len, bitmap_pages.len);
+    for (bitmap_pages) |id| {
+        try t.expectEqual(text.api.GlyphMode.bitmap, engine.atlasInfo(id).mode);
+        try t.expect(std.mem.indexOfScalar(u16, sdf_pages, id) == null);
+    }
+    for (sdf_pages) |id| try t.expectEqual(text.api.GlyphMode.sdf, engine.atlasInfo(id).mode);
+
+    // They are still free for SDF pages.
+    try t.expectEqual(text.GlyphAtlasLoad.Status.loaded, (try engine.loadGlyphAtlas(sdf)).status);
+    try t.expectEqualSlices(u16, sdf_pages, uploadedPages(&engine, &buf[2]));
+}
+
+fn fontLoaded(engine: *const text.Engine, path: []const u8) bool {
+    for (engine.fonts.blobs.items) |blob| {
+        if (std.mem.eql(u8, blob.path, path)) return true;
+    }
+    return false;
+}
+
+test "loading an atlas opens only the fonts its faces name" {
+    const a = t.allocator;
+    const latin = try bakeSamples(a, samples[0..1], 1024);
+    defer a.free(latin);
+    for (0..(try file.parse(latin)).face_count) |i| try t.expectEqualStrings("NotoSans.ttf.zst", (try file.parse(latin)).face(@intCast(i)).path);
+    var engine = try runtimeEngine(a);
+    defer engine.deinit();
+    try t.expect(!fontLoaded(&engine, "NotoSansJP.ttf.zst"));
+    const load = try engine.loadGlyphAtlas(latin);
+    try t.expectEqual(text.GlyphAtlasLoad.Status.loaded, load.status);
+    try t.expectEqual(@as(u32, 0), load.faces_unresolved);
+    try t.expect(fontLoaded(&engine, "NotoSans.ttf.zst"));
+    try t.expect(!fontLoaded(&engine, "NotoSansJP.ttf.zst"));
 }
 
 test "a frame drawn from a baked atlas allocates nothing" {

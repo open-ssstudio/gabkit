@@ -866,7 +866,7 @@ pub fn openFtFace(lib: c.FT_Library, a: Allocator, key: FaceKey, bytes: []const 
     }
     const real_bold = (key.weight >= 600 and has_weight) or ft.*.style_flags & c.FT_STYLE_FLAG_BOLD != 0;
     const real_italic = has_italic or ft.*.style_flags & c.FT_STYLE_FLAG_ITALIC != 0;
-    const embolden: f32 = if (!key.paint_synthesis and key.weight >= 600 and !real_bold) 0.035 else 0;
+    const embolden: f32 = if (!key.paint_synthesis and key.weight >= 600 and !real_bold) synthetic_bold else 0;
     const slanted = !key.paint_synthesis and key.italic and !real_italic;
     if (slanted) {
         var matrix: c.FT_Matrix = .{ .xx = 65536, .xy = slant_xy, .yx = 0, .yy = 65536 };

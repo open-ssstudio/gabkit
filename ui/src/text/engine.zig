@@ -35,6 +35,8 @@ pub const bundled_assets: []const FontAsset = &.{
 };
 /// See `fonts.raster_version`: baked glyph atlases carry this and go stale when it changes.
 pub const raster_hash = font.raster_hash;
+/// The most glyph atlases (`Engine.loadGlyphAtlas`) live or still retiring at once.
+pub const max_glyph_atlas_sets = glyph_atlas.max_baked_sets;
 pub const glyph_file = @import("glyph_file.zig");
 pub const glyph_bake = @import("glyph_bake.zig");
 pub const raster_version = font.raster_version;
@@ -60,7 +62,8 @@ pub const Options = struct {
 
 /// What `Engine.loadGlyphAtlas` did with a blob. Anything but `loaded` leaves every glyph to the runtime rasterizer.
 pub const GlyphAtlasLoad = struct {
-    pub const Status = enum { loaded, stale_raster, page_size_mismatch, corrupt, unsupported_version };
+    /// `too_many_sets`: every set slot (`max_glyph_atlas_sets`) is live or still retiring; nothing changed.
+    pub const Status = enum { loaded, stale_raster, page_size_mismatch, corrupt, unsupported_version, too_many_sets };
     status: Status,
     /// Glyph records served from the blob (records of unresolved faces excluded).
     glyphs: u32 = 0,
@@ -318,14 +321,16 @@ pub const Engine = struct {
     }
 
     /// Serve the glyphs of a baked glyph atlas (`GKGA`, docs/formats/glyph-atlas.md) from reserved atlas pages: they
-    /// are uploaded whole at the next `takeUploads`, never evicted and outside the dynamic budget. Replaces the set a
-    /// previous call loaded. `bytes` is borrowed zero-copy: keep it alive and unchanged until `glyphAtlasBorrows`
-    /// returns false for it (after `unloadGlyphAtlas` or the next load, once every layout that drew from it is
-    /// released and a `takeUploads` ran). Call after the styles are registered, so their fonts resolve the blob's
-    /// faces. A stale, mismatched or corrupt blob is not an error: it reports a status, logs one warning, and every
-    /// glyph rasterizes at runtime exactly as without a blob. Only `OutOfMemory` fails.
+    /// are uploaded whole at the next `takeUploads`, never evicted and outside the dynamic budget. Several blobs can be
+    /// live at once (one per UI bundle); a glyph two of them hold is served from the one loaded first. To switch a
+    /// bundle's locale, load the new blob, then `unloadGlyphAtlas` the old one. `bytes` is borrowed zero-copy: keep
+    /// it alive and unchanged until `glyphAtlasBorrows` returns false for it (after `unloadGlyphAtlas`, once every
+    /// layout that drew from it is released and two `takeUploads` ran). A layout that is never released keeps its
+    /// set's slot taken; at most `max_glyph_atlas_sets` sets are live or retiring. Call after the styles are
+    /// registered, so their fonts resolve the blob's faces. A stale, mismatched or corrupt blob, or one past the set
+    /// limit, is not an error: it reports a status, logs one warning, changes nothing, and its glyphs rasterize at
+    /// runtime exactly as without it. Only `OutOfMemory` fails, also changing nothing.
     pub fn loadGlyphAtlas(engine: *Engine, bytes: []const u8) api.Error!GlyphAtlasLoad {
-        engine.atlas.unloadBaked();
         const view = glyph_file.parse(bytes) catch |err| {
             const status: GlyphAtlasLoad.Status = switch (err) {
                 error.Corrupt => .corrupt,
@@ -346,54 +351,74 @@ pub const Engine = struct {
             log.warn("glyph atlas '{s}' not loaded: {d} glyphs is more than an atlas set holds", .{ view.locale, view.glyph_count });
             return .{ .status = .corrupt };
         }
+        if (!engine.atlas.canLoadBaked()) {
+            log.warn("glyph atlas '{s}' not loaded: {d} glyph atlases are live or still pinned by layouts; unload one and release its layouts", .{ view.locale, max_glyph_atlas_sets });
+            return .{ .status = .too_many_sets };
+        }
 
-        // Fonts the styles name, by content: a baked face resolves only to a file with identical bytes.
-        var candidates: std.ArrayList(struct { hash: u64, data: u32 }) = .empty;
-        defer candidates.deinit(engine.a);
         const faces = try engine.a.alloc(?font.FaceId, view.face_count);
         defer engine.a.free(faces);
-        for (engine.fonts.styles.items) |resolved| try engine.addCandidates(&candidates, resolved.style.fonts);
-        try engine.addCandidates(&candidates, engine.fonts.defaults);
         var unresolved: u32 = 0;
         for (faces, 0..) |*slot, i| {
-            const face = view.face(@intCast(i));
-            slot.* = for (candidates.items) |candidate| {
-                if (candidate.hash != face.content_hash) continue;
-                break engine.fonts.openKey(.{ .data = candidate.data, .index = face.index, .weight = face.weight, .width = face.width, .italic = face.italic, .paint_synthesis = face.paint_synthesis }) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => null,
-                };
-            } else null;
+            slot.* = try engine.resolveBakedFace(view.face(@intCast(i)));
             unresolved += @intFromBool(slot.* == null);
         }
-        const served = try engine.atlas.loadBaked(view, faces);
+        const served = (try engine.atlas.loadBaked(view, faces)).?;
         if (unresolved != 0) {
             log.warn("glyph atlas '{s}': {d} of {d} faces match no font of the engine (first: '{s}'); their glyphs rasterize at runtime", .{ view.locale, unresolved, view.face_count, view.face(@intCast(std.mem.indexOfScalar(?font.FaceId, faces, null).?)).path });
         }
         return .{ .status = .loaded, .glyphs = served, .faces_unresolved = unresolved, .pages = view.page_count };
     }
 
-    fn addCandidates(engine: *Engine, list: anytype, files: []const FontFile) api.Error!void {
-        outer: for (files) |file| {
+    /// The live face for a baked face: a font file the styles or defaults name with identical bytes. The file at the
+    /// face's own path is tried first, so a blob whose fonts are where it says loads no other font; the rest are
+    /// loaded and hashed in style order only while the face is still unresolved (a renamed file).
+    fn resolveBakedFace(engine: *Engine, face: glyph_file.Face) api.Error!?font.FaceId {
+        inline for (.{ true, false }) |same_path| {
+            for (engine.fonts.styles.items) |resolved| {
+                if (try engine.matchBakedFace(resolved.style.fonts, face, same_path)) |id| return id;
+            }
+            if (try engine.matchBakedFace(engine.fonts.defaults, face, same_path)) |id| return id;
+        }
+        return null;
+    }
+
+    fn matchBakedFace(engine: *Engine, files: []const FontFile, face: glyph_file.Face, same_path: bool) api.Error!?font.FaceId {
+        for (files) |file| {
+            if (std.mem.eql(u8, file.path, face.path) != same_path) continue;
             const data = engine.fonts.fileData(file.path) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
-            for (list.items) |known| if (known.data == data) continue :outer;
-            const hash = engine.fonts.contentHash(data) orelse continue;
-            try list.append(engine.a, .{ .hash = hash, .data = data });
+            if (engine.fonts.contentHash(data) != face.content_hash) continue;
+            return engine.fonts.openKey(.{ .data = data, .index = face.index, .weight = face.weight, .width = face.width, .italic = face.italic, .paint_synthesis = face.paint_synthesis }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
         }
+        return null;
     }
 
-    /// Stop serving the loaded glyph atlas; its glyphs rasterize at runtime again. Its pages stay until no layout
-    /// pins them.
-    pub fn unloadGlyphAtlas(engine: *Engine) void {
-        engine.atlas.unloadBaked();
+    /// Stop serving the glyph atlas loaded from `bytes`; its glyphs rasterize at runtime again unless another live
+    /// atlas holds them. Its pages stay until no layout pins them. Returns false when no live atlas came from `bytes`.
+    /// Allocates nothing.
+    pub fn unloadGlyphAtlas(engine: *Engine, bytes: []const u8) bool {
+        return engine.atlas.unloadBaked(bytes);
+    }
+
+    /// Stop serving every loaded glyph atlas (`unloadGlyphAtlas`).
+    pub fn unloadGlyphAtlases(engine: *Engine) void {
+        engine.atlas.unloadAllBaked();
     }
 
     /// True while a glyph atlas loaded from `bytes` (live or retiring) still borrows them.
     pub fn glyphAtlasBorrows(engine: *const Engine, bytes: []const u8) bool {
         return engine.atlas.borrows(bytes);
+    }
+
+    /// True while a glyph atlas loaded from `bytes` is live (loaded and not unloaded).
+    pub fn glyphAtlasLoaded(engine: *const Engine, bytes: []const u8) bool {
+        return engine.atlas.serves(bytes);
     }
 
     pub fn apiEngine(engine: *Engine) api.Engine {
