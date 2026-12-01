@@ -21,6 +21,9 @@ pub const Flags = struct {
     /// Shots with a relative path land here.
     out: []const u8 = ".",
     out_explicit: bool = false,
+    /// `--gk-restore IMAGE`: start from a World image the live restart wrote (docs/dev-loop.md "Live restart with state").
+    /// Builds with agent control only; release rejects it like any unknown flag.
+    restore: ?[]const u8 = null,
 };
 
 pub const Parsed = struct {
@@ -88,6 +91,9 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
             flags.fixed_hz = hz;
         } else if (std.mem.eql(u8, name, "seed")) {
             flags.seed = std.fmt.parseInt(u64, value, 0) catch return error.InvalidFlag;
+        } else if (dev_enabled and std.mem.eql(u8, name, "restore")) {
+            if (value.len == 0) return error.InvalidFlag;
+            flags.restore = value;
         } else if (std.mem.eql(u8, name, "window")) {
             flags.window = parseWindow(value) orelse return error.InvalidFlag;
         } else return error.InvalidFlag;
@@ -198,4 +204,19 @@ test "devtools tune-file accepts both forms and rejects missing or flag-like val
         try std.testing.expectError(error.InvalidFlag, parse(argv[0..args.len], &bad));
         try std.testing.expectEqualStrings(args[1], bad);
     }
+}
+
+test "--gk-restore takes an image in builds with agent control and is a bad flag without" {
+    const storage = [_][:0]const u8{ "game", "--gk-restore", "a.gkimg", "level" };
+    var argv: [storage.len][*c]u8 = undefined;
+    for (&argv, storage) |*p, s| p.* = @constCast(s.ptr);
+    var bad: []const u8 = "";
+    if (!dev_enabled) {
+        try std.testing.expectError(error.InvalidFlag, parse(&argv, &bad));
+        try std.testing.expectEqualStrings("--gk-restore", bad);
+        return;
+    }
+    const parsed = try parse(&argv, &bad);
+    try std.testing.expectEqualStrings("a.gkimg", parsed.flags.restore.?);
+    try std.testing.expectEqual(@as(usize, 2), parsed.rest.len);
 }

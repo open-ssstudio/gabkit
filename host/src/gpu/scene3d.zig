@@ -1244,6 +1244,45 @@ fn lessItem(_: void, x: SortItem, y: SortItem) bool {
     return x.b < y.b;
 }
 
+/// Sorts `items` by `lessItem`, into the order `std.sort.pdq` gives (the order is total, so it is the only one): a stable LSD
+/// radix sort on the key, skipping the bytes every item shares, then each run of equal keys (rare) by `a` and `b`. Linear in
+/// the count, where a comparison sort of a large crowd costs tens of nanoseconds an item. `tmp` holds at least `items.len`.
+fn sortItems(items: []SortItem, tmp: []SortItem) void {
+    if (items.len < 256) return std.sort.pdq(SortItem, items, {}, lessItem);
+    std.debug.assert(tmp.len >= items.len);
+    var counts: [8][256]u32 = @splat(@splat(0));
+    for (items) |it| {
+        inline for (0..8) |d| counts[d][@as(u8, @truncate(it.key >> (d * 8)))] += 1;
+    }
+    var src = items;
+    var dst = tmp[0..items.len];
+    inline for (0..8) |d| {
+        const c = &counts[d];
+        if (c[@as(u8, @truncate(src[0].key >> (d * 8)))] != src.len) {
+            var sum: u32 = 0;
+            for (c) |*x| {
+                const n = x.*;
+                x.* = sum;
+                sum += n;
+            }
+            for (src) |it| {
+                const k: u8 = @truncate(it.key >> (d * 8));
+                dst[c[k]] = it;
+                c[k] += 1;
+            }
+            std.mem.swap([]SortItem, &src, &dst);
+        }
+    }
+    if (src.ptr != items.ptr) @memcpy(items, src);
+    var i: usize = 0;
+    while (i < items.len) {
+        var j = i + 1;
+        while (j < items.len and items[j].key == items[i].key) j += 1;
+        if (j - i > 1) std.sort.pdq(SortItem, items[i..j], {}, lessItem);
+        i = j;
+    }
+}
+
 fn validViewport(x: f32, y: f32, w: f32, h: f32) bool {
     return std.math.isFinite(x) and std.math.isFinite(y) and std.math.isFinite(w) and std.math.isFinite(h) and w >= 1 and h >= 1;
 }
@@ -1401,6 +1440,8 @@ pub const State = struct {
     skin_items: std.ArrayList(SortItem) = .empty,
     vat_items: std.ArrayList(SortItem) = .empty,
     blend_items: std.ArrayList(SortItem) = .empty,
+    /// Scratch for `sortItems`: as long as the longest list above.
+    sort_tmp: std.ArrayList(SortItem) = .empty,
     /// The textures the scene's opaque billboards use, in first-seen order: an alpha-tested billboard sorts by its texture's
     /// index here, which does not depend on where the allocator put the texture.
     bb_textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
@@ -1446,6 +1487,15 @@ pub const State = struct {
     sh_bounds_index: u32 = 0,
     sh_mesh: std.ArrayList(CasterBound) = .empty,
     sh_vat: std.ArrayList(CasterBound) = .empty,
+    /// Per VAT instance of the scene being built: its record, made once by `addScene`'s cull for the colour pass and its
+    /// shadow views (valid where `vat_cached` is set: the instances the colour pass draws).
+    vat_cache: std.ArrayList(Record) = .empty,
+    vat_cached: std.ArrayList(bool) = .empty,
+    /// Which scene filled the cache (the frame and the scene's index) and its wading clip: a shadow view of another scene, or
+    /// one with another clip, makes its records itself.
+    vat_cache_frame: u64 = 0,
+    vat_cache_index: u32 = std.math.maxInt(u32),
+    vat_cache_clip_on: bool = false,
     sh_static_records: std.ArrayList(u32) = .empty,
     sh_items: std.ArrayList(CasterItem) = .empty,
     sh_groups: std.ArrayList(CasterGroup) = .empty,
@@ -1580,6 +1630,7 @@ pub const State = struct {
         s.vertices.deinit(s.a);
         s.items.deinit(s.a);
         s.blend_items.deinit(s.a);
+        s.sort_tmp.deinit(s.a);
         s.bb_textures.deinit(s.a);
         s.lit.deinit(s.a);
         s.shadow_views.deinit(s.a);
@@ -1594,6 +1645,8 @@ pub const State = struct {
         s.l_indices.deinit(s.a);
         s.sh_mesh.deinit(s.a);
         s.sh_vat.deinit(s.a);
+        s.vat_cache.deinit(s.a);
+        s.vat_cached.deinit(s.a);
         s.sh_static_records.deinit(s.a);
         s.sh_items.deinit(s.a);
         s.sh_groups.deinit(s.a);
@@ -2530,15 +2583,18 @@ pub const State = struct {
     // -- the CPU draw list --------------------------------------------------------------------------------------------
 
     /// Reserves capacity for `n` instances' worth of items and records so `addScene` allocates nothing once warm.
-    fn reserve(s: *State, instances: usize, prims: usize, palette: usize, billboards: usize) !void {
+    fn reserve(s: *State, instances: usize, vat_instances: usize, prims: usize, palette: usize, billboards: usize) !void {
         if (palette != 0) {
             try s.palette.ensureUnusedCapacity(s.a, palette);
             try s.skin_base.ensureTotalCapacity(s.a, instances);
             try s.skin_items.ensureTotalCapacity(s.a, prims);
         }
         try s.vat_items.ensureTotalCapacity(s.a, prims);
+        try s.vat_cache.ensureTotalCapacity(s.a, vat_instances);
+        try s.vat_cached.ensureTotalCapacity(s.a, vat_instances);
         try s.items.ensureTotalCapacity(s.a, prims + billboards);
         try s.blend_items.ensureTotalCapacity(s.a, prims + billboards);
+        try s.sort_tmp.ensureTotalCapacity(s.a, prims + billboards);
         try s.bb_textures.ensureTotalCapacity(s.a, billboards);
         try s.records.ensureUnusedCapacity(s.a, prims);
         try s.vertices.ensureUnusedCapacity(s.a, billboards * 4);
@@ -2581,12 +2637,24 @@ pub const State = struct {
             prim_bound += rec.prims.len;
             if (rec.joints != 0 and inst.skin != null) palette_bound += rec.joints;
         }
-        for (scene.vat_instances) |*inst| {
-            const vat = s.vatRec(inst.vat) orelse continue;
-            const rec = s.meshRec(vat.mesh) orelse continue;
-            prim_bound += rec.prims.len;
+        {
+            // A crowd is mostly one VAT: look it up once per run of equal ids.
+            var last_id: VatId = undefined;
+            var have = false;
+            var last_prims: usize = 0;
+            for (scene.vat_instances) |*inst| {
+                if (!have or last_id != inst.vat) {
+                    have = true;
+                    last_id = inst.vat;
+                    last_prims = 0;
+                    if (s.vatRec(inst.vat)) |vat| {
+                        if (s.meshRec(vat.mesh)) |rec| last_prims = rec.prims.len;
+                    }
+                }
+                prim_bound += last_prims;
+            }
         }
-        try s.reserve(scene.instances.len, prim_bound, palette_bound, scene.billboards.len);
+        try s.reserve(scene.instances.len, scene.vat_instances.len, prim_bound, palette_bound, scene.billboards.len);
         const cam = drawCamera(scene.camera, vp);
         const view = cam.viewMatrix();
         const vproj = cam.viewProjection();
@@ -2658,10 +2726,29 @@ pub const State = struct {
                 }
             }
         }
-        // The crowd: culled by the clip's own bound (or the union of both clips when blending).
+        // The crowd: culled by the clip's own bound (or the union of both clips when blending). Each drawn instance's record
+        // is made here, in submission order, for the colour pass and the shadow views.
+        s.vat_cache.items.len = scene.vat_instances.len;
+        s.vat_cached.items.len = scene.vat_instances.len;
+        @memset(s.vat_cached.items, false);
+        s.vat_cache_frame = s.frame;
+        s.vat_cache_index = @intCast(s.scenes.items.len);
+        s.vat_cache_clip_on = clip_on;
+        var vat_id: VatId = undefined;
+        var vat_have = false;
+        var vat_found: ?*const VatRec = null;
+        var vat_mesh: ?*const MeshRec = null;
+        var vat_slot: u64 = 0;
         for (scene.vat_instances, 0..) |*inst, n| {
-            const vat = s.vatRec(inst.vat) orelse continue;
-            const rec = s.meshRec(vat.mesh) orelse continue;
+            if (!vat_have or vat_id != inst.vat) {
+                vat_have = true;
+                vat_id = inst.vat;
+                vat_found = s.vatRec(inst.vat);
+                vat_mesh = if (vat_found) |v| s.meshRec(v.mesh) else null;
+                if (vat_found != null) vat_slot = @intCast(s.vatSlotOf(inst.vat).?);
+            }
+            const vat = vat_found orelse continue;
+            const rec = vat_mesh orelse continue;
             const clip = inst.clip;
             if (clip >= vat.clips.len) continue;
             var box = clipBox(&vat.clips[clip]);
@@ -2680,7 +2767,8 @@ pub const State = struct {
                 if (clip_on) s.stats.wade += 1 else s.stats.wade_ignored += 1;
             }
             const distance = -view.transformPoint(inst.world.transformPoint(box.center())).z;
-            const vat_slot: u64 = @intCast(s.vatSlotOf(inst.vat).?);
+            s.vat_cache.items[n] = vatRecord(inst, vat, clip_on and inst.wade);
+            s.vat_cached.items[n] = true;
             for (rec.prims, 0..) |*prim, pi| {
                 if (vat.bases[prim.gk_index] == no_vat_base) continue;
                 if (prim.variant >= 4) {
@@ -2691,7 +2779,7 @@ pub const State = struct {
                 }
             }
         }
-        std.sort.pdq(SortItem, s.items.items, {}, lessItem);
+        sortItems(s.items.items, s.sort_tmp.allocatedSlice());
         // Opaque and masked mesh draws, grouped.
         var last_key: u64 = std.math.maxInt(u64);
         for (s.items.items) |item| {
@@ -2709,7 +2797,7 @@ pub const State = struct {
             last_key = group;
         }
         // Skinned opaque and masked draws, then the crowd, each grouped like the static ones.
-        std.sort.pdq(SortItem, s.skin_items.items, {}, lessItem);
+        sortItems(s.skin_items.items, s.sort_tmp.allocatedSlice());
         last_key = std.math.maxInt(u64);
         for (s.skin_items.items) |item| {
             const inst = &scene.instances[item.a];
@@ -2726,20 +2814,21 @@ pub const State = struct {
             }
             last_key = group;
         }
-        std.sort.pdq(SortItem, s.vat_items.items, {}, lessItem);
+        sortItems(s.vat_items.items, s.sort_tmp.allocatedSlice());
         last_key = std.math.maxInt(u64);
+        // The group (variant, VAT slot, primitive) is the key's high half: an item of the previous item's group only appends
+        // its cached record, without touching the instance.
         for (s.vat_items.items) |item| {
-            const inst = &scene.vat_instances[item.a];
-            const vat = s.vatRec(inst.vat).?;
-            const rec = s.meshRec(vat.mesh).?;
-            const prim = &rec.prims[item.b];
             const group = item.key >> 32;
             const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(vatRecord(inst, vat, clip_on and inst.wade));
-            s.anim_mask |= vatBit(prim.variant);
+            s.records.appendAssumeCapacity(s.vat_cache.items[item.a]);
             if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .vat) {
                 s.draws.items[s.draws.items.len - 1].count += 1;
             } else {
+                const inst = &scene.vat_instances[item.a];
+                const vat = s.vatRec(inst.vat).?;
+                const prim = &s.meshRec(vat.mesh).?.prims[item.b];
+                s.anim_mask |= vatBit(prim.variant);
                 s.draws.appendAssumeCapacity(.{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
             }
             last_key = group;
@@ -2765,10 +2854,10 @@ pub const State = struct {
                 s.items.appendAssumeCapacity(.{ .key = (tex << 32) | (depthBits(distance) & 0xFFFF_FFFF), .a = @intCast(n), .b = 0 });
             }
         }
-        std.sort.pdq(SortItem, s.items.items, {}, lessItem);
+        sortItems(s.items.items, s.sort_tmp.allocatedSlice());
         for (s.items.items) |item| s.addBillboard(scene.billboards[item.a], toward, draws_begin);
         const draws_blended: u32 = @intCast(s.draws.items.len);
-        std.sort.pdq(SortItem, s.blend_items.items, {}, lessItem);
+        sortItems(s.blend_items.items, s.sort_tmp.allocatedSlice());
         for (s.blend_items.items) |item| {
             if (item.b == 0xFFFF_FFFF) {
                 s.addBillboard(scene.billboards[item.a], toward, draws_begin);
@@ -2779,7 +2868,7 @@ pub const State = struct {
                 const pi = item.b & ~vat_marker;
                 const prim = &rec.prims[pi];
                 const record_index: u32 = @intCast(s.records.items.len);
-                s.records.appendAssumeCapacity(vatRecord(inst, vat, clip_on and inst.wade));
+                s.records.appendAssumeCapacity(s.vat_cache.items[item.a]);
                 s.anim_mask |= vatBit(prim.variant);
                 const mesh_index: u32 = @intCast(s.slotOf(vat.mesh).?);
                 const vat_index: u32 = @intCast(s.vatSlotOf(inst.vat).?);
@@ -4249,12 +4338,22 @@ pub const State = struct {
             s.sh_static_records.appendNTimesAssumeCapacity(no_base, rec.prims.len);
             s.sh_mesh.appendAssumeCapacity(.{ .box = box.transform(inst.world), .center = sphere.center, .radius = sphere.radius, .ok = true, .skin_mode = skin_mode, .statics = statics, .static_base = static_base });
         }
+        var vat_id: VatId = undefined;
+        var vat_have = false;
+        var vat_found: ?*const VatRec = null;
+        var vat_mesh = false;
         for (scene.vat_instances) |*inst| {
-            const vat = s.vatRec(inst.vat) orelse {
+            if (!vat_have or vat_id != inst.vat) {
+                vat_have = true;
+                vat_id = inst.vat;
+                vat_found = s.vatRec(inst.vat);
+                vat_mesh = if (vat_found) |v| s.meshRec(v.mesh) != null else false;
+            }
+            const vat = vat_found orelse {
                 s.sh_vat.appendAssumeCapacity(none);
                 continue;
             };
-            if (s.meshRec(vat.mesh) == null or inst.clip >= vat.clips.len) {
+            if (!vat_mesh or inst.clip >= vat.clips.len) {
                 s.sh_vat.appendAssumeCapacity(none);
                 continue;
             }
@@ -4386,20 +4485,50 @@ pub const State = struct {
                 min_t = @min(min_t, t);
             }
         }
-        for (scene.vat_instances, s.sh_vat.items) |*inst, *b| {
+        // The VAT lookups are made once per run of equal ids (a crowd is mostly one VAT).
+        var vat_id: VatId = undefined;
+        var vat_have = false;
+        var vat: *const VatRec = undefined;
+        var vat_mesh: *const MeshRec = undefined;
+        var vat_mesh_slot: u32 = 0;
+        var vat_slot: u32 = 0;
+        // The view's group of each of the run's first primitives, found on their first sight: the same groups, in the same
+        // order, without a lookup per caster and primitive.
+        var vat_groups: [16]u32 = undefined;
+        var vat_groups_known: u16 = 0;
+        const use_cache = s.vat_cache_frame == s.frame and s.vat_cache_index == s.scenes.items.len and
+            s.vat_cache_clip_on == clip_on and s.vat_cached.items.len == scene.vat_instances.len;
+        // Every view that draws VAT casters is made inside the `addScene` whose cull filled the cache.
+        std.debug.assert(occluders_only or scene.vat_instances.len == 0 or use_cache);
+        for (scene.vat_instances, s.sh_vat.items, 0..) |*inst, *b, n| {
             if (!b.ok or occluders_only) continue;
             if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
             const t = casterTest(cull, b) orelse continue;
-            const vat = s.vatRec(inst.vat).?;
-            const rec = s.meshRec(vat.mesh).?;
+            if (!vat_have or vat_id != inst.vat) {
+                vat_have = true;
+                vat_id = inst.vat;
+                vat = s.vatRec(inst.vat).?;
+                vat_mesh = s.meshRec(vat.mesh).?;
+                vat_mesh_slot = @intCast(s.slotOf(vat.mesh).?);
+                vat_slot = @intCast(s.vatSlotOf(inst.vat).?);
+                vat_groups_known = 0;
+            }
             var drew = false;
-            for (rec.prims, 0..) |*prim, pi| {
+            for (vat_mesh.prims, 0..) |*prim, pi| {
                 if (prim.variant >= 4 or vat.bases[prim.gk_index] == no_vat_base) continue;
-                const g = casterGroup(s, &last, .{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(pi), .variant = prim.variant, .wide = false, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
+                const known = pi < vat_groups.len and (vat_groups_known >> @intCast(pi)) & 1 != 0;
+                const g = if (known) vat_groups[pi] else blk: {
+                    const found = casterGroup(s, &last, .{ .kind = .vat, .mesh = vat_mesh_slot, .prim = @intCast(pi), .variant = prim.variant, .wide = false, .aux = vat_slot });
+                    if (pi < vat_groups.len) {
+                        vat_groups[pi] = found;
+                        vat_groups_known |= @as(u16, 1) << @intCast(pi);
+                    }
+                    break :blk found;
+                };
                 s.sh_groups.items[g].count += 1;
                 if (b.animated_record == no_base) {
                     b.animated_record = @intCast(s.records.items.len);
-                    s.records.appendAssumeCapacity(vatRecord(inst, vat, clip_on and inst.wade));
+                    s.records.appendAssumeCapacity(if (use_cache and s.vat_cached.items[n]) s.vat_cache.items[n] else vatRecord(inst, vat, clip_on and inst.wade));
                     s.stats.shadow_record_bytes += @sizeOf(Record);
                 }
                 s.sh_items.appendAssumeCapacity(.{ .record = b.animated_record, .group = g });
@@ -5352,6 +5481,41 @@ pub const State = struct {
         return scene.draws_end - scene.draws_begin;
     }
 };
+
+test "sortItems gives the order of pdq by lessItem" {
+    const a = std.testing.allocator;
+    var rng = gk_rng.Rng.init(0x5EED_50A7);
+    for (0..600) |round| {
+        const n = rng.below(3001);
+        const x = try a.alloc(SortItem, n);
+        defer a.free(x);
+        const y = try a.alloc(SortItem, n);
+        defer a.free(y);
+        const tmp = try a.alloc(SortItem, n + rng.below(5));
+        defer a.free(tmp);
+        const distinct: u64 = rng.below(64) + 1;
+        for (x) |*it| {
+            var key: u64 = switch (round % 6) {
+                0 => rng.next(),
+                // All equal: every byte pass is skipped, only the (a, b) order is left.
+                1 => 0x1234_5678_9abc_def0,
+                // Few distinct keys in non-adjacent bytes, with ties.
+                2 => (rng.next() % distinct) << 40 | (rng.next() % distinct) << 8,
+                3 => (rng.next() % distinct) * 0x0100_0000_0001_0000,
+                // Zero upper bytes, like the blended items' keys.
+                4 => ~@as(u64, @as(u32, @truncate(rng.next()))) & 0xFFFF_FFFF,
+                else => rng.next() % 4,
+            };
+            if (round % 6 == 0 and rng.below(2) == 0) key &= 0xFF00_00FF_0000_FF00;
+            // Small ranges, so whole (key, a, b) triples repeat.
+            it.* = .{ .key = key, .a = rng.below(50), .b = rng.below(4) };
+        }
+        @memcpy(y, x);
+        sortItems(x, tmp);
+        std.sort.pdq(SortItem, y, {}, lessItem);
+        for (x, y) |p, q| try std.testing.expect(p.key == q.key and p.a == q.a and p.b == q.b);
+    }
+}
 
 test "pooled static caster records retain each node transform across shadow views" {
     const testing = std.testing;

@@ -109,6 +109,37 @@ Comptime capacity lives inside the World. `.runtime` capacity is allocated from 
 reallocated behind your back, except that a restore sets each container to its saved capacity (below). With `.warn`,
 a dev build logs once when a container passes 80 percent.
 
+`gabkit.world.memory.copy(gpa, &dst, &src)` makes `dst` a copy of `src` (two Worlds of the same type, same build) without
+the snapshot codec: plain data as bytes, each container's rows into `dst`'s own storage (`copyFrom` on `List` and
+`Table`). A runtime container is reallocated only when its capacity differs from `src`'s, so copying between the same two
+Worlds allocates nothing once their capacities match; an optional or union holding containers copies into what the
+destination holds while its presence or tag is the same, and is copied fresh when that changes.
+The live restart keeps its pre-tick World this way (docs/dev-loop.md).
+
+`RestoreOptions.lacking` says how what the image lacks is filled from the World being restored over:
+
+- `.start_like` (default; exact, for a rewind or `snapshot load`): a runtime-capacity container the image lacks (a field
+  added since the save, an array element past the saved length, or a member `on_field_error = .default` reset) starts
+  empty at the live container's capacity; every other value the image lacks takes its default.
+- `.take` (the live restart, GKIT-D82 "start, then restore": the image overwrites only what it holds). A field or array
+  element the image lacks takes the live World's value: plain data, ids, `Rng`s and comptime-capacity containers by
+  bytes, runtime containers moved with their storage and rows. A runtime container the image holds but saved unstarted
+  (capacity 0) is the live one; one saved at a capacity below the live one is regrown to the live capacity, keeping the
+  saved rows. An optional the image and the live World both hold, or a union with the same tag on both, is paired the
+  same way. Moves allocate nothing and come after every allocation, so a failed restore still leaves the World whole.
+  The exceptions, which take their default instead of the live value:
+  - a field added inside an optional or union payload the live World does not have (null, or another tag), inside a
+    packed struct, or inside a flags type;
+  - a value `on_field_error = .default` reset: its plain data and comptime-capacity containers (empty) take their
+    default; its runtime containers, and fields added since the save where the image's type of it still matches, come
+    from the live World. Its other instances, which read fine, are filled like any other value.
+
+  A new field that holds an id `start` took keeps that id, but the container it points into now holds the image's rows,
+  so it can name another entity or none: set ids into restored containers in `ready`.
+
+`.start_like` pairs no optional or union, and neither mode pairs rows: a field added to a container's row type takes its
+default in every restored row.
+
 ## Memory report
 
 `memoryReport(world, out)` fills `out: []MemoryEntry` (size it with `containerCount(World)`), one per container:
@@ -128,7 +159,7 @@ agent paths and editors read.
 const bytes = try gabkit.world.snapshot.writeAlloc(gpa, &world, .{ .game_build = 7 });  // or write(world, buf, opts)
 var report: gabkit.world.RestoreReport = .{};
 const info = try gabkit.world.snapshot.restore(gpa, bytes, &world, &report);
-const h = gabkit.world.hash(&world);                                                    // u64, XxHash3
+const h = gabkit.world.hash(&world);                                                    // u64, XXH3-64 (seed 0)
 ```
 
 The image holds live rows only, plus free-slot order and per-slot generations, so ids stay valid across a restore and
@@ -157,6 +188,18 @@ the game calls `start` on it.
   taken. Mobile games should pass a budget near their real need (a few times their largest legitimate World).
 - `max_type_bytes` (default 1 MiB): the largest type section accepted. Parsing it allocates outside the budget, about
   50 times its size, so a larger one is `error.BadImage` before parsing. Real signatures are kilobytes.
+- `on_field_error` (default `.fail`): what a field that cannot migrate does (`TypeChanged`, `OutOfRange`,
+  `UnknownVariant`, `CapacityExceeded`). `.fail` fails the restore and names the field (`report.failedPath()`).
+  `.default` gives that field the value its enclosing default gives it (`hero: Stats = .{ .hp = 100 }` resets
+  `hero.hp` to 100, not to `Stats`' own default; an array element field to that element's default), lists its path once
+  in `report.reset` and keeps the rest of the World (the live restart's mode, GKIT-D68). The reset unit is the innermost
+  struct member holding the failing value, instance by instance: a table row field that fails on some rows resets on
+  those rows only, a member of one array element resets in that element only, while a failure inside an array element,
+  an optional payload or a union payload resets the enclosing struct member as a whole. A table or list whose saved rows
+  no longer fit a smaller comptime capacity resets to empty. Damage (`BadImage`), the budget and `OutOfMemory` fail in
+  both modes. A reset field that holds runtime-capacity containers has them started like the live World's, as if the
+  image lacked the field, except inside an optional or a union, where they come out unstarted and the game calls
+  `start`; the instances of that member that read cleanly keep what they read.
 
 Format: [formats/world-image.md](formats/world-image.md).
 
@@ -169,7 +212,9 @@ any other value maps; into an exhaustive one only when a member has that value, 
 `error.TypeChanged`), a field made optional (`X` to `?X`) keeps its value, and any other type change is
 `error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image, also in a dropped field) is
 `error.BadImage`; restore never panics or loops on one.
-Converted fields are listed in `report.converted`. The hash covers every live row, generation and free-slot order and
+Converted fields are listed in `report.converted`, and with `on_field_error = .default` the fields that took their default
+in `report.reset` (`isClean` needs both empty). A field whose type changed is listed as converted before its values are
+read, so a field that then resets is in both lists. The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 
 ## Paths
@@ -229,8 +274,10 @@ try app.tick(600);
 `seed ^ fnv64(@tagName(name))` for any enum literal. There is no stream declaration and the App keeps no random state:
 the game stores its `Rng`s in the World, so they are part of the snapshot and the hash. The App saves only `ticks` and
 `seed` (the `gk.app` state), so a restored run continues exactly: same seed and ticks give the same hash.
-`app.writeSnapshot`, `writeSnapshotAlloc`, `restore`, `restoreWith` and `hash` wrap the functions above. `app.restore` is all or none:
-an image without a well-formed `gk.app` state is `BadImage`, and any failure changes nothing.
+`app.writeSnapshot`, `writeSnapshotAlloc`, `restore`, `restoreWith` and `hash` wrap the functions above;
+`writeSnapshotAllocWith(gpa, extra)` is `writeSnapshotAlloc` with more state entries after `gk.app` (any name but `gk.app`).
+`app.restore` is all or none: an image without a well-formed `gk.app` state is `BadImage`, and any failure changes
+nothing. With `on_field_error = .default` only the failed fields reset, and the rest restores.
 
 `ctx.world(W)` returns the App's World as `*W` for helpers that get only a Ctx: `W` is checked against the World's type id and a wrong type, or a Ctx with no World, panics. `Headless.context` sets it; the engine clears it in the Ctx behind a `draw` or `present` hook, which read the World const instead ([engine.md](engine.md)).
 
@@ -246,10 +293,35 @@ next hook call gets (a fresh value each time).
 
 Budgets, checked by the bench steps (the snapshot ones in ReleaseFast): `col()` within 10 percent of a hand-written SoA
 loop; `rows()` at most 1 ns per entity in release (GKIT-D41); in Debug, `rowsOf` under 10 ns and `rows()` under 20 ns per entity; at
-10k entities a snapshot write under 5 ms and a restore with migration under 10 ms. Measured on a loaded 20-thread
+10k entities a snapshot write under 5 ms, a restore with migration under 10 ms and a hash within 1.5x of the write. Measured on a loaded 20-thread
 machine (a 248-byte entity, ns per entity): `col()` equals the hand SoA loop (0.2 to 0.4), `rows()` and `rowsOf` take
 0.7 to 0.9 in ReleaseFast (2.2 to 4x the vectorised column loop, inside the 1 ns budget), and 9.5 and 19.6
-in Debug. A 10k snapshot writes in 0.7 ms and restores with migration in 1.2 ms.
+in Debug.
+
+Snapshot timings (`world-bench`, same entity, median of nine runs, quiet machine under `gk-bench-lock`; the 10k row
+carries the budgets, the other sizes only report):
+
+| Entities | Bytes | Write | Restore | Restore + migration | Hash before | Hash now |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1k | 248 KB | 0.08 ms | 0.10 ms | 0.13 to 0.18 ms | 0.44 ms | 0.09 ms |
+| 10k | 2.48 MB | 0.8 ms | 1.05 ms | 1.5 to 1.8 ms | 4.43 ms | 0.85 ms |
+| 100k | 24.8 MB | 8.3 ms | 15.6 ms | 21 to 23 ms | 44.8 ms | 8.2 ms |
+
+The hash is a persisted value and did not change, only its speed (GKIT-41): about 5x faster in ReleaseFast, within 10
+percent of the write, about 3 GB/s. std's `XxHash3` was the cost, not the field walk: its block loads compile to a
+byte-by-byte loop in Zig 0.17.1 and run at 0.6 GB/s, so `src/world/xxh3.zig` is the same function with vector loads.
+
+Wall clock moves with machine load; user-space instruction counts do not (GKIT-D94). Instructions per snapshot byte of
+a 10k world, median of nine runs on one pinned P-core (`perf_event_open`, instructions and cycles on the `cpu_core` PMU;
+1k and 100k agree to three digits):
+
+| Build | Hash before | Hash now | Write |
+|---|---:|---:|---:|
+| ReleaseFast | 33.12 ins/B, 22.3 M cycles | 6.89 ins/B, 4.5 M cycles | 6.38 ins/B, 3.8 M cycles |
+| Debug | 88.5 ins/B, 58.4 M cycles | 80.3 ins/B, 57.5 M cycles | 65.5 ins/B, 47.6 M cycles |
+
+Debug runs the same scalar code either way (the vector loads only help an optimised build), so its hash gains about
+10 percent; wall-clock Debug timings taken on a loaded machine are not comparable between runs.
 
 The dense view is timed by combat-bench `world-siege` (2048 enemies, 1200 ticks, best of 7 passes, ReleaseFast,
 2026-12-01): enemies in a Table cost 1.09x the plain arrays through the dense view in the columns layout and 1.12x in

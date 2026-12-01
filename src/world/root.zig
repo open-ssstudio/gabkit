@@ -38,6 +38,7 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("tests.zig");
     _ = @import("tests_restore.zig");
+    _ = @import("tests_hash.zig");
     _ = @import("tests_path.zig");
     _ = @import("tests_list.zig");
 }
