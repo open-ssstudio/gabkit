@@ -59,6 +59,8 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
 4. **Zero allocation per tick and per frame** once warm. Allocate at load through the host's counted allocator:
    `engine.appOf(ctx).gpa` in an engine game, `ctx.gpa` with host callbacks; rules code takes an `Allocator`
    parameter. Never `page_allocator` or `process.gpa` in game logic.
+   Fixed caps are sized so they are never reached; growth on a rare event (load, open a screen) and KB to MB reserved up
+   front are fine ([conventions.md](reference/conventions.md) "Allocation details").
 5. **State is plain data.** World types hold no pointers, slices or allocators, and every field has a default. Refer
    to rows and config by id.
 6. **Errors** are error unions and optionals. Assertions check internal invariants only.

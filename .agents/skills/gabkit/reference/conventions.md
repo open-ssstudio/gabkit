@@ -14,7 +14,7 @@ real games are in [pitfalls.md](pitfalls.md).
 | 3 | **Replay games: randomness is `gabkit.Rng` seeded by the engine**: `ctx.rng(.name)` in `start`, stored in the World. Never `std.Random`, OS entropy or the time | Draw order is part of the replay and server-verification contract; a seed from `--gk-seed` or the script makes scripts, shots and bug reports repeat | `architecture.md` §4; GabKit `AGENTS.md` "Rules"; `engine.md` "The game module" (seed rules) |
 | 4 | **Replay games: rules use `ctx.dt`; presentation uses `ctx.frame_dt` / `Frame.dt`.** Never `SDL_GetTicksNS` or a wall clock in logic | `dt` is the fixed step, so replays and rewinds stay deterministic; `frame_dt` respects pause, fixed step and suspend, an SDL clock does not | `engine.md` "Frame" (`f.dt`); `world.md` "Headless App" (`Ctx`); `architecture.md` §4 |
 | 5 | **Meta code that needs real time takes `now` as an argument** from the client | The sim never reads a clock, the filesystem or an `Io`, so headless tests and the server can run it | `architecture.md` §4 and §5 |
-| 6 | **Zero allocations per tick and per frame** once warm: allocate at load or on a state change, reserve capacity then, use fixed lists for per-tick events | Allocation in a frame is a stall on a phone and hides growth bugs; the profiler flags it (`alloc_violation`) | GabKit `AGENTS.md` "Rules"; `host.md` "Frame profiler" (Memory); `engine.md` "Default plugins" (`allocs == 0`) |
+| 6 | **Zero allocations per tick and per frame** once warm: allocate at load or on a rare event, reserve capacity then, use fixed lists (sized never to fill) for per-tick events | Allocation in a frame is a stall on a phone and hides growth bugs; the profiler flags it (`alloc_violation`) | GabKit `AGENTS.md` "Rules"; `host.md` "Frame profiler" (Memory); `engine.md` "Default plugins" (`allocs == 0`) |
 | 7 | **Prove zero allocation**: a script budget `.metric = "allocs", .op = .eq, .value = 0`, a `--check` run (as `cd host && zig build horde -- --check` does), or a rules test on a failing allocator | A claim without a counter is a guess; exceptions (third-party code, zero that costs a lot of CPU) are listed with their reason | GabKit `AGENTS.md` "Rules"; `host.md` "Frame profiler" (budgets) |
 | 8 | **Allocate through the host's game allocator**: `engine.appOf(ctx).gpa` in an engine game, `ctx.gpa` on `host.app.Context` with callbacks, an `Allocator` parameter in rules code. Never `std.heap.page_allocator` or `process.gpa` in game logic | It is the profiler's counting allocator, so budgets see the allocation; global allocators hide it. `engine.Ctx` has no `gpa`, and `appOf` panics in a plain `gabkit.world.App.headless` run, so rules never call it | `host.md` "Frame profiler" ("Use `ctx.gpa` for game-owned allocations"); `host/src/engine/app.zig` (`App.gpa`, `appOf`) |
 | 9 | **Expected outcomes are error unions and optionals**, not panics or `catch unreachable`; assertions check internal invariants only | Data, files, tunables and players can make any of them fail; a panic kills a phone session and release correctness cannot depend on asserts | GabKit `AGENTS.md` "Rules" ("Expected failures are error returns") |
@@ -73,7 +73,11 @@ technical doc.
   grows inside a tick allocates per tick, and grows without bound if nothing drains it.
 - UI text and lists: `reserveText` / `reserve` at load, then sets do not allocate.
 - Rules functions that allocate take an `Allocator` parameter; they never pick a global one.
-- Exceptions (third-party code, zero that costs a lot of CPU) get a comment with the reason.
+- Zero allocator calls per frame; a scratch or frame arena reset each frame counts as zero.
+- A fixed cap is fine only when sized so it is never reached in practice (GKIT-D101). Never pick a small cap a game can hit;
+  reserving KB to MB of RAM up front is acceptable on a modern device.
+- Growth on a rare event (attach, load, opening a screen or level) is fine when the trade-off is good.
+- Allocation inside third-party code is not counted against a dependency. Any other exception gets a comment with the reason.
 
 ## Errors
 
