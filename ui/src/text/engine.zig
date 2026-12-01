@@ -493,7 +493,7 @@ pub const Engine = struct {
         @memset(engine.ahead_results.items, .{});
         engine.ahead_active = true;
         engine.ahead_batches += 1;
-        engine.raster.run(tasks, engine.ahead_results.items);
+        engine.raster.run(tasks, engine.ahead_results.items, &engine.fonts);
         for (tasks, engine.ahead_results.items) |task, *result| {
             engine.atlas.ready.put(engine.a, task.key, result) catch return;
         }
@@ -727,7 +727,7 @@ pub const Engine = struct {
     pub fn prewarmFinish(engine: *Engine) api.Error!usize {
         while (engine.warm) |job| {
             if (job.phase == .raster) {
-                engine.raster.assist(&job.job);
+                engine.raster.assist(&job.job, &engine.fonts);
                 job.job.join();
                 job.phase = .merge;
             }
