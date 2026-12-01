@@ -55,6 +55,9 @@ comptime { engine.exportMobile(@This()); }                        // exports not
 - `engine.Ctx` is `gabkit.world.Ctx`: `seed`, `ticks`, `hz`, `dt`, `time`, `alpha`, `frame_dt`, `ctx.rng(.name)`, and
   `ctx.get(Plugin)`, which is **optional**: `?*Plugin.State`, null for a plugin not added, a stateless one, and in a
   plain `gabkit.world.App.headless` run. Unwrap it (`orelse` a default) in rules code that also runs headless.
+- `ctx.world(World)` returns `*World` (the type is checked, a wrong one panics): for a game plugin or helper that
+  gets only a Ctx. Engine plugins never name the World. In `draw` and `present` the World is const: use
+  `f.readWorld(World)` (`*const World`; `f.ctx.world` panics there). Works headless too.
 - `engine.Ctx` has no allocator. Allocate through `engine.appOf(ctx).gpa` (the host's counted game allocator with a
   window, the `engine.headless` allocator without); `appOf` panics in a plain `gabkit.world.App.headless` run, so
   rules code takes an `Allocator` parameter instead.
@@ -82,11 +85,11 @@ in add order. Each hook is a profiler zone `engine.<hook>.<plugin>` (the game's 
 
 | Default | Gives |
 |---|---|
-| `engine.render` | The `gpu.Drawer`; presents `f.display()` and captures for the agent. Replaceable |
+| `engine.render` | The `gpu.Drawer` (options from `config.render`, e.g. `.render = .{ .linear = true }`); presents `f.display()` and captures for the agent. Replaceable |
 | `engine.ui` | Its own text engine (`.engine`, null without a window) and up to `engine.ui.max_screens` (8) screens: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen and registers it with agent control; `detach(ctx, &screen)` before freeing the screen or table. **Create screens with the plugin's engine, never your own** (another engine's glyphs are not in the atlas the plugin uploads: `present hook of render failed: BadAtlasId`). Recipe 12 |
 | `engine.audio` | `try ctx.get(engine.audio).?.open(.{ .clips = ..., .voices = ... })` |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over `Config.asset_root` |
-| `engine.devtools` | `ctx.get(engine.devtools).?.dev`: register tunables in the game's `start`; `ready` attaches them. Inert headless: registration works, nothing attaches, no guard needed |
+| `engine.devtools` | `ctx.get(engine.devtools).?.dev`: register tunables in the game's `start`; `ready` attaches them; `draw` puts the dev overlay on top (`f.top`, composed last, so do not push `dev.frame(hc)` yourself). Inert headless: registration works, nothing attaches, no guard needed |
 | `engine.agent` | The `engine` query (ticks, seed and its source, pause state, held failure) |
 | `engine.profiler` | `engine.ticks` plot and the overlay |
 
@@ -98,7 +101,7 @@ Render, text and audio allocate through counting allocators tagged `render`, `te
 
 `draw` fills an `engine.Frame` from storage allocated at setup: `f.clear`, `f.solid(x, y, w, h, color)`, `f.world(...)`
 (under everything), `f.layer(gpu.Layer)`, `f.screens`, `f.over(...)` (over the UI), `f.effects`, plus `f.ctx`,
-`f.alpha`, `f.dt`, `f.size` (drawable pixels), `f.text` and `f.get(Plugin)` (panics when not added). Lists are fixed
+`f.alpha`, `f.dt`, `f.size` (drawable pixels), `f.text`, `f.top` (the dev overlay layer, drawn last), `f.readWorld(World)` and `f.get(Plugin)` (panics when not added). Lists are fixed
 capacity, fail with `error.CapacityExceeded` and warn at 80%; size them with `pub const frame_capacity:
 engine.FrameCapacity = .{ .world = 8192, .overlay = 4096, .layers = 16, .screens = 8, .effects = 4 }`.
 

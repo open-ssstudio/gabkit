@@ -146,6 +146,8 @@ the game stores its `Rng`s in the World, so they are part of the snapshot and th
 `app.writeSnapshot`, `writeSnapshotAlloc`, `restore`, `restoreWith` and `hash` wrap the functions above. `app.restore` is all or none:
 an image without a well-formed `gk.app` state is `BadImage`, and any failure changes nothing.
 
+`ctx.world(W)` returns the App's World as `*W` for helpers that get only a Ctx: `W` is checked against the World's type id and a wrong type, or a Ctx with no World, panics. `Headless.context` sets it; the engine clears it in the Ctx behind a `draw` or `present` hook, which read the World const instead ([engine.md](engine.md)).
+
 `ext: ?*const Ext` is how a host App lets a hook reach what the core cannot name, without the core naming host types:
 `Ext = struct { ptr: *anyopaque, get: *const fn (ptr, id: TypeId) ?*anyopaque }`, and `ctx.get(T)` returns the object
 the host registered under `typeId(T)` (a comptime-unique key), or null. A type with a `State` declaration stands for that

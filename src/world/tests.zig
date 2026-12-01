@@ -1138,3 +1138,22 @@ test "a game-sized World compiles under the walkers' branch quota" {
     try testing.expectEqual(@as(u64, 158), app.world.gold);
     try testing.expectEqual(@as(usize, 1), gk_world.memory.containerCount(WideWorld));
 }
+
+test "Ctx.world: the headless App's Ctx carries its World, typed" {
+    const G = struct {
+        pub const World = struct { n: u32 = 0 };
+        pub fn start(world: *World, ctx: *gk_world.Ctx) !void {
+            if (ctx.world(World) != world) return error.WrongWorld;
+        }
+        pub fn tick(_: *World, ctx: *gk_world.Ctx) !void {
+            ctx.world(World).n += 1;
+        }
+    };
+    var app = try gk_world.App.headless(testing.allocator, .{}, G);
+    defer app.deinit();
+    try app.tick(4);
+    try testing.expectEqual(@as(u32, 4), app.world.n);
+    // A Ctx not made by an App has none.
+    const bare: gk_world.Ctx = .{ .seed = 1 };
+    try testing.expect(bare.world_ptr == null);
+}

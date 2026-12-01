@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Engine App (GKIT-39)
+- `Frame.get` compiles (its panic message needed a comptime plugin name).
+- `Config.render`: the `gpu.Drawer` options for `engine.render` (`.render = .{ .linear = true }`).
+- `ctx.world(Game.World)` returns `*Game.World` (type-checked); `draw` and `present` read it const with
+  `f.readWorld(Game.World)`.
+- `engine.devtools` draws the dev overlay itself, into `Frame.top` (composed last); a game that pushed `dev.frame(hc)`
+  through `f.layer` is not drawn twice. Without `-Dagent-control` the plugin has no hooks.
+
 ## 0.1.0 (2026-12-01)
 
 The first tagged release. GabKit is a Zig game framework with an SDL 3 host on SDL's GPU API; games write all their
