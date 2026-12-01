@@ -33,10 +33,12 @@ pub const Literal = struct {
     float: f64 = 0,
     /// An enum name, or the text of a text field.
     text: []const u8 = "",
+    /// Written as a string (`"dogs"`), not an enum literal (`.dogs`); a script written back keeps its spelling.
+    quoted: bool = false,
 };
 
 /// A condition on the World, read by path (docs/world.md "Paths"): `.{ .path = "battle.wave", .op = .ge, .value = 3 }`.
-/// `value` is a number, an enum name (`.boss`) or `true` or `false`; a bare boolean path (`.{ .path = "units#3.flags.burning" }`)
+/// `value` is a number, an enum or flag name (`.boss` or `"boss"`), a string (the text of a text field) or `true` or `false`; a bare boolean path (`.{ .path = "units#3.flags.burning" }`)
 /// has none and holds when the field is true. Comparisons: eq, ne, lt, le, gt, ge.
 pub const WorldCond = struct {
     path: []const u8,
@@ -61,7 +63,7 @@ pub const WorldCond = struct {
         var d: world_path.Diag = .{};
         world_path.validate(c.path, &d) catch return "the World path is not valid (examples: battle.wave, units#3.hp)";
         if (c.path.len == 0) return "a World condition needs a path";
-        if (c.value != null and c.literal.kind == .none) return "value must be a number, an enum name (.name) or true or false";
+        if (c.value != null and c.literal.kind == .none) return "value must be a number, an enum name (.name or \"name\"), a string or true or false";
         return null;
     }
 };
@@ -184,9 +186,9 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
     defer zoir.deinit(gpa);
     const script = try std.zon.parse.fromZoir(Script, .{ .arena = arena, .ast = &ast, .zoir = &zoir, .diagnostics = diagnostics });
     for (@constCast(script.steps)) |*step| switch (step.*) {
-        .wait_until => |*w| if (w.world) |*c| try resolve(c, &zoir, arena),
+        .wait_until => |*w| if (w.world) |*c| try resolve(c, &ast, &zoir, arena),
         .expect => |*e| switch (e.*) {
-            .world => |*c| try resolve(c, &zoir, arena),
+            .world => |*c| try resolve(c, &ast, &zoir, arena),
             else => {},
         },
         else => {},
@@ -194,18 +196,20 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
     return script;
 }
 
-/// Writes `script` as ZON that `parse` reads back. `std.zon.stringify` cannot do it: a World condition keeps its raw
-/// literal node beside the resolved one.
+/// Writes `script` as ZON that `parse` reads back. It writes what `std.zon.stringify.serialize(script, .{ .whitespace = true })`
+/// writes (every field, nulls included; a container wraps above two fields) for a script with no World condition value, so
+/// scene-edit's journal files are byte-identical to what they were. `std.zon.stringify` cannot do the job itself: a World
+/// condition keeps its raw literal node beside the resolved one.
 pub fn serialize(script: Script, w: *std.Io.Writer) std.Io.Writer.Error!void {
     var s: std.zon.Serializer = .{ .writer = w };
     try emit(&s, script);
-    try w.writeByte('\n');
 }
 
 fn emit(s: *std.zon.Serializer, v: anytype) std.Io.Writer.Error!void {
     const T = @TypeOf(v);
     if (T == WorldCond) {
-        var st = try s.beginStruct(.{ .whitespace_style = .{ .wrap = false } });
+        const has_value = v.literal.kind != .none;
+        var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = if (has_value) 3 else 2 } });
         try st.field("path", v.path, .{});
         try st.field("op", v.op, .{});
         switch (v.literal.kind) {
@@ -213,7 +217,7 @@ fn emit(s: *std.zon.Serializer, v: anytype) std.Io.Writer.Error!void {
             .int => try st.field("value", v.literal.int, .{}),
             .float => try st.field("value", v.literal.float, .{}),
             .flag => try st.field("value", v.literal.int != 0, .{}),
-            .name => {
+            .name => if (v.literal.quoted) try st.field("value", v.literal.text, .{}) else {
                 try st.fieldPrefix("value");
                 try s.ident(v.literal.text);
             },
@@ -223,27 +227,23 @@ fn emit(s: *std.zon.Serializer, v: anytype) std.Io.Writer.Error!void {
     switch (@typeInfo(T)) {
         .optional => if (v) |x| try emit(s, x) else try s.value(null, .{}),
         .@"struct" => |info| {
-            var st = try s.beginStruct(.{});
-            inline for (info.field_names, info.field_types) |name, FT| {
-                const field = @field(v, name);
-                const skip = comptime @typeInfo(FT) == .optional;
-                if (!skip or field != null) {
-                    try st.fieldPrefix(name);
-                    try emit(s, field);
-                }
+            var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = info.field_names.len } });
+            inline for (info.field_names) |name| {
+                try st.fieldPrefix(name);
+                try emit(s, @field(v, name));
             }
             try st.end();
         },
         .@"union" => switch (v) {
-            inline else => |payload, tag| if (@TypeOf(payload) == void) try s.ident(@tagName(tag)) else {
-                var st = try s.beginStruct(.{ .whitespace_style = .{ .wrap = false } });
+            inline else => |payload, tag| if (@TypeOf(payload) == void) try s.writer.print(".{s}", .{@tagName(tag)}) else {
+                var st = try s.beginStruct(.{ .whitespace_style = .{ .fields = 1 } });
                 try st.fieldPrefix(@tagName(tag));
                 try emit(s, payload);
                 try st.end();
             },
         },
         .pointer => |info| if (info.size == .slice and info.child != u8) {
-            var t = try s.beginTuple(.{});
+            var t = try s.beginTuple(.{ .whitespace_style = .{ .fields = v.len } });
             for (v) |item| {
                 try t.fieldPrefix();
                 try emit(s, item);
@@ -254,8 +254,8 @@ fn emit(s: *std.zon.Serializer, v: anytype) std.Io.Writer.Error!void {
     }
 }
 
-/// Reads the literal behind `c.value`; one that is not a number, an enum literal or a bool stays `.none` and `validate` says so.
-fn resolve(c: *WorldCond, zoir: *const Zoir, arena: std.mem.Allocator) error{OutOfMemory}!void {
+/// Reads the literal behind `c.value`; one that is not a number, an enum literal, a string or a bool stays `.none` and `validate` says so.
+fn resolve(c: *WorldCond, ast: *const std.zig.Ast, zoir: *const Zoir, arena: std.mem.Allocator) error{OutOfMemory}!void {
     const node = c.value orelse return;
     c.literal = switch (node.get(zoir)) {
         .true => .{ .kind = .flag, .int = 1 },
@@ -266,6 +266,16 @@ fn resolve(c: *WorldCond, zoir: *const Zoir, arena: std.mem.Allocator) error{Out
         },
         .float_literal => |f| .{ .kind = .float, .float = @floatCast(f) },
         .enum_literal => |name| .{ .kind = .name, .text = try arena.dupe(u8, name.get(zoir)) },
+        // A string is an enum or flag name, or the text a text field holds: `.value = "dogs"`.
+        // (`parse` reads string literals from the tree, as `fromZoir` does, so the node's own text is empty.)
+        .string_literal => blk: {
+            var aw: std.Io.Writer.Allocating = .init(arena);
+            const result = std.zig.ZonGen.parseStrLit(ast, node.getAstNode(zoir), &aw.writer) catch return error.OutOfMemory;
+            switch (result) {
+                .success => break :blk .{ .kind = .name, .text = aw.written(), .quoted = true },
+                .failure => break :blk .{},
+            }
+        },
         else => .{},
     };
 }
@@ -462,4 +472,26 @@ test "a script without a version is version 1 and a higher one is rejected" {
     try std.testing.expectEqual(@as(?Problem, null), validate(plain));
     const future = try parseText(".{ .version = 2, .steps = .{} }", &diagnostics, arena.allocator());
     try std.testing.expect(validate(future) != null);
+}
+
+test "emit writes what std.zon.stringify writes for the same shapes (scene-edit's journals stay byte-identical)" {
+    const recorded: Recorded = .{ .seed = 4, .steps = &.{
+        .{ .wait_frames = 3 },
+        .{ .tap = .{ .path = "Menu/Play" } },
+        .{ .tap = .{ .x = 1, .y = 2 } },
+        .{ .drag = .{ .from = .{ .x = 1, .y = 2 }, .to = .{ .path = "B" } } },
+        .{ .long_press = .{ .target = .{ .path = "A" }, .frames = 9 } },
+        .{ .text = "hello \"there\"" },
+        .{ .key = .{ .key = .enter, .ctrl = true } },
+    } };
+    var mine: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer mine.deinit();
+    var theirs: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer theirs.deinit();
+    var s: std.zon.Serializer = .{ .writer = &mine.writer };
+    try emit(&s, recorded);
+    try std.zon.stringify.serialize(recorded, .{ .whitespace = true }, &theirs.writer);
+    try std.testing.expectEqualStrings(theirs.written(), mine.written());
+    // The null optionals are written, as stringify's default does.
+    try std.testing.expect(std.mem.indexOf(u8, mine.written(), ".version = null") != null);
 }

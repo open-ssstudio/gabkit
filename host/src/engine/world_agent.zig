@@ -104,10 +104,15 @@ pub fn register(comptime Loop: type, loop: *Loop, a: *Agent) !void {
     }
     if (!a.on and !a.listening()) return;
     try a.registerAction("world.get", loop, spec_get, A.get);
-    try a.registerAction("world.set", loop, spec_set, A.set);
+    // The actions that change the World (and `snapshot load`) are for development: without `-Dagent-control` (a release
+    // build that still runs scripts) only the reads and `snapshot save` exist, so a script or a recording cannot rewrite a
+    // shipped game's state. The World conditions of `wait_until` and `expect` are reads and stay.
+    if (comptime host.agent.control.enabled) {
+        try a.registerAction("world.set", loop, spec_set, A.set);
+        try a.registerAction("world.spawn", loop, spec_spawn, A.spawn);
+        try a.registerAction("world.despawn", loop, spec_despawn, A.despawn);
+    }
     try a.registerAction("world.find", loop, spec_find, A.find);
-    try a.registerAction("world.spawn", loop, spec_spawn, A.spawn);
-    try a.registerAction("world.despawn", loop, spec_despawn, A.despawn);
     try a.registerAction("world.count", loop, spec_count, A.count);
     try a.registerAction("world.list", loop, spec_list, A.list);
     try a.registerAction("world.snapshot", loop, spec_snapshot, A.snapshot);
@@ -116,7 +121,8 @@ pub fn register(comptime Loop: type, loop: *Loop, a: *Agent) !void {
 
 /// Tune by type: every field of the World whose type declares `pub const tune` joins the tune registry under its path
 /// (`fog: Fog` in the World is `fog.density`, a `Fog` inside a plain struct `battle` is `battle.fog.density`), with no
-/// `tune.register` call. Tables, lists, arrays and unions are not walked. A type with a `tune` declaration opts in, so
+/// `tune.register` call (a field the game already registered by hand keeps that registration; a full registry logs a warning
+/// and goes on). Tables, lists, arrays and unions are not walked. A type with a `tune` declaration opts in, so
 /// one with an unsupported field is a compile error, as it is for `tune.register`. Does nothing without dev tools.
 pub fn registerTunables(comptime Loop: type, loop: *Loop) !void {
     if (comptime !host.devtools.enabled) return;
@@ -131,7 +137,13 @@ fn tuneWalk(comptime T: type, comptime prefix: []const u8, ptr: *T, dev: anytype
         if (comptime @typeInfo(FT) == .@"struct" and gk_world.registry.tagOf(FT) == .@"struct") {
             const path = prefix ++ name;
             if (comptime @hasDecl(FT, "tune")) {
-                try host.tune.register(dev, path, &@field(ptr, name));
+                host.tune.register(dev, path, &@field(ptr, name)) catch |err| switch (err) {
+                    // The game registered this field by hand: its registration stands.
+                    error.DuplicateTunable => std.log.scoped(.tune).info("{s}: already registered; the World field is not added again", .{path}),
+                    // A full registry must not stop the game launching: the rest of the World stays reachable by path.
+                    error.TooManyTunables => std.log.scoped(.tune).warn("{s}: the tune registry is full; this World field is not in the Tunables window", .{path}),
+                    else => return err,
+                };
             } else {
                 try tuneWalk(FT, path ++ ".", &@field(ptr, name), dev);
             }
@@ -201,48 +213,69 @@ fn valueText(v: std.json.Value, buf: []u8) ?[]const u8 {
     return w.buffered();
 }
 
+const held_text = "the game is held on a failed hook, and a write would change the World that failed tick left half done";
+const held_hint = "gk-ctl resume first (it re-runs the failed tick); then write.";
+
 fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > 96) return false;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
     return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
 }
 
-fn Actions(comptime Loop: type) type {
+/// The action functions, public for the tests (`Actions(Loop).set(loop, json_args, writer)`).
+pub fn Actions(comptime Loop: type) type {
     return struct {
-        fn loopOf(userdata: ?*anyopaque) *Loop {
+        pub fn loopOf(userdata: ?*anyopaque) *Loop {
             return @ptrCast(@alignCast(userdata));
         }
 
-        fn check(userdata: ?*anyopaque, p: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool {
+        pub fn check(userdata: ?*anyopaque, p: []const u8, op: world_path.Op, value: world_path.Value, d: *world_path.Diag) world_path.Error!bool {
             const world: *const Loop.World = loopOf(userdata).core.world;
             return world_path.check(world, p, op, value, d);
         }
 
-        fn srcList(userdata: ?*anyopaque, p: []const u8, offset: u32, out: []world_path.Entry, d: *world_path.Diag) world_path.Error!world_path.Listing {
+        pub fn srcList(userdata: ?*anyopaque, p: []const u8, offset: u32, out: []world_path.Entry, d: *world_path.Diag) world_path.Error!world_path.Listing {
             return world_path.list(loopOf(userdata).core.world, p, offset, out, d);
         }
 
-        fn srcGet(userdata: ?*anyopaque, p: []const u8, w: *Writer, d: *world_path.Diag) world_path.Error!void {
+        pub fn srcGet(userdata: ?*anyopaque, p: []const u8, w: *Writer, d: *world_path.Diag) world_path.Error!void {
             return world_path.get(loopOf(userdata).core.world, p, w, d);
         }
 
-        fn srcSet(userdata: ?*anyopaque, p: []const u8, value: []const u8, d: *world_path.Diag) world_path.Error!void {
+        /// A write while a failure is held would change the World a failed tick left half done.
+        pub fn held(userdata: ?*anyopaque) bool {
+            return loopOf(userdata).app.failure != null;
+        }
+
+        pub fn srcSet(userdata: ?*anyopaque, p: []const u8, value: []const u8, d: *world_path.Diag) world_path.Error!void {
+            if (held(userdata)) {
+                d.print("{s}: {s}", .{ held_text, held_hint });
+                return error.BadValue;
+            }
             return world_path.set(loopOf(userdata).core.world, p, value, d);
         }
 
-        fn srcSpawn(userdata: ?*anyopaque, table: []const u8, json: []const u8, w: *Writer, d: *world_path.Diag) world_path.Error!void {
+        pub fn srcSpawn(userdata: ?*anyopaque, table: []const u8, json: []const u8, w: *Writer, d: *world_path.Diag) world_path.Error!void {
+            if (held(userdata)) {
+                d.print("{s}: {s}", .{ held_text, held_hint });
+                return error.BadValue;
+            }
             var scratch: [arg_bytes]u8 = undefined;
             var fba: std.heap.FixedBufferAllocator = .init(&scratch);
             return world_path.spawn(loopOf(userdata).core.world, table, json, fba.allocator(), w, d);
         }
 
-        fn srcDespawn(userdata: ?*anyopaque, p: []const u8, d: *world_path.Diag) world_path.Error!void {
+        pub fn srcDespawn(userdata: ?*anyopaque, p: []const u8, d: *world_path.Diag) world_path.Error!void {
+            if (held(userdata)) {
+                d.print("{s}: {s}", .{ held_text, held_hint });
+                return error.BadValue;
+            }
             return world_path.despawn(loopOf(userdata).core.world, p, d);
         }
 
         const PathArgs = struct { path: []const u8 = "" };
 
-        fn get(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        pub fn get(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
             var scratch: [arg_bytes]u8 = undefined;
             const req = (try parseArgs(PathArgs, &scratch, args, w)) orelse return;
             var d: world_path.Diag = .{};
@@ -255,8 +288,9 @@ fn Actions(comptime Loop: type) type {
 
         const SetArgs = struct { path: []const u8 = "", value: ?std.json.Value = null };
 
-        fn set(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        pub fn set(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
             var scratch: [arg_bytes]u8 = undefined;
+            if (held(userdata)) return refuse(w, "wrong_state", held_text, held_hint);
             const req = (try parseArgs(SetArgs, &scratch, args, w)) orelse return;
             const value = req.value orelse return refuse(w, "invalid_arg", "world.set needs a value", "Send {\"path\":\"units#12.hp\",\"value\":50}.");
             var text_buf: [1024]u8 = undefined;
@@ -273,7 +307,7 @@ fn Actions(comptime Loop: type) type {
 
         const FindArgs = struct { table: []const u8 = "", where: []const u8 = "" };
 
-        fn find(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        pub fn find(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
             var scratch: [arg_bytes]u8 = undefined;
             const req = (try parseArgs(FindArgs, &scratch, args, w)) orelse return;
             var d: world_path.Diag = .{};
@@ -284,8 +318,9 @@ fn Actions(comptime Loop: type) type {
 
         const SpawnArgs = struct { table: []const u8 = "", row: ?std.json.Value = null };
 
-        fn spawn(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        pub fn spawn(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
             var scratch: [arg_bytes]u8 = undefined;
+            if (held(userdata)) return refuse(w, "wrong_state", held_text, held_hint);
             const req = (try parseArgs(SpawnArgs, &scratch, args, w)) orelse return;
             var d: world_path.Diag = .{};
             try w.writeAll("{\"ok\":true,\"result\":");
@@ -293,15 +328,16 @@ fn Actions(comptime Loop: type) type {
             try w.writeByte('}');
         }
 
-        fn despawn(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        pub fn despawn(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
             var scratch: [arg_bytes]u8 = undefined;
+            if (held(userdata)) return refuse(w, "wrong_state", held_text, held_hint);
             const req = (try parseArgs(PathArgs, &scratch, args, w)) orelse return;
             var d: world_path.Diag = .{};
             world_path.despawn(loopOf(userdata).core.world, req.path, &d) catch |err| return refusePath(w, err, &d);
             try w.writeAll("{\"ok\":true}");
         }
 
-        fn count(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        pub fn count(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
             var scratch: [arg_bytes]u8 = undefined;
             const req = (try parseArgs(PathArgs, &scratch, args, w)) orelse return;
             var d: world_path.Diag = .{};
@@ -313,7 +349,7 @@ fn Actions(comptime Loop: type) type {
         const ListArgs = struct { path: []const u8 = "", offset: u32 = 0, limit: u32 = 20 };
         const max_list = 64;
 
-        fn list(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        pub fn list(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
             var scratch: [arg_bytes]u8 = undefined;
             const req = (try parseArgs(ListArgs, &scratch, args, w)) orelse return;
             var entries: [max_list]world_path.Entry = undefined;
@@ -332,7 +368,7 @@ fn Actions(comptime Loop: type) type {
 
         const SnapshotArgs = struct { op: []const u8 = "", name: []const u8 = "" };
 
-        fn snapshot(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        pub fn snapshot(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
             var scratch: [arg_bytes]u8 = undefined;
             const req = (try parseArgs(SnapshotArgs, &scratch, args, w)) orelse return;
             const loop = loopOf(userdata);
@@ -354,6 +390,7 @@ fn Actions(comptime Loop: type) type {
                 try w.print("{{\"ok\":true,\"name\":{f},\"path\":{f},\"bytes\":{d}}}", .{ host.agent.protocol.Json{ .s = req.name }, host.agent.protocol.Json{ .s = file }, image.len });
                 return;
             }
+            if (held(userdata)) return refuse(w, "wrong_state", held_text, held_hint);
             const image = std.Io.Dir.cwd().readFileAlloc(io, file, gpa, .limited(max_snapshot_bytes)) catch |err| return refuse(w, if (err == error.FileNotFound) "not_found" else "io_failed", @errorName(err), "Save one first: world.snapshot {\"op\":\"save\",\"name\":NAME}.");
             defer gpa.free(image);
             var report: gk_world.RestoreReport = .{};
@@ -361,7 +398,7 @@ fn Actions(comptime Loop: type) type {
             try w.print("{{\"ok\":true,\"name\":{f},\"ticks\":{d}}}", .{ host.agent.protocol.Json{ .s = req.name }, loop.core.tick_count });
         }
 
-        fn hash(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
+        pub fn hash(userdata: ?*anyopaque, args: []const u8, w: *Writer) anyerror!void {
             _ = args;
             const loop = loopOf(userdata);
             try w.print("{{\"ok\":true,\"hash\":\"{x:0>16}\",\"ticks\":{d}}}", .{ loop.hash(), loop.core.tick_count });

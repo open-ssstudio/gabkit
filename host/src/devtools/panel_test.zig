@@ -601,7 +601,7 @@ test "devtools panel World window pages a table of 5000 rows, follows live value
     try dev.boundary(&ctx, dt);
     try std.testing.expectEqual(@as(u32, 5000), view.total);
     try std.testing.expect(view.shown(0).visible);
-    try std.testing.expectEqualStrings("crates#0", view.shown(0).pathText());
+    try std.testing.expectEqualStrings("crates#0@1", view.shown(0).pathText());
     const warm = counter.alloc_index;
     counter.fail_index = warm;
     view.page(1);
@@ -622,6 +622,22 @@ test "devtools panel World window pages a table of 5000 rows, follows live value
     try dev.boundary(&ctx, dt);
     try dev.boundary(&ctx, dt);
     try std.testing.expectEqualStrings("crates", view.current());
+    // The reason stays on screen across frames until the user navigates.
+    try std.testing.expect(view.lost_len != 0);
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(view.lost_len != 0);
+    try std.testing.expectEqual(view.lost_len, view.note_len);
+    view.goTo("crates");
+    try std.testing.expectEqual(@as(usize, 0), view.lost_len);
+    // A table that shrank under the page lands on its real last page.
+    view.goTo("crates");
+    try dev.boundary(&ctx, dt);
+    view.offset = 100_000;
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    const rows: u32 = @intCast(view.visible_rows);
+    try std.testing.expectEqual((view.total - 1) / rows * rows, view.offset);
 
     // A bool flips through the console's `set`, which runs at the next boundary.
     view.goTo("crates#1");

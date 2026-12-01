@@ -1528,6 +1528,30 @@ test "a script with World conditions serialises and parses back the same" {
     try std.testing.expect(second.steps[6] == .quit);
 }
 
+test "world conditions: a string value is a name or text, and serialize writes what std.zon.stringify writes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const source =
+        \\.{ .steps = .{
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.team", .value = "dogs" } } },
+        \\    .{ .expect = .{ .world = .{ .path = "units#1.flags", .op = .ne, .value = "burning|frozen" } } },
+        \\    .{ .wait_until = .{ .world = .{ .path = "title", .value = "Hello world" } } },
+        \\} }
+    ;
+    const first = try format.parse(std.testing.allocator, arena.allocator(), try arena.allocator().dupeSentinel(u8, source, 0), &diagnostics);
+    try std.testing.expect(format.validate(first) == null);
+    try std.testing.expectEqualStrings("dogs", first.steps[0].expect.world.literal.text);
+    try std.testing.expect(first.steps[0].expect.world.literal.kind == .name);
+    try std.testing.expectEqualStrings("Hello world", first.steps[2].wait_until.world.?.literal.text);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try format.serialize(first, &out.writer);
+    const again = try format.parse(std.testing.allocator, arena.allocator(), try arena.allocator().dupeSentinel(u8, out.written(), 0), &diagnostics);
+    try std.testing.expectEqualStrings("burning|frozen", again.steps[1].expect.world.literal.text);
+    try std.testing.expect(again.steps[1].expect.world.op == .ne);
+}
+
 test "world conditions: a malformed one is a problem, and a game without a World fails the step" {
     var ts: TestUi = undefined;
     try ts.init(.{ 200, 400 });
@@ -1537,7 +1561,7 @@ test "world conditions: a malformed one is a problem, and a game without a World
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     for ([_][]const u8{
         ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"a..b\" } } } } }",
-        ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"a.b\", .value = \"text\" } } } } }",
+        ".{ .steps = .{ .{ .expect = .{ .world = .{ .path = \"a.b\", .value = .{ .a = 1 } } } } } }",
         ".{ .steps = .{ .{ .wait_until = .{ .query = \"q\", .visible = \"Box\" } } } }",
         ".{ .steps = .{ .{ .wait_until = .{ .timeout_frames = 2 } } } }",
     }) |source| {

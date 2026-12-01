@@ -75,6 +75,9 @@ pub const View = struct {
     range_len: usize = std.math.maxInt(usize),
     note_shown: [112]u8 = undefined,
     note_len: usize = std.math.maxInt(usize),
+    /// Why the window left a node that went away; it stays until the user navigates.
+    lost: [112]u8 = undefined,
+    lost_len: usize = 0,
 
     /// `root` is the `WorldView` instance in the World window's body.
     pub fn bind(v: *View, screen: *ui.Screen, root: Id) !void {
@@ -141,6 +144,7 @@ pub const View = struct {
         // `path` may be a prefix of the current path (`up`).
         std.mem.copyForwards(u8, v.path[0..v.path_len], path[0..v.path_len]);
         v.offset = 0;
+        v.lost_len = 0;
     }
 
     /// What a click on `node` asks for.
@@ -160,12 +164,17 @@ pub const View = struct {
         v.goTo(source_mod.parent(v.current()));
     }
 
+    /// The first row of the last page.
+    fn lastOffset(v: *const View) u32 {
+        const size: u32 = @intCast(@max(1, v.visible_rows));
+        return (@max(1, v.total) - 1) / size * size;
+    }
+
     /// `delta` pages, negative for the previous one.
     pub fn page(v: *View, delta: i32) void {
         const size: i64 = @intCast(@max(1, v.visible_rows));
         const next: i64 = @as(i64, v.offset) + delta * size;
-        const last: i64 = @divFloor(@as(i64, @max(1, v.total)) - 1, size) * size;
-        v.offset = @intCast(std.math.clamp(next, 0, last));
+        v.offset = @intCast(std.math.clamp(next, 0, v.lastOffset()));
     }
 
     /// The wheel moves by rows, and never past the end.
@@ -187,27 +196,27 @@ pub const View = struct {
         };
         var d: source_mod.Diag = .{};
         const listing = src.list(src.userdata, v.current(), v.offset, buf[0..rows], &d) catch |err| {
-            // The node went away (a despawned row, a different World): back to its parent, and say so.
+            // The node went away (a despawned row, a different World): back to its parent, and say why until the user
+            // navigates.
             var text: [112]u8 = undefined;
             const message = std.fmt.bufPrint(&text, "{s}", .{if (d.text().len != 0) d.text() else @errorName(err)}) catch "";
-            if (v.path_len == 0) {
-                try v.setNote(screen, message);
-                try v.hideRows(screen, 0);
-                return;
+            if (v.path_len != 0) {
+                v.up();
+                v.lost_len = @min(message.len, v.lost.len);
+                @memcpy(v.lost[0..v.lost_len], message[0..v.lost_len]);
             }
-            v.up();
-            try v.setNote(screen, message);
+            try v.setNote(screen, if (v.lost_len != 0) v.lost[0..v.lost_len] else message);
             try v.hideRows(screen, 0);
             return;
         };
         v.total = listing.total;
         if (listing.count == 0 and v.offset != 0 and listing.total != 0) {
             // The table shrank under the page: the last page that has rows.
-            v.offset = 0;
-            v.page(1);
-            return;
+            v.offset = v.lastOffset();
+            return v.refresh(screen, source);
         }
-        try v.setNote(screen, if (listing.count == 0) (if (listing.kind == .leaf) "A value: click it in the parent to edit." else "Empty.") else "");
+        const empty_note: []const u8 = if (listing.count == 0) (if (listing.kind == .leaf) "A value: click it in the parent to edit." else "Empty.") else "";
+        try v.setNote(screen, if (v.lost_len != 0) v.lost[0..v.lost_len] else empty_note);
         var label: [path_bytes + 8]u8 = undefined;
         const shown_path = if (v.path_len == 0) "World" else v.current();
         try v.setLabel(screen, std.fmt.bufPrint(&label, "{s}", .{shown_path}) catch shown_path);

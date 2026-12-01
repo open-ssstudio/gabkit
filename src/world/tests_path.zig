@@ -30,7 +30,10 @@ const Shot = struct { life: u16 = 30 };
 
 const Mode = union(enum) { idle, boss: struct { rage: u8 = 0 } };
 
+const Units = Table(Unit, 8);
+
 const Battle = struct {
+    focus: Units.Id = .{},
     wave: u32 = 0,
     gold: i16 = 0,
     ratio: f32 = 0.5,
@@ -40,7 +43,7 @@ const Battle = struct {
 
 const World = struct {
     battle: Battle = .{},
-    units: Table(Unit, 8) = .{},
+    units: Units = .{},
     shots: List(Shot, 4) = .{},
     title: FixedString(8) = .{},
 };
@@ -296,13 +299,82 @@ test "list pages the World by path" {
     const page = try path.list(&w, "units", 1, out[0..2], &d);
     try testing.expectEqual(@as(u32, 4), page.total);
     try testing.expectEqual(@as(u32, 2), page.count);
-    try testing.expectEqualStrings("#2", out[0].suffixText());
-    try testing.expectEqualStrings("#3", out[1].suffixText());
+    try testing.expectEqualStrings("#2@1", out[0].suffixText());
+    try testing.expectEqualStrings("#3@1", out[1].suffixText());
     const row = try path.list(&w, "units#0", 0, &out, &d);
     try testing.expect(row.total > 4);
     try testing.expectEqualStrings(".flags", out[0].suffixText());
-    var e: path.Entry = undefined;
-    try path.describeNode(&w, "battle.wave", &e, &d);
-    try testing.expectEqualStrings("0", e.valueText());
-    try testing.expect(e.editable and e.kind == .leaf);
+}
+
+test "set takes quoted flags and ids as a JSON string sends them, and refuses mask bits that are no flag" {
+    var w: World = .{};
+    const id = try w.units.add(.{});
+    _ = id;
+    var d: path.Diag = .{};
+    try path.set(&w, "units#0.flags", "\"burning|dead\"", &d);
+    try testing.expect(w.units.read(w.units.idAt(0).?).?.flags.burning and w.units.read(w.units.idAt(0).?).?.flags.dead);
+    try path.set(&w, "units#0.flags", "\"none\"", &d);
+    try testing.expect(!w.units.read(w.units.idAt(0).?).?.flags.burning);
+    try path.set(&w, "units#0.flags", "1", &d);
+    try testing.expect(w.units.read(w.units.idAt(0).?).?.flags.burning);
+    // Bit 7 is padding, not a flag.
+    try testing.expectError(error.BadValue, path.set(&w, "units#0.flags", "128", &d));
+    try testing.expect(std.mem.indexOf(u8, d.text(), "no flag") != null);
+    try path.set(&w, "battle.focus", "\"3:1\"", &d);
+    try testing.expectEqual(@as(u32, 3), w.battle.focus.index);
+    try testing.expectEqual(@as(u32, 1), w.battle.focus.generation);
+    try path.set(&w, "battle.focus", "\"none\"", &d);
+    try testing.expect(w.battle.focus.isNone());
+    try path.set(&w, "battle.focus", "2:0", &d);
+    try testing.expectEqual(@as(u32, 2), w.battle.focus.index);
+}
+
+test "a null optional differs from any value and satisfies no ordering" {
+    var w: World = .{};
+    _ = try w.units.add(.{});
+    var d: path.Diag = .{};
+    try testing.expect(try path.check(&w, "units#0.note", .ne, .{ .int = 5 }, &d));
+    try testing.expect(!try path.check(&w, "units#0.note", .lt, .{ .int = 5 }, &d));
+    try testing.expect(!try path.check(&w, "units#0.note", .eq, .{ .int = 5 }, &d));
+    try testing.expect(try path.check(&w, "units#0.note", .ne, .{ .float = 2.5 }, &d));
+}
+
+test "list skips dead words by popcount and gives the same page as a walk" {
+    const Big = struct { n: u32 = 0 };
+    const W = struct { rows: Table(Big, 1000) = .{} };
+    var w: W = .{};
+    var ids: [300]@TypeOf(w.rows).Id = undefined;
+    for (&ids, 0..) |*slot, i| slot.* = try w.rows.add(.{ .n = @intCast(i) });
+    // Free two whole words and some singles.
+    for (64..192) |i| _ = w.rows.remove(ids[i]);
+    for ([_]usize{ 3, 200, 299 }) |i| _ = w.rows.remove(ids[i]);
+    var out: [4]path.Entry = undefined;
+    var d: path.Diag = .{};
+    const live: u32 = 300 - 128 - 3;
+    const first = try path.list(&w, "rows", 0, &out, &d);
+    try testing.expectEqual(live, first.total);
+    try testing.expectEqualStrings("#0@1", out[0].suffixText());
+    try testing.expectEqualStrings("#4@1", out[3].suffixText());
+    // Live row 61 is slot 62 + 1 (3 is dead): 0,1,2,4,...; row 62 is slot 63, row 63 is slot 192.
+    const page = try path.list(&w, "rows", 62, &out, &d);
+    try testing.expectEqual(@as(u32, 4), page.count);
+    try testing.expectEqualStrings("#63@1", out[0].suffixText());
+    try testing.expectEqualStrings("#192@1", out[1].suffixText());
+    const tail = try path.list(&w, "rows", live - 2, &out, &d);
+    try testing.expectEqual(@as(u32, 2), tail.count);
+    try testing.expectEqualStrings("#298@1", out[1].suffixText());
+    const past = try path.list(&w, "rows", live, &out, &d);
+    try testing.expectEqual(@as(u32, 0), past.count);
+}
+
+test "numbers and bools sent as JSON strings convert like the bare value" {
+    var w: World = .{};
+    var d: path.Diag = .{};
+    try path.set(&w, "battle.ratio", "\"1.50\"", &d);
+    try testing.expectEqual(@as(f32, 1.5), w.battle.ratio);
+    try path.set(&w, "battle.wave", "\"7\"", &d);
+    try testing.expectEqual(@as(u32, 7), w.battle.wave);
+    try path.set(&w, "battle.boss_alive", "\"true\"", &d);
+    try testing.expect(w.battle.boss_alive);
+    try testing.expectError(error.OutOfRange, path.set(&w, "battle.wave", "\"-1\"", &d));
 }

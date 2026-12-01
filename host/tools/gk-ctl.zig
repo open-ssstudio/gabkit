@@ -176,10 +176,31 @@ const Args = struct {
     }
 };
 
-/// A typed value from the command line as JSON: a number, true, false and null as themselves, anything else a string
-/// (an enum name or text). What is sent is the parsed number, never the text typed.
+/// A typed value from the command line as JSON: true, false and null as themselves, a number only when printing the
+/// parsed number gives back exactly the text typed (so `1.50`, `007` and `1e3` stay strings, which the World converts
+/// for a number field and keeps for a text field), anything else a string (an enum name or text). gk-ctl cannot know
+/// the field's type, so it never rewrites what was typed.
 fn valueJson(w: *Io.Writer, s: []const u8) !void {
     if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "null")) return w.writeAll(s);
+    var buf: [64]u8 = undefined;
+    if (std.fmt.parseInt(i64, s, 10)) |n| {
+        if (std.mem.eql(u8, std.fmt.bufPrint(&buf, "{d}", .{n}) catch "", s)) return w.writeAll(s);
+        return jsonString(w, s);
+    } else |_| {}
+    if (std.fmt.parseInt(u64, s, 10)) |n| {
+        if (std.mem.eql(u8, std.fmt.bufPrint(&buf, "{d}", .{n}) catch "", s)) return w.writeAll(s);
+        return jsonString(w, s);
+    } else |_| {}
+    if (number(s)) |f| {
+        if (std.mem.eql(u8, std.fmt.bufPrint(&buf, "{d}", .{f}) catch "", s)) return w.writeAll(s);
+    } else |_| {}
+    return jsonString(w, s);
+}
+
+/// A comparison's value for `wait-until world` and `expect world`: a number whenever it parses as one (a condition's
+/// number is compared, never stored, so `1.50` is 1.5), true and false as themselves, anything else a string.
+fn conditionJson(w: *Io.Writer, s: []const u8) !void {
+    if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "false")) return w.writeAll(s);
     if (std.fmt.parseInt(i64, s, 10)) |n| return w.print("{d}", .{n}) else |_| {}
     if (std.fmt.parseInt(u64, s, 10)) |n| return w.print("{d}", .{n}) else |_| {}
     if (number(s)) |f| return w.print("{d}", .{f}) else |_| {}
@@ -463,7 +484,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
                 try w.writeAll(",\"op\":");
                 try jsonString(w, r[2]);
                 try w.writeAll(",\"value\":");
-                try valueJson(w, r[3]);
+                try conditionJson(w, r[3]);
             }
         } else if (eql(u8, r[0], "query")) {
             if (r.len != 2) return error.Usage;
@@ -973,8 +994,12 @@ test "world commands become world.* calls and World conditions" {
         .{ .name = "world", .args = &.{ "set", "units#12.hp", "50" }, .want = "{\"cmd\":\"call\",\"name\":\"world.set\",\"args\":\"{\\\"path\\\":\\\"units#12.hp\\\",\\\"value\\\":50}\"}" },
         .{ .name = "world", .args = &.{ "set", "units#12.team", "dogs" }, .want = "{\"cmd\":\"call\",\"name\":\"world.set\",\"args\":\"{\\\"path\\\":\\\"units#12.team\\\",\\\"value\\\":\\\"dogs\\\"}\"}" },
         .{ .name = "world", .args = &.{ "find", "units", "where", "hp", "<", "20", "and", "flags.burning" }, .want = "{\"cmd\":\"call\",\"name\":\"world.find\",\"args\":\"{\\\"table\\\":\\\"units\\\",\\\"where\\\":\\\"hp < 20 and flags.burning\\\"}\"}" },
+        .{ .name = "world", .args = &.{ "set", "title", "1.50" }, .want = "{\"cmd\":\"call\",\"name\":\"world.set\",\"args\":\"{\\\"path\\\":\\\"title\\\",\\\"value\\\":\\\"1.50\\\"}\"}" },
+        .{ .name = "world", .args = &.{ "set", "ratio", "1.5" }, .want = "{\"cmd\":\"call\",\"name\":\"world.set\",\"args\":\"{\\\"path\\\":\\\"ratio\\\",\\\"value\\\":1.5}\"}" },
+        .{ .name = "world", .args = &.{ "set", "title", "007" }, .want = "{\"cmd\":\"call\",\"name\":\"world.set\",\"args\":\"{\\\"path\\\":\\\"title\\\",\\\"value\\\":\\\"007\\\"}\"}" },
         .{ .name = "world", .args = &.{"hash"}, .want = "{\"cmd\":\"call\",\"name\":\"world.hash\",\"args\":\"{}\"}" },
         .{ .name = "wait-until", .args = &.{ "world", "battle.wave", ">=", "3", "--timeout-frames", "600" }, .want = "{\"cmd\":\"wait_until\",\"world\":\"battle.wave\",\"op\":\">=\",\"value\":3,\"timeout_frames\":600}" },
+        .{ .name = "expect", .args = &.{ "world", "ratio", ">=", "1.50" }, .want = "{\"cmd\":\"expect\",\"world\":\"ratio\",\"op\":\">=\",\"value\":1.5}" },
         .{ .name = "expect", .args = &.{ "world", "units#3.flags.burning" }, .want = "{\"cmd\":\"expect\",\"world\":\"units#3.flags.burning\"}" },
         .{ .name = "expect", .args = &.{ "world", "units#3.team", "==", "dogs" }, .want = "{\"cmd\":\"expect\",\"world\":\"units#3.team\",\"op\":\"==\",\"value\":\"dogs\"}" },
         .{ .name = "expect", .args = &.{ "query", "boss_alive" }, .want = "{\"cmd\":\"expect\",\"query\":\"boss_alive\"}" },

@@ -136,8 +136,16 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 | `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).?.open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
 | `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches. Empty without `-Dagent-control`. Inert headless (`engine.headless`): the registry is made so `register` works and tunables can be read, and nothing attaches (no panel, overrides file, console or agent bridge), so a game needs no headless guard |
-| `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure), the `world.*` actions (`gk-ctl world get\|set\|find\|spawn\|despawn\|count\|list\|snapshot\|hash`, docs/world.md "Paths") and the dev tools' World window; `engine.worldQuery(ctx, world, "name", fn)` adds a named condition for `wait_until`/`expect`. World fields whose type declares `pub const tune` join the Tunables window by type, with no registration (docs/devtools.md) |
+| `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) next to the game's own commands |
 | `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over everything |
+
+**The World by path (docs/world.md "Paths").** `Loop.init` (not a plugin, so it does not depend on `engine.agent` being added)
+wires the World to the host: the `world.*` actions of live control and scripts (`gk-ctl world get|find|count|list|hash|snapshot`,
+and the dev-only writes `set|spawn|despawn|snapshot load`), the World conditions of `wait_until` and `expect`, the dev tools'
+World window and console `get`/`set`/`spawn`/`despawn`, and tune by type. `engine.worldQuery(ctx, world, "name", fn)` adds a
+named condition for `wait_until`/`expect`; call it from `start`. A World field whose type declares `pub const tune` joins the
+Tunables window by itself, so a game no longer registers its World fields with `host.tune.register`; a field it did register
+by hand keeps that registration (docs/devtools.md). Without `-Dagent-control` only the read actions and conditions exist.
 
 Render, the text engine and the audio mixer allocate through `host.profiler.CountingAllocator` views tagged `render`,
 `text` and `audio`, so a script's `allocs` budget and `gk-ctl profile` see their growth (steady-state frames allocate

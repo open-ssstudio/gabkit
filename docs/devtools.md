@@ -213,11 +213,13 @@ An engine game (`engine.Loop`) with the dev tools on gives the dev tools a windo
   `set PATH VALUE` in the console prompt and focuses it, so the typed value is checked and applied like any console write.
 - **Console**: `get PATH` and `set PATH VALUE` take a World path when it is not a tune path (a tune row of that name
   wins); `spawn TABLE {json}` and `despawn PATH` work over the same paths. `spawn` and `despawn` are not reserved, so a
-  game command of that name takes precedence. Writes apply at the next frame boundary; an out-of-range or unknown value
+  game command of that name takes precedence. Writes apply at the next frame boundary and are refused while a hook
+  failure is held (`gk-ctl resume` first); an out-of-range or unknown value
   is logged as an error and nothing changes.
 - **Tune by type**: a World field whose type declares `pub const tune` (the same declaration `host.tune.register` reads)
   appears in the Tunables window with no registration, at the field's path (`battle.haze`). The walk covers plain
-  struct fields; tables, lists, arrays and unions are not walked. The reset value is the type's own field default, not
+  struct fields; tables, lists, arrays and unions are not walked. A game does not register its World fields by hand
+  any more; one it did register keeps its registration, and a full registry logs a warning and the launch goes on. The reset value is the type's own field default, not
   the World initializer's value.
 - Agent and script side: `gk-ctl world ...`, `wait-until world`, `expect world` (docs/host.md, Agent control).
 

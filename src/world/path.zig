@@ -197,6 +197,14 @@ pub fn validate(text: []const u8, d: *Diag) Error!void {
 /// A row with its declared defaults; a field with none is zero (an enum: its first variant).
 fn defaultRow(comptime T: type) T {
     @setEvalBranchQuota(1_000_000);
+    // `T{}` when every field has a default (the usual row); else the field-by-field fallback below.
+    const all_default = comptime blk: {
+        for (@typeInfo(T).@"struct".field_types, @typeInfo(T).@"struct".field_attrs) |FT, attr| {
+            if (!attr.@"comptime" and attr.defaultValue(FT) == null) break :blk false;
+        }
+        break :blk true;
+    };
+    if (comptime all_default) return .{};
     var t: T = undefined;
     inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types, @typeInfo(T).@"struct".field_attrs) |fname, FT, attr| {
         if (comptime attr.@"comptime") continue;
@@ -551,7 +559,11 @@ fn intRange(comptime T: type) struct { i128, i128 } {
 /// The converted value of `text`, written into `ptr` only when it is good.
 fn parseInto(comptime T: type, ptr: *T, text: []const u8, scratch: []u8, d: *Diag) Error!void {
     @setEvalBranchQuota(1_000_000);
-    const t = std.mem.trim(u8, text, " \t");
+    // A number or bool may arrive as a JSON string (gk-ctl sends `1.50` that way): the same value, unquoted.
+    const t = switch (@typeInfo(T)) {
+        .bool, .int, .float => try unquote(scratch, text, d),
+        else => std.mem.trim(u8, text, " \t"),
+    };
     switch (@typeInfo(T)) {
         .bool => {
             if (std.mem.eql(u8, t, "true")) ptr.* = true else if (std.mem.eql(u8, t, "false")) ptr.* = false else return d.fail(error.BadValue, "\"{s}\" is not a bool (true or false)", .{t});
@@ -606,12 +618,26 @@ fn parseInto(comptime T: type, ptr: *T, text: []const u8, scratch: []u8, d: *Dia
                 ptr.set(name) catch return d.fail(error.OutOfRange, "the text is {d} bytes and the field holds {d}", .{ name.len, T.capacity });
             } else if (comptime registry.isFlags(T)) {
                 const Int = @Int(.unsigned, @bitSizeOf(T));
+                const flags_text = try unquote(scratch, t, d);
+                // The bits a flag name stands for; a numeric mask may not set any other (padding) bit.
+                const named: Int = comptime blk: {
+                    var m: Int = 0;
+                    for (s.field_names) |fname| {
+                        if (fname[0] != '_') {
+                            var one: T = @bitCast(@as(Int, 0));
+                            @field(one, fname) = true;
+                            m |= @as(Int, @bitCast(one));
+                        }
+                    }
+                    break :blk m;
+                };
                 var bits: Int = 0;
-                if (std.fmt.parseInt(u128, t, 0)) |mask| {
-                    if (mask > std.math.maxInt(Int)) return d.fail(error.OutOfRange, "{s} does not fit the {d} flag bits", .{ t, @bitSizeOf(T) });
+                if (std.fmt.parseInt(u128, flags_text, 0)) |mask| {
+                    if (mask > std.math.maxInt(Int)) return d.fail(error.OutOfRange, "{s} does not fit the {d} flag bits", .{ flags_text, @bitSizeOf(T) });
+                    if (@as(Int, @intCast(mask)) & ~named != 0) return d.fail(error.BadValue, "{s} sets bits that are no flag (flags: {s})", .{ flags_text, namesOf(T) });
                     bits = @intCast(mask);
                 } else |_| {
-                    var parts = std.mem.tokenizeAny(u8, t, "|, ");
+                    var parts = std.mem.tokenizeAny(u8, flags_text, "|, ");
                     while (parts.next()) |part| {
                         if (std.mem.eql(u8, part, "none")) continue;
                         var found = false;
@@ -630,12 +656,13 @@ fn parseInto(comptime T: type, ptr: *T, text: []const u8, scratch: []u8, d: *Dia
                 }
                 ptr.* = @bitCast(bits);
             } else if (comptime registry.isId(T)) {
-                if (std.mem.eql(u8, t, "null") or std.mem.eql(u8, t, "none")) {
+                const id_text = try unquote(scratch, t, d);
+                if (std.mem.eql(u8, id_text, "null") or std.mem.eql(u8, id_text, "none")) {
                     ptr.* = .{};
                 } else {
-                    const colon = std.mem.indexOfScalar(u8, t, ':') orelse return d.fail(error.BadValue, "an id is written index:generation, or none", .{});
-                    const index = std.fmt.parseInt(u32, t[0..colon], 10) catch return d.fail(error.BadValue, "\"{s}\" is not an id index", .{t[0..colon]});
-                    const generation = std.fmt.parseInt(u32, t[colon + 1 ..], 10) catch return d.fail(error.BadValue, "\"{s}\" is not an id generation", .{t[colon + 1 ..]});
+                    const colon = std.mem.indexOfScalar(u8, id_text, ':') orelse return d.fail(error.BadValue, "an id is written index:generation, or none", .{});
+                    const index = std.fmt.parseInt(u32, id_text[0..colon], 10) catch return d.fail(error.BadValue, "\"{s}\" is not an id index", .{id_text[0..colon]});
+                    const generation = std.fmt.parseInt(u32, id_text[colon + 1 ..], 10) catch return d.fail(error.BadValue, "\"{s}\" is not an id generation", .{id_text[colon + 1 ..]});
                     ptr.* = .{ .index = index, .generation = generation };
                 }
             } else return d.fail(error.BadValue, "this is a struct: set one of its fields (.{s})", .{namesOf(T)});
@@ -752,8 +779,8 @@ const Check = struct {
                         },
                         else => {},
                     }
-                    c.holds = op == .ne and c.value == .name;
-                    if (!c.holds and op != .eq and op != .ne) c.holds = false;
+                    // Not null: a null optional differs from any value, and no ordering holds for it.
+                    c.holds = op == .ne;
                     return;
                 }
                 switch (c.value) {
@@ -1130,10 +1157,14 @@ const ListV = struct {
         l.result.count += 1;
     }
 
-    fn fillIndexed(l: *ListV, comptime open: u8, index: usize, comptime FT: type, p: *const FT) void {
+    /// `#i` for a list row, `#i@g` for a table row (`generation` set, so a panel's path goes stale with the slot's reuse),
+    /// `[i]` for an element.
+    fn fillIndexed(l: *ListV, comptime open: u8, index: usize, generation: ?u32, comptime FT: type, p: *const FT) void {
         const e = &l.out[l.result.count];
         var sw: Writer = .fixed(&e.suffix);
-        if (open == '#') sw.print("#{d}", .{index}) catch {} else sw.print("[{d}]", .{index}) catch {};
+        if (open == '#') {
+            if (generation) |g| sw.print("#{d}@{d}", .{ index, g }) catch {} else sw.print("#{d}", .{index}) catch {};
+        } else sw.print("[{d}]", .{index}) catch {};
         e.suffix_len = @intCast(sw.end);
         fillValue(e, FT, p);
         l.result.count += 1;
@@ -1159,7 +1190,6 @@ const ListV = struct {
     }
 
     fn leaf(l: *ListV, comptime T: type, ptr: anytype, d: *Diag) Error!void {
-        _ = d;
         @setEvalBranchQuota(1_000_000);
         l.result.kind = kindOf(T);
         switch (comptime registry.tagOf(T)) {
@@ -1188,7 +1218,7 @@ const ListV = struct {
                 const a = @typeInfo(T).array;
                 l.result.total = a.len;
                 var i: usize = l.offset;
-                while (i < a.len and l.room()) : (i += 1) l.fillIndexed('[', i, a.child, &ptr.*[i]);
+                while (i < a.len and l.room()) : (i += 1) l.fillIndexed('[', i, null, a.child, &ptr.*[i]);
             },
             .vector => {
                 const vec = @typeInfo(T).vector;
@@ -1197,11 +1227,11 @@ const ListV = struct {
                 const arr: [vec.len]vec.child = ptr.*;
                 while (i < vec.len and l.room()) : (i += 1) {
                     const element: vec.child = arr[i];
-                    l.fillIndexed('[', i, vec.child, &element);
+                    l.fillIndexed('[', i, null, vec.child, &element);
                 }
             },
             .optional => {
-                if (ptr.*) |*p| return l.leaf(@typeInfo(T).optional.child, p, undefined);
+                if (ptr.*) |*p| return l.leaf(@typeInfo(T).optional.child, p, d);
             },
             .@"union" => {
                 switch (ptr.*) {
@@ -1213,16 +1243,30 @@ const ListV = struct {
             },
             .table => {
                 l.result.total = ptr.count();
-                var skipped: u32 = 0;
-                var index: u32 = 0;
-                while (index < ptr.len and l.room()) : (index += 1) {
-                    const id = ptr.idAt(index) orelse continue;
-                    if (skipped < l.offset) {
-                        skipped += 1;
+                // Skip `offset` live rows by popcount, a 64-slot word at a time, so a page costs the page, not the
+                // table's high-water mark; then walk the set bits.
+                var skip: u32 = l.offset;
+                var word: usize = 0;
+                const words = (ptr.len + 63) / 64;
+                while (word < words and l.room()) : (word += 1) {
+                    var bits = ptr.aliveWord(word);
+                    const live: u32 = @popCount(bits);
+                    if (skip >= live) {
+                        skip -= live;
                         continue;
                     }
-                    const item: T.Item = ptr.read(id).?;
-                    l.fillIndexed('#', index, T.Item, &item);
+                    while (bits != 0 and l.room()) {
+                        const bit: u6 = @intCast(@ctz(bits));
+                        bits &= bits - 1;
+                        if (skip != 0) {
+                            skip -= 1;
+                            continue;
+                        }
+                        const index: u32 = @intCast(word * 64 + bit);
+                        const id = ptr.idAt(index).?;
+                        const item: T.Item = ptr.read(id).?;
+                        l.fillIndexed('#', index, id.generation, T.Item, &item);
+                    }
                 }
             },
             .list => {
@@ -1230,7 +1274,7 @@ const ListV = struct {
                 var index: u32 = l.offset;
                 while (index < ptr.n and l.room()) : (index += 1) {
                     const item: T.Item = ptr.read(index).?;
-                    l.fillIndexed('#', index, T.Item, &item);
+                    l.fillIndexed('#', index, null, T.Item, &item);
                 }
             },
             else => {},
@@ -1245,21 +1289,6 @@ pub fn list(world: anytype, path_text: []const u8, offset: u32, out: []Entry, d:
     var v: ListV = .{ .out = out, .offset = offset };
     try walk(worldOf(@TypeOf(world)), world, .init(path_text), &v, d);
     return v.result;
-}
-
-/// The node's own entry (its kind, value text and whether it is editable), for the row a panel draws for it.
-pub fn describeNode(world: anytype, path_text: []const u8, out: *Entry, d: *Diag) Error!void {
-    const NodeV = struct {
-        out: *Entry,
-
-        fn leaf(n: *@This(), comptime T: type, ptr: anytype, dd: *Diag) Error!void {
-            _ = dd;
-            n.out.suffix_len = 0;
-            ListV.fillValue(n.out, T, ptr);
-        }
-    };
-    var v: NodeV = .{ .out = out };
-    try walk(worldOf(@TypeOf(world)), world, .init(path_text), &v, d);
 }
 
 comptime {
