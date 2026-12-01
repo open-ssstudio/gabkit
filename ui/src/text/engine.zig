@@ -586,8 +586,9 @@ pub const Engine = struct {
         merged: usize = 0,
     };
 
-    /// Rasterize `set` and return when it is resident in the atlas, with the number of glyphs the atlas had no
-    /// room for (like `prewarmAt`'s failure count; 0 when everything fit). The engine thread rasterizes beside
+    /// Rasterize `set` and return when it is resident in the atlas, with the number of glyphs that could not be
+    /// made resident because the atlas had no room or an allocation failed (like `prewarmAt`'s failure count;
+    /// 0 when everything fit). The engine thread rasterizes beside
     /// the workers while it waits. Apply `takeUploads` before drawing.
     pub fn prewarmSet(engine: *Engine, set: PrewarmSet) api.Error!usize {
         try engine.prewarmStart(set);
@@ -597,11 +598,12 @@ pub const Engine = struct {
 
     /// Begin warming `set` and return at once, after loading the style's font files and opening the atlas page.
     /// Continue with `prewarmPoll` once per frame, or end with `prewarmFinish`. A warm already in progress is
-    /// finished first. Use the engine from one thread and keep it at one address while a warm runs (checked in
+    /// cancelled, not finished: its unclaimed glyphs are dropped (the ones already merged stay resident). Use the engine from one thread and keep it at one address while a warm runs (checked in
     /// debug builds). Layouts that run meanwhile rasterize their own glyphs on the engine thread, because the
     /// warm owns the worker threads. A style whose fonts cannot be loaded is skipped, as in `reserve`.
     pub fn prewarmStart(engine: *Engine, set: PrewarmSet) api.Error!void {
-        _ = try engine.prewarmFinish();
+        if (engine.warm) |running| engine.destroyWarm(running);
+        engine.warm_skipped = 0;
         if (!font.positive(set.scale)) return error.FontLoad;
         if (set.lang.len >= 128) return error.FontLoad;
         const style_count = engine.fonts.styles.items.len;
@@ -662,7 +664,8 @@ pub const Engine = struct {
         };
     }
 
-    /// Glyphs the atlas had no room for in the latest prewarm set (also what `prewarmSet` and `prewarmFinish` return).
+    /// Glyphs the latest prewarm set could not make resident: the atlas had no room, or an allocation failed (also
+    /// what `prewarmSet` and `prewarmFinish` return).
     pub fn prewarmSkipped(engine: *const Engine) usize {
         return engine.warm_skipped;
     }
@@ -719,8 +722,8 @@ pub const Engine = struct {
         }
     }
 
-    /// Wait for the warm in progress, if any, and make its glyphs resident; returns the glyphs the atlas had no
-    /// room for. The engine thread rasterizes beside the workers while it waits.
+    /// Wait for the warm in progress, if any, and make its glyphs resident; returns the skipped glyph count, like
+    /// `prewarmSet` (atlas full or an allocation failed). The engine thread rasterizes beside the workers while it waits.
     pub fn prewarmFinish(engine: *Engine) api.Error!usize {
         while (engine.warm) |job| {
             if (job.phase == .raster) {
@@ -739,7 +742,12 @@ pub const Engine = struct {
     }
 
     fn destroyWarm(engine: *Engine, job: *Warm) void {
-        if (job.phase == .raster) job.job.join();
+        if (job.phase == .raster) {
+            // Cancel: workers stop claiming tasks after the one they are on. `tasks.len`, not maxInt, so the
+            // workers' fetchAdd cannot wrap.
+            job.job.next.store(job.job.tasks.len, .monotonic);
+            job.job.join();
+        }
         engine.raster.endBatch();
         job.sink.deinit(engine.a);
         job.results.deinit(engine.a);

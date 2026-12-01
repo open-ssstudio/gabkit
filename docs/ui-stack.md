@@ -463,9 +463,10 @@ One engine for all text, every script, English included. The U3 [text implementa
   clamped to 7). FreeType allocations on the worker threads are not in `native_alloc` counts. For a load screen or a
   locale change, warm the character set instead:
   `_ = try engine.prewarmSet(.{ .scripts = &.{.latin}, .glyphs = string_table_chars, .lang = "ja" })` blocks until
-  resident (the engine thread rasterizes beside the workers) and returns the number of glyphs the atlas had no room for;
-  `prewarmStart` plus `prewarmPoll(64)` once per frame does it without stalling the frame (each poll is bounded; an error
-  ends the warm); `prewarmFinish` waits for one in flight. While an async warm runs, layouts rasterize their own glyphs on
+  resident (the engine thread rasterizes beside the workers) and returns the number of glyphs it could not make resident
+  (the atlas had no room, or an allocation failed); `prewarmStart` plus `prewarmPoll(64)` once per frame does it without
+  stalling the frame (each poll is bounded; an error ends the warm; a new `prewarmStart` cancels a running one);
+  `prewarmFinish` waits for one in flight and returns the same count. While an async warm runs, layouts rasterize their own glyphs on
   the engine thread, because the warm owns the workers. Apply `takeUploads` before drawing. Measured (`zig build
   text-bench`, ReleaseFast, bench lock, load about 4): cold Japanese paragraph (41 new glyphs, plain) 30.0 ms before,
   10.0 ms after (rich 33.9 ms before, 11.4 ms after; 30.2 ms with `raster_threads = 0`); `prewarmAt` of the paragraph
