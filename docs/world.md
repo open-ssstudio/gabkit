@@ -159,7 +159,7 @@ agent paths and editors read.
 const bytes = try gabkit.world.snapshot.writeAlloc(gpa, &world, .{ .game_build = 7 });  // or write(world, buf, opts)
 var report: gabkit.world.RestoreReport = .{};
 const info = try gabkit.world.snapshot.restore(gpa, bytes, &world, &report);
-const h = gabkit.world.hash(&world);                                                    // u64, XxHash3
+const h = gabkit.world.hash(&world);                                                    // u64, XXH3-64 (seed 0)
 ```
 
 The image holds live rows only, plus free-slot order and per-slot generations, so ids stay valid across a restore and
@@ -293,10 +293,35 @@ next hook call gets (a fresh value each time).
 
 Budgets, checked by the bench steps (the snapshot ones in ReleaseFast): `col()` within 10 percent of a hand-written SoA
 loop; `rows()` at most 1 ns per entity in release (GKIT-D41); in Debug, `rowsOf` under 10 ns and `rows()` under 20 ns per entity; at
-10k entities a snapshot write under 5 ms and a restore with migration under 10 ms. Measured on a loaded 20-thread
+10k entities a snapshot write under 5 ms, a restore with migration under 10 ms and a hash within 1.5x of the write. Measured on a loaded 20-thread
 machine (a 248-byte entity, ns per entity): `col()` equals the hand SoA loop (0.2 to 0.4), `rows()` and `rowsOf` take
 0.7 to 0.9 in ReleaseFast (2.2 to 4x the vectorised column loop, inside the 1 ns budget), and 9.5 and 19.6
-in Debug. A 10k snapshot writes in 0.7 ms and restores with migration in 1.2 ms.
+in Debug.
+
+Snapshot timings (`world-bench`, same entity, median of nine runs, quiet machine under `gk-bench-lock`; the 10k row
+carries the budgets, the other sizes only report):
+
+| Entities | Bytes | Write | Restore | Restore + migration | Hash before | Hash now |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1k | 248 KB | 0.08 ms | 0.10 ms | 0.13 to 0.18 ms | 0.44 ms | 0.09 ms |
+| 10k | 2.48 MB | 0.8 ms | 1.05 ms | 1.5 to 1.8 ms | 4.43 ms | 0.85 ms |
+| 100k | 24.8 MB | 8.3 ms | 15.6 ms | 21 to 23 ms | 44.8 ms | 8.2 ms |
+
+The hash is a persisted value and did not change, only its speed (GKIT-41): about 5x faster in ReleaseFast, within 10
+percent of the write, about 3 GB/s. std's `XxHash3` was the cost, not the field walk: its block loads compile to a
+byte-by-byte loop in Zig 0.17.1 and run at 0.6 GB/s, so `src/world/xxh3.zig` is the same function with vector loads.
+
+Wall clock moves with machine load; user-space instruction counts do not (GKIT-D94). Instructions per snapshot byte of
+a 10k world, median of nine runs on one pinned P-core (`perf_event_open`, instructions and cycles on the `cpu_core` PMU;
+1k and 100k agree to three digits):
+
+| Build | Hash before | Hash now | Write |
+|---|---:|---:|---:|
+| ReleaseFast | 33.12 ins/B, 22.3 M cycles | 6.89 ins/B, 4.5 M cycles | 6.38 ins/B, 3.8 M cycles |
+| Debug | 88.5 ins/B, 58.4 M cycles | 80.3 ins/B, 57.5 M cycles | 65.5 ins/B, 47.6 M cycles |
+
+Debug runs the same scalar code either way (the vector loads only help an optimised build), so its hash gains about
+10 percent; wall-clock Debug timings taken on a loaded machine are not comparable between runs.
 
 The dense view is timed by combat-bench `world-siege` (2048 enemies, 1200 ticks, best of 7 passes, ReleaseFast,
 2026-12-01): enemies in a Table cost 1.09x the plain arrays through the dense view in the columns layout and 1.12x in

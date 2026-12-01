@@ -87,9 +87,9 @@ fn verdict(ok: bool) []const u8 {
     return if (ok) "ok" else "OVER BUDGET";
 }
 
-/// The snapshot budgets are for optimised builds; a Debug run only reports the times.
-fn snapVerdict(ok: bool) []const u8 {
-    return if (!release) "release only" else verdict(ok);
+/// The snapshot budgets are for optimised builds at 10k entities; a Debug run or another size only reports the times.
+fn snapVerdict(n: u32, ok: bool) []const u8 {
+    return if (!release) "release only" else if (n != 10_000) "10k only" else verdict(ok);
 }
 
 fn run(comptime n: u32) !void {
@@ -126,18 +126,21 @@ const Unit2 = struct {
     armor: u16 = 5, // added
 };
 
-const SnapN = 10_000;
-const World1 = struct { units: gk.TableOf(Unit, SnapN, .{ .warn = false }) = .{}, gold: u64 = 0 };
-const World2 = struct { units: gk.TableOf(Unit2, SnapN, .{ .warn = false }) = .{}, gold: u64 = 0 };
+fn World1(comptime n: u32) type {
+    return struct { units: gk.TableOf(Unit, n, .{ .warn = false }) = .{}, gold: u64 = 0 };
+}
+fn World2(comptime n: u32) type {
+    return struct { units: gk.TableOf(Unit2, n, .{ .warn = false }) = .{}, gold: u64 = 0 };
+}
 
 fn medianMs(samples: []f64) f64 {
     std.mem.sort(f64, samples, {}, std.sort.asc(f64));
     return samples[samples.len / 2];
 }
 
-fn snapshotBench() !void {
+fn snapshotBench(comptime SnapN: u32) !void {
     const gpa = std.heap.page_allocator;
-    const w1 = try gpa.create(World1);
+    const w1 = try gpa.create(World1(SnapN));
     defer gpa.destroy(w1);
     w1.* = .{};
     for (0..SnapN) |i| {
@@ -157,7 +160,7 @@ fn snapshotBench() !void {
     const write_ms = medianMs(&samples);
 
     var report: gk.RestoreReport = .{};
-    const w1b = try gpa.create(World1);
+    const w1b = try gpa.create(World1(SnapN));
     defer gpa.destroy(w1b);
     w1b.* = .{};
     for (&samples) |*s| {
@@ -167,7 +170,7 @@ fn snapshotBench() !void {
     }
     const same_ms = medianMs(&samples);
 
-    const w2 = try gpa.create(World2);
+    const w2 = try gpa.create(World2(SnapN));
     defer gpa.destroy(w2);
     w2.* = .{};
     for (&samples) |*s| {
@@ -184,8 +187,8 @@ fn snapshotBench() !void {
     }
     const hash_ms = medianMs(&samples);
     std.debug.print(
-        "snapshot at {d} entities ({d} bytes): write {d:.2} ms (budget 5, release: {s})  restore {d:.2} ms  restore with migration {d:.2} ms (budget 10, release: {s})  hash {d:.2} ms ({x})\n",
-        .{ SnapN, size, write_ms, snapVerdict(write_ms < 5), same_ms, mig_ms, snapVerdict(mig_ms < 10), hash_ms, h },
+        "snapshot at {d} entities ({d} bytes): write {d:.2} ms (budget 5, release: {s})  restore {d:.2} ms  restore with migration {d:.2} ms (budget 10, release: {s})  hash {d:.2} ms (budget 1.5x write, release: {s}) ({x})\n",
+        .{ SnapN, size, write_ms, snapVerdict(SnapN, write_ms < 5), same_ms, mig_ms, snapVerdict(SnapN, mig_ms < 10), hash_ms, snapVerdict(SnapN, hash_ms <= 1.5 * write_ms), h },
     );
     std.debug.print("          migration report: added {d}, converted {d}, dropped {d}\n", .{ report.added.count, report.converted.count, report.dropped.count });
 }
@@ -195,5 +198,7 @@ pub fn main() !void {
     try run(1_000);
     try run(10_000);
     try run(100_000);
-    try snapshotBench();
+    try snapshotBench(1_000);
+    try snapshotBench(10_000);
+    try snapshotBench(100_000);
 }

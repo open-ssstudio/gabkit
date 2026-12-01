@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const registry = @import("registry.zig");
 const schema = @import("schema.zig");
 const memory = @import("memory.zig");
+const Xxh3 = @import("xxh3.zig").Xxh3;
 
 const Node = schema.Node;
 const Allocator = std.mem.Allocator;
@@ -36,7 +37,7 @@ pub const Sink = struct {
     mode: Mode,
     buf: []u8 = &.{},
     pos: usize = 0,
-    h: std.hash.XxHash3 = undefined,
+    h: Xxh3 = undefined,
     /// Hash mode gathers small writes here so XxHash3 sees few, long updates (the result is the same).
     hbuf: [hash_block]u8 = undefined,
     hlen: usize = 0,
@@ -57,11 +58,11 @@ pub const Sink = struct {
     }
 
     pub fn hashing() Sink {
-        return .{ .mode = .hash, .h = std.hash.XxHash3.init(0) };
+        return .{ .mode = .hash, .h = Xxh3.init() };
     }
 
     pub fn hashingDirect() Sink {
-        return .{ .mode = .hash_direct, .h = std.hash.XxHash3.init(0) };
+        return .{ .mode = .hash_direct, .h = Xxh3.init() };
     }
 
     pub fn finishHash(s: *Sink) u64 {
@@ -72,20 +73,25 @@ pub const Sink = struct {
         return s.h.final();
     }
 
-    fn hashBytes(s: *Sink, b: []const u8) void {
-        if (b.len >= hash_block) {
-            if (s.hlen != 0) {
-                s.h.update(s.hbuf[0..s.hlen]);
-                s.hlen = 0;
-            }
-            return s.h.update(b);
-        }
-        if (s.hlen + b.len > hash_block) {
+    /// The hot path of every small field: copy into `hbuf` while it fits (a comptime-known length compiles to
+    /// straight-line moves); everything else is the out-of-line `hashSlow`.
+    inline fn hashBytes(s: *Sink, b: []const u8) void {
+        if (b.len <= hash_block - s.hlen) {
+            @memcpy(s.hbuf[s.hlen..][0..b.len], b);
+            s.hlen += b.len;
+        } else s.hashSlow(b);
+    }
+
+    /// `b` does not fit in what is left of `hbuf`: hand the gathered bytes over, then `b` itself when it is a whole
+    /// block or more, else start the next block with it.
+    noinline fn hashSlow(s: *Sink, b: []const u8) void {
+        if (s.hlen != 0) {
             s.h.update(s.hbuf[0..s.hlen]);
             s.hlen = 0;
         }
-        @memcpy(s.hbuf[s.hlen..][0..b.len], b);
-        s.hlen += b.len;
+        if (b.len >= hash_block) return s.h.update(b);
+        @memcpy(s.hbuf[0..b.len], b);
+        s.hlen = b.len;
     }
 
     /// The u32 length of the bytes written since `start`; sets `too_large` when it does not fit.

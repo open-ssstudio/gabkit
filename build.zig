@@ -255,6 +255,30 @@ pub fn build(b: *std.Build) void {
         b.step(cfg.step, "Time Table, List and snapshot: ns per entity per loop").dependOn(&run_bench.step);
     }
 
+    // The world hash pins and the XXH3 equivalence tests in ReleaseFast, where the vector block loads ship (the module
+    // tests above run in `optimize`, Debug by default). Part of `test`.
+    {
+        var fast_chain: [mods.len]*std.Build.Module = undefined;
+        for (mods, 0..) |m, i| {
+            const mod = b.createModule(.{ .root_source_file = b.path(m.path), .target = target, .optimize = .ReleaseFast });
+            for (m.deps) |d| mod.addImport(d, fast_chain[indexOf(d)]);
+            fast_chain[i] = mod;
+        }
+        const world_mod = mods[indexOf("gk_world")];
+        const hash_tests = b.addTest(.{
+            .name = "world-hash-fast",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/world/tests_hash.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+            }),
+        });
+        for (world_mod.deps) |d| hash_tests.root_module.addImport(d, fast_chain[indexOf(d)]);
+        const run_hash_tests = b.addRunArtifact(hash_tests);
+        b.step("test-world-hash-fast", "Run the world hash pins and XXH3 equivalence tests in ReleaseFast").dependOn(&run_hash_tests.step);
+        test_all.dependOn(&run_hash_tests.step);
+    }
+
     const stb = b.dependency("stb", .{});
     const astcenc = astcEncoder(b);
     const host_anim = host_gabkit.import_table.get("gk_anim").?;

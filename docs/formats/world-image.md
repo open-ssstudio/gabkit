@@ -66,4 +66,4 @@ signature equals the compiled one is read without conversion.
 
 ## World hash
 
-XxHash3 (seed 0) over the same encoding with capacity left out. Equal worlds hash equal in either container layout.
+XXH3-64 (seed 0, the function of `std.hash.XxHash3`) over the same encoding with capacity left out. Equal worlds hash equal in either container layout. `src/world/xxh3.zig` computes it with vector block loads (std's loads are slow in Zig 0.17.1); `src/world/tests_hash.zig` pins the hash of every container kind and layout and checks that hasher against std.
