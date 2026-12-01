@@ -94,11 +94,11 @@ pub fn vatId(mesh: Id) Id {
 
 /// The id of the baked glyph atlas of locale `code` of a UI bundle: `subId(ui_id, "glyphs/" ++ code)`.
 pub fn glyphAtlasId(ui: Id, code: []const u8) Id {
-    var buf: [256]u8 = undefined;
-    std.debug.assert(code.len <= buf.len - "glyphs/".len);
-    @memcpy(buf[0.."glyphs/".len], "glyphs/");
-    @memcpy(buf["glyphs/".len..][0..code.len], code);
-    return subId(ui, buf[0 .. "glyphs/".len + code.len]);
+    // Streamed, so any code length hashes like `subId` over the concatenation.
+    var h = hash.XxHash3.init(ui);
+    h.update("glyphs/");
+    h.update(code);
+    return h.final();
 }
 
 /// The id of the blob of locale `code` of a loc catalog.

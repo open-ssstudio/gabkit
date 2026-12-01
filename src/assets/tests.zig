@@ -256,4 +256,8 @@ test "glyphAtlasId is subId of the UI id and glyphs/<code>" {
     const ui = assets.idOfPath("ui/menu.ui");
     try std.testing.expectEqual(assets.subId(ui, "glyphs/ja"), assets.glyphAtlasId(ui, "ja"));
     try std.testing.expect(assets.glyphAtlasId(ui, "ja") != assets.glyphAtlasId(ui, "en"));
+    // Any length, past every stack buffer.
+    const code: [1000]u8 = @splat('x');
+    const joined = "glyphs/".* ++ code;
+    try std.testing.expectEqual(assets.subId(ui, &joined), assets.glyphAtlasId(ui, &code));
 }
