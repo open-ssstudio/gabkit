@@ -3,7 +3,8 @@
 //! Capacity is a comptime number or `.runtime` (set once with `start`, changed only by `resize`). Rows are walked
 //! through an alive mask a 64-bit word at a time. Free slots hold the field defaults and are reused last-in first-out.
 //! `rows()`/`rowsOf()` tolerate adds and removes during the loop; `dense()`/`denseOf()` skip those checks for loops
-//! that add and remove nothing (except `removeCurrent`).
+//! that add and remove nothing (except `removeCurrent`). No iterator survives `release` or a snapshot restore
+//! (`readImage`) during its loop.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -349,13 +350,17 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                 cur: usize = none_index,
 
                 /// The next live row in ascending index order. Rows added since the iterator was made and rows
-                /// removed since are skipped.
+                /// removed since are skipped. Adds, removes and `resize` are fine during the loop; `release` and a
+                /// snapshot restore (`readImage`) are not (the iterator would read freed or replaced rows).
                 pub inline fn next(it: *It) ?It.Row {
                     @setRuntimeSafety(false);
                     while (true) {
                         // The slow path works on a copy so the walk state stays in registers in the hot loop.
                         if (it.t.version != it.ver or it.w == 0) {
-                            if (it.done) return null;
+                            if (it.done) {
+                                it.cur = none_index;
+                                return null;
+                            }
                             it.* = it.refresh();
                             continue;
                         }
@@ -371,13 +376,14 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                     }
                 }
 
-                /// The slot of the row `next` returned last. Not valid before the first row or after `removeCurrent`.
+                /// The slot of the row `next` returned last. Not valid before the first row, after `next` returned
+                /// null, or after `removeCurrent` until the next `next`.
                 pub inline fn index(it: *const It) u32 {
                     std.debug.assert(it.cur != none_index);
                     return @intCast(it.cur);
                 }
 
-                /// The id of the row `next` returned last.
+                /// The id of the row `next` returned last; valid when `index` is.
                 pub inline fn id(it: *const It) Id {
                     return .{ .index = it.index(), .generation = it.t.gensC()[it.cur] };
                 }
@@ -541,9 +547,11 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
         /// of consecutive live slots, once per run, and walks each run by index like a `List`; it reads neither the
         /// table's version nor spawn stamps. The fast form for hot sweeps.
         /// Valid only while nothing is added to or removed from the table between creating the view and its last
-        /// `next()`, except the current row through `removeCurrent`. Field writes through the rows are fine. Debug
-        /// and ReleaseSafe builds check this at every `next()` and panic; release builds do not check, and an add or
-        /// remove there makes the view skip rows or yield removed ones (it never reads outside the table).
+        /// `next()`/`nextRun()`/`row()`, except the current row through `removeCurrent`. Field writes through the rows
+        /// are fine. Debug and ReleaseSafe builds check this at every `next()`, `nextRun()`, `row()` and
+        /// `removeCurrent()` and panic; release builds do not check, and a violation there makes the view skip rows,
+        /// or yield removed or newly added ones. Add, remove and `resize` never make it read outside the table;
+        /// `release` and a snapshot restore (`readImage`) are not allowed during the loop at all.
         pub fn Dense(comptime names: []const [:0]const u8, comptime mutable: bool) type {
             return struct {
                 const It = @This();
@@ -590,18 +598,24 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                     return .{ .start = @intCast(r.start), .end = @intCast(r.end) };
                 }
 
-                /// The row in slot `i` of a run from `nextRun`.
+                /// The row in slot `i` of a run from `nextRun`. Debug and ReleaseSafe check here too (so an early return
+                /// from inside a run is still covered); release reads the slot unchecked.
                 pub inline fn row(it: *const It, i: usize) It.Row {
+                    if (checked) {
+                        checkDense(it.t, it.ver);
+                        std.debug.assert(i < it.t.len and it.t.isAlive(i));
+                    }
                     return it.t.rowAt(names, i);
                 }
 
-                /// The slot of the row `next` returned last. Not valid before the first row or after `removeCurrent`.
+                /// The slot of the row `next` returned last. Not valid before the first row, after `next` returned
+                /// null, or after `removeCurrent` until the next `next`.
                 pub inline fn index(it: *const It) u32 {
                     std.debug.assert(it.cur != none_index);
                     return it.cur;
                 }
 
-                /// The id of the row `next` returned last.
+                /// The id of the row `next` returned last; valid when `index` is.
                 pub inline fn id(it: *const It) Id {
                     return .{ .index = it.index(), .generation = it.t.gensC()[it.cur] };
                 }
@@ -610,10 +624,15 @@ pub fn TableOf(comptime T: type, comptime cap_spec: anytype, comptime opts: Opti
                 /// visited once each. Invalidates that row's pointers.
                 pub fn removeCurrent(it: *It) void {
                     comptime std.debug.assert(mutable);
+                    checkDense(it.t, it.ver);
                     std.debug.assert(it.cur != none_index and it.t.isAlive(it.cur));
                     it.t.freeSlot(it.cur);
                     it.cur = none_index;
-                    if (checked) it.ver = it.t.version;
+                    // `freeSlot` bumps the version by exactly one; follow it without hiding any other change.
+                    if (checked) {
+                        it.ver +%= 1;
+                        std.debug.assert(it.ver == it.t.version);
+                    }
                 }
             };
         }
@@ -766,4 +785,26 @@ fn flagsInt(comptime T: type) type {
     const info = @typeInfo(F);
     if (info != .@"struct" or info.@"struct".layout != .@"packed") @compileError(@typeName(T) ++ ".flags must be a packed struct of bool flags");
     return info.@"struct".backing_integer.?;
+}
+
+test "dense view: removeCurrent keeps the check in step and does not hide another change" {
+    if (!checked) return error.SkipZigTest;
+    var t: TableOf(struct { v: u32 = 0 }, 8, .{ .warn = false }) = .{};
+    _ = try t.add(.{ .v = 1 });
+    _ = try t.add(.{ .v = 2 });
+    const c = try t.add(.{ .v = 3 });
+    _ = try t.add(.{ .v = 4 });
+
+    var d = t.dense();
+    try std.testing.expectEqual(@as(u32, 1), d.next().?.v.*);
+    d.removeCurrent();
+    // The view's own removal leaves it valid: the check at its next call passes.
+    try std.testing.expectEqual(t.version, d.ver);
+    try std.testing.expectEqual(@as(u32, 2), d.next().?.v.*);
+
+    // Another remove leaves the view stale: the check at its next `next`, `nextRun`, `row` or `removeCurrent` panics.
+    // `removeCurrent` checks before it frees, so it can no longer re-sync over such a remove (the next `next` would
+    // otherwise have yielded the freed slot).
+    try std.testing.expect(t.remove(c));
+    try std.testing.expect(t.version != d.ver);
 }
