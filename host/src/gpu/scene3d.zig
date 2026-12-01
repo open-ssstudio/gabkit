@@ -86,6 +86,35 @@ pub const Lighting = struct {
     output: Output = .srgb,
 };
 
+/// Which shadow maps an instance casts into (docs/host.md "3D scenes", "Shadow casters per instance"): one bit per sun
+/// cascade (`cascade0` is the nearest the camera) and one for every point and spot light map. A map whose bit is clear skips
+/// the instance before any frustum test. The default, `.all`, casts everywhere, as before the mask existed. Only shadow maps
+/// read it: the colour pass and the occlusion map (`occluder`) do not.
+pub const CastMask = packed struct(u8) {
+    cascade0: bool = true,
+    cascade1: bool = true,
+    cascade2: bool = true,
+    cascade3: bool = true,
+    /// Point and spot light maps.
+    local: bool = true,
+    _pad: u3 = 0,
+
+    pub const all: CastMask = .{};
+    pub const none: CastMask = .{ .cascade0 = false, .cascade1 = false, .cascade2 = false, .cascade3 = false, .local = false };
+    /// The nearest cascade only: a far crowd member, whose shadow is a few texels in the far cascades, still shadows the
+    /// ground near the camera.
+    pub const near_only: CastMask = .{ .cascade1 = false, .cascade2 = false, .cascade3 = false, .local = false };
+    /// Every cascade, no point or spot map.
+    pub const sun_only: CastMask = .{ .local = false };
+
+    /// The bit of sun cascade `k` (0 to `lights3d.max_cascades - 1`), and of the local light maps.
+    fn cascadeBit(k: u32) u8 {
+        std.debug.assert(k < lights3d.max_cascades);
+        return @as(u8, 1) << @intCast(k);
+    }
+    const local_bit: u8 = 1 << 4;
+};
+
 pub const Instance = struct {
     mesh: MeshId,
     world: Mat4 = Mat4.identity,
@@ -123,6 +152,8 @@ pub const Instance = struct {
     /// colour pass, the shadow maps, the occlusion prepass and the occlusion map. Heroes, enemies and bosses standing in water opt in; props and
     /// terrain do not. Ignored (the instance draws whole) while the scene's `clip_height` is null or the drawer was not opted in to the wading clip or its device cannot clip (`Stats.wade_ignored`).
     wade: bool = false,
+    /// The shadow maps this instance casts into (`CastMask`); every one by default.
+    cast: CastMask = .all,
 };
 
 /// A loaded vertex-animation texture (`Drawer.loadVat`): the baked clips of one skinned model. Like `MeshId`, the low 16 bits
@@ -146,6 +177,8 @@ pub const VatInstance = struct {
     flash: [4]f32 = .{ 0, 0, 0, 0 },
     /// Wading, as `Instance.wade` (not to be confused with `clip`, the animation clip).
     wade: bool = false,
+    /// The shadow maps this unit casts into, as `Instance.cast`: `.near_only` for a crowd whose far shadows are not worth their cost.
+    cast: CastMask = .all,
 };
 
 pub const BillboardMode = enum {
@@ -1310,6 +1343,8 @@ pub const Stats = struct {
     /// Instances drawn into each sun cascade's map, into all light maps, the shadow draw calls and the maps rendered.
     shadow_casters_cascade: [4]u32 = @splat(0),
     shadow_casters_lights: u32 = 0,
+    /// Instances left out by their `cast` mask: per cascade map, and per shadowed point or spot light (once for all its maps).
+    shadow_casters_masked: u32 = 0,
     shadow_draws: u32 = 0,
     /// Bytes of pooled caster records and per-view indices, including a refreshed occlusion map.
     shadow_record_bytes: u64 = 0,
@@ -1378,6 +1413,8 @@ const CasterBound = struct {
     ok: bool,
     skin_mode: bool,
     statics: bool,
+    /// The instance's `cast` mask, read with the bound (rebuilt with it every frame).
+    cast: CastMask = .all,
     /// The static primitives can have distinct node transforms. Skin and VAT each share one record per instance.
     static_base: usize = 0,
     animated_record: u32 = no_base,
@@ -3345,9 +3382,9 @@ pub const State = struct {
                     subset = s.reachSubset(reach);
                 };
                 const casters = if (k < cascades)
-                    try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound, false, null)
+                    try s.addShadowView(scene, .{ .cascade = &casc[k] }, prim_bound, CastMask.cascadeBit(@intCast(k)), null)
                 else
-                    try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound, false, if (s.reach_filter) subset else null);
+                    try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = slices[k].matrix }) }, prim_bound, CastMask.local_bit, if (s.reach_filter) subset else null);
                 if (k < cascades) {
                     const r = layout.cascadeRect(@intCast(k));
                     slices[k] = .{ .matrix = casc[k].matrix, .rect = r, .params = .{ casc[k].texel, 0, 0, 0 } };
@@ -4411,7 +4448,7 @@ pub const State = struct {
             const sphere = bounding.transform(inst.world);
             const static_base = s.sh_static_records.items.len;
             s.sh_static_records.appendNTimesAssumeCapacity(no_base, rec.prims.len);
-            s.sh_mesh.appendAssumeCapacity(.{ .box = box.transform(inst.world), .center = sphere.center, .radius = sphere.radius, .ok = true, .skin_mode = skin_mode, .statics = statics, .static_base = static_base });
+            s.sh_mesh.appendAssumeCapacity(.{ .box = box.transform(inst.world), .center = sphere.center, .radius = sphere.radius, .ok = true, .skin_mode = skin_mode, .statics = statics, .cast = inst.cast, .static_base = static_base });
         }
         var vat_id: VatId = undefined;
         var vat_have = false;
@@ -4442,7 +4479,7 @@ pub const State = struct {
                 box = .{ .min = box.min.min(other.min), .max = box.max.max(other.max) };
             }
             const wbox = box.transform(inst.world);
-            s.sh_vat.appendAssumeCapacity(.{ .box = wbox, .center = wbox.center(), .radius = wbox.halfExtent().length(), .ok = true, .skin_mode = false, .statics = true });
+            s.sh_vat.appendAssumeCapacity(.{ .box = wbox, .center = wbox.center(), .radius = wbox.halfExtent().length(), .ok = true, .skin_mode = false, .statics = true, .cast = inst.cast });
         }
         s.sh_bounds_frame = s.frame;
         s.sh_bounds_index = index;
@@ -4510,11 +4547,22 @@ pub const State = struct {
     }
 
     /// The instances of `sh_mesh` and `sh_vat` within a local light's reach, in order, for every shadow map of the light.
+    /// An instance whose `cast` mask leaves out local lights is not in it.
     fn reachSubset(s: *State, reach: *const LightReach) CasterSubset {
         s.sh_reach_mesh.clearRetainingCapacity();
         s.sh_reach_vat.clearRetainingCapacity();
-        for (s.sh_mesh.items, 0..) |*b, n| if (b.ok and reach.accepts(b)) s.sh_reach_mesh.appendAssumeCapacity(@intCast(n));
-        for (s.sh_vat.items, 0..) |*b, n| if (b.ok and reach.accepts(b)) s.sh_reach_vat.appendAssumeCapacity(@intCast(n));
+        var masked: u32 = 0;
+        inline for (.{ s.sh_mesh.items, s.sh_vat.items }, .{ &s.sh_reach_mesh, &s.sh_reach_vat }) |bounds, out| {
+            for (bounds, 0..) |*b, n| {
+                if (!b.ok) continue;
+                if (!b.cast.local) {
+                    masked += 1;
+                    continue;
+                }
+                if (reach.accepts(b)) out.appendAssumeCapacity(@intCast(n));
+            }
+        }
+        s.stats.shadow_casters_masked += masked;
         return .{ .mesh = s.sh_reach_mesh.items, .vat = s.sh_reach_vat.items };
     }
 
@@ -4523,17 +4571,23 @@ pub const State = struct {
     /// Culls the scene's instances against one shadow map and appends their pooled record indices and draws (one per mesh
     /// primitive, the indices of a primitive consecutive). A cascade's depth range grows to its nearest caster and its matrix is final on
     /// return. Blended materials do not cast. Returns the draws' range and the casters (instances) drawn.
-    /// `subset`: only those instances are tested (a local light's reach, ascending, so the draws come out as for all of them);
-    /// null tests all of them.
-    fn addShadowView(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, occluders_only: bool, subset: ?CasterSubset) !ShadowViewOut {
-        if (subset) |sub| return s.addShadowViewOf(scene, cull, prim_bound, occluders_only, false, true, sub);
+    /// `want`: the `CastMask` bit of the map (an instance without it is skipped first); 0 for the occlusion map, which takes
+    /// the scene's occluders whatever their mask.
+    /// `subset`: only those instances are tested (a local light's reach, ascending, so the draws come out as for all of them;
+    /// `reachSubset` has applied the masks); null tests all of them.
+    fn addShadowView(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, want: u8, subset: ?CasterSubset) !ShadowViewOut {
+        if (subset) |sub| return s.addShadowViewOf(scene, cull, prim_bound, want, false, true, sub);
         return switch (cull) {
-            .cascade => s.addShadowViewOf(scene, cull, prim_bound, occluders_only, true, false, undefined),
-            .frustum => s.addShadowViewOf(scene, cull, prim_bound, occluders_only, false, false, undefined),
+            .cascade => s.addShadowViewOf(scene, cull, prim_bound, want, true, false, undefined),
+            .frustum => s.addShadowViewOf(scene, cull, prim_bound, want, false, false, undefined),
         };
     }
 
-    fn addShadowViewOf(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, occluders_only: bool, comptime cascade: bool, comptime filtered: bool, subset: CasterSubset) !ShadowViewOut {
+    fn addShadowViewOf(s: *State, scene: *const Scene3d, cull: CullKind, prim_bound: usize, want: u8, comptime cascade: bool, comptime filtered: bool, subset: CasterSubset) !ShadowViewOut {
+        const occluders_only = want == 0;
+        // A filtered view's subset has no masked instance in it.
+        const check_mask = !filtered and !occluders_only;
+        var masked: u32 = 0;
         std.debug.assert((cull == .cascade) == cascade and !(cascade and filtered));
         std.debug.assert(s.sh_mesh.items.len == scene.instances.len and s.sh_vat.items.len == scene.vat_instances.len);
         s.sh_items.clearRetainingCapacity();
@@ -4557,6 +4611,10 @@ pub const State = struct {
             const b = &mesh_bounds[n];
             if (!b.ok) continue;
             if (occluders_only and !inst.occluder) continue;
+            if (check_mask and @as(u8, @bitCast(b.cast)) & want == 0) {
+                masked += 1;
+                continue;
+            }
             if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
             const t = casterTestAs(cascade, cull, b) orelse continue;
             const rec = s.meshRec(inst.mesh).?;
@@ -4613,6 +4671,10 @@ pub const State = struct {
             const inst = &vat_instances[n];
             const b = &vat_bounds[n];
             if (!b.ok or occluders_only) continue;
+            if (check_mask and @as(u8, @bitCast(b.cast)) & want == 0) {
+                masked += 1;
+                continue;
+            }
             if (clip_on and inst.wade and b.box.max.y <= clip_height.?) continue;
             const t = casterTestAs(cascade, cull, b) orelse continue;
             if (!vat_have or vat_id != inst.vat) {
@@ -4650,6 +4712,7 @@ pub const State = struct {
                 min_t = @min(min_t, t);
             }
         }
+        s.stats.shadow_casters_masked += masked;
         if (cascade) {
             const c = cull.cascade;
             // The map reaches the nearest caster toward the light, a texel past the receivers on both ends.
@@ -4959,7 +5022,7 @@ pub const State = struct {
         };
         if (due) {
             try s.buildCasterBounds(scene, index, prim_bound);
-            const v = try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = od.matrix }) }, prim_bound, true, null);
+            const v = try s.addShadowView(scene, .{ .frustum = g3.Frustum.fromViewProjection(.{ .m = od.matrix }) }, prim_bound, 0, null);
             od.map_begin = v.begin;
             od.map_end = v.end;
             s.stats.occlusion_casters += v.count;

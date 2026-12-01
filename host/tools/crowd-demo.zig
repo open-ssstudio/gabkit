@@ -17,6 +17,7 @@
 //!   zig build crowd-demo -- --ground-fog [--iso] ...           Zelda-style ground fog (G3-4d), see below
 //!   zig build crowd-demo -- --rain [--iso] [--night] ...      rain, wet ground, puddles, ripples and lightning (G3-5b), see below
 //!   zig build crowd-bench                                      the bench at 1,200 units (add `-- --units N` to change it)
+//!   zig build crowd-demo -- --cast near|none ...               the marching crowd casts into the nearest cascade only, or nowhere (GKIT-56)
 const std = @import("std");
 const host = @import("gk_host");
 const fixture = @import("fixture_gltf");
@@ -47,7 +48,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -407,6 +408,8 @@ const Demo = struct {
     hide_crowd: bool = false,
     /// `--wade`: every unit opts into the wading clip and the day scene names a water level (docs/3d.md "Wading clip").
     wade: bool = false,
+    /// `--cast near|none`: the shadow maps the marching crowd casts into (`VatInstance3d.cast`, GKIT-56); heroes and props keep `.all`.
+    cast: gpu.CastMask3d = .all,
     /// The pixel-art height the post chain runs at (0: full resolution), for the bench's report.
     post_height: u32 = pixel_height,
     layers: [3]gpu.Layer = undefined,
@@ -759,6 +762,7 @@ const Demo = struct {
                 .clip = clip,
                 .time = clip_time,
                 .wade = d.wade,
+                .cast = d.cast,
             };
             // A tenth of the marchers swing as they walk: the walk blended with the attack.
             if (!attacker and kind / 4 % 10 == 0) {
@@ -1599,6 +1603,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var rain_look: crowd_rain.Look = .{};
     var effects_off = false;
     var wade = false;
+    var cast: gpu.CastMask3d = .all;
     var alternate = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -1625,6 +1630,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--bench-mix") and has_value) {
             i += 1;
             bench_mix = args[i];
+        } else if (std.mem.eql(u8, arg, "--cast") and has_value) {
+            i += 1;
+            cast = if (std.mem.eql(u8, args[i], "near")) .near_only else if (std.mem.eql(u8, args[i], "none")) .none else if (std.mem.eql(u8, args[i], "all")) .all else {
+                std.debug.print("{s}", .{usage});
+                return error.InvalidArguments;
+            };
         } else if (std.mem.eql(u8, arg, "--units") and has_value) {
             i += 1;
             units = @min(try std.fmt.parseInt(usize, args[i], 10), max_units);
@@ -1859,6 +1870,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.dof = dof;
     demo.effects_off = effects_off;
     demo.wade = wade;
+    demo.cast = cast;
     demo.alternate = alternate;
     if (rain) {
         demo.rain = try crowd_rain.Rain.init(a, &drawer, night, iso);
