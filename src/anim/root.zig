@@ -78,7 +78,8 @@ pub const keyed_min = 4096;
 /// place of the merge sort. `keys` is caller scratch of at least `2 * indices.len` entries (8 bytes each).
 pub fn resortByYKeyed(indices: []u32, y: []const f32, keys: []u64) void {
     const n = indices.len;
-    std.debug.assert(keys.len >= 2 * n);
+    // O(1), and a short `keys` would be a heap overrun in a release build.
+    if (keys.len < 2 * n) @panic("resortByYKeyed: keys must hold 2 * indices.len entries");
     if (n < keyed_min) return resortByY(indices, y, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(keys)));
     const packed_keys = keys[0..n];
     for (packed_keys, indices) |*k, index| k.* = @as(u64, yKey(y[index])) << 32 | index;
@@ -215,7 +216,10 @@ test "resortByY matches sortByY and only falls back on scrambled input" {
 
 test "resortByYKeyed matches sortByY on both sides of keyed_min" {
     const a = std.testing.allocator;
-    // -0, +0, NaN and heavy ties in the keys, in the three states a re-sort meets: moved a little, scrambled, reversed.
+    // -0, +0, NaN and heavy ties in the keys, in the states a re-sort meets. `adjacent_swaps` stays under the n / 4 move
+    // budget (the insertion pass finishes the sort); the others overrun it and fall to the radix passes, `reversed` at
+    // n = keyed_min among them. `long_sorted_prefix` falls back after a long sorted run, with ties across its boundary.
+    const Case = enum { moved_a_little, adjacent_swaps, long_sorted_prefix, scrambled, reversed };
     for ([_]usize{ 2, keyed_min - 1, keyed_min, keyed_min + 3 }) |n| {
         const y = try a.alloc(f32, n);
         defer a.free(y);
@@ -227,16 +231,17 @@ test "resortByYKeyed matches sortByY on both sides of keyed_min" {
         defer a.free(scratch);
         const keys = try a.alloc(u64, 2 * n);
         defer a.free(keys);
-        for (y, 0..) |*v, i| {
-            const h = @as(u32, @truncate(i *% 2654435761)) >> 22;
-            v.* = switch (i % 29) {
-                0 => std.math.nan(f32),
-                1 => -0.0,
-                2 => 0.0,
-                else => @floatFromInt(h),
-            };
-        }
-        for ([_]enum { moved_a_little, scrambled, reversed }{ .moved_a_little, .scrambled, .reversed }) |case| {
+        for (std.enums.values(Case)) |case| {
+            for (y, 0..) |*v, i| {
+                const h = @as(u32, @truncate(i *% 2654435761)) >> 22;
+                v.* = switch (i % 29) {
+                    0 => std.math.nan(f32),
+                    1 => -0.0,
+                    2 => 0.0,
+                    // Only 40 distinct values in the long-prefix case: ties everywhere, across the boundary too.
+                    else => if (case == .long_sorted_prefix) @floatFromInt(h % 40) else @floatFromInt(h),
+                };
+            }
             for (order, 0..) |*o, i| o.* = @intCast(i);
             switch (case) {
                 .moved_a_little => {
@@ -245,6 +250,16 @@ test "resortByYKeyed matches sortByY on both sides of keyed_min" {
                         if (!std.math.isNan(v.*) and i % 7 == 0) v.* += 1.5;
                     }
                 },
+                .adjacent_swaps => {
+                    // Every 97th neighbouring pair trades keys: a few positions of movement in all.
+                    sortByY(order, y, scratch);
+                    var i: usize = 0;
+                    while (i + 1 < n) : (i += 97) std.mem.swap(f32, &y[order[i]], &y[order[i + 1]]);
+                },
+                .long_sorted_prefix => {
+                    // The first 90% sorted, the last 10% in index order with keys from the same 40 values.
+                    sortByY(order[0 .. n - n / 10], y, scratch);
+                },
                 .scrambled => {},
                 .reversed => std.mem.reverse(u32, order),
             }
@@ -252,11 +267,9 @@ test "resortByYKeyed matches sortByY on both sides of keyed_min" {
             sortByY(expected, y, scratch);
             resortByYKeyed(order, y, keys);
             try std.testing.expectEqualSlices(u32, expected, order);
+            // Run again on its own result: already sorted, no moves.
+            resortByYKeyed(order, y, keys);
+            try std.testing.expectEqualSlices(u32, expected, order);
         }
-        // Already sorted: the keyed path takes no moves and keeps the order.
-        sortByY(order, y, scratch);
-        @memcpy(expected, order);
-        resortByYKeyed(order, y, keys);
-        try std.testing.expectEqualSlices(u32, expected, order);
     }
 }
