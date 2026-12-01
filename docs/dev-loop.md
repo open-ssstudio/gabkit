@@ -432,13 +432,20 @@ The handshake, all in the build root's `.gk-dev` (game name `NAME` = the dev bin
    `.gk-dev/restart/NAME.live`, N its `GK_DEV_BUILD`. A game that never writes it is restarted the old way.
 3. At every frame boundary (also while minimized) the game stats the status file every 50 ms and, when it changed, reads its
    last 160 bytes for `.restart`; nothing is allocated. That is faster than the toolbar's 4 Hz poll so the restart fits its
-   budget.
+   budget. A read that fails is retried at the next poll.
 4. When a successful build changed the binary and the running game announced the build it was launched for, the watcher
    writes `.restart = BUILD` to the status and waits up to 2 s for the game to exit.
-5. The game sees `.restart` above its own build, writes its image to `NAME.gkimg` (a temporary file, then a rename) and
-   stops cleanly (game `quit`, plugin `deinit`, SDL shutdown) with exit code 76.
-6. On exit 76 the watcher starts the new binary with `--gk-restore .gk-dev/restart/NAME.gkimg` (an absolute path). If the
-   game ends any other way, or is still running after 2 s, it is stopped the usual way and the new build starts fresh.
+5. The game sees `.restart` above its own build, writes its image to `NAME.gkimg` (a temporary file, then a rename),
+   then `restarted BUILD` to `NAME.live` (BUILD the `.restart` it saw), and stops cleanly (game `quit`, plugin `deinit`, SDL
+   shutdown) with exit code 76.
+6. The image counts from the `restarted BUILD` line (or exit 76): the watcher then gives the game 1.5 s more to exit before
+   stopping it the usual way, and starts the new binary with `--gk-restore .gk-dev/restart/NAME.gkimg` (an absolute path)
+   either way. So the 2 s cover writing the image, not the shutdown. If the game ends without the line or exit 76, or
+   has not written it after 2 s, it is stopped and the new build starts fresh.
+
+A build that lands while a restored game is starting, before it announced, does not lose the World: that game has not
+ticked, so its image is still current, and the watcher stops it and starts the newer build on the same image (the log says
+"has not announced yet").
 
 The image is a World image (docs/formats/world-image.md, unchanged): the World plus the `gk.app` state (tick count and seed)
 and one more state entry, `gk.live`: version u32 (1), has-window u8, the window's x, y, width and height (i32, window
@@ -463,18 +470,23 @@ The image stays where it is after a successful restore. If the restored game cra
 build that starts the game again) restores the same image, so the crash repeats with the same state. A game that quits by
 itself (exit 0) clears that: the next start is fresh. A fresh World on request: F5 in the game while the watcher runs it, or
 `gk-ctl fresh`; the game deletes the image and exits with code 75 and the watcher starts it again at once without one.
+The game does not see that F5.
 Outside the watcher `gk-ctl fresh` replies with an error. gk-ctl finds the restarted game through its new discovery file
 like any relaunch (the old game removed its own when it stopped).
 
 A tick failure that live control holds (docs/engine.md "Errors") is a common reason to rebuild. While a restart-capable game
-runs under live control without a script, the engine keeps the World image from before the tick in progress (one image, a
-buffer that grows only with the World); a restart while a tick failure is held writes that image, so the fixed build runs
-the failed tick again from clean state (GKIT-D69). A held failure in another hook writes the current World. The dev rewind
-history (D1) does not exist yet; this one-deep image stands in for it.
+runs under live control without a script, the engine keeps a copy of the World from before the tick in progress
+(`memory.copy`: bytes and container rows into a second World allocated once, no encoding, no allocation per tick once the
+container capacities match); a restart while a tick failure is held puts that copy back and writes its image, so the fixed
+build runs the failed tick again from clean state (GKIT-D69). Only that restart encodes it. A held failure in another
+hook writes the current World; a held tick failure with no copy (it could not be allocated) writes the current World and
+logs a warning. The restart logs the copy's cost per tick. The dev rewind history (D1) does not exist yet; this one-deep
+copy stands in for it.
 
 `zig build test-live-restart` (host, Linux) runs the watcher with a fake `zig build --watch` that installs version 1 and then
 version 2 of `host/tests/live/game.zig` (a field added, one removed, a `u32` turned into an enum its value does not fit, a
-field added to 100 units) and checks the restored state, the tick, the report, gk-ctl and `fresh`. `zig build
+field added to 100 units) and checks the restored state, the tick, the report, gk-ctl, two builds landing back to back
+(the second before the restored game announces) and `fresh`. `zig build
 live-restart-bench` does the same with 10,000 units on a ReleaseFast host with live control and prints the time from the
 build's end (`.finished`) to the first restored frame.
 

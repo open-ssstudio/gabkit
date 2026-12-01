@@ -184,6 +184,8 @@ const Game = struct {
     asked: std.atomic.Value(bool) = .init(false),
     /// How it ended; written by its waiter before `alive` turns false.
     term: std.process.Child.Term = .{ .unknown = 0 },
+    /// Launched with `--gk-restore`: until it announces, it has not ticked, so the image it restored is still current.
+    restored: bool = false,
 };
 
 /// The image the new game restores with `--gk-restore IMAGE`, or null for a fresh start.
@@ -206,9 +208,19 @@ fn liveExit(term: std.process.Child.Term) LiveExit {
 
 /// The build in a game's announce line (`build N`), or null when the text is not one.
 fn liveBuild(text: []const u8) ?u64 {
+    return liveField(text, "build ");
+}
+
+/// The build in the line a game writes once its image is in place (`restarted N`, N the build it was asked to restart
+/// into), or null.
+fn liveRestarted(text: []const u8) ?u64 {
+    return liveField(text, "restarted ");
+}
+
+fn liveField(text: []const u8, key: []const u8) ?u64 {
     const line = std.mem.trim(u8, text, " \t\r\n");
-    if (!std.mem.startsWith(u8, line, "build ")) return null;
-    return std.fmt.parseInt(u64, line["build ".len..], 10) catch null;
+    if (!std.mem.startsWith(u8, line, key)) return null;
+    return std.fmt.parseInt(u64, line[key.len..], 10) catch null;
 }
 
 const Watcher = struct {
@@ -619,12 +631,20 @@ const Watcher = struct {
     }
 
     /// Main loop only. A running game that announced it can restart with state is asked to (the status's `.restart`), and
-    /// gets `restart_wait_ms` to write its image and exit; past that, or when it ends without one, the kill path and a fresh
-    /// start follow. With no game running, the image a restart left is used again (a crash after a restart repeats it).
+    /// gets `restart_wait_ms` to write its image: it says so in `live_path` (`restarted N`) once the image is renamed into
+    /// place, then exits. The image is used from that line on; the game then gets `stop_grace_ms` to exit by itself before
+    /// the kill path, which no longer loses it. Without the line in time, or when the game ends without an image, the kill
+    /// path and a fresh start follow. A game restored from the image that has not announced yet has not ticked, so the
+    /// image is still current and the new build restores it too (a build that lands during a restart). With no game
+    /// running, the image a restart left is used again (a crash after a restart repeats it).
     fn prepareRestore(w: *Watcher, build: u64) Restore {
         const game = w.game orelse return w.leftImage();
         if (!game.alive.load(.acquire)) return w.leftImage();
         if (!w.canRestart()) {
+            if (game.restored and w.image_ok.load(.acquire)) {
+                w.log("build {d}: the game restored from the image has not announced yet; the new build restores the same image", .{build});
+                return .{ .image = w.image_path };
+            }
             w.image_ok.store(false, .release);
             return .{};
         }
@@ -634,20 +654,38 @@ const Watcher = struct {
         w.writeStatus() catch |err| w.log("status not written: {t}", .{err});
         w.mutex.unlock(w.io);
         var waited: u32 = 0;
-        while (game.alive.load(.acquire) and waited < restart_wait_ms) : (waited += 2)
+        var written = false;
+        while (game.alive.load(.acquire) and waited < restart_wait_ms) : (waited += 2) {
+            if (w.imageWritten(build)) {
+                written = true;
+                break;
+            }
             w.io.sleep(.fromMilliseconds(2), .awake) catch {};
-        if (game.alive.load(.acquire)) {
-            w.image_ok.store(false, .release);
-            w.log("build {d}: the game did not write its image within {d} ms; stopping it, the new build starts fresh", .{ build, restart_wait_ms });
-            return .{};
         }
-        if (liveExit(game.term) == .restarted) {
+        if (written) {
+            var grace: u32 = 0;
+            while (game.alive.load(.acquire) and grace < stop_grace_ms) : (grace += 2) w.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            if (game.alive.load(.acquire)) w.log("build {d}: the game wrote its image but did not exit within {d} ms; stopping it", .{ build, stop_grace_ms });
+            w.image_ok.store(true, .release);
+            return .{ .image = w.image_path };
+        }
+        if (!game.alive.load(.acquire) and (liveExit(game.term) == .restarted or w.imageWritten(build))) {
             w.image_ok.store(true, .release);
             return .{ .image = w.image_path };
         }
         w.image_ok.store(false, .release);
-        w.log("build {d}: the game ended without an image ({f}); the new build starts fresh", .{ build, game.term });
+        if (game.alive.load(.acquire))
+            w.log("build {d}: the game did not write its image within {d} ms; stopping it, the new build starts fresh", .{ build, restart_wait_ms })
+        else
+            w.log("build {d}: the game ended without an image ({f}); the new build starts fresh", .{ build, game.term });
         return .{};
+    }
+
+    /// The game wrote `restarted BUILD` to `live_path`: the image for this restart is in place.
+    fn imageWritten(w: *Watcher, build: u64) bool {
+        const text = Io.Dir.cwd().readFileAlloc(w.io, w.live_path, w.gpa, .limited(64)) catch return false;
+        defer w.gpa.free(text);
+        return liveRestarted(text) == build;
     }
 
     fn leftImage(w: *Watcher) Restore {
@@ -720,6 +758,7 @@ const Watcher = struct {
         const game = w.gpa.create(Game) catch return;
         game.* = .{
             .copy = copy,
+            .restored = restore.image != null,
             .child = std.process.spawn(w.io, .{
                 .argv = argv.items,
                 .environ_map = w.game_env,
@@ -1914,6 +1953,9 @@ test "a live restart: the announce line names the build, and a game's exit code 
     try std.testing.expectEqual(@as(?u64, null), liveBuild("build"));
     try std.testing.expectEqual(@as(?u64, null), liveBuild("build x"));
     try std.testing.expectEqual(@as(?u64, null), liveBuild(""));
+    try std.testing.expectEqual(@as(?u64, 13), liveRestarted("restarted 13\n"));
+    try std.testing.expectEqual(@as(?u64, null), liveRestarted("build 13\n"));
+    try std.testing.expectEqual(@as(?u64, null), liveBuild("restarted 13\n"));
     try std.testing.expectEqual(LiveExit.restarted, liveExit(.{ .exited = exit_restart }));
     try std.testing.expectEqual(LiveExit.fresh, liveExit(.{ .exited = exit_fresh }));
     try std.testing.expectEqual(LiveExit.quit, liveExit(.{ .exited = 0 }));

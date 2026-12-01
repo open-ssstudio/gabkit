@@ -88,6 +88,9 @@ pub fn plan(image: []const u8, game: []const u8) Plan {
     } };
 }
 
+/// An image `plan` allows restoring, with the run it continues.
+pub const Restore = struct { image: []const u8, seed: u64, ticks: u64 };
+
 /// The `.restart = N` field in the tail of the watcher's status file, or null.
 pub fn parseRestart(tail: []const u8) ?u64 {
     const key = ".restart = ";
@@ -121,12 +124,14 @@ const tail_bytes = 160;
 pub const Live = struct {
     active: bool = false,
     /// `--gk-restore`: the image the Loop restores in place of the game's `start`; borrowed from the host during init.
-    restore_image: ?[]const u8 = null,
+    restore: ?Restore = null,
     /// The image restored (`report` says what migration did), or it failed and the game started fresh.
     restored: bool = false,
     report: host.engine.world.RestoreReport = .{},
     /// The build this game was launched for (`GK_DEV_BUILD`); a `.restart` above it asks for a restart.
     build: u64 = 0,
+    /// The `.restart` build that asked for the restart in progress.
+    restart_to: u64 = 0,
     status_buf: [path_bytes]u8 = undefined,
     image_buf: [path_bytes]u8 = undefined,
     status_path: []const u8 = "",
@@ -135,11 +140,12 @@ pub const Live = struct {
     tail: [tail_bytes]u8 = undefined,
     /// A fresh World was asked for (`gk-ctl fresh`, the F5 key); the next boundary exits with `exit_fresh`.
     fresh_requested: bool = false,
-    /// The World image before the tick in progress (GKIT-D69): a held tick failure restarts from it, so the fixed code
-    /// runs that tick again. Grows only when the World's image does.
-    pre_tick: []u8 = &.{},
-    pre_len: usize = 0,
-    pre_off: bool = false,
+    /// The Loop's copy of the World before the tick in progress is whole (GKIT-D69): a held tick failure restarts from
+    /// it, so the fixed code runs that tick again.
+    pre_ok: bool = false,
+    /// Time spent in the pre-tick capture and the ticks it ran for, logged at the restart.
+    pre_ns: u64 = 0,
+    pre_ticks: u64 = 0,
     /// The overlay notice after a restore that reset fields, until `notice_until` (SDL ticks).
     notice: [192]u8 = undefined,
     notice_len: usize = 0,
@@ -160,39 +166,50 @@ pub const Live = struct {
         l.active = true;
     }
 
-    pub fn deinit(l: *Live, gpa: std.mem.Allocator) void {
-        if (l.pre_tick.len != 0) gpa.free(l.pre_tick);
-        l.pre_tick = &.{};
-        l.pre_len = 0;
-    }
-
     /// True once the watcher asked for a restart into a newer build. A stat every `poll_interval_ns`; the file's tail is
     /// read only when it changed.
     pub fn restartWanted(l: *Live, now_ns: u64) bool {
         const watch = &(l.watch orelse return false);
+        const before = watch.seen;
         if (!watch.poll(io, now_ns)) return false;
-        const file = watch.dir.openFile(io, watch.path, .{}) catch return false;
-        defer file.close(io);
-        const size = file.length(io) catch return false;
-        const t: usize = @intCast(@min(size, tail_bytes));
-        const n = file.readPositionalAll(io, l.tail[0..t], size - t) catch return false;
+        const n = l.readTail(watch) catch {
+            // Not seen yet: the next poll reads it again.
+            watch.seen = before;
+            return false;
+        };
         const restart = parseRestart(l.tail[0..n]) orelse return false;
-        return restart > l.build;
+        if (restart <= l.build) return false;
+        l.restart_to = restart;
+        return true;
+    }
+
+    fn readTail(l: *Live, watch: *const Watch) !usize {
+        const file = try watch.dir.openFile(io, watch.path, .{});
+        defer file.close(io);
+        const size = try file.length(io);
+        const t: usize = @intCast(@min(size, tail_bytes));
+        return file.readPositionalAll(io, l.tail[0..t], size - t);
     }
 
     /// `NAME.live` beside the image: `build N`. Written once the game runs, so the watcher knows it can ask for an image.
     pub fn announce(l: *const Live) void {
+        l.writeLive("build", l.build);
+    }
+
+    /// The image at `image_path`, atomically (a temporary file, then a rename); then `restarted N` in `NAME.live`, so the
+    /// watcher uses the image without waiting for the exit.
+    pub fn writeImage(l: *const Live, bytes: []const u8) !void {
+        try writeAtomic(l.image_path, bytes);
+        l.writeLive("restarted", l.restart_to);
+    }
+
+    fn writeLive(l: *const Live, comptime key: []const u8, build: u64) void {
         if (!l.active) return;
         var path_buf: [path_bytes + 8]u8 = undefined;
         const path = livePath(&path_buf, l.image_path) orelse return;
-        var line: [32]u8 = undefined;
-        const text = std.fmt.bufPrint(&line, "build {d}\n", .{l.build}) catch unreachable;
-        writeAtomic(path, text) catch |err| log("live: cannot announce the restart ({s}): {s}", .{ path, @errorName(err) });
-    }
-
-    /// The image at `image_path`, atomically (a temporary file, then a rename).
-    pub fn writeImage(l: *const Live, bytes: []const u8) !void {
-        try writeAtomic(l.image_path, bytes);
+        var line: [48]u8 = undefined;
+        const text = std.fmt.bufPrint(&line, key ++ " {d}\n", .{build}) catch unreachable;
+        writeAtomic(path, text) catch |err| log("live: cannot write {s} ({s})", .{ path, @errorName(err) });
     }
 
     pub fn deleteImage(l: *const Live) void {

@@ -15,6 +15,9 @@ pub const Member = struct {
     value: i128 = 0,
     /// Index of the matching target field, resolved on first use.
     slot: u16 = no_slot,
+    /// A restore with `on_field_error = .default` reset this member in at least one instance: its node may be partly
+    /// resolved, so `memory.startLacking` starts its containers like the live World's instead of walking it.
+    reset: bool = false,
 };
 
 pub const Node = struct {
@@ -305,9 +308,11 @@ pub const Report = struct {
     added: PathList = .{},
     /// `old -> new` pairs matched through `renamed`.
     renamed: PathList = .{},
-    /// Fields whose type changed and were converted.
+    /// Fields whose type changed and were converted. A field whose type changed is listed here when the change is
+    /// found, before its values are read, so a field that then could not migrate is in `reset` too.
     converted: PathList = .{},
-    /// Fields that could not migrate and took their default (`on_field_error = .default`), each listed once.
+    /// Fields that could not migrate and took the value their enclosing default gives them (`on_field_error =
+    /// .default`), each listed once.
     reset: PathList = .{},
     /// The path of the conversion that failed, when the restore failed.
     failed: [160]u8 = undefined,

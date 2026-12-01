@@ -1560,6 +1560,136 @@ test "on_field_error: .default releases a half-read container field; a changed s
     try testing.expect(report.reset.contains("S2.g"));
 }
 
+test "on_field_error: .default resets to the value the enclosing default gives, per field and per array element" {
+    const gpa = testing.allocator;
+    const Stats1 = struct { hp: u32 = 0, lvl: u8 = 0 };
+    const Stats2 = struct { hp: u16 = 1, lvl: u8 = 0 };
+    const W1 = struct { hero: Stats1 = .{}, units: [3]Stats1 = @splat(.{}) };
+    const W2 = struct { hero: Stats2 = .{ .hp = 100 }, units: [3]Stats2 = .{ .{ .hp = 5 }, .{ .hp = 6 }, .{ .hp = 7 } } };
+    var w1: W1 = .{ .hero = .{ .hp = 70_000, .lvl = 3 } };
+    w1.units[0] = .{ .hp = 11, .lvl = 1 };
+    w1.units[1] = .{ .hp = 90_000, .lvl = 2 };
+    w1.units[2] = .{ .hp = 80_000, .lvl = 4 };
+    const img = try snapshot.writeAlloc(gpa, &w1, .{});
+    defer gpa.free(img);
+    var w2: W2 = .{};
+    var report: Report = .{};
+    _ = try snapshot.restoreWith(gpa, img, &w2, &report, .{ .on_field_error = .default });
+    try testing.expectEqual(@as(u16, 100), w2.hero.hp); // the field default `.{ .hp = 100 }`, not Stats2's 1
+    try testing.expectEqual(@as(u8, 3), w2.hero.lvl);
+    try testing.expectEqual(@as(u16, 11), w2.units[0].hp);
+    try testing.expectEqual(@as(u16, 6), w2.units[1].hp); // each element its own array default
+    try testing.expectEqual(@as(u16, 7), w2.units[2].hp);
+    try testing.expectEqual(@as(u8, 4), w2.units[2].lvl);
+    try testing.expectEqual(@as(u32, 2), report.reset.count);
+    try testing.expect(report.reset.contains("W2.hero.hp"));
+    try testing.expect(report.reset.contains("W2.units[].hp"));
+}
+
+test "on_field_error: .default in lists of a changed row type inside an array resets per row; every list starts once" {
+    const gpa = testing.allocator;
+    const R1 = struct { v: u32 = 0 };
+    const R2 = struct { v: u8 = 0 };
+    const Slot1 = struct { lists: [2]gk_world.ListOf(R1, .runtime, .{ .warn = false }) = .{ .{}, .{} } };
+    const Slot2 = struct { lists: [2]gk_world.ListOf(R2, .runtime, .{ .warn = false }) = .{ .{}, .{} }, tag: u8 = 0 };
+    const W1 = struct { slots: [2]Slot1 = .{ .{}, .{} } };
+    const W2 = struct { slots: [2]Slot2 = .{ .{}, .{} } };
+    var w1: W1 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &w1);
+    for (&w1.slots, 0..) |*slot, i| for (&slot.lists, 0..) |*l, j| {
+        try l.start(gpa, 4);
+        // Slot 1's first list holds a value a u8 cannot: only that row's field resets.
+        _ = try l.push(.{ .v = if (i == 1 and j == 0) 300 else @intCast(10 * i + j + 1) });
+        _ = try l.push(.{ .v = 7 });
+    };
+    const img = try snapshot.writeAlloc(gpa, &w1, .{});
+    defer gpa.free(img);
+    var w2: W2 = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &w2);
+    for (&w2.slots) |*slot| for (&slot.lists) |*l| try l.start(gpa, 8);
+    var report: Report = .{};
+    _ = try snapshot.restoreWith(gpa, img, &w2, &report, .{ .on_field_error = .default });
+    for (w2.slots, 0..) |slot, i| for (slot.lists, 0..) |l, j| {
+        try testing.expectEqual(@as(u32, 4), l.capacity()); // the saved capacity, allocated once by the read
+        try testing.expectEqual(@as(u32, 2), l.len());
+        const want: u8 = if (i == 1 and j == 0) 0 else @intCast(10 * i + j + 1);
+        try testing.expectEqual(want, l.read(0).?.v);
+        try testing.expectEqual(@as(u8, 7), l.read(1).?.v);
+    };
+    try testing.expectEqual(@as(u32, 1), report.reset.count);
+}
+
+test "startLike starts only unstarted containers: a reset member's instances read before stay as read" {
+    const gpa = testing.allocator;
+    const S = struct { lists: [2]Lst = .{ .{}, .{} } };
+    var live: S = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &live);
+    for (&live.lists) |*l| try l.start(gpa, 8);
+    var dst: S = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &dst);
+    try dst.lists[0].start(gpa, 3);
+    _ = try dst.lists[0].push(.{});
+    try gk_world.memory.startLike(gpa, &dst, &live);
+    try testing.expectEqual(@as(u32, 3), dst.lists[0].capacity());
+    try testing.expectEqual(@as(u32, 1), dst.lists[0].len());
+    try testing.expectEqual(@as(u32, 8), dst.lists[1].capacity());
+}
+
+test "memory.copy: an independent copy with the same hash; no allocation once capacities match" {
+    const gpa = testing.allocator;
+    const CW = struct {
+        gold: u32 = 0,
+        tab: Tab = .{},
+        lst: Lst = .{},
+        fixed: gk_world.List(Row, 4) = .{},
+        cols: gk_world.ListOf(Row, .runtime, .{ .warn = false, .layout = .rows }) = .{},
+        maybe: ?struct { l: Lst = .{} } = null,
+    };
+    var src: CW = .{ .gold = 7 };
+    defer gk_world.memory.releaseRuntime(gpa, &src);
+    try src.tab.start(gpa, 8);
+    try src.lst.start(gpa, 4);
+    try src.cols.start(gpa, 2);
+    const id = try src.tab.add(.{ .v = 1 });
+    _ = try src.tab.add(.{ .v = 2 });
+    _ = src.tab.remove(id);
+    _ = try src.lst.push(.{ .v = 3 });
+    _ = try src.fixed.push(.{ .v = 4 });
+    _ = try src.cols.push(.{ .v = 5 });
+    var dst: CW = .{};
+    defer gk_world.memory.releaseRuntime(gpa, &dst);
+    try gk_world.memory.copy(gpa, &dst, &src);
+    try testing.expectEqual(snapshot.hash(&src), snapshot.hash(&dst));
+    try testing.expect(dst.tab.store.data.v.ptr != src.tab.store.data.v.ptr);
+
+    // The same capacities again: no allocation at all, and the copy follows the source.
+    _ = try src.tab.add(.{ .v = 9 });
+    src.gold = 8;
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try gk_world.memory.copy(failing.allocator(), &dst, &src);
+    try testing.expectEqual(snapshot.hash(&src), snapshot.hash(&dst));
+
+    // A changed capacity reallocates; the source changing afterwards leaves the copy alone.
+    try src.lst.resize(gpa, 16);
+    try gk_world.memory.copy(gpa, &dst, &src);
+    try testing.expectEqual(@as(u32, 16), dst.lst.capacity());
+    const before = snapshot.hash(&dst);
+    src.lst.clear();
+    try testing.expectEqual(before, snapshot.hash(&dst));
+
+    // An optional holding a container is copied fresh each time, and freed when the source's turns null.
+    src.maybe = .{};
+    try src.maybe.?.l.start(gpa, 3);
+    _ = try src.maybe.?.l.push(.{ .v = 6 });
+    try gk_world.memory.copy(gpa, &dst, &src);
+    try testing.expectEqual(snapshot.hash(&src), snapshot.hash(&dst));
+    try testing.expect(dst.maybe.?.l.store.data.v.ptr != src.maybe.?.l.store.data.v.ptr);
+    gk_world.memory.releaseRuntime(gpa, &src.maybe.?);
+    src.maybe = null;
+    try gk_world.memory.copy(gpa, &dst, &src);
+    try testing.expect(dst.maybe == null);
+}
+
 test "writeSnapshotAllocWith stores extra state entries after gk.app" {
     const gpa = testing.allocator;
     var a = try gk_world.App.headless(gpa, .{ .seed = 3 }, UnitsGame);

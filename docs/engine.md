@@ -216,7 +216,9 @@ window rectangle and the game's name) and stops with exit code 76. `--gk-restore
 tick and seed. The game's `start` therefore does not run after a restart: register agent queries, tunables and UI from a
 plugin. The fields the restore reset are logged, put in the dev console and shown on the overlay for 10 s. F5 or `gk-ctl
 fresh` (`engine.fresh`) asks the watcher for a fresh World. While a tick failure is held under live control, the restart
-image is the World before that tick (GKIT-D69), not the partial one `writeSnapshotAlloc` refuses to write.
+image is the World before that tick (GKIT-D69), not the partial one `writeSnapshotAlloc` refuses to write: under the
+watcher with live control the Loop copies the World before every tick (`memory.copy`, no allocation once warm) and puts
+that copy back before it encodes the image.
 
 ## Not yet
 

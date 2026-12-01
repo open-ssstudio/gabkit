@@ -60,6 +60,12 @@ Comptime capacity lives inside the World. `.runtime` capacity is allocated from 
 reallocated behind your back, except that a restore sets each container to its saved capacity (below). With `.warn`,
 a dev build logs once when a container passes 80 percent.
 
+`gabkit.world.memory.copy(gpa, &dst, &src)` makes `dst` a copy of `src` (two Worlds of the same type, same build) without
+the snapshot codec: plain data as bytes, each container's rows into `dst`'s own storage (`copyFrom` on `List` and
+`Table`). A runtime container is reallocated only when its capacity differs from `src`'s, so copying between the same two
+Worlds allocates nothing once their capacities match; containers inside optionals and unions are copied fresh each time.
+The live restart keeps its pre-tick World this way (docs/dev-loop.md).
+
 ## Memory report
 
 `memoryReport(world, out)` fills `out: []MemoryEntry` (size it with `containerCount(World)`), one per container:
@@ -110,14 +116,16 @@ the game calls `start` on it.
   50 times its size, so a larger one is `error.BadImage` before parsing. Real signatures are kilobytes.
 - `on_field_error` (default `.fail`): what a field that cannot migrate does (`TypeChanged`, `OutOfRange`,
   `UnknownVariant`, `CapacityExceeded`). `.fail` fails the restore and names the field (`report.failedPath()`).
-  `.default` gives that field its declared default, lists its path once in `report.reset` and keeps the rest of the World
-  (the live restart's mode, GKIT-D68). The reset unit is the innermost struct member holding the failing value: a table
-  row field that fails on some rows resets on those rows only, while a failure inside an array element, an optional
-  payload or a union payload resets the enclosing struct member as a whole. A table or list whose saved rows no longer
-  fit a smaller comptime capacity resets to empty. Damage (`BadImage`), the budget and `OutOfMemory` fail in both modes.
-  A reset field that holds runtime-capacity containers has them started like the live World's, as if the image lacked
-  the field, except inside an optional or a union, where they come out unstarted and the game calls `start`; a
-  container-holding struct or array in an array resets for every later element too.
+  `.default` gives that field the value its enclosing default gives it (`hero: Stats = .{ .hp = 100 }` resets
+  `hero.hp` to 100, not to `Stats`' own default; an array element field to that element's default), lists its path once
+  in `report.reset` and keeps the rest of the World (the live restart's mode, GKIT-D68). The reset unit is the innermost
+  struct member holding the failing value, instance by instance: a table row field that fails on some rows resets on
+  those rows only, a member of one array element resets in that element only, while a failure inside an array element,
+  an optional payload or a union payload resets the enclosing struct member as a whole. A table or list whose saved rows
+  no longer fit a smaller comptime capacity resets to empty. Damage (`BadImage`), the budget and `OutOfMemory` fail in
+  both modes. A reset field that holds runtime-capacity containers has them started like the live World's, as if the
+  image lacked the field, except inside an optional or a union, where they come out unstarted and the game calls
+  `start`; the instances of that member that read cleanly keep what they read.
 
 Format: [formats/world-image.md](formats/world-image.md).
 
@@ -131,7 +139,8 @@ any other value maps; into an exhaustive one only when a member has that value, 
 `error.TypeChanged`. A damaged image (bad bytes, counts that cannot fit in the image, also in a dropped field) is
 `error.BadImage`; restore never panics or loops on one.
 Converted fields are listed in `report.converted`, and with `on_field_error = .default` the fields that took their default
-in `report.reset` (`isClean` needs both empty). The hash covers every live row, generation and free-slot order and
+in `report.reset` (`isClean` needs both empty). A field whose type changed is listed as converted before its values are
+read, so a field that then resets is in both lists. The hash covers every live row, generation and free-slot order and
 every other field; it ignores capacity and layout.
 
 ## Headless App

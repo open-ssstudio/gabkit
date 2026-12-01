@@ -171,6 +171,15 @@ pub fn Store(comptime T: type, comptime cap: Cap, comptime layout: Layout) type 
             self.cap_rt = n;
         }
 
+        /// Copy the first `n` rows of `src` (same type and capacity) into this store's own storage.
+        pub fn copyRows(self: *Self, src: *const Self, n: usize) void {
+            std.debug.assert(n <= self.capacity() and self.capacity() == src.capacity());
+            switch (layout) {
+                .columns => inline for (names) |nm| @memcpy(@field(self.data, nm)[0..n], @field(src.data, nm)[0..n]),
+                .rows => @memcpy(self.data[0..n], src.data[0..n]),
+            }
+        }
+
         pub fn release(self: *Self, gpa: std.mem.Allocator) void {
             comptime std.debug.assert(cap.runtime);
             self.freeData(gpa);

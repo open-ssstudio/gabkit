@@ -117,6 +117,57 @@ pub fn assertUnstarted(v: anytype) void {
     walk(@typeInfo(@TypeOf(v)).pointer.child, v, "", &a);
 }
 
+/// Make `dst` a copy of `src`, two Worlds of the same type in the same build, without the snapshot codec: plain data
+/// as bytes, and each container's rows into `dst`'s own storage, reallocated only where a runtime capacity differs. So
+/// repeated copies between the same two Worlds allocate nothing once their capacities match (the live restart's
+/// pre-tick copy, GKIT-D69). Optionals and unions that hold containers are copied fresh every time, since what they
+/// hold can change. After `OutOfMemory` `dst` owns all its storage but holds a partial copy.
+pub fn copy(gpa: std.mem.Allocator, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
+    const World = @typeInfo(@TypeOf(dst)).pointer.child;
+    try copyOf(World, false, gpa, dst, src);
+}
+
+const Forget = struct {
+    fn container(_: *Forget, comptime _: []const u8, c: anytype) void {
+        if (comptime @TypeOf(c.*).runtime_capacity) c.* = .{};
+    }
+};
+
+/// `fresh`: `dst` already holds `src`'s bytes with every runtime container emptied (`Forget`).
+fn copyOf(comptime T: type, comptime fresh: bool, gpa: std.mem.Allocator, dst: *T, src: *const T) std.mem.Allocator.Error!void {
+    if (comptime !registry.hasContainer(T)) {
+        if (!fresh) @memcpy(std.mem.asBytes(dst), std.mem.asBytes(src));
+        return;
+    }
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            if (comptime registry.isContainer(T)) return dst.copyFrom(gpa, src);
+            inline for (s.field_names, s.field_types, s.field_attrs) |name, FT, attr| {
+                if (comptime attr.@"comptime") continue;
+                try copyOf(FT, fresh, gpa, &@field(dst.*, name), &@field(src.*, name));
+            }
+        },
+        .array => |a| for (dst, src) |*d, *sv| try copyOf(a.child, fresh, gpa, d, sv),
+        .optional, .@"union" => {
+            if (!fresh) {
+                releaseRuntime(gpa, dst);
+                @memcpy(std.mem.asBytes(dst), std.mem.asBytes(src));
+                // The bytes name `src`'s storage; empty those containers before any allocation can fail.
+                var f: Forget = .{};
+                walk(T, dst, "", &f);
+            }
+            switch (@typeInfo(T)) {
+                .optional => |o| if (dst.*) |*d| try copyOf(o.child, true, gpa, d, &src.*.?),
+                .@"union" => switch (dst.*) {
+                    inline else => |*d, tag| try copyOf(@TypeOf(d.*), true, gpa, d, &@field(src.*, @tagName(tag))),
+                },
+                else => unreachable,
+            }
+        },
+        else => @compileError("memory.copy: unsupported type " ++ @typeName(T)),
+    }
+}
+
 /// Start every runtime-capacity container of `dst` (a fresh World) like the matching started container of `src`.
 /// Containers inside optionals and unions are not paired: their presence differs between the two Worlds.
 pub fn startLike(gpa: std.mem.Allocator, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
@@ -129,7 +180,8 @@ fn startLikeOf(comptime T: type, gpa: std.mem.Allocator, dst: *T, src: *const T)
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
             if (comptime registry.isContainer(T)) {
-                if (comptime T.runtime_capacity) if (src.capacity() > 0) try dst.start(gpa, src.capacity());
+                // Only an unstarted one: a member reset in some instances (`Member.reset`) also has instances the read started.
+                if (comptime T.runtime_capacity) if (src.capacity() > 0 and dst.capacity() == 0) try dst.start(gpa, src.capacity());
                 return;
             }
             inline for (s.field_names, s.field_types, s.field_attrs) |name, FT, attr| {
@@ -166,7 +218,9 @@ fn startLackingOf(comptime T: type, gpa: std.mem.Allocator, node: *const schema.
                 const held: ?*const schema.Member = for (node.members) |*m| {
                     if (m.slot == fi) break m;
                 } else null;
-                if (held) |m| try startLackingOf(FT, gpa, m.node.?, d, sv) else try startLikeOf(FT, gpa, d, sv);
+                if (held) |m| {
+                    if (m.reset) try startLikeOf(FT, gpa, d, sv) else try startLackingOf(FT, gpa, m.node.?, d, sv);
+                } else try startLikeOf(FT, gpa, d, sv);
             }
         },
         .array => |a| {

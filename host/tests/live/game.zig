@@ -29,8 +29,11 @@ pub const World = if (v1) struct {
 
 var first_tick = true;
 var first_frame = true;
+/// The watcher's build this process was launched for (`GK_DEV_BUILD`).
+var build: []const u8 = "?";
 
 pub fn main(init: std.process.Init) !void {
+    build = init.environ_map.get("GK_DEV_BUILD") orelse "?";
     return engine.main(@This(), init);
 }
 
@@ -50,7 +53,7 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void {
         first_tick = false;
         var units_ok = true;
         for (world.units, 0..) |u, i| units_ok = units_ok and u.x == i and u.y == i * 2 and u.z == 3;
-        std.debug.print("live v2 first tick ticks={d} counter={d} kept={d} added={d} kind={t} units={s}\n", .{ ctx.ticks, world.counter, world.kept, world.added, world.kind, if (units_ok) "ok" else "bad" });
+        std.debug.print("live v2 first tick build={s} ticks={d} counter={d} kept={d} added={d} kind={t} units={s}\n", .{ build, ctx.ticks, world.counter, world.kept, world.added, world.kind, if (units_ok) "ok" else "bad" });
     }
     world.counter += 1;
     if (v1 and world.counter == 30) std.debug.print("live v1 tick 30\n", .{});
@@ -62,5 +65,5 @@ pub fn frame(world: *World, ctx: *engine.Ctx) !void {
     if (v1 or !first_frame) return;
     first_frame = false;
     const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds;
-    std.debug.print("live v2 first frame real_ns={d}\n", .{now});
+    std.debug.print("live v2 first frame build={s} real_ns={d}\n", .{ build, now });
 }

@@ -2,7 +2,8 @@
 //! `zig build --watch` (`tests/live/fake_zig.zig`) that installs version 1 of `tests/live/game.zig`, then version 2 with a
 //! changed World. Checks that the running game wrote its image and exited when asked, that version 2 restored it (kept
 //! fields survive, the field that cannot convert is reset and listed, the removed one dropped, the added one at its
-//! default, the game's `start` did not run, the tick continues), that gk-ctl re-attaches through the discovery file, and that
+//! default, the game's `start` did not run, the tick continues), that gk-ctl re-attaches through the discovery file, that a
+//! build landing while the restored game starts (before it announces) restores the same image again, and that
 //! `gk-ctl fresh` starts a fresh World. Prints the time from the build's end to the first restored frame.
 //! Arguments: gk-dev, the fake zig, game v1, game v2, gk-ctl, a scratch directory, a label for the timing line.
 const std = @import("std");
@@ -90,6 +91,8 @@ pub fn main(init: std.process.Init) !void {
     try cwd.createDirPath(io, root);
     const trigger = try std.fs.path.join(a, &.{ work, "trigger" });
     cwd.deleteFile(io, trigger) catch {};
+    const trigger2 = try std.fs.path.join(a, &.{ work, "trigger2" });
+    cwd.deleteFile(io, trigger2) catch {};
     const log_path = try std.fs.path.join(a, &.{ work, "watcher.log" });
     cwd.deleteFile(io, log_path) catch {};
     const h: H = .{ .a = a, .io = io, .work = work, .log_path = log_path, .ctl = args[5], .out = out };
@@ -101,6 +104,8 @@ pub fn main(init: std.process.Init) !void {
     try env.put("LIVE_V2", args[4]);
     try env.put("LIVE_BIN", "bin/live");
     try env.put("LIVE_TRIGGER", trigger);
+    try env.put("LIVE_TRIGGER2", trigger2);
+    try env.put("LIVE_ANNOUNCE", try std.fs.path.join(a, &.{ root, ".gk-dev", "restart", "live.live" }));
     try env.put("XDG_DATA_HOME", try std.fs.path.join(a, &.{ work, "prefs" }));
     var watcher = try std.process.spawn(io, .{
         .argv = &.{ "sh", "-c", try std.fmt.allocPrint(a, "exec \"$0\" \"$@\" > '{s}' 2>&1", .{log_path}), args[1], args[2], root, "dev", "bin/live", "--", "--gk-headless", "--gk-listen=0", "--gk-out", out },
@@ -127,8 +132,8 @@ pub fn main(init: std.process.Init) !void {
 
     const mark = h.log().len;
     try cwd.writeFile(io, .{ .sub_path = trigger, .data = "" });
-    const first = try h.waitFor("live v2 first tick", mark, 60);
-    const frame_at = try h.waitFor("live v2 first frame", mark, 60);
+    const first = try h.waitFor("live v2 first tick build=2", mark, 60);
+    const frame_at = try h.waitFor("live v2 first frame build=2", mark, 60);
     const text = h.log();
     const tick_line = lineAt(text, first);
     const ticks = try number(tick_line, "ticks=");
@@ -161,6 +166,18 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("live restart ({s}): build finished -> first restored frame {d:.1} ms\n", .{ args[7], @as(f64, @floatFromInt(frame_ns - finished)) / std.time.ns_per_ms });
 
     // gk-ctl finds the restarted game through its discovery file.
+    try h.expectCtl(&.{ "get", "engine" }, "\"ticks\":");
+
+    // Two builds back to back: the second lands while the game restored for the first starts, before it announces. The
+    // image is still current, so the last build restores it too and the state survives.
+    const mark2 = h.log().len;
+    try cwd.writeFile(io, .{ .sub_path = trigger2, .data = "" });
+    const last_at = try h.waitFor("live v2 first tick build=4", mark2, 60);
+    const last_line = lineAt(h.log(), last_at);
+    if (try number(last_line, "kept=") != 42 or try number(last_line, "counter=") != try number(last_line, "ticks=") or try number(last_line, "ticks=") < ticks) {
+        std.debug.print("live restart: the state did not survive two quick builds: {s}\nwatcher log:\n{s}\n", .{ last_line, h.log() });
+        return error.WrongState;
+    }
     try h.expectCtl(&.{ "get", "engine" }, "\"ticks\":");
 
     // A fresh World: the game exits, the watcher starts it again without the image, and its `start` runs.

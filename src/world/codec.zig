@@ -579,23 +579,52 @@ fn isMigrationError(err: Error) bool {
     };
 }
 
-/// `on_field_error = .default`: member `name` of `out` failed to migrate with `err` after reading from `start`. Skip its
-/// image bytes (validated like a read), give it the struct's field default, list it once in `report.reset`, and clear
-/// the failure name so a later real failure is named correctly. Anything but a migration error, and `.fail` mode,
-/// returns `err` unchanged.
-fn resetField(comptime T: type, comptime name: []const u8, comptime fpath: []const u8, m: *schema.Member, r: *Reader, ctx: *Ctx, out: *T, start: usize, err: Error) Error!void {
-    if (ctx.on_field_error == .fail or !isMigrationError(err)) return err;
-    r.pos = start;
-    try skip(m.node.?, r, ctx.gpa);
-    if (comptime registry.hasContainer(@FieldType(T, name))) {
-        memory.releaseRuntime(ctx.gpa, &@field(out.*, name));
-        // `memory.startLacking` treats a member with a slot as read from the image and walks its node, which a failed
-        // read left partly unresolved or of another kind. Without a slot the field starts like the live World's.
-        m.slot = schema.no_slot;
+/// Member `name` of `out` (path `fpath`), read through image member `m`. Under `on_field_error = .default` a field that
+/// cannot migrate gets back the value it held on entry (the enclosing value's default for it: `hero: Stats = .{ .hp =
+/// 100 }` resets `hero.hp` to 100, an array element to the array's element default), its image bytes are skipped, and it
+/// is listed once in `report.reset`. Each instance is converted on its own: one array element that does not fit resets
+/// only that element. The entry value is copied first, on the heap when it is large.
+fn convertMember(comptime T: type, comptime name: []const u8, comptime fpath: []const u8, m: *schema.Member, r: *Reader, ctx: *Ctx, out: *T) Error!void {
+    const FT = @FieldType(T, name);
+    const is_packed = comptime @typeInfo(T).@"struct".layout == .@"packed";
+    if (ctx.on_field_error == .fail) {
+        if (comptime is_packed) {
+            var tmp: FT = @field(out.*, name);
+            try convertInto(FT, m.node.?, r, ctx, &tmp, fpath);
+            @field(out.*, name) = tmp;
+        } else try convertInto(FT, m.node.?, r, ctx, &@field(out.*, name), fpath);
+        return;
     }
-    @field(out.*, name) = @field(@as(T, .{}), name);
-    if (!ctx.report.reset.contains(fpath)) ctx.report.reset.add(fpath);
-    ctx.report.failed_len = 0;
+    const big = comptime @sizeOf(FT) > 256;
+    var small: if (big) void else FT = undefined;
+    const entry: *FT = if (comptime big) try ctx.gpa.create(FT) else &small;
+    defer if (comptime big) ctx.gpa.destroy(entry);
+    // Byte copies for a field that is not packed: a Debug build copies an aggregate through a stack temporary.
+    if (comptime is_packed) entry.* = @field(out.*, name) else @memcpy(std.mem.asBytes(entry), std.mem.asBytes(&@field(out.*, name)));
+    const start = r.pos;
+    const result: Error!void = if (comptime is_packed) blk: {
+        var tmp: FT = entry.*;
+        convertInto(FT, m.node.?, r, ctx, &tmp, fpath) catch |e| break :blk e;
+        @field(out.*, name) = tmp;
+        break :blk {};
+    } else convertInto(FT, m.node.?, r, ctx, &@field(out.*, name), fpath);
+    result catch |err| {
+        if (!isMigrationError(err)) return err;
+        r.pos = start;
+        try skip(m.node.?, r, ctx.gpa);
+        if (comptime registry.hasContainer(FT)) {
+            // The entry value is part of the unstarted scratch World, so it owns no storage; the failed read may have
+            // allocated some. `memory.startLacking` must not walk this member's node (a failed read leaves it partly
+            // resolved or of another kind): `reset` makes it start the field's containers like the live World's, and
+            // only those still unstarted, so instances read before or after keep their storage.
+            memory.assertUnstarted(entry);
+            memory.releaseRuntime(ctx.gpa, &@field(out.*, name));
+            m.reset = true;
+        }
+        if (comptime is_packed) @field(out.*, name) = entry.* else @memcpy(std.mem.asBytes(&@field(out.*, name)), std.mem.asBytes(entry));
+        if (!ctx.report.reset.contains(fpath)) ctx.report.reset.add(fpath);
+        ctx.report.failed_len = 0;
+    };
 }
 
 /// Read one value described by `node` into `out` as type `T`, converting where the image differs from `T`.
@@ -705,19 +734,9 @@ pub fn convertInto(comptime T: type, node: *Node, r: *Reader, ctx: *Ctx, out: *T
                     try skip(m.node.?, r, ctx.gpa);
                     continue;
                 }
-                inline for (st.field_names, st.field_types, st.field_attrs, 0..) |name, FT, attr, fi| {
+                inline for (st.field_names, st.field_attrs, 0..) |name, attr, fi| {
                     if (comptime !attr.@"comptime") {
-                        if (m.slot == fi) {
-                            const start = r.pos;
-                            if (comptime st.layout == .@"packed") {
-                                var tmp: FT = @field(out.*, name);
-                                if (convertInto(FT, m.node.?, r, ctx, &tmp, path ++ "." ++ name)) |_| {
-                                    @field(out.*, name) = tmp;
-                                } else |e| try resetField(T, name, path ++ "." ++ name, m, r, ctx, out, start, e);
-                            } else if (convertInto(FT, m.node.?, r, ctx, &@field(out.*, name), path ++ "." ++ name)) |_| {} else |e| {
-                                try resetField(T, name, path ++ "." ++ name, m, r, ctx, out, start, e);
-                            }
-                        }
+                        if (m.slot == fi) try convertMember(T, name, path ++ "." ++ name, m, r, ctx, out);
                     }
                 }
             }
