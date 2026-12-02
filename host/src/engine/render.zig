@@ -20,6 +20,8 @@ pub const State = struct {
     /// and a script's `allocs` budget sees any growth.
     counting: host.profiler.CountingAllocator = .{ .backing = std.heap.c_allocator, .tag = "render" },
     drawer: ?gpu.Drawer = null,
+    /// `low_memory` releases the drawer's grown frame buffers (`Drawer.trim`); the next frame makes what it needs again.
+    trim_on_low_memory: bool = true,
 };
 
 /// The options `start` gives `Drawer.init`: the game's `Config.render`.
@@ -30,6 +32,13 @@ pub fn options(ctx: *const Ctx) gpu.Options {
 pub fn start(s: *State, ctx: *Ctx) !void {
     const hc = hostOf(ctx) orelse return;
     s.drawer = try gpu.Drawer.init(s.counting.allocator(), hc.device, options(ctx));
+}
+
+pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) void {
+    if (ev != .low_memory or !s.trim_on_low_memory or appOf(ctx).past) return;
+    const drawer = &(s.drawer orelse return);
+    const freed = drawer.trim();
+    if (freed != 0) sdl.SDL_Log("engine: low memory: the drawer released %d KiB", @as(c_int, @intCast(freed / 1024)));
 }
 
 pub fn deinit(s: *State, _: *Ctx) void {

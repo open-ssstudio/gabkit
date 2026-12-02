@@ -720,7 +720,41 @@ OS fallback font); `.strict = true` or `.strict_locales = .{ "en", "ja" }` in th
 ## 16. Save and resume a run (World save)
 
 The World's saved view as the `world` module of a save envelope, with the App clock (`gk.app`), so a run resumes
-after the app is killed. Mark the World, then save at a frame boundary and load in `start`:
+after the app is killed. Mark the World and declare `Save`: the `engine.saves` default plugin then writes it on
+`.background`, `.terminating` and quit (atomic, synchronous, skipped in driven runs, under the dev watcher, in replays and the
+history view, after a failed tick, frame or event hook, and when nothing changed), and the game loads it in `start`:
+
+```zig
+pub const World = struct {
+    pub const save = .{ .battle, .units };      // or `.all`; derived fields stay out
+    battle: Battle = .{},
+    units: world.Table(Unit, 512) = .{},
+    flow: FlowField = .{},                       // rebuilt after a load
+};
+pub const Save = engine.save.WorldModule(World, .{ .version = 1 });   // declared in the game module: the plugin saves it
+
+pub fn start(w: *World, ctx: *engine.Ctx) !void {
+    buildNewRun(w, ctx);                         // the World a missing save starts from
+    // World and clock, all or nothing; false: no save, a corrupt one (set aside by the store), a driven or dev-watcher
+    // run, or the plugin is off. Catch the error, never `try`: a `try` fails the launch on every run. A save from a newer
+    // build, one that does not apply or an unreadable one sets `load_failed` and stops the automatic saves; the game
+    // decides: tell the player or copy the file aside, then `clearLoadFailure()`. After that the old file survives one
+    // more save as `.bak` and is then gone.
+    const saves = ctx.get(engine.saves).?;
+    const loaded = saves.load(ctx) catch |err| blk: {
+        std.log.warn("save not loaded: {s}", .{@errorName(err)});
+        showSaveProblem(ctx, err);               // or copy saves/run.json aside
+        saves.clearLoadFailure();
+        break :blk false;
+    };
+    if (loaded) rebuildDerived(w);
+}
+```
+
+`ctx.get(engine.saves).?.saveNow(ctx)` writes a checkpoint (a pause menu, a level end); `slot`, `on_background`,
+`on_terminating`, `on_quit` and `enabled` are State fields, set in `plugins` after `add(engine.defaults)`. Delete any
+save code of your own in `event` or `quit` when moving to the plugin. To write the document yourself (several modules, a
+game on `host.app.Callbacks`, or no plugin), save at a frame boundary and load in `start`:
 
 ```zig
 pub const World = struct {
@@ -754,7 +788,7 @@ fn saveRun(ctx: *engine.Ctx) !void {            // on `.background`, a pause or 
 ```
 
 Skip saves when the run is driven (a script, a recording, `--gk-seed`), under `zig build dev` (`engine.appOf(ctx).live`)
-and on a quit with a held failure (`engine.appOf(ctx).failure != null`). Test the resume: 300 ticks, `putApp` on a
+and after a failed tick, frame or event hook (`engine.appOf(ctx).aborted`, or `failure != null`). Test the resume: 300 ticks, `putApp` on a
 headless App, a new App with `applyApp`, 300 more ticks, the same hash as a straight 600-tick run. Commit
 `RunSave.lockEntry()` and `gabkit.save.AppModule` in the shape lock and bump `version` when the saved shape changes;
 names migrate added, dropped, renamed and widened fields with no step. Docs: `docs/world.md#saves`,

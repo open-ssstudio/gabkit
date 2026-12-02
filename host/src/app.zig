@@ -1917,6 +1917,73 @@ test "SDL callbacks deliver lifecycle events before returning and route only the
     try std.testing.expectEqualSlices(Fake.Tag, &.{ .resized, .foreground, .back, .pointer_down, .long_press, .pointer_up, .text, .background, .low_memory, .terminating }, Fake.log[5..Fake.len]);
 }
 
+test "time away holds: a suspend clears the clock and the frame time, and the resume frame runs no tick" {
+    const Fake = struct {
+        var ticks: usize = 0;
+        var frames: usize = 0;
+        var frame_dt: f32 = -1;
+
+        pub fn event(_: *@This(), _: *Context, _: Event) !void {}
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {
+            ticks += 1;
+        }
+        pub fn frame(_: *@This(), ctx: *Context, _: f32) !void {
+            frames += 1;
+            frame_dt = ctx.frame_dt;
+        }
+    };
+    const C = Callbacks(Fake);
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Held time test", 128, 64, sdl.SDL_WINDOW_HIDDEN) orelse return error.WindowInit;
+    defer sdl.SDL_DestroyWindow(window);
+    const mutex = sdl.SDL_CreateMutex() orelse return error.EventQueueInit;
+    defer sdl.SDL_DestroyMutex(mutex);
+    var state: C.State = .{
+        .deferred = .{ .mutex = mutex },
+        .game = .{},
+        .ctx = .{
+            .window = window,
+            .device = undefined,
+            .metrics = try Metrics.fetch(window),
+            .pointer = .init(.{ .max_tap_distance = 12, .max_tap_time = 0.35, .min_swipe_distance = 24, .max_swipe_time = 0.5, .move_threshold = 64, .long_press_time = 0.01 }),
+            .origin = 0,
+        },
+        .clock = .{ .hz = 60, .max_catch_up = 4 },
+    };
+    _ = C.iterate(&state);
+    sdl.SDL_Delay(40);
+    _ = C.iterate(&state);
+    try std.testing.expect(Fake.ticks >= 2);
+    try std.testing.expect(state.ctx.last_frame_ns != null and state.clock.previous != null);
+
+    var e: sdl.SDL_Event = .{ .type = sdl.SDL_EVENT_WILL_ENTER_BACKGROUND };
+    _ = C.event(&state, &e);
+    try std.testing.expect(state.ctx.last_frame_ns == null and state.clock.previous == null and state.clock.remainder == 0);
+    const ticks = Fake.ticks;
+    const frames = Fake.frames;
+    // Away for longer than several ticks: nothing runs, and nothing is owed afterwards.
+    for (0..4) |_| {
+        sdl.SDL_Delay(20);
+        _ = C.iterate(&state);
+    }
+    try std.testing.expectEqual(ticks, Fake.ticks);
+    try std.testing.expectEqual(frames, Fake.frames);
+    e.type = sdl.SDL_EVENT_DID_ENTER_FOREGROUND;
+    _ = C.event(&state, &e);
+    _ = C.iterate(&state);
+    try std.testing.expectEqual(ticks, Fake.ticks);
+    try std.testing.expectEqual(frames + 1, Fake.frames);
+    try std.testing.expectEqual(@as(f32, 0), Fake.frame_dt);
+    // Time runs again from the resume.
+    sdl.SDL_Delay(40);
+    _ = C.iterate(&state);
+    try std.testing.expect(Fake.ticks > ticks);
+    try std.testing.expect(Fake.frame_dt > 0 and Fake.frame_dt <= max_frame_dt);
+}
+
 test "editing keys map from SDL keycodes and modifiers" {
     const none: KeyEvent = .{ .key = undefined, .shift = false, .ctrl = false, .alt = false, .repeat = false };
     var want = none;

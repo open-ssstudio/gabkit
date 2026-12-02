@@ -23,9 +23,12 @@ initialization, before the shell releases the window and GPU device. Set `ctx.st
 
 Elapsed time is accumulated in integer nanoseconds scaled by the configured tick rate. `tick` receives
 `1 / hz` seconds (`Config.hz`; a run that scripts, records or captures ticks at `Config.fixed_step` instead when the game sets it, and `--gk-fixed-step` overrides both). The shell drops whole ticks above `max_catch_up` and keeps the fractional remainder for
-interpolation. Foreground frames begin with a cleared clock after a background transition. On the SDL
-main thread, `.background`, `.low_memory` and `.terminating` run inside the event callback. In
-`.background`, finish saving and pause game audio before returning. iOS may stop running frame callbacks
+interpolation. Foreground frames begin with a cleared clock after a background transition: a suspend sets the clock's
+previous time and the frame time to unset, so the resume frame runs no tick and has `frame_dt` 0, however long the app
+was away (the rig test "time away holds" in `app.zig` pins it). Game time, the tick count and the World therefore hold
+while away. On the SDL main thread, `.background`, `.low_memory` and `.terminating` run inside the event callback. In
+`.background`, finish saving and pause game audio before returning (a game on the engine App gets both from the
+`engine.saves` and `engine.audio` plugins, docs/engine.md). iOS may stop running frame callbacks
 as soon as the event returns. If a lifecycle event ever arrives off the main thread, SDL first drains
 queued input on that thread; the shell then defers those events to the next main-thread callback or
 shutdown. This is defensive: SDL 3.4 sends lifecycle events on the main thread on Android, iOS and
@@ -53,7 +56,8 @@ rising within an unchanged generation. A failed GPU device ends the example.
 and by the frame cap: `Config.frame_cap_hz` defaults to 60 on Android and iOS and to the display rate on desktop
 ("Device power and thermal"), so a 120 Hz phone no longer draws 120 frames a second. The screen stays awake for the
 whole app lifetime (SDL keeps `FLAG_KEEP_SCREEN_ON`). The host does not pause audio in the background
-(`ANDROID_BLOCK_ON_PAUSE=0` above): a game pauses its own mixer in `.background` and resumes it in `.foreground`.
+(`ANDROID_BLOCK_ON_PAUSE=0` above): a game on `host.app.Callbacks` pauses its own mixer in `.background` and resumes it in
+`.foreground`; a game on the engine App with `engine.audio` gets that from the plugin (docs/engine.md "Default plugins").
 
 `ctx.metrics` holds window coordinates, drawable pixels, display scale and pixel density. Pass
 `ctx.metrics.apply(&tree)` to `ui.layout.ensure` for the screen's declared scaler and drawable-pixel
@@ -363,7 +367,7 @@ the monotonic clock and fires once per stall, re-arming only after the beat move
 - a debugger attached (`TracerPid` in `/proc/self/status`), or a fatal crash report being written: the stall is not
   reported and does not count;
 - `host.watchdog.allowStall(ms)`: a one-shot grace on top of the threshold for the rest of the frame it is called in,
-  before a known long synchronous load.
+  before a known long synchronous load. Several calls in one frame keep the largest grace.
 
 On Linux and Android the watchdog takes the game thread's stack: it sends the thread the first real-time signal nobody
 handles (from `SIGRTMIN`; with none free, reports carry no stack), whose handler (`SA_ONSTACK | SA_RESTART`) walks the
@@ -3228,7 +3232,8 @@ about 10 ms on average and 21 ms maximum with a 1,024-frame period. At 256 frame
 2.5 ms. Device and server buffering add output latency beyond the SDL mix. The probe also checks postmix
 continuity during a 120 ms game-thread stall.
 
-The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from `.foreground`.
+The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from `.foreground`
+(`engine.audio` does it for a game that does not: docs/engine.md; `Mixer.isRunning()` says whether the game wants the device running).
 Pausing the SDL playback device preserves mixed data and freezes voices at their current mix cursors.
 The first callback after resume drains queued commands in order. Plays accumulated while paused can start
 together in a burst, subject to the clip and voice caps. SDL failures have diagnostic text in `SDL_GetError()`.
@@ -4581,9 +4586,9 @@ nothing. A game that wants another policy reads `host.power.status()` itself.
 
 **The three questions a mobile game asks.** Frame rate: capped at 60 by default on mobile (above); `Config.hz` is only the tick
 rate. Screen awake: yes, for the whole app lifetime (SDL disables the screensaver, which is `FLAG_KEEP_SCREEN_ON` on Android);
-there is nothing to request. Audio in the background: the host leaves it running (`ANDROID_BLOCK_ON_PAUSE=0`) and `engine.audio` has
-no event hook, so a game pauses its own mixer in `.background` and resumes it in `.foreground`; a default for this is
-planned with the lifecycle defaults (GKIT-80.2).
+there is nothing to request. Audio in the background: the host leaves it running (`ANDROID_BLOCK_ON_PAUSE=0`), and `engine.audio`
+pauses the mixer in `.background` and resumes it in `.foreground` (a game that pauses it itself keeps control; a `host.app.Callbacks`
+game does both itself). Saving in the background: `engine.saves` writes the game's declared `Save` (docs/engine.md "Saves").
 
 **Agent control.** `gk-ctl get power` answers
 `{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1}`
