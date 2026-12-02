@@ -48,6 +48,12 @@
 - `host.addAppDistribution` (refuses a debuggable or live-control APK on both routes unless `allow_dev_profile`): App Distribution with the Crashlytics mapping and symbols first (`host/scripts/firebase-distribute.py`,
   credentials only from the environment, mapping id check, `GABKIT_FIREBASE_DRY_RUN`). The Crashlytics upload step now sends the
   mapping before the symbols.
+- **Build break for one pattern:** a game that builds an Android app with `addAndroidApp` (or `addAndroidApk`) at `optimize = .debug`
+  and imports the host from its own `b.dependency("gabkit_host", .{ .target, .optimize = .debug })` inside `create_game` now panics at
+  configure time ("the game module imports ..., a host that is not this profile's host dependency"). A release-profile Debug app passes
+  `agent-control = false` and `capture = false` to its host (release safety by construction), so that dependency is a second host
+  instance. Fix: import `modules.gk_host` (the `create_game` argument) and nothing else. `requireSingleHost` now catches any import of a
+  second host (by root file), not only the name `gk_host`.
 - The SDL Vulkan patch's registry of patched modules grows on the build graph's arena (it was a fixed array of 8 that panicked): a consumer with many Android host variants configures.
 
 ## 0.1.0 (2026-12-02)

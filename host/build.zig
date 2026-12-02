@@ -1669,8 +1669,11 @@ pub const Game = struct {
     }
 };
 
-/// Panics when a module reachable from `root` imports a `gk_host` other than `host`: two host modules in one binary would split
-/// every global of the host (the same check the scene editor makes for the text API).
+/// Panics when a module reachable from `root` imports a host module other than `host`, under any import name: two host modules in
+/// one binary would split every global of the host (the same check the scene editor makes for the text API). A module is a host
+/// module when its root source file is the host's `root.zig`, which also catches a second instance of the host dependency whose
+/// options differ from this app's (a release app on a Debug build passes `agent-control = false`, so a game's own
+/// `b.dependency("gabkit_host", .{ .optimize = .debug })` is a different instance).
 fn requireSingleHost(b: *std.Build, root: *std.Build.Module, host: *std.Build.Module) void {
     var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
     var stack: std.ArrayList(*std.Build.Module) = .empty;
@@ -1679,11 +1682,18 @@ fn requireSingleHost(b: *std.Build, root: *std.Build.Module, host: *std.Build.Mo
         if (module == host) continue;
         if ((seen.getOrPut(b.allocator, module) catch @panic("out of memory")).found_existing) continue;
         for (module.import_table.keys(), module.import_table.values()) |name, dependency| {
-            if (std.mem.eql(u8, name, "gk_host") and dependency != host)
-                @panic("addGame/addAndroidApp: a module of the game imports a gk_host that is not this profile's host dependency; create_game must take gk_host from its modules argument, never from another dependency");
+            if (dependency != host and (std.mem.eql(u8, name, "gk_host") or sameRootFile(dependency, host)))
+                std.debug.panic("addGame/addAndroidApp: the game module imports \"{s}\", a host that is not this profile's host dependency (a different dependency instance of gabkit_host, or one with other options): create_game must take the host from its modules argument (modules.gk_host) and import no other, because two hosts in one binary split every global of the host", .{name});
             stack.append(b.allocator, dependency) catch @panic("out of memory");
         }
     }
+}
+
+/// Whether two modules have the same root source file (a package's file, whichever dependency instance made the module).
+fn sameRootFile(a: *std.Build.Module, b: *std.Build.Module) bool {
+    const fa = moduleRootFile(a) orelse return false;
+    const fb = moduleRootFile(b) orelse return false;
+    return std.mem.eql(u8, fa, fb);
 }
 
 /// The absolute path of the directory holding `owner`'s build.zig (falls back to the path as given).
@@ -1695,6 +1705,11 @@ fn buildRootPath(owner: *std.Build) []const u8 {
 
 /// The directory of a module's root source file, absolute; null for a generated or unresolvable root.
 fn moduleRootDir(module: *std.Build.Module) ?[]const u8 {
+    return std.fs.path.dirname(moduleRootFile(module) orelse return null);
+}
+
+/// A module's root source file, absolute; null for a generated or unresolvable root.
+fn moduleRootFile(module: *std.Build.Module) ?[]const u8 {
     const lazy = module.root_source_file orelse return null;
     const owner: *std.Build, const sub_path: []const u8 = switch (lazy) {
         .src_path => |p| .{ p.owner, p.sub_path },
@@ -1702,8 +1717,7 @@ fn moduleRootDir(module: *std.Build.Module) ?[]const u8 {
         else => return null,
     };
     const arena = owner.graph.arena;
-    const file = std.fs.path.join(arena, &.{ buildRootPath(owner), sub_path }) catch @panic("out of memory");
-    return std.fs.path.dirname(file);
+    return std.fs.path.join(arena, &.{ buildRootPath(owner), sub_path }) catch @panic("out of memory");
 }
 
 /// Directories never watched: caches, installs, fetched packages (immutable by hash) and the watcher's own state.

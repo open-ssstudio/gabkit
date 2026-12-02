@@ -307,7 +307,7 @@ pub fn build(b: *std.Build) void {
     // (scripts/android-gradle-check.py profiles).
     const release_debug_app = host.addAndroidApp(b, dep, .{
         .optimize = .debug,
-        .create_game = firebaseGame,
+        .create_game = apkGame,
         .assets = b.path("assets"),
         .symbols_dir = "release-debug-symbols",
         .identity = .{
@@ -397,7 +397,6 @@ fn apkGame(
     const example = mobileGame(b, dep, target, optimize);
     example.addImport("gk_host", modules.gk_host);
     example.omit_frame_pointer = false;
-    const abi_dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
     return b.createModule(.{
         .root_source_file = b.addWriteFiles().add("apk_game.zig",
             \\const example = @import("example");
@@ -411,7 +410,8 @@ fn apkGame(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "example", .module = example },
-            .{ .name = "host_from_dependency", .module = abi_dep.module("gk_host") },
+            // The app's own host: a second dependency instance (other options, as on a Debug release app) is refused at configure time.
+            .{ .name = "host_from_dependency", .module = modules.gk_host },
         },
     });
 }

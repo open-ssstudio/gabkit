@@ -3770,9 +3770,12 @@ An Android app has the two build profiles of [dev-loop.md](dev-loop.md) too, dec
 command flag): `profile = .release` (the default; the app as before profiles existed) and `profile = .dev`. Both take
 `.host`, the host package's options (the `GameOptions.host` type, `host.HostOptions`; `null` leaves an option to the package
 and an app that sets none gets the host dependency it got before). History options never apply: Android compiles the rewind
-history out. A game that sets `.host` or `profile = .dev` takes its host from `modules.gk_host` in `create_game` (never from its
-own `b.dependency` there, which would be a second host instance); `requireSingleHost` panics at configure time when a module of
-the game imports another `gk_host`.
+history out. A game that sets `.host` or `profile = .dev`, or builds a release app with `optimize = .debug` (it passes
+`agent-control = false` and `capture = false` so Debug's defaults never reach a release app), takes its host from
+`modules.gk_host` in `create_game`, never from its own `b.dependency("gabkit_host", ...)` there: that is a second host instance
+with other options, and two hosts in one binary split every global of the host. `requireSingleHost` panics at configure time,
+naming the import, when a module of the game imports any host module (by root file, whatever the import name) that is not
+`modules.gk_host`.
 
 ```zig
 const dev = host.addAndroidApp(b, dep, .{
@@ -3819,8 +3822,9 @@ an id outside `dev.gabkit.*`, which `App.gk_ctl` passes for the game's own id). 
 PACKAGE ls -t`, reads the newest discovery file whose pid `adb shell pidof PACKAGE` reports, runs `adb forward tcp:0 tcp:<port>`
 (127.0.0.1 only, never `-a`), uses the forwarded port and token like `--port` and `--token`, and runs `adb forward --remove`
 when the command ends. A gk-ctl killed by SIGINT or SIGKILL cannot remove its forward, so it stays (it is loopback-only) until
-the next `gk-ctl --adb` to the same app port, which first removes every forward to that port that `adb forward --list` shows
-(do not run two `--adb` sessions against one app at once). `wait-ready` polls the same way, bounded by elapsed time. `--adb-own`
+the next `gk-ctl --adb` to the same app port, which first removes the forwards to that port that `adb forward --list` shows for
+the target device (`$ANDROID_SERIAL`, else `adb get-serialno`; other devices' forwards are left alone, and none is removed when
+the serial is unknown). Do not run two `--adb` sessions against one app at once. `wait-ready` polls the same way, bounded by elapsed time. `--adb-own`
 without `--adb` is a usage error. The package must be a Java package name and each file name `[A-Za-z0-9._-]+\.zon`:
 adb joins its arguments into one command line for the device shell, so nothing else reaches it, and gk-ctl builds every adb
 argument list from fixed words, the validated package and file name and numbers. `--adb` cannot be combined with `--dir`, `--port` or

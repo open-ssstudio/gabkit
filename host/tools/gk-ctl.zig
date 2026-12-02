@@ -51,6 +51,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const argv = try init.minimal.args.toSlice(arena);
+    android_serial = init.environ_map.get("ANDROID_SERIAL");
     const code = run(arena, io, argv[1..]) catch |failure| switch (failure) {
         error.Usage => blk: {
             std.debug.print("{s}", .{usage});
@@ -1166,14 +1167,19 @@ fn parseForwardPort(text: []const u8) ?u16 {
     return if (port == 0) null else port;
 }
 
-/// Local ports of the forwards `adb forward --list` shows to `tcp:<remote_port>`: lines of `<serial> tcp:<local> tcp:<remote>`.
-fn parseStaleForwards(arena: std.mem.Allocator, list: []const u8, remote_port: u16) ![]const u16 {
+/// `$ANDROID_SERIAL`, which adb itself honours; null when unset.
+var android_serial: ?[]const u8 = null;
+
+/// Local ports of the forwards `adb forward --list` shows from device `serial` to `tcp:<remote_port>`: lines of
+/// `<serial> tcp:<local> tcp:<remote>`. Other devices' forwards and a different port's are left alone.
+fn parseStaleForwards(arena: std.mem.Allocator, list: []const u8, serial: []const u8, remote_port: u16) ![]const u16 {
     var found: std.ArrayList(u16) = .empty;
     const want = try std.fmt.allocPrint(arena, "tcp:{d}", .{remote_port});
     var lines = std.mem.tokenizeAny(u8, list, "\r\n");
     while (lines.next()) |line| {
         var fields = std.mem.tokenizeAny(u8, line, " \t");
-        _ = fields.next() orelse continue;
+        const line_serial = fields.next() orelse continue;
+        if (!std.mem.eql(u8, line_serial, serial)) continue;
         const local = fields.next() orelse continue;
         const remote = fields.next() orelse continue;
         if (fields.next() != null or !std.mem.eql(u8, remote, want) or !std.mem.startsWith(u8, local, "tcp:")) continue;
@@ -1235,14 +1241,25 @@ fn adbConnect(arena: std.mem.Allocator, io: Io, package: []const u8, game: ?[]co
         if (game) |g| if (!std.mem.eql(u8, g, info.name) and !std.mem.startsWith(u8, file, g)) continue;
         if (std.mem.indexOfScalar(u32, pids, info.pid) == null) continue;
         // A gk-ctl killed by SIGINT leaves its forward behind: drop every one to this port before making a new one.
-        if (try adbOutput(arena, io, &.{ "adb", "forward", "--list" })) |list| {
-            for (try parseStaleForwards(arena, list, info.port)) |stale| adbRemoveForward(arena, io, stale);
+        if (try adbDeviceSerial(arena, io)) |serial| {
+            if (try adbOutput(arena, io, &.{ "adb", "forward", "--list" })) |list| {
+                for (try parseStaleForwards(arena, list, serial, info.port)) |stale| adbRemoveForward(arena, io, stale);
+            }
         }
         const printed = try adbOutput(arena, io, try adbForwardArgv(arena, info.port)) orelse continue;
         const local = parseForwardPort(printed) orelse continue;
         return .{ .local_port = local, .token = info.token };
     }
     return null;
+}
+
+/// The serial `adb forward --list` shows for the target device: `$ANDROID_SERIAL`, else `adb get-serialno`. Null when neither is
+/// known ("unknown" with no or several devices), in which case no forward is removed.
+fn adbDeviceSerial(arena: std.mem.Allocator, io: Io) !?[]const u8 {
+    if (android_serial) |serial| if (serial.len != 0) return serial;
+    const printed = try adbOutput(arena, io, &.{ "adb", "get-serialno" }) orelse return null;
+    const serial = std.mem.trim(u8, printed, " \t\r\n");
+    return if (serial.len == 0 or std.mem.eql(u8, serial, "unknown")) null else serial;
 }
 
 fn adbRemoveForward(arena: std.mem.Allocator, io: Io, local_port: u16) void {
@@ -1273,14 +1290,16 @@ test "adb package names: Java packages under dev.gabkit, or the game's own with 
     try std.testing.expect(!adbAllowed("dev.gabkit", false));
 }
 
-test "stale adb forwards to the game's port are found by their local port" {
+test "stale adb forwards of the target device to the game's port are found by their local port" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const list = "R5CT tcp:41000 tcp:4021\nR5CT tcp:41001 tcp:4022\nR5CT tcp:41002 tcp:40210\nR5CT localabstract:x tcp:4021\nR5CT tcp:0 tcp:4021\nR5CT tcp:41003 tcp:4021\n\ngarbage\n";
-    const stale = try parseStaleForwards(arena, list, 4021);
-    try std.testing.expectEqualSlices(u16, &.{ 41000, 41003 }, stale);
-    try std.testing.expectEqual(@as(usize, 0), (try parseStaleForwards(arena, "", 4021)).len);
+    const list = "R5CT tcp:41000 tcp:4021\nR5CT tcp:41001 tcp:4022\nR5CT tcp:41002 tcp:40210\nR5CT localabstract:x tcp:4021\n" ++
+        "R5CT tcp:0 tcp:4021\nR5CT tcp:41003 tcp:4021\nOTHER tcp:41004 tcp:4021\nR5CT2 tcp:41005 tcp:4021\n\ngarbage\n";
+    try std.testing.expectEqualSlices(u16, &.{ 41000, 41003 }, try parseStaleForwards(arena, list, "R5CT", 4021));
+    try std.testing.expectEqualSlices(u16, &.{41004}, try parseStaleForwards(arena, list, "OTHER", 4021));
+    try std.testing.expectEqual(@as(usize, 0), (try parseStaleForwards(arena, list, "NOPE", 4021)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parseStaleForwards(arena, "", "R5CT", 4021)).len);
 }
 
 test "adb discovery file names are plain .zon names" {
