@@ -902,6 +902,6 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void {
 ```
 
 Draw from `world.pad.visual(&layout)` (pixels). To keep the system back gesture off the pad on Android, pass
-`pad.controlRegions(&layout, &buf)` to `host.gestures.setExclusion` after each `.resized` (GKIT-77, not yet available). Proof: `zig build test` for the
+`pad.controlRegions(&layout, &buf)` to `host.gestures.setExclusion` after each `.resized` (it takes the slice as it is; only 200 dp per side edge, from the bottom, is honoured, see `host.gestures.applied()`). Proof: `zig build test` for the
 rules (feed `Finger` values to `pad.feed` in a headless test) and a script with `finger_down`, `finger_move` and
 `finger_up` steps plus `expect world` on the hero.

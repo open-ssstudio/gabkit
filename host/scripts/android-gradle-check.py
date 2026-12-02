@@ -320,11 +320,13 @@ def check_profiles():
         with zipfile.ZipFile(out / name) as z:
             dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
         assert b"gk_listen" in dex, name + " has no getArguments override that reads gk_listen"
+        assert b"gkSetGestureExclusion" in dex and b"gkGestureInsets" in dex, name + " has no system UI code"
         library = (out / symbols / "arm64-v8a" / "libmain.so").read_bytes()
         assert b"gk_net_listen" in library, name + " has no live control (gk_net_listen)"
     with zipfile.ZipFile(out / "dev.gabkit.consumer.apk") as z:
         dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
     assert b"gk_listen" not in dex, "the release activity reads launch arguments"
+    assert b"gkSetGestureExclusion" in dex and b"gkGestureInsets" in dex, "the release activity has no system UI code"
     for abi in ("arm64-v8a", "x86_64"):
         library = (out / "symbols" / abi / "libmain.so").read_bytes()
         assert b"gk_net_listen" not in library, "release %s libmain.so has live control" % abi

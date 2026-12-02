@@ -114,11 +114,13 @@ pad until then. The pad draws nothing.
   `max_runtime_exclusions` = 8, for UI the game drew over the pad, such as a pause button) make a down ignored. A new
   drawable size clears the runtime ones (the same rule as the gesture exclusion): set them again on `.resized`.
 - `controlRegions(&layout, out) error{TooManyRects}![]Rect` lists the stick zones and the button areas
-  (`radius + slop`) in drawable pixels, for the system gesture exclusion. `host.gestures` is GKIT-77 and not yet available; once it lands, pass them to
-  `host.gestures.setExclusion` after `.resized` so the back gesture does not eat a stick at the screen edge. `Rect` has
-  the same fields as `gestures.Rect`. Android caps the exclusion at 200 dp per vertical edge, so a stick zone taller than
-  that on the left or right edge is only partly excluded: keep the part that needs it, the lower 200 dp, where the thumb
-  rests.
+  (`radius + slop`) in drawable pixels, for the system gesture exclusion. Pass the slice as it is to `host.gestures.setExclusion` after every `.resized` (`setExclusion` takes
+  any slice of structs with `x`, `y`, `w`, `h`, so `touch.layout.Rect` needs no conversion) so the back gesture does not eat
+  a stick at the screen edge; the host clears the exclusion when the drawable size changes. Only the left and right edge
+  strips (`host.gestures.insets()`) can be excluded, and Android keeps at most 200 dp per edge, counted from the bottom
+  (`host.gestures.applied()` shows what is kept): a stick zone taller than that is only partly excluded, so keep the part
+  that needs it, the lower 200 dp, where the thumb rests. Never more than 8 regions (`TooManyRects`). See
+  [host.md](host.md#system-bars-cutout-and-gesture-exclusion).
 
 ## Limits
 

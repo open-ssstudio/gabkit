@@ -181,7 +181,7 @@ pub fn main(init: std.process.Init) !void {
     try h.expect(&.{ "tree", "Button" }, 0, &.{"\"path\":\"Button\""});
     try h.expect(&.{ "query", "Counter" }, 0, &.{ "\"text\":\"0\"", "\"visible\":true", "\"rect\":{\"x\":" });
     try h.expect(&.{ "query", "Nope" }, 2, &.{"node \\\"Nope\\\" does not exist"});
-    try h.expect(&.{"commands"}, 0, &.{ "\"commands\":[\"safe_area\",\"device\",\"gk.freeze\",\"reset\",\"beep\"]", "\"queries\":[\"power\",\"haptics\",\"metrics\",\"counter\"]" });
+    try h.expect(&.{"commands"}, 0, &.{ "\"commands\":[\"safe_area\",\"device\",\"gk.freeze\",\"reset\",\"beep\"]", "\"queries\":[\"power\",\"haptics\",\"gestures\",\"metrics\",\"counter\"]" });
 
     // Driving: three taps through the real input path, then the game's own view of it.
     for (0..3) |_| try h.expect(&.{ "tap", "Button" }, 0, &.{"\"ok\":true"});
@@ -303,6 +303,7 @@ pub fn main(init: std.process.Init) !void {
     try h.expect(&.{ "call", "device", "nokia" }, 2, &.{"UnknownDevice"});
     try h.expect(&.{ "call", "device", "iphone_x" }, 0, &.{"\"ok\":true"});
     try h.expect(&.{ "get", "metrics" }, 0, &.{ "\"window\":[375,812]", "\"safe_source\":\"device\"", "\"device\":\"iphone_x\"", "\"gesture\":[0,0,0,34]" });
+    try h.expect(&.{ "get", "gestures" }, 0, &.{ "\"insets\":[0,0,0,", "\"requested\":[]", "\"max_dp\":200" });
     try h.expect(&.{ "call", "safe_area", "0,10,0,5" }, 0, &.{"\"ok\":true"});
     try h.expect(&.{ "get", "metrics" }, 0, &.{ "\"safe_source\":\"safe_area\"", "\"device\":\"iphone_x\"" });
 

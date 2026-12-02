@@ -285,9 +285,16 @@ pub const Identity = struct {
     version_name: []const u8,
     min_sdk: u32 = 29,
     target_sdk: u32 = 35,
-    orientation: enum { portrait, landscape, sensorPortrait, sensorLandscape, unspecified } = .portrait,
+    /// The manifest's `screenOrientation`, and on Android the host's `SDL_HINT_ORIENTATIONS` (a game that sets the hint itself
+    /// wins): SDL asks for an orientation again from its resizable window and would override the manifest otherwise.
+    orientation: Orientation = .portrait,
     icons: []const Icon,
     permissions: []const []const u8 = &.{},
+    /// `.immersive` (default): the system bars are hidden until a swipe, the game draws behind the display cutout and the
+    /// safe area is what a bar, the cutout or a mandatory gesture takes; the back-gesture strips come from `host.gestures`.
+    /// `.visible` keeps the activity that predates it (bars shown, no cutout drawing) and generates none of that code.
+    /// Docs: host.md "System bars, cutout and gesture exclusion".
+    system_bars: SystemBars = .immersive,
     /// Adds `android.permission.VIBRATE` so `host.haptics` can vibrate; without it haptics do nothing and log once.
     vibrate: bool = false,
     /// Null picks `singleInstance` on the Gradle-free path and `singleTask` on the Gradle path: SDK activities
@@ -303,6 +310,10 @@ pub const Identity = struct {
         },
     } = .debug,
 };
+
+pub const Orientation = enum { portrait, landscape, sensorPortrait, sensorLandscape, unspecified };
+
+pub const SystemBars = enum { immersive, visible };
 
 pub const LaunchMode = enum { standard, singleTop, singleTask, singleInstance };
 
@@ -433,6 +444,52 @@ pub const sdl_java_classes = [_][]const u8{
     "SDLAudioManager", "SDLControllerManager",        "SDLDummyEdit",     "SDLInputConnection", "SDLSensorManager", "SDLSurface",
 };
 
+/// Stack of SDL's game thread (`SDLThread`, which runs `main`). SDL creates it with `new Thread(new SDLMain(), "SDLThread")`
+/// in a static method with no hook, and ART's default is about 1 MB: a game with a 1.26 MB frame overflowed it on a device
+/// while desktop's 8 MB main thread hid the class. `patchSdlActivity` raises it; the value is a hint ART honours.
+pub const game_thread_stack_bytes: u64 = 8 << 20;
+
+/// SHA-256 of the SDL 3.4.20 Java files this code was reviewed against. A different file stops the build until the patch
+/// (`SDLActivity`) or `GkSurface`, the generated copy of SDL's inset handling (`SDLSurface`), is re-derived.
+const sdl_activity_sha256 = "b2e27cad28956bd35a401e4a12c2fbb0041aeafe3cd2f1bd177141c97dd80b98";
+const sdl_surface_sha256 = "94762faf8067f9ff64b96c8be13c04c1d6daa5561b59f753e9ad0c0aa30e23c8";
+
+const thread_start_old = "mSDLThread = new Thread(new SDLMain(), \"SDLThread\");";
+
+/// `SDLActivity.java` with the game thread's stack raised. The pinned text must occur exactly once.
+pub fn patchSdlActivity(a: std.mem.Allocator, source: []const u8) error{ SourceChanged, OutOfMemory }![]const u8 {
+    if (std.mem.count(u8, source, thread_start_old) != 1) return error.SourceChanged;
+    const new = try std.fmt.allocPrint(a, "mSDLThread = new Thread(null, new SDLMain(), \"SDLThread\", {d}L);", .{game_thread_stack_bytes});
+    defer a.free(new);
+    return std.mem.replaceOwned(u8, a, source, thread_start_old, new);
+}
+
+fn sha256Hex(bytes: []const u8) [64]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// One SDL Java class for javac or Gradle: the pinned file, except `SDLActivity`, which carries the stack patch. Reads the
+/// pinned sources at configure time and panics when one is not the reviewed file (docs/host.md "Android game thread").
+pub fn sdlJava(b: *Build, sdl: *Build.Dependency, name: []const u8) Path {
+    const relative = b.fmt("android-project/app/src/main/java/org/libsdl/app/{s}.java", .{name});
+    const pinned = if (std.mem.eql(u8, name, "SDLActivity")) sdl_activity_sha256 else if (std.mem.eql(u8, name, "SDLSurface")) sdl_surface_sha256 else return sdl.path(relative);
+    b.dependOnFileMetadata(sdl.path(relative));
+    const io = b.graph.io;
+    const dir = sdl.builder.root.openDir(io, ".", .{}) catch @panic("Cannot open the pinned SDL directory");
+    defer dir.close(io);
+    const original = dir.readFileAlloc(io, relative, b.allocator, .limited(1 << 20)) catch @panic("Cannot read a pinned SDL Java file");
+    if (!std.mem.eql(u8, &sha256Hex(original), pinned))
+        std.debug.panic("SDL's {s}.java is not the reviewed 3.4.20 file: re-derive the SDLActivity thread patch and GkSurface (android_apk.zig), then update the SHA-256", .{name});
+    if (!std.mem.eql(u8, name, "SDLActivity")) return sdl.path(relative);
+    const patched = patchSdlActivity(b.allocator, original) catch |failure| switch (failure) {
+        error.SourceChanged => @panic("SDLActivity.java no longer has the exact `new Thread(new SDLMain(), \"SDLThread\")` text the stack patch replaces"),
+        error.OutOfMemory => @panic("out of memory"),
+    };
+    return b.addWriteFiles().add("SDLActivity.java", patched);
+}
+
 pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: Sdk, options: Options, libs: [2]Path, ndk: Android) Path {
     const id = options.identity;
     const activity = activitySource(b, id, options.profile, options.dev_listen_port);
@@ -446,7 +503,7 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
     const classes = javac.addOutputDirectoryArg("classes");
     javac.addFileArg(activity);
     for (sdl_java_classes) |name| {
-        javac.addFileArg(sdl.path(b.fmt("android-project/app/src/main/java/org/libsdl/app/{s}.java", .{name})));
+        javac.addFileArg(sdlJava(b, sdl, name));
     }
 
     const jar = command(b, sdk.jar);
@@ -572,9 +629,16 @@ pub fn stripLibs(b: *Build, ndk: Android, options: Options, libs: [2]Path) Strip
 }
 
 /// The release activity has no `getArguments` override: no argument of the launch reaches the game. The dev one starts live
-/// control (`dev_method`) and nothing else differs.
+/// control (`dev_method`) and nothing else differs. `Identity.system_bars == .visible`
+/// generates exactly the activity that predates immersive mode: every insertion is empty, and each ends a line and
+/// starts with a newline, so an empty one leaves the bytes untouched.
 pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u16) Path {
-    const dev_method = if (profile == .dev) b.fmt(
+    return b.addWriteFiles().add("MainActivity.java", activityText(b.allocator, id, profile, listen_port));
+}
+
+fn activityText(a: std.mem.Allocator, id: Identity, profile: Profile, listen_port: u16) []const u8 {
+    const immersive: Immersive = if (id.system_bars == .immersive) .on else .off;
+    const dev_method = if (profile == .dev) print(a,
         \\
         \\
         \\    private static final int GK_LISTEN_PORT = {d};
@@ -591,7 +655,7 @@ pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u1
         \\        return new String[] {{ "--gk-listen=" + port, "--gk-out", getFilesDir().getAbsolutePath() }};
         \\    }}
     , .{listen_port}) else "";
-    return b.addWriteFiles().add("MainActivity.java", b.fmt(
+    return print(a,
         \\package {s};
         \\
         \\import android.content.Intent;
@@ -601,14 +665,14 @@ pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u1
         \\import android.os.Looper;
         \\import android.util.Log;
         \\import android.view.WindowInsets;
-        \\import android.view.WindowManager;
+        \\import android.view.WindowManager;{s}
         \\
         \\public final class MainActivity extends org.libsdl.app.SDLActivity {{
         \\    private final Handler shareHandler = new Handler(Looper.getMainLooper());
         \\    private boolean resumed;
         \\
         \\    /** On-screen keyboard height in pixels from the window bottom. Native code polls it (host/src/keyboard.zig). */
-        \\    public static volatile int gkKeyboardBottom;
+        \\    public static volatile int gkKeyboardBottom;{s}
         \\
         \\    @Override
         \\    protected String[] getLibraries() {{
@@ -616,7 +680,7 @@ pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u1
         \\    }}{s}
         \\
         \\    @Override
-        \\    protected void onCreate(Bundle savedInstanceState) {{
+        \\    protected void onCreate(Bundle savedInstanceState) {{{s}
         \\        super.onCreate(savedInstanceState);
         \\        if (mLayout == null) return; // SDL could not load; it shows its own error
         \\        // Android 10 has no typed insets: the system pans the window there and the inset stays 0.
@@ -628,7 +692,7 @@ pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u1
         \\                    ? insets.getInsets(WindowInsets.Type.ime()).bottom : 0;
         \\                return view.onApplyWindowInsets(insets);
         \\            }});
-        \\        }}
+        \\        }}{s}
         \\    }}
         \\
         \\    @Override
@@ -660,9 +724,182 @@ pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u1
         \\                Log.w("GabKit", "Could not open the share sheet", failure);
         \\            }}
         \\        }});
-        \\    }}
+        \\    }}{s}
         \\}}
-    , .{ id.application_id, dev_method }));
+    , .{
+        id.application_id,
+        immersive.imports,
+        immersive.fields,
+        dev_method,
+        immersive.on_create_head,
+        immersive.on_create_tail,
+        immersive.methods,
+    });
+}
+
+/// The generated activity's system UI code (docs/host.md "System bars, cutout and gesture exclusion"). SDL queues its own
+/// window style (bars visible, `FLAG_FORCE_NOT_FULLSCREEN`) from `onCreate`, so the bars are hidden again from a post that
+/// lands after it and on every focus gain (share sheet, app switch, a swiped-in bar). `GkSurface` replaces SDL's inset
+/// handling: SDL's `SDLSurface.onApplyWindowInsets` keeps the back-gesture strips in the safe area and reports nothing on
+/// Android 10. Re-check it against `SDLSurface.java` on each SDL upgrade.
+const Immersive = struct {
+    imports: []const u8,
+    fields: []const u8,
+    on_create_head: []const u8,
+    on_create_tail: []const u8,
+    methods: []const u8,
+
+    const off: Immersive = .{ .imports = "", .fields = "", .on_create_head = "", .on_create_tail = "", .methods = "" };
+
+    const on: Immersive = .{
+        .imports =
+        \\
+        \\import android.content.Context;
+        \\import android.graphics.Insets;
+        \\import android.graphics.Rect;
+        \\import android.view.DisplayCutout;
+        \\import android.view.View;
+        \\import android.view.Window;
+        \\import android.view.WindowInsetsController;
+        \\import java.util.ArrayList;
+        ,
+        .fields =
+        \\
+        \\
+        \\    /** System gesture insets (left, top, right, bottom) in pixels, replaced whole by the surface. Native code polls it (host/src/gestures.zig). */
+        \\    public static volatile int[] gkGestureInsets = new int[4];
+        ,
+        .on_create_head =
+        \\
+        \\        // Draw into the display cutout on the short edges; Android 10 has the mode but not SDL's setting of it.
+        \\        if (Build.VERSION.SDK_INT >= 28) {
+        \\            WindowManager.LayoutParams attributes = getWindow().getAttributes();
+        \\            attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        \\            getWindow().setAttributes(attributes);
+        \\        }
+        ,
+        .on_create_tail =
+        \\
+        \\        gkRefreshSystemUi();
+        ,
+        .methods =
+        \\
+        \\
+        \\    @Override
+        \\    public void onWindowFocusChanged(boolean hasFocus) {
+        \\        super.onWindowFocusChanged(hasFocus);
+        \\        if (hasFocus && mLayout != null) gkRefreshSystemUi();
+        \\    }
+        \\
+        \\    @Override
+        \\    protected org.libsdl.app.SDLSurface createSDLSurface(Context context) {
+        \\        return new GkSurface(context);
+        \\    }
+        \\
+        \\    private void gkRefreshSystemUi() {
+        \\        gkApplySystemUi();
+        \\        shareHandler.post(this::gkApplySystemUi); // after the window style SDL queued from onCreate
+        \\    }
+        \\
+        \\    private void gkApplySystemUi() {
+        \\        Window window = getWindow();
+        \\        if (Build.VERSION.SDK_INT >= 30) {
+        \\            window.setDecorFitsSystemWindows(false);
+        \\            WindowInsetsController controller = window.getInsetsController();
+        \\            if (controller != null) {
+        \\                controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        \\                controller.hide(WindowInsets.Type.systemBars());
+        \\            }
+        \\        } else {
+        \\            window.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        \\                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        \\                | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+        \\                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        \\            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        \\        }
+        \\        // SDL's window style sets this flag, which keeps the bars on every API level.
+        \\        window.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
+        \\        // SDL zeroes the insets it reports when it applies its window style; ask for them again.
+        \\        if (mSurface != null) mSurface.requestApplyInsets();
+        \\    }
+        \\
+        \\    /** Sets the surface's system gesture exclusion rects from x, y, width, height quadruples in surface pixels
+        \\     *  (an empty array clears them). Queued to the UI thread, like gkShareText. */
+        \\    public boolean gkSetGestureExclusion(int[] xywh) {
+        \\        final int[] quads = xywh.clone();
+        \\        return shareHandler.post(() -> {
+        \\            if (mSurface == null || Build.VERSION.SDK_INT < 29) return;
+        \\            ArrayList<Rect> rects = new ArrayList<>();
+        \\            for (int i = 0; i + 3 < quads.length; i += 4) {
+        \\                rects.add(new Rect(quads[i], quads[i + 1], quads[i] + quads[i + 2], quads[i + 1] + quads[i + 3]));
+        \\            }
+        \\            mSurface.setSystemGestureExclusionRects(rects);
+        \\            Log.i("GabKit", "Gesture exclusion: " + rects.size() + " rects on a " + mSurface.getWidth() + "x" + mSurface.getHeight() + " surface");
+        \\        });
+        \\    }
+        \\
+        \\    /** The safe area is the system bars, the display cutout, the mandatory gestures and the tappable element; the
+        \\     *  back-gesture strips are published apart in gkGestureInsets. */
+        \\    private static final class GkSurface extends org.libsdl.app.SDLSurface {
+        \\        GkSurface(Context context) {
+        \\            super(context);
+        \\        }
+        \\
+        \\        @Override
+        \\        public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+        \\            int left;
+        \\            int top;
+        \\            int right;
+        \\            int bottom;
+        \\            if (Build.VERSION.SDK_INT >= 30) {
+        \\                Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+        \\                    | WindowInsets.Type.mandatorySystemGestures() | WindowInsets.Type.tappableElement());
+        \\                Insets gestures = insets.getInsets(WindowInsets.Type.systemGestures());
+        \\                gkGestureInsets = new int[] { gestures.left, gestures.top, gestures.right, gestures.bottom };
+        \\                left = safe.left;
+        \\                top = safe.top;
+        \\                right = safe.right;
+        \\                bottom = safe.bottom;
+        \\                if (insets.isVisible(WindowInsets.Type.ime())) {
+        \\                    if (!mKeyboardVisible) {
+        \\                        mKeyboardVisible = true;
+        \\                        org.libsdl.app.SDLActivity.onNativeScreenKeyboardShown();
+        \\                    }
+        \\                } else if (mKeyboardVisible) {
+        \\                    mKeyboardVisible = false;
+        \\                    org.libsdl.app.SDLActivity.onNativeScreenKeyboardHidden();
+        \\                }
+        \\            } else {
+        \\                // Android 10 has the same insets as getters. Its system window insets are not read: with the stable
+        \\                // layout flags they include the hidden navigation bar (about 48 dp at the side in landscape with three
+        \\                // buttons) and, at the bottom, the keyboard the system pans the window for. The bars are hidden, so the
+        \\                // safe area is the cutout, the mandatory gestures and the tappable element, as on Android 11.
+        \\                Insets mandatory = insets.getMandatorySystemGestureInsets();
+        \\                Insets tappable = insets.getTappableElementInsets();
+        \\                Insets gestures = insets.getSystemGestureInsets();
+        \\                gkGestureInsets = new int[] { gestures.left, gestures.top, gestures.right, gestures.bottom };
+        \\                left = Math.max(mandatory.left, tappable.left);
+        \\                top = Math.max(mandatory.top, tappable.top);
+        \\                right = Math.max(mandatory.right, tappable.right);
+        \\                bottom = Math.max(mandatory.bottom, tappable.bottom);
+        \\                DisplayCutout cutout = insets.getDisplayCutout();
+        \\                if (cutout != null) {
+        \\                    left = Math.max(left, cutout.getSafeInsetLeft());
+        \\                    top = Math.max(top, cutout.getSafeInsetTop());
+        \\                    right = Math.max(right, cutout.getSafeInsetRight());
+        \\                    bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+        \\                }
+        \\            }
+        \\            org.libsdl.app.SDLActivity.onNativeInsetsChanged(left, right, top, bottom);
+        \\            return insets;
+        \\        }
+        \\    }
+        ,
+    };
+};
+
+fn print(a: std.mem.Allocator, comptime format: []const u8, args: anytype) []const u8 {
+    return std.fmt.allocPrint(a, format, args) catch @panic("out of memory");
 }
 
 /// Validates and stages the asset tree under a path keyed by its contents; the result holds `assets/`.
@@ -818,4 +1055,86 @@ fn escapeAlloc(arena: std.mem.Allocator, raw: []const u8, resource: bool) error{
         try escaped.appendSlice(arena, replacement);
     }
     return escaped.items;
+}
+
+const test_identity: Identity = .{ .application_id = "dev.example.game", .label = "Game", .version_code = 1, .version_name = "1", .icons = &.{} };
+
+fn activityFor(a: std.mem.Allocator, bars: SystemBars, profile: Profile) []const u8 {
+    var id = test_identity;
+    id.system_bars = bars;
+    return activityText(a, id, profile, if (profile == .dev) 7777 else 0);
+}
+
+fn contains(haystack: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, haystack, needle) != null;
+}
+
+test "system_bars visible generates the activity that predates immersive mode" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = activityFor(arena.allocator(), .visible, .release);
+    for ([_][]const u8{ "gkApplySystemUi", "GkSurface", "gkGestureInsets", "gkSetGestureExclusion", "SHORT_EDGES", "createSDLSurface", "onWindowFocusChanged", "import android.view.View" }) |code| {
+        try std.testing.expect(!contains(text, code));
+    }
+    try std.testing.expect(contains(text, "gkShareText"));
+    try std.testing.expect(contains(text, "gkKeyboardBottom"));
+    // The bytes of the activity before `system_bars` existed: the import block and the class start are unchanged.
+    try std.testing.expect(contains(text, "import android.view.WindowManager;\n\npublic final class MainActivity extends org.libsdl.app.SDLActivity {\n"));
+    try std.testing.expect(contains(text, "    protected void onCreate(Bundle savedInstanceState) {\n        super.onCreate(savedInstanceState);\n"));
+    try std.testing.expect(contains(text, "        }\n    }\n\n    @Override\n    protected void onResume() {"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "        });\n    }\n}"));
+    // SHA-256 of the generated files as of 064beeab, before `system_bars`: `.visible` is exactly that code.
+    try std.testing.expectEqualStrings("f35817dad6f845359b2e91572172f25888e184d0619c0c412c212234622c4d4d", &sha256Hex(text));
+    try std.testing.expectEqualStrings("b20d6d3094c98625b767501e730c38103cfd82fc795f9885dc90ce3bfa60b785", &sha256Hex(activityFor(arena.allocator(), .visible, .dev)));
+}
+
+test "immersive is the default and release and dev differ only in the dev method" {
+    try std.testing.expectEqual(SystemBars.immersive, test_identity.system_bars);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const release = activityFor(a, .immersive, .release);
+    const dev = activityFor(a, .immersive, .dev);
+    for ([_][]const u8{ "gkApplySystemUi", "GkSurface", "gkGestureInsets", "gkSetGestureExclusion", "SHORT_EDGES", "createSDLSurface", "BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE", "setSystemGestureExclusionRects" }) |code| {
+        try std.testing.expect(contains(release, code));
+        try std.testing.expect(contains(dev, code));
+    }
+    try std.testing.expect(!contains(release, "getSystemWindowInset"));
+    try std.testing.expect(contains(release, "        }\n        // SDL's window style sets this flag, which keeps the bars on every API level.\n        window.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);"));
+    try std.testing.expect(!contains(release, "getArguments"));
+    try std.testing.expect(contains(dev, "getArguments"));
+    const start = std.mem.indexOf(u8, dev, "\n\n    private static final int GK_LISTEN_PORT").?;
+    const marker = "getFilesDir().getAbsolutePath() };\n    }";
+    const end = std.mem.indexOf(u8, dev, marker).? + marker.len;
+    try std.testing.expectEqualStrings(release, try std.mem.concat(a, u8, &.{ dev[0..start], dev[end..] }));
+}
+
+test "the generated activity's braces and parentheses balance in every mode" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]SystemBars{ .immersive, .visible }) |bars| for ([_]Profile{ .release, .dev }) |profile| {
+        const text = activityFor(arena.allocator(), bars, profile);
+        var braces: i32 = 0;
+        var parens: i32 = 0;
+        for (text) |c| switch (c) {
+            '{' => braces += 1,
+            '}' => braces -= 1,
+            '(' => parens += 1,
+            ')' => parens -= 1,
+            else => {},
+        };
+        try std.testing.expectEqual(@as(i32, 0), braces);
+        try std.testing.expectEqual(@as(i32, 0), parens);
+    };
+}
+
+test "the SDLActivity patch gives SDLThread an 8 MB stack" {
+    const original = "                if (mSDLThread == null) {\n                    mSDLThread = new Thread(new SDLMain(), \"SDLThread\");\n                    mSurface.enableSensor(Sensor.TYPE_ACCELEROMETER, true);\n";
+    const patched = try patchSdlActivity(std.testing.allocator, original);
+    defer std.testing.allocator.free(patched);
+    try std.testing.expectEqualStrings("                if (mSDLThread == null) {\n                    mSDLThread = new Thread(null, new SDLMain(), \"SDLThread\", 8388608L);\n                    mSurface.enableSensor(Sensor.TYPE_ACCELEROMETER, true);\n", patched);
+    try std.testing.expectEqual(@as(u64, 8 * 1024 * 1024), game_thread_stack_bytes);
+    // A moved or doubled target is an error, never a silent skip.
+    try std.testing.expectError(error.SourceChanged, patchSdlActivity(std.testing.allocator, "no thread here"));
+    try std.testing.expectError(error.SourceChanged, patchSdlActivity(std.testing.allocator, original ++ original));
 }

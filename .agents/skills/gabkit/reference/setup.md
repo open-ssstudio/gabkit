@@ -135,6 +135,15 @@ Code that uses a feature checks its flag at comptime: `host.profiler.enabled`, `
 for both ABIs. `create_game` gets `host.AndroidApkModules` and returns the game module built against
 `modules.gk_host`. See `templates/minimal/build.zig` and `docs/host.md`.
 
+- Android games are immersive by default (`.identity.system_bars = .immersive`: bars hidden until a swipe, drawing behind the
+  cutout); `.visible` is the opt-out. `ctx.metrics.safe` covers the bars, cutout and mandatory gestures but **not the
+  back-gesture strips**: for an edge drag read `host.gestures.insets()` and call `host.gestures.setExclusion(rects)` (drawable
+  pixels, at most 8; Android honours the bottom 200 dp per edge, see `applied()`; cleared on a drawable size change, so set them
+  again in `.resized`). Do not call `SDL_SetWindowFullscreen` on Android. `docs/host.md` "System bars, cutout and gesture
+  exclusion".
+- SDL's game thread has an 8 MB stack (ART's default is about 1 MB): still keep frames far below that. `Config.init_flags`
+  drops `SDL_INIT_GAMEPAD`/`SDL_INIT_JOYSTICK` on Android until GKIT-78.
+
 ## Other-language hosts
 
 A game written in another language keeps its rules there and calls coarse GabKit services through the C ABI, with

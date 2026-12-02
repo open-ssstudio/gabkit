@@ -64,16 +64,20 @@ pub fn libcFile(ndk: Android, b: *std.Build) std.Build.LazyPath {
     ));
 }
 
+/// The SDL subsystems the Android build compiles out (`SDL_<NAME>_DISABLED`). `SDL_Init` fails for any of them that has an
+/// init flag, so the host strips those flags from `Config.init_flags` (`app.platformInitFlags` derives its mask from this list).
+pub const disabled_subsystems = [_][]const u8{ "CAMERA", "HAPTIC", "HIDAPI", "JOYSTICK", "RENDER", "SENSOR" };
+
+const disabled_defines = blk: {
+    var text: []const u8 = "";
+    for (disabled_subsystems) |name| text = text ++ "#define SDL_" ++ name ++ "_DISABLED 1\n";
+    break :blk text;
+};
+
 pub fn addSdl(ndk: Android, b: *std.Build, release: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
     const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .pic = true });
     const config = b.addWriteFiles();
-    _ = config.add("SDL_build_config.h",
-        \\#define SDL_CAMERA_DISABLED 1
-        \\#define SDL_HAPTIC_DISABLED 1
-        \\#define SDL_HIDAPI_DISABLED 1
-        \\#define SDL_JOYSTICK_DISABLED 1
-        \\#define SDL_RENDER_DISABLED 1
-        \\#define SDL_SENSOR_DISABLED 1
+    _ = config.add("SDL_build_config.h", disabled_defines ++
         \\#include "build_config/SDL_build_config_android.h"
         \\#undef SDL_VIDEO_OPENGL_ES
         \\#undef SDL_VIDEO_OPENGL_ES2

@@ -289,8 +289,8 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
             return out;
         }
 
-        /// The stick zones and button areas in drawable pixels, for `host.gestures.setExclusion` (GKIT-77, not yet
-        /// available) so the system back gesture does not eat a stick or a button at the screen edge. Disabled
+        /// The stick zones and button areas in drawable pixels, for `host.gestures.setExclusion` (pass the slice
+        /// as it is) so the system back gesture does not eat a stick or a button at the screen edge. Disabled
         /// controls are included: the set stays stable.
         pub fn controlRegions(self: *const Self, layout: *const Layout, out: []Rect) error{TooManyRects}![]Rect {
             std.debug.assert(layout.sticks.len == n_sticks and layout.buttons.len == n_buttons);

@@ -454,10 +454,7 @@ fn project(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: apk.S
     const package_dir = std.mem.replaceOwned(u8, b.allocator, id.application_id, ".", "/") catch @panic("out of memory");
     _ = files.addCopyFile(apk.activitySource(b, id, options.profile, options.dev_listen_port), b.fmt("app/src/main/java/{s}/MainActivity.java", .{package_dir}));
     for (apk.sdl_java_classes) |name| {
-        _ = files.addCopyFile(
-            sdl.path(b.fmt("android-project/app/src/main/java/org/libsdl/app/{s}.java", .{name})),
-            b.fmt("app/src/main/java/org/libsdl/app/{s}.java", .{name}),
-        );
+        _ = files.addCopyFile(apk.sdlJava(b, sdl, name), b.fmt("app/src/main/java/org/libsdl/app/{s}.java", .{name}));
     }
     for (maven.java_sources, 0..) |dir, index| _ = files.addCopyDirectory(dir, b.fmt("app/java-game-{d}", .{index}), .{});
 

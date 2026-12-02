@@ -64,7 +64,9 @@ whole app lifetime (SDL keeps `FLAG_KEEP_SCREEN_ON`). The host does not pause au
 safe insets. `ctx.metrics.applyWithScaler(&tree, scaler)` gives a host override precedence over the
 document. See [Canvas scaler](ui-stack.md#canvas-scaler) for sizing and full-bleed layers.
 `metrics.safe` is the platform's safe area, or on desktop the fake one from `--gk-safe-area` or `--gk-device` (`ctx.safe_override`,
-re-applied on every fetch, so a real SAFE_AREA_CHANGED keeps it).
+re-applied on every fetch, so a real SAFE_AREA_CHANGED keeps it). On Android it is what a system bar, the display cutout, a
+mandatory gesture or the tappable element takes; the back-gesture strips are not in it ([System bars, cutout and gesture
+exclusion](#system-bars-cutout-and-gesture-exclusion)).
 Refresh drawable-sized targets on `.resized`. Pointer positions are drawable pixels.
 The shell tracks one active mouse or finger and passes its gestures through `ui_policy.input.Tracker`.
 A game can hit-test a press and set
@@ -415,7 +417,11 @@ release players' crashes reach Crashlytics instead.
 Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` to configure SDL before
 the host makes its first SDL calls. The context supplies the config and command-line arguments. The hook
 can install `SDL_SetMemoryFunctions`, register a log callback, or set hints. An error stops startup.
-`Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`.
+`Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`. On Android
+the host drops the flags of every subsystem SDL's Android build compiles out first (camera, haptic, joystick and gamepad, sensor)
+and logs one line naming them (`app.platformInitFlags`): `SDL_Init` would fail with, for example, "SDL not built with joystick
+support". The mask comes from the same list that disables them in the SDL build (`sdl_android.disabled_subsystems`), so
+the two cannot drift. Joystick and gamepad return with gamepad input (GKIT-78).
 On Android, SDL's `nativeSetupJNI` can allocate with libc `malloc` before the hook, and `nativeQuit` can
 free those blocks through the installed callbacks. Wrap SDL's original allocation functions. A custom
 `free` must accept libc blocks, as the fixture's counting wrappers do.
@@ -571,7 +577,7 @@ zig-out/bin/host-store-demo --gk-window 360x400 --gk-safe-area 0,48,0,34 --gk-he
   on Android, times the window's pixels per point, so layouts in dp or points size as on the phone). `--gk-window` and
   `--gk-safe-area` win over the preset's size and insets; the rest of the preset stays.
 - `ctx.safe_override: ?SafeOverride` holds the active fake: `.insets`, `.gesture` (the device's gesture insets in window points,
-  zero without a device; the values are approximate and nothing reads them yet) and `.device`.
+  zero without a device; `host.gestures.insets()` reads them on desktop, the values are approximate) and `.device`.
 - `gk-ctl get metrics` reports the window, drawable size, density, scale, `safe` in drawable pixels, `screen_dpi`,
   `safe_source` (`platform`, `safe_area` or `device`), `device`, `gesture` and `device_window`. Read it on a phone, then copy the numbers
   into `--gk-safe-area` (divide the pixels by `pixels / window`) to reproduce its layout on desktop.
@@ -899,7 +905,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
 | `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches |
-| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)) |
+| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
 | `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line. The host registers `safe_area L,T,R,B` and `device NAME[:landscape]` on desktop ([Fake safe area](#fake-safe-area-and-device-presets)) |
 | `step N`, `speed X` | time (below) |
 | `shot [FILE]` | the PNG, decoded into `FILE` on your side; no `FILE` prints the base64 reply. `--remote PATH` has the game write `PATH` instead |
@@ -3809,12 +3815,31 @@ paths are relative to the game's build root or absolute. Supply density-specific
 The manifest enables hardware acceleration and the game category, and uses portrait orientation
 by default. Android version codes are positive integers up to 2,147,483,647.
 
+`Identity.orientation` (`portrait`, `landscape`, `sensorPortrait`, `sensorLandscape`, `unspecified`) is the manifest's
+`screenOrientation`, and the host also sets `SDL_HINT_ORIENTATIONS` from it before the window is created
+(`app.orientationHint`): SDL asks for an orientation again from its resizable window and would override the manifest
+(`sensorLandscape` became a full-sensor window). `portrait` is `Portrait`, `landscape` is `LandscapeLeft` (a fixed landscape),
+`sensorLandscape` is `LandscapeLeft LandscapeRight`, `sensorPortrait` is `Portrait PortraitUpsideDown`; `unspecified` sets
+nothing. Not an exact copy of the manifest: for the two sensor names SDL asks for its `USER_LANDSCAPE` and `USER_PORTRAIT`
+orientations, which follow the user's rotation lock, where the manifest's `sensorLandscape` and `sensorPortrait` ignore it. A hint the game set itself (in `Config.pre_init`, or `SDL_ORIENTATIONS` in the environment) wins. The value reaches
+the host as the `android-orientation` build option that `addAndroidApk` passes, so the generated activity does not call into Zig.
+
 The manifest handles the Android configuration changes it can declare. On Android 12 and newer,
 theme palette, overlay, or navigation mode changes can change the assets paths, which Android
 does not expose as a manifest `configChanges` flag. Android can recreate `MainActivity` in that
 case, and SDL 3.4.20 exits the process by default. The game relies on the save-on-`.background`
 contract to restore progress on the next launch. Re-entrant host initialization is a tracked
 follow-up because enabling SDL activity recreation can re-enter `main()`.
+
+**Android game thread.** SDL runs `main` on a thread it creates in a static method with no hook
+(`new Thread(new SDLMain(), "SDLThread")`), so ART's default stack of about 1 MB applied: a game with a 1.26 MB frame overflowed
+it on a device while desktop's 8 MB main thread hid the whole class. The build patches `SDLActivity.java` into a copy (the pinned
+source is not modified or copied into the repository) to `new Thread(null, new SDLMain(), "SDLThread", 8388608L)`: an 8 MB stack
+(`android_apk.zig`: `game_thread_stack_bytes`, `patchSdlActivity`). The patched text must occur exactly once, and the whole
+file is hashed against the reviewed SDL 3.4.20 file, so an SDL upgrade stops the build until the patch is re-derived. A stack
+size is a hint, which ART honours. Both packaging paths use the patched file. A frame over about 256 KB is still a smell: keep
+big buffers off the stack. (Zig 0.17.1 has no per-function stack report: `-fstack-report` prints nothing, so there is no build-time
+large-frame check.)
 
 Set `.assets` to a source or generated directory. For example, `assets/audio/menu.ogg` is available
 to `SDL_IOFromFile("audio/menu.ogg", "rb")`. The APK build caches the directory tree by path
@@ -3858,6 +3883,82 @@ Point `.keystore` and `.alias` at its existing release key and supply its passwo
 environment or files as shown above. The helper emits APK Signature Scheme v2 and v3 signatures.
 The Gradle-free pipeline has no AAB output. An app with Maven dependencies builds an AAB too, see
 [Android third-party SDKs](#android-third-party-sdks-gradle).
+
+### System bars, cutout and gesture exclusion
+
+An Android game is immersive by default (`Identity.system_bars = .immersive`): the status and navigation bars are hidden until
+the player swipes from an edge (they come back transiently), and the window draws behind the display cutout (the notch). The
+generated `MainActivity`, the same in the release and the dev profile, does it:
+
+- Before SDL's `onCreate`: `layoutInDisplayCutoutMode = SHORT_EDGES` (Android 10 needs it set; SDL sets its mode only on
+  Android 11 and newer, and without applying it).
+- `gkApplySystemUi()` hides the bars (Android 11 and newer: `setDecorFitsSystemWindows(false)`, an inset controller with
+  `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`; Android 10: the immersive-sticky flags and `FLAG_FULLSCREEN`). SDL queues its own
+  window style (bars visible) from `onCreate`, so it runs after `super.onCreate`, again from a post that lands behind SDL's
+  message, and on every `onWindowFocusChanged(true)`: the bars stay hidden after the share sheet, an app switch or a swipe.
+- `GkSurface` replaces `SDLSurface` (through `createSDLSurface`) and its inset handling. SDL's safe area is the union of the
+  system bars, the system gestures, the mandatory gestures, the tappable element and the cutout, and it reports nothing on
+  Android 10. `GkSurface` reports **system bars, cutout, mandatory gestures and tappable element** on every API level (Android
+  10 reads them from the getters, but not its system-window insets: with the stable layout flags they include the hidden
+  navigation bar, about 48 dp at the side in landscape with three buttons, and at the bottom the keyboard the system pans the
+  window for. The bars are hidden, so Android 10 gets the cutout, the mandatory gestures and the tappable element, as Android 11
+  does. Android 10's cutout and gesture values have not been seen on a device: check one), and publishes the system gesture insets, the back-gesture strips, in `MainActivity.gkGestureInsets`. The
+  keyboard shown or hidden signal is copied from SDL's code.
+- The check that the Java is still SDL's: the build hashes `SDLActivity.java` and `SDLSurface.java` against the reviewed
+  3.4.20 files and stops on a difference (`android_apk.zig`: re-derive the thread patch and `GkSurface`, update the SHA-256).
+
+`.visible` keeps the activity that predates this, byte for byte: bars shown, no cutout drawing, SDL's inset handling. A game
+that wants the bars sets it in its identity:
+
+```zig
+.identity = .{ ..., .system_bars = .visible },
+```
+
+Do not call `SDL_SetWindowFullscreen` on an immersive Android game: SDL's window style change (bars visible) fights the bars.
+
+**Gestures.** `ctx.metrics.safe` no longer holds the back-gesture strips, so a layout can fill the screen edges. A game that has a drag
+at an edge (a slider, a scroll bar) reads the strips and asks the system to leave a region to it:
+
+```zig
+const gestures = host.gestures;
+const strips = gestures.insets();                  // left, top, right, bottom in drawable pixels, refreshed on every metrics change
+try gestures.setExclusion(&[_]gestures.Rect{ .{ .x = 0, .y = y, .w = strips[0] + w, .h = h } });   // drawable pixels
+try gestures.setExclusion(try pad.controlRegions(&layout, &buf)); // `touch` regions go in as they are
+gestures.clear();
+const kept = gestures.applied();                   // what the system keeps of it
+```
+
+- `setExclusion(rects) error{TooManyRects}!void` replaces the list. `Rect` is `{x, y, w, h: f32}` in drawable pixels, and
+  `rects` is a slice (or array pointer) of any struct with numeric `x`, `y`, `w`, `h`, such as `touch.layout.Rect`; the
+  system takes whole pixels, so a region is widened to them. Rects without area and duplicates are dropped; at most
+  `max_rects` (8) distinct ones, and a ninth leaves everything as it was. Setting the held list again does nothing (no JNI);
+  a changed list is one JNI call that queues `View.setSystemGestureExclusionRects` on the UI thread (a Java log line,
+  `Gesture exclusion: N rects on a WxH surface`).
+- **Cleared on a drawable size change** (a rotation, a resize): the rects were in the old surface's pixels. `onMetrics` clears
+  and logs before `.resized` is delivered, so a game that sets its rects in `.resized` sets them for the new size. A resume or a
+  safe-area change at the same size keeps them.
+- The platform's rule, modelled by the pure `effective(req, pixels, gesture_insets, display_scale, limit)` and shown by
+  `applied()`: only the left and right strips (the width of the gesture insets) can be excluded, the top and the bottom cannot;
+  per strip the union of the rects that touch it. **With visible bars (`.visible`) at most 200 dp from the bottom**
+  (`max_exclusion_dp`) is honoured: a 300 dp slider at the edge keeps its lower 200 dp. **An immersive game is exempt**: Android
+  lifts the limit for a window whose navigation bar is hidden with transient bars by swipe (and on Android 10 with
+  `HIDE_NAVIGATION` and `IMMERSIVE_STICKY`), which is the immersive default, so `applied()` reports the full rects there.
+  `host.gestures.capped` says which applies; it comes from the `android-system-bars` build option that `addAndroidApk` passes
+  (desktop builds default to immersive, so a desktop run shows the uncapped rule). The exemption is AOSP's documented behaviour
+  and is not yet confirmed on a device. `applied().left` and `.right` are ascending vertical spans in drawable pixels.
+- Desktop: `insets()` are the `--gk-device` preset's gesture insets scaled to drawable pixels (zero without a device), and the
+  rects are recorded, so `applied()` and `gk-ctl get gestures` show what a phone would keep.
+- Not available with `.visible`: the activity has no `gkSetGestureExclusion` and no gesture insets, `setExclusion` logs once and
+  `insets()` is zero. The missing method is remembered, so the same list is not looked up again.
+- Call it from the SDL callback thread. The Java side never calls Zig; the method posts to the main looper like `host.share`.
+
+`gk-ctl get gestures` prints `{"insets":[l,t,r,b],"requested":[[x,y,w,h]],"max_dp":200,"synced":true,"applied":{"left":[[y0,y1]],"right":[]}}`.
+`synced` is false when the activity did not take the last list.
+
+**Device check.** On a phone with gesture navigation: the bars hidden at launch and after the share sheet, an app switch and a
+swipe from the top; the notch drawn behind and `ctx.metrics.safe.top` equal to the cutout height `adb shell dumpsys window`
+reports; the left and right edges free of the strips in `safe`; a 300 dp
+exclusion on the left edge keeping the back swipe only above its lower 200 dp.
 
 ### Android dev loop (dev profile)
 

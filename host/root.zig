@@ -9,6 +9,8 @@ pub const crash = @import("src/crash.zig");
 pub const watchdog = @import("src/watchdog.zig");
 pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
+/// Back-gesture strips and system gesture exclusion (docs/host.md "System bars, cutout and gesture exclusion").
+pub const gestures = @import("src/gestures.zig");
 /// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
 pub const power = @import("src/power.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
@@ -209,6 +211,7 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
+    _ = gestures;
     _ = haptics;
     _ = device_presets;
     _ = @import("src/engine/thermal.zig");

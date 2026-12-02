@@ -48,7 +48,7 @@ pub const Placed = struct {
     h: f32 = 0,
 };
 
-/// A rectangle in drawable pixels; `host.gestures.Rect` (GKIT-77, not yet available) will have the same fields.
+/// A rectangle in drawable pixels; `host.gestures.setExclusion` takes a slice of these as it is.
 pub const Rect = struct {
     x: f32 = 0,
     y: f32 = 0,
