@@ -355,30 +355,26 @@ Proof: `gk-ctl profile top` lists `game.battle`; a script budget on `zone:game.b
 `build.zig`:
 
 ```zig
-// File level: each profile's bake, for install steps and the shot gate (recipe 11).
-var dev_assets: ?host.gabkit_build.BakedAssets = null;
+// File level: the bake, for the install step and the shot gate (recipe 11).
 var release_assets: ?host.gabkit_build.BakedAssets = null;
 
 // In createGame. Both profiles share one bake; each gets a typed-id module that imports its own core.
 const core_dep = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
 const assets = host.gabkit_build.addAssets(b, core_dep, .{ .source = b.path("assets") });
 game.addImport("assets", assets.zig_module); // typed ids
-if (optimize == .debug) dev_assets = assets else release_assets = assets;
+release_assets = assets; // either profile's result: both share one bake
 
-// In build(), after addGame: one copy beside each profile's binary.
-const pack = b.addInstallBinFile(release_assets.?.pack(b, "main"), "main.gkpack");
-b.getInstallStep().dependOn(&pack.step);
-game.release_step.dependOn(&pack.step);
-const dev_pack = b.addInstallFileWithDir(dev_assets.?.pack(b, "main"), game.dev_bin, "main.gkpack");
-dev_pack.step.dependOn(game.marker); // built from files the edits change: the marker stamps first
-game.dev_build.dependOn(&dev_pack.step);
+// In build(), after addGame: every *.gkpack beside both profiles (`dev/assets`, and `assets` through `release_step`).
+// The game's `Config.asset_root` is "../assets". Give each game's packs distinct names if one build.zig holds several games.
+game.installAssets(b, release_assets.?);
+b.getInstallStep().dependOn(game.release_step); // `zig build` installs the release binary and its packs
 ```
 
 Put `assets/hero.png` in the asset root. In the game:
 
 ```zig
 const assets = @import("assets");
-var pack = try host.asset_pack.Pack.open(ctx.gpa, "main.gkpack"); // beside the binary, or in the APK
+var pack = try host.asset_pack.Pack.open(ctx.gpa, "main.gkpack"); // under the asset root ("../assets" on desktop), or in the APK
 defer pack.close();
 const hero = try pack.loadTexture(&game.drawer, assets.Texture.hero.id()); // hero.texture, .filter, .width, ...
 // raw bytes instead: try pack.payload(assets.Texture.hero.id(), .texture)

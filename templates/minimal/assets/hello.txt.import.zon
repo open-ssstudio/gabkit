@@ -1,0 +1,2 @@
+// No rule knows .txt: a raw asset.
+.{ .kind = .raw }

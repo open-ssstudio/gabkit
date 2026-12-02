@@ -6,7 +6,9 @@
 //! started is the one version 2's `start` sized, a plugin's `ready` sees the restored World, the tick continues), that
 //! gk-ctl re-attaches through the discovery file, that a build landing while the restored game starts (before it
 //! announces) restores the same image again, that `gk-ctl fresh` starts a fresh World, and that a held tick failure
-//! restarts the next build from the World before that tick (GKIT-D69), which runs the tick again. Prints the time from the build's end to the first restored frame.
+//! restarts the next build from the World before that tick (GKIT-D69), which runs the tick again. It also checks that the game runs
+//! from its per-build copy beside the install path (`.gk-run-live-N`, never `bin/live` itself), that each copy goes with its game, and that
+//! `--no-run` builds and writes the status but starts no game (first, without a GPU). Prints the time from the build's end to the first restored frame.
 //! Arguments: gk-dev, the fake zig, game v1, game v2, gk-ctl, a scratch directory, a label for the timing line.
 const std = @import("std");
 const Io = std.Io;
@@ -68,6 +70,49 @@ fn number(line: []const u8, key: []const u8) !u64 {
     return std.fmt.parseInt(u64, field(line, key) orelse return error.MissingField, 10);
 }
 
+/// The record of the running game in the watcher's lock file: `game PID START EXE`. Null when none is listed.
+const GameRecord = struct { pid: i32, exe: []const u8 };
+
+fn gameRecord(a: std.mem.Allocator, io: Io, lock_path: []const u8) !?GameRecord {
+    const text = Io.Dir.cwd().readFileAlloc(io, lock_path, a, .limited(1 << 16)) catch return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "game ")) continue;
+        var parts = std.mem.splitScalar(u8, line["game ".len..], ' ');
+        const pid = try std.fmt.parseInt(i32, parts.next() orelse return null, 10);
+        _ = parts.next();
+        return .{ .pid = pid, .exe = parts.rest() };
+    }
+    return null;
+}
+
+/// Whether `dir` holds a file whose name starts with `.gk-run-`.
+fn hasRunCopy(io: Io, dir: []const u8) !bool {
+    var d = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    while (try it.next(io)) |entry| if (std.mem.startsWith(u8, entry.name, ".gk-run-")) return true;
+    return false;
+}
+
+/// The game runs from `exe`, a copy named for the build beside the install path `bin`, and not from `bin` itself.
+fn expectRunsFromCopy(a: std.mem.Allocator, io: Io, lock_path: []const u8, bin: []const u8, build: u64) !GameRecord {
+    const rec = (try gameRecord(a, io, lock_path)) orelse {
+        std.debug.print("live restart: the lock file lists no game\n", .{});
+        return error.NoGame;
+    };
+    const want = try std.fmt.allocPrint(a, "{s}/.gk-run-live-{d}", .{ std.fs.path.dirname(bin).?, build });
+    var link: [std.fs.max_path_bytes]u8 = undefined;
+    const target = try std.fmt.bufPrint(&link, "/proc/{d}/exe", .{rec.pid});
+    var real: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try Io.Dir.cwd().readLink(io, target, &real);
+    if (!std.mem.eql(u8, rec.exe, want) or !std.mem.eql(u8, real[0..n], want) or std.mem.eql(u8, real[0..n], bin)) {
+        std.debug.print("live restart: the game runs from {s} (record {s}), want {s}, never {s}\n", .{ real[0..n], rec.exe, want, bin });
+        return error.WrongExe;
+    }
+    return rec;
+}
+
 fn lineAt(text: []const u8, at: usize) []const u8 {
     return text[at .. std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len];
 }
@@ -115,16 +160,18 @@ pub fn main(init: std.process.Init) !void {
     try env.put("LIVE_FAIL", fail);
     try env.put("LIVE_ANNOUNCE", try std.fs.path.join(a, &.{ root, ".gk-dev", "restart", "live.live" }));
     try env.put("XDG_DATA_HOME", try std.fs.path.join(a, &.{ work, "prefs" }));
+    try noRun(a, io, args, work, h, env);
     var watcher = try std.process.spawn(io, .{
         .argv = &.{ "sh", "-c", try std.fmt.allocPrint(a, "exec \"$0\" \"$@\" > '{s}' 2>&1", .{log_path}), args[1], args[2], root, "dev", "bin/live", "--", "--gk-headless", "--gk-listen=0", "--gk-out", out },
         .environ_map = env,
         .stdin = .ignore,
     });
     const pid = watcher.id.?;
-    defer {
+    var stopped = false;
+    defer if (!stopped) {
         std.posix.kill(pid, .TERM) catch {};
         _ = watcher.wait(io) catch {};
-    }
+    };
 
     _ = h.waitFor("live v1 tick 30", 0, 120) catch |err| switch (err) {
         error.NoGpu => {
@@ -137,6 +184,10 @@ pub fn main(init: std.process.Init) !void {
     const image = try std.fs.path.join(a, &.{ restart_dir, "live.gkimg" });
     try cwd.access(io, try std.fs.path.join(a, &.{ restart_dir, "live.live" }), .{});
     try h.expectCtl(&.{ "get", "engine" }, "\"ticks\":");
+    // The game runs from its copy of the install path, never from it: the incremental linker rewrites the install path's source.
+    const bin = try std.fs.path.join(a, &.{ root, ".gk-dev", "out", "bin", "live" });
+    const lock = try std.fs.path.join(a, &.{ root, ".gk-dev", "watcher.lock" });
+    _ = try expectRunsFromCopy(a, io, lock, bin, 1);
 
     const mark = h.log().len;
     try cwd.writeFile(io, .{ .sub_path = trigger, .data = "" });
@@ -164,6 +215,9 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("live restart: wrong restored state: {s}\nwatcher log:\n{s}\n", .{ tick_line, text });
         return error.WrongState;
     }
+    // Build 2 runs from its own copy, and build 1's went with its game.
+    _ = try expectRunsFromCopy(a, io, lock, bin, 2);
+    if (cwd.access(io, try std.fs.path.join(a, &.{ root, ".gk-dev", "out", "bin", ".gk-run-live-1" }), .{})) |_| return error.CopyKept else |_| {}
     // The image stays until the next restart, so a crash repeats it.
     try cwd.access(io, image, .{});
 
@@ -221,5 +275,54 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("live restart: the held tick failure did not restart from the World before tick {d}: {s}\nwatcher log:\n{s}\n", .{ failed_tick, fixed_line, log3 });
         return error.WrongState;
     }
+    // The watcher's orderly stop takes the game and its copy with it.
+    std.posix.kill(pid, .TERM) catch {};
+    _ = watcher.wait(io) catch {};
+    stopped = true;
+    if (try hasRunCopy(io, std.fs.path.dirname(bin).?)) {
+        std.debug.print("live restart: a run copy is left after the watcher stopped\n", .{});
+        return error.CopyKept;
+    }
     std.debug.print("live restart test passed\n", .{});
+}
+
+/// `--no-run`: the watcher builds (the fake zig installs version 1) and writes the status, and starts no game.
+fn noRun(a: std.mem.Allocator, io: Io, args: []const []const u8, work: []const u8, h: H, env: *std.process.Environ.Map) !void {
+    const cwd = Io.Dir.cwd();
+    const root = try std.fs.path.join(a, &.{ work, "root-no-run" });
+    cwd.deleteTree(io, root) catch {};
+    try cwd.createDirPath(io, root);
+    const log_path = try std.fs.path.join(a, &.{ work, "no-run.log" });
+    var watcher = try std.process.spawn(io, .{
+        .argv = &.{ "sh", "-c", try std.fmt.allocPrint(a, "exec \"$0\" \"$@\" > '{s}' 2>&1", .{log_path}), args[1], args[2], root, "dev", "bin/live", "--no-run", "--", "--gk-headless", "--gk-out", h.out },
+        .environ_map = env,
+        .stdin = .ignore,
+    });
+    const pid = watcher.id.?;
+    defer {
+        std.posix.kill(pid, .TERM) catch {};
+        _ = watcher.wait(io) catch {};
+    }
+    const status_path = try std.fs.path.join(a, &.{ root, ".gk-dev", "status.zon" });
+    var waited: u32 = 0;
+    while (true) : (waited += 1) {
+        const status = cwd.readFileAlloc(io, status_path, a, .limited(1 << 20)) catch "";
+        if (std.mem.indexOf(u8, status, ".ok = true") != null and std.mem.indexOf(u8, status, ".building = false") != null) break;
+        if (waited > 3000) {
+            std.debug.print("live restart: --no-run published no build; log:\n{s}\n", .{cwd.readFileAlloc(io, log_path, a, .limited(1 << 20)) catch ""});
+            return error.Timeout;
+        }
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    // Long enough for the launch the build would have caused (it follows within about 10 ms plus the hash of the binary).
+    try io.sleep(.fromMilliseconds(1500), .awake);
+    const bin_dir = try std.fs.path.join(a, &.{ root, ".gk-dev", "out", "bin" });
+    const lock = try std.fs.path.join(a, &.{ root, ".gk-dev", "watcher.lock" });
+    const log = cwd.readFileAlloc(io, log_path, a, .limited(1 << 20)) catch "";
+    try cwd.access(io, try std.fs.path.join(a, &.{ bin_dir, "live" }), .{});
+    if ((try gameRecord(a, io, lock)) != null or try hasRunCopy(io, bin_dir) or std.mem.indexOf(u8, log, "live v1") != null) {
+        std.debug.print("live restart: --no-run started a game; log:\n{s}\n", .{log});
+        return error.GameStarted;
+    }
+    std.debug.print("live restart: --no-run built and started no game\n", .{});
 }
