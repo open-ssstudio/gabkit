@@ -9,6 +9,10 @@
   changes by at most 15 / 255 on the demo scenes (mean 0.1 / 255, none over delta 24); no API, uniform or pipeline set changes, and
   the `MOTION` variants (`idle_morph`, `detail_flow`, `carve_density_power`) are unchanged. `crowd-demo ... --ground-fog [--thick]
   --iso --bench --fog-pair` times the fog with it on and off. Cost model: `docs/3d.md` "Ground fog cost model".
+- **Performance: an empty world pass after a `scene3d` layer is no longer recorded (GKIT-88).** Inside a `post_world` bracket the pass
+  that resumed after the scene was opened and closed as LOAD/STORE even when nothing drew after the scene (no run, no clear), which
+  on a tile-based GPU reads and writes the whole world target every frame. It is now dropped; the picture is unchanged and
+  `Stats.passes` is one lower for such a frame.
 - **Behaviour change on Android: games are immersive by default.** The generated `MainActivity` (release and dev) hides the
   status and navigation bars until a swipe, draws behind the display cutout (`layoutInDisplayCutoutMode = SHORT_EDGES`, also on
   Android 10) and re-hides the bars on every focus gain (share sheet, app switch). `ctx.metrics.safe` is now the system bars,

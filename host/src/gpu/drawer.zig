@@ -3045,8 +3045,13 @@ pub const Drawer = struct {
     /// Return whether the primary attachment was recorded.
     fn finishPass(drawer: *Drawer, active: RenderPass, main: Target, require_main: bool) !bool {
         const end = drawer.batch.run_count;
-        // An empty primary pass is dropped; the world pass never is: it clears the world target the chain then reads.
-        if (active.isMain() and active.first_run == end and !require_main) return false;
+        // An empty primary pass is dropped. An empty world pass is dropped only when it has no clear: that is the world pass a
+        // `scene3d` layer resumed (its scene pass has stored to the target), whose LOAD/STORE would read and write the whole target
+        // for nothing. A world pass with a clear stays even when empty: it clears the world target the chain then reads.
+        if (active.first_run == end) {
+            if (active.isMain() and !require_main) return false;
+            if (active.post == .world and active.clear == null) return false;
+        }
         // The world target is no texture a game can name, so nothing can feed back into it.
         const attachment = if (active.offscreen) |target| target.texture else if (active.post != .none) null else main.texture;
         for (drawer.batch.runs[active.first_run..end]) |run| {
