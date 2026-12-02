@@ -70,6 +70,12 @@ release has it only with `.agent_control = true`. To keep all three in a release
 `.gitignore`. Android and iOS builds do not use `addGame` (it panics for them): they stay on `addMobileApp` and
 `addAndroidApk` with their own `-Doptimize`, which still works for every existing caller.
 
+**Android profiles.** `addAndroidApp` takes the same two profiles and the same `.host` type, as two apps in one `build.zig`
+(`.profile = .release`, the default, and `.profile = .dev`), never a command flag. The dev APK keeps the caller's optimize mode and is
+debuggable, with agent control, profiler and capture on and a `MainActivity` that starts live control; `AndroidApp.gk_ctl` is
+`gk-ctl --adb` for it (docs/host.md "Android dev loop"). There is no watcher on a device: rebuild, reinstall (or distribute) and
+relaunch. A release app refuses agent control and capture at configure time.
+
 | Step | Does |
 |---|---|
 | `zig build release` | Builds and installs the release profile into `zig-out/bin` |

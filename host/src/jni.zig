@@ -235,6 +235,13 @@ fn invoke(comptime m: Method, args: anytype, comptime Result: type, out: []u8) E
     }
 }
 
+/// Looks `m` up now, on the SDL thread, so a later call from another thread (the freeze watchdog's, which SDL attaches)
+/// only reads the cache.
+pub fn warm(comptime m: Method) Error!void {
+    const ctx = try Context.current();
+    _ = try ctx.resolve(m);
+}
+
 pub fn callVoid(comptime m: Method, args: anytype) Error!void {
     comptime std.debug.assert(std.mem.eql(u8, returns(m.sig), "V"));
     return invoke(m, args, void, &.{});

@@ -156,6 +156,9 @@ pub fn build(b: *std.Build) void {
     // Pure checks of the build-time glue helpers (android_gradle.zig).
     const gradle_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_gradle.zig"), .target = b.graph.host }) });
     test_step.dependOn(&b.addRunArtifact(gradle_tests).step);
+    // The profile rules (validateProfile) and the Android option types.
+    const apk_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_apk.zig"), .target = b.graph.host }) });
+    test_step.dependOn(&b.addRunArtifact(apk_tests).step);
 
     // The Android Gradle packaging tool's manifest merge needs only a JDK. The signing check runs Gradle, so it is
     // the separate `android-gradle-signing` step.
@@ -186,6 +189,25 @@ pub fn build(b: *std.Build) void {
         firebase.has_side_effects = true;
         firebase.step.dependOn(&merge.step);
         gradle_step.dependOn(&firebase.step);
+        // The dev and release profiles' APKs, and the App Distribution dry run. Both build the consumer (Gradle for the
+        // second), so they stay out of `test`; each skips without the Android SDK.
+        for ([_][]const u8{ "profiles", "distribute" }) |mode| {
+            const check = b.addSystemCommand(&.{ "python3", "-I" });
+            check.addFileArg(b.path("scripts/android-gradle-check.py"));
+            check.addArg(mode);
+            check.has_side_effects = true;
+            check.step.dependOn(&firebase.step);
+            gradle_step.dependOn(&check.step);
+        }
+    }
+    // The distribute wrapper with a fake `firebase` on PATH: python3 and git only.
+    {
+        const wrapper = b.addSystemCommand(&.{ "python3", "-I" });
+        wrapper.addFileArg(b.path("scripts/android-gradle-check.py"));
+        wrapper.addArg("wrapper");
+        wrapper.addFileInput(b.path("scripts/firebase-distribute.py"));
+        test_step.dependOn(&wrapper.step);
+        b.step("test-firebase-distribute", "Check scripts/firebase-distribute.py against a fake firebase CLI").dependOn(&wrapper.step);
     }
     const signing = b.addSystemCommand(&.{ "python3", "-I" });
     signing.addFileArg(b.path("scripts/android-gradle-check.py"));
@@ -1583,13 +1605,8 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
     return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
 }
 
-/// The two build profiles of a desktop game (docs/dev-loop.md). They are fixed here, never chosen by a per-command flag.
-pub const Profile = enum {
-    /// Debug, Zig's own x86_64 backend and linker on Linux x86_64 (LLVM Debug elsewhere), DevTools and agent control on.
-    dev,
-    /// LLVM ReleaseSafe (ReleaseFast with `GameOptions.release_optimize`), no dev tools.
-    release,
-};
+/// The two build profiles of a game (docs/dev-loop.md). They are fixed here, never chosen by a per-command flag.
+pub const Profile = android_apk.Profile;
 
 pub const GameOptions = struct {
     /// The executable's name.
@@ -1623,31 +1640,8 @@ pub const GameOptions = struct {
     host: HostOptions = .{},
 };
 
-/// The host package's `-D` options for `GameOptions.host`. `null` keeps the package's own default for the profile: on in the dev
-/// profile (Debug), off in release.
-pub const HostOptions = struct {
-    /// `effekseer`: build the parked Effekseer runtime and expose `host.efk` (docs/host.md).
-    effekseer: bool = false,
-    /// `profiler`: compile the frame profiler (CPU scopes, counters, overlay, `gk-ctl profile`). `true` keeps it in release.
-    profiler: ?bool = null,
-    /// `capture`: compile `--gk-capture`, `--gk-record`, the live `record` command and the `media_start` / `media_stop` steps
-    /// (docs/host.md "Capture video and audio"). `true` keeps them in release; off, they are refused and not compiled.
-    capture: ?bool = null,
-    /// `agent-control`: compile the live-control server (`--gk-listen`, `gk-ctl`, scripts, `--gk-script`). The dev profile always has it
-    /// on, whatever this says. In release `null` (the default) keeps the package's default (off) and `true` keeps it in the binary.
-    agent_control: ?bool = null,
-    /// `check-revision`: make the drawer verify that a layer's revision advanced whenever its contents changed.
-    check_revision: ?bool = null,
-    /// `asset-hot-reload`: compile `host.asset_reload`, the asset watcher and live `push` (docs/assets.md).
-    asset_hot_reload: ?bool = null,
-    /// `ui-hot-reload`: compile `host.ui_reload`, the `.ui.zon` hot reload helper.
-    ui_hot_reload: ?bool = null,
-    /// `history-seconds`: the dev profile's rewind history depth (D1; default 30). `Config.history` and `--gk-history SECONDS`
-    /// override it at run time. Passed to the dev profile only: release builds have no history.
-    history_seconds: ?u16 = null,
-    /// `history-mb`: the dev profile's memory cap for the history's ring of World images, in MiB (default 256).
-    history_mb: ?u32 = null,
-};
+/// The host package's `-D` options for `GameOptions.host` and `AndroidApkOptions.host` (the same type as `android_apk.HostOptions`).
+pub const HostOptions = android_apk.HostOptions;
 
 pub const Game = struct {
     dev: *std.Build.Step.Compile,
@@ -1687,8 +1681,11 @@ pub const Game = struct {
     }
 };
 
-/// Panics when a module reachable from `root` imports a `gk_host` other than `host`: two host modules in one binary would split
-/// every global of the host (the same check the scene editor makes for the text API).
+/// Panics when a module reachable from `root` imports a host module other than `host`, under any import name: two host modules in
+/// one binary would split every global of the host (the same check the scene editor makes for the text API). A module is a host
+/// module when its root source file is the host's `root.zig`, which also catches a second instance of the host dependency whose
+/// options differ from this app's (a release app on a Debug build passes `agent-control = false`, so a game's own
+/// `b.dependency("gabkit_host", .{ .optimize = .debug })` is a different instance).
 fn requireSingleHost(b: *std.Build, root: *std.Build.Module, host: *std.Build.Module) void {
     var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
     var stack: std.ArrayList(*std.Build.Module) = .empty;
@@ -1697,11 +1694,18 @@ fn requireSingleHost(b: *std.Build, root: *std.Build.Module, host: *std.Build.Mo
         if (module == host) continue;
         if ((seen.getOrPut(b.allocator, module) catch @panic("out of memory")).found_existing) continue;
         for (module.import_table.keys(), module.import_table.values()) |name, dependency| {
-            if (std.mem.eql(u8, name, "gk_host") and dependency != host)
-                @panic("addGame: a module of the game imports a gk_host that is not this profile's host dependency; create_game must not import gk_host from another dependency");
+            if (dependency != host and (std.mem.eql(u8, name, "gk_host") or sameRootFile(dependency, host)))
+                std.debug.panic("addGame/addAndroidApp: the game module imports \"{s}\", a host that is not this profile's host dependency (a different dependency instance of gabkit_host, or one with other options): create_game must take the host from its modules argument (modules.gk_host) and import no other, because two hosts in one binary split every global of the host", .{name});
             stack.append(b.allocator, dependency) catch @panic("out of memory");
         }
     }
+}
+
+/// Whether two modules have the same root source file (a package's file, whichever dependency instance made the module).
+fn sameRootFile(a: *std.Build.Module, b: *std.Build.Module) bool {
+    const fa = moduleRootFile(a) orelse return false;
+    const fb = moduleRootFile(b) orelse return false;
+    return std.mem.eql(u8, fa, fb);
 }
 
 /// The absolute path of the directory holding `owner`'s build.zig (falls back to the path as given).
@@ -1713,6 +1717,11 @@ fn buildRootPath(owner: *std.Build) []const u8 {
 
 /// The directory of a module's root source file, absolute; null for a generated or unresolvable root.
 fn moduleRootDir(module: *std.Build.Module) ?[]const u8 {
+    return std.fs.path.dirname(moduleRootFile(module) orelse return null);
+}
+
+/// A module's root source file, absolute; null for a generated or unresolvable root.
+fn moduleRootFile(module: *std.Build.Module) ?[]const u8 {
     const lazy = module.root_source_file orelse return null;
     const owner: *std.Build, const sub_path: []const u8 = switch (lazy) {
         .src_path => |p| .{ p.owner, p.sub_path },
@@ -1720,8 +1729,7 @@ fn moduleRootDir(module: *std.Build.Module) ?[]const u8 {
         else => return null,
     };
     const arena = owner.graph.arena;
-    const file = std.fs.path.join(arena, &.{ buildRootPath(owner), sub_path }) catch @panic("out of memory");
-    return std.fs.path.dirname(file);
+    return std.fs.path.join(arena, &.{ buildRootPath(owner), sub_path }) catch @panic("out of memory");
 }
 
 /// Directories never watched: caches, installs, fetched packages (immutable by hash) and the watcher's own state.
@@ -1964,16 +1972,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     run.stdio = .inherit;
     b.step(b.fmt("{s}dev", .{options.step_prefix}), "Run the dev loop: rebuild on save, relaunch the game, write .gk-dev/status.zon (-- --clean starts from nothing, -- --no-run never starts the game)").dependOn(&run.step);
 
-    const ctl = b.addExecutable(.{ .name = "gk-ctl", .root_module = b.createModule(.{
-        .root_source_file = dev_dep.path("tools/gk-ctl.zig"),
-        .target = b.graph.host,
-        .optimize = .safe,
-        .imports = &.{.{ .name = "wire", .module = b.createModule(.{
-            .root_source_file = dev_dep.path("src/agent/wire.zig"),
-            .target = b.graph.host,
-            .optimize = .safe,
-        }) }},
-    }) });
+    const ctl = gkCtlExe(b, dev_dep);
     const ctl_run = b.addRunArtifact(ctl);
     // The watcher runs the game from the build root and gk-ctl looks in ./artifacts (the game's --gk-out): the same place.
     // Relative arguments (`shot out.png`, `push FILE`, `--dir rel`) resolve against the build root too; a game started from
@@ -2045,15 +2044,26 @@ pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: Android
 
 /// An app that cannot be built: its APK, and its AAB when Maven options ask for a bundle, fail with `message` only when a
 /// step that uses them runs, so configuring the build (any step) still works on a machine without the Android SDK.
-fn failedApp(b: *std.Build, message: []const u8, maven: anytype) AndroidApp {
+fn failedApp(b: *std.Build, message: []const u8, requested: AndroidApkOptions, ctl: ?*std.Build.Step.Run) AndroidApp {
     const failure = android_apk.failed(b, message);
-    return .{ .apk = failure, .aab = if (maven.isEmpty()) null else failure };
+    return .{
+        .apk = failure,
+        .aab = if (requested.maven.isEmpty()) null else failure,
+        .profile = requested.profile,
+        .application_id = requested.identity.application_id,
+        .gk_ctl = ctl,
+    };
 }
 
-/// Like `addAndroidApk`, and also returns the AAB and the dependency lock update step when `options.maven` is set.
+/// Like `addAndroidApk`, and also returns the AAB and the dependency lock update step when `options.maven` is set. With
+/// `profile = .dev` it returns `gk_ctl`, a run step of the live-control client over adb (docs/host.md "Android dev loop").
 pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: AndroidApkOptions) AndroidApp {
-    if (android_apk.validate(b, requested.identity) orelse android_gradle.validate(b, requested.maven)) |message| {
-        const app = failedApp(b, message, requested.maven);
+    // Present whether or not the APK can be built, so a build.zig that wires it works on a machine without the Android SDK.
+    const ctl: ?*std.Build.Step.Run = if (requested.profile == .dev) addAdbCtl(b, dep, requested.identity.application_id) else null;
+    if (android_apk.validate(b, requested.identity) orelse android_gradle.validate(b, requested.maven) orelse
+        android_apk.validateProfile(android_apk.profileCheck(requested))) |message|
+    {
+        const app = failedApp(b, message, requested, ctl);
         if (requested.native_step) |step| app.apk.addStepDependencies(step);
         return app;
     }
@@ -2066,36 +2076,177 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
     } else null;
     if (options.maven.glue.any()) options.maven = android_gradle.withGlue(b, dep, options.maven);
     const sdk = android_apk.Sdk.init(b, options);
-    if (sdk == .missing and options.native_step == null) return failedApp(b, sdk.missing, options.maven);
+    if (sdk == .missing and options.native_step == null) return failedApp(b, sdk.missing, requested, ctl);
     const host_build = dep.builder;
     const release = host_build.lazyDependency("sdl_release", .{}) orelse
-        return failedApp(b, "missing pinned SDL release", options.maven);
+        return failedApp(b, "missing pinned SDL release", requested, ctl);
+    const host_options = options.host;
+    const dev = options.profile == .dev;
     var libs: [2]std.Build.LazyPath = undefined;
     for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
         const target = androidTarget(b, arch);
-        const mobile = if (firebase_channel) |channel|
-            b.dependencyFromBuildZig(@This(), .{
-                .target = target,
-                .optimize = options.optimize,
-                .firebase = channel,
-                .@"firebase-parts" = firebaseParts(requested.maven.glue.firebase.?),
-            }).module("gk_host")
-        else
-            b.dependencyFromBuildZig(@This(), .{ .target = target, .optimize = options.optimize }).module("gk_host");
+        // Only options the game set are passed (null leaves an option out), so a game that sets none gets the dependency it
+        // got before options existed. The dev profile has live control on and, unless the game says otherwise, the profiler and
+        // capture; history is never passed (Android compiles it out).
+        const mobile = b.dependencyFromBuildZig(@This(), .{
+            .target = target,
+            .optimize = options.optimize,
+            .firebase = if (firebase_channel) |channel| channel else @as(?FirebaseChannel, null),
+            .@"firebase-parts" = if (requested.maven.glue.firebase) |f| firebaseParts(f) else @as(?FirebaseParts, null),
+            // A release app on a Debug build would otherwise inherit addHost's Debug defaults (live control, capture on).
+            .@"agent-control" = if (dev) true else if (options.optimize == .debug) host_options.agent_control orelse false else host_options.agent_control,
+            .effekseer = if (host_options.effekseer) true else @as(?bool, null),
+            .profiler = if (dev) (host_options.profiler orelse true) else host_options.profiler,
+            .capture = if (dev) (host_options.capture orelse true) else if (options.optimize == .debug) host_options.capture orelse false else host_options.capture,
+            .@"check-revision" = host_options.check_revision,
+            .@"asset-hot-reload" = host_options.asset_hot_reload,
+            .@"ui-hot-reload" = host_options.ui_hot_reload,
+        }).module("gk_host");
         const game = options.create_game(b, dep, target, options.optimize, .{
             .gk_host = mobile,
             .gk_ui = mobile.import_table.get("gk_ui").?,
             .asset_ndk = mobile.import_table.get("asset_ndk").?,
         });
+        requireSingleHost(b, game, mobile);
         const compile = addMobileApp(b, mobile, game);
         compile.root_module.strip = false;
         if (options.native_step) |step| step.dependOn(&compile.step);
         lib.* = compile.getEmittedBin();
     }
-    if (sdk == .missing) return failedApp(b, sdk.missing, options.maven);
+    if (sdk == .missing) return failedApp(b, sdk.missing, requested, ctl);
     const ndk = Android.init(b, androidTarget(b, .aarch64));
-    if (!options.maven.isEmpty()) return android_gradle.package(b, dep, release, sdk.found, options, libs, ndk);
-    return .{ .apk = android_apk.package(b, dep, release, sdk.found, options, libs, ndk) };
+    var app: AndroidApp = if (!options.maven.isEmpty())
+        android_gradle.package(b, dep, release, sdk.found, options, libs, ndk)
+    else
+        .{ .apk = android_apk.package(b, dep, release, sdk.found, options, libs, ndk) };
+    app.profile = options.profile;
+    app.application_id = options.identity.application_id;
+    app.gk_ctl = ctl;
+    return app;
+}
+
+/// What `addAppDistribution` uploads to Firebase App Distribution and Crashlytics (docs/host.md "Distribution").
+pub const AppDistributionOptions = struct {
+    source: Source,
+    /// The Firebase app id (`1:<project number>:android:<hash>`). Null reads `mobilesdk_app_id` of the client for the application id from the
+    /// same `google-services.json` at run time and prints only that id.
+    firebase_app_id: ?[]const u8 = null,
+    /// Tester groups (aliases) and tester emails that get the build.
+    groups: []const []const u8 = &.{},
+    testers: []const []const u8 = &.{},
+    /// Null uses the subject line of the last commit of the build root's repository.
+    release_notes_file: ?std.Build.LazyPath = null,
+    /// The Firebase CLI executable. Null finds `firebase` on PATH at run time and fails with the install command if there is none.
+    firebase_cli: ?[]const u8 = null,
+    /// A dev-profile app (debuggable, live control) distributes only with this set.
+    allow_dev_profile: bool = false,
+    /// The application id and `google-services.json` for the app id lookup; they default from an `.app` source.
+    application_id: ?[]const u8 = null,
+    google_services: ?std.Build.LazyPath = null,
+
+    pub const Source = union(enum) {
+        /// An app of `addAndroidApp`: the step runs after its `upload_symbols` and sends its APK, so the APK, the mapping and the
+        /// mapping id come from one Gradle run and match by construction.
+        app: AndroidApp,
+        /// A build made earlier: its APK and its archived symbols directory (`<symbols_dir>` of the build: `mapping.txt`,
+        /// `mappingFileId.txt`, the resource xml and `<abi>/libmain.so`). The Firebase CLI uploads the mapping and the symbols.
+        archived: struct { apk: std.Build.LazyPath, symbols_dir: std.Build.LazyPath },
+    };
+};
+
+/// Uploads a build to Firebase App Distribution (`firebase appdistribution:distribute`), after the Crashlytics mapping and symbols
+/// where there are any. The step needs the network, the Firebase CLI and credentials from the environment it inherits
+/// (`GOOGLE_APPLICATION_CREDENTIALS`, or the deprecated `FIREBASE_TOKEN`): it refuses without them and never takes them as arguments
+/// or keeps them in a cache key. It always runs. With `GABKIT_FIREBASE_DRY_RUN` set it prints what it would run and runs nothing.
+pub fn addAppDistribution(b: *std.Build, dep: *std.Build.Dependency, options: AppDistributionOptions) *std.Build.Step {
+    const refuse = struct {
+        fn step(builder: *std.Build, message: []const u8) *std.Build.Step {
+            return &builder.addFail(message).step;
+        }
+    }.step;
+    var application_id = options.application_id;
+    var google_services = options.google_services;
+    switch (options.source) {
+        .app => |app| {
+            if (app.profile == .dev and !options.allow_dev_profile)
+                return refuse(b, "addAppDistribution: a profile = .dev app is debuggable and carries live control; set allow_dev_profile = true to distribute it on purpose");
+            if (application_id == null and app.application_id.len != 0) application_id = app.application_id;
+            if (google_services == null) google_services = app.google_services;
+        },
+        .archived => {},
+    }
+    if (options.firebase_app_id) |id| if (!android_apk.validFirebaseAppId(id))
+        return refuse(b, b.fmt("addAppDistribution: firebase_app_id must look like 1:123456789012:android:0123456789abcdef: {s}", .{id}));
+    for ([_][]const []const u8{ options.groups, options.testers }) |list| for (list) |item| {
+        if (!android_apk.validTesterEntry(item)) return refuse(b, b.fmt("addAppDistribution: bad group or tester (no commas, spaces or leading dash): {s}", .{item}));
+    };
+    if (options.firebase_app_id == null and (application_id == null or google_services == null))
+        return refuse(b, "addAppDistribution: without firebase_app_id the step needs the application id and google-services.json (an .app source gives both when it has the Firebase glue)");
+
+    const run = b.addSystemCommand(&.{ "python3", "-I" });
+    run.addFileArg(dep.path("scripts/firebase-distribute.py"));
+    run.setName("firebase-distribute");
+    run.setCwd(b.path("."));
+    switch (options.source) {
+        .app => |app| {
+            run.addArgs(&.{ "--route", "app", "--apk" });
+            run.addFileArg(app.apk);
+            if (app.mapping_id) |id| {
+                run.addArg("--mapping-id-file");
+                run.addFileArg(id);
+            }
+            if (app.upload_symbols) |upload| run.step.dependOn(upload);
+        },
+        .archived => |archived| {
+            run.addArgs(&.{ "--route", "archived", "--apk" });
+            run.addFileArg(archived.apk);
+            run.addArg("--symbols-dir");
+            run.addDirectoryArg(archived.symbols_dir);
+        },
+    }
+    if (options.firebase_app_id) |id| run.addArgs(&.{ "--app-id", id });
+    if (application_id) |id| run.addArgs(&.{ "--application-id", id });
+    if (options.firebase_app_id == null) {
+        run.addArg("--google-services");
+        run.addFileArg(google_services.?);
+    }
+    for (options.groups) |group| run.addArg(b.fmt("--group={s}", .{group}));
+    for (options.testers) |tester| run.addArg(b.fmt("--tester={s}", .{tester}));
+    if (options.release_notes_file) |notes| {
+        run.addArg("--notes-file");
+        run.addFileArg(notes);
+    }
+    if (options.firebase_cli) |cli| run.addArgs(&.{ "--firebase-cli", cli });
+    if (options.allow_dev_profile) run.addArg("--allow-dev");
+    run.has_side_effects = true;
+    run.stdio = .inherit;
+    return &run.step;
+}
+
+/// The `gk_ctl` of a dev app: the client with `--adb <id>`, run from the build root so a relative `shot FILE` lands there. Only
+/// `dev.gabkit.*` ids and the game's own (`--adb-own`) are accepted by the client.
+fn addAdbCtl(b: *std.Build, dep: *std.Build.Dependency, application_id: []const u8) *std.Build.Step.Run {
+    const run = b.addRunArtifact(gkCtlExe(b, dep));
+    run.addArgs(&.{ "--adb", application_id, "--adb-own" });
+    run.setCwd(b.path("."));
+    run.addPassthruArgs();
+    run.has_side_effects = true;
+    run.stdio = .inherit;
+    return run;
+}
+
+/// The live-control client built for the build machine (addGame's `gk-ctl`, and the dev Android app's).
+fn gkCtlExe(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Step.Compile {
+    return b.addExecutable(.{ .name = "gk-ctl", .root_module = b.createModule(.{
+        .root_source_file = dep.path("tools/gk-ctl.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+        .imports = &.{.{ .name = "wire", .module = b.createModule(.{
+            .root_source_file = dep.path("src/agent/wire.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }) }},
+    }) });
 }
 
 // The pinned stb progressive decoder skips blocks whose bits are already buffered once it meets a

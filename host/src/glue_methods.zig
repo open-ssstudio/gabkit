@@ -46,4 +46,6 @@ pub const firebase = struct {
     pub const set_key: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "setKey", .sig = "([B)V" };
     pub const set_user_id: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "setUserId", .sig = "([B)V" };
     pub const test_crash: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "testCrash", .sig = "(I)V" };
+    pub const record_freeze: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "recordFreeze", .sig = "([B)V" };
+    pub const freeze_ended: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "freezeEnded", .sig = "(I)V" };
 };
