@@ -51,6 +51,7 @@ fn viewportOf(pixels: [2]f32, safe: [4]f32) touch.Viewport {
 }
 
 pub fn start(world: *World, ctx: *engine.Ctx) !void {
+    world.pad.setCharges(0, world.dash_charges, 0);
     if (engine.host(ctx)) |hc| {
         world.pad.setViewport(viewportOf(hc.metrics.pixels, hc.metrics.safe));
     } else world.pad.setViewport(viewportOf(arena, .{ 0, 0, 0, 0 }));
@@ -79,8 +80,12 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void {
     }
     const dash = input.buttons[0];
     world.denied += dash.denied;
+    // The Pad gated each down against the charges it mirrored then; presses beyond what the rules have left are denied too.
     for (0..dash.presses) |_| {
-        if (world.dash_charges == 0) break;
+        if (world.dash_charges == 0) {
+            world.denied += 1;
+            continue;
+        }
         if (world.dash_charges == dash_charges_max) world.dash_wait = dash_recharge_seconds;
         world.dash_charges -= 1;
         world.dashes += 1;
@@ -157,6 +162,19 @@ test "touch example: the stick steers the hero, tap dashes, charges run out" {
     try h.tick(60);
     try testing.expect(@abs(w.hero.vel.x) < 1);
     try testing.expectEqual(@as(u8, 1), w.dash_charges);
+}
+
+test "touch example: taps beyond the charges inside one tick are denied" {
+    var h = try engine.headless(@This(), testing.allocator, .{});
+    defer h.deinit();
+    const w = h.world();
+    for (0..3) |_| {
+        try finger(&h, 1, .down, 300, 570);
+        try finger(&h, 1, .up, 300, 570);
+    }
+    try h.tick(1);
+    try testing.expectEqual(@as(u32, 2), w.dashes);
+    try testing.expectEqual(@as(u32, 1), w.denied);
 }
 
 fn simulate(gpa: std.mem.Allocator) !u64 {

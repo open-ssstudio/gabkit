@@ -124,7 +124,7 @@ test "touch stick: a fast release flicks, a slow one does not, once" {
     _ = fast.sample(&l, dt);
     ev(&fast, &l, 0, .move, 140, 700);
     _ = fast.sample(&l, dt);
-    ev(&fast, &l, 0, .up, 180, 700); // 40 units a tick = 1200 per second
+    ev(&fast, &l, 0, .up, 180, 700); // samples at 60, 100, 140, then the up: 120 units over 3 ticks = 1200 per second
     const s = fast.sample(&l, dt).sticks[0];
     try expect(!s.active);
     try expectEqual(@as(f32, 0), s.value.x);
@@ -190,53 +190,53 @@ test "touch ownership: two fingers, stick and buttons" {
     var p = pad();
     down(&p, 0, 100, 700);
     down(&p, 1, 150, 700); // the zone is taken: free
-    try expectEqual(touch.pad.OwnerKind.stick, p.owners[0].kind);
-    try expectEqual(touch.pad.OwnerKind.free, p.owners[1].kind);
+    try expectEqual(touch.OwnerKind.stick, p.owners[0].kind);
+    try expectEqual(touch.OwnerKind.free, p.owners[1].kind);
     down(&p, 2, 340, 740);
-    try expectEqual(touch.pad.OwnerKind.button, p.owners[2].kind);
+    try expectEqual(touch.OwnerKind.button, p.owners[2].kind);
     down(&p, 3, 340, 740); // held by finger 2
-    try expectEqual(touch.pad.OwnerKind.ignored, p.owners[3].kind);
+    try expectEqual(touch.OwnerKind.ignored, p.owners[3].kind);
     move(&p, 1, 120, 720); // a free finger never becomes the stick
     try expectApproxEqAbs(@as(f32, 0), p.sample(&layout, dt).sticks[0].value.x, 1e-6);
     up(&p, 0, 100, 700);
-    try expectEqual(touch.pad.OwnerKind.none, p.owners[0].kind);
-    try expectEqual(touch.pad.OwnerKind.free, p.owners[1].kind);
+    try expectEqual(touch.OwnerKind.none, p.owners[0].kind);
+    try expectEqual(touch.OwnerKind.free, p.owners[1].kind);
     // A free finger on a button goes down on a free button: owned.
     var q = pad();
     down(&q, 0, 10, 10);
-    try expectEqual(touch.pad.OwnerKind.free, q.owners[0].kind);
+    try expectEqual(touch.OwnerKind.free, q.owners[0].kind);
     down(&q, 1, 100, 700);
-    try expectEqual(touch.pad.OwnerKind.stick, q.owners[1].kind);
+    try expectEqual(touch.OwnerKind.stick, q.owners[1].kind);
 }
 
 test "touch ownership: captured, excluded and disabled controls" {
     var p = pad();
     ev(&p, &layout, 0, .down, 100, 700);
     p.feed(&layout, .{ .id = 1, .phase = .down, .pos = .{ .x = 100, .y = 700 }, .device = .touch, .captured = true });
-    try expectEqual(touch.pad.OwnerKind.ignored, p.owners[1].kind);
+    try expectEqual(touch.OwnerKind.ignored, p.owners[1].kind);
 
     const excl = [_]touch.Placed{.{ .anchor = .bottom_left, .w = 60, .h = 60 }};
     const l: touch.Layout = .{ .sticks = &plain_sticks, .buttons = &buttons, .exclusions = &excl };
     var q = pad();
     ev(&q, &l, 0, .down, 30, 770);
-    try expectEqual(touch.pad.OwnerKind.ignored, q.owners[0].kind);
+    try expectEqual(touch.OwnerKind.ignored, q.owners[0].kind);
     ev(&q, &l, 1, .down, 80, 770);
-    try expectEqual(touch.pad.OwnerKind.stick, q.owners[1].kind);
+    try expectEqual(touch.OwnerKind.stick, q.owners[1].kind);
 
     var r = pad();
     try r.setRuntimeExclusions(&.{.{ .x = 0, .y = 500, .w = 50, .h = 50 }});
     ev(&r, &layout, 0, .down, 10, 510);
-    try expectEqual(touch.pad.OwnerKind.ignored, r.owners[0].kind);
+    try expectEqual(touch.OwnerKind.ignored, r.owners[0].kind);
     var too_many: [touch.max_runtime_exclusions + 1]touch.Rect = @splat(.{});
     try std.testing.expectError(error.TooManyRects, r.setRuntimeExclusions(&too_many));
 
     var d = pad();
     d.setStickEnabled(0, false);
     down(&d, 0, 100, 700);
-    try expectEqual(touch.pad.OwnerKind.free, d.owners[0].kind);
+    try expectEqual(touch.OwnerKind.free, d.owners[0].kind);
     d.setButtonEnabled(0, false);
     down(&d, 1, 340, 740);
-    try expectEqual(touch.pad.OwnerKind.free, d.owners[1].kind);
+    try expectEqual(touch.OwnerKind.free, d.owners[1].kind);
 }
 
 test "touch button: a captured finger never presses" {
@@ -278,23 +278,69 @@ test "touch cancel: releaseAll" {
     try expect(!s.sticks[0].active and !s.buttons[0].held);
     try expectEqual(@as(u16, 1), s.buttons[0].releases);
     up(&p, 0, 100, 700); // stray
-    try expectEqual(touch.pad.OwnerKind.none, p.owners[0].kind);
+    try expectEqual(touch.OwnerKind.none, p.owners[0].kind);
 }
 
-test "touch viewport: a new size cancels held controls, the same size keeps them" {
+test "touch viewport: any change cancels held controls, the same viewport keeps them" {
     var p = pad();
     down(&p, 0, 100, 700);
     move(&p, 0, 130, 700);
+    p.setViewport(viewport);
+    try expect(p.sample(&layout, dt).sticks[0].active);
     var v = viewport;
     v.safe_px = .{ 0, 20, 0, 0 };
-    p.setViewport(v);
-    try expect(p.sample(&layout, dt).sticks[0].active);
-    v.size_px = .{ 800, 400 };
     p.setViewport(v);
     try expect(!p.sample(&layout, dt).sticks[0].active);
     move(&p, 0, 200, 300); // stray after the cancel
     up(&p, 0, 200, 300);
     try expect(!p.sample(&layout, dt).sticks[0].active);
+    down(&p, 0, 340, 740);
+    v.size_px = .{ 800, 400 };
+    p.setViewport(v);
+    try expect(!p.sample(&layout, dt).buttons[0].held);
+}
+
+test "touch viewport: a new size clears the runtime exclusions, a safe change keeps them" {
+    var p = pad();
+    try p.setRuntimeExclusions(&.{.{ .x = 0, .y = 0, .w = 10, .h = 10 }});
+    var v = viewport;
+    v.safe_px = .{ 0, 20, 0, 0 };
+    p.setViewport(v);
+    try expectEqual(@as(u8, 1), p.runtime_exclusion_count);
+    v.size_px = .{ 800, 400 };
+    p.setViewport(v);
+    try expectEqual(@as(u8, 0), p.runtime_exclusion_count);
+}
+
+test "touch edges: a re-touch before the sample keeps the previous finger's flick and aim release" {
+    const flicky = [_]touch.StickDef{stickDef(.{ .flick_speed = 500 })};
+    const l: touch.Layout = .{ .sticks = &flicky, .buttons = &buttons };
+    var p = pad();
+    ev(&p, &l, 0, .down, 60, 700);
+    _ = p.sample(&l, dt);
+    ev(&p, &l, 0, .move, 120, 700);
+    ev(&p, &l, 0, .up, 180, 700);
+    ev(&p, &l, 0, .down, 100, 700); // again, in the same tick
+    const s = p.sample(&l, dt).sticks[0];
+    try expect(s.active);
+    try expectApproxEqAbs(@as(f32, 1), s.flick.?.x, 1e-6);
+
+    var q = pad();
+    q.setCharges(1, 2, 0);
+    down(&q, 0, 340, 640);
+    move(&q, 0, 340, 560);
+    up(&q, 0, 340, 560);
+    down(&q, 0, 340, 640);
+    const b = q.sample(&layout, dt).buttons[1];
+    try expect(b.held);
+    try expectApproxEqAbs(@as(f32, -1), b.aim_released.?.y, 1e-5);
+    try expectEqual(@as(u16, 1), b.presses);
+
+    // A down and up inside one tick, before the first sample, still flicks from the down point.
+    var r = pad();
+    ev(&r, &l, 0, .down, 60, 700);
+    ev(&r, &l, 0, .up, 160, 700); // 100 units in one tick
+    try expectApproxEqAbs(@as(f32, 1), r.sample(&l, dt).sticks[0].flick.?.x, 1e-6);
 }
 
 test "touch feed: stray move, up and cancel change nothing" {

@@ -837,8 +837,13 @@ fn viewport(pixels: [2]f32, safe: [4]f32) touch.Viewport {
     return .{ .size_px = pixels, .safe_px = safe, .unit_px = pixels[0] / 360 };
 }
 
+const steer: gabkit.parts.Steering = .{ .max_speed = 200, .max_force = 2000 };
+
 pub fn start(world: *World, ctx: *engine.Ctx) !void {
-    if (engine.host(ctx)) |hc| world.pad.setViewport(viewport(hc.metrics.pixels, hc.metrics.safe));
+    world.pad.setCharges(0, world.charges, 0);
+    if (engine.host(ctx)) |hc| {
+        world.pad.setViewport(viewport(hc.metrics.pixels, hc.metrics.safe));
+    } else world.pad.setViewport(viewport(.{ 360, 640 }, .{ 0, 0, 0, 0 })); // headless: no host, no metrics
 }
 
 pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void {
@@ -863,6 +868,6 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void {
 ```
 
 Draw from `world.pad.visual(&layout)` (pixels). To keep the system back gesture off the pad on Android, pass
-`pad.controlRegions(&layout, &buf)` to `host.gestures.setExclusion` after each `.resized`. Proof: `zig build test` for the
+`pad.controlRegions(&layout, &buf)` to `host.gestures.setExclusion` after each `.resized` (GKIT-77, not yet available). Proof: `zig build test` for the
 rules (feed `Finger` values to `pad.feed` in a headless test) and a script with `finger_down`, `finger_move` and
 `finger_up` steps plus `expect world` on the hero.

@@ -3,9 +3,6 @@
 
 const Vec2 = @import("gk_numeric").Vec2;
 
-/// The longest flick window a stick keeps.
-pub const max_flick_ticks = 8;
-
 /// Nine reference points of the safe area. Offsets are in screen axes (x right, y down), so a control anchored at the
 /// bottom moves inward with a negative `y`.
 pub const Anchor = enum(u8) {
@@ -51,7 +48,7 @@ pub const Placed = struct {
     h: f32 = 0,
 };
 
-/// A rectangle in drawable pixels; `host.gestures.Rect` has the same fields.
+/// A rectangle in drawable pixels; `host.gestures.Rect` (GKIT-77, not yet available) will have the same fields.
 pub const Rect = struct {
     x: f32 = 0,
     y: f32 = 0,

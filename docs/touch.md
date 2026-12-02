@@ -47,8 +47,8 @@ At `down` a finger gets one owner that lasts until its `up` or `cancel`:
 4. Otherwise **free**: the pad does not use it and the game may.
 
 A finger that moves into a zone later never takes it; ownership is decided once. A `down` on a slot still held resets
-that slot (no press). A `move`, `up` or `cancel` for a slot the pad does not own (after a rewind, `releaseAll` or a new
-viewport size) is ignored. `Pad.owners[id]` says who has a finger (`none`, `ignored`, `free`, `stick`, `button`).
+that slot (no press). A `move`, `up` or `cancel` for a slot the pad does not own (after `releaseAll` or a viewport
+change) is ignored. `Pad.owners[id]` says who has a finger (`none`, `ignored`, `free`, `stick`, `button`).
 
 ## The tick
 
@@ -71,8 +71,9 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void {
 ```
 
 Set the viewport once in `start` from the host's metrics (`engine.host(ctx).?.metrics`; the host sends `.resized` only on a
-change, and a headless run has no host, so set a default); `setViewport` with the same drawable size changes nothing
-else, and a new size cancels every held control.
+change, and a headless run has no host, so set a default); `setViewport` with the same viewport changes nothing; any
+change (size, safe insets or unit) cancels every held control, and a new drawable size also clears the runtime exclusions,
+so a game sets them again on `.resized`.
 
 - `feed(&layout, finger)` in `event`; call `sample(&layout, dt)` once per tick. Edges (`presses`, `releases`, `denied`,
   `aim_released`, `flick`) build up between samples and the **next** sample takes them, so a tap that goes down and up
@@ -81,13 +82,15 @@ else, and a new size cancels every held control.
 - Stick `value` is the offset from the base over `max_radius`, dead zone removed and rescaled, length at most 1, y down.
   Feed it to steering: `desired = value.scale(steer.max_speed)`, then `gk.parts.steering.apply(steer, &body, force, dt)`
   with a force toward `desired` ([parts.md](parts.md)).
-- `flick` is the unit direction of the finger's travel over the last `flick_ticks` samples, once, when the release is at
-  least `flick_speed` fast. The speed is measured over `flick_n * dt`, `flick_n` being the samples the pad has for it (at
-  least one: a down and up inside one tick can flick).
+- `flick` is the unit direction of the finger's travel, once, when the release is at least `flick_speed` fast. The pad
+  keeps the finger's position at each `sample` while it is held; the travel runs from the oldest of the last
+  `flick_ticks` of those to the release point, over `flick_n * dt` seconds, `flick_n` being how many it had (at least
+  one, so a down and up inside one tick flicks from the down point). Samples at 60, 100 and 140 and a release at 180
+  travel 120 units in 3 ticks.
 - **Aim** buttons: `aim` is the finger's offset from the centre over `aim_radius`, dead zone removed, while held;
   `aim_released` is the same at the release (zero when released in the dead zone: the game's "cancel"), once. `fire =
   .on_release` makes the press come with the release.
-- **Cancel** (a `.cancel` phase, `releaseAll`, a new viewport size, disabling a control): the stick reads zero with no
+- **Cancel** (a `.cancel` phase, `releaseAll`, a changed viewport, disabling a control): the stick reads zero with no
   flick, a button's `held` drops and counts a `release` (so presses and releases pair), and there is no `on_release`
   press and no `aim_released`.
 
@@ -95,7 +98,9 @@ else, and a new size cancels every held control.
 
 The rules own charges. `setCharges(i, n, cooldown)` mirrors them into button `i` for `gate_on_empty` and for display
 (`cooldown` is the fraction still to wait, 0..1); the pad never changes them. A button with `gate_on_empty` starts with
-zero charges, so it denies until the game sets some. `setStickEnabled` and `setButtonEnabled` turn a control off: it
+zero charges, so it denies until the game sets some. `denied` is decided against the charges mirrored at the moment of
+the down, so several downs inside one tick all pass while the mirror says there is a charge: the rules refuse the
+presses beyond what they have left (the example counts those as denied too). `setStickEnabled` and `setButtonEnabled` turn a control off: it
 cancels, its finger stops being ours, and later downs fall through to the next control or become free.
 
 `visual(&layout)` gives the game what to draw, in drawable pixels: per stick `base`, `knob`, `radius`, `pressed`,
@@ -106,13 +111,22 @@ pad until then. The pad draws nothing.
 ## Exclusions
 
 - `Layout.exclusions` (`Placed`, units) and `Pad.setRuntimeExclusions(rects)` (pixels, at most
-  `max_runtime_exclusions` = 8, for UI the game drew over the pad, such as a pause button) make a down ignored.
+  `max_runtime_exclusions` = 8, for UI the game drew over the pad, such as a pause button) make a down ignored. A new
+  drawable size clears the runtime ones (the same rule as the gesture exclusion): set them again on `.resized`.
 - `controlRegions(&layout, out) error{TooManyRects}![]Rect` lists the stick zones and the button areas
-  (`radius + slop`) in drawable pixels, for the system gesture exclusion (GKIT-77; `host.gestures` lands with it): pass them to
+  (`radius + slop`) in drawable pixels, for the system gesture exclusion. `host.gestures` is GKIT-77 and not yet available; once it lands, pass them to
   `host.gestures.setExclusion` after `.resized` so the back gesture does not eat a stick at the screen edge. `Rect` has
-  the same fields as `gestures.Rect`. The call is the whole contract; `host.gestures` itself is the host's.
+  the same fields as `gestures.Rect`. Android caps the exclusion at 200 dp per vertical edge, so a stick zone taller than
+  that on the left or right edge is only partly excluded: keep the part that needs it, the lower 200 dp, where the thumb
+  rests.
 
 ## Limits
+
+- **A restored World image brings back old pad state.** A rewind then branch, a live restart with state and `--gk-restore`
+  put the World's `Pad` back with it: the owners of fingers that are no longer down, held controls and the viewport of
+  that moment. The game gets no hook after a restore, so the pad cannot clear itself. Until the engine sends one, after a
+  restore call `world.pad.releaseAll()` and `setViewport` from the current metrics yourself (for example from a `frame`
+  hook that sees the metrics change), or accept a stuck control until the next real touch ends it.
 
 - Counts are fixed by the type: `layout.sticks.len` and `layout.buttons.len` must equal the `Pad`'s (asserted).
 - A stick's flick ring keeps `max_flick_ticks` (8) samples.

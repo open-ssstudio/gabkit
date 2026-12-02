@@ -6,10 +6,12 @@ const Vec2 = @import("gk_numeric").Vec2;
 const input = @import("gk_ui_policy").input;
 const layout_mod = @import("layout.zig");
 
-pub const Layout = layout_mod.Layout;
-pub const Viewport = layout_mod.Viewport;
-pub const Rect = layout_mod.Rect;
-pub const max_flick_ticks = layout_mod.max_flick_ticks;
+const Layout = layout_mod.Layout;
+const Viewport = layout_mod.Viewport;
+const Rect = layout_mod.Rect;
+
+/// The longest flick window a stick keeps.
+pub const max_flick_ticks = 8;
 
 /// Rects the game can add at run time (`setRuntimeExclusions`).
 pub const max_runtime_exclusions = 8;
@@ -74,6 +76,7 @@ pub const ButtonVisual = struct {
 };
 
 pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
+    comptime std.debug.assert(n_sticks <= 256 and n_buttons <= 256);
     return struct {
         const Self = @This();
 
@@ -94,6 +97,8 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
             finger: ?u8 = null,
             /// Drawable pixels.
             origin: Vec2 = .{},
+            /// Where the touch went down; a flick that ends before the first sample starts here.
+            down: Vec2 = .{},
             pos: Vec2 = .{},
             ring: [max_flick_ticks]Vec2 = @splat(.{}),
             ring_head: u8 = 0,
@@ -126,15 +131,17 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
         runtime_exclusion_count: u8 = 0,
         touch_seen: bool = false,
 
-        /// Call on `.resized` (and once at start). A new drawable size cancels every held control: their pixel
-        /// positions no longer mean anything.
+        /// Call on `.resized` (and once at start). Any change of the viewport (size, safe insets or unit) cancels every
+        /// held control, since their pixel positions and radii no longer mean the same. A new drawable size also clears
+        /// the runtime exclusions: the game sets them again on `.resized`.
         pub fn setViewport(self: *Self, viewport: Viewport) void {
-            if (viewport.size_px[0] != self.viewport.size_px[0] or viewport.size_px[1] != self.viewport.size_px[1]) self.releaseAll();
+            if (!std.meta.eql(viewport, self.viewport)) self.releaseAll();
+            if (viewport.size_px[0] != self.viewport.size_px[0] or viewport.size_px[1] != self.viewport.size_px[1]) self.runtime_exclusion_count = 0;
             self.viewport = viewport;
         }
 
         /// Cancels every held control (no `on_release` press, sticks to zero, no flick) and forgets every finger: their
-        /// later moves and ups are stray and ignored. For a pause, a lost focus or a rewind.
+        /// later moves and ups are stray and ignored. For a pause or a lost focus.
         pub fn releaseAll(self: *Self) void {
             for (&self.sticks) |*s| cancelStick(s);
             for (&self.buttons) |*b| cancelButton(b);
@@ -143,7 +150,6 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
 
         pub fn setStickEnabled(self: *Self, i: usize, on: bool) void {
             std.debug.assert(i < n_sticks);
-            if (i >= n_sticks) return;
             const s = &self.sticks[i];
             if (!on) self.disown(s.finger, .ignored);
             if (!on) cancelStick(s);
@@ -152,7 +158,6 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
 
         pub fn setButtonEnabled(self: *Self, i: usize, on: bool) void {
             std.debug.assert(i < n_buttons);
-            if (i >= n_buttons) return;
             const b = &self.buttons[i];
             if (!on) self.disown(b.finger, .ignored);
             if (!on) cancelButton(b);
@@ -163,7 +168,6 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
         /// the fraction still to wait, 0..1.
         pub fn setCharges(self: *Self, i: usize, charges: u16, cooldown: f32) void {
             std.debug.assert(i < n_buttons);
-            if (i >= n_buttons) return;
             self.buttons[i].charges = charges;
             self.buttons[i].cooldown = std.math.clamp(cooldown, 0, 1);
         }
@@ -175,11 +179,10 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
             self.runtime_exclusion_count = @intCast(rects.len);
         }
 
-        /// One contact change, from `Event.finger`. Moves and ups of a finger the pad does not know (after a rewind, a
-        /// `releaseAll`, a resize) are ignored; a down on a slot still held resets it first.
+        /// One contact change, from `Event.finger`. Moves and ups of a finger the pad does not know (after a
+        /// `releaseAll` or a viewport change) are ignored; a down on a slot still held resets it first.
         pub fn feed(self: *Self, layout: *const Layout, f: input.Finger) void {
             std.debug.assert(f.id < input.max_fingers);
-            if (f.id >= input.max_fingers) return;
             std.debug.assert(layout.sticks.len == n_sticks and layout.buttons.len == n_buttons);
             const p: Vec2 = .{ .x = f.pos.x, .y = f.pos.y };
             const owner = self.owners[f.id];
@@ -286,9 +289,9 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
             return out;
         }
 
-        /// The stick zones and button areas in drawable pixels, for `host.gestures.setExclusion` so the system back
-        /// gesture does not eat a stick or a button at the screen edge. Disabled controls are included: the set stays
-        /// stable.
+        /// The stick zones and button areas in drawable pixels, for `host.gestures.setExclusion` (GKIT-77, not yet
+        /// available) so the system back gesture does not eat a stick or a button at the screen edge. Disabled
+        /// controls are included: the set stays stable.
         pub fn controlRegions(self: *const Self, layout: *const Layout, out: []Rect) error{TooManyRects}![]Rect {
             std.debug.assert(layout.sticks.len == n_sticks and layout.buttons.len == n_buttons);
             var n: usize = 0;
@@ -336,8 +339,7 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
                     s.origin = if (def.floating) p else self.viewport.point(def.rest);
                     s.pos = p;
                     s.ring_len = 0;
-                    s.flick_pending = false;
-                    pushRing(s, p);
+                    s.down = p;
                     followOrigin(s, def, self.viewport.unit_px);
                     return .{ .kind = .stick, .index = @intCast(i) };
                 }
@@ -354,7 +356,6 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
         fn pressButton(_: *Self, def: layout_mod.ButtonDef, b: *ButtonState, id: u8, p: Vec2) void {
             b.finger = id;
             b.pos = p;
-            b.aim_released = null;
             if (def.gate_on_empty and b.charges == 0) {
                 b.armed = false;
                 b.denied +|= 1;
@@ -394,11 +395,11 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
         }
 
         fn startFlick(def: layout_mod.StickDef, s: *StickState) void {
-            if (!(def.flick_speed > 0) or s.ring_len == 0) return;
+            if (!(def.flick_speed > 0)) return;
             const n: u8 = @min(s.ring_len, std.math.clamp(def.flick_ticks, 1, max_flick_ticks));
             s.flick_pending = true;
-            s.flick_n = n;
-            s.flick_from = s.ring[(s.ring_head + max_flick_ticks - n) % max_flick_ticks];
+            s.flick_n = @max(n, 1);
+            s.flick_from = if (n == 0) s.down else s.ring[(s.ring_head + max_flick_ticks - n) % max_flick_ticks];
             s.flick_to = s.pos;
         }
 
