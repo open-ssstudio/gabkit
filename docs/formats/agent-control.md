@@ -252,16 +252,16 @@ Each is a `call` whose `args` is a JSON object. A call while history is off is `
 
 | Action | gk-ctl | Args | Reply |
 |---|---|---|---|
-| `engine.history` | `history [--hashes]` | `hashes` (bool) | `from`, `head`, `cursor`, `in_history`, `interval`, `images`, `bytes` (the image ring), `log_bytes`, `dropped`, `cuts`, `image_ticks` (ticks, or `{tick, cut, hash}` with `hashes`), and after a restart `carried` `{from_build, hashes, check, reset, added, dropped}` |
+| `engine.history` | `history [--hashes]` | `hashes` (bool) | `from`, `head`, `cursor`, `in_history`, `interval`, `images`, `bytes` (the image ring), `log_bytes`, `dropped` (images a full log or a cut forced out; the ring's rotation is not counted), `cuts`, `image_ticks` (ticks, or `{tick, cut, hash}` with `hashes`), and after a restart `carried` `{from_build, hashes, check, diverged, reset, added, dropped}` (`check`: the hash check runs; `diverged`: this pass already reported its first difference) |
 | `engine.rewind` | `rewind T` | `tick`: a tick, or `-N` ticks before the cursor | `tick`, `image_tick` (the image it started from), `replayed`, `ms`, `in_history`. Paused |
-| `engine.replay` | `replay-to T\|head [--check] [--stop-on-diverge]` | `tick` (a number or `"head"`), `check` (default: on after a live restart, off otherwise), `stop_on_diverge` | `tick`, `replayed`, `ms`, `checked`, `in_history`, `diverged` (null, or `{from, to, by, paths}`: `by` is `"image"` in the same build, which stops the replay, or `"hash"` after a restart into changed code, which goes on unless `stop_on_diverge`; `paths` are `{path, old, new}`, empty for `hash`), `stopped` when a record could not be replayed, and `check_skipped` when the restart changed a type. Paused |
+| `engine.replay` | `replay-to T\|head [--check] [--stop-on-diverge]` | `tick` (a number or `"head"`), `check` (default: on after a live restart, off otherwise), `stop_on_diverge` | `tick`, `replayed`, `ms`, `checked`, `in_history`, `diverged` (null, or `{from, to, by, paths}`: `by` is `"image"` in the same build, which stops the replay, or `"hash"` after a restart into changed code, which goes on unless `stop_on_diverge`; `paths` are `{path, old, new}`, empty for `hash`), `stopped` when a record could not be replayed (also "a logged edit did not apply"), and `check_skipped` (why) when the restart changed a type or a repro file came from another build. Paused |
 | `engine.history.verify` | `history verify [FROM TO]` | `from`, `to` | `deterministic` (false on a mismatch or a stop), `checked` (intervals), `mismatch` (null or as `diverged`), `stopped`. The live World is put back |
 | `engine.history.diff` | `history diff T` | `tick`: an image tick | `tick`, `now`, `paths` `{path, then, now}` (at most 32); `not_found` when no image has that tick |
 | `engine.history.save` | `history save NAME` | `name` (letters, digits, `-`, `_`, `.`) | `path` (`<out>/world/NAME.gkimg`), `bytes`, `images`, `from`, `head` |
 
 A tick outside the window (`from` to `head`) is `wrong_state`, and so is `replay` while a hook failure is held. In history
-the input steps (`tap`, `long_press`, `drag`, `hover`, `wheel`, `key`, `key_raw`, `text`) are `wrong_state`: input is not
-sent into the past. `step` replays ticks from the log.
+the input steps (`tap`, `long_press`, `drag`, `hover`, `wheel`, `key`, `key_raw`, `text`) and `run FLOW.zon` are
+`wrong_state`: input is not sent into the past. `step` replays ticks from the log.
 
 `specs` is a JSON object keyed by registered command, action or query name. Each value has `description`,
 `args` (an array of `name`, `type`, `required`, `default` and `doc`), and `example`. A non-null `default`

@@ -21,7 +21,7 @@ All integers are little-endian, written field by field.
 | Part | Content |
 |---|---|
 | header (45 bytes) | u32 version (1), u32 hz, u32 image interval in ticks, u64 from tick, u64 head tick, u64 cursor tick, u64 cursor log offset, u8 in history (0 or 1) |
-| images | u32 count; each: u64 tick, u64 log offset, u8 flags (bit 0: a cut image), u64 game build, u32 length, then a World image v2 of that length (no state entries) |
+| images | u32 count; each: u64 tick, u64 log offset, u8 flags (bit 0: a cut image), u64 game build, u64 seed (the run's seed at that image; a snapshot load changes it), u32 length, then a World image v2 of that length (no state entries) |
 | hashes | u32 count; each: u64 tick, u64 World hash (`gk_world.hash`) |
 | log | u32 length, then that many bytes of records |
 
@@ -44,7 +44,8 @@ A record is a u8 kind, then for kinds with a payload a u16 length and that many 
 An `Event` is its u8 union tag, then its fields in declaration order: numbers, bools and enums as their bytes, an
 optional as a presence byte and the value, text as a u16 length and bytes (at most 4096; a longer event is logged as a
 cut). The `.sdl` variant is the 128-byte `SDL_Event`, then for a text input, text editing or drop event its text as a
-u16 length and bytes; its other pointers read back as null.
+u16 length and bytes; its other pointers read back as null, a user event's `data1` and `data2` included (they belonged
+to the run that pushed it).
 
 The log is replayed only by the GabKit version that wrote it or a newer one. A record a reader cannot decode (a damaged
 one, or an `Event` tag it does not know) stops the replay there and says so.

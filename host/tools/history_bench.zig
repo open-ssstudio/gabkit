@@ -1,7 +1,8 @@
 //! `zig build history-bench`: the rewind history's costs (D1) by instruction counts (Linux perf counter, user space) and
 //! wall time, on a ReleaseFast host with live control: the steady per-tick capture at 1k and 10k entities (the tick
 //! record plus one image a second, amortised), the per-frame log record, and a rewind's latency (an image copy plus up
-//! to a second of replayed ticks).
+//! to a second of replayed ticks), and a live restart in history (the `gk.history` carry written, then read by the new
+//! build: its images and hashes, and the replay back to the cursor is not part of it).
 const std = @import("std");
 const gk_host = @import("gk_host");
 const engine = gk_host.engine;
@@ -115,6 +116,34 @@ fn run(comptime n: u32, counter: ?Counter) !void {
     }.f, .{loop});
     if (loop.core.tick_count != head) return error.ReplayMissedHead;
 
+    // A live restart a full window back in history (25 s: 30 s of history, a second's slack at each end): the restart
+    // image with its carry (the log from the cursor and the hashes of the images after it), then the new process
+    // restoring it and taking the carry.
+    try on.tick(30 * 60 - (head - h.from()));
+    _ = try Ops.rewind(loop, h.head_tick - 25 * 60);
+    var image: []u8 = &.{};
+    defer gpa.free(image);
+    const restart_write = try measure(counter, struct {
+        fn f(l: @TypeOf(loop), out: *[]u8) !void {
+            const carry = (try Ops.restartState(l, gpa)).?;
+            defer gpa.free(carry);
+            const states = [_]engine.world.snapshot.State{.{ .name = "gk.history", .bytes = carry }};
+            out.* = try l.core.writeSnapshotAllocWith(gpa, &states);
+        }
+    }.f, .{ loop, &image });
+    var next = try engine.headless(Game, gpa, .{ .seed = 1 });
+    defer next.deinit();
+    const restart_read = try measure(counter, struct {
+        fn f(l: @TypeOf(next.loop), bytes: []const u8) !void {
+            var report: engine.world.RestoreReport = .{};
+            try l.restore(bytes, &report);
+            try l.startHistory(30, 256 << 20, 16 << 20);
+            Ops.load(l, bytes, &report);
+        }
+    }.f, .{ next.loop, image });
+    if (!next.loop.hist.in_history) return error.RestartNotInHistory;
+    _ = try Ops.replayTo(loop, null, false, false);
+
     // One frame record (last: the replay above would run them all).
     const frames = 10_000;
     const frame_cost = try measure(counter, struct {
@@ -139,6 +168,7 @@ fn run(comptime n: u32, counter: ?Counter) !void {
     std.debug.print("  frame record          {d:>10.1} instr  {d:>8.3} us\n", .{ per.instr(frame_cost, frames), per.us(frame_cost, frames) });
     std.debug.print("  rewind (59 ticks)     {d:>10.0} instr  {d:>8.2} ms\n", .{ per.instr(rewind, 1), per.us(rewind, 1000) });
     std.debug.print("  replay to head (Live) {d:>10.0} instr  {d:>8.2} ms\n", .{ per.instr(live, 1), per.us(live, 1000) });
+    std.debug.print("  restart 25 s back     {d:>10.0} instr  {d:>8.2} ms write   {d:.0} instr  {d:.2} ms read ({d} KiB image)\n", .{ per.instr(restart_write, 1), per.us(restart_write, 1000), per.instr(restart_read, 1), per.us(restart_read, 1000), image.len / 1024 });
 }
 
 pub fn main() !void {

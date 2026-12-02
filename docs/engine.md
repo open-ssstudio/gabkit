@@ -261,8 +261,9 @@ made at the launch seed, and the log says why. The fields the restore reset are 
 on the overlay for 10 s. F5 or `gk-ctl
 fresh` (`engine.fresh`) asks the watcher for a fresh World. While a tick failure is held under live control, the restart
 image is the World before that tick (GKIT-D69), not the partial one `writeSnapshotAlloc` refuses to write: the rewind
-history rebuilds it (its newest image, replayed through the log to the failed tick), and the restart encodes that, at the
-tick count before the failed tick (docs/dev-loop.md). With history off the image is the World as the failure left it.
+history rebuilds it (live: its newest image, replayed through the log to the failed tick; in history, when the tick
+failed in a replay: the World at the cursor, and the restart keeps carrying the log with the failed tick), and the
+restart encodes that, at the tick count before the failed tick (docs/dev-loop.md). With history off the image is the World as the failure left it.
 
 ## Rewind
 
@@ -276,7 +277,9 @@ What it asks of a game: everything that decides the next tick lives in the World
 `ctx.rng`, the time from `ctx`), never from a global, the wall clock or a platform random; then a replay is exact, and
 `gk-ctl history verify` checks it. The `frame` hooks are replayed with the logged `alpha` and `frame_dt`, so a `frame`
 that writes the World is fine. There is no hook after a rewind: state a plugin or the game derived from the World (an
-index, UI motions, particles, sounds) is not rewound and may be stale until it is rebuilt.
+index, UI motions, particles) is not rewound and may be stale until it is rebuilt; the audio plugin stops its voices
+on a rewind and mutes replay. In history the game's `event` sees no event, lifecycle ones included (plugins still get
+those), and a dev-tools write to the World (a game command, a World tunable) is undone rather than branching.
 
 ## Not yet
 
