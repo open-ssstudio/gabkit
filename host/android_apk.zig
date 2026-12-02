@@ -86,12 +86,13 @@ pub const Firebase = struct {
     /// The game's `google-services.json`, from its build config (a path option); copied only into the generated Gradle
     /// project, never into the repo. Its `client` list must hold the app's applicationId.
     google_services: Path,
-    /// Sent as the `gk_channel` user property. `release` turns off `host.firebase.testCrash` and the crash share sheet.
+    /// Sent as the `gk_channel` user property. `release` makes `host.firebase.testCrash` a compile error and
+    /// `host.firebase.offer_crash_share` false.
     channel: Channel,
     crashlytics: bool = true,
     analytics: bool = true,
     /// `consent_first` (the default): Analytics collection and analytics storage stay off until the game passes consent
-    /// (`host.firebase.setConsent`); Crashlytics is on. `on`: Analytics collects from the first launch.
+    /// (`host.firebase.grantConsent`); Crashlytics is on. `on`: Analytics collects from the first launch.
     collection: Collection = .consent_first,
     /// With `ads` glue: each MAX impression's revenue is logged as Firebase's `ad_impression` (USD, `appLovin`).
     forward_ad_revenue: bool = true,

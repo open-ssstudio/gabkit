@@ -10,8 +10,13 @@ pub const max_params = 25;
 pub const max_text = 100;
 /// Distinct event names per app user.
 pub const max_events = 500;
-/// Event names GabKit logs itself: the four store funnel events and `ad_impression`. A catalog shares the 500.
-pub const gabkit_events = 5;
+/// Event names GabKit logs itself: the four store funnel events (`host.analytics.store`) and `ad_impression` (the Java
+/// glue). A catalog shares the 500 and cannot use these names.
+pub const gabkit_event_names = [_][]const u8{ "ad_impression", "gk_purchase_start", "gk_purchase_cancel", "gk_purchase_fail", "gk_purchase_grant" };
+pub const gabkit_events = gabkit_event_names.len;
+/// User properties GabKit sets itself (`gk_channel`, from the Java glue). A game has the rest of the 25.
+pub const gabkit_property_names = [_][]const u8{"gk_channel"};
+pub const max_game_properties = max_properties - gabkit_property_names.len;
 /// User property names and values; properties per app.
 pub const max_property_name = 24;
 pub const max_property_value = 36;
@@ -65,8 +70,14 @@ pub fn problem(name: []const u8, kind: Kind) ?[]const u8 {
     for (name) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return "not only letters, digits and underscores";
     for (reserved_prefixes) |p| if (std.mem.startsWith(u8, name, p)) return "under a reserved prefix (firebase_, google_, ga_)";
     switch (kind) {
-        .event => for (reserved_events) |r| if (std.mem.eql(u8, name, r)) return "a reserved Firebase event name",
-        .user_property => for (reserved_properties) |r| if (std.mem.eql(u8, name, r)) return "a reserved Firebase user property",
+        .event => {
+            for (reserved_events) |r| if (std.mem.eql(u8, name, r)) return "a reserved Firebase event name";
+            for (gabkit_event_names) |r| if (std.mem.eql(u8, name, r)) return "one of GabKit's own events (ad_impression, gk_purchase_*)";
+        },
+        .user_property => {
+            for (reserved_properties) |r| if (std.mem.eql(u8, name, r)) return "a reserved Firebase user property";
+            for (gabkit_property_names) |r| if (std.mem.eql(u8, name, r)) return "GabKit's own user property (gk_channel)";
+        },
         .param => {
             for (pii_names) |r| if (std.mem.eql(u8, name, r)) return "a personal-data name (the PII deny list)";
             for (pii_parts) |r| if (std.mem.indexOf(u8, name, r) != null) return "a personal-data name (the PII deny list)";
@@ -95,6 +106,31 @@ pub fn cut(s: []const u8, max: usize) []const u8 {
     return s[0..i];
 }
 
+/// Copies `src` into `dst` as text JNI's `NewStringUTF` takes (modified UTF-8) and returns the copy: whole sequences of
+/// up to 3 bytes only, so a cut never splits a character; a 4-byte sequence, a malformed byte or NUL becomes `?`. CheckJNI
+/// aborts the app on anything else. `dst` holds the result only, the caller adds a terminator.
+pub fn jniText(dst: []u8, src: []const u8) []const u8 {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < src.len) {
+        const len = std.unicode.utf8ByteSequenceLength(src[i]) catch 0;
+        const whole = len != 0 and len <= 3 and i + len <= src.len and src[i] != 0 and
+            (len == 1 or (std.unicode.utf8Decode(src[i..][0..len]) catch null) != null);
+        if (whole) {
+            if (n + len > dst.len) break;
+            @memcpy(dst[n..][0..len], src[i..][0..len]);
+            n += len;
+            i += len;
+        } else {
+            if (n + 1 > dst.len) break;
+            dst[n] = '?';
+            n += 1;
+            i += if (len == 4 and i + 4 <= src.len) 4 else 1;
+        }
+    }
+    return dst[0..n];
+}
+
 const testing = std.testing;
 
 fn rep(comptime c: u8, comptime n: usize) *const [n]u8 {
@@ -119,7 +155,10 @@ test "names at the limits" {
     try testing.expectError(error.InvalidName, checkName("email", .param));
     try testing.expectError(error.InvalidName, checkName("player_email", .param));
     try testing.expectError(error.InvalidName, checkName("name", .param));
-    try checkName("ad_impression", .event);
+    try testing.expectError(error.InvalidName, checkName("ad_impression", .event));
+    try testing.expectError(error.InvalidName, checkName("gk_purchase_grant", .event));
+    try testing.expectError(error.InvalidName, checkName("gk_channel", .user_property));
+    try checkName("gk_purchase_refund", .event);
     try checkName("item_name", .param);
     try checkName("level_end", .event);
 }
@@ -133,4 +172,18 @@ test "cut keeps UTF-8 whole and counts UTF-16 units" {
     try testing.expectEqualStrings("a\xf0\x9f\x98\x80", cut("a\xf0\x9f\x98\x80", 3));
     // A truncated sequence at the end counts its lead byte as one unit.
     try testing.expectEqualStrings("a\xe2", cut("a\xe2", 5));
+}
+
+test "jniText never splits a character and replaces what modified UTF-8 cannot hold" {
+    var buf: [8]u8 = undefined;
+    try testing.expectEqualStrings("abc", jniText(&buf, "abc"));
+    // A 2-byte character that does not fit is left out whole.
+    try testing.expectEqualStrings("abcdefg", jniText(&buf, "abcdefg\xc3\xa9"));
+    try testing.expectEqualStrings("ab\xe2\x82\xac", jniText(&buf, "ab\xe2\x82\xac"));
+    // U+1F600 (4 bytes), a stray continuation byte, a truncated sequence and NUL.
+    try testing.expectEqualStrings("a?b", jniText(&buf, "a\xf0\x9f\x98\x80b"));
+    try testing.expectEqualStrings("a?b?", jniText(&buf, "a\x80b\xe2"));
+    try testing.expectEqualStrings("a?b", jniText(&buf, "a\x00b"));
+    // An overlong or surrogate encoding is malformed too.
+    try testing.expectEqualStrings("??", jniText(&buf, "\xc0\xaf"));
 }

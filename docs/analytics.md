@@ -32,6 +32,8 @@ null). Each of these is a compile error that names the rule:
   but letters, digits and `_`;
 - a reserved prefix (`firebase_`, `google_`, `ga_`) or a reserved event or user property name (`error`,
   `first_open`, `in_app_purchase`, `session_start`, `user_id`, ...);
+- one of GabKit's own events (`ad_impression`, `gk_purchase_start`, `gk_purchase_cancel`, `gk_purchase_fail`,
+  `gk_purchase_grant`) or its user property `gk_channel`: GabKit logs those itself, and `logDynamic` refuses them too;
 - more than 25 params, or more than 500 events counting GabKit's own 5;
 - a param named like personal data (`name`, `username`, `address`, or anything containing `email` or `phone`). The
   list is short: it is a nudge, not a guarantee.
@@ -45,7 +47,7 @@ var an: host.analytics.Analytics(Events) = undefined;   // a global or a long-li
 an.init(.{});                                            // no allocation; the 8 KiB queue is inline
 an.log(.level_end, .{ .level = 12, .result = .win, .seconds = 83.5 });
 an.setUserId(account_id);                                // gk_auth's opaque id, never an email or a name; null clears
-an.setUserProperty("difficulty", "hard");                // cut to 36 characters; null clears
+an.setUserProperty("difficulty", "hard");                // cut to 36 characters; null clears; at most 24 names
 an.pump(now_ms);                                         // once a frame (engine games: engine.analytics does it)
 an.deinit();                                             // pumps what is left
 ```
@@ -99,10 +101,13 @@ have both separators replaced with a space when encoded.
 | `u` | user id; empty clears |
 | `p` | user property name, value; empty value clears |
 | `c` | consent `analytics_storage`, `ad_storage`, `ad_user_data`, `ad_personalization`: `1`, `0`, or empty for unchanged |
-| `k` | collection: analytics `1`/`0`, crashlytics `1`/`0` |
+| `k` | collection: analytics, crashlytics: `1`, `0`, or empty for unchanged |
 
-`host.firebase.setConsent` and `setCollectionEnabled` send `c` and `k` records straight to the glue; games never write
-them into the queue.
+`host.firebase.grantConsent`, `setConsent` and `setCollectionEnabled` send `c` and `k` records straight to the glue;
+games never write them into the queue. `grantConsent(answer)` sets `analytics_storage` and Analytics collection to the
+same answer, so a refusal sends nothing. Firebase allows 25 user property names; `gk_channel` is GabKit's, so a game
+has 24, and `setUserProperty` refuses (and counts in `stats.refused`) a 25th distinct name. Text is cut on a UTF-8
+boundary.
 
 ## Store funnel
 

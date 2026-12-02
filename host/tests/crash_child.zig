@@ -72,7 +72,11 @@ pub fn main(init: std.process.Init) !void {
 fn forwardHook(kind: []const u8, message: []const u8, lines: []const []const u8) void {
     var buf: [512]u8 = undefined;
     const last = if (lines.len == 0) "" else lines[lines.len - 1];
-    const text = std.fmt.bufPrint(&buf, "gk forward: {s} lines={d} last={s} message={s}\n", .{ kind, lines.len, last, message[0..@min(message.len, 64)] }) catch return;
+    // The ring accessor (host.firebase.recordError) sees the same lines.
+    var ring: host.crash.Ring = .{};
+    const again = ring.take();
+    const same = again.len == lines.len and (lines.len == 0 or std.mem.eql(u8, again[again.len - 1], last));
+    const text = std.fmt.bufPrint(&buf, "gk forward: {s} lines={d} last={s} ring={s} message={s}\n", .{ kind, lines.len, last, if (same) "same" else "differs", message[0..@min(message.len, 64)] }) catch return;
     _ = std.c.write(2, text.ptr, text.len);
 }
 

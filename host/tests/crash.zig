@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("{s}: crash.forward {s}\n{s}", .{ case.mode, if (forwarded) "ran in a signal handler" else "did not run", failed.stderr });
             return error.ForwardMismatch;
         }
-        if (std.mem.eql(u8, case.mode, "panic") and std.mem.indexOf(u8, failed.stderr, "gk forward: panic lines=16 last=fixture log 19 message=fixture panic") == null) {
+        if (std.mem.eql(u8, case.mode, "panic") and std.mem.indexOf(u8, failed.stderr, "gk forward: panic lines=16 last=fixture log 19 ring=same message=fixture panic") == null) {
             std.debug.print("panic: crash.forward missed the message or the log ring\n{s}", .{failed.stderr});
             return error.ForwardMissedLog;
         }

@@ -182,15 +182,28 @@ fn firebaseManifest(gpa: std.mem.Allocator, firebase: apk.Firebase, ads: bool) e
     }) |entry| try entries.print(gpa, "        <meta-data android:name=\"{s}\" android:value=\"{s}\" />\n", .{
         entry[0], if (entry[1]) "true" else "false",
     });
+    // Without ads the advertising id permissions that firebase-analytics (play-services-measurement) declares are
+    // removed: a game with no ads asks for no ad id.
+    var removed: std.ArrayList(u8) = .empty;
+    defer removed.deinit(gpa);
+    if (!ads) for (ad_id_permissions) |permission|
+        try removed.print(gpa, "    <uses-permission android:name=\"{s}\" tools:node=\"remove\" />\n", .{permission});
     return std.fmt.allocPrint(gpa,
         \\<?xml version="1.0" encoding="utf-8"?>
-        \\<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-        \\    <application>
+        \\<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+        \\{s}    <application>
         \\{s}    </application>
         \\</manifest>
         \\
-    , .{entries.items});
+    , .{ removed.items, entries.items });
 }
+
+/// The ad id permissions Firebase Analytics' measurement library declares.
+pub const ad_id_permissions = [_][]const u8{
+    "com.google.android.gms.permission.AD_ID",
+    "android.permission.ACCESS_ADSERVICES_AD_ID",
+    "android.permission.ACCESS_ADSERVICES_ATTRIBUTION",
+};
 
 test "firebase manifest defaults: consent first keeps Analytics off, Crashlytics on, ad id only with ads" {
     const gpa = std.testing.allocator;
@@ -206,6 +219,10 @@ test "firebase manifest defaults: consent first keeps Analytics off, Crashlytics
         "\"google_analytics_adid_collection_enabled\" android:value=\"false\"",
         "\"firebase_crashlytics_collection_enabled\" android:value=\"true\"",
         "\"google_analytics_tcf_data_enabled\" android:value=\"true\"",
+        "<uses-permission android:name=\"com.google.android.gms.permission.AD_ID\" tools:node=\"remove\" />",
+        "<uses-permission android:name=\"android.permission.ACCESS_ADSERVICES_AD_ID\" tools:node=\"remove\" />",
+        "<uses-permission android:name=\"android.permission.ACCESS_ADSERVICES_ATTRIBUTION\" tools:node=\"remove\" />",
+        "xmlns:tools=\"http://schemas.android.com/tools\"",
     }) |want| if (std.mem.indexOf(u8, first, want) == null) {
         std.debug.print("missing {s} in\n{s}", .{ want, first });
         return error.TestUnexpectedResult;
@@ -219,6 +236,8 @@ test "firebase manifest defaults: consent first keeps Analytics off, Crashlytics
         "\"google_analytics_adid_collection_enabled\" android:value=\"true\"",
         "\"firebase_crashlytics_collection_enabled\" android:value=\"false\"",
     }) |want| try std.testing.expect(std.mem.indexOf(u8, on, want) != null);
+    // With ads the ad id stays.
+    try std.testing.expect(std.mem.indexOf(u8, on, "tools:node=\"remove\"") == null);
 }
 
 /// Returns the first problem with the Maven options, or null.
@@ -361,6 +380,8 @@ fn tool(b: *Build, dep: *Build.Dependency, sdk: apk.Sdk, options: Options, proje
     if (options.maven.glue.firebase) |firebase| {
         run.addArg("--google-services");
         run.addFileArg(firebase.google_services);
+        // R8's mapping goes to Crashlytics with the upload step; a normal build skips that task.
+        if (firebase.crashlytics and options.maven.shrink) run.addArg("--crashlytics-mapping");
     }
     run.step.dependOn(&report.step);
     return run;
@@ -494,8 +515,17 @@ fn appBuild(b: *Build, options: Options) []const u8 {
         ;
         if (firebase.crashlytics) {
             plugins = "    alias(libs.plugins.google.services)\n    alias(libs.plugins.firebase.crashlytics)\n";
-            // Native symbols from app/symbols; no mapping upload, so a normal build needs no network (the upload step does).
-            crashlytics =
+            // Native symbols from app/symbols. With R8 the plugin injects a mapping id into the app (with the mapping
+            // upload off it injects zeros, and deobfuscation never matches); the tool skips the upload task in a normal
+            // build, so it stays offline, and the upload step runs it.
+            crashlytics = if (maven.shrink)
+                \\            configure<com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension> {
+                \\                nativeSymbolUploadEnabled = true
+                \\                unstrippedNativeLibsDir = file("symbols")
+                \\                mappingFileUploadEnabled = true
+                \\            }
+                \\
+            else
                 \\            configure<com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension> {
                 \\                nativeSymbolUploadEnabled = true
                 \\                unstrippedNativeLibsDir = file("symbols")

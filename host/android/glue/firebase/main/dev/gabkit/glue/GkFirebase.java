@@ -17,7 +17,7 @@ import java.util.concurrent.Executors;
  *   u id                          the user id (empty clears)
  *   p name value                  a user property (empty clears)
  *   c analytics ad user_data ad_personalization   consent: 1 granted, 0 denied, empty unchanged
- *   k analytics crashlytics       collection on (1) or off (0)
+ *   k analytics crashlytics       collection on (1), off (0) or unchanged (empty)
  */
 public final class GkFirebase {
     private static final char RECORD = '\u001e';
@@ -28,12 +28,19 @@ public final class GkFirebase {
         return thread;
     });
 
+    /** The build's channel, kept for the worker: the measurement SDK drops a user property set while collection is
+     *  off (consent first), so gk_channel is set again each time Analytics collection turns on. Worker thread only. */
+    private static String channel;
+
     private GkFirebase() {}
 
     /** Once, after the native crash handler is installed. {@code channel} is dev, beta or release. */
     public static void start(byte[] channel) {
         String name = new String(channel, StandardCharsets.UTF_8);
-        WORKER.execute(() -> GkFirebaseAnalytics.userProperty("gk_channel", name));
+        WORKER.execute(() -> {
+            GkFirebase.channel = name;
+            GkFirebaseAnalytics.userProperty("gk_channel", name);
+        });
     }
 
     /** One batch of analytics records. */
@@ -58,7 +65,8 @@ public final class GkFirebase {
 
     /** MAX revenue as Firebase's ad_impression (GkAdsRevenue). Revenue is in USD; -1 means MAX had none. */
     static void adImpression(String network, String format, String adUnit, double revenue) {
-        if (revenue < 0) return;
+        // -1 is MAX's "unknown"; NaN and infinities are no revenue either.
+        if (!(revenue >= 0) || Double.isInfinite(revenue)) return;
         WORKER.execute(() -> GkFirebaseAnalytics.adImpression(network, format, adUnit, revenue));
     }
 
@@ -100,10 +108,16 @@ public final class GkFirebase {
             case "c":
                 GkFirebaseAnalytics.consent(flag(f[1]), flag(f[2]), flag(f[3]), flag(f[4]));
                 break;
-            case "k":
-                GkFirebaseAnalytics.collection("1".equals(f[1]));
-                GkFirebaseCrashlytics.collection("1".equals(f[2]));
+            case "k": {
+                Boolean analytics = flag(f[1]);
+                Boolean crashlytics = flag(f[2]);
+                if (analytics != null) {
+                    GkFirebaseAnalytics.collection(analytics);
+                    if (analytics && channel != null) GkFirebaseAnalytics.userProperty("gk_channel", channel);
+                }
+                if (crashlytics != null) GkFirebaseCrashlytics.collection(crashlytics);
                 break;
+            }
             default:
                 android.util.Log.w("GabKit", "GkFirebase: unknown record " + f[0]);
         }

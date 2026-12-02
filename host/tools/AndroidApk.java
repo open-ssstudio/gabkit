@@ -167,7 +167,7 @@ final class GradleBuild {
         var sdkRoot = args[2];
         String appId = args[3];
         Path outApk = null, outAab = null, outMapping = null, googleServices = null;
-        boolean offline = false, uploadSymbols = false;
+        boolean offline = false, uploadSymbols = false, crashlyticsMapping = false;
         String launcher = null, updateLocks = null;
         for (int i = 4; i < args.length; i++) {
             switch (args[i]) {
@@ -179,6 +179,7 @@ final class GradleBuild {
                 case "--mapping" -> outMapping = Path.of(args[++i]);
                 case "--google-services" -> googleServices = Path.of(args[++i]);
                 case "--upload-symbols" -> uploadSymbols = true;
+                case "--crashlytics-mapping" -> crashlyticsMapping = true;
                 default -> throw new IllegalArgumentException("Unknown gradle option: " + args[i]);
             }
         }
@@ -192,20 +193,40 @@ final class GradleBuild {
              var lock = channel.lock()) {
             // The symbol upload needs the network whatever the offline setting says.
             build(project, work, sdkRoot, launcher, offline && !uploadSymbols, updateLocks, googleServices, uploadSymbols,
-                outApk, outAab, outMapping);
+                crashlyticsMapping, outApk, outAab, outMapping);
         }
     }
 
     private static void build(Path project, Path work, String sdkRoot, String launcher, boolean offline, String updateLocks,
-                              Path googleServices, boolean uploadSymbols, Path outApk, Path outAab, Path outMapping)
-            throws IOException, InterruptedException {
+                              Path googleServices, boolean uploadSymbols, boolean crashlyticsMapping, Path outApk, Path outAab,
+                              Path outMapping) throws IOException, InterruptedException {
         sync(project, work);
-        // The game's Firebase config goes into the work directory only (the Zig cache never holds a copy).
+        // The game's Firebase config lives in the work directory only while Gradle runs: it and the resources the
+        // google-services plugin generates from it are deleted afterwards, success or failure.
         var configCopy = work.resolve("app/google-services.json");
-        if (googleServices != null) {
-            Files.copy(googleServices, configCopy, StandardCopyOption.REPLACE_EXISTING);
-            Files.setPosixFilePermissions(configCopy, PosixFilePermissions.fromString("rw-------"));
-        } else Files.deleteIfExists(configCopy);
+        try {
+            if (googleServices != null) {
+                Files.copy(googleServices, configCopy, StandardCopyOption.REPLACE_EXISTING);
+                Files.setPosixFilePermissions(configCopy, PosixFilePermissions.fromString("rw-------"));
+            }
+            gradle(project, work, sdkRoot, launcher, offline, updateLocks, uploadSymbols, crashlyticsMapping, outApk, outAab,
+                outMapping);
+        } finally {
+            Files.deleteIfExists(configCopy);
+            deleteTree(work.resolve("app/build/generated/res/processReleaseGoogleServices"));
+        }
+    }
+
+    private static void deleteTree(Path root) throws IOException {
+        if (!Files.exists(root)) return;
+        try (var paths = Files.walk(root)) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
+        }
+    }
+
+    private static void gradle(Path project, Path work, String sdkRoot, String launcher, boolean offline, String updateLocks,
+                               boolean uploadSymbols, boolean crashlyticsMapping, Path outApk, Path outAab, Path outMapping)
+            throws IOException, InterruptedException {
         mergeManifests(project.resolve("fragments"), work.resolve("app/src/release/AndroidManifest.xml"));
         Files.writeString(work.resolve("local.properties"), "sdk.dir=" + sdkRoot.replace("\\", "\\\\") + "\n");
         Files.setPosixFilePermissions(work.resolve("gradlew"), PosixFilePermissions.fromString("rwxr-xr-x"));
@@ -214,8 +235,15 @@ final class GradleBuild {
         if (launcher != null) command.add(launcher);
         command.add("./gradlew");
         command.add("--console=plain");
-        if (uploadSymbols) command.add(":app:uploadCrashlyticsSymbolFileRelease");
-        else command.addAll(List.of(":app:assembleRelease", ":app:bundleRelease"));
+        if (uploadSymbols) {
+            command.add(":app:uploadCrashlyticsSymbolFileRelease");
+            if (crashlyticsMapping) command.add(":app:uploadCrashlyticsMappingFileRelease");
+        } else {
+            command.addAll(List.of(":app:assembleRelease", ":app:bundleRelease"));
+            // The Crashlytics plugin injects the mapping id into the build and hooks its upload to assemble: a normal
+            // build stays offline, the upload step sends it.
+            if (crashlyticsMapping) command.addAll(List.of("-x", ":app:uploadCrashlyticsMappingFileRelease"));
+        }
         if (launcher == null) command.add("--no-daemon"); // the launcher adds its own limits and --no-daemon
         if (offline) command.add("--offline");
         if (updateLocks != null) command.addAll(List.of("--write-locks", "--write-verification-metadata", "sha256"));
@@ -229,6 +257,9 @@ final class GradleBuild {
         byte[] log = process.getInputStream().readAllBytes();
         int status = process.waitFor();
         (status == 0 ? System.out : System.err).write(log);
+        // Kept for the checks (scripts/android-gradle-check.py reads which tasks ran).
+        Files.createDirectories(work.resolve("build"));
+        Files.write(work.resolve("build/gabkit-gradle.log"), log);
         if (status != 0) throw new IOException("Gradle exited with status " + status);
 
         if (uploadSymbols) return;
@@ -304,6 +335,7 @@ final class GradleBuild {
                 }
                 mergeInto(out, out.getDocumentElement(), fragment.getDocumentElement(), file.toString());
             }
+            declareNamespaces(out.getDocumentElement(), out.getDocumentElement());
             Files.createDirectories(overlay.toAbsolutePath().getParent());
             var transformer = TransformerFactory.newInstance().newTransformer();
             transformer.setOutputProperty(OutputKeys.INDENT, "yes");
@@ -316,6 +348,23 @@ final class GradleBuild {
     }
 
     private static final String ANDROID = "http://schemas.android.com/apk/res/android";
+    private static final String XMLNS = "http://www.w3.org/2000/xmlns/";
+
+    /** Declares on the root every prefix an attribute uses (a later fragment's {@code tools:node}, say): elements
+     *  imported from another document keep their prefixed attributes but not that document's declarations. */
+    private static void declareNamespaces(Element root, Element element) {
+        var attributes = element.getAttributes();
+        for (int i = 0; i < attributes.getLength(); i++) {
+            var attribute = (Attr) attributes.item(i);
+            String uri = attribute.getNamespaceURI(), prefix = attribute.getPrefix();
+            if (uri == null || prefix == null || XMLNS.equals(uri)) continue;
+            String have = root.getAttributeNS(XMLNS, prefix);
+            if (have.isEmpty()) root.setAttributeNS(XMLNS, "xmlns:" + prefix, uri);
+        }
+        for (Node child = element.getFirstChild(); child != null; child = child.getNextSibling()) {
+            if (child instanceof Element nested) declareNamespaces(root, nested);
+        }
+    }
 
     /** Merge {@code source} into {@code target}: same tag and android:name is one element, identical elements collapse,
      *  conflicting attributes fail. Elements without a name merge only when they are containers or fully identical. */

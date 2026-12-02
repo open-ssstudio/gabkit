@@ -95,6 +95,18 @@ pub fn Queue(comptime cap: usize) type {
             self.commit(r);
         }
 
+        /// One of GabKit's own events (`limits.gabkit_event_names`), which `eventDynamic` refuses. Params are GabKit's.
+        pub fn eventGabkit(self: *Self, name: []const u8, params: []const Param) void {
+            std.debug.assert(params.len <= limits.max_params);
+            for (limits.gabkit_event_names) |own| {
+                if (std.mem.eql(u8, name, own)) break;
+            } else unreachable;
+            var r = self.begin('e');
+            r.field(name);
+            for (params) |p| r.param(p.name, p.value);
+            self.commit(r);
+        }
+
         /// Sets the user id (null or empty clears). Refused when longer than 256 characters.
         pub fn userId(self: *Self, id: ?[]const u8) error{TooLong}!void {
             const s = id orelse "";
@@ -126,7 +138,8 @@ pub fn Queue(comptime cap: usize) type {
             self.commit(r);
         }
 
-        pub fn collection(self: *Self, analytics: bool, crashlytics: bool) void {
+        /// Collection on or off; null leaves one unchanged.
+        pub fn collection(self: *Self, analytics: ?bool, crashlytics: ?bool) void {
             var r = self.begin('k');
             r.flag(analytics);
             r.flag(crashlytics);
@@ -293,11 +306,11 @@ test "records and separators" {
         .{ .name = "result", .value = .{ .text = "w\x1ei\x1fn" } },
     });
     try q.userId("acc-1");
-    try q.userProperty("gk_channel", "dev");
+    try q.userProperty("difficulty", "dev");
     q.consent(.{ .analytics_storage = true, .ad_storage = false });
-    q.collection(true, false);
+    q.collection(true, null);
     try expectBatch(&q, "e\x1flevel_end\x1fi\x1flevel\x1f-12\x1fd\x1fseconds\x1f83.5\x1fs\x1fresult\x1fw i n" ++
-        "\x1eu\x1facc-1\x1ep\x1fgk_channel\x1fdev\x1ec\x1f1\x1f0\x1f\x1f\x1ek\x1f1\x1f0");
+        "\x1eu\x1facc-1\x1ep\x1fdifficulty\x1fdev\x1ec\x1f1\x1f0\x1f\x1f\x1ek\x1f1\x1f");
     try testing.expectEqual(5, q.records);
     q.clear();
     try testing.expectEqual(0, q.bytes().len);

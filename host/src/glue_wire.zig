@@ -175,6 +175,8 @@ pub fn parseAds(record: []const u8) ?AdsEvent {
         const ad_unit = f.next() orelse return null;
         const placement = f.next() orelse return null;
         const revenue = std.fmt.parseFloat(f64, f.next() orelse return null) catch return null;
+        // Java's Double.toString writes NaN and Infinity, which parseFloat accepts: no revenue is either.
+        if (!std.math.isFinite(revenue)) return null;
         const precision = f.next() orelse return null;
         return .{ .revenue = .{ .format = format, .network = network, .ad_unit = ad_unit, .placement = placement, .revenue = revenue, .precision = precision } };
     }
@@ -271,6 +273,9 @@ test "ads records" {
     try std.testing.expectEqualStrings("exact", paid.precision);
     try std.testing.expectEqual(@as(f64, -1), parseAds("revenue\x1frewarded\x1fn\x1fu\x1fp\x1f-1.0\x1fundefined").?.revenue.revenue);
     try std.testing.expect(parseAds("revenue\x1frewarded\x1fn\x1fu\x1fp\x1fmuch\x1fexact") == null);
+    try std.testing.expect(parseAds("revenue\x1frewarded\x1fn\x1fu\x1fp\x1fNaN\x1fexact") == null);
+    try std.testing.expect(parseAds("revenue\x1frewarded\x1fn\x1fu\x1fp\x1fInfinity\x1fexact") == null);
+    try std.testing.expect(parseAds("revenue\x1frewarded\x1fn\x1fu\x1fp\x1f-Infinity\x1fexact") == null);
 }
 
 test "identity records" {

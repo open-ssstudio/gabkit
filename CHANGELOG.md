@@ -3,31 +3,47 @@
 ## Unreleased
 
 ### Firebase Analytics and Crashlytics on Android (GKIT-65)
+- **Breaking:** `ads.Event` has a new `revenue` variant (`ads.Revenue`), so an exhaustive `switch` over it stops
+  compiling; add a `.revenue` prong (docs/migrations/0.2.0.md section 1).
 - `gk_analytics` (new pure module): `Catalog(.{ .event = struct { ... } })` checks Firebase's name, param, reserved-name
   and count limits and a short personal-data deny list at compile time; a fixed record queue (8 KiB) and the batch
-  format; `checkName` and `logDynamic` for run-time names.
+  format; `checkName` and `logDynamic` for run-time names. GabKit's own events (`ad_impression`, `gk_purchase_*`) and
+  user property (`gk_channel`) are reserved to it, in the catalog and in `logDynamic`/`setUserProperty`; a game has 24
+  user property names (Firebase's 25 less `gk_channel`), and the 25th is refused at run time.
 - `host.analytics.Analytics(C)`: `log`, `logDynamic`, `setUserId`, `setUserProperty`, `pump` (one batch to every sink,
   once a frame), `stats`; platform sinks `firebase` (Android with the glue), `log` (desktop debug and agent control, plus
   the `analytics` agent query) and `none`; up to 4 sinks. `store.funnel` maps `gk_store` events to `gk_purchase_*`
   funnel events with no revenue. `engine.analytics` pumps in `frame` and on `background`. No allocation per frame.
-- `host.firebase`: `setConsent`, `setCollectionEnabled`, `setKey`, `setScene`, `setUserId`, `recordError` (one per name
-  a minute), `updateKeys`, `testCrash` (not on the release channel), `channel`, `offer_crash_share`. The automatic
-  Crashlytics keys `gk_build_id`, `gk_version`, `gk_app_version`, `gk_abi`, `gk_tick`, `gk_panic` go through
-  Crashlytics' native API. No-ops and not compiled without the glue.
+- `host.firebase`: `grantConsent(answer)` (analytics storage and Analytics collection together, so a refusal sends
+  nothing), `setConsent`, `setCollectionEnabled(?bool, ?bool)` (null unchanged; `gk_channel` set again each time
+  Analytics turns on), `setKey`, `setScene`, `setUserId`, `recordError` (with the log ring; one per name a minute),
+  `updateKeys`, `testCrash` (not on the release channel), `channel`, `offer_crash_share` (`?bool`, null without the
+  glue). The automatic Crashlytics keys `gk_build_id`, `gk_version`, `gk_app_version`, `gk_abi`, `gk_tick`,
+  `gk_panic` go through Crashlytics' native API (`external_api_*`, about one JNI round trip each; its init is retried
+  until the library is loaded). A failed platform callback is recorded as a non-fatal before the exit. Analytics-only
+  builds never load `libcrashlytics.so`, and a Crashlytics-only build sends no analytics batch. No-ops and not compiled
+  without the glue.
 - `host.crash.forward` hands a panic or callback-error report (kind, message, log ring) to another reporter after
   GabKit's report is on disk, never from a signal handler; `host.crash.buildId()`.
 - Android `Glue.firebase` (`google_services`, `channel`, `crashlytics`, `analytics`, `collection`,
   `forward_ad_revenue`): firebase-analytics 24.0.0 and firebase-crashlytics-ndk 21.1.0 (BoM 35.2.0), the
   google-services 4.6.0 and Crashlytics 3.0.8 Gradle plugins, consent-first manifest defaults, unstripped libraries in
-  the generated `app/symbols/<abi>`, and `addAndroidApp(...).upload_symbols`. `google-services.json` is copied only into
-  the generated Gradle project. With Firebase, the lock state ignores `kotlin-stdlib-common` (an empty module since
-  Kotlin 2 that `--write-locks` does not record); it stays checksum-verified. A build without the glue packages the same
-  entries as before.
+  the generated `app/symbols/<abi>`, and `addAndroidApp(...).upload_symbols` (native symbols, and with R8 the mapping:
+  `mappingFileUploadEnabled` is on so the app carries a real mapping id, and a normal build skips the upload task).
+  `google-services.json` is copied into the generated Gradle project for the Gradle run only and deleted afterwards,
+  with the plugin's generated resources. Without the ads glue the manifest removes the `AD_ID`,
+  `ACCESS_ADSERVICES_AD_ID` and `ACCESS_ADSERVICES_ATTRIBUTION` permissions (the manifest merge keeps a fragment's
+  `tools:` namespace). With Firebase, the lock state ignores `kotlin-stdlib-common` (an empty module since Kotlin 2 that
+  `--write-locks` does not record); it stays checksum-verified. A build with neither `.firebase` nor `.ads` packages the
+  same entries as before.
 - Ads: `ads.Event.revenue` for each paid MAX impression (`MaxAdRevenueListener` on both ad objects), and with the
-  Firebase glue Firebase's `ad_impression` in USD (`forward_ad_revenue`, unknown revenue skipped).
+  Firebase glue Firebase's `ad_impression` in USD (`forward_ad_revenue`; unknown, NaN or infinite revenue skipped).
+  Every ads build now packages `GkAdsRevenue` (a no-op without Firebase) and registers the revenue listener.
 - Consumer: `-Dfirebase-config=PATH` and `-Dsdk-app-id=ID` for the SDK variant, a fake `sdk/google-services.json`, the
   `sdk-firebase-symbols` step and Firebase rows in the store demo (dev channel). `test-android-gradle` builds it and
-  checks the plugins, the JSON copy, the symbols' build IDs, the manifest defaults and the plugin's wrong-JSON error.
+  checks the plugins, that no config copy is left under the Zig cache (after a failed build too), a non-zero mapping
+  id with no upload task, the symbols' build IDs, the manifest defaults and the plugin's wrong-JSON error. `zig build
+  test` runs `GkFirebase`'s record handling on the JVM with stubs.
 - Docs: `docs/analytics.md` (new), `docs/host.md` "Firebase (Analytics and Crashlytics)", crash report and share sheet
   notes (offer the crash share sheet in dev and beta builds only), `docs/ads.md` "Revenue", skill `services.md`.
 

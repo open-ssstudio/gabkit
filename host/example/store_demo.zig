@@ -349,8 +349,7 @@ const Game = struct {
         if (hit == rt.find("FbEvent")) game.doLogEvent() //
         else if (hit == rt.find("FbConsent")) {
             // What a game does once the player accepts its analytics consent.
-            host.firebase.setConsent(.{ .analytics_storage = true });
-            host.firebase.setCollectionEnabled(true, true);
+            host.firebase.grantConsent(true);
             game.say("Fb", "firebase: consent granted", .{});
         } else if (hit == rt.find("FbJava")) host.firebase.testCrash(.java) //
         else if (hit == rt.find("FbNative")) host.firebase.testCrash(.native) //

@@ -28,7 +28,7 @@ pub const max_sinks = 4;
 pub const Platform = enum { firebase, log, none };
 
 /// The platform default sink of this build.
-pub const platform: Platform = if (firebase.enabled)
+pub const platform: Platform = if (firebase.analytics_enabled)
     .firebase
 else if (!builtin.abi.isAndroid() and builtin.os.tag != .ios and (builtin.mode == .debug or host_options.agent_control))
     .log
@@ -57,6 +57,9 @@ pub fn AnalyticsSized(comptime C: type, comptime queue_bytes: usize) type {
         sink_count: u8 = 0,
         owner: std.Thread.Id = undefined,
         warned_full: bool = false,
+        /// The user property names set so far: Firebase keeps 25 per app, GabKit's `gk_channel` among them.
+        properties: [gk.limits.max_game_properties][]const u8 = undefined,
+        property_count: u8 = 0,
 
         /// No allocation. Init in place: `active()` points at this value until `deinit`, so it must not move.
         pub fn init(self: *Self, options: Options) void {
@@ -118,11 +121,32 @@ pub fn AnalyticsSized(comptime C: type, comptime queue_bytes: usize) type {
             self.queue.userId(id) catch std.log.scoped(.gk_analytics).warn("user id refused: over 256 characters", .{});
         }
 
-        /// A user property (null clears); the value is cut to 36 characters.
+        /// A user property (null clears); the value is cut to 36 characters. Firebase keeps 25 property names per app
+        /// and GabKit uses one, so a 25th distinct name is refused and logged.
         pub fn setUserProperty(self: *Self, comptime name: []const u8, value: ?[]const u8) void {
             comptime if (gk.limits.problem(name, .user_property)) |why| @compileError("gk_analytics: user property `" ++ name ++ "` is " ++ why);
             self.checkThread();
+            const known = for (self.properties[0..self.property_count]) |p| {
+                if (std.mem.eql(u8, p, name)) break true;
+            } else false;
+            if (!known) {
+                if (self.property_count == self.properties.len) {
+                    self.queue.stats.refused += 1;
+                    std.log.scoped(.gk_analytics).warn("user property `{s}` refused: over Firebase's 25 names ({d} for the game)", .{ name, self.properties.len });
+                    return;
+                }
+                self.properties[self.property_count] = name;
+                self.property_count += 1;
+            }
             self.queue.userProperty(name, value) catch unreachable;
+        }
+
+        /// One of GabKit's own events (the store funnel), which `logDynamic` refuses.
+        fn logGabkit(self: *Self, name: []const u8, params: []const Param) void {
+            self.checkThread();
+            const before = self.queue.stats.dropped;
+            self.queue.eventGabkit(name, params);
+            self.noteFull(before);
         }
 
         /// Sends the queued records to every sink in one batch and empties the queue. Game thread, once a frame; an
@@ -292,14 +316,17 @@ pub const store = struct {
     }
 
     fn logFunnel(an: anytype, name: []const u8, params: []const Param) void {
-        // The names and params are GabKit's own and valid: the call cannot fail.
-        an.logDynamic(name, params) catch unreachable;
+        an.logGabkit(name, params);
     }
 };
 
 comptime {
-    // GabKit's own events obey the catalog rules too.
-    _ = Catalog(store.events);
+    // GabKit's own events are the reserved names, and their params obey the catalog rules.
+    for (@typeInfo(@TypeOf(store.events)).@"struct".field_names) |name| {
+        if (gk.limits.problem(name, .event) == null) @compileError(name ++ " must be one of gk_analytics.limits.gabkit_event_names");
+        for (@typeInfo(@field(store.events, name)).@"struct".field_names) |param|
+            if (gk.limits.problem(param, .param)) |why| @compileError(param ++ " is " ++ why);
+    }
 }
 
 const testing = std.testing;
@@ -375,4 +402,29 @@ test "log sink keeps the recent lines for the agent query" {
     try testing.expect(lines.len >= 2);
     try testing.expectEqualStrings("level_start level=7", lines[lines.len - 2]);
     try testing.expectEqualStrings("user_id=acc", lines[lines.len - 1]);
+}
+
+test "GabKit's own event names are refused to the game, and the 25th user property name is refused" {
+    const rec = try testing.allocator.create(Recorder(4096));
+    defer testing.allocator.destroy(rec);
+    rec.* = .{};
+    const an = try testing.allocator.create(Analytics(TestEvents));
+    defer testing.allocator.destroy(an);
+    an.init(.{ .platform_sink = false, .sinks = &.{rec.sink()} });
+    defer an.deinit();
+    try testing.expectError(error.InvalidName, an.logDynamic("ad_impression", &.{}));
+    try testing.expectError(error.InvalidName, an.logDynamic("gk_purchase_grant", &.{}));
+    const names = comptime blk: {
+        var list: [25][]const u8 = undefined;
+        for (&list, 0..) |*n, i| n.* = std.fmt.comptimePrint("prop_{d}", .{i});
+        break :blk list;
+    };
+    inline for (names) |name| an.setUserProperty(name, "v");
+    // 24 names fit beside gk_channel; setting a known name again is not a new one.
+    try testing.expectEqual(24, an.property_count);
+    an.setUserProperty("prop_3", null);
+    try testing.expectEqual(3, an.stats().refused);
+    an.pump(0);
+    try testing.expect(std.mem.indexOf(u8, rec.bytes(), "prop_24") == null);
+    try testing.expect(std.mem.indexOf(u8, rec.bytes(), "p\x1fprop_3\x1f\x1e") != null or std.mem.endsWith(u8, rec.bytes(), "p\x1fprop_3\x1f"));
 }

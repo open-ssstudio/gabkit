@@ -7,6 +7,7 @@
                                     unstripped app/symbols libraries carry the APK's build IDs, the consent-first meta-data
                                     in the APK manifest, and a JSON without the app id fails with the plugin's message
                                     (needs the SDK, Gradle and the locked dependencies; skips without the SDK)
+  android-gradle-check.py firebase-java  GkFirebase's record handling on the JVM with stubs (needs javac)
   android-gradle-check.py signing   release build with a relative keystore through the consumer's SDK variant, signature
                                     checks and a scan of the Gradle cache for digests of the passwords (needs the SDK,
                                     Gradle and the network on the first run)
@@ -15,6 +16,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import shutil
 import struct
 import zipfile
 import subprocess
@@ -69,6 +72,21 @@ def check_merge():
         for order in ([plain, capped], [capped, plain]):
             result = merge(order, tmp / "cap.xml")
             assert result.returncode != 0 and "conflicts" in result.stderr, (result.returncode, result.stderr)
+        # A later fragment's tools:node keeps its namespace although the first fragment never declares it (the
+        # Firebase fragment removes the ad id permissions that way).
+        tools = tmp / "z.xml"
+        tools.write_text('<?xml version="1.0" encoding="utf-8"?>\n'
+                         '<manifest xmlns:android="http://schemas.android.com/apk/res/android" '
+                         'xmlns:tools="http://schemas.android.com/tools">\n'
+                         '    <uses-permission android:name="com.google.android.gms.permission.AD_ID" tools:node="remove" />\n'
+                         '</manifest>\n')
+        result = merge([a, tools], tmp / "tools.xml")
+        assert result.returncode == 0, result.stderr
+        import xml.etree.ElementTree as ET
+        root = ET.parse(tmp / "tools.xml").getroot()
+        removed = [e for e in root.iter("uses-permission")
+                   if e.get("{http://schemas.android.com/tools}node") == "remove"]
+        assert len(removed) == 1, (tmp / "tools.xml").read_text()
     print("manifest merge: ok")
 
 
@@ -94,28 +112,63 @@ def build_id(data):
     return None
 
 
+def config_copies(root, config_bytes):
+    """Every copy of a google-services.json under root: the file itself, the google-services plugin's generated
+    resources, or any small file holding the JSON."""
+    found = []
+    for path in root.rglob("*"):
+        if "processReleaseGoogleServices" in path.parts:
+            found.append(path)
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        if path.name.startswith("google-services"):
+            found.append(path)
+            continue
+        try:
+            if path.stat().st_size <= 65536:
+                data = path.read_bytes()
+                if data == config_bytes or b'"project_info"' in data:
+                    found.append(path)
+        except OSError:
+            pass
+    return found
+
+
 def check_firebase():
     sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
     if not (sdk / "platforms").is_dir():
         print("firebase: skipped (no Android SDK at %s)" % sdk)
         return
     app_id = "dev.gabkit.consumer.sdk"
+    cache = CONSUMER / ".zig-cache"
+    placeholder = CONSUMER / "sdk" / "google-services.json"
     subprocess.run(["zig", "build", "apk-sdk"], cwd=CONSUMER, check=True)
-    work = CONSUMER / ".zig-cache" / "gabkit-gradle" / app_id / "app"
+    project = cache / "gabkit-gradle" / app_id
+    work = project / "app"
     gradle = (work / "build.gradle.kts").read_text()
     for want in ("alias(libs.plugins.google.services)", "alias(libs.plugins.firebase.crashlytics)",
-                 "unstrippedNativeLibsDir = file(\"symbols\")", "mappingFileUploadEnabled = false",
+                 "unstrippedNativeLibsDir = file(\"symbols\")", "mappingFileUploadEnabled = true",
                  'implementation("com.google.firebase:firebase-analytics:24.0.0")',
                  'implementation("com.google.firebase:firebase-crashlytics-ndk:21.1.0")'):
         assert want in gradle, "generated build.gradle.kts lacks " + want
-    placeholder = CONSUMER / "sdk" / "google-services.json"
-    assert (work / "google-services.json").read_bytes() == placeholder.read_bytes(), "google-services.json not copied"
-    # The config reaches the work directory only, never the cached project the tool syncs from.
-    copies = [p for p in (CONSUMER / ".zig-cache" / "o").rglob("google-services.json")]
-    assert not copies, "google-services.json copied into the Zig cache: %r" % copies[:3]
+    # The config is in the work directory only while Gradle runs; nothing under the cache root keeps a copy.
+    copies = config_copies(cache, placeholder.read_bytes())
+    assert not copies, "google-services.json left in the Zig cache: %r" % copies[:5]
+
+    # A normal build runs no upload task, and the app carries a real R8 mapping id (with the upload off the plugin
+    # injects zeros, and Crashlytics could never deobfuscate).
+    log = (project / "build" / "gabkit-gradle.log").read_text()
+    assert "uploadCrashlytics" not in log, "a normal build ran a Crashlytics upload task"
+    ids = list(work.glob("build/generated/**/com_google_firebase_crashlytics_mappingfileid.xml"))
+    assert ids, "no Crashlytics mapping id resource generated"
+    mapping_id = re.search(r">([0-9a-fA-F-]{16,})<", ids[0].read_text()).group(1)
+    assert mapping_id.strip("0-"), "the Crashlytics mapping id is all zeros"
 
     apk = CONSUMER / "zig-out" / (app_id + ".apk")
     with zipfile.ZipFile(apk) as z:
+        table = z.read("resources.arsc")
+        assert mapping_id.encode() in table or mapping_id.encode("utf-16-le") in table, "the APK lacks mapping id " + mapping_id
         for abi in ("arm64-v8a", "x86_64"):
             shipped = build_id(z.read("lib/%s/libmain.so" % abi))
             symbols = build_id((work / "symbols" / abi / "libmain.so").read_bytes())
@@ -130,20 +183,42 @@ def check_firebase():
         at = manifest.find('android:name="%s"' % name)
         assert at >= 0, "manifest lacks " + name
         assert 'android:value="%s"' % value in manifest[at:at + 200], "%s is not %s" % (name, value)
+    # The SDK variant has ads, so the ad id permission stays.
+    assert "com.google.android.gms.permission.AD_ID" in manifest, "the ads build lost AD_ID"
 
-    # A JSON whose clients do not include the application id fails the build with the plugin's own message.
-    scratch = CONSUMER / ".zig-cache" / "gradle-check"
-    scratch.mkdir(parents=True, exist_ok=True)
-    wrong = json.loads(placeholder.read_text())
-    for client in wrong["client"]:
-        client["client_info"]["android_client_info"]["package_name"] = "dev.gabkit.not.this.app"
-    bad = scratch / "google-services-wrong.json"
-    bad.write_text(json.dumps(wrong))
-    result = subprocess.run(["zig", "build", "apk-sdk", "-Dfirebase-config=" + str(bad)], cwd=CONSUMER,
-                            capture_output=True, text=True)
-    assert result.returncode != 0 and "No matching client found for package name" in result.stdout + result.stderr, \
-        (result.returncode, (result.stdout + result.stderr)[-2000:])
-    print("firebase: ok (plugins, JSON copy, symbols build IDs, consent-first meta-data, wrong JSON refused)")
+    # A JSON whose clients do not include the application id fails the build with the plugin's own message, and the
+    # failed build leaves no copy behind either.
+    with tempfile.TemporaryDirectory(dir=CONSUMER / "zig-out") as scratch:
+        wrong = json.loads(placeholder.read_text())
+        for client in wrong["client"]:
+            client["client_info"]["android_client_info"]["package_name"] = "dev.gabkit.not.this.app"
+        bad = Path(scratch) / "google-services-wrong.json"
+        bad.write_text(json.dumps(wrong))
+        result = subprocess.run(["zig", "build", "apk-sdk", "-Dfirebase-config=" + str(bad)], cwd=CONSUMER,
+                                capture_output=True, text=True)
+        assert result.returncode != 0 and "No matching client found for package name" in result.stdout + result.stderr, \
+            (result.returncode, (result.stdout + result.stderr)[-2000:])
+        copies = config_copies(cache, bad.read_bytes())
+        assert not copies, "a failed build left google-services.json in the Zig cache: %r" % copies[:5]
+    print("firebase: ok (plugins, no config left in the cache, mapping id, no upload task, symbols build IDs, "
+          "consent-first meta-data, wrong JSON refused)")
+
+
+def check_firebase_java():
+    """GkFirebase's record handling on the JVM, with stubs for Android and the Firebase SDKs (tests/firebase-java)."""
+    javac = shutil.which("javac")
+    if javac is None:
+        print("firebase-java: skipped (no javac)")
+        return
+    glue = HOST / "android" / "glue" / "firebase" / "main"
+    stubs = HOST / "tests" / "firebase-java"
+    with tempfile.TemporaryDirectory(dir=HOST / ".zig-cache" if (HOST / ".zig-cache").is_dir() else None) as out:
+        sources = [str(p) for p in stubs.rglob("*.java")] + [str(p) for p in glue.rglob("*.java")]
+        subprocess.run([javac, "-J-XX:-UsePerfData", "--release", "11", "-d", out] + sources, check=True)
+        result = subprocess.run(["java", "-XX:-UsePerfData", "-cp", out, "dev.gabkit.glue.GkFirebaseTest"],
+                                capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+    print("firebase-java: ok (gk_channel after consent, collection fields, revenue filter)")
 
 
 def digests(password):
@@ -199,4 +274,4 @@ def check_signing():
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    {"merge": check_merge, "signing": check_signing, "firebase": check_firebase}.get(mode, lambda: sys.exit(__doc__))()
+    {"merge": check_merge, "signing": check_signing, "firebase": check_firebase, "firebase-java": check_firebase_java}.get(mode, lambda: sys.exit(__doc__))()

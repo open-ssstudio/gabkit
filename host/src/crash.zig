@@ -196,21 +196,32 @@ const forward_supported = @import("host_options").firebase or builtin.mode == .d
 
 fn forwardReport(kind: []const u8, message: []const u8) void {
     const hook = forward orelse return;
-    var copies: [log_count]Line = undefined;
-    var views: [log_count][]const u8 = undefined;
-    var n: usize = 0;
-    if (!log_lock.swap(true, .acquire)) {
-        for (0..log_count) |i| {
-            const line = &lines[(next_line + i) % log_count];
-            if (line.len == 0) continue;
-            copies[n] = line.*;
-            n += 1;
-        }
-        log_lock.store(false, .release);
-    }
-    for (copies[0..n], views[0..n]) |*c, *v| v.* = c.bytes[0..c.len];
-    hook(kind, message, views[0..n]);
+    var ring: Ring = .{};
+    hook(kind, message, ring.take());
 }
+
+/// A copy of the log ring (`host.firebase.recordError` attaches it to a non-fatal). No allocation; about 3 KiB, so keep
+/// it on the stack of the call that uses it.
+pub const Ring = struct {
+    copies: [log_count]Line = undefined,
+    views: [log_count][]const u8 = undefined,
+
+    /// The ring's lines, oldest first; empty while another thread writes a line.
+    pub fn take(self: *Ring) []const []const u8 {
+        var n: usize = 0;
+        if (!log_lock.swap(true, .acquire)) {
+            for (0..log_count) |i| {
+                const line = &lines[(next_line + i) % log_count];
+                if (line.len == 0) continue;
+                self.copies[n] = line.*;
+                n += 1;
+            }
+            log_lock.store(false, .release);
+        }
+        for (self.copies[0..n], self.views[0..n]) |*c, *v| v.* = c.bytes[0..c.len];
+        return self.views[0..n];
+    }
+};
 
 /// The GNU build ID of the main image in hex, as the report's `build-id:` line has it; empty before `init`.
 pub fn buildId() []const u8 {

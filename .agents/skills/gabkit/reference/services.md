@@ -68,10 +68,13 @@ sign-in, analytics or crash reporting.
 - Android: `.maven.glue.firebase = .{ .google_services = <path build option>, .channel = .dev/.beta/.release }`. Never
   commit a real `google-services.json`; the build copies it only into the generated Gradle project. Rerun the lock
   update step after turning it on.
-- Consent first by default: Analytics is off until `host.firebase.setCollectionEnabled(true, true)` and
-  `setConsent(.{ .analytics_storage = ... })`; Crashlytics is on. Offer an off switch.
+- Consent first by default: Analytics is off until the game calls `host.firebase.grantConsent(answer)` (analytics storage
+  and collection together, so a "no" sends nothing; never turn collection on after a refusal); Crashlytics is on. Offer
+  an off switch (`grantConsent(false)`).
+- `ad_impression`, `gk_purchase_*` and the `gk_channel` user property are GabKit's: the catalog and `logDynamic` refuse
+  them. A game has 24 user property names.
 - Never send a `purchase` event (Firebase collects Play purchases; it would count twice): use
   `host.analytics.store.funnel(&an, event)`. MAX revenue goes to `ad_impression` by itself (`forward_ad_revenue`).
 - `host.firebase.recordError(name, msg)` for counted non-fatals (one per name a minute), `setScene` for the `gk_scene`
-  key. Offer the crash report share sheet only when `host.firebase.offer_crash_share` (dev and beta).
+  key. Offer the crash report share sheet only when `host.firebase.offer_crash_share orelse false` (dev and beta).
 - Upload native symbols per release build (`addAndroidApp(...).upload_symbols`, network); archive `<symbols_dir>` too.
