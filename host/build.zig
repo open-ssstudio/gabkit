@@ -1377,13 +1377,17 @@ pub fn build(b: *std.Build) void {
     const consumer_check = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "check" });
     consumer_check.setCwd(b.path("tests/consumer"));
     consumer_check.has_side_effects = true;
+    const consumer_own_check = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "check", "-Down-check" });
+    consumer_own_check.setCwd(b.path("tests/consumer"));
+    consumer_own_check.has_side_effects = true;
+    consumer_own_check.step.dependOn(&consumer_check.step);
     const consumer_steps = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "-l" });
     consumer_steps.setCwd(b.path("tests/consumer"));
     consumer_steps.has_side_effects = true;
     consumer_steps.expectStdOutMatch("  check ");
     consumer_steps.expectStdOutMatch("  gk-prof-bin ");
-    consumer_steps.step.dependOn(&consumer_check.step);
-    b.step("consumer-check-step", "Run tests/consumer's `zig build check` (addGame's compile-only dev build) and check that its step list has check and gk-prof-bin").dependOn(&consumer_steps.step);
+    consumer_steps.step.dependOn(&consumer_own_check.step);
+    b.step("consumer-check-step", "Run tests/consumer's `zig build check` (addGame's compile-only dev build, and with check_step = null under its own check) and check that its step list has check and gk-prof-bin").dependOn(&consumer_steps.step);
     cross.dependOn(&consumer_steps.step);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
@@ -1539,6 +1543,13 @@ pub const GameOptions = struct {
     /// Prepended to the step names `dev`, `dev-build`, `check`, `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof` and `gk-prof-bin`, so one build.zig can hold several
     /// games (`"tool-"` gives `tool-dev`). A non-empty prefix also moves the watcher's state to `.gk-dev-<prefix>`.
     step_prefix: []const u8 = "",
+    /// The name of the top-level compile-only step (`step_prefix` is prepended: `"tool-"` gives `tool-check`). `null` registers no
+    /// top-level step, for a game that has its own `check` (a second step of that name panics at configure time). `Game.check` is
+    /// the compile-only step either way, so the game wires it into its own:
+    ///
+    ///     const game = host.addGame(b, .{ ..., .check_step = null });
+    ///     my_check.dependOn(game.check);
+    check_step: ?[]const u8 = "check",
     /// The host package's build options, passed to both profiles' host dependency. The dev profile always has agent control on;
     /// `.agent_control` is for the release profile. To keep every dev tool in a release binary:
     /// `.host = .{ .profiler = true, .capture = true, .agent_control = true }`.
@@ -1582,7 +1593,7 @@ pub const Game = struct {
     /// The `release` step: it installs the release binary into `.bin`. Make files the release game reads beside its binary
     /// (assets installed into `.bin`) a dependency of it, so `zig build release` into a clean prefix gives a game that runs.
     release_step: *std.Build.Step,
-    /// `zig build check`: a compile-only build of the dev profile (`-fno-emit-bin`: it analyses and reports every error but generates
+    /// `zig build check` (`GameOptions.check_step`; with `null` no `zig build` name reaches it, so depend on it from your own `check`): a compile-only build of the dev profile (`-fno-emit-bin`: it analyses and reports every error but generates
     /// no code and links nothing) for the fastest error check. It has no marker dependency of its own, but the shared dev root module's
     /// dependencies do, so the marker step runs too; it is harmless: it prints nothing without the watcher's `GK_DEV_MARK`.
     check: *std.Build.Step,
@@ -1851,7 +1862,14 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     const check_exe = b.addExecutable(.{ .name = options.name, .root_module = built[0].root_module });
     check_exe.use_llvm = built[0].use_llvm;
     check_exe.use_lld = built[0].use_lld;
-    result.check = b.step(b.fmt("{s}check", .{options.step_prefix}), "Compile-check the dev profile: every error, no code generated and no binary (fast)");
+    if (options.check_step) |name| {
+        result.check = b.step(b.fmt("{s}{s}", .{ options.step_prefix, name }), "Compile-check the dev profile: every error, no code generated and no binary (fast)");
+    } else {
+        // A top-level step that is not in `top_level_steps`: `zig build -l` does not list it and the game's own `check` keeps the name (a step name that is unique, so the build graph never merges the two).
+        const holder = b.graph.arena.create(std.Build.Step.TopLevel) catch @panic("OOM");
+        holder.* = .{ .step = .init(.{ .tag = .top_level, .name = b.fmt("{s}check-compile", .{options.step_prefix}), .owner = b }), .description = "" };
+        result.check = &holder.step;
+    }
     result.check.dependOn(&check_exe.step);
 
     const watcher = b.addExecutable(.{ .name = "gk-dev", .root_module = b.createModule(.{

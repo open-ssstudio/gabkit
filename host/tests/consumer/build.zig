@@ -30,7 +30,11 @@ pub fn build(b: *std.Build) void {
         // The desktop game builds in two fixed profiles (docs/dev-loop.md): `zig build dev` for the watcher, `zig build release`
         // (also the default step) for the LLVM ReleaseSafe binary. `-Doptimize` still sizes the checks and the Android builds below.
         // `.host` sets the host package's options for both profiles: the release profile keeps the frame profiler.
-        const game = host.addGame(b, .{ .name = "consumer", .target = target, .create_game = desktopGame, .host = .{ .profiler = true } });
+        // `-Down-check` is the pattern for a game with its own `check` (GameOptions.check_step): no top-level step from `addGame`, the game's own
+        // `check` depends on `Game.check`. `consumer-check-step` runs both forms.
+        const own_check = b.option(bool, "own-check", "Register the consumer's own `check` step over addGame's (check_step = null)") orelse false;
+        const game = host.addGame(b, .{ .name = "consumer", .target = target, .create_game = desktopGame, .host = .{ .profiler = true }, .check_step = if (own_check) null else "check" });
+        if (own_check) b.step("check", "The consumer's own check").dependOn(game.check);
         // `desktopGame` calls `addAssets` once per profile with the default cache name: one bake, a typed-id module per profile.
         const dev_bake = baked_assets[0].?;
         const release_bake = baked_assets[1].?;
