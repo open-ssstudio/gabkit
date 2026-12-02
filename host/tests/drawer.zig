@@ -3160,6 +3160,94 @@ test "SDL Vulkan patch: textures destroyed while pending leave the list empty an
     try std.testing.expectEqual(base + 1, GK_GetVulkanQueueSubmits());
 }
 
+extern fn GK_GetVulkanPipelineCacheLoadedBytes(device: *sdl.SDL_GPUDevice) usize;
+
+/// A device whose Vulkan pipeline cache lives in `dir`, warmed so pipelines were compiled through it.
+fn cachedDevice(dir: []const u8) !gpu.Device {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    errdefer sdl.SDL_Quit();
+    var device = gpu.Device.initWith(.{ .pipeline_cache_dir = dir }) catch return error.SkipZigTest;
+    if (device.metal) {
+        device.deinit();
+        return error.SkipZigTest;
+    }
+    return device;
+}
+
+fn warmPipelines(device: gpu.Device) !void {
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    try drawer.warm(.{ .width = 64, .height = 64, .swapchain_format = devmod.rgba });
+}
+
+test "SDL Vulkan patch: the pipeline cache is saved, loaded by the next device, and a foreign or corrupt file is ignored" {
+    const cache = devmod.pipeline_cache;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPathFile(io, ".", &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = cache.pathIn(&path_buf, dir).?;
+
+    // Files that are never handed to the driver: another GPU's header (a well-formed one, vendor 0xdead) and garbage.
+    var foreign: [64]u8 = @splat(0);
+    std.mem.writeInt(u32, foreign[0..4], 32, .little);
+    std.mem.writeInt(u32, foreign[4..8], 1, .little);
+    std.mem.writeInt(u32, foreign[8..12], 0xdead, .little);
+    for ([_][]const u8{ &foreign, "garbage garbage garbage garbage garbage garbage" }) |bad| {
+        try cache.writeAtomic(path, bad);
+        var device = try cachedDevice(dir);
+        defer sdl.SDL_Quit();
+        defer device.deinit();
+        try std.testing.expectEqual(@as(usize, 0), GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
+        try std.testing.expectEqual(@as(u64, 0), cache.status().loaded_bytes);
+        try warmPipelines(device);
+    }
+    try tmp.dir.deleteFile(io, cache.file_name);
+
+    // First run: no file, pipelines compile through the new cache, and saving writes it.
+    {
+        var device = try cachedDevice(dir);
+        defer sdl.SDL_Quit();
+        defer device.deinit();
+        try std.testing.expectEqual(@as(usize, 0), GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
+        try warmPipelines(device);
+        device.savePipelineCache();
+        // A driver that keeps nothing in a VkPipelineCache (lavapipe) has no data to round trip.
+        if (cache.status().saves == 0) return error.SkipZigTest;
+        try std.testing.expect(cache.status().saved_bytes > cache.header_bytes);
+        // Unchanged since the save: no second write.
+        device.savePipelineCache();
+        try std.testing.expectEqual(@as(u32, 1), cache.status().saves);
+    }
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(cache.max_bytes));
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqual(cache.Verdict.ok, cache.check(saved));
+
+    // Second run: the driver cache starts from the file.
+    {
+        var device = try cachedDevice(dir);
+        defer sdl.SDL_Quit();
+        defer device.deinit();
+        try std.testing.expectEqual(saved.len, GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
+        try std.testing.expectEqual(@as(u64, saved.len), cache.status().loaded_bytes);
+        try warmPipelines(device);
+    }
+
+    // The same blob with another vendor id: structurally fine, dropped by the patch's header check.
+    const other = try std.testing.allocator.dupe(u8, saved);
+    defer std.testing.allocator.free(other);
+    other[8] ^= 0xff;
+    try cache.writeAtomic(path, other);
+    var device = try cachedDevice(dir);
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    try std.testing.expectEqual(@as(usize, 0), GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
+}
+
 test "deferred uploads start 16-byte aligned, and a texture that cannot be created draws as a solid without failing the frame" {
     sdl.SDL_SetMainReady();
     try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));

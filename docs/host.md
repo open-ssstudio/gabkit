@@ -905,7 +905,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
 | `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches |
-| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
+| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gpu` is the Vulkan pipeline cache's loaded and saved bytes ([Pipeline cache](#pipeline-cache)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
 | `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line. The host registers `safe_area L,T,R,B` and `device NAME[:landscape]` on desktop ([Fake safe area](#fake-safe-area-and-device-presets)) |
 | `step N`, `speed X` | time (below) |
 | `shot [FILE]` | the PNG, decoded into `FILE` on your side; no `FILE` prints the base64 reply. `--remote PATH` has the game write `PATH` instead |
@@ -1322,7 +1322,9 @@ builds leave SDL's handler alone.
 ### SDL Vulkan patch
 
 `host/third_party/sdl-vulkan/patch.zig` patches SDL's Vulkan backend at build time (desktop in `build.zig`, Android in
-`sdl_android.zig`) so `SDL_CreateGPUTexture` no longer acquires and submits a command buffer: the initial layout
+`sdl_android.zig`) with two independent edits to `SDL_gpu_vulkan.c`: the texture-creation change below and the
+[pipeline cache](#pipeline-cache) (about 90 added lines; SDL passes `VK_NULL_HANDLE` for the pipeline cache, a `TODO` in
+the pinned source). The texture edit makes `SDL_CreateGPUTexture` stop acquiring and submitting a command buffer: the initial layout
 transition is queued, and `VULKAN_Submit` records every queued transition into a small preamble command buffer that goes
 into the same `vkQueueSubmit`, ahead of the submitted buffer. Queue order then initialises a texture before any buffer
 that uses it, whichever thread created or used it and in whichever order buffers were acquired; a cancelled buffer takes
@@ -1334,6 +1336,40 @@ and creation after acquire, cancel and out-of-order submit all keep their data. 
 sampled by one buffer while another, not yet submitted buffer on another thread writes it first is not ordered; Vulkan
 only; untested on Mali) are in `host/third_party/sdl-vulkan/README.md`. The patch is defence in depth next to the
 compose-window rule, not a replacement for it: a texture created mid-frame is still a wasted allocation spike.
+
+### Pipeline cache
+
+SDL 3.4.20's Vulkan backend creates every graphics and compute pipeline with `VK_NULL_HANDLE` as the pipeline cache and
+has no property or API to supply one, so a driver recompiles all of them on every launch (resss04 measured about a minute
+of CPU in the Mali-G57 `mali-compiler` thread). The [SDL Vulkan patch](#sdl-vulkan-patch) gives the renderer one
+`VkPipelineCache`, created right after the logical device, used for every `vkCreateGraphicsPipelines` and
+`vkCreateComputePipelines`, destroyed with the device. Three exports reach it: `GK_SetVulkanPipelineCacheSeed(data, size)`
+(the previous run's blob, set before `SDL_CreateGPUDevice`), `GK_GetVulkanPipelineCacheLoadedBytes(device)` (the seed size
+the cache was created with, 0 when none or rejected) and `GK_GetVulkanPipelineCacheData(device, out, size)`
+(`vkGetPipelineCacheData`). The patch checks the blob's header (`VkPipelineCacheHeaderVersionOne`: length, version 1, vendor
+id, device id, `pipelineCacheUUID`) against the physical device and drops a mismatch, so a blob from another GPU or driver
+is never handed to Vulkan; if `vkCreatePipelineCache` fails the renderer runs uncached as before. File handling stays in
+the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
+
+- **Where.** `pipeline-cache.bin` in the app's writable directory, `SDL_GetPrefPath(config.org, app name)`: the platform
+  data directory on desktop and the app's internal files directory on Android, next to the crash reports and saves. The host
+  app passes it as `Device.Options.pipeline_cache_dir`; `Device.init()` (tools, tests) has no cache.
+- **Load.** Before the device exists the file is read (cap 32 MB) and checked structurally (at least 32 bytes, header length
+  and version 1). A missing, oversized, truncated or foreign file is ignored with one log line and never fails startup.
+- **Save.** `Device.savePipelineCache()` on background (`DID_ENTER_BACKGROUND`, the last chance on Android) and at quit,
+  on the main thread under a 5 s watchdog grace. It reads the cache data, skips the write when the size equals the last load
+  or save (no new pipeline), and otherwise writes `pipeline-cache.bin.tmp` and renames it, so a reader or a crash sees the
+  old blob or the whole new one. A failure is logged and ignored. There is no per-frame work and no allocation after
+  startup beyond the blob buffer of a save. No save after warm-up: a game that is killed before it ever backgrounds loses
+  that run's pipelines.
+- **Off.** Metal, a headless video driver (`offscreen`, `dummy`: tests, tools, scripted runs, so a run never depends on an
+  earlier one) and `Device.init()`.
+- **Evidence.** One log line each, `loaded N bytes` or `ignored ...` at startup and `saved N bytes`, as `gk pipeline cache: ...`; `gk-ctl get gpu` answers `{"pipeline_cache":{"enabled","loaded_bytes","saved_bytes","saves"}}`.
+  `loaded_bytes` 0 on a run that had a file means the driver or GPU changed.
+- **Tests.** `src/gpu/pipeline_cache.zig` (header check, path, atomic write, cap, garbage) and `tests/drawer.zig` ("the
+  pipeline cache is saved, loaded by the next device, and a foreign or corrupt file is ignored") run a real Vulkan device
+  (lavapipe here): first run saves, second run loads the same byte count, a vendor-flipped blob loads 0 bytes, garbage
+  loads 0 bytes.
 
 ### Soft masks
 

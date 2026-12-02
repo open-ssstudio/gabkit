@@ -936,7 +936,13 @@ pub fn Callbacks(comptime Game: type) type {
                     if (!windowIs(m, want)) warnWindowSize(m, want);
                 } else |_| {}
             }
-            var device = host.gpu.Device.initWith(.{ .wading_clip = config.wading_clip }) catch |failure| {
+            // The same directory as crash reports and saves: the platform data dir on desktop, the internal files dir on Android.
+            const pref = sdl.SDL_GetPrefPath(config.org.ptr, (config.app_name orelse config.title).ptr);
+            defer if (pref) |dir| sdl.SDL_free(dir);
+            var device = host.gpu.Device.initWith(.{
+                .wading_clip = config.wading_clip,
+                .pipeline_cache_dir = if (pref != null and !host.gpu.Device.videoIsHeadless()) std.mem.span(pref.?) else null,
+            }) catch |failure| {
                 sdl.SDL_Log("GabKit GPU startup: %s", sdl.SDL_GetError());
                 _ = sdl.SDL_ShowSimpleMessageBox(sdl.SDL_MESSAGEBOX_ERROR, "Graphics unavailable", sdl.SDL_GetError(), window);
                 return failure;
@@ -979,6 +985,7 @@ pub fn Callbacks(comptime Game: type) type {
             };
             state.ctx.agent = control.*;
             try state.ctx.agent.registerQuery("power", null, host.power.query);
+            try state.ctx.agent.registerQuery("gpu", null, host.gpu.Device.pipeline_cache_query);
             try state.ctx.agent.registerQuery("haptics", null, host.haptics.query);
             try state.ctx.agent.registerQuery("gestures", null, host.gestures.query);
             state.ctx.syncGestures();
@@ -1039,12 +1046,19 @@ pub fn Callbacks(comptime Game: type) type {
             return if (state.ctx.stop) sdl.SDL_APP_SUCCESS else sdl.SDL_APP_CONTINUE;
         }
 
+        /// A background may be the last chance to persist the cache (Android kills the process without a quit).
+        fn savePipelineCache(ctx: *Context) void {
+            host.watchdog.allowStall(5_000);
+            ctx.device.savePipelineCache();
+        }
+
         fn synchronizeLifecycle(state: *State) !bool {
             const life = state.life.poll();
             const ctx = &state.ctx;
             if (life.suspended) {
                 host.watchdog.background();
                 host.haptics.suspended();
+                savePipelineCache(ctx);
                 state.clock.reset();
                 ctx.last_frame_ns = null;
                 try cancelPointer(state);
@@ -1772,6 +1786,7 @@ pub fn Callbacks(comptime Game: type) type {
                 const writer_stalled = host.profiler.enabled and ctx.agent.captureWriterStalled();
                 ctx.agent.deinit();
                 ctx.destroyCursors();
+                savePipelineCache(ctx);
                 sdl.SDL_ReleaseWindowFromGPUDevice(ctx.device.handle, ctx.window);
                 ctx.device.deinit();
                 sdl.SDL_DestroyWindow(ctx.window);

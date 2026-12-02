@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Vulkan pipeline cache persists across launches (GKIT-85). SDL's Vulkan backend created every pipeline uncached, so a Mali driver
+  recompiled all of them on each start (about a minute of `mali-compiler` CPU on a Mali-G57). A small addition to the SDL
+  Vulkan patch gives the renderer one `VkPipelineCache`; the host seeds it from `pipeline-cache.bin` in `SDL_GetPrefPath` (the
+  files dir on Android) and writes it back atomically on background and quit. A missing, foreign or corrupt file is ignored
+  with one log line; the file is capped at 32 MB. Off under a headless video driver and in `Device.init()`.
+  `gk-ctl get gpu` shows the loaded and saved bytes. Nothing to change in games.
 - **Behaviour change on Android: games are immersive by default.** The generated `MainActivity` (release and dev) hides the
   status and navigation bars until a swipe, draws behind the display cutout (`layoutInDisplayCutoutMode = SHORT_EDGES`, also on
   Android 10) and re-hides the bars on every focus gain (share sheet, app switch). `ctx.metrics.safe` is now the system bars,

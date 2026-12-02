@@ -1,6 +1,8 @@
-//! Build-time patch of SDL 3.4.20's Vulkan GPU backend (`gpu/vulkan/SDL_gpu_vulkan.c`): texture creation no longer
-//! acquires and submits a command buffer of its own. Its first layout transition is recorded at the next submit, into a
-//! preamble command buffer that goes into the same `vkQueueSubmit` ahead of the submitted buffer.
+//! Build-time patch of SDL 3.4.20's Vulkan GPU backend (`gpu/vulkan/SDL_gpu_vulkan.c`), two independent edits:
+//! 1. texture creation no longer acquires and submits a command buffer of its own. Its first layout transition is recorded
+//!    at the next submit, into a preamble command buffer that goes into the same `vkQueueSubmit` ahead of the submitted buffer.
+//! 2. one VkPipelineCache for every graphics and compute pipeline, seeded by the host with the previous run's blob
+//!    (GKIT-85; `GK_SetVulkanPipelineCacheSeed`, `GK_GetVulkanPipelineCacheData`, `GK_GetVulkanPipelineCacheLoadedBytes`).
 //! Reason, behaviour and limits: `third_party/sdl-vulkan/README.md` and `docs/host.md` ("SDL Vulkan patch").
 //!
 //! The pinned source stays untouched: `apply` reads it, checks its SHA-256 against the reviewed file, replaces exact text
@@ -404,6 +406,181 @@ const edits = [_]Edit{
         \\    SDL_free(renderer->pendingInitialTextures);
         \\
         \\    SDL_DestroyMutex(renderer->allocatorLock);
+        ,
+    },
+    // Persistent pipeline cache (GKIT-85): the renderer's cache handle.
+    .{
+        .old =
+        \\    Uint32 queueFamilyIndex;
+        \\    VkQueue unifiedQueue;
+        \\
+        ,
+        .new =
+        \\    Uint32 queueFamilyIndex;
+        \\    VkQueue unifiedQueue;
+        \\    VkPipelineCache pipelineCache; // gabkit patch: VK_NULL_HANDLE when creation failed
+        \\    size_t pipelineCacheLoadedBytes; // gabkit patch: seed bytes the cache was created with, 0 when none or rejected
+        \\
+        ,
+    },
+    // The seed and its header check, ahead of the logical device creation that makes the cache.
+    .{
+        .old =
+        \\static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
+        \\    VulkanRenderer *renderer,
+        \\    VulkanFeatures *features)
+        \\{
+        ,
+        .new =
+        \\// gabkit patch: persistent pipeline cache. SDL 3.4.20 passes VK_NULL_HANDLE to vkCreate{Graphics,Compute}Pipelines, so
+        \\// every launch recompiles every pipeline. The host hands in the previous run's blob before SDL_CreateGPUDevice
+        \\// (GK_SetVulkanPipelineCacheSeed) and reads the cache back with GK_GetVulkanPipelineCacheData; file paths and
+        \\// atomic writes stay in the host. Valid only on the thread that creates the device.
+        \\static const void *gkPipelineCacheSeed;
+        \\static size_t gkPipelineCacheSeedSize;
+        \\
+        \\SDL_DECLSPEC void SDLCALL GK_SetVulkanPipelineCacheSeed(const void *data, size_t size);
+        \\SDL_DECLSPEC void SDLCALL GK_SetVulkanPipelineCacheSeed(const void *data, size_t size)
+        \\{
+        \\    gkPipelineCacheSeed = data;
+        \\    gkPipelineCacheSeedSize = data != NULL ? size : 0;
+        \\}
+        \\
+        \\// VkPipelineCacheHeaderVersionOne: u32 length, u32 version, u32 vendorID, u32 deviceID, u8 pipelineCacheUUID[16]. Vulkan
+        \\// validates it too and drivers silently drop a foreign blob; checking it here makes "rejected" observable.
+        \\static bool VULKAN_INTERNAL_PipelineCacheSeedMatches(VulkanRenderer *renderer)
+        \\{
+        \\    const VkPhysicalDeviceProperties *properties = &renderer->physicalDeviceProperties.properties;
+        \\    const Uint32 headerBytes = 16 + VK_UUID_SIZE;
+        \\    Uint32 header[4];
+        \\    if (gkPipelineCacheSeed == NULL || gkPipelineCacheSeedSize < headerBytes) {
+        \\        return false;
+        \\    }
+        \\    SDL_memcpy(header, gkPipelineCacheSeed, sizeof(header));
+        \\    return header[0] >= headerBytes && header[0] <= gkPipelineCacheSeedSize &&
+        \\           header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+        \\           header[2] == properties->vendorID && header[3] == properties->deviceID &&
+        \\           SDL_memcmp((const Uint8 *)gkPipelineCacheSeed + 16, properties->pipelineCacheUUID, VK_UUID_SIZE) == 0;
+        \\}
+        \\
+        \\static void VULKAN_INTERNAL_CreatePipelineCache(VulkanRenderer *renderer)
+        \\{
+        \\    VkPipelineCacheCreateInfo createInfo;
+        \\    SDL_zero(createInfo);
+        \\    createInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        \\    if (VULKAN_INTERNAL_PipelineCacheSeedMatches(renderer)) {
+        \\        createInfo.initialDataSize = gkPipelineCacheSeedSize;
+        \\        createInfo.pInitialData = gkPipelineCacheSeed;
+        \\    }
+        \\    VkResult vulkanResult = renderer->vkCreatePipelineCache(renderer->logicalDevice, &createInfo, NULL, &renderer->pipelineCache);
+        \\    if (vulkanResult != VK_SUCCESS && createInfo.initialDataSize != 0) {
+        \\        createInfo.initialDataSize = 0;
+        \\        createInfo.pInitialData = NULL;
+        \\        vulkanResult = renderer->vkCreatePipelineCache(renderer->logicalDevice, &createInfo, NULL, &renderer->pipelineCache);
+        \\    }
+        \\    if (vulkanResult != VK_SUCCESS) {
+        \\        // Pipelines then compile uncached, as before the patch.
+        \\        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "%s %s", "vkCreatePipelineCache", VkErrorMessages(vulkanResult));
+        \\        renderer->pipelineCache = VK_NULL_HANDLE;
+        \\        return;
+        \\    }
+        \\    renderer->pipelineCacheLoadedBytes = createInfo.initialDataSize;
+        \\}
+        \\
+        \\static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
+        \\    VulkanRenderer *renderer,
+        \\    VulkanFeatures *features)
+        \\{
+        ,
+    },
+    .{
+        .old =
+        \\        0,
+        \\        &renderer->unifiedQueue);
+        \\
+        \\    return 1;
+        ,
+        .new =
+        \\        0,
+        \\        &renderer->unifiedQueue);
+        \\
+        \\    VULKAN_INTERNAL_CreatePipelineCache(renderer);
+        \\
+        \\    return 1;
+        ,
+    },
+    .{
+        .old =
+        \\    // TODO: enable pipeline caching
+        \\    vulkanResult = renderer->vkCreateGraphicsPipelines(
+        \\        renderer->logicalDevice,
+        \\        VK_NULL_HANDLE,
+        ,
+        .new =
+        \\    vulkanResult = renderer->vkCreateGraphicsPipelines(
+        \\        renderer->logicalDevice,
+        \\        renderer->pipelineCache, // gabkit patch
+        ,
+    },
+    .{
+        .old =
+        \\    vulkanResult = renderer->vkCreateComputePipelines(
+        \\        renderer->logicalDevice,
+        \\        (VkPipelineCache)VK_NULL_HANDLE,
+        ,
+        .new =
+        \\    vulkanResult = renderer->vkCreateComputePipelines(
+        \\        renderer->logicalDevice,
+        \\        renderer->pipelineCache, // gabkit patch
+        ,
+    },
+    .{
+        .old =
+        \\    renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
+        ,
+        .new =
+        \\    if (renderer->pipelineCache != VK_NULL_HANDLE) { // gabkit patch
+        \\        renderer->vkDestroyPipelineCache(renderer->logicalDevice, renderer->pipelineCache, NULL);
+        \\    }
+        \\    renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
+        ,
+    },
+    // The host-facing queries, next to the device's own property getter.
+    .{
+        .old =
+        \\static SDL_PropertiesID VULKAN_GetDeviceProperties(
+        ,
+        .new =
+        \\static VulkanRenderer *VULKAN_INTERNAL_PipelineCacheRenderer(SDL_GPUDevice *device)
+        \\{
+        \\    if (device == NULL || device->backend == NULL || SDL_strcmp(device->backend, "vulkan") != 0) {
+        \\        return NULL;
+        \\    }
+        \\    return (VulkanRenderer *)device->driverData;
+        \\}
+        \\
+        \\// Bytes of the seed the device's cache was created with; 0 when there was none, it did not match this GPU and driver
+        \\// (header check), or the device is not Vulkan.
+        \\SDL_DECLSPEC size_t SDLCALL GK_GetVulkanPipelineCacheLoadedBytes(SDL_GPUDevice *device);
+        \\SDL_DECLSPEC size_t SDLCALL GK_GetVulkanPipelineCacheLoadedBytes(SDL_GPUDevice *device)
+        \\{
+        \\    VulkanRenderer *renderer = VULKAN_INTERNAL_PipelineCacheRenderer(device);
+        \\    return renderer != NULL ? renderer->pipelineCacheLoadedBytes : 0;
+        \\}
+        \\
+        \\// vkGetPipelineCacheData: with out == NULL, stores the current size in *size; otherwise copies up to *size bytes and
+        \\// stores the count. False when the device has no cache or the driver fails or truncates.
+        \\SDL_DECLSPEC bool SDLCALL GK_GetVulkanPipelineCacheData(SDL_GPUDevice *device, void *out, size_t *size);
+        \\SDL_DECLSPEC bool SDLCALL GK_GetVulkanPipelineCacheData(SDL_GPUDevice *device, void *out, size_t *size)
+        \\{
+        \\    VulkanRenderer *renderer = VULKAN_INTERNAL_PipelineCacheRenderer(device);
+        \\    if (renderer == NULL || renderer->pipelineCache == VK_NULL_HANDLE || size == NULL) {
+        \\        return false;
+        \\    }
+        \\    return renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, size, out) == VK_SUCCESS;
+        \\}
+        \\
+        \\static SDL_PropertiesID VULKAN_GetDeviceProperties(
         ,
     },
 };

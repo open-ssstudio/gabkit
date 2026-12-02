@@ -1,4 +1,9 @@
-# SDL Vulkan texture-creation patch
+# SDL Vulkan patch
+
+Two independent edits to SDL 3.4.20's `SDL_gpu_vulkan.c`: deferred texture transitions (below) and the persistent pipeline cache
+(last section).
+
+## Texture creation
 
 `host/third_party/sdl-vulkan/patch.zig` patches SDL 3.4.20's Vulkan GPU backend (`src/gpu/vulkan/SDL_gpu_vulkan.c`) at build time.
 The pinned SDL source is not modified or copied into the repository: the build reads the file, replaces exact text and
@@ -54,3 +59,28 @@ swapchain texture, a path we do not control) cannot add one either.
   through `host/sdl_android.zig`.
 - Untested on a Mali device: the patch removes the suspected trigger and keeps the host-level rule; it does not prove the
   fix.
+
+## Pipeline cache (GKIT-85)
+
+`VULKAN_CreateGraphicsPipeline` and `VULKAN_CreateComputePipeline` in SDL 3.4.20 pass `VK_NULL_HANDLE` as the pipeline cache
+(a `// TODO: enable pipeline caching` in the source), and SDL 3.4.20 has no device property, option or API to supply one. On a
+driver that compiles at pipeline creation (Mali: about a minute of `mali-compiler` CPU on a Mali-G57) every launch repeats
+that work.
+
+What it changes (about 90 added lines, all additions except the two cache arguments and one `TODO` comment):
+
+- `VulkanRenderer` gets `pipelineCache` and `pipelineCacheLoadedBytes`. `VULKAN_INTERNAL_CreatePipelineCache` runs at the end of
+  `VULKAN_INTERNAL_CreateLogicalDevice` and creates one `VkPipelineCache`, seeded with the host's blob when it matches. A failed
+  create (retried once without the seed) leaves the handle `VK_NULL_HANDLE`: pipelines then compile uncached, as before.
+- Both `vkCreate*Pipelines` calls pass `renderer->pipelineCache`. `VULKAN_DestroyDevice` destroys it before `vkDestroyDevice`.
+- `GK_SetVulkanPipelineCacheSeed(data, size)` stores a pointer the host keeps valid until `SDL_CreateGPUDevice` returns (the
+  driver copies it at creation); `GK_GetVulkanPipelineCacheLoadedBytes(device)` and `GK_GetVulkanPipelineCacheData(device, out,
+  size)` read back. They return 0 or false for a non-Vulkan device. No paths and no file I/O are in SDL: `host/src/gpu/pipeline_cache.zig`
+  owns them.
+- The seed is accepted only if its `VkPipelineCacheHeaderVersionOne` (length, version, vendor id, device id,
+  `pipelineCacheUUID`) matches the selected physical device; drivers validate this too, the patch makes the outcome observable.
+
+Limits: the seed is a process global read on the thread that creates the device (one device at a time); the cache is not
+shared between devices; Mali behaviour is untested here (desktop lavapipe covers load, save and rejection). Re-check on an SDL
+upgrade: the SHA-256 guard in `patch.zig` stops the build, then confirm the `TODO` call sites still pass the cache and that
+SDL has not added its own cache API (a newer SDL may make this patch unnecessary).
