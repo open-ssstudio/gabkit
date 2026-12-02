@@ -20,13 +20,26 @@
   `SDLActivity.java`; the build refuses an SDL file that is not the reviewed one). `Config.init_flags` loses
   `SDL_INIT_GAMEPAD` and `SDL_INIT_JOYSTICK` on Android with one log line, because SDL's Android build has no joystick
   subsystem until GKIT-78 (GKIT-80.4).
+- `gk_touch` (`gabkit.touch`), touch controls as pure logic on `Event.finger`: `Pad(n_sticks, n_buttons)` (plain, a World
+  field) owns each finger, reads floating or fixed sticks (dead zone, follow, flick) and tap, hold and aim buttons (edges
+  that survive between ticks, `gate_on_empty` with charges the rules own, `denied`), `visual()` for drawing and
+  `controlRegions()` for the system gesture exclusion; `Layout` places controls by nine anchors in the safe area, in units
+  (GKIT-68). The engine example `host/example/touch` and `zig build touch-smoke` show a stick and a dash button.
 - Desktop fake safe area: `--gk-safe-area L,T,R,B` (window points) and `--gk-device NAME[:landscape]` (`iphone_x`,
   `iphone_xs_max`, `pixel3xl_landscape_left`, `pixel3xl_landscape_right`: window size, safe insets, gesture insets and DPI)
   make a desktop window, live or headless, lay out like a phone. Applied at every metrics fetch and re-applied on a real
   SAFE_AREA_CHANGED (`Metrics.withSafeOverride`, `Context.safe_override`); no `Config` field, ignored with a log on Android
   and iOS. `gk-ctl get metrics` reports the metrics and `safe_source`; builds with agent control add `gk-ctl call safe_area`
-  and `call device` to change it live. A shot-gate tier can pass `--gk-device` (GKIT-80.3).
-
+  and `call device` to change it live (`off` returns to the platform's safe area). The presets' gesture insets are approximate
+  until a phone capture replaces them. A shot-gate tier can pass `--gk-device` (GKIT-80.3).
+- Multi-finger events: `host.app.Config.fingers` (null by default: nothing changes) delivers `Event.finger`
+  (`ui_policy.input.Finger`: slot id 0 to 9, phase, drawable-pixel position, pressure, device, `captured`) for every
+  contact beside the legacy `pointer_*` of the UI pointer, with `ctx.fingers.active()`, `ctx.setFingerCapture` and
+  `FingerConfig.ui_pointer`. Agent control gains the `finger_down`, `finger_move`, `finger_up`, `finger_cancel`,
+  `fingers` and `pinch` steps (script version stays 1), the live commands of the same names and `gk-ctl finger` and
+  `gk-ctl pinch` (GKIT-67). `Event` and `agent.Input`, `agent.Step` and the live `Cmd` gained cases: a `switch`
+  over them without an `else` prong needs the new ones; `Event.finger` is appended last, so the history tags of the
+  other events keep their numbers.
 - **Behaviour change on mobile: the frame rate is capped at 60 by default.** `host.app.Config.frame_cap_hz` is null by
   default, which now means 60 on Android and iOS (the display rate on desktop, as before). A 120 Hz phone used to draw 120
   frames a second at a 30 Hz tick, because nothing but the swapchain paced the loop. A game that wants the old behaviour sets

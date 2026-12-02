@@ -1,0 +1,28 @@
+// Drives host/example/touch: finger 0 holds the stick, finger 1 taps the dash button, expects on the hero by path.
+// Run: cd host && zig build touch-smoke
+.{
+    .seed = 1,
+    .steps = .{
+        .{ .expect = .{ .world = .{ .path = "hero.pos.x", .value = 180 } } },
+        // The stick zone is the lower left; 50 px right of the touch point is the full radius (floating base).
+        .{ .finger_down = .{ .finger = 0, .at = .{ .x = 90, .y = 550 } } },
+        .{ .finger_move = .{ .finger = 0, .to = .{ .x = 140, .y = 550 }, .frames = 3 } },
+        .{ .wait_frames = 20 },
+        .{ .expect = .{ .world = .{ .path = "hero.pos.x", .op = .gt, .value = 250 } } },
+        .{ .expect = .{ .world = .{ .path = "hero.vel.x", .op = .gt, .value = 150 } } },
+        // A second finger on the button while the first still holds the stick.
+        .{ .finger_down = .{ .finger = 1, .at = .{ .x = 300, .y = 570 } } },
+        .{ .finger_up = .{ .finger = 1 } },
+        .{ .wait_frames = 3 },
+        .{ .expect = .{ .world = .{ .path = "dashes", .value = 1 } } },
+        .{ .expect = .{ .world = .{ .path = "dash_charges", .value = 1 } } },
+        .{ .expect = .{ .world = .{ .path = "pad.owners[0].kind", .value = .stick } } },
+        .{ .finger_up = .{ .finger = 0 } },
+        .{ .wait_frames = 40 },
+        .{ .expect = .{ .world = .{ .path = "hero.vel.x", .op = .lt, .value = 1 } } },
+        .{ .expect = .{ .world = .{ .path = "pad.owners[0].kind", .value = .none } } },
+        .{ .expect = .{ .budget = .{ .metric = "allocs", .op = .eq, .value = 0, .frames = 30, .agg = .max } } },
+        .{ .shot = "touch.png" },
+        .quit,
+    },
+}

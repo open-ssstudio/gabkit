@@ -17,7 +17,8 @@ const builtin = @import("builtin");
 
 const log = std.log.scoped(.gk_gestures);
 
-pub const Rect = struct { x: i32, y: i32, w: i32, h: i32 };
+/// Drawable pixels, the fields of `touch.layout.Rect`: `setExclusion` takes the slice `controlRegions` returns as it is.
+pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
 
 /// Android honours a few rects per edge; GabKit holds eight.
 pub const max_rects = 8;
@@ -63,12 +64,10 @@ fn edge(rects: []const Rect, x0: f32, x1: f32, height: f32, budget: f32) Edge {
     var spans: [max_rects]Span = undefined;
     var n: usize = 0;
     for (rects) |r| {
-        if (r.w <= 0 or r.h <= 0) continue;
-        const left: f32 = @floatFromInt(r.x);
-        const right: f32 = @floatFromInt(@as(i64, r.x) + r.w);
-        if (right <= x0 or left >= x1) continue;
-        const top = std.math.clamp(@as(f32, @floatFromInt(r.y)), 0, height);
-        const bottom = std.math.clamp(@as(f32, @floatFromInt(@as(i64, r.y) + r.h)), 0, height);
+        if (!valid(r)) continue;
+        if (r.x + r.w <= x0 or r.x >= x1) continue;
+        const top = std.math.clamp(r.y, 0, height);
+        const bottom = std.math.clamp(r.y + r.h, 0, height);
         if (bottom <= top) continue;
         spans[n] = .{ .y0 = top, .y1 = bottom };
         n += 1;
@@ -115,23 +114,45 @@ var gesture_px: [4]f32 = .{ 0, 0, 0, 0 };
 
 pub const Error = error{TooManyRects};
 
-/// Asks the system to leave these regions to the game (drawable pixels). Replaces the previous list; rects with no area
-/// and duplicates are dropped, more than `max_rects` distinct ones is `TooManyRects` (nothing changes). Nothing crosses
-/// into Java when the list is the one already held.
-pub fn setExclusion(rects: []const Rect) Error!void {
+/// Asks the system to leave these regions to the game (drawable pixels). `rects` is a slice or array pointer of any struct
+/// with numeric `x`, `y`, `w`, `h` fields, so `touch.Pad.controlRegions`' slice goes in as it is. Replaces the previous list;
+/// rects with no area (or not finite) and duplicates are dropped, more than `max_rects` distinct ones is `TooManyRects`
+/// (nothing changes). Nothing crosses into Java when the list is the one already held. The system takes whole pixels: a
+/// region is widened to the pixels it touches.
+pub fn setExclusion(rects: anytype) Error!void {
     var next: [max_rects]Rect = undefined;
     var n: usize = 0;
-    for (rects) |r| {
-        if (r.w <= 0 or r.h <= 0) continue;
+    for (rects) |item| {
+        const r: Rect = .{ .x = number(item.x), .y = number(item.y), .w = number(item.w), .h = number(item.h) };
+        if (!valid(r)) continue;
         if (contains(next[0..n], r)) continue;
         if (n == max_rects) return error.TooManyRects;
         next[n] = r;
         n += 1;
     }
-    if (synced and sameRects(next[0..n], requested[0..count])) return;
-    @memcpy(requested[0..n], next[0..n]);
-    count = @intCast(n);
+    replace(next[0..n]);
+}
+
+fn replace(next: []const Rect) void {
+    if (synced and sameRects(next, requested[0..count])) return;
+    @memcpy(requested[0..next.len], next);
+    count = @intCast(next.len);
     synced = push(requested[0..count]);
+}
+
+fn number(v: anytype) f32 {
+    return switch (@typeInfo(@TypeOf(v))) {
+        .float => @floatCast(v),
+        .int, .comptime_int => @floatFromInt(v),
+        .comptime_float => v,
+        else => @compileError("exclusion rect fields are numbers"),
+    };
+}
+
+fn valid(r: Rect) bool {
+    // Bounded so the pixel conversion for Java cannot overflow.
+    const limit = 1e9;
+    return @abs(r.x) < limit and @abs(r.y) < limit and r.w > 0 and r.h > 0 and r.x + r.w < limit and r.y + r.h < limit;
 }
 
 fn contains(list: []const Rect, rect: Rect) bool {
@@ -147,7 +168,7 @@ fn sameRects(a: []const Rect, b: []const Rect) bool {
 
 /// Drops every exclusion.
 pub fn clear() void {
-    setExclusion(&.{}) catch unreachable;
+    replace(&.{});
 }
 
 /// The back-gesture strips in drawable pixels: left, top, right, bottom. Refreshed with every metrics change.
@@ -238,7 +259,10 @@ const Android = struct {
         const quads = jni.NewIntArray.?(env, @intCast(rects.len * 4)) orelse return false;
         defer jni.DeleteLocalRef.?(env, quads);
         for (rects, 0..) |r, i| {
-            const quad = [4]i32{ r.x, r.y, r.w, r.h };
+            // Whole pixels, widened: floor the origin, ceil the far edge.
+            const x: i32 = @intFromFloat(@floor(r.x));
+            const y: i32 = @intFromFloat(@floor(r.y));
+            const quad = [4]i32{ x, y, @as(i32, @intFromFloat(@ceil(r.x + r.w))) - x, @as(i32, @intFromFloat(@ceil(r.y + r.h))) - y };
             jni.SetIntArrayRegion.?(env, quads, @intCast(i * 4), 4, &quad);
         }
         const args = [_]ndk.jvalue{.{ .l = quads }};
@@ -284,7 +308,7 @@ fn reset() void {
 
 const eq = std.testing.expectEqual;
 
-fn box(x: i32, y: i32, w: i32, h: i32) Rect {
+fn box(x: f32, y: f32, w: f32, h: f32) Rect {
     return .{ .x = x, .y = y, .w = w, .h = h };
 }
 
@@ -336,10 +360,10 @@ test "effective: no strip, no scale and clipped or empty rects" {
 test "setExclusion: dedupes, drops empty rects, refuses a ninth distinct rect and clear empties" {
     reset();
     defer reset();
-    try setExclusion(&.{ box(0, 0, 10, 10), box(0, 0, 10, 10), box(1, 1, 0, 5) });
+    try setExclusion(&[_]Rect{ box(0, 0, 10, 10), box(0, 0, 10, 10), box(1, 1, 0, 5) });
     try eq(@as(u8, 1), count);
     var nine: [max_rects + 1]Rect = undefined;
-    for (&nine, 0..) |*x, i| x.* = box(@intCast(i), 0, 5, 5);
+    for (&nine, 0..) |*x, i| x.* = box(@floatFromInt(i), 0, 5, 5);
     try std.testing.expectError(error.TooManyRects, setExclusion(&nine));
     try eq(@as(u8, 1), count); // unchanged by the refusal
     try setExclusion(nine[0..max_rects]);
@@ -348,12 +372,25 @@ test "setExclusion: dedupes, drops empty rects, refuses a ninth distinct rect an
     try eq(@as(u8, 0), count);
 }
 
+test "setExclusion takes touch's Rect shape and integer fields as they are, and widens to whole pixels" {
+    reset();
+    defer reset();
+    const Foreign = struct { x: f32 = 0, y: f32 = 0, w: f32 = 0, h: f32 = 0 };
+    const regions = [_]Foreign{ .{ .x = 0.5, .y = 10.25, .w = 20, .h = 30 }, .{ .w = 0, .h = 5 }, .{ .x = std.math.nan(f32), .w = 5, .h = 5 } };
+    try setExclusion(regions[0..]);
+    try eq(@as(u8, 1), count);
+    try eq(box(0.5, 10.25, 20, 30), requested[0]);
+    const Ints = struct { x: i32, y: i32, w: i32, h: i32 };
+    try setExclusion(&[_]Ints{.{ .x = 1, .y = 2, .w = 3, .h = 4 }});
+    try eq(box(1, 2, 3, 4), requested[0]);
+}
+
 test "onMetrics: a drawable size change clears the rects, a same-size refetch (safe area, resume) does not" {
     reset();
     defer reset();
     const portrait: View = .{ .pixels = .{ 1080, 2400 }, .window = .{ 411, 914 }, .display_scale = 2.625 };
     onMetrics(portrait, null);
-    try setExclusion(&.{box(0, 100, 40, 300)});
+    try setExclusion(&[_]Rect{box(0, 100, 40, 300)});
     onMetrics(portrait, null);
     try eq(@as(u8, 1), count);
     onMetrics(.{ .pixels = .{ 2400, 1080 }, .window = .{ 914, 411 }, .display_scale = 2.625 }, null);
@@ -369,7 +406,7 @@ test "desktop: insets come from the preset's window points, scaled to drawable p
     try eq([4]f32{ 0, 0, 0, 0 }, insets());
     // The preset's side strips drive `applied`.
     onMetrics(.{ .pixels = .{ 1624, 750 }, .window = .{ 812, 375 }, .display_scale = 2 }, .{ 10, 0, 10, 0 });
-    try setExclusion(&.{box(0, 0, 40, 750)});
+    try setExclusion(&[_]Rect{box(0, 0, 40, 750)});
     const a = applied();
     try eq(@as(u8, 1), a.left.len);
     try eq(Span{ .y0 = 350, .y1 = 750 }, a.left.spans[0]);
@@ -380,7 +417,7 @@ test "query is one JSON object" {
     reset();
     defer reset();
     onMetrics(.{ .pixels = .{ 1080, 2400 }, .window = .{ 360, 800 }, .display_scale = 3 }, .{ 20, 0, 20, 0 });
-    try setExclusion(&.{box(0, 2000, 30, 400)});
+    try setExclusion(&[_]Rect{box(0, 2000, 30, 400)});
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try query(null, &w);
