@@ -1,0 +1,432 @@
+//! Device power: battery, thermal status and thermal headroom, and the frame cap (docs/host.md "Device power and
+//! thermal"). A `gk-power` thread samples once a second; the binder calls (battery and thermal) never run on the
+//! frame thread. The thread publishes one packed atomic word, so `status()` is one load from any thread.
+//!
+//! Power status is device state, not game state: read it in `frame` or `draw`, never in `tick`, and never write it
+//! into the World, or a replay and a rewind diverge (docs/architecture.md determinism).
+const std = @import("std");
+const builtin = @import("builtin");
+const host = @import("../root.zig");
+const sdl = host.sdl;
+const android = @import("power_android.zig");
+
+/// `PowerManager.THERMAL_STATUS_*`; `.unknown` where the platform gives none (desktop, or a failed read).
+pub const Thermal = enum(i8) { unknown = -1, none, light, moderate, severe, critical, emergency, shutdown };
+pub const Battery = enum(u8) { unknown, on_battery, no_battery, charging, charged };
+
+pub const Status = struct {
+    thermal: Thermal = .unknown,
+    /// `PowerManager.getThermalHeadroom`: about 1.0 is where the platform starts to throttle. Null when unavailable.
+    headroom: ?f32 = null,
+    battery_pct: ?u8 = null,
+    battery: Battery = .unknown,
+    /// Milliseconds since the last sample; null before the first.
+    age_ms: ?u32 = null,
+};
+
+pub const Config = struct {
+    /// Off: no thread, every reading `.unknown`.
+    enabled: bool = true,
+    interval_ms: u32 = 1000,
+    /// The forecast `getThermalHeadroom` is asked for. 0 is the current headroom.
+    headroom_forecast_s: u8 = 0,
+};
+
+/// The frame cap a game gets without setting `Config.frame_cap_hz`: 60 on mobile, display rate (0) on desktop.
+pub const mobile_default_cap: u16 = 60;
+const is_mobile = builtin.abi.isAndroid() or builtin.os.tag == .ios;
+
+pub fn defaultFrameCap(mobile: bool) u16 {
+    return if (mobile) mobile_default_cap else 0;
+}
+
+/// `Config.frame_cap_hz` resolved: an explicit value wins (0 is display rate, the opt-out), null is the platform default.
+pub fn resolveFrameCap(requested: ?u16) u16 {
+    return requested orelse defaultFrameCap(is_mobile);
+}
+
+/// `getThermalHeadroom` is rate limited by the platform: asked more often than about once a second it answers NaN.
+pub const headroom_gate_ms = 1100;
+
+/// Everything one published sample carries, in one atomic word.
+pub const Packed = packed struct(u64) {
+    thermal: i8 = -1,
+    battery: u8 = 0,
+    /// -1 unknown.
+    pct: i8 = -1,
+    has_headroom: bool = false,
+    _pad: u7 = 0,
+    headroom_bits: u32 = 0,
+
+    pub fn pack(thermal: Thermal, battery: Battery, pct: ?u8, headroom: ?f32) Packed {
+        const usable = if (headroom) |h| std.math.isFinite(h) else false;
+        return .{
+            .thermal = @intFromEnum(thermal),
+            .battery = @intFromEnum(battery),
+            .pct = if (pct) |p| @intCast(@min(p, 100)) else -1,
+            .has_headroom = usable,
+            .headroom_bits = if (usable) @bitCast(headroom.?) else 0,
+        };
+    }
+
+    pub fn status(p: Packed) Status {
+        const headroom: f32 = @bitCast(p.headroom_bits);
+        return .{
+            .thermal = std.enums.fromInt(Thermal, p.thermal) orelse .unknown,
+            .headroom = if (p.has_headroom and std.math.isFinite(headroom)) headroom else null,
+            .battery_pct = if (p.pct >= 0) @intCast(p.pct) else null,
+            .battery = std.enums.fromInt(Battery, p.battery) orelse .unknown,
+        };
+    }
+};
+
+/// The sampler's own memory: which headroom reading is the last good one and when the platform was last asked.
+pub const Fold = struct {
+    headroom: ?f32 = null,
+    asked_ms: ?u64 = null,
+    nan: u32 = 0,
+
+    pub fn headroomDue(f: Fold, now_ms: u64) bool {
+        const asked = f.asked_ms orelse return true;
+        return now_ms -| asked >= headroom_gate_ms;
+    }
+};
+
+pub const Reading = struct {
+    thermal: Thermal,
+    battery: Battery,
+    battery_pct: ?u8,
+    /// The raw `getThermalHeadroom` value if the platform was asked this sample, NaN included; null if not asked.
+    headroom_raw: ?f32 = null,
+};
+
+/// Folds one reading into the sampler memory. A NaN or infinite headroom keeps the last good value and is counted.
+pub fn fold(f: *Fold, now_ms: u64, r: Reading) Packed {
+    if (r.headroom_raw) |raw| {
+        f.asked_ms = now_ms;
+        if (std.math.isFinite(raw)) f.headroom = raw else f.nan +|= 1;
+    }
+    return .pack(r.thermal, r.battery, r.battery_pct, f.headroom);
+}
+
+var published: std.atomic.Value(u64) = .init(@bitCast(Packed{}));
+var sampled_at: std.atomic.Value(u32) = .init(0);
+var sample_count: std.atomic.Value(u32) = .init(0);
+var nan_count: std.atomic.Value(u32) = .init(0);
+
+fn nowMs() u64 {
+    return sdl.SDL_GetTicks();
+}
+
+fn publish(p: Packed, now_ms: u64, nan: u32) void {
+    published.store(@bitCast(p), .release);
+    sampled_at.store(@truncate(now_ms), .release);
+    nan_count.store(nan, .release);
+    _ = sample_count.fetchAdd(1, .release);
+}
+
+/// The latest sample. Any thread. Allocation-free.
+pub fn status() Status {
+    const count = sample_count.load(.acquire);
+    var s = (Packed{}).status();
+    if (count == 0) return s;
+    s = @as(Packed, @bitCast(published.load(.acquire))).status();
+    s.age_ms = @as(u32, @truncate(nowMs())) -% sampled_at.load(.acquire);
+    return s;
+}
+
+fn batteryOf(state: sdl.SDL_PowerState) Battery {
+    return switch (state) {
+        sdl.SDL_POWERSTATE_ON_BATTERY => .on_battery,
+        sdl.SDL_POWERSTATE_NO_BATTERY => .no_battery,
+        sdl.SDL_POWERSTATE_CHARGING => .charging,
+        sdl.SDL_POWERSTATE_CHARGED => .charged,
+        else => .unknown,
+    };
+}
+
+/// One sample, published. The sampler thread calls it; a test may call it with its own `Fold`.
+pub fn sampleNow(f: *Fold, config: Config) void {
+    const now = nowMs();
+    var pct: c_int = -1;
+    const state = sdl.SDL_GetPowerInfo(null, &pct);
+    const thermal: Thermal = if (android.thermalStatus()) |v| std.enums.fromInt(Thermal, v) orelse .unknown else .unknown;
+    const raw = if (android.supported and f.headroomDue(now)) android.headroom(config.headroom_forecast_s) else null;
+    publish(fold(f, now, .{
+        .thermal = thermal,
+        .battery = batteryOf(state),
+        .battery_pct = if (pct >= 0) @intCast(@min(pct, 100)) else null,
+        .headroom_raw = raw,
+    }), now, f.nan);
+}
+
+var active: Config = .{};
+var thread: ?std.Thread = null;
+var stop_signal: ?*sdl.SDL_Semaphore = null;
+var stopping: std.atomic.Value(bool) = .init(false);
+
+fn run() void {
+    var f: Fold = .{};
+    while (!stopping.load(.acquire)) {
+        sampleNow(&f, active);
+        _ = sdl.SDL_WaitSemaphoreTimeout(stop_signal, @intCast(@min(active.interval_ms, std.math.maxInt(i32))));
+    }
+}
+
+/// Starts the sampler thread. Call once after SDL is initialised; a second call is ignored. `error.ThreadQuotaExceeded`
+/// and friends leave the status `.unknown`: power is advisory, so the host logs it and goes on.
+pub fn start(cfg: Config) !void {
+    if (!cfg.enabled or thread != null) return;
+    std.debug.assert(cfg.interval_ms != 0);
+    active = cfg;
+    stopping.store(false, .release);
+    stop_signal = sdl.SDL_CreateSemaphore(0) orelse return error.SemaphoreInit;
+    errdefer {
+        sdl.SDL_DestroySemaphore(stop_signal);
+        stop_signal = null;
+    }
+    thread = try std.Thread.spawn(.{}, run, .{});
+}
+
+/// Stops and joins the sampler; safe to call without `start`.
+pub fn stop() void {
+    const t = thread orelse return;
+    stopping.store(true, .release);
+    sdl.SDL_SignalSemaphore(stop_signal);
+    t.join();
+    thread = null;
+    sdl.SDL_DestroySemaphore(stop_signal);
+    stop_signal = null;
+}
+
+/// Writes `status()` for `gk-ctl get power`.
+pub fn query(_: ?*anyopaque, w: *std.Io.Writer) !void {
+    const s = status();
+    try w.print("{{\"thermal\":\"{s}\",\"thermal_status\":{d},\"headroom\":", .{ @tagName(s.thermal), @intFromEnum(s.thermal) });
+    if (s.headroom) |h| try w.print("{d}", .{h}) else try w.writeAll("null");
+    try w.writeAll(",\"battery_pct\":");
+    if (s.battery_pct) |p| try w.print("{d}", .{p}) else try w.writeAll("null");
+    try w.print(",\"battery\":\"{s}\",\"age_ms\":", .{@tagName(s.battery)});
+    if (s.age_ms) |a| try w.print("{d}", .{a}) else try w.writeAll("null");
+    try w.print(",\"samples\":{d},\"headroom_nan\":{d}}}", .{ sample_count.load(.acquire), nan_count.load(.acquire) });
+}
+
+/// Plots the status on the profiler timeline, once a frame (-1 = unknown). Nothing without the profiler.
+pub fn plotFrame() void {
+    if (!host.profiler.enabled) return;
+    const s = status();
+    host.profiler.plot("power.thermal", @intFromEnum(s.thermal));
+    host.profiler.plot("power.headroom", s.headroom orelse -1);
+    host.profiler.plot("power.battery_pct", if (s.battery_pct) |p| @as(i32, p) else -1);
+}
+
+var cap_hz: u16 = 0;
+var cap_window: ?*sdl.SDL_Window = null;
+var set_frame_rate: ?*const fn (?*anyopaque, f32, i8) callconv(.c) i32 = null;
+var frame_rate_resolved = false;
+
+/// The window whose surface gets the display-rate request (Android).
+pub fn setWindow(window: *sdl.SDL_Window) void {
+    cap_window = window;
+}
+
+/// The frame cap in force, 0 = display rate.
+pub fn frameCap() u16 {
+    return cap_hz;
+}
+
+/// Caps the frame rate to `hz`, 0 for the display rate. Main thread; applies at once. On Android the display itself
+/// is asked for `hz` as well (API 30, `ANativeWindow_setFrameRate`), so a 120 Hz panel drops to 60 Hz instead of
+/// delay-pacing against its vsync; without that API only the pacing hint is set. A no-op on iOS until its host loop
+/// honours the hint.
+pub fn setFrameCap(hz: u16) void {
+    cap_hz = hz;
+    var buf: [8]u8 = undefined;
+    const text = std.fmt.bufPrintSentinel(&buf, "{d}", .{hz}, 0) catch unreachable;
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE, if (hz == 0) null else text.ptr);
+    applyDisplayRate();
+}
+
+/// Re-requests the display rate: a new surface (resume) forgets it.
+pub fn reapplyFrameCap() void {
+    applyDisplayRate();
+}
+
+fn applyDisplayRate() void {
+    if (!builtin.abi.isAndroid()) return;
+    const window = cap_window orelse return;
+    if (!frame_rate_resolved) {
+        frame_rate_resolved = true;
+        if (std.c.dlopen("libandroid.so", .{ .LAZY = true })) |lib| {
+            if (std.c.dlsym(lib, "ANativeWindow_setFrameRate")) |symbol| set_frame_rate = @ptrCast(@alignCast(symbol));
+        }
+    }
+    const request = set_frame_rate orelse return;
+    const native = sdl.SDL_GetPointerProperty(sdl.SDL_GetWindowProperties(window), sdl.SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, null) orelse return;
+    // Compatibility 0 is ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT; 0 Hz clears the request.
+    _ = request(native, @floatFromInt(cap_hz), 0);
+}
+
+fn resetForTest() void {
+    published.store(@bitCast(Packed{}), .release);
+    sampled_at.store(0, .release);
+    sample_count.store(0, .release);
+    nan_count.store(0, .release);
+}
+
+test "power pack round trips, unknown and NaN included" {
+    const unknown = (Packed{}).status();
+    try std.testing.expectEqual(Thermal.unknown, unknown.thermal);
+    try std.testing.expectEqual(@as(?f32, null), unknown.headroom);
+    try std.testing.expectEqual(@as(?u8, null), unknown.battery_pct);
+    try std.testing.expectEqual(Battery.unknown, unknown.battery);
+
+    const p = Packed.pack(.severe, .charging, 83, 0.71);
+    const s = p.status();
+    try std.testing.expectEqual(Thermal.severe, s.thermal);
+    try std.testing.expectEqual(@as(?f32, 0.71), s.headroom);
+    try std.testing.expectEqual(@as(?u8, 83), s.battery_pct);
+    try std.testing.expectEqual(Battery.charging, s.battery);
+
+    const word: u64 = @bitCast(Packed.pack(.shutdown, .charged, 100, 1.4));
+    try std.testing.expectEqual(Thermal.shutdown, @as(Packed, @bitCast(word)).status().thermal);
+
+    const nan = Packed.pack(.none, .on_battery, 0, std.math.nan(f32));
+    try std.testing.expectEqual(@as(?f32, null), nan.status().headroom);
+    try std.testing.expectEqual(@as(?u8, 0), nan.status().battery_pct);
+    // A corrupt word never yields a NaN headroom or a bad enum.
+    const corrupt: Packed = .{ .thermal = 99, .battery = 99, .has_headroom = true, .headroom_bits = 0x7fc00000 };
+    try std.testing.expectEqual(Thermal.unknown, corrupt.status().thermal);
+    try std.testing.expectEqual(@as(?f32, null), corrupt.status().headroom);
+    try std.testing.expectEqual(Battery.unknown, corrupt.status().battery);
+}
+
+test "power fold keeps the last good headroom on NaN and gates calls under 1100 ms" {
+    var f: Fold = .{};
+    try std.testing.expect(f.headroomDue(0));
+    var r: Reading = .{ .thermal = .light, .battery = .on_battery, .battery_pct = 50, .headroom_raw = 0.6 };
+    try std.testing.expectEqual(@as(?f32, 0.6), fold(&f, 1000, r).status().headroom);
+    try std.testing.expect(!f.headroomDue(1000));
+    try std.testing.expect(!f.headroomDue(2099));
+    try std.testing.expect(f.headroomDue(2100));
+    r.headroom_raw = std.math.nan(f32);
+    const kept = fold(&f, 2100, r).status();
+    try std.testing.expectEqual(@as(?f32, 0.6), kept.headroom);
+    try std.testing.expectEqual(@as(u32, 1), f.nan);
+    // The NaN call counted as asked: the gate restarts from it.
+    try std.testing.expect(!f.headroomDue(3199));
+    r.headroom_raw = std.math.inf(f32);
+    _ = fold(&f, 3200, r);
+    try std.testing.expectEqual(@as(u32, 2), f.nan);
+    // Not asked this sample: nothing changes.
+    r.headroom_raw = null;
+    try std.testing.expectEqual(@as(?f32, 0.6), fold(&f, 3300, r).status().headroom);
+    try std.testing.expectEqual(@as(u32, 2), f.nan);
+    // No good value yet and NaN: stays unknown.
+    var fresh: Fold = .{};
+    r.headroom_raw = std.math.nan(f32);
+    try std.testing.expectEqual(@as(?f32, null), fold(&fresh, 0, r).status().headroom);
+}
+
+test "power query is valid JSON and a desktop reads thermal unknown" {
+    resetForTest();
+    defer resetForTest();
+    var f: Fold = .{};
+    sampleNow(&f, .{});
+    const s = status();
+    if (!android.supported) {
+        try std.testing.expectEqual(Thermal.unknown, s.thermal);
+        try std.testing.expectEqual(@as(?f32, null), s.headroom);
+    }
+    try std.testing.expect(s.age_ms != null);
+    try std.testing.expect(@intFromEnum(s.battery) <= @intFromEnum(Battery.charged));
+
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try query(null, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    if (!android.supported) {
+        try std.testing.expectEqualStrings("unknown", obj.get("thermal").?.string);
+        try std.testing.expectEqual(@as(i64, -1), obj.get("thermal_status").?.integer);
+        try std.testing.expect(obj.get("headroom").? == .null);
+    }
+    try std.testing.expectEqual(@as(i64, 1), obj.get("samples").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), obj.get("headroom_nan").?.integer);
+    try std.testing.expect(obj.get("battery") != null and obj.get("battery_pct") != null and obj.get("age_ms") != null);
+
+    resetForTest();
+    w = .fixed(&buf);
+    try query(null, &w);
+    const unsampled = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    defer unsampled.deinit();
+    try std.testing.expect(unsampled.value.object.get("age_ms").? == .null);
+    try std.testing.expectEqualStrings("unknown", unsampled.value.object.get("battery").?.string);
+}
+
+test "power the sampler thread publishes and stops" {
+    resetForTest();
+    defer resetForTest();
+    try start(.{ .interval_ms = 20 });
+    defer stop();
+    var waited: u32 = 0;
+    while (sample_count.load(.acquire) < 2 and waited < 2000) : (waited += 5) sdl.SDL_Delay(5);
+    try std.testing.expect(sample_count.load(.acquire) >= 2);
+    stop();
+    const after = sample_count.load(.acquire);
+    sdl.SDL_Delay(60);
+    try std.testing.expectEqual(after, sample_count.load(.acquire));
+    try start(.{ .enabled = false });
+    try std.testing.expect(thread == null);
+}
+
+test "power plotFrame records unknown and allocates nothing over 120 frames" {
+    if (!host.profiler.enabled) return error.SkipZigTest;
+    resetForTest();
+    host.profiler.deinit();
+    defer host.profiler.deinit();
+    try host.profiler.init(.{});
+    for (0..120) |_| {
+        host.profiler.global.beginFrame();
+        plotFrame();
+        host.profiler.global.endFrame();
+        const frame = host.profiler.global.recent(0).?;
+        try std.testing.expectEqual(@as(u64, 0), frame.allocs);
+        try std.testing.expect(!frame.alloc_violation);
+    }
+    try std.testing.expectEqual(@as(f64, -1), host.profiler.global.aggregate("plot:power.thermal", .last, 1).?);
+    try std.testing.expectEqual(@as(f64, -1), host.profiler.global.aggregate("plot:power.headroom", .last, 1).?);
+    try std.testing.expectEqual(@as(f64, -1), host.profiler.global.aggregate("plot:power.battery_pct", .last, 1).?);
+
+    publish(Packed.pack(.moderate, .on_battery, 83, 0.71), nowMs(), 0);
+    host.profiler.global.beginFrame();
+    plotFrame();
+    host.profiler.global.endFrame();
+    try std.testing.expectEqual(@as(f64, 2), host.profiler.global.aggregate("plot:power.thermal", .last, 1).?);
+    try std.testing.expectEqual(@as(f64, 83), host.profiler.global.aggregate("plot:power.battery_pct", .last, 1).?);
+    resetForTest();
+}
+
+test "power plotFrame compiles to nothing without the profiler" {
+    plotFrame();
+    if (host.profiler.enabled) return error.SkipZigTest;
+}
+
+test "power setFrameCap sets the callback rate hint and 0 clears it" {
+    const saved = cap_hz;
+    defer setFrameCap(saved);
+    setFrameCap(30);
+    try std.testing.expectEqualStrings("30", std.mem.span(sdl.SDL_GetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE)));
+    try std.testing.expectEqual(@as(u16, 30), frameCap());
+    setFrameCap(0);
+    try std.testing.expect(sdl.SDL_GetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE) == null);
+}
+
+test "power default frame cap is 60 on mobile and the display rate on desktop" {
+    try std.testing.expectEqual(@as(u16, 60), defaultFrameCap(true));
+    try std.testing.expectEqual(@as(u16, 0), defaultFrameCap(false));
+    try std.testing.expectEqual(defaultFrameCap(is_mobile), resolveFrameCap(null));
+    try std.testing.expectEqual(@as(u16, 45), resolveFrameCap(45));
+    try std.testing.expectEqual(@as(u16, 0), resolveFrameCap(0));
+}

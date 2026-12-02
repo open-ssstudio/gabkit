@@ -49,6 +49,12 @@ Metal reuses one texture, so it stays at 1. A recreation at the same size is inv
 returns new textures. A strict allocation gate can wait until the images-seen count has stopped
 rising within an unchanged generation. A failed GPU device ends the example.
 
+**Frame rate, screen and audio.** `Config.hz` is the tick rate, not the frame rate. Frames are paced by the swapchain,
+and by the frame cap: `Config.frame_cap_hz` defaults to 60 on Android and iOS and to the display rate on desktop
+("Device power and thermal"), so a 120 Hz phone no longer draws 120 frames a second. The screen stays awake for the
+whole app lifetime (SDL keeps `FLAG_KEEP_SCREEN_ON`). The host does not pause audio in the background
+(`ANDROID_BLOCK_ON_PAUSE=0` above): a game pauses its own mixer in `.background` and resumes it in `.foreground`.
+
 `ctx.metrics` holds window coordinates, drawable pixels, display scale and pixel density. Pass
 `ctx.metrics.apply(&tree)` to `ui.layout.ensure` for the screen's declared scaler and drawable-pixel
 safe insets. `ctx.metrics.applyWithScaler(&tree, scaler)` gives a host override precedence over the
@@ -749,7 +755,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
 | `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches |
-| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking |
+| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal") |
 | `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line |
 | `step N`, `speed X` | time (below) |
 | `shot [FILE]` | the PNG, decoded into `FILE` on your side; no `FILE` prints the base64 reply. `--remote PATH` has the game write `PATH` instead |
@@ -2820,6 +2826,9 @@ discards the full unfinished stack and begins at depth zero. Each audio callback
 stack before recording the callback. Long worker zones can span frames and are assigned to the frame boundary
 that drains them. `profiler.mark("boss_spawn")` records an instant event and `profiler.plot("enemies", enemy_count)`
 records a finite numeric sample on that thread's counter track.
+The host plots `power.thermal` (the thermal status, 0 none to 6 shutdown), `power.headroom` and `power.battery_pct` every
+frame, -1 when unknown (always on desktop for the first two), next to the engine plugin's `engine.ticks`; read them as
+`plot:power.thermal` in a budget or a capture. See "Device power and thermal".
 
 **Hardware counters.** With the profiler on, the host counts the frame thread's CPU cache and pipeline events with no game
 code: cycles and instructions (IPC), branches and branch misses, L1d loads and misses, last-level cache references and
@@ -4164,6 +4173,58 @@ Needs a Firebase project and a device; nothing here is checked by the repository
    times during the 10 s freeze: Android reports an ANR only for input left unanswered. Check DebugView (with
    `adb shell setprop debug.firebase.analytics.app <package>`), the Crashlytics dashboard (symbolized native frames,
    the `gk_*` keys, the log lines, the ANR) and the `gk_channel` user property.
+
+### Device power and thermal
+
+`host.power` reports battery and thermal state and owns the frame cap. A `gk-power` thread samples once a second
+(`Config.power`: `enabled` true, `interval_ms` 1000, `headroom_forecast_s` 0), because the Android calls are binder IPC
+and never run on the frame thread. The thread publishes one packed atomic word; `host.power.status()` is one load, safe
+from any thread, and allocates nothing:
+
+```zig
+const s = host.power.status();   // .thermal: Thermal, .headroom: ?f32, .battery_pct: ?u8, .battery: Battery, .age_ms: ?u32
+```
+
+- **Thermal** (Android, API 29): `PowerManager.getCurrentThermalStatus()` as `Thermal` (`none light moderate severe
+  critical emergency shutdown`; `.unknown`, -1, where the platform gives none: all of desktop, or a failed read).
+- **Headroom** (Android, API 30): `getThermalHeadroom(forecast)`; about 1.0 is where the platform starts to throttle. The
+  platform rate-limits it, so the sampler asks at most once per 1100 ms and a NaN keeps the last good value (counted as
+  `headroom_nan`). A device without the method is remembered as having none; null on desktop.
+- **Battery**: `SDL_GetPowerInfo` as `Battery` (`unknown on_battery no_battery charging charged`) and a percentage (null
+  when unknown). Works on every platform SDL does.
+
+**Read it in `frame` or `draw`, never in `tick`, and never write it into the World.** It is device state: a replay or a
+rewind that re-ran `tick` against a different thermal reading would diverge, and a recording would not reproduce. Use it
+to scale visual quality, particle counts or the frame cap, all of which are outside the simulation.
+
+**Frame cap.** `Config.frame_cap_hz: ?u16`: null resolves to 60 on Android and iOS and 0 (the display rate) on desktop; any
+value is used as given and 0 on mobile opts out. `host.power.setFrameCap(hz)` changes it at run time (main thread, applied at
+once; `host.power.frameCap()` reads it). It sets `SDL_HINT_MAIN_CALLBACK_RATE`, which paces SDL's callback loop. On Android it also
+asks the display for that rate with `ANativeWindow_setFrameRate` (API 30, looked up at run time), so a 120 Hz panel runs at
+60 Hz instead of delay-pacing against its vsync; on an older device only the hint applies. The request is repeated after the
+surface is recreated (resume). iOS: SDL's generic callback loop is not used there, so the cap is a no-op until the iOS host
+work (docs/host.md "iOS"). This is a behaviour change for a mobile game that relied on the uncapped swapchain: set
+`.frame_cap_hz = 0` to keep it. A game that already set `SDL_HINT_MAIN_CALLBACK_RATE` itself should move to `setFrameCap`,
+or set `frame_cap_hz = 0` and keep its own hint.
+
+**`engine.thermal`** is an opt-in plugin, not in `engine.defaults`: `try app.add(engine.thermal)`. In its `frame` hook it caps
+to 30 fps at `.severe` or worse and puts the game's cap back at `.light` or better; `.moderate` holds whichever state it
+is in, so a device hovering at that level does not flap. A cap already at 30 or lower is left alone, and `.unknown` does
+nothing. A game that wants another policy reads `host.power.status()` itself.
+
+**The three questions a mobile game asks.** Frame rate: capped at 60 by default on mobile (above); `Config.hz` is only the tick
+rate. Screen awake: yes, for the whole app lifetime (SDL disables the screensaver, which is `FLAG_KEEP_SCREEN_ON` on Android);
+there is nothing to request. Audio in the background: the host leaves it running (`ANDROID_BLOCK_ON_PAUSE=0`) and `engine.audio` has
+no event hook, so a game pauses its own mixer in `.background` and resumes it in `.foreground`; a default for this is
+planned with the lifecycle defaults (GKIT-80.2).
+
+**Agent control.** `gk-ctl get power` answers
+`{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1}`
+(`null` for what is unknown; `samples` and `headroom_nan` count since start). Wire contract: `docs/formats/agent-control.md`.
+
+**Profiler.** The three `power.*` plots (see "Frame profiler") are recorded every frame in a profiler build, -1 when unknown.
+
+Sampling can be switched off with `.power = .{ .enabled = false }`: no thread, every reading `.unknown`.
 
 ### Android text stress
 

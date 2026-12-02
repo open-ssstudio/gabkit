@@ -79,3 +79,11 @@ sign-in, analytics or crash reporting.
   key. `host.firebase.offer_crash_share` says whether to offer the crash report share sheet: true on dev and beta,
   false on release, null without the glue (the game decides; the owner rule is dev and beta builds only).
 - Upload native symbols per release build (`addAndroidApp(...).upload_symbols`, network); archive `<symbols_dir>` too.
+
+## Power, thermal and frame cap (`docs/host.md` "Device power and thermal")
+
+- `host.power.status()` gives `.thermal` (`.unknown` on desktop), `.headroom`, `.battery_pct`, `.battery` and `.age_ms`
+  from a sampler thread; one atomic load, any thread. Read it in `frame` or `draw`, never `tick`, never into the World.
+- Mobile frames are capped at 60 by default (`Config.frame_cap_hz = null`); `0` opts out, `host.power.setFrameCap(hz)`
+  changes it live. `app.add(engine.thermal)` caps to 30 at `.severe` thermal status and restores at `.light`.
+- `gk-ctl get power`; profiler plots `power.thermal`, `power.headroom`, `power.battery_pct` (-1 unknown).

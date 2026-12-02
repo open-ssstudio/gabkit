@@ -11,6 +11,7 @@ const Frame = @import("frame.zig").Frame;
 
 pub const render = @import("render.zig");
 pub const ui = @import("ui.zig");
+pub const thermal = @import("thermal.zig");
 
 /// Adds every default plugin. The order is the hook order; the Loop binds the frame's storage before any `draw`, so
 /// nothing depends on `render` coming first. A game swaps one with `app.replace(engine.render, Mine)` after this.
