@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Firebase Analytics and Crashlytics on Android (GKIT-65)
+- `gk_analytics` (new pure module): `Catalog(.{ .event = struct { ... } })` checks Firebase's name, param, reserved-name
+  and count limits and a short personal-data deny list at compile time; a fixed record queue (8 KiB) and the batch
+  format; `checkName` and `logDynamic` for run-time names.
+- `host.analytics.Analytics(C)`: `log`, `logDynamic`, `setUserId`, `setUserProperty`, `pump` (one batch to every sink,
+  once a frame), `stats`; platform sinks `firebase` (Android with the glue), `log` (desktop debug and agent control, plus
+  the `analytics` agent query) and `none`; up to 4 sinks. `store.funnel` maps `gk_store` events to `gk_purchase_*`
+  funnel events with no revenue. `engine.analytics` pumps in `frame` and on `background`. No allocation per frame.
+- `host.firebase`: `setConsent`, `setCollectionEnabled`, `setKey`, `setScene`, `setUserId`, `recordError` (one per name
+  a minute), `updateKeys`, `testCrash` (not on the release channel), `channel`, `offer_crash_share`. The automatic
+  Crashlytics keys `gk_build_id`, `gk_version`, `gk_app_version`, `gk_abi`, `gk_tick`, `gk_panic` go through
+  Crashlytics' native API. No-ops and not compiled without the glue.
+- `host.crash.forward` hands a panic or callback-error report (kind, message, log ring) to another reporter after
+  GabKit's report is on disk, never from a signal handler; `host.crash.buildId()`.
+- Android `Glue.firebase` (`google_services`, `channel`, `crashlytics`, `analytics`, `collection`,
+  `forward_ad_revenue`): firebase-analytics 24.0.0 and firebase-crashlytics-ndk 21.1.0 (BoM 35.2.0), the
+  google-services 4.6.0 and Crashlytics 3.0.8 Gradle plugins, consent-first manifest defaults, unstripped libraries in
+  the generated `app/symbols/<abi>`, and `addAndroidApp(...).upload_symbols`. `google-services.json` is copied only into
+  the generated Gradle project. With Firebase, the lock state ignores `kotlin-stdlib-common` (an empty module since
+  Kotlin 2 that `--write-locks` does not record); it stays checksum-verified. A build without the glue packages the same
+  entries as before.
+- Ads: `ads.Event.revenue` for each paid MAX impression (`MaxAdRevenueListener` on both ad objects), and with the
+  Firebase glue Firebase's `ad_impression` in USD (`forward_ad_revenue`, unknown revenue skipped).
+- Consumer: `-Dfirebase-config=PATH` and `-Dsdk-app-id=ID` for the SDK variant, a fake `sdk/google-services.json`, the
+  `sdk-firebase-symbols` step and Firebase rows in the store demo (dev channel). `test-android-gradle` builds it and
+  checks the plugins, the JSON copy, the symbols' build IDs, the manifest defaults and the plugin's wrong-JSON error.
+- Docs: `docs/analytics.md` (new), `docs/host.md` "Firebase (Analytics and Crashlytics)", crash report and share sheet
+  notes (offer the crash share sheet in dev and beta builds only), `docs/ads.md` "Revenue", skill `services.md`.
+
 ### addGame check step is optional (GKIT-64)
 - `GameOptions.check_step` (`?[]const u8`, default `"check"`): the top-level compile-only step's name (after `step_prefix`). `null`
   registers no top-level step, so a game with its own `check` no longer panics on a duplicate name. `Game.check` is the

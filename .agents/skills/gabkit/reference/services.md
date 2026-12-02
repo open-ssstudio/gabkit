@@ -1,7 +1,7 @@
-# Services: localization, saves, audio, purchases, accounts
+# Services: localization, saves, audio, purchases, accounts, ads, analytics
 
-Read this when you add strings or a language, write or migrate save files, play sound, or touch purchases, ads or
-sign-in.
+Read this when you add strings or a language, write or migrate save files, play sound, or touch purchases, ads,
+sign-in, analytics or crash reporting.
 
 ## Localization (`docs/loc.md`)
 
@@ -55,3 +55,23 @@ sign-in.
 ## Ads (`docs/ads.md`)
 
 `host.ads` has the Android MAX glue; iOS is still to port.
+
+## Analytics and Crashlytics (`docs/analytics.md`, `docs/host.md` "Firebase")
+
+- Declare events once: `gk_analytics.Catalog(.{ .level_end = struct { level: u32, result: Result } })`. Firebase's
+  limits, reserved names and a short personal-data deny list are compile errors. `logDynamic` is for data-driven names.
+- `var an: host.analytics.Analytics(Events)` (it must not move), `an.init(.{})`, `an.log(.level_end, .{ ... })`.
+  Engine games `app.add(engine.analytics)` (pump once a frame and on `.background`); others call `an.pump(now_ms)` once
+  a frame. Game thread only; nothing allocates.
+- Sinks: Firebase on Android with `Glue.firebase`, a `log` sink plus `gk-ctl query analytics` on desktop debug or
+  agent-control builds, none elsewhere. A game can add its own sink.
+- Android: `.maven.glue.firebase = .{ .google_services = <path build option>, .channel = .dev/.beta/.release }`. Never
+  commit a real `google-services.json`; the build copies it only into the generated Gradle project. Rerun the lock
+  update step after turning it on.
+- Consent first by default: Analytics is off until `host.firebase.setCollectionEnabled(true, true)` and
+  `setConsent(.{ .analytics_storage = ... })`; Crashlytics is on. Offer an off switch.
+- Never send a `purchase` event (Firebase collects Play purchases; it would count twice): use
+  `host.analytics.store.funnel(&an, event)`. MAX revenue goes to `ad_impression` by itself (`forward_ad_revenue`).
+- `host.firebase.recordError(name, msg)` for counted non-fatals (one per name a minute), `setScene` for the `gk_scene`
+  key. Offer the crash report share sheet only when `host.firebase.offer_crash_share` (dev and beta).
+- Upload native symbols per release build (`addAndroidApp(...).upload_symbols`, network); archive `<symbols_dir>` too.
