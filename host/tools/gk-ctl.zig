@@ -100,6 +100,10 @@ fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
     const name = dispatched.name;
     const args = dispatched.args;
 
+    if (adb_own and adb_package == null) {
+        std.debug.print("gk-ctl: --adb-own needs --adb PACKAGE\n", .{});
+        return error.Usage;
+    }
     if (adb_package) |package| {
         if (dir_set or port != null or token != null) return error.Usage;
         if (!adbAllowed(package, adb_own)) {
@@ -1080,8 +1084,11 @@ fn candidates(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const 
 fn waitReady(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const u8, pid: ?u32, port: ?u16, token: ?[]const u8, seconds: u32, adb_package: ?[]const u8) !u8 {
     const hello = "{\"cmd\":\"hello\"}";
     var attempt: u32 = 0;
-    while (attempt <= seconds * 10) : (attempt += 1) {
-        if (attempt != 0) try io.sleep(.fromMilliseconds(adb_poll_ms), .awake);
+    // Bounded by elapsed time: one adb attempt runs several adb commands, so counting polls would stretch the wait.
+    const started = std.Io.Clock.awake.now(io).nanoseconds;
+    const limit_ns = @as(i96, seconds) * std.time.ns_per_s;
+    while (attempt == 0 or std.Io.Clock.awake.now(io).nanoseconds - started < limit_ns) : (attempt += 1) {
+        if (attempt != 0) try io.sleep(.fromMilliseconds(if (adb_package != null) adb_poll_ms else 100), .awake);
         if (adb_package) |package| {
             const found = adbConnect(arena, io, package, game, pid) catch |failure| return adbFailed(failure);
             if (found) |forwarded| {
@@ -1159,6 +1166,23 @@ fn parseForwardPort(text: []const u8) ?u16 {
     return if (port == 0) null else port;
 }
 
+/// Local ports of the forwards `adb forward --list` shows to `tcp:<remote_port>`: lines of `<serial> tcp:<local> tcp:<remote>`.
+fn parseStaleForwards(arena: std.mem.Allocator, list: []const u8, remote_port: u16) ![]const u16 {
+    var found: std.ArrayList(u16) = .empty;
+    const want = try std.fmt.allocPrint(arena, "tcp:{d}", .{remote_port});
+    var lines = std.mem.tokenizeAny(u8, list, "\r\n");
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        _ = fields.next() orelse continue;
+        const local = fields.next() orelse continue;
+        const remote = fields.next() orelse continue;
+        if (fields.next() != null or !std.mem.eql(u8, remote, want) or !std.mem.startsWith(u8, local, "tcp:")) continue;
+        const port = std.fmt.parseInt(u16, local["tcp:".len..], 10) catch continue;
+        if (port != 0) try found.append(arena, port);
+    }
+    return found.items;
+}
+
 fn adbListArgv(arena: std.mem.Allocator, package: []const u8) ![]const []const u8 {
     return arena.dupe([]const u8, &.{ "adb", "exec-out", "run-as", package, "ls", "-t", "files/gk-ctl" });
 }
@@ -1210,6 +1234,10 @@ fn adbConnect(arena: std.mem.Allocator, io: Io, package: []const u8, game: ?[]co
         if (pid) |p| if (info.pid != p) continue;
         if (game) |g| if (!std.mem.eql(u8, g, info.name) and !std.mem.startsWith(u8, file, g)) continue;
         if (std.mem.indexOfScalar(u32, pids, info.pid) == null) continue;
+        // A gk-ctl killed by SIGINT leaves its forward behind: drop every one to this port before making a new one.
+        if (try adbOutput(arena, io, &.{ "adb", "forward", "--list" })) |list| {
+            for (try parseStaleForwards(arena, list, info.port)) |stale| adbRemoveForward(arena, io, stale);
+        }
         const printed = try adbOutput(arena, io, try adbForwardArgv(arena, info.port)) orelse continue;
         const local = parseForwardPort(printed) orelse continue;
         return .{ .local_port = local, .token = info.token };
@@ -1243,6 +1271,16 @@ test "adb package names: Java packages under dev.gabkit, or the game's own with 
     try std.testing.expect(adbAllowed("com.example.game", true));
     try std.testing.expect(!adbAllowed("com.example.game;id", true));
     try std.testing.expect(!adbAllowed("dev.gabkit", false));
+}
+
+test "stale adb forwards to the game's port are found by their local port" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const list = "R5CT tcp:41000 tcp:4021\nR5CT tcp:41001 tcp:4022\nR5CT tcp:41002 tcp:40210\nR5CT localabstract:x tcp:4021\nR5CT tcp:0 tcp:4021\nR5CT tcp:41003 tcp:4021\n\ngarbage\n";
+    const stale = try parseStaleForwards(arena, list, 4021);
+    try std.testing.expectEqualSlices(u16, &.{ 41000, 41003 }, stale);
+    try std.testing.expectEqual(@as(usize, 0), (try parseStaleForwards(arena, "", 4021)).len);
 }
 
 test "adb discovery file names are plain .zon names" {

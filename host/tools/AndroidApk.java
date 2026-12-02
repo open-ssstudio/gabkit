@@ -353,9 +353,10 @@ final class GradleBuild {
         byte[] log = process.getInputStream().readAllBytes();
         int status = process.waitFor();
         (status == 0 ? System.out : System.err).write(log);
-        // Kept for the checks (scripts/android-gradle-check.py reads which tasks ran).
+        // Kept for the checks (scripts/android-gradle-check.py reads which tasks ran). The upload run has its own file, so it
+        // cannot overwrite the log of the build whose APK a later cached run still ships.
         Files.createDirectories(work.resolve("build"));
-        Files.write(work.resolve("build/gabkit-gradle.log"), log);
+        Files.write(work.resolve(upload != null ? "build/gabkit-gradle-upload.log" : "build/gabkit-gradle.log"), log);
         if (status != 0) throw new IOException("Gradle exited with status " + status);
 
         if (upload != null) return;

@@ -303,6 +303,25 @@ pub fn build(b: *std.Build) void {
         &b.addInstallFile(dev_gradle_app.apk, dev_id ++ "gradle.apk").step,
     );
 
+    // A release-profile app on a Debug build: addHost's Debug defaults (live control, capture) must not reach it
+    // (scripts/android-gradle-check.py profiles).
+    const release_debug_app = host.addAndroidApp(b, dep, .{
+        .optimize = .debug,
+        .create_game = firebaseGame,
+        .assets = b.path("assets"),
+        .symbols_dir = "release-debug-symbols",
+        .identity = .{
+            .application_id = dev_id ++ "reldebug",
+            .label = "GabKit Consumer Release Debug",
+            .version_code = 1,
+            .version_name = "1.0",
+            .icons = icons,
+        },
+    });
+    b.step("apk-release-debug", "Build a release-profile consumer APK with optimize = .debug (no live control)").dependOn(
+        &b.addInstallFile(release_debug_app.apk, dev_id ++ "reldebug.apk").step,
+    );
+
     const stress_apk = host.addAndroidApk(b, dep, .{
         .optimize = .fast,
         .create_game = stressGame,

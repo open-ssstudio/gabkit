@@ -14,8 +14,9 @@ const file_suffix = "gpu/vulkan/SDL_gpu_vulkan.c";
 /// release tarball's file are identical).
 const reviewed_sha256 = "68c43e1c2b984d9e3cc559e52ca71c4a5c7cdee107de221067ddd40a4c070d3f";
 
-/// Modules already patched: `apply` is idempotent per module.
-var applied: [24]?*std.Build.Module = @splat(null);
+/// Modules already patched: `apply` is idempotent per module. It grows on the build graph's arena, so any number of host
+/// variants (one per ABI and profile of an Android app) can ask for the patch.
+var applied: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
 
 const Edit = struct { old: []const u8, new: []const u8 };
 
@@ -410,13 +411,8 @@ const edits = [_]Edit{
 /// Replaces `<...>/gpu/vulkan/SDL_gpu_vulkan.c` in the module's C sources with the patched copy. `source` is the SDL
 /// dependency that holds the file; the module must have been given the file through `addCSourceFiles`.
 pub fn apply(b: *std.Build, module: *std.Build.Module, source: *std.Build.Dependency) void {
-    for (&applied) |*slot| {
-        if (slot.* == module) return;
-        if (slot.* == null) {
-            slot.* = module;
-            break;
-        }
-    } else @panic("SDL Vulkan patch: more than 24 modules asked for the patch");
+    const entry = applied.getOrPut(b.graph.arena, module) catch @panic("out of memory");
+    if (entry.found_existing) return;
     const found = blk: {
         for (module.link_objects.items) |object| switch (object) {
             .c_source_files => |set| {

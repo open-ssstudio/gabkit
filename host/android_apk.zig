@@ -572,30 +572,21 @@ pub fn stripLibs(b: *Build, ndk: Android, options: Options, libs: [2]Path) Strip
 /// The release activity has no `getArguments` override: no argument of the launch reaches the game. The dev one starts live
 /// control (`dev_method`) and nothing else differs.
 pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u16) Path {
-    const dev_import = if (profile == .dev) "\nimport java.util.ArrayList;" else "";
     const dev_method = if (profile == .dev) b.fmt(
         \\
         \\
         \\    private static final int GK_LISTEN_PORT = {d};
         \\
         \\    /** Dev profile: starts live control (docs/host.md "Android dev loop"). The intent extra {{@code gk_listen}} (int) picks the
-        \\     *  port, {{@code gk_args}} (String[]) adds flags; both apply on a cold start only. The discovery file goes to files/gk-ctl. */
+        \\     *  port on a cold start. No other launch extra reaches the host: any app can start the exported launcher. The discovery
+        \\     *  file goes to files/gk-ctl. */
         \\    @Override
         \\    protected String[] getArguments() {{
         \\        int port = GK_LISTEN_PORT;
-        \\        String[] extra = null;
         \\        Intent launch = getIntent();
-        \\        if (launch != null) {{
-        \\            port = launch.getIntExtra("gk_listen", port);
-        \\            extra = launch.getStringArrayExtra("gk_args");
-        \\        }}
+        \\        if (launch != null) port = launch.getIntExtra("gk_listen", port);
         \\        if (port < 0 || port > 65535) port = GK_LISTEN_PORT;
-        \\        ArrayList<String> args = new ArrayList<>();
-        \\        args.add("--gk-listen=" + port);
-        \\        args.add("--gk-out");
-        \\        args.add(getFilesDir().getAbsolutePath());
-        \\        if (extra != null) for (String arg : extra) args.add(arg);
-        \\        return args.toArray(new String[0]);
+        \\        return new String[] {{ "--gk-listen=" + port, "--gk-out", getFilesDir().getAbsolutePath() }};
         \\    }}
     , .{listen_port}) else "";
     return b.addWriteFiles().add("MainActivity.java", b.fmt(
@@ -608,7 +599,7 @@ pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u1
         \\import android.os.Looper;
         \\import android.util.Log;
         \\import android.view.WindowInsets;
-        \\import android.view.WindowManager;{s}
+        \\import android.view.WindowManager;
         \\
         \\public final class MainActivity extends org.libsdl.app.SDLActivity {{
         \\    private final Handler shareHandler = new Handler(Looper.getMainLooper());
@@ -669,7 +660,7 @@ pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u1
         \\        }});
         \\    }}
         \\}}
-    , .{ id.application_id, dev_import, dev_method }));
+    , .{ id.application_id, dev_method }));
 }
 
 /// Validates and stages the asset tree under a path keyed by its contents; the result holds `assets/`.

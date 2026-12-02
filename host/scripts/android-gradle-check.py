@@ -161,6 +161,9 @@ def check_firebase():
     if not (sdk / "platforms").is_dir():
         print("firebase: skipped (no Android SDK at %s)" % sdk)
         return
+    if not (sdk / "cmdline-tools" / "latest" / "bin" / "apkanalyzer").is_file():
+        print("firebase: skipped (no cmdline-tools/latest/apkanalyzer under %s)" % sdk)
+        return
     app_id = "dev.gabkit.consumer.sdk"
     cache = CONSUMER / ".zig-cache"
     placeholder = CONSUMER / "sdk" / "google-services.json"
@@ -181,16 +184,15 @@ def check_firebase():
     # injects zeros, and Crashlytics could never deobfuscate).
     log = (project / "build" / "gabkit-gradle.log").read_text()
     assert "uploadCrashlytics" not in log, "a normal build ran a Crashlytics upload task"
-    ids = list(work.glob("build/generated/**/com_google_firebase_crashlytics_mappingfileid.xml"))
-    assert ids, "no Crashlytics mapping id resource generated"
-    mapping_id = re.search(r">([0-9a-fA-F-]{16,})<", ids[0].read_text()).group(1)
-    assert mapping_id.strip("0-"), "the Crashlytics mapping id is all zeros"
-
     apk = CONSUMER / "zig-out" / (app_id + ".apk")
-    # The id is archived beside mapping.txt, as text and as the resource file the Firebase CLI takes.
+    # The id is archived beside mapping.txt, as text and as the resource file the Firebase CLI takes. The APK must carry it. The
+    # work directory's own copy is not compared: the SIGTERM and wrong-JSON builds below reuse the directory and inject a new
+    # id there, so a later run (whose normal build is a cache hit) would see theirs.
     symbols = CONSUMER / "zig-out" / "sdk-symbols"
     archived = (symbols / "mappingFileId.txt").read_text().strip()
-    assert archived == mapping_id, "archived mapping id %s, build %s" % (archived, mapping_id)
+    mapping_id = archived
+    assert mapping_id.strip("0-"), "the Crashlytics mapping id is all zeros (with the upload off the plugin injects zeros, and "\
+        "Crashlytics could never deobfuscate)"
     assert ">%s<" % archived in (symbols / "com_google_firebase_crashlytics_mappingfileid.xml").read_text()
     with zipfile.ZipFile(apk) as z:
         table = z.read("resources.arsc")
@@ -216,7 +218,7 @@ def check_firebase():
     # nor R8 runs, so the archived pair is what goes up.
     env = dict(os.environ, GABKIT_GRADLE_DRY_RUN="1")
     subprocess.run(["zig", "build", "sdk-firebase-symbols"], cwd=CONSUMER, env=env, check=True)
-    plan = (project / "build" / "gabkit-gradle.log").read_text()
+    plan = (project / "build" / "gabkit-gradle-upload.log").read_text()
     for task in (":app:uploadCrashlyticsSymbolFileRelease", ":app:uploadCrashlyticsMappingFileRelease"):
         assert task in plan, "the upload plan lacks " + task
     for task in ("injectCrashlyticsMappingFileIdRelease", "minifyReleaseWithR8"):
@@ -283,9 +285,17 @@ def sdk_root():
     return Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
 
 
+def apkanalyzer():
+    path = sdk_root() / "cmdline-tools" / "latest" / "bin" / "apkanalyzer"
+    return path if path.is_file() else None
+
+
 def apk_manifest(apk):
-    analyzer = sdk_root() / "cmdline-tools" / "latest" / "bin" / "apkanalyzer"
+    analyzer = apkanalyzer()
     return subprocess.run([str(analyzer), "manifest", "print", str(apk)], capture_output=True, text=True, check=True).stdout
+
+
+DEV_ID = "dev.gabkit.consumer.dev"
 
 
 def check_profiles():
@@ -293,7 +303,10 @@ def check_profiles():
     if not (sdk / "platforms").is_dir():
         print("profiles: skipped (no Android SDK at %s)" % sdk)
         return
-    subprocess.run(["zig", "build", "apk", "apk-dev", "apk-dev-gradle"], cwd=CONSUMER, check=True)
+    if not apkanalyzer():
+        print("profiles: skipped (no cmdline-tools/latest/apkanalyzer under %s)" % sdk)
+        return
+    subprocess.run(["zig", "build", "apk", "apk-dev", "apk-dev-gradle", "apk-release-debug"], cwd=CONSUMER, check=True)
     out = CONSUMER / "zig-out"
     release = apk_manifest(out / "dev.gabkit.consumer.apk")
     assert "android.permission.INTERNET" not in release, "the release APK asks for INTERNET"
@@ -313,9 +326,19 @@ def check_profiles():
     for abi in ("arm64-v8a", "x86_64"):
         library = (out / "symbols" / abi / "libmain.so").read_bytes()
         assert b"gk_net_listen" not in library, "release %s libmain.so has live control" % abi
+    # A release-profile app on a Debug build still carries no live control, capture or launch arguments.
+    for abi in ("arm64-v8a", "x86_64"):
+        library = (out / "release-debug-symbols" / abi / "libmain.so").read_bytes()
+        assert b"gk_net_listen" not in library, "release+Debug %s libmain.so has live control" % abi
+    debug_manifest = apk_manifest(out / (DEV_ID + "reldebug.apk"))
+    assert "android:debuggable" not in debug_manifest and "android.permission.INTERNET" not in debug_manifest, \
+        "the release+Debug APK is debuggable or has INTERNET"
+    with zipfile.ZipFile(out / (DEV_ID + "reldebug.apk")) as z:
+        dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
+    assert b"gk_listen" not in dex, "the release+Debug activity reads launch arguments"
     # The Gradle dev build has its own work directory, apart from the release build's.
     assert (CONSUMER / ".zig-cache" / "gabkit-gradle" / "dev.gabkit.consumer.devgradle-dev").is_dir(), "no -dev Gradle work directory"
-    print("profiles: ok (release has no INTERNET, debuggable or live control; dev has all three; the Gradle dev build is debuggable)")
+    print("profiles: ok (release, also on Debug, has no INTERNET, debuggable or live control; dev has all three; the Gradle dev build is debuggable)")
 
 
 FAKE_FIREBASE = """#!/bin/sh
@@ -329,6 +352,16 @@ exit ${FAKE_STATUS:-0}
 """
 SECRET = "SECRET-KEY-MARKER-0042"
 MAPPING = "0123456789abcdef0123456789abcdef"
+
+
+def axml(debuggable):
+    """A minimal compiled manifest: a resource id map and one element with an android:debuggable attribute."""
+    ids = struct.pack("<HHI", 0x0180, 8, 12) + struct.pack("<I", 0x0101000F)
+    attribute = struct.pack("<IIIHBBI", 0xFFFFFFFF, 0, 0xFFFFFFFF, 8, 0, 0x12, 0xFFFFFFFF if debuggable else 0)
+    element = struct.pack("<HHIII", 0x0102, 16, 36 + len(attribute), 1, 0xFFFFFFFF) + struct.pack(
+        "<IIHHHHHH", 0xFFFFFFFF, 0, 20, 20, 1, 0, 0, 0) + attribute
+    body = ids + element
+    return struct.pack("<HHI", 0x0003, 8, 8 + len(body)) + body
 
 
 def check_wrapper():
@@ -346,6 +379,8 @@ def check_wrapper():
         apk = tmp / "app.apk"
         with zipfile.ZipFile(apk, "w") as z:
             z.writestr("resources.arsc", b"\0\0" + MAPPING.encode("utf-16-le"))
+            z.writestr("AndroidManifest.xml", axml(False))
+            z.writestr("lib/arm64-v8a/libmain.so", b"\x7fELF release build")
         symbols = tmp / "symbols"
         (symbols / "arm64-v8a").mkdir(parents=True)
         (symbols / "arm64-v8a" / "libmain.so").write_bytes(b"x")
@@ -414,9 +449,28 @@ def check_wrapper():
                      ["--route", "archived", "--apk", tmp / "other.apk", "--symbols-dir", symbols, "--app-id", app_id]):
             if (tmp / "other.apk").exists() is False:
                 with zipfile.ZipFile(tmp / "other.apk", "w") as z:
+                    z.writestr("AndroidManifest.xml", axml(False))
                     z.writestr("resources.arsc", b"\0\0" + b"fedcba9876543210fedcba9876543210".ljust(40, b"x"))
             result, calls = run(args, env)
             assert result.returncode == 1 and "mapping id" in result.stderr and not calls, (result.stderr, calls)
+        # A dev build (debuggable, or live control in its library) is refused on both routes unless --allow-dev says so.
+        dev_apks = {}
+        for name, manifest, library in (("debuggable", axml(True), b"x"), ("live-control", axml(False), b"x gk_net_listen x"),
+                                        ("live-message", axml(False), b"gk: live control on %d")):
+            dev_apks[name] = tmp / (name + ".apk")
+            with zipfile.ZipFile(dev_apks[name], "w") as z:
+                z.writestr("resources.arsc", b"\0\0" + MAPPING.encode("utf-16-le"))
+                z.writestr("AndroidManifest.xml", manifest)
+                z.writestr("lib/arm64-v8a/libmain.so", library)
+            for route in (["--route", "app", "--mapping-id-file", symbols / "mappingFileId.txt"],
+                          ["--route", "archived", "--symbols-dir", symbols]):
+                result, calls = run(route + ["--apk", dev_apks[name], "--app-id", app_id], env)
+                assert result.returncode == 1 and "dev-profile" in result.stderr and not calls, (name, route[1], result.stderr, calls)
+                result, calls = run(route + ["--apk", dev_apks[name], "--app-id", app_id, "--allow-dev"], env)
+                assert result.returncode == 0 and "appdistribution:distribute" in calls, (name, route[1], result.stderr, calls)
+        # The dry run refuses too: it must not announce a plan the real run would reject.
+        result, calls = run(["--route", "app", "--apk", dev_apks["debuggable"], "--app-id", app_id], dict(env, GABKIT_FIREBASE_DRY_RUN="1"))
+        assert result.returncode == 1 and "plan: " not in result.stdout, result.stdout
         # The app id comes from the same config by package name; only the id is printed.
         result, calls = run(["--route", "app", "--apk", apk, "--google-services", config, "--application-id", "dev.gabkit.check",
                              "--notes-file", notes], env)
@@ -461,7 +515,7 @@ def check_distribute():
         assert result.returncode == 0, result.stdout + result.stderr
         output = result.stdout + result.stderr
         project = CONSUMER / ".zig-cache" / "gabkit-gradle" / "dev.gabkit.consumer.sdk"
-        plan = (project / "build" / "gabkit-gradle.log").read_text()
+        plan = (project / "build" / "gabkit-gradle-upload.log").read_text()
         mapping, symbols = plan.find(":app:uploadCrashlyticsMappingFileRelease"), plan.find(":app:uploadCrashlyticsSymbolFileRelease")
         assert 0 <= mapping < symbols, "the upload plan does not run the mapping before the symbols"
         archived = (CONSUMER / "zig-out" / "sdk-symbols" / "mappingFileId.txt").read_text().strip()

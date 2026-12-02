@@ -22,16 +22,16 @@
   to the per-ABI host dependency, so an app that sets none builds as before, and now calls `requireSingleHost` (a module that
   imports another `gk_host` panics at configure time). `.host = .{ .effekseer = true }` gives an APK `host.efk`.
 - The dev profile: agent control, profiler and capture on, a debuggable APK with `INTERNET`, and a `MainActivity` that starts live
-  control (`--gk-listen`, `--gk-out <filesDir>`, intent extras `gk_listen` and `gk_args`). `AndroidApp` gains `profile` and `gk_ctl`.
+  control (`--gk-listen`, `--gk-out <filesDir>`, the intent extra `gk_listen`; no other launch extra reaches the host). `AndroidApp` gains `profile` and `gk_ctl`.
   Release apps stay non-debuggable with no argument hook; `validateProfile` refuses agent control or capture in a release app, a
   dev app with release signing or the Firebase release channel, and a Debug release app with release signing or a beta or release
   channel. The Gradle build of a dev app has its own `-dev` work directory.
 - `gk-ctl --adb PACKAGE [--adb-own]` drives a dev app over adb (`run-as` for the discovery file, a loopback `adb forward`,
   removed afterwards; strict package and file name validation).
-- `host.addAppDistribution`: App Distribution with the Crashlytics mapping and symbols first (`host/scripts/firebase-distribute.py`,
+- `host.addAppDistribution` (refuses a debuggable or live-control APK on both routes unless `allow_dev_profile`): App Distribution with the Crashlytics mapping and symbols first (`host/scripts/firebase-distribute.py`,
   credentials only from the environment, mapping id check, `GABKIT_FIREBASE_DRY_RUN`). The Crashlytics upload step now sends the
   mapping before the symbols.
-- The SDL Vulkan patch registry holds 24 modules (was 8): a consumer with many Android host variants no longer panics.
+- The SDL Vulkan patch's registry of patched modules grows on the build graph's arena (it was a fixed array of 8 that panicked): a consumer with many Android host variants configures.
 
 ## 0.1.0 (2026-12-02)
 

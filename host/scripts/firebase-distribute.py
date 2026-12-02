@@ -7,6 +7,7 @@
       [--group=G ...] [--tester=EMAIL ...] [--notes-file FILE] [--firebase-cli PATH]
       [--mapping-id-file FILE]      route app: the build's archived Crashlytics mapping id, checked against the APK
       [--symbols-dir DIR]           route archived: mapping.txt, mappingFileId.txt, the resource xml and <abi>/libmain.so
+      [--allow-dev]                 distribute a debuggable APK or one with live control (a dev-profile build); refused otherwise
 
 Route `app`: the build step already uploaded the mapping and the symbols (Gradle, the same run that made the APK); only the
 distribution runs. Route `archived`: the Firebase CLI uploads the archived mapping, then the symbols, then distributes.
@@ -20,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -105,6 +107,49 @@ def check_mapping_id(apk, id_file):
     return mapping_id
 
 
+DEBUGGABLE_ATTR = 0x0101000F  # android:debuggable
+LIVE_CONTROL_MARKERS = (b"gk_net_listen", b"gk: live control on")
+
+
+def manifest_debuggable(data):
+    """Whether a compiled (binary XML) manifest sets android:debuggable to true on any element. Matches the attribute by its
+    resource id, not by name, and raises ValueError for data that is not a manifest."""
+    if len(data) < 8 or struct.unpack_from("<HH", data, 0) != (0x0003, 8):
+        raise ValueError("not a compiled manifest")
+    ids = []
+    offset = 8
+    while offset + 8 <= len(data):
+        kind, header, size = struct.unpack_from("<HHI", data, offset)
+        if size < 8 or offset + size > len(data):
+            raise ValueError("truncated manifest chunk")
+        if kind == 0x0180:  # resource id map: one id per string index
+            ids = list(struct.unpack_from("<%dI" % ((size - header) // 4), data, offset + header))
+        elif kind == 0x0102:  # start element
+            body = offset + 16
+            first, stride, count = struct.unpack_from("<HHH", data, body + 8)
+            for n in range(count):
+                _ns, name, _raw, _size, _res0, kind_of_value, value = struct.unpack_from("<IIIHBBI", data, body + first + n * stride)
+                if name < len(ids) and ids[name] == DEBUGGABLE_ATTR and kind_of_value == 0x12 and value != 0:
+                    return True
+        offset += size
+    return False
+
+
+def check_not_dev(apk):
+    """A debuggable APK or one with live control must not reach testers by accident (the app route is gated in build.zig;
+    this also covers an archived build and an APK built elsewhere)."""
+    with zipfile.ZipFile(apk) as archive:
+        if manifest_debuggable(archive.read("AndroidManifest.xml")):
+            raise Refused("the APK is debuggable (a dev-profile build); pass --allow-dev (allow_dev_profile = true) to distribute it on purpose")
+        for name in archive.namelist():
+            if name.startswith("lib/") and name.endswith("/libmain.so"):
+                library = archive.read(name)
+                for marker in LIVE_CONTROL_MARKERS:
+                    if marker in library:
+                        raise Refused("%s carries live control (%s: a dev-profile build); pass --allow-dev (allow_dev_profile = true) "
+                                      "to distribute it on purpose" % (name, marker.decode()))
+
+
 def plan(args, cli, app_id, notes_path):
     """The commands in order; no secret is in any of them."""
     commands = []
@@ -137,6 +182,7 @@ def main(argv):
     parser.add_argument("--firebase-cli")
     parser.add_argument("--mapping-id-file")
     parser.add_argument("--symbols-dir")
+    parser.add_argument("--allow-dev", action="store_true")
     args = parser.parse_args(argv)
     dry_run = bool(os.environ.get(DRY_RUN_ENV))
     try:
@@ -158,6 +204,8 @@ def main(argv):
             id_file = candidate if os.path.isfile(candidate) else None
         if not os.path.isfile(args.apk):
             raise Refused("the APK %s does not exist" % args.apk)
+        if not args.allow_dev:
+            check_not_dev(args.apk)
         mapping_id = check_mapping_id(args.apk, id_file) if id_file else None
         notes = notes_text(args.notes_file)
         notes_path = args.notes_file
@@ -192,7 +240,7 @@ def main(argv):
     except Refused as failure:
         print("firebase-distribute: " + str(failure), file=sys.stderr)
         return 1
-    except (OSError, zipfile.BadZipFile, KeyError) as failure:
+    except (OSError, zipfile.BadZipFile, KeyError, ValueError, struct.error) as failure:
         print("firebase-distribute: %s: %s" % (type(failure).__name__, failure), file=sys.stderr)
         return 1
 

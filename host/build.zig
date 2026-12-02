@@ -1680,7 +1680,7 @@ fn requireSingleHost(b: *std.Build, root: *std.Build.Module, host: *std.Build.Mo
         if ((seen.getOrPut(b.allocator, module) catch @panic("out of memory")).found_existing) continue;
         for (module.import_table.keys(), module.import_table.values()) |name, dependency| {
             if (std.mem.eql(u8, name, "gk_host") and dependency != host)
-                @panic("addGame/addAndroidApp: a module of the game imports a gk_host that is not this profile's host dependency; create_game must take gk_host from its modules argument (or its dep argument), never from another dependency");
+                @panic("addGame/addAndroidApp: a module of the game imports a gk_host that is not this profile's host dependency; create_game must take gk_host from its modules argument, never from another dependency");
             stack.append(b.allocator, dependency) catch @panic("out of memory");
         }
     }
@@ -2067,10 +2067,11 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
             .optimize = options.optimize,
             .firebase = if (firebase_channel) |channel| channel else @as(?FirebaseChannel, null),
             .@"firebase-parts" = if (requested.maven.glue.firebase) |f| firebaseParts(f) else @as(?FirebaseParts, null),
-            .@"agent-control" = if (dev) true else host_options.agent_control,
+            // A release app on a Debug build would otherwise inherit addHost's Debug defaults (live control, capture on).
+            .@"agent-control" = if (dev) true else if (options.optimize == .debug) host_options.agent_control orelse false else host_options.agent_control,
             .effekseer = if (host_options.effekseer) true else @as(?bool, null),
             .profiler = if (dev) (host_options.profiler orelse true) else host_options.profiler,
-            .capture = if (dev) (host_options.capture orelse true) else host_options.capture,
+            .capture = if (dev) (host_options.capture orelse true) else if (options.optimize == .debug) host_options.capture orelse false else host_options.capture,
             .@"check-revision" = host_options.check_revision,
             .@"asset-hot-reload" = host_options.asset_hot_reload,
             .@"ui-hot-reload" = host_options.ui_hot_reload,
@@ -2190,6 +2191,7 @@ pub fn addAppDistribution(b: *std.Build, dep: *std.Build.Dependency, options: Ap
         run.addFileArg(notes);
     }
     if (options.firebase_cli) |cli| run.addArgs(&.{ "--firebase-cli", cli });
+    if (options.allow_dev_profile) run.addArg("--allow-dev");
     run.has_side_effects = true;
     run.stdio = .inherit;
     return &run.step;

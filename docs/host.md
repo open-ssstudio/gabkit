@@ -3741,9 +3741,9 @@ What the dev profile changes, and only it:
 
 - The host has agent control on (profiler and capture too unless `.host` sets them) and the app keeps the caller's
   `optimize`. The libraries stay unstripped in `<symbols_dir>` as for any app.
-- `MainActivity.getArguments()` returns `--gk-listen=<port> --gk-out <getFilesDir()>` and any `gk_args` extra. The port is the
-  intent extra `gk_listen` (int), else `dev_listen_port`. Extras apply on a cold start (`adb shell am start -S -n
-  <id>/.MainActivity --ei gk_listen 4021 --esa gk_args '--gk-fixed-step,60'`; `--esa` takes a comma list). The discovery file is
+- `MainActivity.getArguments()` returns `--gk-listen=<port> --gk-out <getFilesDir()>` and nothing else: the launcher is exported, so no
+  intent extra may add host flags. The port is the intent extra `gk_listen` (int), else `dev_listen_port`; it applies on a cold
+  start (`adb shell am start -S -n <id>/.MainActivity --ei gk_listen 4021`). The discovery file is
   `files/gk-ctl/<name>-<pid>.zon` in the app's private storage. The release activity has no `getArguments` override.
 - The manifest adds `INTERNET` (live control listens on 127.0.0.1) and the build is debuggable: `android:debuggable` on the
   Gradle-free path, `isDebuggable = true` in the Gradle build type (its project and Gradle state live under a `-dev` work
@@ -3757,15 +3757,21 @@ works) through `android_apk.validateProfile`, a pure function with unit tests: a
 `host.capture = true`, or with `dev_listen_port`; a dev app with release signing or the Firebase `release` channel; a release app
 with `optimize = .debug` and release signing or a beta or release channel. The release activity has no argument hook and its
 manifest has neither `INTERNET` from the profile nor `debuggable`. Native code has its own comptime gate (`net.zig`, `app.zig`):
-without agent control `gk_net_listen` is not compiled. `scripts/android-gradle-check.py profiles` (in `test-android-gradle`)
-builds the consumer's release and dev APKs and asserts the release one has no `gk_net_listen` in its unstripped `libmain.so`,
-no `gk_listen` in its dex, no `INTERNET` and no `debuggable`, and the dev ones have all four.
+without agent control `gk_net_listen` is not compiled. A release app passes `agent-control` and `capture` explicitly (false unless
+the game says otherwise) when `optimize = .debug`, so the host's Debug defaults never reach it. `scripts/android-gradle-check.py
+profiles` (in `test-android-gradle`) builds the consumer's release, release-on-Debug (`apk-release-debug`) and dev APKs and asserts
+the release ones have no `gk_net_listen` in their unstripped `libmain.so`, no `gk_listen` in their dex, no `INTERNET` and no
+`debuggable`, and the dev ones have all four. `addAppDistribution` also refuses, on both routes, an APK whose compiled manifest is
+debuggable or whose `libmain.so` carries live control (`firebase-distribute.py`), unless `allow_dev_profile = true`.
 
 **`gk-ctl --adb PACKAGE`** drives a running dev app from the build machine (`ANDROID_SERIAL` picks the device; `--adb-own` allows
 an id outside `dev.gabkit.*`, which `App.gk_ctl` passes for the game's own id). It lists `files/gk-ctl` with `adb exec-out run-as
 PACKAGE ls -t`, reads the newest discovery file whose pid `adb shell pidof PACKAGE` reports, runs `adb forward tcp:0 tcp:<port>`
 (127.0.0.1 only, never `-a`), uses the forwarded port and token like `--port` and `--token`, and runs `adb forward --remove`
-afterwards. `wait-ready` polls the same way. The package must be a Java package name and each file name `[A-Za-z0-9._-]+\.zon`:
+when the command ends. A gk-ctl killed by SIGINT or SIGKILL cannot remove its forward, so it stays (it is loopback-only) until
+the next `gk-ctl --adb` to the same app port, which first removes every forward to that port that `adb forward --list` shows
+(do not run two `--adb` sessions against one app at once). `wait-ready` polls the same way, bounded by elapsed time. `--adb-own`
+without `--adb` is a usage error. The package must be a Java package name and each file name `[A-Za-z0-9._-]+\.zon`:
 adb joins its arguments into one command line for the device shell, so nothing else reaches it, and gk-ctl builds every adb
 argument list from fixed words, the validated package and file name and numbers. `--adb` cannot be combined with `--dir`, `--port` or
 `--token`. Exit 3 means no live game (not started, not debuggable, or no device).
