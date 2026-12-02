@@ -52,8 +52,30 @@ const fake_listing = [_]store.FakeProduct{
     .{ .id = options.non_consumable_id, .title = "Growth Fund", .price = "$4.99", .currency = "USD", .micros = 4_990_000 },
 };
 
-const Row = struct { name: []const u8, y: f32, button: bool, text: []const u8 };
-const rows = [_]Row{
+const Row = struct { name: []const u8, y: f32, button: bool, text: []const u8, x: f32 = 20, w: f32 = 320 };
+
+/// The demo's analytics events (docs/analytics.md): the log sink on desktop, Firebase with the firebase glue.
+const Events = host.analytics.Catalog(.{
+    .demo_test = struct { source: []const u8, count: u32 },
+});
+
+/// The device-check row (docs/host.md "Firebase"): only in dev and beta builds with the firebase glue.
+const firebase_rows = host.firebase.channel != null and host.firebase.channel != .release;
+const fb_rows = [_]Row{
+    .{ .name = "Fb", .y = 594, .button = false, .text = "firebase: consent pending" },
+    .{ .name = "FbEvent", .y = 622, .button = true, .text = "Log test event", .w = 155 },
+    .{ .name = "FbConsent", .y = 622, .button = true, .text = "Grant consent", .x = 185, .w = 155 },
+    .{ .name = "FbJava", .y = 676, .button = true, .text = "Java crash", .w = 155 },
+    .{ .name = "FbNative", .y = 676, .button = true, .text = "Native crash", .x = 185, .w = 155 },
+    .{ .name = "FbPanic", .y = 730, .button = true, .text = "Zig panic", .w = 155 },
+    .{ .name = "FbAnr", .y = 730, .button = true, .text = "ANR (10 s)", .x = 185, .w = 155 },
+};
+const canvas_height: f32 = if (firebase_rows) 790 else 640;
+const canvas_width: f32 = 360;
+/// Rows fill the width; a screen shorter than the canvas, or one whose system bars cover part of it, scrolls by dragging.
+const scaler: ui.schema.CanvasScaler = .{ .scale_with_screen_size = .{ .reference_resolution = .{ canvas_width, canvas_height } } };
+const rows = base_rows ++ if (firebase_rows) fb_rows else [_]Row{};
+const base_rows = [_]Row{
     .{ .name = "Gems", .y = 8, .button = false, .text = "gems: 0" },
     .{ .name = "Event", .y = 36, .button = false, .text = "store: idle" },
     .{ .name = "AdState", .y = 64, .button = false, .text = "ads: starting" },
@@ -76,8 +98,8 @@ const nodes = blk: {
     for (rows, 1..) |r, i| {
         arr[i] = .{ .end = i + 1, .component = null, .local = .{
             .name = r.name,
-            .offset = .{ 20, r.y },
-            .size = .{ .w = .{ .px = 320 }, .h = .{ .px = if (r.button) 46 else 24 } },
+            .offset = .{ r.x, r.y },
+            .size = .{ .w = .{ .px = r.w }, .h = .{ .px = if (r.button) 46 else 24 } },
             .padding = if (r.button) .{ 10, 12 } else .{ 0, 2 },
             .text = if (r.button)
                 .{ .style = "ui", .str = .{ .literal = r.text }, .wrap = .none, .tint = "#101820" }
@@ -89,7 +111,7 @@ const nodes = blk: {
 };
 
 const Game = struct {
-    pub const config: host.app.Config = .{ .title = "GabKit store demo", .width = 360, .height = 640 };
+    pub const config: host.app.Config = .{ .title = "GabKit store demo", .width = @intFromFloat(canvas_width), .height = @intFromFloat(canvas_height) };
     const a = std.heap.c_allocator;
 
     drawer: gpu.Drawer,
@@ -116,6 +138,13 @@ const Game = struct {
     last_gems: i64 = 0,
     load_script: [1]ads.LoadOutcome = .{.fill},
     show_script: [1]ads.ShowOutcome = .{.reward},
+    analytics: host.analytics.Analytics(Events) = .{},
+    test_events: u32 = 0,
+    ticks: u64 = 0,
+    /// Canvas units the rows are scrolled up by, and the pointer's last y in drawable pixels while one is down.
+    scroll_y: f32 = 0,
+    drag_y: ?f32 = null,
+    metrics: ?host.app.Metrics = null,
 
     pub fn init(game: *Game, ctx: *host.app.Context, argv: [][*c]u8) !void {
         game.* = .{
@@ -135,7 +164,7 @@ const Game = struct {
         game.project = .{
             .arena = .init(a),
             .model = .{
-                .documents = &.{.{ .name = "StoreDemo", .kind = .screen, .canvas = .{ 360, 640 }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
+                .documents = &.{.{ .name = "StoreDemo", .kind = .screen, .canvas = .{ canvas_width, canvas_height }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
                 .nodes = &nodes,
                 .textures = &.{},
             },
@@ -181,6 +210,9 @@ const Game = struct {
         game.controller.want(.rewarded);
         game.controller.want(.interstitial);
 
+        game.analytics.init(.{});
+        host.firebase.setScene("store_demo");
+
         game.id = host.identity.Identity.init(host.identity.nativeBackend(&game.fake_identity));
         game.creds = host.credentials.Credentials.init(host.credentials.nativeBackend(&game.cred_memory));
         try game.checkCredential();
@@ -199,6 +231,8 @@ const Game = struct {
         try ctx.agent.register("show", game, cmdShow);
         try ctx.agent.register("privacy", game, cmdPrivacy);
         try ctx.agent.register("sign_in", game, cmdSignIn);
+        try ctx.agent.register("log_event", game, cmdLogEvent);
+        try ctx.agent.register("on_screen", game, cmdOnScreen);
         try game.showButtons();
     }
 
@@ -293,6 +327,19 @@ const Game = struct {
     fn cmdSignIn(userdata: ?*anyopaque, _: []const u8) !void {
         self(userdata).doSignIn();
     }
+    fn cmdLogEvent(userdata: ?*anyopaque, _: []const u8) !void {
+        self(userdata).doLogEvent();
+    }
+    /// Fails unless the node `args` lies wholly inside the window's safe area: the scroll check in scripts/scroll.zon.
+    fn cmdOnScreen(userdata: ?*anyopaque, args: []const u8) !void {
+        const game = self(userdata);
+        const m = game.metrics orelse return error.NoFrameYet;
+        const rt = &game.screen.runtime;
+        const info = try game.screen.read(rt.find(args) orelse return error.UnknownNode);
+        const top = ui.layout.canvasToDevice(rt, .{ info.rect.x, info.rect.y });
+        const bottom = ui.layout.canvasToDevice(rt, .{ info.rect.x + info.rect.w, info.rect.y + info.rect.h });
+        if (top[1] < m.safe[1] - 0.5 or bottom[1] > m.pixels[1] - m.safe[3] + 0.5) return error.OffScreen;
+    }
 
     // What the buttons and the commands share.
 
@@ -308,6 +355,24 @@ const Game = struct {
     }
     fn doPrivacy(game: *Game) void {
         if (!game.controller.showPrivacyOptions()) game.say("AdEvent", "ad: no privacy options", .{});
+    }
+    fn doLogEvent(game: *Game) void {
+        game.test_events += 1;
+        game.analytics.log(.demo_test, .{ .source = "store_demo", .count = game.test_events });
+        if (firebase_rows) game.say("Fb", "firebase: demo_test #{d} sent", .{game.test_events});
+    }
+    fn doFirebase(game: *Game, hit: anytype) void {
+        if (comptime !firebase_rows) return;
+        const rt = &game.screen.runtime;
+        if (hit == rt.find("FbEvent")) game.doLogEvent() //
+        else if (hit == rt.find("FbConsent")) {
+            // What a game does once the player accepts its analytics consent.
+            host.firebase.grantConsent(true);
+            game.say("Fb", "firebase: consent granted", .{});
+        } else if (hit == rt.find("FbJava")) host.firebase.testCrash(.java) //
+        else if (hit == rt.find("FbNative")) host.firebase.testCrash(.native) //
+        else if (hit == rt.find("FbPanic")) host.firebase.testCrash(.panic) //
+        else if (hit == rt.find("FbAnr")) host.firebase.testCrash(.anr);
     }
     fn doSignIn(game: *Game) void {
         game.id.requestPlayGames(.sign_in, options.play_games_server_client_id, false) catch |e| game.say("Identity", "pg: {s}", .{@errorName(e)});
@@ -337,7 +402,14 @@ const Game = struct {
     }
 
     fn storeEvents(game: *Game) void {
-        while (game.coord.nextEvent()) |ev| switch (ev) {
+        while (game.coord.nextEvent()) |ev| {
+            host.analytics.store.funnel(&game.analytics, ev);
+            game.storeEvent(ev);
+        }
+    }
+
+    fn storeEvent(game: *Game, ev: gk_store.Event) void {
+        switch (ev) {
             .started => game.say("Event", "store: started", .{}),
             .deferred => game.say("Event", "store: deferred", .{}),
             .cancelled => game.say("Event", "store: cancelled", .{}),
@@ -366,7 +438,7 @@ const Game = struct {
             .deferred_expired => game.say("Event", "store: deferred expired", .{}),
             .unknown_product => game.say("Event", "store: unknown product", .{}),
             .restore_finished => |r| game.say("Event", "store: restore {s} {d}", .{ if (r.ok) "ok" else "failed", r.count }),
-        };
+        }
     }
 
     fn adEvents(game: *Game) void {
@@ -386,6 +458,7 @@ const Game = struct {
             .clicked => {},
             .closed => |c| game.say("AdEvent", "ad: closed {s}", .{if (c.rewarded) "rewarded" else "skipped"}),
             .privacy_options_done => |ok| game.say("AdEvent", "ad: privacy {s}", .{if (ok) "done" else "failed"}),
+            .revenue => |r| game.say("AdEvent", "ad: {s} paid {d:.6} USD ({s})", .{ @tagName(r.format), r.revenue, r.precision.slice() }),
         };
     }
 
@@ -404,8 +477,17 @@ const Game = struct {
         switch (e) {
             .back => ctx.stop = true,
             .foreground => game.host_store.onForeground(game.coord, game.now_ms), // retry, re-query, reload prices
-            .pointer_up => |p| if (p.type == .tap) {
-                game.screen.view = ctx.metrics.apply(&game.screen.runtime);
+            .background => game.analytics.pump(game.now_ms),
+            .pointer_down => |p| game.drag_y = p.y,
+            .pointer_move => |p| if (game.drag_y) |last| {
+                try game.scroll(ctx, p.position.y - last);
+                game.drag_y = p.position.y;
+            },
+            .pointer_cancel => game.drag_y = null,
+            .pointer_up => |p| {
+                game.drag_y = null;
+                if (p.type != .tap) return;
+                try game.scroll(ctx, 0);
                 const hit = try game.screen.hitTest(p.position.x, p.position.y, null) orelse return;
                 if (hit == game.screen.runtime.find("BuyGems")) game.doBuy(options.consumable_id) //
                 else if (hit == game.screen.runtime.find("BuyFund")) game.doBuy(options.non_consumable_id) //
@@ -413,13 +495,15 @@ const Game = struct {
                 else if (hit == game.screen.runtime.find("ShowRewarded")) game.doShow(.rewarded) //
                 else if (hit == game.screen.runtime.find("ShowInterstitial")) game.doShow(.interstitial) //
                 else if (hit == game.screen.runtime.find("Privacy")) game.doPrivacy() //
-                else if (hit == game.screen.runtime.find("SignIn")) game.doSignIn();
+                else if (hit == game.screen.runtime.find("SignIn")) game.doSignIn() //
+                else game.doFirebase(hit);
             },
             else => {},
         }
     }
 
     pub fn tick(game: *Game, _: *host.app.Context, dt: f32) !void {
+        game.ticks += 1;
         game.now_ms += @intFromFloat(dt * 1000);
         game.coord.tick(game.now_ms);
         game.host_store.pump(game.coord, game.now_ms);
@@ -430,6 +514,21 @@ const Game = struct {
         game.controller.update(game.now_ms);
         game.adEvents();
         game.identityEvents();
+        game.analytics.pump(game.now_ms);
+        if (host.firebase.enabled) host.firebase.updateKeys(game.ticks, game.now_ms, false);
+    }
+
+    /// Applies the view and moves the rows by `dy` drawable pixels, clamped so the first row can sit below the top
+    /// inset and the last above the bottom inset.
+    fn scroll(game: *Game, ctx: *host.app.Context, dy: f32) !void {
+        const m = ctx.metrics;
+        game.metrics = m;
+        game.screen.view = m.applyWithScaler(&game.screen.runtime, scaler);
+        const scale = m.pixels[0] / canvas_width;
+        const top = m.safe[1] / scale;
+        const shown = m.pixels[1] / scale - top - m.safe[3] / scale;
+        game.scroll_y = std.math.clamp(game.scroll_y - dy / scale, 0, @max(0, canvas_height - shown));
+        try game.screen.node(0).setPositionOffset(.{ 0, top - game.scroll_y }); // 0: the root
     }
 
     fn solid(game: *Game, path: []const u8, tint: ui.draw.Color) !gpu.World {
@@ -440,12 +539,14 @@ const Game = struct {
     }
 
     pub fn frame(game: *Game, ctx: *host.app.Context, _: f32) !void {
-        game.screen.view = ctx.metrics.apply(&game.screen.runtime);
+        try game.scroll(ctx, 0);
         const painted = try game.screen.frame();
-        var below: [7]gpu.World = undefined;
-        inline for (.{ "BuyGems", "BuyFund", "Restore", "ShowRewarded", "ShowInterstitial", "Privacy", "SignIn" }, 0..) |name, i| {
-            below[i] = try game.solid(name, .{ .r = 181, .g = 205, .b = 178, .a = 255 });
-        }
+        var below: [button_count]gpu.World = undefined;
+        var n: usize = 0;
+        inline for (rows) |r| if (r.button) {
+            below[n] = try game.solid(r.name, .{ .r = 181, .g = 205, .b = 178, .a = 255 });
+            n += 1;
+        };
         const display: gpu.Frame = .{
             .below_ui = &below,
             .ui_commands = painted.list.commands,
@@ -461,7 +562,14 @@ const Game = struct {
         host.agent.captureFrame(ctx, &game.drawer, display);
     }
 
+    const button_count = blk: {
+        var count: usize = 0;
+        for (rows) |r| count += @intFromBool(r.button);
+        break :blk count;
+    };
+
     pub fn quit(game: *Game, ctx: *host.app.Context) void {
+        game.analytics.deinit();
         ctx.agent.removeScreen(&game.screen);
         game.screen.deinit();
         game.project.deinit();

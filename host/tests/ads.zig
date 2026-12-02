@@ -240,3 +240,23 @@ test "the scripted fake backend exists on desktop only" {
     try testing.expectEqual(ads.State.failed, ctl.state);
     try testing.expect(ctl.nextEvent().? == .init_failed);
 }
+
+test "a paid impression reports its revenue after the ad shows" {
+    var rig: Rig = .{};
+    rig.fake.paid_revenue = 0.0125;
+    rig.start();
+    rig.ctl.init(.{});
+    rig.ctl.want(.interstitial);
+    rig.ctl.update(0);
+    try testing.expect(rig.ctl.show(.interstitial, "level_end", ""));
+    rig.ctl.update(1);
+    _ = try rig.event(.ready);
+    _ = try rig.event(.loaded);
+    _ = try rig.event(.shown);
+    const paid = try rig.event(.revenue);
+    try testing.expectEqual(ads.Format.interstitial, paid.format);
+    try testing.expectEqual(@as(f64, 0.0125), paid.revenue);
+    try testing.expectEqualStrings("AppLovin", paid.network.slice());
+    try testing.expectEqualStrings("exact", paid.precision.slice());
+    _ = try rig.event(.closed);
+}

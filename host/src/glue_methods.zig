@@ -38,3 +38,12 @@ pub const credentials = struct {
     pub const store: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "store", .sig = "([B)Z" };
     pub const clear: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "clear", .sig = "()V" };
 };
+
+pub const firebase = struct {
+    pub const start: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "start", .sig = "([B)V" };
+    pub const send: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "send", .sig = "([B)V" };
+    pub const record_error: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "recordError", .sig = "([B)V" };
+    pub const set_key: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "setKey", .sig = "([B)V" };
+    pub const set_user_id: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "setUserId", .sig = "([B)V" };
+    pub const test_crash: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "testCrash", .sig = "(I)V" };
+};

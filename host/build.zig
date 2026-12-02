@@ -164,8 +164,28 @@ pub fn build(b: *std.Build) void {
         merge.addFileArg(b.path("scripts/android-gradle-check.py"));
         merge.addArg("merge");
         merge.addFileInput(b.path("tools/AndroidApk.java"));
-        b.step("test-android-gradle", "Check the Android manifest fragment merge").dependOn(&merge.step);
+        const gradle_step = b.step("test-android-gradle", "Check the Android manifest fragment merge and the consumer's Firebase build (Gradle)");
+        gradle_step.dependOn(&merge.step);
         test_step.dependOn(&merge.step);
+        // GkFirebase's record handling on the JVM, against stubs of Android and the Firebase SDKs.
+        const firebase_java = b.addSystemCommand(&.{ "python3", "-I" });
+        firebase_java.addFileArg(b.path("scripts/android-gradle-check.py"));
+        firebase_java.addArg("firebase-java");
+        for ([_][]const u8{
+            "android/glue/firebase/main/dev/gabkit/glue/GkFirebase.java",
+            "tests/firebase-java/dev/gabkit/glue/GkFirebaseTest.java",
+            "tests/firebase-java/dev/gabkit/glue/GkFirebaseAnalytics.java",
+            "tests/firebase-java/dev/gabkit/glue/GkFirebaseCrashlytics.java",
+        }) |input| firebase_java.addFileInput(b.path(input));
+        test_step.dependOn(&firebase_java.step);
+        // Builds the consumer's SDK variant through Gradle (offline once the locked dependencies are cached), so it stays
+        // out of `test`; skips without the Android SDK.
+        const firebase = b.addSystemCommand(&.{ "python3", "-I" });
+        firebase.addFileArg(b.path("scripts/android-gradle-check.py"));
+        firebase.addArg("firebase");
+        firebase.has_side_effects = true;
+        firebase.step.dependOn(&merge.step);
+        gradle_step.dependOn(&firebase.step);
     }
     const signing = b.addSystemCommand(&.{ "python3", "-I" });
     signing.addFileArg(b.path("scripts/android-gradle-check.py"));
@@ -231,6 +251,18 @@ pub fn build(b: *std.Build) void {
         run.addArg("--gk-script");
         run.addFileArg(b.path(b.fmt("example/scripts/{s}.zon", .{name})));
         run.addArgs(&.{ "--gk-headless", "--gk-out", b.fmt("artifacts/store-demo-{s}", .{name}) });
+        run.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/agent-prefs");
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        run.stdio = .inherit;
+        demo_smoke.dependOn(&run.step);
+    }
+    {
+        // A window shorter than the canvas: the rows scroll by dragging (scripts/scroll.zon).
+        const run = b.addRunArtifact(demo_exe);
+        run.addArg("--gk-script");
+        run.addFileArg(b.path("example/scripts/scroll.zon"));
+        run.addArgs(&.{ "--gk-headless", "--gk-window", "360x400", "--gk-out", "artifacts/store-demo-scroll" });
         run.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/agent-prefs");
         run.setCwd(b.path("."));
         run.has_side_effects = true;
@@ -2015,6 +2047,11 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
     }
     // GabKit's own glue (store, ads, identity) joins the game's Maven options before anything reads them.
     var options = requested;
+    const firebase_channel: ?FirebaseChannel = if (requested.maven.glue.firebase) |f| switch (f.channel) {
+        .dev => .dev,
+        .beta => .beta,
+        .release => .release,
+    } else null;
     if (options.maven.glue.any()) options.maven = android_gradle.withGlue(b, dep, options.maven);
     const sdk = android_apk.Sdk.init(b, options);
     if (sdk == .missing and options.native_step == null) return failedApp(b, sdk.missing, options.maven);
@@ -2024,7 +2061,15 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
     var libs: [2]std.Build.LazyPath = undefined;
     for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
         const target = androidTarget(b, arch);
-        const mobile = b.dependencyFromBuildZig(@This(), .{ .target = target, .optimize = options.optimize }).module("gk_host");
+        const mobile = if (firebase_channel) |channel|
+            b.dependencyFromBuildZig(@This(), .{
+                .target = target,
+                .optimize = options.optimize,
+                .firebase = channel,
+                .@"firebase-parts" = firebaseParts(requested.maven.glue.firebase.?),
+            }).module("gk_host")
+        else
+            b.dependencyFromBuildZig(@This(), .{ .target = target, .optimize = options.optimize }).module("gk_host");
         const game = options.create_game(b, dep, target, options.optimize, .{
             .gk_host = mobile,
             .gk_ui = mobile.import_table.get("gk_ui").?,
@@ -2155,6 +2200,34 @@ fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old:
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
+/// GabKit's version, from build.zig.zon: the `gk_version` Crashlytics key.
+const gabkit_version = @import("build.zig.zon").version;
+
+pub const FirebaseChannel = enum { off, dev, beta, release };
+
+/// Which Firebase SDKs an app with the glue has (`Glue.firebase.analytics`, `.crashlytics`).
+pub const FirebaseParts = enum { both, analytics, crashlytics };
+
+fn firebaseParts(f: android_apk.Firebase) FirebaseParts {
+    if (f.analytics and f.crashlytics) return .both;
+    return if (f.analytics) .analytics else .crashlytics;
+}
+
+/// `-Dfirebase`: the channel of an app built with the firebase glue (`addAndroidApp` passes it to the per-ABI host).
+fn firebaseChannel(b: *std.Build) FirebaseChannel {
+    return sharedOption(b, FirebaseChannel, "firebase", "Firebase glue channel (off, dev, beta, release); set by addAndroidApp for Glue.firebase", .off);
+}
+
+/// An enum option read in every `addHost` of one builder, so it is declared on first use.
+fn sharedOption(b: *std.Build, comptime T: type, comptime name: []const u8, comptime description: []const u8, default: T) T {
+    if (!b.available_options_map.contains(name)) return b.option(T, name, description) orelse default;
+    const value = b.user_input_options.get(name) orelse return default;
+    return switch (value) {
+        .scalar => |s| std.meta.stringToEnum(T, s) orelse default,
+        else => default,
+    };
+}
+
 fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, capture: ?bool, animation: bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
@@ -2206,6 +2279,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_world", .module = gabkit.module("gk_world") },
             .{ .name = "gk_save", .module = gabkit.module("gk_save") },
             .{ .name = "gk_io", .module = gabkit.module("gk_io") },
+            .{ .name = "gk_analytics", .module = gabkit.module("gk_analytics") },
         },
     });
     host.addIncludePath(source.path("include"));
@@ -2242,6 +2316,15 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "capture", capture orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
+    // Firebase (docs/host.md "Firebase"): set by `addAndroidApp` for an app with `Glue.firebase`. Off, `host.firebase` is
+    // no-ops and nothing of it is compiled.
+    const firebase = firebaseChannel(b);
+    options.addOption(bool, "firebase", firebase != .off);
+    options.addOption([]const u8, "firebase_channel", if (firebase == .off) "" else @tagName(firebase));
+    const parts = sharedOption(b, FirebaseParts, "firebase-parts", "Firebase SDKs of the glue (both, analytics, crashlytics); set by addAndroidApp", .both);
+    options.addOption(bool, "firebase_analytics", firebase != .off and parts != .crashlytics);
+    options.addOption(bool, "firebase_crashlytics", firebase != .off and parts != .analytics);
+    options.addOption([]const u8, "gabkit_version", gabkit_version);
     options.addOption(u16, "history_seconds", history_seconds);
     options.addOption(u64, "history_bytes", @as(u64, history_mb) << 20);
     // `host.shader_reload` exists only here (`materials.live`): Android (an os tag of .linux, so named by its abi) and iOS Debug

@@ -58,6 +58,7 @@ pub const assets = defaults_mod.assets;
 pub const devtools = defaults_mod.devtools;
 pub const agent = defaults_mod.agent;
 pub const profiler = defaults_mod.profiler;
+pub const analytics = defaults_mod.analytics;
 
 /// The program entry for a game: `pub fn main(init: std.process.Init) !void { return engine.main(Game, init); }`.
 /// Quits with the host's exit code, so a failed script still reaches the shell as code 2.

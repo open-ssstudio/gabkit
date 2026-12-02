@@ -71,10 +71,34 @@ pub const Glue = struct {
     /// MAX. Needed with `ads`; written as `com.google.android.gms.ads.APPLICATION_ID` meta-data through a string
     /// resource. From the game's build config, never a literal in source (docs/ads.md "Consent").
     admob_app_id: ?[]const u8 = null,
+    /// Firebase Analytics and Crashlytics behind `gk_host.analytics` and `gk_host.firebase` (docs/host.md "Firebase").
+    firebase: ?Firebase = null,
 
     pub fn any(g: Glue) bool {
-        return g.billing or g.ads or g.identity or g.credentials;
+        return g.billing or g.ads or g.identity or g.credentials or g.firebase != null;
     }
+};
+
+/// The firebase glue: Firebase BoM 35.2.0 (firebase-analytics 24.0.0, firebase-crashlytics-ndk 21.1.0), the
+/// google-services and Crashlytics Gradle plugins, and GabKit's `GkFirebase` glue. One Firebase project per game; the
+/// channel tells dev, beta and release builds apart.
+pub const Firebase = struct {
+    /// The game's `google-services.json`, from its build config (a path option); copied only into the generated Gradle
+    /// project, never into the repo. Its `client` list must hold the app's applicationId.
+    google_services: Path,
+    /// Sent as the `gk_channel` user property. `release` makes `host.firebase.testCrash` a compile error and
+    /// `host.firebase.offer_crash_share` false.
+    channel: Channel,
+    crashlytics: bool = true,
+    analytics: bool = true,
+    /// `consent_first` (the default): Analytics collection and analytics storage stay off until the game passes consent
+    /// (`host.firebase.grantConsent`); Crashlytics is on. `on`: Analytics collects from the first launch.
+    collection: Collection = .consent_first,
+    /// With `ads` glue: each MAX impression's revenue is logged as Firebase's `ad_impression` (USD, `appLovin`).
+    forward_ad_revenue: bool = true,
+
+    pub const Channel = enum { dev, beta, release };
+    pub const Collection = enum { consent_first, on };
 };
 
 pub const SmokeOptions = struct {

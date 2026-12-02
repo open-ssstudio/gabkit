@@ -598,6 +598,7 @@ pub fn Callbacks(comptime Game: type) type {
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
                 sdl.SDL_Log("GabKit crash setup: %s", @errorName(failure).ptr);
             };
+            if (host.firebase.enabled) host.firebase.start(config.app_version);
             try pre_init_result;
             if (parsed.flags.headless) agent.applyHeadless();
             if (config.hz == 0 or (config.fixed_step orelse 1) == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)

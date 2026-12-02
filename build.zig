@@ -35,6 +35,7 @@ const mods = [_]Mod{
     .{ .name = "gk_gkan", .path = "src/anim3d/gkan.zig", .deps = &.{} },
     .{ .name = "gk_auth", .path = "src/auth/root.zig", .deps = &.{} },
     .{ .name = "gk_store", .path = "src/store/root.zig", .deps = &.{} },
+    .{ .name = "gk_analytics", .path = "src/analytics/root.zig", .deps = &.{} },
     .{ .name = "gk_world", .path = "src/world/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
     .{ .name = "gk_save", .path = "src/save/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io", "gk_world" } },
     .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },
@@ -108,6 +109,32 @@ pub fn build(b: *std.Build) void {
         const step = b.step(b.fmt("test-{s}", .{m.name[3..]}), b.fmt("Run {s} tests", .{m.name}));
         step.dependOn(&run.step);
         test_all.dependOn(&run.step);
+    }
+
+    // gk_analytics.Catalog's compile errors: each case under src/analytics/errors must fail with its message. Part of `test`.
+    {
+        const analytics_errors = b.step("test-analytics-errors", "Check that gk_analytics.Catalog rejects bad events at compile time");
+        for ([_][2][]const u8{
+            .{ "long_name", "gk_analytics: event name `a12345678901234567890123456789012345678901` is longer than 40 characters" },
+            .{ "reserved_prefix", "gk_analytics: event name `firebase_level` is under a reserved prefix (firebase_, google_, ga_)" },
+            .{ "reserved_event", "gk_analytics: event name `session_start` is a reserved Firebase event name" },
+            .{ "pii_param", "gk_analytics: param `email` of event `signup` is a personal-data name (the PII deny list)" },
+            .{ "bad_type", "has type [2]f32; use an integer that fits in i64, a float, bool, an exhaustive enum, []const u8, or an optional of one" },
+            .{ "too_many_params", "gk_analytics: event `wide` has 26 params; Firebase allows 25" },
+        }) |case| {
+            const obj = b.addObject(.{
+                .name = b.fmt("analytics-error-{s}", .{case[0]}),
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(b.fmt("src/analytics/errors/{s}.zig", .{case[0]})),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "gk_analytics", .module = made[indexOf("gk_analytics")] }},
+                }),
+            });
+            obj.expect_errors = .{ .contains = case[1] };
+            analytics_errors.dependOn(&obj.step);
+        }
+        test_all.dependOn(analytics_errors);
     }
 
     // gk_world.save's compile errors: each case under src/world/save_errors must fail with its message. Part of `test`.

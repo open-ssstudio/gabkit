@@ -158,6 +158,15 @@ after the hidden callback in rare cases; the controller then emits `rewarded` af
 false. A game that shows "no reward" on `closed` must tolerate a late `rewarded` (or ignore the client event, which is
 UI only: grant on the S2S callback).
 
+## Revenue
+
+Each paid impression arrives as `Event.revenue` (`format`, `revenue` in USD as `f64`, `network`, `ad_unit`, `placement`,
+`precision`), from MAX's `MaxAdRevenueListener` on both ad objects, after the ad shows. MAX reports -1 when the revenue
+is unknown; a record whose revenue is NaN or infinite is dropped. With the Firebase glue the Java side also logs
+Firebase's `ad_impression` (analytics.md "Ad revenue"), skipping unknown, NaN and infinite revenue. Breaking for an exhaustive
+`switch` over `Event` (migrations/0.1.0.md section 16).
+The fake reports one when `Fake.paid_revenue` is set.
+
 ## Audio
 
 While a rewarded or interstitial ad is displayed the controller calls the game's `AudioHook.set_paused(true)` (the

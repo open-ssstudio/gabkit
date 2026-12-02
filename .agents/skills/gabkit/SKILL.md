@@ -37,7 +37,7 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 | Copy-ready code (17 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs, run resume, rewind and replay | [reference/recipes.md](reference/recipes.md) |
 | GabKit UI: `.ui.zon`, bake, screens, text, controls, rect lists, windows, motion, tooltips | [reference/ui.md](reference/ui.md) |
 | Drawing: sprites, particles, Effekseer, materials, post effects and their hooks, lighting, 3D | [reference/rendering.md](reference/rendering.md) |
-| Localization, purchases, accounts, saves, audio | [reference/services.md](reference/services.md) |
+| Localization, purchases, accounts, saves, audio, ads, analytics, Crashlytics | [reference/services.md](reference/services.md) |
 
 Copy-ready recipes 13 to 16 in [reference/recipes.md](reference/recipes.md) cover text prewarm, the sprite column writer,
 baked glyph atlases and run resume (World saves).

@@ -14,6 +14,7 @@ const FailingGame = struct {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const mode = args[1];
+    host.crash.forward = forwardHook;
     if (std.mem.eql(u8, mode, "callback")) {
         var argv = [_][*c]u8{@constCast(args[0].ptr)};
         std.process.exit(@intCast(host.app.Callbacks(FailingGame).run(1, &argv)));
@@ -64,6 +65,19 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     return error.UnexpectedMode;
+}
+
+/// The `crash.forward` hook (host.firebase uses it on Android): one stderr line the parent checks. Panics and callback
+/// failures call it, signals never do.
+fn forwardHook(kind: []const u8, message: []const u8, lines: []const []const u8) void {
+    var buf: [512]u8 = undefined;
+    const last = if (lines.len == 0) "" else lines[lines.len - 1];
+    // The ring accessor (host.firebase.recordError) sees the same lines.
+    var ring: host.crash.Ring = .{};
+    const again = ring.take();
+    const same = again.len == lines.len and (lines.len == 0 or std.mem.eql(u8, again[again.len - 1], last));
+    const text = std.fmt.bufPrint(&buf, "gk forward: {s} lines={d} last={s} ring={s} message={s}\n", .{ kind, lines.len, last, if (same) "same" else "differs", message[0..@min(message.len, 64)] }) catch return;
+    _ = std.c.write(2, text.ptr, text.len);
 }
 
 noinline fn fault(addr: usize) void {
