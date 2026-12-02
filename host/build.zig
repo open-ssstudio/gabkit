@@ -145,8 +145,17 @@ pub fn build(b: *std.Build) void {
         merge.addFileArg(b.path("scripts/android-gradle-check.py"));
         merge.addArg("merge");
         merge.addFileInput(b.path("tools/AndroidApk.java"));
-        b.step("test-android-gradle", "Check the Android manifest fragment merge").dependOn(&merge.step);
+        const gradle_step = b.step("test-android-gradle", "Check the Android manifest fragment merge and the consumer's Firebase build (Gradle)");
+        gradle_step.dependOn(&merge.step);
         test_step.dependOn(&merge.step);
+        // Builds the consumer's SDK variant through Gradle (offline once the locked dependencies are cached), so it stays
+        // out of `test`; skips without the Android SDK.
+        const firebase = b.addSystemCommand(&.{ "python3", "-I" });
+        firebase.addFileArg(b.path("scripts/android-gradle-check.py"));
+        firebase.addArg("firebase");
+        firebase.has_side_effects = true;
+        firebase.step.dependOn(&merge.step);
+        gradle_step.dependOn(&firebase.step);
     }
     const signing = b.addSystemCommand(&.{ "python3", "-I" });
     signing.addFileArg(b.path("scripts/android-gradle-check.py"));

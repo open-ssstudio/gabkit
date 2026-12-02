@@ -52,14 +52,14 @@ const Native = struct {
             log.warn("libcrashlytics.so lacks the external_api symbols: Crashlytics keys are off", .{});
             return false;
         }
-        const initialize: *const fn () callconv(.c) Ctx = @ptrCast(init_ptr.?);
+        const initialize: *const fn () callconv(.c) Ctx = @ptrCast(@alignCast(init_ptr.?));
         ctx = initialize() orelse {
             log.warn("Crashlytics native initialize failed: keys are off", .{});
             return false;
         };
-        set_fn = @ptrCast(set_ptr.?);
-        log_fn = @ptrCast(log_ptr.?);
-        user_fn = @ptrCast(user_ptr.?);
+        set_fn = @ptrCast(@alignCast(set_ptr.?));
+        log_fn = @ptrCast(@alignCast(log_ptr.?));
+        user_fn = @ptrCast(@alignCast(user_ptr.?));
         ready = true;
         return true;
     }
@@ -96,8 +96,8 @@ pub fn setUserId(id: []const u8) void {
 }
 
 pub fn start(app_version: []const u8) void {
-    // Class init in Java: the gk_channel user property and the worker thread.
-    jni.callVoid(methods.firebase.start, .{}) catch |e| logOnce(e);
+    // The gk_channel user property, set on the Java worker.
+    jni.callVoid(methods.firebase.start, .{jni.Bytes{ .data = host_options.firebase_channel }}) catch |e| logOnce(e);
     if (!Native.load()) return;
     setKey("gk_build_id", crash.buildId());
     setKey("gk_version", host_options.gabkit_version);

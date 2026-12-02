@@ -113,7 +113,39 @@ pub const Event = union(enum) {
     /// The ad closed. `rewarded` is whether a reward event came before: false means the player skipped it.
     closed: struct { format: Format, rewarded: bool },
     privacy_options_done: bool,
+    /// One paid impression, from MAX's revenue listener: `revenue` in USD (-1 when MAX has no value) and its
+    /// `precision` ("publisher_defined", "exact", "estimated" or "undefined"). With the firebase glue it also went to
+    /// Firebase as `ad_impression` (docs/analytics.md). Texts longer than their buffer are cut.
+    revenue: Revenue,
 };
+
+pub const Revenue = struct {
+    format: Format,
+    revenue: f64,
+    network: Text(32) = .{},
+    ad_unit: Text(32) = .{},
+    placement: Text(32) = .{},
+    precision: Text(20) = .{},
+};
+
+/// A short text held inline in an event (events are queued; the glue record they came from is reused).
+pub fn Text(comptime cap: usize) type {
+    return struct {
+        buf: [cap]u8 = undefined,
+        len: u8 = 0,
+
+        pub fn init(s: []const u8) @This() {
+            var t: @This() = .{};
+            t.len = @intCast(@min(s.len, cap));
+            @memcpy(t.buf[0..t.len], s[0..t.len]);
+            return t;
+        }
+
+        pub fn slice(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+}
 
 pub const AdStatus = enum { none, loading, loaded, showing };
 
@@ -164,6 +196,8 @@ pub const Fake = struct {
     privacy_shown: u32 = 0,
     /// A shown ad stays on screen until `release` (to observe the paused-audio window).
     hold_close: bool = false,
+    /// Set: each displayed ad also reports this revenue (USD), as MAX's revenue listener does.
+    paid_revenue: ?f64 = null,
     ready_sent: bool = false,
     inited: bool = false,
     load_cursor: usize = 0,
@@ -215,17 +249,24 @@ pub const Fake = struct {
         self.push(.{ .hidden = format });
     }
 
+    fn paid(self: *Fake, format: Format) void {
+        const revenue = self.paid_revenue orelse return;
+        self.push(.{ .revenue = .{ .format = format, .network = "AppLovin", .ad_unit = "fake-unit", .placement = "", .revenue = revenue, .precision = "exact" } });
+    }
+
     fn show(self: *Fake, format: Format) void {
         if (!self.ready_sent) self.requests_before_ready += 1;
         self.shows += 1;
         switch (pick(ShowOutcome, self.show_script, &self.show_cursor)) {
             .reward => {
                 self.push(.{ .displayed = format });
+                self.paid(format);
                 if (format == .rewarded) self.push(.{ .reward = .{ .format = format, .label = "coins", .amount = self.reward_amount } });
                 if (!self.hold_close) self.push(.{ .hidden = format });
             },
             .skipped => {
                 self.push(.{ .displayed = format });
+                self.paid(format);
                 if (!self.hold_close) self.push(.{ .hidden = format });
             },
             .display_error => self.push(.{ .display_failed = .{ .format = format, .code = -4, .message = "scripted" } }),
@@ -478,6 +519,14 @@ pub const Controller = struct {
                 self.setAudio(false);
                 self.emit(.{ .closed = .{ .format = f, .rewarded = earned } });
             },
+            .revenue => |r| self.emit(.{ .revenue = .{
+                .format = r.format,
+                .revenue = r.revenue,
+                .network = .init(r.network),
+                .ad_unit = .init(r.ad_unit),
+                .placement = .init(r.placement),
+                .precision = .init(r.precision),
+            } }),
             .cmp_done => |c| {
                 self.privacy_pending = false;
                 if (!c.ok) log.warn("privacy options failed: {s} {s}", .{ c.code, c.message });

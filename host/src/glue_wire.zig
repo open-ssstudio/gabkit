@@ -131,6 +131,8 @@ pub const AdsEvent = union(enum) {
     clicked: AdFormat,
     hidden: AdFormat,
     reward: struct { format: AdFormat, label: []const u8, amount: i32 },
+    /// One paid impression (MAX's revenue listener): revenue in USD, -1 when MAX has no value.
+    revenue: struct { format: AdFormat, network: []const u8, ad_unit: []const u8, placement: []const u8, revenue: f64, precision: []const u8 },
     /// The consent form of `showPrivacyOptions` finished. `code` is "0" or the CMP error code name.
     cmp_done: struct { ok: bool, code: []const u8, message: []const u8 },
 };
@@ -167,6 +169,14 @@ pub fn parseAds(record: []const u8) ?AdsEvent {
         const label = f.next() orelse return null;
         const amount = int(i32, f.next() orelse return null) orelse return null;
         return .{ .reward = .{ .format = format, .label = label, .amount = amount } };
+    }
+    if (std.mem.eql(u8, tag, "revenue")) {
+        const network = f.next() orelse return null;
+        const ad_unit = f.next() orelse return null;
+        const placement = f.next() orelse return null;
+        const revenue = std.fmt.parseFloat(f64, f.next() orelse return null) catch return null;
+        const precision = f.next() orelse return null;
+        return .{ .revenue = .{ .format = format, .network = network, .ad_unit = ad_unit, .placement = placement, .revenue = revenue, .precision = precision } };
     }
     return null;
 }
@@ -253,6 +263,14 @@ test "ads records" {
     try std.testing.expect(parseAds("cmp_done\x1f0\x1fFORM_UNAVAILABLE\x1fno form").?.cmp_done.ok == false);
     try std.testing.expect(parseAds("loaded\x1fbanner") == null);
     try std.testing.expect(parseAds("reward\x1frewarded\x1fcoins") == null);
+    const paid = parseAds("revenue\x1finterstitial\x1fAppLovin\x1fabc123\x1f\x1f1.25E-4\x1fexact").?.revenue;
+    try std.testing.expectEqual(AdFormat.interstitial, paid.format);
+    try std.testing.expectEqualStrings("AppLovin", paid.network);
+    try std.testing.expectEqualStrings("", paid.placement);
+    try std.testing.expectEqual(@as(f64, 1.25e-4), paid.revenue);
+    try std.testing.expectEqualStrings("exact", paid.precision);
+    try std.testing.expectEqual(@as(f64, -1), parseAds("revenue\x1frewarded\x1fn\x1fu\x1fp\x1f-1.0\x1fundefined").?.revenue.revenue);
+    try std.testing.expect(parseAds("revenue\x1frewarded\x1fn\x1fu\x1fp\x1fmuch\x1fexact") == null);
 }
 
 test "identity records" {

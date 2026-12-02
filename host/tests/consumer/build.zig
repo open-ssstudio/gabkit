@@ -140,13 +140,25 @@ pub fn build(b: *std.Build) void {
             // Placeholder too: the AdMob app id whose GDPR message UMP shows (-Dadmob-app-id, docs/ads.md "Consent").
             .admob_app_id = b.option([]const u8, "admob-app-id", "AdMob app id (ca-app-pub-...~...) for Google UMP in the SDK variant") orelse "ca-app-pub-0000000000000000~0000000000",
             .play_games_app_id = b.option([]const u8, "play-games-app-id", "Play Games project id (digits) for the SDK variant") orelse "000000000000",
+            // Firebase Analytics and Crashlytics (dev channel: the demo's Firebase row). The committed JSON is a fake
+            // placeholder project; a real one comes in with -Dfirebase-config=PATH and is copied only into the generated
+            // Gradle project. Its client list must hold the SDK variant's application id (-Dsdk-app-id).
+            .firebase = .{
+                .google_services = if (b.option([]const u8, "firebase-config", "google-services.json for the SDK variant (default: the fake placeholder)")) |path|
+                    .{ .cwd_relative = path }
+                else
+                    b.path("sdk/google-services.json"),
+                .channel = .dev,
+            },
         },
         .manifests = &.{ b.path("sdk/AndroidManifest.xml"), b.path("sdk/AndroidManifest2.xml") },
         .proguard_rules = &.{b.path("sdk/rules.pro")},
         .lock_dir = "sdk/lock",
     };
     // Test ids, keys and the license-tester account setup are in docs/host.md "Owner steps"; nothing real lives in the repo.
-    const demo_options = host.examples.storeDemoOptions(b, sdk_id);
+    // The SDK variant's package; a real Firebase or Play app sets its own (-Dsdk-app-id). Output names keep sdk_id.
+    const sdk_app_id = b.option([]const u8, "sdk-app-id", "Application id of the SDK variant (default " ++ sdk_id ++ ")") orelse sdk_id;
+    const demo_options = host.examples.storeDemoOptions(b, sdk_app_id);
     sdk_game_options = demo_options;
     const sdk_app = host.addAndroidApp(b, dep, .{
         .optimize = optimize,
@@ -154,7 +166,7 @@ pub fn build(b: *std.Build) void {
         .assets = b.path("assets"),
         .symbols_dir = "sdk-symbols",
         .identity = .{
-            .application_id = sdk_id,
+            .application_id = sdk_app_id,
             .label = "GabKit Consumer SDK",
             .version_code = 1,
             .version_name = "1.0",
@@ -178,6 +190,7 @@ pub fn build(b: *std.Build) void {
     aab_sdk.dependOn(&b.addInstallFile(sdk_app.aab.?, sdk_id ++ ".aab").step);
     aab_sdk.dependOn(&check_aab.step);
     if (sdk_app.update_locks) |step| b.step("sdk-locks", "Rewrite the SDK variant's lock files in sdk/lock").dependOn(step);
+    if (sdk_app.upload_symbols) |step| b.step("sdk-firebase-symbols", "Upload the SDK variant's native symbols to Crashlytics (network)").dependOn(step);
 
     // Release signing check (scripts/android-gradle-check.py signing): a keystore path relative to this build root.
     if (b.option([]const u8, "release-keystore", "Keystore (relative to this build root) for apk-sdk-release")) |keystore| {

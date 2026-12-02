@@ -40,7 +40,7 @@ pub const credentials = struct {
 };
 
 pub const firebase = struct {
-    pub const start: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "start", .sig = "()V" };
+    pub const start: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "start", .sig = "([B)V" };
     pub const send: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "send", .sig = "([B)V" };
     pub const record_error: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "recordError", .sig = "([B)V" };
     pub const test_crash: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "testCrash", .sig = "(I)V" };

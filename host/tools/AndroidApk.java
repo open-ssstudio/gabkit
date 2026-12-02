@@ -166,8 +166,8 @@ final class GradleBuild {
         var cacheRoot = Path.of(args[1]);
         var sdkRoot = args[2];
         String appId = args[3];
-        Path outApk = null, outAab = null, outMapping = null;
-        boolean offline = false;
+        Path outApk = null, outAab = null, outMapping = null, googleServices = null;
+        boolean offline = false, uploadSymbols = false;
         String launcher = null, updateLocks = null;
         for (int i = 4; i < args.length; i++) {
             switch (args[i]) {
@@ -177,6 +177,8 @@ final class GradleBuild {
                 case "--apk" -> outApk = Path.of(args[++i]);
                 case "--aab" -> outAab = Path.of(args[++i]);
                 case "--mapping" -> outMapping = Path.of(args[++i]);
+                case "--google-services" -> googleServices = Path.of(args[++i]);
+                case "--upload-symbols" -> uploadSymbols = true;
                 default -> throw new IllegalArgumentException("Unknown gradle option: " + args[i]);
             }
         }
@@ -188,13 +190,22 @@ final class GradleBuild {
         // One build at a time per application id: the project, Gradle's state and the outputs live in one directory.
         try (var channel = FileChannel.open(base.resolve(name + ".lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
              var lock = channel.lock()) {
-            build(project, work, sdkRoot, launcher, offline, updateLocks, outApk, outAab, outMapping);
+            // The symbol upload needs the network whatever the offline setting says.
+            build(project, work, sdkRoot, launcher, offline && !uploadSymbols, updateLocks, googleServices, uploadSymbols,
+                outApk, outAab, outMapping);
         }
     }
 
     private static void build(Path project, Path work, String sdkRoot, String launcher, boolean offline, String updateLocks,
-                              Path outApk, Path outAab, Path outMapping) throws IOException, InterruptedException {
+                              Path googleServices, boolean uploadSymbols, Path outApk, Path outAab, Path outMapping)
+            throws IOException, InterruptedException {
         sync(project, work);
+        // The game's Firebase config goes into the work directory only (the Zig cache never holds a copy).
+        var configCopy = work.resolve("app/google-services.json");
+        if (googleServices != null) {
+            Files.copy(googleServices, configCopy, StandardCopyOption.REPLACE_EXISTING);
+            Files.setPosixFilePermissions(configCopy, PosixFilePermissions.fromString("rw-------"));
+        } else Files.deleteIfExists(configCopy);
         mergeManifests(project.resolve("fragments"), work.resolve("app/src/release/AndroidManifest.xml"));
         Files.writeString(work.resolve("local.properties"), "sdk.dir=" + sdkRoot.replace("\\", "\\\\") + "\n");
         Files.setPosixFilePermissions(work.resolve("gradlew"), PosixFilePermissions.fromString("rwxr-xr-x"));
@@ -202,7 +213,9 @@ final class GradleBuild {
         var command = new ArrayList<String>();
         if (launcher != null) command.add(launcher);
         command.add("./gradlew");
-        command.addAll(List.of("--console=plain", ":app:assembleRelease", ":app:bundleRelease"));
+        command.add("--console=plain");
+        if (uploadSymbols) command.add(":app:uploadCrashlyticsSymbolFileRelease");
+        else command.addAll(List.of(":app:assembleRelease", ":app:bundleRelease"));
         if (launcher == null) command.add("--no-daemon"); // the launcher adds its own limits and --no-daemon
         if (offline) command.add("--offline");
         if (updateLocks != null) command.addAll(List.of("--write-locks", "--write-verification-metadata", "sha256"));
@@ -218,6 +231,7 @@ final class GradleBuild {
         (status == 0 ? System.out : System.err).write(log);
         if (status != 0) throw new IOException("Gradle exited with status " + status);
 
+        if (uploadSymbols) return;
         if (updateLocks != null) {
             var dest = Path.of(updateLocks);
             Files.createDirectories(dest);

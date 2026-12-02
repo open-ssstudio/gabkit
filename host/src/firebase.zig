@@ -20,6 +20,10 @@ pub const channel: ?Channel = if (host_options.firebase) std.meta.stringToEnum(C
 
 pub const Consent = gk.Consent;
 
+/// Whether a game offers the share sheet for `host.crash` reports (owner decision: dev and beta builds only). False on
+/// the release channel; without the glue there is no channel and the game decides. The report is written either way.
+pub const offer_crash_share: bool = channel != .release;
+
 /// Called once by the host after `crash.init` (app.zig): the automatic keys and the panic forward.
 pub fn start(app_version: []const u8) void {
     if (!enabled) return;
@@ -106,4 +110,15 @@ pub fn testCrash(kind: TestCrash) void {
         },
         .java, .anr => if (enabled) android.testCrash(kind),
     }
+}
+
+test "without the glue there is no channel, every call is a no-op and the crash share sheet is the game's call" {
+    if (host_options.firebase) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(?Channel, null), channel);
+    try std.testing.expect(offer_crash_share);
+    setConsent(.{ .analytics_storage = true });
+    setCollectionEnabled(true, true);
+    setScene("test");
+    recordError("test_error", "message");
+    updateKeys(1, 0, true);
 }

@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.net.Uri;
 
 import com.applovin.mediation.MaxAd;
+import com.applovin.mediation.MaxAdRevenueListener;
 import com.applovin.mediation.MaxError;
 import com.applovin.mediation.MaxReward;
 import com.applovin.mediation.MaxRewardedAdListener;
@@ -118,11 +119,15 @@ public final class GkAds {
         android.content.Context context = activity != null ? activity : GkContext.context();
         if (!rewardedUnit.isEmpty()) {
             rewarded = MaxRewardedAd.getInstance(rewardedUnit, context);
-            rewarded.setListener(new Listener("rewarded"));
+            Listener listener = new Listener("rewarded");
+            rewarded.setListener(listener);
+            rewarded.setRevenueListener(listener);
         }
         if (!interstitialUnit.isEmpty()) {
             interstitial = new MaxInterstitialAd(interstitialUnit, context);
-            interstitial.setListener(new Listener("interstitial"));
+            Listener listener = new Listener("interstitial");
+            interstitial.setListener(listener);
+            interstitial.setRevenueListener(listener);
         }
         // AppLovin: the privacy options entry is for GDPR users only (reopening the form resets consent).
         privacyOptionsAllowed = sdk.getCmpService().hasSupportedCmp()
@@ -200,7 +205,7 @@ public final class GkAds {
         });
     }
 
-    private static final class Listener implements MaxRewardedAdListener {
+    private static final class Listener implements MaxRewardedAdListener, MaxAdRevenueListener {
         private final String format;
 
         Listener(String format) {
@@ -240,6 +245,15 @@ public final class GkAds {
         @Override
         public void onUserRewarded(MaxAd ad, MaxReward reward) {
             QUEUE.push("reward", format, reward.getLabel(), Integer.toString(reward.getAmount()));
+        }
+
+        /** One paid impression: revenue in USD (-1 when MAX has no value), precision "publisher_defined", "exact",
+         *  "estimated" or "undefined". Also Firebase's ad_impression when the firebase glue forwards it. */
+        @Override
+        public void onAdRevenuePaid(MaxAd ad) {
+            QUEUE.push("revenue", format, ad.getNetworkName(), ad.getAdUnitId(), ad.getPlacement(),
+                Double.toString(ad.getRevenue()), ad.getRevenuePrecision());
+            GkAdsRevenue.forward(ad);
         }
     }
 }

@@ -2,12 +2,21 @@
 """Checks for the Android Gradle packaging path (docs/host.md "Android third-party SDKs").
 
   android-gradle-check.py merge     manifest fragment merge: duplicates collapse, conflicts fail (needs java)
+  android-gradle-check.py firebase  the consumer's SDK variant with the firebase glue: plugins and the Crashlytics block in
+                                    the generated build, google-services.json copied into the work directory only, the
+                                    unstripped app/symbols libraries carry the APK's build IDs, the consent-first meta-data
+                                    in the APK manifest, and a JSON without the app id fails with the plugin's message
+                                    (needs the SDK, Gradle and the locked dependencies; skips without the SDK)
   android-gradle-check.py signing   release build with a relative keystore through the consumer's SDK variant, signature
                                     checks and a scan of the Gradle cache for digests of the passwords (needs the SDK,
                                     Gradle and the network on the first run)
 """
 import hashlib
+import io
+import json
 import os
+import struct
+import zipfile
 import subprocess
 import sys
 import tempfile
@@ -63,6 +72,80 @@ def check_merge():
     print("manifest merge: ok")
 
 
+def build_id(data):
+    """The GNU build ID of an ELF64 little-endian image, as hex; None without one."""
+    assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, "not an ELF64 LE image"
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
+    for i in range(shnum):
+        base = shoff + i * shentsize
+        kind, = struct.unpack_from("<I", data, base + 4)
+        if kind != 7:  # SHT_NOTE
+            continue
+        offset, size = struct.unpack_from("<QQ", data, base + 0x18)
+        at = offset
+        while at + 12 <= offset + size:
+            namesz, descsz, note = struct.unpack_from("<III", data, at)
+            name = data[at + 12:at + 12 + namesz]
+            desc_at = at + 12 + ((namesz + 3) & ~3)
+            if note == 3 and name.rstrip(b"\0") == b"GNU":
+                return data[desc_at:desc_at + descsz].hex()
+            at = desc_at + ((descsz + 3) & ~3)
+    return None
+
+
+def check_firebase():
+    sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
+    if not (sdk / "platforms").is_dir():
+        print("firebase: skipped (no Android SDK at %s)" % sdk)
+        return
+    app_id = "dev.gabkit.consumer.sdk"
+    subprocess.run(["zig", "build", "apk-sdk"], cwd=CONSUMER, check=True)
+    work = CONSUMER / ".zig-cache" / "gabkit-gradle" / app_id / "app"
+    gradle = (work / "build.gradle.kts").read_text()
+    for want in ("alias(libs.plugins.google.services)", "alias(libs.plugins.firebase.crashlytics)",
+                 "unstrippedNativeLibsDir = file(\"symbols\")", "mappingFileUploadEnabled = false",
+                 'implementation("com.google.firebase:firebase-analytics:24.0.0")',
+                 'implementation("com.google.firebase:firebase-crashlytics-ndk:21.1.0")'):
+        assert want in gradle, "generated build.gradle.kts lacks " + want
+    placeholder = CONSUMER / "sdk" / "google-services.json"
+    assert (work / "google-services.json").read_bytes() == placeholder.read_bytes(), "google-services.json not copied"
+    # The config reaches the work directory only, never the cached project the tool syncs from.
+    copies = [p for p in (CONSUMER / ".zig-cache" / "o").rglob("google-services.json")]
+    assert not copies, "google-services.json copied into the Zig cache: %r" % copies[:3]
+
+    apk = CONSUMER / "zig-out" / (app_id + ".apk")
+    with zipfile.ZipFile(apk) as z:
+        for abi in ("arm64-v8a", "x86_64"):
+            shipped = build_id(z.read("lib/%s/libmain.so" % abi))
+            symbols = build_id((work / "symbols" / abi / "libmain.so").read_bytes())
+            assert shipped and shipped == symbols, "%s: APK build ID %s, symbols %s" % (abi, shipped, symbols)
+    analyzer = sdk / "cmdline-tools" / "latest" / "bin" / "apkanalyzer"
+    manifest = subprocess.run([str(analyzer), "manifest", "print", str(apk)], capture_output=True, text=True, check=True).stdout
+    for name, value in (("firebase_analytics_collection_enabled", "false"),
+                        ("google_analytics_default_allow_analytics_storage", "false"),
+                        ("google_analytics_default_allow_ad_storage", "false"),
+                        ("google_analytics_adid_collection_enabled", "true"),
+                        ("firebase_crashlytics_collection_enabled", "true")):
+        at = manifest.find('android:name="%s"' % name)
+        assert at >= 0, "manifest lacks " + name
+        assert 'android:value="%s"' % value in manifest[at:at + 200], "%s is not %s" % (name, value)
+
+    # A JSON whose clients do not include the application id fails the build with the plugin's own message.
+    scratch = CONSUMER / ".zig-cache" / "gradle-check"
+    scratch.mkdir(parents=True, exist_ok=True)
+    wrong = json.loads(placeholder.read_text())
+    for client in wrong["client"]:
+        client["client_info"]["android_client_info"]["package_name"] = "dev.gabkit.not.this.app"
+    bad = scratch / "google-services-wrong.json"
+    bad.write_text(json.dumps(wrong))
+    result = subprocess.run(["zig", "build", "apk-sdk", "-Dfirebase-config=" + str(bad)], cwd=CONSUMER,
+                            capture_output=True, text=True)
+    assert result.returncode != 0 and "No matching client found for package name" in result.stdout + result.stderr, \
+        (result.returncode, (result.stdout + result.stderr)[-2000:])
+    print("firebase: ok (plugins, JSON copy, symbols build IDs, consent-first meta-data, wrong JSON refused)")
+
+
 def digests(password):
     for encoding in ("utf-8", "utf-16-le"):
         raw = hashlib.sha256(password.encode(encoding)).digest()
@@ -116,4 +199,4 @@ def check_signing():
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    {"merge": check_merge, "signing": check_signing}.get(mode, lambda: sys.exit(__doc__))()
+    {"merge": check_merge, "signing": check_signing, "firebase": check_firebase}.get(mode, lambda: sys.exit(__doc__))()
