@@ -76,8 +76,12 @@ sign-in, analytics or crash reporting.
 - Never send a `purchase` event (Firebase collects Play purchases; it would count twice): use
   `host.analytics.store.funnel(&an, event)`. MAX revenue goes to `ad_impression` by itself (`forward_ad_revenue`).
 - `host.firebase.recordError(name, msg)` for counted non-fatals (one per name a minute), `setScene` for the `gk_scene`
-  key. `host.firebase.offer_crash_share` says whether to offer the crash report share sheet: true on dev and beta,
+  key (also the freeze report's scene). `host.firebase.offer_crash_share` says whether to offer the crash report share sheet: true on dev and beta,
   false on release, null without the glue (the game decides; the owner rule is dev and beta builds only).
+- The freeze watchdog (`docs/host.md` "Freeze watchdog") is on by default (`Config.watchdog`: 5 s, 3 reports a session):
+  it reports a game thread that runs no frame (`GkFreeze` in Crashlytics, with frames to `llvm-symbolizer`). Never block
+  the game thread for seconds; before a known long synchronous load call `host.watchdog.allowStall(ms)`. Check it with
+  `gk-ctl call gk.freeze seconds=8` or `host.firebase.testFreeze(8)` (dev and beta).
 - Upload native symbols per release build (`addAndroidApp(...).upload_symbols`, network); archive `<symbols_dir>` too.
 
 ## Power, thermal and frame cap (`docs/host.md` "Device power and thermal")

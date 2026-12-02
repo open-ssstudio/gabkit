@@ -280,8 +280,9 @@ sent signals and x86-64 SIGTRAP, where `int3` advances the saved PC. This lets Z
 print its trace and Android's native crash handler produce tombstones. A thread waits up to about two
 seconds for a concurrent handler or report writer before chaining its own signal. If you call
 `host.crash.init()` directly, call `host.crash.deinit()` on the same thread.
-Windows and macOS report panics and callback errors. The reporter cannot capture OS OOM kills or Android ANRs
-(Crashlytics reports ANRs on Android 11 and newer; see "Firebase (Analytics and Crashlytics)").
+Windows and macOS report panics and callback errors. The reporter cannot capture OS OOM kills. A game thread that stops
+running frames is the freeze watchdog's (below); an ANR of Android's UI thread is Crashlytics' (Android 11 and newer; see
+"Firebase (Analytics and Crashlytics)"), and the way a run ended reaches Crashlytics on the next launch (`GkExit`).
 
 `host.crash.forward` (`?*const fn (kind, message, lines) void`) is called after a panic or callback-error report is on
 disk, with the failure kind, the message and the log ring. It is never called from a signal handler. With the Firebase
@@ -294,6 +295,55 @@ For the Android app image, use `<symbols>/<abi>/libmain.so` from the APK build's
 default `zig-out/symbols`; "Android APK" below). For a return
 address at a function boundary, symbolize the preceding instruction. Android tombstones can also be
 decoded with `ndk-stack -sym <symbols>/<abi>`.
+
+### Freeze watchdog
+
+`host.watchdog` notices a game thread that stops reaching `iterate`: a busy loop, a deadlock, a driver call that never
+returns. Android sees none of these as an ANR, because SDL's game thread is not the UI thread. `Config.watchdog`
+(`host.watchdog.Config`) holds `enabled = true`, `threshold_ms = 5000` and `max_reports = 3` (reports per session); it is
+on in every build, release included, and off for `--gk-script` and `--gk-headless` runs. The shell starts it after the
+game's `init` and stops it first thing in `quit`; a game on `host.app.Callbacks` or the engine App does nothing else.
+
+The game thread's cost is `host.watchdog.beat()` at the top of `iterate`: one atomic store. A paused game (live control,
+`gk-ctl pause`, a scripted capture's wait) still runs `iterate`, so it keeps beating. A thread polls every 250 ms on
+the monotonic clock and fires once per stall, re-arming only after the beat moves. Not a freeze:
+
+- the background, once the game thread has handled SDL's background event; it re-arms on resume, after a warm-up. SDL
+  3.4 on Android queues the pause from the UI thread and delivers it on the game thread, so a freeze that runs on into
+  the background is still reported (and one that starts while the app is in the background is not);
+- the first 3 frames after start and after each resume (a stuck first frame is not caught);
+- a poll that comes more than 2 polls late (device suspend, the cached-app freezer, SIGSTOP, a debugger stopping every
+  thread) resets the baseline. So a freeze under heavy memory thrashing, which also delays the watchdog's polls, may go
+  unreported;
+- a debugger attached (`TracerPid` in `/proc/self/status`), or a fatal crash report being written: the stall is not
+  reported and does not count;
+- `host.watchdog.allowStall(ms)`: a one-shot grace on top of the threshold for the rest of the frame it is called in,
+  before a known long synchronous load.
+
+On Linux and Android the watchdog takes the game thread's stack: it sends the thread the first real-time signal nobody
+handles (from `SIGRTMIN`; with none free, reports carry no stack), whose handler (`SA_ONSTACK | SA_RESTART`) walks the
+thread's frames like a fatal signal's trace (saved PC, LR on arm64, then frame pointers within the thread's stack) and
+publishes them. The watchdog waits at most 100 ms; a signal still pending when it stops is discarded. It also
+reads the thread's state (`R` running, `S` sleeping, `D` uninterruptible) from `/proc/self/task/<tid>/stat`, and its
+`wchan`. Windows and macOS report without a stack.
+
+The report is text in the watchdog's own 4 KiB buffer, so a freeze never takes the one fatal report of the run:
+`GabKit freeze report v1`, the crash header's lines (build ID, load base, OS, CPU, ABI, app version), `kind: freeze`,
+`stalled-ms`, `frame` (the beat count), `scene`, `thread-state`, `wchan`, then `stack` and `modules` as in a crash report
+(symbolize them the same way). The line `GabKit freeze: game thread stalled N ms at frame F (scene S, thread R, wchan W)`
+goes into the crash report's log ring, then `forward` runs, then the line and the report are logged outside SDL's log
+functions (whose lock the frozen thread may hold): to logcat (tag `GabKit`, one entry for the line, the header, the
+stack and the modules, as logcat cuts an entry at about 4 KB) or to stderr. When the thread runs again the watchdog
+logs `GabKit freeze ended` the same way. `host.watchdog.setScene(name)` names the scene (64 bytes; `host.firebase.setScene` calls it).
+`host.watchdog.forward` (`?*const fn (host.watchdog.Event) void`) is called on the watchdog thread with each reported
+freeze (message, stack, frames as `module+0xOFFSET BUILD`, the report) and its recovery; with the Firebase glue it sends
+them to Crashlytics ("Firebase (Analytics and Crashlytics)"), otherwise it stays null and desktop only logs.
+
+To check it, an agent-control build registers `gk.freeze` (`gk-ctl call gk.freeze seconds=8`; also `8` or
+`--json '{"seconds":8}'`, 1 to 25, inside gk-ctl's default 30 s reply timeout): the game thread busy-spins in
+`host.watchdog.freezeFor` without a frame.
+`host.firebase.testFreeze(seconds)` does the same in dev and beta builds. The thread and the buffers are made once at
+start; nothing allocates per frame.
 
 ### Sharing a report
 
@@ -4111,16 +4161,18 @@ What the game does:
 | `grantConsent(answer)` | `analytics_storage` and Analytics collection both to `answer`; flushes the active `Analytics` first |
 | `setConsent(.{ .analytics_storage, .ad_storage, .ad_user_data, .ad_personalization })` | Consent mode; a null field is unchanged. Flushes the active `Analytics` first |
 | `setCollectionEnabled(?analytics, ?crashlytics)` | Collection on or off, persisted by Firebase; null is unchanged. `gk_channel` is set again each time Analytics turns on |
-| `setKey(comptime key, value)`, `setScene(name)` | A Crashlytics custom key; `gk_scene`. Through the Java SDK until the native API is ready, so none is lost |
+| `setKey(comptime key, value)`, `setScene(name)` | A Crashlytics custom key; `gk_scene` (also the freeze report's scene, with or without the glue). Through the Java SDK until the native API is ready, so none is lost |
 | `setUserId(id)` | The Crashlytics user id (the analytics one is `Analytics.setUserId`); through the Java SDK until the native API is ready |
 | `recordError(comptime name, message)` | A non-fatal `GkError: name: message`; the log ring goes first as Crashlytics logs. At most one per name a minute (Crashlytics keeps 8 per session) |
 | `updateKeys(ticks, now_ms, force)` | `gk_tick`, at most every 5 s; `engine.analytics` calls it |
 | `testCrash(.java / .native / .panic / .anr)` | Crashes on purpose for the device check; a compile error on the `release` channel |
+| `testFreeze(seconds)` | Freezes the game thread (a busy spin) for the freeze watchdog's device check; a compile error on the `release` channel. Works without the glue (the desktop log) |
 | `channel`, `offer_crash_share` | The build's channel; whether to offer the crash share sheet (`?bool`: false on `release`, true on dev and beta). Both null without the glue |
 
 Keys set with no game code: `gk_build_id` (the build ID of `libmain.so`), `gk_version` (GabKit's version),
 `gk_app_version` (`Config.app_version`), `gk_abi`, `gk_tick` (engine ticks, every 5 s and on `background`), `gk_scene`
-(the game's) and `gk_panic` (the panic message, through `host.crash.forward`). Keys and logs go through Crashlytics'
+(the game's), `gk_panic` (the panic message, through `host.crash.forward`) and `gk_last_freeze_ms` (the last freeze's
+length, set when the game thread runs again). Keys and logs go through Crashlytics'
 native API (`external_api_*` in `libcrashlytics.so`, looked up with `dlopen`, only when Crashlytics is on). That API
 attaches the calling thread and calls the Java SDK, so each key or log line costs about one JNI round trip; GabKit sets
 keys at most every 5 s. `external_api_initialize` returns no context until the library's `JNI_OnLoad` has run, so the
@@ -4136,6 +4188,22 @@ A failure of a platform callback (`kind == .callback`, which exits rather than c
 `callback` error with the log ring, then waits the same 200 ms. A panic before the native API is ready hands nothing
 over and does not wait. The forward never runs in a signal handler. Crashlytics
 adds Java crashes and ANRs (Android 11 and newer, sent on the next launch).
+
+**Freezes.** `host.firebase.start` sets `host.watchdog.forward` ("Freeze watchdog"). A freeze (at most 3 a session)
+puts the log ring in the Crashlytics logs through the native API, then calls `GkFirebase.recordFreeze` from the
+watchdog thread (`SDL_GetAndroidJNIEnv` attaches it; the method ids are looked up on the game thread at `start`, since
+the JNI method cache is not thread-safe) with `message U+001F frame...`, each frame `libmain.so+0xOFFSET BUILD`. The
+Java worker stores `freeze_at` in SharedPreferences and records a non-fatal `GkFreeze` whose stack elements carry the
+module as the class, the offset as the method, the first 8 hex digits of the module's build ID as the file and line -2
+(native). Crashlytics does not symbolize these frames: run `llvm-symbolizer --obj <symbols>/<abi>/libmain.so <offset>`
+on the build whose ID matches (offsets change every build). When the game thread runs again, `GkFirebase.freezeEnded`
+logs it, sets `gk_last_freeze_ms` and clears `freeze_at`. The system may kill a frozen app within a few seconds,
+before the non-fatal goes out; `start`'s worker then forwards how earlier runs ended (Android 11 and newer:
+`ActivityManager.getHistoricalProcessExitReasons`, the newest 5 after the last one seen, kept in SharedPreferences): a
+non-fatal `GkExit: reason status=N importance=N description=... during_freeze=true|false` for ANR, SIGNALED, OTHER,
+FREEZER and EXCESSIVE_RESOURCE_USAGE when the app was visible (importance 200 or less) or `during_freeze` is true (a
+reported freeze had not ended before the exit); every other exit, routine kills of a cached app among them, is one
+Crashlytics log line, so it does not use up the session's non-fatals. `GkFreeze` and `GkExit` keep their names through R8 (`rules/firebase.pro`).
 
 **Checks.** `zig build test-android-gradle` in `host/` builds the consumer's SDK variant with the fake
 `sdk/google-services.json` and checks the plugins and the Crashlytics block; that nothing under the consumer's Zig cache
@@ -4165,14 +4233,18 @@ Needs a Firebase project and a device; nothing here is checked by the repository
 
    The APK is `zig-out/dev.gabkit.consumer.sdk.apk` (the file name keeps the default id), the symbols are in
    `zig-out/sdk-symbols/`. The demo runs on the dev channel and shows the Firebase rows: log an event, grant consent,
-   and the four test crashes (Java, native, panic, ANR). The rows fill the width and scroll by dragging when the
-   screen (less its system bars) is shorter than them.
+   the four test crashes (Java, native, panic, ANR) and the two freezes ("Freeze game 8 s", "Freeze 30 s"). The rows
+   fill the width and scroll by dragging when the screen (less its system bars) is shorter than them.
 3. Upload the symbols: `zig build sdk-firebase-symbols` with the same options right after the build, or the Firebase
    CLI on the archived `sdk-symbols/` as above once the cache is gone.
 4. Install, grant consent, log an event, then crash with each row and relaunch. For the ANR row, tap the screen a few
    times during the 10 s freeze: Android reports an ANR only for input left unanswered. Check DebugView (with
    `adb shell setprop debug.firebase.analytics.app <package>`), the Crashlytics dashboard (symbolized native frames,
    the `gk_*` keys, the log lines, the ANR) and the `gk_channel` user property.
+5. "Freeze game 8 s" (tap the screen during it): a `GkFreeze` non-fatal after about 5 s whose `libmain.so` frames
+   `llvm-symbolizer` resolves to `host.watchdog.freezeFor`, then `gk_last_freeze_ms` and the "freeze ended" log line.
+   "Freeze 30 s": the system or the vendor may kill the app; relaunch it and look for `GkExit` (with
+   `during_freeze=true`) beside the `GkFreeze`.
 
 ### Device power and thermal
 

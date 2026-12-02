@@ -69,8 +69,10 @@ const fb_rows = [_]Row{
     .{ .name = "FbNative", .y = 676, .button = true, .text = "Native crash", .x = 185, .w = 155 },
     .{ .name = "FbPanic", .y = 730, .button = true, .text = "Zig panic", .w = 155 },
     .{ .name = "FbAnr", .y = 730, .button = true, .text = "ANR (10 s)", .x = 185, .w = 155 },
+    .{ .name = "FbFreeze", .y = 784, .button = true, .text = "Freeze game 8 s", .w = 155 },
+    .{ .name = "FbFreezeKill", .y = 784, .button = true, .text = "Freeze 30 s", .x = 185, .w = 155 },
 };
-const canvas_height: f32 = if (firebase_rows) 790 else 640;
+const canvas_height: f32 = if (firebase_rows) 844 else 640;
 const canvas_width: f32 = 360;
 /// Rows fill the width; a screen shorter than the canvas, or one whose system bars cover part of it, scrolls by dragging.
 const scaler: ui.schema.CanvasScaler = .{ .scale_with_screen_size = .{ .reference_resolution = .{ canvas_width, canvas_height } } };
@@ -372,7 +374,10 @@ const Game = struct {
         } else if (hit == rt.find("FbJava")) host.firebase.testCrash(.java) //
         else if (hit == rt.find("FbNative")) host.firebase.testCrash(.native) //
         else if (hit == rt.find("FbPanic")) host.firebase.testCrash(.panic) //
-        else if (hit == rt.find("FbAnr")) host.firebase.testCrash(.anr);
+        else if (hit == rt.find("FbAnr")) host.firebase.testCrash(.anr) //
+        // The game thread spins: the watchdog reports a GkFreeze after 5 s; 30 s is long enough for a vendor kill.
+        else if (hit == rt.find("FbFreeze")) host.firebase.testFreeze(8) //
+        else if (hit == rt.find("FbFreezeKill")) host.firebase.testFreeze(30);
     }
     fn doSignIn(game: *Game) void {
         game.id.requestPlayGames(.sign_in, options.play_games_server_client_id, false) catch |e| game.say("Identity", "pg: {s}", .{@errorName(e)});

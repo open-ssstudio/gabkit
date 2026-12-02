@@ -11,4 +11,10 @@ final class GkFirebaseCrashlytics {
     static void setKey(String key, String value) {}
 
     static void setUserId(String id) {}
+
+    static void recordFreeze(String message, StackTraceElement[] frames) {}
+
+    static void freezeEnded(int ms) {}
+
+    static void exits() {}
 }
