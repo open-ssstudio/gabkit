@@ -44,7 +44,7 @@ pub const GroundFogCarver = struct {
 /// Ground fog of a scene (docs/3d.md "Ground fog (G3-4d)"), ported from OrdinaryCicada's "Cheap Interactive Ground Fog" (CC0): one
 /// displaced grid mesh around the player, drawn after the scene's opaque geometry in a pass of its own. The height of each vertex is
 /// the fog's thickness, made of two scrolling samples of a seamless noise texture (the hills), a slow coverage noise and the disc's
-/// soft edge; every pixel recomputes it with four taps for a smooth normal and layer depth. The opacity is a fake volume, the length of
+/// soft edge; each vertex also computes it with four taps for a smooth normal and layer depth, which the rasteriser interpolates. The opacity is a fake volume, the length of
 /// the view ray between the fog's surface and the scene's depth behind it. The fog is lit by the sun (with its cascaded shadow) and
 /// the ambient. It needs the scene's depth kept for sampling (the scene's pass stores it); a scene without it renders byte for byte as
 /// before. The field names and defaults are the Godot project's; inputs are sanitised like the other fogs' (non-finite values fall

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Ground fog is much cheaper per pixel at full resolution (GKIT-87). The vertex shader now evaluates the fog's smooth shape (layer
+  depth, slope and bank, four taps one texel apart) and the rasteriser interpolates it, so the plain, lit, FX and shafts fragment
+  shaders make no noise or disturbance tap: about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit), and the
+  fragment's common path loses about 55% of its instructions. FX light terms skip a light the pixel is out of range of. The picture
+  changes by at most 15 / 255 on the demo scenes (mean 0.1 / 255, none over delta 24); no API, uniform or pipeline set changes, and
+  the `MOTION` variants (`idle_morph`, `detail_flow`, `carve_density_power`) are unchanged. `crowd-demo ... --ground-fog [--thick]
+  --iso --bench --fog-pair` times the fog with it on and off. Cost model: `docs/3d.md` "Ground fog cost model".
 - **Behaviour change on Android: games are immersive by default.** The generated `MainActivity` (release and dev) hides the
   status and navigation bars until a swipe, draws behind the display cutout (`layoutInDisplayCutoutMode = SHORT_EDGES`, also on
   Android 10) and re-hides the bars on every focus gain (share sheet, app switch). `ctx.metrics.safe` is now the system bars,

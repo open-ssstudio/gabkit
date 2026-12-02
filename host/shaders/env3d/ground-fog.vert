@@ -3,10 +3,14 @@
 // Ground fog: the displaced grid, with no vertex input; the height is the fog's thickness over the flat ground (`look.y`). Two draws:
 // indexed over (quads + 1)^2 unique vertices (`fwd.w` = 1: an index buffer of the scene's resolution, so a vertex is shaded about once)
 // or, for a resolution without one, non-indexed with 6 vertices a quad (the quad and its corner from gl_VertexIndex). The mesh is
-// centred on the player, snapped to a texel by the CPU.
+// centred on the player, snapped to a texel by the CPU. Without MOTION the vertex also computes the fog's smooth shape (the layer depth,
+// the slope and the bank, four taps one texel apart) and the rasteriser interpolates it: the fragment makes no height or disturbance taps.
 layout(location=0) out vec3 v_world;
 #ifdef MOTION
 layout(location=1) out vec2 v_curl;
+#else
+layout(location=1) out vec4 v_shape; // x: layer depth, yz: its slope across a texel pair, w: uncut
+layout(location=2) out float v_carved;
 #endif
 layout(set=0,binding=0) uniform sampler2D t_noise;
 layout(set=0,binding=1) uniform sampler2D t_disturb;
@@ -38,6 +42,15 @@ void main() {
     vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz), xz.y);
 #else
     vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz), xz.y);
+    float e = grid.z / grid.w;
+    vec2 b0, b1, b2, b3;
+    float d0 = fogDepth(xz + vec2(e, 0.0), b0);
+    float d1 = fogDepth(xz - vec2(e, 0.0), b1);
+    float d2 = fogDepth(xz + vec2(0.0, e), b2);
+    float d3 = fogDepth(xz - vec2(0.0, e), b3);
+    vec2 bank = (b0 + b1 + b2 + b3) * 0.25;
+    v_shape = vec4((d0 + d1 + d2 + d3) * 0.25, clamp(d0 - d1, -4.0 * e, 4.0 * e), clamp(d2 - d3, -4.0 * e, 4.0 * e), bank.x);
+    v_carved = bank.y;
 #endif
     v_world = world;
     gl_Position = view_proj * vec4(world, 1.0);

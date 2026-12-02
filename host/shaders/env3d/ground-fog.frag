@@ -1,14 +1,17 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Ground fog: the fragment. The mesh is only as fine as its grid, so the fog's shape is recomputed per pixel with four taps one texel
-// apart: a smooth normal for the shading and a smooth layer depth for the opacity. The opacity is a fake volume: the length of the view
-// ray between the fog's surface and the scene behind it (the scene's depth, kept by its pass), shaped so that the fog thins to nothing
-// at its top. The fog is lit like a rough surface (a wrapped Lambert of the sun with its cascaded shadow plus the ambient, SHADOW)
+// Ground fog: the fragment. The fog's shape (a smooth layer depth for the opacity, a smooth normal for the shading) comes from the vertex
+// stage, which evaluates it with four taps one texel apart and lets the rasteriser interpolate it (MOTION still recomputes it per pixel).
+// The opacity is a fake volume: the length of the view ray between the fog's surface and the scene behind it (the scene's depth, kept by
+// its pass), shaped so that the fog thins to nothing at its top. The fog is lit like a rough surface (a wrapped Lambert of the sun with its cascaded shadow plus the ambient, SHADOW)
 // mixed with its own colour by `lighting`. Output is encoded like the scene's (misc.x).
 layout(location=0) in vec3 v_world;
 #ifdef MOTION
 layout(location=1) in vec2 v_curl;
 #define MOTION_NORMAL
+#else
+layout(location=1) in vec4 v_shape;
+layout(location=2) in float v_carved;
 #endif
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_noise;
@@ -69,7 +72,10 @@ float fxAtten(int i, vec3 to_light, float core, float bowl_core, out float bowl)
     vec4 c = fx_lights[i * 3 + 2];
     float dist2 = dot(to_light, to_light);
     float ratio = dist2 * a.w * a.w;
-    float window = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+    // The window is 0 from the range on: both terms are 0 there, so skip the rest.
+    bowl = 0.0;
+    if (ratio >= 1.0) return 0.0;
+    float window = 1.0 - ratio * ratio;
     float falloff = window * window;
     float atten = core > 0.0 ? falloff / (dist2 + core) : 0.0;
     bowl = bowl_core > 0.0 ? falloff / (dist2 + bowl_core) : 0.0;
@@ -255,17 +261,10 @@ void main() {
 #else
     float e = grid.z / grid.w;
     vec2 xz = v_world.xz;
-    vec2 b0, b1, b2, b3;
-    float d0 = fogDepth(xz + vec2(e, 0.0), b0);
-    float d1 = fogDepth(xz - vec2(e, 0.0), b1);
-    float d2 = fogDepth(xz + vec2(0.0, e), b2);
-    float d3 = fogDepth(xz - vec2(0.0, e), b3);
-    vec2 bank = (b0 + b1 + b2 + b3) * 0.25;
-    float layer = (d0 + d1 + d2 + d3) * 0.25;
+    vec2 bank = vec2(v_shape.w, v_carved);
+    float layer = v_shape.x;
     if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
-    float hx = clamp(d0 - d1, -4.0 * e, 4.0 * e);
-    float hz = clamp(d2 - d3, -4.0 * e, 4.0 * e);
-    vec3 n = normalize(vec3(-hx, 2.0 * e, -hz));
+    vec3 n = normalize(vec3(-v_shape.y, 2.0 * e, -v_shape.z));
 #endif
 
     // The scene behind the fog, along the view ray.
@@ -476,22 +475,24 @@ void main() {
                 vec3 to_light = lp - surface;
                 float unused_bowl;
                 float atten = fxAtten(i, to_light, 0.0625, 0.0, unused_bowl);
-                float l_dot = dot(n, to_light) * inversesqrt(max(dot(to_light, to_light), 1e-8));
+                if (atten > 0.0) {
+                    float l_dot = dot(n, to_light) * inversesqrt(max(dot(to_light, to_light), 1e-8));
 #ifdef SHAFTS
-                if (masked && atten > 0.0) {
-                    int slot = int((shaft_params.w >> (2u * uint(i))) & 3u);
-                    uint slice = localShaftSlice(slot, fx_lights[i * 3 + 2].w > 0.0, to_light);
-                    vec4 p = ld(lit_info.y + slice * 6u + 5u);
-                    float dist = length(to_light);
-                    float texel = p.x + p.y * dist;
-                    float cos_theta = clamp(l_dot, 0.0, 1.0);
-                    float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
-                    vec3 receiver = surface + n * (shadow_bias.x * texel * sin_theta)
-                        + to_light * (shadow_bias.y * texel / max(dist, 1e-4));
-                    atten *= shaftShadow(slice, receiver, 1u);
-                }
+                    if (masked) {
+                        int slot = int((shaft_params.w >> (2u * uint(i))) & 3u);
+                        uint slice = localShaftSlice(slot, fx_lights[i * 3 + 2].w > 0.0, to_light);
+                        vec4 p = ld(lit_info.y + slice * 6u + 5u);
+                        float dist = length(to_light);
+                        float texel = p.x + p.y * dist;
+                        float cos_theta = clamp(l_dot, 0.0, 1.0);
+                        float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+                        vec3 receiver = surface + n * (shadow_bias.x * texel * sin_theta)
+                            + to_light * (shadow_bias.y * texel / max(dist, 1e-4));
+                        atten *= shaftShadow(slice, receiver, 1u);
+                    }
 #endif
-                diffuse += colour * atten * (clamp(l_dot, -1.0, 1.0) + 1.0) * 0.25;
+                    diffuse += colour * atten * (clamp(l_dot, -1.0, 1.0) + 1.0) * 0.25;
+                }
             }
 #ifdef SHAFTS
             if (masked) continue;

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 08c7eb840593da1baa076271f77b52dafe05850228abebde8b722d0321d0089d
+// GabKit source SHA-256: c430b0601a7b53d893be12e7b19b4aee175593050755c5044903afed1a7fc54c
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -54,6 +54,8 @@ struct Fog
 struct main0_out
 {
     float3 v_world [[user(locn0)]];
+    float4 v_shape [[user(locn1)]];
+    float v_carved [[user(locn2)]];
     float4 gl_Position [[position]];
 };
 
@@ -203,6 +205,30 @@ vertex main0_out main0(constant Fog& _52 [[buffer(0)]], texture2d<float> t_noise
     float2 xz = _52.grid.xy + (((cell / float2(_52.grid.w)) - float2(0.5)) * _52.grid.z);
     float2 param = xz;
     float3 world = float3(xz.x, (_52.look.y + 0.0199999995529651641845703125) + fogDepth(param, t_noise, t_noiseSmplr, _52, t_disturb, t_disturbSmplr), xz.y);
+    float e = _52.grid.z / _52.grid.w;
+    float2 param_1 = xz + float2(e, 0.0);
+    float2 param_2;
+    float _508 = fogDepth(param_1, param_2, t_noise, t_noiseSmplr, _52, t_disturb, t_disturbSmplr);
+    float2 b0 = param_2;
+    float d0 = _508;
+    float2 param_3 = xz - float2(e, 0.0);
+    float2 param_4;
+    float _518 = fogDepth(param_3, param_4, t_noise, t_noiseSmplr, _52, t_disturb, t_disturbSmplr);
+    float2 b1 = param_4;
+    float d1 = _518;
+    float2 param_5 = xz + float2(0.0, e);
+    float2 param_6;
+    float _528 = fogDepth(param_5, param_6, t_noise, t_noiseSmplr, _52, t_disturb, t_disturbSmplr);
+    float2 b2 = param_6;
+    float d2 = _528;
+    float2 param_7 = xz - float2(0.0, e);
+    float2 param_8;
+    float _538 = fogDepth(param_7, param_8, t_noise, t_noiseSmplr, _52, t_disturb, t_disturbSmplr);
+    float2 b3 = param_8;
+    float d3 = _538;
+    float2 bank = (((b0 + b1) + b2) + b3) * 0.25;
+    out.v_shape = float4((((d0 + d1) + d2) + d3) * 0.25, fast::clamp(d0 - d1, (-4.0) * e, 4.0 * e), fast::clamp(d2 - d3, (-4.0) * e, 4.0 * e), bank.x);
+    out.v_carved = bank.y;
     out.v_world = world;
     out.gl_Position = _52.view_proj * float4(world, 1.0);
     return out;
