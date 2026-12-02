@@ -1218,7 +1218,8 @@ spring look.
 
 **Sound and haptics are ids, not calls.** Every trigger that has a non-zero id raises a `cue` event
 (`Event.cue` = `hover`, `press`, `click`, `held`, `repeat`, `canceled` or `rejected`, with `Event.sound` and
-`Event.haptic`); the host plays them. No audio or haptic dependency enters the UI, a feel is plain data, and a game with no
+`Event.haptic`); the host plays them: ids 1..4 are the host's standard haptic effects and 16..255 are the game's own
+(`host.haptics.define`; docs/host.md "Haptics"), and `engine.ui.playCue(event)` plays an event's haptic id. No audio or haptic dependency enters the UI, a feel is plain data, and a game with no
 audio ignores the events. `rejected` is a press on a disabled button.
 
 **Mouse or touch** is runtime state. Hover (and so the hover reaction and cue) only comes from a mouse. Without

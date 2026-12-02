@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `host.haptics`: `play(id)` (1 tick, 2 click, 3 heavy_click, 4 double_click; game ids 16..255 from `define`), `oneShot(ms,
+  amplitude)`, `setEnabled`, `stats()` and `Config.haptics` (`min_interval_ms` 40, `max_ms` 1000). The frame thread only checks the
+  switch and the rate limit and posts one packed atomic word; a `gk-haptics` worker makes the Android JNI calls (VibratorManager on
+  API 31+, `createPredefined`/`createOneShot`, every exception cleared). Background cancels and drops plays, a replay plays nothing,
+  `engine.ui.playCue(event)` plays a UI cue's haptic id, `gk-ctl get haptics`. **`android.permission.VIBRATE` is opt-in:
+  `Identity.vibrate = true` in the APK options** (de-duplicated against `permissions`); without it haptics log once and do nothing.
+  Desktop and iOS are counted no-ops (GKIT-69).
 - **Behaviour change on mobile: the frame rate is capped at 60 by default.** `host.app.Config.frame_cap_hz` is null by
   default, which now means 60 on Android and iOS (the display rate on desktop, as before). A 120 Hz phone used to draw 120
   frames a second at a 30 Hz tick, because nothing but the swapchain paced the loop. A game that wants the old behaviour sets

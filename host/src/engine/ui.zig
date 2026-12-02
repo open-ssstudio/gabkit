@@ -7,6 +7,7 @@ const gpu = host.gpu;
 const Ctx = @import("app.zig").Ctx;
 const hostOf = @import("app.zig").hostOf;
 const Frame = @import("frame.zig").Frame;
+const controls = @import("gk_ui_controls");
 
 pub const name = "ui";
 pub const transient = true;
@@ -93,6 +94,12 @@ pub const State = struct {
         }
     }
 };
+
+/// Plays the haptic id of a `cue` event from `Controls.poll` (`host.haptics.play`); any other event, and a cue with no
+/// haptic id, does nothing. Call it from the loop that polls the controls.
+pub fn playCue(e: controls.controls.Event) void {
+    if (e.kind == .cue and e.haptic != 0) host.haptics.play(e.haptic);
+}
 
 pub fn start(s: *State, ctx: *Ctx) !void {
     if (hostOf(ctx) != null) s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, .{});
@@ -187,4 +194,13 @@ test "engine ui: an attach that cannot grow the agent's list changes neither lis
     s.slot_counting.backing = std.testing.allocator;
     try s.attachTo(agent, third, .{ .name = "third" });
     try std.testing.expectEqual(third, agent.screens.items[0].screen);
+}
+
+test "engine ui: playCue plays only a cue event that carries a haptic id" {
+    const before = host.haptics.stats().requested;
+    playCue(.{ .kind = .clicked, .node = undefined, .haptic = 2 });
+    playCue(.{ .kind = .cue, .node = undefined, .sound = 5 });
+    try std.testing.expectEqual(before, host.haptics.stats().requested);
+    playCue(.{ .kind = .cue, .node = undefined, .haptic = 2 });
+    try std.testing.expectEqual(before + 1, host.haptics.stats().requested);
 }

@@ -312,6 +312,8 @@ pub fn Ops(comptime Loop: type) type {
             defer h.replaying = false;
             const muted = mute(self);
             defer unmute(&muted);
+            host.haptics.setReplay(true);
+            defer host.haptics.setReplay(false);
             var last_ok = self.core.tick_count;
             if (h.carried) |*c| c.next = firstHashAfter(c.hashes, self.core.tick_count);
             while (h.cursor < h.log.end) {

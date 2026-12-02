@@ -251,6 +251,8 @@ failure exit that names the hook, the plugin and the error.
 `no_battery`, `charging` or `charged`; `samples` counts power samples and `headroom_nan` the headroom readings the platform
 answered NaN to (the last good value is kept). On desktop `thermal` is `unknown` and `headroom` null.
 
+`get haptics` is registered the same way: `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,"dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`. `device` is `unknown` (not asked yet), `ready`, `no_vibrator`, `permission_denied` (the APK lacks `Identity.vibrate`) or `unsupported` (desktop, iOS); the `dropped_*` counters and `failed` count since start (docs/host.md "Haptics").
+
 ### Rewind history actions
 
 An engine game with the rewind history (docs/dev-loop.md "Rewind") registers these actions; `gk-ctl` has short forms.
