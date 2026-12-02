@@ -5,6 +5,26 @@ const std = @import("std");
 
 pub const Vec2 = extern struct { x: f32, y: f32 };
 
+/// The most contacts the host tracks at once; `Finger.id` is a slot below this.
+pub const max_fingers = 10;
+
+pub const FingerPhase = enum(u8) { down, move, up, cancel };
+
+/// What produced a contact: a mouse button, or a finger or pen on a touch surface.
+pub const Device = enum(u8) { mouse, touch };
+
+/// One contact of a multi-finger stream (`host.app.Event.finger`, `Config.fingers`). `id` is a slot, the lowest free one
+/// at `down`, stable until `up` or `cancel`; a freed slot is reused. `pos` is in drawable pixels, like pointer events.
+/// `captured` is true when UI or dev tools claimed the contact at `down`; it stays true for the contact's life.
+pub const Finger = struct {
+    id: u8,
+    phase: FingerPhase,
+    pos: Vec2,
+    pressure: f32 = 1,
+    device: Device,
+    captured: bool,
+};
+
 pub const InputType = enum(u8) {
     none = 0,
     tap = 1,
