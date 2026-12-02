@@ -67,6 +67,11 @@ comptime { engine.exportMobile(@This()); }                        // exports not
   `--gk-*` flags), `engine.quit(ctx)` (ends the run at the next frame boundary), `engine.appOf(ctx)`.
 - Because `tick` takes a `gabkit.world.Ctx`, the same function runs under `gabkit.world.App.headless` in a rules test
   with no host, and gives the same hash from the same seed and tick count.
+- `Config.history` (`?HistoryConfig`: `.seconds`, `.max_bytes`, `.log_bytes`; `null` turns it off) sizes the dev rewind
+  history, which `frame` hooks take part in: they replay with the logged `alpha` and `frame_dt`, so a `frame` that writes the
+  World is fine, but one that reads a global or the clock is not. In history the game's `event` is not called, there is no
+  `rewound` hook, and a held tick failure restarts from the World before the failed tick ([workflow.md](workflow.md),
+  recipe 17).
 
 ### Seed
 

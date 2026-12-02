@@ -15,7 +15,7 @@ dev-only), and these steps:
 |---|---|
 | `zig build dev` | The watcher: rebuilds on save, relaunches the game when its binary or installed files changed, writes `.gk-dev/status.zon` |
 | `zig build dev-build` | One dev build into `dev/bin` under the prefix (the watcher uses `.gk-dev/out`); agents wait on the status file instead |
-| `zig build check` | Compile-only dev build (`-fno-emit-bin`): every error, no binary; the fastest check |
+| `zig build check` | Compile-only dev build (`-fno-emit-bin`): every error, no binary; the fastest check. `GameOptions.check_step` renames it, or is `null` for a game with its own `check` (then `my_check.dependOn(game.check)`) |
 | `zig build release` | The release profile into `zig-out/bin` (the clean LLVM build CI and the reviewer use) |
 | `zig build gk-ctl -- ARGS` | Builds gk-ctl from the GabKit dependency and runs it from the build root; every failure is exit 1 |
 | `zig build gk-ctl-bin` | Installs `zig-out/bin/gk-ctl`; run that binary for scripted loops and exit codes |
@@ -44,6 +44,12 @@ zig build dev                         # background; or: zig build dev -- -- --gk
   restarts the nested build, and `wait` answers that build).
 - A step you add after `addGame` that reads a file the dev build reads must `dependOn(game.marker)`, or `wait` can pair
   your edit with a build that read the file earlier.
+- **The game runs from a per-build copy** (`.gk-dev/out/dev/bin/.gk-run-NAME-BUILD`, a reflink where the filesystem has them),
+  never from the install path, so the next build can replace the install path while the game runs. It sits beside the
+  install path, so `../assets` and files beside the binary still resolve; it is deleted when the game exits. The
+  relaunch watches the whole install tree (`dev/bin` and `dev/assets`), so a rebaked pack relaunches the game.
+- `zig build dev -- --no-run` (or `gk-dev --no-run`) builds, watches and writes `status.zon` but never starts the game:
+  use it when you only want compile checks, or when you start the game yourself.
 - Do not run one-shot `zig build` for the dev profile. `zig build dev -- --clean` restarts from an empty dev cache when
   an incremental build looks wrong. One watcher per build root; a second exits. Stop it by PID when you finish.
 - `.gk-dev/status.zon` holds `.build`, `.ok`, `.errors` (`.file`, `.line`, `.column`, `.message`), `.bin`,
@@ -59,19 +65,37 @@ zig build dev                         # background; or: zig build dev -- -- --gk
   overwrites only what it holds: a new field (or a container `start` sizes) keeps what `start` gave it. Build
   World-derived plugin state, and ids into restored containers, in a plugin's `ready` hook (the game module has none),
   which sees the restored World. `gk-ctl fresh` (or F5 in the game) starts a fresh World. After a crash the next start repeats the same image; a
-  held tick failure restarts from the World before that tick. gk-ctl re-attaches by itself (new discovery file).
-- **Rewind** (engine games, `dev-loop.md` "Rewind"; on under `zig build dev` or `--gk-listen`, `--gk-history SECONDS`
-  elsewhere): the last 30 s of the World can be put back and replayed.
-  - `gk-ctl rewind T` (or `-N` ticks) pauses in history; `gk-ctl step N` replays ticks; `gk-ctl replay-to T|head`
-    replays forward; `gk-ctl resume` (or Play) branches and drops the future. Input steps are refused in history.
+  held tick failure restarts from the World before that tick, rebuilt from the rewind history (with history off the image
+  holds the failed tick's partial effects and the log warns). gk-ctl re-attaches by itself (new discovery file).
+- **Rewind** (engine games, `dev-loop.md` "Rewind", `formats/history.md`; on under `zig build dev` or `--gk-listen`,
+  `--gk-history SECONDS` elsewhere, `Config.history = null` per game off): the last 30 s of the World can be put back and
+  replayed. Recipe 17 in [recipes.md](recipes.md) is the whole bug loop.
+  - `gk-ctl rewind T` (or `-N` ticks; the console's `rewind T`, the toolbar's **Back**) pauses **in history**;
+    `gk-ctl step N` replays ticks from the log; `gk-ctl replay-to T|head` (console `replay [T]`) replays forward, paused;
+    `gk-ctl resume` (or Play, or **Live** to go to the head) leaves history. `get engine` has `history {on, from, head,
+    cursor, in_history}`.
+  - **In history only `draw` runs.** Input steps (`tap`, `key`, `text`, `run FLOW.zon`, ...) reply `wrong_state`. `resume`,
+    a headless tick and a World edit that applied (`gk-ctl world set|spawn|despawn`, the World panel) **branch**: the
+    future after the cursor is dropped and `resume` replies `branched_at`.
+  - **Dev-tools writes do not branch.** A game command that changes the World is undone (the World goes back to the
+    cursor's); a World tunable waits and applies when Play branches. The carried log is never dropped by them. A game that
+    wants a tuned value to take effect in a replayed run must branch first.
+  - **No `rewound` hook.** Plugin and game state derived from the World (an index, UI motions, particles) is not rewound:
+    rebuild it, or expect it stale after a rewind. Audio is muted in replay and stops the voices a replay started.
+  - **A World tunable must be a plain World field** (a struct beside the tables; `pub const tune` on its type): the
+    engine registers those. A tunable a game registers by hand into container storage (a table row, a list) is only caught
+    by the World hash when it applies. Settings outside the World (audio, render) never touch history.
   - The bug loop: rewind to before the bug, fix the code, save (the live restart carries the cursor World and the log),
     then `gk-ctl replay-to head`: the old inputs run on the new code. The reply's `diverged` names the first interval
-    where the run changed (`check_skipped` when a World type changed).
-  - Run `gk-ctl history verify` once per game: a mismatch means the game reads state outside the World (a global, the
-    clock, a platform random), and `paths` name the fields. `gk-ctl history diff T` compares an image with now.
-  - `gk-ctl history save NAME` writes `<out>/world/NAME.gkimg`, a repro another session opens with `game --gk-restore
-    FILE` and replays with `replay-to head`.
-  - Plugin and game state derived from the World is not rewound; rebuild it or expect it stale after a rewind.
+    where the run changed (`by: "hash"`; `check_skipped` says why when a World type changed or a repro came from another
+    build); `--stop-on-diverge` stops there, a logged edit that no longer applies stops it (`stopped`).
+  - Run `gk-ctl history verify` once per game: `deterministic: false` means the game reads state outside the World (a
+    global, the clock, a platform random), and `mismatch.paths` name the fields. `replay-to T --check` does the same
+    against each image it passes. `gk-ctl history diff T` compares an image with now; `gk-ctl history [--hashes]` shows
+    the window.
+  - `gk-ctl history save NAME` writes `<--gk-out dir>/world/NAME.gkimg` (every image and the whole log). Another session
+    opens it with `game --gk-restore FILE --gk-listen` (paused at the oldest image; the dev binary from `zig build
+    dev-build`) and runs `replay-to head`, on that build or a fixed one.
 
 Without `addGame` (Android, older games), build with the game's own steps and read the summary. Use the settings in
 `build.zig`; never add `-Doptimize` or feature flags per command. Run heavy builds through the machine's build gate if
@@ -125,10 +149,11 @@ zig-out/bin/gk-ctl tap Shop/Buy               # also: long-press, drag, hover, w
 zig-out/bin/gk-ctl world get battle.wave      # also: set, find, count, list, spawn, despawn, snapshot save|load, hash
 zig-out/bin/gk-ctl expect text Shop/Gold 120  # assert
 zig-out/bin/gk-ctl expect query rune_ready fire  # a World query (engine.worldQuery), with its argument when it takes one
-zig-out/bin/gk-ctl shot artifacts/shop.png    # capture the presented frame
+zig-out/bin/gk-ctl shot artifacts/shop.png    # capture the presented frame (any size up to 64 MiB of PNG)
 zig-out/bin/gk-ctl query gems                 # a registerQuery value
 zig-out/bin/gk-ctl get engine                 # engine App: ticks, seed and seed_source, paused, the held failure
 zig-out/bin/gk-ctl pause                      # then: step 10, speed 4, resume
+zig-out/bin/gk-ctl rewind -120                # back 120 ticks, paused in history; replay-to head, history verify (above)
 zig-out/bin/gk-ctl logs 50                    # the game's recent log lines
 zig-out/bin/gk-ctl run flows/shop.zon         # a whole script against the live game
 zig-out/bin/gk-ctl quit
@@ -151,7 +176,7 @@ Built when the host option `agent-control` is on (the dev profile; Debug by defa
 `engine.devtools` plugin owns the `Dev`; with host callbacks the game owns one (recipes in [recipes.md](recipes.md)).
 
 The dev UI is a thin shell (menu bar, toolbar, status bar) and four floating windows: **Tunables**, **Profiler**,
-**World** (a placeholder for now) and **Console**. It draws over the game, which stays fullscreen.
+**World** (browse and edit the engine game's World by path: fields, tables and lists, one node at a time) and **Console**. It draws over the game, which stays fullscreen.
 
 | Key | Does |
 |---|---|
@@ -163,14 +188,15 @@ The dev UI is a thin shell (menu bar, toolbar, status bar) and four floating win
 
 - Windows drag by the title bar, resize from any edge, fold and close; View reopens them. The layout persists in
   `devtools-windows.json` beside the overrides file.
-- The toolbar has pause, step, speed, the quality tier (`dev.onQuality(context, callback)`), capture, save and the
-  build slot. The status bar shows fps, frame time, Work, Wait, `GPU~` and allocations.
+- The toolbar has pause, step, speed, **Back** (one tick; Shift: one image) and **Live** when the rewind history is on,
+  the quality tier (`dev.onQuality(context, callback)`), capture, save and the build slot. The status bar shows fps,
+  frame time, Work, Wait, `GPU~` and allocations, and `hist 30 s | 3410 / 3600 | IN HISTORY` while rewound.
 - The **Console** log is a ring of 256 entries with categories `tune`, `cmd`, `agent`, `game`, `engine`, `build`. Write
   to it with `dev.log(text)` or `dev.logAs(.warn, .engine, text)`; route `std.log` there with
   `pub const std_options: std.Options = .{ .logFn = host.agent.logFn };`. Shader reload errors land there too.
 - Console commands: `set fog.density 0.6`, `get fog.density`, `reset fog`, `reset *`, `save`, `help`, and game
   commands registered with `dev.command(name, handler, context, .{ .doc, .args })` (the handler's first parameter is
-  the context pointer: `docs/migrations/0.1.0.md` section 1).
+  the context pointer: `docs/migrations/0.1.0.md` section 1), and with the rewind history `rewind T` and `replay [T]`.
 - A tunable is a field of a plain struct with `pub const tune = .{ .field = .{ .min, .max, .step, .unit, .doc } }`
   (`.color`, `.skip` also), registered with `host.tune.register(&dev, "group", &settings)` before the dev tools attach.
   In an engine game a World field whose type declares `pub const tune` joins the Tunables window with no registration
@@ -178,7 +204,9 @@ The dev UI is a thin shell (menu bar, toolbar, status bar) and four floating win
   a compile error).
   The game reads its own fields; the host applies edits at the frame boundary before ticks.
 - From an agent: `gk-ctl set combat.damage_scale 1.5`, `gk-ctl get tune`, `gk-ctl call tune.save`, `gk-ctl call give_xp
-  500`. A script uses `.{ .call = .{ .name = "tune.set", .args = "fog.density 0.6" } }`.
+  500`. A script uses `.{ .call = .{ .name = "tune.set", .args = "fog.density 0.6" } }`; it needs no `--tune-file` (the
+  edit stays in memory and applies at the next frame boundary), and a script that calls `tune.*` where the dev tools are
+  not attached fails with a message that says so.
 - A tuned rules value changes the run: mark it non-replayable in `dev.onTouch(context, callback)` when replays matter.
 - Under `engine.headless` the devtools plugin is inert: `register` works and tunables can be read, nothing attaches,
   so the game needs no headless guard.

@@ -30,8 +30,9 @@ real games are in [pitfalls.md](pitfalls.md).
 | 19 | **A passing build or test is not a visual check**: render and read the PNG | Most visual regressions compile | `architecture.md` §10 ("Every visual feature has a shot command") |
 | 20 | **Show a CPU change in instruction counts**, per item, median of several runs; time wall-clock only on a quiet machine under the project's bench lock | Wall time moves with load and other builds; user-space instructions do not (GKIT-D94). A claim without a counter or a stated load is a guess | [performance.md](performance.md) "Compare two builds"; `docs/world.md` "Performance"; `host/src/hw_counters.zig` |
 | 21 | **World-derived state and ids into restored containers are built in a plugin's `ready` hook**, never in `start` | A live restart runs `start` first and then restores the image over the World, so a table id or slice taken in `start` can name another row afterwards | `engine.md` "Live restart"; `dev-loop.md` "Live restart with state"; `world.md` `RestoreOptions.lacking` |
+| 22 | **Every slot of the World is defined**: a default on every field, `@splat(.{})` on a fixed array, never `undefined` | The codec reads and hashes all N slots of a `[N]T`; an undefined bool, enum or union is not a legal value and panics in Debug and ReleaseSafe (`invalid tag 0xaa ...`), and in release the hash silently depends on garbage | `world.md` "A World"; `docs/world.md` "A World" (`codec.invalidValue`) |
 
-Where each rule bites: rules 1 to 5, 8 and 10 shape the rules modules; 6 and 7 every per-frame path; 12 to 16 the build and
+Where each rule bites: rules 1 to 5, 8, 10 and 22 shape the rules modules; 6 and 7 every per-frame path; 12 to 16 the build and
 the GabKit dependency; 17 and 18 data; 11, 19 and 20 how you prove a change. When a rule has to bend, write the reason
 next to the code that bends it.
 
@@ -62,6 +63,9 @@ technical doc.
 - Derive independent streams by name (`ctx.rng(.loot)`, `ctx.rng(.combat)`) or with `rng.fork()`. A loaded save or
   replay keeps its stored RNG state.
 - No unordered hash map iteration in rules: `std.ArrayHashMap` (insertion-ordered) or sorted keys.
+- Rewind and replay (recipe 17) hold a game to the same rule: everything that decides the next tick is in the World or comes
+  from `ctx`. A global, the wall clock or a platform random makes `gk-ctl history verify` fail. State derived from the
+  World (an index, UI motions) is not rewound (there is no `rewound` hook) and a World tunable must be a plain World field.
 - Floats stay strict: never `@setFloatMode(.optimized)` in sim code. Use `gabkit.dmath` for sin, cos and pow in
   anything a replay or the server checks.
 - Cosmetic randomness on the client (debris, sparks) may use its own `gabkit.Rng` seeded from the tick and an entity

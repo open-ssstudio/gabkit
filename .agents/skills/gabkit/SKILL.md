@@ -1,6 +1,6 @@
 ---
 name: gabkit
-description: Use before writing or changing game code that runs on GabKit - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites, particles, 3D and post effects, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
+description: Use before writing or changing game code that runs on GabKit - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), rewind and replay of a bug, screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites, particles, 3D and post effects, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
 ---
 
 # Using GabKit from a game
@@ -29,12 +29,12 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 | Add GabKit to a game, a new game, `host.addGame` profiles, build options, Android, other-language hosts | [reference/setup.md](reference/setup.md) |
 | Which module does what; host and UI packages | [reference/modules.md](reference/modules.md) |
 | Game loop: the engine App, plugins, `Ctx`, `Frame`, tick and frame time; host callbacks | [reference/game-loop.md](reference/game-loop.md) |
-| Game state in World tables, snapshots, restore budgets, replay hash | [reference/world.md](reference/world.md) |
+| Game state in World tables, snapshots, World saves, restore budgets, replay hash, what rewind needs | [reference/world.md](reference/world.md) |
 | **Code conventions**: the rules for game code on GabKit, each with its reason and source | [reference/conventions.md](reference/conventions.md) |
 | Common pitfalls: mistakes games on GabKit have made, and the right way | [reference/pitfalls.md](reference/pitfalls.md) |
 | Profiler zones, Work and Wait, hardware counters, budgets, captures, the combat bench | [reference/performance.md](reference/performance.md) |
-| Agent loop: `zig build dev`, `gk-dev wait`, live restart, gk-ctl, scripts, capture, dev UI windows, tunables, console, shots, live reload | [reference/workflow.md](reference/workflow.md) |
-| Copy-ready code (16 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs, run resume | [reference/recipes.md](reference/recipes.md) |
+| Agent loop: `zig build dev`, `gk-dev wait`, live restart, rewind and replay, gk-ctl, scripts, capture, dev UI windows, tunables, console, shots, live reload | [reference/workflow.md](reference/workflow.md) |
+| Copy-ready code (17 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs, run resume, rewind and replay | [reference/recipes.md](reference/recipes.md) |
 | GabKit UI: `.ui.zon`, bake, screens, text, controls, rect lists, windows, motion, tooltips | [reference/ui.md](reference/ui.md) |
 | Drawing: sprites, particles, Effekseer, materials, post effects and their hooks, lighting, 3D | [reference/rendering.md](reference/rendering.md) |
 | Localization, purchases, accounts, saves, audio | [reference/services.md](reference/services.md) |
@@ -61,8 +61,9 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
    parameter. Never `page_allocator` or `process.gpa` in game logic.
    Fixed caps are sized so they are never reached; growth on a rare event (load, open a screen) and KB to MB reserved up
    front are fine ([conventions.md](reference/conventions.md) "Allocation details").
-5. **State is plain data.** World types hold no pointers, slices or allocators, and every field has a default. Refer
-   to rows and config by id.
+5. **State is plain data.** World types hold no pointers, slices or allocators, and every field has a default, every
+   slot of a fixed array included (never `undefined`: the codec writes and hashes all of it). Refer to rows and config
+   by id.
 6. **Errors** are error unions and optionals. Assertions check internal invariants only.
 7. **Engine changes go in GabKit.** Never copy a GabKit feature into the game; change GabKit and consume it.
 8. **Build settings live in `build.zig`** (`host.addGame` gives the dev and release profiles). Never vary
@@ -83,8 +84,9 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
 | A flow | `game --gk-script flow.zon --gk-headless --gk-out DIR` | exit 0; exit 2 names the failed step |
 | A running dev build | `zig build dev -- -- --gk-listen`, then `zig-out/bin/gk-ctl wait-ready`, `tree`, `tap PATH`, `shot FILE` (install it with `zig build gk-ctl-bin`) | exit 0; 2 a failed step or expect, 3 no game |
 | The look | read the PNG; `zig build check-shots` when the game has a gate | no `FAIL` line, exit 0 |
-| Frame cost | `gk-ctl profile capture 120 --out f.gkprof` (written to `<--gk-out dir>/f.gkprof`, default `artifacts/`), then `zig build gk-prof -- summary artifacts/f.gkprof` ([performance.md](reference/performance.md)) | zones within budget, no allocations |
-| A CPU change, before and after | The same script or bench on both builds with the profiler on; compare `instructions` per item with `gk-prof diff` ([performance.md](reference/performance.md)) | fewer instructions per item; wall time only under a bench lock |
+| Frame cost | `gk-ctl profile capture 120 --out f.gkprof` (written to `<--gk-out dir>/f.gkprof`, default `artifacts/`), then `zig build gk-prof -- summary artifacts/f.gkprof` ([performance.md](reference/performance.md)) | zones within budget, no allocations (`allocs:TAG` names which tag) |
+| A CPU change, before and after | The same script or bench on both builds with the profiler on; compare `instructions` per item with `gk-prof diff` (`delta_p50`) ([performance.md](reference/performance.md)) | fewer instructions per item; wall time only under a bench lock |
+| A bug, replayed on fixed code | `gk-ctl history verify` once, `gk-ctl rewind -300`, edit, save, `gk-ctl replay-to head` (recipe 17) | `deterministic: true`; `diverged` names the first interval that changed |
 | A deterministic capture | `game --gk-script flow.zon --gk-headless --gk-capture DIR`, or `media_start` / `media_stop` steps | same seed, same PNG frames and `audio.wav` bytes |
 
 `zig build gk-ctl -- ARGS` is the convenience form; it maps every failure to exit 1. Device behaviour, GPU drivers and
