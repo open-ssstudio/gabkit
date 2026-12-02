@@ -128,6 +128,82 @@ pub fn copy(gpa: std.mem.Allocator, dst: anytype, src: anytype) std.mem.Allocato
     try copyOf(World, false, gpa, dst, src);
 }
 
+/// `copy`, all or nothing: on `OutOfMemory` `dst` is exactly as it was. Same contract otherwise (two Worlds of the same
+/// type, `dst` keeps its address). When no runtime capacity differs and every optional and union holding runtime
+/// containers has the same presence or tag, `copy` would reuse `dst`'s storage: this is then exactly `copy`, allocates
+/// nothing and cannot fail. Otherwise every allocation comes first, into a scratch World made like `src`; `dst`'s
+/// storage is released and the scratch swapped in only after they all succeeded. The peak is then `dst` plus one `src`.
+/// This is the live World's rewind: a ring image copied back in place (D1).
+pub fn copyWhole(gpa: std.mem.Allocator, dst: anytype, src: anytype) std.mem.Allocator.Error!void {
+    const World = @typeInfo(@TypeOf(dst)).pointer.child;
+    if (comptime !hasRuntime(World)) return copyOf(World, false, gpa, dst, src) catch unreachable;
+    if (!needsAlloc(World, dst, src)) return copyOf(World, false, gpa, dst, src) catch unreachable; // reuses `dst`'s storage
+
+    const scratch = try gpa.create(World);
+    defer gpa.destroy(scratch);
+    scratch.* = .{};
+    copyOf(World, false, gpa, scratch, src) catch |err| {
+        releaseRuntime(gpa, scratch);
+        return err;
+    };
+    releaseRuntime(gpa, dst);
+    // A byte copy, not `dst.* = scratch.*`: a Debug build copies an aggregate through a World-sized stack temporary.
+    // `dst` now owns the scratch World's storage, so the scratch is destroyed without releasing it.
+    @memcpy(std.mem.asBytes(dst), std.mem.asBytes(scratch));
+}
+
+/// True when `T` holds a runtime-capacity container anywhere inside.
+fn hasRuntime(comptime T: type) bool {
+    @setEvalBranchQuota(1_000_000);
+    return comptime switch (@typeInfo(T)) {
+        .array => |a| hasRuntime(a.child),
+        .optional => |o| hasRuntime(o.child),
+        .@"struct" => |s| blk: {
+            if (registry.isContainer(T)) break :blk T.runtime_capacity;
+            for (s.field_types, s.field_attrs) |FT, attr| if (!attr.@"comptime" and hasRuntime(FT)) break :blk true;
+            break :blk false;
+        },
+        .@"union" => |u| blk: {
+            for (u.field_types) |FT| if (hasRuntime(FT)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Whether `copyOf(T, false, ..)` of `src` over `dst` may allocate: it pairs exactly as `copyOf` does. A runtime
+/// container whose capacity differs reallocates; an optional or union whose presence or tag differs is released and
+/// copied fresh.
+fn needsAlloc(comptime T: type, dst: *const T, src: *const T) bool {
+    if (comptime !hasRuntime(T)) return false;
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| {
+            if (comptime registry.isContainer(T)) return dst.capacity() != src.capacity();
+            inline for (s.field_names, s.field_types, s.field_attrs) |name, FT, attr| {
+                if (comptime attr.@"comptime") continue;
+                if (needsAlloc(FT, &@field(dst.*, name), &@field(src.*, name))) return true;
+            }
+            return false;
+        },
+        .array => |a| {
+            for (dst, src) |*d, *sv| if (needsAlloc(a.child, d, sv)) return true;
+            return false;
+        },
+        .optional => |o| {
+            if ((dst.* == null) != (src.* == null)) return true;
+            if (dst.*) |*d| return needsAlloc(o.child, d, &src.*.?);
+            return false;
+        },
+        .@"union" => {
+            if (std.meta.activeTag(dst.*) != std.meta.activeTag(src.*)) return true;
+            switch (dst.*) {
+                inline else => |*d, tag| return needsAlloc(@TypeOf(d.*), d, &@field(src.*, @tagName(tag))),
+            }
+        },
+        else => return false,
+    }
+}
+
 const Forget = struct {
     fn container(_: *Forget, comptime _: []const u8, c: anytype) void {
         if (comptime @TypeOf(c.*).runtime_capacity) c.* = .{};
