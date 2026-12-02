@@ -49,7 +49,7 @@ pub fn resolveFrameCap(requested: ?u16) u16 {
 pub const headroom_gate_ms = 1100;
 
 /// Everything one published sample carries, in one atomic word.
-pub const Packed = packed struct(u64) {
+const Packed = packed struct(u64) {
     thermal: i8 = -1,
     battery: u8 = 0,
     /// -1 unknown.
@@ -81,7 +81,7 @@ pub const Packed = packed struct(u64) {
 };
 
 /// The sampler's own memory: which headroom reading is the last good one and when the platform was last asked.
-pub const Fold = struct {
+const Fold = struct {
     headroom: ?f32 = null,
     asked_ms: ?u64 = null,
     nan: u32 = 0,
@@ -92,7 +92,7 @@ pub const Fold = struct {
     }
 };
 
-pub const Reading = struct {
+const Reading = struct {
     thermal: Thermal,
     battery: Battery,
     battery_pct: ?u8,
@@ -101,7 +101,7 @@ pub const Reading = struct {
 };
 
 /// Folds one reading into the sampler memory. A NaN or infinite headroom keeps the last good value and is counted.
-pub fn fold(f: *Fold, now_ms: u64, r: Reading) Packed {
+fn fold(f: *Fold, now_ms: u64, r: Reading) Packed {
     if (r.headroom_raw) |raw| {
         f.asked_ms = now_ms;
         if (std.math.isFinite(raw)) f.headroom = raw else f.nan +|= 1;
@@ -131,7 +131,9 @@ pub fn status() Status {
     var s = (Packed{}).status();
     if (count == 0) return s;
     s = @as(Packed, @bitCast(published.load(.acquire))).status();
-    s.age_ms = @as(u32, @truncate(nowMs())) -% sampled_at.load(.acquire);
+    // Loaded before the clock, so a sample published in between cannot make the age negative (a wrap to ~4.3e9).
+    const at = sampled_at.load(.acquire);
+    s.age_ms = @as(u32, @truncate(nowMs())) -% at;
     return s;
 }
 
@@ -146,7 +148,7 @@ fn batteryOf(state: sdl.SDL_PowerState) Battery {
 }
 
 /// One sample, published. The sampler thread calls it; a test may call it with its own `Fold`.
-pub fn sampleNow(f: *Fold, config: Config) void {
+fn sampleNow(f: *Fold, config: Config) void {
     const now = nowMs();
     var pct: c_int = -1;
     const state = sdl.SDL_GetPowerInfo(null, &pct);
@@ -173,11 +175,12 @@ fn run() void {
     }
 }
 
-/// Starts the sampler thread. Call once after SDL is initialised; a second call is ignored. `error.ThreadQuotaExceeded`
-/// and friends leave the status `.unknown`: power is advisory, so the host logs it and goes on.
+/// Starts the sampler thread. Call once after SDL is initialised; a second call is ignored. A zero interval is
+/// `error.InvalidInterval`; a thread that cannot start leaves the status `.unknown`: power is advisory, so the host
+/// logs it and goes on.
 pub fn start(cfg: Config) !void {
     if (!cfg.enabled or thread != null) return;
-    std.debug.assert(cfg.interval_ms != 0);
+    if (cfg.interval_ms == 0) return error.InvalidInterval;
     active = cfg;
     stopping.store(false, .release);
     stop_signal = sdl.SDL_CreateSemaphore(0) orelse return error.SemaphoreInit;
@@ -186,10 +189,14 @@ pub fn start(cfg: Config) !void {
         stop_signal = null;
     }
     thread = try std.Thread.spawn(.{}, run, .{});
+    thread.?.setName(std.Io.Threaded.global_single_threaded.io(), "gk-power") catch {};
 }
 
-/// Stops and joins the sampler; safe to call without `start`.
+/// Stops and joins the sampler and forgets the frame cap and window: a relaunch in the same process starts from the
+/// defaults, after SDL has dropped its hints. Safe to call without `start`.
 pub fn stop() void {
+    cap_hz = 0;
+    cap_window = null;
     const t = thread orelse return;
     stopping.store(true, .release);
     sdl.SDL_SignalSemaphore(stop_signal);
@@ -197,6 +204,7 @@ pub fn stop() void {
     thread = null;
     sdl.SDL_DestroySemaphore(stop_signal);
     stop_signal = null;
+    android.release();
 }
 
 /// Writes `status()` for `gk-ctl get power`.
@@ -225,7 +233,7 @@ var cap_window: ?*sdl.SDL_Window = null;
 var set_frame_rate: ?*const fn (?*anyopaque, f32, i8) callconv(.c) i32 = null;
 var frame_rate_resolved = false;
 
-/// The window whose surface gets the display-rate request (Android).
+/// The window whose display rate is asked for the cap (Android) and whose refresh rate decides the pacing hint.
 pub fn setWindow(window: *sdl.SDL_Window) void {
     cap_window = window;
 }
@@ -235,21 +243,45 @@ pub fn frameCap() u16 {
     return cap_hz;
 }
 
-/// Caps the frame rate to `hz`, 0 for the display rate. Main thread; applies at once. On Android the display itself
-/// is asked for `hz` as well (API 30, `ANativeWindow_setFrameRate`), so a 120 Hz panel drops to 60 Hz instead of
-/// delay-pacing against its vsync; without that API only the pacing hint is set. A no-op on iOS until its host loop
-/// honours the hint.
-pub fn setFrameCap(hz: u16) void {
-    cap_hz = hz;
-    var buf: [8]u8 = undefined;
-    const text = std.fmt.bufPrintSentinel(&buf, "{d}", .{hz}, 0) catch unreachable;
-    _ = sdl.SDL_SetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE, if (hz == 0) null else text.ptr);
-    applyDisplayRate();
+/// A refresh rate within this of the cap counts as at the cap (59.94 Hz panels, rounding).
+const refresh_tolerance_hz: f32 = 1;
+
+/// The `SDL_HINT_MAIN_CALLBACK_RATE` value for a cap on a display refreshing at `refresh_hz`, null to clear it. SDL's
+/// generic loop paces with 1 ms delay slices on top of vsync, which costs CPU and can drift against the panel, so
+/// the hint is only worth it where the display runs faster than the cap and cannot be asked to slow down itself.
+/// An unknown refresh rate (0) keeps the hint: the cap is honoured at any cost.
+pub fn callbackRateHint(refresh_hz: f32, cap: u16) ?u16 {
+    if (cap == 0) return null;
+    if (!(refresh_hz > 0) or !std.math.isFinite(refresh_hz)) return cap;
+    return if (refresh_hz > @as(f32, @floatFromInt(cap)) + refresh_tolerance_hz) cap else null;
 }
 
-/// Re-requests the display rate: a new surface (resume) forgets it.
+fn windowRefreshHz() f32 {
+    const window = cap_window orelse return 0;
+    const mode = sdl.SDL_GetCurrentDisplayMode(sdl.SDL_GetDisplayForWindow(window)) orelse return 0;
+    return mode.*.refresh_rate;
+}
+
+/// Caps the frame rate to `hz`, 0 for the display rate. Main thread; applies at once. On Android the display itself
+/// is asked for `hz` (API 30, `ANativeWindow_setFrameRate`), so a 120 Hz panel runs at 60 Hz. The pacing hint
+/// (`SDL_HINT_MAIN_CALLBACK_RATE`) is set only while the display still refreshes faster than `hz` (`callbackRateHint`),
+/// and re-evaluated by `reapplyFrameCap`. A no-op on iOS until its host loop honours the hint.
+pub fn setFrameCap(hz: u16) void {
+    cap_hz = hz;
+    reapplyFrameCap();
+}
+
+/// Re-requests the display rate and re-decides the hint: a new surface (resume) forgets the first, and a display mode
+/// change (`SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED`) moves the second.
 pub fn reapplyFrameCap() void {
     applyDisplayRate();
+    var buf: [8]u8 = undefined;
+    const hint = callbackRateHint(windowRefreshHz(), cap_hz) orelse {
+        _ = sdl.SDL_SetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE, null);
+        return;
+    };
+    const text = std.fmt.bufPrintSentinel(&buf, "{d}", .{hint}, 0) catch unreachable;
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE, text.ptr);
 }
 
 fn applyDisplayRate() void {
@@ -429,4 +461,26 @@ test "power default frame cap is 60 on mobile and the display rate on desktop" {
     try std.testing.expectEqual(defaultFrameCap(is_mobile), resolveFrameCap(null));
     try std.testing.expectEqual(@as(u16, 45), resolveFrameCap(45));
     try std.testing.expectEqual(@as(u16, 0), resolveFrameCap(0));
+}
+
+test "power callback rate hint only where the display is faster than the cap" {
+    try std.testing.expectEqual(@as(?u16, null), callbackRateHint(120, 0));
+    try std.testing.expectEqual(@as(?u16, null), callbackRateHint(60, 60));
+    try std.testing.expectEqual(@as(?u16, null), callbackRateHint(59.94, 60));
+    try std.testing.expectEqual(@as(?u16, null), callbackRateHint(60.5, 60));
+    try std.testing.expectEqual(@as(?u16, null), callbackRateHint(30, 60));
+    try std.testing.expectEqual(@as(?u16, 60), callbackRateHint(120, 60));
+    try std.testing.expectEqual(@as(?u16, 60), callbackRateHint(90, 60));
+    try std.testing.expectEqual(@as(?u16, 30), callbackRateHint(60, 30));
+    // Unknown refresh rate: keep the hint.
+    try std.testing.expectEqual(@as(?u16, 60), callbackRateHint(0, 60));
+    try std.testing.expectEqual(@as(?u16, 60), callbackRateHint(std.math.nan(f32), 60));
+    try std.testing.expectEqual(@as(?u16, null), callbackRateHint(0, 0));
+}
+
+test "power stop forgets the cap and the window" {
+    cap_hz = 45;
+    stop();
+    try std.testing.expectEqual(@as(u16, 0), frameCap());
+    try std.testing.expect(cap_window == null);
 }

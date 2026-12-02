@@ -6,7 +6,8 @@
   default, which now means 60 on Android and iOS (the display rate on desktop, as before). A 120 Hz phone used to draw 120
   frames a second at a 30 Hz tick, because nothing but the swapchain paced the loop. A game that wants the old behaviour sets
   `.frame_cap_hz = 0`; any other value is used as given, and `host.power.setFrameCap(hz)` changes it at run time. On Android the
-  display is asked for the rate as well (`ANativeWindow_setFrameRate`, API 30). On iOS the cap is a no-op until the iOS host
+  display is asked for the rate as well (`ANativeWindow_setFrameRate`, API 30), and SDL's callback-rate pacing hint is set
+  only while the display refreshes faster than the cap, so a 60 Hz phone is paced by vsync alone. On iOS the cap is a no-op until the iOS host
   work. A game that set `SDL_HINT_MAIN_CALLBACK_RATE` itself should use `frame_cap_hz` or `setFrameCap` instead (GKIT-70).
 - `host.power`: battery, thermal status and thermal headroom from a `gk-power` sampler thread (no binder call on the frame
   thread), read with `host.power.status()` in `frame` or `draw` (never in `tick`: it is device state, not game state);

@@ -4177,7 +4177,7 @@ Needs a Firebase project and a device; nothing here is checked by the repository
 ### Device power and thermal
 
 `host.power` reports battery and thermal state and owns the frame cap. A `gk-power` thread samples once a second
-(`Config.power`: `enabled` true, `interval_ms` 1000, `headroom_forecast_s` 0), because the Android calls are binder IPC
+(`Config.power`: `enabled` true, `interval_ms` 1000, which must not be 0 (`error.InvalidAppConfig`), `headroom_forecast_s` 0), because the Android calls are binder IPC
 and never run on the frame thread. The thread publishes one packed atomic word; `host.power.status()` is one load, safe
 from any thread, and allocates nothing:
 
@@ -4199,13 +4199,16 @@ to scale visual quality, particle counts or the frame cap, all of which are outs
 
 **Frame cap.** `Config.frame_cap_hz: ?u16`: null resolves to 60 on Android and iOS and 0 (the display rate) on desktop; any
 value is used as given and 0 on mobile opts out. `host.power.setFrameCap(hz)` changes it at run time (main thread, applied at
-once; `host.power.frameCap()` reads it). It sets `SDL_HINT_MAIN_CALLBACK_RATE`, which paces SDL's callback loop. On Android it also
-asks the display for that rate with `ANativeWindow_setFrameRate` (API 30, looked up at run time), so a 120 Hz panel runs at
-60 Hz instead of delay-pacing against its vsync; on an older device only the hint applies. The request is repeated after the
-surface is recreated (resume). iOS: SDL's generic callback loop is not used there, so the cap is a no-op until the iOS host
-work (docs/host.md "iOS"). This is a behaviour change for a mobile game that relied on the uncapped swapchain: set
-`.frame_cap_hz = 0` to keep it. A game that already set `SDL_HINT_MAIN_CALLBACK_RATE` itself should move to `setFrameCap`,
-or set `frame_cap_hz = 0` and keep its own hint.
+once; `host.power.frameCap()` reads it). On Android the display itself is asked for the rate with `ANativeWindow_setFrameRate`
+(API 30, looked up at run time), so a 120 Hz panel runs at 60 Hz and vsync paces the frames. SDL's callback-rate hint
+(`SDL_HINT_MAIN_CALLBACK_RATE`) is the fallback pacing, set only while the window's display refreshes faster than the cap (more than
+1 Hz above it; `callbackRateHint`) and cleared otherwise: on a 60 Hz panel the cap is vsync alone, because the hint makes SDL pace
+with 1 ms delay slices on top of vsync, which costs CPU and can drift against the panel. An unknown refresh rate keeps the hint. The
+decision is made again on resume (a new surface forgets the display request) and on `SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED`.
+Desktop with an explicit cap follows the same rule. iOS: SDL's generic callback loop is not used there, so the cap is a no-op
+until the iOS host work (docs/host.md "iOS"). This is a behaviour change for a mobile game that relied on the uncapped
+swapchain: set `.frame_cap_hz = 0` to keep it. A game that already set `SDL_HINT_MAIN_CALLBACK_RATE` itself should move to
+`setFrameCap`, or set `frame_cap_hz = 0` and keep its own hint. `host.power.stop()` (at shutdown) forgets the cap and the window.
 
 **`engine.thermal`** is an opt-in plugin, not in `engine.defaults`: `try app.add(engine.thermal)`. In its `frame` hook it caps
 to 30 fps at `.severe` or worse and puts the game's cap back at `.light` or better; `.moderate` holds whichever state it

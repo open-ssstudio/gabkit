@@ -606,7 +606,8 @@ pub fn Callbacks(comptime Game: type) type {
             if (host.firebase.enabled) host.firebase.start(config.app_version);
             try pre_init_result;
             if (parsed.flags.headless) agent.applyHeadless();
-            if (config.hz == 0 or (config.fixed_step orelse 1) == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)
+            if (config.hz == 0 or (config.fixed_step orelse 1) == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0 or
+                (config.power.enabled and config.power.interval_ms == 0))
                 return error.InvalidAppConfig;
             if (builtin.abi.isAndroid()) {
                 _ = sdl.SDL_SetHint(sdl.SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
@@ -1040,6 +1041,8 @@ pub fn Callbacks(comptime Game: type) type {
                 _ = try synchronizeLifecycle(state);
                 return;
             }
+            // The pacing hint depends on the panel's refresh rate (docs/host.md "Device power and thermal").
+            if (e.type == sdl.SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) host.power.reapplyFrameCap();
             switch (e.type) {
                 sdl.SDL_EVENT_QUIT => state.ctx.stop = true,
                 sdl.SDL_EVENT_WINDOW_MINIMIZED,
