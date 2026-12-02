@@ -227,7 +227,55 @@ fn useRaw(comptime T: type) bool {
     return !@inComptime() and comptime rawSize(T) != null;
 }
 
+/// The raw value of a bool, exhaustive enum or tagged union that is not a legal value of `T` (a bool byte other than 0
+/// or 1, an enum value or union tag no field declares), or null when it is legal. Other types are always legal. A fixed
+/// array past its game-side length holds such garbage when its slots were left `undefined` (0xaa in Debug).
+pub fn invalidValue(comptime T: type, v: *const T) ?u64 {
+    switch (@typeInfo(T)) {
+        .bool => {
+            const b = std.mem.asBytes(v)[0];
+            return if (b > 1) b else null;
+        },
+        .@"enum" => |e| {
+            if (e.mode == .nonexhaustive) return null;
+            const raw: e.tag_type = @backingInt(v.*);
+            return if (std.enums.fromInt(T, raw) == null) rawBits(raw) else null;
+        },
+        .@"union" => |u| {
+            const Tag = u.tag_type orelse return null;
+            return invalidValue(Tag, &@as(Tag, v.*));
+        },
+        else => return null,
+    }
+}
+
+fn rawBits(raw: anytype) u64 {
+    const U = @Int(.unsigned, @typeInfo(@TypeOf(raw)).int.bits);
+    return @as(U, @bitCast(raw));
+}
+
+/// Safety builds panic on a value `invalidValue` rejects; the check is compiled out otherwise.
+pub inline fn assertValid(comptime T: type, v: *const T) void {
+    if (comptime !std.debug.runtime_safety) return;
+    if (comptime !(@typeInfo(T) == .bool or @typeInfo(T) == .@"enum" or @typeInfo(T) == .@"union")) return;
+    if (invalidValue(T, v)) |raw| invalidPanic(T, raw);
+}
+
+fn invalidPanic(comptime T: type, raw: u64) noreturn {
+    @branchHint(.cold);
+    const what = switch (@typeInfo(T)) {
+        .bool => "byte 0x{x} in a bool",
+        .@"union" => "tag 0x{x} in union " ++ @typeName(T),
+        else => "value 0x{x} in enum " ++ @typeName(T),
+    };
+    std.debug.panic(
+        "gk_world: invalid " ++ what ++ "; undefined memory in the World? A fixed array is written in full, so initialise every slot (or use ListOf/TableOf)",
+        .{raw},
+    );
+}
+
 pub fn write(s: *Sink, comptime T: type, v: *const T) void {
+    assertValid(T, v);
     switch (@typeInfo(T)) {
         .void => {},
         .bool => s.byte(@intFromBool(v.*)),
