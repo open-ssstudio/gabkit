@@ -2,6 +2,7 @@
 //! allocation bounds.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const json = std.json;
 const gk = @import("root.zig");
@@ -614,13 +615,27 @@ test "save: NaN keeps its sign across a load, so a runtime 0/0 resumes with the 
         a: f32 = 0,
         b: f64 = 0,
         c: f32 = 0,
+        d: f32 = 0,
+        e: f64 = 0,
     };
     var zero: f32 = 0;
     std.mem.doNotOptimizeAway(&zero);
     var zero64: f64 = 0;
     std.mem.doNotOptimizeAway(&zero64);
-    var w: W = .{ .a = zero / zero, .b = zero64 / zero64, .c = std.math.nan(f32) };
+    var w: W = .{
+        .a = zero / zero,
+        .b = zero64 / zero64,
+        .c = std.math.nan(f32),
+        .d = -std.math.nan(f32),
+        .e = -std.math.nan(f64),
+    };
     try testing.expect(std.math.isNan(w.a) and std.math.isNan(w.b));
+    // x86 makes 0/0 the "real indefinite" NaN, sign bit set; aarch64 makes a positive one. Where the hardware gives
+    // the negative one the test covers a runtime value, and the explicit `-nan` cases cover the other targets.
+    if (builtin.cpu.arch == .x86_64) try testing.expect(std.math.signbit(w.a) and std.math.signbit(w.b));
+    try testing.expect(!std.math.signbit(w.c));
+    try testing.expect(std.math.signbit(w.d) and std.math.signbit(w.e));
+
     const text = try writeAlloc(gpa, &w);
     defer gpa.free(text);
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -628,13 +643,16 @@ test "save: NaN keeps its sign across a load, so a runtime 0/0 resumes with the 
     var b: W = .{};
     var report: gk.RestoreReport = .{};
     try save.apply(gpa, try parse(arena.allocator(), text), &b, &report, .{});
+    try testing.expect(std.math.isNan(b.a) and std.math.isNan(b.b));
     try testing.expectEqual(gk.hash(&w), gk.hash(&b));
-    try testing.expectEqual(std.math.signbit(w.a), std.math.signbit(b.a));
+    try testing.expectEqual(std.math.signbit(w.a), std.math.signbit(b.a)); // f32 runtime 0/0
+    try testing.expectEqual(std.math.signbit(w.b), std.math.signbit(b.b)); // f64 runtime 0/0
+    try testing.expect(!std.math.signbit(b.c));
+    try testing.expect(std.math.signbit(b.d)); // explicit negative f32 NaN
+    try testing.expect(std.math.signbit(b.e)); // explicit negative f64 NaN
     try testing.expect(std.mem.indexOf(u8, text, "\"c\":\"nan\"") != null);
-    w.a = -std.math.nan(f32);
-    const neg = try writeAlloc(gpa, &w);
-    defer gpa.free(neg);
-    try testing.expect(std.mem.indexOf(u8, neg, "\"a\":\"-nan\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"d\":\"-nan\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"e\":\"-nan\"") != null);
 }
 
 test "save depth: the JSON nesting of the saved view" {

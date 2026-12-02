@@ -39,6 +39,36 @@ A module is `Module(T, .{ .id, .version, .min_version = 1, .steps })`. Reading a
 3. The tree is parsed into `T` with `std.json.parseFromValue`, unknown fields ignored, struct defaults filling missing
    fields. A shape mismatch is `CorruptData`.
 
+### Numbers in custom steps
+
+A custom step sees every number as `.number_string`, never `.integer` or `.float`. Read and write them with the
+helpers in `gk_save` (also `gk_save.migrate`), which accept all three kinds:
+
+```zig
+fn addBonus(arena: std.mem.Allocator, data: *std.json.Value) !void {
+    const coins = data.object.getPtr("coins") orelse return;
+    const n = gk_save.intOf(u64, coins.*) orelse return error.CorruptData; // null: not a number, or does not fit
+    try gk_save.setNumber(arena, coins, n + 100);                          // written as .number_string
+}
+```
+
+- `intOf(T, value) ?T` reads an integer type: `.integer`, a whole `.float`, or `.number_string`; null for anything else
+  and for a number that does not fit `T`.
+- `floatOf(T, value) ?T` reads a float type the same way; null for anything else and for a number that is not finite
+  in `T`.
+- `setNumber(arena, slot, x) !void` writes an integer or float as `.number_string`, the form `Doc.parse` produces
+  (`error.NotFinite` for NaN and infinities, which JSON cannot hold).
+
+**A wrong match does not fail to compile.** `if (value == .integer)` or `switch (value) { .integer => ... }` compiles,
+never matches on a loaded save, and the step then fails or skips: the save is quarantined as corrupt and the player
+starts fresh. To audit steps written before GKIT-59:
+
+```sh
+grep -rnE '== \.integer|\.integer\b|\.float\b' --include=*.zig src
+```
+
+Every hit in a migration step should become `intOf` / `floatOf` / `setNumber`.
+
 Ops address object keys by dotted path (`stats.hp`); arrays need a custom step. A missing source is a no-op.
 
 | Op | Effect |
@@ -61,9 +91,7 @@ nests deeper is `CorruptData` too. So no route can give `migrate.cloneValue` or 
 deeper than the limit, and a tampered save cannot overflow the stack.
 
 Numbers are kept as text (`parse_numbers = false`): a module's `data` holds `.number_string` values, never `.integer`
-or `.float`, so 64-bit integers and floats keep every digit. Custom migration steps see `.number_string` for every
-number in the tree; parse it with `std.fmt.parseInt` / `parseFloat`, and write numbers as `.integer`, `.float` or
-`.number_string`.
+or `.float`, so 64-bit integers and floats keep every digit.
 
 The read limit bounds a file's size (below). Pick it near 8 times the largest legitimate save: the parsed tree takes
 several times the bytes it came from.
