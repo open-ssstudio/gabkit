@@ -15,7 +15,7 @@ const file_suffix = "gpu/vulkan/SDL_gpu_vulkan.c";
 const reviewed_sha256 = "68c43e1c2b984d9e3cc559e52ca71c4a5c7cdee107de221067ddd40a4c070d3f";
 
 /// Modules already patched: `apply` is idempotent per module.
-var applied: [8]?*std.Build.Module = @splat(null);
+var applied: [24]?*std.Build.Module = @splat(null);
 
 const Edit = struct { old: []const u8, new: []const u8 };
 
@@ -416,7 +416,7 @@ pub fn apply(b: *std.Build, module: *std.Build.Module, source: *std.Build.Depend
             slot.* = module;
             break;
         }
-    } else @panic("SDL Vulkan patch: more than eight modules asked for the patch");
+    } else @panic("SDL Vulkan patch: more than 24 modules asked for the patch");
     const found = blk: {
         for (module.link_objects.items) |object| switch (object) {
             .c_source_files => |set| {

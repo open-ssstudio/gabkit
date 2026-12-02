@@ -21,6 +21,19 @@ pub const Options = struct {
     maven: Maven = .{},
     /// Also build both native libraries when this step runs, with only the NDK required.
     native_step: ?*Build.Step = null,
+    /// The host package's options for both ABIs (`addGame`'s `GameOptions.host`). Only options the game set reach the host
+    /// dependency, so the default gives the dependency a game gets today. A game that sets any of them must take its host from
+    /// `modules.gk_host`, never from its own `b.dependency` inside `create_game`: that would be a second host instance, which
+    /// `requireSingleHost` refuses. History options never apply (Android builds compile the rewind history out).
+    host: HostOptions = .{},
+    /// `.release` (default): no agent control, no `getArguments` override, a non-debuggable manifest. `.dev`: live control on
+    /// (`--gk-listen`), profiler and capture on unless `host` says otherwise, INTERNET and `debuggable` in the manifest, and a
+    /// `MainActivity.getArguments` that starts the control server and writes its discovery file to the app's `files/`
+    /// (docs/host.md "Android dev loop"). Chosen here in build.zig by declaring two apps, never by a command flag.
+    profile: Profile = .release,
+    /// Dev profile: the port live control listens on. 0 picks a free one (`gk-ctl --adb` reads it from the discovery file).
+    /// An intent extra `gk_listen` overrides it per launch.
+    dev_listen_port: u16 = 0,
     create_game: *const fn (*Build, *Build.Dependency, Build.ResolvedTarget, std.builtin.OptimizeMode, Modules) *Build.Module,
 };
 
@@ -100,6 +113,142 @@ pub const Firebase = struct {
     pub const Channel = enum { dev, beta, release };
     pub const Collection = enum { consent_first, on };
 };
+
+/// The two build profiles of an app (docs/dev-loop.md). They are fixed in build.zig, never chosen by a per-command flag.
+pub const Profile = enum {
+    /// Desktop: Debug, Zig's own backend and linker, DevTools and agent control on. Android: the caller's optimize mode, agent
+    /// control, profiler and capture on, a debuggable APK with INTERNET, a `MainActivity` that starts live control.
+    dev,
+    /// Desktop: LLVM ReleaseSafe (ReleaseFast with `GameOptions.release_optimize`), no dev tools. Android: the app as built
+    /// before profiles existed; agent control and capture are refused.
+    release,
+};
+
+/// The host package's `-D` options for `GameOptions.host` and `Options.host`. `null` keeps the package's own default for the profile: on in the dev
+/// profile (Debug), off in release.
+pub const HostOptions = struct {
+    /// `effekseer`: build the parked Effekseer runtime and expose `host.efk` (docs/host.md).
+    effekseer: bool = false,
+    /// `profiler`: compile the frame profiler (CPU scopes, counters, overlay, `gk-ctl profile`). `true` keeps it in release.
+    profiler: ?bool = null,
+    /// `capture`: compile `--gk-capture`, `--gk-record`, the live `record` command and the `media_start` / `media_stop` steps
+    /// (docs/host.md "Capture video and audio"). `true` keeps them in release; off, they are refused and not compiled.
+    capture: ?bool = null,
+    /// `agent-control`: compile the live-control server (`--gk-listen`, `gk-ctl`, scripts, `--gk-script`). The dev profile always has it
+    /// on, whatever this says. In release `null` (the default) keeps the package's default (off) and `true` keeps it in the binary
+    /// (a desktop game only: an Android release app refuses it).
+    agent_control: ?bool = null,
+    /// `check-revision`: make the drawer verify that a layer's revision advanced whenever its contents changed.
+    check_revision: ?bool = null,
+    /// `asset-hot-reload`: compile `host.asset_reload`, the asset watcher and live `push` (docs/assets.md).
+    asset_hot_reload: ?bool = null,
+    /// `ui-hot-reload`: compile `host.ui_reload`, the `.ui.zon` hot reload helper.
+    ui_hot_reload: ?bool = null,
+    /// `history-seconds`: the dev profile's rewind history depth (D1; default 30). `Config.history` and `--gk-history SECONDS`
+    /// override it at run time. Passed to the dev profile only: release builds have no history.
+    history_seconds: ?u16 = null,
+    /// `history-mb`: the dev profile's memory cap for the history's ring of World images, in MiB (default 256).
+    history_mb: ?u32 = null,
+};
+
+/// What `validateProfile` checks, so the rules are testable without a build graph.
+pub const ProfileCheck = struct {
+    profile: Profile,
+    optimize: std.builtin.OptimizeMode,
+    agent_control: ?bool = null,
+    capture: ?bool = null,
+    dev_listen_port: u16 = 0,
+    release_signing: bool = false,
+    firebase_channel: ?Firebase.Channel = null,
+};
+
+pub fn profileCheck(options: Options) ProfileCheck {
+    return .{
+        .profile = options.profile,
+        .optimize = options.optimize,
+        .agent_control = options.host.agent_control,
+        .capture = options.host.capture,
+        .dev_listen_port = options.dev_listen_port,
+        .release_signing = options.identity.signing == .release,
+        .firebase_channel = if (options.maven.glue.firebase) |f| f.channel else null,
+    };
+}
+
+/// The first reason an app's profile and its signing, channel and host options do not go together, or null. A release APK
+/// must stay non-debuggable and carry no live control; a dev APK must never be signed or labelled for users.
+pub fn validateProfile(check: ProfileCheck) ?[]const u8 {
+    switch (check.profile) {
+        .dev => {
+            if (check.release_signing) return "profile = .dev is debuggable and carries live control: it must not be signed with a release key (use the debug signing)";
+            if (check.firebase_channel) |channel| if (channel == .release)
+                return "profile = .dev must not use the Firebase release channel (use .dev or .beta)";
+        },
+        .release => {
+            if (check.agent_control == true) return "profile = .release must not compile agent control (HostOptions.agent_control): an Android release APK has no live control; declare a second app with profile = .dev";
+            if (check.capture == true) return "profile = .release must not compile capture (HostOptions.capture): declare a second app with profile = .dev";
+            if (check.dev_listen_port != 0) return "dev_listen_port needs profile = .dev";
+            const user_facing = check.release_signing or (check.firebase_channel != null and check.firebase_channel.? != .dev);
+            if (check.optimize == .debug and user_facing)
+                return "profile = .release with optimize = .debug cannot use release signing or a beta or release Firebase channel: a Debug build is for development";
+        },
+    }
+    return null;
+}
+
+test "profile rules keep a release APK free of live control and a dev APK off release keys" {
+    const t = std.testing;
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe }) == null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe, .release_signing = true, .firebase_channel = .release }) == null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe, .agent_control = true }) != null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe, .capture = true }) != null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe, .agent_control = false, .capture = false }) == null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe, .dev_listen_port = 4021 }) != null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .debug }) == null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .debug, .firebase_channel = .dev }) == null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .debug, .release_signing = true }) != null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .debug, .firebase_channel = .beta }) != null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .debug, .firebase_channel = .release }) != null);
+    try t.expect(validateProfile(.{ .profile = .dev, .optimize = .safe }) == null);
+    try t.expect(validateProfile(.{ .profile = .dev, .optimize = .debug, .firebase_channel = .beta, .dev_listen_port = 4021 }) == null);
+    try t.expect(validateProfile(.{ .profile = .dev, .optimize = .safe, .release_signing = true }) != null);
+    try t.expect(validateProfile(.{ .profile = .dev, .optimize = .safe, .firebase_channel = .release }) != null);
+}
+
+pub fn validFirebaseAppId(id: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, id, ':');
+    const version = parts.next() orelse return false;
+    const project = parts.next() orelse return false;
+    const platform = parts.next() orelse return false;
+    const hash = parts.next() orelse return false;
+    if (parts.next() != null or !std.mem.eql(u8, platform, "android")) return false;
+    for ([_][]const u8{ version, project }) |digits| {
+        if (digits.len == 0) return false;
+        for (digits) |c| if (!std.ascii.isDigit(c)) return false;
+    }
+    if (hash.len == 0) return false;
+    for (hash) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
+    return true;
+}
+
+pub fn validTesterEntry(item: []const u8) bool {
+    if (item.len == 0 or item[0] == '-') return false;
+    for (item) |c| if (c == ',' or c <= ' ' or c == 0x7f) return false;
+    return true;
+}
+
+test "firebase app ids and tester entries" {
+    try std.testing.expect(validFirebaseAppId("1:123456789012:android:0123456789abcdef"));
+    try std.testing.expect(!validFirebaseAppId("1:123456789012:ios:0123456789abcdef"));
+    try std.testing.expect(!validFirebaseAppId("1:1234:android:ABC"));
+    try std.testing.expect(!validFirebaseAppId("1:android:abc"));
+    try std.testing.expect(!validFirebaseAppId("1:12:android:abc:d"));
+    try std.testing.expect(validTesterEntry("qa-team"));
+    try std.testing.expect(validTesterEntry("a.b@example.com"));
+    try std.testing.expect(!validTesterEntry("a,b"));
+    try std.testing.expect(!validTesterEntry("-x"));
+    try std.testing.expect(!validTesterEntry("a b"));
+    try std.testing.expect(!validTesterEntry(""));
+}
 
 pub const SmokeOptions = struct {
     apk: Path,
@@ -284,8 +433,8 @@ pub const sdl_java_classes = [_][]const u8{
 
 pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: Sdk, options: Options, libs: [2]Path, ndk: Android) Path {
     const id = options.identity;
-    const activity = activitySource(b, id);
-    const src_manifest = b.addWriteFiles().add("AndroidManifest.xml", manifest(b, id, false));
+    const activity = activitySource(b, id, options.profile, options.dev_listen_port);
+    const src_manifest = b.addWriteFiles().add("AndroidManifest.xml", manifest(b, id, false, options.profile));
     const res = resourceFiles(b, id);
 
     const javac = command(b, sdk.javac);
@@ -420,7 +569,35 @@ pub fn stripLibs(b: *Build, ndk: Android, options: Options, libs: [2]Path) Strip
     return result;
 }
 
-pub fn activitySource(b: *Build, id: Identity) Path {
+/// The release activity has no `getArguments` override: no argument of the launch reaches the game. The dev one starts live
+/// control (`dev_method`) and nothing else differs.
+pub fn activitySource(b: *Build, id: Identity, profile: Profile, listen_port: u16) Path {
+    const dev_import = if (profile == .dev) "\nimport java.util.ArrayList;" else "";
+    const dev_method = if (profile == .dev) b.fmt(
+        \\
+        \\
+        \\    private static final int GK_LISTEN_PORT = {d};
+        \\
+        \\    /** Dev profile: starts live control (docs/host.md "Android dev loop"). The intent extra {{@code gk_listen}} (int) picks the
+        \\     *  port, {{@code gk_args}} (String[]) adds flags; both apply on a cold start only. The discovery file goes to files/gk-ctl. */
+        \\    @Override
+        \\    protected String[] getArguments() {{
+        \\        int port = GK_LISTEN_PORT;
+        \\        String[] extra = null;
+        \\        Intent launch = getIntent();
+        \\        if (launch != null) {{
+        \\            port = launch.getIntExtra("gk_listen", port);
+        \\            extra = launch.getStringArrayExtra("gk_args");
+        \\        }}
+        \\        if (port < 0 || port > 65535) port = GK_LISTEN_PORT;
+        \\        ArrayList<String> args = new ArrayList<>();
+        \\        args.add("--gk-listen=" + port);
+        \\        args.add("--gk-out");
+        \\        args.add(getFilesDir().getAbsolutePath());
+        \\        if (extra != null) for (String arg : extra) args.add(arg);
+        \\        return args.toArray(new String[0]);
+        \\    }}
+    , .{listen_port}) else "";
     return b.addWriteFiles().add("MainActivity.java", b.fmt(
         \\package {s};
         \\
@@ -431,7 +608,7 @@ pub fn activitySource(b: *Build, id: Identity) Path {
         \\import android.os.Looper;
         \\import android.util.Log;
         \\import android.view.WindowInsets;
-        \\import android.view.WindowManager;
+        \\import android.view.WindowManager;{s}
         \\
         \\public final class MainActivity extends org.libsdl.app.SDLActivity {{
         \\    private final Handler shareHandler = new Handler(Looper.getMainLooper());
@@ -443,7 +620,7 @@ pub fn activitySource(b: *Build, id: Identity) Path {
         \\    @Override
         \\    protected String[] getLibraries() {{
         \\        return new String[] {{ "main" }};
-        \\    }}
+        \\    }}{s}
         \\
         \\    @Override
         \\    protected void onCreate(Bundle savedInstanceState) {{
@@ -492,7 +669,7 @@ pub fn activitySource(b: *Build, id: Identity) Path {
         \\        }});
         \\    }}
         \\}}
-    , .{id.application_id}));
+    , .{ id.application_id, dev_import, dev_method }));
 }
 
 /// Validates and stages the asset tree under a path keyed by its contents; the result holds `assets/`.
@@ -552,8 +729,15 @@ fn addPassword(b: *Build, run: *Run, password: Password) void {
 }
 
 /// `gradle` drops what AGP generates from `build.gradle.kts`: package, version, uses-sdk and native library extraction.
-pub fn manifest(b: *Build, id: Identity, gradle: bool) []const u8 {
+/// The dev profile adds INTERNET (live control listens on loopback) and, on the Gradle-free path, `android:debuggable` (`gk-ctl --adb`
+/// reads the discovery file with `adb run-as`); on the Gradle path the build type's `isDebuggable` does that (android_gradle.zig).
+pub fn manifest(b: *Build, id: Identity, gradle: bool, profile: Profile) []const u8 {
     var permissions: std.ArrayList(u8) = .empty;
+    var internet = profile == .dev;
+    for (id.permissions) |permission| {
+        if (std.mem.eql(u8, permission, "android.permission.INTERNET")) internet = false;
+    }
+    if (internet) permissions.appendSlice(b.allocator, "    <uses-permission android:name=\"android.permission.INTERNET\" />\n") catch @panic("out of memory");
     for (id.permissions) |permission| {
         permissions.appendSlice(b.allocator, b.fmt("    <uses-permission android:name=\"{s}\" />\n", .{
             escape(b, permission, false),
@@ -583,7 +767,7 @@ pub fn manifest(b: *Build, id: Identity, gradle: bool) []const u8 {
         if (gradle) "" else b.fmt("\n    package=\"{s}\" android:versionCode=\"{d}\" android:versionName=\"@string/gk_version_name\"", .{ id.application_id, id.version_code }),
         if (gradle) "" else b.fmt("    <uses-sdk android:minSdkVersion=\"{d}\" android:targetSdkVersion=\"{d}\" />\n", .{ id.min_sdk, id.target_sdk }),
         permissions.items,
-        if (gradle) "" else "android:extractNativeLibs=\"false\" ",
+        if (gradle) "" else if (profile == .dev) "android:extractNativeLibs=\"false\" android:debuggable=\"true\" " else "android:extractNativeLibs=\"false\" ",
         id.launch_mode orelse (if (gradle) LaunchMode.singleTask else LaunchMode.singleInstance),
         id.orientation,
     });

@@ -168,11 +168,12 @@ final class GradleBuild {
         String appId = args[3];
         Path outApk = null, outAab = null, outMapping = null, googleServices = null, outMappingId = null;
         Path uploadMapping = null, uploadMappingId = null;
-        boolean offline = false, uploadSymbols = false, crashlyticsMapping = false;
+        boolean offline = false, uploadSymbols = false, crashlyticsMapping = false, dev = false;
         String launcher = null, updateLocks = null;
         for (int i = 4; i < args.length; i++) {
             switch (args[i]) {
                 case "--offline" -> offline = true;
+                case "--dev" -> dev = true;
                 case "--launcher" -> launcher = args[++i];
                 case "--update-locks" -> updateLocks = args[++i];
                 case "--apk" -> outApk = Path.of(args[++i]);
@@ -192,7 +193,8 @@ final class GradleBuild {
 
         var base = cacheRoot.resolve("gabkit-gradle");
         Files.createDirectories(base);
-        String name = appId + (updateLocks != null ? "-update" : "");
+        // The dev profile has its own project, Gradle state and lock: a debuggable build never reuses the release one.
+        String name = appId + (dev ? "-dev" : "") + (updateLocks != null ? "-update" : "");
         var work = base.resolve(name);
         // One build at a time per application id: the project, Gradle's state and the outputs live in one directory.
         try (var channel = FileChannel.open(base.resolve(name + ".lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
@@ -310,7 +312,6 @@ final class GradleBuild {
         command.add("./gradlew");
         command.add("--console=plain");
         if (upload != null) {
-            command.add(":app:uploadCrashlyticsSymbolFileRelease");
             if (upload.crashlyticsMapping()) {
                 if (upload.mapping() == null || upload.mappingId() == null) {
                     throw new IllegalArgumentException("--upload-symbols with R8 needs --upload-mapping MAPPING ID");
@@ -320,8 +321,12 @@ final class GradleBuild {
                 Files.copy(upload.mapping(), work.resolve(MAPPING), StandardCopyOption.REPLACE_EXISTING);
                 Files.createDirectories(work.resolve(MAPPING_ID).getParent());
                 Files.copy(upload.mappingId(), work.resolve(MAPPING_ID), StandardCopyOption.REPLACE_EXISTING);
-                command.addAll(List.of(":app:uploadCrashlyticsMappingFileRelease",
-                    "-x", ":app:injectCrashlyticsMappingFileIdRelease", "-x", ":app:minifyReleaseWithR8"));
+                // The mapping goes up before the symbols (GKIT-71): the order the distribute route and its check expect.
+                command.add(":app:uploadCrashlyticsMappingFileRelease");
+            }
+            command.add(":app:uploadCrashlyticsSymbolFileRelease");
+            if (upload.crashlyticsMapping()) {
+                command.addAll(List.of("-x", ":app:injectCrashlyticsMappingFileIdRelease", "-x", ":app:minifyReleaseWithR8"));
             }
         } else {
             command.addAll(List.of(":app:assembleRelease", ":app:bundleRelease"));

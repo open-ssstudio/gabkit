@@ -18,6 +18,16 @@ pub const App = struct {
     /// Uploads the native symbols to Crashlytics (`:app:uploadCrashlyticsSymbolFileRelease`, needs the network); null
     /// without `Glue.firebase` with Crashlytics. Run it once per AAB sent to the store.
     upload_symbols: ?*Build.Step = null,
+    /// The profile the app was declared with (`Options.profile`).
+    profile: apk.Profile = .release,
+    /// Dev profile only: `gk-ctl` over adb for this app (`--adb <application id>`, the build root as its directory). Wire it to a step
+    /// and pass the command after `--` (docs/host.md "Android dev loop").
+    gk_ctl: ?*Build.Step.Run = null,
+    application_id: []const u8 = "",
+    /// With Crashlytics and R8: this build's archived mapping id (`mappingFileId.txt`), which `addAppDistribution` compares with the APK.
+    mapping_id: ?Path = null,
+    /// The game's `google-services.json` (a path only), for `addAppDistribution`'s Firebase app id lookup.
+    google_services: ?Path = null,
 };
 
 pub const billing_dependency = "com.android.billingclient:billing:8.3.0";
@@ -341,7 +351,14 @@ pub fn package(
         upload.step.dependOn(&build.step);
         upload_step = &upload.step;
     };
-    return .{ .apk = signed_apk, .aab = signed_aab, .update_locks = update_step, .upload_symbols = upload_step };
+    return .{
+        .apk = signed_apk,
+        .aab = signed_aab,
+        .update_locks = update_step,
+        .upload_symbols = upload_step,
+        .mapping_id = mapping_id,
+        .google_services = if (maven.glue.firebase) |firebase| firebase.google_services else null,
+    };
 }
 
 fn locksPresent(b: *Build, dir: []const u8) bool {
@@ -396,6 +413,8 @@ fn tool(b: *Build, dep: *Build.Dependency, sdk: apk.Sdk, options: Options, proje
     // Builds are capped by the machine's launcher when it exists (it adds the CPU and worker limits).
     if (b.findProgram(.{ .names = &.{"gradle-limited"} })) |launcher| run.addArgs(&.{ "--launcher", launcher });
     if (b.graph.environ_map.get("GABKIT_GRADLE_OFFLINE") != null) run.addArg("--offline");
+    // Its own work directory: a dev build never shares Gradle's state with the release build of the same application id.
+    if (options.profile == .dev) run.addArg("--dev");
     // Copied by the tool into the work directory only: never into the cached project or the outputs.
     if (options.maven.glue.firebase) |firebase| {
         run.addArg("--google-services");
@@ -424,7 +443,7 @@ fn project(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: apk.S
     _ = files.add("settings.gradle.kts", settings(b, maven));
     _ = files.add("app/build.gradle.kts", appBuild(b, options));
 
-    _ = files.add("app/src/main/AndroidManifest.xml", apk.manifest(b, id, true));
+    _ = files.add("app/src/main/AndroidManifest.xml", apk.manifest(b, id, true, options.profile));
     for (maven.manifests, 0..) |fragment, index| _ = files.addCopyFile(fragment, b.fmt("fragments/{d:0>3}.xml", .{index}));
 
     const resources = apk.resourceFiles(b, id).getDirectory().path(b, "res");
@@ -433,7 +452,7 @@ fn project(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: apk.S
     for (maven.resources, 0..) |dir, index| _ = files.addCopyDirectory(dir, b.fmt("app/res-game-{d}", .{index}), .{});
 
     const package_dir = std.mem.replaceOwned(u8, b.allocator, id.application_id, ".", "/") catch @panic("out of memory");
-    _ = files.addCopyFile(apk.activitySource(b, id), b.fmt("app/src/main/java/{s}/MainActivity.java", .{package_dir}));
+    _ = files.addCopyFile(apk.activitySource(b, id, options.profile, options.dev_listen_port), b.fmt("app/src/main/java/{s}/MainActivity.java", .{package_dir}));
     for (apk.sdl_java_classes) |name| {
         _ = files.addCopyFile(
             sdl.path(b.fmt("android-project/app/src/main/java/org/libsdl/app/{s}.java", .{name})),
@@ -598,7 +617,7 @@ fn appBuild(b: *Build, options: Options) []const u8 {
         \\    buildTypes {
         \\        release {
         \\            isMinifyEnabled = @@SHRINK@@
-        \\            isShrinkResources = @@SHRINK@@
+        \\            isShrinkResources = @@SHRINK@@@@DEBUGGABLE@@
         \\@@CRASHLYTICS@@            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-gabkit.pro"@@RULES@@)
         \\        }
         \\    }
@@ -633,6 +652,8 @@ fn appBuild(b: *Build, options: Options) []const u8 {
         .{ "@@NAME@@", kotlin(b, id.version_name) },
         .{ "@@STORED@@", no_compress.items },
         .{ "@@SHRINK@@", if (maven.shrink) "true" else "false" },
+        // The dev profile's `gk-ctl --adb` reads the discovery file with `run-as`, which needs a debuggable build.
+        .{ "@@DEBUGGABLE@@", if (options.profile == .dev) "\n            isDebuggable = true" else "" },
         .{ "@@RULES@@", rules.items },
         .{ "@@SOURCES@@", sources.items },
         .{ "@@DEPENDENCIES@@", dependencies.items },

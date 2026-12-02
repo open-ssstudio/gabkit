@@ -3,6 +3,13 @@ const std = @import("std");
 
 pub const Kind = enum { bool, int, float, choice, color, vec2, vec3, vec4 };
 pub const Int = i129;
+
+/// `Int` to f64 through u128. A direct `@floatFromInt` of an i129 has no libcall on aarch64 Android: LLVM aborts with "unsupported
+/// library call operation" when a dev-profile APK (agent control on) reaches it.
+pub fn intToFloat(v: Int) f64 {
+    const magnitude: f64 = @floatFromInt(std.math.cast(u128, @abs(v)) orelse std.math.maxInt(u128));
+    return if (v < 0) -magnitude else magnitude;
+}
 pub const Value = union(enum) {
     bool: bool,
     int: Int,
@@ -129,7 +136,7 @@ pub const Registry = struct {
             const default = meta.default orelse meta.read(field);
             const magnitude: f64 = switch (default) {
                 .float => |v| @abs(v),
-                .int => |v| @floatFromInt(@abs(v)),
+                .int => |v| @abs(intToFloat(v)),
                 .vec => |v| @max(@abs(v[0]), @abs(v[1]), @abs(v[2]), @abs(v[3])),
                 else => 0,
             };
@@ -141,8 +148,8 @@ pub const Registry = struct {
                 // An inferred display bound must include the exact default even when f64 rounds it.
                 const drag_min = if (meta.min != null) int_range.min else @min(default.int, saturatedInt(@ceil(min)));
                 const drag_max = if (meta.max != null) int_range.max else @max(default.int, saturatedInt(@floor(max)));
-                min = @floatFromInt(std.math.clamp(drag_min, int_range.min, int_range.max));
-                max = @floatFromInt(std.math.clamp(drag_max, int_range.min, int_range.max));
+                min = intToFloat(std.math.clamp(drag_min, int_range.min, int_range.max));
+                max = intToFloat(std.math.clamp(drag_max, int_range.min, int_range.max));
             }
             min = @max(min, -meta.scalar_limit);
             max = @min(max, meta.scalar_limit);
@@ -277,7 +284,9 @@ pub fn inGroup(path: []const u8, group: []const u8) bool {
 fn saturatedInt(n: f64) Int {
     if (n >= @as(f64, @floatFromInt(std.math.maxInt(Int)))) return std.math.maxInt(Int);
     if (n <= @as(f64, @floatFromInt(std.math.minInt(Int)))) return std.math.minInt(Int);
-    return @intFromFloat(n);
+    // Through u128, like `intToFloat`: `@intFromFloat` to an i129 has no libcall on aarch64 Android either.
+    const magnitude: u128 = @intFromFloat(@abs(n));
+    return if (n < 0) -@as(Int, magnitude) else magnitude;
 }
 
 /// A settings struct and its enclosing dev object must stay at stable addresses until shutdown.

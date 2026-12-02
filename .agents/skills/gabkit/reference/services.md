@@ -79,3 +79,7 @@ sign-in, analytics or crash reporting.
   key. `host.firebase.offer_crash_share` says whether to offer the crash report share sheet: true on dev and beta,
   false on release, null without the glue (the game decides; the owner rule is dev and beta builds only).
 - Upload native symbols per release build (`addAndroidApp(...).upload_symbols`, network); archive `<symbols_dir>` too.
+- App Distribution: `host.addAppDistribution(b, dep, .{ .source = .{ .app = app }, .groups = &.{"qa"} })` uploads the mapping and
+  symbols (`.app` route: the same Gradle run as the APK) then the APK. Credentials only from the environment
+  (`GOOGLE_APPLICATION_CREDENTIALS`); the step refuses without them and never takes them as arguments.
+  `GABKIT_FIREBASE_DRY_RUN=1` prints the plan. A `profile = .dev` app needs `allow_dev_profile = true`. `docs/host.md` "Distribution".
