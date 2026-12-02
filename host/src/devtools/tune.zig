@@ -208,7 +208,19 @@ pub const Registry = struct {
     }
 
     pub fn apply(registry: *Registry) bool {
-        var touched = false;
+        return registry.applyIn(&.{}).touched;
+    }
+
+    pub const Applied = struct {
+        touched: bool = false,
+        /// A changed row's value lies inside `range`.
+        inside: bool = false,
+    };
+
+    /// `apply`, also saying whether a row it changed points into `range` (the rewind history: a tunable of the World).
+    pub fn applyIn(registry: *Registry, range: []const u8) Applied {
+        var out: Applied = .{};
+        const lo = @intFromPtr(range.ptr);
         for (registry.storage[0..registry.count]) |*row| {
             const value = row.pending orelse continue;
             const was_overridden = row.overridden;
@@ -217,9 +229,12 @@ pub const Registry = struct {
             if (!row.built_in or row.overridden) row.meta.write(row.ptr, value);
             row.pending = null;
             row.reset_pending = false;
-            touched = touched or was_overridden != row.overridden or !equal(old, row.value());
+            const changed = was_overridden != row.overridden or !equal(old, row.value());
+            out.touched = out.touched or changed;
+            const at = @intFromPtr(row.ptr);
+            if (changed and range.len != 0 and at >= lo and at < lo + range.len) out.inside = true;
         }
-        return touched;
+        return out;
     }
 };
 

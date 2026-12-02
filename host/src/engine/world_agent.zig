@@ -303,12 +303,7 @@ pub fn Actions(comptime Loop: type) type {
         const logged = @hasDecl(Loop, "History") and Loop.History != void;
         const EditOp = @import("history.zig").EditOp;
 
-        /// A World edit in history branches first (D1).
-        fn beforeEdit(loop: *Loop) void {
-            if (comptime logged) Loop.History.beforeEdit(loop);
-        }
-
-        /// The edit went in: it joins the history's log.
+        /// The edit went in: it joins the history's log (in history it branches first, D1). A refused edit does neither.
         fn logEdit(loop: *Loop, op: EditOp, p: []const u8, value: []const u8) void {
             if (comptime logged) Loop.History.onEdit(loop, op, p, value);
         }
@@ -341,7 +336,6 @@ pub fn Actions(comptime Loop: type) type {
                 return error.BadValue;
             }
             const loop = loopOf(userdata);
-            beforeEdit(loop);
             try world_path.set(loop.core.world, p, value, d);
             logEdit(loop, .set, p, value);
         }
@@ -354,7 +348,6 @@ pub fn Actions(comptime Loop: type) type {
             var scratch: [arg_bytes]u8 = undefined;
             var fba: std.heap.FixedBufferAllocator = .init(&scratch);
             const loop = loopOf(userdata);
-            beforeEdit(loop);
             try world_path.spawn(loop.core.world, table, json, fba.allocator(), w, d);
             logEdit(loop, .spawn, table, json);
         }
@@ -365,7 +358,6 @@ pub fn Actions(comptime Loop: type) type {
                 return error.BadValue;
             }
             const loop = loopOf(userdata);
-            beforeEdit(loop);
             try world_path.despawn(loop.core.world, p, d);
             logEdit(loop, .despawn, p, "");
         }
@@ -395,7 +387,6 @@ pub fn Actions(comptime Loop: type) type {
             var d: world_path.Diag = .{};
             const loop = loopOf(userdata);
             const world = loop.core.world;
-            beforeEdit(loop);
             world_path.set(world, req.path, text, &d) catch |err| return refusePath(w, err, &d);
             logEdit(loop, .set, req.path, text);
             try w.writeAll("{\"ok\":true,\"path\":");
@@ -429,7 +420,6 @@ pub fn Actions(comptime Loop: type) type {
             var row_w: Writer = .fixed(&row_buf);
             const row_text: ?[]const u8 = if (req.row) |row| (if (std.json.Stringify.value(row, .{}, &row_w)) row_w.buffered() else |_| null) else "";
             try w.writeAll("{\"ok\":true,\"result\":");
-            beforeEdit(loop);
             world_path.spawnValue(loop.core.world, req.table, req.row, w, &d) catch |err| return refusePath(w, err, &d);
             if (row_text) |text| logEdit(loop, .spawn, req.table, text) else if (comptime logged) Loop.History.cut(loop);
             try w.writeByte('}');
@@ -441,7 +431,6 @@ pub fn Actions(comptime Loop: type) type {
             const req = (try parseArgs(PathArgs, &scratch, args, w)) orelse return;
             var d: world_path.Diag = .{};
             const loop = loopOf(userdata);
-            beforeEdit(loop);
             world_path.despawn(loop.core.world, req.path, &d) catch |err| return refusePath(w, err, &d);
             logEdit(loop, .despawn, req.path, "");
             try w.writeAll("{\"ok\":true}");

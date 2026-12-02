@@ -371,6 +371,11 @@ pub fn Loop(comptime Game: type) type {
         }
 
         pub fn deliver(self: *Self, ev: Event) !void {
+            return self.deliverTo(ev, true);
+        }
+
+        /// One event to the plugins, then (`game`) to the game.
+        fn deliverTo(self: *Self, ev: Event, game: bool) !void {
             const app = &self.app;
             if (app.failure != null and !isLifecycle(ev)) return;
             var ctx = self.core.context();
@@ -378,7 +383,7 @@ pub fn Loop(comptime Game: type) type {
                 const hook = entry.hooks.event orelse continue;
                 try app.checkAs(.event, entry.name, entry.id, hook(&ctx, entry.state, ev));
             }
-            if (@hasDecl(Game, "event")) {
+            if (game and @hasDecl(Game, "event")) {
                 const zone = host.profiler.zone("engine.event.game");
                 defer zone.end();
                 try app.check(.event, "game", Game.event(self.core.world, &ctx, ev));
@@ -418,13 +423,14 @@ pub fn Loop(comptime Game: type) type {
                 try hc.agent.register("engine.fresh", self, freshCommand);
                 self.live.announce(sdl.SDL_GetTicksNS());
             }
-            if (comptime history_mod.enabled) try self.initHistory(hc);
+            if (comptime history_mod.enabled) self.initHistory(hc);
         }
 
         /// History is on under the `zig build dev` watcher or with `--gk-listen`, never for a script, unless
         /// `--gk-history SECONDS` says otherwise (0: off); a repro file opened with `--gk-restore` turns it on.
-        fn initHistory(self: *Self, hc: *host.app.Context) !void {
-            try History.register(self, &hc.agent);
+        fn initHistory(self: *Self, hc: *host.app.Context) void {
+            // History is a dev tool: a failure to set it up is logged, and the game runs without it.
+            History.register(self, &hc.agent) catch |err| live_mod.log("history: the agent actions were not registered ({s}); the toolbar and console still drive history", .{@errorName(err)});
             const cfg = config.history orelse return;
             const carried = self.live.restored and if (hc.restore_image) |image| hasHistory(image) else false;
             const seconds = historySeconds(.{ .flag = hc.history_flag, .configured = cfg.seconds, .carried = carried, .watched = self.live.active, .listening = hc.agent.listening(), .scripted = hc.agent.has_script });
@@ -434,7 +440,7 @@ pub fn Loop(comptime Game: type) type {
                 return;
             };
             if (carried) History.load(self, hc.restore_image.?, &self.live.report);
-            try History.attach(self, hc);
+            History.attach(self, hc) catch |err| live_mod.log("history: the toolbar and console commands were not added ({s}); gk-ctl still drives history", .{@errorName(err)});
         }
 
         fn hasHistory(image: []const u8) bool {
@@ -492,8 +498,9 @@ pub fn Loop(comptime Game: type) type {
         fn writeRestart(self: *Self, hc: *host.app.Context) !void {
             const l = &self.live;
             // The held tick left partial effects; the image is the World before it, so the fixed build runs it again. The
-            // history rebuilds it (the newest image replayed to the log's end: the failed tick wrote no record). The
-            // process ends after this, so the live World is used.
+            // history rebuilds it: live, the newest image replayed to the log's end; in history (the tick failed in a
+            // replay), the World at the cursor, and the carried log still holds the failed tick. The process ends after
+            // this, so the live World is used.
             if (self.app.failure) |failure| if (failure.hook == .tick) {
                 switch (History.rebuildBeforeFailure(self)) {
                     .rebuilt => live_mod.log("live: a tick failure is held; the image is the World before that tick (tick {d})", .{self.core.tick_count}),
@@ -610,8 +617,9 @@ pub fn Loop(comptime Game: type) type {
             };
             self.syncHold(hc);
             if (comptime history_mod.enabled) if (self.hist.in_history) {
-                // In history the game sees no input (Play branches); lifecycle events still reach it, unlogged.
-                if (isLifecycle(ev)) try self.deliver(ev);
+                // In history the game sees no input (Play branches). Lifecycle events reach the plugins only: the game's
+                // `event` could write the past World, which the log would not hold.
+                if (isLifecycle(ev)) try self.deliverTo(ev, false);
                 return;
             };
             try self.eventOnce(ev);

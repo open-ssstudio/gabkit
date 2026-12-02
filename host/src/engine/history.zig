@@ -19,6 +19,8 @@ pub const format_version: u32 = 1;
 pub const max_event_text = 4096;
 /// The largest record payload (u16 length).
 pub const max_payload = std.math.maxInt(u16);
+/// The largest log ring (the formats hold log offsets as u32).
+pub const max_log_bytes: usize = std.math.maxInt(u32);
 
 pub const Kind = enum(u8) { tick = 1, frame = 2, event = 3, edit = 4, cut = 5, _ };
 pub const EditOp = enum(u8) { set = 1, spawn = 2, despawn = 3, _ };
@@ -263,7 +265,11 @@ fn decodeValue(comptime T: type, r: *Reader) ?T {
                 e.drop.data = if (t.len == 0) null else p;
                 e.drop.source = null;
             },
-            else => {},
+            // A logged pointer means nothing in this process (a repro file is untrusted input).
+            else => if (e.type >= sdl.SDL_EVENT_USER) {
+                e.user.data1 = null;
+                e.user.data2 = null;
+            },
         }
         return e;
     }
@@ -342,6 +348,10 @@ pub fn History(comptime World: type) type {
             pos: u64 = 0,
             /// Taken out of turn at a cut: replay that reaches the cut record restores it.
             cut: bool = false,
+            /// The run's seed then (a snapshot load changes it).
+            seed: u64 = 0,
+            /// The World hash, taken with the image: replay checks and the restart carry read it.
+            hash: u64 = 0,
         };
 
         pub const TickHash = struct { tick: u64, hash: u64 };
@@ -351,8 +361,11 @@ pub fn History(comptime World: type) type {
             from_build: u64 = 0,
             /// Hashes of the future image ticks, in order; compared when the migration report is empty.
             hashes: []TickHash = &.{},
-            /// False when the restore migrated a type: the hash check is skipped.
-            check: bool = true,
+            /// Why the hash check is skipped (a type changed in the restore, or a repro from another build carries
+            /// no hashes); null: it runs.
+            skip: ?[]const u8 = null,
+            /// A difference was found: later ones follow from it, so the check stops until the next rewind.
+            diverged: bool = false,
             reset: u32 = 0,
             added: u32 = 0,
             dropped: u32 = 0,
@@ -378,6 +391,9 @@ pub fn History(comptime World: type) type {
         /// The tick at `log.end`.
         head_tick: u64 = 0,
         last_image_tick: u64 = 0,
+        /// The run's seed, kept current by the Loop: images record it.
+        seed: u64 = 0,
+        /// Images dropped to make room in the log (not the ring's normal rotation).
         dropped: u64 = 0,
         cuts: u64 = 0,
         failed_copies: u64 = 0,
@@ -388,11 +404,15 @@ pub fn History(comptime World: type) type {
         pause_pending: bool = false,
         /// A World edit was logged this frame, so the dev tools' "the World was written" does not also cut.
         no_cut: bool = false,
+        /// The World's hash before a dev-tools game command (`hookBefore`).
+        dev_hash: ?u64 = null,
         /// The last divergence found, for the reply and the console.
         div: Divergence = .{},
         scratch: [max_payload]u8 = undefined,
         encode_buf: [max_payload]u8 = undefined,
         events: EventStore = .{},
+        /// The parse scratch of a replayed spawn (its JSON row is up to `max_payload`), allocated at `start`.
+        edit_mem: []u8 = &.{},
 
         /// Bytes one image slot takes for `world`: the World value plus its containers' storage.
         pub fn slotBytes(world: *const World) usize {
@@ -404,13 +424,16 @@ pub fn History(comptime World: type) type {
 
         /// Allocates the log and the image slots (each started like `live`) and takes the first image at `tick`. The
         /// depth is `seconds + 1` images, fewer when `max_bytes` cannot hold them, at least 2.
-        pub fn start(h: *Self, gpa: std.mem.Allocator, live: *const World, tick: u64, hz: u32, seconds: u16, max_bytes: usize, log_bytes: usize) !void {
+        pub fn start(h: *Self, gpa: std.mem.Allocator, live: *const World, tick: u64, seed: u64, hz: u32, seconds: u16, max_bytes: usize, log_bytes: usize) !void {
             std.debug.assert(!h.on and seconds != 0 and hz != 0);
-            h.* = .{ .gpa = gpa, .hz = hz, .interval = hz, .seconds = seconds };
+            h.* = .{ .gpa = gpa, .hz = hz, .interval = hz, .seconds = seconds, .seed = seed };
             const per = @max(1, slotBytes(live));
             const depth: usize = @max(2, @min(@as(usize, seconds) + 1, max_bytes / per));
-            h.log.buf = try gpa.alloc(u8, @max(4096, log_bytes));
+            // The carry and repro formats hold log offsets and lengths as u32.
+            h.log.buf = try gpa.alloc(u8, std.math.clamp(log_bytes, 4096, max_log_bytes));
             errdefer gpa.free(h.log.buf);
+            h.edit_mem = try gpa.alloc(u8, 4 * @as(usize, max_payload));
+            errdefer gpa.free(h.edit_mem);
             h.slots = try gpa.alloc(Slot, depth);
             var made: usize = 0;
             errdefer h.freeSlots(made);
@@ -424,7 +447,7 @@ pub fn History(comptime World: type) type {
             h.on = true;
             h.head_tick = tick;
             h.cursor_tick = tick;
-            h.take(live, tick, false);
+            h.take(live, tick, h.log.end, false);
         }
 
         fn freeSlots(h: *Self, n: usize) void {
@@ -439,7 +462,8 @@ pub fn History(comptime World: type) type {
         pub fn deinit(h: *Self) void {
             if (h.slots.len != 0) h.freeSlots(h.slots.len);
             if (h.log.buf.len != 0) h.gpa.free(h.log.buf);
-            if (h.carried) |c| h.gpa.free(c.hashes);
+            if (h.edit_mem.len != 0) h.gpa.free(h.edit_mem);
+            h.dropCarried();
             h.* = .{};
         }
 
@@ -457,17 +481,25 @@ pub fn History(comptime World: type) type {
             return if (h.count == 0) h.head_tick else h.slot(0).tick;
         }
 
-        fn dropOldest(h: *Self) void {
+        /// Drops the oldest image; `forced` when the log needed its room (counted in `dropped`).
+        fn dropOldest(h: *Self, forced: bool) void {
             std.debug.assert(h.count != 0);
             h.oldest = (h.oldest + 1) % h.slots.len;
             h.count -= 1;
-            h.dropped += 1;
+            if (forced) h.dropped += 1;
             h.log.start = if (h.count != 0) h.slot(0).pos else h.log.end;
         }
 
-        /// An image of `live` at `tick` and the log end. A full ring reuses the oldest slot.
-        pub fn take(h: *Self, live: *const World, tick: u64, is_cut: bool) void {
-            if (h.count == h.slots.len) h.dropOldest();
+        pub fn dropCarried(h: *Self) void {
+            if (h.carried) |c| h.gpa.free(c.hashes);
+            h.carried = null;
+        }
+
+        /// An image of `live` at `tick`, at log position `pos` (the log end, or the cursor of a replay past the newest
+        /// image), with its hash. A full ring reuses the oldest slot.
+        pub fn take(h: *Self, live: *const World, tick: u64, pos: u64, is_cut: bool) void {
+            std.debug.assert(h.count == 0 or pos >= h.newest().?.pos);
+            if (h.count == h.slots.len) h.dropOldest(false);
             const s = &h.slots[(h.oldest + h.count) % h.slots.len];
             // Reallocates only where a runtime capacity changed; a failure leaves the slot out (and the window shorter).
             gk_world.memory.copy(h.gpa, s.world, live) catch {
@@ -475,9 +507,11 @@ pub fn History(comptime World: type) type {
                 return;
             };
             s.tick = tick;
-            s.pos = h.log.end;
+            s.pos = pos;
             s.cut = is_cut;
-            if (h.count == 0) h.log.start = h.log.end;
+            s.seed = h.seed;
+            s.hash = gk_world.snapshot.hash(s.world);
+            if (h.count == 0) h.log.start = pos;
             h.count += 1;
             h.last_image_tick = tick;
         }
@@ -488,31 +522,42 @@ pub fn History(comptime World: type) type {
             std.debug.assert(h.on and !h.in_history);
             const need = recordBytes(kind, payload.len);
             if (need > h.log.buf.len) return h.cut(live, tick);
-            while (h.log.room() < need and h.count != 0) h.dropOldest();
+            while (h.log.room() < need and h.count != 0) h.dropOldest(true);
             if (h.log.room() < need) h.log.start = h.log.end;
             h.log.append(kind, payload);
             h.cursor = h.log.end;
             h.head_tick = tick;
             h.cursor_tick = tick;
-            if (h.count == 0) h.take(live, tick, false);
+            if (h.count == 0) h.take(live, tick, h.log.end, false);
         }
 
         /// A tick completed: its record, then an image when one is due.
         pub fn recordTick(h: *Self, live: *const World, tick: u64) void {
             h.record(.tick, &.{}, live, tick);
-            if (tick -% h.last_image_tick >= h.interval) h.take(live, tick, false);
+            if (tick -% h.last_image_tick >= h.interval) h.take(live, tick, h.log.end, false);
         }
 
-        /// A change replay cannot re-run: a `cut` record and an image of the World after it.
+        /// A change replay cannot re-run: a `cut` record and an image of the World after it. A cut to an earlier tick
+        /// (a snapshot load) drops every image before it, so the ring's ticks stay in order and the window starts at
+        /// the cut. The carried hashes describe another timeline from here on, so they go too.
         pub fn cut(h: *Self, live: *const World, tick: u64) void {
-            while (h.log.room() < 1 and h.count != 0) h.dropOldest();
+            std.debug.assert(!h.in_history);
+            while (h.log.room() < 1 and h.count != 0) h.dropOldest(true);
             if (h.log.room() < 1) h.log.start = h.log.end;
             h.log.append(.cut, &.{});
             h.cursor = h.log.end;
+            // A load to an earlier tick: the images and log before it were another timeline. The cut image becomes the
+            // oldest, so the window starts there and its ticks stay in order.
+            if (h.newest()) |n| if (tick < n.tick) {
+                h.dropped += h.count;
+                h.count = 0;
+                h.log.start = h.log.end;
+            };
             h.head_tick = tick;
             h.cursor_tick = tick;
             h.cuts += 1;
-            h.take(live, tick, true);
+            h.dropCarried();
+            h.take(live, tick, h.log.end, true);
         }
 
         /// The newest image at or before `tick` (the latest log position among equal ticks).
@@ -521,6 +566,16 @@ pub fn History(comptime World: type) type {
             while (i > 0) {
                 i -= 1;
                 if (h.slot(i).tick <= tick) return i;
+            }
+            return null;
+        }
+
+        /// The newest image at or before log position `pos`.
+        pub fn imageAtOrBeforePos(h: *const Self, pos: u64) ?usize {
+            var i = h.count;
+            while (i > 0) {
+                i -= 1;
+                if (h.slot(i).pos <= pos) return i;
             }
             return null;
         }
@@ -544,10 +599,7 @@ pub fn History(comptime World: type) type {
             h.head_tick = h.cursor_tick;
             h.last_image_tick = if (h.newest()) |s| s.tick else h.cursor_tick;
             h.in_history = false;
-            if (h.carried) |c| {
-                h.gpa.free(c.hashes);
-                h.carried = null;
-            }
+            h.dropCarried();
         }
 
         /// The log bytes and image bytes held, for `engine.history`.
@@ -574,7 +626,10 @@ pub const Header = struct {
 
 pub const header_bytes = 4 + 4 + 4 + 8 + 8 + 8 + 8 + 1;
 
-pub const Image = struct { tick: u64, offset: u64, cut: bool, game_build: u64, bytes: []const u8 };
+pub const Image = struct { tick: u64, offset: u64, cut: bool, game_build: u64, seed: u64, bytes: []const u8 };
+
+/// An image row's fixed part: tick, offset, flags, game build, seed, length.
+const row_bytes = 8 + 8 + 1 + 8 + 8 + 4;
 pub const Hash = struct { tick: u64, hash: u64 };
 
 /// A decoded `gk.history` entry; slices borrow the entry's bytes.
@@ -588,17 +643,18 @@ pub const Decoded = struct {
 
     pub fn image(d: *const Decoded, it: *usize) ?Image {
         if (it.* >= d.images.len) return null;
-        var r = d.images[it.*..];
-        if (r.len < 8 + 8 + 1 + 8 + 4) return null;
-        const len = std.mem.readInt(u32, r[25..29], .little);
-        if (r.len < 29 + len) return null;
-        it.* += 29 + len;
+        const r = d.images[it.*..];
+        if (r.len < row_bytes) return null;
+        const len = std.mem.readInt(u32, r[33..37], .little);
+        if (r.len < row_bytes + len) return null;
+        it.* += row_bytes + len;
         return .{
             .tick = std.mem.readInt(u64, r[0..8], .little),
             .offset = std.mem.readInt(u64, r[8..16], .little),
             .cut = r[16] & 1 != 0,
             .game_build = std.mem.readInt(u64, r[17..25], .little),
-            .bytes = r[29..][0..len],
+            .seed = std.mem.readInt(u64, r[25..33], .little),
+            .bytes = r[row_bytes..][0..len],
         };
     }
 
@@ -621,11 +677,12 @@ pub fn writeHeader(w: *std.Io.Writer, h: Header) !void {
     try w.writeByte(@intFromBool(h.in_history));
 }
 
-pub fn writeImageRow(w: *std.Io.Writer, tick: u64, offset: u64, cut: bool, game_build: u64, image: []const u8) !void {
+pub fn writeImageRow(w: *std.Io.Writer, tick: u64, offset: u64, cut: bool, game_build: u64, seed: u64, image: []const u8) !void {
     try w.writeInt(u64, tick, .little);
     try w.writeInt(u64, offset, .little);
     try w.writeByte(@intFromBool(cut));
     try w.writeInt(u64, game_build, .little);
+    try w.writeInt(u64, seed, .little);
     try w.writeInt(u32, @intCast(image.len), .little);
     try w.writeAll(image);
 }
@@ -654,10 +711,10 @@ pub fn decode(bytes: []const u8) ?Decoded {
     at += 4;
     const images_start = at;
     for (0..d.image_count) |_| {
-        if (bytes.len < at + 29) return null;
-        const len = std.mem.readInt(u32, bytes[at + 25 ..][0..4], .little);
-        if (bytes.len < at + 29 + len) return null;
-        at += 29 + len;
+        if (bytes.len < at + row_bytes) return null;
+        const len = std.mem.readInt(u32, bytes[at + 33 ..][0..4], .little);
+        if (bytes.len < at + row_bytes + len) return null;
+        at += row_bytes + len;
     }
     d.images = bytes[images_start..at];
     if (bytes.len < at + 4) return null;
@@ -722,6 +779,14 @@ test "history: events round trip field by field, text inline, and long text does
     const bytes = encodeEvent(&buf, .{ .sdl = &raw }).?;
     const back = decodeEvent(bytes, &store).?;
     try std.testing.expectEqualStrings("zé", std.mem.span(back.sdl.text.text));
+    // A user event's pointers belong to the run that pushed it: replay gets none.
+    raw = std.mem.zeroes(sdl.SDL_Event);
+    raw.type = sdl.SDL_EVENT_USER + 3;
+    raw.user.data1 = @ptrFromInt(0x1000);
+    raw.user.data2 = @ptrFromInt(0x2000);
+    const user = decodeEvent(encodeEvent(&buf, .{ .sdl = &raw }).?, &store).?;
+    try std.testing.expectEqual(raw.type, user.sdl.type);
+    try std.testing.expect(user.sdl.user.data1 == null and user.sdl.user.data2 == null);
     const long: [max_event_text + 1]u8 = @splat('a');
     try std.testing.expect(encodeEvent(&buf, .{ .text = &long }) == null);
 }
@@ -732,7 +797,7 @@ test "history: the gk.history entry round trips" {
     const w = &out.writer;
     try writeHeader(w, .{ .hz = 60, .interval = 60, .from = 10, .head = 70, .cursor_tick = 40, .cursor_offset = 3, .in_history = true });
     try w.writeInt(u32, 1, .little);
-    try writeImageRow(w, 10, 0, true, 7, "IMG");
+    try writeImageRow(w, 10, 0, true, 7, 0x5eed, "IMG");
     try w.writeInt(u32, 1, .little);
     try w.writeInt(u64, 70, .little);
     try w.writeInt(u64, 0xabc, .little);
@@ -745,6 +810,7 @@ test "history: the gk.history entry round trips" {
     const img = d.image(&it).?;
     try std.testing.expectEqualStrings("IMG", img.bytes);
     try std.testing.expect(img.cut);
+    try std.testing.expectEqual(@as(u64, 0x5eed), img.seed);
     try std.testing.expect(d.image(&it) == null);
     try std.testing.expectEqual(@as(u64, 0xabc), d.hash(0).hash);
     try std.testing.expectEqual(@as(usize, 4), d.log.len);

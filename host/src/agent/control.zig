@@ -608,7 +608,11 @@ pub const Control = struct {
             // Compiled out with asset hot reload: a release build answers as if the command did not exist.
             .push => if (comptime @import("host_options").asset_hot_reload) c.push(a, r) else c.fail(.unknown_command, "unknown command \"push\"", .{}),
             .record => c.record(a, r),
-            .run => c.runScript(a, r),
+            // A flow sends input, which the past does not take (as for single input steps).
+            .run => if (a.inHistory())
+                c.failStructured(.wrong_state, "in history: a flow's input is not sent into the past", "gk-ctl resume to branch, or replay-to head")
+            else
+                c.runScript(a, r),
             // Nothing is running when a request is read.
             .cancel => {
                 var rep = c.reply(true);

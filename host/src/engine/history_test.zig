@@ -22,6 +22,8 @@ const Hist = struct {
     /// State outside the World: a game that reads it is not deterministic.
     var leak: u64 = 0;
     var nondeterministic = false;
+    /// "A bug": the tick that makes `steps` this value fails.
+    var fail_at: ?u32 = null;
 
     pub fn start(world: *World, ctx: *engine.Ctx) !void {
         world.rng = ctx.rng(.hist);
@@ -29,6 +31,7 @@ const Hist = struct {
     }
 
     pub fn tick(world: *World, _: *engine.Ctx) !void {
+        if (fail_at) |f| if (world.steps + 1 == f) return error.Boom;
         world.total +%= world.rng.next() >> 40;
         if (nondeterministic) {
             leak += 1;
@@ -65,6 +68,25 @@ fn newLoop(gpa: std.mem.Allocator, log_bytes: usize) !*L {
 fn freeLoop(gpa: std.mem.Allocator, loop: *L) void {
     loop.teardown();
     gpa.destroy(loop);
+}
+
+/// A live restart while `loop` is in history, as `writeRestart` and `initHistory` do it: the restart image with its
+/// `gk.history` carry, restored into a new Loop whose history then takes the carry.
+fn restartInto(gpa: std.mem.Allocator, loop: *L) !*L {
+    const carry = (try Ops.restartState(loop, gpa)).?;
+    defer gpa.free(carry);
+    const states = [_]gk_world.snapshot.State{.{ .name = history.state_name, .bytes = carry }};
+    const image = try loop.core.writeSnapshotAllocWith(gpa, &states);
+    defer gpa.free(image);
+    const next = try gpa.create(L);
+    errdefer gpa.destroy(next);
+    try next.setup(gpa, null, &.{}, .{ .seed = 9, .hz = 10 });
+    errdefer next.teardown();
+    var report: gk_world.RestoreReport = .{};
+    try next.restore(image, &report);
+    try next.startHistory(30, 256 << 20, 1 << 20);
+    Ops.load(next, image, &report);
+    return next;
 }
 
 /// Ticks with frames between them (uneven dt and alpha) and a text event now and then.
@@ -200,19 +222,22 @@ test "engine headless: a snapshot load is a cut, and replay crosses it" {
     if (comptime !history.enabled) return error.SkipZigTest;
     const loop = try newLoop(testing.allocator, 1 << 20);
     defer freeLoop(testing.allocator, loop);
-    try play(loop, 40);
-    const image = try loop.writeSnapshotAlloc(testing.allocator);
+    // A save from later in another run (a load to an earlier tick is the test below).
+    const other = try newLoop(testing.allocator, 1 << 20);
+    defer freeLoop(testing.allocator, other);
+    try play(other, 70);
+    const image = try other.writeSnapshotAlloc(testing.allocator);
     defer testing.allocator.free(image);
-    try play(loop, 25);
+    try play(loop, 40);
     var report: gk_world.RestoreReport = .{};
     try loop.restore(image, &report);
     try testing.expectEqual(@as(u32, 1), loop.hist.cuts);
     const cut = loop.hist.newest().?;
     try testing.expect(cut.cut);
-    try testing.expectEqual(@as(u64, 40), cut.tick);
+    try testing.expectEqual(@as(u64, 70), cut.tick);
     try play(loop, 15);
     const head = loop.hash();
-    try testing.expectEqual(@as(u64, 55), loop.hist.head_tick);
+    try testing.expectEqual(@as(u64, 85), loop.hist.head_tick);
     // Before the load: replay runs the old timeline to the cut, then takes the loaded World from its image.
     _ = try Ops.rewind(loop, 20);
     const r = try Ops.replayTo(loop, null, true, false);
@@ -267,13 +292,171 @@ test "engine headless: a World edit in history branches, and edits replay" {
     defer freeLoop(testing.allocator, loop);
     try play(loop, 20);
     _ = try Ops.rewind(loop, 12);
-    Ops.beforeEdit(loop);
-    try testing.expect(!loop.hist.in_history);
     loop.core.world.typed = 99;
     Ops.onEdit(loop, .set, "typed", "99");
+    try testing.expect(!loop.hist.in_history);
     try play(loop, 10);
     const head = loop.hash();
     _ = try Ops.rewind(loop, 11);
     _ = try Ops.replayTo(loop, null, true, false);
     try testing.expectEqual(head, loop.hash());
+}
+
+test "engine headless: a snapshot load to an earlier tick starts the window at the load" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const loop = try newLoop(testing.allocator, 1 << 20);
+    defer freeLoop(testing.allocator, loop);
+    try play(loop, 40);
+    const image = try loop.writeSnapshotAlloc(testing.allocator);
+    defer testing.allocator.free(image);
+    try play(loop, 60);
+    var report: gk_world.RestoreReport = .{};
+    try loop.restore(image, &report);
+    // The images after tick 40 were another timeline: the cut image is the oldest, and the ticks stay in order.
+    const h = &loop.hist;
+    try testing.expectEqual(@as(u64, 40), h.from());
+    try testing.expect(h.slot(0).cut);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("hist 0 s | 40 / 40", Ops.status(loop, &buf));
+    try play(loop, 15);
+    const head = loop.hash();
+    const r = try Ops.rewind(loop, 45);
+    try testing.expectEqual(@as(u64, 45), r.tick);
+    try testing.expectEqualStrings("hist 1 s | 45 / 55 | IN HISTORY", Ops.status(loop, &buf));
+    try testing.expectError(error.OutOfWindow, Ops.rewind(loop, 39));
+    _ = try Ops.replayTo(loop, null, true, false);
+    try testing.expectEqual(head, loop.hash());
+}
+
+test "engine headless: dev-tools writes in history are undone and keep the carried future; live they are cuts" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try play(loop, 60);
+    const head = loop.hash();
+    _ = try Ops.rewind(loop, 20);
+    const next = try restartInto(gpa, loop);
+    defer freeLoop(gpa, next);
+    const h = &next.hist;
+    try testing.expect(h.in_history);
+    const end = h.log.end;
+    const at_cursor = next.hash();
+
+    // The overrides file loads at the first boundary and sets a tunable of the World: undone, not a branch.
+    next.core.world.typed = 777;
+    Ops.hookWritten(next, false);
+    try testing.expect(h.in_history);
+    try testing.expectEqual(end, h.log.end);
+    try testing.expectEqual(at_cursor, next.hash());
+    // A game command that wrote nothing is neither a cut nor a branch.
+    Ops.hookBefore(next);
+    Ops.hookWritten(next, true);
+    try testing.expect(h.in_history);
+    try testing.expectEqual(@as(u64, 0), h.cuts);
+
+    const r = try Ops.replayTo(next, null, true, false);
+    try testing.expect(!r.diverged);
+    try testing.expect(r.checked >= 4);
+    try testing.expectEqual(@as(u64, 60), next.core.tick_count);
+    try testing.expectEqual(head, next.hash());
+    // The replay took images as it went (ticks 30 to 60), so the next rewind does not start at the cursor.
+    try testing.expect(h.count >= 5);
+    try testing.expectEqual(@as(u64, 50), (try Ops.rewind(next, 55)).image_tick);
+    _ = try Ops.replayTo(next, null, false, false);
+
+    // Live, a game command that wrote the World is a cut.
+    Ops.hookBefore(next);
+    next.core.world.typed += 1;
+    Ops.hookWritten(next, true);
+    try testing.expectEqual(@as(u64, 1), h.cuts);
+}
+
+test "engine headless: a tick that fails in a replay after a restart restarts at the cursor and keeps the failed tick" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try play(loop, 60);
+    const head = loop.hash();
+    _ = try Ops.rewind(loop, 20);
+
+    // The new code has a bug at tick 35.
+    const next = try restartInto(gpa, loop);
+    defer freeLoop(gpa, next);
+    next.app.pause_on_error = true;
+    Hist.fail_at = 35;
+    defer Hist.fail_at = null;
+    const r = try Ops.replayTo(next, null, true, false);
+    try testing.expect(r.stopped != null);
+    try testing.expect(next.app.failure != null);
+    try testing.expect(next.hist.in_history);
+    try testing.expectEqual(Ops.Rebuilt.rebuilt, Ops.rebuildBeforeFailure(next));
+    try testing.expect(next.app.failure == null);
+    try testing.expect(next.hist.in_history);
+    try testing.expectEqual(@as(u64, 34), next.core.tick_count);
+
+    // Fixed and restarted again: the carried log still holds tick 35 and on.
+    Hist.fail_at = null;
+    const fixed = try restartInto(gpa, next);
+    defer freeLoop(gpa, fixed);
+    const again = try Ops.replayTo(fixed, null, true, false);
+    try testing.expect(again.stopped == null);
+    try testing.expect(!again.diverged);
+    try testing.expectEqual(@as(u64, 60), fixed.core.tick_count);
+    try testing.expectEqual(head, fixed.hash());
+}
+
+test "engine headless: after a divergence, a rewind checks the carried hashes again" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try play(loop, 60);
+    _ = try Ops.rewind(loop, 20);
+    const next = try restartInto(gpa, loop);
+    defer freeLoop(gpa, next);
+    // "Changed code": the run now reads state outside the World, so it differs from the carried hashes.
+    Hist.nondeterministic = true;
+    defer Hist.nondeterministic = false;
+    const first = try Ops.replayTo(next, null, true, false);
+    try testing.expect(first.diverged);
+    try testing.expect(next.hist.carried.?.diverged);
+    try testing.expect(next.hist.carried.?.skip == null);
+    // Later differences follow from the first: not reported again on this pass.
+    _ = try Ops.rewind(next, 25);
+    const second = try Ops.replayTo(next, null, true, false);
+    try testing.expect(second.diverged);
+    try testing.expect(second.checked >= 1);
+}
+
+test "engine headless: replay restores each image's seed, and a logged edit that no longer applies stops it" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try play(loop, 30);
+    // A save from another run, with another seed.
+    const other = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, other);
+    other.core.seed = 77;
+    try play(other, 5);
+    const image = try other.writeSnapshotAlloc(gpa);
+    defer gpa.free(image);
+    var report: gk_world.RestoreReport = .{};
+    try loop.restore(image, &report);
+    try testing.expectEqual(@as(u64, 77), loop.core.seed);
+    try play(loop, 12);
+    _ = try Ops.rewind(loop, 6);
+    try testing.expectEqual(@as(u64, 77), loop.core.seed);
+
+    // An edit whose row the World no longer has does not apply on replay.
+    const edits = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, edits);
+    try play(edits, 20);
+    Ops.onEdit(edits, .despawn, "rows#999", "");
+    try play(edits, 3);
+    _ = try Ops.rewind(edits, 15);
+    const r = try Ops.replayTo(edits, null, false, false);
+    try testing.expectEqualStrings("a logged edit did not apply", r.stopped.?);
 }

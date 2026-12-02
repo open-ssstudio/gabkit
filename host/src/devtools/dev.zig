@@ -248,10 +248,14 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn apply(dev: *Dev) void {
-        if (dev.registry.apply()) {
+        const applied = dev.registry.applyIn(if (dev.history) |h| h.world else &.{});
+        if (applied.touched) {
             dev.audio_dirty = true;
             dev.builtin_settings.refreshRender();
-            dev.touch();
+            // Only a tunable of the World is a change the rewind history must know about (audio, render and other
+            // settings are not in the World).
+            if (applied.inside) if (dev.history) |h| h.written(h.userdata, false);
+            if (dev.touch_callback) |notify| notify.run(notify.context);
         }
     }
 
@@ -299,9 +303,15 @@ pub const Dev = if (enabled) struct {
         dev.touch_callback = .{ .context = @ptrCast(@constCast(context)), .run = Wrap.run };
     }
 
+    /// After a game command: the rewind history checks whether it wrote the World, then the game's touch callback.
     pub fn touch(dev: *Dev) void {
-        if (dev.history) |h| h.written(h.userdata);
+        if (dev.history) |h| h.written(h.userdata, true);
         if (dev.touch_callback) |notify| notify.run(notify.context);
+    }
+
+    /// Before a game command (see `History.before`).
+    pub fn beforeCommand(dev: *Dev) void {
+        if (dev.history) |h| h.before(h.userdata);
     }
 
     pub const History = struct {
@@ -312,13 +322,24 @@ pub const Dev = if (enabled) struct {
         live: *const fn (*anyopaque) void,
         /// `hist 30 s | 3410 / 3600 | IN HISTORY`.
         status: *const fn (*anyopaque, buf: []u8) []const u8,
-        written: *const fn (*anyopaque) void,
+        /// Before a game command: the history notes the World's hash.
+        before: *const fn (*anyopaque) void,
+        /// After a game command (`compare`: it is a change only when the hash moved) or a change to a tunable inside
+        /// `world`: live it is a cut; in history it is undone (the future is kept).
+        written: *const fn (*anyopaque, compare: bool) void,
+        /// The World's bytes: a tunable pointing in here is game state.
+        world: []const u8,
     };
 
     /// What the console runs after a game command: the history's cut, then the game's touch callback.
     fn commandTouch(dev: *Dev) ?console.Touch {
         if (dev.history == null) return dev.touch_callback;
-        return .{ .context = dev, .run = touchedByCommand };
+        return .{ .context = dev, .run = touchedByCommand, .before = beforeByCommand };
+    }
+
+    fn beforeByCommand(context: ?*anyopaque) void {
+        const dev: *Dev = @ptrCast(@alignCast(context.?));
+        dev.beforeCommand();
     }
 
     fn touchedByCommand(context: ?*anyopaque) void {

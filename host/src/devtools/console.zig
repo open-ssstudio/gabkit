@@ -168,6 +168,9 @@ pub const builtins = [_][]const u8{ "set", "get", "reset", "save", "help" };
 pub const Touch = struct {
     context: ?*anyopaque,
     run: *const fn (context: ?*anyopaque) void,
+    /// Runs before each queued command (the rewind history notes the World's hash, to tell a command that wrote
+    /// nothing).
+    before: ?*const fn (context: ?*anyopaque) void = null,
 };
 
 pub const Save = struct {
@@ -268,6 +271,7 @@ pub const State = struct {
             const line = entry.get();
             state.logAs(.info, .cmd, std.fmt.bufPrint(&buffer, "> {s}", .{line}) catch line);
             var out: std.Io.Writer = .fixed(&buffer);
+            if (touch) |notify| if (notify.before) |before| before(notify.context);
             const touched = state.execute(registry, line, &out, save) catch |err| {
                 state.logAs(.@"error", .cmd, if (err == error.OverridesChanged) "OverridesChanged: file edited on disk. Wait for reload before saving again." else @errorName(err));
                 continue;

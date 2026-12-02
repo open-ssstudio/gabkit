@@ -111,3 +111,29 @@ test "typed writes use declared and type bounds without the inferred panel range
     try std.testing.expect(registry.apply());
     try std.testing.expectEqual(@as(u32, 0), settings.zero);
 }
+
+test "applyIn says whether a changed row points into a range (the rewind history's World)" {
+    const Inside = struct { speed: f32 = 1 };
+    const Outside = struct { volume: f32 = 1 };
+    const World = struct { pad: u64 = 0, tuned: Inside = .{} };
+    var world: World = .{};
+    var other: Outside = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try tune.register(&registry, "game", &world.tuned);
+    try tune.register(&registry, "audio", &other);
+    const range = std.mem.asBytes(&world);
+
+    try registry.set("audio.volume", .{ .float = 0.5 });
+    const a = registry.applyIn(range);
+    try expect(a.touched and !a.inside);
+
+    try registry.set("game.speed", .{ .float = 2 });
+    const b = registry.applyIn(range);
+    try expect(b.touched and b.inside);
+
+    // The same value again changes nothing.
+    try registry.set("game.speed", .{ .float = 2 });
+    const c = registry.applyIn(range);
+    try expect(!c.touched and !c.inside);
+}

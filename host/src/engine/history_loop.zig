@@ -49,9 +49,62 @@ pub fn Ops(comptime Loop: type) type {
     return struct {
         const World = Loop.World;
 
-        fn setTick(self: *Loop, tick: u64) void {
+        /// The run's clock from an image: its tick and seed (a snapshot load changes the seed).
+        fn setClock(self: *Loop, tick: u64, seed: u64) void {
             self.core.tick_count = tick;
             self.app.ticks = tick;
+            self.core.seed = seed;
+            self.app.seed = seed;
+            self.hist.seed = seed;
+        }
+
+        /// An image into the live World with its clock.
+        fn put(self: *Loop, s: anytype) !void {
+            try gk_world.memory.copyWhole(self.app.gpa, self.core.world, s.world);
+            setClock(self, s.tick, s.seed);
+        }
+
+        /// The game's mixer, when it opened one.
+        fn mixer(self: *Loop) ?*host.audio.Mixer {
+            const state = self.app.get(@import("defaults.zig").audio) orelse return null;
+            return state.mixer;
+        }
+
+        /// A rewind leaves every playing voice in a future that is gone.
+        fn stopAudio(self: *Loop) void {
+            if (mixer(self)) |m| _ = m.stopAll();
+        }
+
+        /// The dev gains while a replay runs muted, put back after.
+        const Muted = struct {
+            const max_buses = 64;
+            m: ?*host.audio.Mixer = null,
+            master: u32 = 0,
+            buses: [max_buses]u32 = undefined,
+            n: usize = 0,
+        };
+
+        /// Replay runs the game's ticks again: the sounds they start are muted, then stopped when it ends.
+        fn mute(self: *Loop) Muted {
+            const m = mixer(self) orelse return .{};
+            if (comptime @TypeOf(m.core.master.dev_gain) == void) return .{};
+            var saved: Muted = .{ .m = m, .master = m.core.master.dev_gain.load(.monotonic) };
+            saved.n = @min(m.core.buses.len, Muted.max_buses);
+            const silent: u32 = @bitCast(@as(f32, 0));
+            m.core.master.dev_gain.store(silent, .monotonic);
+            for (m.core.buses[0..saved.n], saved.buses[0..saved.n]) |*bus, *bits| {
+                bits.* = bus.dev_gain.load(.monotonic);
+                bus.dev_gain.store(silent, .monotonic);
+            }
+            return saved;
+        }
+
+        fn unmute(saved: *const Muted) void {
+            const m = saved.m orelse return;
+            if (comptime @TypeOf(m.core.master.dev_gain) == void) return;
+            _ = m.stopAll();
+            m.core.master.dev_gain.store(saved.master, .monotonic);
+            for (m.core.buses[0..saved.n], saved.buses[0..saved.n]) |*bus, bits| bus.dev_gain.store(bits, .monotonic);
         }
 
         /// The clock the toolbar and live control share.
@@ -84,7 +137,7 @@ pub fn Ops(comptime Loop: type) type {
         /// Starts the history on the World as it is now (after `start` and any restore).
         pub fn start(self: *Loop, cfg: host.app.HistoryConfig, seconds: u16) !void {
             if (seconds == 0 or self.hist.on) return;
-            try self.hist.start(self.app.gpa, self.core.world, self.core.tick_count, self.core.hz, seconds, cfg.max_bytes, cfg.log_bytes);
+            try self.hist.start(self.app.gpa, self.core.world, self.core.tick_count, self.core.seed, self.core.hz, seconds, cfg.max_bytes, cfg.log_bytes);
         }
 
         pub fn deinit(self: *Loop) void {
@@ -94,11 +147,14 @@ pub fn Ops(comptime Loop: type) type {
         // Logging.
 
         pub fn onTick(self: *Loop) void {
-            if (recording(self)) self.hist.recordTick(self.core.world, self.core.tick_count);
+            if (!recording(self)) return;
+            self.hist.seed = self.core.seed;
+            self.hist.recordTick(self.core.world, self.core.tick_count);
         }
 
         pub fn onFrame(self: *Loop, alpha: f32, dt: f32) void {
             if (!recording(self)) return;
+            self.hist.seed = self.core.seed;
             var buf: [8]u8 = undefined;
             self.hist.record(.frame, history.encodeFrame(&buf, alpha, dt), self.core.world, self.core.tick_count);
         }
@@ -107,23 +163,22 @@ pub fn Ops(comptime Loop: type) type {
         pub fn onEvent(self: *Loop, ev: host.app.Event) void {
             if (!recording(self)) return;
             const h = &self.hist;
+            h.seed = self.core.seed;
             if (history.encodeEvent(&h.encode_buf, ev)) |payload|
                 h.record(.event, payload, self.core.world, self.core.tick_count)
             else
                 h.cut(self.core.world, self.core.tick_count);
         }
 
-        /// Before a World edit: in history it branches first.
-        pub fn beforeEdit(self: *Loop) void {
-            if (self.hist.on and self.hist.in_history) _ = branch(self);
-        }
-
-        /// A World edit that succeeded (`world.set`, `spawn`, `despawn`, the console and the World panel).
+        /// A World edit that succeeded (`world.set`, `spawn`, `despawn`, the console and the World panel). In history
+        /// it branches first: the edit starts a new future at the cursor. A refused edit changes nothing.
         pub fn onEdit(self: *Loop, op: history.EditOp, path: []const u8, value: []const u8) void {
             const h = &self.hist;
-            if (!h.on) return;
+            if (!h.on or h.replaying) return;
             h.no_cut = true;
+            if (h.in_history) _ = branch(self);
             if (!recording(self)) return;
+            h.seed = self.core.seed;
             if (history.encodeEdit(&h.encode_buf, op, path, value)) |payload|
                 h.record(.edit, payload, self.core.world, self.core.tick_count)
             else
@@ -136,7 +191,23 @@ pub fn Ops(comptime Loop: type) type {
             const h = &self.hist;
             if (!h.on or h.replaying) return;
             if (h.in_history) _ = branch(self);
+            h.seed = self.core.seed;
             h.cut(self.core.world, self.core.tick_count);
+        }
+
+        /// Puts the World back to what the log says it is at the cursor: the newest image at or before it, replayed to
+        /// it. Undoes a change made to the World in history, and rebuilds the World before a tick that failed in replay.
+        fn restoreCursor(self: *Loop) !?[]const u8 {
+            const h = &self.hist;
+            const target = h.cursor;
+            const i = h.imageAtOrBeforePos(target) orelse return "no image at or before the cursor";
+            const s = h.slot(i);
+            try put(self, s);
+            h.cursor = s.pos;
+            h.cursor_tick = s.tick;
+            h.in_history = true;
+            const r = try replay(self, .{ .pos = target }, false, false);
+            return r.stopped;
         }
 
         /// Drops the future after the cursor and goes live (Q5). Returns the tick it branched at.
@@ -171,21 +242,36 @@ pub fn Ops(comptime Loop: type) type {
 
         // Replay.
 
-        fn applyEdit(self: *Loop, payload: []const u8) void {
-            const e = history.decodeEdit(payload) orelse return;
+        /// Replays a logged World edit; false when it does not apply (the World is not what it was when it was made).
+        fn applyEdit(self: *Loop, payload: []const u8) bool {
+            const e = history.decodeEdit(payload) orelse return false;
             var d: gk_world.path.Diag = .{};
             var out_buf: [512]u8 = undefined;
             var out: Writer = .fixed(&out_buf);
-            var scratch: [16 * 1024]u8 = undefined;
-            var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+            var fba: std.heap.FixedBufferAllocator = .init(self.hist.edit_mem);
             const world = self.core.world;
             const r = switch (e.op) {
                 .set => gk_world.path.set(world, e.path, e.value, &d),
                 .spawn => gk_world.path.spawn(world, e.path, e.value, fba.allocator(), &out, &d),
                 .despawn => gk_world.path.despawn(world, e.path, &d),
-                _ => return,
+                _ => return false,
             };
-            r catch |err| log(self, "history: the logged edit of {s} did not apply ({s}: {s})", .{ e.path, @errorName(err), d.text() });
+            r catch |err| {
+                log(self, "history: the logged edit of {s} did not apply ({s}: {s})", .{ e.path, @errorName(err), d.text() });
+                return false;
+            };
+            return true;
+        }
+
+        /// The first carried hash after `tick`: a replay starts comparing there.
+        fn firstHashAfter(hashes: anytype, tick: u64) usize {
+            var lo: usize = 0;
+            var hi: usize = hashes.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (hashes[mid].tick <= tick) lo = mid + 1 else hi = mid;
+            }
+            return lo;
         }
 
         /// Runs the log from the cursor until `stop`. `check` compares the World with each image passed (same build)
@@ -198,7 +284,10 @@ pub fn Ops(comptime Loop: type) type {
             defer zone.end();
             h.replaying = true;
             defer h.replaying = false;
+            const muted = mute(self);
+            defer unmute(&muted);
             var last_ok = self.core.tick_count;
+            if (h.carried) |*c| c.next = firstHashAfter(c.hashes, self.core.tick_count);
             while (h.cursor < h.log.end) {
                 switch (stop) {
                     .tick => |t| if (self.core.tick_count >= t) break,
@@ -235,15 +324,16 @@ pub fn Ops(comptime Loop: type) type {
                         };
                         try self.deliver(ev);
                     },
-                    .edit => applyEdit(self, rec.payload),
+                    .edit => if (!applyEdit(self, rec.payload)) {
+                        res.stopped = "a logged edit did not apply";
+                        break;
+                    },
                     .cut => {
                         const i = h.imageAt(rec.next) orelse {
                             res.stopped = "a cut (a snapshot load, or resume after a held failure) whose image is not here";
                             break;
                         };
-                        const s = h.slot(i);
-                        try gk_world.memory.copyWhole(self.app.gpa, self.core.world, s.world);
-                        setTick(self, s.tick);
+                        try put(self, h.slot(i));
                     },
                     _ => {
                         res.stopped = "an unknown log record";
@@ -256,9 +346,16 @@ pub fn Ops(comptime Loop: type) type {
                     res.stopped = "a hook failed; the failure is held";
                     break;
                 }
-                if (!check or rec.kind != .tick) continue;
+                if (rec.kind != .tick) continue;
+                // Past the newest image (a replay after a restart runs the carried log): images as the live run takes
+                // them, into slots that already exist, so the next rewind starts near its target.
+                if (h.newest()) |n| if (h.cursor > n.pos and self.core.tick_count >= n.tick + h.interval) {
+                    h.seed = self.core.seed;
+                    h.take(self.core.world, self.core.tick_count, h.cursor, false);
+                };
+                if (!check) continue;
                 if (h.carried) |*c| {
-                    if (!c.check) continue;
+                    if (c.skip != null or c.diverged) continue;
                     const tick = self.core.tick_count;
                     while (c.next < c.hashes.len and c.hashes[c.next].tick < tick) c.next += 1;
                     if (c.next == c.hashes.len or c.hashes[c.next].tick != tick) continue;
@@ -270,7 +367,7 @@ pub fn Ops(comptime Loop: type) type {
                         continue;
                     }
                     // Changed code: the first difference is reported, later ones follow from it.
-                    c.check = false;
+                    c.diverged = true;
                     h.div = .{ .from = last_ok, .to = tick, .carried = true };
                     res.diverged = true;
                     log(self, "history: the new code changes the run between tick {d} and {d}", .{ last_ok, tick });
@@ -279,14 +376,14 @@ pub fn Ops(comptime Loop: type) type {
                     const s = h.slot(i);
                     if (s.cut) continue;
                     res.checked += 1;
-                    if (gk_world.snapshot.hash(self.core.world) == gk_world.snapshot.hash(s.world)) {
+                    if (gk_world.snapshot.hash(self.core.world) == s.hash) {
                         last_ok = s.tick;
                         continue;
                     }
                     // Same build: replay must be exact, so a difference stops it. The recorded image is put back.
                     h.div = .{ .from = last_ok, .to = s.tick };
                     h.div.n = gk_world.diff(s.world, self.core.world, &.{}, &h.div.paths).len;
-                    try gk_world.memory.copyWhole(self.app.gpa, self.core.world, s.world);
+                    try put(self, s);
                     res.diverged = true;
                     logDivergence(self, "replay is not deterministic");
                     break;
@@ -311,13 +408,15 @@ pub fn Ops(comptime Loop: type) type {
             if (!h.on) return error.NoHistory;
             if (tick < h.from() or tick > h.head_tick) return error.OutOfWindow;
             const t0 = now();
-            // The failure lies in the future the rewind leaves.
-            if (self.app.failure != null) self.app.resumeRun();
             const i = h.imageAtOrBefore(tick) orelse return error.OutOfWindow;
             const s = h.slot(i);
             const image_tick = s.tick;
-            try gk_world.memory.copyWhole(self.app.gpa, self.core.world, s.world);
-            setTick(self, s.tick);
+            try put(self, s);
+            // The failure lies in the future the rewind leaves.
+            if (self.app.failure != null) self.app.resumeRun();
+            stopAudio(self);
+            // A new pass over the carried log reports its first difference again.
+            if (h.carried) |*c| c.diverged = false;
             h.cursor = s.pos;
             h.cursor_tick = s.tick;
             h.in_history = true;
@@ -340,8 +439,7 @@ pub fn Ops(comptime Loop: type) type {
                 const at = if (target) |t| h.imageAtOrBefore(t) else if (h.count != 0) h.count - 1 else null;
                 if (at) |i| if (h.slot(i).pos > h.cursor) {
                     const s = h.slot(i);
-                    try gk_world.memory.copyWhole(self.app.gpa, self.core.world, s.world);
-                    setTick(self, s.tick);
+                    try put(self, s);
                     h.cursor = s.pos;
                     h.cursor_tick = s.tick;
                 };
@@ -376,7 +474,7 @@ pub fn Ops(comptime Loop: type) type {
         pub fn status(self: *Loop, buf: []u8) []const u8 {
             const h = &self.hist;
             if (!h.on) return "";
-            return std.fmt.bufPrint(buf, "hist {d} s | {d} / {d}{s}", .{ (h.head_tick - h.from()) / @max(1, h.hz), h.cursor_tick, h.head_tick, if (h.in_history) " | IN HISTORY" else "" }) catch "";
+            return std.fmt.bufPrint(buf, "hist {d} s | {d} / {d}{s}", .{ (h.head_tick -| h.from()) / @max(1, h.hz), h.cursor_tick, h.head_tick, if (h.in_history) " | IN HISTORY" else "" }) catch "";
         }
 
         /// `history verify`: replays each image interval in [from, to] and compares the World with the next image.
@@ -392,16 +490,28 @@ pub fn Ops(comptime Loop: type) type {
             defer gk_world.memory.releaseRuntime(gpa, saved);
             try gk_world.memory.copy(gpa, saved, self.core.world);
             const tick = self.core.tick_count;
+            const seed = self.core.seed;
             const cursor = h.cursor;
+            const cursor_tick = h.cursor_tick;
             const in_history = h.in_history;
+            // On any way out the live World, clock and cursor are put back.
+            defer {
+                if (self.app.failure != null) self.app.resumeRun();
+                gk_world.memory.copyWhole(gpa, self.core.world, saved) catch
+                    log(self, "history verify: no memory to put the World back; it is the World at tick {d}", .{self.core.tick_count});
+                setClock(self, tick, seed);
+                h.cursor = cursor;
+                h.cursor_tick = cursor_tick;
+                h.in_history = in_history;
+                pause(self);
+            }
             var out: Verified = .{};
             var i: usize = 0;
             while (i + 1 < h.count) : (i += 1) {
                 const a = h.slot(i);
                 const b = h.slot(i + 1);
                 if (a.tick < from or b.tick > to or b.cut) continue;
-                try gk_world.memory.copyWhole(gpa, self.core.world, a.world);
-                setTick(self, a.tick);
+                try put(self, a);
                 h.cursor = a.pos;
                 h.cursor_tick = a.tick;
                 const r = replay(self, .{ .pos = b.pos }, false, false) catch |err| {
@@ -413,7 +523,7 @@ pub fn Ops(comptime Loop: type) type {
                     break;
                 }
                 out.checked += 1;
-                if (gk_world.snapshot.hash(self.core.world) != gk_world.snapshot.hash(b.world)) {
+                if (gk_world.snapshot.hash(self.core.world) != b.hash) {
                     out.mismatch = true;
                     h.div = .{ .from = a.tick, .to = b.tick };
                     h.div.n = gk_world.diff(b.world, self.core.world, &.{}, &h.div.paths).len;
@@ -421,13 +531,6 @@ pub fn Ops(comptime Loop: type) type {
                     break;
                 }
             }
-            if (self.app.failure != null) self.app.resumeRun();
-            try gk_world.memory.copyWhole(gpa, self.core.world, saved);
-            setTick(self, tick);
-            h.cursor = cursor;
-            h.cursor_tick = tick;
-            h.in_history = in_history;
-            pause(self);
             return out;
         }
 
@@ -479,7 +582,7 @@ pub fn Ops(comptime Loop: type) type {
                 const s = h.slot(i);
                 if (s.pos <= h.cursor or s.cut) continue;
                 try w.writeInt(u64, s.tick, .little);
-                try w.writeInt(u64, gk_world.snapshot.hash(s.world), .little);
+                try w.writeInt(u64, s.hash, .little);
             }
             try w.writeInt(u32, @intCast(h.log.end - h.cursor), .little);
             try writeLog(h, w, h.cursor, h.log.end);
@@ -488,15 +591,23 @@ pub fn Ops(comptime Loop: type) type {
 
         pub const Rebuilt = union(enum) { off, rebuilt, stopped: []const u8 };
 
-        /// A tick failure is held at a restart: the World before that tick is the newest image replayed to the log
-        /// end (the failed tick wrote no record). The future is dropped either way, so the next build runs live.
+        /// A tick failure is held at a restart: the World before that tick, which the restart image holds.
+        ///   - In history (the tick failed in a replay, before the cursor passed its record): the World at the cursor,
+        ///     rebuilt from the log. The run stays in history and the restart carries the log from the cursor, the
+        ///     failed tick included, so the fixed build replays it.
+        ///   - Live (the failed tick wrote no record): the newest image replayed to the log's end; the next build runs
+        ///     live.
         pub fn rebuildBeforeFailure(self: *Loop) Rebuilt {
             const h = &self.hist;
             if (!h.on or h.count == 0) return .off;
             self.app.resumeRun();
+            if (h.in_history) {
+                const why = restoreCursor(self) catch |err| return .{ .stopped = @errorName(err) };
+                if (self.app.failure != null) self.app.resumeRun();
+                return if (why) |w| .{ .stopped = w } else .rebuilt;
+            }
             const s = h.newest().?;
-            gk_world.memory.copyWhole(self.app.gpa, self.core.world, s.world) catch return .{ .stopped = "no memory to copy the newest image" };
-            setTick(self, s.tick);
+            put(self, s) catch return .{ .stopped = "no memory to copy the newest image" };
             h.cursor = s.pos;
             h.cursor_tick = s.tick;
             h.in_history = true;
@@ -523,7 +634,7 @@ pub fn Ops(comptime Loop: type) type {
                 const s = h.slot(i);
                 const image = try gk_world.snapshot.writeAlloc(gpa, s.world, .{ .gabkit_build = self.core.gabkit_build, .game_build = self.core.game_build });
                 defer gpa.free(image);
-                try history.writeImageRow(w, s.tick, s.pos - h.log.start, s.cut, self.core.game_build, image);
+                try history.writeImageRow(w, s.tick, s.pos - h.log.start, s.cut, self.core.game_build, s.seed, image);
             }
             try w.writeInt(u32, 0, .little);
             try w.writeInt(u32, @intCast(h.log.end - h.log.start), .little);
@@ -531,6 +642,7 @@ pub fn Ops(comptime Loop: type) type {
             var view = self.core;
             view.world = oldest.world;
             view.tick_count = oldest.tick;
+            view.seed = oldest.seed;
             const states = [_]gk_world.snapshot.State{.{ .name = history.state_name, .bytes = out.written() }};
             return view.writeSnapshotAllocWith(gpa, &states);
         }
@@ -571,28 +683,35 @@ pub fn Ops(comptime Loop: type) type {
                 s.tick = row.tick;
                 s.pos = row.offset;
                 s.cut = row.cut;
+                s.seed = row.seed;
+                s.hash = gk_world.snapshot.hash(s.world);
                 h.count += 1;
                 images += 1;
             }
             h.last_image_tick = h.newest().?.tick;
             // Changed code (a restart, or a repro from another build): the future is checked by hashes.
             if (d.image_count == 0 or info.game_build != self.core.game_build) {
-                const hashes = h.gpa.alloc(history.History(World).TickHash, d.hash_count) catch blk: {
+                const TickHash = history.History(World).TickHash;
+                const hashes = h.gpa.alloc(TickHash, d.hash_count) catch blk: {
                     log(self, "history: no memory for the carried hashes; the carried log replays unchecked", .{});
-                    break :blk try_empty: {
-                        const none = h.gpa.alloc(history.History(World).TickHash, 0) catch unreachable;
-                        break :try_empty none;
-                    };
+                    break :blk @as([]TickHash, &.{});
                 };
                 for (hashes, 0..) |*th, i| {
                     const x = d.hash(i);
                     th.* = .{ .tick = x.tick, .hash = x.hash };
                 }
-                h.carried = .{ .from_build = info.game_build, .hashes = hashes, .check = reportEmpty(report), .reset = report.reset.count, .added = report.added.count, .dropped = report.dropped.count };
+                const skip: ?[]const u8 = if (!reportEmpty(report))
+                    "a type changed in the restart; the hash check is skipped"
+                else if (d.image_count != 0)
+                    "a repro from another build carries no hashes; the check is skipped"
+                else
+                    null;
+                h.carried = .{ .from_build = info.game_build, .hashes = hashes, .skip = skip, .reset = report.reset.count, .added = report.added.count, .dropped = report.dropped.count };
             }
             h.in_history = d.header.in_history and h.cursor < h.log.end;
             if (h.in_history) h.pause_pending = true;
-            log(self, "history: carried {d} log bytes to tick {d}, {d} images, {d} hashes{s}; {s}", .{ d.log.len, h.head_tick, images, d.hash_count, if (h.carried) |c| (if (c.check) "" else " (a type changed: the hash check is skipped)") else "", if (h.in_history) "paused in history at the cursor; replay-to head runs the old inputs" else "live" });
+            const skipped: []const u8 = if (h.carried) |c| (c.skip orelse "") else "";
+            log(self, "history: carried {d} log bytes to tick {d}, {d} images, {d} hashes{s}{s}; {s}", .{ d.log.len, h.head_tick, images, d.hash_count, if (skipped.len != 0) "; " else "", skipped, if (h.in_history) "paused in history at the cursor; replay-to head runs the old inputs" else "live" });
         }
 
         // The agent actions.
@@ -601,7 +720,7 @@ pub fn Ops(comptime Loop: type) type {
 
         const spec_history: Agent.Spec = .{
             .description = "The rewind history: its window (from, head), the cursor, whether the run is in history, the image ring and the log.",
-            .args = &.{.{ .name = "hashes", .type = "bool", .doc = "Also the World hash of each image (Debug: about 11 ms each at 10k entities)." }},
+            .args = &.{.{ .name = "hashes", .type = "bool", .doc = "Also the World hash of each image (taken with the image)." }},
             .example = "{}",
         };
         const spec_rewind: Agent.Spec = .{
@@ -653,7 +772,8 @@ pub fn Ops(comptime Loop: type) type {
             self.app.history_query = .{ .userdata = self, .write = writeQuery };
             if (comptime host.devtools.enabled) if (self.app.get(@import("defaults.zig").devtools)) |state| if (state.initialised) {
                 const dev = &state.dev;
-                dev.history = .{ .userdata = self, .back = hookBack, .live = hookLive, .status = hookStatus, .written = hookWritten };
+                const world: [*]const u8 = @ptrCast(self.core.world);
+                dev.history = .{ .userdata = self, .back = hookBack, .live = hookLive, .status = hookStatus, .before = hookBefore, .written = hookWritten, .world = world[0..@sizeOf(World)] };
                 try dev.commands.add(.{ .name = "rewind", .doc = "Rewind to tick T (or -N ticks), paused in history; Play branches", .example = "rewind -60", .args = &.{.{ .name = "tick", .type = "i64" }}, .context = self, .invoke = cmdRewind });
                 try dev.commands.add(.{ .name = "replay", .doc = "Replay the history to tick T, or to the head with no argument", .example = "replay", .args = &.{.{ .name = "tick", .type = "u64" }}, .context = self, .invoke = cmdReplay });
             };
@@ -688,15 +808,31 @@ pub fn Ops(comptime Loop: type) type {
             return status(loopOf(userdata), buf);
         }
 
-        /// The dev tools wrote the World outside the log (a game command, a settings change): a cut, unless the write
-        /// was a logged edit or a history command.
-        fn hookWritten(userdata: *anyopaque) void {
+        /// Before a dev-tools game command: the World's hash, so a command that wrote nothing is not a cut.
+        pub fn hookBefore(userdata: *anyopaque) void {
             const self = loopOf(userdata);
-            if (self.hist.no_cut) {
-                self.hist.no_cut = false;
+            self.hist.dev_hash = gk_world.snapshot.hash(self.core.world);
+        }
+
+        /// The dev tools may have written the World outside the log: after a game command (`compare`: only when its hash
+        /// changed since `hookBefore`), or a tunable that points into the World. Live, that is a cut. In history it is
+        /// undone, never a branch: the World is put back to the cursor's and the future is kept (loading the overrides
+        /// file after a restart must not drop the carried log). A logged edit or a history command is neither.
+        pub fn hookWritten(userdata: *anyopaque, compare: bool) void {
+            const self = loopOf(userdata);
+            const h = &self.hist;
+            const before = h.dev_hash;
+            h.dev_hash = null;
+            if (h.no_cut) {
+                h.no_cut = false;
                 return;
             }
-            cut(self);
+            if (!h.on or h.replaying) return;
+            if (compare) if (before) |b| if (gk_world.snapshot.hash(self.core.world) == b) return;
+            if (!h.in_history) return cut(self);
+            const stopped = restoreCursor(self) catch |err| return log(self, "history: the dev tools changed the World in history and putting it back failed ({s})", .{@errorName(err)});
+            if (stopped) |why| return log(self, "history: the dev tools changed the World in history; putting it back stopped ({s})", .{why});
+            log(self, "history: in history the World is the past; the dev tools' change to it was undone. Play (or gk-ctl resume) branches, then change it", .{});
         }
 
         fn relative(self: *Loop, t: i64) ?u64 {
@@ -749,13 +885,13 @@ pub fn Ops(comptime Loop: type) type {
             const h = &self.hist;
             if (!h.on) return refuseError(w, error.NoHistory);
             try w.print("{{\"ok\":true,\"from\":{d},\"head\":{d},\"cursor\":{d},\"in_history\":{},\"interval\":{d},\"images\":{d},\"bytes\":{d},\"log_bytes\":{d},\"dropped\":{d},\"cuts\":{d}", .{ h.from(), h.head_tick, h.cursor_tick, h.in_history, h.interval, h.count, h.imageBytes(), h.log.used(), h.dropped, h.cuts });
-            if (h.carried) |c| try w.print(",\"carried\":{{\"from_build\":{d},\"hashes\":{d},\"check\":{},\"reset\":{d},\"added\":{d},\"dropped\":{d}}}", .{ c.from_build, c.hashes.len, c.check, c.reset, c.added, c.dropped });
+            if (h.carried) |c| try w.print(",\"carried\":{{\"from_build\":{d},\"hashes\":{d},\"check\":{},\"diverged\":{},\"reset\":{d},\"added\":{d},\"dropped\":{d}}}", .{ c.from_build, c.hashes.len, c.skip == null, c.diverged, c.reset, c.added, c.dropped });
             try w.writeAll(",\"image_ticks\":[");
             for (0..h.count) |i| {
                 const s = h.slot(i);
                 if (i != 0) try w.writeByte(',');
                 if (req.hashes)
-                    try w.print("{{\"tick\":{d},\"cut\":{},\"hash\":\"{x:0>16}\"}}", .{ s.tick, s.cut, gk_world.snapshot.hash(s.world) })
+                    try w.print("{{\"tick\":{d},\"cut\":{},\"hash\":\"{x:0>16}\"}}", .{ s.tick, s.cut, s.hash })
                 else
                     try w.print("{d}", .{s.tick});
             }
@@ -784,7 +920,7 @@ pub fn Ops(comptime Loop: type) type {
             const check = req.check orelse (self.hist.carried != null);
             const r = replayTo(self, target, check, req.stop_on_diverge) catch |err| return refuseError(w, err);
             try w.print("{{\"ok\":true,\"tick\":{d},\"replayed\":{d},\"ms\":{d:.3},\"checked\":{d},\"in_history\":{}", .{ self.core.tick_count, r.replayed, ms(r.ns), r.checked, self.hist.in_history });
-            if (self.hist.carried) |c| if (check and !c.check and !r.diverged) try w.writeAll(",\"check_skipped\":\"a type changed in the restart; the hash check is skipped\"");
+            if (self.hist.carried) |c| if (check) if (c.skip) |why| try w.print(",\"check_skipped\":{f}", .{Json{ .s = why }});
             if (r.stopped) |why| try w.print(",\"stopped\":{f}", .{Json{ .s = why }});
             try w.writeAll(",\"diverged\":");
             if (r.diverged) try writeDivergence(self, w) else try w.writeAll("null");
