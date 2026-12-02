@@ -460,3 +460,39 @@ test "engine headless: replay restores each image's seed, and a logged edit that
     const r = try Ops.replayTo(edits, null, false, false);
     try testing.expectEqualStrings("a logged edit did not apply", r.stopped.?);
 }
+
+test "engine headless: capture hashes no image; a restart hashes the images after the cursor, correctly" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    const h = &loop.hist;
+    try play(loop, 60);
+    _ = try Ops.rewind(loop, 13);
+    _ = try Ops.replayTo(loop, null, false, false);
+    // Steady capture, a rewind and an unchecked replay: no image hash.
+    try testing.expectEqual(@as(u64, 0), h.hashed);
+    for (0..h.count) |i| try testing.expect(h.slot(i).hash == null);
+
+    _ = try Ops.rewind(loop, 25);
+    const carry = (try Ops.restartState(loop, gpa)).?;
+    defer gpa.free(carry);
+    // Only the images after the cursor (ticks 30 to 60), each once.
+    try testing.expectEqual(@as(u64, 4), h.hashed);
+    const d = history.decode(carry).?;
+    try testing.expectEqual(@as(u32, 4), d.hash_count);
+    for (0..d.hash_count) |k| {
+        const x = d.hash(k);
+        const i = h.imageAtOrBefore(x.tick).?;
+        try testing.expectEqual(x.tick, h.slot(i).tick);
+        try testing.expectEqual(gk_world.snapshot.hash(h.slot(i).world), x.hash);
+    }
+    // Cached: a second restart hashes nothing more.
+    const again = (try Ops.restartState(loop, gpa)).?;
+    gpa.free(again);
+    try testing.expectEqual(@as(u64, 4), h.hashed);
+    // An overwritten slot forgets its hash.
+    _ = try Ops.replayTo(loop, null, false, false);
+    try play(loop, 40);
+    try testing.expect(h.newest().?.hash == null);
+}

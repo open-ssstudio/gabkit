@@ -471,6 +471,8 @@ pub fn build(b: *std.Build) void {
                 b.step("live-restart-bench", "Time build finished -> first restored frame with 10k migrated entities (ReleaseFast host with live control)").dependOn(&bench.step);
                 const history_bench = executable(b, fast_live, "history-bench", "tools/history_bench.zig");
                 b.step("history-bench", "Measure the rewind history: per-tick capture at 1k and 10k entities, per-frame log, rewind latency (ReleaseFast host with live control)").dependOn(&b.addRunArtifact(history_bench).step);
+                const history_bench_debug = executable(b, debug, "history-bench-debug", "tools/history_bench.zig");
+                b.step("history-bench-debug", "history-bench on the Debug host (the dev profile): the restart-in-history cost with lazy image hashes").dependOn(&b.addRunArtifact(history_bench_debug).step);
             }
         }
     }

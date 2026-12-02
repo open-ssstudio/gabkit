@@ -350,8 +350,9 @@ pub fn History(comptime World: type) type {
             cut: bool = false,
             /// The run's seed then (a snapshot load changes it).
             seed: u64 = 0,
-            /// The World hash, taken with the image: replay checks and the restart carry read it.
-            hash: u64 = 0,
+            /// The World hash, computed on first need (`imageHash`: a replay check, `verify`, `history --hashes`, the
+            /// restart carry) and cached; null again when the slot is overwritten. Never on the capture path.
+            hash: ?u64 = null,
         };
 
         pub const TickHash = struct { tick: u64, hash: u64 };
@@ -397,6 +398,8 @@ pub fn History(comptime World: type) type {
         dropped: u64 = 0,
         cuts: u64 = 0,
         failed_copies: u64 = 0,
+        /// Image hashes computed (`imageHash`): the capture path computes none.
+        hashed: u64 = 0,
         carried: ?Carried = null,
         /// The Loop is replaying: nothing is logged.
         replaying: bool = false,
@@ -472,6 +475,16 @@ pub fn History(comptime World: type) type {
             return &h.slots[(h.oldest + i) % h.slots.len];
         }
 
+        /// Image `i`'s World hash, computed once and cached in its slot.
+        pub fn imageHash(h: *Self, i: usize) u64 {
+            const s = h.slot(i);
+            if (s.hash) |x| return x;
+            const x = gk_world.snapshot.hash(s.world);
+            s.hash = x;
+            h.hashed += 1;
+            return x;
+        }
+
         pub fn newest(h: *const Self) ?*Slot {
             return if (h.count == 0) null else h.slot(h.count - 1);
         }
@@ -510,7 +523,7 @@ pub fn History(comptime World: type) type {
             s.pos = pos;
             s.cut = is_cut;
             s.seed = h.seed;
-            s.hash = gk_world.snapshot.hash(s.world);
+            s.hash = null;
             if (h.count == 0) h.log.start = pos;
             h.count += 1;
             h.last_image_tick = tick;

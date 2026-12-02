@@ -7,10 +7,10 @@
   allocated once) and a fixed 16 MiB log of ticks, frames (`alpha`, `frame_dt`: the `frame` hooks replay), events and
   World edits, with a `cut` record and an image where the World changed in a way the log cannot replay (a snapshot
   load, resume after a held failure, an event over 4 KiB of text, a dev-tools command that changed the World's hash, a
-  World tunable). Each image stores its World hash and the seed. A load to an earlier tick starts the window at the
-  load. Nothing is allocated per tick or frame. On under `zig build dev` and `--gk-listen`, off for scripts; `--gk-history SECONDS`
-  per run, `Config.history` per game, `-Dhistory-seconds` / `-Dhistory-mb` (30 s, 256 MB) as dev-profile host options.
-  Compiled out of release and device builds. `docs/dev-loop.md` "Rewind".
+  World tunable). Each image stores the seed, and its World hash once something needs it. A load to an earlier tick
+  starts the window at the load. Nothing is allocated per tick or frame. On under `zig build dev` and `--gk-listen`, off
+  for scripts; `--gk-history SECONDS` per run, `Config.history` per game, `-Dhistory-seconds` / `-Dhistory-mb` (30 s,
+  256 MB) as dev-profile host options. Compiled out of release and device builds. `docs/dev-loop.md` "Rewind".
 - `gk-ctl rewind T|-N`, `replay-to T|head [--check] [--stop-on-diverge]`, `history [--hashes]`, `history verify [FROM
   TO]`, `history diff T`, `history save NAME` (the actions `engine.rewind`, `engine.replay`, `engine.history*`). In
   history, `step` replays ticks, Play, `resume` and a World edit that applied branch (the future is dropped;
@@ -30,10 +30,11 @@
   failed tick stays in the carried log); the pre-tick copy (`pre_world`) is gone.
 - `gk_world`: `memory.copyWhole` (all or nothing: `OutOfMemory` leaves the destination unchanged) and `diff` (the
   differing leaf values of two Worlds as paths, bounded, no allocation, about one hash).
-- Cost (`zig build history-bench`, ReleaseFast, instruction counts): capture 1.5k instructions a tick at 1k entities,
-  14.1k at 10k (about 2 us), mostly the image hash once a second; a frame record 204 instructions; a rewind over 59
-  ticks 0.1 ms at 1k, 0.2 ms at 10k; a restart 25 s back in history 0.13 ms to write and 0.41 ms to read at 10k. In
-  Debug the image hash is about 11 ms at 10k, once a second. The 10k live restart bench stays at about 150 ms.
+- Cost (`zig build history-bench`, ReleaseFast, instruction counts): capture 125 instructions a tick at 1k entities
+  (5.6%), 502 at 10k (2.4%), plus a `memcpy` of the World once a second (image hashes are computed only when needed);
+  a frame record 202 instructions; a rewind over 59 ticks 0.1 ms at 1k, 0.2 ms at 10k; a restart in history at 10k
+  writes in 0.3 ms (5 s back) to 1.0 ms (25 s back), 5 to 22 ms in Debug (`history-bench-debug`). The 10k live restart
+  bench stays at about 150 ms.
 
 ### World codec rejects undefined values in safety builds (GKIT-63)
 - `codec.write` (the snapshot, the world hash and the live restart's size and write passes) and the save writer check a

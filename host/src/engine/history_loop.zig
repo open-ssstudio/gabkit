@@ -376,7 +376,7 @@ pub fn Ops(comptime Loop: type) type {
                     const s = h.slot(i);
                     if (s.cut) continue;
                     res.checked += 1;
-                    if (gk_world.snapshot.hash(self.core.world) == s.hash) {
+                    if (gk_world.snapshot.hash(self.core.world) == h.imageHash(i)) {
                         last_ok = s.tick;
                         continue;
                     }
@@ -523,7 +523,7 @@ pub fn Ops(comptime Loop: type) type {
                     break;
                 }
                 out.checked += 1;
-                if (gk_world.snapshot.hash(self.core.world) != b.hash) {
+                if (gk_world.snapshot.hash(self.core.world) != h.imageHash(i + 1)) {
                     out.mismatch = true;
                     h.div = .{ .from = a.tick, .to = b.tick };
                     h.div.n = gk_world.diff(b.world, self.core.world, &.{}, &h.div.paths).len;
@@ -582,7 +582,8 @@ pub fn Ops(comptime Loop: type) type {
                 const s = h.slot(i);
                 if (s.pos <= h.cursor or s.cut) continue;
                 try w.writeInt(u64, s.tick, .little);
-                try w.writeInt(u64, s.hash, .little);
+                // Images hashed already (by a replay check) are free; the rest cost one hash each.
+                try w.writeInt(u64, h.imageHash(i), .little);
             }
             try w.writeInt(u32, @intCast(h.log.end - h.cursor), .little);
             try writeLog(h, w, h.cursor, h.log.end);
@@ -684,7 +685,7 @@ pub fn Ops(comptime Loop: type) type {
                 s.pos = row.offset;
                 s.cut = row.cut;
                 s.seed = row.seed;
-                s.hash = gk_world.snapshot.hash(s.world);
+                s.hash = null;
                 h.count += 1;
                 images += 1;
             }
@@ -720,7 +721,7 @@ pub fn Ops(comptime Loop: type) type {
 
         const spec_history: Agent.Spec = .{
             .description = "The rewind history: its window (from, head), the cursor, whether the run is in history, the image ring and the log.",
-            .args = &.{.{ .name = "hashes", .type = "bool", .doc = "Also the World hash of each image (taken with the image)." }},
+            .args = &.{.{ .name = "hashes", .type = "bool", .doc = "Also the World hash of each image (computed on first need, then cached)." }},
             .example = "{}",
         };
         const spec_rewind: Agent.Spec = .{
@@ -891,7 +892,7 @@ pub fn Ops(comptime Loop: type) type {
                 const s = h.slot(i);
                 if (i != 0) try w.writeByte(',');
                 if (req.hashes)
-                    try w.print("{{\"tick\":{d},\"cut\":{},\"hash\":\"{x:0>16}\"}}", .{ s.tick, s.cut, s.hash })
+                    try w.print("{{\"tick\":{d},\"cut\":{},\"hash\":\"{x:0>16}\"}}", .{ s.tick, s.cut, h.imageHash(i) })
                 else
                     try w.print("{d}", .{s.tick});
             }

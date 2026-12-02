@@ -564,8 +564,8 @@ profile: `HostOptions.history_seconds` (30) and `history_mb` (256), passed by `a
 **What it holds.**
 - One image a second (every `hz` ticks): a raw copy of the World (`gk_world.memory.copy`) into a slot allocated when
   history starts. The ring has `seconds + 1` slots, fewer when `max_bytes` cannot hold them, at least 2.
-- Each image's World hash and the run's seed, taken with it. The hash is what replay and `verify` compare against; in a
-  Debug build at 10,000 entities it costs about 11 ms once a second.
+- Each image's run seed, taken with it, and its World hash, computed only on first need (a replay check, `verify`,
+  `history --hashes`, a restart in history) and kept until the slot is reused. The capture never hashes.
 - A fixed log ring (`log_bytes`, clamped to 4 KiB .. 4 GiB), records of 1 to 11 bytes for the usual frame: each `tick`;
   each frame's `alpha` and `frame_dt` (the `frame` hooks are replayed, so a game whose `frame` writes the World replays
   exactly); each event the game took; each World edit from `gk-ctl world set|spawn|despawn` or the World panel; and a
@@ -633,17 +633,26 @@ breaks. A failure to set up history (its agent actions, the toolbar) is logged a
 
 **Costs** (`zig build history-bench`, ReleaseFast host with live control, instruction counts pinned to one core):
 
-| Entities | Image | Capture per tick | Frame record | Rewind (image + 59 ticks) | Restart 25 s back in history (write / read) |
-|---:|---:|---:|---:|---:|---:|
-| 1k | 31 KiB | 1.5k instructions, 0.3 us | 204 instructions | 227k instructions, 0.1 ms | 126k / 210k instructions, 0.06 / 0.37 ms |
-| 10k | 313 KiB | 14.1k instructions, about 2 us | 204 instructions | 1.29M instructions, 0.2 ms | 1.2M / 1.58M instructions, 0.13 / 0.41 ms |
+| Entities | Image | Capture per tick | Frame record | Rewind (image + 59 ticks) |
+|---:|---:|---:|---:|---:|
+| 1k | 31 KiB | 125 instructions (5.6%), 0.1 to 0.2 us | 202 instructions | 227k instructions, 0.1 ms |
+| 10k | 313 KiB | 502 instructions (2.4%), about 1.5 us | 202 instructions | 1.29M instructions, 0.2 ms |
 
-The capture per tick is the tick record plus one image a second, copied and hashed, spread over its 60 ticks: the hash
-is most of it (the bench's tick is cheap, so it is about two thirds of it). The image copy is a `memcpy`, which counts
-as few instructions: compare its wall time. A restart in history writes the carried log and the stored hashes of the
-images after the cursor (no hashing at restart) and the new build reads them back; replay back to the head is not part
-of it. `live-restart-bench` (10k entities, ReleaseFast) stays at about 150 ms from the build's end to the first restored
-frame.
+The capture per tick is the tick record plus one image copy a second, spread over its 60 ticks. The image copy is a
+`memcpy`, which counts as few instructions: compare its wall time.
+
+A restart in history writes the carried log and the hash of each image after the cursor that no replay check has
+hashed yet, so its cost grows with how far back the cursor is; the new build then reads the carry. Replay back to the
+head is not part of it. At 10k entities, no hash cached (`history-bench`, and `history-bench-debug` for the Debug dev
+profile):
+
+| Cursor | Write, ReleaseFast | Read, ReleaseFast | Write, Debug | Read, Debug |
+|---:|---:|---:|---:|---:|
+| 5 s back (5 hashes) | 5.3M instructions, 0.33 ms | 0.76M instructions, 0.34 ms | 57M instructions, 5.3 ms | 9.6M instructions, 11 ms |
+| 25 s back (25 hashes) | 21.6M instructions, 1.0 ms | 0.76M instructions, 0.31 ms | 243M instructions, 22 ms | 9.6M instructions, 11 ms |
+
+A Debug image hash at 10k is about 0.9 ms. `live-restart-bench` (10k entities, ReleaseFast) stays at about 150 ms from
+the build's end to the first restored frame.
 
 ## Later
 
