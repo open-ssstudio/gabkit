@@ -272,6 +272,7 @@ pub fn build(b: *std.Build) void {
             .version_code = 1,
             .version_name = "1.0",
             .icons = icons,
+            .vibrate = true,
         },
     });
     b.step("apk-dev", "Build the dev-profile consumer APK (debuggable, live control, Effekseer)").dependOn(
@@ -296,6 +297,7 @@ pub fn build(b: *std.Build) void {
             .version_code = 1,
             .version_name = "1.0",
             .icons = icons,
+            .vibrate = true,
         },
         .maven = .{ .shrink = false },
     });

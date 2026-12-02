@@ -3798,7 +3798,7 @@ const apk = host.addAndroidApk(b, dep, .{
             .{ .density = .mdpi, .path = "icons/mdpi.png" },
             .{ .density = .xhdpi, .path = "icons/xhdpi.png" },
         },
-        .permissions = &.{"android.permission.VIBRATE"},
+        .vibrate = true, // adds android.permission.VIBRATE for host.haptics; other permissions go in .permissions
     },
 });
 b.step("apk", "Build the Android APK").dependOn(&b.addInstallFile(apk, "game.apk").step);
@@ -4505,6 +4505,45 @@ game does both itself). Saving in the background: `engine.saves` writes the game
 **Profiler.** The three `power.*` plots (see "Frame profiler") are recorded every frame in a profiler build, -1 when unknown.
 
 Sampling can be switched off with `.power = .{ .enabled = false }`: no thread, every reading `.unknown`.
+
+### Haptics
+
+`host.haptics` plays short vibrations from ids, in the same spirit as the UI's cue ids (docs/ui-stack.md "Sound and haptics are ids"):
+
+```zig
+host.haptics.play(2);                          // standard effect: 1 tick, 2 click, 3 heavy_click, 4 double_click
+try host.haptics.define(16, .{ .one_shot = .{ .ms = 40, .amplitude = 180 } });   // a game id, 16..255, table of 32
+host.haptics.play(16);
+host.haptics.oneShot(25, null);                // ms (cut to Config.haptics.max_ms), amplitude 1..255 or null = device default
+host.haptics.setEnabled(false);                // a settings toggle: drops plays and cancels a running vibration
+const s = host.haptics.stats();                // .enabled, .device, .requested, .performed, .dropped_*, .failed
+                                               // (performed and failed count effects and one shots, never cancels)
+```
+
+- **Ids.** 1..4 are the platform's predefined effects (`VibrationEffect.EFFECT_TICK`, `CLICK`, `HEAVY_CLICK`, `DOUBLE_CLICK`, API
+  29); 0 is "no haptic"; 5..15 are reserved; 16..255 come from `define(id, Pattern)`, where `Pattern` is `.{ .effect = .click }` or
+  `.{ .one_shot = .{ .ms, .amplitude } }` (`error.InvalidId`, `InvalidPattern`, `TableFull` after 32 ids; redefining replaces). An
+  unknown id is dropped, counted in `dropped_unknown` and logged once per id.
+- **Config.** `Config.haptics = .{ .min_interval_ms = 40, .max_ms = 1000 }` (`max_ms` must be above 0). There is no config switch to start off: call `setEnabled(false)` first thing (a settings toggle reads the saved choice). A play within `min_interval_ms` of the last
+  accepted one is dropped (`dropped_rate`); a dropped play does not restart the window.
+- **Threads.** `play` and `oneShot` run on the frame thread and make no platform call: they check the switch and the rate limit, store
+  one packed request in an atomic mailbox (the latest wins; the effect that was not yet started is replaced) and signal a semaphore.
+  The `gk-haptics` worker does the Android calls over raw JNI (binder): `VibratorManager.getDefaultVibrator()` on API 31 and newer,
+  else `getSystemService("vibrator")`, from the application context; `hasVibrator()` once; `createPredefined` for effects and
+  `createOneShot` for one shots, with `DEFAULT_AMPLITUDE` when the vibrator has no amplitude control. Every exception is cleared.
+  Nothing allocates per play. `define` is for the frame thread (start), not concurrent with `play`.
+- **Permission.** `android.permission.VIBRATE` is opt-in: set `Identity.vibrate = true` in the APK options (de-duplicated against
+  `Identity.permissions`). Without it the worker finds the permission missing, logs once ("VIBRATE is not granted"), reports
+  `stats().device == .permission_denied` and every play is silent. A game that never plays never reaches the permission check: a cancel (background, `setEnabled(false)`, a replay) is only sent after a play since the previous cancel, and with nothing played it makes no platform call, logs nothing and leaves `device` at `.unknown`. A device with no vibrator reports `.no_vibrator`.
+- **Lifecycle and replay.** Going to the background cancels the vibration and drops plays until the app is back
+  (`dropped_muted`). A replay or rewind (`engine` history) runs the game's `tick` again and plays nothing. Haptics are device output:
+  play them from `event`, `frame` or a UI cue, not as a World effect.
+- **Desktop and iOS** have no backend: `start` logs one line ("no vibration on this platform"), `device == .unsupported`, and every call
+  is a counted no-op (`dropped_unsupported`). iOS needs a Core Haptics backend later; Android API 33's `VibrationAttributes`
+  (`USAGE_TOUCH`) is a later refinement.
+- **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
+- **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
+  "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.
 
 ### Android text stress
 

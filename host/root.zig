@@ -11,6 +11,8 @@ pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
 /// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
 pub const power = @import("src/power.zig");
+/// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
+pub const haptics = @import("src/haptics.zig");
 /// Phone presets of `--gk-device` (docs/host.md "Fake safe area and device presets").
 pub const device_presets = @import("src/device_presets.zig");
 pub const app = @import("src/app.zig");
@@ -207,6 +209,7 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
+    _ = haptics;
     _ = device_presets;
     _ = @import("src/engine/thermal.zig");
     _ = image;

@@ -99,3 +99,12 @@ sign-in, analytics or crash reporting.
 - Mobile frames are capped at 60 by default (`Config.frame_cap_hz = null`); `0` opts out, `host.power.setFrameCap(hz)`
   changes it live. `app.add(engine.thermal)` caps to 30 at `.severe` thermal status and restores at `.light`.
 - `gk-ctl get power`; profiler plots `power.thermal`, `power.headroom`, `power.battery_pct` (-1 unknown).
+
+## Haptics (`docs/host.md` "Haptics")
+
+- `host.haptics.play(id)`: 1 tick, 2 click, 3 heavy_click, 4 double_click; `define(16..255, .{ .effect = ... })` or `.{ .one_shot = .{ .ms, .amplitude } }`
+  for your own (table of 32); `oneShot(ms, amplitude)`; `setEnabled(false)` for a settings toggle; `stats()`. No platform call on the frame
+  thread; rate limit `Config.haptics.min_interval_ms` (40), `max_ms` 1000. A UI feel's haptic ids play from your `Controls.poll` loop: `if (e.kind == .cue) host.haptics.play(e.haptic);`.
+- Android: set `Identity.vibrate = true` in the APK options or haptics do nothing (one log line, `stats().device == .permission_denied`).
+  Background cancels and drops plays; a replay plays nothing. Desktop and iOS: counted no-ops. Play from `event`, `frame` or a cue, never
+  as a World effect. `gk-ctl get haptics`.
