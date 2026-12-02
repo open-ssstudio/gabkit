@@ -874,9 +874,10 @@ The reference is `example/agent.zig` (registers `counter`, `reset`); `tests/agen
 (`zig build test-agent-live`), and unit tests in `control.zig` and `protocol.zig` cover parsing, the garbage-input
 robustness, the one-client and token rules and the allocation measurement.
 
-Not verified here: Windows (Winsock) and macOS builds of the socket shim, and Android. On a device the game's
-discovery file is in its own storage, so forward the port yourself (`adb forward tcp:P tcp:P`) and pass
-`--port P --token T` to `gk-ctl`.
+Not verified here: Windows (Winsock) and macOS builds of the socket shim, and `gk-ctl --adb` on a device. On a device the
+game's discovery file is in its own storage: a dev-profile Android app is driven with `gk-ctl --adb PACKAGE` ([Android dev
+loop](#android-dev-loop-dev-profile)); for another app forward the port yourself (`adb forward tcp:P tcp:P`) and pass `--port P
+--token T`.
 
 ## Assets
 
@@ -3442,7 +3443,7 @@ zig build test-agent-live    # the example driven over its socket by gk-ctl
 
 A game's own `zig build dev` (from `host.addGame`) is the watcher that rebuilds on save and relaunches the game: [dev-loop.md](dev-loop.md).
 `GameOptions.host` sets the host package's build options (`effekseer`, `profiler`, `check-revision`, `asset-hot-reload`,
-`ui-hot-reload`) for both profiles of such a game.
+`ui-hot-reload`) for both profiles of such a game; an Android app takes the same type as `AndroidApkOptions.host`.
 
 `scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, `sprite-particle.vert`, the fragment shaders and the
 Effekseer shaders (below). For Metal it moves the two instanced vertex shaders' storage buffers behind their uniform
@@ -3762,6 +3763,77 @@ Point `.keystore` and `.alias` at its existing release key and supply its passwo
 environment or files as shown above. The helper emits APK Signature Scheme v2 and v3 signatures.
 The Gradle-free pipeline has no AAB output. An app with Maven dependencies builds an AAB too, see
 [Android third-party SDKs](#android-third-party-sdks-gradle).
+
+### Android dev loop (dev profile)
+
+An Android app has the two build profiles of [dev-loop.md](dev-loop.md) too, declared in `build.zig` as two apps (never by a
+command flag): `profile = .release` (the default; the app as before profiles existed) and `profile = .dev`. Both take
+`.host`, the host package's options (the `GameOptions.host` type, `host.HostOptions`; `null` leaves an option to the package
+and an app that sets none gets the host dependency it got before). History options never apply: Android compiles the rewind
+history out. A game that sets `.host` or `profile = .dev`, or builds a release app with `optimize = .debug` (it passes
+`agent-control = false` and `capture = false` so Debug's defaults never reach a release app), takes its host from
+`modules.gk_host` in `create_game`, never from its own `b.dependency("gabkit_host", ...)` there: that is a second host instance
+with other options, and two hosts in one binary split every global of the host. `requireSingleHost` panics at configure time,
+naming the import, when a module of the game imports any host module (by root file, whatever the import name) that is not
+`modules.gk_host`.
+
+```zig
+const dev = host.addAndroidApp(b, dep, .{
+    .profile = .dev,                         // live control on; profiler and capture on unless .host says otherwise
+    .host = .{ .effekseer = true },          // host.efk in the APK (docs/effects.md)
+    .dev_listen_port = 0,                    // 0: a free port, read back from the discovery file
+    .symbols_dir = "dev-symbols",            // apart from the release app's
+    .identity = .{ .application_id = "dev.example.game.dev", ... },   // its own id: it installs beside the release app
+    ...                                      // assets, create_game, maven as for the release app
+});
+b.step("apk-dev", "Dev APK").dependOn(&b.addInstallFile(dev.apk, "game-dev.apk").step);
+b.step("apk-dev-ctl", "gk-ctl over adb").dependOn(&dev.gk_ctl.?.step);   // zig build apk-dev-ctl -- shot s.png
+```
+
+What the dev profile changes, and only it:
+
+- The host has agent control on (profiler and capture too unless `.host` sets them) and the app keeps the caller's
+  `optimize`. The libraries stay unstripped in `<symbols_dir>` as for any app.
+- `MainActivity.getArguments()` returns `--gk-listen=<port> --gk-out <getFilesDir()>` and nothing else: the launcher is exported, so no
+  intent extra may add host flags. The port is the intent extra `gk_listen` (int), else `dev_listen_port`; it applies on a cold
+  start (`adb shell am start -S -n <id>/.MainActivity --ei gk_listen 4021`). The discovery file is
+  `files/gk-ctl/<name>-<pid>.zon` in the app's private storage. The release activity has no `getArguments` override.
+- The manifest adds `INTERNET` (live control listens on 127.0.0.1) and the build is debuggable: `android:debuggable` on the
+  Gradle-free path, `isDebuggable = true` in the Gradle build type (its project and Gradle state live under a `-dev` work
+  directory beside the release one). Debuggable is what lets `gk-ctl --adb` read the discovery file with `adb run-as`. Debuggable
+  slows ART Java; native code is unaffected.
+- `AndroidApp.profile` and `AndroidApp.gk_ctl` (a run step: `gk-ctl --adb <application id> --adb-own`, built for the build machine,
+  run from the build root; null for a release app).
+
+**Release safety by construction.** `addAndroidApp` refuses (the APK and AAB steps fail with the message; configuring still
+works) through `android_apk.validateProfile`, a pure function with unit tests: a release app with `host.agent_control = true` or
+`host.capture = true`, or with `dev_listen_port`; a dev app with release signing or the Firebase `release` channel; a release app
+with `optimize = .debug` and release signing or a beta or release channel. The release activity has no argument hook and its
+manifest has neither `INTERNET` from the profile nor `debuggable`. Native code has its own comptime gate (`net.zig`, `app.zig`):
+without agent control `gk_net_listen` is not compiled. A release app passes `agent-control` and `capture` explicitly (false unless
+the game says otherwise) when `optimize = .debug`, so the host's Debug defaults never reach it. `scripts/android-gradle-check.py
+profiles` (in `test-android-gradle`) builds the consumer's release, release-on-Debug (`apk-release-debug`) and dev APKs and asserts
+the release ones have no `gk_net_listen` in their unstripped `libmain.so`, no `gk_listen` in their dex, no `INTERNET` and no
+`debuggable`, and the dev ones have all four. `addAppDistribution` also refuses, on both routes, an APK whose compiled manifest is
+debuggable or whose `libmain.so` carries live control (`firebase-distribute.py`), unless `allow_dev_profile = true`.
+
+**`gk-ctl --adb PACKAGE`** drives a running dev app from the build machine (`ANDROID_SERIAL` picks the device; `--adb-own` allows
+an id outside `dev.gabkit.*`, which `App.gk_ctl` passes for the game's own id). It lists `files/gk-ctl` with `adb exec-out run-as
+PACKAGE ls -t`, reads the newest discovery file whose pid `adb shell pidof PACKAGE` reports, runs `adb forward tcp:0 tcp:<port>`
+(127.0.0.1 only, never `-a`), uses the forwarded port and token like `--port` and `--token`, and runs `adb forward --remove`
+when the command ends. A gk-ctl killed by SIGINT or SIGKILL cannot remove its forward, so it stays (it is loopback-only) until
+the next `gk-ctl --adb` to the same app port, which first removes the forwards to that port that `adb forward --list` shows for
+the target device (`$ANDROID_SERIAL`, else `adb get-serialno`; other devices' forwards are left alone, and none is removed when
+the serial is unknown). Do not run two `--adb` sessions against one app at once. `wait-ready` polls the same way, bounded by elapsed time. `--adb-own`
+without `--adb` is a usage error. The package must be a Java package name and each file name `[A-Za-z0-9._-]+\.zon`:
+adb joins its arguments into one command line for the device shell, so nothing else reaches it, and gk-ctl builds every adb
+argument list from fixed words, the validated package and file name and numbers. `--adb` cannot be combined with `--dir`, `--port` or
+`--token`. Exit 3 means no live game (not started, not debuggable, or no device).
+
+The Xiaomi test device blocks `adb install`, so a dev APK reaches it through [App Distribution](#distribution) (a dev-profile app
+distributes only with `allow_dev_profile = true`), and `gk-ctl --adb` then needs only a debuggable build and `adb` access to
+`run-as`. Verified here: argument validation, argument lists and output parsing (unit tests), the profile rules, and the APKs'
+contents. Not verified here (`unverified: device run`): `adb` itself, `run-as` and the forward on a device.
 
 ### Android third-party SDKs (Gradle)
 
@@ -4122,8 +4194,8 @@ except the build ID note of `libmain.so`. An ads build without `.firebase` also 
 and registers MAX's revenue listener, whose `revenue` events reach `ads.Event` (ads.md "Revenue").
 
 **Symbol upload.** `addAndroidApp` returns `upload_symbols` (with Crashlytics; it needs the network and the API key in
-`google-services.json`). It runs `:app:uploadCrashlyticsSymbolFileRelease` and, with `.shrink`,
-`:app:uploadCrashlyticsMappingFileRelease` in the same generated project. For the mapping it uploads exactly the build's
+`google-services.json`). It runs `:app:uploadCrashlyticsMappingFileRelease` (with `.shrink`) and then
+`:app:uploadCrashlyticsSymbolFileRelease` in the same generated project. For the mapping it uploads exactly the build's
 archived pair: it puts the archived `mapping.txt` and `mappingFileId.txt` back in the work directory and runs with
 `-x :app:injectCrashlyticsMappingFileIdRelease -x :app:minifyReleaseWithR8`, so no new id is made and R8 does not
 rerun; the mapping goes up under the id the APK carries. Wire it to a step (the consumer's is `sdk-firebase-symbols`)
@@ -4217,6 +4289,44 @@ checks only) makes the upload step's Gradle plan offline and run nothing; a buil
 runs under it still makes its outputs. `zig build test`
 runs `GkFirebase`'s record handling on the JVM with stubs (`tests/firebase-java`) and the manifest merge of a fragment's
 `tools:` attributes.
+
+#### Distribution
+
+`host.addAppDistribution(b, dep, options)` returns a step that uploads a build to Firebase App Distribution
+(`firebase appdistribution:distribute`) and, with Crashlytics, makes sure its mapping and symbols are up first.
+
+```zig
+const distribute = host.addAppDistribution(b, dep, .{
+    .source = .{ .app = beta_app },          // or .archived = .{ .apk = ..., .symbols_dir = ... }
+    .firebase_app_id = null,                 // null: mobilesdk_app_id of the client for the package, from the same google-services.json
+    .groups = &.{"qa"}, .testers = &.{},
+    .release_notes_file = null,              // null: the subject of the last commit of the build root's repository
+    .firebase_cli = null,                    // null: `firebase` on PATH, else the step fails with `npm i -g firebase-tools`
+    .allow_dev_profile = false,              // a profile = .dev app is refused unless true
+});
+b.step("distribute", "Upload to App Distribution").dependOn(distribute);
+```
+
+The step runs `host/scripts/firebase-distribute.py` as `python3 -I` (stdlib only) and always runs (`has_side_effects`). Credentials
+come only from the environment it inherits: `GOOGLE_APPLICATION_CREDENTIALS` (a service account key file) or the deprecated
+`FIREBASE_TOKEN`. It refuses without either, and they are never an argument of the script or of the Firebase CLI commands, and
+never in a cache key (only the `google-services.json` path is passed, for the app id lookup; nothing copies it). The Firebase app id
+comes from `firebase_app_id` or, when null, from that file by package name (only the id is printed). With `.app` as the source
+(`application_id` and `google_services` come from the app; set them in the options for `.archived` without an app id), and:
+
+- **`.app` route (the default).** The step depends on `app.upload_symbols` and uploads `app.apk` from the same graph, so the APK,
+  the mapping and the mapping id come from one Gradle run and match by construction, even after a cleared cache. `AndroidApk.java`
+  uploads the mapping first, then the symbols. Before distributing, the script checks that the APK's `resources.arsc` carries the
+  archived `mappingFileId.txt` and refuses otherwise.
+- **`.archived` route.** A build made earlier: the step never runs the Zig upload step. After the same id check the Firebase CLI runs
+  `crashlytics:mappingfile:upload --app=ID --resource-file=<symbols_dir>/com_google_firebase_crashlytics_mappingfileid.xml
+  <symbols_dir>/mapping.txt`, `crashlytics:symbols:upload --app=ID <symbols_dir>` and `appdistribution:distribute APK --app ID
+  --release-notes-file FILE [--groups ...] [--testers ...]`.
+- `GABKIT_FIREBASE_DRY_RUN=1` prints the commands (`plan: ...`) and runs none; the credentials are still required, the CLI is not.
+  `zig build test` runs the wrapper against a fake `firebase` on PATH (`android-gradle-check.py wrapper`: credentials only in the
+  environment, refusal, route order, id check, app id lookup, release notes, dry run), and `test-android-gradle` runs the consumer's
+  `sdk-distribute` step as a dry run (the Gradle upload plan has the mapping before the symbols, the APK carries the archived id,
+  a dev app is refused). A real upload needs the network and a Firebase project: `unverified: device run`.
 
 #### Firebase device check (owner)
 

@@ -83,6 +83,10 @@ sign-in, analytics or crash reporting.
   the game thread for seconds; before a known long synchronous load call `host.watchdog.allowStall(ms)`. Check it with
   `gk-ctl call gk.freeze seconds=8` or `host.firebase.testFreeze(8)` (dev and beta).
 - Upload native symbols per release build (`addAndroidApp(...).upload_symbols`, network); archive `<symbols_dir>` too.
+- App Distribution: `host.addAppDistribution(b, dep, .{ .source = .{ .app = app }, .groups = &.{"qa"} })` uploads the mapping and
+  symbols (`.app` route: the same Gradle run as the APK) then the APK. Credentials only from the environment
+  (`GOOGLE_APPLICATION_CREDENTIALS`); the step refuses without them and never takes them as arguments.
+  `GABKIT_FIREBASE_DRY_RUN=1` prints the plan. A `profile = .dev` app needs `allow_dev_profile = true`. `docs/host.md` "Distribution".
 
 ## Power, thermal and frame cap (`docs/host.md` "Device power and thermal")
 

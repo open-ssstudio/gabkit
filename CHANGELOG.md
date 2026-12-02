@@ -33,6 +33,29 @@
   `appendFrames`, `signalTrace`, `StackBounds` and `writing` are public for the watchdog. Concurrent reports share the
   module snapshot.
 
+### Android dev loop and App Distribution (GKIT-66, GKIT-71)
+- `AndroidApkOptions` gains `host` (the `HostOptions` of `GameOptions.host`, now defined in `android_apk.zig` and re-exported by
+  `build.zig`), `profile` (`.release` default, `.dev`) and `dev_listen_port`. `addAndroidApp` passes only the options the game set
+  to the per-ABI host dependency, so an app that sets none builds as before, and now calls `requireSingleHost` (a module that
+  imports another `gk_host` panics at configure time). `.host = .{ .effekseer = true }` gives an APK `host.efk`.
+- The dev profile: agent control, profiler and capture on, a debuggable APK with `INTERNET`, and a `MainActivity` that starts live
+  control (`--gk-listen`, `--gk-out <filesDir>`, the intent extra `gk_listen`; no other launch extra reaches the host). `AndroidApp` gains `profile` and `gk_ctl`.
+  Release apps stay non-debuggable with no argument hook; `validateProfile` refuses agent control or capture in a release app, a
+  dev app with release signing or the Firebase release channel, and a Debug release app with release signing or a beta or release
+  channel. The Gradle build of a dev app has its own `-dev` work directory.
+- `gk-ctl --adb PACKAGE [--adb-own]` drives a dev app over adb (`run-as` for the discovery file, a loopback `adb forward`,
+  removed afterwards; strict package and file name validation).
+- `host.addAppDistribution` (refuses a debuggable or live-control APK on both routes unless `allow_dev_profile`): App Distribution with the Crashlytics mapping and symbols first (`host/scripts/firebase-distribute.py`,
+  credentials only from the environment, mapping id check, `GABKIT_FIREBASE_DRY_RUN`). The Crashlytics upload step now sends the
+  mapping before the symbols.
+- **Build break for one pattern:** a game that builds an Android app with `addAndroidApp` (or `addAndroidApk`) at `optimize = .debug`
+  and imports the host from its own `b.dependency("gabkit_host", .{ .target, .optimize = .debug })` inside `create_game` now panics at
+  configure time ("the game module imports ..., a host that is not this profile's host dependency"). A release-profile Debug app passes
+  `agent-control = false` and `capture = false` to its host (release safety by construction), so that dependency is a second host
+  instance. Fix: import `modules.gk_host` (the `create_game` argument) and nothing else. `requireSingleHost` now catches any import of a
+  second host (by root file), not only the name `gk_host`.
+- The SDL Vulkan patch's registry of patched modules grows on the build graph's arena (it was a fixed array of 8 that panicked): a consumer with many Android host variants configures.
+
 ## 0.1.0 (2026-12-02)
 
 The first tagged release. GabKit is a Zig game framework with an SDL 3 host on SDL's GPU API; games write all their
