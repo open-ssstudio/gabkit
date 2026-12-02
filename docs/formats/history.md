@@ -6,8 +6,9 @@ Loop writes and reads). The rewind history itself is described in docs/dev-loop.
 `gk.history` is one named entry in the state section of a World image (docs/formats/world-image.md). Two images carry it:
 
 - **A live restart's image** while the game is in history (rewound, not yet back at the head): the World section is the
-  World at the cursor, as it always was; the entry holds no images, the World hash of each ring image after the cursor,
-  and the log from the cursor to the head.
+  World at the cursor, as it always was; the entry (header flag `restart`) holds the cut images after the cursor (a cut
+  record replays by restoring its image), the World hash of each other ring image after the cursor, and the log from the
+  cursor to the head.
 - **A repro file** (`gk-ctl history save NAME`, `<out>/world/NAME.gkimg`): the World section is the oldest ring image;
   the entry holds every ring image, no hashes, and the whole log.
 
@@ -20,14 +21,20 @@ All integers are little-endian, written field by field.
 
 | Part | Content |
 |---|---|
-| header (45 bytes) | u32 version (1), u32 hz, u32 image interval in ticks, u64 from tick, u64 head tick, u64 cursor tick, u64 cursor log offset, u8 in history (0 or 1) |
+| header (45 bytes) | u32 version (1), u32 hz, u32 image interval in ticks, u64 from tick, u64 head tick, u64 cursor tick, u64 cursor log offset, u8 flags (bit 0: in history; bit 1: a live restart's carry, else a repro file) |
 | images | u32 count; each: u64 tick, u64 log offset, u8 flags (bit 0: a cut image), u64 game build, u64 seed (the run's seed at that image; a snapshot load changes it), u32 length, then a World image v2 of that length (no state entries) |
 | hashes | u32 count; each: u64 tick, u64 World hash (`gk_world.hash`) |
 | log | u32 length, then that many bytes of records |
 
 Log offsets count from the first byte of the log part. The cursor offset is where replay starts; an image's offset is
 the log position at which the World equals that image. Images are written oldest first. The cursor tick of a repro file
-is its oldest image's tick, at cursor offset 0.
+is its oldest image's tick, at cursor offset 0. A restart's carry starts its log at the cursor (cursor offset 0) and
+holds cut images only.
+
+A reader refuses the entry, logs why and starts a new history when a field is out of range or out of order: the head
+before the cursor tick, the cursor offset or an image offset past the log, images not in tick and offset order or
+before the cursor, an image after the head, a restart image that is not a cut, or hashes not strictly increasing in
+(cursor tick, head].
 
 ## Records
 

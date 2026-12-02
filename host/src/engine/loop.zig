@@ -619,7 +619,11 @@ pub fn Loop(comptime Game: type) type {
             if (comptime history_mod.enabled) if (self.hist.in_history) {
                 // In history the game sees no input (Play branches). Lifecycle events reach the plugins only: the game's
                 // `event` could write the past World, which the log would not hold.
-                if (isLifecycle(ev)) try self.deliverTo(ev, false);
+                if (isLifecycle(ev)) {
+                    try self.deliverTo(ev, false);
+                    // The game gets the latest window size and foreground state once the run is live again.
+                    History.holdEvent(self, ev);
+                }
                 return;
             };
             try self.eventOnce(ev);

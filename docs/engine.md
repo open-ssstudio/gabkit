@@ -278,8 +278,9 @@ What it asks of a game: everything that decides the next tick lives in the World
 `gk-ctl history verify` checks it. The `frame` hooks are replayed with the logged `alpha` and `frame_dt`, so a `frame`
 that writes the World is fine. There is no hook after a rewind: state a plugin or the game derived from the World (an
 index, UI motions, particles) is not rewound and may be stale until it is rebuilt; the audio plugin stops its voices
-on a rewind and mutes replay. In history the game's `event` sees no event, lifecycle ones included (plugins still get
-those), and a dev-tools write to the World (a game command, a World tunable) is undone rather than branching.
+on a rewind and mutes replay (stopping what the replay started). In history the game's `event` sees no event, lifecycle
+ones included (plugins still get those; the latest resize and foreground state reach the game once the run is live), a
+dev-tools command that writes the World is undone and a World tunable waits for the branch.
 
 ## Not yet
 

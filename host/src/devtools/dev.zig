@@ -248,15 +248,24 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn apply(dev: *Dev) void {
-        const applied = dev.registry.applyIn(if (dev.history) |h| h.world else &.{});
-        if (applied.touched) {
-            dev.audio_dirty = true;
-            dev.builtin_settings.refreshRender();
-            // Only a tunable of the World is a change the rewind history must know about (audio, render and other
-            // settings are not in the World).
-            if (applied.inside) if (dev.history) |h| h.written(h.userdata, false);
-            if (dev.touch_callback) |notify| notify.run(notify.context);
-        }
+        const h = dev.history orelse {
+            if (dev.registry.apply()) dev.settingsChanged();
+            return;
+        };
+        // A tunable of the World is a change the rewind history must know about. One in the World struct is known by
+        // its address; in history it stays pending until Play branches (the World is the past). One elsewhere may still
+        // be game state (a tunable a game registered inside a World container's storage): the World's hash decides.
+        const probe = dev.registry.pendingOutside(h.world);
+        if (probe) h.before(h.userdata);
+        const applied = dev.registry.applyIn(h.world, h.in_history(h.userdata));
+        if (applied.inside) h.written(h.userdata, false) else if (probe) h.written(h.userdata, true);
+        if (applied.touched) dev.settingsChanged();
+    }
+
+    fn settingsChanged(dev: *Dev) void {
+        dev.audio_dirty = true;
+        dev.builtin_settings.refreshRender();
+        if (dev.touch_callback) |notify| notify.run(notify.context);
     }
 
     fn discoverAudio(dev: *Dev, ctx: *host.app.Context) void {
@@ -314,6 +323,11 @@ pub const Dev = if (enabled) struct {
         if (dev.history) |h| h.before(h.userdata);
     }
 
+    /// A game command returned an error: it may still have written the World before it failed.
+    pub fn failedCommand(dev: *Dev) void {
+        if (dev.history) |h| h.written(h.userdata, true);
+    }
+
     pub const History = struct {
         userdata: *anyopaque,
         /// Back one tick, or one image.
@@ -329,12 +343,19 @@ pub const Dev = if (enabled) struct {
         written: *const fn (*anyopaque, compare: bool) void,
         /// The World's bytes: a tunable pointing in here is game state.
         world: []const u8,
+        /// The run is in history: World tunables wait until Play branches.
+        in_history: *const fn (*anyopaque) bool,
     };
 
     /// What the console runs after a game command: the history's cut, then the game's touch callback.
     fn commandTouch(dev: *Dev) ?console.Touch {
         if (dev.history == null) return dev.touch_callback;
-        return .{ .context = dev, .run = touchedByCommand, .before = beforeByCommand };
+        return .{ .context = dev, .run = touchedByCommand, .before = beforeByCommand, .failed = failedByCommand };
+    }
+
+    fn failedByCommand(context: ?*anyopaque) void {
+        const dev: *Dev = @ptrCast(@alignCast(context.?));
+        dev.failedCommand();
     }
 
     fn beforeByCommand(context: ?*anyopaque) void {

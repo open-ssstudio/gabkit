@@ -171,6 +171,8 @@ pub const Touch = struct {
     /// Runs before each queued command (the rewind history notes the World's hash, to tell a command that wrote
     /// nothing).
     before: ?*const fn (context: ?*anyopaque) void = null,
+    /// Runs when a queued command returns an error (a game command may have written the World first).
+    failed: ?*const fn (context: ?*anyopaque) void = null,
 };
 
 pub const Save = struct {
@@ -273,6 +275,7 @@ pub const State = struct {
             var out: std.Io.Writer = .fixed(&buffer);
             if (touch) |notify| if (notify.before) |before| before(notify.context);
             const touched = state.execute(registry, line, &out, save) catch |err| {
+                if (touch) |notify| if (notify.failed) |failed| failed(notify.context);
                 state.logAs(.@"error", .cmd, if (err == error.OverridesChanged) "OverridesChanged: file edited on disk. Wait for reload before saving again." else @errorName(err));
                 continue;
             };
@@ -458,6 +461,42 @@ test "devtools console reflects types and rejects invalid typed invocations" {
     try std.testing.expectEqual(@as(u32, 8), state.last);
     try std.testing.expectError(error.UnexpectedToken, cmd.invoke(cmd.context, "true \"red moon\" cold"));
     try std.testing.expectError(error.InvalidArguments, cmd.invoke(cmd.context, "{\"label\":\"red moon\"}"));
+}
+
+test "devtools console tells the touch hook about a game command that failed after writing" {
+    const Game = struct {
+        wrote: u32 = 0,
+        fn boom(self: *@This()) !void {
+            self.wrote += 1;
+            return error.Boom;
+        }
+    };
+    const Seen = struct {
+        before: u32 = 0,
+        run: u32 = 0,
+        failed: u32 = 0,
+        fn onBefore(c: ?*anyopaque) void {
+            @as(*@This(), @ptrCast(@alignCast(c.?))).before += 1;
+        }
+        fn onRun(c: ?*anyopaque) void {
+            @as(*@This(), @ptrCast(@alignCast(c.?))).run += 1;
+        }
+        fn onFailed(c: ?*anyopaque) void {
+            @as(*@This(), @ptrCast(@alignCast(c.?))).failed += 1;
+        }
+    };
+    var game: Game = .{};
+    var seen: Seen = .{};
+    var state: State = .{};
+    var cmd = comptime reflect("boom", Game.boom, .{ .args = &.{} });
+    cmd.context = &game;
+    try state.add(cmd);
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try state.submit("boom");
+    state.drain(&registry, .{ .context = &seen, .run = Seen.onRun, .before = Seen.onBefore, .failed = Seen.onFailed });
+    try std.testing.expectEqual(@as(u32, 1), game.wrote);
+    try std.testing.expectEqual(Seen{ .before = 1, .run = 0, .failed = 1 }, seen);
 }
 
 test "devtools console stages settings and completes commands, paths and enums" {

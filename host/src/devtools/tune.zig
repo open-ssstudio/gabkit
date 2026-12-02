@@ -208,21 +208,41 @@ pub const Registry = struct {
     }
 
     pub fn apply(registry: *Registry) bool {
-        return registry.applyIn(&.{}).touched;
+        return registry.applyIn(&.{}, false).touched;
     }
 
     pub const Applied = struct {
         touched: bool = false,
         /// A changed row's value lies inside `range`.
         inside: bool = false,
+        /// Rows inside `range` stayed pending (`hold`).
+        held: bool = false,
     };
 
-    /// `apply`, also saying whether a row it changed points into `range` (the rewind history: a tunable of the World).
-    pub fn applyIn(registry: *Registry, range: []const u8) Applied {
-        var out: Applied = .{};
+    fn within(row: *const Row, range: []const u8) bool {
+        const at = @intFromPtr(row.ptr);
         const lo = @intFromPtr(range.ptr);
+        return range.len != 0 and at >= lo and at < lo + range.len;
+    }
+
+    /// A pending row points outside `range` (it may still be game state: a tunable in a World container's storage).
+    pub fn pendingOutside(registry: *const Registry, range: []const u8) bool {
+        for (registry.storage[0..registry.count]) |*row| if (row.pending != null and !within(row, range)) return true;
+        return false;
+    }
+
+    /// `apply`, also saying whether a row it changed points into `range` (the rewind history: a tunable of the World).
+    /// With `hold`, rows inside `range` stay pending, to apply on a later call (the World is the past while in history).
+    pub fn applyIn(registry: *Registry, range: []const u8, hold: bool) Applied {
+        var out: Applied = .{};
         for (registry.storage[0..registry.count]) |*row| {
-            const value = row.pending orelse continue;
+            if (row.pending == null) continue;
+            const inside = within(row, range);
+            if (hold and inside) {
+                out.held = true;
+                continue;
+            }
+            const value = row.pending.?;
             const was_overridden = row.overridden;
             const old = row.value();
             if (row.built_in) row.overridden = !row.reset_pending;
@@ -231,8 +251,7 @@ pub const Registry = struct {
             row.reset_pending = false;
             const changed = was_overridden != row.overridden or !equal(old, row.value());
             out.touched = out.touched or changed;
-            const at = @intFromPtr(row.ptr);
-            if (changed and range.len != 0 and at >= lo and at < lo + range.len) out.inside = true;
+            if (changed and inside) out.inside = true;
         }
         return out;
     }

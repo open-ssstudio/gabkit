@@ -139,7 +139,10 @@ fn owner(ctx: ?*anyopaque) *Dev {
 fn runCommand(ctx: ?*anyopaque, args: []const u8) !void {
     const item: *Binding = @ptrCast(@alignCast(ctx.?));
     item.dev.beforeCommand();
-    try item.command.invoke(item.command.context, args);
+    item.command.invoke(item.command.context, args) catch |err| {
+        item.dev.failedCommand();
+        return err;
+    };
     item.dev.touch();
 }
 

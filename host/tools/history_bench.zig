@@ -123,6 +123,9 @@ fn run(comptime n: u32, counter: ?Counter) !void {
     try on.tick(30 * 60 - (head - h.from()));
     const near = try restartCost(Game, loop, counter, 5);
     const far = try restartCost(Game, loop, counter, 25);
+    // The same with a cut at the head (a dev-tools command that wrote the World): its image is carried whole.
+    Ops.cut(loop);
+    const far_cut = try restartCost(Game, loop, counter, 25);
 
     // One frame record (last: the replay above would run them all).
     const frames = 10_000;
@@ -148,7 +151,7 @@ fn run(comptime n: u32, counter: ?Counter) !void {
     std.debug.print("  frame record          {d:>10.1} instr  {d:>8.3} us\n", .{ per.instr(frame_cost, frames), per.us(frame_cost, frames) });
     std.debug.print("  rewind (59 ticks)     {d:>10.0} instr  {d:>8.2} ms\n", .{ per.instr(rewind, 1), per.us(rewind, 1000) });
     std.debug.print("  replay to head (Live) {d:>10.0} instr  {d:>8.2} ms\n", .{ per.instr(live, 1), per.us(live, 1000) });
-    for ([_]Restart{ near, far }) |r| std.debug.print("  restart {d:>2} s back     {d:>10.0} instr  {d:>8.2} ms write ({d} hashes)   {d:.0} instr  {d:.2} ms read ({d} KiB image)\n", .{ r.back, per.instr(r.write, 1), per.us(r.write, 1000), r.hashed, per.instr(r.read, 1), per.us(r.read, 1000), r.kib });
+    for ([_]Restart{ near, far, far_cut }, [_][]const u8{ "", "", ", 1 cut" }) |r, what| std.debug.print("  restart {d:>2} s back{s:<7} {d:>10.0} instr  {d:>8.2} ms write ({d} hashes)   {d:.0} instr  {d:.2} ms read ({d} KiB restart image)\n", .{ r.back, what, per.instr(r.write, 1), per.us(r.write, 1000), r.hashed, per.instr(r.read, 1), per.us(r.read, 1000), r.kib });
 }
 
 const Restart = struct { back: u64, write: Sample, read: Sample, hashed: u64, kib: usize };

@@ -14,10 +14,13 @@
 - `gk-ctl rewind T|-N`, `replay-to T|head [--check] [--stop-on-diverge]`, `history [--hashes]`, `history verify [FROM
   TO]`, `history diff T`, `history save NAME` (the actions `engine.rewind`, `engine.replay`, `engine.history*`). In
   history, `step` replays ticks, Play, `resume` and a World edit that applied branch (the future is dropped;
-  `branched_at`); input steps and `run` are `wrong_state`; other dev-tools writes to the World are undone and keep the
-  future; lifecycle events reach plugins only; replay is muted and a rewind stops the voices. `get engine` adds `history {on, from, head, cursor, in_history}`.
-- A live restart while rewound carries the cursor World, the log to the head and the hash of each later image (format
-  `gk.history`, `docs/formats/history.md`); the new build waits paused in history and `replay-to head` runs the old
+  `branched_at`); input steps and `run` are `wrong_state`; a dev-tools command that writes the World is undone and a
+  World tunable waits for the branch, keeping the future; lifecycle events reach plugins only, and the latest resize
+  and foreground state reach the game once live; replay is muted and stops the voices it started (`Mixer.stopFrom`),
+  a rewind stops them all. `get engine` adds `history {on, from, head, cursor, in_history}`.
+- A live restart while rewound carries the cursor World, the log to the head, the cut images after the cursor and the
+  hash of each other later image (format `gk.history`, `docs/formats/history.md`; a damaged or inconsistent entry is
+  refused and a new history starts); the new build waits paused in history and `replay-to head` runs the old
   inputs on the new code, reporting the first interval where the World hash differs (`by: "hash"`) when no type changed,
   `check_skipped` (why) when one did or a repro comes from another build. Replay takes images past the newest one. In
   the same build a difference stops the replay and names up to 32 field paths; a logged edit that no longer applies

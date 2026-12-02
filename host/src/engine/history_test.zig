@@ -16,6 +16,9 @@ const Hist = struct {
         steps: u32 = 0,
         frames: f32 = 0,
         typed: u32 = 0,
+        /// The game's view of the window and the foreground (events).
+        width: f32 = 0,
+        foreground: bool = true,
         rows: gk_world.TableOf(struct { v: u32 = 0 }, .runtime, .{ .warn = false }) = .{},
     };
 
@@ -48,6 +51,9 @@ const Hist = struct {
     pub fn event(world: *World, _: *engine.Ctx, ev: engine.Event) !void {
         switch (ev) {
             .text => |t| world.typed += @intCast(t.len),
+            .resized => |m| world.width = m.pixels[0],
+            .background => world.foreground = false,
+            .foreground => world.foreground = true,
             else => {},
         }
     }
@@ -495,4 +501,212 @@ test "engine headless: capture hashes no image; a restart hashes the images afte
     _ = try Ops.replayTo(loop, null, false, false);
     try play(loop, 40);
     try testing.expect(h.newest().?.hash == null);
+}
+
+test "engine headless: an agent World edit leaves a later dev-tools write in the same frame a cut" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const loop = try newLoop(testing.allocator, 1 << 20);
+    defer freeLoop(testing.allocator, loop);
+    const h = &loop.hist;
+    try play(loop, 12);
+    // `gk-ctl world set` (no dev-tools command around it): logged, not a cut.
+    loop.core.world.typed = 5;
+    Ops.onEdit(loop, .set, "typed", "5");
+    try testing.expectEqual(@as(u64, 0), h.cuts);
+    // A game command that writes the World, the same frame.
+    Ops.hookBefore(loop);
+    loop.core.world.typed += 1;
+    Ops.hookWritten(loop, true);
+    try testing.expectEqual(@as(u64, 1), h.cuts);
+    // A World tunable applied after another agent edit, the same frame.
+    Ops.onEdit(loop, .set, "typed", "6");
+    loop.core.world.total +%= 1;
+    Ops.hookWritten(loop, false);
+    try testing.expectEqual(@as(u64, 2), h.cuts);
+    // A console `set` (an edit inside a command) is logged, not also a cut; a command that edits and then writes more is.
+    Ops.hookBefore(loop);
+    loop.core.world.typed = 9;
+    Ops.onEdit(loop, .set, "typed", "9");
+    Ops.hookWritten(loop, true);
+    try testing.expectEqual(@as(u64, 2), h.cuts);
+    Ops.hookBefore(loop);
+    loop.core.world.typed = 10;
+    Ops.onEdit(loop, .set, "typed", "10");
+    loop.core.world.total +%= 1;
+    Ops.hookWritten(loop, true);
+    try testing.expectEqual(@as(u64, 3), h.cuts);
+    // All of it replays.
+    try play(loop, 5);
+    const head = loop.hash();
+    _ = try Ops.rewind(loop, 3);
+    _ = try Ops.replayTo(loop, null, true, false);
+    try testing.expectEqual(head, loop.hash());
+}
+
+test "engine headless: window and foreground events seen in history reach the game after the branch, logged" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const loop = try newLoop(testing.allocator, 1 << 20);
+    defer freeLoop(testing.allocator, loop);
+    try play(loop, 20);
+    _ = try Ops.rewind(loop, 12);
+    const metrics: @FieldType(engine.Event, "resized") = .{ .pixels = .{ 640, 480 }, .window = .{ 640, 480 }, .pixel_density = 1, .display_scale = 1, .safe = @splat(0) };
+    var wide = metrics;
+    wide.pixels[0] = 800;
+    Ops.holdEvent(loop, .{ .resized = metrics });
+    Ops.holdEvent(loop, .{ .resized = wide });
+    Ops.holdEvent(loop, .background);
+    Ops.holdEvent(loop, .foreground);
+    Ops.holdEvent(loop, .background);
+    try testing.expectEqual(@as(f32, 0), loop.core.world.width);
+    _ = Ops.branch(loop);
+    Ops.deliverHeld(loop);
+    try testing.expectEqual(@as(f32, 800), loop.core.world.width);
+    try testing.expect(!loop.core.world.foreground);
+    try testing.expect(loop.hist.held_resize == null and loop.hist.held_focus == null);
+    // Logged: a rewind and replay sees them again.
+    try play(loop, 4);
+    const head = loop.hash();
+    _ = try Ops.rewind(loop, 11);
+    _ = try Ops.replayTo(loop, null, true, false);
+    try testing.expectEqual(head, loop.hash());
+}
+
+/// Plays with two dev-tools cuts in it (game commands that wrote the World), so a restart's future holds cuts.
+fn playWithCuts(loop: *L) !void {
+    try play(loop, 20);
+    Ops.hookBefore(loop);
+    loop.core.world.total +%= 77;
+    Ops.hookWritten(loop, true);
+    try play(loop, 15);
+    Ops.hookBefore(loop);
+    loop.core.world.typed += 3;
+    Ops.hookWritten(loop, true);
+    try play(loop, 15);
+}
+
+test "engine headless: a restart carries the cut images after the cursor, and replay crosses them" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try playWithCuts(loop);
+    try testing.expectEqual(@as(u64, 2), loop.hist.cuts);
+    const head = loop.hash();
+    _ = try Ops.rewind(loop, 10);
+    const next = try restartInto(gpa, loop);
+    defer freeLoop(gpa, next);
+    var cut_images: usize = 0;
+    for (0..next.hist.count) |i| {
+        if (next.hist.slot(i).cut) cut_images += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), cut_images);
+    const r = try Ops.replayTo(next, null, true, false);
+    try testing.expect(r.stopped == null);
+    try testing.expect(!r.diverged);
+    try testing.expectEqual(@as(u64, 50), next.core.tick_count);
+    try testing.expectEqual(head, next.hash());
+}
+
+/// The restart image of `loop` (in history) with its carry changed by `corrupt`, loaded into a new Loop: never a panic,
+/// and a carry the checks refuse leaves a new history.
+fn loadCorrupted(gpa: std.mem.Allocator, loop: *L, carry: []const u8, comptime corrupt: anytype, arg: anytype) !bool {
+    const bad = try gpa.dupe(u8, carry);
+    defer gpa.free(bad);
+    corrupt(bad, arg);
+    const states = [_]gk_world.snapshot.State{.{ .name = history.state_name, .bytes = bad }};
+    const image = try loop.core.writeSnapshotAllocWith(gpa, &states);
+    defer gpa.free(image);
+    const next = try newLoopRestored(gpa, image);
+    defer freeLoop(gpa, next);
+    if (next.hist.in_history) _ = Ops.replayTo(next, null, true, false) catch {};
+    return next.hist.carried != null;
+}
+
+fn newLoopRestored(gpa: std.mem.Allocator, image: []const u8) !*L {
+    const next = try gpa.create(L);
+    errdefer gpa.destroy(next);
+    try next.setup(gpa, null, &.{}, .{ .seed = 9, .hz = 10 });
+    errdefer next.teardown();
+    var report: gk_world.RestoreReport = .{};
+    try next.restore(image, &report);
+    try next.startHistory(30, 256 << 20, 1 << 20);
+    Ops.load(next, image, &report);
+    return next;
+}
+
+fn putU64(b: []u8, at: usize, v: u64) void {
+    std.mem.writeInt(u64, b[at..][0..8], v, .little);
+}
+
+test "engine headless: a carry with fields out of range or out of order is refused, never a panic" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try playWithCuts(loop);
+    _ = try Ops.rewind(loop, 10);
+    const carry = (try Ops.restartState(loop, gpa)).?;
+    defer gpa.free(carry);
+    const d = history.decode(carry).?;
+    try testing.expect(history.invalid(&d) == null);
+    try testing.expectEqual(@as(u32, 2), d.image_count);
+    const row0 = history.header_bytes + 4;
+    const len0 = std.mem.readInt(u32, carry[row0 + 33 ..][0..4], .little);
+    const row1 = row0 + 37 + len0;
+    const hashes = row1 + 37 + std.mem.readInt(u32, carry[row1 + 33 ..][0..4], .little) + 4;
+    const C = struct {
+        fn set(b: []u8, at_v: [2]u64) void {
+            putU64(b, @intCast(at_v[0]), at_v[1]);
+        }
+        fn flags(b: []u8, at: usize) void {
+            b[at] = 0;
+        }
+        fn byte(b: []u8, at: usize) void {
+            b[at] = 0xff;
+        }
+    };
+    // The intact carry is taken.
+    try testing.expect(try loadCorrupted(gpa, loop, carry, C.set, [2]u64{ 12, std.mem.readInt(u64, carry[12..20], .little) }));
+    const cases = [_][2]u64{
+        .{ 20, 0 }, // the head before the cursor
+        .{ 36, 1 << 40 }, // the cursor offset past the log
+        .{ row0 + 8, 1 << 40 }, // an image offset past the log
+        .{ row1 + 8, 0 }, // the images out of log order
+        .{ row1, 0 }, // the images out of tick order
+        .{ row0, 1 << 40 }, // an image after the head
+        .{ hashes, 0 }, // a hash before the cursor
+        .{ hashes + 16, 1 }, // the hashes out of order
+    };
+    for (cases) |c| try testing.expect(!try loadCorrupted(gpa, loop, carry, C.set, c));
+    try testing.expect(!try loadCorrupted(gpa, loop, carry, C.flags, row1 + 16)); // a restart image that is no cut
+    // Every byte of the header and the first image row's fixed part, garbled.
+    for (0..row0 + 37) |at| _ = try loadCorrupted(gpa, loop, carry, C.byte, at);
+}
+
+test "engine headless: replay compares no image it took itself" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try play(loop, 70);
+    const head = loop.hash();
+    const bytes = try Ops.reproAlloc(loop, gpa);
+    defer gpa.free(bytes);
+    // A shallower ring: the repro's newest images do not fit, so replay takes them again as it passes.
+    const other = try gpa.create(L);
+    defer gpa.destroy(other);
+    try other.setup(gpa, null, &.{}, .{ .seed = 1, .hz = 10 });
+    defer other.teardown();
+    var report: gk_world.RestoreReport = .{};
+    try other.restore(bytes, &report);
+    try other.startHistory(3, 256 << 20, 1 << 20);
+    Ops.load(other, bytes, &report);
+    const h = &other.hist;
+    const loaded = h.count;
+    try testing.expectEqual(@as(usize, 4), loaded);
+    const r = try Ops.replayTo(other, null, true, false);
+    try testing.expect(!r.diverged);
+    try testing.expectEqual(head, other.hash());
+    // Only the loaded images after the cursor are checked.
+    try testing.expectEqual(@as(u32, @intCast(loaded - 1)), r.checked);
 }

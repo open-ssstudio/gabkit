@@ -79,6 +79,8 @@ pub fn Ops(comptime Loop: type) type {
         const Muted = struct {
             const max_buses = 64;
             m: ?*host.audio.Mixer = null,
+            /// The first voice handle the replay could start.
+            first: u64 = 0,
             master: u32 = 0,
             buses: [max_buses]u32 = undefined,
             n: usize = 0,
@@ -88,7 +90,7 @@ pub fn Ops(comptime Loop: type) type {
         fn mute(self: *Loop) Muted {
             const m = mixer(self) orelse return .{};
             if (comptime @TypeOf(m.core.master.dev_gain) == void) return .{};
-            var saved: Muted = .{ .m = m, .master = m.core.master.dev_gain.load(.monotonic) };
+            var saved: Muted = .{ .m = m, .first = m.next_handle, .master = m.core.master.dev_gain.load(.monotonic) };
             saved.n = @min(m.core.buses.len, Muted.max_buses);
             const silent: u32 = @bitCast(@as(f32, 0));
             m.core.master.dev_gain.store(silent, .monotonic);
@@ -102,7 +104,8 @@ pub fn Ops(comptime Loop: type) type {
         fn unmute(saved: *const Muted) void {
             const m = saved.m orelse return;
             if (comptime @TypeOf(m.core.master.dev_gain) == void) return;
-            _ = m.stopAll();
+            // Only what the replay started: the game's music and loops from before it play on.
+            if (m.next_handle != saved.first) _ = m.stopFrom(@fromBackingInt(saved.first));
             m.core.master.dev_gain.store(saved.master, .monotonic);
             for (m.core.buses[0..saved.n], saved.buses[0..saved.n]) |*bus, bits| bus.dev_gain.store(bits, .monotonic);
         }
@@ -175,14 +178,17 @@ pub fn Ops(comptime Loop: type) type {
         pub fn onEdit(self: *Loop, op: history.EditOp, path: []const u8, value: []const u8) void {
             const h = &self.hist;
             if (!h.on or h.replaying) return;
-            h.no_cut = true;
             if (h.in_history) _ = branch(self);
-            if (!recording(self)) return;
-            h.seed = self.core.seed;
-            if (history.encodeEdit(&h.encode_buf, op, path, value)) |payload|
-                h.record(.edit, payload, self.core.world, self.core.tick_count)
-            else
-                h.cut(self.core.world, self.core.tick_count);
+            if (recording(self)) {
+                h.seed = self.core.seed;
+                if (history.encodeEdit(&h.encode_buf, op, path, value)) |payload|
+                    h.record(.edit, payload, self.core.world, self.core.tick_count)
+                else
+                    h.cut(self.core.world, self.core.tick_count);
+            }
+            // Inside a dev-tools command (a console `set`): the logged edit is not an unlogged write, but what the
+            // command writes after it is.
+            if (h.dev_hash != null) h.dev_hash = gk_world.snapshot.hash(self.core.world);
         }
 
         /// A change the log cannot replay (a snapshot load, resume after a held failure, a game command or a settings
@@ -210,6 +216,25 @@ pub fn Ops(comptime Loop: type) type {
             return r.stopped;
         }
 
+        /// In history the window metrics and foreground state the game missed, delivered (and logged) live.
+        pub fn deliverHeld(self: *Loop) void {
+            const h = &self.hist;
+            std.debug.assert(!h.in_history);
+            for ([_]*?host.app.Event{ &h.held_resize, &h.held_focus }) |held| if (held.*) |ev| {
+                held.* = null;
+                self.eventOnce(ev) catch |err| log(self, "history: a held {t} event failed in the game ({s})", .{ ev, @errorName(err) });
+            };
+        }
+
+        /// In history: the latest window size and foreground state the game did not get.
+        pub fn holdEvent(self: *Loop, ev: host.app.Event) void {
+            switch (ev) {
+                .resized => self.hist.held_resize = ev,
+                .background, .foreground => self.hist.held_focus = ev,
+                else => {},
+            }
+        }
+
         /// Drops the future after the cursor and goes live (Q5). Returns the tick it branched at.
         pub fn branch(self: *Loop) u64 {
             const h = &self.hist;
@@ -224,6 +249,7 @@ pub fn Ops(comptime Loop: type) type {
         pub fn sync(self: *Loop) void {
             const h = &self.hist;
             if (!h.on) return;
+            if (!h.in_history) deliverHeld(self);
             const time = timeOf(self) orelse return;
             if (h.pause_pending) {
                 h.pause_pending = false;
@@ -349,9 +375,11 @@ pub fn Ops(comptime Loop: type) type {
                 if (rec.kind != .tick) continue;
                 // Past the newest image (a replay after a restart runs the carried log): images as the live run takes
                 // them, into slots that already exist, so the next rewind starts near its target.
+                var took = false;
                 if (h.newest()) |n| if (h.cursor > n.pos and self.core.tick_count >= n.tick + h.interval) {
                     h.seed = self.core.seed;
                     h.take(self.core.world, self.core.tick_count, h.cursor, false);
+                    took = true;
                 };
                 if (!check) continue;
                 if (h.carried) |*c| {
@@ -372,7 +400,8 @@ pub fn Ops(comptime Loop: type) type {
                     res.diverged = true;
                     log(self, "history: the new code changes the run between tick {d} and {d}", .{ last_ok, tick });
                     if (stop_on_diverge) break;
-                } else if (h.imageAt(h.cursor)) |i| {
+                } else if (if (took) null else h.imageAt(h.cursor)) |i| {
+                    // (An image this pass just took is the World now: nothing to compare.)
                     const s = h.slot(i);
                     if (s.cut) continue;
                     res.checked += 1;
@@ -563,15 +592,30 @@ pub fn Ops(comptime Loop: type) type {
         }
 
         /// The `gk.history` entry a live restart carries (decision 6): the log from the cursor to the head, the head
-        /// tick, and the hash of each image after the cursor. Null when there is no future to carry.
+        /// tick, the cut images after the cursor (replay restores them at their cut records), and the hash of each other
+        /// image after the cursor. Null when there is no future to carry.
         pub fn restartState(self: *Loop, gpa: std.mem.Allocator) !?[]u8 {
             const h = &self.hist;
             if (!h.on or !h.in_history) return null;
             var out: Writer.Allocating = .init(gpa);
             errdefer out.deinit();
             const w = &out.writer;
-            try history.writeHeader(w, header(h, h.cursor_tick, 0, true));
-            try w.writeInt(u32, 0, .little);
+            var hdr = header(h, h.cursor_tick, 0, true);
+            hdr.restart = true;
+            try history.writeHeader(w, hdr);
+            var cuts: u32 = 0;
+            for (0..h.count) |i| {
+                const s = h.slot(i);
+                if (s.pos > h.cursor and s.cut) cuts += 1;
+            }
+            try w.writeInt(u32, cuts, .little);
+            for (0..h.count) |i| {
+                const s = h.slot(i);
+                if (s.pos <= h.cursor or !s.cut) continue;
+                const image = try gk_world.snapshot.writeAlloc(gpa, s.world, .{ .gabkit_build = self.core.gabkit_build, .game_build = self.core.game_build });
+                defer gpa.free(image);
+                try history.writeImageRow(w, s.tick, s.pos - h.cursor, true, self.core.game_build, s.seed, image);
+            }
             var n: u32 = 0;
             for (0..h.count) |i| {
                 const s = h.slot(i);
@@ -662,6 +706,7 @@ pub fn Ops(comptime Loop: type) type {
             const info = gk_world.snapshot.inspect(image) catch return;
             const bytes = info.state(history.state_name) orelse return;
             const d = history.decode(bytes) orelse return log(self, "history: the carried history is damaged; starting a new one", .{});
+            if (history.invalid(&d)) |why| return log(self, "history: the carried history is damaged ({s}); starting a new one", .{why});
             if (d.log.len > h.log.buf.len) return log(self, "history: the carried log ({d} bytes) does not fit the log ring; starting a new one", .{d.log.len});
             if (d.header.cursor_tick != self.core.tick_count) return log(self, "history: the carried history is not at the restored tick; starting a new one", .{});
             std.debug.assert(h.count == 1 and h.log.end == 0);
@@ -691,7 +736,7 @@ pub fn Ops(comptime Loop: type) type {
             }
             h.last_image_tick = h.newest().?.tick;
             // Changed code (a restart, or a repro from another build): the future is checked by hashes.
-            if (d.image_count == 0 or info.game_build != self.core.game_build) {
+            if (d.header.restart or info.game_build != self.core.game_build) {
                 const TickHash = history.History(World).TickHash;
                 const hashes = h.gpa.alloc(TickHash, d.hash_count) catch blk: {
                     log(self, "history: no memory for the carried hashes; the carried log replays unchecked", .{});
@@ -703,7 +748,7 @@ pub fn Ops(comptime Loop: type) type {
                 }
                 const skip: ?[]const u8 = if (!reportEmpty(report))
                     "a type changed in the restart; the hash check is skipped"
-                else if (d.image_count != 0)
+                else if (!d.header.restart)
                     "a repro from another build carries no hashes; the check is skipped"
                 else
                     null;
@@ -774,7 +819,7 @@ pub fn Ops(comptime Loop: type) type {
             if (comptime host.devtools.enabled) if (self.app.get(@import("defaults.zig").devtools)) |state| if (state.initialised) {
                 const dev = &state.dev;
                 const world: [*]const u8 = @ptrCast(self.core.world);
-                dev.history = .{ .userdata = self, .back = hookBack, .live = hookLive, .status = hookStatus, .before = hookBefore, .written = hookWritten, .world = world[0..@sizeOf(World)] };
+                dev.history = .{ .userdata = self, .back = hookBack, .live = hookLive, .status = hookStatus, .before = hookBefore, .written = hookWritten, .world = world[0..@sizeOf(World)], .in_history = hookHeld };
                 try dev.commands.add(.{ .name = "rewind", .doc = "Rewind to tick T (or -N ticks), paused in history; Play branches", .example = "rewind -60", .args = &.{.{ .name = "tick", .type = "i64" }}, .context = self, .invoke = cmdRewind });
                 try dev.commands.add(.{ .name = "replay", .doc = "Replay the history to tick T, or to the head with no argument", .example = "replay", .args = &.{.{ .name = "tick", .type = "u64" }}, .context = self, .invoke = cmdReplay });
             };
@@ -812,7 +857,12 @@ pub fn Ops(comptime Loop: type) type {
         /// Before a dev-tools game command: the World's hash, so a command that wrote nothing is not a cut.
         pub fn hookBefore(userdata: *anyopaque) void {
             const self = loopOf(userdata);
+            self.hist.no_cut = false;
             self.hist.dev_hash = gk_world.snapshot.hash(self.core.world);
+        }
+
+        fn hookHeld(userdata: *anyopaque) bool {
+            return loopOf(userdata).hist.in_history;
         }
 
         /// The dev tools may have written the World outside the log: after a game command (`compare`: only when its hash

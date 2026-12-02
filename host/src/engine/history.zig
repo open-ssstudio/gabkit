@@ -405,8 +405,12 @@ pub fn History(comptime World: type) type {
         replaying: bool = false,
         /// Pause at the first frame (a restart or repro that opens in history).
         pause_pending: bool = false,
-        /// A World edit was logged this frame, so the dev tools' "the World was written" does not also cut.
+        /// A history command (rewind, replay) ran inside a dev-tools command: its "the World was written" is no cut.
         no_cut: bool = false,
+        /// The latest `resized` and `background`/`foreground` seen in history (the game did not get them): delivered,
+        /// and logged, once the run is live again.
+        held_resize: ?Event = null,
+        held_focus: ?Event = null,
         /// The World's hash before a dev-tools game command (`hookBefore`).
         dev_hash: ?u64 = null,
         /// The last divergence found, for the reply and the console.
@@ -635,6 +639,9 @@ pub const Header = struct {
     /// The cursor's offset in the log part.
     cursor_offset: u64,
     in_history: bool,
+    /// A live restart's carry (flag bit 1): its images are the cut images after the cursor, and the future is checked
+    /// by its hashes. Otherwise a repro file (every image, no hashes).
+    restart: bool = false,
 };
 
 pub const header_bytes = 4 + 4 + 4 + 8 + 8 + 8 + 8 + 1;
@@ -687,7 +694,7 @@ pub fn writeHeader(w: *std.Io.Writer, h: Header) !void {
     try w.writeInt(u64, h.head, .little);
     try w.writeInt(u64, h.cursor_tick, .little);
     try w.writeInt(u64, h.cursor_offset, .little);
-    try w.writeByte(@intFromBool(h.in_history));
+    try w.writeByte(@as(u8, @intFromBool(h.in_history)) | @as(u8, @intFromBool(h.restart)) << 1);
 }
 
 pub fn writeImageRow(w: *std.Io.Writer, tick: u64, offset: u64, cut: bool, game_build: u64, seed: u64, image: []const u8) !void {
@@ -711,7 +718,8 @@ pub fn decode(bytes: []const u8) ?Decoded {
             .head = std.mem.readInt(u64, bytes[20..28], .little),
             .cursor_tick = std.mem.readInt(u64, bytes[28..36], .little),
             .cursor_offset = std.mem.readInt(u64, bytes[36..44], .little),
-            .in_history = bytes[44] != 0,
+            .in_history = bytes[44] & 1 != 0,
+            .restart = bytes[44] & 2 != 0,
         },
         .images = &.{},
         .image_count = 0,
@@ -743,6 +751,34 @@ pub fn decode(bytes: []const u8) ?Decoded {
     d.log = bytes[at..];
     if (d.header.cursor_offset > d.log.len) return null;
     return d;
+}
+
+/// Why a decoded entry cannot be taken (its fields come from a file): an offset past the log, images or hashes out of
+/// order or outside the cursor-to-head range. Null when it is consistent.
+pub fn invalid(d: *const Decoded) ?[]const u8 {
+    const hd = d.header;
+    if (hd.head < hd.cursor_tick) return "the head is before the cursor";
+    var it: usize = 0;
+    var prev_tick = hd.cursor_tick;
+    var prev_offset = hd.cursor_offset;
+    var n: u32 = 0;
+    while (d.image(&it)) |row| : (n += 1) {
+        if (row.offset > d.log.len) return "an image's log offset is past the log";
+        if (row.offset < prev_offset or row.tick < prev_tick) return "the images are out of order";
+        if (row.tick > hd.head) return "an image is after the head";
+        if (hd.restart and !row.cut) return "a restart carries only cut images";
+        prev_tick = row.tick;
+        prev_offset = row.offset;
+    }
+    if (n != d.image_count) return "an image row is damaged";
+    var last: ?u64 = null;
+    for (0..d.hash_count) |i| {
+        const t = d.hash(i).tick;
+        if (t <= hd.cursor_tick or t > hd.head) return "a hash is outside the cursor-to-head range";
+        if (last) |l| if (t <= l) return "the hashes are out of order";
+        last = t;
+    }
+    return null;
 }
 
 test "history: records round trip through the ring, across the wrap" {

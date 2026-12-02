@@ -125,15 +125,24 @@ test "applyIn says whether a changed row points into a range (the rewind history
     const range = std.mem.asBytes(&world);
 
     try registry.set("audio.volume", .{ .float = 0.5 });
-    const a = registry.applyIn(range);
+    try expect(registry.pendingOutside(range));
+    const a = registry.applyIn(range, false);
     try expect(a.touched and !a.inside);
 
+    // Held (in history): the World row stays pending, the other applies.
     try registry.set("game.speed", .{ .float = 2 });
-    const b = registry.applyIn(range);
-    try expect(b.touched and b.inside);
+    try registry.set("audio.volume", .{ .float = 0.25 });
+    const held = registry.applyIn(range, true);
+    try expect(held.held and held.touched and !held.inside);
+    try eq(@as(f32, 1), world.tuned.speed);
+    try eq(@as(f32, 0.25), other.volume);
+    try expect(!registry.pendingOutside(range));
+    const b = registry.applyIn(range, false);
+    try expect(b.touched and b.inside and !b.held);
+    try eq(@as(f32, 2), world.tuned.speed);
 
     // The same value again changes nothing.
     try registry.set("game.speed", .{ .float = 2 });
-    const c = registry.applyIn(range);
+    const c = registry.applyIn(range, false);
     try expect(!c.touched and !c.inside);
 }

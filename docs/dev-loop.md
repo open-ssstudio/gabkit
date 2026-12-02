@@ -571,8 +571,11 @@ profile: `HostOptions.history_seconds` (30) and `history_mb` (256), passed by `a
   exactly); each event the game took; each World edit from `gk-ctl world set|spawn|despawn` or the World panel; and a
   `cut` where the World changed in a way the log cannot replay, with an image of the World after it. Cuts are a
   snapshot load, resume after a held failure, an event over 4 KiB of text, a game command from the dev tools that
-  changed the World's hash (a command that wrote nothing is not one), or a tunable whose value lives in the World
-  (settings outside the World, such as audio or render ones, are not).
+  changed the World's hash, a failing one included (a command that wrote nothing is not one; a console `set` inside
+  it is a logged edit, and only what the command writes besides is a cut), or a tunable whose value lives in the World
+  (settings outside the World, such as audio or render ones, are not). A tunable registered by hand inside a World
+  container's storage is caught by the World's hash when it applies; the ones the engine registers are plain World
+  fields.
 - A snapshot load to an earlier tick than the newest image starts the window at the load: the older images were
   another timeline, so they are dropped and the cut image is the oldest.
 - When the log is full the oldest images go first, and the window starts at the oldest image left.
@@ -591,15 +594,18 @@ lies in the future the rewind left.
   in the same build it jumps straight to the newest image.
 - Only `draw` runs while paused in history; no input reaches the game (`gk-ctl tap`, `run FLOW.zon` and the other input
   steps reply `wrong_state`). Lifecycle events reach the plugins only, unlogged: the game's `event` could write the past.
+  The latest `resized` and the latest `background`/`foreground` are kept and delivered to the game, and logged, once
+  the run is live again, so its window metrics and foreground state are current after a branch.
 - **Play branches.** Unpausing (the toolbar, `gk-ctl resume`), a tick from a headless caller, or a World edit that
   applied (`gk-ctl world set|spawn|despawn`, the World panel; a refused edit changes nothing) drops the future after the
   cursor and runs live from there. `resume` replies `branched_at`.
-- **Other dev-tools writes are undone, never a branch.** A game command that changes the World, or a World tunable (the
-  overrides file loading after a restart, a settings edit), is put back: the World returns to the cursor's (its image
-  replayed to the cursor) and the log says so. The future is kept, so a restart's carried log is never dropped by a
-  dev-tools write. Play first, then change it.
-- Replay runs muted (the dev gains of the master and every bus at 0), and stops every voice when it ends; a rewind stops
-  them too, since they belong to the future it left.
+- **Other dev-tools writes are undone or held, never a branch.** A game command that changes the World is put back:
+  the World returns to the cursor's (its image replayed to the cursor) and the log says so. A World tunable (the
+  overrides file loading after a restart, a settings edit) stays pending and applies once Play branches. The future is
+  kept, so a restart's carried log is never dropped by a dev-tools write.
+- Replay runs muted (the dev gains of the master and every bus at 0) and, when it ends, stops the voices it started
+  (`Mixer.stopFrom`); the game's music and loops from before it play on. A rewind stops every voice, since they belong
+  to the future it left.
 - Replay past the newest image takes images as the live run would (one each `hz` ticks, into the existing slots), so
   after replaying a carried log the next rewind starts near its target.
 
@@ -607,7 +613,8 @@ lies in the future the rewind left.
 (the restart image, as always), the log from the cursor to the head, and the World hash of each ring image after the
 cursor (8 bytes each). The past before the cursor is gone. The new build starts paused in history at the cursor; `gk-ctl
 replay-to head` runs the old inputs through the new code. The main flow: rewind to before the bug, fix the code, save,
-replay. When the restore's migration report is empty, replay compares the World hash at each carried image tick and
+replay. The cut images after the cursor travel with it, so replay crosses the cuts in the carried log (each dev-tools
+command that wrote the World is one). When the restore's migration report is empty, replay compares the World hash at each carried image tick and
 reports the first interval that differs (`"diverged":{"from":90,"to":145,"by":"hash"}`), then goes on; `--stop-on-diverge`
 stops there. Later differences follow from the first, so a pass reports one (`history` shows `carried.diverged`); a rewind
 starts a new pass. With a type change the check is skipped and the reply says why (`check_skipped`), as it does for a
@@ -653,6 +660,10 @@ profile):
 
 A Debug image hash at 10k is about 0.9 ms. `live-restart-bench` (10k entities, ReleaseFast) stays at about 150 ms from
 the build's end to the first restored frame.
+
+Each cut image after the cursor adds a World image to the carry: at 10k entities about 195 KiB, 1.2M instructions
+(0.15 ms) to write and 0.7M (0.1 ms) to read in ReleaseFast, 10.5M instructions (about 1 ms) to write and 9.3M to read
+in Debug.
 
 ## Later
 
