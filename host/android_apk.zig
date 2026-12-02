@@ -295,6 +295,8 @@ pub const Identity = struct {
     /// `.visible` keeps the activity that predates it (bars shown, no cutout drawing) and generates none of that code.
     /// Docs: host.md "System bars, cutout and gesture exclusion".
     system_bars: SystemBars = .immersive,
+    /// Adds `android.permission.VIBRATE` so `host.haptics` can vibrate; without it haptics do nothing and log once.
+    vibrate: bool = false,
     /// Null picks `singleInstance` on the Gradle-free path and `singleTask` on the Gradle path: SDK activities
     /// (ads, billing) must join the game's task, which `singleInstance` would put them out of.
     launch_mode: ?LaunchMode = null,
@@ -960,17 +962,7 @@ fn addPassword(b: *Build, run: *Run, password: Password) void {
 /// The dev profile adds INTERNET (live control listens on loopback) and, on the Gradle-free path, `android:debuggable` (`gk-ctl --adb`
 /// reads the discovery file with `adb run-as`); on the Gradle path the build type's `isDebuggable` does that (android_gradle.zig).
 pub fn manifest(b: *Build, id: Identity, gradle: bool, profile: Profile) []const u8 {
-    var permissions: std.ArrayList(u8) = .empty;
-    var internet = profile == .dev;
-    for (id.permissions) |permission| {
-        if (std.mem.eql(u8, permission, "android.permission.INTERNET")) internet = false;
-    }
-    if (internet) permissions.appendSlice(b.allocator, "    <uses-permission android:name=\"android.permission.INTERNET\" />\n") catch @panic("out of memory");
-    for (id.permissions) |permission| {
-        permissions.appendSlice(b.allocator, b.fmt("    <uses-permission android:name=\"{s}\" />\n", .{
-            escape(b, permission, false),
-        })) catch @panic("out of memory");
-    }
+    const permissions = permissionElements(b.allocator, id, profile) catch @panic("out of memory");
     return b.fmt(
         \\<?xml version="1.0" encoding="utf-8"?>
         \\<manifest xmlns:android="http://schemas.android.com/apk/res/android"{s}>
@@ -994,14 +986,59 @@ pub fn manifest(b: *Build, id: Identity, gradle: bool, profile: Profile) []const
     , .{
         if (gradle) "" else b.fmt("\n    package=\"{s}\" android:versionCode=\"{d}\" android:versionName=\"@string/gk_version_name\"", .{ id.application_id, id.version_code }),
         if (gradle) "" else b.fmt("    <uses-sdk android:minSdkVersion=\"{d}\" android:targetSdkVersion=\"{d}\" />\n", .{ id.min_sdk, id.target_sdk }),
-        permissions.items,
+        permissions,
         if (gradle) "" else if (profile == .dev) "android:extractNativeLibs=\"false\" android:debuggable=\"true\" " else "android:extractNativeLibs=\"false\" ",
         id.launch_mode orelse (if (gradle) LaunchMode.singleTask else LaunchMode.singleInstance),
         id.orientation,
     });
 }
 
+/// The `uses-permission` lines: INTERNET on the dev profile, `Identity.permissions`, and VIBRATE for `Identity.vibrate`,
+/// each once. `arena` must be an arena: the escaped permission names are never freed one by one.
+fn permissionElements(arena: std.mem.Allocator, id: Identity, profile: Profile) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var internet = profile == .dev;
+    var vibrate = id.vibrate;
+    for (id.permissions) |permission| {
+        if (std.mem.eql(u8, permission, "android.permission.INTERNET")) internet = false;
+        if (std.mem.eql(u8, permission, "android.permission.VIBRATE")) vibrate = false;
+    }
+    if (internet) try out.appendSlice(arena, "    <uses-permission android:name=\"android.permission.INTERNET\" />\n");
+    if (vibrate) try out.appendSlice(arena, "    <uses-permission android:name=\"android.permission.VIBRATE\" />\n");
+    for (id.permissions) |permission| {
+        try out.print(arena, "    <uses-permission android:name=\"{s}\" />\n", .{try escapeAlloc(arena, permission, false)});
+    }
+    return out.toOwnedSlice(arena);
+}
+
+test "manifest permissions: VIBRATE only with Identity.vibrate, each permission once" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base: Identity = .{ .application_id = "a.b", .label = "A", .version_code = 1, .version_name = "1", .icons = &.{} };
+    const none = try permissionElements(a, base, .release);
+    try std.testing.expectEqualStrings("", none);
+    var with = base;
+    with.vibrate = true;
+    try std.testing.expectEqualStrings("    <uses-permission android:name=\"android.permission.VIBRATE\" />\n", try permissionElements(a, with, .release));
+    // The dev profile still adds INTERNET first; a listed VIBRATE is not repeated.
+    with.permissions = &.{ "android.permission.VIBRATE", "android.permission.CAMERA" };
+    const dev = try permissionElements(a, with, .dev);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, dev, "android.permission.VIBRATE"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, dev, "android.permission.INTERNET"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, dev, "android.permission.CAMERA"));
+    // Listed without the flag: kept as the game wrote it.
+    var listed = base;
+    listed.permissions = &.{"android.permission.VIBRATE"};
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try permissionElements(a, listed, .release), "android.permission.VIBRATE"));
+}
+
 fn escape(b: *Build, raw: []const u8, resource: bool) []const u8 {
+    return escapeAlloc(b.allocator, raw, resource) catch @panic("out of memory");
+}
+
+/// `arena` must be an arena (the result is not freed on its own).
+fn escapeAlloc(arena: std.mem.Allocator, raw: []const u8, resource: bool) error{OutOfMemory}![]const u8 {
     var escaped: std.ArrayList(u8) = .empty;
     for (raw) |byte| {
         const replacement: []const u8 = switch (byte) {
@@ -1015,7 +1052,7 @@ fn escape(b: *Build, raw: []const u8, resource: bool) []const u8 {
             '\t' => if (resource) "\\t" else "&#9;",
             else => &.{byte},
         };
-        escaped.appendSlice(b.allocator, replacement) catch @panic("out of memory");
+        try escaped.appendSlice(arena, replacement);
     }
     return escaped.items;
 }

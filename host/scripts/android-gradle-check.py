@@ -310,10 +310,12 @@ def check_profiles():
     out = CONSUMER / "zig-out"
     release = apk_manifest(out / "dev.gabkit.consumer.apk")
     assert "android.permission.INTERNET" not in release, "the release APK asks for INTERNET"
+    assert "android.permission.VIBRATE" not in release, "an APK without Identity.vibrate asks for VIBRATE"
     assert "android:debuggable" not in release, "the release APK is debuggable"
     for name, symbols in (("dev.gabkit.consumer.dev.apk", "dev-symbols"), ("dev.gabkit.consumer.devgradle.apk", "dev-gradle-symbols")):
         manifest = apk_manifest(out / name)
         assert "android.permission.INTERNET" in manifest, name + " lacks INTERNET"
+        assert manifest.count("android.permission.VIBRATE") == 1, name + " (Identity.vibrate) lacks VIBRATE or repeats it"
         assert re.search(r'android:debuggable\(0x[0-9a-f]+\)="true"|android:debuggable="true"', manifest), name + " is not debuggable"
         with zipfile.ZipFile(out / name) as z:
             dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))

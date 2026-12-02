@@ -50,6 +50,8 @@ pub const Config = struct {
     profiler: host.profiler.Config = .{},
     /// Battery and thermal sampling (`host.power.status()`, `gk-ctl get power`); docs/host.md "Device power and thermal".
     power: host.power.Config = .{},
+    /// Vibration (`host.haptics.play`, `gk-ctl get haptics`); docs/host.md "Haptics". Android needs `Identity.vibrate`.
+    haptics: host.haptics.Config = .{},
     /// Frame cap in Hz (`host.power.setFrameCap`); 0 is the display rate. Null: 60 on Android and iOS, the display rate
     /// on desktop. A mobile game that wants the old uncapped behaviour sets 0.
     frame_cap_hz: ?u16 = null,
@@ -881,6 +883,8 @@ pub fn Callbacks(comptime Game: type) type {
             errdefer host.profiler.deinit();
             host.power.start(config.power) catch |failure| sdl.SDL_Log("GabKit power sampler off: %s", @errorName(failure).ptr);
             errdefer host.power.stop();
+            host.haptics.start(config.haptics) catch |failure| sdl.SDL_Log("GabKit haptics off: %s", @errorName(failure).ptr);
+            errdefer host.haptics.stop();
             try host.assets.init(config.asset_root);
             // A headless run on macOS uses a real (Cocoa) window: hide it, and keep one pixel per point so scripted
             // coordinates and layouts match the offscreen driver on other platforms (a Retina window would double them).
@@ -975,6 +979,7 @@ pub fn Callbacks(comptime Game: type) type {
             };
             state.ctx.agent = control.*;
             try state.ctx.agent.registerQuery("power", null, host.power.query);
+            try state.ctx.agent.registerQuery("haptics", null, host.haptics.query);
             try state.ctx.agent.registerQuery("gestures", null, host.gestures.query);
             state.ctx.syncGestures();
             try registerFakeInsets(state);
@@ -1039,6 +1044,7 @@ pub fn Callbacks(comptime Game: type) type {
             const ctx = &state.ctx;
             if (life.suspended) {
                 host.watchdog.background();
+                host.haptics.suspended();
                 state.clock.reset();
                 ctx.last_frame_ns = null;
                 try cancelPointer(state);
@@ -1049,6 +1055,7 @@ pub fn Callbacks(comptime Game: type) type {
             if (life.resumed) {
                 host.power.reapplyFrameCap();
                 host.watchdog.foreground();
+                host.haptics.resumed();
                 ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
                 ctx.syncGestures();
                 try deliverGame(state, .{ .resized = ctx.metrics });
@@ -1753,6 +1760,7 @@ pub fn Callbacks(comptime Game: type) type {
                     defer dev_scope.leave();
                     state.game.quit(ctx);
                 }
+                host.haptics.stop();
                 host.power.stop();
                 if (devtools.enabled) ctx.dev_mixers.detachAll();
                 ctx.agent.finishRecording();

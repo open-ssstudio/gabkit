@@ -20,6 +20,13 @@
   `SDLActivity.java`; the build refuses an SDL file that is not the reviewed one). `Config.init_flags` loses
   `SDL_INIT_GAMEPAD` and `SDL_INIT_JOYSTICK` on Android with one log line, because SDL's Android build has no joystick
   subsystem until GKIT-78 (GKIT-80.4).
+- `host.haptics`: `play(id)` (1 tick, 2 click, 3 heavy_click, 4 double_click; game ids 16..255 from `define`), `oneShot(ms,
+  amplitude)`, `setEnabled`, `stats()` (`performed` and `failed` count effects and one shots, not cancels) and `Config.haptics` (`min_interval_ms` 40, `max_ms` 1000). The frame thread only checks the
+  switch and the rate limit and posts one packed atomic word; a `gk-haptics` worker makes the Android JNI calls (VibratorManager on
+  API 31+, `createPredefined`/`createOneShot`, every exception cleared). Background cancels and drops plays, a replay plays nothing,
+  a UI cue's haptic id plays with `if (e.kind == .cue) host.haptics.play(e.haptic);` in the `Controls.poll` loop, `gk-ctl get haptics`. **`android.permission.VIBRATE` is opt-in:
+  `Identity.vibrate = true` in the APK options** (de-duplicated against `permissions`); without it haptics log once and do nothing.
+  Desktop and iOS are counted no-ops (GKIT-69).
 - `gk_touch` (`gabkit.touch`), touch controls as pure logic on `Event.finger`: `Pad(n_sticks, n_buttons)` (plain, a World
   field) owns each finger, reads floating or fixed sticks (dead zone, follow, flick) and tap, hold and aim buttons (edges
   that survive between ticks, `gate_on_empty` with charges the rules own, `denied`), `visual()` for drawing and
