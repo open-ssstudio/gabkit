@@ -8,6 +8,9 @@
   `frees:TAG`). A capture carries them in the `allocs` and `frees` of each `live_bytes` event. **`.gkprof` is version 6**
   (the version 5 byte layout, with those fields now meaningful; version 2 to 5 files still read and have no per-tag
   counts). `gk-prof summary` prints `tag_allocs` and `diff` rows `TAG/allocs` and `TAG/frees`.
+- Cost, by instruction counts (`crowd-demo --bench --units 20000`, profiler on, six alternating runs): `profiler.global.endFrame`
+  median 3384 to 3424 instructions before and 3469 to 3508 after (about 100 more per frame, the tag walk), the render's 17.29M
+  unchanged. `--bench` now prints that `endFrame` median. A counted allocation or free costs one more atomic add.
 - `gk-prof summary` adds `p50` (median) to every counter row, and `diff` counter rows lead with `baseline_p50`,
   `candidate_p50`, `delta_p50` and `percent_p50` and are sorted by the median change; the mean fields are unchanged and
   stay in each row. Compare builds by median instruction counts.
