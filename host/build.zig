@@ -1372,6 +1372,19 @@ pub fn build(b: *std.Build) void {
     consumer_gk_prof_check.expectStdOutMatch("{\"ok\":true,\"command\":\"summary\",\"frame_count\":120,");
     b.step("consumer-gk-prof-check", "Build tests/consumer and run its `zig build gk-prof -- summary` step (addGame's gk-prof) on tests/data/profiler/horde.gkprof").dependOn(&consumer_gk_prof_check.step);
     cross.dependOn(&consumer_gk_prof_check.step);
+    // `addGame`'s `check` (compile-only dev build) runs clean on the consumer, and the step list has `check` and `gk-prof-bin` (listing configures the
+    // build, which also runs the consumer's `Game.installAssets`).
+    const consumer_check = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "check" });
+    consumer_check.setCwd(b.path("tests/consumer"));
+    consumer_check.has_side_effects = true;
+    const consumer_steps = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "-l" });
+    consumer_steps.setCwd(b.path("tests/consumer"));
+    consumer_steps.has_side_effects = true;
+    consumer_steps.expectStdOutMatch("  check ");
+    consumer_steps.expectStdOutMatch("  gk-prof-bin ");
+    consumer_steps.step.dependOn(&consumer_check.step);
+    b.step("consumer-check-step", "Run tests/consumer's `zig build check` (addGame's compile-only dev build) and check that its step list has check and gk-prof-bin").dependOn(&consumer_steps.step);
+    cross.dependOn(&consumer_steps.step);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
         for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }, 0..) |mode, control, pass| {
@@ -1523,11 +1536,12 @@ pub const GameOptions = struct {
     dependency: []const u8 = "gabkit_host",
     /// The release profile's mode.
     release_optimize: enum { safe, fast } = .safe,
-    /// Prepended to the step names `dev`, `dev-build`, `release`, `gk-ctl`, `gk-ctl-bin` and `gk-prof`, so one build.zig can hold several games (`"tool-"` gives
-    /// `tool-dev`). A non-empty prefix also moves the watcher's state to `.gk-dev-<prefix>`.
+    /// Prepended to the step names `dev`, `dev-build`, `check`, `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof` and `gk-prof-bin`, so one build.zig can hold several
+    /// games (`"tool-"` gives `tool-dev`). A non-empty prefix also moves the watcher's state to `.gk-dev-<prefix>`.
     step_prefix: []const u8 = "",
-    /// The host package's build options, passed to both profiles' host dependency. Agent control stays tied to the profile
-    /// (on in dev, the package default in release).
+    /// The host package's build options, passed to both profiles' host dependency. The dev profile always has agent control on;
+    /// `.agent_control` is for the release profile. To keep every dev tool in a release binary:
+    /// `.host = .{ .profiler = true, .capture = true, .agent_control = true }`.
     host: HostOptions = .{},
 };
 
@@ -1541,6 +1555,9 @@ pub const HostOptions = struct {
     /// `capture`: compile `--gk-capture`, `--gk-record`, the live `record` command and the `media_start` / `media_stop` steps
     /// (docs/host.md "Capture video and audio"). `true` keeps them in release; off, they are refused and not compiled.
     capture: ?bool = null,
+    /// `agent-control`: compile the live-control server (`--gk-listen`, `gk-ctl`, scripts, `--gk-script`). The dev profile always has it
+    /// on, whatever this says. In release `null` (the default) keeps the package's default (off) and `true` keeps it in the binary.
+    agent_control: ?bool = null,
     /// `check-revision`: make the drawer verify that a layer's revision advanced whenever its contents changed.
     check_revision: ?bool = null,
     /// `asset-hot-reload`: compile `host.asset_reload`, the asset watcher and live `push` (docs/assets.md).
@@ -1565,9 +1582,26 @@ pub const Game = struct {
     /// The `release` step: it installs the release binary into `.bin`. Make files the release game reads beside its binary
     /// (assets installed into `.bin`) a dependency of it, so `zig build release` into a clean prefix gives a game that runs.
     release_step: *std.Build.Step,
+    /// `zig build check`: a compile-only build of the dev profile (`-fno-emit-bin`: it analyses and reports every error but generates
+    /// no code and links nothing) for the fastest error check. It does not depend on `marker`: the marker only stamps builds of the
+    /// watcher, which rebuilds `dev_build`, and `check` never runs there.
+    check: *std.Build.Step,
     /// Where the dev profile installs its binary, under the install prefix. It is not `.bin`, so a one-shot `dev-build` never
     /// overwrites the release binary.
     dev_bin: std.Build.InstallDir = .{ .custom = "dev/bin" },
+
+    /// Installs a bake's packs (`*.gkpack`; `baked` is either profile's `addAssets` result, the two share one bake) beside both
+    /// profiles, where the game finds them with the asset root `../assets` (`host.app.Config.asset_root`): dev under `dev/assets`
+    /// (a dependency of `dev_build`, after `marker`: the packs come from files the edits change) and release under `assets` (a
+    /// dependency of `release_step`; make the default install step depend on `release_step` to get it from `zig build`).
+    /// The folders are not prefixed by `GameOptions.step_prefix`: a build.zig with two games installs only one game's packs.
+    pub fn installAssets(game: Game, b: *std.Build, baked: gabkit_build.BakedAssets) void {
+        const release = b.addInstallDirectory(.{ .source_dir = baked.directory, .install_dir = .prefix, .install_subdir = "assets", .include_extensions = &.{".gkpack"} });
+        game.release_step.dependOn(&release.step);
+        const dev = b.addInstallDirectory(.{ .source_dir = baked.directory, .install_dir = .{ .custom = "dev" }, .install_subdir = "assets", .include_extensions = &.{".gkpack"} });
+        dev.step.dependOn(game.marker);
+        game.dev_build.dependOn(&dev.step);
+    }
 };
 
 /// Panics when a module reachable from `root` imports a `gk_host` other than `host`: two host modules in one binary would split
@@ -1757,7 +1791,7 @@ fn addBuildMarker(b: *std.Build, dev_dep: *std.Build.Dependency, game: *std.Buil
 /// (`zig build gk-ctl -- <args>`: the live-control client, run from the build root where the watcher runs the game), `gk-ctl-bin`
 /// (installs the client into `zig-out/bin`, for exit codes: `zig build` reports any step failure as 1) and `gk-prof`
 /// (`zig build gk-prof -- summary artifacts/x.gkprof`: the offline profiler, built for this machine), each with
-/// `GameOptions.step_prefix`. The caller decides what the default install step builds. Add `.gk-dev*/` to the game's `.gitignore`.
+/// `GameOptions.step_prefix`. Also `check` (a compile-only dev build) and `gk-prof-bin` (installs gk-prof). The caller decides what the default install step builds. Add `.gk-dev*/` to the game's `.gitignore`.
 pub fn addGame(b: *std.Build, options: GameOptions) Game {
     const target = options.target;
     if (target.result.abi.isAndroid() or target.result.os.tag == .ios) @panic("addGame is desktop-only; use addMobileApp");
@@ -1775,7 +1809,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
         const dep = b.dependency(options.dependency, .{
             .target = target,
             .optimize = optimize,
-            .@"agent-control" = if (profile == .dev) true else @as(?bool, null),
+            .@"agent-control" = if (profile == .dev) true else host.agent_control,
             .effekseer = if (host.effekseer) true else @as(?bool, null),
             .profiler = host.profiler,
             .capture = host.capture,
@@ -1800,7 +1834,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
         deps[i] = dep;
     }
     const dev_dep = deps[0];
-    var result: Game = .{ .dev = built[0], .release = built[1], .dev_dependency = deps[0], .release_dependency = deps[1], .dev_build = undefined, .marker = undefined, .release_step = undefined };
+    var result: Game = .{ .dev = built[0], .release = built[1], .dev_dependency = deps[0], .release_dependency = deps[1], .dev_build = undefined, .marker = undefined, .release_step = undefined, .check = undefined };
 
     const dev_install = b.addInstallArtifact(built[0], .{ .dest_dir = .{ .override = result.dev_bin } });
     result.dev_build = b.step(b.fmt("{s}dev-build", .{options.step_prefix}), "What the dev step rebuilds: the dev profile, installed under dev/bin of the prefix");
@@ -1812,6 +1846,13 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     const release_step = b.step(b.fmt("{s}release", .{options.step_prefix}), "Build and install the release profile (LLVM ReleaseSafe)");
     release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
     result.release_step = release_step;
+
+    // A second Compile over the dev game's module that nothing asks for a binary of, so Zig runs it with `-fno-emit-bin`.
+    const check_exe = b.addExecutable(.{ .name = options.name, .root_module = built[0].root_module });
+    check_exe.use_llvm = built[0].use_llvm;
+    check_exe.use_lld = built[0].use_lld;
+    result.check = b.step(b.fmt("{s}check", .{options.step_prefix}), "Compile-check the dev profile: every error, no code generated and no binary (fast)");
+    result.check.dependOn(&check_exe.step);
 
     const watcher = b.addExecutable(.{ .name = "gk-dev", .root_module = b.createModule(.{
         .root_source_file = dev_dep.path("tools/gk-dev.zig"),
@@ -1829,7 +1870,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     run.addPassthruArgs();
     run.has_side_effects = true;
     run.stdio = .inherit;
-    b.step(b.fmt("{s}dev", .{options.step_prefix}), "Run the dev loop: rebuild on save, relaunch the game, write .gk-dev/status.zon (-- --clean starts from nothing)").dependOn(&run.step);
+    b.step(b.fmt("{s}dev", .{options.step_prefix}), "Run the dev loop: rebuild on save, relaunch the game, write .gk-dev/status.zon (-- --clean starts from nothing, -- --no-run never starts the game)").dependOn(&run.step);
 
     const ctl = b.addExecutable(.{ .name = "gk-ctl", .root_module = b.createModule(.{
         .root_source_file = dev_dep.path("tools/gk-ctl.zig"),
@@ -1861,6 +1902,8 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     prof_run.has_side_effects = true;
     prof_run.stdio = .inherit;
     b.step(b.fmt("{s}gk-prof", .{options.step_prefix}), "Run the offline profiler from the build root: zig build gk-prof -- summary artifacts/FILE.gkprof (also export, diff, --help)").dependOn(&prof_run.step);
+
+    b.step(b.fmt("{s}gk-prof-bin", .{options.step_prefix}), "Install gk-prof into zig-out/bin: run it from the build root without a rebuild per call").dependOn(&b.addInstallArtifact(dev_dep.artifact("gk-prof"), .{}).step);
 
     return result;
 }

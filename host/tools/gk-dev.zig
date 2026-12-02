@@ -5,8 +5,9 @@
 //! A game that announced it can restart with state (E3, `.gk-dev/restart/NAME.live`) is asked to write its World image and exit
 //! instead, and the new binary starts with `--gk-restore IMAGE` (docs/dev-loop.md "Live restart with state").
 //!
-//! usage: gk-dev ZIG ROOT STEP BIN [--state NAME] [--no-incremental] [--clean] [-- GAME_ARGS...]
-//!   BIN is the dev binary's path under the install prefix. `--clean` discards the dev cache first.
+//! usage: gk-dev ZIG ROOT STEP BIN [--state NAME] [--no-incremental] [--clean] [--no-run] [-- GAME_ARGS...]
+//!   BIN is the dev binary's path under the install prefix. `--clean` discards the dev cache first. `--no-run` builds and writes
+//!   the status but never launches the game. The game always runs from a per-build copy of BIN (`runCopy`), never from BIN itself.
 //!        gk-dev wait [--status FILE] [--timeout SECONDS] FILE...
 //!   The agent's compile check: waits for the first build that began after the last save of the FILEs and prints its result as
 //!   JSON (docs/dev-loop.md "The agent rule"). The watcher links itself to `.gk-dev/gk-dev`, which finds `status.zon` beside itself.
@@ -18,7 +19,7 @@ const Allocator = std.mem.Allocator;
 const posix = std.posix;
 const windows = builtin.os.tag == .windows;
 
-const usage = "usage: gk-dev ZIG ROOT STEP BIN [--state NAME] [--no-incremental] [--clean] [-- GAME_ARGS...]\n" ++
+const usage = "usage: gk-dev ZIG ROOT STEP BIN [--state NAME] [--no-incremental] [--clean] [--no-run] [-- GAME_ARGS...]\n" ++
     "       gk-dev wait [--status FILE] [--timeout SECONDS] FILE...\n";
 const max_errors = 64;
 const max_message = 1024;
@@ -199,7 +200,7 @@ const Game = struct {
     /// Set before the watcher stops it, so its exit is not reported as the game's own.
     stopping: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
-    /// Windows: the per-build copy this game runs, deleted when it exits (a running exe cannot be replaced).
+    /// The per-build copy this game runs (`runCopy`), deleted when it exits: the install path is never the executing image.
     copy: ?[]u8 = null,
     /// Set before the watcher asks it to restart with state, so its exit is not reported as the game's own.
     asked: std.atomic.Value(bool) = .init(false),
@@ -211,6 +212,9 @@ const Game = struct {
     /// `restart_wait_ms`; after that it is a game whose announce failed, which may have ticked (`reuseRestored`).
     launched_ms: i64 = 0,
 };
+
+/// Names of the per-build copies the games run from (`Watcher.runCopy`); a sweep at start removes what a killed watcher left.
+const run_prefix = ".gk-run-";
 
 /// The image the new game restores with `--gk-restore IMAGE`, or null for a fresh start.
 const Restore = struct { image: ?[]const u8 = null };
@@ -263,6 +267,8 @@ const Watcher = struct {
     game_env: ?*std.process.Environ.Map = null,
     lock_file: Io.File = undefined,
     game_args: []const []const u8,
+    /// `--no-run`: build and write the status, never launch the game.
+    no_run: bool = false,
     /// Guards the build counter, the phase, the last result and the status file. Held briefly: never across a game spawn or stop,
     /// so the pump publishes the next build while the game restarts.
     mutex: Io.Mutex = .init,
@@ -615,7 +621,7 @@ const Watcher = struct {
         w.want_check = false;
         const build = w.build;
         w.mutex.unlock(w.io);
-        if (!wanted) return;
+        if (!wanted or w.no_run) return;
         const id = w.currentId() orelse return;
         const running = if (w.game) |g| g.alive.load(.acquire) else false;
         if (running) if (w.launched) |before| if (id.complete and std.meta.eql(id, before))
@@ -772,13 +778,13 @@ const Watcher = struct {
     }
 
     fn launchGame(w: *Watcher, restore: Restore, build: u64) void {
-        var copy: ?[]u8 = null;
-        // A running exe cannot be replaced on Windows, so each build runs from a copy and the install path stays free.
-        if (windows) copy = w.runCopy(build) catch |err| {
+        // Every game runs from its own copy, on every OS: a running exe cannot be replaced on Windows, and elsewhere the install path
+        // is the incremental build's output, which the next build overwrites. Never fall back to the install path.
+        const copy = w.runCopy(build) catch |err| {
             w.log("cannot copy {s}: {t}", .{ w.bin, err });
             return;
         };
-        const exe: []const u8 = copy orelse w.bin;
+        const exe: []const u8 = copy;
         // A stale announce must not make the new game look restart-capable before it says so itself.
         Io.Dir.cwd().deleteFile(w.io, w.live_path) catch {};
         w.game_build = build;
@@ -805,10 +811,8 @@ const Watcher = struct {
                 .stdin = .ignore,
             }) catch |err| {
                 w.gpa.destroy(game);
-                if (copy) |c| {
-                    Io.Dir.cwd().deleteFile(w.io, c) catch {};
-                    w.gpa.free(c);
-                }
+                Io.Dir.cwd().deleteFile(w.io, copy) catch {};
+                w.gpa.free(copy);
                 w.log("cannot start {s}: {t}", .{ exe, err });
                 return;
             },
@@ -824,29 +828,26 @@ const Watcher = struct {
             _ = game.child.wait(w.io) catch {};
             game_pid.store(0, .monotonic);
             w.setRecord(.game, null);
-            if (copy) |c| {
-                Io.Dir.cwd().deleteFile(w.io, c) catch {};
-                w.gpa.free(c);
-            }
+            Io.Dir.cwd().deleteFile(w.io, copy) catch {};
+            w.gpa.free(copy);
             w.gpa.destroy(game);
             return;
         };
         w.game = game;
     }
 
-    /// `.gk-dev/run/NAME-BUILD.EXT`: this build's private copy of the dev binary.
+    /// `.gk-run-NAME-BUILD.EXT` beside the installed binary: this build's private copy, which the game executes. It sits in the
+    /// install directory, not under `.gk-dev/run`, because the host resolves the game's files from the executable's directory
+    /// (`SDL_GetBasePath`: the asset root `../assets`, files installed beside the binary), and those are the install directory's.
+    /// A dotfile, so the installed-file scan never counts it (`skipInstalled`). `copyFile` is atomic and may reflink.
     fn runCopy(w: *Watcher, build: u64) ![]u8 {
-        const cwd = Io.Dir.cwd();
-        const dir = try std.fs.path.join(w.gpa, &.{ w.state_dir, "run" });
-        defer w.gpa.free(dir);
-        try cwd.createDirPath(w.io, dir);
         const base = std.fs.path.basename(w.bin);
         const ext = std.fs.path.extension(base);
-        const name = try std.fmt.allocPrint(w.gpa, "{s}-{d}{s}", .{ base[0 .. base.len - ext.len], build, ext });
+        const name = try std.fmt.allocPrint(w.gpa, "{s}{s}-{d}{s}", .{ run_prefix, base[0 .. base.len - ext.len], build, ext });
         defer w.gpa.free(name);
-        const path = try std.fs.path.join(w.gpa, &.{ dir, name });
+        const path = try std.fs.path.join(w.gpa, &.{ std.fs.path.dirname(w.bin) orelse ".", name });
         errdefer w.gpa.free(path);
-        try cwd.copyFile(w.bin, cwd, path, w.io, .{});
+        try Io.Dir.cwd().copyFile(w.bin, Io.Dir.cwd(), path, w.io, .{});
         return path;
     }
 
@@ -1013,6 +1014,29 @@ fn zombieInGroup(io: Io, pgid: i32) ?i32 {
         if (s.pgrp == pgid and s.state == 'Z') return pid;
     }
     return null;
+}
+
+/// Deletes the run copies (`run_prefix`) in `dir`: a killed watcher never deleted the ones its games ran from.
+fn sweepRunCopies(io: Io, gpa: Allocator, dir_path: []const u8) void {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch return) |entry| {
+        if (entry.kind != .file or !std.mem.startsWith(u8, entry.name, run_prefix)) continue;
+        const copy = gpa.dupe(u8, entry.name) catch return;
+        names.append(gpa, copy) catch {
+            gpa.free(copy);
+            return;
+        };
+    }
+    for (names.items) |name| {
+        dir.deleteFile(io, name) catch |err| note("cannot remove {s}: {t}", .{ name, err });
+    }
 }
 
 fn note(comptime fmt: []const u8, args: anytype) void {
@@ -1412,6 +1436,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var clean = false;
     var incremental = true;
+    var no_run = false;
     var state_name: []const u8 = ".gk-dev";
     var game_args: []const []const u8 = &.{};
     var i: usize = 5;
@@ -1420,6 +1445,8 @@ pub fn main(init: std.process.Init) !void {
             clean = true;
         } else if (std.mem.eql(u8, argv[i], "--no-incremental")) {
             incremental = false;
+        } else if (std.mem.eql(u8, argv[i], "--no-run")) {
+            no_run = true;
         } else if (std.mem.eql(u8, argv[i], "--state") and i + 1 < argv.len) {
             i += 1;
             state_name = argv[i];
@@ -1447,6 +1474,7 @@ pub fn main(init: std.process.Init) !void {
         .status_path = try std.fs.path.join(arena, &.{ state_dir, "status.zon" }),
         .status_tmp = try std.fs.path.join(arena, &.{ state_dir, "status.zon.tmp" }),
         .game_args = game_args,
+        .no_run = no_run,
     };
 
     const cwd = Io.Dir.cwd();
@@ -1475,7 +1503,9 @@ pub fn main(init: std.process.Init) !void {
             cwd.deleteTree(io, path) catch |err| w.log("cannot remove {s}: {t}", .{ path, err });
         }
     }
-    if (windows) cwd.deleteTree(io, try std.fs.path.join(arena, &.{ state_dir, "run" })) catch {};
+    // Copies a killed watcher left (its games were killed above, or are gone), and the folder older versions used.
+    sweepRunCopies(io, gpa, std.fs.path.dirname(w.bin) orelse ".");
+    cwd.deleteTree(io, try std.fs.path.join(arena, &.{ state_dir, "run" })) catch {};
 
     if (!windows) {
         const act: posix.Sigaction = .{
@@ -2033,4 +2063,32 @@ test "the status carries the restart build before building, and an older status 
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const parsed = try std.zon.parse.fromSlice(Status, .{ .gpa = gpa, .arena = arena_state.allocator(), .source = old, .diagnostics = &diagnostics, .ignore_unknown_fields = true });
     try std.testing.expectEqual(@as(u64, 0), parsed.restart);
+}
+
+test "a run copy sits beside the install path, never counts as installed, and the start sweep removes it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const bin = try std.fs.path.join(gpa, &.{ dir, "game" });
+    defer gpa.free(bin);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game", .data = "binary", .flags = .{ .permissions = .executable_file } });
+    var w: Watcher = .{ .io = io, .gpa = gpa, .zig = "zig", .root = dir, .step = "dev-build", .state_dir = dir, .prefix = dir, .bin = bin, .status_path = "", .status_tmp = "", .game_args = &.{} };
+    const copy = try w.runCopy(7);
+    defer gpa.free(copy);
+    try std.testing.expect(!std.mem.eql(u8, copy, bin));
+    try std.testing.expectEqualStrings(dir, std.fs.path.dirname(copy).?);
+    try std.testing.expectEqualStrings(".gk-run-game-7", std.fs.path.basename(copy));
+    try std.testing.expect(skipInstalled(std.fs.path.basename(copy)));
+    var content: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("binary", try tmp.dir.readFile(io, ".gk-run-game-7", &content));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gk-run-game-8", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "keep.txt", .data = "x" });
+    sweepRunCopies(io, gpa, dir);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".gk-run-game-7", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".gk-run-game-8", .{}));
+    try tmp.dir.access(io, "game", .{});
+    try tmp.dir.access(io, "keep.txt", .{});
 }

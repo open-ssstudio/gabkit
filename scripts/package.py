@@ -157,8 +157,10 @@ def test(work: Path, zig: str, android: str) -> None:
     # `dev` watcher. It installs under dev/bin, so the release binary above stays.
     run(zig, game, cache, glob, "dev-build")
     dev_bin = game / "zig-out" / "dev" / "bin"
-    if not any((dev_bin / n).exists() for n in ("minimal", "minimal.exe")) or not (dev_bin / "hello.txt").exists():
-        raise SystemExit("the template's dev-build installed no dev binary or no hello.txt under zig-out/dev/bin")
+    if not any((dev_bin / n).exists() for n in ("minimal", "minimal.exe")) or not (game / "zig-out" / "dev" / "assets" / "main.gkpack").exists():
+        raise SystemExit("the template's dev-build installed no dev binary or no main.gkpack under zig-out/dev/assets")
+    if not (game / "zig-out" / "assets" / "main.gkpack").exists():
+        raise SystemExit("the template's install put no main.gkpack under zig-out/assets")
     if android == "yes" or (android == "auto" and android_available()):
         run(zig, game, cache, glob, "apk")
         if not (game / "zig-out" / "minimal.apk").exists():

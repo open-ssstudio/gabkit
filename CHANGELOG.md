@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Dev loop gaps from resss04 (GKIT-61)
+- **The dev game always runs from a per-build copy** (`.gk-dev/out/dev/bin/.gk-run-NAME-BUILD`, a reflink where the filesystem has them),
+  on every OS and never from the install path; the copy is deleted when its game exits and a start sweeps the leftovers of a
+  killed watcher. The copy sits beside the install path so `../assets` and files beside the binary still resolve. It replaces
+  Windows' `.gk-dev/run` copy. Measured: the install step already replaced the path with a new inode per build, so an in-place rewrite
+  of the install path was not seen; the copy removes the sharing outright (docs/dev-loop.md "The game runs from a copy").
+- `zig build dev -- --no-run` (`gk-dev --no-run`): build, watch and write `status.zon`, never start the game.
+- `HostOptions.agent_control` (`?bool`): `true` keeps agent control in the release binary; the dev profile always has it.
+  `.host = .{ .profiler = true, .capture = true, .agent_control = true }` keeps all three.
+- `addGame` adds `check` (`Game.check`): a compile-only build of the dev profile (`-fno-emit-bin`, checked with `--verbose`).
+- `Game.installAssets(b, baked)` installs a bake's `*.gkpack` into `dev/assets` (a dependency of `dev_build`) and `assets` (a
+  dependency of `release_step`), where the asset root `../assets` finds them. `templates/minimal` bakes `hello.txt` as a raw asset
+  and reads it from `main.gkpack` on desktop.
+- `addGame` adds `gk-prof-bin`: installs `gk-prof` into `zig-out/bin`, like `gk-ctl-bin`. `GameOptions.step_prefix` covers it and `check`.
+- Tests: `test-live-restart` checks the run copy (the game's `/proc/PID/exe`, the lock record, deletion with the game and on stop)
+  and `--no-run`; `consumer-check-step` (in `cross`) runs the consumer's `zig build check` and lists the new steps.
+
 ### World saves (GKIT-59, E6)
 - `gk_world.save`: a World marks what a save keeps (`pub const save = .{ .battle, .units }` or `.all`; `save_skip` on
   nested types) and `save.write` writes that view as canonical JSON with no allocation; `save.apply` reads it back by

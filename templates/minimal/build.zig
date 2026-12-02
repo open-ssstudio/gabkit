@@ -14,17 +14,12 @@ pub fn build(b: *std.Build) void {
     if (target.result.abi.isAndroid()) {
         b.installArtifact(host.addMobileApp(b, host_module, gameModule(b, target, optimize, host_module)));
     } else {
-        // Two fixed profiles and the dev-loop steps `dev`, `dev-build`, `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof` (docs/dev-loop.md);
-        // `-Doptimize` above only sizes the Android builds. The default step installs the release profile.
+        // Two fixed profiles and the dev-loop steps `dev`, `dev-build`, `check`, `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof`, `gk-prof-bin`
+        // (docs/dev-loop.md); `-Doptimize` above only sizes the Android builds.
         const game = host.addGame(b, .{ .name = "minimal", .target = target, .create_game = desktopGame });
-        b.installArtifact(game.release);
-        // The game reads hello.txt beside its binary: one copy per profile (`.bin` for release, `game.dev_bin` for dev).
-        const release_asset = b.addInstallBinFile(b.path("assets/hello.txt"), "hello.txt");
-        b.getInstallStep().dependOn(&release_asset.step);
-        game.release_step.dependOn(&release_asset.step);
-        const dev_asset = b.addInstallFileWithDir(b.path("assets/hello.txt"), game.dev_bin, "hello.txt");
-        dev_asset.step.dependOn(game.marker); // it reads a file the edits change: the marker stamps first
-        game.dev_build.dependOn(&dev_asset.step);
+        // The baked pack goes beside each profile (`zig-out/assets`, `zig-out/dev/assets`), where the game's asset root `../assets` finds it.
+        game.installAssets(b, desktop_assets.?);
+        b.getInstallStep().dependOn(game.release_step); // the default step installs the release profile and its assets
         const run = b.addRunArtifact(game.release);
         run.step.dependOn(b.getInstallStep());
         run.addPassthruArgs();
@@ -59,9 +54,16 @@ fn gameModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
 /// Set in `build()` before `addGame`; the game reads it as `@import("build_options")`.
 var build_options: *std.Build.Module = undefined;
 
+var desktop_assets: ?host.gabkit_build.BakedAssets = null;
+
 fn desktopGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     const game = gameModule(b, target, optimize, dep.module("gk_host"));
     game.addImport("build_options", build_options);
+    // Called once per profile: the second call shares the first one's bake and gets a typed-id module over this profile's own core.
+    const core = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const baked = host.gabkit_build.addAssets(b, core, .{ .source = b.path("assets"), .packs = &.{"main"} });
+    game.addImport("assets", baked.zig_module);
+    desktop_assets = baked;
     return game;
 }
 
