@@ -7,7 +7,8 @@
   make a desktop window, live or headless, lay out like a phone. Applied at every metrics fetch and re-applied on a real
   SAFE_AREA_CHANGED (`Metrics.withSafeOverride`, `Context.safe_override`); no `Config` field, ignored with a log on Android
   and iOS. `gk-ctl get metrics` reports the metrics and `safe_source`; builds with agent control add `gk-ctl call safe_area`
-  and `call device` to change it live. A shot-gate tier can pass `--gk-device` (GKIT-80.3).
+  and `call device` to change it live (`off` returns to the platform's safe area). The presets' gesture insets are approximate
+  until a phone capture replaces them. A shot-gate tier can pass `--gk-device` (GKIT-80.3).
 
 - **Behaviour change on mobile: the frame rate is capped at 60 by default.** `host.app.Config.frame_cap_hz` is null by
   default, which now means 60 on Android and iOS (the display rate on desktop, as before). A 120 Hz phone used to draw 120

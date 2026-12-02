@@ -14,7 +14,9 @@ pub const Preset = struct {
     /// Pixels per inch of one window point at this scale, in the platform's baseline (163 on iOS, 160 on Android).
     dpi_per_point: f32,
     /// Gesture insets in window points (left, top, right, bottom) in each orientation: the strips where the system
-    /// claims a swipe (the iOS home indicator, Android's gesture navigation).
+    /// claims a swipe (the iOS home indicator, Android's gesture navigation). Approximate (the iOS home indicator
+    /// heights, a typical 24 dp back swipe and 32 dp bar on Android), not captured: replace them from `gk-ctl get metrics`
+    /// on the phone.
     gesture_portrait: [4]f32,
     gesture_landscape: [4]f32,
 };

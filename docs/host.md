@@ -506,7 +506,7 @@ and for shots alike (`--gk-headless` works too):
 cd host && zig build store-demo
 zig-out/bin/host-store-demo --gk-device iphone_x            # 375x812 points, 44 top, 34 bottom
 zig-out/bin/host-store-demo --gk-device iphone_x:landscape  # 812x375, 44 left and right, 21 bottom
-zig-out/bin/host-store-demo --gk-window 360x720 --gk-safe-area 0,48,0,34 --gk-headless --gk-script flows/shop.zon
+zig-out/bin/host-store-demo --gk-window 360x400 --gk-safe-area 0,48,0,34 --gk-headless --gk-script example/scripts/scroll.zon --gk-out artifacts/phone
 ```
 
 - `--gk-safe-area L,T,R,B` is in window points, like `--gk-window`. `Metrics.withSafeOverride(raw, override)` (pure) turns
@@ -518,17 +518,22 @@ zig-out/bin/host-store-demo --gk-window 360x720 --gk-safe-area 0,48,0,34 --gk-he
 - `--gk-device NAME[:landscape]` takes a preset from `host/src/device_presets.zig`: `iphone_x`, `iphone_xs_max`,
   `pixel3xl_landscape_left`, `pixel3xl_landscape_right` (the `SimDevice` table of the C# `SafeArea`, converted from Unity's
   bottom-left origin: bottom = y, top = height - y - rect height). A preset gives the window size in points (the real
-  screen over its scale: 375x812 for `iphone_x`), the safe insets, the gesture insets and the DPI (163 per point on iOS, 160
+  screen over its scale: 375x812 for `iphone_x`), the safe insets, the gesture insets (approximate: no phone has been captured for them yet;
+  replace them from `gk-ctl get metrics` on a device) and the DPI (163 per point on iOS, 160
   on Android, times the window's pixels per point, so layouts in dp or points size as on the phone). `--gk-window` and
   `--gk-safe-area` win over the preset's size and insets; the rest of the preset stays.
 - `ctx.safe_override: ?SafeOverride` holds the active fake: `.insets`, `.gesture` (the device's gesture insets in window points,
-  zero without a device; `host.gestures` will read them on desktop) and `.device`.
+  zero without a device; the values are approximate and nothing reads them yet) and `.device`.
 - `gk-ctl get metrics` reports the window, drawable size, density, scale, `safe` in drawable pixels, `screen_dpi`,
-  `safe_source` (`platform`, `safe_area` or `device`), `device` and `gesture`. Read it on a phone, then copy the numbers
+  `safe_source` (`platform`, `safe_area` or `device`), `device`, `gesture` and `device_window`. Read it on a phone, then copy the numbers
   into `--gk-safe-area` (divide the pixels by `pixels / window`) to reproduce its layout on desktop.
 - In builds with agent control, `gk-ctl call safe_area L,T,R,B` and `gk-ctl call device NAME[:landscape]` change the fake
   live: they set the override (`safe_area` keeps the device's gesture insets and DPI), `device` also resizes the window, then
-  the host refetches the metrics and delivers `.resized`. A bad value is an error reply, with the valid form in `gk-ctl logs`.
+  the host refetches the metrics and delivers `.resized` after the agent step, on the normal frame path. `off` or `none` to either
+  returns to the platform's safe area (the window keeps its size). A bad value is an error reply, with the valid form in
+  `gk-ctl logs`. A window that does not take the preset's size (maximized, tiled, larger than the screen) logs a warning at
+  start and fails `device` with `WindowNotResized` (the override still applies); `get metrics` shows the real `window` beside
+  `device_window`, the preset's.
 
 The shot gate takes a tier for it: `.{ .name = "phone", .args = &.{ "--gk-device", "iphone_x" } }`
 ([shot-gate.md](shot-gate.md#phone-tiers)).
