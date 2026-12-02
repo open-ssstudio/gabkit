@@ -1583,8 +1583,8 @@ pub const Game = struct {
     /// (assets installed into `.bin`) a dependency of it, so `zig build release` into a clean prefix gives a game that runs.
     release_step: *std.Build.Step,
     /// `zig build check`: a compile-only build of the dev profile (`-fno-emit-bin`: it analyses and reports every error but generates
-    /// no code and links nothing) for the fastest error check. It does not depend on `marker`: the marker only stamps builds of the
-    /// watcher, which rebuilds `dev_build`, and `check` never runs there.
+    /// no code and links nothing) for the fastest error check. It has no marker dependency of its own, but the shared dev root module's
+    /// dependencies do, so the marker step runs too; it is harmless: it prints nothing without the watcher's `GK_DEV_MARK`.
     check: *std.Build.Step,
     /// Where the dev profile installs its binary, under the install prefix. It is not `.bin`, so a one-shot `dev-build` never
     /// overwrites the release binary.
@@ -1594,7 +1594,7 @@ pub const Game = struct {
     /// profiles, where the game finds them with the asset root `../assets` (`host.app.Config.asset_root`): dev under `dev/assets`
     /// (a dependency of `dev_build`, after `marker`: the packs come from files the edits change) and release under `assets` (a
     /// dependency of `release_step`; make the default install step depend on `release_step` to get it from `zig build`).
-    /// The folders are not prefixed by `GameOptions.step_prefix`: a build.zig with two games installs only one game's packs.
+    /// The folders are not prefixed by `GameOptions.step_prefix`: two games that each install assets write the same folders, and a pack name both use is overwritten by the last install. Give each game's packs distinct names (they are not known at configure time, so this is not checked).
     pub fn installAssets(game: Game, b: *std.Build, baked: gabkit_build.BakedAssets) void {
         const release = b.addInstallDirectory(.{ .source_dir = baked.directory, .install_dir = .prefix, .install_subdir = "assets", .include_extensions = &.{".gkpack"} });
         game.release_step.dependOn(&release.step);

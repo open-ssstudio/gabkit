@@ -8,6 +8,8 @@
   killed watcher. The copy sits beside the install path so `../assets` and files beside the binary still resolve. It replaces
   Windows' `.gk-dev/run` copy. Measured: the install step already replaced the path with a new inode per build, so an in-place rewrite
   of the install path was not seen; the copy removes the sharing outright (docs/dev-loop.md "The game runs from a copy").
+- The relaunch identity and the installed-file scan cover the whole dev install tree (`dev/bin` and `dev/assets`), so a changed baked
+  pack relaunches the game. The copy is made before the old game is stopped (no copy time in the downtime; cheap only on a reflinking filesystem).
 - `zig build dev -- --no-run` (`gk-dev --no-run`): build, watch and write `status.zon`, never start the game.
 - `HostOptions.agent_control` (`?bool`): `true` keeps agent control in the release binary; the dev profile always has it.
   `.host = .{ .profiler = true, .capture = true, .agent_control = true }` keeps all three.

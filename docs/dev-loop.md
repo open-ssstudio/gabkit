@@ -77,7 +77,7 @@ release has it only with `.agent_control = true`. To keep all three in a release
 | `zig build dev-build` | The dev profile, installed into `dev/bin` under the install prefix (the watcher uses `.gk-dev/out/dev/bin`), so a one-shot run never replaces the release binary in `bin`. It is what the watcher rebuilds; agents wait on the status file instead of running it |
 | `zig build gk-ctl -- <args>` | The convenience form: builds the live-control client from the GabKit dependency (for the build host) and runs it from the build root, where the watcher runs the game, so it finds the game's `artifacts/gk-ctl` discovery file with no flags: `zig build gk-ctl -- wait-ready --timeout 60`, `zig build gk-ctl -- quit`. The game must listen: start it with `zig build dev -- -- --gk-listen` (add `--gk-headless --gk-fixed-step 60` without a display). Relative arguments (`shot out.png`, `push FILE`, `--dir rel`) resolve against the build root, and a game started from another directory writes its discovery file there, which this step does not find (pass `--dir`). `zig build` maps every failure to exit 1 and pays a configure (about 7 s) per call, so it cannot tell a failed step or expect (gk-ctl exit 2) from no game (exit 3) |
 | `zig build gk-ctl-bin` | Installs the same client to `zig-out/bin/gk-ctl`. Scripted loops and exit-code checks run that binary from the build root (`zig-out/bin/gk-ctl wait-ready`; exit 2 is a failed step or expect, 3 no game or no reply), not the `gk-ctl` step |
-| `zig build check` | A compile-only build of the dev profile, for the fastest error check: a second compile over the dev game's module that nothing asks a binary of, so Zig runs it with `-fno-emit-bin` (verified with `--verbose`): it analyses the whole program and reports every error, generates no code and links nothing. Its C dependencies (SDL and the text libraries) still build, from the same cache as `dev-build`. It does not depend on the build-start marker: only the watcher uses the marker, and it rebuilds `dev-build`. `Game.check` is the step |
+| `zig build check` | A compile-only build of the dev profile, for the fastest error check: a second compile over the dev game's module that nothing asks a binary of, so Zig runs it with `-fno-emit-bin` (verified with `--verbose`): it analyses the whole program and reports every error, generates no code and links nothing. Its C dependencies (SDL and the text libraries) still build, from the same cache as `dev-build`. It has no marker dependency of its own, but the shared dev root module's dependencies do, so the marker step runs too; it is harmless (it prints nothing without the watcher's `GK_DEV_MARK`). `Game.check` is the step |
 | `zig build gk-prof -- <args>` | The offline profiler ([gkprof.md](formats/gkprof.md)), built from the GabKit dependency for the build host and run from the build root, where the dev game writes its captures: `zig build gk-prof -- summary artifacts/x.gkprof`, `-- export artifacts/x.gkprof --chrome x.json`, `-- diff a.gkprof b.gkprof`. Built only when the step runs, and again on every call, so a loop that profiles many captures installs it once with `gk-prof-bin` |
 | `zig build gk-prof-bin` | Installs the same profiler to `zig-out/bin/gk-prof`, like `gk-ctl-bin`: run `zig-out/bin/gk-prof` from the build root with no configure per call |
 
@@ -109,15 +109,15 @@ watcher:
 3. On a successful build that changed the game, stops the running game (SIGTERM, then SIGKILL after 1.5 s) and starts the
    new binary in the build root with the game arguments. The game runs from a per-build copy of the installed binary
    (see "The game runs from a copy"), never from the install path. The game's identity is the installed binary's size and XxHash64 of its
-   content, plus every other file the builds installed below the binary's directory (`game.dev_bin`): its path, size and
+   content, plus every other file the builds installed anywhere in the dev install tree (`dev/` of the prefix: `dev/bin` and `dev/assets`, so a changed pack counts): its path, size and
    modification time, and the content of files up to 1 MiB. (Not Wyhash: a Wyhash lane forgets everything before a
    48-byte block whose word equals one of its secrets, and a binary that links Wyhash holds those secrets, so dev builds one
    byte apart hashed the same and 9 of 10 edits did not relaunch. XxHash64 costs the same.) The watcher cannot ask the build
-   what it installed, so after every build summary it lists `game.dev_bin`: a file whose change time falls within the build
+   what it installed, so after every build summary it lists that tree: a file whose change time falls within the build
    (from its marker, or the spawn of the nested zig, to the summary) was installed by it; a file written while no build ran is
    not part of the game, and an installed file rewritten while no build ran stops being one. Dotfiles and the 16-hex-digit
    temporary files a killed install leaves are never counted. An entry that cannot be read is logged and counts as a change.
-   An edit of an asset that the dev build installs beside the binary therefore relaunches the game too. The first success only starts it, and a successful build starts the game whenever none is running
+   An edit of an asset that the dev build installs in the tree (beside the binary, or a baked pack in `dev/assets`) therefore relaunches the game too. The first success only starts it, and a successful build starts the game whenever none is running
    (it exited or crashed), changed or not. On a failed build, or a successful one that left the game as it was, a running game
    keeps running.
    The restart runs on the watcher's main thread, within 10 ms of the build ending plus the compare of the game (about 40 ms), so the next build is published while the
@@ -226,9 +226,11 @@ second `--`.
 ### The game runs from a copy
 
 Every game, on every OS, runs from its own copy of the installed binary, `.gk-run-NAME-BUILD` (`.exe` on Windows) in the install
-directory (`.gk-dev/out/dev/bin`), never from the install path itself. The copy is made right before the launch with `copyFile`
-(atomic; on a filesystem that reflinks, such as btrfs, it is a clone and takes about 20 ms for a 560 MB Debug binary; elsewhere a full copy)
-and deleted when its game exits, however it exits. The watcher sweeps the leftovers at start (after it killed the games a dead
+directory (`.gk-dev/out/dev/bin`), never from the install path itself. The copy is made with `copyFile`
+(atomic) before the old game is stopped or asked for its image, so the downtime is the stop and the start only. The names differ per
+build; a restart that finds the build number reused (`gk-ctl fresh`) copies after the old game, whose copy is gone by then. Only a
+filesystem that reflinks (btrfs, XFS, APFS) makes the copy cheap: a clone took about 20 ms for a 560 MB Debug binary here. On ext4 or NTFS it
+is a full copy of the whole binary (hundreds of MB), which costs build-to-launch time even though it no longer adds downtime. It is deleted when its game exits, however it exits. The watcher sweeps the leftovers at start (after it killed the games a dead
 watcher left: the lock file knows them), so a killed watcher does not leave 400 MB copies behind; a copy is also never counted as an
 installed file (it is a dotfile).
 
@@ -250,7 +252,9 @@ The game opens its baked packs through `host.assets`, whose desktop root is rela
 `dev/bin`). `Game.installAssets(b, baked)` installs a bake's `*.gkpack` files (`baked` is what `addAssets` returned; the two profiles
 share one bake, so either profile's result will do) into both: `dev/assets`, a dependency of `dev_build` and after the marker (the
 packs come from files the edits change), and `assets`, a dependency of `release_step`. Make the default install step depend on
-`release_step` for `zig build` to install the release binary and its packs. The folders are not prefixed by `step_prefix`.
+`release_step` for `zig build` to install the release binary and its packs. The folders are not prefixed by `step_prefix`: two games in one build.zig that each call `installAssets` write the same
+`assets/` and `dev/assets/` folders, and a pack name both bakes use is overwritten by whichever installs last. Give each game's packs
+distinct names (a bake's pack names are not known when the build is configured, so this cannot be checked).
 `templates/minimal` is the working example.
 
 ### `--clean`
@@ -360,7 +364,7 @@ watched directory re-runs it. The checkout is watched as a whole, so a write by 
 saving into the tree) starts a build, which is cheap, but only a changed game relaunches a running game. Keep runtime files
 (saves, logs) under `.gk-dev` or outside the roots anyway.
 
-Runtime files never go under `game.dev_bin`, beside the dev binary: that directory is the build's install output. Use
+Runtime files never go under `dev/` of the prefix (`game.dev_bin`, `dev/assets`): that tree is the build's install output. Use
 `SDL_GetPrefPath` (the release location as well), or `.gk-dev/data` in the build root (the game runs there) for dev-only
 files. A file the game writes there while no build runs does not relaunch it, but one written while a build runs is taken
 for an installed file, and a later rewrite then relaunches the game once.

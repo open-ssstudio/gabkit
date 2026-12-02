@@ -38,7 +38,8 @@ it. `host/tests/consumer` is a consumer that uses the path form.
 
 ```zig
 const game = host.addGame(b, .{ .name = "mygame", .target = target, .create_game = createGame });
-b.installArtifact(game.release); // the default step installs the release profile
+b.getInstallStep().dependOn(game.release_step); // the default step installs the release profile
+game.installAssets(b, baked); // baked packs into `assets` and `dev/assets` (`baked` from `addAssets` in `createGame`)
 ```
 
 | Profile | Mode | Dev tools and agent control |
