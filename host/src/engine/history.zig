@@ -111,24 +111,27 @@ pub fn decodeFrame(payload: []const u8) ?struct { alpha: f32, dt: f32 } {
     return .{ .alpha = @bitCast(std.mem.readInt(u32, payload[0..4], .little)), .dt = @bitCast(std.mem.readInt(u32, payload[4..8], .little)) };
 }
 
-/// `op`, the path as a u16 length and bytes, then the value text (JSON for a spawn, the `world.set` text for a set).
+/// `op`, then the path and the value text (JSON for a spawn, the `world.set` text for a set), each a u16 length and bytes.
 pub fn encodeEdit(buf: []u8, op: EditOp, path: []const u8, value: []const u8) ?[]const u8 {
-    const n = 3 + path.len + value.len;
+    const n = 5 + path.len + value.len;
     if (n > buf.len or n > max_payload) return null;
     buf[0] = @intFromEnum(op);
     std.mem.writeInt(u16, buf[1..3], @intCast(path.len), .little);
     @memcpy(buf[3..][0..path.len], path);
-    @memcpy(buf[3 + path.len ..][0..value.len], value);
+    std.mem.writeInt(u16, buf[3 + path.len ..][0..2], @intCast(value.len), .little);
+    @memcpy(buf[5 + path.len ..][0..value.len], value);
     return buf[0..n];
 }
 
 pub const Edit = struct { op: EditOp, path: []const u8, value: []const u8 };
 
 pub fn decodeEdit(payload: []const u8) ?Edit {
-    if (payload.len < 3) return null;
+    if (payload.len < 5) return null;
     const n = std.mem.readInt(u16, payload[1..3], .little);
-    if (3 + n > payload.len) return null;
-    return .{ .op = @enumFromInt(payload[0]), .path = payload[3..][0..n], .value = payload[3 + n ..] };
+    if (5 + @as(usize, n) > payload.len) return null;
+    const v = std.mem.readInt(u16, payload[3 + n ..][0..2], .little);
+    if (5 + @as(usize, n) + v != payload.len) return null;
+    return .{ .op = @enumFromInt(payload[0]), .path = payload[3..][0..n], .value = payload[5 + n ..][0..v] };
 }
 
 /// An `Event` field by field in declaration order: the union tag as a u8, numbers, bools and enums as their bytes,

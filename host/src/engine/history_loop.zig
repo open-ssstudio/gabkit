@@ -796,7 +796,8 @@ pub fn Ops(comptime Loop: type) type {
             var scratch: [arg_bytes]u8 = undefined;
             const req = (try world_agent.parseArgs(struct { from: u64 = 0, to: u64 = std.math.maxInt(u64) }, &scratch, args, w)) orelse return;
             const r = verify(self, req.from, req.to) catch |err| return refuseError(w, err);
-            try w.print("{{\"ok\":{},\"checked\":{d}", .{ !r.mismatch and r.stopped == null, r.checked });
+            // `ok` is the call's; the verdict is `deterministic` (an `"ok":false` reply needs an error code).
+            try w.print("{{\"ok\":true,\"deterministic\":{},\"checked\":{d}", .{ !r.mismatch and r.stopped == null, r.checked });
             if (r.stopped) |why| try w.print(",\"stopped\":{f}", .{Json{ .s = why }});
             try w.writeAll(",\"mismatch\":");
             if (r.mismatch) try writeDivergence(self, w) else try w.writeAll("null");
