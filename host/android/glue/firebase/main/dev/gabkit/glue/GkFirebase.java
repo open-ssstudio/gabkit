@@ -34,12 +34,14 @@ public final class GkFirebase {
 
     private GkFirebase() {}
 
-    /** Once, after the native crash handler is installed. {@code channel} is dev, beta or release. */
+    /** Once, after the native crash handler is installed. {@code channel} is dev, beta or release. Also forwards how
+     *  earlier runs of the app ended (ApplicationExitInfo, Android 11 and newer). */
     public static void start(byte[] channel) {
         String name = new String(channel, StandardCharsets.UTF_8);
         WORKER.execute(() -> {
             GkFirebase.channel = name;
             GkFirebaseAnalytics.userProperty("gk_channel", name);
+            GkFirebaseCrashlytics.exits();
         });
     }
 
@@ -64,6 +66,72 @@ public final class GkFirebase {
     public static void setUserId(byte[] record) {
         String[] f = pair(record);
         WORKER.execute(() -> GkFirebaseCrashlytics.setUserId(f[0]));
+    }
+
+    /** A frozen game thread, from the native watchdog's thread: {@code message U+001F frame U+001F frame...}, each frame
+     *  {@code module+0xOFFSET BUILD} (host/src/watchdog.zig). Capped per session on the native side. */
+    public static void recordFreeze(byte[] record) {
+        String[] f = new String(record, StandardCharsets.UTF_8).split(String.valueOf(FIELD), -1);
+        StackTraceElement[] frames = frames(f);
+        WORKER.execute(() -> GkFirebaseCrashlytics.recordFreeze(f[0], frames));
+    }
+
+    /** The game thread ran again after a reported freeze of {@code ms}. */
+    public static void freezeEnded(int ms) {
+        WORKER.execute(() -> GkFirebaseCrashlytics.freezeEnded(ms));
+    }
+
+    /** A freeze record's frames as stack elements: the module as the class, the offset as the method, the build ID
+     *  prefix as the file and -2 (native) as the line. Without frames, one placeholder, as a non-fatal needs a stack. */
+    static StackTraceElement[] frames(String[] f) {
+        if (f.length < 2 || (f.length == 2 && f[1].isEmpty()))
+            return new StackTraceElement[] {new StackTraceElement("gabkit", "freeze", "native", -2)};
+        StackTraceElement[] out = new StackTraceElement[f.length - 1];
+        for (int i = 1; i < f.length; i++) {
+            String frame = f[i];
+            int space = frame.lastIndexOf(' ');
+            String build = space < 0 ? "" : frame.substring(space + 1);
+            String at = space < 0 ? frame : frame.substring(0, space);
+            int plus = at.lastIndexOf("+0x");
+            String module = plus <= 0 ? "?" : at.substring(0, plus);
+            String offset = plus < 0 ? at : at.substring(plus + 1);
+            out[i - 1] = new StackTraceElement(module, offset, build.isEmpty() ? null : build, -2);
+        }
+        return out;
+    }
+
+    /** ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE. */
+    static final int IMPORTANCE_VISIBLE = 200;
+
+    /** Whether an ApplicationExitInfo becomes a GkExit non-fatal: a reason for how a vendor or the system ends a stuck
+     *  app (ANR, SIGNALED, OTHER, FREEZER, EXCESSIVE_RESOURCE_USAGE) while the app was visible or a reported freeze had
+     *  not ended. The rest (routine kills of a cached app among them) are one log line, so they do not use up the
+     *  session's non-fatals. */
+    static boolean classifyExit(int reason, int importance, boolean duringFreeze) {
+        if (importance > IMPORTANCE_VISIBLE && !duringFreeze) return false;
+        switch (reason) {
+            case 2: // REASON_SIGNALED
+            case 6: // REASON_ANR
+            case 9: // REASON_EXCESSIVE_RESOURCE_USAGE
+            case 13: // REASON_OTHER
+            case 14: // REASON_FREEZER
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static String exitReason(int reason) {
+        String[] names = {"unknown", "exit_self", "signaled", "low_memory", "crash", "crash_native", "anr",
+            "initialization_failure", "permission_change", "excessive_resource_usage", "user_requested", "user_stopped",
+            "dependency_died", "other", "freezer", "package_state_change", "package_updated"};
+        return reason >= 0 && reason < names.length ? names[reason] : "reason_" + reason;
+    }
+
+    /** {@code reason status importance description during_freeze}, the GkExit message. */
+    static String exitLine(int reason, int status, int importance, String description, boolean duringFreeze) {
+        return exitReason(reason) + " status=" + status + " importance=" + importance + " description="
+            + (description == null ? "" : description) + " during_freeze=" + duringFreeze;
     }
 
     private static String[] pair(byte[] record) {

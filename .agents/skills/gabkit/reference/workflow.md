@@ -101,6 +101,12 @@ Without `addGame` (Android, older games), build with the game's own steps and re
 `build.zig`; never add `-Doptimize` or feature flags per command. Run heavy builds through the machine's build gate if
 it has one.
 
+Android has the same two profiles as two apps in `build.zig`: `host.addAndroidApp(b, dep, .{ .profile = .dev, .host = .{ ... }, ... })`
+next to the release app (its own application id and `symbols_dir`). The dev APK is debuggable with live control on; drive it with
+`gk-ctl --adb PACKAGE COMMAND` (or `zig build <step> -- COMMAND` on a step wired to `app.gk_ctl`): `wait-ready`, `shot FILE`, `profile 60`.
+It needs `adb` and a debuggable build (`run-as` reads the discovery file); `ANDROID_SERIAL` picks the device. A release app refuses
+agent control and capture. There is no watcher: rebuild, reinstall and relaunch. `docs/host.md` "Android dev loop".
+
 ## Drive the game with a script
 
 ```sh
