@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### addGame check step is optional (GKIT-64)
+- `GameOptions.check_step` (`?[]const u8`, default `"check"`): the top-level compile-only step's name (after `step_prefix`). `null`
+  registers no top-level step, so a game with its own `check` no longer panics on a duplicate name. `Game.check` is the
+  compile-only step either way: `.check_step = null` then `my_check.dependOn(game.check)`. Test: `consumer-check-step` also
+  runs tests/consumer's `zig build check -Down-check` (`check_step = null`, its own `check` depending on `game.check`).
+
 ### World codec rejects undefined values in safety builds (GKIT-63)
 - `codec.write` (the snapshot, the world hash and the live restart's size and write passes) and the save writer check a
   bool, an exhaustive enum and a tagged union before they use it, in Debug and ReleaseSafe: a bool byte other than 0 or 1,
