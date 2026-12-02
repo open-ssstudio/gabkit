@@ -291,6 +291,7 @@ fn writeStruct(comptime T: type, comptime root: bool, v: *const T, w: *Writer) W
 }
 
 fn writeValue(comptime T: type, v: *const T, w: *Writer) Writer.Error!void {
+    codec.assertValid(T, v);
     switch (@typeInfo(T)) {
         .void => try w.writeAll("null"),
         .bool => try w.writeAll(if (v.*) "true" else "false"),

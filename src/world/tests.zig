@@ -1366,3 +1366,34 @@ test "Ctx.world: the headless App's Ctx carries its World, typed" {
     const bare: gk_world.Ctx = .{ .seed = 1 };
     try testing.expect(bare.world_ptr == null);
 }
+
+test "codec.invalidValue: a garbage union tag, enum value and bool byte are rejected, legal ones pass" {
+    const Kind = enum(u8) { a, b, c };
+    const Open = enum(u8) { a, b, _ };
+    const U = union(enum(u8)) { a: u32, b: void, c: Kind };
+    var u: U = .{ .c = .b };
+    try testing.expectEqual(@as(?u64, null), codec.invalidValue(U, &u));
+    u = .{ .b = {} };
+    try testing.expectEqual(@as(?u64, null), codec.invalidValue(U, &u));
+    @memset(std.mem.asBytes(&u), 0xaa); // what an undefined slot holds in Debug
+    try testing.expectEqual(@as(?u64, 0xaa), codec.invalidValue(U, &u));
+
+    var k: Kind = .c;
+    try testing.expectEqual(@as(?u64, null), codec.invalidValue(Kind, &k));
+    std.mem.asBytes(&k)[0] = 3;
+    try testing.expectEqual(@as(?u64, 3), codec.invalidValue(Kind, &k));
+    // A non-exhaustive enum has no illegal value.
+    var o: Open = .a;
+    std.mem.asBytes(&o)[0] = 0xaa;
+    try testing.expectEqual(@as(?u64, null), codec.invalidValue(Open, &o));
+
+    var b = false;
+    try testing.expectEqual(@as(?u64, null), codec.invalidValue(bool, &b));
+    b = true;
+    try testing.expectEqual(@as(?u64, null), codec.invalidValue(bool, &b));
+    std.mem.asBytes(&b)[0] = 2;
+    try testing.expectEqual(@as(?u64, 2), codec.invalidValue(bool, &b));
+    // Other types are always legal.
+    const x: u32 = 0xaaaaaaaa;
+    try testing.expectEqual(@as(?u64, null), codec.invalidValue(u32, &x));
+}

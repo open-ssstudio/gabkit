@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### World codec rejects undefined values in safety builds (GKIT-63)
+- `codec.write` (the snapshot, the world hash and the live restart's size and write passes) and the save writer check a
+  bool, an exhaustive enum and a tagged union before they use it, in Debug and ReleaseSafe: a bool byte other than 0 or 1,
+  an enum value or union tag that no field declares panics with `gk_world: invalid tag 0xaa in union game.Row.Kind;
+  undefined memory in the World? ...` instead of a bare `switch on corrupt value` (or a silent garbage write). The usual
+  cause is a fixed `[N]T` World array whose slots past the game's length were left `undefined`: it is written and hashed
+  in full. `codec.invalidValue` is the check as a function. ReleaseFast and ReleaseSmall compile it out. `docs/world.md`
+  states that World memory must be fully defined.
+
 ### Profiler gaps from the horde (GKIT-62)
 - Per-tag allocation counts: every counting allocator tag counts its successful allocations and frees, and each frame
   reports them per tag (`FrameStats.tags`, `"tag_allocs"` in `gk-ctl profile`, budget metrics `allocs:TAG` and

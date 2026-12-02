@@ -26,6 +26,18 @@ unseeded state), and containers (`Table`, `List`) anywhere above a row.
 A table or list row may not hold a container; slices and pointers are rejected. Validation runs at comptime and names
 the field (`World.units.Unit.name: []const u8`).
 
+**World memory must be fully defined.** The snapshot, the live restart's size and write passes, the world hash and the
+save writer read every field, and a fixed array `[N]T` is written and hashed in full, all N slots, not just the ones the
+game uses. A slot left `undefined` (0xaa in Debug, whatever was in memory otherwise) is written like any other value:
+the World hash then depends on it, and a bool, an enum or a union holding garbage is not a legal value. So initialise
+every slot (a default on the field is enough: `= @splat(.{})`, or `= .{}` on a struct), or use `List`/`TableOf`, which
+write only their live rows. In a safety build (Debug, ReleaseSafe) `codec.write`, and so the snapshot, the hash and the
+live restart, and the save writer check each bool (byte 0 or 1), exhaustive enum (a declared value) and tagged union
+(a declared tag) before they use it, and panic with the type and the raw value:
+`gk_world: invalid tag 0xaa in union game.Row.Kind; undefined memory in the World? ...`. The check is compiled out of
+ReleaseFast and ReleaseSmall (no cost, no check). It cannot see a tag integer whose every bit pattern names a variant
+(a union of 4 variants has a 2-bit tag) or garbage in a number, so the rule above is the fix, not the panic.
+
 ## Table
 
 `Table(T, cap)` is `TableOf(T, cap, .{})`; options: `.layout = .columns` (default, one array per field) or `.rows`
@@ -122,6 +134,8 @@ the snapshot codec: plain data as bytes, each container's rows into `dst`'s own 
 Worlds allocates nothing once their capacities match; an optional or union holding containers copies into what the
 destination holds while its presence or tag is the same, and is copied fresh when that changes.
 The live restart keeps its pre-tick World this way (docs/dev-loop.md).
+The live restart writes the World to size the image, so it holds the same rule: every slot of a fixed array must be defined
+(see "A World").
 
 `RestoreOptions.lacking` says how what the image lacks is filled from the World being restored over:
 
