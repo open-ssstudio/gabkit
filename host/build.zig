@@ -113,6 +113,18 @@ pub fn build(b: *std.Build) void {
     const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "hw_counters.test", "cache_topology.test", "allocations in an event handler", "profiler budget fails", "window present records" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
     const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, capture orelse false, false) orelse return;
+    // The rewind history (D1) without agent control: compiled out, `--gk-history` rejected, a dev image still restores.
+    if (addHost(b, target, .debug, effekseer, false, false, false, false, profiler, capture, false)) |release_like| {
+        const history_release = b.addTest(.{ .name = "history-release", .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/history_release.zig"),
+            .target = release_like.host.resolved_target.?,
+            .optimize = .debug,
+            .imports = &.{.{ .name = "gk_host", .module = release_like.host }},
+        }) });
+        const run_history_release = b.addRunArtifact(history_release);
+        b.step("test-history-release", "Check the rewind history is compiled out without agent control").dependOn(&run_history_release.step);
+        test_step.dependOn(&run_history_release.step);
+    }
     const profiler_bench = b.step("profiler-bench", "Measure the CPU time to record zones and scopes in Debug and ReleaseFast");
     for ([_]Modules{ debug, bench_host }) |mode| {
         const exe = executable(b, mode, "profiler-bench", "tools/profiler-bench.zig");
