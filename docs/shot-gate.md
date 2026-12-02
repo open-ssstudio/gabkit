@@ -135,6 +135,22 @@ more than the threshold between the RTX 3060 and lavapipe). A Mesa upgrade can c
 `check-shots`, look at any diff, and have the owner re-approve with `approve-shots`. Other platforms: run with
 `.software = false` and approve on that platform.
 
+## Phone tiers
+
+A game whose layout depends on the safe area adds a tier that fakes a phone with the host's flags
+([host.md](host.md#fake-safe-area-and-device-presets)); the renders stay deterministic because the window size, insets and DPI
+come from the preset:
+
+```zig
+.tiers = &.{
+    .{ .name = "desktop" },
+    .{ .name = "phone", .args = &.{ "--gk-device", "iphone_x" } },   // 375x812 points, notch and home indicator insets
+},
+```
+
+The flags are kept in release builds, which the gate renders. A script scene's own `--gk-window` still wins over the preset's
+size. A new tier has no approved shots, so the first `check-shots` fails until the owner approves.
+
 ## Repository size
 
 Every tier multiplies the committed PNGs by the scene count. Keep few tiers (only those that differ in the pixels a

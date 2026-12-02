@@ -7,6 +7,7 @@ const ui = host.ui;
 const Clock = @import("clock.zig").Clock;
 const Lifecycle = @import("clock.zig").Lifecycle;
 const agent = @import("agent/agent.zig");
+const device_presets = @import("device_presets.zig");
 const devtools = host.devtools;
 
 pub const Config = struct {
@@ -104,6 +105,44 @@ pub const PreInitContext = struct {
     argv: [][*c]u8,
 };
 
+/// Fake safe insets from `--gk-safe-area` or `--gk-device`, or the live `safe_area` and `device` commands of a build with
+/// agent control (docs/host.md "Fake safe area and device presets"). It replaces the platform's safe area in every
+/// `Metrics` fetch, including the one a real SAFE_AREA_CHANGED triggers. Desktop only, and never from a `Config` field.
+pub const SafeOverride = struct {
+    pub const Source = enum { safe_area, device };
+    source: Source,
+    /// Left, top, right, bottom in window points.
+    insets: [4]f32,
+    /// The device's gesture insets in window points, zero without a device (approximate, and nothing reads them yet).
+    gesture: [4]f32 = .{ 0, 0, 0, 0 },
+    device: ?device_presets.Selection = null,
+    /// The device's DPI per window point; `screen_dpi` is this times the drawable pixels per point.
+    dpi_per_point: ?f32 = null,
+
+    /// `insets` (explicit) win over the device's.
+    pub fn init(device: ?device_presets.Selection, insets: ?[4]f32) ?SafeOverride {
+        const r = if (device) |d| device_presets.resolve(d) else null;
+        if (r == null and insets == null) return null;
+        return .{
+            .source = if (insets != null) .safe_area else .device,
+            .insets = insets orelse r.?.safe,
+            .gesture = if (r) |x| x.gesture else .{ 0, 0, 0, 0 },
+            .device = device,
+            .dpi_per_point = if (r) |x| x.dpi_per_point else null,
+        };
+    }
+
+    /// `fake safe area 0,44,0,34 (--gk-device iphone_x)`
+    pub fn describe(o: SafeOverride, buf: []u8) [:0]const u8 {
+        var w: std.Io.Writer = .fixed(buf[0 .. buf.len - 1]);
+        w.print("gk: fake safe area {d},{d},{d},{d} (", .{ o.insets[0], o.insets[1], o.insets[2], o.insets[3] }) catch {};
+        if (o.device) |d| w.print("--gk-device {f}{s}", .{ d, if (o.source == .safe_area) ", insets from --gk-safe-area" else "" }) catch {} else w.writeAll("--gk-safe-area") catch {};
+        w.writeAll(")") catch {};
+        buf[w.end] = 0;
+        return buf[0..w.end :0];
+    }
+};
+
 pub const Metrics = struct {
     pixels: [2]f32,
     window: [2]f32,
@@ -132,6 +171,29 @@ pub const Metrics = struct {
         return if (std.math.isFinite(dpi) and dpi > 0) dpi else null;
     }
 
+    /// `raw` with the override's insets (window points scaled to drawable pixels, clamped to the window) in place of the
+    /// platform's safe area, and its DPI when it has one.
+    pub fn withSafeOverride(raw: Metrics, override: ?SafeOverride) Metrics {
+        const o = override orelse return raw;
+        var m = raw;
+        const sx = raw.pixels[0] / raw.window[0];
+        const sy = raw.pixels[1] / raw.window[1];
+        const left = std.math.clamp(o.insets[0] * sx, 0, raw.pixels[0]);
+        const top = std.math.clamp(o.insets[1] * sy, 0, raw.pixels[1]);
+        m.safe = .{
+            left,
+            top,
+            std.math.clamp(o.insets[2] * sx, 0, raw.pixels[0] - left),
+            std.math.clamp(o.insets[3] * sy, 0, raw.pixels[1] - top),
+        };
+        if (o.dpi_per_point) |d| m.screen_dpi = d * sx;
+        return m;
+    }
+
+    fn fetchWith(window: *sdl.SDL_Window, override: ?SafeOverride) !Metrics {
+        return (try fetch(window)).withSafeOverride(override);
+    }
+
     fn fetch(window: *sdl.SDL_Window) !Metrics {
         var w: c_int = 0;
         var h: c_int = 0;
@@ -158,6 +220,37 @@ pub const Metrics = struct {
         };
     }
 };
+
+fn windowIs(m: Metrics, size: [2]u16) bool {
+    return m.window[0] == @as(f32, @floatFromInt(size[0])) and m.window[1] == @as(f32, @floatFromInt(size[1]));
+}
+
+fn warnWindowSize(m: Metrics, want: [2]u16) void {
+    sdl.SDL_Log("gk: the window is %gx%g points, not the %dx%d that was asked for (maximized or tiled window, or larger than the screen); the layout will not match the device", m.window[0], m.window[1], @as(c_int, want[0]), @as(c_int, want[1]));
+}
+
+fn logHint(command: [:0]const u8, text: []const u8) void {
+    sdl.SDL_Log("gk: %s: %.*s", command.ptr, @as(c_int, @intCast(text.len)), text.ptr);
+}
+
+const is_mobile = builtin.abi.isAndroid() or builtin.os.tag == .ios;
+
+fn metricsQuery(userdata: ?*anyopaque, w: *std.Io.Writer) !void {
+    const ctx: *const Context = @ptrCast(@alignCast(userdata.?));
+    const m = ctx.metrics;
+    try w.print("{{\"window\":[{d},{d}],\"pixels\":[{d},{d}],\"pixel_density\":{d},\"display_scale\":{d},\"safe\":[{d},{d},{d},{d}],\"screen_dpi\":", .{
+        m.window[0], m.window[1], m.pixels[0], m.pixels[1], m.pixel_density, m.display_scale, m.safe[0], m.safe[1], m.safe[2], m.safe[3],
+    });
+    if (m.screen_dpi) |d| try w.print("{d}", .{d}) else try w.writeAll("null");
+    const o = ctx.safe_override orelse return w.writeAll(",\"safe_source\":\"platform\",\"device\":null,\"gesture\":null,\"device_window\":null}");
+    try w.print(",\"safe_source\":\"{s}\",\"device\":", .{@tagName(o.source)});
+    if (o.device) |d| try w.print("\"{f}\"", .{d}) else try w.writeAll("null");
+    try w.print(",\"gesture\":[{d},{d},{d},{d}],\"device_window\":", .{ o.gesture[0], o.gesture[1], o.gesture[2], o.gesture[3] });
+    if (o.device) |d| {
+        const size = device_presets.resolve(d).window;
+        try w.print("[{d},{d}]}}", .{ size[0], size[1] });
+    } else try w.writeAll("null}");
+}
 
 fn asFloat(n: c_int) f32 {
     return @floatFromInt(n);
@@ -375,6 +468,9 @@ pub const Context = struct {
     window: *sdl.SDL_Window,
     device: host.gpu.Device,
     metrics: Metrics,
+    /// Fake safe insets and gesture insets in force (`--gk-safe-area`, `--gk-device`); null on a real device and by default.
+    /// Read-only for games: the host applies it in every `Metrics` fetch.
+    safe_override: ?SafeOverride = null,
     pointer: input.Tracker,
     origin: u64,
     /// Game allocator. The development profiler counts its allocations, with "game" as the default tag.
@@ -655,6 +751,9 @@ pub fn Callbacks(comptime Game: type) type {
             deferred: DeferredEvents,
             minimized: bool = false,
             occluded: bool = false,
+            /// A live `safe_area` or `device` command changed the metrics: `advance` delivers `.resized` after the agent pump,
+            /// where a failing game handler takes the normal failure path rather than becoming the command's reply.
+            resize_pending: bool = false,
         };
 
         pub fn run(argc: c_int, argv: [*c][*c]u8) c_int {
@@ -673,6 +772,7 @@ pub fn Callbacks(comptime Game: type) type {
             var bad: []const u8 = "";
             const parsed = agent.flags.parse(argv[0..@intCast(argc)], &bad) catch {
                 std.debug.print("gk: bad agent flag {s} (see docs/host.md \"Agent control\")\n", .{bad});
+                if (agent.flags.hint(bad).len != 0) std.debug.print("gk: {s}\n", .{agent.flags.hint(bad)});
                 std.process.exit(agent.exit_script_failed);
             };
             const args = parsed.rest;
@@ -725,10 +825,18 @@ pub fn Callbacks(comptime Game: type) type {
             if (show_later) flags |= sdl.SDL_WINDOW_HIDDEN;
             var width = config.width;
             var height = config.height;
-            if (parsed.flags.window) |size| {
-                if (builtin.abi.isAndroid() or builtin.os.tag == .ios) {
-                    sdl.SDL_Log("gk: --gk-window is ignored on this platform (the window is the screen)");
-                } else {
+            const safe_override: ?SafeOverride = if (is_mobile) null else SafeOverride.init(parsed.flags.device, parsed.flags.safe_area);
+            if (is_mobile) {
+                if (parsed.flags.window != null) sdl.SDL_Log("gk: --gk-window is ignored on this platform (the window is the screen)");
+                if (parsed.flags.safe_area != null or parsed.flags.device != null)
+                    sdl.SDL_Log("gk: --gk-safe-area and --gk-device are ignored on this platform (the system reports the safe area)");
+            } else {
+                if (parsed.flags.device) |d| {
+                    const size = device_presets.resolve(d).window;
+                    width = size[0];
+                    height = size[1];
+                }
+                if (parsed.flags.window) |size| {
                     width = size[0];
                     height = size[1];
                 }
@@ -742,6 +850,13 @@ pub fn Callbacks(comptime Game: type) type {
                 _ = sdl.SDL_SyncWindow(window);
             }
             if (show_later) _ = sdl.SDL_ShowWindow(window);
+            if (!is_mobile and (parsed.flags.device != null or parsed.flags.window != null)) {
+                _ = sdl.SDL_SyncWindow(window);
+                if (Metrics.fetch(window)) |m| {
+                    const want: [2]u16 = .{ @intCast(width), @intCast(height) };
+                    if (!windowIs(m, want)) warnWindowSize(m, want);
+                } else |_| {}
+            }
             var device = host.gpu.Device.initWith(.{ .wading_clip = config.wading_clip }) catch |failure| {
                 sdl.SDL_Log("GabKit GPU startup: %s", sdl.SDL_GetError());
                 _ = sdl.SDL_ShowSimpleMessageBox(sdl.SDL_MESSAGEBOX_ERROR, "Graphics unavailable", sdl.SDL_GetError(), window);
@@ -764,7 +879,8 @@ pub fn Callbacks(comptime Game: type) type {
                 .ctx = .{
                     .window = window,
                     .device = device,
-                    .metrics = try Metrics.fetch(window),
+                    .metrics = try Metrics.fetchWith(window, safe_override),
+                    .safe_override = safe_override,
                     .pointer = .init(config.input_policy),
                     .origin = sdl.SDL_GetTicksNS(),
                     .tune_file = parsed.flags.tune_file,
@@ -784,6 +900,11 @@ pub fn Callbacks(comptime Game: type) type {
             };
             state.ctx.agent = control.*;
             try state.ctx.agent.registerQuery("power", null, host.power.query);
+            try registerFakeInsets(state);
+            if (safe_override) |o| {
+                var line: [160]u8 = undefined;
+                sdl.SDL_Log("%s", o.describe(&line).ptr);
+            }
             const backing = config.gpa orelse if (builtin.mode == .debug) state.debug_gpa.allocator() else a;
             errdefer if (builtin.mode == .debug and config.gpa == null) {
                 _ = state.debug_gpa.deinit();
@@ -851,7 +972,7 @@ pub fn Callbacks(comptime Game: type) type {
             if (life.resumed) {
                 host.power.reapplyFrameCap();
                 host.watchdog.foreground();
-                ctx.metrics = try Metrics.fetch(ctx.window);
+                ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
                 try deliverGame(state, .{ .resized = ctx.metrics });
                 try deliverGame(state, .foreground);
             }
@@ -909,6 +1030,7 @@ pub fn Callbacks(comptime Game: type) type {
                 try pollLongPress(state, time);
                 if (ctx.stop) return;
                 for (ctx.agent.pump()) |scripted| try deliverAgent(state, scripted);
+                try deliverPendingResize(state);
                 if (ctx.agent.finished()) ctx.stop = true;
                 if (ctx.stop) return;
                 // A scripted capture waits for publication without consuming simulation frames.
@@ -971,6 +1093,73 @@ pub fn Callbacks(comptime Game: type) type {
                 if (ctx.agent.finished()) ctx.stop = true;
                 ctx.agent.pace();
             }
+        }
+
+        /// `gk-ctl get metrics` everywhere; the live `safe_area` and `device` commands in desktop builds with agent control.
+        fn registerFakeInsets(state: *State) !void {
+            try state.ctx.agent.registerQueryWithSpec("metrics", &state.ctx, metricsQuery, .{
+                .description = "Window and drawable size, display scale, safe insets in drawable pixels and where they come from.",
+                .example = "gk-ctl get metrics",
+            });
+            if (comptime !agent.control.enabled or is_mobile) return;
+            try state.ctx.agent.registerWithSpec("safe_area", state, safeAreaCommand, .{
+                .description = "Fake the safe insets (window points) and tell the game: L,T,R,B. Keeps a device's gesture insets and DPI. `off` or `none` returns to the platform's safe area.",
+                .example = "gk-ctl call safe_area 0,47,0,34",
+            });
+            try state.ctx.agent.registerWithSpec("device", state, deviceCommand, .{
+                .description = "Switch to a phone preset: resizes the window, fakes its safe insets and DPI. NAME or NAME:landscape; `off` or `none` returns to the platform's safe area (the window keeps its size). Fails with WindowNotResized when the window keeps another size.",
+                .example = "gk-ctl call device iphone_x:landscape",
+            });
+        }
+
+        fn deliverPendingResize(state: *State) !void {
+            if (!state.resize_pending) return;
+            state.resize_pending = false;
+            try deliver(state, .{ .resized = state.ctx.metrics });
+        }
+
+        /// Sets (or with null clears) the override, resizes the window when `window` is given, refetches the metrics and
+        /// queues `.resized`. `error.WindowNotResized` when the window did not take the size; the override still applies.
+        fn setSafeOverride(state: *State, override: ?SafeOverride, window: ?[2]u16) !void {
+            const ctx = &state.ctx;
+            ctx.safe_override = override;
+            if (window) |size| {
+                if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) sdl.SDL_Log("gk: the window did not resize: %s", sdl.SDL_GetError());
+                _ = sdl.SDL_SyncWindow(ctx.window);
+            }
+            ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
+            state.resize_pending = true;
+            if (window) |size| if (!windowIs(ctx.metrics, size)) {
+                warnWindowSize(ctx.metrics, size);
+                return error.WindowNotResized;
+            };
+        }
+
+        fn isOff(args: []const u8) bool {
+            return std.mem.eql(u8, args, "off") or std.mem.eql(u8, args, "none");
+        }
+
+        fn safeAreaCommand(userdata: ?*anyopaque, args: []const u8) anyerror!void {
+            const state: *State = @ptrCast(@alignCast(userdata.?));
+            const text = std.mem.trim(u8, args, " \t\r\n");
+            if (isOff(text)) return setSafeOverride(state, null, null);
+            const insets = agent.flags.parseInsets(text) orelse {
+                logHint("safe_area", agent.flags.hint("--gk-safe-area"));
+                return error.InvalidInsets;
+            };
+            const device = if (state.ctx.safe_override) |o| o.device else null;
+            try setSafeOverride(state, SafeOverride.init(device, insets), null);
+        }
+
+        fn deviceCommand(userdata: ?*anyopaque, args: []const u8) anyerror!void {
+            const state: *State = @ptrCast(@alignCast(userdata.?));
+            const text = std.mem.trim(u8, args, " \t\r\n");
+            if (isOff(text)) return setSafeOverride(state, null, null);
+            const selection = device_presets.parse(text) orelse {
+                logHint("device", agent.flags.hint("--gk-device"));
+                return error.UnknownDevice;
+            };
+            try setSafeOverride(state, SafeOverride.init(selection, null), device_presets.resolve(selection).window);
         }
 
         inline fn deliverGame(state: *State, payload: Event) !void {
@@ -1202,7 +1391,7 @@ pub fn Callbacks(comptime Game: type) type {
             const ctx = &state.ctx;
             switch (e.type) {
                 sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, sdl.SDL_EVENT_WINDOW_SAFE_AREA_CHANGED => {
-                    ctx.metrics = try Metrics.fetch(ctx.window);
+                    ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
                     try deliver(state, .{ .resized = ctx.metrics });
                 },
                 sdl.SDL_EVENT_WINDOW_FOCUS_LOST => {
@@ -3497,4 +3686,114 @@ test "devtools app captures from script, live control and profiler buttons" {
     const kept_reply = try waitForDevReply(&rig, client, uncollected_reply);
     try std.testing.expect(std.mem.indexOf(u8, kept_reply, "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, kept_reply, "uncollected.gkprof") != null);
+}
+
+test "withSafeOverride scales window points to drawable pixels, clamps, and passes the platform's through" {
+    const raw: Metrics = .{ .pixels = .{ 200, 400 }, .window = .{ 100, 200 }, .pixel_density = 2, .display_scale = 2, .safe = .{ 1, 2, 3, 4 } };
+    try std.testing.expectEqual(raw, raw.withSafeOverride(null));
+    const m = raw.withSafeOverride(SafeOverride.init(null, .{ 0, 10, 5, 20 }));
+    try std.testing.expectEqual([4]f32{ 0, 20, 10, 40 }, m.safe);
+    try std.testing.expectEqual(raw.screen_dpi, m.screen_dpi);
+    try std.testing.expectEqual(raw.pixels, m.pixels);
+    // Insets bigger than the window leave the opposite inset what is left, never a negative or overlapping rect.
+    const big = raw.withSafeOverride(SafeOverride.init(null, .{ 80, 150, 80, 150 })).safe;
+    try std.testing.expectEqual([4]f32{ 160, 300, 40, 100 }, big);
+    // A device brings its DPI: 163 per point at 2 pixels per point.
+    const phone = raw.withSafeOverride(SafeOverride.init(device_presets.parse("iphone_x"), null));
+    try std.testing.expectEqual(@as(?f32, 326), phone.screen_dpi);
+    try std.testing.expectApproxEqAbs(@as(f32, 88), phone.safe[1], 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 68), phone.safe[3], 0.1);
+}
+
+test "an explicit safe area wins over the device's and the device still brings its gesture insets" {
+    try std.testing.expect(SafeOverride.init(null, null) == null);
+    const o = SafeOverride.init(device_presets.parse("iphone_x").?, .{ 0, 48, 0, 0 }).?;
+    try std.testing.expectEqual(SafeOverride.Source.safe_area, o.source);
+    try std.testing.expectEqual([4]f32{ 0, 48, 0, 0 }, o.insets);
+    try std.testing.expectEqual([4]f32{ 0, 0, 0, 34 }, o.gesture);
+    var buf: [160]u8 = undefined;
+    try std.testing.expectEqualStrings("gk: fake safe area 0,48,0,0 (--gk-device iphone_x, insets from --gk-safe-area)", o.describe(&buf));
+    try std.testing.expectEqualStrings("gk: fake safe area 0,47,0,34 (--gk-safe-area)", SafeOverride.init(null, .{ 0, 47, 0, 34 }).?.describe(&buf));
+}
+
+test "the fake safe area survives a pushed SAFE_AREA_CHANGED and the live commands set it and resize the window" {
+    const Fake = struct {
+        var resized: usize = 0;
+        var fail = false;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            if (payload == .resized) {
+                resized += 1;
+                if (fail) return error.GameFailed;
+            }
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    const Rig = AgentRig(Fake);
+    var rig: Rig = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    const ctx = &rig.state.ctx;
+    try Rig.C.registerFakeInsets(&rig.state);
+
+    var query: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&query);
+    try metricsQuery(ctx, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"safe_source\":\"platform\"") != null);
+
+    ctx.safe_override = SafeOverride.init(null, .{ 0, 10, 0, 6 });
+    ctx.metrics = try Metrics.fetchWith(rig.window, ctx.safe_override);
+    var event: sdl.SDL_Event = .{ .window = .{ .type = sdl.SDL_EVENT_WINDOW_SAFE_AREA_CHANGED, .windowID = sdl.SDL_GetWindowID(rig.window) } };
+    Fake.resized = 0;
+    try Rig.C.handleEvent(&rig.state, &event, true);
+    try std.testing.expectEqual(@as(usize, 1), Fake.resized);
+    try std.testing.expectEqual([4]f32{ 0, 10, 0, 6 }, ctx.metrics.safe);
+
+    if (comptime !agent.control.enabled or is_mobile) return;
+    const set_safe = ctx.agent.findCommand("safe_area").?;
+    try std.testing.expectError(error.InvalidInsets, set_safe.run(set_safe.userdata, "1,2,3"));
+    try std.testing.expectError(error.InvalidInsets, set_safe.run(set_safe.userdata, "0,-1,0,0"));
+    Fake.resized = 0;
+    try set_safe.run(set_safe.userdata, " 0,12,0,8\n");
+    // The command only queues `.resized`; a failing game handler fails the frame, not the command.
+    try std.testing.expectEqual(@as(usize, 0), Fake.resized);
+    Fake.fail = true;
+    try std.testing.expectError(error.GameFailed, Rig.C.deliverPendingResize(&rig.state));
+    Fake.fail = false;
+    try std.testing.expectEqual(@as(usize, 1), Fake.resized);
+    try Rig.C.deliverPendingResize(&rig.state);
+    try std.testing.expectEqual(@as(usize, 1), Fake.resized);
+    const sy = ctx.metrics.pixels[1] / ctx.metrics.window[1];
+    try std.testing.expectEqual([4]f32{ 0, 12 * sy, 0, 8 * sy }, ctx.metrics.safe);
+
+    const set_device = ctx.agent.findCommand("device").?;
+    try std.testing.expectError(error.UnknownDevice, set_device.run(set_device.userdata, "nokia"));
+    try set_device.run(set_device.userdata, "iphone_x:landscape");
+    try std.testing.expectEqual([2]f32{ 812, 375 }, ctx.metrics.window);
+    try std.testing.expectEqual(SafeOverride.Source.device, ctx.safe_override.?.source);
+    const sx = ctx.metrics.pixels[0] / ctx.metrics.window[0];
+    try std.testing.expectApproxEqAbs(44 * sx, ctx.metrics.safe[0], 0.1);
+    // The device's gesture insets are readable on the context, and a later safe_area keeps them.
+    try std.testing.expectEqual([4]f32{ 0, 0, 0, 21 }, ctx.safe_override.?.gesture);
+    try set_safe.run(set_safe.userdata, "0,0,0,0");
+    try std.testing.expectEqual([4]f32{ 0, 0, 0, 21 }, ctx.safe_override.?.gesture);
+    try std.testing.expectEqual([4]f32{ 0, 0, 0, 0 }, ctx.metrics.safe);
+
+    w = .fixed(&query);
+    try metricsQuery(ctx, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"safe_source\":\"safe_area\",\"device\":\"iphone_x:landscape\",\"gesture\":[0,0,0,21],\"device_window\":[812,375]}") != null);
+
+    // `off` and `none` return to the platform's safe area, whichever command says it.
+    try set_safe.run(set_safe.userdata, "off");
+    try std.testing.expect(ctx.safe_override == null);
+    try set_device.run(set_device.userdata, "iphone_x");
+    try set_device.run(set_device.userdata, "none");
+    try std.testing.expect(ctx.safe_override == null);
+    try std.testing.expectEqual(@as(?f32, null), ctx.metrics.screen_dpi);
+
+    // A window that keeps its size: the command fails, and the override and `.resized` still apply.
+    _ = sdl.SDL_SetWindowMaximumSize(rig.window, 500, 500);
+    try std.testing.expectError(error.WindowNotResized, set_device.run(set_device.userdata, "iphone_x:landscape"));
+    try std.testing.expect(ctx.safe_override != null);
+    try std.testing.expect(rig.state.resize_pending);
 }
