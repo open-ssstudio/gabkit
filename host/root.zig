@@ -13,6 +13,8 @@ pub const keyboard = @import("src/keyboard.zig");
 pub const power = @import("src/power.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
 pub const haptics = @import("src/haptics.zig");
+/// Phone presets of `--gk-device` (docs/host.md "Fake safe area and device presets").
+pub const device_presets = @import("src/device_presets.zig");
 pub const app = @import("src/app.zig");
 /// The engine App and plugin contract: a game declares a World, `start`, `tick` and `draw`, and plugins hold the engine's state (docs/engine.md).
 pub const engine = @import("src/engine/engine.zig");
@@ -208,6 +210,7 @@ test {
     _ = profiler;
     _ = power;
     _ = haptics;
+    _ = device_presets;
     _ = @import("src/engine/thermal.zig");
     _ = image;
     _ = @import("src/gpu/batch.zig");

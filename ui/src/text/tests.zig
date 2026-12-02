@@ -1441,3 +1441,67 @@ test "golden raster pixels: a change forces a fonts.raster_version bump" {
         return error.TestExpectedEqual;
     }
 }
+
+test "trim frees unpinned atlas pages, keeps pinned ones and a later glyph opens the page again" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{
+        .atlas = .{ .page_size = 64, .sdf_pages = 1, .bitmap_pages = 0 },
+    });
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const style = try api.style("body");
+    const a = try api.layout(&.{ .style = style, .text = "A", .max_width = null });
+    _ = api.takeUploads();
+    try t.expectEqual(@as(usize, 4096), engine.stats().atlas_bytes);
+    // Pinned by the live layout: the page stays.
+    _ = engine.trim();
+    try t.expectEqual(@as(usize, 4096), engine.stats().atlas_bytes);
+    api.release(a.id);
+    // The release is deferred to the next take, as for the host's frame.
+    _ = engine.trim();
+    try t.expectEqual(@as(usize, 4096), engine.stats().atlas_bytes);
+    _ = api.takeUploads();
+    // The page: pixels, upload snapshot and one u32 owner per 8 x 8 tile.
+    try t.expect(engine.trim() >= 4096 * 2 + 64 * 4);
+    try t.expectEqual(@as(usize, 0), engine.stats().atlas_bytes);
+    try t.expectEqual(@as(usize, 0), engine.trim());
+    try t.expectEqual(@as(usize, 0), api.takeUploads().len);
+    const again = try api.layout(&.{ .style = style, .text = "A", .max_width = null });
+    defer api.release(again.id);
+    try t.expectEqual(@as(usize, 4096), engine.stats().atlas_bytes);
+    const uploads = api.takeUploads();
+    try t.expectEqual(@as(usize, 1), uploads.len);
+    try t.expectEqual(@as(u16, 64), uploads[0].h);
+    try t.expectEqual(@as(usize, 1), api.glyphs(again.id).len);
+}
+
+test "trim cuts layout scratch to the reserve and keeps reserved layouts allocation free" {
+    var counts = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counts.allocator(), .failing, .{});
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 16, .mode = .bitmap, .fonts = text.bundled_fonts });
+    try engine.reserveText(.{ .max_text_bytes = 32, .max_glyphs = 32, .max_lines = 1, .layouts = 1, .atlas_entries = 64 });
+    const floor = engine.scratch_floor;
+    try t.expectEqualSlices(usize, &floor, &engine.scratchCapacities());
+    var long: [400]u8 = undefined;
+    for (&long, 0..) |*ch, i| ch.* = if (i % 7 == 6) ' ' else 'a' + @as(u8, @intCast(i % 5));
+    const big = try engine.layout(&.{ .style = style, .text = &long, .max_width = 120 });
+    engine.release(big.id);
+    _ = engine.takeUploads();
+    try t.expect(engine.cps.capacity > floor[0]);
+    const before = counts.allocated_bytes - counts.freed_bytes;
+    const freed = engine.trim();
+    try t.expect(freed > 0);
+    try t.expectEqualSlices(usize, &floor, &engine.scratchCapacities());
+    try t.expect(counts.allocated_bytes - counts.freed_bytes < before);
+    // Layouts outside the reserve gave their storage back; the engine still lays out.
+    const small = "ab abab";
+    const first = try engine.layout(&.{ .style = style, .text = small, .max_width = null, .use_reserved_layout = true });
+    engine.release(first.id);
+    _ = engine.takeUploads();
+    // The first glyphs reopened the atlas page; from here the reserved path allocates nothing again.
+    const allocations = counts.allocations;
+    const second = try engine.layout(&.{ .style = style, .text = small, .max_width = null, .use_reserved_layout = true });
+    defer engine.release(second.id);
+    try t.expectEqual(allocations, counts.allocations);
+}

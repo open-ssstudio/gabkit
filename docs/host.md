@@ -23,9 +23,12 @@ initialization, before the shell releases the window and GPU device. Set `ctx.st
 
 Elapsed time is accumulated in integer nanoseconds scaled by the configured tick rate. `tick` receives
 `1 / hz` seconds (`Config.hz`; a run that scripts, records or captures ticks at `Config.fixed_step` instead when the game sets it, and `--gk-fixed-step` overrides both). The shell drops whole ticks above `max_catch_up` and keeps the fractional remainder for
-interpolation. Foreground frames begin with a cleared clock after a background transition. On the SDL
-main thread, `.background`, `.low_memory` and `.terminating` run inside the event callback. In
-`.background`, finish saving and pause game audio before returning. iOS may stop running frame callbacks
+interpolation. Foreground frames begin with a cleared clock after a background transition: a suspend sets the clock's
+previous time and the frame time to unset, so the resume frame runs no tick and has `frame_dt` 0, however long the app
+was away (the rig test "time away holds" in `app.zig` pins it). Game time, the tick count and the World therefore hold
+while away. On the SDL main thread, `.background`, `.low_memory` and `.terminating` run inside the event callback. In
+`.background`, finish saving and pause game audio before returning (a game on the engine App gets both from the
+`engine.saves` and `engine.audio` plugins, docs/engine.md). iOS may stop running frame callbacks
 as soon as the event returns. If a lifecycle event ever arrives off the main thread, SDL first drains
 queued input on that thread; the shell then defers those events to the next main-thread callback or
 shutdown. This is defensive: SDL 3.4 sends lifecycle events on the main thread on Android, iOS and
@@ -53,12 +56,15 @@ rising within an unchanged generation. A failed GPU device ends the example.
 and by the frame cap: `Config.frame_cap_hz` defaults to 60 on Android and iOS and to the display rate on desktop
 ("Device power and thermal"), so a 120 Hz phone no longer draws 120 frames a second. The screen stays awake for the
 whole app lifetime (SDL keeps `FLAG_KEEP_SCREEN_ON`). The host does not pause audio in the background
-(`ANDROID_BLOCK_ON_PAUSE=0` above): a game pauses its own mixer in `.background` and resumes it in `.foreground`.
+(`ANDROID_BLOCK_ON_PAUSE=0` above): a game on `host.app.Callbacks` pauses its own mixer in `.background` and resumes it in
+`.foreground`; a game on the engine App with `engine.audio` gets that from the plugin (docs/engine.md "Default plugins").
 
 `ctx.metrics` holds window coordinates, drawable pixels, display scale and pixel density. Pass
 `ctx.metrics.apply(&tree)` to `ui.layout.ensure` for the screen's declared scaler and drawable-pixel
 safe insets. `ctx.metrics.applyWithScaler(&tree, scaler)` gives a host override precedence over the
 document. See [Canvas scaler](ui-stack.md#canvas-scaler) for sizing and full-bleed layers.
+`metrics.safe` is the platform's safe area, or on desktop the fake one from `--gk-safe-area` or `--gk-device` (`ctx.safe_override`,
+re-applied on every fetch, so a real SAFE_AREA_CHANGED keeps it).
 Refresh drawable-sized targets on `.resized`. Pointer positions are drawable pixels.
 The shell tracks one active mouse or finger and passes its gestures through `ui_policy.input.Tracker`.
 A game can hit-test a press and set
@@ -78,6 +84,47 @@ finger is down, is dropped and changes nothing. A finger and a scripted touch ar
 event at all; its contact is a `.touch` pointer). SDL's touch pseudo mouse
 (`SDL_TOUCH_MOUSEID`) is dropped, so a mouse event is a real mouse. A game with `gk_ui_controls`' `Config.auto_device`
 passes it to `Controls.pointerDownAs` so the controls follow the device.
+
+### Fingers
+
+Set `Config.fingers = .{}` to receive `Event.finger`, one event per contact change, and to keep `ctx.fingers`. It is off
+by default (`null`), and then every path above, the event log and the allocation behaviour are exactly as before:
+there is no `.finger` event and a second finger is dropped. The legacy `pointer_*` events stay: they follow the one
+contact that is the UI pointer, and `.finger` follows all of them.
+
+```zig
+pub const Finger = struct { id: u8, phase: FingerPhase, pos: Vec2, pressure: f32 = 1, device: Device, captured: bool };
+// FingerPhase = down, move, up, cancel; Device = mouse, touch (ui_policy.input)
+```
+
+- `id` is a slot from 0 to 9, the lowest free one when the contact goes down, stable until its `up` or `cancel`, then
+  reused. At most `input.max_fingers` (10) contacts are tracked; an eleventh is not delivered as a finger and logs one
+  warning. `pos` is in drawable pixels, like pointer events. `pressure` is SDL's for a finger and 1 for the mouse and
+  scripts. There is no timestamp: a game counts ticks.
+- Order: for a contact that is the UI pointer, its `pointer_*` event comes first, then its `.finger`. `.finger` skips
+  the dev tools; a press they consumed is `captured`.
+- `const held = ctx.fingers.active(); for (held.slice()) |f| ...` lists the contacts held now (a fixed table, no allocation;
+  keep the `active()` result in a variable, `slice()` points into it). It is for presentation: derive
+  game state from `Event.finger`, which the rewind history logs (appended after `.sdl`, so the tags of the other events
+  keep their numbers; a `switch` over `Event` without `else` needs the new case).
+- The left mouse button is a finger with `device = .mouse` unless `FingerConfig.mouse = false`. A pen is a `.touch`
+  finger (its `SDL_PEN_TOUCHID` events; its mouse events only drive the UI pointer).
+- `captured` is decided once at the contact's down: the dev tools consumed the press, or `ctx.setFingerCapture(userdata,
+  claims)` (`fn (?*anyopaque, Vec2) bool`, `clearFingerCapture()`) returned true, or, with no predicate, the contact is
+  the UI pointer and the game set `ctx.pointer.handled` in its `pointer_down`. A captured finger is still delivered, and
+  stays captured until it ends.
+- `FingerConfig.ui_pointer`: `.first_contact` (the default) keeps today's rule, the first contact is the UI pointer and
+  the others never raise `pointer_*`. `.captured` lets only a finger the predicate claims become the UI pointer, so a
+  joystick finger never blocks a UI tap; without a predicate it is `.first_contact`. A press over the dev tools panel
+  always takes the UI pointer, and a pen's mouse press is held to the same predicate (SDL sends it before the pen's touch).
+  A pen is asked twice, once per SDL event.
+- Suspend, minimize, occlusion and focus loss cancel every held contact (after the legacy `pointer_cancel`, one
+  `.finger` with `phase = .cancel` each, lowest slot first).
+- SDL sends no event when a touch device is removed, so a finger on it ends only with its own `up` or `cancel` (or a
+  focus loss).
+- `--gk-record` records the legacy pointer only. Scripts and `gk-ctl` drive fingers with the `finger_down`,
+  `finger_move`, `finger_up`, `finger_cancel`, `fingers` and `pinch` steps (see "Agent control"); an agent finger enters
+  under a reserved contact id, so it never mixes with a real one, and a scripted `tap` is also a finger contact.
 
 ### Mouse hover, wheel and cursors
 
@@ -318,7 +365,7 @@ the monotonic clock and fires once per stall, re-arming only after the beat move
 - a debugger attached (`TracerPid` in `/proc/self/status`), or a fatal crash report being written: the stall is not
   reported and does not count;
 - `host.watchdog.allowStall(ms)`: a one-shot grace on top of the threshold for the rest of the frame it is called in,
-  before a known long synchronous load.
+  before a known long synchronous load. Several calls in one frame keep the largest grace.
 
 On Linux and Android the watchdog takes the game thread's stack: it sends the thread the first real-time signal nobody
 handles (from `SIGRTMIN`; with none free, reports carry no stack), whose handler (`SA_ONSTACK | SA_RESTART`) walks the
@@ -393,6 +440,8 @@ An unknown `--gk-*` flag exits with code 2.
 | `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. Wins over `Config.fixed_step` and `Config.hz`. |
 | `--gk-seed <u64>` | Exposed as `ctx.agent_seed`; overrides the script's `.seed`. Decimal or `0x` hex. |
 | `--gk-window <W>x<H>` | Starting window size in points, replacing `Config.width` and `Config.height` for the first window; works with `--gk-headless`, so scripted shots and `gk-ctl shot` come out at that size. Decimal integers 64 to 16384 around a lowercase `x`; anything else exits 2. Android and iOS log a warning and ignore it (the window is the screen). Kept in release builds. See Shots for HiDPI. |
+| `--gk-safe-area <L>,<T>,<R>,<B>` | Fake safe insets in window points (four finite numbers, zero or more), replacing the platform's safe area in `ctx.metrics.safe`. Anything else exits 2. Android and iOS log and ignore it. Kept in release builds. See [Fake safe area and device presets](#fake-safe-area-and-device-presets). |
+| `--gk-device <NAME>[:landscape]` | A phone preset: window size, safe insets, gesture insets and screen DPI. An explicit `--gk-window` or `--gk-safe-area` wins over the preset's. An unknown name exits 2 and lists the valid names. Android and iOS log and ignore it. Kept in release builds. See [Fake safe area and device presets](#fake-safe-area-and-device-presets). |
 | `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). Needs `-Dcapture` (on in Debug, off in release): without it the flag exits 2 with `capture is not compiled into this build; -Dcapture or HostOptions.capture`. |
 | `--gk-capture <dir>` | Write every drawn frame as a PNG and the mixer's output as a WAV into `<dir>` (relative to `--gk-out`) for the whole run, warm-up frame included. Implies a fixed step. Needs `-Dcapture` (on in Debug, off in release): without it the flag exits 2 with the same message as `--gk-record`. See [Capture video and audio](#capture-video-and-audio). |
 | `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
@@ -455,6 +504,9 @@ set, so keep it current every frame as the examples do.
 | `.{ .drag = .{ .from = a, .to = b, .frames = 10 } }` | Down at `a`, a move per frame along the line, up at `b` after `frames` frames. The game sees what the tracker classifies: a 10-frame drag at 60 Hz is a swipe (`.swipe`, under 0.5 s), not a `.drag`; use more frames for a slow drag. |
 | `.{ .hover = target }` | The mouse at the target with no button down: delivers `Event.hover`. Only for a game with `Config.hover_and_wheel`; otherwise the step fails with "did not opt in". |
 | `.{ .wheel = .{ .target = t, .dx = 0, .dy = -3 } }` | Delivers `Event.wheel` at the target with exactly these `dx`, `dy` (SDL's sign) and `flipped = false`. Same opt-in rule. |
+| `.{ .finger_down = .{ .finger = 0, .at = t } }`, `.{ .finger_move = .{ .finger = 0, .to = t, .frames = 1 } }`, `.{ .finger_up = .{ .finger = 0 } }`, `.{ .finger_cancel = 0 }` | A finger the script holds across steps (agent index 0 to 9), delivered as `Event.finger`. Only for a game with `Config.fingers`; otherwise the step fails with "did not opt in". A finger still down when the script ends (passed, failed, timed out) is cancelled, once; fingers a live command holds are not. A focus loss or background cancels the agent's fingers too, so the next `finger_down` works; a `finger_down` with no free slot fails the step. |
+| `.{ .fingers = .{ .frames = 10, .tracks = .{ .{ .finger = 0, .from = a, .to = b }, ... } } }` | Up to 10 fingers moving in lock step (a track with `.from` goes down there on the first frame, `.up = false` leaves it down). |
+| `.{ .pinch = .{ .center = c, .from = 80, .to = 240, .frames = 10 } }` | Fingers 0 and 1 `from` px apart on a horizontal line through `c`, spread to `to` px apart, then lifted. |
 | `.{ .key = .{ .key = .backspace, .shift = false, .ctrl = false, .alt = false } }` | An editing key: the host's `app.Key` (`left right home end backspace delete enter escape select_all copy paste cut`). Injected as the SDL key-down (with its scancode) that `mapKey` maps back, so it is a `.key` event after `startTextWith` and a raw `.sdl` event otherwise; the key-up arrives on the next frame. `SDL_GetKeyboardState` is not updated by injection. |
 | `.{ .key_raw = .{ .code = 0x61, .mod = 0 } }` | An SDL keycode and `SDL_Keymod` bits, as a raw `.sdl` key-down event (or `.key` when `mapKey` claims it), released on the next frame. |
 | `.{ .text = "hello" }` | One committed-text event (`.text`), at most 1023 bytes. Like SDL, only while text input is active: without a prior `startText` or `startTextWith` the step fails. |
@@ -492,6 +544,47 @@ synthesises the same `Event` values through the same paths. Pointer input is del
 shell's pointer tracker (gestures and `ctx.pointer` work) under a reserved pointer id that no real mouse or finger
 has; keys and text enter as SDL key and text events. Under a fixed step every pointer event, scripted or real, is
 stamped with the simulated frame time, so long presses and gesture classes are deterministic.
+
+### Fake safe area and device presets
+
+A desktop window has no notch, so a phone layout never shows its safe insets there. Two flags fake them, for the live game
+and for shots alike (`--gk-headless` works too):
+
+```bash
+cd host && zig build store-demo
+zig-out/bin/host-store-demo --gk-device iphone_x            # 375x812 points, 44 top, 34 bottom
+zig-out/bin/host-store-demo --gk-device iphone_x:landscape  # 812x375, 44 left and right, 21 bottom
+zig-out/bin/host-store-demo --gk-window 360x400 --gk-safe-area 0,48,0,34 --gk-headless --gk-script example/scripts/scroll.zon --gk-out artifacts/phone
+```
+
+- `--gk-safe-area L,T,R,B` is in window points, like `--gk-window`. `Metrics.withSafeOverride(raw, override)` (pure) turns
+  them into drawable pixels (points times pixels per point) and clamps them inside the window, so `ctx.metrics.safe` and
+  every layout see them. The host applies it at every `Metrics` fetch (start, resume, resize and a real SAFE_AREA_CHANGED),
+  so the fake area stays whatever the platform reports. There is no `Config` field: a shipped build never fakes it unless
+  its command line says so. Android and iOS log a line and ignore both flags. A fake area logs
+  `gk: fake safe area 0,44,0,34 (--gk-device iphone_x)` at start.
+- `--gk-device NAME[:landscape]` takes a preset from `host/src/device_presets.zig`: `iphone_x`, `iphone_xs_max`,
+  `pixel3xl_landscape_left`, `pixel3xl_landscape_right` (the `SimDevice` table of the C# `SafeArea`, converted from Unity's
+  bottom-left origin: bottom = y, top = height - y - rect height). A preset gives the window size in points (the real
+  screen over its scale: 375x812 for `iphone_x`), the safe insets, the gesture insets (approximate: no phone has been captured for them yet;
+  replace them from `gk-ctl get metrics` on a device) and the DPI (163 per point on iOS, 160
+  on Android, times the window's pixels per point, so layouts in dp or points size as on the phone). `--gk-window` and
+  `--gk-safe-area` win over the preset's size and insets; the rest of the preset stays.
+- `ctx.safe_override: ?SafeOverride` holds the active fake: `.insets`, `.gesture` (the device's gesture insets in window points,
+  zero without a device; the values are approximate and nothing reads them yet) and `.device`.
+- `gk-ctl get metrics` reports the window, drawable size, density, scale, `safe` in drawable pixels, `screen_dpi`,
+  `safe_source` (`platform`, `safe_area` or `device`), `device`, `gesture` and `device_window`. Read it on a phone, then copy the numbers
+  into `--gk-safe-area` (divide the pixels by `pixels / window`) to reproduce its layout on desktop.
+- In builds with agent control, `gk-ctl call safe_area L,T,R,B` and `gk-ctl call device NAME[:landscape]` change the fake
+  live: they set the override (`safe_area` keeps the device's gesture insets and DPI), `device` also resizes the window, then
+  the host refetches the metrics and delivers `.resized` after the agent step, on the normal frame path. `off` or `none` to either
+  returns to the platform's safe area (the window keeps its size). A bad value is an error reply, with the valid form in
+  `gk-ctl logs`. A window that does not take the preset's size (maximized, tiled, larger than the screen) logs a warning at
+  start and fails `device` with `WindowNotResized` (the override still applies); `get metrics` shows the real `window` beside
+  `device_window`, the preset's.
+
+The shot gate takes a tier for it: `.{ .name = "phone", .args = &.{ "--gk-device", "iphone_x" } }`
+([shot-gate.md](shot-gate.md#phone-tiers)).
 
 ### Shots
 
@@ -797,6 +890,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `cancel` | stops the running command (it gets the error `cancelled`; a press it holds is cancelled, never released, so it completes no tap, drop or long press). A command is also cancelled when its client is replaced, see below |
 | `tap PATH` / `tap X Y` | `tap` at a node path or drawable pixels (`long-press` likewise, `--frames N`) |
 | `drag FROM TO [--frames N]` | each end a path or `X,Y` |
+| `finger down N TARGET`, `finger move N TARGET [--frames F]`, `finger up N`, `finger cancel N`, `pinch CENTER FROM TO [--frames F]` | the finger commands (N is 0 to 9; a `finger down` stays down after the reply, so the next `gk-ctl` call can move or lift it); an error reply when the game did not set `Config.fingers` |
 | `hover PATH` / `hover X Y`, `wheel PATH\|X,Y DX DY` | `hover` and `wheel` (`DX DY` are `Event.wheel`'s values); an error reply when the game did not set `hover_and_wheel` |
 | `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input. `NAME` is an editing key (`left right home end backspace delete enter escape select_all copy paste cut`, a `key` event) or, case-insensitively, `f1` ... `f24`, `up`, `down`, `pageup`, `pagedown`, `insert`, `tab` or `space`, which gk-ctl sends as the `key_raw` of that SDL keycode (`key F1` is `key-raw 1073741882`; the flags become `SDL_KMOD_LSHIFT/LCTRL/LALT`) |
 | `wait-frames N`, `wait-seconds S`, `wait-until visible\|hidden\|exists PATH`, `wait-until text PATH EQUALS` | waits (`--timeout-frames N`) |
@@ -805,8 +899,8 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
 | `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches |
-| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal") |
-| `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line |
+| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)) |
+| `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line. The host registers `safe_area L,T,R,B` and `device NAME[:landscape]` on desktop ([Fake safe area](#fake-safe-area-and-device-presets)) |
 | `step N`, `speed X` | time (below) |
 | `shot [FILE]` | the PNG, decoded into `FILE` on your side; no `FILE` prints the base64 reply. `--remote PATH` has the game write `PATH` instead |
 | `record start PATH`, `record stop` | `--gk-record` without a restart |
@@ -3133,7 +3227,8 @@ about 10 ms on average and 21 ms maximum with a 1,024-frame period. At 256 frame
 2.5 ms. Device and server buffering add output latency beyond the SDL mix. The probe also checks postmix
 continuity during a 120 ms game-thread stall.
 
-The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from `.foreground`.
+The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from `.foreground`
+(`engine.audio` does it for a game that does not: docs/engine.md; `Mixer.isRunning()` says whether the game wants the device running).
 Pausing the SDL playback device preserves mixed data and freezes voices at their current mix cursors.
 The first callback after resume drains queued commands in order. Plays accumulated while paused can start
 together in a burst, subject to the clip and voice caps. SDL failures have diagnostic text in `SDL_GetError()`.
@@ -4399,9 +4494,9 @@ nothing. A game that wants another policy reads `host.power.status()` itself.
 
 **The three questions a mobile game asks.** Frame rate: capped at 60 by default on mobile (above); `Config.hz` is only the tick
 rate. Screen awake: yes, for the whole app lifetime (SDL disables the screensaver, which is `FLAG_KEEP_SCREEN_ON` on Android);
-there is nothing to request. Audio in the background: the host leaves it running (`ANDROID_BLOCK_ON_PAUSE=0`) and `engine.audio` has
-no event hook, so a game pauses its own mixer in `.background` and resumes it in `.foreground`; a default for this is
-planned with the lifecycle defaults (GKIT-80.2).
+there is nothing to request. Audio in the background: the host leaves it running (`ANDROID_BLOCK_ON_PAUSE=0`), and `engine.audio`
+pauses the mixer in `.background` and resumes it in `.foreground` (a game that pauses it itself keeps control; a `host.app.Callbacks`
+game does both itself). Saving in the background: `engine.saves` writes the game's declared `Save` (docs/engine.md "Saves").
 
 **Agent control.** `gk-ctl get power` answers
 `{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1}`
@@ -4422,13 +4517,14 @@ host.haptics.play(16);
 host.haptics.oneShot(25, null);                // ms (cut to Config.haptics.max_ms), amplitude 1..255 or null = device default
 host.haptics.setEnabled(false);                // a settings toggle: drops plays and cancels a running vibration
 const s = host.haptics.stats();                // .enabled, .device, .requested, .performed, .dropped_*, .failed
+                                               // (performed and failed count effects and one shots, never cancels)
 ```
 
 - **Ids.** 1..4 are the platform's predefined effects (`VibrationEffect.EFFECT_TICK`, `CLICK`, `HEAVY_CLICK`, `DOUBLE_CLICK`, API
   29); 0 is "no haptic"; 5..15 are reserved; 16..255 come from `define(id, Pattern)`, where `Pattern` is `.{ .effect = .click }` or
   `.{ .one_shot = .{ .ms, .amplitude } }` (`error.InvalidId`, `InvalidPattern`, `TableFull` after 32 ids; redefining replaces). An
   unknown id is dropped, counted in `dropped_unknown` and logged once per id.
-- **Config.** `Config.haptics = .{ .enabled = true, .min_interval_ms = 40, .max_ms = 1000 }`. A play within `min_interval_ms` of the last
+- **Config.** `Config.haptics = .{ .min_interval_ms = 40, .max_ms = 1000 }` (`max_ms` must be above 0). There is no config switch to start off: call `setEnabled(false)` first thing (a settings toggle reads the saved choice). A play within `min_interval_ms` of the last
   accepted one is dropped (`dropped_rate`); a dropped play does not restart the window.
 - **Threads.** `play` and `oneShot` run on the frame thread and make no platform call: they check the switch and the rate limit, store
   one packed request in an atomic mailbox (the latest wins; the effect that was not yet started is replaced) and signal a semaphore.
@@ -4438,14 +4534,14 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
   Nothing allocates per play. `define` is for the frame thread (start), not concurrent with `play`.
 - **Permission.** `android.permission.VIBRATE` is opt-in: set `Identity.vibrate = true` in the APK options (de-duplicated against
   `Identity.permissions`). Without it the worker finds the permission missing, logs once ("VIBRATE is not granted"), reports
-  `stats().device == .permission_denied` and every play is silent. A device with no vibrator reports `.no_vibrator`.
+  `stats().device == .permission_denied` and every play is silent. A game that never plays never reaches the permission check: a cancel (background, `setEnabled(false)`, a replay) is only sent after a play since the previous cancel, and with nothing played it makes no platform call, logs nothing and leaves `device` at `.unknown`. A device with no vibrator reports `.no_vibrator`.
 - **Lifecycle and replay.** Going to the background cancels the vibration and drops plays until the app is back
   (`dropped_muted`). A replay or rewind (`engine` history) runs the game's `tick` again and plays nothing. Haptics are device output:
   play them from `event`, `frame` or a UI cue, not as a World effect.
 - **Desktop and iOS** have no backend: `start` logs one line ("no vibration on this platform"), `device == .unsupported`, and every call
   is a counted no-op (`dropped_unsupported`). iOS needs a Core Haptics backend later; Android API 33's `VibrationAttributes`
   (`USAGE_TOUCH`) is a later refinement.
-- **UI cues.** `engine.ui.playCue(event)` plays the `haptic` id of a `cue` event from `Controls.poll` (docs/engine.md).
+- **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
 - **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
   "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.
 

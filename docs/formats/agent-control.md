@@ -132,6 +132,10 @@ time, in the order they arrived. "Step" commands are the scripted steps of
 | `drag` | `from`, `to`, `frames` (default 10) | the release was delivered |
 | `hover` | `target` | the `hover` event was delivered; fails when the game did not set `Config.hover_and_wheel` |
 | `wheel` | `target`, `dx`, `dy` (the values `Event.wheel` carries, SDL's sign; not both zero) | the `wheel` event was delivered; fails when the game did not set `Config.hover_and_wheel` |
+| `finger_down` | `finger` (0 to 9), `target` | the finger went down; it stays down after the reply. Fails when it is already down or the game did not set `Config.fingers` |
+| `finger_move` | `finger`, `target`, `frames` (default 1) | the finger reached the target (it must be down). A move still running when the command is cancelled or its client leaves cancels that finger |
+| `finger_up`, `finger_cancel` | `finger` | the finger was lifted, or cancelled |
+| `pinch` | `center` (a target), `from_distance`, `to_distance` (pixels between fingers 0 and 1), `frames` (default 10) | the fingers were lifted again; both must be up when it starts |
 | `key` | `key`, `shift`, `ctrl`, `alt` | the key-down was delivered |
 | `key_raw` | `code`, `mod` (default 0) | the key-down was delivered |
 | `text` | `text` | the text was delivered; fails when text input is not active |
@@ -268,7 +272,7 @@ Each is a `call` whose `args` is a JSON object. A call while history is off is `
 | `engine.history.save` | `history save NAME` | `name` (letters, digits, `-`, `_`, `.`) | `path` (`<out>/world/NAME.gkimg`), `bytes`, `images`, `from`, `head` |
 
 A tick outside the window (`from` to `head`) is `wrong_state`, and so is `replay` while a hook failure is held. In history
-the input steps (`tap`, `long_press`, `drag`, `hover`, `wheel`, `key`, `key_raw`, `text`) and `run FLOW.zon` are
+the input steps (`tap`, `long_press`, `drag`, `hover`, `wheel`, `finger_down`, `finger_move`, `finger_up`, `finger_cancel`, `pinch`, `key`, `key_raw`, `text`) and `run FLOW.zon` are
 `wrong_state`: input is not sent into the past. `step` replays ticks from the log.
 
 `specs` is a JSON object keyed by registered command, action or query name. Each value has `description`,

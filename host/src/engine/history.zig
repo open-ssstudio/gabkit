@@ -814,6 +814,7 @@ test "history: events round trip field by field, text inline, and long text does
         .{ .key = .{ .key = .left, .shift = true, .ctrl = false, .alt = false, .repeat = false } },
         .{ .resized = .{ .pixels = .{ 10, 20 }, .window = .{ 5, 10 }, .pixel_density = 2, .display_scale = 1, .safe = .{ 1, 2, 3, 4 }, .screen_dpi = 160 } },
         .back,
+        .{ .finger = .{ .id = 7, .phase = .move, .pos = .{ .x = 5, .y = 6 }, .pressure = 0.25, .device = .touch, .captured = true } },
     };
     for (cases) |ev| {
         const bytes = encodeEvent(&buf, ev).?;
@@ -822,6 +823,14 @@ test "history: events round trip field by field, text inline, and long text does
         var again: [8192]u8 = undefined;
         try std.testing.expectEqualSlices(u8, bytes, encodeEvent(&again, back).?);
     }
+    // `.finger` is appended after `.sdl`: the tags of the older events, which logs on disk hold, did not move.
+    const finger_bytes = encodeEvent(&buf, cases[cases.len - 1]).?;
+    try std.testing.expectEqual(@as(u8, @intFromEnum(std.meta.Tag(Event).sdl)) + 1, finger_bytes[0]);
+    try std.testing.expectEqual(std.meta.Tag(Event).finger, @as(std.meta.Tag(Event), @enumFromInt(finger_bytes[0])));
+    const finger_back = decodeEvent(finger_bytes, &store).?.finger;
+    try std.testing.expectEqual(@as(u8, 7), finger_back.id);
+    try std.testing.expectEqual(@as(f32, 0.25), finger_back.pressure);
+    try std.testing.expect(finger_back.captured and finger_back.phase == .move and finger_back.device == .touch);
     var raw: sdl.SDL_Event = std.mem.zeroes(sdl.SDL_Event);
     raw.type = sdl.SDL_EVENT_TEXT_INPUT;
     raw.text.text = "zé";

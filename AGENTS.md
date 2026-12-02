@@ -33,6 +33,7 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | Motion: tween, punch, shake, sequences, UI binding (`gk_motion.Motions`, `Screen.applyMotions`) | `docs/motion.md` |
 | Dev loop: build profiles (dev, release), `zig build dev` watcher, `.gk-dev/status.zon`, `--clean`, platform notes | `docs/dev-loop.md` |
 | Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox | `docs/parts.md` |
+| Touch controls (`gk_touch`): sticks and buttons from `Event.finger`, layout, ownership, edges, exclusion regions | `docs/touch.md` |
 | Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets` | `docs/assets.md` |
 | On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack) | `docs/formats/*.md` |
 
@@ -43,7 +44,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `loc`, `anim`, `particles`, `store`, `auth`); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` and `GabKit.g.cs` |
 | `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |

@@ -61,6 +61,8 @@ once code holds pointers to them.
   Consume each frame before requesting the next one on that engine. When a mass update exhausts pinned atlas
   space, flush pending releases through the concrete engine and retry. The raylib backend limits outlines
   to the SDF's sampled distance range and uses plain coverage for bitmap glyphs. See [text engine integration](text.md).
+  Under memory pressure `Engine.trim()` frees the unpinned dynamic atlas pages and the layout scratch above the reserve; `engine.ui`
+  calls it on `low_memory` (see [text.md](text.md#rasterization-and-atlas)).
 - `screen.hitTest` takes device pixels. `screen.read` returns the rect and measured size in canvas pixels
   and effective visibility through the ancestor chain. The rect includes the node’s and its ancestors’ paint
   transforms and position offsets. The measured size comes from layout. Hidden nodes may
@@ -1219,7 +1221,7 @@ spring look.
 **Sound and haptics are ids, not calls.** Every trigger that has a non-zero id raises a `cue` event
 (`Event.cue` = `hover`, `press`, `click`, `held`, `repeat`, `canceled` or `rejected`, with `Event.sound` and
 `Event.haptic`); the host plays them: ids 1..4 are the host's standard haptic effects and 16..255 are the game's own
-(`host.haptics.define`; docs/host.md "Haptics"), and `engine.ui.playCue(event)` plays an event's haptic id. No audio or haptic dependency enters the UI, a feel is plain data, and a game with no
+(`host.haptics.define`; docs/host.md "Haptics"), and the game plays a cue's haptic id with `if (e.kind == .cue) host.haptics.play(e.haptic);` in its `Controls.poll` loop. No audio or haptic dependency enters the UI, a feel is plain data, and a game with no
 audio ignores the events. `rejected` is a press on a disabled button.
 
 **Mouse or touch** is runtime state. Hover (and so the hover reaction and cue) only comes from a mouse. Without

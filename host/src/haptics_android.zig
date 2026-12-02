@@ -114,29 +114,32 @@ const Impl = struct {
         return if (clear(c)) null else id;
     }
 
-    /// A local ref to `context.getSystemService(name)`, null when the system gives none.
-    fn systemService(c: Context, context_object: ndk.jobject, name: [*:0]const u8) ndk.jobject {
-        const get = methodId(c, context_object, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") orelse return null;
+    /// A local ref to `context.getSystemService(name)`: null when the system gives none, `error.Jni` when the call itself failed.
+    fn systemService(c: Context, context_object: ndk.jobject, name: [*:0]const u8) error{Jni}!ndk.jobject {
+        const get = methodId(c, context_object, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") orelse return error.Jni;
         const text = c.jni.NewStringUTF.?(c.env, name) orelse {
             _ = clear(c);
-            return null;
+            return error.Jni;
         };
         defer deleteLocal(c, text);
         const args = [_]ndk.jvalue{.{ .l = text }};
         const service = c.jni.CallObjectMethodA.?(c.env, context_object, get, &args);
-        return if (clear(c)) null else service;
+        if (clear(c)) return error.Jni;
+        return service;
     }
 
-    fn permissionGranted(c: Context, context_object: ndk.jobject) bool {
-        const check = methodId(c, context_object, "checkSelfPermission", "(Ljava/lang/String;)I") orelse return false;
+    /// `error.Jni` when the check itself failed, which is transient and not a verdict on the permission.
+    fn permissionGranted(c: Context, context_object: ndk.jobject) error{Jni}!bool {
+        const check = methodId(c, context_object, "checkSelfPermission", "(Ljava/lang/String;)I") orelse return error.Jni;
         const name = c.jni.NewStringUTF.?(c.env, "android.permission.VIBRATE") orelse {
             _ = clear(c);
-            return false;
+            return error.Jni;
         };
         defer deleteLocal(c, name);
         const args = [_]ndk.jvalue{.{ .l = name }};
         const granted = c.jni.CallIntMethodA.?(c.env, context_object, check, &args);
-        return !clear(c) and granted == 0;
+        if (clear(c)) return error.Jni;
+        return granted == 0;
     }
 
     /// Finds the vibrator and the factory methods once. Null: ready. A permanent verdict is remembered; a transient
@@ -145,13 +148,13 @@ const Impl = struct {
         if (verdict) |v| return v;
         if (vibrator != null) return null;
         const context_object = appContext(c) orelse return .failed;
-        if (!permissionGranted(c, context_object)) {
+        if (!(permissionGranted(c, context_object) catch return .failed)) {
             verdict = .denied;
             return verdict;
         }
         var service: ndk.jobject = null;
         if (sdl.SDL_GetAndroidSDKVersion() >= 31) {
-            const manager = systemService(c, context_object, "vibrator_manager");
+            const manager = systemService(c, context_object, "vibrator_manager") catch null;
             if (manager != null) {
                 defer deleteLocal(c, manager);
                 const get = methodId(c, manager, "getDefaultVibrator", "()Landroid/os/Vibrator;");
@@ -161,15 +164,16 @@ const Impl = struct {
                 }
             }
         }
-        if (service == null) service = systemService(c, context_object, "vibrator");
+        if (service == null) service = systemService(c, context_object, "vibrator") catch return .failed;
         if (service == null) {
             verdict = .no_vibrator;
             return verdict;
         }
         defer deleteLocal(c, service);
-        const has = methodId(c, service, "hasVibrator", "()Z");
-        const has_value = if (has) |id| c.jni.CallBooleanMethodA.?(c.env, service, id, null) != 0 else false;
-        if (clear(c) or !has_value) {
+        const has = methodId(c, service, "hasVibrator", "()Z") orelse return .failed;
+        const has_value = c.jni.CallBooleanMethodA.?(c.env, service, has, null) != 0;
+        if (clear(c)) return .failed;
+        if (!has_value) {
             verdict = .no_vibrator;
             return verdict;
         }
@@ -195,6 +199,8 @@ const Impl = struct {
     }
 
     fn perform(request: haptics.Request) haptics.Result {
+        // Nothing was ever played, so there is nothing to cancel: no lookups, no verdict, no warning.
+        if (request == .cancel and vibrator == null) return .ok;
         const c = context() orelse return .failed;
         defer _ = clear(c);
         if (ensure(c)) |bad| return bad;

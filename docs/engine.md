@@ -117,17 +117,22 @@ slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 | `frame` | `(*State, *Ctx) !void` | Every frame, before drawing |
 | `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw`; the World is read with `f.readWorld(W)` (const) |
 | `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks) |
-| `event` | `(*State, *Ctx, Event) !void` | Every host event |
+| `event` | `(*State, *Ctx, Event) !void` | Every host event, plugins first, then the game's `event` |
+| `after_event` | `(*State, *Ctx, Event) !void` | The same event after the game's `event`, plugins in reverse order: a plugin acts on what the game's handler just did (`engine.audio` pauses after a game that paused itself, `engine.saves` writes what the handler put in the World). A failure is the event's failure (see Errors) |
 | `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for every plugin whose `start` passed or that has none (so a plugin with only a `deinit` is torn down); after a failed launch, for the plugins that had started |
 
-`ready` and `present`, and the game's `quit`, are additions to the spec's hook list; see `Hook` in `app.zig`.
+`ready`, `present` and `after_event`, and the game's `quit`, are additions to the spec's hook list; see `Hook` in `app.zig`.
+`engine.appOf(ctx).past` is true only while a logged event is being replayed (rewind history, below): a plugin that acts on the
+outside world (audio, saves, a network call) does nothing then, because the event already happened once. `engine.appOf(ctx).inHistory()`
+is true while the World is held in the past at the history cursor. A live lifecycle event arriving then is real (audio pauses, caches
+trim) but the World is not the game's current one, so `engine.saves` skips it.
 `Hook` ordering and the plugin table are in `host/src/engine/app.zig`; each hook runs inside a profiler zone named
 `engine.<hook>.<plugin>` (`engine.<hook>.game` for the game).
 
 ## Errors
 
 A hook returns `!void`. Failures of `start` and `ready` fail the launch. For the running hooks (`tick`, `frame`, `draw`,
-`present`, `event`) the run depends on who is watching:
+`present`, `event`, `after_event`) the run depends on who is watching:
 
 - **Under live agent control without a script** (`--gk-listen`; decided when the failure happens): the first failure is held in `app.failure` and the
   agent's own pause state is set, so ticking stops and `gk-ctl hello` says `paused` and names the failure.
@@ -150,21 +155,72 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 
 ## Default plugins
 
-`engine.defaults` adds, in this order, each over its existing subsystem API; with no host window (tests) they do nothing.
+`engine.defaults` adds, in this order, each over its existing subsystem API; with no host window (tests) they do nothing
+(`engine.saves` needs a window or a `root` to write at all).
 
 | Plugin | State and behaviour |
 |---|---|
-| `engine.render` | The `gpu.Drawer`. `present` calls `Drawer.present` on `f.display()` and then `agent.captureFrame`. A swapchain that is gone skips the frame; atlas exhaustion quits. Replaceable (`app.replace`) |
-| `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before (any number: the list grows on attach, 16 are reserved), and registers it with agent control (the top first); `detach(ctx, &screen)`. `engine.ui.playCue(event)` plays the `haptic` id of a `cue` event polled from `Controls` through `host.haptics` (docs/host.md "Haptics"); a replay plays nothing. The texture table and the screen must outlive their attachment (detach before freeing them) |
-| `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).?.open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown |
+| `engine.render` | The `gpu.Drawer`. `present` calls `Drawer.present` on `f.display()` and then `agent.captureFrame`. A swapchain that is gone skips the frame; atlas exhaustion quits. `low_memory` releases the drawer's grown per-slot buffers (`Drawer.trim`: paint table, sprite instances, particles; the next frame that needs them makes them once; `trim_on_low_memory`). Replaceable (`app.replace`) |
+| `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before (any number: the list grows on attach, 16 are reserved), and registers it with agent control (the top first); `detach(ctx, &screen)`. The texture table and the screen must outlive their attachment (detach before freeing them). The plugin does not poll controls: a game plays a feel's haptic id in its own `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (docs/host.md "Haptics"). `low_memory` trims the text engine (`Engine.trim`: unpinned dynamic atlas pages and layout scratch above the reserve; `trim_on_low_memory`; docs/ui-stack.md "Text engine") |
+| `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).?.open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown. **Lifecycle:** at `background` it pauses the mixer and at `foreground` resumes it (`pause_in_background`, default on), only when the mixer was running and this plugin paused it: a mixer the game never started, or paused itself (in its own `event`, which runs first), stays the game's, so a game that pauses in its own handler needs no change. `low_memory` frees the finished streams (`reclaim_on_low_memory`). Replays (`App.past`) never pause, resume or reclaim; a live lifecycle event in history does, since it is real. Set the State fields in `plugins` after `add` to opt out |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
 | `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches; `draw` sets `f.top` to the dev overlay (the panel and console, when open). It has no hooks without `-Dagent-control`, so it costs nothing there. The overlay is composed last, over the UI and `above`, wherever the plugin sits in the order, so `engine.defaults` needs no special place for it; a game with its own plugin that also sets `f.top` puts devtools after it. A game that already pushes `dev.frame(hc)` through `f.layer` can keep doing so (it is not drawn twice: `display()` skips `f.top` when `layers` holds the same layer) but should delete that push to get the overlay over its UI screens. Inert headless (`engine.headless`): the registry is made so `register` works and tunables can be read, and nothing attaches (no panel, overrides file, console or agent bridge), so a game needs no headless guard |
 | `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) next to the game's own commands |
 | `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over the UI, under the dev overlay (`f.top`) |
+| `engine.saves` | Writes the game's save on `background`, `terminating` and at quit (before the game's `quit`); see "Saves" below. Nothing is written unless the game declares `Save` or registers a writer |
 
 Not in `engine.defaults`, add with `try app.add(engine.thermal)`: `engine.thermal` caps the frame rate to 30 fps at `.severe`
 thermal status or worse and restores the game's cap at `.light` or better (`.moderate` holds). It reads `host.power.status()` in
 `frame` only, never `tick`, and writes nothing to the World (docs/host.md "Device power and thermal").
+
+**Saves (`engine.saves`).** A game opts in by declaring `pub const Save = engine.save.WorldModule(World, .{ .version = 1 })` in its
+module (docs/world.md "Saves"; a `Save` that is not that module for the game's `World` is a compile error); the Loop then wires the
+plugin to it. Loading stays the game's decision, in its `start`, after it built the new World. **Catch the error, never `try` it, and
+decide what a failure means for the player:**
+
+```zig
+const saves = ctx.get(engine.saves).?;
+const loaded = saves.load(ctx) catch |err| blk: {
+    std.log.warn("save not loaded: {s}", .{@errorName(err)});
+    tellPlayerTheSaveCouldNotBeLoaded(ctx, err);   // or copy <prefs>/saves/run.json aside
+    saves.clearLoadFailure();                      // the game has decided: automatic saves resume
+    break :blk false;                              // start fresh
+};
+```
+
+`load` returns false when nothing was loaded (a missing save, a driven or live run, the plugin off, a corrupt save: the store has
+already moved a corrupt file aside as `.corrupt-<n>` and tried `.bak`, so the first background of the new run writes a fresh save).
+The World and the clock are replaced all or nothing. A save that is newer than this build (`VersionMismatch`), does not apply, or
+cannot be read returns its error and leaves the new World; a `try` there would fail the launch on every run. That failure also sets
+`load_failed`: automatic saves stop, so the first background of the new run does not push the player's file out. The game's decision
+is the call that ends it: tell the player, or copy the file aside, and then `clearLoadFailure()` (or `saveNow`). After that the old
+file survives one more save as `<slot>.json.bak` and is gone after the next (a newer-build file is set aside by that first save as
+`.newer-<n>`). The first skipped save is logged once with the reason.
+
+The plugin writes on `background` (`on_background`), `terminating` (`on_terminating`) and at shutdown (`on_quit`), through the atomic
+`Store.save` of the serialized document (a temporary file, fsync, rename: the previous save survives a kill), synchronously in the
+event callback and under `host.watchdog.allowStall`, in `SDL_GetPrefPath(Config.org, app name)/saves/<slot>.json` (`slot`, default
+`run`); a save over 250 ms is logged. It writes in the `after_event` hook, so what the game's own `background` handler put in the
+World is in the save. Plugins added before `engine.defaults` run their `after_event` after it (reverse order), so what such a plugin
+writes in the same event is not in that save; add them after `engine.defaults`. The quit save runs from `Loop.teardown`, before the
+game's `quit` and before any plugin is torn down, so a `setWriter` fill may read any plugin; what the game writes in `quit` is not
+in it, and the background and terminating saves cover that. A save is skipped when the document equals the last one written (World
+and clock, by hash): background then terminating with no change writes once, while an event or `frame` hook that wrote the World
+without a tick is saved. It also skips: a run with no window (unless `State.root` names a directory, which tests use), a driven run
+(script, recording, `--gk-seed`, `--gk-restore`), `App.live` (the `zig build dev` watcher's image decides the start), `App.past` and
+`inHistory()`, a failed `tick`, `frame`, `event` or `after_event` hook (`App.aborted`, set held or not: the World may be half-mutated,
+so a save would keep that; a `draw` or `present` failure, a lost device, still saves) and a failed load. A failed automatic save is
+logged and kept in `last_error`; the game goes on with the previous save. `saveNow(ctx)` writes a checkpoint on demand (the same
+skips, except it ignores `load_failed` and clears it, and it never skips an unchanged document), `setWriter(userdata, fill)` fills a `save.Doc` yourself for a game with its own
+envelope, and `useWorld(Module, .{ .slot = .. })` picks the module in `plugins`. Opt out by setting `enabled`, `on_background`,
+`on_terminating` or `on_quit` in `plugins` after `add`, or by leaving the plugin out (`engine.defaults` includes it). A save written in
+the game's own `event` or `quit` code (the older recipe) keeps working; delete it when moving to the plugin, or the quit saves twice.
+
+**Zero allocation, with exceptions.** The per-tick and per-frame rule (docs/architecture.md) holds once warm, except: the background,
+terminating and quit saves and `saveNow` (the document, its bytes and the store are made for the write and freed; a save is rare and
+the app is about to stop or the game chose the moment), the
+regrowth of caches after a `low_memory` trim (the text engine's pages and the drawer's buffers are made again by the first frame that
+needs them: that is what the trim was for), and the profiler, which charges an event's allocations to the next frame.
 
 **The World by path (docs/world.md "Paths").** `Loop.init` (not a plugin, so it does not depend on `engine.agent` being added)
 wires the World to the host: the `world.*` actions of live control and scripts (`gk-ctl world get|find|count|list|hash|snapshot`,
@@ -283,7 +339,9 @@ What it asks of a game: everything that decides the next tick lives in the World
 that writes the World is fine. There is no hook after a rewind: state a plugin or the game derived from the World (an
 index, UI motions, particles) is not rewound and may be stale until it is rebuilt; the audio plugin stops its voices
 on a rewind and mutes replay (stopping what the replay started). In history the game's `event` sees no event, lifecycle
-ones included (plugins still get those; the latest resize and foreground state reach the game once the run is live), a
+ones included (plugins still get those: `App.past` is true for a logged event the replay delivers again, so audio and saves stay
+still; a live one arrives as real, with `App.inHistory()` true, so audio pauses and caches trim but nothing saves the past World;
+the latest resize and foreground state reach the game once the run is live), a
 dev-tools command that writes the World is undone and a World tunable waits for the branch.
 
 ## Not yet

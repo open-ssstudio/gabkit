@@ -421,6 +421,14 @@ pub const Dev = if (enabled) struct {
         return !dev.panel_disabled and (dev.panel_open or dev.console_open);
     }
 
+    /// Whether a press at `pos` would belong to the dev UI (a window, a strip or an open popup): it only counts while the
+    /// panel shows. The host asks this before the game's own capture decision.
+    pub fn overUi(dev: *const Dev, pos: host.input.Vec2) bool {
+        if (!dev.visible()) return false;
+        const panel = dev.panel orelse return false;
+        return panel.overUi(dev, pos);
+    }
+
     /// Whether the overlay draws this frame.
     pub fn rendering(dev: *const Dev) bool {
         return dev.visible();

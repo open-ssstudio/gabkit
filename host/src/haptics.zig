@@ -31,11 +31,9 @@ pub const Pattern = union(enum) {
 };
 
 pub const Config = struct {
-    /// The initial `setEnabled` switch.
-    enabled: bool = true,
     /// A play within this many ms of the last accepted one is dropped (a button mashed, a cue per frame).
     min_interval_ms: u32 = 40,
-    /// The longest `oneShot` or defined pattern: longer asks are cut to it.
+    /// The longest `oneShot` or defined pattern: longer asks are cut to it. Must be above 0.
     max_ms: u32 = 1000,
 };
 
@@ -124,7 +122,7 @@ pub const Stats = struct {
     device: Device,
     /// Every call to `play` or `oneShot`.
     requested: u32,
-    /// Requests the worker carried out successfully.
+    /// Effects and one shots the worker carried out successfully (cancels are not counted).
     performed: u32,
     dropped_disabled: u32,
     dropped_muted: u32,
@@ -132,7 +130,7 @@ pub const Stats = struct {
     dropped_unknown: u32,
     dropped_invalid: u32,
     dropped_unsupported: u32,
-    /// Worker calls that failed (`Result.failed`, `denied`, `no_vibrator`).
+    /// Effects and one shots the worker could not play (`Result.failed`, `denied`, `no_vibrator`); cancels are not counted.
     failed: u32,
 };
 
@@ -155,6 +153,8 @@ pub const Core = struct {
     /// Set by a `play` or `oneShot` that filled an empty mailbox: the caller signals the worker (`takeSignal`).
     pending_signal: bool = false,
     last_ms: ?u64 = null,
+    /// A play was queued since the last cancel was posted: a cancel is only worth a binder call after one.
+    played_since_cancel: bool = false,
     mailbox: std.atomic.Value(u32) = .init(0),
     device: std.atomic.Value(u8) = .init(@backingInt(Device.unknown)),
     reported_results: std.atomic.Value(u8) = .init(0),
@@ -171,14 +171,20 @@ pub const Core = struct {
     }
 
     pub fn init(config: Config) Core {
-        var c: Core = .{ .config = config };
-        c.enabled.store(config.enabled, .monotonic);
-        return c;
+        std.debug.assert(config.max_ms > 0);
+        return .{ .config = config };
     }
 
     /// Stores `r` for the worker; true when the mailbox was empty, so the caller must signal.
     fn post(c: *Core, r: Request) bool {
         return c.mailbox.swap(r.pack(), .acq_rel) == 0;
+    }
+
+    /// Posts a cancel if something was played since the last one; true when the worker must be signalled.
+    fn postCancel(c: *Core) bool {
+        if (!c.played_since_cancel) return false;
+        c.played_since_cancel = false;
+        return c.post(.cancel);
     }
 
     /// The gates every play passes. Null: go on.
@@ -202,6 +208,13 @@ pub const Core = struct {
         return @intCast(@min(ms, c.config.max_ms, std.math.maxInt(u16)));
     }
 
+    fn queue(c: *Core, req: Request, now_ms: u64) Outcome {
+        c.last_ms = now_ms;
+        c.played_since_cancel = true;
+        c.pending_signal = c.post(req);
+        return .queued;
+    }
+
     fn lookup(c: *const Core, id: u32) ?Pattern {
         if (id >= 1 and id <= 4) return .{ .effect = @fromBackingInt(@intCast(id)) };
         if (id < first_game_id or id > last_game_id) return null;
@@ -214,7 +227,10 @@ pub const Core = struct {
     fn request(c: *Core, pattern: Pattern) ?Request {
         return switch (pattern) {
             .effect => |e| .{ .effect = e },
-            .one_shot => |o| if (o.ms == 0 or o.amplitude == 0) null else .{ .one_shot = .{ .ms = c.clampMs(o.ms), .amplitude = o.amplitude orelse 0 } },
+            .one_shot => |o| blk: {
+                const ms = c.clampMs(o.ms);
+                break :blk if (ms == 0 or o.amplitude == 0) null else .{ .one_shot = .{ .ms = ms, .amplitude = o.amplitude orelse 0 } };
+            },
         };
     }
 
@@ -234,9 +250,7 @@ pub const Core = struct {
             c.bump(.invalid);
             return .invalid;
         };
-        c.last_ms = now_ms;
-        c.pending_signal = c.post(req);
-        return .queued;
+        return c.queue(req, now_ms);
     }
 
     pub fn oneShot(c: *Core, ms: u32, amplitude: ?u8, now_ms: u64) Outcome {
@@ -246,9 +260,7 @@ pub const Core = struct {
             c.bump(.invalid);
             return .invalid;
         };
-        c.last_ms = now_ms;
-        c.pending_signal = c.post(req);
-        return .queued;
+        return c.queue(req, now_ms);
     }
 
     pub fn takeSignal(c: *Core) bool {
@@ -278,13 +290,13 @@ pub const Core = struct {
     /// Off: plays are dropped and a running vibration stops. Returns true when the worker must be signalled.
     pub fn setEnabled(c: *Core, on: bool) bool {
         c.enabled.store(on, .monotonic);
-        return if (on) false else c.post(.cancel);
+        return if (on) false else c.postCancel();
     }
 
     /// The app went to the background: stop vibrating and drop plays until `resume`. Returns true to signal.
     pub fn suspendPlays(c: *Core) bool {
         c.away.store(true, .monotonic);
-        return c.post(.cancel);
+        return c.postCancel();
     }
 
     pub fn resumePlays(c: *Core) void {
@@ -293,7 +305,7 @@ pub const Core = struct {
 
     pub fn setReplay(c: *Core, on: bool) bool {
         c.replaying.store(on, .monotonic);
-        return if (on) c.post(.cancel) else false;
+        return if (on) c.postCancel() else false;
     }
 
     /// The worker: performs the latest request, if any. Null when the mailbox was empty. The result is the platform's;
@@ -303,6 +315,8 @@ pub const Core = struct {
         if (raw == 0) return null;
         const req = Request.unpack(raw) orelse return null;
         const result = backend.perform(backend.context, req);
+        // A cancel is housekeeping: it is not a performed vibration and its failure is not the game's.
+        if (req == .cancel) return .{ .result = result, .first = false };
         return .{ .result = result, .first = c.noteResult(result) };
     }
 
@@ -482,13 +496,15 @@ pub fn query(_: ?*anyopaque, w: *std.Io.Writer) !void {
 
 const Fake = struct {
     seen: [8]Request = undefined,
+    /// Published with release once `seen[n - 1]` is written, so the test thread can wait on it.
     n: usize = 0,
     result: Result = .ok,
 
     fn perform(context: ?*anyopaque, request: Request) Result {
         const f: *Fake = @ptrCast(@alignCast(context.?));
-        if (f.n < f.seen.len) f.seen[f.n] = request;
-        f.n += 1;
+        const at = @atomicLoad(usize, &f.n, .monotonic);
+        if (at < f.seen.len) f.seen[at] = request;
+        @atomicStore(usize, &f.n, at + 1, .release);
         return f.result;
     }
 
@@ -556,9 +572,11 @@ test "haptics the mailbox keeps the latest request and signals only from empty" 
     try std.testing.expect(c.drain(fake.backend()) == null);
 }
 
-test "haptics the enable switch drops plays and cancels a running vibration" {
-    var c: Core = .init(.{ .enabled = false, .min_interval_ms = 0 });
+test "haptics the enable switch drops and counts plays, and cancels only a running vibration" {
+    var c: Core = .init(.{ .min_interval_ms = 0 });
     var fake: Fake = .{};
+    // Off from the start: nothing played, so nothing to cancel.
+    try std.testing.expect(!c.setEnabled(false));
     try std.testing.expectEqual(Outcome.disabled, c.play(1, 0));
     try std.testing.expectEqual(Outcome.disabled, c.oneShot(10, null, 0));
     try std.testing.expect(c.drain(fake.backend()) == null);
@@ -570,6 +588,60 @@ test "haptics the enable switch drops plays and cancels a running vibration" {
     try std.testing.expect(fake.seen[fake.n - 1] == .cancel);
     try std.testing.expectEqual(@as(u32, 2), c.stats().dropped_disabled);
     try std.testing.expect(!c.stats().enabled);
+}
+
+test "haptics a cancel is posted only after a play since the last cancel" {
+    var c: Core = .init(.{ .min_interval_ms = 0 });
+    var fake: Fake = .{};
+    // A game that never plays: background, switch and replay post nothing.
+    try std.testing.expect(!c.suspendPlays());
+    try std.testing.expect(!c.setEnabled(false));
+    try std.testing.expect(!c.setReplay(true));
+    try std.testing.expect(c.drain(fake.backend()) == null);
+    c.resumePlays();
+    _ = c.setEnabled(true);
+    _ = c.setReplay(false);
+    // History stepping: one replay per step, still nothing.
+    for (0..5) |_| {
+        _ = c.setReplay(true);
+        _ = c.setReplay(false);
+    }
+    try std.testing.expectEqual(@as(u32, 0), c.mailbox.load(.monotonic));
+    // After a play, the first cancel goes out and the next ones do not.
+    _ = c.play(2, 0);
+    _ = c.drain(fake.backend());
+    try std.testing.expect(c.suspendPlays());
+    try std.testing.expect(!c.suspendPlays());
+    try std.testing.expect(!c.setReplay(true));
+    _ = c.drain(fake.backend());
+    try std.testing.expectEqual(@as(usize, 2), fake.n);
+    try std.testing.expect(fake.seen[1] == .cancel);
+    // A new play re-arms it.
+    c.resumePlays();
+    _ = c.setReplay(false);
+    _ = c.play(2, 100);
+    _ = c.drain(fake.backend());
+    try std.testing.expect(c.setReplay(true));
+}
+
+test "haptics cancels are not counted as performed or failed" {
+    var c: Core = .init(.{ .min_interval_ms = 0 });
+    var fake: Fake = .{ .result = .denied };
+    _ = c.play(1, 0);
+    _ = c.drain(fake.backend());
+    try std.testing.expectEqual(@as(u32, 1), c.stats().failed);
+    _ = c.suspendPlays();
+    const done = c.drain(fake.backend()).?;
+    try std.testing.expect(!done.first);
+    try std.testing.expectEqual(@as(u32, 1), c.stats().failed);
+    try std.testing.expectEqual(@as(u32, 0), c.stats().performed);
+    fake.result = .ok;
+    c.resumePlays();
+    _ = c.play(1, 10);
+    _ = c.drain(fake.backend());
+    _ = c.suspendPlays();
+    _ = c.drain(fake.backend());
+    try std.testing.expectEqual(@as(u32, 1), c.stats().performed);
 }
 
 test "haptics background cancels and drops plays until resume, and a replay is muted" {
@@ -684,7 +756,7 @@ test "haptics the worker thread carries out a play and cancels on stop" {
     try std.testing.expectEqual(Effect.heavy_click, fake.seen[0].effect);
     suspended();
     waited = 0;
-    while (stats().performed < 2 and waited < 2000) : (waited += 5) sdl.SDL_Delay(5);
+    while (@atomicLoad(usize, &fake.n, .acquire) < 2 and waited < 2000) : (waited += 5) sdl.SDL_Delay(5);
     try std.testing.expect(fake.seen[1] == .cancel);
     play(3);
     try std.testing.expectEqual(@as(u32, 1), stats().dropped_muted);

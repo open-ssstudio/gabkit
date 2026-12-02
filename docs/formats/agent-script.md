@@ -41,6 +41,12 @@ A tagged union, written `.{ .kind = payload }` (`.quit` has no payload).
 | `drag` | `{ from: Target, to: Target, frames: u32 = 10 }` |
 | `hover` | `Target`: the mouse at the target with no button down (`Event.hover`); fails the step unless the game set `Config.hover_and_wheel` |
 | `wheel` | `{ target: Target, dx: f32 = 0, dy: f32 = 0 }`: `Event.wheel` at the target with exactly these `dx`, `dy` (SDL's sign: positive `dy` is away from the user, already after the user's natural-scrolling setting) and `flipped = false`, not both zero; fails the step unless the game set `Config.hover_and_wheel` |
+| `finger_down` | `{ finger: u8, at: Target }`: agent finger 0 to 9 goes down at the target (`Event.finger`); fails when it is already down or the game did not set `Config.fingers` |
+| `finger_move` | `{ finger: u8, to: Target, frames: u32 = 1 }`: a down finger moves in a straight line, one `move` per frame, to the target in `frames` frames |
+| `finger_up` | `{ finger: u8 }` |
+| `finger_cancel` | `u8`: the finger is cancelled (`phase = .cancel`), not lifted |
+| `fingers` | `{ frames: u32 = 10, tracks: [{ finger: u8, from: ?Target, to: Target, up: bool = true }] }`: 1 to 10 distinct fingers move in lock step. A track with `from` goes down there on the step's first frame (it must be up); one without must already be down. `up` lifts it on the last frame |
+| `pinch` | `{ center: Target, from: f32, to: f32, frames: u32 = 10 }`: fingers 0 and 1 (both up) go down on a horizontal line through `center`, `from` pixels apart, move to `to` apart over `frames` frames and lift |
 | `key` | `{ key: Key, shift: bool = false, ctrl: bool = false, alt: bool = false }`; `Key` is `left right home end backspace delete enter escape select_all copy paste cut` |
 | `key_raw` | `{ code: u32, mod: u16 = 0 }`: an SDL keycode and `SDL_Keymod` bits |
 | `text` | string, at most 1023 bytes |

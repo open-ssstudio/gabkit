@@ -757,22 +757,21 @@ pub fn manifest(b: *Build, id: Identity, gradle: bool, profile: Profile) []const
 }
 
 /// The `uses-permission` lines: INTERNET on the dev profile, `Identity.permissions`, and VIBRATE for `Identity.vibrate`,
-/// each once.
-fn permissionElements(gpa: std.mem.Allocator, id: Identity, profile: Profile) error{OutOfMemory}![]const u8 {
+/// each once. `arena` must be an arena: the escaped permission names are never freed one by one.
+fn permissionElements(arena: std.mem.Allocator, id: Identity, profile: Profile) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
     var internet = profile == .dev;
     var vibrate = id.vibrate;
     for (id.permissions) |permission| {
         if (std.mem.eql(u8, permission, "android.permission.INTERNET")) internet = false;
         if (std.mem.eql(u8, permission, "android.permission.VIBRATE")) vibrate = false;
     }
-    if (internet) try out.appendSlice(gpa, "    <uses-permission android:name=\"android.permission.INTERNET\" />\n");
-    if (vibrate) try out.appendSlice(gpa, "    <uses-permission android:name=\"android.permission.VIBRATE\" />\n");
+    if (internet) try out.appendSlice(arena, "    <uses-permission android:name=\"android.permission.INTERNET\" />\n");
+    if (vibrate) try out.appendSlice(arena, "    <uses-permission android:name=\"android.permission.VIBRATE\" />\n");
     for (id.permissions) |permission| {
-        try out.print(gpa, "    <uses-permission android:name=\"{s}\" />\n", .{try escapeAlloc(gpa, permission, false)});
+        try out.print(arena, "    <uses-permission android:name=\"{s}\" />\n", .{try escapeAlloc(arena, permission, false)});
     }
-    return out.toOwnedSlice(gpa);
+    return out.toOwnedSlice(arena);
 }
 
 test "manifest permissions: VIBRATE only with Identity.vibrate, each permission once" {
@@ -801,7 +800,8 @@ fn escape(b: *Build, raw: []const u8, resource: bool) []const u8 {
     return escapeAlloc(b.allocator, raw, resource) catch @panic("out of memory");
 }
 
-fn escapeAlloc(gpa: std.mem.Allocator, raw: []const u8, resource: bool) error{OutOfMemory}![]const u8 {
+/// `arena` must be an arena (the result is not freed on its own).
+fn escapeAlloc(arena: std.mem.Allocator, raw: []const u8, resource: bool) error{OutOfMemory}![]const u8 {
     var escaped: std.ArrayList(u8) = .empty;
     for (raw) |byte| {
         const replacement: []const u8 = switch (byte) {
@@ -815,7 +815,7 @@ fn escapeAlloc(gpa: std.mem.Allocator, raw: []const u8, resource: bool) error{Ou
             '\t' => if (resource) "\\t" else "&#9;",
             else => &.{byte},
         };
-        try escaped.appendSlice(gpa, replacement);
+        try escaped.appendSlice(arena, replacement);
     }
     return escaped.items;
 }

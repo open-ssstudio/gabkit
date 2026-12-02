@@ -3,12 +3,32 @@
 ## Unreleased
 
 - `host.haptics`: `play(id)` (1 tick, 2 click, 3 heavy_click, 4 double_click; game ids 16..255 from `define`), `oneShot(ms,
-  amplitude)`, `setEnabled`, `stats()` and `Config.haptics` (`min_interval_ms` 40, `max_ms` 1000). The frame thread only checks the
+  amplitude)`, `setEnabled`, `stats()` (`performed` and `failed` count effects and one shots, not cancels) and `Config.haptics` (`min_interval_ms` 40, `max_ms` 1000). The frame thread only checks the
   switch and the rate limit and posts one packed atomic word; a `gk-haptics` worker makes the Android JNI calls (VibratorManager on
   API 31+, `createPredefined`/`createOneShot`, every exception cleared). Background cancels and drops plays, a replay plays nothing,
-  `engine.ui.playCue(event)` plays a UI cue's haptic id, `gk-ctl get haptics`. **`android.permission.VIBRATE` is opt-in:
+  a UI cue's haptic id plays with `if (e.kind == .cue) host.haptics.play(e.haptic);` in the `Controls.poll` loop, `gk-ctl get haptics`. **`android.permission.VIBRATE` is opt-in:
   `Identity.vibrate = true` in the APK options** (de-duplicated against `permissions`); without it haptics log once and do nothing.
   Desktop and iOS are counted no-ops (GKIT-69).
+- `gk_touch` (`gabkit.touch`), touch controls as pure logic on `Event.finger`: `Pad(n_sticks, n_buttons)` (plain, a World
+  field) owns each finger, reads floating or fixed sticks (dead zone, follow, flick) and tap, hold and aim buttons (edges
+  that survive between ticks, `gate_on_empty` with charges the rules own, `denied`), `visual()` for drawing and
+  `controlRegions()` for the system gesture exclusion; `Layout` places controls by nine anchors in the safe area, in units
+  (GKIT-68). The engine example `host/example/touch` and `zig build touch-smoke` show a stick and a dash button.
+- Desktop fake safe area: `--gk-safe-area L,T,R,B` (window points) and `--gk-device NAME[:landscape]` (`iphone_x`,
+  `iphone_xs_max`, `pixel3xl_landscape_left`, `pixel3xl_landscape_right`: window size, safe insets, gesture insets and DPI)
+  make a desktop window, live or headless, lay out like a phone. Applied at every metrics fetch and re-applied on a real
+  SAFE_AREA_CHANGED (`Metrics.withSafeOverride`, `Context.safe_override`); no `Config` field, ignored with a log on Android
+  and iOS. `gk-ctl get metrics` reports the metrics and `safe_source`; builds with agent control add `gk-ctl call safe_area`
+  and `call device` to change it live (`off` returns to the platform's safe area). The presets' gesture insets are approximate
+  until a phone capture replaces them. A shot-gate tier can pass `--gk-device` (GKIT-80.3).
+- Multi-finger events: `host.app.Config.fingers` (null by default: nothing changes) delivers `Event.finger`
+  (`ui_policy.input.Finger`: slot id 0 to 9, phase, drawable-pixel position, pressure, device, `captured`) for every
+  contact beside the legacy `pointer_*` of the UI pointer, with `ctx.fingers.active()`, `ctx.setFingerCapture` and
+  `FingerConfig.ui_pointer`. Agent control gains the `finger_down`, `finger_move`, `finger_up`, `finger_cancel`,
+  `fingers` and `pinch` steps (script version stays 1), the live commands of the same names and `gk-ctl finger` and
+  `gk-ctl pinch` (GKIT-67). `Event` and `agent.Input`, `agent.Step` and the live `Cmd` gained cases: a `switch`
+  over them without an `else` prong needs the new ones; `Event.finger` is appended last, so the history tags of the
+  other events keep their numbers.
 - **Behaviour change on mobile: the frame rate is capped at 60 by default.** `host.app.Config.frame_cap_hz` is null by
   default, which now means 60 on Android and iOS (the display rate on desktop, as before). A 120 Hz phone used to draw 120
   frames a second at a 30 Hz tick, because nothing but the swapchain paced the loop. A game that wants the old behaviour sets
@@ -22,6 +42,31 @@
   (GKIT-70).
 - `engine.thermal`, an opt-in plugin that caps to 30 fps at `.severe` thermal status or worse and restores the game's cap
   at `.light` or better (GKIT-70).
+- **Behaviour change: games on `engine.audio` now pause audio in the background.** On `background` the plugin pauses the
+  mixer and on `foreground` resumes it, but only when the mixer was running and the plugin paused it; a game that pauses the
+  mixer itself in its own `event` (or never started it) keeps control, so existing code keeps working. Opt out with
+  `ctx.get(engine.audio).?.pause_in_background = false` in `plugins`. `low_memory` also frees finished audio streams
+  (`reclaim_on_low_memory`). New `Mixer.isRunning()`. Replays and rewind history never pause or resume (GKIT-80.2).
+- Engine plugin hook `after_event(*State, *Ctx, Event)`: runs after the game's `event`, plugins in reverse order; and
+  `App.past`, true while a logged event is being replayed, and `App.inHistory()`, true while the World is held in the past (rewind
+  history). Additive: no existing hook changed (GKIT-80.2).
+- `engine.saves`, a default plugin that writes the game's save on `background`, `terminating` and quit through the atomic
+  `Store.save` of the serialized document, with no frame or tick hook. It saves when the game module declares `pub const Save =
+  engine.save.WorldModule(World, .{})` (or `useWorld` / `setWriter` in `plugins`) and does nothing otherwise; loading stays the
+  game's: call `ctx.get(engine.saves).?.load(ctx)` in `start` and catch its error (a corrupt save is nothing loaded; a newer-build, non-applying or unreadable one stops the automatic saves
+  until the game decides and calls `clearLoadFailure()`, after which the old file survives one more save as `.bak`). Writes in `after_event` under
+  `host.watchdog.allowStall` (several graces in a frame keep the largest), and the quit save runs before the game's `quit` and any plugin teardown. Skipped in driven runs
+  (`--gk-restore` too), under the dev watcher, in replay and in the history view, after a failed tick, frame or event hook
+  (held or not), and when the document equals the last one written. A game that already saves in its own `event` or `quit` keeps working; delete that code
+  when moving to the plugin. The engine example uses it (GKIT-80.2).
+- Zero allocation per tick and frame keeps these exceptions, now listed: the background, terminating and quit saves and `saveNow` (document, bytes
+  and store, freed after the write), regrowth of the text engine's and the drawer's buffers after a `low_memory` trim, and the
+  profiler charging an event's allocations to the next frame.
+- `low_memory` trims caches, once, on the event: the text engine's unpinned dynamic atlas pages and layout scratch above the
+  reserve (`gk_ui_text` `Engine.trim`, `Atlas.trim`; `engine.ui` `trim_on_low_memory`) and the drawer's grown per-slot paint,
+  sprite-instance and particle buffers (`Drawer.trim`; `engine.render` `trim_on_low_memory`). Asset packs, glyph-atlas packs,
+  decoded images, pipelines and system fonts are left alone. A steady frame is unchanged; the first use after a trim rebuilds
+  what it needs once (GKIT-80.2).
 
 ### Freeze watchdog (GKIT-80.1)
 - `host.watchdog`: a thread notices a game thread that stops reaching `iterate` for `Config.watchdog.threshold_ms`

@@ -183,9 +183,12 @@ pub fn foreground() void {
 }
 
 /// A one-shot grace of `ms` on top of the threshold for the rest of this frame, before a known long synchronous load.
-/// Game thread.
+/// Several calls in one frame keep the largest grace. Game thread.
 pub fn allowStall(ms: u32) void {
-    grace.store(@as(u64, @as(u32, @truncate(beats))) << 32 | ms, .release);
+    const tag: u64 = @as(u32, @truncate(beats));
+    const held = grace.load(.monotonic);
+    const kept: u32 = if (held >> 32 == tag) @truncate(held) else 0;
+    grace.store(tag << 32 | @max(ms, kept), .release);
 }
 
 const Scene = struct {
@@ -619,6 +622,14 @@ test "watchdog detector allowStall extends the threshold for that beat only" {
     _ = d.observe(5500 * ns_per_ms, .{ .beat = 6 });
     // The next beat has no grace.
     try testing.expectEqual(@as(u64, 6500), pollUntil(&d, 5750, 20_000, .{ .beat = 6 })[1]);
+}
+
+test "watchdog allowStall keeps the largest grace asked in a frame" {
+    allowStall(4000);
+    allowStall(1000);
+    try testing.expectEqual(@as(u32, 4000), @as(u32, @truncate(grace.load(.acquire))));
+    allowStall(9000);
+    try testing.expectEqual(@as(u32, 9000), @as(u32, @truncate(grace.load(.acquire))));
 }
 
 test "watchdog detector stops reporting after the session cap and a withdrawn report does not count" {

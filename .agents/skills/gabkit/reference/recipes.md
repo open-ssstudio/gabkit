@@ -720,7 +720,41 @@ OS fallback font); `.strict = true` or `.strict_locales = .{ "en", "ja" }` in th
 ## 16. Save and resume a run (World save)
 
 The World's saved view as the `world` module of a save envelope, with the App clock (`gk.app`), so a run resumes
-after the app is killed. Mark the World, then save at a frame boundary and load in `start`:
+after the app is killed. Mark the World and declare `Save`: the `engine.saves` default plugin then writes it on
+`.background`, `.terminating` and quit (atomic, synchronous, skipped in driven runs, under the dev watcher, in replays and the
+history view, after a failed tick, frame or event hook, and when nothing changed), and the game loads it in `start`:
+
+```zig
+pub const World = struct {
+    pub const save = .{ .battle, .units };      // or `.all`; derived fields stay out
+    battle: Battle = .{},
+    units: world.Table(Unit, 512) = .{},
+    flow: FlowField = .{},                       // rebuilt after a load
+};
+pub const Save = engine.save.WorldModule(World, .{ .version = 1 });   // declared in the game module: the plugin saves it
+
+pub fn start(w: *World, ctx: *engine.Ctx) !void {
+    buildNewRun(w, ctx);                         // the World a missing save starts from
+    // World and clock, all or nothing; false: no save, a corrupt one (set aside by the store), a driven or dev-watcher
+    // run, or the plugin is off. Catch the error, never `try`: a `try` fails the launch on every run. A save from a newer
+    // build, one that does not apply or an unreadable one sets `load_failed` and stops the automatic saves; the game
+    // decides: tell the player or copy the file aside, then `clearLoadFailure()`. After that the old file survives one
+    // more save as `.bak` and is then gone.
+    const saves = ctx.get(engine.saves).?;
+    const loaded = saves.load(ctx) catch |err| blk: {
+        std.log.warn("save not loaded: {s}", .{@errorName(err)});
+        showSaveProblem(ctx, err);               // or copy saves/run.json aside
+        saves.clearLoadFailure();
+        break :blk false;
+    };
+    if (loaded) rebuildDerived(w);
+}
+```
+
+`ctx.get(engine.saves).?.saveNow(ctx)` writes a checkpoint (a pause menu, a level end); `slot`, `on_background`,
+`on_terminating`, `on_quit` and `enabled` are State fields, set in `plugins` after `add(engine.defaults)`. Delete any
+save code of your own in `event` or `quit` when moving to the plugin. To write the document yourself (several modules, a
+game on `host.app.Callbacks`, or no plugin), save at a frame boundary and load in `start`:
 
 ```zig
 pub const World = struct {
@@ -754,7 +788,7 @@ fn saveRun(ctx: *engine.Ctx) !void {            // on `.background`, a pause or 
 ```
 
 Skip saves when the run is driven (a script, a recording, `--gk-seed`), under `zig build dev` (`engine.appOf(ctx).live`)
-and on a quit with a held failure (`engine.appOf(ctx).failure != null`). Test the resume: 300 ticks, `putApp` on a
+and after a failed tick, frame or event hook (`engine.appOf(ctx).aborted`, or `failure != null`). Test the resume: 300 ticks, `putApp` on a
 headless App, a new App with `applyApp`, 300 more ticks, the same hash as a straight 600-tick run. Commit
 `RunSave.lockEntry()` and `gabkit.save.AppModule` in the shape lock and bump `version` when the saved shape changes;
 names migrate added, dropped, renamed and widened fields with no step. Docs: `docs/world.md#saves`,
@@ -810,3 +844,64 @@ Rules:
 - Release, Android and iOS builds have none of this (it is compiled out). Depth, size and log: `Config.history`
   (`.seconds`, `.max_bytes`, `.log_bytes`), `--gk-history SECONDS` per run (0 turns it off), `HostOptions.history_seconds`
   and `history_mb` in `addGame`. Docs: `docs/dev-loop.md#rewind`, `docs/formats/history.md`, `docs/formats/agent-control.md`.
+
+## 18. A stick and buttons (touch controls)
+
+`gabkit.touch` turns `Event.finger` into a stick value and button edges; the World holds the pad, the rules keep the
+charges. Needs `Config.fingers = .{}`; example: `host/example/touch` (`zig build touch-smoke`), doc: `docs/touch.md`.
+
+```zig
+const touch = gabkit.touch;
+
+pub const config: engine.Config = .{ .title = "mygame", .width = 360, .height = 640, .hz = 30, .fingers = .{} };
+
+// Units are layout units; the viewport says how many pixels one is.
+pub const layout: touch.Layout = .{
+    .sticks = &.{.{ .zone = .{ .anchor = .bottom_left, .w = 180, .h = 320 }, .rest = .{ .anchor = .bottom_left, .x = 90, .y = -90 } }},
+    .buttons = &.{.{ .at = .{ .anchor = .bottom_right, .x = -60, .y = -70 }, .gate_on_empty = true }},
+};
+
+pub const World = struct {
+    pad: touch.Pad(layout.sticks.len, layout.buttons.len) = .{}, // plain: hashed, saved and rewound with the World
+    hero: gabkit.parts.Body = .{},
+    charges: u8 = 2, // the rules own them; the pad mirrors them
+};
+
+fn viewport(pixels: [2]f32, safe: [4]f32) touch.Viewport {
+    return .{ .size_px = pixels, .safe_px = safe, .unit_px = pixels[0] / 360 };
+}
+
+const steer: gabkit.parts.Steering = .{ .max_speed = 200, .max_force = 2000 };
+
+pub fn start(world: *World, ctx: *engine.Ctx) !void {
+    world.pad.setCharges(0, world.charges, 0);
+    if (engine.host(ctx)) |hc| {
+        world.pad.setViewport(viewport(hc.metrics.pixels, hc.metrics.safe));
+    } else world.pad.setViewport(viewport(.{ 360, 640 }, .{ 0, 0, 0, 0 })); // headless: no host, no metrics
+}
+
+pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void {
+    switch (ev) {
+        .resized => |m| world.pad.setViewport(viewport(m.pixels, m.safe)),
+        .finger => |f| world.pad.feed(&layout, f),
+        .back => engine.quit(ctx),
+        else => {},
+    }
+}
+
+pub fn tick(world: *World, ctx: *engine.Ctx) !void {
+    const input = world.pad.sample(&layout, ctx.dt); // once per tick; edges since the last sample
+    const desired = input.sticks[0].value.scale(steer.max_speed); // -1..1, y down
+    gabkit.parts.steering.apply(steer, &world.hero, desired.sub(world.hero.vel).scale(10), ctx.dt);
+    for (0..input.buttons[0].presses) |_| {
+        if (world.charges == 0) break;
+        world.charges -= 1; // dash here
+    }
+    world.pad.setCharges(0, world.charges, 0);
+}
+```
+
+Draw from `world.pad.visual(&layout)` (pixels). To keep the system back gesture off the pad on Android, pass
+`pad.controlRegions(&layout, &buf)` to `host.gestures.setExclusion` after each `.resized` (GKIT-77, not yet available). Proof: `zig build test` for the
+rules (feed `Finger` values to `pad.feed` in a headless test) and a script with `finger_down`, `finger_move` and
+`finger_up` steps plus `expect world` on the hero.

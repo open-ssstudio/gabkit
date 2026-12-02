@@ -26,6 +26,7 @@ Notes:
 - **Sprite has no `draw`.** Drawing needs the host frame, and parts are headless. The host or the game reads `id`, `frame`, `tint`, `layer` and the flip flags next to `Body.pos` and calls its own draw.
 - **Hitbox positions come from the owner.** `overlaps` takes the two owners' positions (`body.pos`) and applies each box's `offset`. It tests shape only; `canHit` tests layers.
 - **Separation is per neighbour.** `steering.separate(s, body, other, tie)` returns one neighbour's push; the game sums it over the neighbours it picks (for example from a spatial grid), then calls `steering.apply`. Two bodies at exactly the same point have no push direction, so the push is `tie * +x`: pass +1 for one body and -1 for the other, taken from slot or id order (for example `if (i < j) 1 else -1`), or they would move together forever.
+- **A touch stick drives steering.** `gk_touch` ([touch.md](touch.md)) gives a stick value in -1..1; `desired = value.scale(steer.max_speed)` and `steering.apply(steer, &body, desired.sub(body.vel).scale(gain), dt)` follow it.
 - **Slowed or stunned units** pass `status.speedScale(s) * dt` to `body.step`.
 
 ## Example: a giant-struct unit

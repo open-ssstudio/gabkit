@@ -309,7 +309,10 @@ pub fn Ops(comptime Loop: type) type {
             const zone = host.profiler.zone("engine.replay");
             defer zone.end();
             h.replaying = true;
+            const was_past = self.app.past;
+            self.app.past = true;
             defer h.replaying = false;
+            defer self.app.past = was_past;
             const muted = mute(self);
             defer unmute(&muted);
             host.haptics.setReplay(true);
