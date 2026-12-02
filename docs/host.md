@@ -330,6 +330,7 @@ An unknown `--gk-*` flag exits with code 2.
 | `--gk-capture <dir>` | Write every drawn frame as a PNG and the mixer's output as a WAV into `<dir>` (relative to `--gk-out`) for the whole run, warm-up frame included. Implies a fixed step. Needs `-Dcapture` (on in Debug, off in release): without it the flag exits 2 with the same message as `--gk-record`. See [Capture video and audio](#capture-video-and-audio). |
 | `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
 | `--gk-listen[=port]` | Listen for `gk-ctl` on `127.0.0.1` (see [live control](#agent-control-live-gk-ctl)). |
+| `--gk-history <seconds>` | The rewind history's depth for this run, on or off whatever the default (0 turns it off). Engine games, builds with agent control only; a release build rejects it (exit 2). The default is on under `zig build dev` or with `--gk-listen` and off for scripts, at `HostOptions.history_seconds` (30) within `history_mb` (256); see [dev-loop.md](dev-loop.md#rewind). |
 | `--tune-file PATH` | In a development build, use this file for startup overrides, hot reload and saving. See [Dev tools](devtools.md). |
 
 ```sh

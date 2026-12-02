@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Rewind and replay with changed code (GKIT-13.24, D1)
+- Dev builds of engine games keep a rewind history: a ring of World images (one a second, `memory.copy` into slots
+  allocated once) and a fixed 16 MiB log of ticks, frames (`alpha`, `frame_dt`: the `frame` hooks replay), events and
+  World edits, with a `cut` record and an image where the World changed in a way the log cannot replay (a snapshot
+  load, resume after a held failure, an event over 4 KiB of text, a dev-tools command or settings change). Nothing is
+  allocated per tick or frame. On under `zig build dev` and `--gk-listen`, off for scripts; `--gk-history SECONDS`
+  per run, `Config.history` per game, `-Dhistory-seconds` / `-Dhistory-mb` (30 s, 256 MB) as dev-profile host options.
+  Compiled out of release and device builds. `docs/dev-loop.md` "Rewind".
+- `gk-ctl rewind T|-N`, `replay-to T|head [--check] [--stop-on-diverge]`, `history [--hashes]`, `history verify [FROM
+  TO]`, `history diff T`, `history save NAME` (the actions `engine.rewind`, `engine.replay`, `engine.history*`). In
+  history, `step` replays ticks, Play and `resume` branch (the future is dropped; `branched_at`), and input steps are
+  `wrong_state`. `get engine` adds `history {on, from, head, cursor, in_history}`.
+- A live restart while rewound carries the cursor World, the log to the head and the hash of each later image (format
+  `gk.history`, `docs/formats/history.md`); the new build waits paused in history and `replay-to head` runs the old
+  inputs on the new code, reporting the first interval where the World hash differs (`by: "hash"`) when no type changed,
+  `check_skipped` when one did. In the same build a difference stops the replay and names up to 32 field paths.
+- Repro files: `history save NAME` writes `<out>/world/NAME.gkimg` (every image and the whole log); `--gk-restore FILE`
+  opens it paused at the oldest image.
+- The dev overlay's toolbar has **Back** (one tick; Shift: one image) and **Live**, the status line `hist 30 s | 3410 /
+  3600 | IN HISTORY`, and the console `rewind T` and `replay [T]`.
+- A held tick failure's restart image is rebuilt from the history; the pre-tick copy (`pre_world`) is gone.
+- `gk_world`: `memory.copyWhole` (all or nothing: `OutOfMemory` leaves the destination unchanged) and `diff` (the
+  differing leaf values of two Worlds as paths, bounded, no allocation, about one hash).
+- Cost (`zig build history-bench`, ReleaseFast, instruction counts): capture 125 instructions a tick at 1k entities
+  (5.6%), 502 at 10k (2.4%), plus a `memcpy` of the World once a second; a frame record 199 instructions; a rewind over
+  59 ticks 0.1 ms at 1k, 0.2 to 0.3 ms at 10k. The 10k live restart bench stays at about 150 ms.
+
 ### World codec rejects undefined values in safety builds (GKIT-63)
 - `codec.write` (the snapshot, the world hash and the live restart's size and write passes) and the save writer check a
   bool, an exhaustive enum and a tagged union before they use it, in Debug and ReleaseSafe: a bool byte other than 0 or 1,

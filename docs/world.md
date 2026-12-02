@@ -133,7 +133,13 @@ the snapshot codec: plain data as bytes, each container's rows into `dst`'s own 
 `Table`). A runtime container is reallocated only when its capacity differs from `src`'s, so copying between the same two
 Worlds allocates nothing once their capacities match; an optional or union holding containers copies into what the
 destination holds while its presence or tag is the same, and is copied fresh when that changes.
-The live restart keeps its pre-tick World this way (docs/dev-loop.md).
+The rewind history keeps its ring images this way (docs/dev-loop.md "Rewind").
+
+`gabkit.world.memory.copyWhole(gpa, &dst, &src)` is `copy` that is all or nothing: when a container's capacity or an
+optional's presence or a union's tag differs it first allocates every container into a scratch World made like `src`,
+and swaps it in only when all of them succeeded, so `OutOfMemory` leaves `dst` unchanged (at the cost of `dst` plus one
+`src` at the peak). When the layouts already match it is exactly `copy`: no allocation, and it cannot fail. The rewind
+puts a ring image back into the live World with it.
 The live restart writes the World to size the image, so it holds the same rule: every slot of a fixed array must be defined
 (see "A World").
 
@@ -223,6 +229,16 @@ the game calls `start` on it.
   `start`; the instances of that member that read cleanly keep what they read.
 
 Format: [formats/world-image.md](formats/world-image.md).
+
+`gabkit.world.diff(&a, &b, skip, &out)` lists the leaf values that differ between two Worlds of the same type, in field
+order, at most `out.len` of them (`world.max_differences`, 32, is the usual cap): each `Difference` holds the path (cut
+at 160 bytes) and the two values as text (cut at 48). It compares what the hash reads, so equal hashes mean no
+differences (capacity, layout, spawn counters and free rows' contents are left out), costs about one hash and allocates
+nothing. Paths use the World path syntax ("Paths" below): `battle.wave`, `grid[4].cost`, `units#12.pos.x` (the slot of
+a table, the index of a list); a row live in one and free in the other is one difference at `units#12` (`live` /
+`free`), a changed generation is `units#12.gen`, and `units.free` is where the free lists part. `skip` drops paths and
+everything under them, written as the diff writes them (`units#12.hp`), without rows (`units.hp`: that field of every
+row) or as the restore report writes them (`W.units.Unit.hp`). The rewind history names the fields of a divergence with it.
 
 Migration, matched by field name: a field the image lacks takes its default (`report.added`); a field the image has and
 the World lacks is dropped (`report.dropped`); `pub const renamed = .{ .new_name = "old_name" }` in a struct maps an old

@@ -526,23 +526,97 @@ The game does not see that F5.
 Outside the watcher `gk-ctl fresh` replies with an error. gk-ctl finds the restarted game through its new discovery file
 like any relaunch (the old game removed its own when it stopped).
 
-A tick failure that live control holds (docs/engine.md "Errors") is a common reason to rebuild. While a restart-capable game
-runs under live control without a script, the engine keeps a copy of the World from before the tick in progress
-(`memory.copy`: bytes and container rows into a second World allocated once, no encoding, no allocation per tick once the
-container capacities match); a restart while a tick failure is held writes the image from that copy, at the tick count
-before the failed tick, without touching the live World, so the fixed
-build runs the failed tick again from clean state (GKIT-D69). Only that restart encodes it. A held failure in another
-hook writes the current World; a held tick failure with no copy (it could not be allocated) writes the current World and
-logs a warning. The restart logs the copy's cost per tick. The dev rewind history (D1) does not exist yet; this one-deep
-copy stands in for it.
+A tick failure that live control holds (docs/engine.md "Errors") is a common reason to rebuild. A restart while a tick
+failure is held rebuilds the World from before that tick from the rewind history (below): the newest image, replayed
+through the log to its end (the failed tick wrote no record), so the fixed build runs the failed tick again from clean
+state (GKIT-D69). With history off the image is the current World, partial effects included, and the log warns. A held
+failure in another hook writes the current World.
 
 `zig build test-live-restart` (host, Linux) runs the watcher with a fake `zig build --watch` that installs version 1 and then
 version 2 of `host/tests/live/game.zig` (a field added, one removed, a `u32` turned into an enum its value does not fit, a
 field added to 100 units, a list version 1 never starts and version 2's `start` sizes) and checks the restored state,
 the tick, the report, a plugin's `ready`, gk-ctl, two builds landing back to back (the second before the restored game
-announces), `fresh`, and a held tick failure followed by a fixed build that runs that tick again. `zig build
+announces), `fresh`, and a held tick failure followed by a fixed build that runs that tick again. It also rewinds before
+each restart: version 1 into version 2 (a type changed, so the replay says the hash check is skipped) and build 2 into
+build 4 (the same type, other behaviour, so the replay reports where the run first differs). `zig build
 live-restart-bench` does the same with 10,000 units on a ReleaseFast host with live control and prints the time from the
 build's end (`.finished`) to the first restored frame.
+
+## Rewind
+
+A dev build of an engine game keeps a rewind history: a ring of World images and a log of everything that changed the
+World between them. Any tick in the window can be put back, looked at, stepped through, and replayed forward, in the
+same build or after a live restart into changed code. Release builds, Android and iOS compile it out (the Loop holds no
+history field at all).
+
+**When it is on.** Under the `zig build dev` watcher, or with `--gk-listen`, unless a script drives the run.
+`--gk-history SECONDS` sets the depth for one run and wins over both (0 turns it off), so a headless or scripted run can
+have one. A repro file opened with `--gk-restore` turns it on. The defaults are build-profile options of the dev
+profile: `HostOptions.history_seconds` (30) and `history_mb` (256), passed by `addGame` as the host's
+`-Dhistory-seconds` and `-Dhistory-mb`; `Config.history` overrides them per game (`.seconds`, `.max_bytes`,
+`.log_bytes` (16 MiB)) and `Config.history = null` turns history off for the game.
+
+**What it holds.**
+- One image a second (every `hz` ticks): a raw copy of the World (`gk_world.memory.copy`) into a slot allocated when
+  history starts. The ring has `seconds + 1` slots, fewer when `max_bytes` cannot hold them, at least 2.
+- A fixed log ring (`log_bytes`), records of 1 to 11 bytes for the usual frame: each `tick`; each frame's `alpha`
+  and `frame_dt` (the `frame` hooks are replayed, so a game whose `frame` writes the World replays exactly); each event
+  the game took; each World edit from `gk-ctl world set|spawn|despawn` or the World panel; and a `cut` where the World
+  changed in a way the log cannot replay (a snapshot load, resume after a held failure, an event over 4 KiB of text, a
+  game command or a settings change from the dev tools), with an image of the World after it.
+- When the log is full the oldest images go first, and the window starts at the oldest image left.
+- Nothing is allocated per tick or per frame once history started (GKIT-D101); an image slot is reallocated only when a
+  runtime container's capacity changed.
+
+**Rewind.** `gk-ctl rewind T` (T a tick, or `-N` ticks back), the console's `rewind T`, or the toolbar's **Back** (one
+tick; Shift: back to the previous image). The newest image at or before T is copied into the live World
+(`memory.copyWhole`: all or nothing), the log is replayed to T, and the game waits paused **in history**. The status line
+says `hist 30 s | 3410 / 3600 | IN HISTORY` (the window, the cursor tick, the head). A held hook failure is cleared: it
+lies in the future the rewind left.
+
+**In history.**
+- `gk-ctl step N` and the toolbar's step replay the next ticks from the log, with their frames and events.
+- `gk-ctl replay-to T|head` (console `replay [T]`) replays forward, paused. The toolbar's **Live** replays to the head;
+  in the same build it jumps straight to the newest image.
+- Only `draw` runs while paused in history; no input reaches the game (`gk-ctl tap` and the other input steps reply
+  `wrong_state`). Lifecycle events still do, unlogged.
+- **Play branches.** Unpausing (the toolbar, `gk-ctl resume`), a tick from a headless caller, or a World edit drops the
+  future after the cursor and runs live from there. `resume` replies `branched_at`.
+
+**Replay after a live restart (changed code).** A restart while the game is in history carries the World at the cursor
+(the restart image, as always), the log from the cursor to the head, and the World hash of each ring image after the
+cursor (8 bytes each). The past before the cursor is gone. The new build starts paused in history at the cursor; `gk-ctl
+replay-to head` runs the old inputs through the new code. The main flow: rewind to before the bug, fix the code, save,
+replay. When the restore's migration report is empty, replay compares the World hash at each carried image tick and
+reports the first interval that differs (`"diverged":{"from":90,"to":145,"by":"hash"}`), then goes on; `--stop-on-diverge`
+stops there. With a type change the check is skipped and the reply says so (`check_skipped`). A restart that is not in
+history carries nothing more than before.
+
+**Divergence in the same build** is a bug: the game reads state outside the World (a global, the wall clock, a platform
+random), or `frame` does something replay cannot repeat. `gk-ctl replay-to T --check` compares the World with each image
+it passes and stops at the first difference, puts the recorded image back, and names up to 32 field paths
+(`gk_world.diff`). `gk-ctl history verify [FROM TO]` replays every image interval of the window and compares the result
+with the next image, then puts the live World back: run it once per game. `gk-ctl history diff T` lists the paths that
+differ between the image at T and the World now.
+
+**Repro files.** `gk-ctl history save NAME` writes `<out>/world/NAME.gkimg`: a World image of the oldest ring image whose
+`gk.history` state holds every image and the whole log (docs/formats/history.md), with no size budget. `game --gk-restore
+FILE` opens it paused in history at the oldest image; `replay-to head` runs the recorded run, on this build or a fixed one.
+
+**Plugin state.** There is no `rewound` hook: state a plugin or the game derives from the World (an index of units, UI
+motions, particles, playing sounds) is not rewound and may be stale after a rewind until the plugin rebuilds it. Audio
+keeps playing. The built-in plugins hold no World-derived state that breaks.
+
+**Costs** (`zig build history-bench`, ReleaseFast host with live control, instruction counts pinned to one core):
+
+| Entities | Image | Capture per tick | Frame record | Rewind (image + 59 ticks) |
+|---:|---:|---:|---:|---:|
+| 1k | 31 KiB | 125 instructions (5.6%), 0.1 to 0.2 us | 199 instructions | 225k instructions, 0.1 ms |
+| 10k | 313 KiB | 502 instructions (2.4%), about 1.5 us | 199 instructions | 1.29M instructions, 0.2 to 0.3 ms |
+
+The image copy is a `memcpy`, which counts as few instructions: compare its wall time. A restart in history adds the
+encode of the carried log and hashes (0.1 to 0.3 ms in the test); `live-restart-bench` (10k entities, ReleaseFast) stays
+at about 150 ms from the build's end to the first restored frame.
 
 ## Later
 
