@@ -1,0 +1,75 @@
+// Drives the check game headless at --gk-device pixel3xl_landscape_left (portrait: a 411x846 drawable, safe top 48.9, gesture
+// strips 24 / 0 / 24 / 32). `check.assert NAME OP NUMBER` logs the probe and fails the step when it does not hold.
+// Run: cd host/tests/consumer && zig build check-smoke
+.{
+    .seed = 1,
+    .steps = .{
+        .{ .wait_frames = 5 },
+        // Viewport, safe area, gesture strips and the exclusion the first tick set for the control regions.
+        .{ .call = .{ .name = "check.assert", .args = "viewport_w == 411" } },
+        .{ .call = .{ .name = "check.assert", .args = "viewport_h == 846" } },
+        .{ .call = .{ .name = "check.assert", .args = "safe_top > 40" } },
+        .{ .call = .{ .name = "check.assert", .args = "gesture_left == 24" } },
+        .{ .call = .{ .name = "check.assert", .args = "gesture_right == 24" } },
+        .{ .call = .{ .name = "check.assert", .args = "gesture_bottom == 32" } },
+        .{ .call = .{ .name = "check.assert", .args = "exclusion_sets >= 1" } },
+        .{ .call = .{ .name = "check.assert", .args = "exclusion_failed == 0" } },
+        .{ .call = .{ .name = "check.assert", .args = "gesture_spans_left >= 1" } },
+        .{ .call = .{ .name = "check.assert", .args = "gesture_spans_right >= 1" } },
+        // A desktop frame cap is the display rate (0); a phone is 60.
+        .{ .call = .{ .name = "check.assert", .args = "frame_cap == 0" } },
+        // The tone: opened, playing, no error.
+        .{ .call = .{ .name = "check.assert", .args = "audio_open == 1" } },
+        .{ .call = .{ .name = "check.assert", .args = "audio_running == 1" } },
+        .{ .call = .{ .name = "check.assert", .args = "audio_failed == 0" } },
+        // A driven run neither loads nor writes a save.
+        .{ .call = .{ .name = "check.assert", .args = "loaded_from_save == 0" } },
+        .{ .call = .{ .name = "check.assert", .args = "saves_written == 0" } },
+        .{ .call = .{ .name = "check.assert", .args = "saves_failed == 0" } },
+
+        // The stick (lower left, floating) moves the hero right; the dash button (lower right) taps with the stick held.
+        .{ .finger_down = .{ .finger = 0, .at = .{ .x = 103, .y = 743 } } },
+        .{ .finger_move = .{ .finger = 0, .to = .{ .x = 160, .y = 743 }, .frames = 3 } },
+        .{ .wait_frames = 20 },
+        .{ .expect = .{ .world = .{ .path = "hero.pos.x", .op = .gt, .value = 230 } } },
+        .{ .expect = .{ .world = .{ .path = "pad.owners[0].kind", .value = .stick } } },
+        .{ .call = .{ .name = "check.assert", .args = "fingers_down == 1" } },
+        .{ .finger_down = .{ .finger = 1, .at = .{ .x = 354, .y = 766 } } },
+        .{ .finger_up = .{ .finger = 1 } },
+        .{ .wait_frames = 3 },
+        .{ .expect = .{ .world = .{ .path = "dashes", .value = 1 } } },
+        .{ .call = .{ .name = "check.assert", .args = "dashes == 1" } },
+        .{ .finger_up = .{ .finger = 0 } },
+        .{ .wait_frames = 40 },
+        .{ .expect = .{ .world = .{ .path = "pad.owners[0].kind", .value = .none } } },
+
+        // The haptic button cycles the standard effects: two taps are ids 1 and 2. The desktop has no vibrator, so each
+        // request is dropped as unsupported (the drop counter is the proof the call reached host.haptics).
+        .{ .finger_down = .{ .finger = 1, .at = .{ .x = 251, .y = 766 } } },
+        .{ .finger_up = .{ .finger = 1 } },
+        .{ .wait_frames = 6 },
+        .{ .finger_down = .{ .finger = 1, .at = .{ .x = 251, .y = 766 } } },
+        .{ .finger_up = .{ .finger = 1 } },
+        .{ .wait_frames = 6 },
+        .{ .call = .{ .name = "check.assert", .args = "haptic_presses == 2" } },
+        .{ .call = .{ .name = "check.assert", .args = "haptics_requested == 2" } },
+        // The live commands: an effect and a one shot.
+        .{ .call = .{ .name = "check.haptic", .args = "3" } },
+        .{ .wait_frames = 6 },
+        .{ .call = .{ .name = "check.oneshot", .args = "30" } },
+        .{ .call = .{ .name = "check.assert", .args = "haptics_requested == 4" } },
+        .{ .call = .{ .name = "check.assert", .args = "haptics_dropped_unsupported == 4" } },
+        .{ .call = .{ .name = "check.assert", .args = "haptics_failed == 0" } },
+
+        // 4096 KB of 64 KB frames: 64 deep.
+        .{ .call = .{ .name = "check.stack", .args = "4096" } },
+        .{ .call = .{ .name = "check.assert", .args = "stack_kb == 4096" } },
+        .{ .call = .{ .name = "check.assert", .args = "stack_depth == 64" } },
+
+        .{ .call = .{ .name = "check.assert", .args = "back_events == 0" } },
+        .{ .wait_frames = 30 },
+        .{ .expect = .{ .budget = .{ .metric = "allocs", .op = .eq, .value = 0, .frames = 30, .agg = .max } } },
+        .{ .shot = "check.png" },
+        .quit,
+    },
+}

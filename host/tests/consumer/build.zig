@@ -57,6 +57,7 @@ pub fn build(b: *std.Build) void {
         game.installAssets(b, dev_bake);
         b.installArtifact(game.release);
         desktop_exe = game.release;
+        addCheckSmoke(b, host.addGame(b, .{ .name = "gabkit-check", .target = target, .create_game = checkDesktopGame, .step_prefix = "check-", .check_step = null, .host = .{ .profiler = true } }));
     }
 
     // A consumer-owned sprite material (docs/host.md "Custom materials"): `materials/stripes.frag` is compiled by
@@ -130,6 +131,8 @@ pub fn build(b: *std.Build) void {
     );
 
     // Third-party SDKs: Play Billing and the AppLovin MAX core SDK (no mediation adapters) through Gradle.
+    // `-Dfirebase-config` serves the SDK variant (`apk-sdk`) and the device check app (`apk-check`).
+    const firebase_config = b.option([]const u8, "firebase-config", "google-services.json for the SDK variant and the check app (default: the fake placeholder)");
     const sdk_maven: host.AndroidMaven = .{
         .dependencies = &.{ "com.android.billingclient:billing:8.3.0", "com.applovin:applovin-sdk:13.7.0" },
         .java_sources = &.{b.path("sdk/java")},
@@ -147,10 +150,7 @@ pub fn build(b: *std.Build) void {
             // placeholder project; a real one comes in with -Dfirebase-config=PATH and is copied only into the generated
             // Gradle project. Its client list must hold the SDK variant's application id (-Dsdk-app-id).
             .firebase = .{
-                .google_services = if (b.option([]const u8, "firebase-config", "google-services.json for the SDK variant (default: the fake placeholder)")) |path|
-                    .{ .cwd_relative = path }
-                else
-                    b.path("sdk/google-services.json"),
+                .google_services = if (firebase_config) |path| .{ .cwd_relative = path } else b.path("sdk/google-services.json"),
                 .channel = .dev,
             },
         },
@@ -304,6 +304,45 @@ pub fn build(b: *std.Build) void {
     b.step("apk-dev-gradle", "Build the dev-profile consumer APK through Gradle (debuggable build type)").dependOn(
         &b.addInstallFile(dev_gradle_app.apk, dev_id ++ "gradle.apk").step,
     );
+
+    // The 0.1.1 device check app (GKIT-80.5, CHECK.md): a dev-profile app with the Firebase glue (Crashlytics collects from the first launch;
+    // analytics wait for consent, which this app never asks for), installed through App Distribution on a phone that blocks `adb install` and
+    // driven with `gk-ctl --adb`. Its application id is `-Dsdk-app-id`, so it matches the `google-services.json` of `-Dfirebase-config`.
+    const check_version_code = b.option(u32, "check-version-code", "versionCode of the check app (default 1)") orelse 1;
+    const check_notes = b.option([]const u8, "check-release-notes", "Release notes of check-distribute (default: the subject of the last commit)");
+    const check_app = host.addAndroidApp(b, dep, .{
+        .optimize = optimize,
+        .profile = .dev,
+        .create_game = checkAndroidGame,
+        .assets = b.path("assets"),
+        .symbols_dir = "check-symbols",
+        .identity = .{
+            .application_id = sdk_app_id,
+            .label = "GabKit Check",
+            .version_code = check_version_code,
+            .version_name = "0.1.1-check",
+            .orientation = .portrait,
+            .icons = icons,
+            .vibrate = true,
+        },
+        .maven = .{
+            .glue = .{ .firebase = .{
+                .google_services = if (firebase_config) |path| .{ .cwd_relative = path } else b.path("sdk/google-services.json"),
+                .channel = .dev,
+            } },
+        },
+    });
+    b.step("apk-check", "Build the dev-profile 0.1.1 device check app (Firebase glue; -Dsdk-app-id, -Dfirebase-config, -Dcheck-version-code)").dependOn(
+        &b.addInstallFile(check_app.apk, "gabkit-check.apk").step,
+    );
+    b.step("apk-check-ctl", "Run gk-ctl over adb against the running check app: zig build apk-check-ctl -Dsdk-app-id=ID -- <command>").dependOn(&check_app.gk_ctl.?.step);
+    const check_notes_file: ?std.Build.LazyPath = if (check_notes) |notes| b.addWriteFiles().add("check-release-notes.txt", notes) else null;
+    b.step("check-distribute", "Distribute the check app to the App Distribution group `all` (-Dcheck-release-notes=TEXT; dry run with GABKIT_FIREBASE_DRY_RUN=1)").dependOn(host.addAppDistribution(b, dep, .{
+        .source = .{ .app = check_app },
+        .groups = &.{"all"},
+        .release_notes_file = check_notes_file,
+        .allow_dev_profile = true,
+    }));
 
     // A release-profile app on a Debug build: addHost's Debug defaults (live control, capture) must not reach it
     // (scripts/android-gradle-check.py profiles).
@@ -504,4 +543,50 @@ fn stressGame(
         .optimize = optimize,
         .imports = &.{.{ .name = "gk_rng", .module = core.module("gk_rng") }},
     });
+}
+
+/// The check game's module (`src/check_game.zig`) with its two logic imports; `gk_host` is added by the caller.
+fn checkModule(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const core = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    return b.createModule(.{
+        .root_source_file = b.path("src/check_game.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gk_touch", .module = core.module("gk_touch") },
+            .{ .name = "gk_parts", .module = core.module("gk_parts") },
+        },
+    });
+}
+
+fn checkDesktopGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return checkModule(b, dep, target, optimize);
+}
+
+fn checkAndroidGame(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    modules: host.AndroidApkModules,
+) *std.Build.Module {
+    const game = checkModule(b, dep, target, optimize);
+    game.addImport("gk_host", modules.gk_host);
+    game.omit_frame_pointer = false;
+    return game;
+}
+
+/// `check-smoke`: the check game headless at a phone preset under `check/check.zon`, which drives the stick and both buttons and
+/// compares every probe through the game's `check.assert`; its shot is `zig-out/check-smoke/check.png`.
+fn addCheckSmoke(b: *std.Build, game: host.Game) void {
+    const run = b.addRunArtifact(game.release);
+    run.addArg("--gk-script");
+    run.addFileArg(b.path("check/check.zon"));
+    run.addArgs(&.{ "--gk-headless", "--gk-device", "pixel3xl_landscape_left", "--gk-out" });
+    run.addArg("zig-out/check-smoke");
+    run.setEnvironmentVariable("XDG_DATA_HOME", "zig-out/check-smoke/prefs");
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    run.stdio = .inherit;
+    b.step("check-smoke", "Run the 0.1.1 device check game headless under check/check.zon and compare every probe").dependOn(&run.step);
 }
