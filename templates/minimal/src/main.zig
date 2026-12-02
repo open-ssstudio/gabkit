@@ -18,8 +18,26 @@ pub fn main(init: std.process.Init) !void {
     if (result != 0) std.process.exit(@intCast(result));
 }
 
+/// Desktop games read the baked pack from `../assets` beside the binary (`game.installAssets` puts it there for both profiles);
+/// a device build reads `hello.txt` from the package's assets.
+const desktop = !builtin.abi.isAndroid() and builtin.os.tag != .ios;
+
+fn loadMessage(gpa: std.mem.Allocator, out: []u8) !usize {
+    if (comptime desktop) {
+        const assets = @import("assets"); // typed ids, from `addAssets`
+        var pack = try host.asset_pack.Pack.open(gpa, "main.gkpack");
+        defer pack.close();
+        const bytes = try pack.payload(assets.Raw.hello.id(), .raw);
+        if (bytes.len > out.len) return error.TooLarge;
+        @memcpy(out[0..bytes.len], bytes);
+        return bytes.len;
+    } else {
+        return host.assets.readInto("hello.txt", out);
+    }
+}
+
 const Game = struct {
-    pub const config: host.app.Config = .{ .title = "GabKit Minimal" };
+    pub const config: host.app.Config = .{ .title = "GabKit Minimal", .asset_root = if (desktop) "../assets" else "" };
     drawer: gpu.Drawer,
     text: host.text.Engine,
     tree: ui.tree.Tree,
@@ -27,8 +45,8 @@ const Game = struct {
     message: [128]u8,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
-        const len = try host.assets.readInto("hello.txt", &game.message);
         const a = ctx.gpa;
+        const len = try loadMessage(a, &game.message);
         game.drawer = try gpu.Drawer.init(a, ctx.device, .{});
         errdefer game.drawer.deinit();
         game.text = try host.text.Engine.init(a, .failing, .{});

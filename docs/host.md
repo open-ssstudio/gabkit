@@ -500,7 +500,7 @@ past the size the header states).
 
 **Build profile.** Capture and recording are compiled by the `capture` build option (`-Dcapture=true/false`;
 `HostOptions.capture` in `addGame`): on in Debug, off in ReleaseSafe, ReleaseFast and ReleaseSmall, so `addGame`'s dev profile
-has them and the release profile does not unless the game sets `.host = .{ .capture = true }`. Off, none of the code is
+has them and the release profile does not unless the game sets `.host = .{ .capture = true }` (`.host = .{ .profiler = true, .capture = true, .agent_control = true }` keeps every dev tool in a release binary: [dev-loop.md](dev-loop.md)). Off, none of the code is
 compiled (the `Media` and `Recorder` state is not even in `host.agent.Agent`), `--gk-capture` and `--gk-record` exit 2
 with `capture is not compiled into this build; -Dcapture or HostOptions.capture`, a script or live `gk-ctl run` with a
 `media_start` or `media_stop` step fails to load (`script <file> step <n>: media_start: capture is not compiled into this
@@ -701,7 +701,8 @@ they disconnect; the 5 second token limit bounds it).
 A game built with `host.addGame` runs it in its own repo as `zig build gk-ctl -- COMMAND [ARGS]` (the step is built from the
 GabKit dependency and runs from the build root, where `zig build dev` runs the game, so `artifacts` resolves without
 `--dir`; [dev-loop.md](dev-loop.md)). That step reports every failure as exit 1; an agent or script that branches on exit
-codes runs the binary `zig build gk-ctl-bin` installs (`zig-out/bin/gk-ctl`) from the build root.
+codes runs the binary `zig build gk-ctl-bin` installs (`zig-out/bin/gk-ctl`) from the build root. A release build has the
+live-control server only with `HostOptions.agent_control = true` (`-Dagent-control=true` in the host package); the dev profile always has it.
 `zig build cross` also compile-checks it and the socket shim `net.c` for Windows (`x86_64-windows-gnu`) and macOS
 (`aarch64-macos`), compile only: nothing runs there.
 
@@ -822,7 +823,9 @@ that initialization to the readers before they start. Finish all reads before ca
 on the app thread. Each call opens its own file or Android asset handle. Give concurrent calls
 separate destination buffers and use an allocator that supports the way you share it.
 
-On desktop, an empty `Config.asset_root` uses `SDL_GetBasePath()`. Set it to an executable-relative
+On desktop, an empty `Config.asset_root` uses `SDL_GetBasePath()` (the directory of the executable; under `zig build dev` the game runs
+from a copy in the install directory, so it is still the install directory). A game built with `host.addGame` sets `"../assets"` and
+installs its packs with `Game.installAssets` ([dev-loop.md](dev-loop.md) "Assets"). Set it to an executable-relative
 subdirectory or an absolute directory. Use a trusted desktop asset tree because the operating system can
 follow symlinks during file lookup. On Android the root is an optional prefix inside the APK's `assets/`.
 SDL 3.4.20's `SDL_IOFromFile` checks internal storage before opening the relative path through
@@ -2964,7 +2967,7 @@ See [gkprof.md](formats/gkprof.md).
 
 Build the offline tool with `zig build gk-prof` in `host/`. A game built with `host.addGame` runs it in its own repo as
 `zig build gk-prof -- summary artifacts/horde.gkprof` (built for the build machine, run from the build root, where the dev
-loop's captures land; [dev-loop.md](dev-loop.md)). `gk-prof export horde.gkprof --chrome horde.json`
+loop's captures land; [dev-loop.md](dev-loop.md); `zig build gk-prof-bin` installs it to `zig-out/bin/gk-prof` so a script does not rebuild per call). `gk-prof export horde.gkprof --chrome horde.json`
 writes a trace for Perfetto or Chrome tracing. `gk-prof summary horde.gkprof [--frames a..b]` prints JSON
 zone and counter statistics (mean and median per counter, the capture's frame range, per-tag allocation counts; `--frames`
 takes absolute frame numbers and fails with the capture's range when it selects none), and `gk-prof diff base.gkprof candidate.gkprof`

@@ -5,8 +5,9 @@
 //! A game that announced it can restart with state (E3, `.gk-dev/restart/NAME.live`) is asked to write its World image and exit
 //! instead, and the new binary starts with `--gk-restore IMAGE` (docs/dev-loop.md "Live restart with state").
 //!
-//! usage: gk-dev ZIG ROOT STEP BIN [--state NAME] [--no-incremental] [--clean] [-- GAME_ARGS...]
-//!   BIN is the dev binary's path under the install prefix. `--clean` discards the dev cache first.
+//! usage: gk-dev ZIG ROOT STEP BIN [--state NAME] [--no-incremental] [--clean] [--no-run] [-- GAME_ARGS...]
+//!   BIN is the dev binary's path under the install prefix. `--clean` discards the dev cache first. `--no-run` builds and writes
+//!   the status but never launches the game. The game always runs from a per-build copy of BIN (`runCopy`), never from BIN itself.
 //!        gk-dev wait [--status FILE] [--timeout SECONDS] FILE...
 //!   The agent's compile check: waits for the first build that began after the last save of the FILEs and prints its result as
 //!   JSON (docs/dev-loop.md "The agent rule"). The watcher links itself to `.gk-dev/gk-dev`, which finds `status.zon` beside itself.
@@ -18,7 +19,7 @@ const Allocator = std.mem.Allocator;
 const posix = std.posix;
 const windows = builtin.os.tag == .windows;
 
-const usage = "usage: gk-dev ZIG ROOT STEP BIN [--state NAME] [--no-incremental] [--clean] [-- GAME_ARGS...]\n" ++
+const usage = "usage: gk-dev ZIG ROOT STEP BIN [--state NAME] [--no-incremental] [--clean] [--no-run] [-- GAME_ARGS...]\n" ++
     "       gk-dev wait [--status FILE] [--timeout SECONDS] FILE...\n";
 const max_errors = 64;
 const max_message = 1024;
@@ -199,7 +200,7 @@ const Game = struct {
     /// Set before the watcher stops it, so its exit is not reported as the game's own.
     stopping: std.atomic.Value(bool) = .init(false),
     thread: std.Thread = undefined,
-    /// Windows: the per-build copy this game runs, deleted when it exits (a running exe cannot be replaced).
+    /// The per-build copy this game runs (`runCopy`), deleted when it exits: the install path is never the executing image.
     copy: ?[]u8 = null,
     /// Set before the watcher asks it to restart with state, so its exit is not reported as the game's own.
     asked: std.atomic.Value(bool) = .init(false),
@@ -211,6 +212,9 @@ const Game = struct {
     /// `restart_wait_ms`; after that it is a game whose announce failed, which may have ticked (`reuseRestored`).
     launched_ms: i64 = 0,
 };
+
+/// Names of the per-build copies the games run from (`Watcher.runCopy`); a sweep at start removes what a killed watcher left.
+const run_prefix = ".gk-run-";
 
 /// The image the new game restores with `--gk-restore IMAGE`, or null for a fresh start.
 const Restore = struct { image: ?[]const u8 = null };
@@ -258,11 +262,16 @@ const Watcher = struct {
     bin: []const u8,
     status_path: []const u8,
     status_tmp: []const u8,
+    /// The dev install tree: the first directory of BIN below the prefix (`PREFIX/dev` for `dev/bin/NAME`). What a build installs
+    /// anywhere in it belongs to the game (`bin/` files and `assets/` packs alike); the identity and the scan cover all of it.
+    install_dir: []const u8 = "",
     /// The game's environment: ours plus `GK_DEV_STATUS`, the absolute path of `status.zon` (the game's toolbar reads it).
     /// `GK_DEV_IMAGE` (the image path) is set once; `GK_DEV_BUILD`, the build a game is launched for, before each launch.
     game_env: ?*std.process.Environ.Map = null,
     lock_file: Io.File = undefined,
     game_args: []const []const u8,
+    /// `--no-run`: build and write the status, never launch the game.
+    no_run: bool = false,
     /// Guards the build counter, the phase, the last result and the status file. Held briefly: never across a game spawn or stop,
     /// so the pump publishes the next build while the game restarts.
     mutex: Io.Mutex = .init,
@@ -378,7 +387,7 @@ const Watcher = struct {
         const from = w.scan_from;
         w.scan_from = null;
         const now: i96 = Io.Clock.real.now(w.io).nanoseconds;
-        if (!scanInstalled(w.io, w.gpa, w.bin, from, now, &w.installed)) w.unreadable = true;
+        if (!scanInstalled(w.io, w.gpa, w.install_dir, w.bin, from, now, &w.installed)) w.unreadable = true;
     }
 
     fn finishBuild(w: *Watcher, ok: bool) !void {
@@ -615,7 +624,7 @@ const Watcher = struct {
         w.want_check = false;
         const build = w.build;
         w.mutex.unlock(w.io);
-        if (!wanted) return;
+        if (!wanted or w.no_run) return;
         const id = w.currentId() orelse return;
         const running = if (w.game) |g| g.alive.load(.acquire) else false;
         if (running) if (w.launched) |before| if (id.complete and std.meta.eql(id, before))
@@ -642,16 +651,24 @@ const Watcher = struct {
             return null;
         };
         w.mutex.unlock(w.io);
-        var id = binId(w.io, w.bin, paths) orelse return null;
+        var id = binId(w.io, w.install_dir, w.bin, paths) orelse return null;
         if (unreadable) id.complete = false;
         return id;
     }
 
     /// Main loop only.
     fn restartGame(w: *Watcher, build: u64) void {
+        // The copy is made while the old game still runs (and while it writes its image): its name is per build, so it cannot clash,
+        // and the downtime is the stop and the start only, not a copy of a 400 MB binary.
+        const copy = w.runCopy(build) catch |err| {
+            // The old game keeps running; the next successful build tries again (it compares with what was launched).
+            w.log("cannot copy {s}: {t}; the game is not restarted", .{ w.bin, err });
+            w.launched = null;
+            return;
+        };
         const restore = w.prepareRestore(build);
         w.stopGame(stop_grace_ms);
-        w.launchGame(restore, build);
+        w.launchGame(restore, build, copy);
     }
 
     /// Main loop only. A running game that announced it can restart with state is asked to (the status's `.restart`), and
@@ -741,7 +758,9 @@ const Watcher = struct {
     fn relaunchFresh(w: *Watcher) void {
         if (!w.fresh_wanted.swap(false, .acq_rel)) return;
         w.stopGame(stop_grace_ms);
-        w.launchGame(.{}, w.game_build);
+        // The game that asked has exited and its copy is gone, so its build number is free again.
+        const copy = w.runCopy(w.game_build) catch |err| return w.log("cannot copy {s}: {t}", .{ w.bin, err });
+        w.launchGame(.{}, w.game_build, copy);
     }
 
     fn stopGame(w: *Watcher, grace_ms: u32) void {
@@ -749,9 +768,10 @@ const Watcher = struct {
         w.game = null;
         defer {
             game.thread.join();
+            // The lock record borrows the copy's path (`launchGame`): clear it before the path is freed.
+            w.setRecord(.game, null);
             if (game.copy) |c| w.gpa.free(c);
             w.gpa.destroy(game);
-            w.setRecord(.game, null);
         }
         if (!game.alive.load(.acquire)) return;
         game.stopping.store(true, .release);
@@ -771,14 +791,14 @@ const Watcher = struct {
         game_pid.store(0, .monotonic);
     }
 
-    fn launchGame(w: *Watcher, restore: Restore, build: u64) void {
-        var copy: ?[]u8 = null;
-        // A running exe cannot be replaced on Windows, so each build runs from a copy and the install path stays free.
-        if (windows) copy = w.runCopy(build) catch |err| {
-            w.log("cannot copy {s}: {t}", .{ w.bin, err });
-            return;
+    /// Starts the game from `copy` (`runCopy`), whose ownership passes to this call: it ends up in the game, which deletes it when
+    /// it exits, or it is deleted here on every path that starts no game.
+    fn launchGame(w: *Watcher, restore: Restore, build: u64, copy: []u8) void {
+        var started = false;
+        defer if (!started) {
+            Io.Dir.cwd().deleteFile(w.io, copy) catch {};
+            w.gpa.free(copy);
         };
-        const exe: []const u8 = copy orelse w.bin;
         // A stale announce must not make the new game look restart-capable before it says so itself.
         Io.Dir.cwd().deleteFile(w.io, w.live_path) catch {};
         w.game_build = build;
@@ -788,7 +808,7 @@ const Watcher = struct {
         }
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(w.gpa);
-        argv.append(w.gpa, exe) catch return;
+        argv.append(w.gpa, copy) catch return;
         if (restore.image) |image| argv.appendSlice(w.gpa, &.{ "--gk-restore", image }) catch return;
         argv.appendSlice(w.gpa, w.game_args) catch return;
         const game = w.gpa.create(Game) catch return;
@@ -805,17 +825,14 @@ const Watcher = struct {
                 .stdin = .ignore,
             }) catch |err| {
                 w.gpa.destroy(game);
-                if (copy) |c| {
-                    Io.Dir.cwd().deleteFile(w.io, c) catch {};
-                    w.gpa.free(c);
-                }
-                w.log("cannot start {s}: {t}", .{ exe, err });
+                w.log("cannot start {s}: {t}", .{ copy, err });
                 return;
             },
         };
         if (!windows) if (game.child.id) |id| {
             game_pid.store(id, .monotonic);
-            w.setRecord(.game, .{ .kind = .game, .pid = id, .start = procStart(w.io, id), .exe = exe });
+            // The record borrows `copy`: `stopGame` clears it before freeing the path.
+            w.setRecord(.game, .{ .kind = .game, .pid = id, .start = procStart(w.io, id), .exe = copy });
         };
         game.thread = std.Thread.spawn(.{}, waitGame, .{ w, game }) catch |err| {
             w.log("cannot watch the game: {t}; stopping it", .{err});
@@ -824,29 +841,25 @@ const Watcher = struct {
             _ = game.child.wait(w.io) catch {};
             game_pid.store(0, .monotonic);
             w.setRecord(.game, null);
-            if (copy) |c| {
-                Io.Dir.cwd().deleteFile(w.io, c) catch {};
-                w.gpa.free(c);
-            }
             w.gpa.destroy(game);
             return;
         };
         w.game = game;
+        started = true;
     }
 
-    /// `.gk-dev/run/NAME-BUILD.EXT`: this build's private copy of the dev binary.
+    /// `.gk-run-NAME-BUILD.EXT` beside the installed binary: this build's private copy, which the game executes. It sits in the
+    /// install directory, not under `.gk-dev/run`, because the host resolves the game's files from the executable's directory
+    /// (`SDL_GetBasePath`: the asset root `../assets`, files installed beside the binary), and those are the install directory's.
+    /// A dotfile, so the installed-file scan never counts it (`skipInstalled`). `copyFile` is atomic and may reflink.
     fn runCopy(w: *Watcher, build: u64) ![]u8 {
-        const cwd = Io.Dir.cwd();
-        const dir = try std.fs.path.join(w.gpa, &.{ w.state_dir, "run" });
-        defer w.gpa.free(dir);
-        try cwd.createDirPath(w.io, dir);
         const base = std.fs.path.basename(w.bin);
         const ext = std.fs.path.extension(base);
-        const name = try std.fmt.allocPrint(w.gpa, "{s}-{d}{s}", .{ base[0 .. base.len - ext.len], build, ext });
+        const name = try std.fmt.allocPrint(w.gpa, "{s}{s}-{d}{s}", .{ run_prefix, base[0 .. base.len - ext.len], build, ext });
         defer w.gpa.free(name);
-        const path = try std.fs.path.join(w.gpa, &.{ dir, name });
+        const path = try std.fs.path.join(w.gpa, &.{ std.fs.path.dirname(w.bin) orelse ".", name });
         errdefer w.gpa.free(path);
-        try cwd.copyFile(w.bin, cwd, path, w.io, .{});
+        try Io.Dir.cwd().copyFile(w.bin, Io.Dir.cwd(), path, w.io, .{});
         return path;
     }
 
@@ -1015,18 +1028,48 @@ fn zombieInGroup(io: Io, pgid: i32) ?i32 {
     return null;
 }
 
+/// Deletes the run copies (`run_prefix`) in `dir`: a killed watcher never deleted the ones its games ran from.
+fn sweepRunCopies(io: Io, gpa: Allocator, dir_path: []const u8) void {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch return) |entry| {
+        if (entry.kind != .file or !std.mem.startsWith(u8, entry.name, run_prefix)) continue;
+        const copy = gpa.dupe(u8, entry.name) catch return;
+        names.append(gpa, copy) catch {
+            gpa.free(copy);
+            return;
+        };
+    }
+    for (names.items) |name| {
+        dir.deleteFile(io, name) catch |err| note("cannot remove {s}: {t}", .{ name, err });
+    }
+}
+
 fn note(comptime fmt: []const u8, args: anytype) void {
     if (!builtin.is_test) std.debug.print("[gk-dev] " ++ fmt ++ "\n", args);
 }
 
-/// The game's identity (`BinId`): the binary at `bin` and the `installed` files, paths relative to its directory. A file that
-/// cannot be read makes the identity incomplete (a change). Null when the binary cannot be read.
-fn binId(io: Io, bin: []const u8, installed: []const []const u8) ?BinId {
+/// The directory of the install tree for `bin_rel`, the BIN argument (relative to `prefix`): its first directory (`dev` for
+/// `dev/bin/NAME`), or `prefix` itself for a bare name.
+fn installRoot(arena: Allocator, prefix: []const u8, bin_rel: []const u8) ![]const u8 {
+    const at = std.mem.indexOfAny(u8, bin_rel, "/\\") orelse return prefix;
+    return std.fs.path.join(arena, &.{ prefix, bin_rel[0..at] });
+}
+
+/// The game's identity (`BinId`): the binary at `bin` and the `installed` files, paths relative to the install tree `root`. A file
+/// that cannot be read makes the identity incomplete (a change). Null when the binary cannot be read.
+fn binId(io: Io, root: []const u8, bin: []const u8, installed: []const []const u8) ?BinId {
     const cwd = Io.Dir.cwd();
     var size: u64 = 0;
     const hash = hashFile(io, cwd, bin, &size) orelse return null;
     var id: BinId = .{ .size = size, .hash = hash, .files = 0, .complete = true };
-    const dir_path = std.fs.path.dirname(bin) orelse ".";
+    const dir_path = root;
     var dir = cwd.openDir(io, dir_path, .{}) catch |err| {
         note("cannot open {s}: {t}; taking the game as changed", .{ dir_path, err });
         id.complete = false;
@@ -1059,7 +1102,7 @@ fn binId(io: Io, bin: []const u8, installed: []const []const u8) ?BinId {
     return id;
 }
 
-/// A file below `game.dev_bin` that is never part of the game: a dotfile (anywhere in the path) or a 16-hex-digit name, the
+/// A file below the dev install tree that is never part of the game: a dotfile (anywhere in the path) or a 16-hex-digit name, the
 /// temporary file of Zig's install (`std.Io.File.Atomic`) that a killed install leaves.
 fn skipInstalled(path: []const u8) bool {
     var it = std.mem.tokenizeAny(u8, path, "/\\");
@@ -1073,11 +1116,12 @@ fn skipInstalled(path: []const u8) bool {
 /// Updates `installed` (`Installed`) after a build whose start is at or after `from` (null: no build start was seen, so this
 /// build wrote nothing new) and whose summary came at `now`, both wall clock. Entries it cannot read are kept and logged; false
 /// then, and the caller takes the next identity as a change.
-fn scanInstalled(io: Io, gpa: Allocator, bin: []const u8, from: ?i96, now: i96, installed: *Installed) bool {
+fn scanInstalled(io: Io, gpa: Allocator, root: []const u8, bin: []const u8, from: ?i96, now: i96, installed: *Installed) bool {
     var complete = true;
     for (installed.values()) |*v| v.seen = false;
-    const dir_path = std.fs.path.dirname(bin) orelse ".";
-    const base = std.fs.path.basename(bin);
+    const dir_path = root;
+    // The binary's path below the tree, with the separators `walk` reports.
+    const base = if (std.mem.startsWith(u8, bin, root) and bin.len > root.len + 1) bin[root.len + 1 ..] else std.fs.path.basename(bin);
     scan: {
         var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => break :scan, // nothing installed yet
@@ -1412,6 +1456,7 @@ pub fn main(init: std.process.Init) !void {
     }
     var clean = false;
     var incremental = true;
+    var no_run = false;
     var state_name: []const u8 = ".gk-dev";
     var game_args: []const []const u8 = &.{};
     var i: usize = 5;
@@ -1420,6 +1465,8 @@ pub fn main(init: std.process.Init) !void {
             clean = true;
         } else if (std.mem.eql(u8, argv[i], "--no-incremental")) {
             incremental = false;
+        } else if (std.mem.eql(u8, argv[i], "--no-run")) {
+            no_run = true;
         } else if (std.mem.eql(u8, argv[i], "--state") and i + 1 < argv.len) {
             i += 1;
             state_name = argv[i];
@@ -1444,9 +1491,11 @@ pub fn main(init: std.process.Init) !void {
         .state_dir = state_dir,
         .prefix = prefix,
         .bin = try std.fs.path.join(arena, &.{ prefix, argv[4] }),
+        .install_dir = try installRoot(arena, prefix, argv[4]),
         .status_path = try std.fs.path.join(arena, &.{ state_dir, "status.zon" }),
         .status_tmp = try std.fs.path.join(arena, &.{ state_dir, "status.zon.tmp" }),
         .game_args = game_args,
+        .no_run = no_run,
     };
 
     const cwd = Io.Dir.cwd();
@@ -1475,7 +1524,9 @@ pub fn main(init: std.process.Init) !void {
             cwd.deleteTree(io, path) catch |err| w.log("cannot remove {s}: {t}", .{ path, err });
         }
     }
-    if (windows) cwd.deleteTree(io, try std.fs.path.join(arena, &.{ state_dir, "run" })) catch {};
+    // Copies a killed watcher left (its games were killed above, or are gone), and the folder older versions used.
+    sweepRunCopies(io, gpa, std.fs.path.dirname(w.bin) orelse ".");
+    cwd.deleteTree(io, try std.fs.path.join(arena, &.{ state_dir, "run" })) catch {};
 
     if (!windows) {
         const act: posix.Sigaction = .{
@@ -1766,25 +1817,25 @@ test "the game's identity covers the binary and the files installed beside it" {
     const bin = try std.fs.path.join(gpa, &.{ dir, "game" });
     defer gpa.free(bin);
     const files = [_][]const u8{"fixture/message.txt"};
-    const a = binId(io, bin, &files).?;
+    const a = binId(io, dir, bin, &files).?;
     try std.testing.expectEqual(@as(u64, 9), a.size);
     try std.testing.expect(a.complete);
-    try std.testing.expect(std.meta.eql(a, binId(io, bin, &files).?));
+    try std.testing.expect(std.meta.eql(a, binId(io, dir, bin, &files).?));
     // An asset with new content (and the same size and modification time) is a new version of the game.
     const before = try tmp.dir.statFile(io, "fixture/message.txt", .{});
     try tmp.dir.writeFile(io, .{ .sub_path = "fixture/message.txt", .data = "howdy" });
     try setMtime(io, tmp.dir, "fixture/message.txt", before.mtime);
-    const b = binId(io, bin, &files).?;
+    const b = binId(io, dir, bin, &files).?;
     try std.testing.expectEqual(a.hash, b.hash);
     try std.testing.expect(a.files != b.files);
     // A file that is not installed does not count.
     try tmp.dir.writeFile(io, .{ .sub_path = "save.dat", .data = "runtime" });
-    try std.testing.expect(std.meta.eql(b, binId(io, bin, &files).?));
+    try std.testing.expect(std.meta.eql(b, binId(io, dir, bin, &files).?));
     // So is a new binary; a missing binary has no identity.
     try tmp.dir.writeFile(io, .{ .sub_path = "game", .data = "binary v2" });
-    try std.testing.expect(binId(io, bin, &files).?.hash != b.hash);
+    try std.testing.expect(binId(io, dir, bin, &files).?.hash != b.hash);
     try tmp.dir.deleteFile(io, "game");
-    try std.testing.expect(binId(io, bin, &files) == null);
+    try std.testing.expect(binId(io, dir, bin, &files) == null);
 }
 
 test "a file hash tells apart one changed byte that Wyhash forgets" {
@@ -1831,7 +1882,7 @@ test "only files a build wrote count as installed" {
         }
     }.f;
     // Before any build: nothing is installed yet, and there is no directory either.
-    try std.testing.expect(scanInstalled(io, gpa, "/nonexistent-gk-dev/game", now(), now(), &installed));
+    try std.testing.expect(scanInstalled(io, gpa, "/nonexistent-gk-dev", "/nonexistent-gk-dev/game", now(), now(), &installed));
     // A build writes the binary, an asset, a dotfile and a temporary file of a killed install.
     const start = now();
     try tmp.dir.writeFile(io, .{ .sub_path = "game", .data = "binary" });
@@ -1839,28 +1890,28 @@ test "only files a build wrote count as installed" {
     try tmp.dir.writeFile(io, .{ .sub_path = "data/message.txt", .data = "hello" });
     try tmp.dir.writeFile(io, .{ .sub_path = ".hidden", .data = "x" });
     try tmp.dir.writeFile(io, .{ .sub_path = "0123456789abcdef", .data = "" });
-    try std.testing.expect(scanInstalled(io, gpa, bin, start, now(), &installed));
+    try std.testing.expect(scanInstalled(io, gpa, dir, bin, start, now(), &installed));
     try std.testing.expectEqual(@as(usize, 1), installed.count());
     try std.testing.expect(installed.contains("data/message.txt"));
     // The game writes beside its exe while no build runs; a build without a start writes nothing new.
     try tmp.dir.writeFile(io, .{ .sub_path = "save.dat", .data = "runtime" });
-    try std.testing.expect(scanInstalled(io, gpa, bin, null, now(), &installed));
+    try std.testing.expect(scanInstalled(io, gpa, dir, bin, null, now(), &installed));
     try std.testing.expectEqual(@as(usize, 1), installed.count());
     // A build that runs after the write does not take it either: it was written before the build began.
     try io.sleep(.fromMilliseconds(30), .awake);
-    try std.testing.expect(scanInstalled(io, gpa, bin, now(), now(), &installed));
+    try std.testing.expect(scanInstalled(io, gpa, dir, bin, now(), now(), &installed));
     try std.testing.expectEqual(@as(usize, 1), installed.count());
     // An installed file rewritten while no build ran is a runtime file after all; a removed one is gone.
     try io.sleep(.fromMilliseconds(30), .awake);
     try tmp.dir.writeFile(io, .{ .sub_path = "data/message.txt", .data = "edited" });
-    try std.testing.expect(scanInstalled(io, gpa, bin, null, now(), &installed));
+    try std.testing.expect(scanInstalled(io, gpa, dir, bin, null, now(), &installed));
     try std.testing.expectEqual(@as(usize, 0), installed.count());
     const again = now();
     try tmp.dir.writeFile(io, .{ .sub_path = "data/message.txt", .data = "hello" });
-    try std.testing.expect(scanInstalled(io, gpa, bin, again, now(), &installed));
+    try std.testing.expect(scanInstalled(io, gpa, dir, bin, again, now(), &installed));
     try std.testing.expectEqual(@as(usize, 1), installed.count());
     try tmp.dir.deleteFile(io, "data/message.txt");
-    try std.testing.expect(scanInstalled(io, gpa, bin, null, now(), &installed));
+    try std.testing.expect(scanInstalled(io, gpa, dir, bin, null, now(), &installed));
     try std.testing.expectEqual(@as(usize, 0), installed.count());
     try std.testing.expect(skipInstalled("a/.cache/x"));
     try std.testing.expect(!skipInstalled("0123456789abcdeg"));
@@ -2033,4 +2084,91 @@ test "the status carries the restart build before building, and an older status 
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const parsed = try std.zon.parse.fromSlice(Status, .{ .gpa = gpa, .arena = arena_state.allocator(), .source = old, .diagnostics = &diagnostics, .ignore_unknown_fields = true });
     try std.testing.expectEqual(@as(u64, 0), parsed.restart);
+}
+
+test "a run copy sits beside the install path, never counts as installed, and the start sweep removes it" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    const bin = try std.fs.path.join(gpa, &.{ dir, "game" });
+    defer gpa.free(bin);
+    try tmp.dir.writeFile(io, .{ .sub_path = "game", .data = "binary", .flags = .{ .permissions = .executable_file } });
+    var w: Watcher = .{ .io = io, .gpa = gpa, .zig = "zig", .root = dir, .step = "dev-build", .state_dir = dir, .prefix = dir, .bin = bin, .install_dir = dir, .status_path = "", .status_tmp = "", .game_args = &.{} };
+    const copy = try w.runCopy(7);
+    defer gpa.free(copy);
+    try std.testing.expect(!std.mem.eql(u8, copy, bin));
+    try std.testing.expectEqualStrings(dir, std.fs.path.dirname(copy).?);
+    try std.testing.expectEqualStrings(".gk-run-game-7", std.fs.path.basename(copy));
+    try std.testing.expect(skipInstalled(std.fs.path.basename(copy)));
+    var content: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("binary", try tmp.dir.readFile(io, ".gk-run-game-7", &content));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gk-run-game-8", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "keep.txt", .data = "x" });
+    sweepRunCopies(io, gpa, dir);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".gk-run-game-7", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".gk-run-game-8", .{}));
+    try tmp.dir.access(io, "game", .{});
+    try tmp.dir.access(io, "keep.txt", .{});
+}
+
+test "the install tree is the first directory of BIN" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("/p/dev", try installRoot(arena, "/p", "dev/bin/game"));
+    try std.testing.expectEqualStrings("/p/bin", try installRoot(arena, "/p", "bin/live"));
+    try std.testing.expectEqualStrings("/p", try installRoot(arena, "/p", "game"));
+}
+
+test "a change of a pack under dev/assets changes the game's identity, and a run copy does not" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var installed: Installed = .empty;
+    defer {
+        for (installed.keys()) |k| gpa.free(k);
+        installed.deinit(gpa);
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const now = struct {
+        fn f() i96 {
+            return Io.Clock.real.now(std.testing.io).nanoseconds;
+        }
+    }.f;
+    const build = struct {
+        /// One build: it writes the binary and the pack, then the watcher scans and takes the identity.
+        fn run(t: anytype, installed_: *Installed, pack: ?[]const u8) !BinId {
+            const start = now();
+            if (pack) |bytes| {
+                try t.dir.createDirPath(io, "bin");
+                try t.dir.createDirPath(io, "assets");
+                try t.dir.writeFile(io, .{ .sub_path = "bin/game", .data = "binary" });
+                try t.dir.writeFile(io, .{ .sub_path = "assets/main.gkpack", .data = bytes });
+            }
+            const root_path = try t.dir.realPathFileAlloc(io, ".", gpa);
+            defer gpa.free(root_path);
+            const bin_path = try std.fs.path.join(gpa, &.{ root_path, "bin", "game" });
+            defer gpa.free(bin_path);
+            try std.testing.expect(scanInstalled(io, gpa, root_path, bin_path, if (pack == null) null else start, now(), installed_));
+            var paths: [8][]const u8 = undefined;
+            for (installed_.keys(), 0..) |k, i| paths[i] = k;
+            return binId(io, root_path, bin_path, paths[0..installed_.count()]).?;
+        }
+    }.run;
+    const first = try build(&tmp, &installed, "pack one");
+    try std.testing.expectEqual(@as(usize, 1), installed.count());
+    try std.testing.expectEqualStrings("assets/main.gkpack", installed.keys()[0]);
+    // The same binary and a different pack: a changed game.
+    const second = try build(&tmp, &installed, "pack two!");
+    try std.testing.expect(!std.meta.eql(first, second));
+    // A run copy beside the binary appears between builds: it is not part of the game.
+    try tmp.dir.writeFile(io, .{ .sub_path = "bin/.gk-run-game-3", .data = "copy" });
+    const third = try build(&tmp, &installed, null);
+    try std.testing.expect(std.meta.eql(second, third));
+    try std.testing.expectEqual(@as(usize, 1), installed.count());
 }

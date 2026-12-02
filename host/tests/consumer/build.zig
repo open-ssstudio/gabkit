@@ -46,6 +46,8 @@ pub fn build(b: *std.Build) void {
         const dev_fixture = b.addInstallFileWithDir(b.path("assets/fixture/message.txt"), game.dev_bin, "fixture/message.txt");
         dev_fixture.step.dependOn(game.marker); // it reads a file the edits change: the marker stamps first
         game.dev_build.dependOn(&dev_fixture.step);
+        // The baked pack beside each profile: `zig-out/dev/assets` for dev-build, `zig-out/assets` for `release`.
+        game.installAssets(b, dev_bake);
         b.installArtifact(game.release);
         desktop_exe = game.release;
     }

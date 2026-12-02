@@ -38,7 +38,8 @@ it. `host/tests/consumer` is a consumer that uses the path form.
 
 ```zig
 const game = host.addGame(b, .{ .name = "mygame", .target = target, .create_game = createGame });
-b.installArtifact(game.release); // the default step installs the release profile
+b.getInstallStep().dependOn(game.release_step); // the default step installs the release profile
+game.installAssets(b, baked); // baked packs into `assets` and `dev/assets` (`baked` from `addAssets` in `createGame`)
 ```
 
 | Profile | Mode | Dev tools and agent control |
@@ -46,7 +47,8 @@ b.installArtifact(game.release); // the default step installs the release profil
 | dev | Debug, Zig's own backend on Linux x86_64 (LLVM Debug elsewhere) | on |
 | release | ReleaseSafe (`.release_optimize = .fast` for ReleaseFast), LLVM | off |
 
-- Steps: `dev` (the watcher), `dev-build`, `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof` ([workflow.md](workflow.md)).
+- Steps: `dev` (the watcher; `-- --no-run` never starts the game), `dev-build`, `check` (compile-only, `-fno-emit-bin`), `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof`, `gk-prof-bin` ([workflow.md](workflow.md)).
+- The dev game runs from a per-build copy beside the install path, never from it. `game.installAssets(b, baked)` installs the baked `*.gkpack` into `dev/assets` and `assets` (asset root `"../assets"`; docs/dev-loop.md "Assets").
 - `GameOptions`: `.name`, `.target`, `.create_game`, `.dependency` (default `"gabkit_host"`), `.release_optimize`,
   `.step_prefix` (a second game in one `build.zig`: `"tool-"` gives `tool-dev`, state in `.gk-dev-tool`), `.host`
   (the host build options for both profiles, below).
@@ -106,8 +108,8 @@ The host package has these options; each defaults to on for Debug builds only (`
 `host.addGame` owns the host dependency's arguments: the dev profile is Debug with `agent-control` on, so every row
 below except `effekseer` is on there; the release profile (ReleaseSafe or ReleaseFast) has them all off. `GameOptions.host`
 changes them for both profiles, never a `-D` flag: `.host = .{ .effekseer = true, .profiler = true }`. Its fields are
-`effekseer` (default false), `profiler`, `capture`, `check_revision`, `asset_hot_reload` and `ui_hot_reload` (`null`, the default,
-keeps the profile's default); `agent-control` stays tied to the profile. Builds outside `addGame` (Android, tools) set
+`effekseer` (default false), `profiler`, `capture`, `agent_control`, `check_revision`, `asset_hot_reload` and `ui_hot_reload` (`null`, the default,
+keeps the profile's default; dev always has agent control on). `.host = .{ .profiler = true, .capture = true, .agent_control = true }` keeps all three dev tools in release. Builds outside `addGame` (Android, tools) set
 them on their own `b.dependency` call in `build.zig`, never per command.
 
 | Option | Turns on |
