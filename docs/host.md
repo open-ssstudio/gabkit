@@ -79,6 +79,47 @@ event at all; its contact is a `.touch` pointer). SDL's touch pseudo mouse
 (`SDL_TOUCH_MOUSEID`) is dropped, so a mouse event is a real mouse. A game with `gk_ui_controls`' `Config.auto_device`
 passes it to `Controls.pointerDownAs` so the controls follow the device.
 
+### Fingers
+
+Set `Config.fingers = .{}` to receive `Event.finger`, one event per contact change, and to keep `ctx.fingers`. It is off
+by default (`null`), and then every path above, the event log and the allocation behaviour are exactly as before:
+there is no `.finger` event and a second finger is dropped. The legacy `pointer_*` events stay: they follow the one
+contact that is the UI pointer, and `.finger` follows all of them.
+
+```zig
+pub const Finger = struct { id: u8, phase: FingerPhase, pos: Vec2, pressure: f32 = 1, device: Device, captured: bool };
+// FingerPhase = down, move, up, cancel; Device = mouse, touch (ui_policy.input)
+```
+
+- `id` is a slot from 0 to 9, the lowest free one when the contact goes down, stable until its `up` or `cancel`, then
+  reused. At most `input.max_fingers` (10) contacts are tracked; an eleventh is not delivered as a finger and logs one
+  warning. `pos` is in drawable pixels, like pointer events. `pressure` is SDL's for a finger and 1 for the mouse and
+  scripts. There is no timestamp: a game counts ticks.
+- Order: for a contact that is the UI pointer, its `pointer_*` event comes first, then its `.finger`. `.finger` skips
+  the dev tools; a press they consumed is `captured`.
+- `const held = ctx.fingers.active(); for (held.slice()) |f| ...` lists the contacts held now (a fixed table, no allocation;
+  keep the `active()` result in a variable, `slice()` points into it). It is for presentation: derive
+  game state from `Event.finger`, which the rewind history logs (appended after `.sdl`, so the tags of the other events
+  keep their numbers; a `switch` over `Event` without `else` needs the new case).
+- The left mouse button is a finger with `device = .mouse` unless `FingerConfig.mouse = false`. A pen is a `.touch`
+  finger (its `SDL_PEN_TOUCHID` events; its mouse events only drive the UI pointer).
+- `captured` is decided once at the contact's down: the dev tools consumed the press, or `ctx.setFingerCapture(userdata,
+  claims)` (`fn (?*anyopaque, Vec2) bool`, `clearFingerCapture()`) returned true, or, with no predicate, the contact is
+  the UI pointer and the game set `ctx.pointer.handled` in its `pointer_down`. A captured finger is still delivered, and
+  stays captured until it ends.
+- `FingerConfig.ui_pointer`: `.first_contact` (the default) keeps today's rule, the first contact is the UI pointer and
+  the others never raise `pointer_*`. `.captured` lets only a finger the predicate claims become the UI pointer, so a
+  joystick finger never blocks a UI tap; without a predicate it is `.first_contact`. A press over the dev tools panel
+  always takes the UI pointer, and a pen's mouse press is held to the same predicate (SDL sends it before the pen's touch).
+  A pen is asked twice, once per SDL event.
+- Suspend, minimize, occlusion and focus loss cancel every held contact (after the legacy `pointer_cancel`, one
+  `.finger` with `phase = .cancel` each, lowest slot first).
+- SDL sends no event when a touch device is removed, so a finger on it ends only with its own `up` or `cancel` (or a
+  focus loss).
+- `--gk-record` records the legacy pointer only. Scripts and `gk-ctl` drive fingers with the `finger_down`,
+  `finger_move`, `finger_up`, `finger_cancel`, `fingers` and `pinch` steps (see "Agent control"); an agent finger enters
+  under a reserved contact id, so it never mixes with a real one, and a scripted `tap` is also a finger contact.
+
 ### Mouse hover, wheel and cursors
 
 Set `Config.hover_and_wheel = true` to receive three more events; it is off by default and games that leave it off see
@@ -455,6 +496,9 @@ set, so keep it current every frame as the examples do.
 | `.{ .drag = .{ .from = a, .to = b, .frames = 10 } }` | Down at `a`, a move per frame along the line, up at `b` after `frames` frames. The game sees what the tracker classifies: a 10-frame drag at 60 Hz is a swipe (`.swipe`, under 0.5 s), not a `.drag`; use more frames for a slow drag. |
 | `.{ .hover = target }` | The mouse at the target with no button down: delivers `Event.hover`. Only for a game with `Config.hover_and_wheel`; otherwise the step fails with "did not opt in". |
 | `.{ .wheel = .{ .target = t, .dx = 0, .dy = -3 } }` | Delivers `Event.wheel` at the target with exactly these `dx`, `dy` (SDL's sign) and `flipped = false`. Same opt-in rule. |
+| `.{ .finger_down = .{ .finger = 0, .at = t } }`, `.{ .finger_move = .{ .finger = 0, .to = t, .frames = 1 } }`, `.{ .finger_up = .{ .finger = 0 } }`, `.{ .finger_cancel = 0 }` | A finger the script holds across steps (agent index 0 to 9), delivered as `Event.finger`. Only for a game with `Config.fingers`; otherwise the step fails with "did not opt in". A finger still down when the script ends (passed, failed, timed out) is cancelled, once; fingers a live command holds are not. A focus loss or background cancels the agent's fingers too, so the next `finger_down` works; a `finger_down` with no free slot fails the step. |
+| `.{ .fingers = .{ .frames = 10, .tracks = .{ .{ .finger = 0, .from = a, .to = b }, ... } } }` | Up to 10 fingers moving in lock step (a track with `.from` goes down there on the first frame, `.up = false` leaves it down). |
+| `.{ .pinch = .{ .center = c, .from = 80, .to = 240, .frames = 10 } }` | Fingers 0 and 1 `from` px apart on a horizontal line through `c`, spread to `to` px apart, then lifted. |
 | `.{ .key = .{ .key = .backspace, .shift = false, .ctrl = false, .alt = false } }` | An editing key: the host's `app.Key` (`left right home end backspace delete enter escape select_all copy paste cut`). Injected as the SDL key-down (with its scancode) that `mapKey` maps back, so it is a `.key` event after `startTextWith` and a raw `.sdl` event otherwise; the key-up arrives on the next frame. `SDL_GetKeyboardState` is not updated by injection. |
 | `.{ .key_raw = .{ .code = 0x61, .mod = 0 } }` | An SDL keycode and `SDL_Keymod` bits, as a raw `.sdl` key-down event (or `.key` when `mapKey` claims it), released on the next frame. |
 | `.{ .text = "hello" }` | One committed-text event (`.text`), at most 1023 bytes. Like SDL, only while text input is active: without a prior `startText` or `startTextWith` the step fails. |
@@ -797,6 +841,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `cancel` | stops the running command (it gets the error `cancelled`; a press it holds is cancelled, never released, so it completes no tap, drop or long press). A command is also cancelled when its client is replaced, see below |
 | `tap PATH` / `tap X Y` | `tap` at a node path or drawable pixels (`long-press` likewise, `--frames N`) |
 | `drag FROM TO [--frames N]` | each end a path or `X,Y` |
+| `finger down N TARGET`, `finger move N TARGET [--frames F]`, `finger up N`, `finger cancel N`, `pinch CENTER FROM TO [--frames F]` | the finger commands (N is 0 to 9; a `finger down` stays down after the reply, so the next `gk-ctl` call can move or lift it); an error reply when the game did not set `Config.fingers` |
 | `hover PATH` / `hover X Y`, `wheel PATH\|X,Y DX DY` | `hover` and `wheel` (`DX DY` are `Event.wheel`'s values); an error reply when the game did not set `hover_and_wheel` |
 | `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input. `NAME` is an editing key (`left right home end backspace delete enter escape select_all copy paste cut`, a `key` event) or, case-insensitively, `f1` ... `f24`, `up`, `down`, `pageup`, `pagedown`, `insert`, `tab` or `space`, which gk-ctl sends as the `key_raw` of that SDL keycode (`key F1` is `key-raw 1073741882`; the flags become `SDL_KMOD_LSHIFT/LCTRL/LALT`) |
 | `wait-frames N`, `wait-seconds S`, `wait-until visible\|hidden\|exists PATH`, `wait-until text PATH EQUALS` | waits (`--timeout-frames N`) |

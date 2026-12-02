@@ -1061,7 +1061,7 @@ pub const Panel = struct {
     }
 
     /// Whether the dev UI, not the game, takes a pointer at this point: a popup, a window or a strip.
-    fn overUi(p: *const Panel, dev: *const Dev, v: host.input.Vec2) bool {
+    pub fn overUi(p: *const Panel, dev: *const Dev, v: host.input.Vec2) bool {
         return p.capturing() or p.set.at(v.x, v.y) != null or p.overStrip(dev, v);
     }
 

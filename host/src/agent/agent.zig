@@ -40,6 +40,9 @@ pub const Input = union(enum) {
     /// Delivered as `Event.hover` and `Event.wheel`, only when the game set `Config.hover_and_wheel`.
     hover: Vec2,
     wheel: host.app.Wheel,
+    /// Agent finger `index` (0 to 9) changes; the host delivers it as `Event.finger` under a reserved contact id and
+    /// fails the step when the game did not set `Config.fingers`. A cancel carries no position.
+    finger: struct { index: u8, phase: host.input.FingerPhase, pos: Vec2 },
     key: format.KeyPress,
     key_raw: format.RawKey,
     /// The release of a `key` or `key_raw`, sent on the frame after it.
@@ -123,6 +126,8 @@ pub const Agent = struct {
         resolve: *const fn (userdata: ?*anyopaque, path: []const u8, press: bool) ?Vec2,
     };
     const Press = struct { from: Vec2, to: Vec2, frames: u32, moves: bool };
+    const FingerLeg = struct { index: u8, from: Vec2, to: Vec2, up: bool };
+    const max_fingers = host.input.max_fingers;
     pub const Found = struct { screen: *ui.Screen, id: ui.tree.Id };
     const Cond = enum { visible, hidden, exists, text };
     const capture_timeout_s = 10;
@@ -198,6 +203,16 @@ pub const Agent = struct {
     press: Press = undefined,
     inputs: [max_inputs]Input = undefined,
     input_len: u8 = 0,
+    /// Agent fingers that are down (bit n is finger n) and where each last was. They outlive a step, so a script or live
+    /// command can hold one while it does something else; the end of a script, or a cancelled step, cancels them.
+    held_fingers: u16 = 0,
+    /// The script left `.running` (passed, failed, timed out, or its input could not be delivered): the next `pump` cancels
+    /// the fingers still held. One-shot, so a live finger a later command holds is left alone.
+    cancel_script_fingers: bool = false,
+    finger_pos: [max_fingers]Vec2 = undefined,
+    /// The legs the current `finger_move`, `fingers` or `pinch` step moves.
+    finger_legs: [max_fingers]FingerLeg = undefined,
+    finger_leg_count: u8 = 0,
     /// The frame the current pointer press began, for hold timing under a fixed step.
     press_frame: u32 = 0,
     /// The key whose release is due on the next frame.
@@ -360,6 +375,7 @@ pub const Agent = struct {
         // A capture the script left running would outlive it: the game stays silent and writes an image every frame.
         if (a.media_from_script) a.endMedia();
         a.cancelOwnedCapture();
+        a.cancel_script_fingers = true;
         a.has_script = false;
         a.script_live = false;
         a.status = .running;
@@ -598,7 +614,10 @@ pub const Agent = struct {
         if (a.frame < 1) return &.{};
         if (live_on) if (a.control) |c| c.poll(a);
         const scripted = a.has_script and a.status == .running;
-        if (!scripted and !a.listening()) return &.{};
+        // A script that ended outside this function (an input that could not be delivered, the frame cap) leaves its
+        // fingers down: cancel them before anything else.
+        a.takeScriptFingers();
+        if (!scripted and !a.listening()) return a.inputs[0..a.input_len];
         if (a.release) |key| {
             a.emit(.{ .key_up = key });
             a.release = null;
@@ -615,6 +634,7 @@ pub const Agent = struct {
             if (a.current == null) {
                 if (a.next >= a.steps.len) {
                     a.status = .passed;
+                    a.cancel_script_fingers = true;
                     break;
                 }
                 a.current = a.steps[a.next];
@@ -626,6 +646,7 @@ pub const Agent = struct {
             }
             if (!a.run(a.current.?)) break;
         }
+        a.takeScriptFingers();
         return a.inputs[0..a.input_len];
     }
 
@@ -663,6 +684,7 @@ pub const Agent = struct {
             return;
         }
         a.status = .failed;
+        a.cancel_script_fingers = true;
         if (!a.script_live) a.exit_failed = true;
         std.debug.print("script {s} step {d} ({s}): {s}\n", .{ a.script_name, a.current_index + 1, a.kind, text });
     }
@@ -701,6 +723,10 @@ pub const Agent = struct {
         a.cancelOwnedCapture();
         if (a.current) |step| switch (step) {
             .tap, .long_press, .drag => if (a.phase == 1) a.emit(.pointer_cancel),
+            // The step moves these fingers: leave none of them down.
+            .finger_move, .fingers, .pinch => if (a.phase == 1) {
+                for (a.finger_legs[0..a.finger_leg_count]) |leg| if (a.isHeld(leg.index)) a.emitFinger(leg.index, .cancel, leg.to);
+            },
             else => {},
         };
         a.current = null;
@@ -761,6 +787,70 @@ pub const Agent = struct {
             .tap => |t| return a.pressStep(t, t, 1, false),
             .long_press => |p| return a.pressStep(p.target, p.target, p.frames, false),
             .drag => |d| return a.pressStep(d.from, d.to, d.frames, true),
+            .finger_down => |f| {
+                if (a.isHeld(f.finger)) return a.failFalse("finger {d} is already down", .{f.finger});
+                const at = a.resolve(f.at, true) orelse return false;
+                a.emitFinger(f.finger, .down, at);
+            },
+            .finger_move => |m| {
+                if (a.phase == 0) {
+                    if (!a.isHeld(m.finger)) return a.failFalse("finger {d} is not down", .{m.finger});
+                    const to = a.resolve(m.to, false) orelse return false;
+                    a.finger_legs[0] = .{ .index = m.finger, .from = a.finger_pos[m.finger], .to = to, .up = false };
+                    a.finger_leg_count = 1;
+                    a.phase = 1;
+                    a.count = 0;
+                }
+                return a.moveFingers(m.frames);
+            },
+            .finger_up => |f| {
+                if (!a.isHeld(f.finger)) return a.failFalse("finger {d} is not down", .{f.finger});
+                a.emitFinger(f.finger, .up, a.finger_pos[f.finger]);
+            },
+            .finger_cancel => |f| {
+                if (!a.isHeld(f)) return a.failFalse("finger {d} is not down", .{f});
+                a.emitFinger(f, .cancel, a.finger_pos[f]);
+            },
+            .fingers => |f| {
+                if (a.phase == 0) {
+                    var downs: u8 = 0;
+                    a.finger_leg_count = 0;
+                    for (f.tracks) |t| {
+                        var from: Vec2 = undefined;
+                        if (t.from) |start| {
+                            if (a.isHeld(t.finger)) return a.failFalse("finger {d} is already down: drop its from", .{t.finger});
+                            from = a.resolve(start, true) orelse return false;
+                            downs += 1;
+                        } else {
+                            if (!a.isHeld(t.finger)) return a.failFalse("finger {d} is not down: give its track a from", .{t.finger});
+                            from = a.finger_pos[t.finger];
+                        }
+                        const to = a.resolve(t.to, false) orelse return false;
+                        a.finger_legs[a.finger_leg_count] = .{ .index = t.finger, .from = from, .to = to, .up = t.up };
+                        a.finger_leg_count += 1;
+                    }
+                    for (f.tracks, a.finger_legs[0..a.finger_leg_count]) |t, leg| if (t.from != null) a.emitFinger(leg.index, .down, leg.from);
+                    a.phase = 1;
+                    a.count = 0;
+                    if (downs > 0) return false;
+                }
+                return a.moveFingers(f.frames);
+            },
+            .pinch => |p| {
+                if (a.phase == 0) {
+                    if (a.isHeld(0) or a.isHeld(1)) return a.failFalse("pinch needs fingers 0 and 1 to be up", .{});
+                    const c = a.resolve(p.center, true) orelse return false;
+                    a.finger_legs[0] = .{ .index = 0, .from = .{ .x = c.x - p.from / 2, .y = c.y }, .to = .{ .x = c.x - p.to / 2, .y = c.y }, .up = true };
+                    a.finger_legs[1] = .{ .index = 1, .from = .{ .x = c.x + p.from / 2, .y = c.y }, .to = .{ .x = c.x + p.to / 2, .y = c.y }, .up = true };
+                    a.finger_leg_count = 2;
+                    a.emitFinger(0, .down, a.finger_legs[0].from);
+                    a.emitFinger(1, .down, a.finger_legs[1].from);
+                    a.phase = 1;
+                    a.count = 0;
+                    return false;
+                }
+                return a.moveFingers(p.frames);
+            },
             .hover => |t| a.emit(.{ .hover = a.resolve(t, false) orelse return false }),
             .wheel => |w| a.emit(.{ .wheel = .{ .position = a.resolve(w.target, false) orelse return false, .dx = w.dx, .dy = w.dy } }),
             .key => |k| {
@@ -933,7 +1023,10 @@ pub const Agent = struct {
                 if (live_on) control.logLine(m);
                 return a.done();
             },
-            .quit => a.status = .passed,
+            .quit => {
+                a.status = .passed;
+                a.cancel_script_fingers = true;
+            },
         }
         a.current = null;
         return false;
@@ -981,6 +1074,58 @@ pub const Agent = struct {
         if (a.has_script and a.status == .running) {
             a.fail("media capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
         } else a.captureFailed("capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+    }
+
+    fn failFalse(a: *Agent, comptime fmt: []const u8, args: anytype) bool {
+        a.fail(fmt, args);
+        return false;
+    }
+
+    fn isHeld(a: *const Agent, index: u8) bool {
+        return a.held_fingers & (@as(u16, 1) << @intCast(index)) != 0;
+    }
+
+    fn emitFinger(a: *Agent, index: u8, phase: host.input.FingerPhase, pos: Vec2) void {
+        const bit = @as(u16, 1) << @intCast(index);
+        switch (phase) {
+            .down => a.held_fingers |= bit,
+            .move => {},
+            .up, .cancel => a.held_fingers &= ~bit,
+        }
+        if (phase != .cancel) a.finger_pos[index] = pos;
+        a.emit(.{ .finger = .{ .index = index, .phase = phase, .pos = pos } });
+    }
+
+    fn takeScriptFingers(a: *Agent) void {
+        if (!a.cancel_script_fingers) return;
+        a.cancel_script_fingers = false;
+        a.cancelHeldFingers();
+    }
+
+    /// The host dropped these agent fingers (bit n is finger n): focus loss, minimize or background cancelled them.
+    pub fn forgetFingers(a: *Agent, mask: u16) void {
+        a.held_fingers &= ~mask;
+    }
+
+    /// Cancels every finger the agent holds (the end of a script).
+    fn cancelHeldFingers(a: *Agent) void {
+        for (0..max_fingers) |i| if (a.isHeld(@intCast(i))) a.emitFinger(@intCast(i), .cancel, a.finger_pos[i]);
+    }
+
+    /// One frame of the current legs' straight-line move over `frames` frames; the last frame lifts the legs that go up.
+    fn moveFingers(a: *Agent, frames: u32) bool {
+        a.count += 1;
+        const last = a.count >= frames;
+        const t = @as(f32, @floatFromInt(a.count)) / @as(f32, @floatFromInt(frames));
+        for (a.finger_legs[0..a.finger_leg_count]) |leg| {
+            const pos: Vec2 = if (last) leg.to else .{ .x = leg.from.x + (leg.to.x - leg.from.x) * t, .y = leg.from.y + (leg.to.y - leg.from.y) * t };
+            a.emitFinger(leg.index, .move, pos);
+        }
+        if (last) {
+            for (a.finger_legs[0..a.finger_leg_count]) |leg| if (leg.up) a.emitFinger(leg.index, .up, leg.to);
+            a.current = null;
+        }
+        return false;
     }
 
     fn done(a: *Agent) bool {
@@ -1564,6 +1709,113 @@ test "steps run at fixed-step frame boundaries and each input step takes its fra
     try std.testing.expectEqualDeep(Input{ .pointer_up = .{ .x = 50, .y = 80 } }, seen.items[1][1]);
     // The driver advanced the counter after the last frame.
     try std.testing.expectEqual(@as(u64, 36 * std.time.ns_per_s / 60), a.timeNs());
+}
+
+test "finger steps hold fingers across steps, move in lock step, and the end of the script cancels what is left" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .finger_down = .{ .finger = 3, .at = .{ .x = 10, .y = 20 } } },
+        \\    .{ .finger_move = .{ .finger = 3, .to = .{ .x = 30, .y = 40 }, .frames = 2 } },
+        \\    .{ .fingers = .{ .frames = 2, .tracks = .{
+        \\        .{ .finger = 3, .to = .{ .x = 50, .y = 40 }, .up = false },
+        \\        .{ .finger = 4, .from = .{ .x = 0, .y = 0 }, .to = .{ .x = 4, .y = 8 } },
+        \\    } } },
+        \\    .{ .pinch = .{ .center = .{ .x = 100, .y = 100 }, .from = 20, .to = 60, .frames = 1 } },
+        \\    .quit,
+        \\} }
+    );
+    defer a.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 100, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, a.status);
+    const Row = struct { u8, host.input.FingerPhase, Vec2 };
+    const want = [_]Row{
+        .{ 3, .down, .{ .x = 10, .y = 20 } },
+        .{ 3, .move, .{ .x = 20, .y = 30 } },
+        .{ 3, .move, .{ .x = 30, .y = 40 } },
+        // fingers: finger 4 goes down on the first frame, then both move over two frames, finger 4 lifts at the end
+        .{ 4, .down, .{ .x = 0, .y = 0 } },
+        .{ 3, .move, .{ .x = 40, .y = 40 } },
+        .{ 4, .move, .{ .x = 2, .y = 4 } },
+        .{ 3, .move, .{ .x = 50, .y = 40 } },
+        .{ 4, .move, .{ .x = 4, .y = 8 } },
+        .{ 4, .up, .{ .x = 4, .y = 8 } },
+        // pinch: fingers 0 and 1 straddle the centre; one frame to the final spread, then up
+        .{ 0, .down, .{ .x = 90, .y = 100 } },
+        .{ 1, .down, .{ .x = 110, .y = 100 } },
+        .{ 0, .move, .{ .x = 70, .y = 100 } },
+        .{ 1, .move, .{ .x = 130, .y = 100 } },
+        .{ 0, .up, .{ .x = 70, .y = 100 } },
+        .{ 1, .up, .{ .x = 130, .y = 100 } },
+        // the script ended with finger 3 still down
+        .{ 3, .cancel, .{ .x = 50, .y = 40 } },
+    };
+    try std.testing.expectEqual(want.len, seen.items.len);
+    for (want, seen.items) |w, item| try std.testing.expectEqualDeep(w, Row{ item[1].finger.index, item[1].finger.phase, item[1].finger.pos });
+    try std.testing.expectEqual(@as(u16, 0), a.held_fingers);
+
+    // misuse fails the step with a reason
+    var bad = try testAgent(&ts, ".{ .steps = .{ .{ .finger_up = .{ .finger = 1 } } } }");
+    defer bad.deinit();
+    seen.clearRetainingCapacity();
+    try drive(&bad, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, bad.status);
+    try std.testing.expectEqualStrings("finger 1 is not down", bad.message());
+    var twice = try testAgent(&ts, ".{ .steps = .{ .{ .finger_down = .{ .finger = 1, .at = .{ .x = 0, .y = 0 } } }, .{ .finger_down = .{ .finger = 1, .at = .{ .x = 0, .y = 0 } } } } }");
+    defer twice.deinit();
+    seen.clearRetainingCapacity();
+    try drive(&twice, 10, &seen);
+    try std.testing.expectEqualStrings("finger 1 is already down", twice.message());
+}
+
+test "the end of a script cancels its fingers once: a live finger after it is left alone, and every way a script ends cancels" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+
+    // passed: finger 3 is cancelled with the script; a finger held afterwards (a live command's) survives later frames
+    var passed = try testAgent(&ts, ".{ .steps = .{ .{ .finger_down = .{ .finger = 3, .at = .{ .x = 1, .y = 2 } } }, .quit } }");
+    defer passed.deinit();
+    try drive(&passed, 20, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, passed.status);
+    try std.testing.expectEqual(@as(u8, 3), seen.items[seen.items.len - 1][1].finger.index);
+    try std.testing.expectEqual(host.input.FingerPhase.cancel, seen.items[seen.items.len - 1][1].finger.phase);
+    passed.held_fingers = 1 << 5;
+    passed.finger_pos[5] = .{ .x = 9, .y = 9 };
+    try std.testing.expectEqual(@as(usize, 0), passed.pump().len);
+    try std.testing.expectEqual(@as(usize, 0), passed.pump().len);
+    try std.testing.expectEqual(@as(u16, 1 << 5), passed.held_fingers);
+
+    // the frame cap ends the script from outside the step loop: the next pump cancels
+    var capped = try testAgent(&ts, ".{ .max_frames = 3, .steps = .{ .{ .finger_down = .{ .finger = 2, .at = .{ .x = 1, .y = 2 } } }, .{ .wait_frames = 100 } } }");
+    defer capped.deinit();
+    seen.clearRetainingCapacity();
+    try drive(&capped, 50, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, capped.status);
+    try std.testing.expectEqual(@as(u16, 1 << 2), capped.held_fingers);
+    const after = capped.pump();
+    try std.testing.expectEqual(@as(usize, 1), after.len);
+    try std.testing.expectEqual(host.input.FingerPhase.cancel, after[0].finger.phase);
+    try std.testing.expectEqual(@as(u16, 0), capped.held_fingers);
+    try std.testing.expectEqual(@as(usize, 0), capped.pump().len);
+
+    // an input the host could not deliver fails the script mid-step
+    var refused = try testAgent(&ts, ".{ .steps = .{ .{ .finger_down = .{ .finger = 1, .at = .{ .x = 1, .y = 2 } } }, .{ .wait_frames = 100 } } }");
+    defer refused.deinit();
+    seen.clearRetainingCapacity();
+    try drive(&refused, 5, &seen);
+    try std.testing.expectEqual(@as(u16, 1 << 1), refused.held_fingers);
+    refused.failInput("delivery failed", .{});
+    const lifted = refused.pump();
+    try std.testing.expectEqual(@as(usize, 1), lifted.len);
+    try std.testing.expectEqual(@as(u8, 1), lifted[0].finger.index);
+    try std.testing.expectEqual(@as(u16, 0), refused.held_fingers);
 }
 
 test "hover and wheel resolve their target and inject one input each" {
