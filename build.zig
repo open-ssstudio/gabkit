@@ -26,6 +26,7 @@ const mods = [_]Mod{
     .{ .name = "gk_motion", .path = "src/motion/root.zig", .deps = &.{ "gk_rng", "gk_numeric" } },
     .{ .name = "gk_parts", .path = "src/parts/root.zig", .deps = &.{ "gk_foundation", "gk_numeric" } },
     .{ .name = "gk_ui_policy", .path = "src/ui_policy/root.zig", .deps = &.{ "gk_foundation", "gk_collections", "gk_rng", "gk_motion" } },
+    .{ .name = "gk_touch", .path = "src/touch/root.zig", .deps = &.{ "gk_numeric", "gk_ui_policy", "gk_parts" } },
     .{ .name = "gk_numfmt", .path = "src/numfmt/root.zig", .deps = &.{} },
     .{ .name = "gk_loc", .path = "src/loc/root.zig", .deps = &.{ "gk_hash", "gk_numfmt" } },
     .{ .name = "gk_assets", .path = "src/assets/root.zig", .deps = &.{"gk_hash"} },

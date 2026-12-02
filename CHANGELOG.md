@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `gk_touch` (`gabkit.touch`), touch controls as pure logic on `Event.finger`: `Pad(n_sticks, n_buttons)` (plain, a World
+  field) owns each finger, reads floating or fixed sticks (dead zone, follow, flick) and tap, hold and aim buttons (edges
+  that survive between ticks, `gate_on_empty` with charges the rules own, `denied`), `visual()` for drawing and
+  `controlRegions()` for the system gesture exclusion; `Layout` places controls by nine anchors in the safe area, in units
+  (GKIT-68). The engine example `host/example/touch` and `zig build touch-smoke` show a stick and a dash button.
+- Desktop fake safe area: `--gk-safe-area L,T,R,B` (window points) and `--gk-device NAME[:landscape]` (`iphone_x`,
+  `iphone_xs_max`, `pixel3xl_landscape_left`, `pixel3xl_landscape_right`: window size, safe insets, gesture insets and DPI)
+  make a desktop window, live or headless, lay out like a phone. Applied at every metrics fetch and re-applied on a real
+  SAFE_AREA_CHANGED (`Metrics.withSafeOverride`, `Context.safe_override`); no `Config` field, ignored with a log on Android
+  and iOS. `gk-ctl get metrics` reports the metrics and `safe_source`; builds with agent control add `gk-ctl call safe_area`
+  and `call device` to change it live (`off` returns to the platform's safe area). The presets' gesture insets are approximate
+  until a phone capture replaces them. A shot-gate tier can pass `--gk-device` (GKIT-80.3).
 - Multi-finger events: `host.app.Config.fingers` (null by default: nothing changes) delivers `Event.finger`
   (`ui_policy.input.Finger`: slot id 0 to 9, phase, drawable-pixel position, pressure, device, `captured`) for every
   contact beside the legacy `pointer_*` of the UI pointer, with `ctx.fingers.active()`, `ctx.setFingerCapture` and
