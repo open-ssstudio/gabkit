@@ -44,8 +44,8 @@ GabKit dependency for this machine; a prefixed game's step is `<prefix>gk-prof`)
 `--gk-out` directory (default `artifacts/`); `--out` takes a `.gkprof` basename only.
 
 ```sh
-zig build gk-prof -- summary artifacts/f.gkprof --frames 10..110   # JSON zone and counter statistics
-zig build gk-prof -- diff artifacts/base.gkprof artifacts/new.gkprof   # JSON deltas between two captures
+zig build gk-prof -- summary artifacts/f.gkprof --frames 10..110   # JSON zone and counter statistics (mean and p50, per-tag allocs); frames are absolute, `capture_range` says which the file holds
+zig build gk-prof -- diff artifacts/base.gkprof artifacts/new.gkprof   # JSON deltas between two captures, median first (use delta_p50 for instruction counts)
 zig build gk-prof -- export artifacts/f.gkprof --chrome f.json      # open in Perfetto or chrome://tracing
 ```
 
@@ -109,7 +109,7 @@ show that a CPU change helps:
 - To see where a render costs, measure the stages with `host.profiler.stage` (`drawer.prepare`, `scene3d.vat`,
   `scene3d.sort`, `scene3d.shadow_cascade`, `scene3d.encode_colour`, ...; the list is in `docs/host.md` "Frame
   profiler") instead of a hand patch: `gk-ctl profile` frames carry `stage_hw`, the metric `stage:NAME` works in budgets,
-  and captures (`.gkprof` v5) give per-stage instruction medians through `gk-prof summary` and `gk-prof diff`
+  and captures (`.gkprof` v6) give per-stage instruction medians through `gk-prof summary` and `gk-prof diff`
   (`scope_hw`). Add a stage there when a new render stage needs counting; do not time it by hand.
 - Report instructions per item (per entity, per sprite, per byte) from a median of several runs, as
   `docs/world.md` "Performance" and `host/tools/horde.zig` do.

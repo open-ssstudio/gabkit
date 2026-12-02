@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Profiler gaps from the horde (GKIT-62)
+- Per-tag allocation counts: every counting allocator tag counts its successful allocations and frees, and each frame
+  reports them per tag (`FrameStats.tags`, `"tag_allocs"` in `gk-ctl profile`, budget metrics `allocs:TAG` and
+  `frees:TAG`). A capture carries them in the `allocs` and `frees` of each `live_bytes` event. **`.gkprof` is version 6**
+  (the version 5 byte layout, with those fields now meaningful; version 2 to 5 files still read and have no per-tag
+  counts). `gk-prof summary` prints `tag_allocs` and `diff` rows `TAG/allocs` and `TAG/frees`.
+- `gk-prof summary` adds `p50` (median) to every counter row, and `diff` counter rows lead with `baseline_p50`,
+  `candidate_p50`, `delta_p50` and `percent_p50` and are sorted by the median change; the mean fields are unchanged and
+  stay in each row. Compare builds by median instruction counts.
+- `gk-prof summary` prints `capture_range` (the first and last frame the capture holds), and `--frames A..B` that selects
+  no frame is an error that shows that range (exit 2).
+- `tune.set` needs no `--tune-file`: a scripted `tune.set` stages on in-memory overrides and applies at the next frame boundary
+  (a test pins it). A script that calls `tune.*` where the dev tools are not attached now fails with a message that says so.
+
 ### World saves (GKIT-59, E6)
 - `gk_world.save`: a World marks what a save keeps (`pub const save = .{ .battle, .units }` or `.all`; `save_skip` on
   nested types) and `save.write` writes that view as canonical JSON with no allocation; `save.apply` reads it back by

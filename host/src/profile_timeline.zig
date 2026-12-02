@@ -119,7 +119,18 @@ const Lane = struct {
 const Label = struct {
     text: Atomic(?*const []const u8) = .init(null),
     live: Atomic(u64) = .init(0),
+    /// Successful allocations and frees under the tag since the process started: `collect` reports each frame's delta.
+    allocs: Atomic(u64) = .init(0),
+    frees: Atomic(u64) = .init(0),
 };
+
+/// What `collect` saw of each label's `allocs` and `frees` last, to take the next frame's delta. Frame thread only.
+const SeenCounts = struct { allocs: u64 = 0, frees: u64 = 0 };
+var seen_counts: [if (enabled) max_names else 0]SeenCounts = @splat(.{});
+
+/// Allocation tags a frame keeps in `Frame.tags` (the captured events carry every tag).
+pub const max_tags = 16;
+pub const TagCounts = struct { id: u16 = 0, live_bytes: u64 = 0, allocs: u64 = 0, frees: u64 = 0 };
 
 const Cached = struct { ptr: ?[*]const u8 = null, len: usize = 0, id: u16 = 0 };
 const Snapshot = struct { memory: Memory = .{}, serial: u64 = 0 };
@@ -407,6 +418,7 @@ pub fn deinitMain() void {
     orphan_memory = .{};
     @memset(&tagged, .init(0));
     @memset(&labels, .{});
+    @memset(&seen_counts, .{});
     @memset(&label_slots, .{});
     tracks_len = 0;
     pages.free(history);
@@ -599,6 +611,9 @@ pub fn allocation(text: []const u8, delta: Memory) void {
     retryRegistration(p);
     if (p.labelId(text)) |id| {
         const slot = &labels[id];
+        // One more atomic add per operation; the counts are per tag, so an allocation can be traced to its owner.
+        if (delta.allocs != 0) _ = slot.allocs.fetchAdd(delta.allocs, .monotonic);
+        if (delta.frees != 0) _ = slot.frees.fetchAdd(delta.frees, .monotonic);
         if (delta.alloc_bytes >= delta.free_bytes) {
             _ = slot.live.fetchAdd(delta.alloc_bytes - delta.free_bytes, .monotonic);
         } else {
@@ -619,6 +634,10 @@ pub const Frame = struct {
     events: []Event = &.{},
     memory: Memory = .{},
     dropped: u32 = 0,
+    /// The allocation tags seen so far, ascending by label id, with this frame's allocation and free counts (the first
+    /// `max_tags`; the `live_bytes` events carry all of them).
+    tag_count: u8 = 0,
+    tags: [max_tags]TagCounts = @splat(.{}),
 
     pub fn slice(f: *const Frame) []const Event {
         return f.events[0..f.len];
@@ -657,6 +676,7 @@ pub fn collect(start: u64, now: u64) *const Frame {
     producer.frame_memory = producer.memory;
     f.memory.add(orphan_memory.drain());
     f.dropped = lost.swap(0, .monotonic);
+    f.tag_count = 0;
     const main_lane = producer.ring;
     var freed_lane = false;
     for (&lanes) |*ring| {
@@ -692,13 +712,26 @@ pub fn collect(start: u64, now: u64) *const Frame {
         var bits = word.load(.acquire);
         while (bits != 0) : (bits &= bits - 1) {
             const id = group * 64 + @ctz(bits);
+            const slot = &labels[id];
+            const live = slot.live.load(.monotonic);
+            const allocs = slot.allocs.load(.monotonic);
+            const frees = slot.frees.load(.monotonic);
+            const seen = &seen_counts[id];
+            const counts: TagCounts = .{ .id = @intCast(id), .live_bytes = live, .allocs = allocs -% seen.allocs, .frees = frees -% seen.frees };
+            seen.* = .{ .allocs = allocs, .frees = frees };
+            if (f.tag_count < max_tags) {
+                f.tags[f.tag_count] = counts;
+                f.tag_count += 1;
+            }
             f.append(.{
                 .kind = .live_bytes,
                 .name = @intCast(id),
                 .thread = producer.track,
                 .start_ns = now,
                 .end_ns = now,
-                .value = @floatFromInt(labels[id].live.load(.monotonic)),
+                .value = @floatFromInt(live),
+                .allocs = counts.allocs,
+                .frees = counts.frees,
             });
         }
     };

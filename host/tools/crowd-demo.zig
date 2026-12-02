@@ -2001,13 +2001,17 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     defer raw.close();
     const instr = try a.alloc(u64, frames);
     defer a.free(instr);
+    // User-space instructions of `profiler.global.endFrame` itself (the timeline collection, the allocation tag walk): the
+    // profiler's own per-frame cost, compared by median before and after a profiler change.
+    const end_instr = try a.alloc(u64, frames);
+    defer a.free(end_instr);
     // Per-stage counts of the host profiler (`profiler.stage`), per frame that counted the stage.
     var stage_values: [host.profiler.stage_count][]u64 = undefined;
     var stage_counted: [host.profiler.stage_count]usize = @splat(0);
     for (&stage_values) |*values| values.* = try a.alloc(u64, frames);
     defer for (stage_values) |values| a.free(values);
     var last: gpu.Stats = undefined;
-    for (cpu, wall, game, instr, 0..) |*c, *wl, *g, *ins, n| {
+    for (cpu, wall, game, instr, end_instr, 0..) |*c, *wl, *g, *ins, *end_ins, n| {
         const start_game = demo_common.cpuTime();
         const frame = try demo.frame(@as(f32, @floatFromInt(n + 30)) / 60.0);
         g.* = demo_common.cpuTime() - start_game;
@@ -2019,7 +2023,9 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
         ins.* = raw.read() - start_instr;
         c.* = demo_common.cpuTime() - start_cpu;
         if (profiled) {
+            const start_end = raw.read();
             host.profiler.global.endFrame();
+            end_ins.* = raw.read() - start_end;
             // `recent` is null when the profiler's ring did not allocate: the stage lines are then left out.
             if (host.profiler.global.recent(0)) |recorded| for (recorded.stages, &stage_values, &stage_counted) |st, values, *counted| {
                 if (st.count(.instructions)) |v| {
@@ -2034,6 +2040,7 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     if (profiled and raw.fd >= 0) {
         const hw_state = host.profiler.hardware.status();
         std.debug.print("crowd-demo render instructions (user space, own counter; host counters {s}): median {d} min {d} p95 {d} ({d} frames)\n", .{ @tagName(hw_state), percentile(instr, 50), percentile(instr, 0), percentile(instr, 95), frames });
+        std.debug.print("  profiler endFrame instructions (user space, own counter): median {d} min {d} p95 {d}\n", .{ percentile(end_instr, 50), percentile(end_instr, 0), percentile(end_instr, 95) });
         const no_stages: [host.profiler.stage_count]host.profiler.StageHw = @splat(.{});
         const last_stages = if (host.profiler.global.recent(0)) |recorded| recorded.stages else no_stages;
         var calls: u32 = 0;
