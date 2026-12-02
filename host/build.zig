@@ -1985,6 +1985,11 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
     }
     // GabKit's own glue (store, ads, identity) joins the game's Maven options before anything reads them.
     var options = requested;
+    const firebase_channel: ?FirebaseChannel = if (requested.maven.glue.firebase) |f| switch (f.channel) {
+        .dev => .dev,
+        .beta => .beta,
+        .release => .release,
+    } else null;
     if (options.maven.glue.any()) options.maven = android_gradle.withGlue(b, dep, options.maven);
     const sdk = android_apk.Sdk.init(b, options);
     if (sdk == .missing and options.native_step == null) return failedApp(b, sdk.missing, options.maven);
@@ -1994,7 +1999,10 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
     var libs: [2]std.Build.LazyPath = undefined;
     for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
         const target = androidTarget(b, arch);
-        const mobile = b.dependencyFromBuildZig(@This(), .{ .target = target, .optimize = options.optimize }).module("gk_host");
+        const mobile = if (firebase_channel) |channel|
+            b.dependencyFromBuildZig(@This(), .{ .target = target, .optimize = options.optimize, .firebase = channel }).module("gk_host")
+        else
+            b.dependencyFromBuildZig(@This(), .{ .target = target, .optimize = options.optimize }).module("gk_host");
         const game = options.create_game(b, dep, target, options.optimize, .{
             .gk_host = mobile,
             .gk_ui = mobile.import_table.get("gk_ui").?,
@@ -2125,6 +2133,24 @@ fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old:
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
+/// GabKit's version, from build.zig.zon: the `gk_version` Crashlytics key.
+const gabkit_version = @import("build.zig.zon").version;
+
+pub const FirebaseChannel = enum { off, dev, beta, release };
+
+/// `-Dfirebase`: the channel of an app built with the firebase glue (`addAndroidApp` passes it to the per-ABI host).
+/// Read in every `addHost` of one builder, so it is declared on first use.
+fn firebaseChannel(b: *std.Build) FirebaseChannel {
+    const name = "firebase";
+    if (!b.available_options_map.contains(name))
+        return b.option(FirebaseChannel, name, "Firebase glue channel (off, dev, beta, release); set by addAndroidApp for Glue.firebase") orelse .off;
+    const value = b.user_input_options.get(name) orelse return .off;
+    return switch (value) {
+        .scalar => |s| std.meta.stringToEnum(FirebaseChannel, s) orelse .off,
+        else => .off,
+    };
+}
+
 fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, capture: ?bool, animation: bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
@@ -2176,6 +2202,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_world", .module = gabkit.module("gk_world") },
             .{ .name = "gk_save", .module = gabkit.module("gk_save") },
             .{ .name = "gk_io", .module = gabkit.module("gk_io") },
+            .{ .name = "gk_analytics", .module = gabkit.module("gk_analytics") },
         },
     });
     host.addIncludePath(source.path("include"));
@@ -2212,6 +2239,12 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "capture", capture orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
+    // Firebase (docs/host.md "Firebase"): set by `addAndroidApp` for an app with `Glue.firebase`. Off, `host.firebase` is
+    // no-ops and nothing of it is compiled.
+    const firebase = firebaseChannel(b);
+    options.addOption(bool, "firebase", firebase != .off);
+    options.addOption([]const u8, "firebase_channel", if (firebase == .off) "" else @tagName(firebase));
+    options.addOption([]const u8, "gabkit_version", gabkit_version);
     // `host.shader_reload` exists only here (`materials.live`): Android (an os tag of .linux, so named by its abi) and iOS Debug
     // builds resolve no paths for it and skip the `cache-root` step; the reloader stays inert there.
     const live_shaders = live_control and !android and switch (target.result.os.tag) {

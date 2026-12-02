@@ -168,3 +168,28 @@ pub const profiler = struct {
         try f.above.pushAll(s.note.quads[0..s.note.len]);
     }
 };
+
+/// Analytics (docs/analytics.md): pumps the game's `host.analytics.Analytics` once a frame and on `background`, keeps
+/// the Crashlytics `gk_tick` key fresh (`host.firebase`), and registers the `analytics` agent query in builds with the
+/// log sink. Opt-in, not in `defaults`: `try app.add(engine.analytics)`. The game owns the `Analytics` value.
+pub const analytics = struct {
+    pub const name = "analytics";
+    pub const State = struct {};
+
+    pub fn start(_: *State, ctx: *Ctx) !void {
+        if (host.analytics.platform != .log) return;
+        const hc = hostOf(ctx) orelse return;
+        try hc.agent.registerQuery("analytics", null, host.analytics.query);
+    }
+
+    pub fn frame(_: *State, ctx: *Ctx) !void {
+        host.analytics.pumpActive();
+        if (host.firebase.enabled) host.firebase.updateKeys(appOf(ctx).ticks, sdl.SDL_GetTicks(), false);
+    }
+
+    pub fn event(_: *State, ctx: *Ctx, ev: host.app.Event) !void {
+        if (ev != .background) return;
+        host.analytics.pumpActive();
+        if (host.firebase.enabled) host.firebase.updateKeys(appOf(ctx).ticks, sdl.SDL_GetTicks(), true);
+    }
+};

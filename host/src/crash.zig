@@ -164,7 +164,7 @@ fn singleLine(dst: []u8, src: []const u8) []const u8 {
 
 fn captureLog(_: ?*anyopaque, category: c_int, priority: sdl.SDL_LogPriority, message: [*c]const u8) callconv(.c) void {
     if (message != null) log(std.mem.span(message));
-    if (previous_log) |forward| forward(previous_log_data, category, priority, message);
+    if (previous_log) |previous| previous(previous_log_data, category, priority, message);
 }
 
 pub noinline fn callbackFailure(failure: anyerror) void {
@@ -182,6 +182,43 @@ noinline fn recordStack(kind: []const u8, message: []const u8, first: usize) voi
     var addresses: [trace_count]usize = undefined;
     const trace = std.debug.captureCurrentStackTrace(.{ .first_address = first }, &addresses);
     record(kind, message, null, if (trace.return_addresses.len != 0) trace.return_addresses else &.{first});
+    if (forward_supported) forwardReport(kind, message);
+}
+
+/// Hands a panic or callback failure to another reporter (Crashlytics through `host.firebase`) after GabKit's report is
+/// on disk. `lines` is the log ring, oldest first. Never called from a signal handler: a forward may call code that is
+/// not async-signal-safe. Set once at init, before anything can fail.
+pub const Forward = *const fn (kind: []const u8, message: []const u8, lines: []const []const u8) void;
+pub var forward: ?Forward = null;
+/// Only Firebase builds and debug builds (the hook's test) look at `forward`, so a release build without Firebase is
+/// unchanged.
+const forward_supported = @import("host_options").firebase or builtin.mode == .debug;
+
+fn forwardReport(kind: []const u8, message: []const u8) void {
+    const hook = forward orelse return;
+    var copies: [log_count]Line = undefined;
+    var views: [log_count][]const u8 = undefined;
+    var n: usize = 0;
+    if (!log_lock.swap(true, .acquire)) {
+        for (0..log_count) |i| {
+            const line = &lines[(next_line + i) % log_count];
+            if (line.len == 0) continue;
+            copies[n] = line.*;
+            n += 1;
+        }
+        log_lock.store(false, .release);
+    }
+    for (copies[0..n], views[0..n]) |*c, *v| v.* = c.bytes[0..c.len];
+    hook(kind, message, views[0..n]);
+}
+
+/// The GNU build ID of the main image in hex, as the report's `build-id:` line has it; empty before `init`.
+pub fn buildId() []const u8 {
+    const key = "build-id: ";
+    const h = header[0..header_len];
+    const at = std.mem.indexOf(u8, h, key) orelse return "";
+    const rest = h[at + key.len ..];
+    return rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len];
 }
 
 fn claim(thread: i32) bool {

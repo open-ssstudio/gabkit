@@ -27,6 +27,8 @@ pub const store = @import("src/store.zig");
 pub const ads = @import("src/ads.zig");
 pub const credentials = @import("src/credentials.zig");
 pub const identity = @import("src/identity.zig");
+pub const analytics = @import("src/analytics.zig");
+pub const firebase = @import("src/firebase.zig");
 /// The Effekseer binding exists only when the host is built with `.effekseer = true` (docs/host.md "Effects").
 pub const efk = if (@import("host_options").effekseer)
     @import("src/efk/root.zig")
@@ -188,6 +190,9 @@ test {
     _ = @import("tests/store_host.zig");
     _ = @import("tests/ads.zig");
     _ = @import("tests/identity.zig");
+    _ = analytics;
+    _ = firebase;
+    _ = @import("tests/analytics.zig");
     _ = ui_reload;
     _ = asset_reload;
     _ = shader_reload;
