@@ -229,6 +229,31 @@ pub fn build(b: *std.Build) void {
     engine_tests.dependOn(&engine_example.step);
     test_step.dependOn(&engine_example.step);
     test_step.dependOn(&engine_smoke.step);
+    // The touch controls example (docs/touch.md): a stick and a dash button on `gk_touch`, driven by two scripted fingers.
+    const touch_gabkit = b.dependency("gabkit", .{ .target = debug.host.resolved_target.?, .optimize = .debug });
+    const touch_exe = executable(b, debug, "host-touch-example", "example/touch/main.zig");
+    for ([_][]const u8{ "gk_touch", "gk_parts" }) |name| touch_exe.root_module.addImport(name, touch_gabkit.module(name));
+    const touch_smoke = b.addRunArtifact(touch_exe);
+    touch_smoke.addArg("--gk-script");
+    touch_smoke.addFileArg(b.path("example/scripts/touch.zon"));
+    touch_smoke.addArgs(&.{ "--gk-headless", "--gk-out", "artifacts/touch-smoke" });
+    touch_smoke.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/touch-prefs");
+    touch_smoke.setCwd(b.path("."));
+    touch_smoke.has_side_effects = true;
+    touch_smoke.stdio = .inherit;
+    b.step("touch-smoke", "Drive the touch example headless with two scripted fingers; a failed step exits with code 2").dependOn(&touch_smoke.step);
+    b.step("touch-example", "Build the touch controls example").dependOn(&b.addInstallArtifact(touch_exe, .{}).step);
+    const touch_game = b.createModule(.{
+        .root_source_file = b.path("example/touch/game.zig"),
+        .target = debug.host.resolved_target.?,
+        .optimize = .debug,
+        .imports = &.{.{ .name = "gk_host", .module = debug.host }},
+    });
+    for ([_][]const u8{ "gk_touch", "gk_parts" }) |name| touch_game.addImport(name, touch_gabkit.module(name));
+    const touch_example_tests = b.addRunArtifact(b.addTest(.{ .root_module = touch_game }));
+    engine_tests.dependOn(&touch_example_tests.step);
+    test_step.dependOn(&touch_example_tests.step);
+    test_step.dependOn(&touch_smoke.step);
     // Live shaders (docs/host.md "Live shaders"): the example draws through a custom material and watches
     // example/shader_live/live.frag. The shader tools come from GABKIT_GLSLANG and GABKIT_SPIRV_CROSS.
     if (agent_control orelse true) {
