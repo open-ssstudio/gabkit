@@ -293,12 +293,26 @@ pub fn package(
     }
 
     var after: ?*Build.Step = &stripped.report.step;
+    var mapping: ?Path = null;
+    var mapping_id: ?Path = null;
     if (maven.shrink) {
         build.addArg("--mapping");
-        const mapping = build.addOutputFileArg("mapping.txt");
-        const install = b.addInstallFile(mapping, b.pathJoin(&.{ options.symbols_dir, "mapping.txt" }));
+        mapping = build.addOutputFileArg("mapping.txt");
+        const install = b.addInstallFile(mapping.?, b.pathJoin(&.{ options.symbols_dir, "mapping.txt" }));
         install.step.dependOn(&stripped.report.step);
         after = &install.step;
+        // The Crashlytics mapping id this build injected, archived beside mapping.txt: the upload step sends the mapping
+        // under it, and the Firebase CLI takes the resource file (`--resource-file`) for a later upload.
+        if (maven.glue.firebase) |firebase| if (firebase.crashlytics) {
+            build.addArg("--mapping-id");
+            const dir = build.addOutputDirectoryArg("crashlytics-mapping-id");
+            mapping_id = dir.path(b, "mappingFileId.txt");
+            for ([_][]const u8{ "mappingFileId.txt", "com_google_firebase_crashlytics_mappingfileid.xml" }) |name| {
+                const id_install = b.addInstallFile(dir.path(b, name), b.pathJoin(&.{ options.symbols_dir, name }));
+                id_install.step.dependOn(after.?);
+                after = &id_install.step;
+            }
+        };
     }
     const key_step: ?*Build.Step = if (id.signing == .debug) &apk.debugKeyStep(b, dep, sdk).step else null;
     const signed_apk = apk.signApk(b, dep, sdk, id, unsigned_apk, after);
@@ -317,6 +331,12 @@ pub fn package(
         // The same project as the build, so the symbols match the APK's build IDs; online, whatever GABKIT_GRADLE_OFFLINE says.
         const upload = tool(b, dep, sdk, options, project(b, dep, sdl, sdk, options, stripped.libs, libs, true), stripped.report);
         upload.addArg("--upload-symbols");
+        if (mapping_id) |id_file| {
+            // Exactly the build's archived pair: the step never injects a new id or reruns R8.
+            upload.addArg("--upload-mapping");
+            upload.addFileArg(mapping.?);
+            upload.addFileArg(id_file);
+        }
         upload.has_side_effects = true;
         upload.step.dependOn(&build.step);
         upload_step = &upload.step;

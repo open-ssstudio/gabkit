@@ -3950,10 +3950,12 @@ host to keep (`store_credential`/`load_credential`).
 #### The demo and the consumer app
 
 `zig build store-demo` in `host/` opens the demo on the desktop with the fakes; `zig build store-demo-smoke` runs the
-two headless scripts (`host/example/scripts/store.zon`, `ads.zon`; it is part of `zig build test`). The demo shows the
-store, ads, credentials and identity flows in fourteen rows, and takes the agent commands `buy`, `restore`,
-`fake_store`, `approve`, `decline`, `refund`, `store_query_fails`, `restore_fails`, `server_mode`, `fake_ads`, `show`,
-`privacy` and `sign_in`.
+headless scripts (`host/example/scripts/store.zon`, `ads.zon`, and `scroll.zon` in a 360x400 window; it is part of
+`zig build test`). The demo shows the store, ads, credentials and identity flows in fourteen rows that fill the width
+and scroll by dragging when the screen, less its system bars, is shorter than them. It takes the agent commands `buy`,
+`restore`, `fake_store`, `approve`, `decline`, `refund`, `store_query_fails`, `restore_fails`, `server_mode`,
+`fake_ads`, `show`, `privacy`, `sign_in`, `log_event` and `on_screen` (fails unless the named row is wholly inside the
+safe area).
 
 The same game is the consumer's SDK variant (`host/tests/consumer`, `zig build apk-sdk aab-sdk`). Ids come from build
 options, so the repository never holds a real one; with no option the demo runs on the fake backends.
@@ -4023,9 +4025,11 @@ Android only (iOS is staged after the iOS host). One Firebase project per game; 
 must hold the app's `application_id`; otherwise the `google-services` plugin fails the build with "No matching client
 found for package name". Pass it as a path build option. The packaging tool copies it (mode 600) to
 `<zig-cache>/gabkit-gradle/<application_id>/app/google-services.json` just before Gradle runs and deletes it, with the
-resources the plugin generates from it (`app/build/generated/res/processReleaseGoogleServices/`), when Gradle ends,
-success or failure. No copy stays under the Zig cache, and none ever reaches the cached project the tool syncs from or
-the repo. The values the plugin derives (API key, app id, project id) are in the APK's resources, as Firebase needs them
+resources the plugin generates from it (`app/build/generated/res/processReleaseGoogleServices/`), when Gradle ends:
+on success, failure, Ctrl-C or SIGTERM (a shutdown hook stops Gradle and its children, then deletes them). A run
+killed outright (SIGKILL, systemd-oomd) cannot clean up; the next run for that application id deletes the leftovers
+before it starts. No copy stays under the Zig cache otherwise, and none ever reaches the cached project the tool syncs
+from or the repo. The values the plugin derives (API key, app id, project id) are in the APK's resources, as Firebase needs them
 at run time, and so in Gradle's merged-resource intermediates of the work directory. Turning both `analytics` and
 `crashlytics` off is refused.
 
@@ -4049,7 +4053,9 @@ configure<com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension
 directory (`.symbols_dir`), so the uploaded symbols carry the APK's build IDs. With R8 the plugin injects a mapping id
 into the app (`com_google_firebase_crashlytics_mappingfileid`; with the mapping upload off it injects zeros, and
 Crashlytics can never match a mapping), and hooks the mapping upload to `assemble`: the tool runs a normal build with
-`-x :app:uploadCrashlyticsMappingFileRelease`, so it stays offline, and the upload step runs that task.
+`-x :app:uploadCrashlyticsMappingFileRelease`, so it stays offline. The inject task makes a new random id on every
+Gradle run, so the build archives the id it injected beside `<symbols_dir>/mapping.txt`: `mappingFileId.txt` and
+`com_google_firebase_crashlytics_mappingfileid.xml` (the resource file the Firebase CLI takes).
 
 A build with neither `.firebase` nor `.ads` is unchanged: its APK entries are byte for byte the same as before GKIT-65
 except the build ID note of `libmain.so`. An ads build without `.firebase` also packages `GkAdsRevenue` (a no-op stub)
@@ -4057,11 +4063,14 @@ and registers MAX's revenue listener, whose `revenue` events reach `ads.Event` (
 
 **Symbol upload.** `addAndroidApp` returns `upload_symbols` (with Crashlytics; it needs the network and the API key in
 `google-services.json`). It runs `:app:uploadCrashlyticsSymbolFileRelease` and, with `.shrink`,
-`:app:uploadCrashlyticsMappingFileRelease` in the same generated project; wire it to a step (the consumer's is
-`sdk-firebase-symbols`) and run it once per uploaded build, right after building it with the same options, so the
-mapping it sends carries the id in the APK. For a build made earlier, the Firebase CLI uploads the archived symbols
-(`firebase crashlytics:symbols:upload --app=<app id> <symbols_dir>`) and the mapping
-(`firebase crashlytics:mappingfile:upload --app=<app id> --resource-file=<the APK's mapping id resource> <symbols_dir>/mapping.txt`).
+`:app:uploadCrashlyticsMappingFileRelease` in the same generated project. For the mapping it uploads exactly the build's
+archived pair: it puts the archived `mapping.txt` and `mappingFileId.txt` back in the work directory and runs with
+`-x :app:injectCrashlyticsMappingFileIdRelease -x :app:minifyReleaseWithR8`, so no new id is made and R8 does not
+rerun; the mapping goes up under the id the APK carries. Wire it to a step (the consumer's is `sdk-firebase-symbols`)
+and run it with the same options and sources as the build it uploads, while that build is still in the Zig cache:
+otherwise the step builds again, under a new id. For a build made earlier (or a cleared cache), the Firebase CLI
+uploads the archived files: `firebase crashlytics:symbols:upload --app=<app id> <symbols_dir>` and
+`firebase crashlytics:mappingfile:upload --app=<app id> --resource-file=<symbols_dir>/com_google_firebase_crashlytics_mappingfileid.xml <symbols_dir>/mapping.txt`.
 
 **Collection defaults** (manifest meta-data, so nothing is sent before the game decides):
 
@@ -4092,8 +4101,8 @@ What the game does:
 | `grantConsent(answer)` | `analytics_storage` and Analytics collection both to `answer`; flushes the active `Analytics` first |
 | `setConsent(.{ .analytics_storage, .ad_storage, .ad_user_data, .ad_personalization })` | Consent mode; a null field is unchanged. Flushes the active `Analytics` first |
 | `setCollectionEnabled(?analytics, ?crashlytics)` | Collection on or off, persisted by Firebase; null is unchanged. `gk_channel` is set again each time Analytics turns on |
-| `setKey(comptime key, value)`, `setScene(name)` | A Crashlytics custom key; `gk_scene` |
-| `setUserId(id)` | The Crashlytics user id (the analytics one is `Analytics.setUserId`) |
+| `setKey(comptime key, value)`, `setScene(name)` | A Crashlytics custom key; `gk_scene`. Through the Java SDK until the native API is ready, so none is lost |
+| `setUserId(id)` | The Crashlytics user id (the analytics one is `Analytics.setUserId`); through the Java SDK until the native API is ready |
 | `recordError(comptime name, message)` | A non-fatal `GkError: name: message`; the log ring goes first as Crashlytics logs. At most one per name a minute (Crashlytics keeps 8 per session) |
 | `updateKeys(ticks, now_ms, force)` | `gk_tick`, at most every 5 s; `engine.analytics` calls it |
 | `testCrash(.java / .native / .panic / .anr)` | Crashes on purpose for the device check; a compile error on the `release` channel |
@@ -4105,22 +4114,29 @@ Keys set with no game code: `gk_build_id` (the build ID of `libmain.so`), `gk_ve
 native API (`external_api_*` in `libcrashlytics.so`, looked up with `dlopen`, only when Crashlytics is on). That API
 attaches the calling thread and calls the Java SDK, so each key or log line costs about one JNI round trip; GabKit sets
 keys at most every 5 s. `external_api_initialize` returns no context until the library's `JNI_OnLoad` has run, so the
-host retries it from `updateKeys` (every 5 s, at most 24 tries) and applies the start keys and the pending `gk_scene`
-once it succeeds. Analytics records cost one JNI call a frame (`GkFirebase.send(byte[])`); the Java side copies the
+host retries it from `updateKeys` (every 5 s, at most 24 tries) and sets the start keys once it succeeds; until then the
+game's keys and user id go through the Java SDK (`GkFirebase.setKey`, `setUserId`). Readiness is published atomically,
+so the crash forward on another thread sees the context and function pointers it needs. Analytics records cost one JNI call a frame (`GkFirebase.send(byte[])`); the Java side copies the
 batch and parses it on one worker thread, never the game or UI thread. Text over a limit is cut on a UTF-8 boundary.
 
 **Crashes.** `host.crash` keeps writing its own report in every build, and both handlers see each native crash; their
 order is not fixed. A panic is forwarded through `host.crash.forward`: the message as `gk_panic`, the log ring as
 Crashlytics logs, then a fixed 200 ms wait (`firebase.forward_wait_ms`) for Crashlytics to write them before the abort.
 A failure of a platform callback (`kind == .callback`, which exits rather than crashing) is recorded as a non-fatal
-`callback` error with the log ring, then waits the same 200 ms. The forward never runs in a signal handler. Crashlytics
+`callback` error with the log ring, then waits the same 200 ms. A panic before the native API is ready hands nothing
+over and does not wait. The forward never runs in a signal handler. Crashlytics
 adds Java crashes and ANRs (Android 11 and newer, sent on the next launch).
 
 **Checks.** `zig build test-android-gradle` in `host/` builds the consumer's SDK variant with the fake
 `sdk/google-services.json` and checks the plugins and the Crashlytics block; that nothing under the consumer's Zig cache
-holds a copy of the JSON or the plugin's generated resources after the build (and after a failed one); that the APK
-carries a non-zero mapping id and the build ran no upload task; that `app/symbols/<abi>/libmain.so` has the APK's
-build ID; the manifest defaults; and that a JSON without the app id fails with the plugin's message. `zig build test`
+holds a copy of the JSON or the plugin's generated resources after the build, after a failed one, and after a SIGTERM
+while Gradle runs (with no Gradle process left in the work directory); that the APK carries a non-zero mapping id equal
+to the archived one and the build ran no upload task; that the upload step's Gradle plan (`--dry-run`) has both uploads
+and neither the inject task nor R8; that a Firebase build without ads (`apk-firebase-noads`) asks for none of the ad id
+permissions; that `app/symbols/<abi>/libmain.so` has the APK's build ID; the manifest defaults; and that a JSON
+without the app id fails with the plugin's message. The packaging tool's `GABKIT_GRADLE_DRY_RUN` (read at run time,
+checks only) makes the upload step's Gradle plan offline and run nothing; a build ignores it, so a stale build that
+runs under it still makes its outputs. `zig build test`
 runs `GkFirebase`'s record handling on the JVM with stubs (`tests/firebase-java`) and the manifest merge of a fragment's
 `tools:` attributes.
 
@@ -4139,8 +4155,10 @@ Needs a Firebase project and a device; nothing here is checked by the repository
 
    The APK is `zig-out/dev.gabkit.consumer.sdk.apk` (the file name keeps the default id), the symbols are in
    `zig-out/sdk-symbols/`. The demo runs on the dev channel and shows the Firebase rows: log an event, grant consent,
-   and the four test crashes (Java, native, panic, ANR).
-3. Upload the symbols (`zig build sdk-firebase-symbols` with the same options, or the Firebase CLI as above).
+   and the four test crashes (Java, native, panic, ANR). The rows fill the width and scroll by dragging when the
+   screen (less its system bars) is shorter than them.
+3. Upload the symbols: `zig build sdk-firebase-symbols` with the same options right after the build, or the Firebase
+   CLI on the archived `sdk-symbols/` as above once the cache is gone.
 4. Install, grant consent, log an event, then crash with each row and relaunch. For the ANR row, tap the screen a few
    times during the 10 s freeze: Android reports an ANR only for input left unanswered. Check DebugView (with
    `adb shell setprop debug.firebase.analytics.app <package>`), the Crashlytics dashboard (symbolized native frames,

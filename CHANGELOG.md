@@ -4,7 +4,7 @@
 
 ### Firebase Analytics and Crashlytics on Android (GKIT-65)
 - **Breaking:** `ads.Event` has a new `revenue` variant (`ads.Revenue`), so an exhaustive `switch` over it stops
-  compiling; add a `.revenue` prong (docs/migrations/0.2.0.md section 1).
+  compiling; add a `.revenue` prong (docs/migrations/0.1.0.md section 15).
 - `gk_analytics` (new pure module): `Catalog(.{ .event = struct { ... } })` checks Firebase's name, param, reserved-name
   and count limits and a short personal-data deny list at compile time; a fixed record queue (8 KiB) and the batch
   format; `checkName` and `logDynamic` for run-time names. GabKit's own events (`ad_impression`, `gk_purchase_*`) and
@@ -16,7 +16,7 @@
   funnel events with no revenue. `engine.analytics` pumps in `frame` and on `background`. No allocation per frame.
 - `host.firebase`: `grantConsent(answer)` (analytics storage and Analytics collection together, so a refusal sends
   nothing), `setConsent`, `setCollectionEnabled(?bool, ?bool)` (null unchanged; `gk_channel` set again each time
-  Analytics turns on), `setKey`, `setScene`, `setUserId`, `recordError` (with the log ring; one per name a minute),
+  Analytics turns on), `setKey`, `setScene`, `setUserId` (through the Java SDK until the native API is ready), `recordError` (with the log ring; one per name a minute),
   `updateKeys`, `testCrash` (not on the release channel), `channel`, `offer_crash_share` (`?bool`, null without the
   glue). The automatic Crashlytics keys `gk_build_id`, `gk_version`, `gk_app_version`, `gk_abi`, `gk_tick`,
   `gk_panic` go through Crashlytics' native API (`external_api_*`, about one JNI round trip each; its init is retried
@@ -29,9 +29,12 @@
   `forward_ad_revenue`): firebase-analytics 24.0.0 and firebase-crashlytics-ndk 21.1.0 (BoM 35.2.0), the
   google-services 4.6.0 and Crashlytics 3.0.8 Gradle plugins, consent-first manifest defaults, unstripped libraries in
   the generated `app/symbols/<abi>`, and `addAndroidApp(...).upload_symbols` (native symbols, and with R8 the mapping:
-  `mappingFileUploadEnabled` is on so the app carries a real mapping id, and a normal build skips the upload task).
+  `mappingFileUploadEnabled` is on so the app carries a real mapping id, a normal build skips the upload task and
+  archives the injected id as `<symbols_dir>/mappingFileId.txt` and `com_google_firebase_crashlytics_mappingfileid.xml`,
+  and the upload step sends the archived mapping under that id without rerunning the inject task or R8).
   `google-services.json` is copied into the generated Gradle project for the Gradle run only and deleted afterwards,
-  with the plugin's generated resources. Without the ads glue the manifest removes the `AD_ID`,
+  with the plugin's generated resources, also on Ctrl-C or SIGTERM (Gradle's process tree is stopped first); a copy a
+  killed run left is deleted when the next run starts. Without the ads glue the manifest removes the `AD_ID`,
   `ACCESS_ADSERVICES_AD_ID` and `ACCESS_ADSERVICES_ATTRIBUTION` permissions (the manifest merge keeps a fragment's
   `tools:` namespace). With Firebase, the lock state ignores `kotlin-stdlib-common` (an empty module since Kotlin 2 that
   `--write-locks` does not record); it stays checksum-verified. A build with neither `.firebase` nor `.ads` packages the
@@ -40,9 +43,12 @@
   Firebase glue Firebase's `ad_impression` in USD (`forward_ad_revenue`; unknown, NaN or infinite revenue skipped).
   Every ads build now packages `GkAdsRevenue` (a no-op without Firebase) and registers the revenue listener.
 - Consumer: `-Dfirebase-config=PATH` and `-Dsdk-app-id=ID` for the SDK variant, a fake `sdk/google-services.json`, the
-  `sdk-firebase-symbols` step and Firebase rows in the store demo (dev channel). `test-android-gradle` builds it and
-  checks the plugins, that no config copy is left under the Zig cache (after a failed build too), a non-zero mapping
-  id with no upload task, the symbols' build IDs, the manifest defaults and the plugin's wrong-JSON error. `zig build
+  `sdk-firebase-symbols` step and Firebase rows in the store demo (dev channel). The store demo's rows fill the width
+  and scroll by dragging below the safe-area top (agent command `on_screen`; `store-demo-smoke` runs `scroll.zon` in a
+  360x400 window). `test-android-gradle` builds it and
+  checks the plugins, that no config copy is left under the Zig cache (after a failed build and a SIGTERM too), a
+  non-zero mapping id equal to the archived one with no upload task, the upload plan (no inject, no R8), a Firebase
+  build without ads (`apk-firebase-noads`) with no ad id permission, the symbols' build IDs, the manifest defaults and the plugin's wrong-JSON error. `zig build
   test` runs `GkFirebase`'s record handling on the JVM with stubs.
 - Docs: `docs/analytics.md` (new), `docs/host.md` "Firebase (Analytics and Crashlytics)", crash report and share sheet
   notes (offer the crash share sheet in dev and beta builds only), `docs/ads.md` "Revenue", skill `services.md`.

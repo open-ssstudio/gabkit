@@ -76,5 +76,6 @@ sign-in, analytics or crash reporting.
 - Never send a `purchase` event (Firebase collects Play purchases; it would count twice): use
   `host.analytics.store.funnel(&an, event)`. MAX revenue goes to `ad_impression` by itself (`forward_ad_revenue`).
 - `host.firebase.recordError(name, msg)` for counted non-fatals (one per name a minute), `setScene` for the `gk_scene`
-  key. Offer the crash report share sheet only when `host.firebase.offer_crash_share orelse false` (dev and beta).
+  key. `host.firebase.offer_crash_share` says whether to offer the crash report share sheet: true on dev and beta,
+  false on release, null without the glue (the game decides; the owner rule is dev and beta builds only).
 - Upload native symbols per release build (`addAndroidApp(...).upload_symbols`, network); archive `<symbols_dir>` too.

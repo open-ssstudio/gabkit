@@ -13,4 +13,10 @@ final class GkFirebaseCrashlytics {
     }
 
     static void collection(boolean on) { GkLogStub.calls.append("crash collection ").append(on).append(';'); }
+
+    static void setKey(String key, String value) {
+        GkLogStub.calls.append("crash key ").append(key).append('=').append(value).append(';');
+    }
+
+    static void setUserId(String id) { GkLogStub.calls.append("crash user ").append(id).append(';'); }
 }

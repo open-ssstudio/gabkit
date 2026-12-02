@@ -2,7 +2,8 @@ package dev.gabkit.glue;
 
 import com.google.firebase.crashlytics.FirebaseCrashlytics;
 
-/** Crashlytics from Java: non-fatals and the collection switch. Keys and logs go through the native API. */
+/** Crashlytics from Java: non-fatals, the collection switch, and keys and the user id until the native API is ready
+ *  (afterwards they go through it). */
 final class GkFirebaseCrashlytics {
     private GkFirebaseCrashlytics() {}
 
@@ -22,5 +23,13 @@ final class GkFirebaseCrashlytics {
 
     static void collection(boolean on) {
         FirebaseCrashlytics.getInstance().setCrashlyticsCollectionEnabled(on);
+    }
+
+    static void setKey(String key, String value) {
+        FirebaseCrashlytics.getInstance().setCustomKey(key, value);
+    }
+
+    static void setUserId(String id) {
+        FirebaseCrashlytics.getInstance().setUserId(id);
     }
 }

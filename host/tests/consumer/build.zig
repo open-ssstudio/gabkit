@@ -192,6 +192,26 @@ pub fn build(b: *std.Build) void {
     if (sdk_app.update_locks) |step| b.step("sdk-locks", "Rewrite the SDK variant's lock files in sdk/lock").dependOn(step);
     if (sdk_app.upload_symbols) |step| b.step("sdk-firebase-symbols", "Upload the SDK variant's native symbols to Crashlytics (network)").dependOn(step);
 
+    // Firebase without ads (scripts/android-gradle-check.py firebase): the ad id permissions that Firebase Analytics
+    // declares must be removed from the merged manifest. The fake placeholder config, no lock files.
+    const noads_app = host.addAndroidApp(b, dep, .{
+        .optimize = optimize,
+        .create_game = firebaseGame,
+        .assets = b.path("assets"),
+        .symbols_dir = "fbnoads-symbols",
+        .identity = .{
+            .application_id = "dev.gabkit.consumer.fbnoads",
+            .label = "GabKit Consumer Firebase",
+            .version_code = 1,
+            .version_name = "1.0",
+            .icons = icons,
+        },
+        .maven = .{ .glue = .{ .firebase = .{ .google_services = b.path("sdk/google-services.json"), .channel = .dev } } },
+    });
+    b.step("apk-firebase-noads", "Build the consumer APK with the Firebase glue and no ads (Gradle)").dependOn(
+        &b.addInstallFile(noads_app.apk, "dev.gabkit.consumer.fbnoads.apk").step,
+    );
+
     // Release signing check (scripts/android-gradle-check.py signing): a keystore path relative to this build root.
     if (b.option([]const u8, "release-keystore", "Keystore (relative to this build root) for apk-sdk-release")) |keystore| {
         const key_password_file = b.option([]const u8, "release-key-password-file", "Key password file for apk-sdk-release") orelse
@@ -315,6 +335,30 @@ fn apkGame(
             .{ .name = "example", .module = example },
             .{ .name = "host_from_dependency", .module = abi_dep.module("gk_host") },
         },
+    });
+}
+
+/// `apkGame` without its second host instance: with the Firebase glue the app's `gk_host` has other options than the
+/// dependency's default one, and both would claim the same root file.
+fn firebaseGame(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    modules: host.AndroidApkModules,
+) *std.Build.Module {
+    const example = mobileGame(b, dep, target, optimize);
+    example.addImport("gk_host", modules.gk_host);
+    example.omit_frame_pointer = false;
+    return b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("firebase_game.zig",
+            \\const example = @import("example");
+            \\pub const panic = example.panic;
+            \\comptime { _ = example; }
+        ),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "example", .module = example }},
     });
 }
 

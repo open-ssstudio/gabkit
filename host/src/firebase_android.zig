@@ -95,25 +95,31 @@ fn pair(buf: []u8, key: []const u8, value: []const u8) struct { [*:0]const u8, [
     return .{ k, v };
 }
 
-/// The keys `start` sets and the last `gk_scene`, kept until the native API is ready.
+/// `Config.app_version`, kept for the start keys, which are set once the native API is ready.
 var app_version_key: []const u8 = "";
-var scene_buf: [128]u8 = undefined;
-var scene_len: ?usize = null;
 
+/// A game key: through the native API once it is ready, before that through the Java SDK (`GkFirebase.setKey`), so
+/// a key set early (`gk_scene` on the first screen) is not lost.
 pub fn setKey(key: []const u8, value: []const u8) void {
-    if (!Native.init.ready()) {
-        if (std.mem.eql(u8, key, "gk_scene")) {
-            scene_len = gk.limits.jniText(&scene_buf, value).len;
-        }
-        return;
-    }
+    if (!Native.init.ready()) return javaPair(methods.firebase.set_key, key, value);
     const kv = pair(&game_buf, key, value);
     Native.set_fn(Native.ctx, kv[0], kv[1]);
 }
 
 pub fn setUserId(id: []const u8) void {
-    if (!Native.init.ready()) return;
+    if (!Native.init.ready()) return javaPair(methods.firebase.set_user_id, id, "");
     Native.user_fn(Native.ctx, z(&game_buf, id));
+}
+
+/// `first U+001F second` (each cut on a UTF-8 boundary) to a `GkFirebase` method taking one record.
+fn javaPair(comptime method: methods.Method, first: []const u8, second: []const u8) void {
+    var buf: [1200]u8 = undefined;
+    const n = utf8Prefix(first, 128).len;
+    @memcpy(buf[0..n], first[0..n]);
+    buf[n] = 0x1f;
+    const m = utf8Prefix(second, 1024).len;
+    @memcpy(buf[n + 1 ..][0..m], second[0..m]);
+    jni.callVoid(method, .{jni.Bytes{ .data = buf[0 .. n + 1 + m] }}) catch |e| logOnce(e);
 }
 
 pub fn start(app_version: []const u8) void {
@@ -133,7 +139,6 @@ fn applyPending() void {
         .x86_64 => "x86_64",
         else => @tagName(builtin.cpu.arch),
     });
-    if (scene_len) |n| setKey("gk_scene", scene_buf[0..n]);
 }
 
 var keys_at: ?u64 = null;
@@ -159,13 +164,7 @@ fn utf8Prefix(s: []const u8, max: usize) []const u8 {
 
 /// `name U+001F message` to `GkFirebase.recordError`, which records the non-fatal on its worker.
 fn javaRecordError(name: []const u8, message: []const u8) void {
-    var buf: [1200]u8 = undefined;
-    const n = utf8Prefix(name, 100).len;
-    @memcpy(buf[0..n], name[0..n]);
-    buf[n] = 0x1f;
-    const m = utf8Prefix(message, buf.len - n - 1).len;
-    @memcpy(buf[n + 1 ..][0..m], message[0..m]);
-    jni.callVoid(methods.firebase.record_error, .{jni.Bytes{ .data = buf[0 .. n + 1 + m] }}) catch |e| logOnce(e);
+    javaPair(methods.firebase.record_error, name, message);
 }
 
 /// `firebase.recordErrorWith`'s calls on the game thread.

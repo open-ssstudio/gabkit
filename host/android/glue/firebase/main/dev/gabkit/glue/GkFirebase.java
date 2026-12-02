@@ -50,11 +50,26 @@ public final class GkFirebase {
 
     /** A non-fatal error: {@code name U+001F message}. Rate-limited on the native side. */
     public static void recordError(byte[] record) {
+        String[] f = pair(record);
+        WORKER.execute(() -> GkFirebaseCrashlytics.recordError(f[0], f[1]));
+    }
+
+    /** A custom key, {@code key U+001F value}, set before Crashlytics' native API is ready. */
+    public static void setKey(byte[] record) {
+        String[] f = pair(record);
+        WORKER.execute(() -> GkFirebaseCrashlytics.setKey(f[0], f[1]));
+    }
+
+    /** The user id, {@code id U+001F}, set before Crashlytics' native API is ready. */
+    public static void setUserId(byte[] record) {
+        String[] f = pair(record);
+        WORKER.execute(() -> GkFirebaseCrashlytics.setUserId(f[0]));
+    }
+
+    private static String[] pair(byte[] record) {
         String text = new String(record, StandardCharsets.UTF_8);
         int at = text.indexOf(FIELD);
-        String name = at < 0 ? text : text.substring(0, at);
-        String message = at < 0 ? "" : text.substring(at + 1);
-        WORKER.execute(() -> GkFirebaseCrashlytics.recordError(name, message));
+        return new String[] {at < 0 ? text : text.substring(0, at), at < 0 ? "" : text.substring(at + 1)};
     }
 
     /** host.firebase.testCrash: 0 a Java exception on the UI thread, 3 an ANR (the UI thread blocked for 10 s). */

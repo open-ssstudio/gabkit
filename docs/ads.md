@@ -163,8 +163,8 @@ UI only: grant on the S2S callback).
 Each paid impression arrives as `Event.revenue` (`format`, `revenue` in USD as `f64`, `network`, `ad_unit`, `placement`,
 `precision`), from MAX's `MaxAdRevenueListener` on both ad objects, after the ad shows. MAX reports -1 when the revenue
 is unknown; a record whose revenue is NaN or infinite is dropped. With the Firebase glue the Java side also logs
-Firebase's `ad_impression` (analytics.md "Ad revenue"), skipping unknown, NaN and infinite revenue. New after 0.1.0, and
-breaking for an exhaustive `switch` over `Event` (migrations/0.2.0.md).
+Firebase's `ad_impression` (analytics.md "Ad revenue"), skipping unknown, NaN and infinite revenue. Breaking for an exhaustive
+`switch` over `Event` (migrations/0.1.0.md section 15).
 The fake reports one when `Fake.paid_revenue` is set.
 
 ## Audio

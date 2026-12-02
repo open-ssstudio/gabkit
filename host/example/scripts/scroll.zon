@@ -1,0 +1,23 @@
+// Drives host/example/store_demo.zig in a window shorter than its canvas (--gk-window 360x400): the rows scroll by
+// dragging, so the last row comes on screen and takes a tap, and dragging back brings the first row back.
+// Run: cd host && zig build store-demo-smoke
+.{
+    .seed = 1,
+    .steps = .{
+        .{ .wait_frames = 3 },
+        .{ .call = .{ .name = "on_screen", .args = "Gems" } },
+        .{ .log = "drag up: the last row comes on screen" },
+        .{ .drag = .{ .from = .{ .x = 180, .y = 380 }, .to = .{ .x = 180, .y = 20 } } },
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "on_screen", .args = "SignIn" } },
+        .{ .shot = "scrolled.png" },
+        .{ .tap = .{ .path = "SignIn" } },
+        .{ .wait_frames = 6 },
+        .{ .expect = .{ .text = .{ .path = "Identity", .equals = "pg: code 21 bytes" } } },
+        .{ .log = "drag down: the first row comes back" },
+        .{ .drag = .{ .from = .{ .x = 180, .y = 20 }, .to = .{ .x = 180, .y = 380 } } },
+        .{ .wait_frames = 2 },
+        .{ .call = .{ .name = "on_screen", .args = "Gems" } },
+        .quit,
+    },
+}

@@ -78,7 +78,8 @@ fn control(record: []const u8) void {
     android.send(record);
 }
 
-/// A Crashlytics custom key (64 keys of up to 1 KB; GabKit uses 7, all named `gk_*`).
+/// A Crashlytics custom key (64 keys of up to 1 KB; GabKit uses 7, all named `gk_*`). Through the native API once it is
+/// ready, through the Java SDK before, so no key is lost.
 pub fn setKey(comptime key: []const u8, value: []const u8) void {
     comptime std.debug.assert(key.len != 0 and key.len < 128);
     if (!crashlytics_enabled) return;
@@ -90,7 +91,8 @@ pub fn setScene(name: []const u8) void {
     setKey("gk_scene", name);
 }
 
-/// The Crashlytics user id: the opaque account id, never an email or a name.
+/// The Crashlytics user id: the opaque account id, never an email or a name. Before the native API is ready it goes
+/// through the Java SDK, like `setKey`.
 pub fn setUserId(id: []const u8) void {
     if (!crashlytics_enabled) return;
     android.setUserId(id);
@@ -145,12 +147,14 @@ pub const forward_wait_ms = 200;
 /// `GkError: callback: message`. Then a fixed wait for Crashlytics to write them.
 pub fn forwardWith(api: anytype, kind: []const u8, message: []const u8, lines: []const []const u8) void {
     const callback = std.mem.eql(u8, kind, "callback");
-    if (api.ready()) {
+    const ready = api.ready();
+    if (ready) {
         if (!callback) api.setKey("gk_panic", message);
         for (lines) |line| api.log(line);
     }
     if (callback) api.recordError("callback", message);
-    api.wait(forward_wait_ms);
+    // Nothing handed to Crashlytics: nothing to wait for.
+    if (ready or callback) api.wait(forward_wait_ms);
 }
 
 /// A non-fatal with the log ring: the lines go to Crashlytics' log first, so the non-fatal carries them.
@@ -160,15 +164,18 @@ pub fn recordErrorWith(api: anytype, name: []const u8, message: []const u8, line
 }
 
 /// Crashlytics' native context is null until the library's JNI_OnLoad has run, which can be after GabKit's start. The
-/// lookup is retried from `updateKeys` (every 5 s) until it works or `max_tries` attempts have failed.
+/// lookup is retried from `updateKeys` (every 5 s) until it works or `max_tries` attempts have failed. `poll` runs on
+/// the game thread; `ready` may be read from the crash forward's thread, so readiness is published with release order
+/// after `lib` has stored the context and the function pointers.
 pub const NativeInit = struct {
     pub const max_tries = 24;
 
     state: enum { untried, missing, waiting, ready, gave_up } = .untried,
     tries: u8 = 0,
+    published: std.atomic.Value(bool) = .init(false),
 
     pub fn ready(self: *const NativeInit) bool {
-        return self.state == .ready;
+        return self.published.load(.acquire);
     }
 
     /// One attempt. `lib` has `open() bool` (finds the library and its symbols, called once) and `initialize() bool`
@@ -188,6 +195,7 @@ pub const NativeInit = struct {
         self.tries += 1;
         if (lib.initialize()) {
             self.state = .ready;
+            self.published.store(true, .release);
             return true;
         }
         if (self.tries >= max_tries) self.state = .gave_up;
@@ -253,6 +261,10 @@ test "a panic forward sets gk_panic and the logs; a callback failure also record
     var c: ApiRecorder = .{ .is_ready = false };
     forwardWith(&c, "callback", "x", &.{"one"});
     try testing.expectEqualStrings("error callback: x;wait;", c.text());
+    // A panic before the native API is ready hands nothing over, so there is no wait.
+    var d: ApiRecorder = .{ .is_ready = false };
+    forwardWith(&d, "panic", "boom", &.{"one"});
+    try testing.expectEqualStrings("", d.text());
 }
 
 test "recordError sends the log ring before the non-fatal" {

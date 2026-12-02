@@ -129,7 +129,8 @@ pub fn AnalyticsSized(comptime C: type, comptime queue_bytes: usize) type {
             const known = for (self.properties[0..self.property_count]) |p| {
                 if (std.mem.eql(u8, p, name)) break true;
             } else false;
-            if (!known) {
+            // Clearing a name this run has not set sends the clear without taking one of the 24 slots.
+            if (!known and value != null) {
                 if (self.property_count == self.properties.len) {
                     self.queue.stats.refused += 1;
                     std.log.scoped(.gk_analytics).warn("user property `{s}` refused: over Firebase's 25 names ({d} for the game)", .{ name, self.properties.len });
@@ -424,7 +425,12 @@ test "GabKit's own event names are refused to the game, and the 25th user proper
     try testing.expectEqual(24, an.property_count);
     an.setUserProperty("prop_3", null);
     try testing.expectEqual(3, an.stats().refused);
+    // A clear of a name never set goes out and takes no slot, even when they are full.
+    an.setUserProperty("prop_99", null);
+    try testing.expectEqual(3, an.stats().refused);
+    try testing.expectEqual(24, an.property_count);
     an.pump(0);
     try testing.expect(std.mem.indexOf(u8, rec.bytes(), "prop_24") == null);
+    try testing.expect(std.mem.indexOf(u8, rec.bytes(), "p\x1fprop_99\x1f") != null);
     try testing.expect(std.mem.indexOf(u8, rec.bytes(), "p\x1fprop_3\x1f\x1e") != null or std.mem.endsWith(u8, rec.bytes(), "p\x1fprop_3\x1f"));
 }

@@ -18,6 +18,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import time
 import struct
 import zipfile
 import subprocess
@@ -87,6 +89,15 @@ def check_merge():
         removed = [e for e in root.iter("uses-permission")
                    if e.get("{http://schemas.android.com/tools}node") == "remove"]
         assert len(removed) == 1, (tmp / "tools.xml").read_text()
+        # The same prefix bound to two namespaces fails instead of silently taking the first.
+        clash_ns = tmp / "y.xml"
+        clash_ns.write_text('<?xml version="1.0" encoding="utf-8"?>\n'
+                            '<manifest xmlns:android="http://schemas.android.com/apk/res/android" '
+                            'xmlns:tools="http://example.com/not-tools">\n'
+                            '    <uses-permission android:name="android.permission.CAMERA" tools:node="remove" />\n'
+                            '</manifest>\n')
+        result = merge([tools, clash_ns], tmp / "clash-ns.xml")
+        assert result.returncode != 0 and "bind the prefix tools" in result.stderr, (result.returncode, result.stderr)
     print("manifest merge: ok")
 
 
@@ -166,6 +177,11 @@ def check_firebase():
     assert mapping_id.strip("0-"), "the Crashlytics mapping id is all zeros"
 
     apk = CONSUMER / "zig-out" / (app_id + ".apk")
+    # The id is archived beside mapping.txt, as text and as the resource file the Firebase CLI takes.
+    symbols = CONSUMER / "zig-out" / "sdk-symbols"
+    archived = (symbols / "mappingFileId.txt").read_text().strip()
+    assert archived == mapping_id, "archived mapping id %s, build %s" % (archived, mapping_id)
+    assert ">%s<" % archived in (symbols / "com_google_firebase_crashlytics_mappingfileid.xml").read_text()
     with zipfile.ZipFile(apk) as z:
         table = z.read("resources.arsc")
         assert mapping_id.encode() in table or mapping_id.encode("utf-16-le") in table, "the APK lacks mapping id " + mapping_id
@@ -186,6 +202,55 @@ def check_firebase():
     # The SDK variant has ads, so the ad id permission stays.
     assert "com.google.android.gms.permission.AD_ID" in manifest, "the ads build lost AD_ID"
 
+    # The upload step's plan (Gradle --dry-run, offline): both uploads, and neither the inject task (a new random id)
+    # nor R8 runs, so the archived pair is what goes up.
+    env = dict(os.environ, GABKIT_GRADLE_DRY_RUN="1")
+    subprocess.run(["zig", "build", "sdk-firebase-symbols"], cwd=CONSUMER, env=env, check=True)
+    plan = (project / "build" / "gabkit-gradle.log").read_text()
+    for task in (":app:uploadCrashlyticsSymbolFileRelease", ":app:uploadCrashlyticsMappingFileRelease"):
+        assert task in plan, "the upload plan lacks " + task
+    for task in ("injectCrashlyticsMappingFileIdRelease", "minifyReleaseWithR8"):
+        assert task not in plan, "the upload plan runs " + task
+    assert (work / "build" / "crashlytics" / "release" / "mappingFileId.txt").read_text().strip() == archived
+    assert not config_copies(cache, placeholder.read_bytes()), "the upload step left google-services.json in the cache"
+
+    # Firebase without ads: the ad id permissions Firebase Analytics declares are gone from the merged manifest.
+    subprocess.run(["zig", "build", "apk-firebase-noads"], cwd=CONSUMER, check=True)
+    noads = subprocess.run([str(analyzer), "manifest", "print", str(CONSUMER / "zig-out" / "dev.gabkit.consumer.fbnoads.apk")],
+                           capture_output=True, text=True, check=True).stdout
+    assert "firebase_analytics_collection_enabled" in noads, "the no-ads build lacks the Firebase meta-data"
+    for permission in ("com.google.android.gms.permission.AD_ID", "android.permission.ACCESS_ADSERVICES_AD_ID",
+                       "android.permission.ACCESS_ADSERVICES_ATTRIBUTION"):
+        assert permission not in noads, "the no-ads build still asks for " + permission
+    assert not config_copies(cache, placeholder.read_bytes()), "the no-ads build left google-services.json in the cache"
+
+    # SIGTERM while Gradle runs: the tool's shutdown hook stops Gradle and deletes the config copy.
+    with tempfile.TemporaryDirectory(dir=CONSUMER / "zig-out") as scratch:
+        config = json.loads(placeholder.read_text())
+        config["configuration_version"] = "sigterm-check"
+        term = Path(scratch) / "google-services-term.json"
+        term.write_text(json.dumps(config))
+        build = subprocess.Popen(["zig", "build", "apk-sdk", "-Dfirebase-config=" + str(term)], cwd=CONSUMER,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        copy = work / "google-services.json"
+        tool = None
+        for _ in range(6000):  # up to 10 minutes: the native libraries may rebuild first
+            if build.poll() is not None:
+                break
+            if copy.exists():
+                tool = tool_pid(app_id)
+                if tool:
+                    break
+            time.sleep(0.1)
+        assert tool, "the tool never copied the config (build exit %r)" % build.poll()
+        os.kill(tool, signal.SIGTERM)
+        build.wait(timeout=120)
+        assert build.returncode != 0, "the stopped build succeeded"
+        assert not copy.exists(), "SIGTERM left google-services.json in the work directory"
+        assert not config_copies(cache, term.read_bytes()), "SIGTERM left a config copy in the cache"
+        left = [pid for pid in os.listdir("/proc") if pid.isdigit() and cwd_in(pid, project)]
+        assert not left, "Gradle processes left in the work directory: %r" % left
+
     # A JSON whose clients do not include the application id fails the build with the plugin's own message, and the
     # failed build leaves no copy behind either.
     with tempfile.TemporaryDirectory(dir=CONSUMER / "zig-out") as scratch:
@@ -200,8 +265,29 @@ def check_firebase():
             (result.returncode, (result.stdout + result.stderr)[-2000:])
         copies = config_copies(cache, bad.read_bytes())
         assert not copies, "a failed build left google-services.json in the Zig cache: %r" % copies[:5]
-    print("firebase: ok (plugins, no config left in the cache, mapping id, no upload task, symbols build IDs, "
-          "consent-first meta-data, wrong JSON refused)")
+    print("firebase: ok (plugins, no config left in the cache, archived mapping id, upload plan, no ad id without ads, "
+          "SIGTERM cleanup, symbols build IDs, consent-first meta-data, wrong JSON refused)")
+
+
+def tool_pid(app_id):
+    """The packaging tool's JVM building app_id, or None."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            args = Path("/proc/%s/cmdline" % pid).read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(a.endswith(b"AndroidApk.java") for a in args) and b"gradle" in args and app_id.encode() in args:
+            return int(pid)
+    return None
+
+
+def cwd_in(pid, root):
+    try:
+        return Path(os.readlink("/proc/%s/cwd" % pid)).is_relative_to(root.resolve())
+    except OSError:
+        return False
 
 
 def check_firebase_java():

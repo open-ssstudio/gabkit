@@ -71,6 +71,9 @@ const fb_rows = [_]Row{
     .{ .name = "FbAnr", .y = 730, .button = true, .text = "ANR (10 s)", .x = 185, .w = 155 },
 };
 const canvas_height: f32 = if (firebase_rows) 790 else 640;
+const canvas_width: f32 = 360;
+/// Rows fill the width; a screen shorter than the canvas, or one whose system bars cover part of it, scrolls by dragging.
+const scaler: ui.schema.CanvasScaler = .{ .scale_with_screen_size = .{ .reference_resolution = .{ canvas_width, canvas_height } } };
 const rows = base_rows ++ if (firebase_rows) fb_rows else [_]Row{};
 const base_rows = [_]Row{
     .{ .name = "Gems", .y = 8, .button = false, .text = "gems: 0" },
@@ -108,7 +111,7 @@ const nodes = blk: {
 };
 
 const Game = struct {
-    pub const config: host.app.Config = .{ .title = "GabKit store demo", .width = 360, .height = @intFromFloat(canvas_height) };
+    pub const config: host.app.Config = .{ .title = "GabKit store demo", .width = @intFromFloat(canvas_width), .height = @intFromFloat(canvas_height) };
     const a = std.heap.c_allocator;
 
     drawer: gpu.Drawer,
@@ -138,6 +141,10 @@ const Game = struct {
     analytics: host.analytics.Analytics(Events) = .{},
     test_events: u32 = 0,
     ticks: u64 = 0,
+    /// Canvas units the rows are scrolled up by, and the pointer's last y in drawable pixels while one is down.
+    scroll_y: f32 = 0,
+    drag_y: ?f32 = null,
+    metrics: ?host.app.Metrics = null,
 
     pub fn init(game: *Game, ctx: *host.app.Context, argv: [][*c]u8) !void {
         game.* = .{
@@ -157,7 +164,7 @@ const Game = struct {
         game.project = .{
             .arena = .init(a),
             .model = .{
-                .documents = &.{.{ .name = "StoreDemo", .kind = .screen, .canvas = .{ 360, canvas_height }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
+                .documents = &.{.{ .name = "StoreDemo", .kind = .screen, .canvas = .{ canvas_width, canvas_height }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
                 .nodes = &nodes,
                 .textures = &.{},
             },
@@ -225,6 +232,7 @@ const Game = struct {
         try ctx.agent.register("privacy", game, cmdPrivacy);
         try ctx.agent.register("sign_in", game, cmdSignIn);
         try ctx.agent.register("log_event", game, cmdLogEvent);
+        try ctx.agent.register("on_screen", game, cmdOnScreen);
         try game.showButtons();
     }
 
@@ -321,6 +329,16 @@ const Game = struct {
     }
     fn cmdLogEvent(userdata: ?*anyopaque, _: []const u8) !void {
         self(userdata).doLogEvent();
+    }
+    /// Fails unless the node `args` lies wholly inside the window's safe area: the scroll check in scripts/scroll.zon.
+    fn cmdOnScreen(userdata: ?*anyopaque, args: []const u8) !void {
+        const game = self(userdata);
+        const m = game.metrics orelse return error.NoFrameYet;
+        const rt = &game.screen.runtime;
+        const info = try game.screen.read(rt.find(args) orelse return error.UnknownNode);
+        const top = ui.layout.canvasToDevice(rt, .{ info.rect.x, info.rect.y });
+        const bottom = ui.layout.canvasToDevice(rt, .{ info.rect.x + info.rect.w, info.rect.y + info.rect.h });
+        if (top[1] < m.safe[1] - 0.5 or bottom[1] > m.pixels[1] - m.safe[3] + 0.5) return error.OffScreen;
     }
 
     // What the buttons and the commands share.
@@ -460,8 +478,16 @@ const Game = struct {
             .back => ctx.stop = true,
             .foreground => game.host_store.onForeground(game.coord, game.now_ms), // retry, re-query, reload prices
             .background => game.analytics.pump(game.now_ms),
-            .pointer_up => |p| if (p.type == .tap) {
-                game.screen.view = ctx.metrics.apply(&game.screen.runtime);
+            .pointer_down => |p| game.drag_y = p.y,
+            .pointer_move => |p| if (game.drag_y) |last| {
+                try game.scroll(ctx, p.position.y - last);
+                game.drag_y = p.position.y;
+            },
+            .pointer_cancel => game.drag_y = null,
+            .pointer_up => |p| {
+                game.drag_y = null;
+                if (p.type != .tap) return;
+                try game.scroll(ctx, 0);
                 const hit = try game.screen.hitTest(p.position.x, p.position.y, null) orelse return;
                 if (hit == game.screen.runtime.find("BuyGems")) game.doBuy(options.consumable_id) //
                 else if (hit == game.screen.runtime.find("BuyFund")) game.doBuy(options.non_consumable_id) //
@@ -492,6 +518,19 @@ const Game = struct {
         if (host.firebase.enabled) host.firebase.updateKeys(game.ticks, game.now_ms, false);
     }
 
+    /// Applies the view and moves the rows by `dy` drawable pixels, clamped so the first row can sit below the top
+    /// inset and the last above the bottom inset.
+    fn scroll(game: *Game, ctx: *host.app.Context, dy: f32) !void {
+        const m = ctx.metrics;
+        game.metrics = m;
+        game.screen.view = m.applyWithScaler(&game.screen.runtime, scaler);
+        const scale = m.pixels[0] / canvas_width;
+        const top = m.safe[1] / scale;
+        const shown = m.pixels[1] / scale - top - m.safe[3] / scale;
+        game.scroll_y = std.math.clamp(game.scroll_y - dy / scale, 0, @max(0, canvas_height - shown));
+        try game.screen.node(0).setPositionOffset(.{ 0, top - game.scroll_y }); // 0: the root
+    }
+
     fn solid(game: *Game, path: []const u8, tint: ui.draw.Color) !gpu.World {
         const rt = &game.screen.runtime;
         const info = try game.screen.read(rt.find(path).?);
@@ -500,7 +539,7 @@ const Game = struct {
     }
 
     pub fn frame(game: *Game, ctx: *host.app.Context, _: f32) !void {
-        game.screen.view = ctx.metrics.apply(&game.screen.runtime);
+        try game.scroll(ctx, 0);
         const painted = try game.screen.frame();
         var below: [button_count]gpu.World = undefined;
         var n: usize = 0;

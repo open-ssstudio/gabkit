@@ -166,7 +166,8 @@ final class GradleBuild {
         var cacheRoot = Path.of(args[1]);
         var sdkRoot = args[2];
         String appId = args[3];
-        Path outApk = null, outAab = null, outMapping = null, googleServices = null;
+        Path outApk = null, outAab = null, outMapping = null, googleServices = null, outMappingId = null;
+        Path uploadMapping = null, uploadMappingId = null;
         boolean offline = false, uploadSymbols = false, crashlyticsMapping = false;
         String launcher = null, updateLocks = null;
         for (int i = 4; i < args.length; i++) {
@@ -180,6 +181,11 @@ final class GradleBuild {
                 case "--google-services" -> googleServices = Path.of(args[++i]);
                 case "--upload-symbols" -> uploadSymbols = true;
                 case "--crashlytics-mapping" -> crashlyticsMapping = true;
+                case "--mapping-id" -> outMappingId = Path.of(args[++i]);
+                case "--upload-mapping" -> {
+                    uploadMapping = Path.of(args[++i]);
+                    uploadMappingId = Path.of(args[++i]);
+                }
                 default -> throw new IllegalArgumentException("Unknown gradle option: " + args[i]);
             }
         }
@@ -192,29 +198,97 @@ final class GradleBuild {
         try (var channel = FileChannel.open(base.resolve(name + ".lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
              var lock = channel.lock()) {
             // The symbol upload needs the network whatever the offline setting says.
-            build(project, work, sdkRoot, launcher, offline && !uploadSymbols, updateLocks, googleServices, uploadSymbols,
-                crashlyticsMapping, outApk, outAab, outMapping);
+            var outputs = new Outputs(outApk, outAab, outMapping, outMappingId);
+            var upload = uploadSymbols ? new Upload(crashlyticsMapping, uploadMapping, uploadMappingId, DRY_RUN) : null;
+            build(project, work, sdkRoot, launcher, upload != null ? DRY_RUN : offline, updateLocks,
+                googleServices, crashlyticsMapping, upload, outputs);
         }
     }
 
+    /**
+     * Test hook (scripts/android-gradle-check.py): the upload step's Gradle plans its tasks with --dry-run, offline, and
+     * runs none. A build ignores it: Zig would cache a dry build's missing outputs as that build's result.
+     */
+    private static final boolean DRY_RUN = System.getenv("GABKIT_GRADLE_DRY_RUN") != null;
+
+    record Outputs(Path apk, Path aab, Path mapping, Path mappingId) {}
+
+    /** The upload step. {@code mapping} and {@code mappingId} are the build's archived R8 mapping and Crashlytics
+     *  mapping id: they are put back in place and the inject and R8 tasks are skipped, so the mapping goes up under the
+     *  id the APK carries (the inject task makes a new random id on every run). */
+    record Upload(boolean crashlyticsMapping, Path mapping, Path mappingId, boolean dryRun) {}
+
+    private static final String MAPPING = "app/build/outputs/mapping/release/mapping.txt";
+    /** Where the Crashlytics plugin (3.x) keeps the id it injected (CrashlyticsPlugin.buildFile). */
+    private static final String MAPPING_ID = "app/build/crashlytics/release/mappingFileId.txt";
+    private static final String MAPPING_ID_RES = "com_google_firebase_crashlytics_mappingfileid.xml";
+
+    /** The running Gradle process, for the cleanup when the tool is stopped. Set under {@code STOP}, with
+     *  {@code stopping}, so nothing is copied or started once the shutdown hook has begun. */
+    private static volatile Process gradleProcess;
+    private static final Object STOP = new Object();
+    private static boolean stopping;
+
+    private static void checkNotStopping() throws IOException {
+        if (stopping) throw new IOException("stopped");
+    }
+
     private static void build(Path project, Path work, String sdkRoot, String launcher, boolean offline, String updateLocks,
-                              Path googleServices, boolean uploadSymbols, boolean crashlyticsMapping, Path outApk, Path outAab,
-                              Path outMapping) throws IOException, InterruptedException {
-        sync(project, work);
+                              Path googleServices, boolean crashlyticsMapping, Upload upload, Outputs outputs)
+            throws IOException, InterruptedException {
         // The game's Firebase config lives in the work directory only while Gradle runs: it and the resources the
-        // google-services plugin generates from it are deleted afterwards, success or failure.
+        // google-services plugin generates from it are deleted afterwards, on success, failure, Ctrl-C or SIGTERM. A
+        // copy a killed run (SIGKILL, oomd) left behind is deleted first.
         var configCopy = work.resolve("app/google-services.json");
+        var generated = work.resolve("app/build/generated/res/processReleaseGoogleServices");
+        Runnable cleanup = () -> {
+            stopGradle();
+            try {
+                Files.deleteIfExists(configCopy);
+                deleteTree(generated);
+            } catch (IOException e) {
+                System.err.println("gabkit-gradle: could not delete the Firebase config copy: " + e);
+            }
+        };
+        cleanup.run();
+        sync(project, work);
+        var hook = new Thread(() -> {
+            synchronized (STOP) {
+                stopping = true;
+            }
+            cleanup.run();
+        }, "gabkit-gradle-cleanup");
+        Runtime.getRuntime().addShutdownHook(hook);
         try {
-            if (googleServices != null) {
+            if (googleServices != null) synchronized (STOP) {
+                checkNotStopping();
                 Files.copy(googleServices, configCopy, StandardCopyOption.REPLACE_EXISTING);
                 Files.setPosixFilePermissions(configCopy, PosixFilePermissions.fromString("rw-------"));
             }
-            gradle(project, work, sdkRoot, launcher, offline, updateLocks, uploadSymbols, crashlyticsMapping, outApk, outAab,
-                outMapping);
+            gradle(project, work, sdkRoot, launcher, offline, updateLocks, crashlyticsMapping, upload, outputs);
         } finally {
-            Files.deleteIfExists(configCopy);
-            deleteTree(work.resolve("app/build/generated/res/processReleaseGoogleServices"));
+            cleanup.run();
+            try {
+                Runtime.getRuntime().removeShutdownHook(hook);
+            } catch (IllegalStateException shuttingDown) {
+                // The hook is running or has run.
+            }
         }
+    }
+
+    /** Ends Gradle and everything it started (the launcher's scope, the Gradle JVM, Kotlin and AAPT2 workers). */
+    private static void stopGradle() {
+        var process = gradleProcess;
+        if (process == null || !process.isAlive()) return;
+        var tree = process.descendants().toList();
+        process.destroy();
+        tree.forEach(ProcessHandle::destroy);
+        try {
+            if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) process.destroyForcibly();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        tree.forEach(ProcessHandle::destroyForcibly);
     }
 
     private static void deleteTree(Path root) throws IOException {
@@ -225,7 +299,7 @@ final class GradleBuild {
     }
 
     private static void gradle(Path project, Path work, String sdkRoot, String launcher, boolean offline, String updateLocks,
-                               boolean uploadSymbols, boolean crashlyticsMapping, Path outApk, Path outAab, Path outMapping)
+                               boolean crashlyticsMapping, Upload upload, Outputs outputs)
             throws IOException, InterruptedException {
         mergeManifests(project.resolve("fragments"), work.resolve("app/src/release/AndroidManifest.xml"));
         Files.writeString(work.resolve("local.properties"), "sdk.dir=" + sdkRoot.replace("\\", "\\\\") + "\n");
@@ -235,9 +309,20 @@ final class GradleBuild {
         if (launcher != null) command.add(launcher);
         command.add("./gradlew");
         command.add("--console=plain");
-        if (uploadSymbols) {
+        if (upload != null) {
             command.add(":app:uploadCrashlyticsSymbolFileRelease");
-            if (crashlyticsMapping) command.add(":app:uploadCrashlyticsMappingFileRelease");
+            if (upload.crashlyticsMapping()) {
+                if (upload.mapping() == null || upload.mappingId() == null) {
+                    throw new IllegalArgumentException("--upload-symbols with R8 needs --upload-mapping MAPPING ID");
+                }
+                // The archived pair goes back in place; neither task that would replace it runs.
+                Files.createDirectories(work.resolve(MAPPING).getParent());
+                Files.copy(upload.mapping(), work.resolve(MAPPING), StandardCopyOption.REPLACE_EXISTING);
+                Files.createDirectories(work.resolve(MAPPING_ID).getParent());
+                Files.copy(upload.mappingId(), work.resolve(MAPPING_ID), StandardCopyOption.REPLACE_EXISTING);
+                command.addAll(List.of(":app:uploadCrashlyticsMappingFileRelease",
+                    "-x", ":app:injectCrashlyticsMappingFileIdRelease", "-x", ":app:minifyReleaseWithR8"));
+            }
         } else {
             command.addAll(List.of(":app:assembleRelease", ":app:bundleRelease"));
             // The Crashlytics plugin injects the mapping id into the build and hooks its upload to assemble: a normal
@@ -246,6 +331,7 @@ final class GradleBuild {
         }
         if (launcher == null) command.add("--no-daemon"); // the launcher adds its own limits and --no-daemon
         if (offline) command.add("--offline");
+        if (upload != null && upload.dryRun()) command.add("--dry-run");
         if (updateLocks != null) command.addAll(List.of("--write-locks", "--write-verification-metadata", "sha256"));
         // Gradle logs notes on stderr even on success: show its output on stdout, or on stderr when the build fails.
         var builder = new ProcessBuilder(command).directory(work.toFile()).redirectErrorStream(true);
@@ -253,7 +339,12 @@ final class GradleBuild {
         env.put("ANDROID_HOME", sdkRoot);
         env.remove("ANDROID_SDK_ROOT");
         env.put("JAVA_HOME", System.getProperty("java.home")); // the JDK running this tool, not whatever gradlew finds
-        var process = builder.start();
+        Process process;
+        synchronized (STOP) {
+            checkNotStopping();
+            process = builder.start();
+            gradleProcess = process;
+        }
         byte[] log = process.getInputStream().readAllBytes();
         int status = process.waitFor();
         (status == 0 ? System.out : System.err).write(log);
@@ -262,7 +353,7 @@ final class GradleBuild {
         Files.write(work.resolve("build/gabkit-gradle.log"), log);
         if (status != 0) throw new IOException("Gradle exited with status " + status);
 
-        if (uploadSymbols) return;
+        if (upload != null) return;
         if (updateLocks != null) {
             var dest = Path.of(updateLocks);
             Files.createDirectories(dest);
@@ -270,11 +361,31 @@ final class GradleBuild {
             Files.copy(work.resolve("gradle/verification-metadata.xml"), dest.resolve("verification-metadata.xml"), StandardCopyOption.REPLACE_EXISTING);
             return;
         }
-        Files.copy(work.resolve("app/build/outputs/apk/release/app-release-unsigned.apk"), outApk, StandardCopyOption.REPLACE_EXISTING);
-        Files.copy(work.resolve("app/build/outputs/bundle/release/app-release.aab"), outAab, StandardCopyOption.REPLACE_EXISTING);
-        if (outMapping != null) {
-            Files.copy(work.resolve("app/build/outputs/mapping/release/mapping.txt"), outMapping, StandardCopyOption.REPLACE_EXISTING);
+        Files.copy(work.resolve("app/build/outputs/apk/release/app-release-unsigned.apk"), outputs.apk(), StandardCopyOption.REPLACE_EXISTING);
+        Files.copy(work.resolve("app/build/outputs/bundle/release/app-release.aab"), outputs.aab(), StandardCopyOption.REPLACE_EXISTING);
+        if (outputs.mapping() != null) {
+            Files.copy(work.resolve(MAPPING), outputs.mapping(), StandardCopyOption.REPLACE_EXISTING);
         }
+        if (outputs.mappingId() != null) archiveMappingId(work, outputs.mappingId());
+    }
+
+    /** The id this build injected, as the plugin's text file and as the resource the Firebase CLI takes
+     *  ({@code --resource-file}), into {@code dir}; the two must agree. */
+    private static void archiveMappingId(Path work, Path dir) throws IOException {
+        String id = Files.readString(work.resolve(MAPPING_ID)).strip();
+        if (!id.matches("[0-9a-fA-F-]{16,}") || id.matches("[0-]+")) throw new IOException("bad Crashlytics mapping id " + id);
+        Path resource;
+        try (var paths = Files.walk(work.resolve("app/build/generated"))) {
+            var found = paths.filter(p -> p.getFileName().toString().equals(MAPPING_ID_RES)).toList();
+            if (found.size() != 1) throw new IOException("expected one " + MAPPING_ID_RES + ", found " + found);
+            resource = found.get(0);
+        }
+        if (!Files.readString(resource).contains(">" + id + "<")) {
+            throw new IOException(MAPPING_ID_RES + " does not hold the injected id " + id);
+        }
+        Files.createDirectories(dir);
+        Files.writeString(dir.resolve("mappingFileId.txt"), id + "\n");
+        Files.copy(resource, dir.resolve(MAPPING_ID_RES), StandardCopyOption.REPLACE_EXISTING);
     }
 
     /** Make {@code work} equal to {@code project}, keeping Gradle's own state and rewriting only changed files. */
@@ -352,7 +463,7 @@ final class GradleBuild {
 
     /** Declares on the root every prefix an attribute uses (a later fragment's {@code tools:node}, say): elements
      *  imported from another document keep their prefixed attributes but not that document's declarations. */
-    private static void declareNamespaces(Element root, Element element) {
+    private static void declareNamespaces(Element root, Element element) throws IOException {
         var attributes = element.getAttributes();
         for (int i = 0; i < attributes.getLength(); i++) {
             var attribute = (Attr) attributes.item(i);
@@ -360,6 +471,9 @@ final class GradleBuild {
             if (uri == null || prefix == null || XMLNS.equals(uri)) continue;
             String have = root.getAttributeNS(XMLNS, prefix);
             if (have.isEmpty()) root.setAttributeNS(XMLNS, "xmlns:" + prefix, uri);
+            else if (!have.equals(uri)) {
+                throw new IOException("Manifest fragments bind the prefix " + prefix + " to " + have + " and to " + uri);
+            }
         }
         for (Node child = element.getFirstChild(); child != null; child = child.getNextSibling()) {
             if (child instanceof Element nested) declareNamespaces(root, nested);
