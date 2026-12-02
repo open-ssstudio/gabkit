@@ -66,7 +66,7 @@ pub fn start(world: *World, ctx: *engine.Ctx) !void {
 }
 
 /// The `engine.saves` plugin writes it (docs/engine.md "Saves"): on background, terminating and quit, never in a
-/// driven or live run or while a hook failure is held.
+/// driven or live run or after a failed hook.
 pub const Save = engine.save.WorldModule(World, .{});
 
 fn crowded(world: *const World) bool {

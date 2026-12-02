@@ -18,7 +18,7 @@ sign-in, analytics or crash reporting.
   changes, and a slot `Store`. Saves run through `std.Io` off the tick; writes are atomic (temp file, then rename).
 - Save on lifecycle `.background` events before returning (the OS may stop the app right after). The engine App's
   `engine.saves` plugin does it for a game that declares `pub const Save = engine.save.WorldModule(World, .{})`
-  (recipe 16); load in `start` with `ctx.get(engine.saves).?.load(ctx)`.
+  (recipe 16); load in `start` with `ctx.get(engine.saves).?.load(ctx)`, catching its error.
 - The sim never receives an `Io`: the client snapshots state and hands bytes to the save code.
 - World state saves as the `world` module (`gabkit.save.WorldModule`, `doc.putApp` / `doc.applyApp`; recipe 16,
   `docs/world.md#saves`): JSON matched by name, all or nothing, with the App clock in `gk.app`. Mark the World with

@@ -721,8 +721,8 @@ OS fallback font); `.strict = true` or `.strict_locales = .{ "en", "ja" }` in th
 
 The World's saved view as the `world` module of a save envelope, with the App clock (`gk.app`), so a run resumes
 after the app is killed. Mark the World and declare `Save`: the `engine.saves` default plugin then writes it on
-`.background`, `.terminating` and quit (atomic, synchronous, skipped in driven runs, under the dev watcher, in replays and
-while a hook failure is held), and the game loads it in `start`:
+`.background`, `.terminating` and quit (atomic, synchronous, skipped in driven runs, under the dev watcher, in replays and the
+history view, after a failed tick, frame or event hook, and when nothing changed), and the game loads it in `start`:
 
 ```zig
 pub const World = struct {
@@ -735,8 +735,14 @@ pub const Save = engine.save.WorldModule(World, .{ .version = 1 });   // declare
 
 pub fn start(w: *World, ctx: *engine.Ctx) !void {
     buildNewRun(w, ctx);                         // the World a missing save starts from
-    // World and clock, all or nothing; false: no save, a driven or dev-watcher run, or the plugin is off.
-    if (try ctx.get(engine.saves).?.load(ctx)) rebuildDerived(w);
+    // World and clock, all or nothing; false: no save, a driven or dev-watcher run, or the plugin is off. Catch the
+    // error, never `try`: a `try` fails the launch on every run. A failed load stops the automatic saves, so the file
+    // stays on disk until `saves.clearLoadFailure()` or `saveNow`.
+    const loaded = ctx.get(engine.saves).?.load(ctx) catch |err| blk: {
+        std.log.warn("save not loaded: {s}", .{@errorName(err)});
+        break :blk false;
+    };
+    if (loaded) rebuildDerived(w);
 }
 ```
 
@@ -777,7 +783,7 @@ fn saveRun(ctx: *engine.Ctx) !void {            // on `.background`, a pause or 
 ```
 
 Skip saves when the run is driven (a script, a recording, `--gk-seed`), under `zig build dev` (`engine.appOf(ctx).live`)
-and on a quit with a held failure (`engine.appOf(ctx).failure != null`). Test the resume: 300 ticks, `putApp` on a
+and after a failed tick, frame or event hook (`engine.appOf(ctx).aborted`, or `failure != null`). Test the resume: 300 ticks, `putApp` on a
 headless App, a new App with `applyApp`, 300 more ticks, the same hash as a straight 600-tick run. Commit
 `RunSave.lockEntry()` and `gabkit.save.AppModule` in the shape lock and bump `version` when the saved shape changes;
 names migrate added, dropped, renamed and widened fields with no step. Docs: `docs/world.md#saves`,

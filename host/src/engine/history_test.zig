@@ -713,10 +713,12 @@ test "engine headless: replay compares no image it took itself" {
 
 const PastProbe = struct {
     pub const name = "past_probe";
-    pub const State = struct { live: u32 = 0, past: u32 = 0 };
+    pub const State = struct { live: u32 = 0, past: u32 = 0, held: u32 = 0 };
     pub fn after_event(s: *State, ctx: *engine.Ctx, ev: engine.Event) void {
         if (ev != .background) return;
-        if (engine.appOf(ctx).past) s.past += 1 else s.live += 1;
+        const app = engine.appOf(ctx);
+        if (app.past) s.past += 1 else s.live += 1;
+        if (app.inHistory()) s.held += 1;
     }
 };
 const HistPast = struct {
@@ -732,7 +734,7 @@ const HistPast = struct {
     }
 };
 
-test "engine headless: a logged background is past when the replay delivers it again, and live otherwise" {
+test "engine headless: a logged background is past when the replay delivers it again, and live otherwise, in history too" {
     if (comptime !history.enabled) return error.SkipZigTest;
     const gpa = testing.allocator;
     const P = Loop(HistPast);
@@ -750,12 +752,16 @@ test "engine headless: a logged background is past when the replay delivers it a
     try testing.expectEqual(@as(u32, 1), probe.live);
     try loop.tickN(4);
     _ = try P.History.rewind(loop, 3);
-    // In history a lifecycle event reaches the plugins only, as the past.
+    // In history a live lifecycle event reaches the plugins only. It is real (not `past`), and `inHistory` tells the
+    // saves plugin that the World is the past.
+    try testing.expect(loop.app.inHistory());
     try loop.event(undefined, .background);
-    try testing.expectEqual(@as(u32, 1), probe.past);
-    try testing.expect(!loop.app.past);
+    try testing.expectEqual(@as(u32, 0), probe.past);
+    try testing.expectEqual(@as(u32, 2), probe.live);
+    try testing.expectEqual(@as(u32, 1), probe.held);
+    // A replay delivers the logged event again as the past.
     _ = try P.History.replayTo(loop, null, true, false);
-    try testing.expectEqual(@as(u32, 2), probe.past);
-    try testing.expectEqual(@as(u32, 1), probe.live);
+    try testing.expectEqual(@as(u32, 1), probe.past);
+    try testing.expectEqual(@as(u32, 2), probe.live);
     try testing.expect(!loop.app.past);
 }

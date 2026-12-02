@@ -115,9 +115,18 @@ pub const App = struct {
     /// The run is under the `zig build dev` watcher (live restarts, `gk-ctl fresh`, F5), known before any `start`. A game
     /// that keeps saves skips them then: the watcher's image and a fresh World are what the run must start from.
     live: bool = false,
-    /// The run is replaying or showing the past (rewind history, D1): an event reaching a plugin is a logged one, or
-    /// arrived while the World is held at the cursor. Plugins that act on the outside world (audio, saves) do nothing.
+    /// A logged event is being replayed (rewind history, D1). Plugins that act on the outside world (audio, saves)
+    /// do nothing for it: the event already happened once.
     past: bool = false,
+    /// Points at the history's "the World is held at the cursor" flag; null when history is off. Read with
+    /// `inHistory`. A live lifecycle event arriving then is real (audio and trims act on it), but the World is the
+    /// past, so nothing saves it.
+    history_held: ?*const bool = null,
+    /// A `tick`, `frame`, `event` or `after_event` hook failed (held or not): the World may be half-mutated, and a
+    /// save would keep that. Never cleared; the saves plugin refuses to write once it is set.
+    aborted: bool = false,
+    /// `--gk-restore` gave the start state (a live restart or repro image): like a driven run, nothing is saved.
+    restored: bool = false,
     /// `Config.org` and the app name (`Config.app_name` or the title), which the Loop copies in at setup; the per-user
     /// data directory is named by them.
     org: [:0]const u8 = "GabKit",
@@ -136,6 +145,11 @@ pub const App = struct {
     /// A Ctx on this App for code that has no core App behind it (unit tests of hooks).
     pub fn testCtx(app: *App) Ctx {
         return .{ .seed = app.seed, .ext = &app.ext };
+    }
+
+    /// Whether the World is held in the past at the history's cursor (dev builds with history on).
+    pub fn inHistory(app: *const App) bool {
+        return if (app.history_held) |held| held.* else false;
     }
 
     /// Ends the run at the next frame boundary.
@@ -254,6 +268,7 @@ pub const App = struct {
     /// `check` for plugin `id` (an `Entry.id`; null for the game).
     pub fn checkAs(app: *App, hook: Hook, who: [:0]const u8, id: ?*const anyopaque, result: anyerror!void) !void {
         result catch |err| {
+            if (hook == .tick or hook == .frame or hook == .event or hook == .after_event) app.aborted = true;
             if (app.shouldHold()) {
                 if (app.failure != null) return;
                 app.report(hook, who, err);

@@ -1,14 +1,17 @@
 //! The saves plugin: writes the game's save when the app goes to the background, is terminated or quits, so a mobile
 //! game keeps its run without a line of lifecycle code. A game opts in by declaring `pub const Save =
 //! engine.save.WorldModule(World, .{})` in its module (the Loop then calls `autoWorld`), or by `useWorld` /
-//! `setWriter` in its `plugins`. Nothing is saved otherwise. Loading stays the game's call, in `start`:
-//! `_ = try ctx.get(engine.saves).?.load(ctx)`.
+//! `setWriter` in its `plugins`. Nothing is saved otherwise. Loading stays the game's call, in `start`: catch the error of
+//! `ctx.get(engine.saves).?.load(ctx)`, never `try` it (docs/engine.md "Saves").
 //!
-//! The save is synchronous inside the event callback, through `Store.saveDoc` (a temporary file, fsync and rename: the
-//! previous save is intact whatever happens). It has no `frame` or `tick` hook and allocates only while saving.
-//! Skipped: no window, a driven run (script, recording, given seed), `App.live` (the dev watcher's image decides the
-//! start), `App.past` (history and replay), a held hook failure (the World is part-way through a tick) and a tick that
-//! was already saved. Opt out with the `State` fields, set in the game's `plugins` after `add`, or leave the plugin out.
+//! The save is synchronous inside the event callback, through `Store.save` of the serialized document (a temporary
+//! file, fsync and rename: the previous save is intact whatever happens), under `host.watchdog.allowStall`. It has no
+//! `frame` or `tick` hook and allocates only while saving. Skipped: no window, a driven run (script, recording, given
+//! seed, `--gk-restore`), `App.live` (the dev watcher's image decides the start), `App.past` and `App.inHistory`
+//! (replay and the past World), a failed tick, frame or event hook (`App.aborted`: the World may be half-mutated), a
+//! save that failed to load (`load_failed`, until the game decides) and a document identical to the one last written
+//! (World and clock, by hash). The quit save runs from `Loop.teardown`, before the game's `quit` and before any plugin
+//! is torn down. Opt out with the `State` fields, set in the game's `plugins` after `add`, or leave the plugin out.
 const std = @import("std");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
@@ -30,13 +33,15 @@ const Apply = *const fn (ctx: *Ctx, doc: *save.Doc, report: *gk_world.RestoreRep
 
 /// A save slower than this is logged: it holds the callback the OS gives the app before it freezes it.
 pub const slow_save_ms = 250;
+/// The freeze watchdog's grace for one save (`host.watchdog.allowStall`).
+const save_grace_ms = 10_000;
 
 pub const State = struct {
     /// Off: nothing is saved or loaded by this plugin.
     enabled: bool = true,
     on_background: bool = true,
     on_terminating: bool = true,
-    /// At shutdown, after the game's `quit`.
+    /// At shutdown, before the game's `quit` (`Loop.teardown`).
     on_quit: bool = true,
     slot: []const u8 = "run",
     /// The directory holding `saves/`; null is the per-user data directory (`SDL_GetPrefPath(org, app name)`). Tests
@@ -45,8 +50,12 @@ pub const State = struct {
     fill: ?Fill = null,
     userdata: ?*anyopaque = null,
     apply: ?Apply = null,
-    /// The tick of the latest save, so a second lifecycle event with no tick between writes nothing.
-    last_tick: ?u64 = null,
+    /// A hash of the document last written, so a lifecycle event that changed nothing writes nothing. Events and
+    /// `frame` hooks write the World without ticking, so the content is compared, not the tick.
+    last_key: ?u64 = null,
+    /// `load` failed with this error: the save on disk is unreadable or does not apply. Automatic saves stop, so the
+    /// player's file is not rotated away by a new run's save, until the game calls `saveNow` or `clearLoadFailure`.
+    load_failed: ?anyerror = null,
     /// Saves written, and the latest save's error and duration, for tools and tests.
     written: u32 = 0,
     last_error: ?anyerror = null,
@@ -73,34 +82,61 @@ pub const State = struct {
         s.apply = null;
     }
 
-    /// Whether a save would be written now.
-    pub fn active(s: *const State, ctx: *const Ctx) bool {
-        if (!s.enabled or s.fill == null or ctx.world_ptr == null) return false;
-        const app = appOf(ctx);
-        if (app.past or app.live or app.failure != null) return false;
-        const hc = hostOf(ctx) orelse return s.root != null;
-        return !(hc.agent.has_script or hc.agent.recording() or hc.agent_seed != null);
+    /// A run whose start the game does not own: a script, a recording, a given seed or `--gk-restore`.
+    fn driven(ctx: *const Ctx) bool {
+        if (appOf(ctx).restored) return true;
+        const hc = hostOf(ctx) orelse return false;
+        return hc.agent.has_script or hc.agent.recording() or hc.agent_seed != null;
     }
 
-    /// Saves now, for a checkpoint. False when `active` is false. Errors are the store's and the writer's.
+    /// Whether a save could be written now, apart from a failed load.
+    fn writable(s: *const State, ctx: *const Ctx) bool {
+        if (!s.enabled or s.fill == null or ctx.world_ptr == null) return false;
+        const app = appOf(ctx);
+        if (app.past or app.inHistory() or app.aborted or app.live or app.failure != null) return false;
+        if (hostOf(ctx) == null and s.root == null) return false;
+        return !driven(ctx);
+    }
+
+    /// Whether an automatic save would be written now.
+    pub fn active(s: *const State, ctx: *const Ctx) bool {
+        return s.load_failed == null and s.writable(ctx);
+    }
+
+    /// The game accepts overwriting the save that failed to load: automatic saves resume.
+    pub fn clearLoadFailure(s: *State) void {
+        s.load_failed = null;
+    }
+
+    /// Saves now, for a checkpoint. A successful `saveNow` also clears `load_failed`, since the game chose to write.
+    /// False when nothing was written: the plugin is off, the run is driven, live, in the past or aborted. Errors are
+    /// the store's and the writer's.
     pub fn saveNow(s: *State, ctx: *Ctx) !bool {
-        if (!s.active(ctx)) return false;
-        try s.write(ctx);
+        if (!s.writable(ctx)) return false;
+        try s.write(ctx, false);
+        s.load_failed = null;
         return true;
     }
 
     /// Loads the slot into the World and the clock, for the game's `start`. False when nothing was loaded: disabled,
-    /// a driven run, no `Save`, or no save yet. A save that does not apply fails with its error and leaves the new
-    /// World as it is (all or nothing); a game that wants to go on without it catches it.
+    /// a driven run, no `Save`, or no save yet. A save that cannot be read or does not apply returns its error and
+    /// leaves the new World as it is (all or nothing), and sets `load_failed`, which stops the automatic saves: catch
+    /// the error, start fresh, and call `clearLoadFailure` or `saveNow` when overwriting is acceptable. Do not `try` it
+    /// in `start`: the game would fail to launch on every run.
     pub fn load(s: *State, ctx: *Ctx) !bool {
         const apply = s.apply orelse return false;
         if (!s.enabled) return false;
         const app = appOf(ctx);
-        if (app.live) return false;
-        if (hostOf(ctx)) |hc| {
-            if (hc.agent.has_script or hc.agent.recording() or hc.agent_seed != null) return false;
-        } else if (s.root == null) return false;
-        const rt = try s.openRuntime(app);
+        if (app.live or driven(ctx)) return false;
+        if (hostOf(ctx) == null and s.root == null) return false;
+        return s.loadSlot(ctx, apply) catch |err| {
+            s.load_failed = err;
+            return err;
+        };
+    }
+
+    fn loadSlot(s: *State, ctx: *Ctx, apply: Apply) !bool {
+        const rt = try s.openRuntime(appOf(ctx));
         defer rt.destroy();
         var store = save.Store.init(rt, save.store.default_dir);
         defer store.deinit();
@@ -114,40 +150,53 @@ pub const State = struct {
     }
 
     fn openRuntime(s: *const State, app: *app_mod.App) !*io.Runtime {
-        if (s.root) |root| return io.Runtime.create(app.gpa, root, .{});
+        // The process's own Io, like the host's other file code: no thread pool is made per save.
+        const process_io = std.Io.Threaded.global_single_threaded.io();
+        if (s.root) |root| return io.Runtime.createWithIo(app.gpa, process_io, root, .{});
         const pref = sdl.SDL_GetPrefPath(app.org.ptr, app.app_name.ptr) orelse return error.NoPrefPath;
         defer sdl.SDL_free(pref);
-        return io.Runtime.create(app.gpa, std.mem.span(pref), .{});
+        return io.Runtime.createWithIo(app.gpa, process_io, std.mem.span(pref), .{});
     }
 
-    fn write(s: *State, ctx: *Ctx) !void {
+    /// `skip_same`: a lifecycle save skips a document identical to the last one written.
+    fn write(s: *State, ctx: *Ctx, skip_same: bool) !void {
         const app = appOf(ctx);
         const started = sdl.SDL_GetTicksNS();
+        // Opening the directory and the fsync can outlast the freeze watchdog's threshold.
+        host.watchdog.allowStall(save_grace_ms);
+        var doc = save.Doc.init(app.gpa);
+        defer doc.deinit();
+        try s.fill.?(s.userdata, ctx, &doc);
+        const bytes = try doc.write(app.gpa);
+        defer app.gpa.free(bytes);
+        const key = std.hash.Wyhash.hash(0, bytes);
+        if (skip_same and s.last_key == key) return;
         const rt = try s.openRuntime(app);
         defer rt.destroy();
         var store = save.Store.init(rt, save.store.default_dir);
         defer store.deinit();
-        var doc = save.Doc.init(app.gpa);
-        defer doc.deinit();
-        try s.fill.?(s.userdata, ctx, &doc);
-        try store.saveDoc(s.slot, &doc);
-        s.last_tick = ctx.ticks;
+        try store.save(s.slot, bytes);
+        s.last_key = key;
         s.written += 1;
         s.last_ms = @as(f32, @floatFromInt(sdl.SDL_GetTicksNS() - started)) / std.time.ns_per_ms;
         if (s.last_ms > slow_save_ms) sdl.SDL_Log("engine: the save took %.0f ms (slot %.*s)", @as(f64, s.last_ms), @as(c_int, @intCast(s.slot.len)), s.slot.ptr);
     }
 
-    /// A lifecycle save: skipped when the tick was already saved, and a failure is logged and kept in `last_error`
-    /// rather than ending the run (the game goes on with the previous save on disk).
+    /// A lifecycle save: skipped when nothing changed, and a failure is logged and kept in `last_error` rather than
+    /// ending the run (the game goes on with the previous save on disk).
     fn auto(s: *State, ctx: *Ctx, why: [:0]const u8) void {
         if (!s.active(ctx)) return;
-        if (s.last_tick == ctx.ticks) return;
-        s.write(ctx) catch |err| {
+        s.write(ctx, true) catch |err| {
             s.last_error = err;
             sdl.SDL_Log("engine: the %s save failed: %s", why.ptr, @errorName(err).ptr);
             return;
         };
         s.last_error = null;
+    }
+
+    /// The quit save, called by `Loop.teardown` before the game's `quit` and before any plugin is torn down.
+    pub fn quitSave(s: *State, ctx: *Ctx) void {
+        if (s.on_quit) s.auto(ctx, "quit");
     }
 };
 
@@ -168,8 +217,4 @@ pub fn after_event(s: *State, ctx: *Ctx, ev: host.app.Event) !void {
         .terminating => if (s.on_terminating) s.auto(ctx, "terminating"),
         else => {},
     }
-}
-
-pub fn deinit(s: *State, ctx: *Ctx) void {
-    if (s.on_quit) s.auto(ctx, "quit");
 }

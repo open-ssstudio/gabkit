@@ -1470,7 +1470,11 @@ const SaveGame = struct {
     var root: []const u8 = "";
     var loaded: bool = false;
     var write_on_background = false;
+    /// Non-zero: the `terminating` event writes this into `flag`, with no tick.
+    var terminating_flag: u8 = 0;
     var disabled = false;
+    /// Set by a test that wants `Save` to be loaded with `try`-less error capture.
+    var load_error: ?anyerror = null;
 
     pub fn plugins(app: *engine.App) !void {
         try app.add(engine.defaults);
@@ -1479,13 +1483,18 @@ const SaveGame = struct {
         saves.enabled = !disabled;
     }
     pub fn start(_: *World, ctx: *engine.Ctx) !void {
-        loaded = try ctx.get(engine.saves).?.load(ctx);
+        load_error = null;
+        loaded = ctx.get(engine.saves).?.load(ctx) catch |err| blk: {
+            load_error = err;
+            break :blk false;
+        };
     }
     pub fn tick(world: *World, _: *engine.Ctx) !void {
         world.total += 1;
     }
     pub fn event(world: *World, _: *engine.Ctx, ev: engine.Event) !void {
         if (ev == .background and write_on_background) world.flag = 7;
+        if (ev == .terminating and terminating_flag != 0) world.flag = terminating_flag;
     }
 };
 
@@ -1505,6 +1514,8 @@ fn useTmpRoot(tmp: *std.testing.TmpDir) !void {
     SaveGame.root = save_root_buf[0..n];
     SaveGame.loaded = false;
     SaveGame.write_on_background = false;
+    SaveGame.terminating_flag = 0;
+    SaveGame.load_error = null;
     SaveGame.disabled = false;
 }
 
@@ -1533,7 +1544,7 @@ test "engine saves: background writes the declared Save, a new run loads it with
         try h.loop.deliver(.background);
         try testing.expect(savedFile(&tmp));
         try testing.expectEqual(@as(u32, 1), saves.written);
-        // The same tick again writes nothing: terminating right after background.
+        // Nothing changed since: terminating right after background writes nothing again.
         try h.loop.deliver(.terminating);
         try testing.expectEqual(@as(u32, 1), saves.written);
         // Ticking on, the quit at the end of the scope saves again.
@@ -1564,11 +1575,28 @@ test "engine saves: held failure, replay, opt-out, no Save and a missing root wr
         try h.loop.deliver(.background);
         try testing.expectEqual(@as(u32, 0), saves.written);
         h.loop.app.failure = null;
+        // A failure that is not held (a release build) ends the run, and the World may be half-mutated: no save ever.
+        try testing.expectError(error.Boom, h.loop.app.check(.tick, "game", error.Boom));
+        try testing.expect(h.loop.app.aborted);
+        try h.loop.deliver(.background);
+        try testing.expectEqual(@as(u32, 0), saves.written);
+        h.loop.app.aborted = false;
         // The past: replays and history never save.
         h.loop.app.past = true;
         try h.loop.deliver(.background);
         try testing.expectEqual(@as(u32, 0), saves.written);
         h.loop.app.past = false;
+        // Nor does the History view of the past World.
+        var held = true;
+        h.loop.app.history_held = &held;
+        try h.loop.deliver(.background);
+        try testing.expectEqual(@as(u32, 0), saves.written);
+        h.loop.app.history_held = null;
+        // `--gk-restore` gave the start state.
+        h.loop.app.restored = true;
+        try h.loop.deliver(.background);
+        try testing.expectEqual(@as(u32, 0), saves.written);
+        h.loop.app.restored = false;
         // The dev watcher's run does not save.
         h.loop.app.live = true;
         try h.loop.deliver(.background);
@@ -1578,6 +1606,14 @@ test "engine saves: held failure, replay, opt-out, no Save and a missing root wr
         h.loop.app.live = false;
         // Held failure at teardown: the quit save is skipped too.
         h.loop.app.failure = .{ .hook = .tick, .who = "game", .err = error.Boom };
+    }
+    try testing.expect(!savedFile(&tmp));
+    {
+        // A failed tick that was not held also skips the quit save.
+        var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+        defer h.deinit();
+        try h.tick(3);
+        try testing.expectError(error.Boom, h.loop.app.check(.event, "game", error.Boom));
     }
     try testing.expect(!savedFile(&tmp));
     {
@@ -1639,4 +1675,72 @@ test "engine saves: saveNow writes at a checkpoint, on_quit off skips the quit s
     s.useWorld(SaveGame.Save, .{ .slot = "other" });
     try testing.expect(s.fill.? != &Fill.fill and s.apply != null);
     try testing.expectEqualStrings("other", s.slot);
+}
+
+test "engine saves: a draw or present failure (a lost device) still saves, an event-only write after a save is saved" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try useTmpRoot(&tmp);
+    {
+        var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+        defer h.deinit();
+        const saves = savesOf(&h);
+        try h.tick(3);
+        try testing.expectError(error.DeviceLost, h.loop.app.check(.draw, "render", error.DeviceLost));
+        try testing.expectError(error.DeviceLost, h.loop.app.check(.present, "render", error.DeviceLost));
+        try testing.expect(!h.loop.app.aborted);
+        try h.loop.deliver(.background);
+        try testing.expectEqual(@as(u32, 1), saves.written);
+        // An event that writes the World without a tick (the clock is unchanged): the next lifecycle save sees it.
+        SaveGame.terminating_flag = 9;
+        try h.loop.deliver(.terminating);
+        try testing.expectEqual(@as(u32, 2), saves.written);
+        // The same content again writes nothing.
+        try h.loop.deliver(.terminating);
+        try testing.expectEqual(@as(u32, 2), saves.written);
+    }
+    var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 2 });
+    defer h.deinit();
+    try testing.expectEqual(@as(u8, 9), h.world().flag);
+    try testing.expectEqual(@as(u32, 3), h.world().total);
+}
+
+test "engine saves: a failed load stops automatic saves until the game decides" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try useTmpRoot(&tmp);
+    try tmp.dir.createDirPath(testing.io, "saves");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/run.json", .data = "{ not a save" });
+    {
+        var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+        defer h.deinit();
+        try testing.expect(SaveGame.load_error != null);
+        const saves = savesOf(&h);
+        try testing.expect(saves.load_failed != null);
+        var ctx = h.loop.core.context();
+        try testing.expect(!saves.active(&ctx));
+        try h.tick(3);
+        try h.loop.deliver(.background);
+        try h.loop.deliver(.terminating);
+        try testing.expectEqual(@as(u32, 0), saves.written);
+    }
+    // The quit save wrote nothing either (the store itself had set the corrupt file aside on load).
+    try testing.expect(!savedFile(&tmp));
+    {
+        // The game accepts the loss: `saveNow` writes and automatic saves resume.
+        var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+        defer h.deinit();
+        const saves = savesOf(&h);
+        try h.tick(2);
+        var ctx = h.loop.core.context();
+        try testing.expectEqual(true, try saves.saveNow(&ctx));
+        try testing.expect(saves.load_failed == null);
+        try h.tick(1);
+        try h.loop.deliver(.background);
+        try testing.expectEqual(@as(u32, 2), saves.written);
+    }
 }

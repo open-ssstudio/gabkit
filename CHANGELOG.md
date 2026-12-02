@@ -29,13 +29,20 @@
   `ctx.get(engine.audio).?.pause_in_background = false` in `plugins`. `low_memory` also frees finished audio streams
   (`reclaim_on_low_memory`). New `Mixer.isRunning()`. Replays and rewind history never pause or resume (GKIT-80.2).
 - Engine plugin hook `after_event(*State, *Ctx, Event)`: runs after the game's `event`, plugins in reverse order; and
-  `App.past`, true while an event is a replayed or held one (rewind history). Additive: no existing hook changed (GKIT-80.2).
+  `App.past`, true while a logged event is being replayed, and `App.inHistory()`, true while the World is held in the past (rewind
+  history). Additive: no existing hook changed (GKIT-80.2).
 - `engine.saves`, a default plugin that writes the game's save on `background`, `terminating` and quit through the atomic
   `Store.saveDoc`, with no frame or tick hook. It saves when the game module declares `pub const Save =
   engine.save.WorldModule(World, .{})` (or `useWorld` / `setWriter` in `plugins`) and does nothing otherwise; loading stays the
-  game's, `try ctx.get(engine.saves).?.load(ctx)` in `start`. Skipped in driven runs, under the dev watcher, in history and
-  replay and while a hook failure is held. A game that already saves in its own `event` or `quit` keeps working; delete that code
+  game's: call `ctx.get(engine.saves).?.load(ctx)` in `start` and catch its error (a failed load stops the automatic saves until
+  `clearLoadFailure` or `saveNow`, so the unreadable file is not rotated away). Writes in `after_event` under
+  `host.watchdog.allowStall`, and the quit save runs before the game's `quit` and any plugin teardown. Skipped in driven runs
+  (`--gk-restore` too), under the dev watcher, in replay and in the history view, after a failed tick, frame or event hook
+  (held or not), and when the document equals the last one written. A game that already saves in its own `event` or `quit` keeps working; delete that code
   when moving to the plugin. The engine example uses it (GKIT-80.2).
+- Zero allocation per tick and frame keeps these exceptions, now listed: the background, terminating and quit saves (document, bytes
+  and store, freed after the write), regrowth of the text engine's and the drawer's buffers after a `low_memory` trim, and the
+  profiler charging an event's allocations to the next frame.
 - `low_memory` trims caches, once, on the event: the text engine's unpinned dynamic atlas pages and layout scratch above the
   reserve (`gk_ui_text` `Engine.trim`, `Atlas.trim`; `engine.ui` `trim_on_low_memory`) and the drawer's grown per-slot paint,
   sprite-instance and particle buffers (`Drawer.trim`; `engine.render` `trim_on_low_memory`). Asset packs, glyph-atlas packs,

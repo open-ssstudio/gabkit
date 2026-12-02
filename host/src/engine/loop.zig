@@ -92,6 +92,11 @@ pub fn Loop(comptime Game: type) type {
             if (!@hasDecl(Game, decl)) @compileError("engine: the game module needs `pub " ++ decl ++ "`");
         }
         if (@typeInfo(Game.World) != .@"struct") @compileError("engine: World must be a struct");
+        if (@hasDecl(Game, "Save")) {
+            const bad = "engine: `pub const Save` must be `engine.save.WorldModule(World, .{...})` for the game's own World";
+            if (@TypeOf(Game.Save) != type) @compileError(bad);
+            if (!@hasDecl(Game.Save, "World") or !@hasDecl(Game.Save, "id") or Game.Save.World != Game.World) @compileError(bad);
+        }
     }
     return struct {
         const Self = @This();
@@ -186,6 +191,8 @@ pub fn Loop(comptime Game: type) type {
             self.storage = try frame_mod.Storage.init(gpa, capacity);
             errdefer self.storage.deinit(gpa);
             self.app.host = hc;
+            self.app.restored = if (hc) |h| h.restore_image != null else false;
+            if (comptime history_mod.enabled) self.app.history_held = &self.hist.in_history;
             self.app.render_options = config.render;
             self.app.org = config.org;
             self.app.app_name = config.app_name orelse config.title;
@@ -213,9 +220,12 @@ pub fn Loop(comptime Game: type) type {
             if (comptime live_mod.enabled) self.live.restore = null;
         }
 
-        /// Game `quit`, then plugin `deinit` hooks in reverse order, then the plugin state and the frame storage.
+        /// The quit save (`engine.saves`), then the game's `quit`, then plugin `deinit` hooks in reverse order, then the plugin state and the frame storage.
         pub fn teardown(self: *Self) void {
             var ctx = self.core.context();
+            // Before the game's `quit` and before any plugin deinit: the World and every plugin are whole. What `quit`
+            // writes is not in this save; the background and terminating saves cover it.
+            if (self.started) if (self.app.get(saves)) |s| s.quitSave(&ctx);
             if (self.started and @hasDecl(Game, "quit")) Game.quit(self.core.world, &ctx);
             self.teardownPlugins(&ctx);
             self.app.resumeRun();
@@ -634,8 +644,6 @@ pub fn Loop(comptime Game: type) type {
                 // In history the game sees no input (Play branches). Lifecycle events reach the plugins only: the game's
                 // `event` could write the past World, which the log would not hold.
                 if (isLifecycle(ev)) {
-                    self.app.past = true;
-                    defer self.app.past = false;
                     try self.deliverTo(ev, false);
                     // The game gets the latest window size and foreground state once the run is live again.
                     History.holdEvent(self, ev);
