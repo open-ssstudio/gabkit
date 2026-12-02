@@ -5,3 +5,4 @@ artifacts/
 .specs/
 .gk-dev/
 .gk-dev-*/
+.crashlytics/

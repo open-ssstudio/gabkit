@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.1.0 (2026-12-02)
+
+The first tagged release. GabKit is a Zig game framework with an SDL 3 host on SDL's GPU API; games write all their
+rules in Zig. Breaking changes against pre-release main are in [docs/migrations/0.1.0.md](docs/migrations/0.1.0.md).
+
+Proven by resss04 E5 step 1: a shipped game's simulation runs as the engine App's World with byte-identical shots,
+recordings and state hashes.
+
+Since the withdrawn early tag (9a1510e, GKIT-D100) 0.1.0 also carries live restart with state (E3), World paths and
+the World panel (E4), World saves (E6), rewind and replay with changed code (D1), Firebase Analytics and Crashlytics on
+Android, the maximum-performance pass and the agent skill. Those entries come first below; the 9a1510e notes follow.
+
 ### Rewind and replay with changed code (GKIT-13.24, D1)
 - Dev builds of engine games keep a rewind history: a ring of World images (one a second, `memory.copy` into slots
   allocated once) and a fixed 16 MiB log of ticks, frames (`alpha`, `frame_dt`: the `frame` hooks replay), events and
@@ -298,14 +310,6 @@
   same seed. `audio.primaryMixer()`, `audio.requestOffline`, `Mixer.enterOffline` and `leaveOffline` back it; only the
   primary mixer is captured, and a capture a live `gk-ctl run` script started ends with the script.
 - `gk-ctl key` takes `f1` to `f24`, `up`, `down`, `pageup`, `pagedown`, `insert`, `tab` and `space` (sent as raw keys).
-
-## 0.1.0 (2026-12-01)
-
-The first tagged release. GabKit is a Zig game framework with an SDL 3 host on SDL's GPU API; games write all their
-rules in Zig. Breaking changes against pre-release main are in [docs/migrations/0.1.0.md](docs/migrations/0.1.0.md).
-
-Proven by resss04 E5 step 1: a shipped game's simulation runs as the engine App's World with byte-identical shots,
-recordings and state hashes.
 
 ### Engine and World
 - World containers (`Table` with column storage and struct-like rows, `List`), the type registry, snapshot and restore
