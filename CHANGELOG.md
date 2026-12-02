@@ -16,6 +16,23 @@
 - `engine.thermal`, an opt-in plugin that caps to 30 fps at `.severe` thermal status or worse and restores the game's cap
   at `.light` or better (GKIT-70).
 
+### Freeze watchdog (GKIT-80.1)
+- `host.watchdog`: a thread notices a game thread that stops reaching `iterate` for `Config.watchdog.threshold_ms`
+  (5000 by default, on in release, off for `--gk-script` and `--gk-headless`) and reports it once per stall, at most
+  `max_reports` (3) a session. The game thread's cost is one atomic store a frame. Background, the warm-up after start
+  and resume, late polls (device suspend, SIGSTOP) and an attached debugger are not freezes; `allowStall(ms)` gives a
+  known long load a one-shot grace. On Linux and Android the report carries the game thread's stack (a real-time
+  signal whose handler walks its frames), its `/proc` state and `wchan`, and the scene (`setScene`); it is handed to
+  `host.watchdog.forward` and logged to logcat or stderr outside SDL's log functions. `docs/host.md` "Freeze watchdog".
+- Firebase builds: a `GkFreeze` non-fatal with the game thread's `libmain.so+0xOFFSET` frames, `gk_last_freeze_ms` on
+  recovery, and on the next launch a `GkExit` non-fatal (ANR, SIGNALED, OTHER, FREEZER, EXCESSIVE_RESOURCE_USAGE, while
+  visible or during a freeze) or log line from `ApplicationExitInfo` (Android 11 and newer), marked `during_freeze`. `host.firebase.testFreeze(seconds)`
+  (dev and beta), the store demo's "Freeze game 8 s" and "Freeze 30 s" rows, and the agent command
+  `gk.freeze seconds=N` (1 to 25) in agent-control builds.
+- `host.crash`: `Report` writes into a caller's buffer; `appendHeader`, `appendTrace` (with a section order),
+  `appendFrames`, `signalTrace`, `StackBounds` and `writing` are public for the watchdog. Concurrent reports share the
+  module snapshot.
+
 ### Android dev loop and App Distribution (GKIT-66, GKIT-71)
 - `AndroidApkOptions` gains `host` (the `HostOptions` of `GameOptions.host`, now defined in `android_apk.zig` and re-exported by
   `build.zig`), `profile` (`.release` default, `.dev`) and `dev_listen_port`. `addAndroidApp` passes only the options the game set
