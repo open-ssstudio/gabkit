@@ -894,7 +894,7 @@ pub const Agent = struct {
                     if (std.mem.eql(u8, cmd.name, c.name)) break cmd;
                 } else {
                     if (std.mem.startsWith(u8, c.name, "tune.") or std.mem.eql(u8, c.name, "tune"))
-                        a.fail("no command \"{s}\" is registered: the dev tools are not attached (needs a build with -Dagent-control and a game that attaches `Dev`; an engine game gets it from engine.devtools, which attaches no dev tools in an engine run with no host). --tune-file is not needed", .{c.name})
+                        a.fail("no command \"{s}\" is registered: the dev tools are not attached (needs -Dagent-control and a game that attaches `Dev`; engine.devtools attaches none in an engine run with no host). --tune-file is not needed", .{c.name})
                     else
                         a.fail("no command \"{s}\" is registered", .{c.name});
                     return false;

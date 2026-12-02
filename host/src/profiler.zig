@@ -191,8 +191,8 @@ pub const FrameStats = struct {
     frees: u64 = 0,
     free_bytes: u64 = 0,
     alloc_violation: bool = false,
-    /// Per-tag allocation counts of the frame: the first `max_tags` tags, ascending by label id (the order their names
-    /// were first interned). A tag that has allocated at some point is listed in every later frame, with zero counts when
+    /// Per-tag allocation counts of the frame: the first `max_tags` tags, ascending by label id (a hash slot of the name, so
+    /// which tags overflow is arbitrary but stable). A tag that has allocated at some point is listed in every later frame, with zero counts when
     /// it was quiet; `tags_dropped` counts the tags that did not fit.
     tag_count: u8 = 0,
     tags_dropped: u8 = 0,
@@ -1915,9 +1915,17 @@ test "tags past the frame table are counted as dropped, and tag metrics name wha
     const frame = global.recent(0).?;
     try std.testing.expectEqual(@as(u8, max_tags), frame.tag_count);
     try std.testing.expectEqual(@as(u8, 1), frame.tags_dropped);
-    // The 17th tag has the highest label id, so it is the one the table dropped.
-    try std.testing.expectError(error.DataDropped, readMetric(frame, "allocs:" ++ names[max_tags]));
-    try std.testing.expectEqual(@as(f64, 1), try readMetric(frame, "allocs:" ++ names[0]));
+    // Label ids are hash slots, so which tag overflowed is arbitrary: exactly one is unreadable, the rest read 1.
+    var unreadable: usize = 0;
+    inline for (names) |tag| {
+        if (readMetric(frame, "allocs:" ++ tag)) |value| {
+            try std.testing.expectEqual(@as(f64, 1), value);
+        } else |err| {
+            try std.testing.expectEqual(error.DataDropped, err);
+            unreadable += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), unreadable);
     // A name only a mark (or any zone or plot) uses is not a tag.
     try std.testing.expectError(error.UnknownMetric, readMetric(frame, "allocs:only-a-mark"));
     try std.testing.expectError(error.UnknownMetric, readMetric(frame, "frees:only-a-mark"));

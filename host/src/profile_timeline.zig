@@ -640,7 +640,7 @@ pub const Frame = struct {
     events: []Event = &.{},
     memory: Memory = .{},
     dropped: u32 = 0,
-    /// The allocation tags seen so far, ascending by label id (the order their names were first interned), with this
+    /// The allocation tags seen so far, ascending by label id (a hash slot of the name, so which tags overflow is arbitrary but stable), with this
     /// frame's allocation and free counts (the first `max_tags`; `tags_dropped` counts the rest; the `live_bytes` events
     /// carry all of them).
     tag_count: u8 = 0,

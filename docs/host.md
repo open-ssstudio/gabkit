@@ -2742,7 +2742,7 @@ A drained ring's storage is reused for the next registration.
 | `hw` | the frame thread's [hardware counter](#hardware-counters) deltas (`valid` false when unavailable) |
 | `stages` | per [render stage](#hardware-counters) (`profiler.Stage`, 12 fixed scopes): calls and hardware counter sums of the frame (`calls` 0 when the stage was not counted) |
 | `allocs`, `alloc_bytes`, `frees`, `free_bytes` | successful operations and requested byte deltas through the counting allocator |
-| `tags` (`tag_count`) | per allocation tag (`profiler.TagAlloc`, the first 16 tags, ascending by label id: the order their names were first interned; `tags_dropped` counts the rest): `allocs` and `frees` of the frame through that tag's counting allocators, and the `live_bytes` under it at the end of the frame. A tag that has allocated once is listed in every later frame, with zeros when quiet |
+| `tags` (`tag_count`) | per allocation tag (`profiler.TagAlloc`, the first 16 tags, ascending by label id, a hash slot of the name, so which tags overflow is arbitrary but stable; `tags_dropped` counts the rest): `allocs` and `frees` of the frame through that tag's counting allocators, and the `live_bytes` under it at the end of the frame. A tag that has allocated once is listed in every later frame, with zeros when quiet |
 | `alloc_violation` | a frame after the first completed frame made a counted allocation |
 | `zones_dropped` | lost recorder entries or overflowed lane, name or nesting capacity |
 
