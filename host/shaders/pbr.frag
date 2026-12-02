@@ -15,14 +15,17 @@
 // flat colour by the distance, per pixel or from the vertex stage, after the volumetric fog.
 // AO multiplies the screen-space ambient occlusion into the ambient and indirect term, never the direct sun or point lights.
 layout(location=0) in vec3 v_world;
-layout(location=1) in vec3 v_normal;
-layout(location=2) in vec4 v_tangent;
+// Every varying but the world position and the UV is mediump (RelaxedPrecision): the vertex stage writes them as half floats, which halves
+// the tile-based GPU's varying traffic. The world position feeds the lighting distance, shadow and cluster lookups and stays highp; so does the
+// UV, which is a texture coordinate that tiles far past 1.
+layout(location=1) in mediump vec3 v_normal;
+layout(location=2) in mediump vec4 v_tangent;
 layout(location=3) in vec2 v_uv;
-layout(location=4) in vec4 v_color;
-layout(location=5) flat in vec2 v_override;
-layout(location=6) flat in vec3 v_emissive;
-layout(location=7) in float v_cfog;
-layout(location=8) flat in vec4 v_flash;
+layout(location=4) in mediump vec4 v_color;
+layout(location=5) flat in mediump vec2 v_override;
+layout(location=6) flat in mediump vec3 v_emissive;
+layout(location=7) in mediump float v_cfog;
+layout(location=8) flat in mediump vec4 v_flash;
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_base;
 layout(set=2,binding=1) uniform sampler2D t_mr;
@@ -90,7 +93,7 @@ layout(set=3,binding=1,std140) uniform Material {
     vec4 base_color;
     vec4 emissive;   // rgb factor, w: occlusion strength
     vec4 params;     // metallic, roughness, normal scale, alpha cutoff
-    uvec4 flags;     // x: bit 0 normal map, bit 1 base colour is sRGB, bit 2 emissive is sRGB
+    uvec4 flags;     // x: bit 0 normal map, bit 1 base colour is sRGB, bit 2 emissive is sRGB, bit 3 metal-roughness map, bit 4 occlusion map, bit 5 emissive map
 #ifdef LIGHTS
     vec4 wet_params; // x: porosity (how much of the rain's darkening the material takes; 1 default)
 #endif
@@ -400,7 +403,9 @@ void main() {
     }
     vec3 v = camera.w > 0.5 ? camera.xyz : normalize(camera.xyz - v_world);
 
-    vec4 mr = texture(t_mr, v_uv);
+    // A map the material lacks is skipped (one uniform branch, no tap): the stand-in is white, so the values below are what its sample gave.
+    vec4 mr = vec4(1.0);
+    if ((flags.x & 8u) != 0u) mr = texture(t_mr, v_uv);
     float metallic = v_override.x >= 0.0 ? v_override.x : mr.b * params.x;
     float roughness = v_override.y >= 0.0 ? v_override.y : mr.g * params.y;
     metallic = clamp(metallic, 0.0, 1.0);
@@ -441,13 +446,17 @@ void main() {
         }
     }
 #endif
-    float ao = 1.0 + emissive.w * (texture(t_occlusion, v_uv).r - 1.0);
+    float ao = 1.0;
+    if ((flags.x & 16u) != 0u) ao += emissive.w * (texture(t_occlusion, v_uv).r - 1.0);
 #ifdef AO
     // The screen-space occlusion texture covers the whole target: its texel is the fragment's.
     ao *= texture(t_ao, gl_FragCoord.xy / vec2(textureSize(t_ao, 0))).r;
 #endif
-    vec3 glow = texture(t_emissive, v_uv).rgb;
-    if ((flags.x & 4u) != 0u) glow = srgbToLinear(glow);
+    vec3 glow = vec3(1.0);
+    if ((flags.x & 32u) != 0u) {
+        glow = texture(t_emissive, v_uv).rgb;
+        if ((flags.x & 4u) != 0u) glow = srgbToLinear(glow);
+    }
     glow = glow * emissive.rgb + v_emissive;
 
     vec3 f0 = mix(vec3(0.04), base.rgb, metallic);

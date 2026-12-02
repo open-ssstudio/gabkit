@@ -20,14 +20,14 @@ layout(location=6) in vec4 a_weights;
 layout(location=7) in uint a_caster_record;
 #endif
 layout(location=0) out vec3 v_world;
-layout(location=1) out vec3 v_normal;
-layout(location=2) out vec4 v_tangent;
+layout(location=1) out mediump vec3 v_normal;
+layout(location=2) out mediump vec4 v_tangent;
 layout(location=3) out vec2 v_uv;
-layout(location=4) out vec4 v_color;
-layout(location=5) flat out vec2 v_override;
-layout(location=6) flat out vec3 v_emissive;
-layout(location=7) out float v_cfog;
-layout(location=8) flat out vec4 v_flash;
+layout(location=4) out mediump vec4 v_color;
+layout(location=5) flat out mediump vec2 v_override;
+layout(location=6) flat out mediump vec3 v_emissive;
+layout(location=7) out mediump float v_cfog;
+layout(location=8) flat out mediump vec4 v_flash;
 #ifdef CLIP
 // Wading clip (docs/3d.md "Wading clip"), built as pbr-skin-clip.vert: an instance with the wade flag is clipped by the hardware below the
 // world height `uintBitsToFloat(draw.y)`; every other instance writes a positive distance, which clips nothing.
@@ -72,8 +72,8 @@ void main() {
     float flip = dot(c0, n0) < 0.0 ? -1.0 : 1.0;
     mat3 normal_matrix = mat3(n0, cross(c2, c0), cross(c0, c1)) * flip;
     v_world = world;
-    v_normal = normal_matrix * (skin3 * a_normal.xyz);
-    v_tangent = vec4(mat3(c0, c1, c2) * (skin3 * a_tangent.xyz), a_tangent.w);
+    v_normal = normalize(normal_matrix * (skin3 * a_normal.xyz)); // unit: the instance scale squared would overflow a half float
+    v_tangent = vec4(normalize(mat3(c0, c1, c2) * (skin3 * a_tangent.xyz)), a_tangent.w);
     v_uv = a_uv;
     v_color = a_color * tint;
     v_override = w4.xy;

@@ -2252,11 +2252,16 @@ pub const State = struct {
             const mips = if (rec.textures[slot]) |t| t.mips else false;
             if (!s.headless) rec.samplers[slot] = try s.sampler(device, ref.wrap_s, ref.wrap_t, ref.filter, mips);
         }
-        // Flags: a normal map exists only when its texture resolved (a white stand-in is no tangent-space normal).
+        // Flags: a normal map exists only when its texture resolved (a white stand-in is no tangent-space normal). Bits 3 to 5 say
+        // the metal-roughness, occlusion and emissive maps resolved; pbr.frag skips the tap of a missing one, where the white stand-in
+        // would give the same values.
         const f = &rec.material.flags[0];
         if (rec.textures[2] != null) f.* |= 1;
         if (refs[0].srgb) f.* |= 2;
         if (refs[4].srgb) f.* |= 4;
+        if (rec.textures[1] != null) f.* |= 8;
+        if (rec.textures[3] != null) f.* |= 16;
+        if (rec.textures[4] != null) f.* |= 32;
     }
 
     fn samplerKey(ws: gk_mesh.format.Wrap, wt: gk_mesh.format.Wrap, filter: gk_mesh.format.Filter, mips: bool) usize {
@@ -5915,6 +5920,39 @@ test "pooled static caster records retain each node transform across shadow view
         }
     }
     try testing.expectEqual(prims.len * @sizeOf(Record), state.stats.shadow_record_bytes);
+}
+
+test "material flags name the maps that resolved (GKIT-90)" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var drawer = try host.gpu.HeadlessDrawer.initWith(a, .{ .max_quads = 16 }, .{});
+    defer drawer.deinit();
+    const stride = gk_mesh.format.vertex_stride;
+    const vertices: [3 * stride]u8 = @splat(0);
+    const prim: gk_mesh.write.PrimitiveIn = .{ .vertices = &vertices, .indices = .{ .u16 = &.{ 0, 1, 2 } } };
+    var textures: [gk_mesh.format.slot_count]gk_mesh.write.TextureIn = @splat(.{});
+    textures[@intFromEnum(gk_mesh.format.Slot.base_color)] = .{ .image = 0, .srgb = true };
+    textures[@intFromEnum(gk_mesh.format.Slot.metallic_roughness)] = .{ .image = 0 };
+    textures[@intFromEnum(gk_mesh.format.Slot.emissive)] = .{ .image = 1, .srgb = true };
+    const bytes = try gk_mesh.write.build(a, .{
+        .nodes = &.{.{ .mesh = 0 }},
+        .meshes = &.{.{ .first_primitive = 0, .primitive_count = 2 }},
+        .primitives = &.{ .{ .material = 0, .vertices = prim.vertices, .indices = prim.indices }, prim },
+        .materials = &.{.{ .textures = textures }},
+        .images = &.{ .{ .uri = "mr.png" }, .{ .uri = "glow.png" } },
+    });
+    defer a.free(bytes);
+    const Resolve = struct {
+        fn run(_: ?*anyopaque, _: []const u8) ?Texture {
+            return .{ .handle = @ptrFromInt(8), .width = 1, .height = 1 };
+        }
+    };
+    const mesh = try drawer.loadMesh(bytes, .{ .resolve = Resolve.run });
+    const prims = drawer.inner.scene.meshRec(mesh).?.prims;
+    // Base colour sRGB (2), emissive sRGB (4), metal-roughness map (8), emissive map (32); no normal map, no occlusion map.
+    try testing.expectEqual(@as(u32, 2 | 4 | 8 | 32), prims[0].material.flags[0]);
+    // A primitive without a material has no maps and no flags: pbr.frag takes the white stand-in's values.
+    try testing.expectEqual(@as(u32, 0), prims[1].material.flags[0]);
 }
 
 test "local light reach rejects only casters that every shadow map of the light rejects (GKIT-51)" {

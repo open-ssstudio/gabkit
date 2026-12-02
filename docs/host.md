@@ -2759,6 +2759,16 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   editing with `zig build shaders -Dregenerate-shaders=true`. The three mesh vertex stages read the 24-word instance record
   as six `vec4` (`uvec4` for `pbr-vat.vert`, whose packed frame words must keep their bits) and unpack it: the same bits as
   24 scalar loads, in six loads.
+- Vertex outputs and material taps (GKIT-89, GKIT-90). The mesh vertex stages write the world position (location 0, highp: the
+  lighting distance, shadow and cluster lookups and the fog read it) and the UV (3, highp: a tiling coordinate) at full precision and
+  every other varying as `mediump` (`RelaxedPrecision` in SPIR-V): normal, tangent, colour, the flat metallic-roughness
+  override, emissive and flash, and the per-vertex fog factor. A shaded vertex's varyings go from 104 to 62 bytes
+  (26 floats; 5 floats and 21 halves) beside the 16-byte position; the fragment inputs and `shadow-mask.frag`'s colour are `mediump` too. The vertex stages
+  normalize the normal and the tangent before writing them (the instance scale squared would overflow a half float; the fragment
+  stage normalized them anyway). SPIRV-Cross keeps `float` on the Metal interface, so the MSL differs only by the added code.
+  `pbr.frag` reads `flags.x` bits 3, 4 and 5 (metal-roughness, occlusion and emissive map resolved, set by
+  `fillMaterial` like bit 0 for the normal map) and skips the tap of a missing map under a uniform branch, with the white
+  stand-in's values in its place (`mr = 1`, occlusion 1, emissive map 1), so a material without those maps draws the same pixels.
 - Local light shadow casters (GKIT-51): before a point or spot light's maps cull their casters, one conservative reach test
   per instance and light (a point light's six faces share it: a cube of half side `tan_half * (far + r) + r * sqrt(1 +
   tan_half^2)` around the light, which the faces' union fits in; a spot's square cone along its map's view axis) leaves

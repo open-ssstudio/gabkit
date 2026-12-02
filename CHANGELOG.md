@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 3D vertex cost on tile-based GPUs (GKIT-89, GKIT-90): the PBR mesh vertex stages write every varying but the world position and
+  the UV at `mediump` (about 120 to 78 bytes a shaded vertex), and `pbr.frag` skips the metal-roughness, occlusion and emissive taps of
+  a material that has no such map (`flags.x` bits 3 to 5). The normal and tangent are normalized in the vertex stage. Pixels may
+  differ in the last bit of a half float; a game with a shot gate re-checks its shots.
 - **Behaviour change on Android: games are immersive by default.** The generated `MainActivity` (release and dev) hides the
   status and navigation bars until a swipe, draws behind the display cutout (`layoutInDisplayCutoutMode = SHORT_EDGES`, also on
   Android 10) and re-hides the bars on every focus gain (share sheet, app switch). `ctx.metrics.safe` is now the system bars,
