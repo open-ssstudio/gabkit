@@ -338,7 +338,8 @@ pub const FingerTable = struct {
         }
     };
 
-    /// The held contacts, lowest slot first; `phase` is the contact's latest.
+    /// The held contacts, lowest slot first; `phase` is the contact's latest. `slice()` points into the `Active`, so keep it
+    /// in a variable: `const held = ctx.fingers.active(); for (held.slice()) |f| ...`.
     pub fn active(t: *const FingerTable) Active {
         var out: Active = .{};
         for (t.slots) |slot| if (slot) |held| {
@@ -362,7 +363,7 @@ pub const FingerTable = struct {
 };
 
 /// `Context.setFingerCapture`.
-pub const FingerCapture = struct {
+const FingerCapture = struct {
     userdata: ?*anyopaque,
     claims: *const fn (userdata: ?*anyopaque, pos: input.Vec2) bool,
 };
@@ -1342,7 +1343,14 @@ pub fn Callbacks(comptime Game: type) type {
                 .mouse => |which| cfg.mouse and which != sdl.SDL_PEN_MOUSEID,
                 .touch => true,
             };
-            if (!tracked) return pointerEvent(state, id, action, pos, time);
+            if (!tracked) {
+                // SDL sends the pen's mouse press before its touch. In `.captured` mode the pen takes the UI pointer only
+                // when UI claims it, so the predicate is asked here too; a refused press is left to the touch contact.
+                if (action == .down and id == .mouse and id.mouse == sdl.SDL_PEN_MOUSEID and cfg.ui_pointer == .captured and ctx.active_pointer == null) {
+                    if (ctx.finger_capture) |c| if (!c.claims(c.userdata, pos) and !overDev(ctx, pos)) return;
+                }
+                return pointerEvent(state, id, action, pos, time);
+            }
             if (action == .down) return contactDown(state, cfg, id, pos, time, pressure);
             _ = try pointerEventReport(state, id, action, pos, time);
             const slot = ctx.fingers.find(id) orelse return;
@@ -1368,6 +1376,11 @@ pub fn Callbacks(comptime Game: type) type {
             ctx.alt_alone = false;
             if (ctx.fingers.find(id) != null) return;
             const slot = ctx.fingers.lowestFree() orelse {
+                if (agentFingerIndex(id)) |n| {
+                    ctx.agent.forgetFingers(@as(u16, 1) << @intCast(n));
+                    ctx.agent.failInput("finger {d}: all {d} finger slots are in use", .{ n, input.max_fingers });
+                    return;
+                }
                 if (!ctx.fingers.full_warned) {
                     ctx.fingers.full_warned = true;
                     sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit: more than %d contacts at once; the extra one is not delivered as a finger", @as(c_int, input.max_fingers));
@@ -1375,7 +1388,9 @@ pub fn Callbacks(comptime Game: type) type {
                 return pointerEvent(state, id, .down, pos, time);
             };
             const claimed: ?bool = if (ctx.finger_capture) |c| c.claims(c.userdata, pos) else null;
-            const takes_ui = ctx.active_pointer == null and (cfg.ui_pointer == .first_contact or claimed orelse true);
+            // A press over the dev tools takes the UI pointer whatever the game's predicate says, or the panel would be dead
+            // wherever the game's UI is.
+            const takes_ui = ctx.active_pointer == null and (cfg.ui_pointer == .first_contact or claimed orelse true or overDev(ctx, pos));
             const dev_consumed = takes_ui and try pointerEventReport(state, id, .down, pos, time);
             const is_ui = takes_ui or penLinked(ctx.active_pointer, id);
             const captured = dev_consumed or (claimed orelse (is_ui and ctx.pointer.handled));
@@ -1397,6 +1412,12 @@ pub fn Callbacks(comptime Game: type) type {
         fn cancelFingers(state: *State) !void {
             const ctx = &state.ctx;
             if (ctx.fingers_cfg == null) return;
+            // The agent's held fingers are gone with the host's: its next `finger down` must work.
+            var agent_mask: u16 = 0;
+            for (ctx.fingers.slots) |slot| if (slot) |held| if (agentFingerIndex(held.key)) |n| {
+                agent_mask |= @as(u16, 1) << @intCast(n);
+            };
+            ctx.agent.forgetFingers(agent_mask);
             for (&ctx.fingers.slots) |*slot| {
                 var finger = (slot.* orelse continue).finger;
                 slot.* = null;
@@ -1404,6 +1425,20 @@ pub fn Callbacks(comptime Game: type) type {
                 try deliverGame(state, .{ .finger = finger });
             }
             ctx.fingers.full_warned = false;
+        }
+
+        /// The agent finger (0 to 9) behind a reserved contact id, which `deliverAgent` builds from the top of the id range.
+        fn agentFingerIndex(id: Pointer) ?u8 {
+            if (id != .touch or id.touch.device != std.math.maxInt(sdl.SDL_TouchID)) return null;
+            const top: sdl.SDL_FingerID = std.math.maxInt(sdl.SDL_FingerID) - 1;
+            const n = top -% id.touch.finger;
+            return if (n < input.max_fingers) @intCast(n) else null;
+        }
+
+        /// Whether the dev tools, not the game, would take a press at `pos`.
+        inline fn overDev(ctx: *const Context, pos: input.Vec2) bool {
+            if (devtools.enabled) if (ctx.dev) |dev| return dev.overUi(pos);
+            return false;
         }
 
         /// A pen (`SDL_PEN_MOUSEID`) counts as touch: it has no hover reaction a feel should show, and it taps like a finger.
@@ -2268,6 +2303,66 @@ test "an eleventh contact is not a finger, and a focus loss or background cancel
     try Fake.expectTags(&.{ .pointer_down, .finger, .finger, .pointer_cancel, .finger, .finger, .background });
 }
 
+test "in captured mode a pen's mouse press is held to the predicate, and an agent finger survives neither focus loss nor a full table" {
+    const Fake = FingerLog(48);
+    Fake.reset();
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    const ctx = &rig.state.ctx;
+    ctx.fingers_cfg = .{ .ui_pointer = .captured };
+    Fake.claim_y_below = 32;
+    ctx.setFingerCapture(null, Fake.claims);
+    const C = AgentRig(Fake).C;
+    // refused (y = 48): the pen's mouse press does not take the pointer, and its touch is a finger only
+    var pen: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = sdl.SDL_PEN_MOUSEID, .button = sdl.SDL_BUTTON_LEFT, .x = 10, .y = 48 } };
+    var pen_up = pen;
+    pen_up.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+    var touch: sdl.SDL_Event = .{ .tfinger = .{ .type = sdl.SDL_EVENT_FINGER_DOWN, .touchID = sdl.SDL_PEN_TOUCHID, .fingerID = 0, .x = 0.1, .y = 0.75 } };
+    _ = C.event(&rig.state, &pen);
+    _ = C.event(&rig.state, &touch);
+    try Fake.expectTags(&.{.finger});
+    try std.testing.expect(!Fake.finger(0).captured);
+    try std.testing.expect(ctx.active_pointer == null);
+    touch.tfinger.type = sdl.SDL_EVENT_FINGER_UP;
+    _ = C.event(&rig.state, &touch);
+    _ = C.event(&rig.state, &pen_up);
+    Fake.len = 0;
+    // claimed (y = 16): the pen is the UI pointer
+    pen.button.y = 16;
+    pen_up.button.y = 16;
+    touch.tfinger = .{ .type = sdl.SDL_EVENT_FINGER_DOWN, .touchID = sdl.SDL_PEN_TOUCHID, .fingerID = 0, .x = 0.1, .y = 0.25 };
+    _ = C.event(&rig.state, &pen);
+    _ = C.event(&rig.state, &touch);
+    try Fake.expectTags(&.{ .pointer_down, .finger });
+    try std.testing.expect(Fake.finger(1).captured);
+    touch.tfinger.type = sdl.SDL_EVENT_FINGER_UP;
+    _ = C.event(&rig.state, &touch);
+    _ = C.event(&rig.state, &pen_up);
+    ctx.clearFingerCapture();
+
+    // agent fingers: a focus loss cancels them in the host, so the agent forgets them too
+    rig.fixedStep(60);
+    ctx.fingers_cfg = .{};
+    Fake.len = 0;
+    try C.deliverAgent(&rig.state, .{ .finger = .{ .index = 4, .phase = .down, .pos = .{ .x = 5, .y = 6 } } });
+    ctx.agent.held_fingers = 1 << 4;
+    var lost: sdl.SDL_Event = .{ .window = .{ .type = sdl.SDL_EVENT_WINDOW_FOCUS_LOST, .windowID = sdl.SDL_GetWindowID(rig.window) } };
+    _ = C.event(&rig.state, &lost);
+    try std.testing.expectEqual(@as(u16, 0), ctx.agent.held_fingers);
+    try std.testing.expectEqual(@as(u8, 0), ctx.fingers.active().len);
+    try std.testing.expectEqual(input.FingerPhase.cancel, Fake.finger(Fake.len - 1).phase);
+
+    // a full table fails an agent finger's step instead of passing silently
+    for (0..input.max_fingers) |i| touchEvent(&rig, sdl.SDL_EVENT_FINGER_DOWN, i, 0.5, 0.5);
+    ctx.agent.held_fingers = 1 << 7;
+    ctx.agent.status = .running;
+    try C.deliverAgent(&rig.state, .{ .finger = .{ .index = 7, .phase = .down, .pos = .{ .x = 5, .y = 6 } } });
+    try std.testing.expectEqual(agent.Agent.Status.failed, ctx.agent.status);
+    try std.testing.expectEqual(@as(u16, 0), ctx.agent.held_fingers);
+    try std.testing.expectEqual(@as(u8, input.max_fingers), ctx.fingers.active().len);
+}
+
 test "scripted fingers reach the game under reserved ids, and fail the step in a game that did not opt in" {
     const Fake = FingerLog(24);
     Fake.reset();
@@ -2695,6 +2790,90 @@ const DevTestGame = struct {
         game.frames += 1;
     }
 };
+
+const DevFingerGame = struct {
+    pub const config: Config = .{ .title = "Dev tools finger test" };
+    downs: usize = 0,
+    fingers: usize = 0,
+    last_captured: bool = false,
+
+    pub fn event(game: *@This(), _: *Context, e: Event) !void {
+        switch (e) {
+            .pointer_down => game.downs += 1,
+            .finger => |f| {
+                game.fingers += 1;
+                game.last_captured = f.captured;
+            },
+            else => {},
+        }
+    }
+    pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+    pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    fn refuses(_: ?*anyopaque, _: input.Vec2) bool {
+        return false;
+    }
+};
+
+test "a press over the dev panel takes the UI pointer in captured mode even when the game's predicate refuses it" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const Rig = AgentRig(DevFingerGame);
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var tune_buf: [128]u8 = undefined;
+    var rig: Rig = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    try std.testing.expect(sdl.SDL_SetWindowSize(rig.window, 960, 640));
+    const ctx = &rig.state.ctx;
+    ctx.metrics = try Metrics.fetch(rig.window);
+    ctx.device = try host.gpu.Device.init();
+    defer ctx.device.deinit();
+    ctx.gpa = std.testing.allocator;
+    ctx.tune_file = try std.fmt.bufPrint(&tune_buf, ".zig-cache/tmp/{s}/tune.json", .{temp.sub_path});
+    var dev: devtools.Dev = .{};
+    try dev.attach(ctx);
+    defer dev.deinit();
+    defer dev.detach(ctx);
+    var f1: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_F1, .scancode = sdl.SDL_SCANCODE_F1 } };
+    try Rig.C.handleEvent(&rig.state, &f1, true);
+    f1.key.type = sdl.SDL_EVENT_KEY_UP;
+    try Rig.C.handleEvent(&rig.state, &f1, true);
+    try Rig.C.advance(&rig.state);
+
+    ctx.fingers_cfg = .{ .ui_pointer = .captured };
+    ctx.setFingerCapture(null, DevFingerGame.refuses);
+    const game = &rig.state.game;
+    // the menu bar strip: dev UI
+    try std.testing.expect(dev.overUi(.{ .x = 5, .y = 5 }));
+    var down: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = 5, .y = 5 } };
+    try Rig.C.handleEvent(&rig.state, &down, true);
+    try std.testing.expect(ctx.active_pointer != null);
+    try std.testing.expectEqual(@as(usize, 0), game.downs);
+    try std.testing.expectEqual(@as(usize, 1), game.fingers);
+    try std.testing.expect(game.last_captured);
+    down.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+    try Rig.C.handleEvent(&rig.state, &down, true);
+    try std.testing.expect(ctx.active_pointer == null);
+
+    // away from the panel the predicate's refusal stands: no UI pointer, and the finger is not captured
+    var free: ?input.Vec2 = null;
+    var y: f32 = 40;
+    while (y < 600 and free == null) : (y += 20) {
+        var x: f32 = 20;
+        while (x < 940 and free == null) : (x += 20) if (!dev.overUi(.{ .x = x, .y = y })) {
+            free = .{ .x = x, .y = y };
+        };
+    }
+    const at = free orelse return;
+    var game_down: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = at.x, .y = at.y } };
+    try Rig.C.handleEvent(&rig.state, &game_down, true);
+    try std.testing.expect(ctx.active_pointer == null);
+    try std.testing.expectEqual(@as(usize, 2), game.fingers);
+    try std.testing.expect(!game.last_captured);
+    game_down.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+    try Rig.C.handleEvent(&rig.state, &game_down, true);
+}
 
 test "devtools app loads the flagged file after late attach and applies it to late tunables and a late mixer" {
     if (!devtools.enabled) return error.SkipZigTest;

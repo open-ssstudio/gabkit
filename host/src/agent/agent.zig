@@ -206,6 +206,9 @@ pub const Agent = struct {
     /// Agent fingers that are down (bit n is finger n) and where each last was. They outlive a step, so a script or live
     /// command can hold one while it does something else; the end of a script, or a cancelled step, cancels them.
     held_fingers: u16 = 0,
+    /// The script left `.running` (passed, failed, timed out, or its input could not be delivered): the next `pump` cancels
+    /// the fingers still held. One-shot, so a live finger a later command holds is left alone.
+    cancel_script_fingers: bool = false,
     finger_pos: [max_fingers]Vec2 = undefined,
     /// The legs the current `finger_move`, `fingers` or `pinch` step moves.
     finger_legs: [max_fingers]FingerLeg = undefined,
@@ -372,6 +375,7 @@ pub const Agent = struct {
         // A capture the script left running would outlive it: the game stays silent and writes an image every frame.
         if (a.media_from_script) a.endMedia();
         a.cancelOwnedCapture();
+        a.cancel_script_fingers = true;
         a.has_script = false;
         a.script_live = false;
         a.status = .running;
@@ -610,8 +614,9 @@ pub const Agent = struct {
         if (a.frame < 1) return &.{};
         if (live_on) if (a.control) |c| c.poll(a);
         const scripted = a.has_script and a.status == .running;
-        // A script that failed on delivery leaves its fingers down: lift them before anything else.
-        if (a.held_fingers != 0 and a.has_script and !scripted) a.cancelHeldFingers();
+        // A script that ended outside this function (an input that could not be delivered, the frame cap) leaves its
+        // fingers down: cancel them before anything else.
+        a.takeScriptFingers();
         if (!scripted and !a.listening()) return a.inputs[0..a.input_len];
         if (a.release) |key| {
             a.emit(.{ .key_up = key });
@@ -629,6 +634,7 @@ pub const Agent = struct {
             if (a.current == null) {
                 if (a.next >= a.steps.len) {
                     a.status = .passed;
+                    a.cancel_script_fingers = true;
                     break;
                 }
                 a.current = a.steps[a.next];
@@ -640,7 +646,7 @@ pub const Agent = struct {
             }
             if (!a.run(a.current.?)) break;
         }
-        if (a.status != .running) a.cancelHeldFingers();
+        a.takeScriptFingers();
         return a.inputs[0..a.input_len];
     }
 
@@ -678,6 +684,7 @@ pub const Agent = struct {
             return;
         }
         a.status = .failed;
+        a.cancel_script_fingers = true;
         if (!a.script_live) a.exit_failed = true;
         std.debug.print("script {s} step {d} ({s}): {s}\n", .{ a.script_name, a.current_index + 1, a.kind, text });
     }
@@ -1016,7 +1023,10 @@ pub const Agent = struct {
                 if (live_on) control.logLine(m);
                 return a.done();
             },
-            .quit => a.status = .passed,
+            .quit => {
+                a.status = .passed;
+                a.cancel_script_fingers = true;
+            },
         }
         a.current = null;
         return false;
@@ -1084,6 +1094,17 @@ pub const Agent = struct {
         }
         if (phase != .cancel) a.finger_pos[index] = pos;
         a.emit(.{ .finger = .{ .index = index, .phase = phase, .pos = pos } });
+    }
+
+    fn takeScriptFingers(a: *Agent) void {
+        if (!a.cancel_script_fingers) return;
+        a.cancel_script_fingers = false;
+        a.cancelHeldFingers();
+    }
+
+    /// The host dropped these agent fingers (bit n is finger n): focus loss, minimize or background cancelled them.
+    pub fn forgetFingers(a: *Agent, mask: u16) void {
+        a.held_fingers &= ~mask;
     }
 
     /// Cancels every finger the agent holds (the end of a script).
@@ -1749,6 +1770,52 @@ test "finger steps hold fingers across steps, move in lock step, and the end of 
     seen.clearRetainingCapacity();
     try drive(&twice, 10, &seen);
     try std.testing.expectEqualStrings("finger 1 is already down", twice.message());
+}
+
+test "the end of a script cancels its fingers once: a live finger after it is left alone, and every way a script ends cancels" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+
+    // passed: finger 3 is cancelled with the script; a finger held afterwards (a live command's) survives later frames
+    var passed = try testAgent(&ts, ".{ .steps = .{ .{ .finger_down = .{ .finger = 3, .at = .{ .x = 1, .y = 2 } } }, .quit } }");
+    defer passed.deinit();
+    try drive(&passed, 20, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, passed.status);
+    try std.testing.expectEqual(@as(u8, 3), seen.items[seen.items.len - 1][1].finger.index);
+    try std.testing.expectEqual(host.input.FingerPhase.cancel, seen.items[seen.items.len - 1][1].finger.phase);
+    passed.held_fingers = 1 << 5;
+    passed.finger_pos[5] = .{ .x = 9, .y = 9 };
+    try std.testing.expectEqual(@as(usize, 0), passed.pump().len);
+    try std.testing.expectEqual(@as(usize, 0), passed.pump().len);
+    try std.testing.expectEqual(@as(u16, 1 << 5), passed.held_fingers);
+
+    // the frame cap ends the script from outside the step loop: the next pump cancels
+    var capped = try testAgent(&ts, ".{ .max_frames = 3, .steps = .{ .{ .finger_down = .{ .finger = 2, .at = .{ .x = 1, .y = 2 } } }, .{ .wait_frames = 100 } } }");
+    defer capped.deinit();
+    seen.clearRetainingCapacity();
+    try drive(&capped, 50, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, capped.status);
+    try std.testing.expectEqual(@as(u16, 1 << 2), capped.held_fingers);
+    const after = capped.pump();
+    try std.testing.expectEqual(@as(usize, 1), after.len);
+    try std.testing.expectEqual(host.input.FingerPhase.cancel, after[0].finger.phase);
+    try std.testing.expectEqual(@as(u16, 0), capped.held_fingers);
+    try std.testing.expectEqual(@as(usize, 0), capped.pump().len);
+
+    // an input the host could not deliver fails the script mid-step
+    var refused = try testAgent(&ts, ".{ .steps = .{ .{ .finger_down = .{ .finger = 1, .at = .{ .x = 1, .y = 2 } } }, .{ .wait_frames = 100 } } }");
+    defer refused.deinit();
+    seen.clearRetainingCapacity();
+    try drive(&refused, 5, &seen);
+    try std.testing.expectEqual(@as(u16, 1 << 1), refused.held_fingers);
+    refused.failInput("delivery failed", .{});
+    const lifted = refused.pump();
+    try std.testing.expectEqual(@as(usize, 1), lifted.len);
+    try std.testing.expectEqual(@as(u8, 1), lifted[0].finger.index);
+    try std.testing.expectEqual(@as(u16, 0), refused.held_fingers);
 }
 
 test "hover and wheel resolve their target and inject one input each" {
