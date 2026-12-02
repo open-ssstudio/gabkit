@@ -9,6 +9,8 @@ pub const crash = @import("src/crash.zig");
 pub const watchdog = @import("src/watchdog.zig");
 pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
+/// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
+pub const power = @import("src/power.zig");
 pub const app = @import("src/app.zig");
 /// The engine App and plugin contract: a game declares a World, `start`, `tick` and `draw`, and plugins hold the engine's state (docs/engine.md).
 pub const engine = @import("src/engine/engine.zig");
@@ -202,6 +204,8 @@ test {
     _ = gpu;
     _ = shapes;
     _ = profiler;
+    _ = power;
+    _ = @import("src/engine/thermal.zig");
     _ = image;
     _ = @import("src/gpu/batch.zig");
     _ = @import("src/gpu/uiparticles.zig");

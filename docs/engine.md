@@ -162,6 +162,10 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 | `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) next to the game's own commands |
 | `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over the UI, under the dev overlay (`f.top`) |
 
+Not in `engine.defaults`, add with `try app.add(engine.thermal)`: `engine.thermal` caps the frame rate to 30 fps at `.severe`
+thermal status or worse and restores the game's cap at `.light` or better (`.moderate` holds). It reads `host.power.status()` in
+`frame` only, never `tick`, and writes nothing to the World (docs/host.md "Device power and thermal").
+
 **The World by path (docs/world.md "Paths").** `Loop.init` (not a plugin, so it does not depend on `engine.agent` being added)
 wires the World to the host: the `world.*` actions of live control and scripts (`gk-ctl world get|find|count|list|hash|snapshot`,
 and the dev-only writes `set|spawn|despawn|snapshot load`), the World conditions of `wait_until` and `expect`, the dev tools'

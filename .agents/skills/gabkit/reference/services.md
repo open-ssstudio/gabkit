@@ -83,3 +83,11 @@ sign-in, analytics or crash reporting.
   the game thread for seconds; before a known long synchronous load call `host.watchdog.allowStall(ms)`. Check it with
   `gk-ctl call gk.freeze seconds=8` or `host.firebase.testFreeze(8)` (dev and beta).
 - Upload native symbols per release build (`addAndroidApp(...).upload_symbols`, network); archive `<symbols_dir>` too.
+
+## Power, thermal and frame cap (`docs/host.md` "Device power and thermal")
+
+- `host.power.status()` gives `.thermal` (`.unknown` on desktop), `.headroom`, `.battery_pct`, `.battery` and `.age_ms`
+  from a sampler thread; one atomic load, any thread. Read it in `frame` or `draw`, never `tick`, never into the World.
+- Mobile frames are capped at 60 by default (`Config.frame_cap_hz = null`); `0` opts out, `host.power.setFrameCap(hz)`
+  changes it live. `app.add(engine.thermal)` caps to 30 at `.severe` thermal status and restores at `.light`.
+- `gk-ctl get power`; profiler plots `power.thermal`, `power.headroom`, `power.battery_pct` (-1 unknown).

@@ -245,6 +245,12 @@ the agent's pause is on or a failure is held; `seed_source` is `entropy` only in
 only under live control that no script drives; with `--gk-script`, or with no live control, it ends the run with a
 failure exit that names the hook, the plugin and the error.
 
+`get power` is registered by the host in every build with live control: `{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1}`.
+`thermal` is `unknown`, `none`, `light`, `moderate`, `severe`, `critical`, `emergency` or `shutdown` and `thermal_status` its number (-1 unknown);
+`headroom`, `battery_pct` and `age_ms` (milliseconds since the sample) are `null` when unknown; `battery` is `unknown`, `on_battery`,
+`no_battery`, `charging` or `charged`; `samples` counts power samples and `headroom_nan` the headroom readings the platform
+answered NaN to (the last good value is kept). On desktop `thermal` is `unknown` and `headroom` null.
+
 ### Rewind history actions
 
 An engine game with the rewind history (docs/dev-loop.md "Rewind") registers these actions; `gk-ctl` has short forms.

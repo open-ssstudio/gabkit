@@ -43,6 +43,11 @@ pub const Config = struct {
     /// the overlay opts in, for example with `sdl.SDLK_F3`.
     profiler_key: sdl.SDL_Keycode = 0,
     profiler: host.profiler.Config = .{},
+    /// Battery and thermal sampling (`host.power.status()`, `gk-ctl get power`); docs/host.md "Device power and thermal".
+    power: host.power.Config = .{},
+    /// Frame cap in Hz (`host.power.setFrameCap`); 0 is the display rate. Null: 60 on Android and iOS, the display rate
+    /// on desktop. A mobile game that wants the old uncapped behaviour sets 0.
+    frame_cap_hz: ?u16 = null,
     /// The engine App's `gpu.Drawer` options (`engine.render` passes them to `Drawer.init`), for example
     /// `.render = .{ .linear = true }`. Ignored by `host.app.Callbacks` games, which make their own Drawer.
     render: host.gpu.Options = .{},
@@ -604,7 +609,8 @@ pub fn Callbacks(comptime Game: type) type {
             if (host.firebase.enabled) host.firebase.start(config.app_version);
             try pre_init_result;
             if (parsed.flags.headless) agent.applyHeadless();
-            if (config.hz == 0 or (config.fixed_step orelse 1) == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)
+            if (config.hz == 0 or (config.fixed_step orelse 1) == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0 or
+                (config.power.enabled and config.power.interval_ms == 0))
                 return error.InvalidAppConfig;
             if (builtin.abi.isAndroid()) {
                 _ = sdl.SDL_SetHint(sdl.SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
@@ -615,6 +621,8 @@ pub fn Callbacks(comptime Game: type) type {
             if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | config.init_flags)) return error.SdlInit;
             try host.profiler.init(config.profiler);
             errdefer host.profiler.deinit();
+            host.power.start(config.power) catch |failure| sdl.SDL_Log("GabKit power sampler off: %s", @errorName(failure).ptr);
+            errdefer host.power.stop();
             try host.assets.init(config.asset_root);
             // A headless run on macOS uses a real (Cocoa) window: hide it, and keep one pixel per point so scripted
             // coordinates and layouts match the offscreen driver on other platforms (a Retina window would double them).
@@ -660,6 +668,9 @@ pub fn Callbacks(comptime Game: type) type {
             host.crash.refreshModules();
             if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, window)) return error.SwapchainInit;
             errdefer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
+            host.power.setWindow(window);
+            const frame_cap = host.power.resolveFrameCap(config.frame_cap_hz);
+            if (frame_cap != 0) host.power.setFrameCap(frame_cap);
 
             const a = std.heap.c_allocator;
             const mutex = sdl.SDL_CreateMutex() orelse return error.EventQueueInit;
@@ -688,6 +699,7 @@ pub fn Callbacks(comptime Game: type) type {
                 .deferred = .{ .mutex = mutex },
             };
             state.ctx.agent = control.*;
+            try state.ctx.agent.registerQuery("power", null, host.power.query);
             const backing = config.gpa orelse if (builtin.mode == .debug) state.debug_gpa.allocator() else a;
             errdefer if (builtin.mode == .debug and config.gpa == null) {
                 _ = state.debug_gpa.deinit();
@@ -752,6 +764,7 @@ pub fn Callbacks(comptime Game: type) type {
             }
             if (life.low_memory) try deliverGame(state, .low_memory);
             if (life.resumed) {
+                host.power.reapplyFrameCap();
                 host.watchdog.foreground();
                 ctx.metrics = try Metrics.fetch(ctx.window);
                 try deliverGame(state, .{ .resized = ctx.metrics });
@@ -849,7 +862,10 @@ pub fn Callbacks(comptime Game: type) type {
                 if (dev) |d| {
                     ticks = d.timeFor(ctx).tickPlan(fixed != null, ticks, state.clock.max_catch_up);
                 } else if (ctx.agent.on) ticks = ctx.agent.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
-                if (host.profiler.enabled) host.profiler.global.setTicks(ticks);
+                if (host.profiler.enabled) {
+                    host.profiler.global.setTicks(ticks);
+                    host.power.plotFrame();
+                }
                 for (0..ticks) |_| {
                     const tick_zone = host.profiler.zone("frame.tick");
                     defer tick_zone.end();
@@ -1045,6 +1061,8 @@ pub fn Callbacks(comptime Game: type) type {
                 _ = try synchronizeLifecycle(state);
                 return;
             }
+            // The pacing hint depends on the panel's refresh rate (docs/host.md "Device power and thermal").
+            if (e.type == sdl.SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED) host.power.reapplyFrameCap();
             switch (e.type) {
                 sdl.SDL_EVENT_QUIT => state.ctx.stop = true,
                 sdl.SDL_EVENT_WINDOW_MINIMIZED,
@@ -1246,6 +1264,7 @@ pub fn Callbacks(comptime Game: type) type {
                     defer dev_scope.leave();
                     state.game.quit(ctx);
                 }
+                host.power.stop();
                 if (devtools.enabled) ctx.dev_mixers.detachAll();
                 ctx.agent.finishRecording();
                 // A capture that fails to finish (a full disk) fails the run, so it ends before the exit code is read.
