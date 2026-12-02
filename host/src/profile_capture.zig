@@ -74,7 +74,7 @@ pub const ScopeRecord = struct {
     counts: hwc.Counts = hwc.no_counts,
 };
 
-/// Counters stored per capture version: `{2: 41, 3: 42, 4: 52, 5: 52}`. A file reads with the counters after its count at
+/// Counters stored per capture version: `{2: 41, 3: 42, 4: 52, 5: 52, 6: 52}`. A file reads with the counters after its count at
 /// zero; a newer version extends `countersInVersion` and `counter_names` together. Every other version is `VersionMismatch`.
 const v2_counter_count = 41;
 const v3_counter_count = 42;
@@ -88,7 +88,7 @@ fn countersInVersion(file_version: u16) ?usize {
     return switch (file_version) {
         2 => v2_counter_count,
         3 => v3_counter_count,
-        4, 5 => v4_counter_count,
+        4, 5, 6 => v4_counter_count,
         else => null,
     };
 }
@@ -133,6 +133,24 @@ pub const Event = struct {
     free_bytes: u64 = 0,
 };
 
+/// The frames a capture holds, `first` to `last` inclusive; null for an empty capture.
+pub fn captureRange(profile: *const Profile) ?FrameRange {
+    if (profile.frames.len == 0) return null;
+    var range: FrameRange = .{ .first = profile.frames[0].index, .last = profile.frames[0].index };
+    for (profile.frames[1..]) |frame| {
+        range.first = @min(range.first, frame.index);
+        range.last = @max(range.last, frame.index);
+    }
+    return range;
+}
+
+/// `error.FrameRangeOutOfRange` when `range` selects no frame of `profile`. A range that only partly overlaps the capture
+/// selects the frames it covers.
+pub fn checkRange(profile: *const Profile, range: FrameRange) error{FrameRangeOutOfRange}!void {
+    const held = captureRange(profile) orelse return error.FrameRangeOutOfRange;
+    if (range.last < held.first or range.first > held.last) return error.FrameRangeOutOfRange;
+}
+
 pub const Frame = struct {
     index: u64,
     start_ns: u64,
@@ -148,7 +166,8 @@ pub const Profile = struct {
     frames: []Frame,
     truncated: bool = false,
     /// The capture version the file was written with: version 2 `cpu_ns` includes the present wait, versions 3 and up
-    /// exclude it. Version 4 and up carry hardware counters, version 5 also the per-stage ones.
+    /// exclude it. Version 4 and up carry hardware counters, version 5 also the per-stage ones, version 6 per-tag allocation
+    /// counts in the `live_bytes` events.
     version: u16 = current_version,
     /// Version 5: the stage names `Frame.scopes` index. Empty for older files.
     scope_names: []const []const u8 = &.{},
@@ -173,8 +192,11 @@ pub const FrameRange = struct { first: u64, last: u64 };
 
 const magic = "GKPF";
 /// Version 3 added the `present_wait_ns` counter and made `cpu_ns` exclude it; version 4 added the hardware counters;
-/// version 5 the per-stage hardware counters. Version 2, 3 and 4 files still decode.
-const current_version: u16 = 5;
+/// version 5 the per-stage hardware counters; version 6 keeps the layout and gives each `live_bytes` event its tag's allocation
+/// and free counts of the frame in `allocs` and `frees`. Version 2 to 5 files still decode.
+const current_version: u16 = 6;
+/// First version whose `live_bytes` events carry per-frame allocation counts (`Event.allocs`, `Event.frees`).
+const tag_counts_version: u16 = 6;
 const fixed_header_len = 16;
 const min_stage_record_len = 4; // stage, calls, counted calls and mask
 const min_event_len = 19; // kind/thread/depth, name, timestamps, value, and four counters
@@ -482,6 +504,14 @@ pub const DiffEntry = struct {
     /// False for a hardware counter that one side lacks, such as any capture without hardware counters (versions 2 and 3):
     /// there is no delta, not a delta of zero.
     available: bool = true,
+    /// The per-frame medians behind a counter or tag row (`baseline` and `candidate` are the means). `impact` then orders by
+    /// the median change and `tie` by the mean change. Rows without a median leave `has_p50` false.
+    has_p50: bool = false,
+    p50_baseline: ?f64 = null,
+    p50_candidate: ?f64 = null,
+    p50_delta: ?f64 = null,
+    p50_percent: ?f64 = null,
+    tie: f128 = 0,
 };
 
 /// A stage's median per-frame value of one hardware event, baseline against candidate (`DiffEntry.baseline` and `candidate`
@@ -505,6 +535,9 @@ pub const DiffReport = struct {
     plots: []DiffEntry,
     live_bytes: []DiffEntry,
     scope_hw: []ScopeDiff,
+    /// Per allocation tag, the frame's allocation and free counts (`name` is `TAG/allocs` or `TAG/frees`); a side older than
+    /// version 6 has none, so such a row is not available.
+    tag_allocs: []DiffEntry,
 };
 
 /// Aggregates both captures, then sorts each result set by absolute change in descending order.
@@ -539,8 +572,10 @@ pub fn compare(a: std.mem.Allocator, baseline: *const Profile, candidate: *const
     var counters: std.ArrayList(DiffEntry) = .empty;
     for (counter_names, 0..) |name, i| {
         if (i == hw_flags_index) continue;
+        const old_values = try counterValues(a, baseline, i, normalise);
+        const new_values = try counterValues(a, candidate, i, normalise);
         if (i < base_counter_count) {
-            try counters.append(a, makeDiff(name, perFrame(old_counters[i], baseline.frames.len), perFrame(new_counters[i], candidate.frames.len)));
+            try counters.append(a, withMedians(makeDiff(name, perFrame(old_counters[i], baseline.frames.len), perFrame(new_counters[i], candidate.frames.len)), old_values, new_values, continuousCounter(i)));
             continue;
         }
         // A hardware event is compared per frame that counted it. A side with no such frame (every version 2 and 3
@@ -559,7 +594,7 @@ pub fn compare(a: std.mem.Allocator, baseline: *const Profile, candidate: *const
             });
             continue;
         }
-        try counters.append(a, makeDiff(name, perFrame(old_counters[i], old_frames), perFrame(new_counters[i], new_frames)));
+        try counters.append(a, withMedians(makeDiff(name, perFrame(old_counters[i], old_frames), perFrame(new_counters[i], new_frames)), old_values, new_values, true));
     }
     std.mem.sort(DiffEntry, counters.items, {}, diffImpactLess);
     return .{
@@ -569,7 +604,121 @@ pub fn compare(a: std.mem.Allocator, baseline: *const Profile, candidate: *const
         .plots = try namedDiffs(a, baseline, candidate, .plot),
         .live_bytes = try namedDiffs(a, baseline, candidate, .live_bytes),
         .scope_hw = try scopeDiffs(a, baseline, candidate),
+        .tag_allocs = try tagDiffs(a, baseline, candidate),
     };
+}
+
+/// Counter `i`'s value in every frame of `profile` that has it, ascending (`legacy_cpu` as in `sumCounters`).
+fn counterValues(a: std.mem.Allocator, profile: *const Profile, i: usize, legacy_cpu: bool) ![]u64 {
+    var values: std.ArrayList(u64) = .empty;
+    const cpu = counterIndex("cpu_ns");
+    const wait = counterIndex("present_wait_ns");
+    for (profile.frames) |*frame| {
+        if (!counterApplies(frame, i)) continue;
+        const raised = if (i == cpu and legacy_cpu and profile.version >= 3) frame.counters[wait] else 0;
+        try values.append(a, frame.counters[i] +| raised);
+    }
+    std.mem.sort(u64, values.items, {}, std.sort.asc(u64));
+    return values.items;
+}
+
+/// Whether counter `i` is a continuous measure (a time or a hardware count), whose diff ranks by the median delta. The rest
+/// are event counts (allocs, frees, uploads, textures_created, draws, ...), sizes and flags: mostly 0 with sparse spikes, so
+/// their median hides the change and they rank by the mean delta.
+fn continuousCounter(i: usize) bool {
+    return i >= base_counter_count or std.mem.endsWith(u8, counter_names[i], "_ns");
+}
+
+/// `entry` (a mean comparison) with the comparison of the per-frame medians of `old` and `new` (ascending, either may be
+/// empty) added as the `p50` fields. With `lead_median` the row ranks by the median delta, the mean breaking ties, unless
+/// both medians are 0 (the mean then ranks it); without it the mean ranks.
+fn withMedians(entry: DiffEntry, old: []const u64, new: []const u64, lead_median: bool) DiffEntry {
+    var row = entry;
+    if (old.len == 0 or new.len == 0) return row;
+    const median_row = makeDiff(entry.name, median(old), median(new));
+    row.has_p50 = true;
+    row.p50_baseline = median_row.baseline;
+    row.p50_candidate = median_row.candidate;
+    row.p50_delta = median_row.delta;
+    row.p50_percent = median_row.percent;
+    if (lead_median and (median_row.baseline.? != 0 or median_row.candidate.? != 0)) {
+        row.tie = entry.impact;
+        row.impact = median_row.impact;
+    }
+    return row;
+}
+
+/// Per frame allocation and free counts of one tag, ascending, from the `live_bytes` events of a version 6 capture.
+const TagValues = struct { name: []const u8, allocs: []u64, frees: []u64 };
+
+fn tagValues(a: std.mem.Allocator, profile: *const Profile) ![]TagValues {
+    if (profile.version < tag_counts_version) return &.{};
+    const positions = try a.alloc(usize, profile.frames.len);
+    for (positions, 0..) |*position, i| position.* = i;
+    const samples = try namedSamples(a, profile, positions, .live_bytes);
+    var out: std.ArrayList(TagValues) = .empty;
+    var i: usize = 0;
+    while (i < samples.len) {
+        const start = i;
+        while (i < samples.len and std.mem.eql(u8, samples[i].name, samples[start].name)) i += 1;
+        const allocs = try a.alloc(u64, i - start);
+        const frees = try a.alloc(u64, i - start);
+        for (samples[start..i], allocs, frees) |sample, *alloc, *free| {
+            alloc.* = sample.allocs;
+            free.* = sample.frees;
+        }
+        std.mem.sort(u64, allocs, {}, std.sort.asc(u64));
+        std.mem.sort(u64, frees, {}, std.sort.asc(u64));
+        try out.append(a, .{ .name = samples[start].name, .allocs = allocs, .frees = frees });
+    }
+    return out.items;
+}
+
+fn meanOf(values: []const u64) f64 {
+    var sum: u128 = 0;
+    for (values) |v| sum += v;
+    return perFrame(sum, values.len);
+}
+
+fn findTag(tags: []const TagValues, name: []const u8) ?TagValues {
+    for (tags) |t| if (std.mem.eql(u8, t.name, name)) return t;
+    return null;
+}
+
+/// Per tag and kind (allocs, frees), the per-frame mean and median over the frames that sampled the tag. A tag only one side
+/// has, or a side without per-tag counts (before version 6), is a row that is not available.
+fn tagDiffs(a: std.mem.Allocator, baseline: *const Profile, candidate: *const Profile) ![]DiffEntry {
+    const old = try tagValues(a, baseline);
+    const new = try tagValues(a, candidate);
+    var rows: std.ArrayList(DiffEntry) = .empty;
+    for ([_][]const TagValues{ old, new }, 0..) |side, side_index| {
+        for (side) |tag| {
+            if (side_index == 1 and findTag(old, tag.name) != null) continue;
+            const other = findTag(if (side_index == 0) new else old, tag.name);
+            for ([_][]const u8{ "allocs", "frees" }) |kind| {
+                const mine = if (kind[0] == 'a') tag.allocs else tag.frees;
+                const theirs: []const u64 = if (other) |o| (if (kind[0] == 'a') o.allocs else o.frees) else &.{};
+                const base_values = if (side_index == 0) mine else theirs;
+                const cand_values = if (side_index == 0) theirs else mine;
+                const row_name = try std.fmt.allocPrint(a, "{s}/{s}", .{ tag.name, kind });
+                if (base_values.len != 0 and cand_values.len != 0) {
+                    try rows.append(a, withMedians(makeDiff(row_name, meanOf(base_values), meanOf(cand_values)), base_values, cand_values, false));
+                } else {
+                    try rows.append(a, .{
+                        .name = row_name,
+                        .baseline = if (base_values.len != 0) meanOf(base_values) else null,
+                        .candidate = if (cand_values.len != 0) meanOf(cand_values) else null,
+                        .delta = null,
+                        .percent = null,
+                        .impact = 0,
+                        .available = false,
+                    });
+                }
+            }
+        }
+    }
+    std.mem.sort(DiffEntry, rows.items, {}, diffImpactLess);
+    return rows.items;
 }
 
 /// Values of one hardware event of the stage `scope` over `selected` frames (all when null) that counted it completely,
@@ -657,7 +806,7 @@ fn sumCounters(profile: *const Profile, legacy_cpu: bool) [counter_names.len]u12
     return totals;
 }
 
-const NamedSample = struct { name: []const u8, frame: usize, value: f64 };
+const NamedSample = struct { name: []const u8, frame: usize, value: f64, allocs: u64 = 0, frees: u64 = 0 };
 
 fn namedSamples(a: std.mem.Allocator, profile: *const Profile, frame_positions: []const usize, kind: EventKind) ![]NamedSample {
     var samples: std.ArrayList(NamedSample) = .empty;
@@ -678,6 +827,8 @@ fn namedSamples(a: std.mem.Allocator, profile: *const Profile, frame_positions: 
             .name = entry.key_ptr.*,
             .frame = selected_pos,
             .value = entry.value_ptr.value,
+            .allocs = entry.value_ptr.allocs,
+            .frees = entry.value_ptr.frees,
         });
     }
     std.mem.sort(NamedSample, samples.items, {}, namedSampleLess);
@@ -763,6 +914,7 @@ fn makeDiff(name: []const u8, old: f64, new: f64) DiffEntry {
 
 fn diffImpactLess(_: void, left: DiffEntry, right: DiffEntry) bool {
     if (left.impact != right.impact) return left.impact > right.impact;
+    if (left.tie != right.tie) return left.tie > right.tie;
     return std.mem.lessThan(u8, left.name, right.name);
 }
 
@@ -779,6 +931,8 @@ pub fn writeDiff(a: std.mem.Allocator, baseline: *const Profile, candidate: *con
     try writeDiffEntries(report.plots, w);
     try w.writeAll(",\"live_bytes\":");
     try writeDiffEntries(report.live_bytes, w);
+    try w.writeAll(",\"tag_allocs\":");
+    try writeDiffEntries(report.tag_allocs, w);
     try w.writeAll(",\"scope_hw\":[");
     for (report.scope_hw, 0..) |row, i| {
         if (i != 0) try w.writeByte(',');
@@ -805,6 +959,16 @@ fn writeDiffEntries(rows: []const DiffEntry, w: *std.Io.Writer) std.Io.Writer.Er
         if (i != 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
         try writeJsonString(w, row.name);
+        if (row.has_p50) {
+            try w.writeAll(",\"baseline_p50\":");
+            try writeOptional(w, row.p50_baseline);
+            try w.writeAll(",\"candidate_p50\":");
+            try writeOptional(w, row.p50_candidate);
+            try w.writeAll(",\"delta_p50\":");
+            try writeOptional(w, row.p50_delta);
+            try w.writeAll(",\"percent_p50\":");
+            try writeOptional(w, row.p50_percent);
+        }
         try w.writeAll(",\"baseline\":");
         try writeOptional(w, row.baseline);
         try w.writeAll(",\"candidate\":");
@@ -829,6 +993,7 @@ const ZoneStat = struct { name: u16, total: u128 = 0, self: u128 = 0, work: u128
 
 /// Writes inclusive/exclusive zone distributions, worst frames, allocation totals, and every counter.
 pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?FrameRange, w: *std.Io.Writer) !void {
+    if (range) |r| try checkRange(profile, r);
     var selected: std.ArrayList(usize) = .empty;
     for (profile.frames, 0..) |frame, i| {
         if (range) |r| if (frame.index < r.first or frame.index > r.last) continue;
@@ -904,6 +1069,8 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     try w.writeAll("{\"ok\":true,\"command\":\"summary\",\"frame_count\":");
     try w.print("{d},\"version\":{d},\"truncated\":{},\"frame_range\":", .{ selected.items.len, profile.version, profile.truncated });
     if (range) |r| try w.print("{{\"first\":{d},\"last\":{d}}}", .{ r.first, r.last }) else try w.writeAll("null");
+    try w.writeAll(",\"capture_range\":");
+    if (captureRange(profile)) |held| try w.print("{{\"first\":{d},\"last\":{d}}}", .{ held.first, held.last }) else try w.writeAll("null");
     try w.writeAll(",\"zones_by_total\":");
     try writeZoneRows(a, profile, samples.items, zones_by_total, selected.items.len, w);
     try w.writeAll(",\"zones_by_self\":");
@@ -929,6 +1096,7 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
         var maximum: u64 = 0;
         var last: u64 = 0;
         var counted: usize = 0;
+        var values: std.ArrayList(u64) = .empty;
         for (selected.items) |frame_pos| {
             const frame = &profile.frames[frame_pos];
             if (!counterApplies(frame, counter_index)) continue;
@@ -936,17 +1104,21 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
             maximum = @max(maximum, value);
             last = value;
             counted += 1;
+            try values.append(a, value);
         }
+        std.mem.sort(u64, values.items, {}, std.sort.asc(u64));
         if (!first_counter) try w.writeByte(',');
         first_counter = false;
         try w.writeAll("{\"name\":");
         try writeJsonString(w, name);
         // A hardware event no selected frame counted has no value at all: null, never zero.
         if (counted == 0 and counter_index >= base_counter_count) {
-            try w.writeAll(",\"sum\":null,\"max\":null,\"last\":null,\"avg\":null");
+            try w.writeAll(",\"sum\":null,\"max\":null,\"last\":null,\"avg\":null,\"p50\":null");
         } else {
             try w.print(",\"sum\":{d},\"max\":{d},\"last\":{d},\"avg\":", .{ totals[counter_index], maximum, last });
             if (counted == 0) try w.writeAll("null") else try w.print("{d}", .{perFrame(totals[counter_index], counted)});
+            try w.writeAll(",\"p50\":");
+            if (counted == 0) try w.writeAll("null") else try w.print("{d}", .{median(values.items)});
         }
         if (counter_index >= base_counter_count) try w.print(",\"frames\":{d}", .{counted});
         try w.writeByte('}');
@@ -957,9 +1129,42 @@ pub fn writeSummary(a: std.mem.Allocator, profile: *const Profile, range: ?Frame
     try writeNamedSeries(a, plots, "name", w);
     try w.writeAll(",\"live_bytes\":");
     try writeNamedSeries(a, live_bytes, "tag", w);
+    try w.writeAll(",\"tag_allocs\":");
+    const tag_samples: []const NamedSample = if (profile.version >= tag_counts_version) live_bytes else &.{};
+    try writeTagSummary(a, tag_samples, w);
     try w.writeAll(",\"scope_hw\":");
     try writeScopeSummary(a, profile, selected.items, w);
     try w.writeAll("}\n");
+}
+
+/// Per allocation tag, the distribution of the frame's allocation and free counts over the selected frames that sampled the
+/// tag: `[{"tag","sample_count","allocs":{"sum","p50","p95","max"},"frees":{...}}]`. Empty for a file before version 6.
+fn writeTagSummary(a: std.mem.Allocator, samples: []const NamedSample, w: *std.Io.Writer) !void {
+    try w.writeByte('[');
+    var i: usize = 0;
+    var first = true;
+    while (i < samples.len) {
+        const start = i;
+        while (i < samples.len and std.mem.eql(u8, samples[i].name, samples[start].name)) i += 1;
+        const group = samples[start..i];
+        if (!first) try w.writeByte(',');
+        first = false;
+        try w.writeAll("{\"tag\":");
+        try writeJsonString(w, group[0].name);
+        try w.print(",\"sample_count\":{d}", .{group.len});
+        const values = try a.alloc(u64, group.len);
+        for ([_][]const u8{ "allocs", "frees" }) |kind| {
+            var sum: u128 = 0;
+            for (group, values) |sample, *value| {
+                value.* = if (kind[0] == 'a') sample.allocs else sample.frees;
+                sum += value.*;
+            }
+            std.mem.sort(u64, values, {}, std.sort.asc(u64));
+            try w.print(",\"{s}\":{{\"sum\":{d},\"p50\":{d},\"p95\":{d},\"max\":{d}}}", .{ kind, sum, median(values), values[percentileRank(values.len, 95)], values[values.len - 1] });
+        }
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
 }
 
 /// Per stage and event, the distribution over the selected frames that counted it: `[{"name","events":{"instructions":
@@ -1401,13 +1606,13 @@ fn testProfile(allocator: std.mem.Allocator, duration: u64, uploads: u64, frame_
     return decode(allocator, encoded.written());
 }
 
-test "the capture format is version 5 and still reads versions 2, 3 and 4" {
+test "the capture format is version 6 and still reads versions 2 to 5" {
     var header: [fixed_header_len]u8 = @splat(0);
     @memcpy(header[0..4], magic);
     header[4] = 1;
     try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
     header[4] = current_version + 1;
-    try std.testing.expectEqual(@as(u8, 6), header[4]);
+    try std.testing.expectEqual(@as(u8, 7), header[4]);
     try std.testing.expectError(error.VersionMismatch, decode(std.testing.allocator, &header));
 
     // A version 2 file: no tables, one frame of 41 counters (each its index + 1) and no events.
@@ -1424,7 +1629,7 @@ test "the capture format is version 5 and still reads versions 2, 3 and 4" {
     try std.testing.expectEqual(@as(u64, 0), old.frames[0].counters[counterIndex("present_wait_ns")]);
     try std.testing.expectEqual(@as(u16, 2), old.version);
 
-    // A version 5 file round trips the present wait, the hardware counters and their flags.
+    // A version 6 file round trips the present wait, the hardware counters and their flags.
     var counters: [counter_names.len]u64 = @splat(0);
     counters[counterIndex("present_wait_ns")] = 14_500_000;
     for (base_counter_count..hw_flags_index) |i| counters[i] = 1_000 + i;
@@ -1433,10 +1638,10 @@ test "the capture format is version 5 and still reads versions 2, 3 and 4" {
     defer encoded.deinit();
     try writeHeader(&encoded.writer, &.{}, &.{}, 1);
     try writeFrame(&encoded.writer, .{ .index = 0, .start_ns = 0, .counters = counters, .events = &.{} });
-    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, encoded.written()[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, encoded.written()[4..6], .little));
     var current = try decode(std.testing.allocator, encoded.written());
     defer current.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u16, 5), current.version);
+    try std.testing.expectEqual(@as(u16, 6), current.version);
     try std.testing.expectEqual(stage_count, current.scope_names.len);
     try std.testing.expectEqualStrings("drawer.prepare", current.scope_names[0]);
     try std.testing.expectEqualSlices(u64, &counters, &current.frames[0].counters);
@@ -1557,7 +1762,7 @@ test "a summary ranks zones by work, without the present waits inside them" {
     var out: std.Io.Writer.Allocating = .init(a);
     try writeSummary(a, &profile, null, &out.writer);
     const json = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
-    try std.testing.expectEqual(@as(i64, 5), json.object.get("version").?.integer);
+    try std.testing.expectEqual(@as(i64, 6), json.object.get("version").?.integer);
     const rows = json.object.get("zones_by_total").?.array.items;
     try std.testing.expectEqualStrings("encode", rows[0].object.get("name").?.string);
     try std.testing.expectEqual(@as(i64, 4_000), rows[0].object.get("work_total_ns").?.integer);
@@ -1578,7 +1783,7 @@ fn hwTestFrame(index: u64, flags: u64, counts: [hwc.event_count]u64) Frame {
 
 const all_hw_mask: u64 = ((1 << hwc.event_count) - 1) << hw_flag_mask_shift;
 
-test "version 5 hardware counters and flags round trip unchanged" {
+test "version 6 hardware counters and flags round trip unchanged" {
     const threads = [_][]const u8{"main"};
     const names = [_][]const u8{"x"};
     const full: [hwc.event_count]u64 = .{ 1_000_000, 2_500_000, 300_000, 3_000, 40_000, 5_000, 600, 700_000, 7_000 };
@@ -1590,7 +1795,7 @@ test "version 5 hardware counters and flags round trip unchanged" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const profile = try decode(arena.allocator(), encoded.written());
-    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, encoded.written()[4..6], .little));
+    try std.testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, encoded.written()[4..6], .little));
     try std.testing.expectEqual(@as(usize, 1), profile.frames.len);
     const got = profile.frames[0].counters;
     try std.testing.expectEqualSlices(u64, &full, got[base_counter_count..][0..hwc.event_count]);
@@ -1886,4 +2091,146 @@ test "summary and diff aggregate hardware counters only over frames that have th
     try std.testing.expectEqual(@as(?f64, 300), found.baseline);
     try std.testing.expect(found.available);
     for (same.counters) |entry| try std.testing.expect(!std.mem.eql(u8, entry.name, "hw_flags"));
+}
+
+test "diff ranks sparse event counters by the mean and times by the median" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{"x"};
+    const uploads = counterIndex("uploads");
+    const gpu = counterIndex("gpu_ns");
+    var base: std.Io.Writer.Allocating = .init(a);
+    var cand: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&base.writer, &threads, &names, 10);
+    try writeHeader(&cand.writer, &threads, &names, 10);
+    for (0..10) |i| {
+        var old = hwTestFrame(i + 1, 0, @splat(0));
+        var new = hwTestFrame(i + 1, 0, @splat(0));
+        old.counters[gpu] = 1000;
+        new.counters[gpu] = 1010;
+        // One spike frame in 10: the median is 0 on both sides, the mean moves by 100.
+        old.counters[uploads] = if (i == 0) 1000 else 0;
+        try writeFrame(&base.writer, old);
+        try writeFrame(&cand.writer, new);
+    }
+    const baseline = try decode(a, base.written());
+    const candidate = try decode(a, cand.written());
+    const report = try compare(a, &baseline, &candidate);
+    var uploads_at: ?usize = null;
+    var gpu_at: ?usize = null;
+    for (report.counters, 0..) |entry, i| {
+        if (std.mem.eql(u8, entry.name, "uploads")) uploads_at = i;
+        if (std.mem.eql(u8, entry.name, "gpu_ns")) gpu_at = i;
+    }
+    try std.testing.expect(uploads_at.? < gpu_at.?);
+    try std.testing.expectEqual(@as(?f64, 0), report.counters[uploads_at.?].p50_delta);
+    try std.testing.expectEqual(@as(?f64, -100), report.counters[uploads_at.?].delta);
+    try std.testing.expectEqual(@as(?f64, 10), report.counters[gpu_at.?].p50_delta);
+}
+
+/// A version 6 frame whose heap tag has `allocs` and `frees` in the frame, with `instructions` counted.
+fn tagTestFrame(index: u64, instructions: u64, allocs: u64, frees: u64, events: *[1]Event) Frame {
+    events.* = .{.{ .start_ns = 1 + index, .end_ns = 1 + index, .name = 0, .kind = .live_bytes, .value = 100, .allocs = allocs, .frees = frees }};
+    var frame = hwTestFrame(index, hw_flag_valid | all_hw_mask, @splat(1));
+    frame.counters[base_counter_count + @intFromEnum(hwc.Event.instructions)] = instructions;
+    frame.events = events;
+    return frame;
+}
+
+test "per-tag allocation counts round trip, and summary and diff show them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{"heap"};
+    var slots: [5][1]Event = undefined;
+
+    var base: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&base.writer, &threads, &names, 3);
+    for (0..3) |i| try writeFrame(&base.writer, tagTestFrame(10 + i, 100 * (i + 1), i * 2, i, &slots[i]));
+    const baseline = try decode(a, base.written());
+    try std.testing.expectEqual(@as(u64, 4), baseline.frames[2].events[0].allocs);
+    try std.testing.expectEqual(@as(u64, 2), baseline.frames[2].events[0].frees);
+
+    var cand: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&cand.writer, &threads, &names, 3);
+    // Frame totals 150, 250, 10_000 (median 250, mean 3466); the heap allocates 3 per frame.
+    const totals = [_]u64{ 150, 250, 10_000 };
+    for (0..3) |i| try writeFrame(&cand.writer, tagTestFrame(10 + i, totals[i], 3, 0, &slots[3 + i % 2]));
+    const candidate = try decode(a, cand.written());
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    try writeSummary(a, &baseline, null, &out.writer);
+    const summary = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    const tag = summary.object.get("tag_allocs").?.array.items[0].object;
+    try std.testing.expectEqualStrings("heap", tag.get("tag").?.string);
+    try std.testing.expectEqual(@as(f64, 6), jsonNumber(tag.get("allocs").?.object.get("sum").?));
+    try std.testing.expectEqual(@as(f64, 2), jsonNumber(tag.get("allocs").?.object.get("p50").?));
+    try std.testing.expectEqual(@as(f64, 1), jsonNumber(tag.get("frees").?.object.get("p50").?));
+    for (summary.object.get("counters").?.array.items) |counter| {
+        if (!std.mem.eql(u8, counter.object.get("name").?.string, "hw_instructions")) continue;
+        try std.testing.expectEqual(@as(f64, 200), jsonNumber(counter.object.get("p50").?));
+        try std.testing.expectEqual(@as(f64, 200), jsonNumber(counter.object.get("avg").?));
+    }
+
+    out.clearRetainingCapacity();
+    try writeDiff(a, &baseline, &candidate, &out.writer);
+    const diff = try std.json.parseFromSliceLeaky(std.json.Value, a, out.written(), .{});
+    var seen_instructions = false;
+    for (diff.object.get("counters").?.array.items) |row| {
+        if (!std.mem.eql(u8, row.object.get("name").?.string, "hw_instructions")) continue;
+        seen_instructions = true;
+        try std.testing.expectEqual(@as(f64, 50), jsonNumber(row.object.get("delta_p50").?));
+        try std.testing.expectEqual(@as(f64, 250), jsonNumber(row.object.get("candidate_p50").?));
+        try std.testing.expect(jsonNumber(row.object.get("delta").?) > 3000);
+    }
+    try std.testing.expect(seen_instructions);
+    // The counters lead with the median change: hw_instructions' median moved by 50, so it is ranked by that and not by its mean.
+    try std.testing.expectEqualStrings("hw_instructions", (try compare(a, &baseline, &candidate)).counters[0].name);
+    var allocs_row: ?std.json.Value = null;
+    for (diff.object.get("tag_allocs").?.array.items) |row| {
+        if (std.mem.eql(u8, row.object.get("name").?.string, "heap/allocs")) allocs_row = row;
+    }
+    try std.testing.expectEqual(@as(f64, 1), jsonNumber(allocs_row.?.object.get("delta_p50").?));
+    try std.testing.expectEqual(@as(f64, 3), jsonNumber(allocs_row.?.object.get("candidate").?));
+
+    // A version 5 file has no per-tag counts: no summary rows, and diff rows that are not available.
+    var v5: std.Io.Writer.Allocating = .init(a);
+    try writeHeaderVersion(&v5.writer, 5, &threads, &names, 1, false);
+    try writeFrame(&v5.writer, tagTestFrame(10, 1, 9, 9, &slots[0]));
+    const old = try decode(a, v5.written());
+    try std.testing.expectEqual(@as(u16, 5), old.version);
+    out.clearRetainingCapacity();
+    try writeSummary(a, &old, null, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"tag_allocs\":[]") != null);
+    const mixed = try compare(a, &old, &candidate);
+    try std.testing.expect(mixed.tag_allocs.len == 2);
+    for (mixed.tag_allocs) |row| {
+        try std.testing.expect(!row.available);
+        try std.testing.expectEqual(@as(?f64, null), row.delta);
+        try std.testing.expectEqual(@as(?f64, null), row.baseline);
+    }
+}
+
+test "a summary reports the capture's frame range and rejects a range outside it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var enc: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&enc.writer, &.{"main"}, &.{"x"}, 3);
+    for ([_]u64{ 500, 501, 502 }) |index| try writeFrame(&enc.writer, hwTestFrame(index, 0, @splat(0)));
+    const profile = try decode(a, enc.written());
+    try std.testing.expectEqualDeep(FrameRange{ .first = 500, .last = 502 }, captureRange(&profile).?);
+
+    var out: std.Io.Writer.Allocating = .init(a);
+    try writeSummary(a, &profile, null, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"capture_range\":{\"first\":500,\"last\":502}") != null);
+    // A partly overlapping range selects the frames it covers.
+    out.clearRetainingCapacity();
+    try writeSummary(a, &profile, .{ .first = 0, .last = 501 }, &out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"frame_count\":2,") != null);
+    try std.testing.expectError(error.FrameRangeOutOfRange, writeSummary(a, &profile, .{ .first = 0, .last = 499 }, &out.writer));
+    try std.testing.expectError(error.FrameRangeOutOfRange, writeSummary(a, &profile, .{ .first = 503, .last = 900 }, &out.writer));
 }

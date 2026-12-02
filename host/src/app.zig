@@ -2310,6 +2310,35 @@ test "devtools detaches after the game cleared ctx.dev and initializes again aft
     }
 }
 
+test "devtools app tune.set from a script works with no tune file, on in-memory overrides" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const Rig = AgentRig(DevTestGame);
+    var rig: Rig = undefined;
+    host.agent.applyHeadless();
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    const ctx = &rig.state.ctx;
+    try std.testing.expect(ctx.tune_file == null);
+
+    var dev: devtools.Dev = .{};
+    var game: struct { count: u32 = 0, speed: f32 = 1 } = .{};
+    try dev.init(ctx.gpa, .{});
+    defer dev.deinit();
+    try dev.addTunables("g", &game);
+    try dev.attach(ctx);
+    defer dev.detach(ctx);
+    try ctx.agent.startScript("tune", ".{ .steps = .{ .{ .call = .{ .name = \"tune.set\", .args = \"g.count 42\" } }, .{ .call = .{ .name = \"tune.set\", .args = \"{\\\"path\\\":\\\"g.speed\\\",\\\"value\\\":2.5}\" } }, .{ .wait_frames = 1 }, .quit } }");
+    for (0..8) |_| {
+        if (ctx.agent.status != .running) break;
+        try Rig.C.advance(&rig.state);
+    }
+    try std.testing.expectEqual(.passed, ctx.agent.status);
+    try std.testing.expectEqual(@as(u32, 42), game.count);
+    try std.testing.expectEqual(@as(f32, 2.5), game.speed);
+    ctx.agent.endScript();
+}
+
 test "devtools app watcher sees an editor replacement that raced a save" {
     const Watch = @import("file_watch.zig").Watch;
     const io = std.testing.io;

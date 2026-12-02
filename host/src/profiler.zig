@@ -56,6 +56,16 @@ pub const ScopeTime = struct {
     }
 };
 
+/// One allocation tag's activity in a frame: successful allocations and frees (growth counts as an allocation, shrinking
+/// as a free) through the tag's `CountingAllocator`s, and the bytes live under the tag at the end of the frame.
+pub const TagAlloc = struct {
+    name: []const u8 = "",
+    allocs: u64 = 0,
+    frees: u64 = 0,
+    live_bytes: u64 = 0,
+};
+pub const max_tags = timeline.max_tags;
+
 /// Render stages with their own hardware counters (`stage`, docs/host.md "Hardware counters", Render stages).
 pub const Stage = data.Stage;
 pub const stage_count = data.stage_count;
@@ -181,6 +191,12 @@ pub const FrameStats = struct {
     frees: u64 = 0,
     free_bytes: u64 = 0,
     alloc_violation: bool = false,
+    /// Per-tag allocation counts of the frame: the first `max_tags` tags, ascending by label id (a hash slot of the name, so
+    /// which tags overflow is arbitrary but stable). A tag that has allocated at some point is listed in every later frame, with zero counts when
+    /// it was quiet; `tags_dropped` counts the tags that did not fit.
+    tag_count: u8 = 0,
+    tags_dropped: u8 = 0,
+    tags: [max_tags]TagAlloc = @splat(.{}),
     zones_dropped: u32 = 0,
     gpu_sync: bool = false,
     gpu_split: bool = false,
@@ -474,7 +490,7 @@ pub const Op = enum {
 
 /// Checks metric syntax before recording starts. Named metrics are resolved when measured.
 pub fn knownMetric(name: []const u8) bool {
-    for ([_][]const u8{ "scope:", "zone:", "plot:", "stage:" }) |prefix| {
+    for ([_][]const u8{ "scope:", "zone:", "plot:", "stage:", "allocs:", "frees:" }) |prefix| {
         if (std.mem.startsWith(u8, name, prefix)) return name.len > prefix.len;
     }
     return std.meta.stringToEnum(Metric, name) != null;
@@ -542,6 +558,15 @@ fn readMetric(f: *const FrameStats, name: []const u8) MetricError!f64 {
         const instructions = f.stages[@intFromEnum(id)].count(.instructions) orelse return error.Unavailable;
         return @floatFromInt(instructions);
     }
+    // `allocs:TAG` and `frees:TAG`: the frame's counted allocations or frees under an allocation tag.
+    for ([_][]const u8{ "allocs:", "frees:" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) {
+        const want = name[prefix.len..];
+        // Only a name an allocator has tagged is a tag: a zone, scope or plot name is not one, however it is spelled.
+        const id = timeline.findName(want) orelse return error.UnknownMetric;
+        if (!timeline.isTagged(id)) return error.UnknownMetric;
+        for (f.tags[0..f.tag_count]) |t| if (std.mem.eql(u8, t.name, want)) return @floatFromInt(if (prefix[0] == 'a') t.allocs else t.frees);
+        return if (f.tags_dropped == 0) 0 else error.DataDropped;
+    };
     if (std.mem.startsWith(u8, name, "scope:")) {
         const want = name["scope:".len..];
         _ = timeline.findName(want) orelse return error.UnknownMetric;
@@ -741,6 +766,9 @@ pub const Profiler = struct {
             f.frees = frame.memory.frees;
             f.free_bytes = frame.memory.free_bytes;
             f.alloc_violation = p.finished != 0 and f.allocs != 0;
+            f.tag_count = frame.tag_count;
+            f.tags_dropped = frame.tags_dropped;
+            for (frame.tags[0..frame.tag_count], f.tags[0..frame.tag_count]) |t, *out| out.* = .{ .name = timeline.name(t.id), .allocs = t.allocs, .frees = t.frees, .live_bytes = t.live_bytes };
             f.zones_dropped = frame.dropped;
             f.has_timeline = true;
             if (capture.armed) advanceCapture(p, frame.slice());
@@ -894,6 +922,7 @@ pub const Profiler = struct {
                 try w.writeByte(']');
             }
             try writeStageHw(w, f);
+            try writeTags(w, f);
             if (f.scope_count != 0) {
                 try w.writeAll(",\"scopes_ms\":{");
                 for (f.scopes[0..f.scope_count], 0..) |s, k| {
@@ -931,6 +960,19 @@ pub const Profiler = struct {
         try writeHw(w, p, @min(take, 30));
     }
 };
+
+/// `,"tags_dropped":D,"tag_allocs":{"TAG":{"allocs":N,"frees":M,"live_bytes":B}}` for the frame's allocation tags (nothing
+/// before the first counted allocation); `tags_dropped` counts the tags the fixed table could not hold.
+fn writeTags(w: *std.Io.Writer, f: *const FrameStats) std.Io.Writer.Error!void {
+    if (f.tag_count == 0) return;
+    try w.print(",\"tags_dropped\":{d},\"tag_allocs\":{{", .{f.tags_dropped});
+    for (f.tags[0..f.tag_count], 0..) |t, i| {
+        if (i != 0) try w.writeByte(',');
+        try std.json.Stringify.encodeJsonString(t.name, .{}, w);
+        try w.print(":{{\"allocs\":{d},\"frees\":{d},\"live_bytes\":{d}}}", .{ t.allocs, t.frees, t.live_bytes });
+    }
+    try w.writeByte('}');
+}
 
 /// `,"stage_hw":{"NAME":{"calls":N,"hw_calls":M,"hw":[...]}}` for the stages that ran with counting on (nothing when none
 /// did): `hw` is in the order of the frame's `hw` array, `null` for an event not counted completely; the values sum the
@@ -1772,6 +1814,128 @@ test "a counting view wrapped over an unwrapped one counts each allocation once"
     try std.testing.expectEqual(@as(?f64, 64), effects_live);
 }
 
+test "allocations and frees are counted per tag in each frame" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    defer deinit();
+    const heap: CountingAllocator = .{ .backing = std.testing.allocator, .tag = "tag-heap" };
+    const pool: CountingAllocator = .{ .backing = std.testing.allocator, .tag = "tag-pool" };
+    global.beginFrame();
+    global.endFrame();
+    global.beginFrame();
+    const a = try heap.allocator().alloc(u8, 16);
+    const b = try heap.allocator().alloc(u8, 32);
+    const c = try pool.allocator().alloc(u8, 8);
+    heap.allocator().free(a);
+    global.endFrame();
+    const first = global.recent(0).?;
+    const heap_row = for (first.tags[0..first.tag_count]) |t| {
+        if (std.mem.eql(u8, t.name, "tag-heap")) break t;
+    } else return error.MissingTag;
+    try std.testing.expectEqual(@as(u64, 2), heap_row.allocs);
+    try std.testing.expectEqual(@as(u64, 1), heap_row.frees);
+    try std.testing.expectEqual(@as(u64, 32), heap_row.live_bytes);
+    try std.testing.expectEqual(@as(f64, 2), try readMetric(first, "allocs:tag-heap"));
+    try std.testing.expectEqual(@as(f64, 1), try readMetric(first, "allocs:tag-pool"));
+    try std.testing.expectEqual(@as(f64, 1), try readMetric(first, "frees:tag-heap"));
+    try std.testing.expectError(error.UnknownMetric, readMetric(first, "allocs:never-seen"));
+    try std.testing.expect(knownMetric("allocs:tag-heap"));
+    // The captured live-byte event carries the same counts.
+    for (timeline.recent(first.index).slice()) |event| {
+        if (event.kind == .live_bytes and std.mem.eql(u8, timeline.name(event.name), "tag-heap")) {
+            try std.testing.expectEqual(@as(u64, 2), event.allocs);
+            try std.testing.expectEqual(@as(u64, 1), event.frees);
+        }
+    }
+    var json: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer json.deinit();
+    try global.writeJson(&json.writer, 1);
+    try std.testing.expect(std.mem.indexOf(u8, json.written(), "\"tag-heap\":{\"allocs\":2,\"frees\":1,\"live_bytes\":32}") != null);
+
+    // The next frame reports only its own operations; a quiet tag stays listed with zeros.
+    global.beginFrame();
+    heap.allocator().free(b);
+    global.endFrame();
+    const second = global.recent(0).?;
+    try std.testing.expectEqual(@as(f64, 0), try readMetric(second, "allocs:tag-heap"));
+    try std.testing.expectEqual(@as(f64, 1), try readMetric(second, "frees:tag-heap"));
+    try std.testing.expectEqual(@as(f64, 0), try readMetric(second, "allocs:tag-pool"));
+    pool.allocator().free(c);
+}
+
+test "a frame's per-tag counts survive an overflow of its zones" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    try init(.{ .history_frames = 3, .frame_events = 16, .lane_events = 256 });
+    defer deinit();
+    const heap: CountingAllocator = .{ .backing = std.testing.allocator, .tag = "overflow-heap" };
+    global.beginFrame();
+    global.endFrame();
+    global.beginFrame();
+    for (0..100) |_| mark("overflowing");
+    const a = try heap.allocator().alloc(u8, 16);
+    const b = try heap.allocator().alloc(u8, 16);
+    heap.allocator().free(a);
+    global.endFrame();
+    const frame = global.recent(0).?;
+    try std.testing.expect(frame.zones_dropped > 0);
+    try std.testing.expectEqual(@as(f64, 2), try readMetric(frame, "allocs:overflow-heap"));
+    try std.testing.expectEqual(@as(f64, 1), try readMetric(frame, "frees:overflow-heap"));
+    var found = false;
+    for (timeline.recent(frame.index).slice()) |event| {
+        if (event.kind == .live_bytes and std.mem.eql(u8, timeline.name(event.name), "overflow-heap")) {
+            found = true;
+            try std.testing.expectEqual(@as(u64, 2), event.allocs);
+            try std.testing.expectEqual(@as(u64, 1), event.frees);
+        }
+    }
+    try std.testing.expect(found);
+    heap.allocator().free(b);
+}
+
+test "tags past the frame table are counted as dropped, and tag metrics name what they cannot read" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    defer deinit();
+    const names = comptime blk: {
+        var out: [max_tags + 1][]const u8 = undefined;
+        for (&out, 0..) |*n, i| n.* = std.fmt.comptimePrint("table-tag-{d}", .{i});
+        break :blk out;
+    };
+    global.beginFrame();
+    global.endFrame();
+    global.beginFrame();
+    mark("only-a-mark");
+    var bufs: [max_tags + 1][]u8 = undefined;
+    inline for (names, 0..) |tag, i| {
+        const counting: CountingAllocator = .{ .backing = std.testing.allocator, .tag = tag };
+        bufs[i] = try counting.allocator().alloc(u8, 8);
+    }
+    global.endFrame();
+    const frame = global.recent(0).?;
+    try std.testing.expectEqual(@as(u8, max_tags), frame.tag_count);
+    try std.testing.expectEqual(@as(u8, 1), frame.tags_dropped);
+    // Label ids are hash slots, so which tag overflowed is arbitrary: exactly one is unreadable, the rest read 1.
+    var unreadable: usize = 0;
+    inline for (names) |tag| {
+        if (readMetric(frame, "allocs:" ++ tag)) |value| {
+            try std.testing.expectEqual(@as(f64, 1), value);
+        } else |err| {
+            try std.testing.expectEqual(error.DataDropped, err);
+            unreadable += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), unreadable);
+    // A name only a mark (or any zone or plot) uses is not a tag.
+    try std.testing.expectError(error.UnknownMetric, readMetric(frame, "allocs:only-a-mark"));
+    try std.testing.expectError(error.UnknownMetric, readMetric(frame, "frees:only-a-mark"));
+    var json: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer json.deinit();
+    try global.writeJson(&json.writer, 1);
+    try std.testing.expect(std.mem.indexOf(u8, json.written(), "\"tags_dropped\":1,\"tag_allocs\":{") != null);
+    for (bufs) |buf| std.testing.allocator.free(buf);
+}
+
 test "worker allocations between frames count at the next boundary" {
     if (!enabled) return error.SkipZigTest;
     deinit();
@@ -2266,7 +2430,7 @@ test "stage counters are in the profile JSON and a capture file, and absent when
     defer arena.deinit();
     const bytes = try tmp.dir.readFileAlloc(io, "stages.gkprof", arena.allocator(), .limited(1 << 20));
     const profile = try data.decode(arena.allocator(), bytes);
-    try std.testing.expectEqual(@as(u16, 5), profile.version);
+    try std.testing.expectEqual(@as(u16, 6), profile.version);
     try std.testing.expectEqual(@as(usize, 2), profile.frames.len);
     try std.testing.expectEqual(@as(usize, 0), profile.frames[0].scopes.len);
     const records = profile.frames[1].scopes;

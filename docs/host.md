@@ -2742,6 +2742,7 @@ A drained ring's storage is reused for the next registration.
 | `hw` | the frame thread's [hardware counter](#hardware-counters) deltas (`valid` false when unavailable) |
 | `stages` | per [render stage](#hardware-counters) (`profiler.Stage`, 12 fixed scopes): calls and hardware counter sums of the frame (`calls` 0 when the stage was not counted) |
 | `allocs`, `alloc_bytes`, `frees`, `free_bytes` | successful operations and requested byte deltas through the counting allocator |
+| `tags` (`tag_count`) | per allocation tag (`profiler.TagAlloc`, the first 16 tags, ascending by label id, a hash slot of the name, so which tags overflow is arbitrary but stable; `tags_dropped` counts the rest): `allocs` and `frees` of the frame through that tag's counting allocators, and the `live_bytes` under it at the end of the frame. A tag that has allocated once is listed in every later frame, with zeros when quiet |
 | `alloc_violation` | a frame after the first completed frame made a counted allocation |
 | `zones_dropped` | lost recorder entries or overflowed lane, name or nesting capacity |
 
@@ -2942,7 +2943,10 @@ operations on `ctx.gpa` under the tag `game`. For additional live-byte buckets k
 `profiler.CountingAllocator{ .backing = backing, .tag = "assets" }` at a stable address and call
 `allocator()`. Free with the original allocator and keep tags alive for the process.
 Successful growth counts as an allocation of the extra bytes and shrinking counts as freeing the released bytes.
-Zones include operations from nested zones on the same thread. Frame totals include operations since the last
+Each tag also counts its own allocations and frees per frame (`FrameStats.tags`, the `"tag_allocs"` object (and `"tags_dropped"`) of `gk-ctl profile`
+frames, the budget metrics `allocs:TAG` and `frees:TAG`, and the `allocs` and `frees` of the tag's `live_bytes` event in a
+capture), so an allocation in a frame is attributed to its owner without guessing. The count costs one atomic add per
+operation and nothing per frame beyond the tag walk the live-byte samples already do. Zones include operations from nested zones on the same thread. Frame totals include operations since the last
 collection, including event-handler and worker allocations between frames. Memory totals include operations
 from threads without a lane and survive timeline overflow. Collection can split operation and byte counts from
 threads without a lane across different frames, with exact totals across those frames.
@@ -2965,7 +2969,9 @@ Build the offline tool with `zig build gk-prof` in `host/`. A game built with `h
 `zig build gk-prof -- summary artifacts/horde.gkprof` (built for the build machine, run from the build root, where the dev
 loop's captures land; [dev-loop.md](dev-loop.md); `zig build gk-prof-bin` installs it to `zig-out/bin/gk-prof` so a script does not rebuild per call). `gk-prof export horde.gkprof --chrome horde.json`
 writes a trace for Perfetto or Chrome tracing. `gk-prof summary horde.gkprof [--frames a..b]` prints JSON
-zone and counter statistics, and `gk-prof diff base.gkprof candidate.gkprof` prints JSON deltas.
+zone and counter statistics (mean and median per counter, the capture's frame range, per-tag allocation counts; `--frames`
+takes absolute frame numbers and fails with the capture's range when it selects none), and `gk-prof diff base.gkprof candidate.gkprof`
+prints JSON deltas that lead with the median change of every counter (compare instruction counts by median, not the mean).
 Run `zig build horde-profile -- --gk-headless --gk-listen --gk-out DIR` for the Debug demo.
 
 **Overlay.** `host.profiler.overlay(x, y, scale)` returns solid quads (`[]const gpu.World`, target pixels, built into
@@ -2981,7 +2987,7 @@ a key it did not ask to give up; horde sets `SDLK_F3`; the key is consumed while
 "frames":[...oldest first, each with frame_ms, cpu_ms (work), gpu_ms, fence_wait_ms, present_wait_ms, ticks, stages_ms{...}, draws,
 vertices, quads, instances, material_switches, post_passes, light_passes, lights, lights_dropped, shadow_occluders_dropped,
 shadow_segments_dropped, light_contributors_skipped, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
-atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|present_wait_ms|gpu_ms:{avg,p95,
+atlas_pages, command_buffers, submits, violations, tags_dropped, tag_allocs{TAG:{allocs,frees,live_bytes}} and scopes_ms{...}],"summary":{frame_ms|cpu_ms|present_wait_ms|gpu_ms:{avg,p95,
 max}}}` for the newest `N` frames (default 30, at most 64). `profile show|hide|toggle|gpu-sync-on|gpu-sync-off`
 changes the overlay or the sync mode and returns the same reply. A build without the profiler replies `the profiler is
 not compiled in`. `profile top --frames N`, `profile zones` and `profile spikes` query the most expensive
@@ -2995,7 +3001,8 @@ at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`
 or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms present_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
 draws material_switches post_passes light_passes lights lights_dropped shadow_occluders_dropped shadow_segments_dropped
 light_contributors_skipped vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
-atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`, and the hardware metrics above). Use `scope:NAME` for a
+atlas_pages command_buffers submits violations allocs alloc_bytes frees free_bytes`, and the hardware metrics above). Use `allocs:TAG` or `frees:TAG` for the
+allocations or frees of one allocation tag in a frame (`allocs:game`; a name no allocator has tagged is `unknown metric name`, a zone or plot name included, and `data dropped` only when more than 16 tags overflowed the frame's table), `scope:NAME` for a
 legacy scope, `zone:NAME` for inclusive timeline milliseconds summed across threads, or `plot:NAME` for the
 latest sample in a frame. Budgets report `unknown metric name` for a name never interned in the timeline. A known name
 absent from a frame contributes zero when the frame retained all relevant data. Budgets report `data dropped` when an

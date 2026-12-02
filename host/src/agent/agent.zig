@@ -893,7 +893,10 @@ pub const Agent = struct {
                 const command = for (a.commands[0..a.command_count]) |cmd| {
                     if (std.mem.eql(u8, cmd.name, c.name)) break cmd;
                 } else {
-                    a.fail("no command \"{s}\" is registered", .{c.name});
+                    if (std.mem.startsWith(u8, c.name, "tune.") or std.mem.eql(u8, c.name, "tune"))
+                        a.fail("no command \"{s}\" is registered: the dev tools are not attached (needs -Dagent-control and a game that attaches `Dev`; engine.devtools attaches none in an engine run with no host). --tune-file is not needed", .{c.name})
+                    else
+                        a.fail("no command \"{s}\" is registered", .{c.name});
                     return false;
                 };
                 command.run(command.userdata, c.args) catch |failure| {
@@ -1906,6 +1909,20 @@ test "a failing command or a missing one fails the script" {
     defer seen.deinit(std.testing.allocator);
     try drive(&a, 10, &seen);
     try std.testing.expectEqualStrings("command \"mark\" failed: Boom", a.message());
+}
+
+test "a scripted tune.set with no dev tools attached says so and does not blame a missing tune file" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts, ".{ .steps = .{ .{ .call = .{ .name = \"tune.set\", .args = \"fog.density 1\" } } } }");
+    defer a.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqual(.failed, a.status);
+    try std.testing.expect(std.mem.indexOf(u8, a.message(), "the dev tools are not attached") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a.message(), "--tune-file is not needed") != null);
 }
 
 test "scripted call runs an action and fails when its JSON envelope says ok false" {

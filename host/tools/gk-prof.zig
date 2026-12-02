@@ -57,6 +57,14 @@ fn run(a: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
         }
         const bytes = try cwd.readFileAlloc(io, argv[1], a, .limited(max_capture_bytes));
         const profile = try capture.decode(a, bytes);
+        if (range) |r| capture.checkRange(&profile, r) catch {
+            // Frame numbers are absolute, so show what the capture holds.
+            if (capture.captureRange(&profile)) |held|
+                std.debug.print("gk-prof: --frames {d}..{d} selects no frame; the capture holds frames {d}..{d}\n", .{ r.first, r.last, held.first, held.last })
+            else
+                std.debug.print("gk-prof: --frames {d}..{d} selects no frame; the capture is empty\n", .{ r.first, r.last });
+            return 2;
+        };
         var stdout = Io.File.stdout().writer(io, &stdout_buf);
         try capture.writeSummary(a, &profile, range, &stdout.interface);
         try stdout.interface.flush();
@@ -186,7 +194,7 @@ test "diff compares version 2 horde capture counters" {
     try std.testing.expectEqual(@as(?f64, 4), largest.delta);
 }
 
-test "diff of a version 2 capture against a version 5 capture of the same frames reports no false cpu change" {
+test "diff of a version 2 capture against a version 6 capture of the same frames reports no false cpu change" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -195,7 +203,7 @@ test "diff of a version 2 capture against a version 5 capture of the same frames
     const cpu = comptime counterIndex("cpu_ns");
     const wait = comptime counterIndex("present_wait_ns");
 
-    // The same frames as a version 5 file: 40% of each callback span moves from cpu_ns into present_wait_ns.
+    // The same frames as a version 6 file: 40% of each callback span moves from cpu_ns into present_wait_ns.
     var encoded: std.Io.Writer.Allocating = .init(a);
     try capture.writeHeader(&encoded.writer, baseline.threads, baseline.names, baseline.frames.len);
     for (baseline.frames) |frame| {
@@ -205,7 +213,7 @@ test "diff of a version 2 capture against a version 5 capture of the same frames
         try capture.writeFrame(&encoded.writer, v4);
     }
     const candidate = try capture.decode(a, encoded.written());
-    try std.testing.expectEqual(@as(u16, 5), candidate.version);
+    try std.testing.expectEqual(@as(u16, 6), candidate.version);
 
     for ([_]struct { *const capture.Profile, *const capture.Profile }{ .{ &baseline, &candidate }, .{ &candidate, &baseline } }) |pair| {
         const report = try capture.compare(a, pair[0], pair[1]);
