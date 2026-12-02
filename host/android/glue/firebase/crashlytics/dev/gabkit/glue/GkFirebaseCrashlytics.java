@@ -90,7 +90,7 @@ final class GkFirebaseCrashlytics {
             newest = Math.max(newest, at);
             boolean duringFreeze = freezeAt != 0 && freezeAt <= at;
             String line = GkFirebase.exitLine(exit.getReason(), exit.getStatus(), exit.getImportance(), exit.getDescription(), duringFreeze);
-            if (GkFirebase.classifyExit(exit.getReason())) {
+            if (GkFirebase.classifyExit(exit.getReason(), exit.getImportance(), duringFreeze)) {
                 GkExit error = new GkExit(line);
                 error.setStackTrace(new StackTraceElement[] {
                     new StackTraceElement("gabkit", GkFirebase.exitReason(exit.getReason()), "ApplicationExitInfo", 0)});

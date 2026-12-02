@@ -242,6 +242,9 @@ const log_freeze = std.log.scoped(.gk_watchdog);
 
 /// `watchdog.forward`, on the watchdog thread.
 pub fn forwardFreeze(event: watchdog.Event) void {
+    // Attaches this thread through SDL (kept for the thread's life, detached when it ends) before Crashlytics' native
+    // calls, so they always find it attached.
+    _ = sdl.SDL_GetAndroidJNIEnv();
     var ring: crash.Ring = .{};
     firebase.recordFreezeWith(freeze_api, event, if (event == .freeze) ring.take() else &.{});
 }

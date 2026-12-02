@@ -711,7 +711,7 @@ pub fn Callbacks(comptime Game: type) type {
             errdefer state.ctx.agent.deinit();
             if (agent.control.enabled) try state.ctx.agent.registerWithSpec("gk.freeze", null, freezeCommand, .{
                 .description = "Freeze the game thread (a busy spin, no frames) to check the freeze watchdog.",
-                .args = &.{.{ .name = "seconds", .type = "number", .required = true, .doc = "How long, 1 to 120." }},
+                .args = &.{.{ .name = "seconds", .type = "number", .required = true, .doc = "How long, 1 to 25 (gk-ctl waits 30 s for the reply)." }},
                 .example = "gk-ctl call gk.freeze seconds=8",
             });
             if (parsed.flags.listen) |port| {
@@ -1015,8 +1015,6 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn handleEvent(state: *State, e: *const sdl.SDL_Event, main_thread: bool) !void {
             if (!main_thread) {
-                // The game thread may be the one that is stuck: the watchdog must not wait for it to see this.
-                if (e.type == sdl.SDL_EVENT_WILL_ENTER_BACKGROUND or e.type == sdl.SDL_EVENT_DID_ENTER_BACKGROUND) host.watchdog.background();
                 // SDL's lifecycle watcher drains queued input on the producer thread first.
                 state.deferred.push(e);
                 return;

@@ -298,7 +298,7 @@ fn record(kind: []const u8, message: []const u8, fault: ?usize, stack: []const u
         report.append("\nfault-address: ");
         report.hex(addr);
     }
-    appendTrace(&report, stack);
+    appendTrace(&report, stack, .modules_first);
     report.append("logs:\n");
     if (!log_lock.swap(true, .acquire)) {
         for (0..log_count) |i| {
@@ -335,56 +335,71 @@ pub fn appendHeader(report: *Report) void {
     report.append(h[title + 1 ..]);
 }
 
-/// The `modules` and `stack` sections for `stack` (at most `trace_count` addresses). Async-signal-safe.
-pub fn appendTrace(report: *Report, stack: []const usize) void {
+pub const TraceOrder = enum { modules_first, stack_first };
+
+/// The `modules` and `stack` sections for `stack` (at most `trace_count` addresses), each starting on a new line.
+/// Async-signal-safe.
+pub fn appendTrace(report: *Report, stack: []const usize, order: TraceOrder) void {
     std.debug.assert(stack.len <= trace_count);
-    report.append("\nmodules:\n");
-    var indices: [trace_count]?usize = undefined;
+    var indices: [trace_count]?usize = @splat(null);
     // The tables are filled by `init`, before it sets `enabled`.
-    if (elf_signals and enabled.load(.acquire)) {
-        // Pin the snapshot until the frame tags and module rows are ready (a crash and a freeze report can overlap).
-        const state = module_state.fetchAdd(module_reader, .acq_rel);
-        defer _ = module_state.fetchSub(module_reader, .release);
-        const table = &module_tables[state & module_index_mask];
-        var used: std.StaticBitSet(module_capacity) = .empty;
-        if (table.images[0].end != 0) used.set(0);
+    const pinned = elf_signals and enabled.load(.acquire);
+    // Pin the snapshot until the frame tags and module rows are written (a crash and a freeze report can overlap).
+    const state = if (pinned) module_state.fetchAdd(module_reader, .acq_rel) else 0;
+    defer if (pinned) {
+        _ = module_state.fetchSub(module_reader, .release);
+    };
+    const table: ?*const ModuleTable = if (pinned) &module_tables[state & module_index_mask] else null;
+    var used: std.StaticBitSet(module_capacity) = .empty;
+    if (table) |t| {
+        if (t.images[0].end != 0) used.set(0);
         for (stack, indices[0..stack.len]) |addr, *index| {
-            index.* = null;
-            for (table.images[0..table.count], 0..) |*image, i| {
+            for (t.images[0..t.count], 0..) |*image, i| {
                 if (addr < image.start or addr >= image.end) continue;
                 index.* = i;
                 used.set(i);
                 break;
             }
         }
-        var selected = used.iterator(.{});
-        while (selected.next()) |i| {
-            const image = &table.images[i];
-            var id_hex: [Image.id_bytes * 2]u8 = undefined;
-            report.hex(i);
-            report.append(" ");
-            report.hex(image.start);
-            report.append(" ");
-            report.hex(image.end);
-            report.append(" ");
-            report.hex(image.base);
-            report.append(" ");
-            report.append(image.buildId(&id_hex));
-            report.append(" ");
-            report.append(table.names[image.name_offset..][0..image.name_len]);
-            report.append("\n");
-        }
-        if (table.truncated) report.append("(module table truncated)\n");
-    } else {
-        @memset(indices[0..stack.len], null);
     }
-    report.append("stack:\n");
+    if (order == .modules_first) appendModules(report, table, &used);
+    section(report, "stack:\n");
     for (stack, indices[0..stack.len]) |addr, index| {
         report.hex(addr);
         report.append(" ");
         if (index) |i| report.hex(i) else report.append("?");
         report.append("\n");
     }
+    if (order == .stack_first) appendModules(report, table, &used);
+}
+
+/// A section title on a line of its own.
+fn section(report: *Report, title: []const u8) void {
+    if (report.len == 0 or report.buf[report.len - 1] != '\n') report.append("\n");
+    report.append(title);
+}
+
+fn appendModules(report: *Report, table: ?*const ModuleTable, used: *const std.StaticBitSet(module_capacity)) void {
+    section(report, "modules:\n");
+    const t = table orelse return;
+    var selected = used.iterator(.{});
+    while (selected.next()) |i| {
+        const image = &t.images[i];
+        var id_hex: [Image.id_bytes * 2]u8 = undefined;
+        report.hex(i);
+        report.append(" ");
+        report.hex(image.start);
+        report.append(" ");
+        report.hex(image.end);
+        report.append(" ");
+        report.hex(image.base);
+        report.append(" ");
+        report.append(image.buildId(&id_hex));
+        report.append(" ");
+        report.append(t.names[image.name_offset..][0..image.name_len]);
+        report.append("\n");
+    }
+    if (t.truncated) report.append("(module table truncated)\n");
 }
 
 /// Each address of `stack` as `module+0xOFFSET BUILD` (the module's file name, the address less its load bias, and the

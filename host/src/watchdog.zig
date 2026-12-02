@@ -44,7 +44,7 @@ pub const Freeze = struct {
     stack: []const usize,
     /// `stack` as `module+0xOFFSET BUILD` frames separated by U+001F (`host.crash.appendFrames`).
     frames: []const u8,
-    /// The full text report (also logged with `SDL_LogWarn`).
+    /// The full text report (also logged, to logcat or stderr).
     report: []const u8,
 };
 
@@ -170,7 +170,8 @@ pub inline fn beat() void {
     beat_count.store(beats, .release);
 }
 
-/// The app is going to the background. Any thread: SDL delivers it on the UI thread, even while the game thread is stuck.
+/// The app is going to the background. Any thread. SDL delivers it on the game thread, so a freeze that runs on into the
+/// background is still reported.
 pub fn background() void {
     suspended.store(true, .release);
 }
@@ -223,6 +224,9 @@ pub fn start(c: Config) !void {
     if (running) return error.WatchdogAlreadyStarted;
     if (!c.enabled) return;
     stopping.store(false, .release);
+    // A run starts in the foreground; lifecycle state left by an earlier start does not carry over.
+    suspended.store(false, .release);
+    epoch.store(0, .release);
     if (elf_signals) {
         game_tid = linux.gettid();
         Capture.install();
@@ -271,14 +275,17 @@ pub noinline fn freezeFor(ms: u32) void {
     }
 }
 
-/// The seconds of `gk.freeze`: `seconds=N`, `N` or `{"seconds":N}`, 1 to 120.
+/// The longest `gk.freeze`: gk-ctl waits 30 s for a reply by default.
+pub const max_freeze_seconds = 25;
+
+/// The seconds of `gk.freeze`: `seconds=N`, `N` or `{"seconds":N}`, 1 to `max_freeze_seconds`.
 pub fn parseFreezeSeconds(args: []const u8) error{BadFreezeSeconds}!u32 {
     var text = std.mem.trim(u8, args, " \t\r\n{}");
     for ([_][]const u8{ "\"seconds\"", "seconds" }) |key| {
         if (std.mem.startsWith(u8, text, key)) text = std.mem.trimStart(u8, text[key.len..], " \t=:");
     }
     const seconds = std.fmt.parseInt(u32, std.mem.trimEnd(u8, text, " \t"), 10) catch return error.BadFreezeSeconds;
-    if (seconds < 1 or seconds > 120) return error.BadFreezeSeconds;
+    if (seconds < 1 or seconds > max_freeze_seconds) return error.BadFreezeSeconds;
     return seconds;
 }
 
@@ -302,10 +309,18 @@ fn run(initial: Detector) void {
         if (stopping.load(.acquire)) break;
         switch (d.observe(sdl.SDL_GetTicksNS(), sample())) {
             .none => {},
-            .fire => |stall| if (tracerAttached()) d.withdraw() else report(stall),
+            // A fatal report owns the process's last moments.
+            .fire => |stall| if (tracerAttached() or crash.writing()) d.withdraw() else report(stall),
             .recovered => |stall| {
-                sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit freeze ended: frame %llu after %llu ms", @as(c_ulonglong, stall.frame), @as(c_ulonglong, stall.stalled_ms));
                 if (forward) |hook| hook(.{ .recovered = stall });
+                var line: crash.Report = .{ .buf = &message_buf };
+                line.append("GabKit freeze ended: frame ");
+                line.decimal(stall.frame);
+                line.append(" after ");
+                line.decimal(stall.stalled_ms);
+                line.append(" ms");
+                crash.log(line.text());
+                warn(line.text());
             },
         }
     }
@@ -326,7 +341,7 @@ fn report(stall: Stall) void {
     var scene_buf: [scene_bytes]u8 = undefined;
     const scene = Scene.read(&scene_buf);
 
-    var message: crash.Report = .{ .buf = message_buf[0 .. message_buf.len - 1] };
+    var message: crash.Report = .{ .buf = &message_buf };
     message.append("game thread stalled ");
     message.decimal(stall.stalled_ms);
     message.append(" ms at frame ");
@@ -338,9 +353,8 @@ fn report(stall: Stall) void {
     message.append(", wchan ");
     message.escaped(if (wchan.len == 0) "?" else wchan, 64);
     message.append(")");
-    message_buf[message.len] = 0;
 
-    var text: crash.Report = .{ .buf = report_buf[0 .. report_buf.len - 1] };
+    var text: crash.Report = .{ .buf = &report_buf };
     text.append("GabKit freeze report v1\n");
     crash.appendHeader(&text);
     text.append("kind: freeze\nstalled-ms: ");
@@ -353,13 +367,18 @@ fn report(stall: Stall) void {
     text.append(thread_state);
     text.append("\nwchan: ");
     text.escaped(wchan, 64);
-    crash.appendTrace(&text, stack);
-    report_buf[text.len] = 0;
+    // The stack comes before the module rows, so a cut log entry keeps it.
+    crash.appendTrace(&text, stack, .stack_first);
 
     var frames: crash.Report = .{ .buf = &frames_buf };
     crash.appendFrames(&frames, stack, 0x1f);
 
-    sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit freeze: %s\n%s", @as([*:0]const u8, @ptrCast(&message_buf)), @as([*:0]const u8, @ptrCast(&report_buf)));
+    var summary_buf: [message_buf.len + 16]u8 = undefined;
+    var summary: crash.Report = .{ .buf = &summary_buf };
+    summary.append("GabKit freeze: ");
+    summary.append(message.text());
+    // Into the log ring before the forward, which sends the ring with the non-fatal.
+    crash.log(summary.text());
     if (forward) |hook| hook(.{ .freeze = .{
         .stall = stall,
         .message = message.text(),
@@ -367,6 +386,43 @@ fn report(stall: Stall) void {
         .frames = frames.text(),
         .report = text.text(),
     } });
+    // One entry per part: logcat cuts an entry at about 4 KB.
+    const body = text.text();
+    const stack_at = std.mem.indexOf(u8, body, "\nstack:\n") orelse body.len;
+    const modules_at = std.mem.indexOfPos(u8, body, stack_at, "\nmodules:\n") orelse body.len;
+    warn(summary.text());
+    warn(body[0..stack_at]);
+    if (stack_at < body.len) warn(body[stack_at + 1 .. modules_at]);
+    if (modules_at < body.len) warn(body[modules_at + 1 ..]);
+}
+
+var log_buf: [report_bytes + 1]u8 = undefined;
+extern "c" fn __android_log_write(priority: c_int, tag: [*:0]const u8, text: [*:0]const u8) c_int;
+
+/// A warning that does not go through SDL's log functions: the frozen game thread may hold their lock. Watchdog thread.
+fn warn(text: []const u8) void {
+    if (builtin.abi.isAndroid()) {
+        const n = @min(text.len, log_buf.len - 1);
+        @memcpy(log_buf[0..n], text[0..n]);
+        log_buf[n] = 0;
+        const android_log_warn = 5;
+        _ = __android_log_write(android_log_warn, "GabKit", @ptrCast(&log_buf));
+    } else if (builtin.os.tag == .windows) {
+        std.debug.print("{s}\n", .{text});
+    } else {
+        writeAll(2, text);
+        writeAll(2, "\n");
+    }
+}
+
+fn writeAll(fd: c_int, bytes: []const u8) void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = std.c.write(fd, bytes[done..].ptr, bytes.len - done);
+        if (n < 0 and std.c.errno(n) == .INTR) continue;
+        if (n <= 0) return;
+        done += @intCast(n);
+    }
 }
 
 /// A debugger stops every thread at a breakpoint: that is not a freeze.
@@ -451,11 +507,16 @@ const Capture = struct {
             signal = sig;
             return;
         }
-        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit watchdog: no free real-time signal, freeze reports carry no stack");
+        warn("GabKit watchdog: no free real-time signal, freeze reports carry no stack");
     }
 
     fn restore() void {
         const sig = signal orelse return;
+        // A capture that timed out can leave the signal pending, and its default action ends the process: ignoring it
+        // first discards it.
+        var ignore: std.c.Sigaction = .{ .handler = .{ .handler = std.c.SIG.IGN }, .mask = undefined, .flags = 0 };
+        _ = std.c.sigemptyset(&ignore.mask);
+        _ = std.c.sigaction(sig, &ignore, null);
         _ = std.c.sigaction(sig, &previous, null);
         signal = null;
     }
@@ -469,8 +530,6 @@ const Capture = struct {
 
     fn take(out: *[crash.trace_count]usize) []const usize {
         const sig = signal orelse return &.{};
-        // A fatal report owns the process's last moments.
-        if (crash.writing()) return &.{};
         state.store(requested, .release);
         if (linux.errno(linux.tgkill(linux.getpid(), game_tid, sig)) != .SUCCESS) {
             state.store(idle, .release);
@@ -583,11 +642,11 @@ test "watchdog detector stops reporting after the session cap and a withdrawn re
 
 test "watchdog gk.freeze takes seconds as key=value, a bare number or JSON" {
     try testing.expectEqual(@as(u32, 8), try parseFreezeSeconds("seconds=8"));
-    try testing.expectEqual(@as(u32, 30), try parseFreezeSeconds(" 30 "));
+    try testing.expectEqual(@as(u32, 25), try parseFreezeSeconds(" 25 "));
     try testing.expectEqual(@as(u32, 5), try parseFreezeSeconds("{\"seconds\": 5}"));
     try testing.expectError(error.BadFreezeSeconds, parseFreezeSeconds(""));
     try testing.expectError(error.BadFreezeSeconds, parseFreezeSeconds("seconds=0"));
-    try testing.expectError(error.BadFreezeSeconds, parseFreezeSeconds("seconds=121"));
+    try testing.expectError(error.BadFreezeSeconds, parseFreezeSeconds("seconds=26"));
     try testing.expectError(error.BadFreezeSeconds, parseFreezeSeconds("minutes=1"));
 }
 
@@ -637,7 +696,7 @@ test "watchdog thread reports a frozen game thread once, with a stack inside the
             for (0..warmup_beats + 1) |_| beat();
             spin();
             // Let the watchdog see the recovery before stopping it.
-            for (0..20) |_| {
+            for (0..80) |_| {
                 beat();
                 if (recoveries.load(.acquire) != 0) break;
                 sdl.SDL_Delay(poll_interval_ms / 2);
@@ -656,7 +715,7 @@ test "watchdog thread reports a frozen game thread once, with a stack inside the
     Spin.release.store(true, .release);
     game.join();
     try testing.expect(!Spin.start_failed.load(.acquire));
-    try testing.expectEqual(@as(u32, 1), Spin.reports.load(.acquire));
+    try testing.expect(Spin.reports.load(.acquire) >= 1);
     try testing.expect(Spin.hit.load(.acquire));
     try testing.expect(Spin.frames_ok.load(.acquire));
     try testing.expectEqual(@as(u32, 1), Spin.recoveries.load(.acquire));

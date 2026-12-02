@@ -308,34 +308,40 @@ The game thread's cost is `host.watchdog.beat()` at the top of `iterate`: one at
 `gk-ctl pause`, a scripted capture's wait) still runs `iterate`, so it keeps beating. A thread polls every 250 ms on
 the monotonic clock and fires once per stall, re-arming only after the beat moves. Not a freeze:
 
-- the background: the host marks it from SDL's background event on the UI thread (which arrives even while the game
-  thread is stuck) and re-arms on resume, after a warm-up;
+- the background, once the game thread has handled SDL's background event; it re-arms on resume, after a warm-up. SDL
+  3.4 on Android queues the pause from the UI thread and delivers it on the game thread, so a freeze that runs on into
+  the background is still reported (and one that starts while the app is in the background is not);
 - the first 3 frames after start and after each resume (a stuck first frame is not caught);
 - a poll that comes more than 2 polls late (device suspend, the cached-app freezer, SIGSTOP, a debugger stopping every
-  thread) resets the baseline;
-- a debugger attached (`TracerPid` in `/proc/self/status`): the stall is not reported and does not count;
+  thread) resets the baseline. So a freeze under heavy memory thrashing, which also delays the watchdog's polls, may go
+  unreported;
+- a debugger attached (`TracerPid` in `/proc/self/status`), or a fatal crash report being written: the stall is not
+  reported and does not count;
 - `host.watchdog.allowStall(ms)`: a one-shot grace on top of the threshold for the rest of the frame it is called in,
   before a known long synchronous load.
 
 On Linux and Android the watchdog takes the game thread's stack: it sends the thread the first real-time signal nobody
 handles (from `SIGRTMIN`; with none free, reports carry no stack), whose handler (`SA_ONSTACK | SA_RESTART`) walks the
 thread's frames like a fatal signal's trace (saved PC, LR on arm64, then frame pointers within the thread's stack) and
-publishes them. The watchdog waits at most 100 ms and skips the stack while a fatal report is being written. It also
+publishes them. The watchdog waits at most 100 ms; a signal still pending when it stops is discarded. It also
 reads the thread's state (`R` running, `S` sleeping, `D` uninterruptible) from `/proc/self/task/<tid>/stat`, and its
 `wchan`. Windows and macOS report without a stack.
 
 The report is text in the watchdog's own 4 KiB buffer, so a freeze never takes the one fatal report of the run:
 `GabKit freeze report v1`, the crash header's lines (build ID, load base, OS, CPU, ABI, app version), `kind: freeze`,
-`stalled-ms`, `frame` (the beat count), `scene`, `thread-state`, `wchan`, then `modules` and `stack` as in a crash report
-(symbolize them the same way). It goes to `SDL_LogWarn` after the line `GabKit freeze: game thread stalled N ms at frame F
-(scene S, thread R, wchan W)`, so it also enters the crash report's log ring; when the thread runs again the watchdog
-logs `GabKit freeze ended`. `host.watchdog.setScene(name)` names the scene (64 bytes; `host.firebase.setScene` calls it).
+`stalled-ms`, `frame` (the beat count), `scene`, `thread-state`, `wchan`, then `stack` and `modules` as in a crash report
+(symbolize them the same way). The line `GabKit freeze: game thread stalled N ms at frame F (scene S, thread R, wchan W)`
+goes into the crash report's log ring, then `forward` runs, then the line and the report are logged outside SDL's log
+functions (whose lock the frozen thread may hold): to logcat (tag `GabKit`, one entry for the line, the header, the
+stack and the modules, as logcat cuts an entry at about 4 KB) or to stderr. When the thread runs again the watchdog
+logs `GabKit freeze ended` the same way. `host.watchdog.setScene(name)` names the scene (64 bytes; `host.firebase.setScene` calls it).
 `host.watchdog.forward` (`?*const fn (host.watchdog.Event) void`) is called on the watchdog thread with each reported
 freeze (message, stack, frames as `module+0xOFFSET BUILD`, the report) and its recovery; with the Firebase glue it sends
 them to Crashlytics ("Firebase (Analytics and Crashlytics)"), otherwise it stays null and desktop only logs.
 
 To check it, an agent-control build registers `gk.freeze` (`gk-ctl call gk.freeze seconds=8`; also `8` or
-`--json '{"seconds":8}'`, 1 to 120): the game thread busy-spins in `host.watchdog.freezeFor` without a frame.
+`--json '{"seconds":8}'`, 1 to 25, inside gk-ctl's default 30 s reply timeout): the game thread busy-spins in
+`host.watchdog.freezeFor` without a frame.
 `host.firebase.testFreeze(seconds)` does the same in dev and beta builds. The thread and the buffers are made once at
 start; nothing allocates per frame.
 
@@ -4195,8 +4201,9 @@ logs it, sets `gk_last_freeze_ms` and clears `freeze_at`. The system may kill a 
 before the non-fatal goes out; `start`'s worker then forwards how earlier runs ended (Android 11 and newer:
 `ActivityManager.getHistoricalProcessExitReasons`, the newest 5 after the last one seen, kept in SharedPreferences): a
 non-fatal `GkExit: reason status=N importance=N description=... during_freeze=true|false` for ANR, SIGNALED, OTHER,
-FREEZER and EXCESSIVE_RESOURCE_USAGE, one Crashlytics log line for the other reasons. `during_freeze` is true when a
-reported freeze had not ended before the exit. `GkFreeze` and `GkExit` keep their names through R8 (`rules/firebase.pro`).
+FREEZER and EXCESSIVE_RESOURCE_USAGE when the app was visible (importance 200 or less) or `during_freeze` is true (a
+reported freeze had not ended before the exit); every other exit, routine kills of a cached app among them, is one
+Crashlytics log line, so it does not use up the session's non-fatals. `GkFreeze` and `GkExit` keep their names through R8 (`rules/firebase.pro`).
 
 **Checks.** `zig build test-android-gradle` in `host/` builds the consumer's SDK variant with the fake
 `sdk/google-services.json` and checks the plugins and the Crashlytics block; that nothing under the consumer's Zig cache

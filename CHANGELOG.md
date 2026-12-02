@@ -22,15 +22,16 @@
   `max_reports` (3) a session. The game thread's cost is one atomic store a frame. Background, the warm-up after start
   and resume, late polls (device suspend, SIGSTOP) and an attached debugger are not freezes; `allowStall(ms)` gives a
   known long load a one-shot grace. On Linux and Android the report carries the game thread's stack (a real-time
-  signal whose handler walks its frames), its `/proc` state and `wchan`, and the scene (`setScene`); it is logged with
-  `SDL_LogWarn` and handed to `host.watchdog.forward`. `docs/host.md` "Freeze watchdog".
+  signal whose handler walks its frames), its `/proc` state and `wchan`, and the scene (`setScene`); it is handed to
+  `host.watchdog.forward` and logged to logcat or stderr outside SDL's log functions. `docs/host.md` "Freeze watchdog".
 - Firebase builds: a `GkFreeze` non-fatal with the game thread's `libmain.so+0xOFFSET` frames, `gk_last_freeze_ms` on
-  recovery, and on the next launch a `GkExit` non-fatal (ANR, SIGNALED, OTHER, FREEZER, EXCESSIVE_RESOURCE_USAGE) or log
-  line from `ApplicationExitInfo` (Android 11 and newer), marked `during_freeze`. `host.firebase.testFreeze(seconds)`
+  recovery, and on the next launch a `GkExit` non-fatal (ANR, SIGNALED, OTHER, FREEZER, EXCESSIVE_RESOURCE_USAGE, while
+  visible or during a freeze) or log line from `ApplicationExitInfo` (Android 11 and newer), marked `during_freeze`. `host.firebase.testFreeze(seconds)`
   (dev and beta), the store demo's "Freeze game 8 s" and "Freeze 30 s" rows, and the agent command
-  `gk.freeze seconds=N` in agent-control builds.
-- `host.crash`: `Report` writes into a caller's buffer; `appendHeader`, `appendTrace`, `appendFrames`, `signalTrace`,
-  `StackBounds` and `writing` are public for the watchdog. Concurrent reports share the module snapshot.
+  `gk.freeze seconds=N` (1 to 25) in agent-control builds.
+- `host.crash`: `Report` writes into a caller's buffer; `appendHeader`, `appendTrace` (with a section order),
+  `appendFrames`, `signalTrace`, `StackBounds` and `writing` are public for the watchdog. Concurrent reports share the
+  module snapshot.
 
 ## 0.1.0 (2026-12-02)
 

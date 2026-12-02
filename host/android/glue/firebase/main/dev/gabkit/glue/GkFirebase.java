@@ -100,9 +100,15 @@ public final class GkFirebase {
         return out;
     }
 
-    /** Whether an ApplicationExitInfo reason becomes a GkExit non-fatal (ANR, SIGNALED, OTHER, FREEZER,
-     *  EXCESSIVE_RESOURCE_USAGE: how a vendor or the system ends a stuck app); the others are one log line. */
-    static boolean classifyExit(int reason) {
+    /** ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE. */
+    static final int IMPORTANCE_VISIBLE = 200;
+
+    /** Whether an ApplicationExitInfo becomes a GkExit non-fatal: a reason for how a vendor or the system ends a stuck
+     *  app (ANR, SIGNALED, OTHER, FREEZER, EXCESSIVE_RESOURCE_USAGE) while the app was visible or a reported freeze had
+     *  not ended. The rest (routine kills of a cached app among them) are one log line, so they do not use up the
+     *  session's non-fatals. */
+    static boolean classifyExit(int reason, int importance, boolean duringFreeze) {
+        if (importance > IMPORTANCE_VISIBLE && !duringFreeze) return false;
         switch (reason) {
             case 2: // REASON_SIGNALED
             case 6: // REASON_ANR
