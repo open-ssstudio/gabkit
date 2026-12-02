@@ -52,7 +52,8 @@
   undefined memory in the World? ...` instead of a bare `switch on corrupt value` (or a silent garbage write). The usual
   cause is a fixed `[N]T` World array whose slots past the game's length were left `undefined`: it is written and hashed
   in full. `codec.invalidValue` is the check as a function. ReleaseFast and ReleaseSmall compile it out. `docs/world.md`
-  states that World memory must be fully defined.
+  states that World memory must be fully defined. The memory walk (`memory.report`, `releaseRuntime`, `copy`) makes the
+  same check on every union before it switches on the tag.
 
 ### Profiler gaps from the horde (GKIT-62)
 - Per-tag allocation counts: every counting allocator tag counts its successful allocations and frees, and each frame
