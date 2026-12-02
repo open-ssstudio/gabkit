@@ -3,6 +3,7 @@
 const std = @import("std");
 const host = @import("../root.zig");
 const gpu = host.gpu;
+const ui = host.ui;
 const g3 = host.scene3d;
 const Vec3 = g3.Vec3;
 const Mat4 = g3.Mat4;
@@ -811,4 +812,31 @@ test "the sun light space prefilter keeps every cascade's casters, draws and rec
         try ShadowSnap.expectSame(y, x);
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(off.h.inner.scene.records.items), std.mem.sliceAsBytes(on.h.inner.scene.records.items));
     }
+}
+
+test "a post bracket drops the empty world pass that resumes after a scene, and keeps it when a world draw follows (GKIT-88)" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    try rig.h.enablePost(.{ .quality = .medium });
+    const list = [_]gpu.Instance3d{.{ .mesh = rig.cube, .world = Rig.at(0, 0, 0) }};
+    const scene: gpu.Scene3d = .{ .camera = Rig.camera(), .instances = &list };
+    const block = [_]gpu.World{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 16, .h = 16 }, .tint = .{ .r = 200, .g = 90, .b = 40, .a = 255 } } }};
+    const clear: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+
+    const only_scene = [_]gpu.Layer{ .post_world, .{ .scene3d = scene }, .{ .post = .{} } };
+    const scene_then_world = [_]gpu.Layer{ .post_world, .{ .scene3d = scene }, .{ .world = &block }, .{ .post = .{} } };
+    const world_then_scene = [_]gpu.Layer{ .post_world, .{ .world = &block }, .{ .scene3d = scene }, .{ .post = .{} } };
+    const world_only = [_]gpu.Layer{ .post_world, .{ .world = &block }, .{ .post = .{} } };
+
+    // The scene takes the world pass (with its clear); nothing resumes after it, so the pass list is the scene pass and the composite.
+    const dropped = try rig.h.prepare(64, 64, .{ .clear = clear, .layers = &only_scene });
+    // A world draw after the scene keeps the resumed pass: the scene pass, the world pass, the composite.
+    const kept = try rig.h.prepare(64, 64, .{ .clear = clear, .layers = &scene_then_world });
+    try testing.expectEqual(dropped.passes + 1, kept.passes);
+    try testing.expect(kept.draws > dropped.draws);
+    // A world draw before the scene is the scene pass's own flushed predecessor; the resumed pass after the scene is dropped.
+    const before = try rig.h.prepare(64, 64, .{ .clear = clear, .layers = &world_then_scene });
+    const plain = try rig.h.prepare(64, 64, .{ .clear = clear, .layers = &world_only });
+    try testing.expectEqual(plain.passes + 1, before.passes);
+    try testing.expectEqual(dropped.passes, plain.passes);
 }
