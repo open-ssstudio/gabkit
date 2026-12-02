@@ -18,7 +18,7 @@ these except `io` (the sim never does I/O; the client or meta layer does). Each 
 | `numfmt` | Locale-aware number formatting, no allocation | `loc.md` |
 | `io` | The runtime's `std.Io`, I/O tickets, atomic file writes (never in the sim) | |
 | `config` | Config blobs (content baked from `.zon`) | `formats/config-blob.md` |
-| `save` | Versioned save files | `formats/save.md` |
+| `save` | Versioned save files; the World as a save module (`WorldModule`, `putApp` / `applyApp`) and the number helpers for custom steps (`intOf`, `floatOf`, `setNumber`) | `formats/save.md`, `formats/world-save.md`, `world.md` "Saves" |
 | `flow` | Tick-driven state machines, stage events, badges, time scale | |
 | `sequencing` | Column storage, recordings, clip scheduling, speed-up governor | `formats/recording.md` |
 | `motion` | Easing, paths, the `Motions` tween bank | `motion.md` |
@@ -31,7 +31,7 @@ these except `io` (the sim never does I/O; the client or meta layer does). Each 
 | `mesh`, `scene3d`, `gkan` | 3D mesh blobs, 3D maths and scene table, skeleton clips | `3d.md` |
 | `store` | IAP order coordinator (no I/O) | `store.md` |
 | `auth` | Auth protocol core (no I/O) | `auth.md` |
-| `world` | World tables and lists, snapshot images and restore budgets, paths and queries by text, world hash (XXH3), `App.headless` | `world.md` |
+| `world` | World tables and lists, snapshot images and restore budgets, `world.save` (the saved view), paths and queries by text, world hash (XXH3), `memory.copy` / `copyWhole`, `diff`, `App.headless` | `world.md` |
 
 ## Host package (`gk_host`, SDL 3.4)
 

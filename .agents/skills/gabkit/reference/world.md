@@ -1,7 +1,8 @@
 # World: game state, snapshots and the replay hash
 
 Read this when you design game state, add a table or a system, write saves or snapshots, rewind, compare runs by hash,
-or test rules headless.
+or test rules headless. Rewind itself is [workflow.md](workflow.md) and recipe 17; this file holds what the World must
+be for it to work.
 
 `gabkit.world` (module `gk_world`; doc `docs/world.md`, image format `docs/formats/world-image.md`) is the headless game
 state layer: typed tables and lists with generational ids, snapshot and restore with migration, a world hash and a
@@ -36,6 +37,14 @@ Allowed field types: integers of 1 to 64 bits, floats, bool, enums (non-exhausti
 `enum(u16) { _ }`), `@Vector`, arrays, optionals, structs, tagged unions, `FixedString(n)`, packed-struct flags, table
 `Id`s, `gabkit.Rng`, and containers above row level. A row may not hold a container. Slices and pointers are rejected at
 comptime with the field's path (`World.units.Unit.name: []const u8`).
+
+**Every slot of the World must be defined.** The snapshot, the hash, the live restart's size and write passes, the rewind
+images and the save writer read all of the World. A fixed `[N]T` field is written and hashed in full, all N slots, so a
+slot left `undefined` (0xaa in Debug) makes the hash depend on garbage, and a bool, enum or tagged union holding it is not
+a legal value: Debug and ReleaseSafe panic with `gk_world: invalid tag 0xaa in union game.Row.Kind; undefined memory in the
+World? ...` (`codec.invalidValue` is the check; ReleaseFast compiles it out, so there the hash silently depends on garbage).
+Give the field a default that fills every slot (`cells: [64]Cell = @splat(.{})`), or use a `List` or table, which write
+only live rows. The panic is a symptom: the fix is the initialisation. `docs/world.md` "A World".
 
 The check is GabKit's one plain-data walk, `gk_foundation.plain.walk` (also behind `gk_parts`): a field without a
 default is a compile error (`missing default value`), and so is any type that is not plain data. Config is not part of
@@ -138,6 +147,33 @@ const h = world.hash(&w); // u64, XXH3-64 (seed 0); ignores capacity and layout
     a `.take` restore, an id that `start` took into a container the image holds is stale: set such ids in a game plugin's
     `ready` hook (the game module has no `ready`), which sees the restored World.
 - Same seed and same ticks give the same hash. Use it in tests, replays and desync checks.
+
+## Saves: a file players keep
+
+The binary snapshot above is for one build (rewind, replay, dev tools, tests). A save file players keep is the World's
+**saved view** as the `world` module of a `gabkit.save` document: JSON matched by name, so it survives new builds.
+Recipe 16 has the complete flow; the calls:
+
+- Mark the World: `pub const save = .{ .battle, .units };` (or `.all`; a name that is not a field, a World without `save`,
+  and a saved id whose table is not saved are compile errors). `save_skip = .{.path_cache}` on a nested type leaves a
+  field out. Derived state stays out and is rebuilt after a load.
+- `const RunSave = gabkit.save.WorldModule(World, .{ .version = 1 });` then `doc.putApp(RunSave, ctx)` (the World and the
+  App clock `gk.app`: ticks and seed) or `doc.putWorld(RunSave, &world)`; `try doc.applyApp(RunSave, ctx, &report, .{})`
+  in the game's `start` or on a headless App, `applyWorld(RunSave, gpa, &world, &report, .{})` for the World alone. Loads
+  are all or nothing and `report.failedPath()` names the field.
+- Numbers in a custom migration step are `.number_string`: use `gabkit.save.intOf(T, v)`, `floatOf(T, v)` and
+  `setNumber(arena, slot, x)`, never `value == .integer` (recipe 16). Module data nests at most 61 levels (`Doc.max_depth` is 64
+  with the envelope's three); `put` and `putText` return `PutError`.
+- Bump `version` when the saved shape changes and commit `RunSave.lockEntry()` in the shape lock. Docs: `docs/world.md`
+  "Saves", `docs/formats/world-save.md`, `docs/formats/save.md`.
+
+## Rewind: what the World owes it
+
+A dev build of an engine game keeps a rewind history (workflow.md, recipe 17): a ring of World images and a log of ticks,
+frames, events and World edits. For a replay to repeat the run, everything that decides the next tick must be in the World
+or come from `ctx` (`ctx.rng`, `ctx.dt`); `gk-ctl history verify` checks it. Also: every World slot is defined (above);
+a tunable that lives in the World is a plain field; there is no `rewound` hook, so state derived from the World is
+rebuilt by you, not rewound; and a dev-tools write to the World is undone while in history.
 
 ## Paths: read and write a World by text
 

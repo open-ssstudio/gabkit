@@ -39,7 +39,9 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
   screen (`Stats.particle_material_fallbacks` counts fallback layers per frame) and call
   `drawer.retryParticleMaterials()` to try again at the next frame boundary.
 - Effekseer showpieces: build the host with `.effekseer = true`, use `host.efk`, put `gpu.Layer.external`
-  (`manager.externalLayer(n)`) between sprite layers, check `effect.unsupported()` at load. Doc: `docs/effects.md`.
+  (`manager.externalLayer(n)`) between sprite layers, check `effect.unsupported()` at load. Doc: `docs/effects.md`. Effekseer's allocator hooks are pooled and counted under the
+  profiler tag `effects`, so a steady frame with live effects shows few or no `allocs:effects` (a rare
+  high-water growth can still allocate; GabKit's `efk-demo --check` (host, `-Deffekseer=true`) fails on a hooked call after warm-up).
 - A game-owned `gpu.ExternalLayer` that stages per-frame contents sets `vtable.reserve_frame(owner, frame:
   gpu.ExternalLayer.ReserveFrame)`: `frame.device`, `frame.drawer_id` (compare with the `Drawer.id` you bound to; never
   store `*const Drawer`) and `frame.slot`. Hook vtables return the closed sets `hook.Error` / `hook.AcceptError`; narrow
@@ -85,9 +87,12 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
   `cd host && zig build crowd-demo -- --bench --passes P` prints per-pass prepare and render CPU, and prepare
   instructions per instance where counters are available (GKIT-49); compare builds in instructions, not milliseconds
   ([performance.md](performance.md)).
-- Shadow cost per instance: `VatInstance3d.cast` / `Instance3d.cast` (`gpu.CastMask3d`). Set far crowd members to
-  `.near_only` and small props to `.none`; the default `.all` casts into every cascade and light map. Check the effect
-  with `scene3dStats().shadow_casters_cascade` and `shadow_casters_masked` (`docs/host.md` "3D scenes").
+- Shadow cost per instance: `VatInstance3d.cast` / `Instance3d.cast` (`gpu.CastMask3d`, one bit per sun cascade and one
+  for point and spot maps). The presets are `.all` (default), `.none`, `.near_only` (the nearest cascade only) and
+  `.sun_only` (every cascade, no local light); a map skips an instance without its bit before any frustum test, and the
+  colour pass and the occlusion map ignore the mask. Set far crowd members to `.near_only` and small props to `.none`.
+  Check the effect with `drawer.scene3dStats()` (`shadow_casters_cascade`, `shadow_casters_masked`) and, in
+  `crowd-demo`, `--cast all|near|none` (`docs/host.md` "3D scenes").
 - Depth of field: `Scene3d.dof` is the built-in sugar. To retune or replace it, leave `dof` null, set
   `Scene3d.keep_depth = true` on the bracket's scene (inside a `post_world` bracket; one depth-keeping scene per frame),
   and list your own effect that reads `PassParams.depth`, or a game-owned `gpu.dof_effect.Dof` whose

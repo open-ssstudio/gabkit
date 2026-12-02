@@ -50,11 +50,14 @@ game.installAssets(b, baked); // baked packs into `assets` and `dev/assets` (`ba
 - Steps: `dev` (the watcher; `-- --no-run` never starts the game), `dev-build`, `check` (compile-only, `-fno-emit-bin`), `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof`, `gk-prof-bin` ([workflow.md](workflow.md)).
 - The dev game runs from a per-build copy beside the install path, never from it. `game.installAssets(b, baked)` installs the baked `*.gkpack` into `dev/assets` and `assets` (asset root `"../assets"`; docs/dev-loop.md "Assets").
 - `GameOptions`: `.name`, `.target`, `.create_game`, `.dependency` (default `"gabkit_host"`), `.release_optimize`,
-  `.step_prefix` (a second game in one `build.zig`: `"tool-"` gives `tool-dev`, state in `.gk-dev-tool`), `.host`
-  (the host build options for both profiles, below).
+  `.step_prefix` (a second game in one `build.zig`: `"tool-"` gives `tool-dev`, state in `.gk-dev-tool`; it prefixes `dev`,
+  `dev-build`, `check`, `release`, `gk-ctl`, `gk-ctl-bin`, `gk-prof` and `gk-prof-bin`), `.check_step` (`?[]const u8`,
+  default `"check"`: the compile-only step's name; `null` registers no top-level step, for a game with its own `check`, which
+  then does `my_check.dependOn(game.check)`), `.host` (the host build options for both profiles, below).
 - The result `Game` has `.dev`, `.release` (compile steps), `.dev_dependency`, `.release_dependency` (each profile's
   host package: `module("gk_devtools")`, `builder.dependency("gabkit", ...)`), `.dev_build`, `.marker`,
-  `.release_step` and `.dev_bin` (the install dir of the dev binary).
+  `.release_step`, `.check` (the compile-only step, also when `check_step` is `null`) and `.dev_bin` (the install dir of
+  the dev binary), and the method `installAssets`.
 - `create_game(b, dep, target, optimize)` is called once per profile, so twice. It returns the game's root module with
   its own imports; `addGame` adds `gk_host` from `dep` and panics if any module imports another `gk_host`. It must not
   declare `b.option` or `b.step`: declare them in `build()` before `addGame` and keep the values in a file-level `var`
@@ -109,7 +112,8 @@ The host package has these options; each defaults to on for Debug builds only (`
 below except `effekseer` is on there; the release profile (ReleaseSafe or ReleaseFast) has them all off. `GameOptions.host`
 changes them for both profiles, never a `-D` flag: `.host = .{ .effekseer = true, .profiler = true }`. Its fields are
 `effekseer` (default false), `profiler`, `capture`, `agent_control`, `check_revision`, `asset_hot_reload` and `ui_hot_reload` (`null`, the default,
-keeps the profile's default; dev always has agent control on). `.host = .{ .profiler = true, .capture = true, .agent_control = true }` keeps all three dev tools in release. Builds outside `addGame` (Android, tools) set
+keeps the profile's default; dev always has agent control on), and for the dev profile only `history_seconds` (the rewind
+depth, default 30) and `history_mb` (the ring's cap, default 256; the host's `-Dhistory-seconds` / `-Dhistory-mb`). `.host = .{ .profiler = true, .capture = true, .agent_control = true }` keeps all three dev tools in release. Builds outside `addGame` (Android, tools) set
 them on their own `b.dependency` call in `build.zig`, never per command.
 
 | Option | Turns on |

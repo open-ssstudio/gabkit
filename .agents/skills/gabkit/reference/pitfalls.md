@@ -44,6 +44,9 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 |---|---|
 | A hand-written structural hash with a skip list | World tables and `gabkit.world.hash` |
 | A World field without a default | Every field needs one; the comptime check names it (`missing default value`) |
+| A fixed `[N]T` World array whose slots past the game's length are `undefined` (or `= undefined` on a table-sized buffer) | The codec writes and hashes all N slots: the hash depends on garbage, and in Debug and ReleaseSafe a bool, enum or union slot panics with `invalid tag 0xaa ... undefined memory in the World?`. Give the field a default that fills every slot (`= @splat(.{})`), or use a `List` or table |
+| A custom save migration step that tests `value == .integer` or `.float` | A loaded save holds every number as `.number_string`, so the test never matches, compiles fine, and the save is quarantined. Read with `gabkit.save.intOf(T, v)` / `floatOf(T, v)`, write with `setNumber(arena, slot, x)` |
+| `applyApp` (or `Ctx.setClock`) from a hook other than `start` | It panics: another hook's Ctx is a copy the App drops. Load in `start`, or on the App, or pass `.clock = false` to load the World alone |
 | Duplicating a constant (the tick rate) in client and rules | One owner; the client reads it from the rules |
 | Restoring an untrusted save with the default 512 MiB budget on a phone | `restoreWith(..., .{ .max_container_bytes = <a few times the real need> })` |
 | A live-restart World field that holds an id `start` took (a new `hero: Id` set from `add` in `start`) | After the restore the field keeps `start`'s id, but the table holds the image's rows: the id can name another entity or none | Set ids into restored containers in a plugin's `ready` hook, which sees the restored World |
@@ -89,6 +92,10 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | Mistake | Right way |
 |---|---|
 | Setting `gpu.Guard` flags or other host globals by hand | Use the public API; if one is missing, it is a GabKit task |
+| Waiting for a `rewound` hook, or trusting plugin state (an index of units, UI motions) after a rewind | There is no hook: state derived from the World is not rewound. Rebuild it from the World, or read the World each frame |
+| A tunable a game registers by hand into a table row or list storage, then expects a rewind to hold it | A World tunable must be a plain World field (the engine registers those); in history it waits until Play branches |
+| Calling `gk-ctl tap`, `key` or `run FLOW.zon` while the game is rewound, or a `world set` before the replay | Input is `wrong_state` in history, and `resume` and `world set`, `spawn` or `despawn` branch and drop the future the carried log holds. Run `replay-to head` first |
+| `addGame` in a build that already has a `check` step | Configure-time panic (a duplicate step name). `.check_step = null`, then `my_check.dependOn(game.check)` |
 | A global (`var dev_game: ?*Game`) so dev command handlers can reach the game | `dev.command(name, handler, context, opts)` and `dev.onTouch(context, callback)` pass the context |
 | Hand-duplicating rules parameters into a tune struct | Put the `tune` hints on the rules' own settings struct (plain data, no host import needed) |
 | Re-parsing argv because the host removes `--gk-*` flags in place | `engine.args(ctx)` with the engine App; the `argv` `init` gets with callbacks |

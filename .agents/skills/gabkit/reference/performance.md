@@ -24,6 +24,10 @@ defer zone.end();
   callbacks): the profiler counts it under the tag `game`. For another bucket keep a
   `host.profiler.CountingAllocator{ .backing = backing, .tag = "assets" }` at a stable address and use `allocator()`.
   Any counted allocation after the first frame sets `alloc_violation`.
+- Every counted tag also counts its successful allocations and frees per frame (`FrameStats.tags`; the `tag_allocs` object
+  in `gk-ctl profile` frames, `{"TAG":{"allocs","frees","live_bytes"}}`), so a budget can name the system that allocates
+  (below). A frame holds 16 tags; `tags_dropped` counts the rest. The host's tags include `game`, `render`, `text`,
+  `audio`, `ui` and, with Effekseer, `effects`.
 
 ## Measure a running game
 
@@ -44,7 +48,7 @@ GabKit dependency for this machine; a prefixed game's step is `<prefix>gk-prof`)
 `--gk-out` directory (default `artifacts/`); `--out` takes a `.gkprof` basename only.
 
 ```sh
-zig build gk-prof -- summary artifacts/f.gkprof --frames 10..110   # JSON zone and counter statistics (mean and p50, per-tag allocs); frames are absolute, `capture_range` says which the file holds
+zig build gk-prof -- summary artifacts/f.gkprof --frames 10..110   # JSON zone and counter statistics (mean and p50, `tag_allocs`); frames are absolute, `capture_range` says which the file holds; a range that selects no frame exits 2 and prints that range
 zig build gk-prof -- diff artifacts/base.gkprof artifacts/new.gkprof   # JSON deltas between two captures, median first (use delta_p50 for instruction counts)
 zig build gk-prof -- export artifacts/f.gkprof --chrome f.json      # open in Perfetto or chrome://tracing
 ```
@@ -69,7 +73,9 @@ gk-ctl expect draws '<=' 100 --frames 120 --agg max
 ```
 
 Metrics are the frame fields (`frame_ms`, `cpu_ms`, `present_wait_ms`, `gpu_ms`, `draws`, `uploads`, `textures_created`, `allocs`, ...), the hardware metrics,
-`zone:NAME`, `scope:NAME` and `plot:NAME`. A scripted run at a fixed step still measures wall time: gate times on
+`zone:NAME`, `scope:NAME`, `plot:NAME`, `stage:NAME` (a render stage's counters), and `allocs:TAG` / `frees:TAG` (one
+allocator tag's counts in the frame; a name that is not a tag is an unknown metric, not 0), for example
+`.{ .metric = "allocs:text", .op = .eq, .value = 0, .frames = 60, .agg = .max }`. A scripted run at a fixed step still measures wall time: gate times on
 `max` or `p95` with headroom, and gate exactly on counters (`draws`, `allocs`, `textures_created`).
 
 ## Reading the numbers
@@ -110,7 +116,12 @@ show that a CPU change helps:
   `scene3d.sort`, `scene3d.shadow_cascade`, `scene3d.encode_colour`, ...; the list is in `docs/host.md` "Frame
   profiler") instead of a hand patch: `gk-ctl profile` frames carry `stage_hw`, the metric `stage:NAME` works in budgets,
   and captures (`.gkprof` v6) give per-stage instruction medians through `gk-prof summary` and `gk-prof diff`
-  (`scope_hw`). Add a stage there when a new render stage needs counting; do not time it by hand.
+  (`scope_hw`). Add a stage there when a new render stage needs counting; do not time it by hand. A capture holds only those
+  12 stages, not `profiler.scope` sums. The stage list is fixed (`host.profiler.stage` takes one of those names); a game
+  measures its own systems with `scope`.
+- `gk-prof diff` rows lead with `baseline_p50`, `candidate_p50`, `delta_p50` and `percent_p50` (the medians), with the means
+  kept beside them; time and hardware counters sort by the median change, event counts (`allocs`, `uploads`) and the
+  `TAG/allocs`, `TAG/frees` rows by the mean change. Quote the median change, not a single frame.
 - Report instructions per item (per entity, per sprite, per byte) from a median of several runs, as
   `docs/world.md` "Performance" and `host/tools/horde.zig` do.
 - Wall-clock numbers (a published figure, GPU time, a frame-time gate) need a quiet machine: use the project's bench lock

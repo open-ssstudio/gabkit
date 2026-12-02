@@ -5,7 +5,8 @@ in a scratch consumer copied from `templates/minimal`, and run where a run makes
 engine App shape every new game uses ([game-loop.md](game-loop.md)); recipes 6 to 11 are written for a
 `host.app.Callbacks` game. Their build lines and GabKit calls carry over to the engine App, except where the engine
 owns the piece: UI screens (recipe 12, never recipe 9's own text engine), the dev tools (recipe 5) and the allocator
-(`engine.appOf(ctx).gpa`, not `ctx.gpa`). Recipe 7, the zone, is shape-independent.
+(`engine.appOf(ctx).gpa`, not `ctx.gpa`). Recipe 7, the zone, is shape-independent. Recipe 17 (rewind and replay) is
+for engine games only.
 
 Build lines in recipes 6 to 12 go in `createGame` (recipe 2), which `addGame` calls exactly once per profile: there
 `game` is the module being built, `dep` that profile's host dependency, and `target` / `optimize` its arguments. Never
@@ -77,8 +78,10 @@ fn createGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
 }
 ```
 
-Steps: `zig build dev` (watcher), `zig build dev-build`, `zig build release`, `zig build test` (rules, no SDL),
-`zig build test-engine`, `zig build gk-ctl -- ARGS`, `zig build gk-ctl-bin`, `zig build gk-prof -- ARGS`. Keep the template's `.gitignore` (`.gk-dev*/`).
+Steps: `zig build dev` (watcher), `zig build dev-build`, `zig build check` (compile-only), `zig build release`, `zig build test` (rules, no SDL),
+`zig build test-engine`, `zig build gk-ctl -- ARGS`, `zig build gk-ctl-bin`, `zig build gk-prof -- ARGS`, `zig build gk-prof-bin`. Keep the template's `.gitignore` (`.gk-dev*/`).
+A game that already has its own `check` step passes `.check_step = null` to `addGame` (a second step of that name panics at
+configure time) and wires the compile-only step in: `my_check.dependOn(game.check);`.
 Install files the game reads beside its binary as `templates/minimal/build.zig` does (release and dev copies).
 
 ## 3. A World table and a system (rules)
@@ -152,6 +155,11 @@ fn resolve(w: *World) void {
     w.shots.clear();
 }
 ```
+
+A fixed array in the World (`cells: [64]Cell = @splat(.{})`) is written and hashed in full, all 64 slots, so give every
+slot a value: a default on the field, never `undefined`. In Debug and ReleaseSafe the snapshot, the hash, the live
+restart and the save writer panic on a bool, enum or union slot holding garbage (`gk_world: invalid tag 0xaa in union
+...; undefined memory in the World?`). Or use a `List` or table, which write only live rows.
 
 ## 4. Save and restore, replay hash (rules tests)
 
@@ -752,3 +760,53 @@ headless App, a new App with `applyApp`, 300 more ticks, the same hash as a stra
 names migrate added, dropped, renamed and widened fields with no step. Docs: `docs/world.md#saves`,
 `docs/formats/world-save.md`.
 
+- Outside `start` (a checkpoint load from a menu), load on the App, or `applyApp(RunSave, ctx, &report, .{ .clock = false })`
+  for the World alone; `applyWorld(RunSave, gpa, world, &report, .{})` takes the World's allocator and no clock.
+- `Doc.put` and `putText` return `PutError` (`CorruptData` for module data nested deeper than 61 levels or text that is
+  not JSON).
+- **A custom migration step sees every number as `.number_string`**, never `.integer` or `.float`: `value == .integer`
+  compiles, never matches, and the save is quarantined. Read with `gabkit.save.intOf(u64, v) ?u64` or `floatOf(f32, v)
+  ?f32` and write with `try gabkit.save.setNumber(arena, slot, n)`. Audit old steps with `grep -rnE '== \.integer|\.integer\b|\.float\b'
+  --include=*.zig src` (`docs/formats/save.md` "Numbers in custom steps").
+
+## 17. Rewind a bug, fix the code, replay, hand over the repro
+
+For an engine game under `zig build dev` (or `--gk-listen`): the World's last 30 s are kept, so a bug that took a minute
+of play to reach is reproduced by replaying the same inputs on the fixed code. Needs `gk-ctl` (`zig build gk-ctl-bin`),
+the game running with the watcher, and a game whose tick reads only the World and `ctx` (check once, step 1).
+
+1. Prove the game replays exactly, once per game: `zig-out/bin/gk-ctl history verify`. Proof: `"deterministic":true`.
+   `false` lists `mismatch.paths`: state outside the World decides ticks (a global, the clock, a platform random). Fix
+   that first; replay cannot work until then.
+2. Play until the bug shows, then go back before it: `gk-ctl rewind -300` (300 ticks back, or `rewind T`; it pauses). Proof: `gk-ctl get engine` has `history.in_history` true and the overlay says `IN HISTORY`.
+   `gk-ctl step 10` walks forward from the log with the same frames and events.
+3. Edit the code and save. The watcher rebuilds and restarts the game **in history**: it carries the World at the cursor
+   and the input log up to the head, and waits paused. `.gk-dev/gk-dev wait FILE...` says `ok`, then `gk-ctl wait-ready`.
+   Do not branch before this point (`resume`, a `gk-ctl world set` and the other input steps drop the future or are
+   refused with `wrong_state`).
+4. Replay the old inputs on the new code: `gk-ctl replay-to head`. Add `--stop-on-diverge` to stop at the first change.
+5. Read the reply. `"diverged":null` means the World hashes matched at every carried image: the run did not change
+   (the bug is not fixed, or it never touched the World). `"diverged":{"from":90,"to":145,"by":"hash"}` is the first
+   interval where the World differs from the old run: the new behaviour starts there; `gk-ctl history diff T` lists the
+   fields. `check_skipped` says the check did not run (a World type changed, or the repro came from another build):
+   look at the World with `gk-ctl world get`, `shot` and `expect`. `stopped` means a record could not replay, for
+   example "a logged edit did not apply".
+6. To leave history and keep playing: `gk-ctl resume` (branches, drops the future; the reply has `branched_at`). To go back
+   again before the bug: `rewind` starts a new pass.
+7. To hand the repro to another session: `gk-ctl history save boss`. It writes `<--gk-out dir>/world/boss.gkimg`
+   (the images and the whole log, no size budget). The other session builds with `zig build dev-build` and runs the dev
+   binary with `--gk-restore PATH/boss.gkimg --gk-listen`: it opens paused at the oldest image, and `gk-ctl replay-to
+   head` plays the recording on its build. Proof: the same `diverged` shape against that build.
+
+Rules:
+- **There is no `rewound` hook.** State a plugin or the game derives from the World (an index of units, UI motions,
+  particles) is not rewound. Rebuild it from the World when you need it after a rewind, or keep it
+  out of plugin state and read the World each frame; otherwise expect it stale.
+- **A World tunable must be a plain World field** (`pub const tune` on a struct beside the tables). In history it waits
+  until Play branches, so a tuning change cannot rewrite the past.
+- **Dev-tool writes are undone in history.** A game command registered with `dev.command` that changes the World puts the
+  World back at the cursor; only a branch (`resume`, `world set|spawn|despawn`) makes a change stick.
+- A replay is muted and stops the voices it started; a rewind stops them all.
+- Release, Android and iOS builds have none of this (it is compiled out). Depth, size and log: `Config.history`
+  (`.seconds`, `.max_bytes`, `.log_bytes`), `--gk-history SECONDS` per run (0 turns it off), `HostOptions.history_seconds`
+  and `history_mb` in `addGame`. Docs: `docs/dev-loop.md#rewind`, `docs/formats/history.md`, `docs/formats/agent-control.md`.
