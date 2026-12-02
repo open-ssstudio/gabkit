@@ -3,6 +3,9 @@ const host = @import("gabkit_host");
 const app_id = "dev.gabkit.consumer";
 const stress_id = "dev.gabkit.textstress";
 const sdk_id = "dev.gabkit.consumer.sdk";
+const dev_id = "dev.gabkit.consumer.dev";
+/// A placeholder: the distribute steps are checked as dry runs only (scripts/android-gradle-check.py distribute).
+const placeholder_firebase_app_id = "1:000000000000:android:0000000000000000";
 const Identity = @FieldType(host.AndroidApkOptions, "identity");
 const icons: @FieldType(Identity, "icons") = &.{
     .{ .density = .mdpi, .path = "icons/mdpi.png" },
@@ -191,6 +194,12 @@ pub fn build(b: *std.Build) void {
     aab_sdk.dependOn(&check_aab.step);
     if (sdk_app.update_locks) |step| b.step("sdk-locks", "Rewrite the SDK variant's lock files in sdk/lock").dependOn(step);
     if (sdk_app.upload_symbols) |step| b.step("sdk-firebase-symbols", "Upload the SDK variant's native symbols to Crashlytics (network)").dependOn(step);
+    // App Distribution with a placeholder app id. Credentials come from the environment; run it with GABKIT_FIREBASE_DRY_RUN=1.
+    b.step("sdk-distribute", "Upload the SDK variant's mapping and symbols, then distribute it (dry run with GABKIT_FIREBASE_DRY_RUN=1)").dependOn(host.addAppDistribution(b, dep, .{
+        .source = .{ .app = sdk_app },
+        .firebase_app_id = placeholder_firebase_app_id,
+        .groups = &.{"gabkit-testers"},
+    }));
 
     // Firebase without ads (scripts/android-gradle-check.py firebase): the ad id permissions that Firebase Analytics
     // declares must be removed from the merged manifest. The fake placeholder config, no lock files.
@@ -243,6 +252,75 @@ pub fn build(b: *std.Build) void {
             &b.addInstallFile(release_app.aab.?, sdk_id ++ "rel.aab").step,
         );
     }
+
+    // The dev profile (docs/host.md "Android dev loop"): a debuggable APK with live control and the profiler and capture on, and
+    // Effekseer (`host.efk`) through APK assets. Install it, start it, then `zig build apk-dev-ctl -- shot s.png`.
+    const dev_assets = b.addWriteFiles();
+    _ = dev_assets.addCopyDirectory(b.path("assets"), ".", .{});
+    _ = dev_assets.addCopyFile(b.path("../data/efk/Simple_Sprite_FixedYAxis.efk"), "efk/Simple_Sprite_FixedYAxis.efk");
+    _ = dev_assets.addCopyFile(b.path("../data/efk/Texture/Particle01.png"), "efk/Texture/Particle01.png");
+    const dev_app = host.addAndroidApp(b, dep, .{
+        .optimize = optimize,
+        .profile = .dev,
+        .host = .{ .effekseer = true },
+        .create_game = efkGame,
+        .assets = dev_assets.getDirectory(),
+        .symbols_dir = "dev-symbols",
+        .identity = .{
+            .application_id = dev_id,
+            .label = "GabKit Consumer Dev",
+            .version_code = 1,
+            .version_name = "1.0",
+            .icons = icons,
+        },
+    });
+    b.step("apk-dev", "Build the dev-profile consumer APK (debuggable, live control, Effekseer)").dependOn(
+        &b.addInstallFile(dev_app.apk, dev_id ++ ".apk").step,
+    );
+    b.step("apk-dev-ctl", "Run gk-ctl over adb against the running dev APK: zig build apk-dev-ctl -- <command>").dependOn(&dev_app.gk_ctl.?.step);
+    // A dev app distributes only with allow_dev_profile: this step must refuse (scripts/android-gradle-check.py distribute).
+    b.step("apk-dev-distribute", "Must refuse: a dev-profile app is not distributed by default").dependOn(host.addAppDistribution(b, dep, .{
+        .source = .{ .app = dev_app },
+        .firebase_app_id = placeholder_firebase_app_id,
+    }));
+    // The same profile through Gradle: the debuggable build type and its own `-dev` work directory.
+    const dev_gradle_app = host.addAndroidApp(b, dep, .{
+        .optimize = optimize,
+        .profile = .dev,
+        .create_game = firebaseGame,
+        .assets = b.path("assets"),
+        .symbols_dir = "dev-gradle-symbols",
+        .identity = .{
+            .application_id = dev_id ++ "gradle",
+            .label = "GabKit Consumer Dev Gradle",
+            .version_code = 1,
+            .version_name = "1.0",
+            .icons = icons,
+        },
+        .maven = .{ .shrink = false },
+    });
+    b.step("apk-dev-gradle", "Build the dev-profile consumer APK through Gradle (debuggable build type)").dependOn(
+        &b.addInstallFile(dev_gradle_app.apk, dev_id ++ "gradle.apk").step,
+    );
+
+    // A release-profile app on a Debug build: addHost's Debug defaults (live control, capture) must not reach it
+    // (scripts/android-gradle-check.py profiles).
+    const release_debug_app = host.addAndroidApp(b, dep, .{
+        .optimize = .debug,
+        .create_game = apkGame,
+        .assets = b.path("assets"),
+        .symbols_dir = "release-debug-symbols",
+        .identity = .{
+            .application_id = dev_id ++ "reldebug",
+            .label = "GabKit Consumer Release Debug",
+            .version_code = 1,
+            .version_name = "1.0",
+            .icons = icons,
+        },
+    });
+    b.step("apk-release-debug", "Build a release-profile consumer APK with optimize = .debug (no live control)").dependOn(
+        &b.addInstallFile(release_debug_app.apk, dev_id ++ "reldebug.apk").step,
+    );
 
     const stress_apk = host.addAndroidApk(b, dep, .{
         .optimize = .fast,
@@ -319,7 +397,6 @@ fn apkGame(
     const example = mobileGame(b, dep, target, optimize);
     example.addImport("gk_host", modules.gk_host);
     example.omit_frame_pointer = false;
-    const abi_dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
     return b.createModule(.{
         .root_source_file = b.addWriteFiles().add("apk_game.zig",
             \\const example = @import("example");
@@ -333,9 +410,28 @@ fn apkGame(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "example", .module = example },
-            .{ .name = "host_from_dependency", .module = abi_dep.module("gk_host") },
+            // The app's own host: a second dependency instance (other options, as on a Debug release app) is refused at configure time.
+            .{ .name = "host_from_dependency", .module = modules.gk_host },
         },
     });
+}
+
+/// The dev app's game: Effekseer through APK assets (`src/efk_game.zig`), on the app's own `gk_host`.
+fn efkGame(
+    b: *std.Build,
+    _: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    modules: host.AndroidApkModules,
+) *std.Build.Module {
+    const game = b.createModule(.{
+        .root_source_file = b.path("src/efk_game.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    game.addImport("gk_host", modules.gk_host);
+    game.omit_frame_pointer = false;
+    return game;
 }
 
 /// `apkGame` without its second host instance: with the Firebase glue the app's `gk_host` has other options than the

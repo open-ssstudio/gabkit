@@ -7,8 +7,11 @@ const builtin = @import("builtin");
 
 const Io = std.Io;
 const usage =
-    \\usage: gk-ctl [--dir DIR] [--game NAME] [--pid PID] [--port PORT --token TOKEN] [--timeout SECONDS] COMMAND [ARGS]
+    \\usage: gk-ctl [--dir DIR] [--game NAME] [--pid PID] [--port PORT --token TOKEN] [--adb PACKAGE [--adb-own]] [--timeout SECONDS] COMMAND [ARGS]
     \\       --timeout bounds each reply (default 30 s); for wait-ready it is the total time to wait
+    \\       --adb PACKAGE   a dev-profile Android app over adb (ANDROID_SERIAL picks the device): reads its discovery file with
+    \\                       `run-as`, forwards the port to 127.0.0.1 and removes the forward afterwards. PACKAGE is `dev.gabkit.*`, or
+    \\                       any id with --adb-own. Not combinable with --dir, --port or --token
     \\
     \\  hello | commands | help [NAME] | pause | resume | quit
     \\  tap PATH|X Y        long-press PATH|X Y [--frames N]       drag FROM TO [--frames N]   (a point is X,Y)
@@ -52,6 +55,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const io = init.io;
     const argv = try init.minimal.args.toSlice(arena);
+    android_serial = init.environ_map.get("ANDROID_SERIAL");
     const code = run(arena, io, argv[1..]) catch |failure| switch (failure) {
         error.Usage => blk: {
             std.debug.print("{s}", .{usage});
@@ -73,11 +77,23 @@ fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
     var token: ?[]const u8 = null;
     var timeout_s: u32 = 30;
     var timeout_set = false;
+    var adb_package: ?[]const u8 = null;
+    var adb_own = false;
+    var dir_set = false;
     var i: usize = 0;
-    while (i < argv.len and std.mem.startsWith(u8, argv[i], "--")) : (i += 2) {
+    while (i < argv.len and std.mem.startsWith(u8, argv[i], "--")) {
+        if (std.mem.eql(u8, argv[i], "--adb-own")) {
+            adb_own = true;
+            i += 1;
+            continue;
+        }
         if (i + 1 >= argv.len) return error.Usage;
         const value = argv[i + 1];
-        if (std.mem.eql(u8, argv[i], "--dir")) dir = value else if (std.mem.eql(u8, argv[i], "--game")) game = value else if (std.mem.eql(u8, argv[i], "--pid")) pid = std.fmt.parseInt(u32, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--port")) port = std.fmt.parseInt(u16, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--token")) token = value else if (std.mem.eql(u8, argv[i], "--timeout")) {
+        defer i += 2;
+        if (std.mem.eql(u8, argv[i], "--adb")) adb_package = value else if (std.mem.eql(u8, argv[i], "--dir")) {
+            dir = value;
+            dir_set = true;
+        } else if (std.mem.eql(u8, argv[i], "--game")) game = value else if (std.mem.eql(u8, argv[i], "--pid")) pid = std.fmt.parseInt(u32, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--port")) port = std.fmt.parseInt(u16, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--token")) token = value else if (std.mem.eql(u8, argv[i], "--timeout")) {
             timeout_s = std.fmt.parseInt(u32, value, 10) catch return error.Usage;
             timeout_set = true;
         } else return error.Usage;
@@ -89,10 +105,32 @@ fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
     const name = dispatched.name;
     const args = dispatched.args;
 
+    if (adb_own and adb_package == null) {
+        std.debug.print("gk-ctl: --adb-own needs --adb PACKAGE\n", .{});
+        return error.Usage;
+    }
+    if (adb_package) |package| {
+        if (dir_set or port != null or token != null) return error.Usage;
+        if (!adbAllowed(package, adb_own)) {
+            std.debug.print("gk-ctl: --adb takes a Java package name that starts with dev.gabkit. (add --adb-own for the game's own id): {s}\n", .{package});
+            return error.Usage;
+        }
+    }
+
     if (std.mem.eql(u8, name, "wait-ready")) {
         var wait_s = timeout_s;
         if (args.len == 2 and std.mem.eql(u8, args[0], "--timeout")) wait_s = std.fmt.parseInt(u32, args[1], 10) catch return error.Usage else if (args.len != 0) return error.Usage;
-        return waitReady(arena, io, dir, game, pid, port, token, wait_s);
+        return waitReady(arena, io, dir, game, pid, port, token, wait_s, adb_package);
+    }
+
+    // Over adb the game's port is forwarded to 127.0.0.1 for this command; the forward is removed when it ends.
+    var session: ?AdbSession = null;
+    defer if (session) |forwarded| adbRemoveForward(arena, io, forwarded.local_port);
+    if (adb_package) |package| {
+        session = adbConnect(arena, io, package, game, pid) catch |failure| return adbFailed(failure);
+        const forwarded = session orelse return adbNoGame(package);
+        port = forwarded.local_port;
+        token = forwarded.token;
     }
 
     if (std.mem.eql(u8, name, "push")) return pushCommand(arena, io, dir, game, pid, port, token, timeout_s, args);
@@ -1079,11 +1117,23 @@ fn candidates(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const 
     return targets;
 }
 
-fn waitReady(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const u8, pid: ?u32, port: ?u16, token: ?[]const u8, seconds: u32) !u8 {
+fn waitReady(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const u8, pid: ?u32, port: ?u16, token: ?[]const u8, seconds: u32, adb_package: ?[]const u8) !u8 {
     const hello = "{\"cmd\":\"hello\"}";
     var attempt: u32 = 0;
-    while (attempt <= seconds * 10) : (attempt += 1) {
-        if (attempt != 0) try io.sleep(.fromMilliseconds(100), .awake);
+    // Bounded by elapsed time: one adb attempt runs several adb commands, so counting polls would stretch the wait.
+    const started = std.Io.Clock.awake.now(io).nanoseconds;
+    const limit_ns = @as(i96, seconds) * std.time.ns_per_s;
+    while (attempt == 0 or std.Io.Clock.awake.now(io).nanoseconds - started < limit_ns) : (attempt += 1) {
+        if (attempt != 0) try io.sleep(.fromMilliseconds(if (adb_package != null) adb_poll_ms else 100), .awake);
+        if (adb_package) |package| {
+            const found = adbConnect(arena, io, package, game, pid) catch |failure| return adbFailed(failure);
+            if (found) |forwarded| {
+                defer adbRemoveForward(arena, io, forwarded.local_port);
+                const target: Target = .{ .addr = .{ .ip4 = .loopback(forwarded.local_port) }, .token = forwarded.token };
+                if (exchange(arena, io, target, hello, null, 10, .{})) |code| return code else |_| {}
+            }
+            continue;
+        }
         if (port != null and token != null) {
             const target: Target = .{ .addr = .{ .ip4 = .loopback(port.?) }, .token = token.? };
             if (exchange(arena, io, target, hello, null, 10, .{})) |code| return code else |_| continue;
@@ -1092,8 +1142,240 @@ fn waitReady(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const u
             if (exchange(arena, io, target, hello, null, 10, .{})) |code| return code else |_| {}
         }
     }
+    if (adb_package) |package| {
+        std.debug.print("gk-ctl: no game answered within {d} s over adb ({s})\n", .{ seconds, package });
+        if (adb_note.len != 0) std.debug.print("gk-ctl: adb said: {s}\n", .{adb_note});
+        return 3;
+    }
     std.debug.print("gk-ctl: no game answered within {d} s (is it running with --gk-listen? --dir is its --gk-out)\n", .{seconds});
     return 3;
+}
+
+// Android over adb (docs/host.md "Android dev loop"). The adb argument lists below are fixed words plus a validated package, a
+// validated file name and numbers: adb joins them into one command line for the device's shell, so nothing the user typed that
+// fails validation ever reaches it.
+
+/// Between polls of `wait-ready` over adb: each poll is a few adb round trips, so it is slower than the local one.
+const adb_poll_ms = 500;
+
+const AdbSession = struct { local_port: u16, token: []const u8 };
+
+/// What the last failing adb command said, for the message when no game was found.
+var adb_note: []const u8 = "";
+
+/// A Java package name: two or more `[A-Za-z][A-Za-z0-9_]*` segments.
+fn validPackage(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    var segments: usize = 0;
+    var it = std.mem.splitScalar(u8, name, '.');
+    while (it.next()) |segment| : (segments += 1) {
+        if (segment.len == 0 or !std.ascii.isAlphabetic(segment[0])) return false;
+        for (segment[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return segments >= 2;
+}
+
+/// `dev.gabkit.*` (GabKit's own demos), or any valid package when the caller says it is the game's own id.
+fn adbAllowed(package: []const u8, own: bool) bool {
+    return validPackage(package) and (own or std.mem.startsWith(u8, package, "dev.gabkit."));
+}
+
+/// A discovery file name: `[A-Za-z0-9._-]+\.zon`. Anything else in the directory is ignored.
+fn validDiscoveryName(name: []const u8) bool {
+    const suffix = ".zon";
+    if (name.len <= suffix.len or name.len > 128 or !std.mem.endsWith(u8, name, suffix)) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
+    return true;
+}
+
+/// The pids of `pidof`'s output: decimal numbers separated by whitespace.
+fn parsePids(arena: std.mem.Allocator, text: []const u8) ![]const u32 {
+    var pids: std.ArrayList(u32) = .empty;
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (it.next()) |word| try pids.append(arena, std.fmt.parseInt(u32, word, 10) catch continue);
+    return pids.items;
+}
+
+/// The local port `adb forward tcp:0 tcp:N` prints.
+fn parseForwardPort(text: []const u8) ?u16 {
+    const port = std.fmt.parseInt(u16, std.mem.trim(u8, text, " \t\r\n"), 10) catch return null;
+    return if (port == 0) null else port;
+}
+
+/// `$ANDROID_SERIAL`, which adb itself honours; null when unset.
+var android_serial: ?[]const u8 = null;
+
+/// Local ports of the forwards `adb forward --list` shows from device `serial` to `tcp:<remote_port>`: lines of
+/// `<serial> tcp:<local> tcp:<remote>`. Other devices' forwards and a different port's are left alone.
+fn parseStaleForwards(arena: std.mem.Allocator, list: []const u8, serial: []const u8, remote_port: u16) ![]const u16 {
+    var found: std.ArrayList(u16) = .empty;
+    const want = try std.fmt.allocPrint(arena, "tcp:{d}", .{remote_port});
+    var lines = std.mem.tokenizeAny(u8, list, "\r\n");
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const line_serial = fields.next() orelse continue;
+        if (!std.mem.eql(u8, line_serial, serial)) continue;
+        const local = fields.next() orelse continue;
+        const remote = fields.next() orelse continue;
+        if (fields.next() != null or !std.mem.eql(u8, remote, want) or !std.mem.startsWith(u8, local, "tcp:")) continue;
+        const port = std.fmt.parseInt(u16, local["tcp:".len..], 10) catch continue;
+        if (port != 0) try found.append(arena, port);
+    }
+    return found.items;
+}
+
+fn adbListArgv(arena: std.mem.Allocator, package: []const u8) ![]const []const u8 {
+    return arena.dupe([]const u8, &.{ "adb", "exec-out", "run-as", package, "ls", "-t", "files/gk-ctl" });
+}
+
+fn adbCatArgv(arena: std.mem.Allocator, package: []const u8, file: []const u8) ![]const []const u8 {
+    return arena.dupe([]const u8, &.{ "adb", "exec-out", "run-as", package, "cat", try std.fmt.allocPrint(arena, "files/gk-ctl/{s}", .{file}) });
+}
+
+fn adbPidofArgv(arena: std.mem.Allocator, package: []const u8) ![]const []const u8 {
+    return arena.dupe([]const u8, &.{ "adb", "shell", "pidof", package });
+}
+
+/// Loopback only: `adb forward` binds 127.0.0.1 unless `-a` is given, which gk-ctl never passes.
+fn adbForwardArgv(arena: std.mem.Allocator, remote_port: u16) ![]const []const u8 {
+    return arena.dupe([]const u8, &.{ "adb", "forward", "tcp:0", try std.fmt.allocPrint(arena, "tcp:{d}", .{remote_port}) });
+}
+
+fn adbRemoveArgv(arena: std.mem.Allocator, local_port: u16) ![]const []const u8 {
+    return arena.dupe([]const u8, &.{ "adb", "forward", "--remove", try std.fmt.allocPrint(arena, "tcp:{d}", .{local_port}) });
+}
+
+/// Runs one adb command; its stdout when it exits 0, else null with `adb_note` set to what it said.
+fn adbOutput(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !?[]const u8 {
+    const result = std.process.run(arena, io, .{ .argv = argv }) catch |failure| {
+        std.debug.print("gk-ctl: cannot run adb: {s} (is adb on PATH?)\n", .{@errorName(failure)});
+        return error.AdbUnavailable;
+    };
+    switch (result.term) {
+        .exited => |code| if (code == 0) return result.stdout,
+        else => {},
+    }
+    const said = std.mem.trim(u8, if (result.stderr.len != 0) result.stderr else result.stdout, " \t\r\n");
+    if (said.len != 0) adb_note = said[0..@min(said.len, 300)];
+    return null;
+}
+
+/// Finds the newest live game of `package` through its discovery file in the app's `files/gk-ctl` (read with `run-as`, so the build
+/// must be debuggable), then forwards its port to a free local one. Null when there is none.
+fn adbConnect(arena: std.mem.Allocator, io: Io, package: []const u8, game: ?[]const u8, pid: ?u32) !?AdbSession {
+    const listing = try adbOutput(arena, io, try adbListArgv(arena, package)) orelse return null;
+    const running = try adbOutput(arena, io, try adbPidofArgv(arena, package)) orelse return null;
+    const pids = try parsePids(arena, running);
+    var names = std.mem.tokenizeAny(u8, listing, "\r\n");
+    while (names.next()) |file| {
+        if (!validDiscoveryName(file)) continue;
+        const text = try adbOutput(arena, io, try adbCatArgv(arena, package, file)) orelse continue;
+        if (text.len > 8192) continue;
+        const info = wire.parseDiscovery(arena, arena, try arena.dupeSentinel(u8, text, 0)) catch continue;
+        if (pid) |p| if (info.pid != p) continue;
+        if (game) |g| if (!std.mem.eql(u8, g, info.name) and !std.mem.startsWith(u8, file, g)) continue;
+        if (std.mem.indexOfScalar(u32, pids, info.pid) == null) continue;
+        // A gk-ctl killed by SIGINT leaves its forward behind: drop every one to this port before making a new one.
+        if (try adbDeviceSerial(arena, io)) |serial| {
+            if (try adbOutput(arena, io, &.{ "adb", "forward", "--list" })) |list| {
+                for (try parseStaleForwards(arena, list, serial, info.port)) |stale| adbRemoveForward(arena, io, stale);
+            }
+        }
+        const printed = try adbOutput(arena, io, try adbForwardArgv(arena, info.port)) orelse continue;
+        const local = parseForwardPort(printed) orelse continue;
+        return .{ .local_port = local, .token = info.token };
+    }
+    return null;
+}
+
+/// The serial `adb forward --list` shows for the target device: `$ANDROID_SERIAL`, else `adb get-serialno`. Null when neither is
+/// known ("unknown" with no or several devices), in which case no forward is removed.
+fn adbDeviceSerial(arena: std.mem.Allocator, io: Io) !?[]const u8 {
+    if (android_serial) |serial| if (serial.len != 0) return serial;
+    const printed = try adbOutput(arena, io, &.{ "adb", "get-serialno" }) orelse return null;
+    const serial = std.mem.trim(u8, printed, " \t\r\n");
+    return if (serial.len == 0 or std.mem.eql(u8, serial, "unknown")) null else serial;
+}
+
+fn adbRemoveForward(arena: std.mem.Allocator, io: Io, local_port: u16) void {
+    const argv = adbRemoveArgv(arena, local_port) catch return;
+    _ = adbOutput(arena, io, argv) catch {};
+}
+
+fn adbNoGame(package: []const u8) u8 {
+    std.debug.print("gk-ctl: no running game of {s} found over adb (start the dev app; the build must be debuggable for run-as)\n", .{package});
+    if (adb_note.len != 0) std.debug.print("gk-ctl: adb said: {s}\n", .{adb_note});
+    return 3;
+}
+
+fn adbFailed(failure: anyerror) u8 {
+    if (failure != error.AdbUnavailable) std.debug.print("gk-ctl: adb: {s}\n", .{@errorName(failure)});
+    return 3;
+}
+
+test "adb package names: Java packages under dev.gabkit, or the game's own with --adb-own" {
+    try std.testing.expect(validPackage("dev.gabkit.consumer"));
+    try std.testing.expect(validPackage("com.example.game_2"));
+    for ([_][]const u8{ "", "dev", "dev..x", ".dev.x", "dev.x.", "1dev.x", "dev.1x", "dev.gabkit x", "dev.x;id", "dev.x$(id)", "dev.x`id`", "dev.x'y", "dev.x\"y", "dev.x|y", "dev.x&y", "dev.x\ny", "dev.x-y", "../x", "dev/x.y" }) |bad|
+        try std.testing.expect(!validPackage(bad));
+    try std.testing.expect(adbAllowed("dev.gabkit.consumer.sdk", false));
+    try std.testing.expect(!adbAllowed("com.example.game", false));
+    try std.testing.expect(adbAllowed("com.example.game", true));
+    try std.testing.expect(!adbAllowed("com.example.game;id", true));
+    try std.testing.expect(!adbAllowed("dev.gabkit", false));
+}
+
+test "stale adb forwards of the target device to the game's port are found by their local port" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const list = "R5CT tcp:41000 tcp:4021\nR5CT tcp:41001 tcp:4022\nR5CT tcp:41002 tcp:40210\nR5CT localabstract:x tcp:4021\n" ++
+        "R5CT tcp:0 tcp:4021\nR5CT tcp:41003 tcp:4021\nOTHER tcp:41004 tcp:4021\nR5CT2 tcp:41005 tcp:4021\n\ngarbage\n";
+    try std.testing.expectEqualSlices(u16, &.{ 41000, 41003 }, try parseStaleForwards(arena, list, "R5CT", 4021));
+    try std.testing.expectEqualSlices(u16, &.{41004}, try parseStaleForwards(arena, list, "OTHER", 4021));
+    try std.testing.expectEqual(@as(usize, 0), (try parseStaleForwards(arena, list, "NOPE", 4021)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parseStaleForwards(arena, "", "R5CT", 4021)).len);
+}
+
+test "adb discovery file names are plain .zon names" {
+    var long_name: [204]u8 = undefined;
+    @memset(long_name[0..200], 'a');
+    @memcpy(long_name[200..], ".zon");
+    try std.testing.expect(validDiscoveryName("GabKit_example-1234.zon"));
+    try std.testing.expect(validDiscoveryName("a.b.zon"));
+    for ([_][]const u8{ ".zon", "x.zo", "x.zon ", "a b.zon", "a;b.zon", "a/b.zon", "../x.zon", "a$b.zon", "a\nb.zon", "x.zon.sh", "" }) |bad|
+        try std.testing.expect(!validDiscoveryName(bad));
+    try std.testing.expect(!validDiscoveryName(&long_name));
+}
+
+test "adb argument lists keep every word apart and forward loopback only" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cat = try adbCatArgv(a, "dev.gabkit.x", "game-1.zon");
+    try std.testing.expectEqual(@as(usize, 6), cat.len);
+    try std.testing.expectEqualStrings("files/gk-ctl/game-1.zon", cat[5]);
+    const list = try adbListArgv(a, "dev.gabkit.x");
+    try std.testing.expectEqualStrings("dev.gabkit.x", list[3]);
+    try std.testing.expectEqualStrings("-t", list[5]);
+    const forward = try adbForwardArgv(a, 4021);
+    try std.testing.expectEqualDeep(&[_][]const u8{ "adb", "forward", "tcp:0", "tcp:4021" }, forward);
+    for ([_][]const []const u8{ cat, list, forward, try adbPidofArgv(a, "dev.gabkit.x"), try adbRemoveArgv(a, 5555) }) |argv| {
+        for (argv) |word| try std.testing.expect(!std.mem.eql(u8, word, "-a") and !std.mem.startsWith(u8, word, "tcp:*"));
+    }
+    try std.testing.expectEqualDeep(&[_][]const u8{ "adb", "forward", "--remove", "tcp:5555" }, try adbRemoveArgv(a, 5555));
+}
+
+test "adb pidof and forward output parse" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const pids = try parsePids(arena.allocator(), "1234 5678\n");
+    try std.testing.expectEqualSlices(u32, &.{ 1234, 5678 }, pids);
+    try std.testing.expectEqual(@as(usize, 0), (try parsePids(arena.allocator(), "")).len);
+    try std.testing.expectEqual(@as(?u16, 40123), parseForwardPort("40123\n"));
+    try std.testing.expectEqual(@as(?u16, null), parseForwardPort("error: closed"));
+    try std.testing.expectEqual(@as(?u16, null), parseForwardPort("0"));
+    try std.testing.expectEqual(@as(?u16, null), parseForwardPort("99999"));
 }
 
 test "call json accepts only objects and help maps to filtered commands" {

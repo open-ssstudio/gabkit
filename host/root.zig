@@ -6,6 +6,7 @@ pub const safe_area = @import("gk_ui_policy").safe_area;
 pub const assets = @import("src/assets.zig");
 pub const asset_pack = @import("src/asset_pack.zig");
 pub const crash = @import("src/crash.zig");
+pub const watchdog = @import("src/watchdog.zig");
 pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
 /// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
@@ -170,6 +171,8 @@ pub const shaders = struct {
 
 test {
     _ = app;
+    _ = crash;
+    _ = watchdog;
     _ = engine;
     _ = agent;
     if (devtools.enabled) {

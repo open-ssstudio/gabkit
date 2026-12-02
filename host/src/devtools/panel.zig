@@ -690,7 +690,7 @@ pub const Panel = struct {
     fn numberText(row: *const tune.Row, value: tune.Value, labels: *[4][64]u8) [4]?[]const u8 {
         var result: [4]?[]const u8 = @splat(null);
         if (value == .int) {
-            const n: f64 = @floatFromInt(value.int);
+            const n: f64 = tune.intToFloat(value.int);
             if (n < row.min or n > row.max or @abs(n) > 0x1p24)
                 result[0] = std.fmt.bufPrint(&labels[0], "{d}", .{value.int}) catch unreachable;
         } else if (value == .float or (value == .vec and row.meta.kind != .color)) {

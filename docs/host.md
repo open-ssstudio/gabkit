@@ -316,8 +316,9 @@ sent signals and x86-64 SIGTRAP, where `int3` advances the saved PC. This lets Z
 print its trace and Android's native crash handler produce tombstones. A thread waits up to about two
 seconds for a concurrent handler or report writer before chaining its own signal. If you call
 `host.crash.init()` directly, call `host.crash.deinit()` on the same thread.
-Windows and macOS report panics and callback errors. The reporter cannot capture OS OOM kills or Android ANRs
-(Crashlytics reports ANRs on Android 11 and newer; see "Firebase (Analytics and Crashlytics)").
+Windows and macOS report panics and callback errors. The reporter cannot capture OS OOM kills. A game thread that stops
+running frames is the freeze watchdog's (below); an ANR of Android's UI thread is Crashlytics' (Android 11 and newer; see
+"Firebase (Analytics and Crashlytics)"), and the way a run ended reaches Crashlytics on the next launch (`GkExit`).
 
 `host.crash.forward` (`?*const fn (kind, message, lines) void`) is called after a panic or callback-error report is on
 disk, with the failure kind, the message and the log ring. It is never called from a signal handler. With the Firebase
@@ -330,6 +331,55 @@ For the Android app image, use `<symbols>/<abi>/libmain.so` from the APK build's
 default `zig-out/symbols`; "Android APK" below). For a return
 address at a function boundary, symbolize the preceding instruction. Android tombstones can also be
 decoded with `ndk-stack -sym <symbols>/<abi>`.
+
+### Freeze watchdog
+
+`host.watchdog` notices a game thread that stops reaching `iterate`: a busy loop, a deadlock, a driver call that never
+returns. Android sees none of these as an ANR, because SDL's game thread is not the UI thread. `Config.watchdog`
+(`host.watchdog.Config`) holds `enabled = true`, `threshold_ms = 5000` and `max_reports = 3` (reports per session); it is
+on in every build, release included, and off for `--gk-script` and `--gk-headless` runs. The shell starts it after the
+game's `init` and stops it first thing in `quit`; a game on `host.app.Callbacks` or the engine App does nothing else.
+
+The game thread's cost is `host.watchdog.beat()` at the top of `iterate`: one atomic store. A paused game (live control,
+`gk-ctl pause`, a scripted capture's wait) still runs `iterate`, so it keeps beating. A thread polls every 250 ms on
+the monotonic clock and fires once per stall, re-arming only after the beat moves. Not a freeze:
+
+- the background, once the game thread has handled SDL's background event; it re-arms on resume, after a warm-up. SDL
+  3.4 on Android queues the pause from the UI thread and delivers it on the game thread, so a freeze that runs on into
+  the background is still reported (and one that starts while the app is in the background is not);
+- the first 3 frames after start and after each resume (a stuck first frame is not caught);
+- a poll that comes more than 2 polls late (device suspend, the cached-app freezer, SIGSTOP, a debugger stopping every
+  thread) resets the baseline. So a freeze under heavy memory thrashing, which also delays the watchdog's polls, may go
+  unreported;
+- a debugger attached (`TracerPid` in `/proc/self/status`), or a fatal crash report being written: the stall is not
+  reported and does not count;
+- `host.watchdog.allowStall(ms)`: a one-shot grace on top of the threshold for the rest of the frame it is called in,
+  before a known long synchronous load.
+
+On Linux and Android the watchdog takes the game thread's stack: it sends the thread the first real-time signal nobody
+handles (from `SIGRTMIN`; with none free, reports carry no stack), whose handler (`SA_ONSTACK | SA_RESTART`) walks the
+thread's frames like a fatal signal's trace (saved PC, LR on arm64, then frame pointers within the thread's stack) and
+publishes them. The watchdog waits at most 100 ms; a signal still pending when it stops is discarded. It also
+reads the thread's state (`R` running, `S` sleeping, `D` uninterruptible) from `/proc/self/task/<tid>/stat`, and its
+`wchan`. Windows and macOS report without a stack.
+
+The report is text in the watchdog's own 4 KiB buffer, so a freeze never takes the one fatal report of the run:
+`GabKit freeze report v1`, the crash header's lines (build ID, load base, OS, CPU, ABI, app version), `kind: freeze`,
+`stalled-ms`, `frame` (the beat count), `scene`, `thread-state`, `wchan`, then `stack` and `modules` as in a crash report
+(symbolize them the same way). The line `GabKit freeze: game thread stalled N ms at frame F (scene S, thread R, wchan W)`
+goes into the crash report's log ring, then `forward` runs, then the line and the report are logged outside SDL's log
+functions (whose lock the frozen thread may hold): to logcat (tag `GabKit`, one entry for the line, the header, the
+stack and the modules, as logcat cuts an entry at about 4 KB) or to stderr. When the thread runs again the watchdog
+logs `GabKit freeze ended` the same way. `host.watchdog.setScene(name)` names the scene (64 bytes; `host.firebase.setScene` calls it).
+`host.watchdog.forward` (`?*const fn (host.watchdog.Event) void`) is called on the watchdog thread with each reported
+freeze (message, stack, frames as `module+0xOFFSET BUILD`, the report) and its recovery; with the Firebase glue it sends
+them to Crashlytics ("Firebase (Analytics and Crashlytics)"), otherwise it stays null and desktop only logs.
+
+To check it, an agent-control build registers `gk.freeze` (`gk-ctl call gk.freeze seconds=8`; also `8` or
+`--json '{"seconds":8}'`, 1 to 25, inside gk-ctl's default 30 s reply timeout): the game thread busy-spins in
+`host.watchdog.freezeFor` without a frame.
+`host.firebase.testFreeze(seconds)` does the same in dev and beta builds. The thread and the buffers are made once at
+start; nothing allocates per frame.
 
 ### Sharing a report
 
@@ -864,9 +914,10 @@ The reference is `example/agent.zig` (registers `counter`, `reset`); `tests/agen
 (`zig build test-agent-live`), and unit tests in `control.zig` and `protocol.zig` cover parsing, the garbage-input
 robustness, the one-client and token rules and the allocation measurement.
 
-Not verified here: Windows (Winsock) and macOS builds of the socket shim, and Android. On a device the game's
-discovery file is in its own storage, so forward the port yourself (`adb forward tcp:P tcp:P`) and pass
-`--port P --token T` to `gk-ctl`.
+Not verified here: Windows (Winsock) and macOS builds of the socket shim, and `gk-ctl --adb` on a device. On a device the
+game's discovery file is in its own storage: a dev-profile Android app is driven with `gk-ctl --adb PACKAGE` ([Android dev
+loop](#android-dev-loop-dev-profile)); for another app forward the port yourself (`adb forward tcp:P tcp:P`) and pass `--port P
+--token T`.
 
 ## Assets
 
@@ -3432,7 +3483,7 @@ zig build test-agent-live    # the example driven over its socket by gk-ctl
 
 A game's own `zig build dev` (from `host.addGame`) is the watcher that rebuilds on save and relaunches the game: [dev-loop.md](dev-loop.md).
 `GameOptions.host` sets the host package's build options (`effekseer`, `profiler`, `check-revision`, `asset-hot-reload`,
-`ui-hot-reload`) for both profiles of such a game.
+`ui-hot-reload`) for both profiles of such a game; an Android app takes the same type as `AndroidApkOptions.host`.
 
 `scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, `sprite-particle.vert`, the fragment shaders and the
 Effekseer shaders (below). For Metal it moves the two instanced vertex shaders' storage buffers behind their uniform
@@ -3752,6 +3803,77 @@ Point `.keystore` and `.alias` at its existing release key and supply its passwo
 environment or files as shown above. The helper emits APK Signature Scheme v2 and v3 signatures.
 The Gradle-free pipeline has no AAB output. An app with Maven dependencies builds an AAB too, see
 [Android third-party SDKs](#android-third-party-sdks-gradle).
+
+### Android dev loop (dev profile)
+
+An Android app has the two build profiles of [dev-loop.md](dev-loop.md) too, declared in `build.zig` as two apps (never by a
+command flag): `profile = .release` (the default; the app as before profiles existed) and `profile = .dev`. Both take
+`.host`, the host package's options (the `GameOptions.host` type, `host.HostOptions`; `null` leaves an option to the package
+and an app that sets none gets the host dependency it got before). History options never apply: Android compiles the rewind
+history out. A game that sets `.host` or `profile = .dev`, or builds a release app with `optimize = .debug` (it passes
+`agent-control = false` and `capture = false` so Debug's defaults never reach a release app), takes its host from
+`modules.gk_host` in `create_game`, never from its own `b.dependency("gabkit_host", ...)` there: that is a second host instance
+with other options, and two hosts in one binary split every global of the host. `requireSingleHost` panics at configure time,
+naming the import, when a module of the game imports any host module (by root file, whatever the import name) that is not
+`modules.gk_host`.
+
+```zig
+const dev = host.addAndroidApp(b, dep, .{
+    .profile = .dev,                         // live control on; profiler and capture on unless .host says otherwise
+    .host = .{ .effekseer = true },          // host.efk in the APK (docs/effects.md)
+    .dev_listen_port = 0,                    // 0: a free port, read back from the discovery file
+    .symbols_dir = "dev-symbols",            // apart from the release app's
+    .identity = .{ .application_id = "dev.example.game.dev", ... },   // its own id: it installs beside the release app
+    ...                                      // assets, create_game, maven as for the release app
+});
+b.step("apk-dev", "Dev APK").dependOn(&b.addInstallFile(dev.apk, "game-dev.apk").step);
+b.step("apk-dev-ctl", "gk-ctl over adb").dependOn(&dev.gk_ctl.?.step);   // zig build apk-dev-ctl -- shot s.png
+```
+
+What the dev profile changes, and only it:
+
+- The host has agent control on (profiler and capture too unless `.host` sets them) and the app keeps the caller's
+  `optimize`. The libraries stay unstripped in `<symbols_dir>` as for any app.
+- `MainActivity.getArguments()` returns `--gk-listen=<port> --gk-out <getFilesDir()>` and nothing else: the launcher is exported, so no
+  intent extra may add host flags. The port is the intent extra `gk_listen` (int), else `dev_listen_port`; it applies on a cold
+  start (`adb shell am start -S -n <id>/.MainActivity --ei gk_listen 4021`). The discovery file is
+  `files/gk-ctl/<name>-<pid>.zon` in the app's private storage. The release activity has no `getArguments` override.
+- The manifest adds `INTERNET` (live control listens on 127.0.0.1) and the build is debuggable: `android:debuggable` on the
+  Gradle-free path, `isDebuggable = true` in the Gradle build type (its project and Gradle state live under a `-dev` work
+  directory beside the release one). Debuggable is what lets `gk-ctl --adb` read the discovery file with `adb run-as`. Debuggable
+  slows ART Java; native code is unaffected.
+- `AndroidApp.profile` and `AndroidApp.gk_ctl` (a run step: `gk-ctl --adb <application id> --adb-own`, built for the build machine,
+  run from the build root; null for a release app).
+
+**Release safety by construction.** `addAndroidApp` refuses (the APK and AAB steps fail with the message; configuring still
+works) through `android_apk.validateProfile`, a pure function with unit tests: a release app with `host.agent_control = true` or
+`host.capture = true`, or with `dev_listen_port`; a dev app with release signing or the Firebase `release` channel; a release app
+with `optimize = .debug` and release signing or a beta or release channel. The release activity has no argument hook and its
+manifest has neither `INTERNET` from the profile nor `debuggable`. Native code has its own comptime gate (`net.zig`, `app.zig`):
+without agent control `gk_net_listen` is not compiled. A release app passes `agent-control` and `capture` explicitly (false unless
+the game says otherwise) when `optimize = .debug`, so the host's Debug defaults never reach it. `scripts/android-gradle-check.py
+profiles` (in `test-android-gradle`) builds the consumer's release, release-on-Debug (`apk-release-debug`) and dev APKs and asserts
+the release ones have no `gk_net_listen` in their unstripped `libmain.so`, no `gk_listen` in their dex, no `INTERNET` and no
+`debuggable`, and the dev ones have all four. `addAppDistribution` also refuses, on both routes, an APK whose compiled manifest is
+debuggable or whose `libmain.so` carries live control (`firebase-distribute.py`), unless `allow_dev_profile = true`.
+
+**`gk-ctl --adb PACKAGE`** drives a running dev app from the build machine (`ANDROID_SERIAL` picks the device; `--adb-own` allows
+an id outside `dev.gabkit.*`, which `App.gk_ctl` passes for the game's own id). It lists `files/gk-ctl` with `adb exec-out run-as
+PACKAGE ls -t`, reads the newest discovery file whose pid `adb shell pidof PACKAGE` reports, runs `adb forward tcp:0 tcp:<port>`
+(127.0.0.1 only, never `-a`), uses the forwarded port and token like `--port` and `--token`, and runs `adb forward --remove`
+when the command ends. A gk-ctl killed by SIGINT or SIGKILL cannot remove its forward, so it stays (it is loopback-only) until
+the next `gk-ctl --adb` to the same app port, which first removes the forwards to that port that `adb forward --list` shows for
+the target device (`$ANDROID_SERIAL`, else `adb get-serialno`; other devices' forwards are left alone, and none is removed when
+the serial is unknown). Do not run two `--adb` sessions against one app at once. `wait-ready` polls the same way, bounded by elapsed time. `--adb-own`
+without `--adb` is a usage error. The package must be a Java package name and each file name `[A-Za-z0-9._-]+\.zon`:
+adb joins its arguments into one command line for the device shell, so nothing else reaches it, and gk-ctl builds every adb
+argument list from fixed words, the validated package and file name and numbers. `--adb` cannot be combined with `--dir`, `--port` or
+`--token`. Exit 3 means no live game (not started, not debuggable, or no device).
+
+The Xiaomi test device blocks `adb install`, so a dev APK reaches it through [App Distribution](#distribution) (a dev-profile app
+distributes only with `allow_dev_profile = true`), and `gk-ctl --adb` then needs only a debuggable build and `adb` access to
+`run-as`. Verified here: argument validation, argument lists and output parsing (unit tests), the profile rules, and the APKs'
+contents. Not verified here (`unverified: device run`): `adb` itself, `run-as` and the forward on a device.
 
 ### Android third-party SDKs (Gradle)
 
@@ -4112,8 +4234,8 @@ except the build ID note of `libmain.so`. An ads build without `.firebase` also 
 and registers MAX's revenue listener, whose `revenue` events reach `ads.Event` (ads.md "Revenue").
 
 **Symbol upload.** `addAndroidApp` returns `upload_symbols` (with Crashlytics; it needs the network and the API key in
-`google-services.json`). It runs `:app:uploadCrashlyticsSymbolFileRelease` and, with `.shrink`,
-`:app:uploadCrashlyticsMappingFileRelease` in the same generated project. For the mapping it uploads exactly the build's
+`google-services.json`). It runs `:app:uploadCrashlyticsMappingFileRelease` (with `.shrink`) and then
+`:app:uploadCrashlyticsSymbolFileRelease` in the same generated project. For the mapping it uploads exactly the build's
 archived pair: it puts the archived `mapping.txt` and `mappingFileId.txt` back in the work directory and runs with
 `-x :app:injectCrashlyticsMappingFileIdRelease -x :app:minifyReleaseWithR8`, so no new id is made and R8 does not
 rerun; the mapping goes up under the id the APK carries. Wire it to a step (the consumer's is `sdk-firebase-symbols`)
@@ -4151,16 +4273,18 @@ What the game does:
 | `grantConsent(answer)` | `analytics_storage` and Analytics collection both to `answer`; flushes the active `Analytics` first |
 | `setConsent(.{ .analytics_storage, .ad_storage, .ad_user_data, .ad_personalization })` | Consent mode; a null field is unchanged. Flushes the active `Analytics` first |
 | `setCollectionEnabled(?analytics, ?crashlytics)` | Collection on or off, persisted by Firebase; null is unchanged. `gk_channel` is set again each time Analytics turns on |
-| `setKey(comptime key, value)`, `setScene(name)` | A Crashlytics custom key; `gk_scene`. Through the Java SDK until the native API is ready, so none is lost |
+| `setKey(comptime key, value)`, `setScene(name)` | A Crashlytics custom key; `gk_scene` (also the freeze report's scene, with or without the glue). Through the Java SDK until the native API is ready, so none is lost |
 | `setUserId(id)` | The Crashlytics user id (the analytics one is `Analytics.setUserId`); through the Java SDK until the native API is ready |
 | `recordError(comptime name, message)` | A non-fatal `GkError: name: message`; the log ring goes first as Crashlytics logs. At most one per name a minute (Crashlytics keeps 8 per session) |
 | `updateKeys(ticks, now_ms, force)` | `gk_tick`, at most every 5 s; `engine.analytics` calls it |
 | `testCrash(.java / .native / .panic / .anr)` | Crashes on purpose for the device check; a compile error on the `release` channel |
+| `testFreeze(seconds)` | Freezes the game thread (a busy spin) for the freeze watchdog's device check; a compile error on the `release` channel. Works without the glue (the desktop log) |
 | `channel`, `offer_crash_share` | The build's channel; whether to offer the crash share sheet (`?bool`: false on `release`, true on dev and beta). Both null without the glue |
 
 Keys set with no game code: `gk_build_id` (the build ID of `libmain.so`), `gk_version` (GabKit's version),
 `gk_app_version` (`Config.app_version`), `gk_abi`, `gk_tick` (engine ticks, every 5 s and on `background`), `gk_scene`
-(the game's) and `gk_panic` (the panic message, through `host.crash.forward`). Keys and logs go through Crashlytics'
+(the game's), `gk_panic` (the panic message, through `host.crash.forward`) and `gk_last_freeze_ms` (the last freeze's
+length, set when the game thread runs again). Keys and logs go through Crashlytics'
 native API (`external_api_*` in `libcrashlytics.so`, looked up with `dlopen`, only when Crashlytics is on). That API
 attaches the calling thread and calls the Java SDK, so each key or log line costs about one JNI round trip; GabKit sets
 keys at most every 5 s. `external_api_initialize` returns no context until the library's `JNI_OnLoad` has run, so the
@@ -4177,6 +4301,22 @@ A failure of a platform callback (`kind == .callback`, which exits rather than c
 over and does not wait. The forward never runs in a signal handler. Crashlytics
 adds Java crashes and ANRs (Android 11 and newer, sent on the next launch).
 
+**Freezes.** `host.firebase.start` sets `host.watchdog.forward` ("Freeze watchdog"). A freeze (at most 3 a session)
+puts the log ring in the Crashlytics logs through the native API, then calls `GkFirebase.recordFreeze` from the
+watchdog thread (`SDL_GetAndroidJNIEnv` attaches it; the method ids are looked up on the game thread at `start`, since
+the JNI method cache is not thread-safe) with `message U+001F frame...`, each frame `libmain.so+0xOFFSET BUILD`. The
+Java worker stores `freeze_at` in SharedPreferences and records a non-fatal `GkFreeze` whose stack elements carry the
+module as the class, the offset as the method, the first 8 hex digits of the module's build ID as the file and line -2
+(native). Crashlytics does not symbolize these frames: run `llvm-symbolizer --obj <symbols>/<abi>/libmain.so <offset>`
+on the build whose ID matches (offsets change every build). When the game thread runs again, `GkFirebase.freezeEnded`
+logs it, sets `gk_last_freeze_ms` and clears `freeze_at`. The system may kill a frozen app within a few seconds,
+before the non-fatal goes out; `start`'s worker then forwards how earlier runs ended (Android 11 and newer:
+`ActivityManager.getHistoricalProcessExitReasons`, the newest 5 after the last one seen, kept in SharedPreferences): a
+non-fatal `GkExit: reason status=N importance=N description=... during_freeze=true|false` for ANR, SIGNALED, OTHER,
+FREEZER and EXCESSIVE_RESOURCE_USAGE when the app was visible (importance 200 or less) or `during_freeze` is true (a
+reported freeze had not ended before the exit); every other exit, routine kills of a cached app among them, is one
+Crashlytics log line, so it does not use up the session's non-fatals. `GkFreeze` and `GkExit` keep their names through R8 (`rules/firebase.pro`).
+
 **Checks.** `zig build test-android-gradle` in `host/` builds the consumer's SDK variant with the fake
 `sdk/google-services.json` and checks the plugins and the Crashlytics block; that nothing under the consumer's Zig cache
 holds a copy of the JSON or the plugin's generated resources after the build, after a failed one, and after a SIGTERM
@@ -4189,6 +4329,44 @@ checks only) makes the upload step's Gradle plan offline and run nothing; a buil
 runs under it still makes its outputs. `zig build test`
 runs `GkFirebase`'s record handling on the JVM with stubs (`tests/firebase-java`) and the manifest merge of a fragment's
 `tools:` attributes.
+
+#### Distribution
+
+`host.addAppDistribution(b, dep, options)` returns a step that uploads a build to Firebase App Distribution
+(`firebase appdistribution:distribute`) and, with Crashlytics, makes sure its mapping and symbols are up first.
+
+```zig
+const distribute = host.addAppDistribution(b, dep, .{
+    .source = .{ .app = beta_app },          // or .archived = .{ .apk = ..., .symbols_dir = ... }
+    .firebase_app_id = null,                 // null: mobilesdk_app_id of the client for the package, from the same google-services.json
+    .groups = &.{"qa"}, .testers = &.{},
+    .release_notes_file = null,              // null: the subject of the last commit of the build root's repository
+    .firebase_cli = null,                    // null: `firebase` on PATH, else the step fails with `npm i -g firebase-tools`
+    .allow_dev_profile = false,              // a profile = .dev app is refused unless true
+});
+b.step("distribute", "Upload to App Distribution").dependOn(distribute);
+```
+
+The step runs `host/scripts/firebase-distribute.py` as `python3 -I` (stdlib only) and always runs (`has_side_effects`). Credentials
+come only from the environment it inherits: `GOOGLE_APPLICATION_CREDENTIALS` (a service account key file) or the deprecated
+`FIREBASE_TOKEN`. It refuses without either, and they are never an argument of the script or of the Firebase CLI commands, and
+never in a cache key (only the `google-services.json` path is passed, for the app id lookup; nothing copies it). The Firebase app id
+comes from `firebase_app_id` or, when null, from that file by package name (only the id is printed). With `.app` as the source
+(`application_id` and `google_services` come from the app; set them in the options for `.archived` without an app id), and:
+
+- **`.app` route (the default).** The step depends on `app.upload_symbols` and uploads `app.apk` from the same graph, so the APK,
+  the mapping and the mapping id come from one Gradle run and match by construction, even after a cleared cache. `AndroidApk.java`
+  uploads the mapping first, then the symbols. Before distributing, the script checks that the APK's `resources.arsc` carries the
+  archived `mappingFileId.txt` and refuses otherwise.
+- **`.archived` route.** A build made earlier: the step never runs the Zig upload step. After the same id check the Firebase CLI runs
+  `crashlytics:mappingfile:upload --app=ID --resource-file=<symbols_dir>/com_google_firebase_crashlytics_mappingfileid.xml
+  <symbols_dir>/mapping.txt`, `crashlytics:symbols:upload --app=ID <symbols_dir>` and `appdistribution:distribute APK --app ID
+  --release-notes-file FILE [--groups ...] [--testers ...]`.
+- `GABKIT_FIREBASE_DRY_RUN=1` prints the commands (`plan: ...`) and runs none; the credentials are still required, the CLI is not.
+  `zig build test` runs the wrapper against a fake `firebase` on PATH (`android-gradle-check.py wrapper`: credentials only in the
+  environment, refusal, route order, id check, app id lookup, release notes, dry run), and `test-android-gradle` runs the consumer's
+  `sdk-distribute` step as a dry run (the Gradle upload plan has the mapping before the symbols, the APK carries the archived id,
+  a dev app is refused). A real upload needs the network and a Firebase project: `unverified: device run`.
 
 #### Firebase device check (owner)
 
@@ -4205,14 +4383,18 @@ Needs a Firebase project and a device; nothing here is checked by the repository
 
    The APK is `zig-out/dev.gabkit.consumer.sdk.apk` (the file name keeps the default id), the symbols are in
    `zig-out/sdk-symbols/`. The demo runs on the dev channel and shows the Firebase rows: log an event, grant consent,
-   and the four test crashes (Java, native, panic, ANR). The rows fill the width and scroll by dragging when the
-   screen (less its system bars) is shorter than them.
+   the four test crashes (Java, native, panic, ANR) and the two freezes ("Freeze game 8 s", "Freeze 30 s"). The rows
+   fill the width and scroll by dragging when the screen (less its system bars) is shorter than them.
 3. Upload the symbols: `zig build sdk-firebase-symbols` with the same options right after the build, or the Firebase
    CLI on the archived `sdk-symbols/` as above once the cache is gone.
 4. Install, grant consent, log an event, then crash with each row and relaunch. For the ANR row, tap the screen a few
    times during the 10 s freeze: Android reports an ANR only for input left unanswered. Check DebugView (with
    `adb shell setprop debug.firebase.analytics.app <package>`), the Crashlytics dashboard (symbolized native frames,
    the `gk_*` keys, the log lines, the ANR) and the `gk_channel` user property.
+5. "Freeze game 8 s" (tap the screen during it): a `GkFreeze` non-fatal after about 5 s whose `libmain.so` frames
+   `llvm-symbolizer` resolves to `host.watchdog.freezeFor`, then `gk_last_freeze_ms` and the "freeze ended" log line.
+   "Freeze 30 s": the system or the vendor may kill the app; relaunch it and look for `GkExit` (with
+   `during_freeze=true`) beside the `GkFreeze`.
 
 ### Device power and thermal
 

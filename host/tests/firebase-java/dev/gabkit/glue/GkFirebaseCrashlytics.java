@@ -19,4 +19,17 @@ final class GkFirebaseCrashlytics {
     }
 
     static void setUserId(String id) { GkLogStub.calls.append("crash user ").append(id).append(';'); }
+
+    static void exits() { GkLogStub.calls.append("exits;"); }
+
+    static void recordFreeze(String message, StackTraceElement[] frames) {
+        GkLogStub.calls.append("freeze ").append(message);
+        for (StackTraceElement frame : frames) {
+            GkLogStub.calls.append(" [").append(frame.getClassName()).append(' ').append(frame.getMethodName()).append(' ')
+                .append(frame.getFileName()).append(' ').append(frame.getLineNumber()).append(']');
+        }
+        GkLogStub.calls.append(';');
+    }
+
+    static void freezeEnded(int ms) { GkLogStub.calls.append("freeze ended ").append(ms).append(';'); }
 }

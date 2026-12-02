@@ -3,6 +3,13 @@ const std = @import("std");
 
 pub const Kind = enum { bool, int, float, choice, color, vec2, vec3, vec4 };
 pub const Int = i129;
+
+/// `Int` to f64 through u128. A direct `@floatFromInt` of an i129 has no libcall on aarch64 Android: LLVM aborts with "unsupported
+/// library call operation" when a dev-profile APK (agent control on) reaches it.
+pub fn intToFloat(v: Int) f64 {
+    const magnitude: f64 = @floatFromInt(std.math.cast(u128, @abs(v)) orelse std.math.maxInt(u128));
+    return if (v < 0) -magnitude else magnitude;
+}
 pub const Value = union(enum) {
     bool: bool,
     int: Int,
@@ -129,7 +136,7 @@ pub const Registry = struct {
             const default = meta.default orelse meta.read(field);
             const magnitude: f64 = switch (default) {
                 .float => |v| @abs(v),
-                .int => |v| @floatFromInt(@abs(v)),
+                .int => |v| @abs(intToFloat(v)),
                 .vec => |v| @max(@abs(v[0]), @abs(v[1]), @abs(v[2]), @abs(v[3])),
                 else => 0,
             };
@@ -141,8 +148,8 @@ pub const Registry = struct {
                 // An inferred display bound must include the exact default even when f64 rounds it.
                 const drag_min = if (meta.min != null) int_range.min else @min(default.int, saturatedInt(@ceil(min)));
                 const drag_max = if (meta.max != null) int_range.max else @max(default.int, saturatedInt(@floor(max)));
-                min = @floatFromInt(std.math.clamp(drag_min, int_range.min, int_range.max));
-                max = @floatFromInt(std.math.clamp(drag_max, int_range.min, int_range.max));
+                min = intToFloat(std.math.clamp(drag_min, int_range.min, int_range.max));
+                max = intToFloat(std.math.clamp(drag_max, int_range.min, int_range.max));
             }
             min = @max(min, -meta.scalar_limit);
             max = @min(max, meta.scalar_limit);
@@ -277,7 +284,9 @@ pub fn inGroup(path: []const u8, group: []const u8) bool {
 fn saturatedInt(n: f64) Int {
     if (n >= @as(f64, @floatFromInt(std.math.maxInt(Int)))) return std.math.maxInt(Int);
     if (n <= @as(f64, @floatFromInt(std.math.minInt(Int)))) return std.math.minInt(Int);
-    return @intFromFloat(n);
+    // Through u128, like `intToFloat`: `@intFromFloat` to an i129 has no libcall on aarch64 Android either.
+    const magnitude: u128 = @intFromFloat(@abs(n));
+    return if (n < 0) -@as(Int, magnitude) else magnitude;
 }
 
 /// A settings struct and its enclosing dev object must stay at stable addresses until shutdown.
@@ -515,4 +524,31 @@ fn Codec(comptime T: type, comptime n: u8, comptime color: bool) type {
             };
         }
     };
+}
+
+test "Int to f64 and f64 to Int agree with the direct conversions and saturate at the i129 extremes" {
+    const t = std.testing;
+    const two128: f64 = 0x1p128;
+    try t.expectEqual(@as(f64, 0), intToFloat(0));
+    try t.expectEqual(@as(f64, 1), intToFloat(1));
+    try t.expectEqual(@as(f64, -1), intToFloat(-1));
+    try t.expectEqual(@as(f64, 0x1p127), intToFloat(@as(Int, 1) << 127));
+    try t.expectEqual(@as(f64, -0x1p127), intToFloat(-(@as(Int, 1) << 127)));
+    // maxInt(i129) is 2^128 - 1: it rounds to 2^128 in f64. minInt(i129) is -2^128, whose magnitude does not fit a u128.
+    try t.expectEqual(two128, intToFloat(std.math.maxInt(Int)));
+    try t.expectEqual(-two128, intToFloat(std.math.minInt(Int)));
+    for ([_]Int{ 7, -7, 1 << 53, -(1 << 53), (1 << 100) + 12345, -((1 << 100) + 12345) }) |v|
+        try t.expectEqual(@as(f64, @floatFromInt(v)), intToFloat(v));
+
+    try t.expectEqual(@as(Int, 0), saturatedInt(0));
+    try t.expectEqual(@as(Int, 0), saturatedInt(-0.0));
+    try t.expectEqual(@as(Int, 42), saturatedInt(42));
+    try t.expectEqual(@as(Int, -42), saturatedInt(-42));
+    try t.expectEqual(@as(Int, 1) << 127, saturatedInt(0x1p127));
+    try t.expectEqual(-(@as(Int, 1) << 127), saturatedInt(-0x1p127));
+    try t.expectEqual(std.math.maxInt(Int), saturatedInt(two128));
+    try t.expectEqual(std.math.minInt(Int), saturatedInt(-two128));
+    try t.expectEqual(std.math.maxInt(Int), saturatedInt(1e300));
+    try t.expectEqual(std.math.minInt(Int), saturatedInt(-1e300));
+    try t.expectEqual(std.math.maxInt(Int), saturatedInt(std.math.floatMax(f64)));
 }

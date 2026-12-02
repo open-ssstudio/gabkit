@@ -24,6 +24,46 @@
 - `engine.thermal`, an opt-in plugin that caps to 30 fps at `.severe` thermal status or worse and restores the game's cap
   at `.light` or better (GKIT-70).
 
+### Freeze watchdog (GKIT-80.1)
+- `host.watchdog`: a thread notices a game thread that stops reaching `iterate` for `Config.watchdog.threshold_ms`
+  (5000 by default, on in release, off for `--gk-script` and `--gk-headless`) and reports it once per stall, at most
+  `max_reports` (3) a session. The game thread's cost is one atomic store a frame. Background, the warm-up after start
+  and resume, late polls (device suspend, SIGSTOP) and an attached debugger are not freezes; `allowStall(ms)` gives a
+  known long load a one-shot grace. On Linux and Android the report carries the game thread's stack (a real-time
+  signal whose handler walks its frames), its `/proc` state and `wchan`, and the scene (`setScene`); it is handed to
+  `host.watchdog.forward` and logged to logcat or stderr outside SDL's log functions. `docs/host.md` "Freeze watchdog".
+- Firebase builds: a `GkFreeze` non-fatal with the game thread's `libmain.so+0xOFFSET` frames, `gk_last_freeze_ms` on
+  recovery, and on the next launch a `GkExit` non-fatal (ANR, SIGNALED, OTHER, FREEZER, EXCESSIVE_RESOURCE_USAGE, while
+  visible or during a freeze) or log line from `ApplicationExitInfo` (Android 11 and newer), marked `during_freeze`. `host.firebase.testFreeze(seconds)`
+  (dev and beta), the store demo's "Freeze game 8 s" and "Freeze 30 s" rows, and the agent command
+  `gk.freeze seconds=N` (1 to 25) in agent-control builds.
+- `host.crash`: `Report` writes into a caller's buffer; `appendHeader`, `appendTrace` (with a section order),
+  `appendFrames`, `signalTrace`, `StackBounds` and `writing` are public for the watchdog. Concurrent reports share the
+  module snapshot.
+
+### Android dev loop and App Distribution (GKIT-66, GKIT-71)
+- `AndroidApkOptions` gains `host` (the `HostOptions` of `GameOptions.host`, now defined in `android_apk.zig` and re-exported by
+  `build.zig`), `profile` (`.release` default, `.dev`) and `dev_listen_port`. `addAndroidApp` passes only the options the game set
+  to the per-ABI host dependency, so an app that sets none builds as before, and now calls `requireSingleHost` (a module that
+  imports another `gk_host` panics at configure time). `.host = .{ .effekseer = true }` gives an APK `host.efk`.
+- The dev profile: agent control, profiler and capture on, a debuggable APK with `INTERNET`, and a `MainActivity` that starts live
+  control (`--gk-listen`, `--gk-out <filesDir>`, the intent extra `gk_listen`; no other launch extra reaches the host). `AndroidApp` gains `profile` and `gk_ctl`.
+  Release apps stay non-debuggable with no argument hook; `validateProfile` refuses agent control or capture in a release app, a
+  dev app with release signing or the Firebase release channel, and a Debug release app with release signing or a beta or release
+  channel. The Gradle build of a dev app has its own `-dev` work directory.
+- `gk-ctl --adb PACKAGE [--adb-own]` drives a dev app over adb (`run-as` for the discovery file, a loopback `adb forward`,
+  removed afterwards; strict package and file name validation).
+- `host.addAppDistribution` (refuses a debuggable or live-control APK on both routes unless `allow_dev_profile`): App Distribution with the Crashlytics mapping and symbols first (`host/scripts/firebase-distribute.py`,
+  credentials only from the environment, mapping id check, `GABKIT_FIREBASE_DRY_RUN`). The Crashlytics upload step now sends the
+  mapping before the symbols.
+- **Build break for one pattern:** a game that builds an Android app with `addAndroidApp` (or `addAndroidApk`) at `optimize = .debug`
+  and imports the host from its own `b.dependency("gabkit_host", .{ .target, .optimize = .debug })` inside `create_game` now panics at
+  configure time ("the game module imports ..., a host that is not this profile's host dependency"). A release-profile Debug app passes
+  `agent-control = false` and `capture = false` to its host (release safety by construction), so that dependency is a second host
+  instance. Fix: import `modules.gk_host` (the `create_game` argument) and nothing else. `requireSingleHost` now catches any import of a
+  second host (by root file), not only the name `gk_host`.
+- The SDL Vulkan patch's registry of patched modules grows on the build graph's arena (it was a fixed array of 8 that panicked): a consumer with many Android host variants configures.
+
 ## 0.1.0 (2026-12-02)
 
 The first tagged release. GabKit is a Zig game framework with an SDL 3 host on SDL's GPU API; games write all their
