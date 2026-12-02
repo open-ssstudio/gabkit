@@ -12,6 +12,8 @@ const usage =
     \\
     \\  hello | commands | help [NAME] | pause | resume | quit
     \\  tap PATH|X Y        long-press PATH|X Y [--frames N]       drag FROM TO [--frames N]   (a point is X,Y)
+    \\  finger down N PATH|X Y | finger move N PATH|X Y [--frames F] | finger up N | finger cancel N   a held finger, N 0 to 9 (the game must set Config.fingers)
+    \\  pinch CENTER FROM TO [--frames F]    fingers 0 and 1 FROM px apart to TO px apart, centred on CENTER (a node path or X,Y)
     \\  hover PATH|X Y      wheel PATH|X,Y DX DY   (DX DY are Event.wheel's values; the game must set hover_and_wheel)
     \\  key NAME [--shift] [--ctrl] [--alt]    key-raw CODE [--mod M]    text WORDS...
     \\       NAME: left right home end backspace delete enter escape (editing keys), or up down pageup pagedown insert tab space f1..f24 (raw keys)
@@ -39,6 +41,8 @@ const usage =
     \\The game's discovery file is DIR/gk-ctl/*.zon; DIR is the game's --gk-out (default: artifacts).
     \\
 ;
+
+const max_fingers = 10;
 
 const Target = struct { addr: Io.net.IpAddress, token: []const u8 };
 
@@ -414,14 +418,19 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         var args: [3][]const u8 = .{ call.action, "--json", call.json };
         return buildRequest(arena, io, "call", &args, w, save_to, wait);
     }
-    var a = try Args.init(arena, argv);
     const eql = std.mem.eql;
+    if (eql(u8, name, "finger")) {
+        if (argv.len == 0) return error.Usage;
+        const sub: []const u8 = if (eql(u8, argv[0], "down")) "finger-down" else if (eql(u8, argv[0], "move")) "finger-move" else if (eql(u8, argv[0], "up")) "finger-up" else if (eql(u8, argv[0], "cancel")) "finger-cancel" else return error.Usage;
+        return buildRequest(arena, io, sub, argv[1..], w, save_to, wait);
+    }
+    var a = try Args.init(arena, argv);
     if (eql(u8, name, "raw")) {
         if (argv.len != 1) return error.Usage;
         try w.writeAll(argv[0]);
         return;
     }
-    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw") or (eql(u8, name, "key") and rawKeyCode(keyArg(argv) orelse "") != null)) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else if (eql(u8, name, "world")) "call" else if (eql(u8, name, "zones") or eql(u8, name, "spikes") or eql(u8, name, "capture") or eql(u8, name, "capture-spike")) "profile" else name;
+    const cmd: []const u8 = if (eql(u8, name, "finger-down")) "finger_down" else if (eql(u8, name, "finger-move")) "finger_move" else if (eql(u8, name, "finger-up")) "finger_up" else if (eql(u8, name, "finger-cancel")) "finger_cancel" else if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw") or (eql(u8, name, "key") and rawKeyCode(keyArg(argv) orelse "") != null)) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else if (eql(u8, name, "world")) "call" else if (eql(u8, name, "zones") or eql(u8, name, "spikes") or eql(u8, name, "capture") or eql(u8, name, "capture-spike")) "profile" else name;
     try w.print("{{\"cmd\":\"{s}\"", .{cmd});
     if (eql(u8, name, "tap") or eql(u8, name, "long-press")) {
         const frames = try a.option("--frames");
@@ -431,6 +440,32 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try writeTarget(w, r[0], if (r.len == 2) r[1] else null);
         if (frames) |f| try w.print(",\"frames\":{d}", .{try count(u32, f)});
         if (eql(u8, name, "long-press")) wait.frames = if (frames) |f| try count(u32, f) else 30;
+    } else if (eql(u8, name, "finger-down") or eql(u8, name, "finger-move")) {
+        const moving = eql(u8, name, "finger-move");
+        const frames = if (moving) try a.option("--frames") else null;
+        const r = a.rest();
+        if (r.len < 2 or r.len > 3) return error.Usage;
+        const finger = try count(u8, r[0]);
+        if (finger >= max_fingers) return error.Usage;
+        try w.print(",\"finger\":{d},\"target\":", .{finger});
+        try writeTarget(w, r[1], if (r.len == 3) r[2] else null);
+        if (frames) |f| try w.print(",\"frames\":{d}", .{try count(u32, f)});
+        if (moving) wait.frames = if (frames) |f| try count(u32, f) else 1;
+    } else if (eql(u8, name, "finger-up") or eql(u8, name, "finger-cancel")) {
+        const r = a.rest();
+        if (r.len != 1) return error.Usage;
+        const finger = try count(u8, r[0]);
+        if (finger >= max_fingers) return error.Usage;
+        try w.print(",\"finger\":{d}", .{finger});
+    } else if (eql(u8, name, "pinch")) {
+        const frames = try a.option("--frames");
+        const r = a.rest();
+        if (r.len != 3) return error.Usage;
+        try w.writeAll(",\"center\":");
+        try writeTarget(w, r[0], null);
+        try w.print(",\"from_distance\":{d},\"to_distance\":{d}", .{ try number(r[1]), try number(r[2]) });
+        if (frames) |f| try w.print(",\"frames\":{d}", .{try count(u32, f)});
+        wait.frames = if (frames) |f| try count(u32, f) else 10;
     } else if (eql(u8, name, "hover")) {
         const r = a.rest();
         if (r.len < 1 or r.len > 2) return error.Usage;
@@ -1141,6 +1176,30 @@ test "set translates to the registered tune command" {
     var wait: Wait = .{};
     try buildRequest(arena.allocator(), std.testing.io, "set", &.{ "fog.density", "0.6" }, &request, &destination, &wait);
     try std.testing.expectEqualStrings("{\"cmd\":\"call\",\"name\":\"tune.set\",\"args\":\"fog.density 0.6\"}", request.buffered());
+}
+
+test "finger and pinch become the live finger commands" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buffer: [256]u8 = undefined;
+    var destination: ?[]const u8 = null;
+    const cases = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{ "finger", "down", "0", "Play/Stick" }, "{\"cmd\":\"finger_down\",\"finger\":0,\"target\":{\"path\":\"Play/Stick\"}}" },
+        .{ &.{ "finger", "move", "1", "40,50", "--frames", "6" }, "{\"cmd\":\"finger_move\",\"finger\":1,\"target\":{\"x\":40,\"y\":50},\"frames\":6}" },
+        .{ &.{ "finger", "up", "1" }, "{\"cmd\":\"finger_up\",\"finger\":1}" },
+        .{ &.{ "finger", "cancel", "9" }, "{\"cmd\":\"finger_cancel\",\"finger\":9}" },
+        .{ &.{ "pinch", "100,200", "80", "240", "--frames", "4" }, "{\"cmd\":\"pinch\",\"center\":{\"x\":100,\"y\":200},\"from_distance\":80,\"to_distance\":240,\"frames\":4}" },
+    };
+    for (cases) |case| {
+        var request: Io.Writer = .fixed(&buffer);
+        var wait: Wait = .{};
+        try buildRequest(arena.allocator(), std.testing.io, case[0][0], case[0][1..], &request, &destination, &wait);
+        try std.testing.expectEqualStrings(case[1], request.buffered());
+    }
+    var request: Io.Writer = .fixed(&buffer);
+    var wait: Wait = .{};
+    try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "finger", &.{ "up", "10" }, &request, &destination, &wait));
+    try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "finger", &.{"tap"}, &request, &destination, &wait));
 }
 
 test "fresh is the engine's fresh command" {

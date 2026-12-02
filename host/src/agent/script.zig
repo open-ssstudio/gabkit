@@ -1,6 +1,7 @@
 //! The scripted-run format: a `.zon` file parsed into `Script` at startup. See docs/host.md "Agent control".
 const std = @import("std");
 const app = @import("../app.zig");
+const max_fingers = @import("../../root.zig").input.max_fingers;
 const profiler = @import("../profiler.zig");
 const media = @import("media.zig");
 const gk_world = @import("gk_world");
@@ -20,6 +21,19 @@ pub const LongPress = struct { target: Target, frames: u32 = 30 };
 pub const Drag = struct { from: Target, to: Target, frames: u32 = 10 };
 /// Scroll the mouse wheel at `target`: `dx` and `dy` are the values `Event.wheel` carries (SDL's sign), with `flipped` false.
 pub const Wheel = struct { target: Target, dx: f32 = 0, dy: f32 = 0 };
+/// A finger the agent holds is named by its index (0 to 9); it is not the slot `Event.finger` reports.
+pub const FingerDown = struct { finger: u8, at: Target };
+/// Moves a held finger in a straight line to `to`, one step per frame, reaching it in `frames` frames.
+pub const FingerMove = struct { finger: u8, to: Target, frames: u32 = 1 };
+pub const FingerUp = struct { finger: u8 };
+/// One finger of a `fingers` step: put down at `from` (absent: it is already held and moves from where it is), moved to
+/// `to`, and lifted there when `up`.
+pub const FingerTrack = struct { finger: u8, from: ?Target = null, to: Target, up: bool = true };
+/// Tracks that move in lock step over `frames` frames. A track with a `from` goes down on the step's first frame.
+pub const Fingers = struct { frames: u32 = 10, tracks: []const FingerTrack };
+/// Fingers 0 and 1, put down on a horizontal line centred on `center`, `from` pixels apart, moved to `to` apart over
+/// `frames` frames and lifted. A spread (`to` above `from`) zooms in, a squeeze zooms out.
+pub const Pinch = struct { center: Target, from: f32, to: f32, frames: u32 = 10 };
 pub const KeyPress = struct { key: app.Key, shift: bool = false, ctrl: bool = false, alt: bool = false };
 /// An SDL keycode (`SDLK_*`) and `SDL_Keymod` bits, delivered as a raw `.sdl` key event unless `mapKey` claims it.
 pub const RawKey = struct { code: u32, mod: u16 = 0 };
@@ -159,6 +173,13 @@ pub const Step = union(enum) {
     hover: Target,
     /// `Event.wheel` at the target; needs `Config.hover_and_wheel`.
     wheel: Wheel,
+    /// Multi-finger input, delivered as `Event.finger`; needs `Config.fingers`.
+    finger_down: FingerDown,
+    finger_move: FingerMove,
+    finger_up: FingerUp,
+    finger_cancel: u8,
+    fingers: Fingers,
+    pinch: Pinch,
     key: KeyPress,
     key_raw: RawKey,
     text: []const u8,
@@ -404,6 +425,13 @@ pub fn validate(script: Script) ?Problem {
             .hover => |t| targetProblem(t),
             .wheel => |w| targetProblem(w.target) orelse
                 if (!std.math.isFinite(w.dx) or !std.math.isFinite(w.dy)) "dx and dy must be finite" else if (w.dx == 0 and w.dy == 0) "dx or dy must be non-zero" else null,
+            .finger_down => |f| fingerProblem(f.finger) orelse targetProblem(f.at),
+            .finger_move => |m| fingerProblem(m.finger) orelse targetProblem(m.to) orelse if (m.frames == 0) "frames must be at least 1" else null,
+            .finger_up => |f| fingerProblem(f.finger),
+            .finger_cancel => |f| fingerProblem(f),
+            .fingers => |f| fingersProblem(f),
+            .pinch => |p| targetProblem(p.center) orelse
+                if (!std.math.isFinite(p.from) or !std.math.isFinite(p.to) or p.from < 0 or p.to < 0) "from and to must be finite and not negative" else if (p.frames == 0) "frames must be at least 1" else null,
             .text => |t| if (t.len > max_text) "text is longer than 1023 bytes" else null,
             .wait_seconds => |s| if (!std.math.isFinite(s) or s < 0 or s > max_wait_seconds) "seconds must be between 0 and 65535" else null,
             .key => |k| switch (k.key) {
@@ -443,6 +471,25 @@ fn captureProblem(request: profiler.CaptureRequest) ?[]const u8 {
         .frames => |frames| if (frames == 0 or frames > profiler.max_capture_frames) "capture frames must be between 1 and 4096" else null,
         .spike => |spike| if (!std.math.isFinite(spike.ms) or spike.ms <= 0) "capture spike ms must be finite and greater than 0" else if (spike.before > profiler.ring_len) "capture before must be at most 240" else null,
     };
+}
+
+fn fingerProblem(finger: u8) ?[]const u8 {
+    return if (finger >= max_fingers) "finger must be 0 to 9" else null;
+}
+
+fn fingersProblem(f: Fingers) ?[]const u8 {
+    if (f.frames == 0) return "frames must be at least 1";
+    if (f.tracks.len == 0 or f.tracks.len > max_fingers) return "tracks must hold 1 to 10 fingers";
+    var seen: u16 = 0;
+    for (f.tracks) |t| {
+        if (fingerProblem(t.finger)) |m| return m;
+        const bit = @as(u16, 1) << @intCast(t.finger);
+        if (seen & bit != 0) return "a finger appears in two tracks";
+        seen |= bit;
+        if (t.from) |from| if (targetProblem(from)) |m| return m;
+        if (targetProblem(t.to)) |m| return m;
+    }
+    return null;
 }
 
 fn targetProblem(t: Target) ?[]const u8 {
@@ -512,6 +559,52 @@ test "hover and wheel steps parse and validate" {
     try std.testing.expect(validate(.{ .steps = &nan }) != null);
     const both = [_]Step{.{ .hover = .{ .path = "A", .x = 1 } }};
     try std.testing.expect(validate(.{ .steps = &both }) != null);
+}
+
+test "finger steps parse, serialise and validate" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const source =
+        \\.{ .steps = .{
+        \\    .{ .finger_down = .{ .finger = 0, .at = .{ .x = 10, .y = 20 } } },
+        \\    .{ .finger_move = .{ .finger = 0, .to = .{ .path = "A" }, .frames = 5 } },
+        \\    .{ .finger_up = .{ .finger = 0 } },
+        \\    .{ .finger_cancel = 3 },
+        \\    .{ .fingers = .{ .frames = 8, .tracks = .{
+        \\        .{ .finger = 0, .from = .{ .x = 1, .y = 2 }, .to = .{ .x = 3, .y = 4 } },
+        \\        .{ .finger = 1, .to = .{ .x = 5, .y = 6 }, .up = false },
+        \\    } } },
+        \\    .{ .pinch = .{ .center = .{ .x = 50, .y = 60 }, .from = 80, .to = 240 } },
+        \\} }
+    ;
+    const script = try parseText(source, &diagnostics, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 6), script.steps.len);
+    try std.testing.expectEqual(@as(u32, 5), script.steps[1].finger_move.frames);
+    try std.testing.expectEqual(@as(u8, 3), script.steps[3].finger_cancel);
+    try std.testing.expectEqual(@as(usize, 2), script.steps[4].fingers.tracks.len);
+    try std.testing.expect(script.steps[4].fingers.tracks[0].up and !script.steps[4].fingers.tracks[1].up);
+    try std.testing.expectEqual(@as(u32, 10), script.steps[5].pinch.frames);
+    try std.testing.expectEqual(@as(?Problem, null), validate(script));
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try serialize(script, &out.writer);
+    const text = try std.testing.allocator.dupeSentinel(u8, out.written(), 0);
+    defer std.testing.allocator.free(text);
+    const again = try parseText(text, &diagnostics, arena.allocator());
+    try std.testing.expectEqual(@as(usize, 6), again.steps.len);
+    try std.testing.expectEqual(@as(f32, 240), again.steps[5].pinch.to);
+
+    const bad_finger = [_]Step{.{ .finger_up = .{ .finger = 10 } }};
+    try std.testing.expectEqual(@as(usize, 1), validate(.{ .steps = &bad_finger }).?.step);
+    const no_frames = [_]Step{.{ .finger_move = .{ .finger = 0, .to = .{ .x = 0, .y = 0 }, .frames = 0 } }};
+    try std.testing.expect(validate(.{ .steps = &no_frames }) != null);
+    const twice = [_]FingerTrack{ .{ .finger = 2, .to = .{ .x = 0, .y = 0 } }, .{ .finger = 2, .to = .{ .x = 1, .y = 1 } } };
+    try std.testing.expect(validate(.{ .steps = &.{.{ .fingers = .{ .tracks = &twice } }} }) != null);
+    try std.testing.expect(validate(.{ .steps = &.{.{ .fingers = .{ .tracks = &.{} } }} }) != null);
+    const nan_pinch = [_]Step{.{ .pinch = .{ .center = .{ .x = 0, .y = 0 }, .from = std.math.nan(f32), .to = 1 } }};
+    try std.testing.expect(validate(.{ .steps = &nan_pinch }) != null);
 }
 
 test "capture steps parse count and spike requests" {

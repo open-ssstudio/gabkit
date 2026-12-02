@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Multi-finger events: `host.app.Config.fingers` (null by default: nothing changes) delivers `Event.finger`
+  (`ui_policy.input.Finger`: slot id 0 to 9, phase, drawable-pixel position, pressure, device, `captured`) for every
+  contact beside the legacy `pointer_*` of the UI pointer, with `ctx.fingers.active()`, `ctx.setFingerCapture` and
+  `FingerConfig.ui_pointer`. Agent control gains the `finger_down`, `finger_move`, `finger_up`, `finger_cancel`,
+  `fingers` and `pinch` steps (script version stays 1), the live commands of the same names and `gk-ctl finger` and
+  `gk-ctl pinch` (GKIT-67). `Event` and `agent.Input`, `agent.Step` and the live `Cmd` gained cases: a `switch`
+  over them without an `else` prong needs the new ones; `Event.finger` is appended last, so the history tags of the
+  other events keep their numbers.
 - **Behaviour change on mobile: the frame rate is capped at 60 by default.** `host.app.Config.frame_cap_hz` is null by
   default, which now means 60 on Android and iOS (the display rate on desktop, as before). A 120 Hz phone used to draw 120
   frames a second at a 30 Hz tick, because nothing but the swapchain paced the loop. A game that wants the old behaviour sets
