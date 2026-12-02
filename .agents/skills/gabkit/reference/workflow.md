@@ -101,6 +101,12 @@ Without `addGame` (Android, older games), build with the game's own steps and re
 `build.zig`; never add `-Doptimize` or feature flags per command. Run heavy builds through the machine's build gate if
 it has one.
 
+Android has the same two profiles as two apps in `build.zig`: `host.addAndroidApp(b, dep, .{ .profile = .dev, .host = .{ ... }, ... })`
+next to the release app (its own application id and `symbols_dir`). The dev APK is debuggable with live control on; drive it with
+`gk-ctl --adb PACKAGE COMMAND` (or `zig build <step> -- COMMAND` on a step wired to `app.gk_ctl`): `wait-ready`, `shot FILE`, `profile 60`.
+It needs `adb` and a debuggable build (`run-as` reads the discovery file); `ANDROID_SERIAL` picks the device. A release app refuses
+agent control and capture. There is no watcher: rebuild, reinstall and relaunch. `docs/host.md` "Android dev loop".
+
 ## Drive the game with a script
 
 ```sh
@@ -114,7 +120,7 @@ game --gk-script flows/shop.zon --gk-headless --gk-out artifacts/shots
 - `--gk-headless` renders offscreen (lavapipe on Linux). A script implies a fixed step; `--gk-fixed-step HZ` sets one
   without a script. `--gk-window WxH` (64..16384) sets the starting window size, so headless shots are WxH (a layout
   check at another size). `--gk-seed N` sets the run seed. `--gk-record flows/draft.zon` records play into a script.
-- Steps: `wait_frames`, `wait_seconds`, `tap`, `long_press`, `drag`, `hover`, `wheel`, `key`, `key_raw`, `text`,
+- Steps: `wait_frames`, `wait_seconds`, `tap`, `long_press`, `drag`, `hover`, `wheel`, `finger_down`, `finger_move`, `finger_up`, `finger_cancel`, `fingers`, `pinch` (need `Config.fingers`), `key`, `key_raw`, `text`,
   `wait_until`, `expect` (`.visible`, `.text`, `.budget`, `.world`, `.query`; a World query registered with `engine.worldQuery`
   takes an optional argument: `.query = .{ .name = "rune_ready", .arg = .fire }`), `shot`, `call`, `log`, `capture`,
   `media_start`, `media_stop`, `quit`. Format:
@@ -145,7 +151,7 @@ root:
 ```sh
 zig-out/bin/gk-ctl wait-ready                 # blocks until the game answers
 zig-out/bin/gk-ctl tree --depth 3             # UI node paths
-zig-out/bin/gk-ctl tap Shop/Buy               # also: long-press, drag, hover, wheel, key (key F1, key escape), text
+zig-out/bin/gk-ctl tap Shop/Buy               # also: long-press, drag, hover, wheel, finger down|move|up|cancel N TARGET, pinch CENTER FROM TO, key (key F1, key escape), text
 zig-out/bin/gk-ctl world get battle.wave      # also: set, find, count, list, spawn, despawn, snapshot save|load, hash
 zig-out/bin/gk-ctl expect text Shop/Gold 120  # assert
 zig-out/bin/gk-ctl expect query rune_ready fire  # a World query (engine.worldQuery), with its argument when it takes one

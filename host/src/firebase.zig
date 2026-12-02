@@ -1,6 +1,6 @@
 //! Firebase Analytics and Crashlytics on Android (docs/host.md "Firebase"). Present when the app is built with the
 //! firebase glue (`Glue.firebase`, which sets `host_options.firebase`); everywhere else every call is a no-op and
-//! nothing here is compiled. Game thread only, except the crash forward.
+//! nothing here is compiled. Game thread only, except the crash and freeze forwards.
 //!
 //! Analytics records reach Java through `host.analytics` (one `send` per frame). Crashlytics keys, logs and the
 //! panic forward go through Crashlytics' native API (`external_api_*` in libcrashlytics.so). That API attaches the
@@ -11,6 +11,7 @@ const host_options = @import("host_options");
 const gk = @import("gk_analytics");
 const analytics = @import("analytics.zig");
 const crash = @import("crash.zig");
+const watchdog = @import("watchdog.zig");
 const android = if (enabled) @import("firebase_android.zig") else struct {};
 
 pub const enabled = builtin.abi.isAndroid() and host_options.firebase;
@@ -34,7 +35,10 @@ pub const Consent = gk.Consent;
 pub fn start(app_version: []const u8) void {
     if (!enabled) return;
     android.start(app_version);
-    if (crashlytics_enabled) crash.forward = android.forwardCrash;
+    if (crashlytics_enabled) {
+        crash.forward = android.forwardCrash;
+        watchdog.forward = android.forwardFreeze;
+    }
 }
 
 /// Hands one analytics batch to the Java glue (the `firebase` sink of `host.analytics`).
@@ -86,8 +90,10 @@ pub fn setKey(comptime key: []const u8, value: []const u8) void {
     android.setKey(key, value);
 }
 
-/// The `gk_scene` key: a short name of where the player is.
+/// The `gk_scene` key: a short name of where the player is. Also the scene of a freeze report (`host.watchdog.setScene`),
+/// with or without the glue.
 pub fn setScene(name: []const u8) void {
+    watchdog.setScene(name);
     setKey("gk_scene", name);
 }
 
@@ -135,6 +141,14 @@ pub fn testCrash(kind: TestCrash) void {
     }
 }
 
+/// Freezes the game thread for `seconds` (a busy spin, no frames) to check the freeze watchdog: a `GkFreeze` non-fatal
+/// past the threshold, and from about 10 s on Android often a kill by the system (`GkExit` on the next launch). Dev and
+/// beta channels only, like `testCrash`; also works without the glue (the desktop log).
+pub fn testFreeze(seconds: u32) void {
+    if (comptime channel == .release) @compileError("host.firebase.testFreeze is for dev and beta builds");
+    watchdog.freezeFor(seconds * std.time.ms_per_s);
+}
+
 // The logic below takes the Crashlytics calls as `api` (firebase_android.zig's `api` on a device, a recorder in the
 // tests), so it runs headless. `api` has `ready() bool`, `setKey`, `log`, `recordError(name, message)` and `wait(ms)`.
 
@@ -155,6 +169,19 @@ pub fn forwardWith(api: anytype, kind: []const u8, message: []const u8, lines: [
     if (callback) api.recordError("callback", message);
     // Nothing handed to Crashlytics: nothing to wait for.
     if (ready or callback) api.wait(forward_wait_ms);
+}
+
+/// The `host.watchdog.forward` hook's work, on the watchdog thread. A freeze: the log ring (which ends with the
+/// watchdog's own warning) as Crashlytics logs, then the `GkFreeze` non-fatal with the game thread's frames (`api.recordFreeze`). A recovery:
+/// `api.freezeEnded` (the Java side logs it and sets `gk_last_freeze_ms`). The watchdog caps reports per session.
+pub fn recordFreezeWith(api: anytype, event: watchdog.Event, lines: []const []const u8) void {
+    switch (event) {
+        .freeze => |f| {
+            if (api.ready()) for (lines) |line| api.log(line);
+            api.recordFreeze(f.message, f.frames);
+        },
+        .recovered => |stall| api.freezeEnded(stall.stalled_ms),
+    }
 }
 
 /// A non-fatal with the log ring: the lines go to Crashlytics' log first, so the non-fatal carries them.
@@ -248,7 +275,32 @@ const ApiRecorder = struct {
     pub fn wait(self: *ApiRecorder, ms: u32) void {
         self.add(&.{if (ms == forward_wait_ms) "wait" else "wait?"});
     }
+    pub fn recordFreeze(self: *ApiRecorder, message: []const u8, frames: []const u8) void {
+        self.add(&.{ "freeze ", message, " | ", frames });
+    }
+    pub fn freezeEnded(self: *ApiRecorder, stalled_ms: u64) void {
+        var buf: [20]u8 = undefined;
+        self.add(&.{ "ended ", std.fmt.bufPrint(&buf, "{d}", .{stalled_ms}) catch unreachable });
+    }
 };
+
+test "a freeze sends the log ring before the non-fatal; a recovery ends it" {
+    const freeze: watchdog.Event = .{ .freeze = .{
+        .stall = .{ .stalled_ms = 5000, .frame = 9 },
+        .message = "stalled",
+        .stack = &.{},
+        .frames = "libmain.so+0x10 ab",
+        .report = "",
+    } };
+    var a: ApiRecorder = .{};
+    recordFreezeWith(&a, freeze, &.{ "l1", "l2" });
+    recordFreezeWith(&a, .{ .recovered = .{ .stalled_ms = 7250, .frame = 9 } }, &.{});
+    try testing.expectEqualStrings("log l1;log l2;freeze stalled | libmain.so+0x10 ab;ended 7250;", a.text());
+    // Before the native API is ready only the non-fatal goes, through Java.
+    var b: ApiRecorder = .{ .is_ready = false };
+    recordFreezeWith(&b, freeze, &.{"l1"});
+    try testing.expectEqualStrings("freeze stalled | libmain.so+0x10 ab;", b.text());
+}
 
 test "a panic forward sets gk_panic and the logs; a callback failure also records a non-fatal" {
     var a: ApiRecorder = .{};
