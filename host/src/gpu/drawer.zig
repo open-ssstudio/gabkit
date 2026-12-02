@@ -831,6 +831,15 @@ const StorageBuffer = struct {
         if (storage.buffer) |gpu| sdl.SDL_ReleaseGPUBuffer(device.handle, gpu);
     }
 
+    /// Releases the buffers (SDL frees them once the GPU is done with them) and returns the bytes held; the next
+    /// `reserve` makes them again.
+    fn trim(storage: *StorageBuffer, device: Device, stride: usize) usize {
+        const held = 2 * storage.capacity * stride;
+        storage.release(device);
+        storage.* = .{};
+        return held;
+    }
+
     fn stage(storage: StorageBuffer, device: Device, offset: usize, bytes: []const u8) !void {
         if (bytes.len == 0) return;
         const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, storage.staging, false) orelse return error.TransferMap;
@@ -1758,6 +1767,22 @@ pub const Drawer = struct {
         for (drawer.materials.owned) |bytes| drawer.allocator.free(bytes);
         if (comptime materials.live) drawer.allocator.free(drawer.materials.builtin_owned);
         drawer.command_positions.deinit(drawer.allocator);
+    }
+
+    /// Releases the per-slot paint, sprite-instance and particle storage buffers, which grow to the largest frame seen
+    /// and never shrink, and returns the GPU bytes released. The next frame that needs them makes them again, once. For
+    /// a low-memory trim at the frame boundary (between `present` calls); a headless drawer holds none.
+    pub fn trim(drawer: *Drawer) usize {
+        if (drawer.headless) return 0;
+        var freed: usize = 0;
+        for (&drawer.slots) |*slot| {
+            freed += slot.paint.trim(drawer.device, @sizeOf(draw.PaintEntry));
+            freed += slot.instances.trim(drawer.device, @sizeOf(SpriteInstance));
+            freed += slot.particles.trim(drawer.device, @sizeOf(ParticleInstance));
+            slot.paint_revision = null;
+            slot.resident_len = 0;
+        }
+        return freed;
     }
 
     pub fn wait(drawer: *Drawer) !void {
@@ -7648,4 +7673,16 @@ test {
     _ = image;
     _ = atlas;
     _ = sprite_write;
+}
+
+test "trim releases the per-slot storage buffers and a headless drawer holds none" {
+    const fake: Device = .{ .handle = @ptrFromInt(0x1000), .metal = false, .max_array_layers = 2048, .max_compute_threads = 0, .clip_distance = false };
+    // Null handles: nothing for SDL to release, so only the bookkeeping is checked.
+    var storage: StorageBuffer = .{ .capacity = 64 };
+    try std.testing.expectEqual(@as(usize, 2 * 64 * 32), storage.trim(fake, 32));
+    try std.testing.expectEqual(@as(usize, 0), storage.capacity);
+    try std.testing.expectEqual(@as(usize, 0), storage.trim(fake, 32));
+    var h = try HeadlessDrawer.init(std.testing.allocator, .{});
+    defer h.deinit();
+    try std.testing.expectEqual(@as(usize, 0), h.inner.trim());
 }

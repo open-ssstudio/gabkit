@@ -16,7 +16,9 @@ sign-in, analytics or crash reporting.
 
 - `gabkit.save`: a versioned save envelope, migrations (`Op`, `Step`), a shape lock that catches unplanned layout
   changes, and a slot `Store`. Saves run through `std.Io` off the tick; writes are atomic (temp file, then rename).
-- Save on lifecycle `.background` events before returning (the OS may stop the app right after).
+- Save on lifecycle `.background` events before returning (the OS may stop the app right after). The engine App's
+  `engine.saves` plugin does it for a game that declares `pub const Save = engine.save.WorldModule(World, .{})`
+  (recipe 16); load in `start` with `ctx.get(engine.saves).?.load(ctx)`.
 - The sim never receives an `Io`: the client snapshots state and hands bytes to the save code.
 - World state saves as the `world` module (`gabkit.save.WorldModule`, `doc.putApp` / `doc.applyApp`; recipe 16,
   `docs/world.md#saves`): JSON matched by name, all or nothing, with the App clock in `gk.app`. Mark the World with
@@ -35,7 +37,9 @@ sign-in, analytics or crash reporting.
   <= 0; a finite volume or pan outside its range is clamped. `play` also fails `error.UnknownClip` for a clip id the
   mixer does not have. Values computed from tunables can hit these: check them, or handle the error. Never
   `catch unreachable`.
-- Pause game audio on `.background`.
+- Pause game audio on `.background`. The `engine.audio` plugin does it for the engine App (and resumes on `.foreground`,
+  only what it paused: a game that pauses the mixer itself keeps control); a `host.app.Callbacks` game pauses itself.
+  `Mixer.isRunning()` says whether the game wants the device running.
 - With the engine App, open the mixer through the `engine.audio` plugin ([game-loop.md](game-loop.md)).
 
 ## Purchases (`docs/store.md`)

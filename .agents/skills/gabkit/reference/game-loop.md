@@ -89,16 +89,18 @@ comptime { engine.exportMobile(@This()); }                        // exports not
 ### Plugins
 
 A plugin is a struct with optional `name`, `State` (every field needs a default), `transient`, and hooks `start`,
-`ready`, `tick`, `frame`, `draw`, `present`, `event`, `deinit`; or a function `fn (app: *engine.App) !void` that adds
+`ready`, `tick`, `frame`, `draw`, `present`, `event`, `after_event` (after the game's `event`, plugins in reverse order;
+`engine.appOf(ctx).past` is true for a replayed or held event: do nothing outside the World then), `deinit`; or a function `fn (app: *engine.App) !void` that adds
 others (`engine.defaults`). Add with `app.add(P)`; swap a default with `app.replace(Old, New)`. A second add fails
 with `error.PluginAlreadyAdded`, replacing an absent one with `error.PluginNotAdded`. Plugins run first, the game last,
 in add order. Each hook is a profiler zone `engine.<hook>.<plugin>` (the game's are `engine.<hook>.game`).
 
 | Default | Gives |
 |---|---|
-| `engine.render` | The `gpu.Drawer` (options from `config.render`, e.g. `.render = .{ .linear = true }`); presents `f.display()` and captures for the agent (PNG frames under `--gk-capture`). `f.skipPresent()` skips the present hooks for one frame (benchmarks). Replaceable |
-| `engine.ui` | Its own text engine (`.engine`, null without a window) and any number of screens (the list grows on attach; 16 are reserved): `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen and registers it with agent control; `detach(ctx, &screen)` before freeing the screen or table. **Create screens with the plugin's engine, never your own** (another engine's glyphs are not in the atlas the plugin uploads: `present hook of render failed: BadAtlasId`). Recipe 12 |
-| `engine.audio` | `try ctx.get(engine.audio).?.open(.{ .clips = ..., .voices = ... })` |
+| `engine.render` | The `gpu.Drawer` (options from `config.render`, e.g. `.render = .{ .linear = true }`); presents `f.display()` and captures for the agent (PNG frames under `--gk-capture`). `f.skipPresent()` skips the present hooks for one frame (benchmarks). Releases its grown frame buffers on `.low_memory`. Replaceable |
+| `engine.ui` | Its own text engine (`.engine`, null without a window) and any number of screens (the list grows on attach; 16 are reserved): `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen and registers it with agent control; `detach(ctx, &screen)` before freeing the screen or table. Trims its unpinned atlas pages and layout scratch on `.low_memory`. **Create screens with the plugin's engine, never your own** (another engine's glyphs are not in the atlas the plugin uploads: `present hook of render failed: BadAtlasId`). Recipe 12 |
+| `engine.audio` | `try ctx.get(engine.audio).?.open(.{ .clips = ..., .voices = ... })`. Pauses the mixer on `.background` and resumes on `.foreground` by itself (only what it paused: a game that pauses the mixer in its own handler keeps control; opt out with `pause_in_background = false` in `plugins`); `.low_memory` frees finished streams. Do not also pause in your own code |
+| `engine.saves` | Writes the game's `pub const Save = engine.save.WorldModule(World, .{})` on `.background`, `.terminating` and quit, atomically, skipped in driven runs, under the dev watcher, in replays and on a held failure. Load in `start`: `_ = try ctx.get(engine.saves).?.load(ctx);`. Nothing is saved without a `Save` (or `useWorld` / `setWriter`). Recipe 16 |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over `Config.asset_root` |
 | `engine.devtools` | `ctx.get(engine.devtools).?.dev`: register tunables in the game's `start`; `ready` attaches them; `draw` puts the dev overlay on top (`f.top`, composed last, so do not push `dev.frame(hc)` yourself). Inert headless: registration works, nothing attaches, no guard needed |
 | `engine.agent` | The `engine` query (ticks, seed and its source, pause state, held failure) |

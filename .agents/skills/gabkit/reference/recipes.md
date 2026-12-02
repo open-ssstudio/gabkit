@@ -720,7 +720,30 @@ OS fallback font); `.strict = true` or `.strict_locales = .{ "en", "ja" }` in th
 ## 16. Save and resume a run (World save)
 
 The World's saved view as the `world` module of a save envelope, with the App clock (`gk.app`), so a run resumes
-after the app is killed. Mark the World, then save at a frame boundary and load in `start`:
+after the app is killed. Mark the World and declare `Save`: the `engine.saves` default plugin then writes it on
+`.background`, `.terminating` and quit (atomic, synchronous, skipped in driven runs, under the dev watcher, in replays and
+while a hook failure is held), and the game loads it in `start`:
+
+```zig
+pub const World = struct {
+    pub const save = .{ .battle, .units };      // or `.all`; derived fields stay out
+    battle: Battle = .{},
+    units: world.Table(Unit, 512) = .{},
+    flow: FlowField = .{},                       // rebuilt after a load
+};
+pub const Save = engine.save.WorldModule(World, .{ .version = 1 });   // declared in the game module: the plugin saves it
+
+pub fn start(w: *World, ctx: *engine.Ctx) !void {
+    buildNewRun(w, ctx);                         // the World a missing save starts from
+    // World and clock, all or nothing; false: no save, a driven or dev-watcher run, or the plugin is off.
+    if (try ctx.get(engine.saves).?.load(ctx)) rebuildDerived(w);
+}
+```
+
+`ctx.get(engine.saves).?.saveNow(ctx)` writes a checkpoint (a pause menu, a level end); `slot`, `on_background`,
+`on_terminating`, `on_quit` and `enabled` are State fields, set in `plugins` after `add(engine.defaults)`. Delete any
+save code of your own in `event` or `quit` when moving to the plugin. To write the document yourself (several modules, a
+game on `host.app.Callbacks`, or no plugin), save at a frame boundary and load in `start`:
 
 ```zig
 pub const World = struct {

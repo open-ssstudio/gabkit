@@ -15,6 +15,24 @@
   (GKIT-70).
 - `engine.thermal`, an opt-in plugin that caps to 30 fps at `.severe` thermal status or worse and restores the game's cap
   at `.light` or better (GKIT-70).
+- **Behaviour change: games on `engine.audio` now pause audio in the background.** On `background` the plugin pauses the
+  mixer and on `foreground` resumes it, but only when the mixer was running and the plugin paused it; a game that pauses the
+  mixer itself in its own `event` (or never started it) keeps control, so existing code keeps working. Opt out with
+  `ctx.get(engine.audio).?.pause_in_background = false` in `plugins`. `low_memory` also frees finished audio streams
+  (`reclaim_on_low_memory`). New `Mixer.isRunning()`. Replays and rewind history never pause or resume (GKIT-80.2).
+- Engine plugin hook `after_event(*State, *Ctx, Event)`: runs after the game's `event`, plugins in reverse order; and
+  `App.past`, true while an event is a replayed or held one (rewind history). Additive: no existing hook changed (GKIT-80.2).
+- `engine.saves`, a default plugin that writes the game's save on `background`, `terminating` and quit through the atomic
+  `Store.saveDoc`, with no frame or tick hook. It saves when the game module declares `pub const Save =
+  engine.save.WorldModule(World, .{})` (or `useWorld` / `setWriter` in `plugins`) and does nothing otherwise; loading stays the
+  game's, `try ctx.get(engine.saves).?.load(ctx)` in `start`. Skipped in driven runs, under the dev watcher, in history and
+  replay and while a hook failure is held. A game that already saves in its own `event` or `quit` keeps working; delete that code
+  when moving to the plugin. The engine example uses it (GKIT-80.2).
+- `low_memory` trims caches, once, on the event: the text engine's unpinned dynamic atlas pages and layout scratch above the
+  reserve (`gk_ui_text` `Engine.trim`, `Atlas.trim`; `engine.ui` `trim_on_low_memory`) and the drawer's grown per-slot paint,
+  sprite-instance and particle buffers (`Drawer.trim`; `engine.render` `trim_on_low_memory`). Asset packs, glyph-atlas packs,
+  decoded images, pipelines and system fonts are left alone. A steady frame is unchanged; the first use after a trim rebuilds
+  what it needs once (GKIT-80.2).
 
 ## 0.1.0 (2026-12-02)
 

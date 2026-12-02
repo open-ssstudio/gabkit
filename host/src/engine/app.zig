@@ -5,7 +5,8 @@
 //!
 //! A plugin is a struct with an optional `pub const State` and optional hooks, or a function `fn (*App) !void` that adds
 //! other plugins. Hooks run in the order plugins were added, then the game's. There is no scheduler and no query
-//! injection: every call is visible in the order it was registered.
+//! injection: every call is visible in the order it was registered. `after_event` is the one hook that runs after the
+//! game's `event`, with the plugins in reverse order, so a plugin can act on what the game just did.
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../../root.zig");
@@ -18,9 +19,9 @@ pub const Event = host.app.Event;
 pub var quiet_in_tests = false;
 pub const max_plugins = 32;
 
-/// The hook names, in the order one run reaches them: `start`, `ready` once; `tick`, `frame`, `draw`, `present` and
-/// `event` while running; `deinit` once.
-pub const Hook = enum { start, ready, tick, frame, draw, present, event, deinit };
+/// The hook names, in the order one run reaches them: `start`, `ready` once; `tick`, `frame`, `draw`, `present`, `event`
+/// and `after_event` while running; `deinit` once.
+pub const Hook = enum { start, ready, tick, frame, draw, present, event, deinit, after_event };
 
 /// Why the run is held: the hook that failed, the plugin or game that owned it, and the error.
 /// `id` is the plugin entry's id, null for the game.
@@ -70,6 +71,7 @@ const Hooks = struct {
     draw: ?DrawFn = null,
     present: ?DrawFn = null,
     event: ?EventFn = null,
+    after_event: ?EventFn = null,
 };
 const LifecycleFn = *const fn (*Ctx, ?*anyopaque) anyerror!void;
 const DrawFn = *const fn (*Frame, ?*anyopaque) anyerror!void;
@@ -113,6 +115,13 @@ pub const App = struct {
     /// The run is under the `zig build dev` watcher (live restarts, `gk-ctl fresh`, F5), known before any `start`. A game
     /// that keeps saves skips them then: the watcher's image and a fresh World are what the run must start from.
     live: bool = false,
+    /// The run is replaying or showing the past (rewind history, D1): an event reaching a plugin is a logged one, or
+    /// arrived while the World is held at the cursor. Plugins that act on the outside world (audio, saves) do nothing.
+    past: bool = false,
+    /// `Config.org` and the app name (`Config.app_name` or the title), which the Loop copies in at setup; the per-user
+    /// data directory is named by them.
+    org: [:0]const u8 = "GabKit",
+    app_name: [:0]const u8 = "",
     /// Writes the rewind history's `get engine` object (D1); set by the Loop when history is on.
     history_query: ?HistoryQuery = null,
     note: [note_capacity]u8 = undefined,
@@ -328,7 +337,8 @@ fn hooksOf(comptime P: type) Hooks {
         .deinit = lifecycle(P, .deinit),
         .draw = drawHook(P, .draw),
         .present = drawHook(P, .present),
-        .event = eventHook(P),
+        .event = eventHook(P, "event"),
+        .after_event = eventHook(P, "after_event"),
     };
 }
 
@@ -365,13 +375,13 @@ fn drawHook(comptime P: type, comptime hook: Hook) ?DrawFn {
     }.run;
 }
 
-fn eventHook(comptime P: type) ?EventFn {
-    if (!@hasDecl(P, "event")) return null;
+fn eventHook(comptime P: type, comptime hook: []const u8) ?EventFn {
+    if (!@hasDecl(P, hook)) return null;
     return &struct {
         fn run(ctx: *Ctx, state: ?*anyopaque, ev: Event) anyerror!void {
-            const zone = host.profiler.zone("engine.event." ++ pluginName(P));
+            const zone = host.profiler.zone("engine." ++ hook ++ "." ++ pluginName(P));
             defer zone.end();
-            try callHook(P, P.event, state, .{ ctx, ev });
+            try callHook(P, @field(P, hook), state, .{ ctx, ev });
         }
     }.run;
 }

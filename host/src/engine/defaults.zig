@@ -1,5 +1,5 @@
 //! The default engine plugins, each wrapping a host subsystem through its existing API: `render`, `ui`, `audio`,
-//! `assets`, `devtools`, `agent` and `profiler`. Add them with `try app.add(engine.defaults)`, or pick some.
+//! `assets`, `devtools`, `agent`, `profiler` and `saves`. Add them with `try app.add(engine.defaults)`, or pick some.
 const std = @import("std");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
@@ -12,6 +12,7 @@ const Frame = @import("frame.zig").Frame;
 pub const render = @import("render.zig");
 pub const ui = @import("ui.zig");
 pub const thermal = @import("thermal.zig");
+pub const saves = @import("saves.zig");
 
 /// Adds every default plugin. The order is the hook order; the Loop binds the frame's storage before any `draw`, so
 /// nothing depends on `render` coming first. A game swaps one with `app.replace(engine.render, Mine)` after this.
@@ -23,17 +24,27 @@ pub fn defaults(app: *App) !void {
     try app.add(devtools);
     try app.add(agent);
     try app.add(profiler);
+    try app.add(saves);
 }
 
 /// The audio mixer, opened by the game: `try ctx.get(engine.audio).?.open(.{ .clips = 8, .voices = 16 })`. A game that
 /// never opens it never touches the audio device. The mixer closes at shutdown (this plugin has no `start`, and its
 /// `deinit` still runs). Allocations go through a counting view tagged "audio".
+///
+/// Lifecycle: on `background` the mixer pauses (`pause_in_background`) and on `foreground` it resumes, but only when it
+/// was running at the background and this plugin paused it: a mixer the game paused itself, in its own `event` or
+/// earlier, stays the game's. `low_memory` frees finished streams (`reclaim_on_low_memory`). Replays and rewind history
+/// (`App.past`) never touch the mixer. A game that pauses itself in its own handler needs no change.
 pub const audio = struct {
     pub const name = "audio";
     pub const transient = true;
     pub const State = struct {
         counting: host.profiler.CountingAllocator = .{ .backing = std.heap.c_allocator, .tag = "audio" },
         mixer: ?*host.audio.Mixer = null,
+        pause_in_background: bool = true,
+        reclaim_on_low_memory: bool = true,
+        /// This plugin paused the mixer at the latest `background`.
+        paused_by_us: bool = false,
 
         pub fn open(s: *State, options: host.audio.Options) !*host.audio.Mixer {
             std.debug.assert(s.mixer == null);
@@ -41,6 +52,32 @@ pub const audio = struct {
             return s.mixer.?;
         }
     };
+
+    /// Before the game's `event`: the foreground resume and the memory trim.
+    pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) !void {
+        if (appOf(ctx).past) return;
+        const mixer = s.mixer orelse return;
+        switch (ev) {
+            .foreground => if (s.paused_by_us) {
+                s.paused_by_us = false;
+                mixer.@"resume"() catch |err| sdl.SDL_Log("engine: the audio did not resume: %s", @errorName(err).ptr);
+            },
+            .low_memory => if (s.reclaim_on_low_memory) {
+                _ = mixer.reclaimStreams();
+            },
+            else => {},
+        }
+    }
+
+    /// After the game's `event`, so a game that paused the mixer in its own `background` handler is seen as having done so.
+    pub fn after_event(s: *State, ctx: *Ctx, ev: host.app.Event) !void {
+        if (ev != .background or !s.pause_in_background or appOf(ctx).past) return;
+        const mixer = s.mixer orelse return;
+        if (!mixer.isRunning()) return;
+        s.paused_by_us = true;
+        mixer.pause() catch |err| sdl.SDL_Log("engine: the audio did not pause: %s", @errorName(err).ptr);
+    }
+
     pub fn deinit(s: *State, _: *Ctx) void {
         if (s.mixer) |mixer| mixer.deinit();
         s.mixer = null;

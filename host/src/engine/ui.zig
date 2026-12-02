@@ -6,6 +6,8 @@ const host = @import("../../root.zig");
 const gpu = host.gpu;
 const Ctx = @import("app.zig").Ctx;
 const hostOf = @import("app.zig").hostOf;
+const appOf = @import("app.zig").appOf;
+const sdl = host.sdl;
 const Frame = @import("frame.zig").Frame;
 
 pub const name = "ui";
@@ -36,6 +38,9 @@ pub const State = struct {
     /// Grows on `attach` (never per frame); `detach` keeps the capacity. Allocates through a counting view tagged "ui".
     slots: std.ArrayList(Slot) = .empty,
     slot_counting: host.profiler.CountingAllocator = .{ .backing = std.heap.c_allocator, .tag = "ui" },
+    /// `low_memory` gives back the text engine's unpinned atlas pages and layout scratch (`Engine.trim`); glyphs
+    /// rasterize again when next needed.
+    trim_on_low_memory: bool = true,
 
     fn gpa(s: *State) std.mem.Allocator {
         return s.slot_counting.allocator();
@@ -97,6 +102,13 @@ pub const State = struct {
 pub fn start(s: *State, ctx: *Ctx) !void {
     if (hostOf(ctx) != null) s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, .{});
     try s.slots.ensureTotalCapacity(s.gpa(), reserved_screens);
+}
+
+pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) void {
+    if (ev != .low_memory or !s.trim_on_low_memory or appOf(ctx).past) return;
+    const engine = &(s.engine orelse return);
+    const freed = engine.trim();
+    if (freed != 0) sdl.SDL_Log("engine: low memory: the text engine released %d KiB", @as(c_int, @intCast(freed / 1024)));
 }
 
 pub fn deinit(s: *State, ctx: *Ctx) void {

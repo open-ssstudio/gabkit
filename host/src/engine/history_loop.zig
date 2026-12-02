@@ -309,7 +309,9 @@ pub fn Ops(comptime Loop: type) type {
             const zone = host.profiler.zone("engine.replay");
             defer zone.end();
             h.replaying = true;
+            self.app.past = true;
             defer h.replaying = false;
+            defer self.app.past = false;
             const muted = mute(self);
             defer unmute(&muted);
             var last_ok = self.core.tick_count;

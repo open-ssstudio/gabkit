@@ -12,6 +12,7 @@
 //!     pub fn frame(world: *World, ctx: *engine.Ctx) !void                 // optional, once per frame
 //!     pub fn draw(world: *const World, f: *engine.Frame) !void            // optional
 //!     pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void   // optional
+//!     pub const Save = engine.save.WorldModule(World, .{});                // optional: `engine.saves` writes it on background and quit
 //!     pub fn quit(world: *World, ctx: *engine.Ctx) void                    // optional, before plugins deinit
 //!     pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }; // optional, see frame.zig
 const std = @import("std");
@@ -23,6 +24,7 @@ const App = app_mod.App;
 const Ctx = app_mod.Ctx;
 const appOf = app_mod.appOf;
 const Hook = app_mod.Hook;
+const saves = @import("saves.zig");
 const Event = app_mod.Event;
 const frame_mod = @import("frame.zig");
 const Frame = frame_mod.Frame;
@@ -185,6 +187,8 @@ pub fn Loop(comptime Game: type) type {
             errdefer self.storage.deinit(gpa);
             self.app.host = hc;
             self.app.render_options = config.render;
+            self.app.org = config.org;
+            self.app.app_name = config.app_name orelse config.title;
             self.app.args = args;
             self.app.seed = options.seed;
             self.app.seed_entropy = options.entropy;
@@ -195,6 +199,8 @@ pub fn Loop(comptime Game: type) type {
                 self.app.live = self.live.active;
             }
             if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
+            // A game that declares `Save` gets the saves plugin writing it (docs/engine.md "Saves").
+            if (comptime @hasDecl(Game, "Save")) if (self.app.get(saves)) |s| s.autoWorld(Game.Save);
             errdefer {
                 var ctx: Ctx = .{ .seed = options.seed, .ext = &self.app.ext };
                 self.teardownPlugins(&ctx);
@@ -387,6 +393,14 @@ pub fn Loop(comptime Game: type) type {
                 const zone = host.profiler.zone("engine.event.game");
                 defer zone.end();
                 try app.check(.event, "game", Game.event(self.core.world, &ctx, ev));
+            }
+            // After the game, so a plugin acts on what the game's handler just did; the last plugin goes first.
+            var i = app.count;
+            while (i > 0) {
+                i -= 1;
+                const entry = &app.entries[i];
+                const hook = entry.hooks.after_event orelse continue;
+                try app.checkAs(.after_event, entry.name, entry.id, hook(&ctx, entry.state, ev));
             }
         }
 
@@ -620,6 +634,8 @@ pub fn Loop(comptime Game: type) type {
                 // In history the game sees no input (Play branches). Lifecycle events reach the plugins only: the game's
                 // `event` could write the past World, which the log would not hold.
                 if (isLifecycle(ev)) {
+                    self.app.past = true;
+                    defer self.app.past = false;
                     try self.deliverTo(ev, false);
                     // The game gets the latest window size and foreground state once the run is live again.
                     History.holdEvent(self, ev);

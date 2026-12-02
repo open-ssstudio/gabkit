@@ -98,6 +98,12 @@ const OwnedLayout = struct {
     in_use: bool = true,
     reserve_class: ?u16 = null,
 
+    fn capacityBytes(owned: *const OwnedLayout) usize {
+        return owned.quads.capacity * @sizeOf(api.Glyph) + owned.rich_quads.capacity * @sizeOf(api.RichGlyph) +
+            owned.lines.capacity * @sizeOf(api.Line) + owned.links.capacity * @sizeOf(api.LinkCell) +
+            owned.pins.capacity * @sizeOf(glyph_atlas.Id);
+    }
+
     fn deinit(owned: *OwnedLayout, a: Allocator) void {
         owned.quads.deinit(a);
         owned.rich_quads.deinit(a);
@@ -235,6 +241,8 @@ pub const Engine = struct {
     free_layout: ?u16 = null,
     reserve_classes: std.ArrayList(ReservedClass) = .empty,
     reserve_misses: usize = 0,
+    /// The layout scratch capacities `reserveText` left (`scratchCapacities` order): what `trim` keeps.
+    scratch_floor: [10]usize = @splat(0),
     raster: raster_pool.Pool,
     /// Set once a layout's first miss has had its chance to batch the layout's missing glyphs.
     ahead_tried: bool = false,
@@ -531,6 +539,47 @@ pub const Engine = struct {
             bitmap = bitmap or resolved.style.mode == .bitmap;
         }
         try engine.atlas.reserve(cap.atlas_entries, if (sdf) cap.sdf_pages else 0, if (bitmap) cap.bitmap_pages else 0);
+        engine.scratch_floor = engine.scratchCapacities();
+    }
+
+    /// Gives memory back under pressure and returns the bytes released: dynamic atlas pages with no pinned glyph
+    /// (`Atlas.trim`), layout scratch grown past what `reserveText` sized, and the storage of released layouts outside
+    /// the reserved classes. Reserved layouts, pinned glyphs, baked glyph atlases and the word cache stay. Call it
+    /// between frames; it does nothing while a prewarm runs. The first glyph that needs an evicted page opens it again.
+    pub fn trim(engine: *Engine) usize {
+        if (engine.warm != null or engine.ahead_active) return 0;
+        var freed = engine.atlas.trim();
+        const floor = engine.scratch_floor;
+        freed += trimList(engine.a, &engine.cps, floor[0]);
+        freed += trimList(engine.a, &engine.breaks, floor[1]);
+        freed += trimList(engine.a, &engine.wrap_breaks, floor[2]);
+        freed += trimList(engine.a, &engine.graphemes, floor[3]);
+        freed += trimList(engine.a, &engine.rich_spans, floor[4]);
+        freed += trimList(engine.a, &engine.rich_indices, floor[5]);
+        freed += trimList(engine.a, &engine.shaped, floor[6]);
+        freed += trimList(engine.a, &engine.parts, floor[7]);
+        freed += trimList(engine.a, &engine.lines, floor[8]);
+        // `reserveText` sizes `cp_bytes` like `lines`.
+        freed += trimList(engine.a, &engine.cp_bytes, floor[8]);
+        freed += trimList(engine.words.a, &engine.words.scratch, floor[9]);
+        for (engine.layouts.items) |*owned| {
+            if (owned.in_use or owned.reserve_class != null) continue;
+            freed += owned.capacityBytes();
+            const keep = .{ owned.free_next, owned.generation };
+            owned.deinit(engine.a);
+            owned.* = .{ .free_next = keep[0], .generation = keep[1], .in_use = false };
+        }
+        return freed;
+    }
+
+    /// Scratch holds nothing between layouts, so it can be cut to `floor` whatever it holds now.
+    fn trimList(a: Allocator, list: anytype, floor: usize) usize {
+        if (list.capacity <= floor) return 0;
+        const before = list.capacity;
+        list.items.len = floor;
+        list.shrinkAndFree(a, floor);
+        list.items.len = 0;
+        return (before - list.capacity) * @sizeOf(std.meta.Child(@TypeOf(list.items)));
     }
 
     fn reserveClass(engine: *Engine, index: u16, cap: LayoutClass) api.Error!void {
@@ -1059,7 +1108,7 @@ pub const Engine = struct {
         return engine.layoutImpl(req, true);
     }
 
-    fn scratchCapacities(engine: *const Engine) [10]usize {
+    pub fn scratchCapacities(engine: *const Engine) [10]usize {
         return .{
             engine.cps.capacity,
             engine.breaks.capacity,

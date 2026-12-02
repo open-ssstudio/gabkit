@@ -316,9 +316,12 @@ _ = try loaded.doc.applyApp(RunSave, ctx, &report, .{}); // false when the slot 
   `put` / `putText` refuse deeper data with `CorruptData`: what saves, loads. NaN keeps its sign, not its payload.
 - Release builds keep the saved view's names (GKIT-D109); a future name-stripping hardening build must leave them.
 
-The engine example (`host/example/engine/game.zig`) saves on quit and loads on start; `--fresh` starts a new World.
-It keeps no save when a script, a recording or `--gk-seed` drives the run, under `zig build dev` (`App.live`: the
-watcher's image, F5 and `gk-ctl fresh` decide the start), and on a quit while a hook failure is held.
+A game on the engine App does not write this by hand: declaring `pub const Save = gabkit.save.WorldModule(World, .{})` in the game
+module makes the `engine.saves` plugin write it on background, terminating and quit, and the game loads it in `start` with
+`try ctx.get(engine.saves).?.load(ctx)` (docs/engine.md "Saves"). The engine example (`host/example/engine/game.zig`) does this;
+`--fresh` starts a new World and saves nothing. The plugin keeps no save when a script, a recording or `--gk-seed` drives the
+run, under `zig build dev` (`App.live`: the watcher's image, F5 and `gk-ctl fresh` decide the start), in replays and history, and
+while a hook failure is held.
 
 ## Paths
 

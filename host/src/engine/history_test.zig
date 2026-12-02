@@ -710,3 +710,52 @@ test "engine headless: replay compares no image it took itself" {
     // Only the loaded images after the cursor are checked.
     try testing.expectEqual(@as(u32, @intCast(loaded - 1)), r.checked);
 }
+
+const PastProbe = struct {
+    pub const name = "past_probe";
+    pub const State = struct { live: u32 = 0, past: u32 = 0 };
+    pub fn after_event(s: *State, ctx: *engine.Ctx, ev: engine.Event) void {
+        if (ev != .background) return;
+        if (engine.appOf(ctx).past) s.past += 1 else s.live += 1;
+    }
+};
+const HistPast = struct {
+    pub const config = Hist.config;
+    pub const World = Hist.World;
+    pub const start = Hist.start;
+    pub const tick = Hist.tick;
+    pub const frame = Hist.frame;
+    pub const event = Hist.event;
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+        try app.add(PastProbe);
+    }
+};
+
+test "engine headless: a logged background is past when the replay delivers it again, and live otherwise" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const P = Loop(HistPast);
+    const loop = try gpa.create(P);
+    defer gpa.destroy(loop);
+    try loop.setup(gpa, null, &.{}, .{ .seed = 9, .hz = 10 });
+    defer loop.teardown();
+    try loop.startHistory(30, 256 << 20, 1 << 20);
+    const probe = loop.app.get(PastProbe).?;
+    for (0..6) |_| {
+        try loop.tickN(1);
+        try loop.frameOnce(.{ 100, 100 }, 0.1, 0.016);
+    }
+    try loop.eventOnce(.background);
+    try testing.expectEqual(@as(u32, 1), probe.live);
+    try loop.tickN(4);
+    _ = try P.History.rewind(loop, 3);
+    // In history a lifecycle event reaches the plugins only, as the past.
+    try loop.event(undefined, .background);
+    try testing.expectEqual(@as(u32, 1), probe.past);
+    try testing.expect(!loop.app.past);
+    _ = try P.History.replayTo(loop, null, true, false);
+    try testing.expectEqual(@as(u32, 2), probe.past);
+    try testing.expectEqual(@as(u32, 1), probe.live);
+    try testing.expect(!loop.app.past);
+}
