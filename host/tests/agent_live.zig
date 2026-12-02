@@ -181,7 +181,7 @@ pub fn main(init: std.process.Init) !void {
     try h.expect(&.{ "tree", "Button" }, 0, &.{"\"path\":\"Button\""});
     try h.expect(&.{ "query", "Counter" }, 0, &.{ "\"text\":\"0\"", "\"visible\":true", "\"rect\":{\"x\":" });
     try h.expect(&.{ "query", "Nope" }, 2, &.{"node \\\"Nope\\\" does not exist"});
-    try h.expect(&.{"commands"}, 0, &.{ "\"commands\":[\"gk.freeze\",\"reset\",\"beep\"]", "\"queries\":[\"power\",\"counter\"]" });
+    try h.expect(&.{"commands"}, 0, &.{ "\"commands\":[\"safe_area\",\"device\",\"gk.freeze\",\"reset\",\"beep\"]", "\"queries\":[\"power\",\"metrics\",\"counter\"]" });
 
     // Driving: three taps through the real input path, then the game's own view of it.
     for (0..3) |_| try h.expect(&.{ "tap", "Button" }, 0, &.{"\"ok\":true"});
@@ -297,6 +297,14 @@ pub fn main(init: std.process.Init) !void {
         try first.expectLine("\"id\":5,\"ok\":true");
         try first.expectLine("\"id\":6,\"ok\":true");
     }
+
+    // Fake safe area: the platform's metrics first, then a phone preset and a bad name (last, as it resizes the window).
+    try h.expect(&.{ "get", "metrics" }, 0, &.{"\"safe_source\":\"platform\""});
+    try h.expect(&.{ "call", "device", "nokia" }, 2, &.{"UnknownDevice"});
+    try h.expect(&.{ "call", "device", "iphone_x" }, 0, &.{"\"ok\":true"});
+    try h.expect(&.{ "get", "metrics" }, 0, &.{ "\"window\":[375,812]", "\"safe_source\":\"device\"", "\"device\":\"iphone_x\"", "\"gesture\":[0,0,0,34]" });
+    try h.expect(&.{ "call", "safe_area", "0,10,0,5" }, 0, &.{"\"ok\":true"});
+    try h.expect(&.{ "get", "metrics" }, 0, &.{ "\"safe_source\":\"safe_area\"", "\"device\":\"iphone_x\"" });
 
     // quit: the process ends with 0 and takes its discovery file along.
     try h.expect(&.{"quit"}, 0, &.{"\"ok\":true"});
