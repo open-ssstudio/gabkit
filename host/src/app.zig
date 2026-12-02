@@ -48,6 +48,9 @@ pub const Config = struct {
     render: host.gpu.Options = .{},
     /// Override the game allocator. Debug defaults to a checked allocator and other builds use libc.
     gpa: ?std.mem.Allocator = null,
+    /// The engine's rewind history (D1, docs/dev-loop.md "Rewind"): desktop dev builds only, ignored elsewhere. Null turns it
+    /// off. On by default under the `zig build dev` watcher or with `--gk-listen`; `--gk-history SECONDS` overrides the depth.
+    history: ?HistoryConfig = .{},
     input_policy: input.Config = .{
         .max_tap_distance = 12,
         .max_tap_time = 0.35,
@@ -56,6 +59,18 @@ pub const Config = struct {
         .move_threshold = 64,
     },
 };
+
+/// `Config.history`. The defaults are the host package's build options `-Dhistory-seconds` (30) and `-Dhistory-mb` (256),
+/// which `host.addGame` takes as `HostOptions.history_seconds` and `history_mb`.
+pub const HistoryConfig = struct {
+    /// How far back a rewind reaches: one World image a second, at most this many.
+    seconds: u16 = host_options.history_seconds,
+    /// The most bytes the ring of World images may take; a big World gets fewer images (at least 2).
+    max_bytes: usize = host_options.history_bytes,
+    /// The input log ring, allocated once; when it is full the oldest image goes, never an allocation.
+    log_bytes: usize = 16 << 20,
+};
+const host_options = @import("host_options");
 
 pub const PreInitContext = struct {
     config: *const Config,
@@ -310,6 +325,8 @@ pub const Context = struct {
     agent_seed: ?u64 = null,
     /// `--gk-restore`: the World image's bytes, valid during the game's `init` only (the engine's live restart).
     restore_image: ?[]const u8 = null,
+    /// `--gk-history SECONDS` (0: off), for the engine's rewind history.
+    history_flag: ?u16 = null,
     /// The process exit code after a clean stop (`stop`); the engine's live restart tells the watcher what it did.
     exit_code: u8 = 0,
     /// Per-frame agent work is on: a script, a recording or a fixed step. Time is then simulated frame time, and with a
@@ -656,6 +673,7 @@ pub fn Callbacks(comptime Game: type) type {
                     .tune_file = parsed.flags.tune_file,
                     .agent_seed = control.seed,
                     .restore_image = restore_image,
+                    .history_flag = parsed.flags.history,
                     .agent_active = control.on,
                     .hover_and_wheel = config.hover_and_wheel,
                     .secondary_button = config.secondary_button,

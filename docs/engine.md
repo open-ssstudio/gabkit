@@ -260,10 +260,27 @@ restore that fails changes nothing (restores are all or nothing), so the game go
 made at the launch seed, and the log says why. The fields the restore reset are logged, put in the dev console and shown
 on the overlay for 10 s. F5 or `gk-ctl
 fresh` (`engine.fresh`) asks the watcher for a fresh World. While a tick failure is held under live control, the restart
-image is the World before that tick (GKIT-D69), not the partial one `writeSnapshotAlloc` refuses to write: under the
-watcher with live control the Loop copies the World before every tick (`memory.copy`, no allocation once warm) and
-encodes the image from that copy at the tick count before the failed tick, leaving the live World as the failure left
-it (docs/dev-loop.md).
+image is the World before that tick (GKIT-D69), not the partial one `writeSnapshotAlloc` refuses to write: the rewind
+history rebuilds it (live: its newest image, replayed through the log to the failed tick; in history, when the tick
+failed in a replay: the World at the cursor, and the restart keeps carrying the log with the failed tick), and the
+restart encodes that, at the tick count before the failed tick (docs/dev-loop.md). With history off the image is the World as the failure left it.
+
+## Rewind
+
+A dev build on desktop keeps a rewind history of the World (docs/dev-loop.md "Rewind"): one image a second and a log
+of ticks, frames, events and World edits, so `gk-ctl rewind T` puts back any tick of the last 30 s and `gk-ctl
+replay-to head` runs the logged inputs forward, also on changed code after a live restart. It is on under the `zig
+build dev` watcher or with `--gk-listen` (not for scripts), `--gk-history SECONDS` sets it per run, and
+`Config.history` per game (`null`: off). Release and device builds compile it out.
+
+What it asks of a game: everything that decides the next tick lives in the World and comes from `ctx` (the `Rng` from
+`ctx.rng`, the time from `ctx`), never from a global, the wall clock or a platform random; then a replay is exact, and
+`gk-ctl history verify` checks it. The `frame` hooks are replayed with the logged `alpha` and `frame_dt`, so a `frame`
+that writes the World is fine. There is no hook after a rewind: state a plugin or the game derived from the World (an
+index, UI motions, particles) is not rewound and may be stale until it is rebuilt; the audio plugin stops its voices
+on a rewind and mutes replay (stopping what the replay started). In history the game's `event` sees no event, lifecycle
+ones included (plugins still get those; the latest resize and foreground state reach the game once the run is live), a
+dev-tools command that writes the World is undone and a World tunable waits for the branch.
 
 ## Not yet
 

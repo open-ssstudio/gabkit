@@ -111,3 +111,38 @@ test "typed writes use declared and type bounds without the inferred panel range
     try std.testing.expect(registry.apply());
     try std.testing.expectEqual(@as(u32, 0), settings.zero);
 }
+
+test "applyIn says whether a changed row points into a range (the rewind history's World)" {
+    const Inside = struct { speed: f32 = 1 };
+    const Outside = struct { volume: f32 = 1 };
+    const World = struct { pad: u64 = 0, tuned: Inside = .{} };
+    var world: World = .{};
+    var other: Outside = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try tune.register(&registry, "game", &world.tuned);
+    try tune.register(&registry, "audio", &other);
+    const range = std.mem.asBytes(&world);
+
+    try registry.set("audio.volume", .{ .float = 0.5 });
+    try expect(registry.pendingOutside(range));
+    const a = registry.applyIn(range, false);
+    try expect(a.touched and !a.inside);
+
+    // Held (in history): the World row stays pending, the other applies.
+    try registry.set("game.speed", .{ .float = 2 });
+    try registry.set("audio.volume", .{ .float = 0.25 });
+    const held = registry.applyIn(range, true);
+    try expect(held.held and held.touched and !held.inside);
+    try eq(@as(f32, 1), world.tuned.speed);
+    try eq(@as(f32, 0.25), other.volume);
+    try expect(!registry.pendingOutside(range));
+    const b = registry.applyIn(range, false);
+    try expect(b.touched and b.inside and !b.held);
+    try eq(@as(f32, 2), world.tuned.speed);
+
+    // The same value again changes nothing.
+    try registry.set("game.speed", .{ .float = 2 });
+    const c = registry.applyIn(range, false);
+    try expect(!c.touched and !c.inside);
+}

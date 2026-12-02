@@ -113,6 +113,8 @@ pub const App = struct {
     /// The run is under the `zig build dev` watcher (live restarts, `gk-ctl fresh`, F5), known before any `start`. A game
     /// that keeps saves skips them then: the watcher's image and a fresh World are what the run must start from.
     live: bool = false,
+    /// Writes the rewind history's `get engine` object (D1); set by the Loop when history is on.
+    history_query: ?HistoryQuery = null,
     note: [note_capacity]u8 = undefined,
     note_len: usize = 0,
 
@@ -292,6 +294,11 @@ pub const App = struct {
         app.note_len = 0;
         if (app.host) |hc| hc.agent.unhold();
     }
+};
+
+pub const HistoryQuery = struct {
+    userdata: *anyopaque,
+    write: *const fn (userdata: *anyopaque, w: *std.Io.Writer) anyerror!void,
 };
 
 const note_capacity = 192;

@@ -83,6 +83,9 @@ pub const Dev = if (enabled) struct {
     agent_bindings: [console.State.max_commands]agent_bridge.Binding = undefined,
     agent: ?*host.agent.Agent = null,
     touch_callback: ?console.Touch = null,
+    /// The engine's rewind history (D1), set by the engine Loop when history is on: the toolbar's Back and Live, the
+    /// status line, and the cut a game command or a settings change makes (it wrote the World outside the log).
+    history: ?History = null,
     panel_was_open: bool = false,
     time: Time = .init(0),
     /// The saved window layout: `devtools-windows.json` beside the overrides file, read on first use and handed to the
@@ -245,11 +248,24 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn apply(dev: *Dev) void {
-        if (dev.registry.apply()) {
-            dev.audio_dirty = true;
-            dev.builtin_settings.refreshRender();
-            dev.touch();
-        }
+        const h = dev.history orelse {
+            if (dev.registry.apply()) dev.settingsChanged();
+            return;
+        };
+        // A tunable of the World is a change the rewind history must know about. One in the World struct is known by
+        // its address; in history it stays pending until Play branches (the World is the past). One elsewhere may still
+        // be game state (a tunable a game registered inside a World container's storage): the World's hash decides.
+        const probe = dev.registry.pendingOutside(h.world);
+        if (probe) h.before(h.userdata);
+        const applied = dev.registry.applyIn(h.world, h.in_history(h.userdata));
+        if (applied.inside) h.written(h.userdata, false) else if (probe) h.written(h.userdata, true);
+        if (applied.touched) dev.settingsChanged();
+    }
+
+    fn settingsChanged(dev: *Dev) void {
+        dev.audio_dirty = true;
+        dev.builtin_settings.refreshRender();
+        if (dev.touch_callback) |notify| notify.run(notify.context);
     }
 
     fn discoverAudio(dev: *Dev, ctx: *host.app.Context) void {
@@ -296,8 +312,60 @@ pub const Dev = if (enabled) struct {
         dev.touch_callback = .{ .context = @ptrCast(@constCast(context)), .run = Wrap.run };
     }
 
+    /// After a game command: the rewind history checks whether it wrote the World, then the game's touch callback.
     pub fn touch(dev: *Dev) void {
+        if (dev.history) |h| h.written(h.userdata, true);
         if (dev.touch_callback) |notify| notify.run(notify.context);
+    }
+
+    /// Before a game command (see `History.before`).
+    pub fn beforeCommand(dev: *Dev) void {
+        if (dev.history) |h| h.before(h.userdata);
+    }
+
+    /// A game command returned an error: it may still have written the World before it failed.
+    pub fn failedCommand(dev: *Dev) void {
+        if (dev.history) |h| h.written(h.userdata, true);
+    }
+
+    pub const History = struct {
+        userdata: *anyopaque,
+        /// Back one tick, or one image.
+        back: *const fn (*anyopaque, image: bool) void,
+        /// Replay to the head, paused.
+        live: *const fn (*anyopaque) void,
+        /// `hist 30 s | 3410 / 3600 | IN HISTORY`.
+        status: *const fn (*anyopaque, buf: []u8) []const u8,
+        /// Before a game command: the history notes the World's hash.
+        before: *const fn (*anyopaque) void,
+        /// After a game command (`compare`: it is a change only when the hash moved) or a change to a tunable inside
+        /// `world`: live it is a cut; in history it is undone (the future is kept).
+        written: *const fn (*anyopaque, compare: bool) void,
+        /// The World's bytes: a tunable pointing in here is game state.
+        world: []const u8,
+        /// The run is in history: World tunables wait until Play branches.
+        in_history: *const fn (*anyopaque) bool,
+    };
+
+    /// What the console runs after a game command: the history's cut, then the game's touch callback.
+    fn commandTouch(dev: *Dev) ?console.Touch {
+        if (dev.history == null) return dev.touch_callback;
+        return .{ .context = dev, .run = touchedByCommand, .before = beforeByCommand, .failed = failedByCommand };
+    }
+
+    fn failedByCommand(context: ?*anyopaque) void {
+        const dev: *Dev = @ptrCast(@alignCast(context.?));
+        dev.failedCommand();
+    }
+
+    fn beforeByCommand(context: ?*anyopaque) void {
+        const dev: *Dev = @ptrCast(@alignCast(context.?));
+        dev.beforeCommand();
+    }
+
+    fn touchedByCommand(context: ?*anyopaque) void {
+        const dev: *Dev = @ptrCast(@alignCast(context.?));
+        dev.touch();
     }
 
     pub fn submit(dev: *Dev, line: []const u8) !void {
@@ -454,7 +522,7 @@ pub const Dev = if (enabled) struct {
             dev.watch = .initIn(io, dir(), dev.path);
             dev.reload();
         }
-        dev.commands.drainWithSave(&dev.registry, dev.touch_callback, .{ .ctx = dev, .run = consoleSave });
+        dev.commands.drainWithSave(&dev.registry, dev.commandTouch(), .{ .ctx = dev, .run = consoleSave });
         dev.apply();
         dev.publishAudio(ctx);
         dev.override_storage.?.cache.reportUnknown(&dev.registry, dev.declared_groups, .{});

@@ -29,6 +29,9 @@ const usage =
     \\  query PATH | tree [PATH] [--depth N] | get NAME | set PATH VALUE | call NAME [ARGS...] | call NAME --json '{...}' | log WORDS... | logs [N]
     \\  step N | speed X | record start PATH | record stop | run FLOW.zon
     \\  fresh               under `zig build dev`: the game starts again with a fresh World (live restart)
+    \\  history [--hashes] | history verify [FROM TO] | history diff T | history save NAME    the rewind history (dev builds)
+    \\  rewind T            T is a tick or -N ticks back; paused in history (resume branches, dropping the future)
+    \\  replay-to T|head [--check] [--stop-on-diverge]   runs the logged inputs forward, on new code after a restart
     \\  shot [FILE]         saves the PNG to FILE (here); --remote PATH has the game write it instead
     \\  raw '{JSON}'        wait-ready [--timeout SECONDS]
     \\  push PACK [--name FILE]   uploads a baked asset pack in chunks; the game (built with -Dasset-hot-reload) reloads what changed
@@ -209,6 +212,51 @@ fn conditionJson(w: *Io.Writer, s: []const u8) !void {
     return jsonString(w, s);
 }
 
+/// `history ...`, `rewind T` and `replay-to T|head` as the engine's history actions (docs/dev-loop.md "Rewind").
+fn historyCall(arena: std.mem.Allocator, name: []const u8, argv: []const []const u8) !?struct { action: []const u8, json: []const u8 } {
+    const eql = std.mem.eql;
+    if (eql(u8, name, "rewind")) {
+        if (argv.len != 1) return error.Usage;
+        const t = std.fmt.parseInt(i64, argv[0], 10) catch return error.Usage;
+        return .{ .action = "engine.rewind", .json = try std.fmt.allocPrint(arena, "{{\"tick\":{d}}}", .{t}) };
+    }
+    if (eql(u8, name, "replay-to")) {
+        var target: ?[]const u8 = null;
+        var check: ?bool = null;
+        var stop = false;
+        for (argv) |arg| {
+            if (eql(u8, arg, "--check")) check = true else if (eql(u8, arg, "--no-check")) check = false else if (eql(u8, arg, "--stop-on-diverge")) stop = true else if (target == null) target = arg else return error.Usage;
+        }
+        const t = target orelse return error.Usage;
+        const tick = if (eql(u8, t, "head")) "\"head\"" else try std.fmt.allocPrint(arena, "{d}", .{try count(u64, t)});
+        const check_text = if (check) |c| (if (c) ",\"check\":true" else ",\"check\":false") else "";
+        return .{ .action = "engine.replay", .json = try std.fmt.allocPrint(arena, "{{\"tick\":{s}{s}{s}}}", .{ tick, check_text, if (stop) ",\"stop_on_diverge\":true" else "" }) };
+    }
+    if (!eql(u8, name, "history")) return null;
+    if (argv.len == 0) return .{ .action = "engine.history", .json = "{}" };
+    if (argv.len == 1 and eql(u8, argv[0], "--hashes")) return .{ .action = "engine.history", .json = "{\"hashes\":true}" };
+    const sub = argv[0];
+    const rest = argv[1..];
+    if (eql(u8, sub, "verify")) {
+        if (rest.len == 0) return .{ .action = "engine.history.verify", .json = "{}" };
+        if (rest.len != 2) return error.Usage;
+        return .{ .action = "engine.history.verify", .json = try std.fmt.allocPrint(arena, "{{\"from\":{d},\"to\":{d}}}", .{ try count(u64, rest[0]), try count(u64, rest[1]) }) };
+    }
+    if (eql(u8, sub, "diff")) {
+        if (rest.len != 1) return error.Usage;
+        return .{ .action = "engine.history.diff", .json = try std.fmt.allocPrint(arena, "{{\"tick\":{d}}}", .{try count(u64, rest[0])}) };
+    }
+    if (eql(u8, sub, "save")) {
+        if (rest.len != 1) return error.Usage;
+        var out: Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"name\":");
+        try jsonString(&out.writer, rest[0]);
+        try out.writer.writeByte('}');
+        return .{ .action = "engine.history.save", .json = out.written() };
+    }
+    return error.Usage;
+}
+
 /// `world SUB ...` as the `world.SUB` action's call: the rest of the request after `"cmd":"call"`.
 fn worldCall(arena: std.mem.Allocator, a: *Args, w: *Io.Writer) !void {
     const eql = std.mem.eql;
@@ -360,6 +408,10 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
     if (std.mem.eql(u8, name, "fresh")) {
         if (argv.len != 0) return error.Usage;
         var args: [1][]const u8 = .{"engine.fresh"};
+        return buildRequest(arena, io, "call", &args, w, save_to, wait);
+    }
+    if (try historyCall(arena, name, argv)) |call| {
+        var args: [3][]const u8 = .{ call.action, "--json", call.json };
         return buildRequest(arena, io, "call", &args, w, save_to, wait);
     }
     var a = try Args.init(arena, argv);
@@ -1101,6 +1153,45 @@ test "fresh is the engine's fresh command" {
     try buildRequest(arena.allocator(), std.testing.io, "fresh", &.{}, &request, &destination, &wait);
     try std.testing.expectEqualStrings("{\"cmd\":\"call\",\"name\":\"engine.fresh\"}", request.buffered());
     try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "fresh", &.{"x"}, &request, &destination, &wait));
+}
+
+test "history, rewind and replay-to are the engine's history actions" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { name: []const u8, argv: []const []const u8, want: []const u8 }{
+        .{ .name = "history", .argv = &.{}, .want = "{\"cmd\":\"call\",\"name\":\"engine.history\",\"args\":\"{}\"}" },
+        .{ .name = "history", .argv = &.{"--hashes"}, .want = "{\"cmd\":\"call\",\"name\":\"engine.history\",\"args\":\"{\\\"hashes\\\":true}\"}" },
+        .{ .name = "history", .argv = &.{ "verify", "10", "90" }, .want = "{\"cmd\":\"call\",\"name\":\"engine.history.verify\",\"args\":\"{\\\"from\\\":10,\\\"to\\\":90}\"}" },
+        .{ .name = "history", .argv = &.{ "diff", "120" }, .want = "{\"cmd\":\"call\",\"name\":\"engine.history.diff\",\"args\":\"{\\\"tick\\\":120}\"}" },
+        .{ .name = "history", .argv = &.{ "save", "boss" }, .want = "{\"cmd\":\"call\",\"name\":\"engine.history.save\",\"args\":\"{\\\"name\\\":\\\"boss\\\"}\"}" },
+        .{ .name = "rewind", .argv = &.{"-60"}, .want = "{\"cmd\":\"call\",\"name\":\"engine.rewind\",\"args\":\"{\\\"tick\\\":-60}\"}" },
+        .{ .name = "replay-to", .argv = &.{"head"}, .want = "{\"cmd\":\"call\",\"name\":\"engine.replay\",\"args\":\"{\\\"tick\\\":\\\"head\\\"}\"}" },
+        .{ .name = "replay-to", .argv = &.{ "300", "--check", "--stop-on-diverge" }, .want = "{\"cmd\":\"call\",\"name\":\"engine.replay\",\"args\":\"{\\\"tick\\\":300,\\\"check\\\":true,\\\"stop_on_diverge\\\":true}\"}" },
+    };
+    for (cases) |c| {
+        var buffer: [512]u8 = undefined;
+        var request: Io.Writer = .fixed(&buffer);
+        var destination: ?[]const u8 = null;
+        var wait: Wait = .{};
+        try buildRequest(arena.allocator(), std.testing.io, c.name, c.argv, &request, &destination, &wait);
+        try std.testing.expectEqualStrings(c.want, request.buffered());
+    }
+    const bad = [_]struct { name: []const u8, argv: []const []const u8 }{
+        .{ .name = "rewind", .argv = &.{} },
+        .{ .name = "rewind", .argv = &.{"soon"} },
+        .{ .name = "replay-to", .argv = &.{} },
+        .{ .name = "replay-to", .argv = &.{ "1", "2" } },
+        .{ .name = "history", .argv = &.{"diff"} },
+        .{ .name = "history", .argv = &.{ "verify", "1" } },
+        .{ .name = "history", .argv = &.{"undo"} },
+    };
+    for (bad) |c| {
+        var buffer: [512]u8 = undefined;
+        var request: Io.Writer = .fixed(&buffer);
+        var destination: ?[]const u8 = null;
+        var wait: Wait = .{};
+        try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, c.name, c.argv, &request, &destination, &wait));
+    }
 }
 
 test "world commands become world.* calls and World conditions" {

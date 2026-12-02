@@ -136,6 +136,11 @@ pub const agent = struct {
             const Json = host.agent.protocol.Json;
             try w.print(",\"failure\":{{\"hook\":\"{s}\",\"plugin\":{f},\"error\":\"{s}\"}}", .{ @tagName(failure.hook), Json{ .s = failure.who }, @errorName(failure.err) });
         }
+        // The rewind history (D1): {on, from, head, cursor, in_history}.
+        if (app.history_query) |q| {
+            try w.writeAll(",\"history\":");
+            try q.write(q.userdata, w);
+        } else if (comptime @import("history.zig").enabled) try w.writeAll(",\"history\":{\"on\":false}");
         try w.writeAll("}");
     }
 };

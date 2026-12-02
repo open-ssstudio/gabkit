@@ -244,6 +244,8 @@ const Command = union(enum) {
     play: Voice,
     stop: VoiceHandle,
     stop_all,
+    /// Every voice whose handle is this one or later (a handle is a play counter).
+    stop_from: VoiceHandle,
     set_voice: struct { handle: VoiceHandle, params: VoiceParams },
     stream_start: struct { ref: StreamRef, frames: u32 },
     stream_stop: struct { ref: StreamRef, frames: u32 },
@@ -653,6 +655,15 @@ const Core = struct {
             .stop_all => {
                 for (self.voices.items) |voice| self.fade(voice);
                 self.voices.clearRetainingCapacity();
+            },
+            .stop_from => |first| {
+                var i: usize = 0;
+                while (i < self.voices.items.len) {
+                    if (@backingInt(self.voices.items[i].handle) >= @backingInt(first))
+                        self.fade(self.voices.orderedRemove(i))
+                    else
+                        i += 1;
+                }
             },
             .set_voice => |update| {
                 for (self.voices.items) |*voice| {
@@ -1625,6 +1636,12 @@ pub const Mixer = struct {
         return self.commands.push(.stop_all);
     }
 
+    /// Stops every voice started at or after `first` (a handle `play` returned): what began since a point in time, the
+    /// voices from before it playing on. Returns whether the command was queued.
+    pub fn stopFrom(self: *Mixer, first: VoiceHandle) bool {
+        return self.commands.push(.{ .stop_from = first });
+    }
+
     pub fn setVoice(self: *Mixer, handle: VoiceHandle, params: VoiceParams) error{InvalidVoice}!bool {
         return self.commands.push(.{ .set_voice = .{ .handle = handle, .params = try params.validate() } });
     }
@@ -2057,6 +2074,19 @@ test "stolen and stopped voices fade over 3 ms and stale handles leave replaceme
     try std.testing.expect(output[1][0] < output[0][0]);
     try std.testing.expectEqual(Frame{ 0, 0 }, output[fade_frames - 1]);
     try std.testing.expectEqual(Frame{ 0, 0 }, output[fade_frames]);
+}
+
+test "stop_from stops the voices started at or after a handle and leaves the older ones" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 4, .clips = 1 });
+    defer core.deinit(allocator);
+    const input: [64]Frame = @splat(.{ 0.25, -0.25 });
+    const clip = try testClip(&core, allocator, &input, .{ .max_voices = 4 });
+    for (0..4) |h| testPlay(&core, h, clip, .{ .loop = true });
+    _ = core.apply(.{ .stop_from = @fromBackingInt(2) }, 1);
+    try std.testing.expectEqual(@as(usize, 2), core.voices.items.len);
+    try std.testing.expectEqual(@as(u64, 0), @backingInt(core.voices.items[0].handle));
+    try std.testing.expectEqual(@as(u64, 1), @backingInt(core.voices.items[1].handle));
 }
 
 test "pan: hard left and hard right put sqrt(2) times the centre level on the near side and silence on the far side" {

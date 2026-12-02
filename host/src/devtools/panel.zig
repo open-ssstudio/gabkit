@@ -82,6 +82,9 @@ const Cmd = enum(u32) {
     pause,
     step,
     speed,
+    back,
+    back_image,
+    live,
     capture,
     clear_log,
     hotkeys,
@@ -154,6 +157,9 @@ const Ids = struct {
     step: Id,
     speed: Id,
     speed_label: Id,
+    back: Id,
+    live: Id,
+    hist: Id,
     quality: Id,
     capture: Id,
     save_all: Id,
@@ -317,6 +323,7 @@ pub const Panel = struct {
         try p.bindIds();
         try p.screen.node(p.ids.message).reserveText(max_text, null);
         try p.screen.node(p.ids.build_label).reserveText(96, null);
+        try p.screen.node(p.ids.hist).reserveText(64, null);
         inline for (.{ "speed_label", "fps", "frame", "work", "wait", "gpu", "alloc" }) |name|
             try p.screen.node(@field(p.ids, name)).reserveText(48, null);
 
@@ -430,6 +437,9 @@ pub const Panel = struct {
             .step = p.find("Toolbar/Step"),
             .speed = p.find("Toolbar/Speed"),
             .speed_label = p.find("Toolbar/Speed/Label"),
+            .back = p.find("Toolbar/Back"),
+            .live = p.find("Toolbar/Live"),
+            .hist = p.find("Status/Hist"),
             .quality = p.find("Toolbar/Quality"),
             .capture = p.find("Toolbar/Capture"),
             .save_all = p.find("Toolbar/SaveAll"),
@@ -492,6 +502,8 @@ pub const Panel = struct {
             .{ p.ids.play, "Pause or resume the game" },
             .{ p.ids.step, "Step one frame" },
             .{ p.ids.speed, "Game speed" },
+            .{ p.ids.back, "Rewind one tick (Shift: one image)" },
+            .{ p.ids.live, "Replay to the head of the history, paused" },
             .{ p.ids.capture, "Capture 120 frames to the profile folder" },
             .{ p.ids.save_all, "Save overrides (Ctrl+S)" },
             .{ p.ids.console_button, "Console window (`)" },
@@ -837,6 +849,8 @@ pub const Panel = struct {
                 time.setPaused(true);
                 if (time.step_left == 0) time.step_left = 1;
             },
+            .back, .back_image => if (dev.history) |h| h.back(h.userdata, cmd == .back_image),
+            .live => if (dev.history) |h| h.live(h.userdata),
             .speed => {
                 for (speeds, 0..) |speed, i| {
                     if (speed > time.speed or i == speeds.len - 1) {
@@ -933,6 +947,8 @@ pub const Panel = struct {
         if (node == ids.play) return p.command(dev, ctx, .pause);
         if (node == ids.step) return p.command(dev, ctx, .step);
         if (node == ids.speed) return p.command(dev, ctx, .speed);
+        if (node == ids.back) return p.command(dev, ctx, if (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT != 0) .back_image else .back);
+        if (node == ids.live) return p.command(dev, ctx, .live);
         if (node == ids.capture) return p.command(dev, ctx, .capture);
         if (node == ids.save or node == ids.save_all) return p.command(dev, ctx, .save);
         if (node == ids.reset_all) return p.command(dev, ctx, .reset_all);
@@ -1428,6 +1444,11 @@ pub const Panel = struct {
         p.status_ns = 0;
         p.status_samples = 0;
         var text: [48]u8 = undefined;
+        {
+            var hist_buf: [64]u8 = undefined;
+            const hist = if (dev.history) |h| h.status(h.userdata, &hist_buf) else "";
+            try s.node(ids.hist).set(.text, .{ .literal = hist });
+        }
         try s.node(ids.fps).set(.text, .{ .literal = std.fmt.bufPrint(&text, "{d:.0} fps", .{if (average > 0) 1 / average else 0}) catch "" });
         try s.node(ids.frame).set(.text, .{ .literal = std.fmt.bufPrint(&text, "{d:.2} ms", .{average * 1000}) catch "" });
         if (host.profiler.enabled) {

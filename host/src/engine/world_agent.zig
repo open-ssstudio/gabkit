@@ -245,7 +245,7 @@ fn code(err: world_path.Error) []const u8 {
 }
 
 /// Replaces whatever the action wrote so far with a failure reply.
-fn refuse(w: *Writer, code_name: []const u8, text: []const u8, hint: []const u8) anyerror!void {
+pub fn refuse(w: *Writer, code_name: []const u8, text: []const u8, hint: []const u8) anyerror!void {
     w.end = 0;
     try Agent.writeFailure(w, code_name, text, hint);
 }
@@ -256,7 +256,7 @@ fn refusePath(w: *Writer, err: world_path.Error, d: *const world_path.Diag) anye
 }
 
 /// The request's JSON, parsed into `T` from `scratch`. Null (after writing the failure) when it is not valid.
-fn parseArgs(comptime T: type, scratch: []u8, args: []const u8, w: *Writer) anyerror!?T {
+pub fn parseArgs(comptime T: type, scratch: []u8, args: []const u8, w: *Writer) anyerror!?T {
     var fba: std.heap.FixedBufferAllocator = .init(scratch);
     const text = if (std.mem.trim(u8, args, " \t\r\n").len == 0) "{}" else args;
     const parsed = std.json.parseFromSliceLeaky(T, fba.allocator(), text, .{ .ignore_unknown_fields = true }) catch |failure| {
@@ -291,7 +291,7 @@ pub fn snapshotOpAllowed(dev_control: bool, op: []const u8) bool {
 const held_text = "the game is held on a failed hook, and a write would change the World that failed tick left half done";
 const held_hint = "gk-ctl resume first (it re-runs the failed tick); then write.";
 
-fn validName(name: []const u8) bool {
+pub fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > 96) return false;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
     return !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..");
@@ -300,6 +300,14 @@ fn validName(name: []const u8) bool {
 /// The action functions, public for the tests (`Actions(Loop).set(loop, json_args, writer)`).
 pub fn Actions(comptime Loop: type) type {
     return struct {
+        const logged = @hasDecl(Loop, "History") and Loop.History != void;
+        const EditOp = @import("history.zig").EditOp;
+
+        /// The edit went in: it joins the history's log (in history it branches first, D1). A refused edit does neither.
+        fn logEdit(loop: *Loop, op: EditOp, p: []const u8, value: []const u8) void {
+            if (comptime logged) Loop.History.onEdit(loop, op, p, value);
+        }
+
         pub fn loopOf(userdata: ?*anyopaque) *Loop {
             return @ptrCast(@alignCast(userdata));
         }
@@ -327,7 +335,9 @@ pub fn Actions(comptime Loop: type) type {
                 d.print("{s}: {s}", .{ held_text, held_hint });
                 return error.BadValue;
             }
-            return world_path.set(loopOf(userdata).core.world, p, value, d);
+            const loop = loopOf(userdata);
+            try world_path.set(loop.core.world, p, value, d);
+            logEdit(loop, .set, p, value);
         }
 
         pub fn srcSpawn(userdata: ?*anyopaque, table: []const u8, json: []const u8, w: *Writer, d: *world_path.Diag) world_path.Error!void {
@@ -337,7 +347,9 @@ pub fn Actions(comptime Loop: type) type {
             }
             var scratch: [arg_bytes]u8 = undefined;
             var fba: std.heap.FixedBufferAllocator = .init(&scratch);
-            return world_path.spawn(loopOf(userdata).core.world, table, json, fba.allocator(), w, d);
+            const loop = loopOf(userdata);
+            try world_path.spawn(loop.core.world, table, json, fba.allocator(), w, d);
+            logEdit(loop, .spawn, table, json);
         }
 
         pub fn srcDespawn(userdata: ?*anyopaque, p: []const u8, d: *world_path.Diag) world_path.Error!void {
@@ -345,7 +357,9 @@ pub fn Actions(comptime Loop: type) type {
                 d.print("{s}: {s}", .{ held_text, held_hint });
                 return error.BadValue;
             }
-            return world_path.despawn(loopOf(userdata).core.world, p, d);
+            const loop = loopOf(userdata);
+            try world_path.despawn(loop.core.world, p, d);
+            logEdit(loop, .despawn, p, "");
         }
 
         const PathArgs = struct { path: []const u8 = "" };
@@ -371,8 +385,10 @@ pub fn Actions(comptime Loop: type) type {
             var text_buf: [1024]u8 = undefined;
             const text = valueText(value, &text_buf) orelse return refuse(w, "invalid_arg", "the value must be a number, a bool, null or a string of at most 1000 bytes", "Set one field at a time; use world.spawn for a whole row.");
             var d: world_path.Diag = .{};
-            const world = loopOf(userdata).core.world;
+            const loop = loopOf(userdata);
+            const world = loop.core.world;
             world_path.set(world, req.path, text, &d) catch |err| return refusePath(w, err, &d);
+            logEdit(loop, .set, req.path, text);
             try w.writeAll("{\"ok\":true,\"path\":");
             try std.json.Stringify.encodeJsonString(req.path, .{}, w);
             try w.writeAll(",\"value\":");
@@ -398,8 +414,14 @@ pub fn Actions(comptime Loop: type) type {
             if (held(userdata)) return refuse(w, "wrong_state", held_text, held_hint);
             const req = (try parseArgs(SpawnArgs, &scratch, args, w)) orelse return;
             var d: world_path.Diag = .{};
+            const loop = loopOf(userdata);
+            // The row as JSON text, for the history's log.
+            var row_buf: [arg_bytes]u8 = undefined;
+            var row_w: Writer = .fixed(&row_buf);
+            const row_text: ?[]const u8 = if (req.row) |row| (if (std.json.Stringify.value(row, .{}, &row_w)) row_w.buffered() else |_| null) else "";
             try w.writeAll("{\"ok\":true,\"result\":");
-            world_path.spawnValue(loopOf(userdata).core.world, req.table, req.row, w, &d) catch |err| return refusePath(w, err, &d);
+            world_path.spawnValue(loop.core.world, req.table, req.row, w, &d) catch |err| return refusePath(w, err, &d);
+            if (row_text) |text| logEdit(loop, .spawn, req.table, text) else if (comptime logged) Loop.History.cut(loop);
             try w.writeByte('}');
         }
 
@@ -408,7 +430,9 @@ pub fn Actions(comptime Loop: type) type {
             if (held(userdata)) return refuse(w, "wrong_state", held_text, held_hint);
             const req = (try parseArgs(PathArgs, &scratch, args, w)) orelse return;
             var d: world_path.Diag = .{};
-            world_path.despawn(loopOf(userdata).core.world, req.path, &d) catch |err| return refusePath(w, err, &d);
+            const loop = loopOf(userdata);
+            world_path.despawn(loop.core.world, req.path, &d) catch |err| return refusePath(w, err, &d);
+            logEdit(loop, .despawn, req.path, "");
             try w.writeAll("{\"ok\":true}");
         }
 

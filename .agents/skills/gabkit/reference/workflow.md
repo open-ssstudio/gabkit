@@ -60,6 +60,18 @@ zig build dev                         # background; or: zig build dev -- -- --gk
   World-derived plugin state, and ids into restored containers, in a plugin's `ready` hook (the game module has none),
   which sees the restored World. `gk-ctl fresh` (or F5 in the game) starts a fresh World. After a crash the next start repeats the same image; a
   held tick failure restarts from the World before that tick. gk-ctl re-attaches by itself (new discovery file).
+- **Rewind** (engine games, `dev-loop.md` "Rewind"; on under `zig build dev` or `--gk-listen`, `--gk-history SECONDS`
+  elsewhere): the last 30 s of the World can be put back and replayed.
+  - `gk-ctl rewind T` (or `-N` ticks) pauses in history; `gk-ctl step N` replays ticks; `gk-ctl replay-to T|head`
+    replays forward; `gk-ctl resume` (or Play) branches and drops the future. Input steps are refused in history.
+  - The bug loop: rewind to before the bug, fix the code, save (the live restart carries the cursor World and the log),
+    then `gk-ctl replay-to head`: the old inputs run on the new code. The reply's `diverged` names the first interval
+    where the run changed (`check_skipped` when a World type changed).
+  - Run `gk-ctl history verify` once per game: a mismatch means the game reads state outside the World (a global, the
+    clock, a platform random), and `paths` name the fields. `gk-ctl history diff T` compares an image with now.
+  - `gk-ctl history save NAME` writes `<out>/world/NAME.gkimg`, a repro another session opens with `game --gk-restore
+    FILE` and replays with `replay-to head`.
+  - Plugin and game state derived from the World is not rewound; rebuild it or expect it stale after a rewind.
 
 Without `addGame` (Android, older games), build with the game's own steps and read the summary. Use the settings in
 `build.zig`; never add `-Doptimize` or feature flags per command. Run heavy builds through the machine's build gate if
