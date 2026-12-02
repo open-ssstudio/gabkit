@@ -11,6 +11,7 @@
 //!   zig build crowd-demo -- --bench [--no-hw]                  with the profiler on (-Dprofiler=true): user-space instructions of each render (an own
 //!                                                              perf counter; `--no-hw` turns the host's hardware counters off, to measure their overhead)
 //!   zig build crowd-demo -- --bench --passes P [--units N]     per-pass prepare (time, instructions, LLC misses), render CPU and GPU wait, P renders per frame
+//!   zig build crowd-demo -- --ground-fog [--thick] --iso --bench --fog-pair [--frames N]   the ground fog's GPU cost: frames with it on and off in an ABBA order, medians and their difference
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
 //!   zig build crowd-demo -- --classic-fog [--forest | --retro | --iso] ...  classic distance fog (G3-4 phase 3), see below
@@ -50,7 +51,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-grid] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -1637,6 +1638,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var rain = false;
     var rain_look: crowd_rain.Look = .{};
     var effects_off = false;
+    var fog_pair = false;
     var wade = false;
     var cast: gpu.CastMask3d = .all;
     var alternate = false;
@@ -1776,6 +1778,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             effects_off = true;
         } else if (std.mem.eql(u8, arg, "--ab")) {
             alternate = true;
+        } else if (std.mem.eql(u8, arg, "--fog-pair")) {
+            fog_pair = true;
         } else if (std.mem.eql(u8, arg, "--no-hw")) {
             bench_no_hw = true;
         } else if (std.mem.eql(u8, arg, "--bench")) {
@@ -1825,6 +1829,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         return error.InvalidArguments;
     }
     if (bench_mix != null and (!thick or chosen != .bench)) return error.InvalidArguments;
+    if (fog_pair and (!ground or chosen != .bench or rain or water or bench_mix != null)) return error.InvalidArguments;
     if (thick) {
         night = true;
         fog = !water or water_fog;
@@ -1936,6 +1941,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         },
         .video => |path| try video(init, &drawer, &target, demo, path, seconds),
         .bench => {
+            if (fog_pair) return benchFogPair(a, &drawer, &target, demo, frames);
             if (thick) return benchThick(a, &drawer, &target, demo, frames, bench_mix);
             if (field_on) try benchField(&drawer, demo, frames);
             if (rain) try benchRain(a, &drawer, &target, demo, frames);
@@ -2176,6 +2182,43 @@ fn mean(samples: []const u64) f64 {
     var sum: u64 = 0;
     for (samples) |x| sum += x;
     return ms(sum) / @as(f64, @floatFromInt(@max(samples.len, 1)));
+}
+
+/// `--bench --fog-pair`: the ground fog's cost, frame time through the GPU fence with the fog on and off. The two alternate in an ABBA
+/// order so a drift in clocks or the simulation lands on both sides; `frames` samples a side after a warm-up. The scene is the one
+/// the other flags chose (`--ground-fog [--iso]`, `--thick`), the fog's CPU work included.
+fn benchFogPair(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, frames: usize) !void {
+    const warm = 60;
+    const sides = [2][]u64{ try a.alloc(u64, frames), try a.alloc(u64, frames) };
+    defer for (sides) |s| a.free(s);
+    var filled = [2]usize{ 0, 0 };
+    var n: usize = 0;
+    while (filled[0] < frames or filled[1] < frames) : (n += 1) {
+        const off = n % 4 == 1 or n % 4 == 2;
+        const side = @intFromBool(off);
+        demo.effects_off = off;
+        const frame = try demo.frame(@as(f32, @floatFromInt(n)) / 60);
+        const start = wallTime();
+        _ = try drawer.render(target.*, frame);
+        try drawer.wait();
+        const took = wallTime() - start;
+        if (n < warm or filled[side] == frames) continue;
+        sides[side][filled[side]] = took;
+        filled[side] += 1;
+    }
+    demo.effects_off = false;
+    for (sides) |s| std.mem.sort(u64, s, {}, std.sort.asc(u64));
+    std.debug.print("fog pair bench: {s}, {d} x {d} drawable, HDR at {d}px, {d} frames a side\n", .{ std.mem.span(drawer.device.name()), target.width, target.height, demo.post_height, frames });
+    const q = [_]usize{ 50, 10, 90 };
+    inline for (.{ .{ "fog on ", 0 }, .{ "fog off", 1 } }) |row| {
+        std.debug.print("  {s}: median {d:.3} ms, p10 {d:.3}, p90 {d:.3}\n", .{ row[0], ms(quantile(u64, sides[row[1]], q[0])), ms(quantile(u64, sides[row[1]], q[1])), ms(quantile(u64, sides[row[1]], q[2])) });
+    }
+    const delta = struct {
+        fn at(on: []const u64, off: []const u64, p: usize) f64 {
+            return signedMs(@as(i64, @intCast(quantile(u64, on, p))) - @as(i64, @intCast(quantile(u64, off, p))));
+        }
+    };
+    std.debug.print("  fog cost (on minus off): median {d:.3} ms, p10 {d:.3} ms, p90 {d:.3} ms\n", .{ delta.at(sides[0], sides[1], q[0]), delta.at(sides[0], sides[1], q[1]), delta.at(sides[0], sides[1], q[2]) });
 }
 
 fn benchThick(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, frames: usize, mix_name: ?[]const u8) !void {
