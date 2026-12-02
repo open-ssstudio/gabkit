@@ -162,6 +162,6 @@ pub fn quit(game: *Game, ctx: *host.app.Context) void
   calls `host.agent.captureFrame(ctx, &drawer, display)`.
 - Multi-touch: `Config.fingers = .{}` delivers `Event.finger` (`input.Finger`: slot `id`, `phase`, `pos`, `pressure`, `device`,
   `captured`) for every contact beside the UI pointer's `pointer_*`; `ctx.fingers.active()` lists the held ones,
-  `ctx.setFingerCapture` says which contacts UI owns. Off (null) by default; docs/host.md "Fingers".
+  `ctx.setFingerCapture` says which contacts UI owns. Off (null) by default; docs/host.md "Fingers". A stick and buttons on top of them: `gabkit.touch` (recipe 18, docs/touch.md).
 - Other `Config` fields (`hover_and_wheel`, `secondary_button`, `input_policy`, `asset_root`, `profiler_key`,
   `max_catch_up`) are documented on `host.app.Config` in `host/src/app.zig`.

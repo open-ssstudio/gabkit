@@ -810,3 +810,64 @@ Rules:
 - Release, Android and iOS builds have none of this (it is compiled out). Depth, size and log: `Config.history`
   (`.seconds`, `.max_bytes`, `.log_bytes`), `--gk-history SECONDS` per run (0 turns it off), `HostOptions.history_seconds`
   and `history_mb` in `addGame`. Docs: `docs/dev-loop.md#rewind`, `docs/formats/history.md`, `docs/formats/agent-control.md`.
+
+## 18. A stick and buttons (touch controls)
+
+`gabkit.touch` turns `Event.finger` into a stick value and button edges; the World holds the pad, the rules keep the
+charges. Needs `Config.fingers = .{}`; example: `host/example/touch` (`zig build touch-smoke`), doc: `docs/touch.md`.
+
+```zig
+const touch = gabkit.touch;
+
+pub const config: engine.Config = .{ .title = "mygame", .width = 360, .height = 640, .hz = 30, .fingers = .{} };
+
+// Units are layout units; the viewport says how many pixels one is.
+pub const layout: touch.Layout = .{
+    .sticks = &.{.{ .zone = .{ .anchor = .bottom_left, .w = 180, .h = 320 }, .rest = .{ .anchor = .bottom_left, .x = 90, .y = -90 } }},
+    .buttons = &.{.{ .at = .{ .anchor = .bottom_right, .x = -60, .y = -70 }, .gate_on_empty = true }},
+};
+
+pub const World = struct {
+    pad: touch.Pad(layout.sticks.len, layout.buttons.len) = .{}, // plain: hashed, saved and rewound with the World
+    hero: gabkit.parts.Body = .{},
+    charges: u8 = 2, // the rules own them; the pad mirrors them
+};
+
+fn viewport(pixels: [2]f32, safe: [4]f32) touch.Viewport {
+    return .{ .size_px = pixels, .safe_px = safe, .unit_px = pixels[0] / 360 };
+}
+
+const steer: gabkit.parts.Steering = .{ .max_speed = 200, .max_force = 2000 };
+
+pub fn start(world: *World, ctx: *engine.Ctx) !void {
+    world.pad.setCharges(0, world.charges, 0);
+    if (engine.host(ctx)) |hc| {
+        world.pad.setViewport(viewport(hc.metrics.pixels, hc.metrics.safe));
+    } else world.pad.setViewport(viewport(.{ 360, 640 }, .{ 0, 0, 0, 0 })); // headless: no host, no metrics
+}
+
+pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void {
+    switch (ev) {
+        .resized => |m| world.pad.setViewport(viewport(m.pixels, m.safe)),
+        .finger => |f| world.pad.feed(&layout, f),
+        .back => engine.quit(ctx),
+        else => {},
+    }
+}
+
+pub fn tick(world: *World, ctx: *engine.Ctx) !void {
+    const input = world.pad.sample(&layout, ctx.dt); // once per tick; edges since the last sample
+    const desired = input.sticks[0].value.scale(steer.max_speed); // -1..1, y down
+    gabkit.parts.steering.apply(steer, &world.hero, desired.sub(world.hero.vel).scale(10), ctx.dt);
+    for (0..input.buttons[0].presses) |_| {
+        if (world.charges == 0) break;
+        world.charges -= 1; // dash here
+    }
+    world.pad.setCharges(0, world.charges, 0);
+}
+```
+
+Draw from `world.pad.visual(&layout)` (pixels). To keep the system back gesture off the pad on Android, pass
+`pad.controlRegions(&layout, &buf)` to `host.gestures.setExclusion` after each `.resized` (GKIT-77, not yet available). Proof: `zig build test` for the
+rules (feed `Finger` values to `pad.feed` in a headless test) and a script with `finger_down`, `finger_move` and
+`finger_up` steps plus `expect world` on the hero.

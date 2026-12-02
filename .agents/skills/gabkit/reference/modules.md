@@ -24,6 +24,7 @@ these except `io` (the sim never does I/O; the client or meta layer does). Each 
 | `motion` | Easing, paths, the `Motions` tween bank | `motion.md` |
 | `parts` | Shared entity parts | `parts.md` |
 | `ui_policy` | Presentation policy shared by hosts: input, buttons, tooltip, safe area, navigation | |
+| `touch` | Touch sticks and buttons from `Event.finger`: `Pad` (a World field), `Layout`, `Viewport` | `touch.md` |
 | `anim` | Frame-by-frame sprite players and sets | `anim.md` |
 | `particles` | Gameplay particle effects (`.zon`), simulation | `particles.md` |
 | `assets` | Baked asset packs (`Pack`, typed ids) | `assets.md` |

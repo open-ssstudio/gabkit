@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `gk_touch` (`gabkit.touch`), touch controls as pure logic on `Event.finger`: `Pad(n_sticks, n_buttons)` (plain, a World
+  field) owns each finger, reads floating or fixed sticks (dead zone, follow, flick) and tap, hold and aim buttons (edges
+  that survive between ticks, `gate_on_empty` with charges the rules own, `denied`), `visual()` for drawing and
+  `controlRegions()` for the system gesture exclusion; `Layout` places controls by nine anchors in the safe area, in units
+  (GKIT-68). The engine example `host/example/touch` and `zig build touch-smoke` show a stick and a dash button.
 - Desktop fake safe area: `--gk-safe-area L,T,R,B` (window points) and `--gk-device NAME[:landscape]` (`iphone_x`,
   `iphone_xs_max`, `pixel3xl_landscape_left`, `pixel3xl_landscape_right`: window size, safe insets, gesture insets and DPI)
   make a desktop window, live or headless, lay out like a phone. Applied at every metrics fetch and re-applied on a real
