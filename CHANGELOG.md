@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Behaviour change on Android: games are immersive by default.** The generated `MainActivity` (release and dev) hides the
+  status and navigation bars until a swipe, draws behind the display cutout (`layoutInDisplayCutoutMode = SHORT_EDGES`, also on
+  Android 10) and re-hides the bars on every focus gain (share sheet, app switch). `ctx.metrics.safe` is now the system bars,
+  the cutout, the mandatory gestures and the tappable element, **without the back-gesture strips**, and the cutout is reported
+  on Android 10 too. A game that relied on the bars or on SDL's safe area sets `.identity.system_bars = .visible`, which
+  generates exactly the previous activity. `host.gestures` (GKIT-77): `insets()` is the back-gesture strips in drawable
+  pixels, `setExclusion(rects)` asks the system to leave edge regions to the game (at most 8 rects, 200 dp per edge from the
+  bottom as Android honours it, cleared when the drawable size changes), `applied()` and the pure `effective()` model the
+  platform's rule, and `gk-ctl get gestures` shows it. Desktop reads the strips from `--gk-device`.
+- Android: `Identity.orientation` is no longer overridden at run time (GKIT-77.1). SDL re-requests an orientation from its
+  resizable window, so a `sensorLandscape` manifest ran as a full-sensor window. The host now sets `SDL_HINT_ORIENTATIONS` from
+  the identity before the window is created (`portrait` is `Portrait`, `landscape` is `LandscapeLeft`, `sensorLandscape`
+  is `LandscapeLeft LandscapeRight`, `sensorPortrait` adds `PortraitUpsideDown`, `unspecified` sets nothing). A hint the game
+  set in `pre_init` wins, so the workaround can go.
+- Android: SDL's game thread (`SDLThread`) has an 8 MB stack instead of ART's default of about 1 MB (a patched copy of
+  `SDLActivity.java`; the build refuses an SDL file that is not the reviewed one). `Config.init_flags` loses
+  `SDL_INIT_GAMEPAD` and `SDL_INIT_JOYSTICK` on Android with one log line, because SDL's Android build has no joystick
+  subsystem until GKIT-78 (GKIT-80.4).
 - Desktop fake safe area: `--gk-safe-area L,T,R,B` (window points) and `--gk-device NAME[:landscape]` (`iphone_x`,
   `iphone_xs_max`, `pixel3xl_landscape_left`, `pixel3xl_landscape_right`: window size, safe insets, gesture insets and DPI)
   make a desktop window, live or headless, lay out like a phone. Applied at every metrics fetch and re-applied on a real

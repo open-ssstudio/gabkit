@@ -2101,6 +2101,7 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
             .@"check-revision" = host_options.check_revision,
             .@"asset-hot-reload" = host_options.asset_hot_reload,
             .@"ui-hot-reload" = host_options.ui_hot_reload,
+            .@"android-orientation" = options.identity.orientation,
         }).module("gk_host");
         const game = options.create_game(b, dep, target, options.optimize, .{
             .gk_host = mobile,
@@ -2488,6 +2489,9 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "firebase_analytics", firebase != .off and parts != .crashlytics);
     options.addOption(bool, "firebase_crashlytics", firebase != .off and parts != .analytics);
     options.addOption([]const u8, "gabkit_version", gabkit_version);
+    // `Identity.orientation` of an Android app (`addAndroidApk`): the host sets SDL_HINT_ORIENTATIONS from it (app.zig).
+    const orientation = sharedOption(b, android_apk.Orientation, "android-orientation", "Android screen orientation (portrait, landscape, sensorPortrait, sensorLandscape, unspecified); set by addAndroidApk from the identity", .unspecified);
+    options.addOption([]const u8, "android_orientation", @tagName(orientation));
     options.addOption(u16, "history_seconds", history_seconds);
     options.addOption(u64, "history_bytes", @as(u64, history_mb) << 20);
     // `host.shader_reload` exists only here (`materials.live`): Android (an os tag of .linux, so named by its abi) and iOS Debug

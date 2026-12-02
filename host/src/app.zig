@@ -124,6 +124,38 @@ pub const SafeOverride = struct {
     }
 };
 
+/// The `SDL_HINT_ORIENTATIONS` value for a manifest `screenOrientation` (`Identity.orientation`), null for `unspecified` or a
+/// name it does not know. SDL's `setOrientationBis` turns both landscape names into the user-landscape request (sensor), one
+/// into a fixed landscape, `Portrait` into a fixed portrait and `Portrait PortraitUpsideDown` into the user-portrait request.
+pub fn orientationHint(orientation: []const u8) ?[:0]const u8 {
+    const names = [_]struct { []const u8, [:0]const u8 }{
+        .{ "portrait", "Portrait" },
+        .{ "landscape", "LandscapeLeft" },
+        .{ "sensorPortrait", "Portrait PortraitUpsideDown" },
+        .{ "sensorLandscape", "LandscapeLeft LandscapeRight" },
+    };
+    for (names) |entry| if (std.mem.eql(u8, entry[0], orientation)) return entry[1];
+    return null;
+}
+
+/// SDL re-requests an orientation from its resizable window, overriding the manifest's. On Android the hint is set from the
+/// identity before the window exists, unless the game already set it (in `pre_init`, or `SDL_ORIENTATIONS` in the environment).
+fn applyOrientationHint(orientation: []const u8, android: bool) void {
+    if (!android) return;
+    const hint = orientationHint(orientation) orelse return;
+    if (sdl.SDL_GetHint(sdl.SDL_HINT_ORIENTATIONS) != null) return;
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_ORIENTATIONS, hint.ptr);
+}
+
+/// `Config.init_flags` as this platform's SDL can take them. SDL's Android build has no joystick support, so
+/// `SDL_Init` with `SDL_INIT_JOYSTICK` or `SDL_INIT_GAMEPAD` (which implies it) fails with "SDL not built with joystick
+/// support". They are dropped there until gamepad input lands (GKIT-78).
+pub fn platformInitFlags(requested: sdl.SDL_InitFlags, android: bool) struct { flags: sdl.SDL_InitFlags, dropped: sdl.SDL_InitFlags } {
+    if (!android) return .{ .flags = requested, .dropped = 0 };
+    const unsupported = sdl.SDL_INIT_GAMEPAD | sdl.SDL_INIT_JOYSTICK;
+    return .{ .flags = requested & ~unsupported, .dropped = requested & unsupported };
+}
+
 pub const Metrics = struct {
     pixels: [2]f32,
     window: [2]f32,
@@ -458,6 +490,16 @@ pub const Context = struct {
         }
     }
 
+    /// Tells `host.gestures` the metrics just fetched (it clears the exclusion rects of a resized surface and reads the
+    /// gesture insets). Every fetch that is followed by `.resized` calls it first.
+    fn syncGestures(ctx: *const Context) void {
+        host.gestures.onMetrics(.{
+            .pixels = ctx.metrics.pixels,
+            .window = ctx.metrics.window,
+            .display_scale = ctx.metrics.display_scale,
+        }, if (ctx.safe_override) |o| o.gesture else null);
+    }
+
     /// Starts text input with SDL's defaults for the platform keyboard. Keys stay raw `.sdl` events.
     pub fn startText(ctx: *Context, area: ?sdl.SDL_Rect, cursor: c_int) !void {
         ctx.edit_keys = false;
@@ -701,9 +743,12 @@ pub fn Callbacks(comptime Game: type) type {
                 _ = sdl.SDL_SetHint(sdl.SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
                 _ = sdl.SDL_SetHint(sdl.SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
             }
+            applyOrientationHint(host_options.android_orientation, builtin.abi.isAndroid());
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
-            if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | config.init_flags)) return error.SdlInit;
+            const sdl_init = platformInitFlags(config.init_flags, builtin.abi.isAndroid());
+            if (sdl_init.dropped != 0) sdl.SDL_Log("gk: Android's SDL has no joystick or gamepad subsystem until GKIT-78: dropped SDL_INIT_GAMEPAD and SDL_INIT_JOYSTICK from Config.init_flags");
+            if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | sdl_init.flags)) return error.SdlInit;
             try host.profiler.init(config.profiler);
             errdefer host.profiler.deinit();
             host.power.start(config.power) catch |failure| sdl.SDL_Log("GabKit power sampler off: %s", @errorName(failure).ptr);
@@ -794,6 +839,8 @@ pub fn Callbacks(comptime Game: type) type {
             };
             state.ctx.agent = control.*;
             try state.ctx.agent.registerQuery("power", null, host.power.query);
+            try state.ctx.agent.registerQuery("gestures", null, host.gestures.query);
+            state.ctx.syncGestures();
             try registerFakeInsets(state);
             if (safe_override) |o| {
                 var line: [160]u8 = undefined;
@@ -866,6 +913,7 @@ pub fn Callbacks(comptime Game: type) type {
                 host.power.reapplyFrameCap();
                 host.watchdog.foreground();
                 ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
+                ctx.syncGestures();
                 try deliverGame(state, .{ .resized = ctx.metrics });
                 try deliverGame(state, .foreground);
             }
@@ -1012,6 +1060,7 @@ pub fn Callbacks(comptime Game: type) type {
                 _ = sdl.SDL_SyncWindow(ctx.window);
             }
             ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
+            ctx.syncGestures();
             try deliver(state, .{ .resized = ctx.metrics });
         }
 
@@ -1243,6 +1292,7 @@ pub fn Callbacks(comptime Game: type) type {
             switch (e.type) {
                 sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, sdl.SDL_EVENT_WINDOW_SAFE_AREA_CHANGED => {
                     ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
+                    ctx.syncGestures();
                     try deliver(state, .{ .resized = ctx.metrics });
                 },
                 sdl.SDL_EVENT_WINDOW_FOCUS_LOST => {
@@ -3014,6 +3064,42 @@ test "devtools app captures from script, live control and profiler buttons" {
     const kept_reply = try waitForDevReply(&rig, client, uncollected_reply);
     try std.testing.expect(std.mem.indexOf(u8, kept_reply, "\"ok\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, kept_reply, "uncollected.gkprof") != null);
+}
+
+test "orientation hints follow the manifest orientation" {
+    try std.testing.expectEqualStrings("Portrait", orientationHint("portrait").?);
+    try std.testing.expectEqualStrings("LandscapeLeft", orientationHint("landscape").?);
+    try std.testing.expectEqualStrings("LandscapeLeft LandscapeRight", orientationHint("sensorLandscape").?);
+    try std.testing.expectEqualStrings("Portrait PortraitUpsideDown", orientationHint("sensorPortrait").?);
+    try std.testing.expect(orientationHint("unspecified") == null);
+    try std.testing.expect(orientationHint("fullSensor") == null);
+}
+
+test "the orientation hint is set on Android unless the game set one, and never elsewhere" {
+    _ = sdl.SDL_ResetHint(sdl.SDL_HINT_ORIENTATIONS);
+    defer _ = sdl.SDL_ResetHint(sdl.SDL_HINT_ORIENTATIONS);
+    applyOrientationHint("sensorLandscape", false);
+    try std.testing.expect(sdl.SDL_GetHint(sdl.SDL_HINT_ORIENTATIONS) == null);
+    applyOrientationHint("unspecified", true);
+    try std.testing.expect(sdl.SDL_GetHint(sdl.SDL_HINT_ORIENTATIONS) == null);
+    applyOrientationHint("sensorLandscape", true);
+    try std.testing.expectEqualStrings("LandscapeLeft LandscapeRight", std.mem.span(sdl.SDL_GetHint(sdl.SDL_HINT_ORIENTATIONS).?));
+    // A hint the game set in `pre_init` wins, whatever the identity says.
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_ORIENTATIONS, "Portrait");
+    applyOrientationHint("sensorLandscape", true);
+    try std.testing.expectEqualStrings("Portrait", std.mem.span(sdl.SDL_GetHint(sdl.SDL_HINT_ORIENTATIONS).?));
+}
+
+test "Android drops the joystick and gamepad init flags, other platforms keep them" {
+    const wanted = sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_GAMEPAD | sdl.SDL_INIT_SENSOR;
+    const android = platformInitFlags(wanted, true);
+    try std.testing.expectEqual(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_SENSOR, android.flags);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_GAMEPAD), android.dropped);
+    try std.testing.expectEqual(sdl.SDL_INIT_AUDIO, platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_JOYSTICK, true).flags);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), platformInitFlags(sdl.SDL_INIT_AUDIO, true).dropped);
+    const desktop = platformInitFlags(wanted, false);
+    try std.testing.expectEqual(wanted, desktop.flags);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), desktop.dropped);
 }
 
 test "withSafeOverride scales window points to drawable pixels, clamps, and passes the platform's through" {
