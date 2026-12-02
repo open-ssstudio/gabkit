@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `gk_touch` (`gabkit.touch`), touch controls as pure logic on `Event.finger`: `Pad(n_sticks, n_buttons)` (plain, a World
+  field) owns each finger, reads floating or fixed sticks (dead zone, follow, flick) and tap, hold and aim buttons (edges
+  that survive between ticks, `gate_on_empty` with charges the rules own, `denied`), `visual()` for drawing and
+  `controlRegions()` for the system gesture exclusion; `Layout` places controls by nine anchors in the safe area, in units
+  (GKIT-68). The engine example `host/example/touch` and `zig build touch-smoke` show a stick and a dash button.
 - Multi-finger events: `host.app.Config.fingers` (null by default: nothing changes) delivers `Event.finger`
   (`ui_policy.input.Finger`: slot id 0 to 9, phase, drawable-pixel position, pressure, device, `captured`) for every
   contact beside the legacy `pointer_*` of the UI pointer, with `ctx.fingers.active()`, `ctx.setFingerCapture` and
