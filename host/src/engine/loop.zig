@@ -28,10 +28,35 @@ const frame_mod = @import("frame.zig");
 const Frame = frame_mod.Frame;
 const gk_world = @import("gk_world");
 const live_mod = @import("live.zig");
+const history_mod = @import("history.zig");
 
 /// What `Ctx.seed` is for a run that gives none. Only a build without agent control that nothing drives (no `--gk-seed`, no script, no
 /// `--gk-record`) takes a fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
 pub const default_seed: u64 = 0;
+
+/// What decides whether a run keeps a rewind history (D1).
+pub const HistoryRun = struct {
+    /// `--gk-history SECONDS`, which wins (0: off).
+    flag: ?u16 = null,
+    /// `Config.history.seconds` (the build's `-Dhistory-seconds`).
+    configured: u16,
+    /// The restored image carries a history (a live restart in history, or a repro file).
+    carried: bool = false,
+    /// Under the `zig build dev` watcher.
+    watched: bool = false,
+    /// `--gk-listen`.
+    listening: bool = false,
+    /// A script drives the run.
+    scripted: bool = false,
+};
+
+/// The history depth in seconds for a run: on under the watcher or with `--gk-listen`, off for scripts and plain
+/// headless runs, unless `--gk-history` says otherwise; a carried history turns it on.
+pub fn historySeconds(r: HistoryRun) u16 {
+    if (r.flag) |s| return s;
+    if (r.carried) return @max(1, r.configured);
+    return if ((r.watched or r.listening) and !r.scripted) r.configured else 0;
+}
 
 pub const SetupOptions = struct {
     seed: u64 = default_seed,
@@ -124,10 +149,10 @@ pub fn Loop(comptime Game: type) type {
         storage: frame_mod.Storage = .{},
         started: bool = false,
         live: if (live_mod.enabled) live_mod.Live else void = if (live_mod.enabled) .{} else {},
-        /// The World before the tick in progress, while a failure would be held under the watcher (GKIT-D69): a raw
-        /// copy (`memory.copy`), allocated once; encoded only if a restart finds a tick failure held.
-        pre_world: if (live_mod.enabled) ?*Game.World else void = if (live_mod.enabled) null else {},
-        pre_tick_count: u64 = 0,
+        /// The rewind history (D1): a ring of World images and the input log between them. Off until `init` or
+        /// `startHistory` starts it; compiled out with the live restart.
+        hist: if (history_mod.enabled) history_mod.History(Game.World) else void = if (history_mod.enabled) .{} else {},
+        pub const History = if (history_mod.enabled) @import("history_loop.zig").Ops(Self) else void;
 
         /// The live restart (GKIT-D82): the game's `start` ran on a fresh World (sizing containers, registering queries,
         /// tunables and UI), then the image replaces the World's data, with its tick and seed. A container new in this
@@ -165,7 +190,7 @@ pub fn Loop(comptime Game: type) type {
             self.app.seed_entropy = options.entropy;
             if (comptime live_mod.enabled) {
                 self.live = .{ .restore = options.restore };
-                self.pre_world = null;
+                self.hist = .{};
                 if (hc != null) self.live.attach();
                 self.app.live = self.live.active;
             }
@@ -189,11 +214,7 @@ pub fn Loop(comptime Game: type) type {
             self.teardownPlugins(&ctx);
             self.app.resumeRun();
             self.storage.deinit(self.app.gpa);
-            if (comptime live_mod.enabled) if (self.pre_world) |w| {
-                gk_world.memory.releaseRuntime(self.app.gpa, w);
-                self.app.gpa.destroy(w);
-                self.pre_world = null;
-            };
+            if (comptime history_mod.enabled) History.deinit(self);
             self.app.deinit();
             self.core.deinit();
             self.started = false;
@@ -218,7 +239,11 @@ pub fn Loop(comptime Game: type) type {
             // A live `run` started while a failure is held cannot pass across it.
             _ = h.agent.failLiveScript(self.app.failureText());
             const time = h.agent.liveTime() orelse return;
-            if (!time.paused) self.app.resumeRun();
+            if (!time.paused) {
+                self.app.resumeRun();
+                // The World keeps the failed hook's partial effects, which the log cannot replay.
+                if (comptime history_mod.enabled) History.cut(self);
+            }
         }
 
         /// One fixed tick through the core App: plugin `tick` hooks in order, then the game's. Does nothing while a
@@ -226,17 +251,22 @@ pub fn Loop(comptime Game: type) type {
         pub fn tickOnce(self: *Self) !void {
             const app = &self.app;
             if (app.failure != null) return;
-            if (comptime live_mod.enabled) if (self.live.active and app.shouldHold()) {
-                const t0 = sdl.SDL_GetTicksNS();
-                self.capturePreTick();
-                self.live.pre_ns += sdl.SDL_GetTicksNS() - t0;
-                self.live.pre_ticks += 1;
+            // A live tick from history (a headless caller; the host replays instead) branches: the future is dropped.
+            if (comptime history_mod.enabled) if (self.hist.in_history and !self.hist.replaying) {
+                _ = History.branch(self);
             };
             self.core.tick(1) catch |err| switch (err) {
                 error.TickHeld => return,
                 else => return err,
             };
             app.ticks = self.core.tick_count;
+            if (comptime history_mod.enabled) History.onTick(self);
+        }
+
+        /// Starts the rewind history without a host (tests and tools): `seconds` of images, one a second.
+        pub fn startHistory(self: *Self, seconds: u16, max_bytes: usize, log_bytes: usize) !void {
+            if (comptime !history_mod.enabled) return error.HistoryUnavailable;
+            try History.start(self, .{ .seconds = seconds, .max_bytes = max_bytes, .log_bytes = log_bytes }, seconds);
         }
 
         /// Runs `n` ticks without a window; stops early when the game asked to quit.
@@ -270,6 +300,8 @@ pub fn Loop(comptime Game: type) type {
             try self.core.restoreWith(image, report, options);
             self.app.ticks = self.core.tick_count;
             self.app.seed = self.core.seed;
+            // A loaded World is not in the log: a cut.
+            if (comptime history_mod.enabled) History.cut(self);
         }
 
         /// The hook that failed, when it is `hook` of plugin `id` (null: the game): a held failure is not retried every
@@ -287,17 +319,11 @@ pub fn Loop(comptime Game: type) type {
             var ctx = self.core.context();
             ctx.alpha = alpha;
             ctx.frame_dt = dt;
-            if (app.failure == null) {
-                for (app.plugins()) |*entry| {
-                    const hook = entry.hooks.frame orelse continue;
-                    try app.checkAs(.frame, entry.name, entry.id, hook(&ctx, entry.state));
-                    if (app.failure != null) break;
-                }
-            }
-            if (app.failure == null and @hasDecl(Game, "frame")) {
-                const zone = host.profiler.zone("engine.frame.game");
-                defer zone.end();
-                try app.check(.frame, "game", Game.frame(self.core.world, &ctx));
+            // In history the World is the past: only `draw` runs, so the World stays what the log replays.
+            const in_history = if (comptime history_mod.enabled) self.hist.in_history else false;
+            if (!in_history) {
+                try self.frameHooks(&ctx);
+                if (comptime history_mod.enabled) History.onFrame(self, alpha, dt);
             }
             var f = self.storage.frame(&ctx, alpha, size);
             // `draw` and `present` read the World const through `f.readWorld`; `f.ctx.world` stays a `frame`-time tool.
@@ -327,7 +353,24 @@ pub fn Loop(comptime Game: type) type {
             };
         }
 
-        fn deliver(self: *Self, ev: Event) !void {
+        /// The plugin `frame` hooks, then the game's; skipped while a failure is held. Also the replay of a `frame` record.
+        pub fn frameHooks(self: *Self, ctx: *Ctx) !void {
+            const app = &self.app;
+            if (app.failure == null) {
+                for (app.plugins()) |*entry| {
+                    const hook = entry.hooks.frame orelse continue;
+                    try app.checkAs(.frame, entry.name, entry.id, hook(ctx, entry.state));
+                    if (app.failure != null) break;
+                }
+            }
+            if (app.failure == null and @hasDecl(Game, "frame")) {
+                const zone = host.profiler.zone("engine.frame.game");
+                defer zone.end();
+                try app.check(.frame, "game", Game.frame(self.core.world, ctx));
+            }
+        }
+
+        pub fn deliver(self: *Self, ev: Event) !void {
             const app = &self.app;
             if (app.failure != null and !isLifecycle(ev)) return;
             var ctx = self.core.context();
@@ -375,6 +418,28 @@ pub fn Loop(comptime Game: type) type {
                 try hc.agent.register("engine.fresh", self, freshCommand);
                 self.live.announce(sdl.SDL_GetTicksNS());
             }
+            if (comptime history_mod.enabled) try self.initHistory(hc);
+        }
+
+        /// History is on under the `zig build dev` watcher or with `--gk-listen`, never for a script, unless
+        /// `--gk-history SECONDS` says otherwise (0: off); a repro file opened with `--gk-restore` turns it on.
+        fn initHistory(self: *Self, hc: *host.app.Context) !void {
+            try History.register(self, &hc.agent);
+            const cfg = config.history orelse return;
+            const carried = self.live.restored and if (hc.restore_image) |image| hasHistory(image) else false;
+            const seconds = historySeconds(.{ .flag = hc.history_flag, .configured = cfg.seconds, .carried = carried, .watched = self.live.active, .listening = hc.agent.listening(), .scripted = hc.agent.has_script });
+            if (seconds == 0) return;
+            History.start(self, cfg, seconds) catch |err| {
+                live_mod.log("history: not started ({s})", .{@errorName(err)});
+                return;
+            };
+            if (carried) History.load(self, hc.restore_image.?, &self.live.report);
+            try History.attach(self, hc);
+        }
+
+        fn hasHistory(image: []const u8) bool {
+            const info = gk_world.snapshot.inspect(image) catch return false;
+            return info.state(history_mod.state_name) != null;
         }
 
         const game_name: []const u8 = config.app_name orelse config.title;
@@ -397,22 +462,6 @@ pub fn Loop(comptime Game: type) type {
             const self: *Self = @ptrCast(@alignCast(userdata));
             if (!self.live.active) return error.NotUnderZigBuildDev;
             self.live.fresh_requested = true;
-        }
-
-        /// The World before the tick about to run (GKIT-D69), while a failure would be held. No allocation once the
-        /// copy's container capacities match the World's.
-        fn capturePreTick(self: *Self) void {
-            const gpa = self.app.gpa;
-            const dst = self.pre_world orelse blk: {
-                const w = gpa.create(Game.World) catch return;
-                w.* = .{};
-                self.pre_world = w;
-                break :blk w;
-            };
-            self.live.pre_ok = false;
-            gk_world.memory.copy(gpa, dst, self.core.world) catch return;
-            self.pre_tick_count = self.core.tick_count;
-            self.live.pre_ok = true;
         }
 
         /// Called by the host at every frame boundary, minimized or not: a fresh World or a restart into a newer build
@@ -442,17 +491,17 @@ pub fn Loop(comptime Game: type) type {
 
         fn writeRestart(self: *Self, hc: *host.app.Context) !void {
             const l = &self.live;
-            if (l.pre_ticks != 0) live_mod.log("live: the pre-tick capture cost {d:.1} us per tick over {d} ticks", .{ @as(f64, @floatFromInt(l.pre_ns / l.pre_ticks)) / 1000.0, l.pre_ticks });
-            // The held tick left partial effects; the image is the World before it, so the fixed build runs it again.
-            // Encoded from the copy through a view of the core App at that tick; the live World is not touched.
-            var source = self.core;
+            // The held tick left partial effects; the image is the World before it, so the fixed build runs it again. The
+            // history rebuilds it (the newest image replayed to the log's end: the failed tick wrote no record). The
+            // process ends after this, so the live World is used.
             if (self.app.failure) |failure| if (failure.hook == .tick) {
-                if (l.pre_ok) {
-                    source.world = self.pre_world.?;
-                    source.tick_count = self.pre_tick_count;
-                    live_mod.log("live: a tick failure is held; the image is the World before that tick (tick {d})", .{source.tick_count});
-                } else live_mod.log("live: warning: a tick failure is held but there is no copy of the World before it; the image holds the failed tick's partial effects", .{});
+                switch (History.rebuildBeforeFailure(self)) {
+                    .rebuilt => live_mod.log("live: a tick failure is held; the image is the World before that tick (tick {d})", .{self.core.tick_count}),
+                    .off => live_mod.log("live: warning: a tick failure is held but history is off; the image holds the failed tick's partial effects", .{}),
+                    .stopped => |why| live_mod.log("live: warning: a tick failure is held and rebuilding the World before it stopped at tick {d} ({s}); the image is that World", .{ self.core.tick_count, why }),
+                }
             };
+            const source = self.core;
             var x: c_int = 0;
             var y: c_int = 0;
             var w: c_int = 0;
@@ -462,8 +511,15 @@ pub fn Loop(comptime Game: type) type {
             else
                 null;
             var state_buf: [live_mod.max_state]u8 = undefined;
-            const states = [_]gk_world.snapshot.State{.{ .name = live_mod.state_name, .bytes = live_mod.encodeState(&state_buf, window, game_name) }};
-            const image = try source.writeSnapshotAllocWith(self.app.gpa, &states);
+            const t0 = sdl.SDL_GetTicksNS();
+            const carry = try History.restartState(self, self.app.gpa);
+            defer if (carry) |bytes| self.app.gpa.free(bytes);
+            const states = [_]gk_world.snapshot.State{
+                .{ .name = live_mod.state_name, .bytes = live_mod.encodeState(&state_buf, window, game_name) },
+                .{ .name = history_mod.state_name, .bytes = carry orelse "" },
+            };
+            const image = try source.writeSnapshotAllocWith(self.app.gpa, states[0 .. if (carry != null) 2 else 1]);
+            if (carry) |bytes| live_mod.log("history: the restart carries {d} bytes of history to tick {d} ({d:.1} ms)", .{ bytes.len, self.hist.head_tick, @as(f64, @floatFromInt(sdl.SDL_GetTicksNS() - t0)) / std.time.ns_per_ms });
             defer self.app.gpa.free(image);
             try l.writeImage(image);
         }
@@ -521,6 +577,11 @@ pub fn Loop(comptime Game: type) type {
         pub fn tick(self: *Self, hc: *host.app.Context, dt: f32) !void {
             _ = dt;
             self.syncHold(hc);
+            if (comptime history_mod.enabled) {
+                History.sync(self);
+                // A step while paused in history replays the next tick from the log.
+                if (self.hist.in_history) return History.stepTick(self);
+            }
             if (self.app.failure != null) {
                 // `gk-ctl step` reached a held failure: no tick ran, so the step must not count it.
                 if (hc.agent.liveTime()) |time| {
@@ -534,6 +595,7 @@ pub fn Loop(comptime Game: type) type {
 
         pub fn frame(self: *Self, hc: *host.app.Context, alpha: f32) !void {
             self.syncHold(hc);
+            if (comptime history_mod.enabled) History.sync(self);
             try self.frameOnce(hc.metrics.pixels, alpha, hc.frame_dt);
         }
 
@@ -547,7 +609,18 @@ pub fn Loop(comptime Game: type) type {
                 else => {},
             };
             self.syncHold(hc);
+            if (comptime history_mod.enabled) if (self.hist.in_history) {
+                // In history the game sees no input (Play branches); lifecycle events still reach it, unlogged.
+                if (isLifecycle(ev)) try self.deliver(ev);
+                return;
+            };
+            try self.eventOnce(ev);
+        }
+
+        /// Delivers one event to the plugins and the game and logs it in the history.
+        pub fn eventOnce(self: *Self, ev: Event) !void {
             try self.deliver(ev);
+            if (comptime history_mod.enabled) History.onEvent(self, ev);
         }
 
         pub fn quit(self: *Self, hc: *host.app.Context) void {

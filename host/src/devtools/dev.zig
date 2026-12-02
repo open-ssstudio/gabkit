@@ -83,6 +83,9 @@ pub const Dev = if (enabled) struct {
     agent_bindings: [console.State.max_commands]agent_bridge.Binding = undefined,
     agent: ?*host.agent.Agent = null,
     touch_callback: ?console.Touch = null,
+    /// The engine's rewind history (D1), set by the engine Loop when history is on: the toolbar's Back and Live, the
+    /// status line, and the cut a game command or a settings change makes (it wrote the World outside the log).
+    history: ?History = null,
     panel_was_open: bool = false,
     time: Time = .init(0),
     /// The saved window layout: `devtools-windows.json` beside the overrides file, read on first use and handed to the
@@ -297,7 +300,30 @@ pub const Dev = if (enabled) struct {
     }
 
     pub fn touch(dev: *Dev) void {
+        if (dev.history) |h| h.written(h.userdata);
         if (dev.touch_callback) |notify| notify.run(notify.context);
+    }
+
+    pub const History = struct {
+        userdata: *anyopaque,
+        /// Back one tick, or one image.
+        back: *const fn (*anyopaque, image: bool) void,
+        /// Replay to the head, paused.
+        live: *const fn (*anyopaque) void,
+        /// `hist 30 s | 3410 / 3600 | IN HISTORY`.
+        status: *const fn (*anyopaque, buf: []u8) []const u8,
+        written: *const fn (*anyopaque) void,
+    };
+
+    /// What the console runs after a game command: the history's cut, then the game's touch callback.
+    fn commandTouch(dev: *Dev) ?console.Touch {
+        if (dev.history == null) return dev.touch_callback;
+        return .{ .context = dev, .run = touchedByCommand };
+    }
+
+    fn touchedByCommand(context: ?*anyopaque) void {
+        const dev: *Dev = @ptrCast(@alignCast(context.?));
+        dev.touch();
     }
 
     pub fn submit(dev: *Dev, line: []const u8) !void {
@@ -454,7 +480,7 @@ pub const Dev = if (enabled) struct {
             dev.watch = .initIn(io, dir(), dev.path);
             dev.reload();
         }
-        dev.commands.drainWithSave(&dev.registry, dev.touch_callback, .{ .ctx = dev, .run = consoleSave });
+        dev.commands.drainWithSave(&dev.registry, dev.commandTouch(), .{ .ctx = dev, .run = consoleSave });
         dev.apply();
         dev.publishAudio(ctx);
         dev.override_storage.?.cache.reportUnknown(&dev.registry, dev.declared_groups, .{});
