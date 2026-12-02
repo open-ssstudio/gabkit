@@ -118,6 +118,7 @@ pub fn build(b: *std.Build) void {
             .{ "unknown_skip", "gk_world.save: Unit.save_skip names `cache`, which is not a field of Unit" },
             .{ "no_save", "gk_world.save: Bad has no `pub const save`: mark the fields a save keeps, like `pub const save = .{ .battle, .units };` or `pub const save = .all;`" },
             .{ "unsaved_id", "): save that table too, or skip the field with save_skip" },
+            .{ "world_too_deep", "nests 62 levels; module data may nest 61" },
         }) |case| {
             const obj = b.addObject(.{
                 .name = b.fmt("save-error-{s}", .{case[0]}),
@@ -125,7 +126,10 @@ pub fn build(b: *std.Build) void {
                     .root_source_file = b.path(b.fmt("src/world/save_errors/{s}.zig", .{case[0]})),
                     .target = target,
                     .optimize = optimize,
-                    .imports = &.{.{ .name = "gk_world", .module = made[indexOf("gk_world")] }},
+                    .imports = &.{
+                        .{ .name = "gk_world", .module = made[indexOf("gk_world")] },
+                        .{ .name = "gk_save", .module = made[indexOf("gk_save")] },
+                    },
                 }),
             });
             obj.expect_errors = .{ .contains = case[1] };

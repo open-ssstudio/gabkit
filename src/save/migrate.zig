@@ -6,6 +6,7 @@ const json = std.json;
 const Allocator = std.mem.Allocator;
 const Value = json.Value;
 const ObjectMap = json.ObjectMap;
+const Doc = @import("doc.zig");
 
 pub const Error = error{ CorruptData, VersionMismatch, OutOfMemory };
 
@@ -28,6 +29,54 @@ pub const Op = union(enum) {
     /// Sets `path` to the JSON text in `json` when it is absent (`.replace` sets it always).
     set_default: struct { path: []const u8, json: []const u8, on_conflict: Conflict = .keep_existing },
 };
+
+/// Reads a number of any kind a document can hold as `T` (an integer type): `.integer`, `.float` (a whole value) or
+/// `.number_string` (what `Doc.parse` produces for every number). Null for any other value and for a number that does
+/// not fit `T` or is not whole. Use this in custom steps, never `value == .integer`: a parsed document has no
+/// `.integer`, so that test never matches, compiles fine and quarantines the save.
+pub fn intOf(comptime T: type, value: Value) ?T {
+    comptime std.debug.assert(@typeInfo(T) == .int);
+    return switch (value) {
+        .integer => |i| std.math.cast(T, i),
+        .float => |f| wholeToInt(T, f),
+        .number_string => |s| std.fmt.parseInt(T, s, 10) catch if (std.fmt.parseFloat(f64, s)) |f| wholeToInt(T, f) else |_| null,
+        else => null,
+    };
+}
+
+fn wholeToInt(comptime T: type, f: f64) ?T {
+    const info = @typeInfo(T).int;
+    if (!std.math.isFinite(f) or @floor(f) != f) return null;
+    const bits: f64 = @floatFromInt(if (info.signedness == .signed) info.bits - 1 else info.bits);
+    const top = std.math.pow(f64, 2, bits); // exclusive bound
+    const low: f64 = if (info.signedness == .signed) -top else 0;
+    if (f < low or f >= top) return null;
+    return @intFromFloat(f);
+}
+
+/// Reads a number as `T` (a float type): `.integer`, `.float` or `.number_string`. Null for any other value and for a
+/// number that is not finite in `T` (a text such as `1e999`).
+pub fn floatOf(comptime T: type, value: Value) ?T {
+    comptime std.debug.assert(@typeInfo(T) == .float);
+    const out: T = switch (value) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| @floatCast(f),
+        .number_string => |s| std.fmt.parseFloat(T, s) catch return null,
+        else => return null,
+    };
+    return if (std.math.isFinite(out)) out else null;
+}
+
+/// Writes the number `x` (any integer or float type) into `slot` as `.number_string`, the form `Doc.parse` reads
+/// numbers in, so a step's output and a loaded document look alike. Every integer digit and the shortest text that
+/// reads back the same float are kept. A float that is not finite is `error.NotFinite` (JSON has no such number).
+pub fn setNumber(a: Allocator, slot: *Value, x: anytype) error{ NotFinite, OutOfMemory }!void {
+    const T = @TypeOf(x);
+    if (comptime @typeInfo(T) == .float) {
+        if (!std.math.isFinite(x)) return error.NotFinite;
+    } else comptime std.debug.assert(@typeInfo(T) == .int or @typeInfo(T) == .comptime_int);
+    slot.* = .{ .number_string = try std.fmt.allocPrint(a, "{d}", .{x}) };
+}
 
 pub const CustomFn = *const fn (arena: Allocator, data: *Value) anyerror!void;
 
@@ -174,8 +223,11 @@ fn applyOp(a: Allocator, root: *Value, op: Op) Error!void {
 
 /// Runs steps `from .. to-1` on a copy of `data`, replacing `data` only when every step succeeded. A missing step
 /// is `VersionMismatch`; a result nested past the document's limit is `CorruptData`. Numbers in a parsed document
-/// are `.number_string` (`Doc.parse` keeps them as text); a custom step reads them with `std.fmt.parseInt` or
-/// `parseFloat`. Allocates from `a` (a document arena); nothing is freed on failure.
+/// are `.number_string` (`Doc.parse` keeps them as text), never `.integer` or `.float`: a custom step reads them
+/// with `intOf` / `floatOf` and writes them with `setNumber`. A `value == .integer` test does not fail to compile, it
+/// never matches, and the save is quarantined. Audit old steps with
+/// `grep -rnE '== \.integer|\.integer\b|\.float\b' --include=*.zig src`.
+/// Allocates from `a` (a document arena); nothing is freed on failure.
 pub fn run(a: Allocator, data: *Value, from: u32, to: u32, steps: []const Step) Error!void {
     var work = try cloneValue(a, data.*);
     var v = from;
@@ -254,18 +306,73 @@ test "chain with custom step and missing step" {
     const a = arena.allocator();
     const double = struct {
         fn f(al: Allocator, d: *Value) anyerror!void {
-            _ = al;
             const p = d.object.getPtr("n").?;
-            p.* = .{ .integer = p.integer * 2 };
+            try setNumber(al, p, (intOf(i64, p.*) orelse return error.CorruptData) * 2);
         }
     }.f;
     const steps = [_]Step{
         .{ .from = 1, .ops = &.{.{ .rename = .{ .path = "x", .to = "n" } }} },
         .{ .from = 2, .custom = double },
     };
-    var v = try parseT(a, "{\"x\":21}");
+    var v = try Doc.parseValue(a, "{\"x\":21}"); // numbers as text, like a loaded save
+    try std.testing.expect(v.object.get("x").? == .number_string);
     try run(a, &v, 1, 3, &steps);
     try expectJson(a, v, "{\"n\":42}");
     var w = try parseT(a, "{\"x\":21}");
     try std.testing.expectError(error.VersionMismatch, run(a, &w, 1, 4, &steps));
+}
+
+test "intOf and floatOf read every number kind and refuse the rest" {
+    try std.testing.expectEqual(@as(?u8, 7), intOf(u8, .{ .integer = 7 }));
+    try std.testing.expectEqual(@as(?u8, 7), intOf(u8, .{ .number_string = "7" }));
+    try std.testing.expectEqual(@as(?u8, 7), intOf(u8, .{ .float = 7.0 }));
+    try std.testing.expectEqual(@as(?u8, 7), intOf(u8, .{ .number_string = "7.0" }));
+    try std.testing.expectEqual(@as(?u8, null), intOf(u8, .{ .number_string = "256" }));
+    try std.testing.expectEqual(@as(?u8, null), intOf(u8, .{ .number_string = "-1" }));
+    try std.testing.expectEqual(@as(?u8, null), intOf(u8, .{ .integer = 300 }));
+    try std.testing.expectEqual(@as(?u8, null), intOf(u8, .{ .float = 1.5 }));
+    try std.testing.expectEqual(@as(?u8, null), intOf(u8, .{ .number_string = "abc" }));
+    try std.testing.expectEqual(@as(?u8, null), intOf(u8, .{ .string = "7" }));
+    try std.testing.expectEqual(@as(?u8, null), intOf(u8, .null));
+    try std.testing.expectEqual(@as(?i64, std.math.minInt(i64)), intOf(i64, .{ .number_string = "-9223372036854775808" }));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), intOf(u64, .{ .number_string = "18446744073709551615" }));
+    try std.testing.expectEqual(@as(?u64, null), intOf(u64, .{ .number_string = "18446744073709551616" }));
+    try std.testing.expectEqual(@as(?u64, null), intOf(u64, .{ .float = 1.8446744073709552e19 }));
+    try std.testing.expectEqual(@as(?i8, -128), intOf(i8, .{ .float = -128.0 }));
+    try std.testing.expectEqual(@as(?i8, null), intOf(i8, .{ .float = 128.0 }));
+
+    try std.testing.expectEqual(@as(?f32, 0.5), floatOf(f32, .{ .number_string = "0.5" }));
+    try std.testing.expectEqual(@as(?f64, 3.0), floatOf(f64, .{ .integer = 3 }));
+    try std.testing.expectEqual(@as(?f32, 2.5), floatOf(f32, .{ .float = 2.5 }));
+    try std.testing.expectEqual(@as(?f64, null), floatOf(f64, .{ .number_string = "1e999" }));
+    try std.testing.expectEqual(@as(?f32, null), floatOf(f32, .{ .float = 1e300 }));
+    try std.testing.expectEqual(@as(?f64, null), floatOf(f64, .{ .string = "1" }));
+    try std.testing.expectEqual(@as(?f64, null), floatOf(f64, .{ .bool = true }));
+}
+
+test "setNumber writes what Doc reads back" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v: Value = .null;
+    try setNumber(a, &v, @as(u64, std.math.maxInt(u64)));
+    try std.testing.expect(v == .number_string);
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), intOf(u64, v));
+    try setNumber(a, &v, @as(i32, -5));
+    try std.testing.expectEqual(@as(?i32, -5), intOf(i32, v));
+    try setNumber(a, &v, @as(f64, 0.1));
+    try std.testing.expectEqual(@as(?f64, 0.1), floatOf(f64, v));
+    try setNumber(a, &v, @as(f32, 1.0e-3));
+    try std.testing.expectEqual(@as(?f32, 1.0e-3), floatOf(f32, v));
+    try std.testing.expectError(error.NotFinite, setNumber(a, &v, std.math.inf(f64)));
+    try std.testing.expectError(error.NotFinite, setNumber(a, &v, std.math.nan(f32)));
+    // Through a document: the text survives the round trip.
+    var obj: Value = .{ .object = .empty };
+    var n: Value = .null;
+    try setNumber(a, &n, @as(u64, 12345678901234567890));
+    try obj.object.put(a, "n", n);
+    const text = try json.Stringify.valueAlloc(a, obj, .{});
+    try std.testing.expectEqualStrings("{\"n\":12345678901234567890}", text);
+    const back = try Doc.parseValue(a, text);
+    try std.testing.expectEqual(@as(?u64, 12345678901234567890), intOf(u64, back.object.get("n").?));
 }

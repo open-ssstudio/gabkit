@@ -104,11 +104,12 @@ pub const AppOptions = struct {
 
 /// Apply module `M` to `app`'s World and, by default, restore the App clock from `gk.app`: all or nothing. False
 /// when the document has no `M`. `app` is a headless App (`*gk_world.Headless(Game)`) or the `*Ctx` of the game's
-/// `start`, whose clock the App takes over when `start` returns; the Ctx of any other hook panics, since the App
-/// would drop the clock. The World's allocator comes from the App (`Headless.gpa`, `Ctx.gpa`), never the document.
+/// `start`, whose clock the App takes over when `start` returns. With the clock restored, the Ctx of any other hook
+/// panics, since the App would drop the clock; with `.clock = false` any hook's Ctx works (only the World changes).
+/// The World's allocator comes from the App (`Headless.gpa`, `Ctx.gpa`), never the document.
 pub fn applyApp(d: *Doc, comptime M: type, app: anytype, report: *gk_world.RestoreReport, opts: AppOptions) (Doc.Error || ApplyError)!bool {
     const gpa: Allocator = if (comptime isCtx(@TypeOf(app))) blk: {
-        if (!app.starting) @panic("gk_save.applyApp: a Ctx loads only in the game's start (another hook's Ctx is a copy the App drops)");
+        if (opts.clock and !app.starting) @panic("gk_save.applyApp: a Ctx restores the clock only in the game's start (another hook's Ctx is a copy the App drops); pass .clock = false to load the World alone");
         break :blk app.gpa orelse @panic("gk_save.applyApp: this Ctx has no World allocator (Ctx.gpa; Headless.context sets it)");
     } else app.gpa;
     if (d.find(M.id) == null) return false;
@@ -420,14 +421,41 @@ test "a load uses the World's allocator, never the document's" {
     var third = try gk_world.App.headless(gpa, .{ .seed = 2 }, RtSim);
     defer third.deinit();
     try testing.expectEqual(first.hash(), third.hash());
+    const at_save = first.hash();
     try first.tick(25);
     try third.tick(25);
     try testing.expectEqual(first.hash(), third.hash());
 
-    // applyWorld takes the World's allocator explicitly.
+    // applyWorld takes the World's allocator explicitly. `pending` is reset first, or `start` would load the save and
+    // the call below would restore nothing new.
+    RtSim.pending = null;
     var fourth = try gk_world.App.headless(gpa, .{ .seed = 3 }, RtSim);
     defer fourth.deinit();
+    try testing.expect(fourth.hash() != at_save);
     try testing.expect(try doc.applyWorld(RtSave, gpa, fourth.world, &report, .{}));
+    try testing.expectEqual(at_save, fourth.hash());
+    try testing.expectEqual(@as(u64, 0), fourth.tick_count); // applyWorld leaves the clock alone
+}
+
+test "applyApp with .clock = false loads the World from any hook's Ctx" {
+    const gpa = testing.allocator;
+    var first = try gk_world.App.headless(gpa, .{ .seed = 9 }, RtSim);
+    defer first.deinit();
+    try first.tick(40);
+    var doc = Doc.init(gpa);
+    defer doc.deinit();
+    try doc.putApp(RtSave, &first);
+
+    var second = try gk_world.App.headless(gpa, .{ .seed = 5 }, RtSim);
+    defer second.deinit();
+    try second.tick(2);
+    var ctx = second.context();
+    try testing.expect(!ctx.starting); // not in `start`: restoring the clock here would panic
+    var report: gk_world.RestoreReport = .{};
+    try testing.expect(try doc.applyApp(RtSave, &ctx, &report, .{ .clock = false }));
+    try testing.expectEqual(first.hash(), second.hash());
+    try testing.expectEqual(@as(u64, 2), second.tick_count);
+    try testing.expectEqual(@as(u64, 5), second.seed);
 }
 
 test "module data may nest max_depth - data_outer levels: what saves, loads" {
