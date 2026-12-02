@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Behaviour change on mobile: the frame rate is capped at 60 by default.** `host.app.Config.frame_cap_hz` is null by
+  default, which now means 60 on Android and iOS (the display rate on desktop, as before). A 120 Hz phone used to draw 120
+  frames a second at a 30 Hz tick, because nothing but the swapchain paced the loop. A game that wants the old behaviour sets
+  `.frame_cap_hz = 0`; any other value is used as given, and `host.power.setFrameCap(hz)` changes it at run time. On Android the
+  display is asked for the rate as well (`ANativeWindow_setFrameRate`, API 30), and SDL's callback-rate pacing hint is set
+  only while the display refreshes faster than the cap, so a 60 Hz phone is paced by vsync alone. On iOS the cap is a no-op until the iOS host
+  work. A game that set `SDL_HINT_MAIN_CALLBACK_RATE` itself should use `frame_cap_hz` or `setFrameCap` instead (GKIT-70).
+- `host.power`: battery, thermal status and thermal headroom from a `gk-power` sampler thread (no binder call on the frame
+  thread), read with `host.power.status()` in `frame` or `draw` (never in `tick`: it is device state, not game state);
+  `Config.power` configures it. Profiler plots `power.thermal`, `power.headroom`, `power.battery_pct`; `gk-ctl get power`
+  (GKIT-70).
+- `engine.thermal`, an opt-in plugin that caps to 30 fps at `.severe` thermal status or worse and restores the game's cap
+  at `.light` or better (GKIT-70).
+
 ### Android dev loop and App Distribution (GKIT-66, GKIT-71)
 - `AndroidApkOptions` gains `host` (the `HostOptions` of `GameOptions.host`, now defined in `android_apk.zig` and re-exported by
   `build.zig`), `profile` (`.release` default, `.dev`) and `dev_listen_port`. `addAndroidApp` passes only the options the game set

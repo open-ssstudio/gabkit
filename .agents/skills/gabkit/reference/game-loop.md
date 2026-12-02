@@ -18,6 +18,10 @@ unchanged; GabKit plans to remove it (E2b in `docs/engine.md`).
 - The host pauses ticks and frames while the app is backgrounded, minimized or occluded. In `.background` (an event)
   finish saving and pause audio before returning.
 - Rules change only in `tick`. `frame` and `draw` read state and present; they never advance the simulation.
+- `hz` is the tick rate, not the frame rate. `Config.frame_cap_hz` (`?u16`) caps frames: null is 60 on Android and iOS and the
+  display rate on desktop; `0` on mobile keeps the uncapped swapchain pacing; `host.power.setFrameCap(hz)` changes it at
+  run time. `try app.add(engine.thermal)` drops to 30 fps at `.severe` thermal status or worse (`docs/host.md` "Device
+  power and thermal").
 - Run the rules at the rate the design says. If the display rate is higher, set `hz` to the rules rate and interpolate;
   do not run a private accumulator inside a 60 Hz tick.
 
@@ -99,6 +103,8 @@ in add order. Each hook is a profiler zone `engine.<hook>.<plugin>` (the game's 
 | `engine.devtools` | `ctx.get(engine.devtools).?.dev`: register tunables in the game's `start`; `ready` attaches them; `draw` puts the dev overlay on top (`f.top`, composed last, so do not push `dev.frame(hc)` yourself). Inert headless: registration works, nothing attaches, no guard needed |
 | `engine.agent` | The `engine` query (ticks, seed and its source, pause state, held failure) |
 | `engine.profiler` | `engine.ticks` plot and the overlay |
+
+Opt-in, not in `defaults`: `engine.thermal` (frame cap 30 at `.severe`, restored at `.light`; `app.add(engine.thermal)`).
 
 Render, text and audio allocate through counting allocators tagged `render`, `text` and `audio`, so steady frames show
 `allocs == 0` in a budget. Game state that belongs to no table, such as tuned values, can be a plugin's `State`:

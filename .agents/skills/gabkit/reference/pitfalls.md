@@ -29,6 +29,7 @@ seen in games built on GabKit, and the right way. The rules behind them are in [
 | An eased camera (or any smoothed presentation value) left easing after a fast-forward or a seek | Snap it to its target when drawing begins, or the first drawn frames show the ease catching up |
 | Advancing presentation clocks (animation time) on a script's frame 0 | Frame 0 is a warm-up frame; skip the advance there, or every later frame is shifted by one |
 | Counting ticks by counting frames | A frame is not a tick: a frame can run no tick (for example a pick or input step that takes none). Count ticks in the tick |
+| Reading `host.power.status()` (thermal, battery, headroom) in `tick` or storing it in the World | It is device state: read it in `frame` or `draw` and change only presentation (quality, particle counts, the frame cap); a replay or rewind would diverge |
 
 ## Allocation
 

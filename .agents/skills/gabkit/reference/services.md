@@ -83,3 +83,11 @@ sign-in, analytics or crash reporting.
   symbols (`.app` route: the same Gradle run as the APK) then the APK. Credentials only from the environment
   (`GOOGLE_APPLICATION_CREDENTIALS`); the step refuses without them and never takes them as arguments.
   `GABKIT_FIREBASE_DRY_RUN=1` prints the plan. A `profile = .dev` app needs `allow_dev_profile = true`. `docs/host.md` "Distribution".
+
+## Power, thermal and frame cap (`docs/host.md` "Device power and thermal")
+
+- `host.power.status()` gives `.thermal` (`.unknown` on desktop), `.headroom`, `.battery_pct`, `.battery` and `.age_ms`
+  from a sampler thread; one atomic load, any thread. Read it in `frame` or `draw`, never `tick`, never into the World.
+- Mobile frames are capped at 60 by default (`Config.frame_cap_hz = null`); `0` opts out, `host.power.setFrameCap(hz)`
+  changes it live. `app.add(engine.thermal)` caps to 30 at `.severe` thermal status and restores at `.light`.
+- `gk-ctl get power`; profiler plots `power.thermal`, `power.headroom`, `power.battery_pct` (-1 unknown).
