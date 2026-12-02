@@ -403,7 +403,7 @@ pub fn History(comptime World: type) type {
         }
 
         /// Allocates the log and the image slots (each started like `live`) and takes the first image at `tick`. The
-        /// depth is `seconds` images, fewer when `max_bytes` cannot hold them, at least 2.
+        /// depth is `seconds + 1` images, fewer when `max_bytes` cannot hold them, at least 2.
         pub fn start(h: *Self, gpa: std.mem.Allocator, live: *const World, tick: u64, hz: u32, seconds: u16, max_bytes: usize, log_bytes: usize) !void {
             std.debug.assert(!h.on and seconds != 0 and hz != 0);
             h.* = .{ .gpa = gpa, .hz = hz, .interval = hz, .seconds = seconds };
