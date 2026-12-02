@@ -418,9 +418,10 @@ Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` t
 the host makes its first SDL calls. The context supplies the config and command-line arguments. The hook
 can install `SDL_SetMemoryFunctions`, register a log callback, or set hints. An error stops startup.
 `Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`. On Android
-the host drops `SDL_INIT_GAMEPAD` and `SDL_INIT_JOYSTICK` first and logs one line (`app.platformInitFlags`): SDL's Android build
-has no joystick subsystem and `SDL_Init` would fail with "SDL not built with joystick support". They return with gamepad input
-(GKIT-78).
+the host drops the flags of every subsystem SDL's Android build compiles out first (camera, haptic, joystick and gamepad, sensor)
+and logs one line naming them (`app.platformInitFlags`): `SDL_Init` would fail with, for example, "SDL not built with joystick
+support". The mask comes from the same list that disables them in the SDL build (`sdl_android.disabled_subsystems`), so
+the two cannot drift. Joystick and gamepad return with gamepad input (GKIT-78).
 On Android, SDL's `nativeSetupJNI` can allocate with libc `malloc` before the hook, and `nativeQuit` can
 free those blocks through the installed callbacks. Wrap SDL's original allocation functions. A custom
 `free` must accept libc blocks, as the fixture's counting wrappers do.
@@ -3819,7 +3820,8 @@ by default. Android version codes are positive integers up to 2,147,483,647.
 (`app.orientationHint`): SDL asks for an orientation again from its resizable window and would override the manifest
 (`sensorLandscape` became a full-sensor window). `portrait` is `Portrait`, `landscape` is `LandscapeLeft` (a fixed landscape),
 `sensorLandscape` is `LandscapeLeft LandscapeRight`, `sensorPortrait` is `Portrait PortraitUpsideDown`; `unspecified` sets
-nothing. A hint the game set itself (in `Config.pre_init`, or `SDL_ORIENTATIONS` in the environment) wins. The value reaches
+nothing. Not an exact copy of the manifest: for the two sensor names SDL asks for its `USER_LANDSCAPE` and `USER_PORTRAIT`
+orientations, which follow the user's rotation lock, where the manifest's `sensorLandscape` and `sensorPortrait` ignore it. A hint the game set itself (in `Config.pre_init`, or `SDL_ORIENTATIONS` in the environment) wins. The value reaches
 the host as the `android-orientation` build option that `addAndroidApk` passes, so the generated activity does not call into Zig.
 
 The manifest handles the Android configuration changes it can declare. On Android 12 and newer,
@@ -3897,8 +3899,10 @@ generated `MainActivity`, the same in the release and the dev profile, does it:
 - `GkSurface` replaces `SDLSurface` (through `createSDLSurface`) and its inset handling. SDL's safe area is the union of the
   system bars, the system gestures, the mandatory gestures, the tappable element and the cutout, and it reports nothing on
   Android 10. `GkSurface` reports **system bars, cutout, mandatory gestures and tappable element** on every API level (Android
-  10 reads them from the getters; its system-window bottom is left out because it carries the keyboard, which the system pans
-  the window for), and publishes the system gesture insets, the back-gesture strips, in `MainActivity.gkGestureInsets`. The
+  10 reads them from the getters, but not its system-window insets: with the stable layout flags they include the hidden
+  navigation bar, about 48 dp at the side in landscape with three buttons, and at the bottom the keyboard the system pans the
+  window for. The bars are hidden, so Android 10 gets the cutout, the mandatory gestures and the tappable element, as Android 11
+  does. Android 10's cutout and gesture values have not been seen on a device: check one), and publishes the system gesture insets, the back-gesture strips, in `MainActivity.gkGestureInsets`. The
   keyboard shown or hidden signal is copied from SDL's code.
 - The check that the Java is still SDL's: the build hashes `SDLActivity.java` and `SDLSurface.java` against the reviewed
   3.4.20 files and stops on a difference (`android_apk.zig`: re-derive the thread patch and `GkSurface`, update the SHA-256).
@@ -3933,14 +3937,19 @@ const kept = gestures.applied();                   // what the system keeps of i
 - **Cleared on a drawable size change** (a rotation, a resize): the rects were in the old surface's pixels. `onMetrics` clears
   and logs before `.resized` is delivered, so a game that sets its rects in `.resized` sets them for the new size. A resume or a
   safe-area change at the same size keeps them.
-- The platform's rule, modelled by the pure `effective(req, pixels, gesture_insets, display_scale)` and shown by `applied()`:
-  only the left and right strips (the width of the gesture insets) can be excluded, the top and the bottom cannot; per strip the
-  union of the rects that touch it, and **at most 200 dp from the bottom** (`max_exclusion_dp`) is honoured. A 300 dp slider
-  at the edge keeps its lower 200 dp. `applied().left` and `.right` are ascending vertical spans in drawable pixels.
+- The platform's rule, modelled by the pure `effective(req, pixels, gesture_insets, display_scale, limit)` and shown by
+  `applied()`: only the left and right strips (the width of the gesture insets) can be excluded, the top and the bottom cannot;
+  per strip the union of the rects that touch it. **With visible bars (`.visible`) at most 200 dp from the bottom**
+  (`max_exclusion_dp`) is honoured: a 300 dp slider at the edge keeps its lower 200 dp. **An immersive game is exempt**: Android
+  lifts the limit for a window whose navigation bar is hidden with transient bars by swipe (and on Android 10 with
+  `HIDE_NAVIGATION` and `IMMERSIVE_STICKY`), which is the immersive default, so `applied()` reports the full rects there.
+  `host.gestures.capped` says which applies; it comes from the `android-system-bars` build option that `addAndroidApk` passes
+  (desktop builds default to immersive, so a desktop run shows the uncapped rule). The exemption is AOSP's documented behaviour
+  and is not yet confirmed on a device. `applied().left` and `.right` are ascending vertical spans in drawable pixels.
 - Desktop: `insets()` are the `--gk-device` preset's gesture insets scaled to drawable pixels (zero without a device), and the
   rects are recorded, so `applied()` and `gk-ctl get gestures` show what a phone would keep.
 - Not available with `.visible`: the activity has no `gkSetGestureExclusion` and no gesture insets, `setExclusion` logs once and
-  `insets()` is zero.
+  `insets()` is zero. The missing method is remembered, so the same list is not looked up again.
 - Call it from the SDL callback thread. The Java side never calls Zig; the method posts to the main looper like `host.share`.
 
 `gk-ctl get gestures` prints `{"insets":[l,t,r,b],"requested":[[x,y,w,h]],"max_dp":200,"synced":true,"applied":{"left":[[y0,y1]],"right":[]}}`.

@@ -814,8 +814,9 @@ const Immersive = struct {
         \\                | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
         \\                | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         \\            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        \\            window.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
         \\        }
+        \\        // SDL's window style sets this flag, which keeps the bars on every API level.
+        \\        window.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);
         \\        // SDL zeroes the insets it reports when it applies its window style; ask for them again.
         \\        if (mSurface != null) mSurface.requestApplyInsets();
         \\    }
@@ -867,15 +868,17 @@ const Immersive = struct {
         \\                    org.libsdl.app.SDLActivity.onNativeScreenKeyboardHidden();
         \\                }
         \\            } else {
-        \\                // Android 10 has the same insets as getters. Its system window bottom also carries the keyboard,
-        \\                // which the system pans the window for there, so that edge is read from the gesture insets only.
+        \\                // Android 10 has the same insets as getters. Its system window insets are not read: with the stable
+        \\                // layout flags they include the hidden navigation bar (about 48 dp at the side in landscape with three
+        \\                // buttons) and, at the bottom, the keyboard the system pans the window for. The bars are hidden, so the
+        \\                // safe area is the cutout, the mandatory gestures and the tappable element, as on Android 11.
         \\                Insets mandatory = insets.getMandatorySystemGestureInsets();
         \\                Insets tappable = insets.getTappableElementInsets();
         \\                Insets gestures = insets.getSystemGestureInsets();
         \\                gkGestureInsets = new int[] { gestures.left, gestures.top, gestures.right, gestures.bottom };
-        \\                left = Math.max(insets.getSystemWindowInsetLeft(), Math.max(mandatory.left, tappable.left));
-        \\                top = Math.max(insets.getSystemWindowInsetTop(), Math.max(mandatory.top, tappable.top));
-        \\                right = Math.max(insets.getSystemWindowInsetRight(), Math.max(mandatory.right, tappable.right));
+        \\                left = Math.max(mandatory.left, tappable.left);
+        \\                top = Math.max(mandatory.top, tappable.top);
+        \\                right = Math.max(mandatory.right, tappable.right);
         \\                bottom = Math.max(mandatory.bottom, tappable.bottom);
         \\                DisplayCutout cutout = insets.getDisplayCutout();
         \\                if (cutout != null) {
@@ -1059,6 +1062,8 @@ test "immersive is the default and release and dev differ only in the dev method
         try std.testing.expect(contains(release, code));
         try std.testing.expect(contains(dev, code));
     }
+    try std.testing.expect(!contains(release, "getSystemWindowInset"));
+    try std.testing.expect(contains(release, "        }\n        // SDL's window style sets this flag, which keeps the bars on every API level.\n        window.clearFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN);"));
     try std.testing.expect(!contains(release, "getArguments"));
     try std.testing.expect(contains(dev, "getArguments"));
     const start = std.mem.indexOf(u8, dev, "\n\n    private static final int GK_LISTEN_PORT").?;

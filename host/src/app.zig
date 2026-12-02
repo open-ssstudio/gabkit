@@ -8,6 +8,7 @@ const Clock = @import("clock.zig").Clock;
 const Lifecycle = @import("clock.zig").Lifecycle;
 const agent = @import("agent/agent.zig");
 const device_presets = @import("device_presets.zig");
+const sdl_android = @import("../sdl_android.zig");
 const devtools = host.devtools;
 
 pub const Config = struct {
@@ -166,13 +167,37 @@ fn applyOrientationHint(orientation: []const u8, android: bool) void {
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_ORIENTATIONS, hint.ptr);
 }
 
-/// `Config.init_flags` as this platform's SDL can take them. SDL's Android build has no joystick support, so
-/// `SDL_Init` with `SDL_INIT_JOYSTICK` or `SDL_INIT_GAMEPAD` (which implies it) fails with "SDL not built with joystick
-/// support". They are dropped there until gamepad input lands (GKIT-78).
+/// The `SDL_INIT_*` flags of the subsystems SDL's Android build compiles out (`sdl_android.disabled_subsystems`: the one list
+/// the SDL build and this mask share). `SDL_Init` with one of them fails ("SDL not built with joystick support"). The
+/// gamepad flag implies the joystick one.
+const android_unsupported_init: sdl.SDL_InitFlags = blk: {
+    var mask: sdl.SDL_InitFlags = 0;
+    for (sdl_android.disabled_subsystems) |name| {
+        if (@hasDecl(sdl, "SDL_INIT_" ++ name)) mask |= @field(sdl, "SDL_INIT_" ++ name);
+        if (std.mem.eql(u8, name, "JOYSTICK")) mask |= sdl.SDL_INIT_GAMEPAD;
+    }
+    break :blk mask;
+};
+
+/// `Config.init_flags` as this platform's SDL can take them: on Android the flags of the compiled-out subsystems (camera,
+/// haptic, joystick and gamepad, sensor) are dropped. Joystick and gamepad return with GKIT-78.
 pub fn platformInitFlags(requested: sdl.SDL_InitFlags, android: bool) struct { flags: sdl.SDL_InitFlags, dropped: sdl.SDL_InitFlags } {
     if (!android) return .{ .flags = requested, .dropped = 0 };
-    const unsupported = sdl.SDL_INIT_GAMEPAD | sdl.SDL_INIT_JOYSTICK;
-    return .{ .flags = requested & ~unsupported, .dropped = requested & unsupported };
+    return .{ .flags = requested & ~android_unsupported_init, .dropped = requested & android_unsupported_init };
+}
+
+/// `SDL_INIT_GAMEPAD, SDL_INIT_SENSOR` for the flags in `dropped`, for the log line.
+fn initFlagNames(dropped: sdl.SDL_InitFlags, buf: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    var first = true;
+    const names = comptime sdl_android.disabled_subsystems ++ [_][]const u8{"GAMEPAD"};
+    inline for (names) |name| {
+        if (@hasDecl(sdl, "SDL_INIT_" ++ name) and dropped & @field(sdl, "SDL_INIT_" ++ name) != 0) {
+            w.print("{s}SDL_INIT_{s}", .{ if (first) "" else ", ", name }) catch {};
+            first = false;
+        }
+    }
+    return w.buffered();
 }
 
 pub const Metrics = struct {
@@ -845,7 +870,12 @@ pub fn Callbacks(comptime Game: type) type {
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
             const sdl_init = platformInitFlags(config.init_flags, builtin.abi.isAndroid());
-            if (sdl_init.dropped != 0) sdl.SDL_Log("gk: Android's SDL has no joystick or gamepad subsystem until GKIT-78: dropped SDL_INIT_GAMEPAD and SDL_INIT_JOYSTICK from Config.init_flags");
+            if (sdl_init.dropped != 0) {
+                var names: [128]u8 = undefined;
+                const dropped = initFlagNames(sdl_init.dropped, names[0 .. names.len - 1]);
+                names[dropped.len] = 0;
+                sdl.SDL_Log("gk: Android's SDL is built without those subsystems, so Config.init_flags lost: %s", @as([*:0]const u8, @ptrCast(&names)));
+            }
             if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | sdl_init.flags)) return error.SdlInit;
             try host.profiler.init(config.profiler);
             errdefer host.profiler.deinit();
@@ -3829,16 +3859,18 @@ test "the orientation hint is set on Android unless the game set one, and never 
     try std.testing.expectEqualStrings("Portrait", std.mem.span(sdl.SDL_GetHint(sdl.SDL_HINT_ORIENTATIONS).?));
 }
 
-test "Android drops the joystick and gamepad init flags, other platforms keep them" {
-    const wanted = sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_GAMEPAD | sdl.SDL_INIT_SENSOR;
+test "Android drops the flags of every subsystem its SDL build compiles out, other platforms keep them" {
+    const wanted = sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_GAMEPAD | sdl.SDL_INIT_SENSOR | sdl.SDL_INIT_HAPTIC | sdl.SDL_INIT_CAMERA;
     const android = platformInitFlags(wanted, true);
-    try std.testing.expectEqual(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_SENSOR, android.flags);
-    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_GAMEPAD), android.dropped);
-    try std.testing.expectEqual(sdl.SDL_INIT_AUDIO, platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_JOYSTICK, true).flags);
-    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), platformInitFlags(sdl.SDL_INIT_AUDIO, true).dropped);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO), android.flags);
+    try std.testing.expectEqual(wanted & ~@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO), android.dropped);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_JOYSTICK, true).flags);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_EVENTS, true).dropped);
     const desktop = platformInitFlags(wanted, false);
     try std.testing.expectEqual(wanted, desktop.flags);
     try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), desktop.dropped);
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("SDL_INIT_CAMERA, SDL_INIT_HAPTIC, SDL_INIT_JOYSTICK, SDL_INIT_SENSOR, SDL_INIT_GAMEPAD", initFlagNames(wanted | sdl.SDL_INIT_JOYSTICK, &buf));
 }
 
 test "withSafeOverride scales window points to drawable pixels, clamps, and passes the platform's through" {

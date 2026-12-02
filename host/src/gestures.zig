@@ -14,6 +14,7 @@
 //! rotation or a resize): a game sets them again in `.resized`. Call from the SDL callback thread only.
 const std = @import("std");
 const builtin = @import("builtin");
+const host_options = @import("host_options");
 
 const log = std.log.scoped(.gk_gestures);
 
@@ -48,10 +49,16 @@ pub const View = struct {
     display_scale: f32,
 };
 
+/// Whether Android's 200 dp limit applies to this build: not to an immersive game (a window whose navigation bar is hidden
+/// with transient bars by swipe is exempt, so it gets every rect it asks for), only to `Identity.system_bars = .visible`.
+/// From the `android-system-bars` build option; desktop builds default to immersive.
+pub const capped = std.mem.eql(u8, host_options.android_system_bars, "visible");
+
 /// Pure model of Android's exclusion rule. Per side strip (the width of `gesture_insets` left or right, drawable pixels),
-/// the union of the requested rects that touch it, cut to the bottom `max_exclusion_dp` (`display_scale` pixels per dp).
-pub fn effective(req: []const Rect, pixels: [2]f32, gesture_insets: [4]f32, display_scale: f32) Applied {
-    const budget = if (std.math.isFinite(display_scale) and display_scale > 0) max_exclusion_dp * display_scale else 0;
+/// the union of the requested rects that touch it and, when `limit` is set (visible bars), cut to the bottom
+/// `max_exclusion_dp` (`display_scale` pixels per dp).
+pub fn effective(req: []const Rect, pixels: [2]f32, gesture_insets: [4]f32, display_scale: f32, limit: bool) Applied {
+    const budget = if (!limit) std.math.inf(f32) else if (std.math.isFinite(display_scale) and display_scale > 0) max_exclusion_dp * display_scale else 0;
     const rects = req[0..@min(req.len, max_rects)];
     return .{
         .left = edge(rects, 0, gesture_insets[0], pixels[1], budget),
@@ -178,7 +185,7 @@ pub fn insets() [4]f32 {
 
 /// What the platform keeps of the requested rects now (`effective` over the held rects, strips and scale).
 pub fn applied() Applied {
-    return effective(requested[0..count], seen_view.pixels, gesture_px, seen_view.display_scale);
+    return effective(requested[0..count], seen_view.pixels, gesture_px, seen_view.display_scale, capped);
 }
 
 /// The host calls this on every `Metrics` fetch, before it delivers `.resized`: a changed drawable size clears the
@@ -192,7 +199,9 @@ pub fn onMetrics(view: View, fake_gesture: ?[4]f32) void {
         log.info("drawable size changed to {d}x{d}: {d} exclusion rects cleared", .{ view.pixels[0], view.pixels[1], count });
         clear();
     }
-    gesture_px = if (fake_gesture) |g| .{
+    // A minimised window can report no size: no strip rather than NaN or Inf (which would also break the query's JSON).
+    const sized = view.window[0] > 0 and view.window[1] > 0;
+    gesture_px = if (fake_gesture) |g| if (!sized) .{ 0, 0, 0, 0 } else .{
         g[0] * view.pixels[0] / view.window[0],
         g[1] * view.pixels[1] / view.window[1],
         g[2] * view.pixels[0] / view.window[0],
@@ -209,7 +218,7 @@ pub fn query(_: ?*anyopaque, w: *std.Io.Writer) !void {
         try w.print("[{d},{d},{d},{d}]", .{ r.x, r.y, r.w, r.h });
     }
     const a = applied();
-    try w.print("],\"max_dp\":{d},\"synced\":{any},\"applied\":{{\"left\":[", .{ max_exclusion_dp, synced });
+    try w.print("],\"max_dp\":{d},\"capped\":{any},\"synced\":{any},\"applied\":{{\"left\":[", .{ max_exclusion_dp, capped, synced });
     try writeEdge(w, &a.left);
     try w.writeAll("],\"right\":[");
     try writeEdge(w, &a.right);
@@ -223,14 +232,25 @@ fn writeEdge(w: *std.Io.Writer, e: *const Edge) !void {
     }
 }
 
+/// Calls into the platform; counted so a test can see that an unchanged list crosses nothing.
+var pushes: u32 = 0;
+
 fn push(rects: []const Rect) bool {
+    pushes += 1;
     if (comptime !builtin.abi.isAndroid()) return true;
-    if (Android.setRects(rects)) return true;
-    if (!warned_unavailable) {
-        warned_unavailable = true;
-        log.warn("the system did not take the gesture exclusion (the activity has no gkSetGestureExclusion: Identity.system_bars is .visible?)", .{});
+    switch (Android.setRects(rects)) {
+        .queued => return true,
+        // A `.visible` activity has no method, now or ever: the rects stay on the Zig side and count as held, so the same
+        // list is not looked up (and thrown at) again every frame.
+        .missing => {
+            if (!warned_unavailable) {
+                warned_unavailable = true;
+                log.warn("the activity has no gkSetGestureExclusion (Identity.system_bars is .visible): the exclusion stays on the Zig side", .{});
+            }
+            return true;
+        },
+        .failed => return false,
     }
-    return false;
 }
 
 const Android = struct {
@@ -240,23 +260,36 @@ const Android = struct {
     const Env = *ndk.JNIEnv;
     const Table = *const ndk.struct_JNINativeInterface;
 
-    // The activity class is process-lifetime: the global ref and the field id are cached once. A missing field is
-    // permanent (a `.visible` activity), a missing activity is transient.
+    // The activity class is process-lifetime: the global ref, the field id and the method id are cached once. A missing field
+    // or method is permanent (a `.visible` activity), a missing activity is transient.
     var class: ndk.jclass = null;
     var field: ndk.jfieldID = null;
     var field_missing = false;
+    var method: ndk.jmethodID = null;
+    var method_missing = false;
 
-    fn setRects(rects: []const Rect) bool {
-        const env: Env = @ptrCast(@alignCast(sdl.SDL_GetAndroidJNIEnv() orelse return false));
+    const Push = enum { queued, missing, failed };
+
+    fn setRects(rects: []const Rect) Push {
+        if (method_missing) return .missing;
+        const env: Env = @ptrCast(@alignCast(sdl.SDL_GetAndroidJNIEnv() orelse return .failed));
         const jni: Table = env.*;
-        if (jni.ExceptionCheck.?(env) != 0) return false;
+        if (jni.ExceptionCheck.?(env) != 0) return .failed;
         defer if (jni.ExceptionCheck.?(env) != 0) jni.ExceptionClear.?(env);
-        const activity: ndk.jobject = @ptrCast(sdl.SDL_GetAndroidActivity() orelse return false);
+        const activity: ndk.jobject = @ptrCast(sdl.SDL_GetAndroidActivity() orelse return .failed);
         defer jni.DeleteLocalRef.?(env, activity);
-        const activity_class = jni.GetObjectClass.?(env, activity) orelse return false;
-        defer jni.DeleteLocalRef.?(env, activity_class);
-        const method = jni.GetMethodID.?(env, activity_class, "gkSetGestureExclusion", "([I)Z") orelse return false;
-        const quads = jni.NewIntArray.?(env, @intCast(rects.len * 4)) orelse return false;
+        if (method == null) {
+            const local = jni.GetObjectClass.?(env, activity) orelse return .failed;
+            defer jni.DeleteLocalRef.?(env, local);
+            const id = jni.GetMethodID.?(env, local, "gkSetGestureExclusion", "([I)Z") orelse {
+                method_missing = true;
+                return .missing;
+            };
+            // The class ref is shared with `pollInsets`.
+            if (class == null) class = jni.NewGlobalRef.?(env, local) orelse return .failed;
+            method = id;
+        }
+        const quads = jni.NewIntArray.?(env, @intCast(rects.len * 4)) orelse return .failed;
         defer jni.DeleteLocalRef.?(env, quads);
         for (rects, 0..) |r, i| {
             // Whole pixels, widened: floor the origin, ceil the far edge.
@@ -267,7 +300,7 @@ const Android = struct {
         }
         const args = [_]ndk.jvalue{.{ .l = quads }};
         const queued = jni.CallBooleanMethodA.?(env, activity, method, &args);
-        return jni.ExceptionCheck.?(env) == 0 and queued != 0;
+        return if (jni.ExceptionCheck.?(env) == 0 and queued != 0) .queued else .failed;
     }
 
     fn pollInsets() ?[4]f32 {
@@ -285,7 +318,7 @@ const Android = struct {
                 field_missing = true;
                 return null;
             };
-            class = jni.NewGlobalRef.?(env, local) orelse return null;
+            if (class == null) class = jni.NewGlobalRef.?(env, local) orelse return null;
             field = id;
         }
         const array: ndk.jintArray = @ptrCast(jni.GetStaticObjectField.?(env, class, field) orelse return null);
@@ -317,13 +350,13 @@ const phone = [2]f32{ 1080, 2400 };
 const strips = [4]f32{ 66, 0, 66, 0 };
 
 test "effective: a rect outside the strips excludes nothing" {
-    const a = effective(&.{box(100, 0, 800, 2400)}, phone, strips, 2.625);
+    const a = effective(&.{box(100, 0, 800, 2400)}, phone, strips, 2.625, true);
     try eq(@as(u8, 0), a.left.len);
     try eq(@as(u8, 0), a.right.len);
 }
 
 test "effective: a 300 dp rect on the left edge keeps its bottom 200 dp" {
-    const a = effective(&.{box(0, 1500, 60, 787)}, phone, strips, 2.625);
+    const a = effective(&.{box(0, 1500, 60, 787)}, phone, strips, 2.625, true);
     try eq(@as(u8, 1), a.left.len);
     try eq(@as(f32, 2287 - 525), a.left.spans[0].y0);
     try eq(@as(f32, 2287), a.left.spans[0].y1);
@@ -331,14 +364,14 @@ test "effective: a 300 dp rect on the left edge keeps its bottom 200 dp" {
 }
 
 test "effective: overlapping rects union and touching ones join" {
-    const a = effective(&.{ box(0, 100, 30, 200), box(10, 250, 30, 200), box(0, 450, 30, 50), box(0, 1000, 30, 10) }, phone, strips, 2.625);
+    const a = effective(&.{ box(0, 100, 30, 200), box(10, 250, 30, 200), box(0, 450, 30, 50), box(0, 1000, 30, 10) }, phone, strips, 2.625, true);
     try eq(@as(u8, 2), a.left.len);
     try eq(Span{ .y0 = 100, .y1 = 500 }, a.left.spans[0]);
     try eq(Span{ .y0 = 1000, .y1 = 1010 }, a.left.spans[1]);
 }
 
 test "effective: the budget is per edge and spent from the bottom across spans" {
-    const a = effective(&.{ box(0, 0, 30, 400), box(0, 1000, 30, 300), box(1030, 0, 50, 2400) }, phone, strips, 2.625);
+    const a = effective(&.{ box(0, 0, 30, 400), box(0, 1000, 30, 300), box(1030, 0, 50, 2400) }, phone, strips, 2.625, true);
     // Left: 300 px at the bottom, then 225 px of the 400 px span's lower part.
     try eq(@as(u8, 2), a.left.len);
     try eq(Span{ .y0 = 175, .y1 = 400 }, a.left.spans[0]);
@@ -348,10 +381,49 @@ test "effective: the budget is per edge and spent from the bottom across spans" 
     try eq(Span{ .y0 = 2400 - 525, .y1 = 2400 }, a.right.spans[0]);
 }
 
+test "effective: immersive keeps every rect, only the strips and the screen limit it" {
+    const a = effective(&.{ box(0, 1500, 60, 787), box(0, 0, 30, 400), box(1000, 100, 80, 2000) }, phone, strips, 2.625, false);
+    try eq(@as(u8, 2), a.left.len);
+    try eq(Span{ .y0 = 0, .y1 = 400 }, a.left.spans[0]);
+    try eq(Span{ .y0 = 1500, .y1 = 2287 }, a.left.spans[1]);
+    try eq(@as(u8, 1), a.right.len);
+    try eq(Span{ .y0 = 100, .y1 = 2100 }, a.right.spans[0]);
+    // The 200 dp limit is only for visible bars.
+    try eq(@as(u8, 1), effective(&.{box(1000, 100, 80, 2000)}, phone, strips, 2.625, true).right.len);
+    try eq(Span{ .y0 = 1575, .y1 = 2100 }, effective(&.{box(1000, 100, 80, 2000)}, phone, strips, 2.625, true).right.spans[0]);
+}
+
+test "an unchanged list crosses nothing into the platform" {
+    reset();
+    defer reset();
+    pushes = 0;
+    try setExclusion(&[_]Rect{box(0, 100, 40, 300)});
+    try eq(@as(u32, 1), pushes);
+    try setExclusion(&[_]Rect{box(0, 100, 40, 300)});
+    try setExclusion(&[_]Rect{ box(0, 100, 40, 300), box(0, 100, 40, 300) });
+    try eq(@as(u32, 1), pushes);
+    try setExclusion(&[_]Rect{box(0, 100, 40, 301)});
+    try eq(@as(u32, 2), pushes);
+    clear();
+    clear();
+    try eq(@as(u32, 3), pushes);
+}
+
+test "a window with no size gives no strips, not NaN" {
+    reset();
+    defer reset();
+    onMetrics(.{ .pixels = .{ 750, 1624 }, .window = .{ 0, 0 }, .display_scale = 2 }, .{ 0, 0, 0, 21 });
+    try eq([4]f32{ 0, 0, 0, 0 }, insets());
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try query(null, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "nan") == null and std.mem.indexOf(u8, w.buffered(), "inf") == null);
+}
+
 test "effective: no strip, no scale and clipped or empty rects" {
-    try eq(@as(u8, 0), effective(&.{box(0, 0, 30, 100)}, phone, .{ 0, 0, 0, 0 }, 2.625).left.len);
-    try eq(@as(u8, 0), effective(&.{box(0, 0, 30, 100)}, phone, strips, 0).left.len);
-    const clipped = effective(&.{ box(0, -50, 30, 100), box(0, 2390, 30, 100), box(0, 10, 0, 100) }, phone, strips, 2.625);
+    try eq(@as(u8, 0), effective(&.{box(0, 0, 30, 100)}, phone, .{ 0, 0, 0, 0 }, 2.625, true).left.len);
+    try eq(@as(u8, 0), effective(&.{box(0, 0, 30, 100)}, phone, strips, 0, true).left.len);
+    const clipped = effective(&.{ box(0, -50, 30, 100), box(0, 2390, 30, 100), box(0, 10, 0, 100) }, phone, strips, 2.625, true);
     try eq(@as(u8, 2), clipped.left.len);
     try eq(Span{ .y0 = 0, .y1 = 50 }, clipped.left.spans[0]);
     try eq(Span{ .y0 = 2390, .y1 = 2400 }, clipped.left.spans[1]);
@@ -407,10 +479,13 @@ test "desktop: insets come from the preset's window points, scaled to drawable p
     // The preset's side strips drive `applied`.
     onMetrics(.{ .pixels = .{ 1624, 750 }, .window = .{ 812, 375 }, .display_scale = 2 }, .{ 10, 0, 10, 0 });
     try setExclusion(&[_]Rect{box(0, 0, 40, 750)});
+    // The default build is immersive: the whole rect is kept. With visible bars only the bottom 200 dp (400 px here) is.
     const a = applied();
     try eq(@as(u8, 1), a.left.len);
-    try eq(Span{ .y0 = 350, .y1 = 750 }, a.left.spans[0]);
+    try eq(Span{ .y0 = 0, .y1 = 750 }, a.left.spans[0]);
     try eq(@as(u8, 0), a.right.len);
+    const visible = effective(requested[0..count], seen_view.pixels, gesture_px, seen_view.display_scale, true);
+    try eq(Span{ .y0 = 350, .y1 = 750 }, visible.left.spans[0]);
 }
 
 test "query is one JSON object" {
@@ -422,7 +497,7 @@ test "query is one JSON object" {
     var w: std.Io.Writer = .fixed(&buf);
     try query(null, &w);
     try std.testing.expectEqualStrings(
-        "{\"insets\":[60,0,60,0],\"requested\":[[0,2000,30,400]],\"max_dp\":200,\"synced\":true,\"applied\":{\"left\":[[2000,2400]],\"right\":[]}}",
+        "{\"insets\":[60,0,60,0],\"requested\":[[0,2000,30,400]],\"max_dp\":200,\"capped\":false,\"synced\":true,\"applied\":{\"left\":[[2000,2400]],\"right\":[]}}",
         w.buffered(),
     );
 }
