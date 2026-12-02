@@ -8,12 +8,15 @@
   `frees:TAG`). A capture carries them in the `allocs` and `frees` of each `live_bytes` event. **`.gkprof` is version 6**
   (the version 5 byte layout, with those fields now meaningful; version 2 to 5 files still read and have no per-tag
   counts). `gk-prof summary` prints `tag_allocs` and `diff` rows `TAG/allocs` and `TAG/frees`.
+  A frame's tag events are held a place in its event buffer, so a zone overflow cannot drop them; `tags_dropped` counts tags
+  past the frame's 16-tag table, and `allocs:TAG` of a name that is not a tag (a zone or plot) is an unknown metric.
 - Cost, by instruction counts (`crowd-demo --bench --units 20000`, profiler on, six alternating runs): `profiler.global.endFrame`
   median 3384 to 3424 instructions before and 3469 to 3508 after (about 100 more per frame, the tag walk), the render's 17.29M
   unchanged. `--bench` now prints that `endFrame` median. A counted allocation or free costs one more atomic add.
 - `gk-prof summary` adds `p50` (median) to every counter row, and `diff` counter rows lead with `baseline_p50`,
-  `candidate_p50`, `delta_p50` and `percent_p50` and are sorted by the median change; the mean fields are unchanged and
-  stay in each row. Compare builds by median instruction counts.
+  `candidate_p50`, `delta_p50` and `percent_p50`; time and hardware counters are sorted by the median change, event counts
+  (`allocs`, `uploads`, ...) and the tag rows by the mean change; the mean fields are unchanged and stay in each row. Compare
+  builds by median instruction counts.
 - `gk-prof summary` prints `capture_range` (the first and last frame the capture holds), and `--frames A..B` that selects
   no frame is an error that shows that range (exit 2).
 - `tune.set` needs no `--tune-file`: a scripted `tune.set` stages on in-memory overrides and applies at the next frame boundary
