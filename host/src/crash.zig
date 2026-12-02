@@ -6,10 +6,11 @@ const io = std.Io.Threaded.global_single_threaded.io();
 
 const log_count = 16;
 const line_bytes = 192;
-const trace_count = 32;
+pub const trace_count = 32;
 const module_capacity = 512;
 const image_name_bytes = 192;
 const module_index_mask: u8 = 1;
+// Each pinned report adds this; the table is republished only while no report holds it.
 const module_reader: u8 = 2;
 const build_id_missing = "unavailable";
 pub const max_report_bytes = 16 * 1024;
@@ -236,16 +237,45 @@ fn claim(thread: i32) bool {
     return enabled.load(.acquire) and writer.cmpxchgStrong(0, thread, .acq_rel, .acquire) == null;
 }
 
-const Report = struct {
+/// A fatal report is being written or was written: the process is ending.
+pub fn writing() bool {
+    return writer.load(.acquire) != 0;
+}
+
+/// Report text in a caller's buffer; bytes past its end are dropped. Async-signal-safe.
+pub const Report = struct {
+    buf: []u8,
     len: usize = 0,
 
-    fn append(r: *Report, bytes: []const u8) void {
-        const n = @min(bytes.len, output.len - r.len);
-        @memcpy(output[r.len..][0..n], bytes[0..n]);
+    pub fn text(r: *const Report) []const u8 {
+        return r.buf[0..r.len];
+    }
+
+    pub fn append(r: *Report, bytes: []const u8) void {
+        const n = @min(bytes.len, r.buf.len - r.len);
+        @memcpy(r.buf[r.len..][0..n], bytes[0..n]);
         r.len += n;
     }
 
-    fn hex(r: *Report, value: usize) void {
+    /// At most `max` bytes of `bytes` on one line, escaped as the report's text fields are.
+    pub fn escaped(r: *Report, bytes: []const u8, max: usize) void {
+        r.len += singleLine(r.buf[r.len..][0..@min(max, r.buf.len - r.len)], bytes).len;
+    }
+
+    pub fn decimal(r: *Report, value: u64) void {
+        var buf: [20]u8 = undefined;
+        var i: usize = buf.len;
+        var v = value;
+        while (true) {
+            i -= 1;
+            buf[i] = '0' + @as(u8, @intCast(v % 10));
+            v /= 10;
+            if (v == 0) break;
+        }
+        r.append(buf[i..]);
+    }
+
+    pub fn hex(r: *Report, value: usize) void {
         const digits = "0123456789abcdef";
         var buf: [2 + @sizeOf(usize) * 2]u8 = undefined;
         buf[0..2].* = "0x".*;
@@ -258,12 +288,12 @@ const Report = struct {
 };
 
 fn record(kind: []const u8, message: []const u8, fault: ?usize, stack: []const usize) void {
-    var report: Report = .{};
+    var report: Report = .{ .buf = &output };
     report.append(header[0..header_len]);
     report.append("kind: ");
     report.append(kind);
     report.append("\nmessage: ");
-    report.len += singleLine(output[report.len..][0..1024], message).len;
+    report.escaped(message, 1024);
     if (fault) |addr| {
         report.append("\nfault-address: ");
         report.hex(addr);
@@ -298,13 +328,23 @@ fn record(kind: []const u8, message: []const u8, fault: ?usize, stack: []const u
     }
 }
 
-fn appendTrace(report: *Report, stack: []const usize) void {
+/// The report header's lines after its title (build ID, load base, OS, CPU, ABI, app version); nothing before `init`.
+pub fn appendHeader(report: *Report) void {
+    const h = header[0..header_len];
+    const title = std.mem.indexOfScalar(u8, h, '\n') orelse return;
+    report.append(h[title + 1 ..]);
+}
+
+/// The `modules` and `stack` sections for `stack` (at most `trace_count` addresses). Async-signal-safe.
+pub fn appendTrace(report: *Report, stack: []const usize) void {
+    std.debug.assert(stack.len <= trace_count);
     report.append("\nmodules:\n");
     var indices: [trace_count]?usize = undefined;
-    if (elf_signals) {
-        // There is only one report writer. Pin its snapshot until the frame tags and module rows are ready.
-        const state = module_state.fetchOr(module_reader, .acq_rel);
-        defer _ = module_state.fetchAnd(~module_reader, .release);
+    // The tables are filled by `init`, before it sets `enabled`.
+    if (elf_signals and enabled.load(.acquire)) {
+        // Pin the snapshot until the frame tags and module rows are ready (a crash and a freeze report can overlap).
+        const state = module_state.fetchAdd(module_reader, .acq_rel);
+        defer _ = module_state.fetchSub(module_reader, .release);
         const table = &module_tables[state & module_index_mask];
         var used: std.StaticBitSet(module_capacity) = .empty;
         if (table.images[0].end != 0) used.set(0);
@@ -344,6 +384,37 @@ fn appendTrace(report: *Report, stack: []const usize) void {
         report.append(" ");
         if (index) |i| report.hex(i) else report.append("?");
         report.append("\n");
+    }
+}
+
+/// Each address of `stack` as `module+0xOFFSET BUILD` (the module's file name, the address less its load bias, and the
+/// first 8 hex digits of its GNU build ID, empty when it has none), or `?+0xADDRESS ` outside every module, with
+/// `separator` between frames. ELF hosts only; elsewhere every frame is outside.
+pub fn appendFrames(report: *Report, stack: []const usize, separator: u8) void {
+    const pinned = elf_signals and enabled.load(.acquire);
+    const state = if (pinned) module_state.fetchAdd(module_reader, .acq_rel) else 0;
+    defer if (pinned) {
+        _ = module_state.fetchSub(module_reader, .release);
+    };
+    const table: ?*const ModuleTable = if (pinned) &module_tables[state & module_index_mask] else null;
+    for (stack, 0..) |addr, n| {
+        if (n != 0) report.append(&.{separator});
+        const image: ?*const Image = if (table) |t| for (t.images[0..t.count]) |*image| {
+            if (addr >= image.start and addr < image.end) break image;
+        } else null else null;
+        const found = image orelse {
+            report.append("?+");
+            report.hex(addr);
+            report.append(" ");
+            continue;
+        };
+        const name = table.?.names[found.name_offset..][0..found.name_len];
+        report.append(name[if (std.mem.lastIndexOfScalar(u8, name, '/')) |slash| slash + 1 else 0..]);
+        report.append("+");
+        report.hex(addr -% found.base);
+        report.append(" ");
+        var id_hex: [Image.id_bytes * 2]u8 = undefined;
+        if (found.id_len != 0) report.append(found.buildId(&id_hex)[0..@min(8, @as(usize, found.id_len) * 2)]);
     }
 }
 
@@ -453,29 +524,14 @@ const Signals = struct {
     var old_stack: linux.stack_t = undefined;
     var alternate: [64 * 1024]u8 align(16) = undefined;
     var stack_installed = false;
-    var stack_low: usize = 0;
-    var stack_high: usize = 0;
-    var stack_thread: linux.pid_t = 0;
+    var stack: StackBounds = .{};
     /// How many 1 ms polls a handler waits for another thread's handoff or write before it chains anyway. A test lowers it
     /// so a handler that never gets its owner's release costs a few polls, not seconds that a loaded machine stretches.
     var owner_wait_polls: u32 = 2000;
 
-    extern "c" fn pthread_getattr_np(std.c.pthread_t, *std.c.pthread_attr_t) c_int;
-    extern "c" fn pthread_attr_getstack(*const std.c.pthread_attr_t, *?*anyopaque, *usize) c_int;
-
     fn install() !void {
         handoff_thread.store(0, .release);
-        var attr: std.c.pthread_attr_t = undefined;
-        if (pthread_getattr_np(std.c.pthread_self(), &attr) == 0) {
-            defer _ = std.c.pthread_attr_destroy(&attr);
-            var addr: ?*anyopaque = null;
-            var len: usize = 0;
-            if (pthread_attr_getstack(&attr, &addr, &len) == 0) {
-                stack_low = @intFromPtr(addr);
-                stack_high = stack_low + len;
-                stack_thread = linux.gettid();
-            }
-        }
+        stack = .current();
         if (linux.sigaltstack(null, &old_stack) != 0) return error.CrashSignalStack;
         // Preserve a larger stack installed by Zig for the handler we chain to.
         if (old_stack.flags & linux.SS.DISABLE != 0 or old_stack.size < alternate.len) {
@@ -503,7 +559,7 @@ const Signals = struct {
         installed = 0;
         if (stack_installed) _ = linux.sigaltstack(&old_stack, null);
         stack_installed = false;
-        stack_thread = 0;
+        stack = .{};
     }
 
     fn handle(sig: std.c.SIG, info: *const std.c.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
@@ -518,7 +574,7 @@ const Signals = struct {
             waitForOwner(&handoff_thread, thread);
         } else if (writes_report) {
             var addresses: [trace_count]usize = undefined;
-            const count = signalTrace(ctx, &addresses);
+            const count = signalTrace(ctx, stack, &addresses);
             const fault = if (refaults) @intFromPtr(info.fields.sigfault.addr) else null;
             record("signal", switch (sig) {
                 .SEGV => "SIGSEGV",
@@ -556,61 +612,87 @@ const Signals = struct {
     fn exitForSignal(sig: std.c.SIG) noreturn {
         std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
     }
+};
 
-    fn signalTrace(ctx: ?*anyopaque, out: *[trace_count]usize) usize {
-        const ptr = ctx orelse return 0;
-        // The kernel signal frame uses these prefixes on both glibc and Bionic.
-        const pc, const sp, var fp, const lr = switch (builtin.cpu.arch) {
-            .x86_64 => blk: {
-                const Context = extern struct {
-                    flags: usize,
-                    link: usize,
-                    stack: linux.stack_t,
-                    registers: [17]usize,
-                };
-                const u: *const Context = @ptrCast(@alignCast(ptr));
-                break :blk .{ u.registers[16], u.registers[15], u.registers[10], 0 };
-            },
-            .aarch64 => blk: {
-                const Context = extern struct {
-                    flags: usize,
-                    link: usize,
-                    stack: linux.stack_t,
-                    mask: [128]u8,
-                    fault: usize align(16),
-                    x: [31]usize,
-                    sp: usize,
-                    pc: usize,
-                };
-                const u: *const Context = @ptrCast(@alignCast(ptr));
-                break :blk .{ u.pc, u.sp, u.x[29], u.x[30] };
-            },
-            else => return 0,
-        };
-        out[0] = pc;
-        var count: usize = 1;
-        if (lr != 0) {
-            out[count] = lr;
-            count += 1;
-        }
-        if (linux.gettid() != stack_thread or sp < stack_low or sp >= stack_high) return count;
-        var skip_lr_duplicate = lr != 0;
-        while (count < out.len and fp >= sp and fp <= stack_high - 2 * @sizeOf(usize) and fp % @alignOf(usize) == 0) {
-            const frame: *const volatile [2]usize = @ptrFromInt(fp);
-            const next = frame[0];
-            const ra = frame[1];
-            if (ra == 0) break;
-            if (!skip_lr_duplicate or lr != ra) {
-                out[count] = ra;
-                count += 1;
-            }
-            skip_lr_duplicate = false;
-            if (next <= fp) break;
-            fp = next;
-        }
-        return count;
+/// A thread's stack, which bounds `signalTrace`'s frame-pointer walk.
+pub const StackBounds = struct {
+    low: usize = 0,
+    high: usize = 0,
+    /// 0: unknown, no walk.
+    thread: i32 = 0,
+
+    extern "c" fn pthread_getattr_np(std.c.pthread_t, *std.c.pthread_attr_t) c_int;
+    extern "c" fn pthread_attr_getstack(*const std.c.pthread_attr_t, *?*anyopaque, *usize) c_int;
+
+    /// The calling thread's stack; unknown off Linux and Android or when pthread cannot tell.
+    pub fn current() StackBounds {
+        if (!elf_signals) return .{};
+        var attr: std.c.pthread_attr_t = undefined;
+        if (pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return .{};
+        defer _ = std.c.pthread_attr_destroy(&attr);
+        var addr: ?*anyopaque = null;
+        var len: usize = 0;
+        if (pthread_attr_getstack(&attr, &addr, &len) != 0) return .{};
+        return .{ .low = @intFromPtr(addr), .high = @intFromPtr(addr) + len, .thread = linux.gettid() };
     }
 };
+
+/// The interrupted thread's PC (and LR on arm64), then its frame-pointer chain while it stays inside `bounds` and the
+/// handler runs on `bounds.thread`. `ctx` is a signal handler's ucontext. Async-signal-safe.
+pub fn signalTrace(ctx: ?*anyopaque, bounds: StackBounds, out: []usize) usize {
+    if (!elf_signals or out.len == 0) return 0;
+    const ptr = ctx orelse return 0;
+    // The kernel signal frame uses these prefixes on both glibc and Bionic.
+    const pc, const sp, var fp, const lr = switch (builtin.cpu.arch) {
+        .x86_64 => blk: {
+            const Context = extern struct {
+                flags: usize,
+                link: usize,
+                stack: linux.stack_t,
+                registers: [17]usize,
+            };
+            const u: *const Context = @ptrCast(@alignCast(ptr));
+            break :blk .{ u.registers[16], u.registers[15], u.registers[10], 0 };
+        },
+        .aarch64 => blk: {
+            const Context = extern struct {
+                flags: usize,
+                link: usize,
+                stack: linux.stack_t,
+                mask: [128]u8,
+                fault: usize align(16),
+                x: [31]usize,
+                sp: usize,
+                pc: usize,
+            };
+            const u: *const Context = @ptrCast(@alignCast(ptr));
+            break :blk .{ u.pc, u.sp, u.x[29], u.x[30] };
+        },
+        else => return 0,
+    };
+    out[0] = pc;
+    var count: usize = 1;
+    if (lr != 0 and count < out.len) {
+        out[count] = lr;
+        count += 1;
+    }
+    if (bounds.thread == 0 or linux.gettid() != bounds.thread or sp < bounds.low or sp >= bounds.high) return count;
+    var skip_lr_duplicate = lr != 0;
+    while (count < out.len and fp >= sp and fp <= bounds.high - 2 * @sizeOf(usize) and fp % @alignOf(usize) == 0) {
+        const frame: *const volatile [2]usize = @ptrFromInt(fp);
+        const next = frame[0];
+        const ra = frame[1];
+        if (ra == 0) break;
+        if (!skip_lr_duplicate or lr != ra) {
+            out[count] = ra;
+            count += 1;
+        }
+        skip_lr_duplicate = false;
+        if (next <= fp) break;
+        fp = next;
+    }
+    return count;
+}
 
 test "fatal signal chains when another thread holds the handoff or writer" {
     if (!elf_signals or builtin.abi.isAndroid()) return error.SkipZigTest;

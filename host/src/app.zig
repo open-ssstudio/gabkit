@@ -48,6 +48,9 @@ pub const Config = struct {
     render: host.gpu.Options = .{},
     /// Override the game allocator. Debug defaults to a checked allocator and other builds use libc.
     gpa: ?std.mem.Allocator = null,
+    /// The freeze watchdog (docs/host.md "Freeze watchdog"): on by default in every build, off for `--gk-script` and
+    /// `--gk-headless` runs.
+    watchdog: host.watchdog.Config = .{},
     /// The engine's rewind history (D1, docs/dev-loop.md "Rewind"): desktop dev builds only, ignored elsewhere. Null turns it
     /// off. On by default under the `zig build dev` watcher or with `--gk-listen`; `--gk-history SECONDS` overrides the depth.
     history: ?HistoryConfig = .{},
@@ -694,6 +697,11 @@ pub fn Callbacks(comptime Game: type) type {
                 state.ctx.gpa = state.counting_gpa.allocator();
             } else state.ctx.gpa = backing;
             errdefer state.ctx.agent.deinit();
+            if (agent.control.enabled) try state.ctx.agent.registerWithSpec("gk.freeze", null, freezeCommand, .{
+                .description = "Freeze the game thread (a busy spin, no frames) to check the freeze watchdog.",
+                .args = &.{.{ .name = "seconds", .type = "number", .required = true, .doc = "How long, 1 to 120." }},
+                .example = "gk-ctl call gk.freeze seconds=8",
+            });
             if (parsed.flags.listen) |port| {
                 try state.ctx.agent.listen(port, config.app_name orelse config.title);
                 state.ctx.agent_active = true;
@@ -709,7 +717,14 @@ pub fn Callbacks(comptime Game: type) type {
             defer dev_scope.leave();
             try state.game.init(&state.ctx, args);
             state.ctx.restore_image = null;
+            if (parsed.flags.script == null and !parsed.flags.headless) host.watchdog.start(config.watchdog) catch |failure| {
+                sdl.SDL_Log("GabKit watchdog: %s", @errorName(failure).ptr);
+            };
             return state;
+        }
+
+        fn freezeCommand(_: ?*anyopaque, args: []const u8) anyerror!void {
+            host.watchdog.freezeFor(try host.watchdog.parseFreezeSeconds(args) * std.time.ms_per_s);
         }
 
         fn init(out: [*c]?*anyopaque, argc: c_int, argv: [*c][*c]u8) callconv(.c) sdl.SDL_AppResult {
@@ -719,6 +734,7 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         fn iterate(raw: ?*anyopaque) callconv(.c) sdl.SDL_AppResult {
+            host.watchdog.beat();
             const state: *State = @ptrCast(@alignCast(raw orelse return sdl.SDL_APP_FAILURE));
             advance(state) catch |failure| return report(failure);
             return if (state.ctx.stop) sdl.SDL_APP_SUCCESS else sdl.SDL_APP_CONTINUE;
@@ -728,6 +744,7 @@ pub fn Callbacks(comptime Game: type) type {
             const life = state.life.poll();
             const ctx = &state.ctx;
             if (life.suspended) {
+                host.watchdog.background();
                 state.clock.reset();
                 ctx.last_frame_ns = null;
                 try cancelPointer(state);
@@ -735,6 +752,7 @@ pub fn Callbacks(comptime Game: type) type {
             }
             if (life.low_memory) try deliverGame(state, .low_memory);
             if (life.resumed) {
+                host.watchdog.foreground();
                 ctx.metrics = try Metrics.fetch(ctx.window);
                 try deliverGame(state, .{ .resized = ctx.metrics });
                 try deliverGame(state, .foreground);
@@ -981,6 +999,8 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn handleEvent(state: *State, e: *const sdl.SDL_Event, main_thread: bool) !void {
             if (!main_thread) {
+                // The game thread may be the one that is stuck: the watchdog must not wait for it to see this.
+                if (e.type == sdl.SDL_EVENT_WILL_ENTER_BACKGROUND or e.type == sdl.SDL_EVENT_DID_ENTER_BACKGROUND) host.watchdog.background();
                 // SDL's lifecycle watcher drains queued input on the producer thread first.
                 state.deferred.push(e);
                 return;
@@ -1199,6 +1219,8 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         fn quit(raw: ?*anyopaque, result: sdl.SDL_AppResult) callconv(.c) void {
+            // Shutdown runs no frames.
+            host.watchdog.stop();
             if (result == sdl.SDL_APP_FAILURE) host.crash.callbackFailure(error.SdlCallbackFailure);
             var script_exit: u8 = 0;
             if (raw) |ptr| {
@@ -2138,6 +2160,30 @@ test "allocations in an event handler are charged to the next frame" {
     try std.testing.expect(f.alloc_violation);
     rig.frames(1);
     try std.testing.expect(!host.profiler.global.recent(0).?.alloc_violation);
+}
+
+test "allocations: no frame allocates with the freeze watchdog running" {
+    if (!host.profiler.enabled) return error.SkipZigTest;
+    const Game = struct {
+        pub const config: Config = .{ .title = "Watchdog allocations" };
+        pub fn event(_: *@This(), _: *Context, _: Event) !void {}
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Game) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    host.profiler.deinit();
+    defer host.profiler.deinit();
+    rig.fixedStep(60);
+    try host.watchdog.start(.{});
+    defer host.watchdog.stop();
+    for (0..500) |_| {
+        rig.frames(1);
+        const f = host.profiler.global.recent(0).?;
+        try std.testing.expectEqual(@as(u64, 0), f.allocs);
+        try std.testing.expect(!f.alloc_violation);
+    }
 }
 
 const DevTestGame = struct {

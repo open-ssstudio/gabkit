@@ -304,7 +304,7 @@ def check_firebase_java():
         result = subprocess.run(["java", "-XX:-UsePerfData", "-cp", out, "dev.gabkit.glue.GkFirebaseTest"],
                                 capture_output=True, text=True)
         assert result.returncode == 0, result.stdout + result.stderr
-    print("firebase-java: ok (gk_channel after consent, collection fields, revenue filter)")
+    print("firebase-java: ok (gk_channel after consent, collection fields, revenue filter, freeze frames, exit reasons)")
 
 
 def digests(password):

@@ -9,6 +9,7 @@ const jni = @import("jni.zig");
 const methods = @import("glue_methods.zig");
 const crash = @import("crash.zig");
 const firebase = @import("firebase.zig");
+const watchdog = @import("watchdog.zig");
 
 const log = std.log.scoped(.gk_firebase);
 
@@ -127,7 +128,12 @@ pub fn start(app_version: []const u8) void {
     jni.callVoid(methods.firebase.start, .{jni.Bytes{ .data = host_options.firebase_channel }}) catch |e| logOnce(e);
     app_version_key = app_version;
     // An analytics-only build never looks for libcrashlytics.so.
-    if (firebase.crashlytics_enabled) Native.poll();
+    if (firebase.crashlytics_enabled) {
+        Native.poll();
+        // The freeze forward calls these from the watchdog thread; jni's method cache is filled only here.
+        jni.warm(methods.firebase.record_freeze) catch |e| logOnce(e);
+        jni.warm(methods.firebase.freeze_ended) catch |e| logOnce(e);
+    }
 }
 
 fn applyPending() void {
@@ -206,6 +212,39 @@ const crash_api = struct {
         sdl.SDL_Delay(ms);
     }
 };
+
+/// The same calls for the freeze forward, on the watchdog thread: its own buffers.
+var freeze_buf: [2048]u8 = undefined;
+var freeze_record: [3072]u8 = undefined;
+const freeze_api = struct {
+    pub fn ready() bool {
+        return Native.init.ready();
+    }
+    pub fn log(line: []const u8) void {
+        Native.log_fn(Native.ctx, z(&freeze_buf, line));
+    }
+    /// `message U+001F frame U+001F frame...` to `GkFirebase.recordFreeze`.
+    pub fn recordFreeze(message: []const u8, frames: []const u8) void {
+        const m = utf8Prefix(message, 512);
+        @memcpy(freeze_record[0..m.len], m);
+        freeze_record[m.len] = 0x1f;
+        const f = frames[0..@min(frames.len, freeze_record.len - m.len - 1)];
+        @memcpy(freeze_record[m.len + 1 ..][0..f.len], f);
+        jni.callVoid(methods.firebase.record_freeze, .{jni.Bytes{ .data = freeze_record[0 .. m.len + 1 + f.len] }}) catch |e|
+            log_freeze.warn("GkFirebase.recordFreeze failed: {t}", .{e});
+    }
+    pub fn freezeEnded(stalled_ms: u64) void {
+        jni.callVoid(methods.firebase.freeze_ended, .{@as(i32, @intCast(@min(stalled_ms, std.math.maxInt(i32))))}) catch |e|
+            log_freeze.warn("GkFirebase.freezeEnded failed: {t}", .{e});
+    }
+};
+const log_freeze = std.log.scoped(.gk_watchdog);
+
+/// `watchdog.forward`, on the watchdog thread.
+pub fn forwardFreeze(event: watchdog.Event) void {
+    var ring: crash.Ring = .{};
+    firebase.recordFreezeWith(freeze_api, event, if (event == .freeze) ring.take() else &.{});
+}
 
 pub fn testCrash(kind: firebase.TestCrash) void {
     jni.callVoid(methods.firebase.test_crash, .{@as(i32, @intFromEnum(kind))}) catch |e| logOnce(e);
