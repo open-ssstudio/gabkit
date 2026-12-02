@@ -140,6 +140,10 @@ game --gk-script flows/shop.zon --gk-headless --gk-out artifacts/shots
   without a window, so guard it: `if (engine.host(ctx)) |hc| try hc.agent.registerQuery(...)`). An engine game never
   calls `addScreen`: `engine.ui` attach registers its screens.
   A failing action writes its reply with `host.agent.Agent.writeFailure(w, code, message, hint)`.
+- A phone layout on desktop: `--gk-device iphone_x[:landscape]` (window size, safe and gesture insets, DPI of a phone preset;
+  see `device_presets.zig` for the names) or `--gk-safe-area L,T,R,B` in window points, with `--gk-headless` for a shot. Live:
+  `gk-ctl call device NAME`, `gk-ctl call safe_area L,T,R,B`; `gk-ctl get metrics` shows `safe` and `safe_source`. The layout
+  check for a notch is a shot at `iphone_x` and `iphone_x:landscape`, not only the default window.
 - Prefer node paths over coordinates. A passing script is not a visual check: open the shot.
 
 ## Drive a running game (gk-ctl)

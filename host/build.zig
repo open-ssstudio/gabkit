@@ -291,6 +291,18 @@ pub fn build(b: *std.Build) void {
         run.stdio = .inherit;
         demo_smoke.dependOn(&run.step);
     }
+    {
+        // The same flow under a fake notch and home indicator: `on_screen` checks the rows against the fake safe insets.
+        const run = b.addRunArtifact(demo_exe);
+        run.addArg("--gk-script");
+        run.addFileArg(b.path("example/scripts/scroll.zon"));
+        run.addArgs(&.{ "--gk-headless", "--gk-window", "360x400", "--gk-safe-area", "0,48,0,34", "--gk-out", "artifacts/store-demo-safe-area" });
+        run.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/agent-prefs");
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        run.stdio = .inherit;
+        demo_smoke.dependOn(&run.step);
+    }
     test_step.dependOn(demo_smoke);
     // UI hot reload: the example reloads its `.ui.zon` sources while a script runs (tests/reload.zig edits them).
     if (ui_hot_reload orelse true) {
