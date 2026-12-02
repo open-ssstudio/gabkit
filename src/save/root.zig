@@ -12,6 +12,10 @@ pub const lockEntries = module.lockEntries;
 pub const Op = migrate.Op;
 pub const Step = migrate.Step;
 pub const Conflict = migrate.Conflict;
+/// Number access for custom migration steps (numbers arrive as `.number_string`): see `migrate.intOf`.
+pub const intOf = migrate.intOf;
+pub const floatOf = migrate.floatOf;
+pub const setNumber = migrate.setNumber;
 pub const Store = store.Store;
 pub const LockEntry = shape.LockEntry;
 pub const schema_version = Doc.schema_version;

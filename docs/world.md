@@ -274,7 +274,8 @@ _ = try loaded.doc.applyApp(RunSave, ctx, &report, .{}); // false when the slot 
 - `applyApp` takes a headless App or the `ctx` of the game's `start` only: there it restores the tick count and seed
   (`Ctx.setClock`), and the App takes them when `start` returns. Any other hook's Ctx is a copy the App drops, so
   `applyApp` (and `Ctx.setClock`) panics on one (`Ctx.starting` is false) rather than lose the clock; outside `start`,
-  load on the App, or use `applyWorld` and keep the run's clock. Pass `.clock = false` to keep the new run's clock.
+  load on the App, or pass `.clock = false` (any hook's `ctx` then loads the World alone and keeps the run's clock; so
+  does `applyWorld`).
   The `gk.app` clock is required by default: a document with a World but no clock is `CorruptData`. `putApp` works
   with any hook's `ctx`.
 - The World's allocator frees and allocates its runtime-capacity containers in a load, never the document's (a

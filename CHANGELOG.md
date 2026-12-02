@@ -42,7 +42,11 @@
   `putText` return `PutError`**: module data nested deeper than 61 levels (the envelope's three come first) or text
   that is not JSON is `CorruptData`, so what saves, loads; `WorldModule` checks a World's nesting at compile time.
 - The envelope keeps numbers as text (`parse_numbers = false`): **custom migration steps now see `.number_string`
-  instead of `.integer` / `.float`**. Parse it with `std.fmt.parseInt` / `parseFloat`.
+  instead of `.integer` / `.float`**. A step that tests `value == .integer` still compiles but never matches, and the
+  save is quarantined (snkrx lost real profiles to it). Use the new `gk_save.intOf(T, value)`, `floatOf(T, value)`
+  (each `?T`, accepting all three number kinds) and `setNumber(arena, slot, x)` (writes `.number_string`); audit old
+  steps with `grep -rnE '== \.integer|\.integer\b|\.float\b' --include=*.zig src` (GKIT-60). Docs: docs/formats/save.md
+  "Numbers in custom steps".
 - `world-bench` times save write and parse plus apply (1k and 10k entities, a 46-field row at 1200) against the 1 MB
   budgets; `test-world-save-errors` (part of `test`) checks the compile errors.
 
