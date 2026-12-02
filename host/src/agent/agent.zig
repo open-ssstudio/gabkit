@@ -181,6 +181,9 @@ pub const Agent = struct {
     queries: [max_queries]Query = undefined,
     query_count: u16 = 0,
     world_access: ?WorldAccess = null,
+    /// The engine's rewind history (D1), set by the engine Loop when history is on: in history, live control's `resume`
+    /// branches and input steps are refused.
+    history: ?HistoryHook = null,
     world_queries: [max_world_queries]WorldQuery = undefined,
     world_query_count: u16 = 0,
     world_diag: world_path.Diag = .{},
@@ -512,6 +515,26 @@ pub const Agent = struct {
         const n = @min(text.len, held_capacity);
         @memcpy(a.held[0..n], text[0..n]);
         a.held_len = @intCast(n);
+    }
+
+    pub const HistoryHook = struct {
+        userdata: ?*anyopaque,
+        in_history: *const fn (?*anyopaque) bool,
+        /// Drops the future after the cursor and goes live; returns the tick it branched at.
+        branch: *const fn (?*anyopaque) u64,
+    };
+
+    /// The run is paused in the engine's rewind history.
+    pub fn inHistory(a: *const Agent) bool {
+        const h = a.history orelse return false;
+        return h.in_history(h.userdata);
+    }
+
+    /// Branches the history when the run is in it; the tick it branched at, or null.
+    pub fn branchHistory(a: *Agent) ?u64 {
+        const h = a.history orelse return null;
+        if (!h.in_history(h.userdata)) return null;
+        return h.branch(h.userdata);
     }
 
     pub fn unhold(a: *Agent) void {

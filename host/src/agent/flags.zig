@@ -24,6 +24,9 @@ pub const Flags = struct {
     /// `--gk-restore IMAGE`: start from a World image the live restart wrote (docs/dev-loop.md "Live restart with state").
     /// Builds with agent control only; release rejects it like any unknown flag.
     restore: ?[]const u8 = null,
+    /// `--gk-history SECONDS`: the rewind history's depth for this run (D1, docs/dev-loop.md "Rewind"); 0 turns it off. Given,
+    /// it also turns history on where it is off by default (headless and scripted runs). Builds with agent control only.
+    history: ?u16 = null,
 };
 
 pub const Parsed = struct {
@@ -94,6 +97,8 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
         } else if (dev_enabled and std.mem.eql(u8, name, "restore")) {
             if (value.len == 0) return error.InvalidFlag;
             flags.restore = value;
+        } else if (dev_enabled and std.mem.eql(u8, name, "history")) {
+            flags.history = std.fmt.parseInt(u16, value, 10) catch return error.InvalidFlag;
         } else if (std.mem.eql(u8, name, "window")) {
             flags.window = parseWindow(value) orelse return error.InvalidFlag;
         } else return error.InvalidFlag;
@@ -132,6 +137,21 @@ test "agent flags are consumed and the rest keeps its order" {
     try std.testing.expectEqual(@as(usize, 3), parsed.rest.len);
     try std.testing.expectEqualStrings("level", std.mem.span(parsed.rest[1]));
     try std.testing.expectEqualStrings("-v", std.mem.span(parsed.rest[2]));
+}
+
+test "--gk-history takes seconds, 0 included, in builds with agent control" {
+    if (!dev_enabled) return error.SkipZigTest;
+    const storage = [_][:0]const u8{ "game", "--gk-history", "12", "x" };
+    var argv: [storage.len][*c]u8 = undefined;
+    for (&argv, storage) |*p, s| p.* = @constCast(s.ptr);
+    var bad: []const u8 = "";
+    const parsed = try parse(&argv, &bad);
+    try std.testing.expectEqual(@as(?u16, 12), parsed.flags.history);
+    try std.testing.expectEqual(@as(usize, 2), parsed.rest.len);
+    var off = [_][*c]u8{ @constCast("g"), @constCast("--gk-history"), @constCast("0") };
+    try std.testing.expectEqual(@as(?u16, 0), (try parse(&off, &bad)).flags.history);
+    var neg = [_][*c]u8{ @constCast("g"), @constCast("--gk-history"), @constCast("-1") };
+    try std.testing.expectError(error.InvalidFlag, parse(&neg, &bad));
 }
 
 test "a bad agent flag is named" {

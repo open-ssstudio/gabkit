@@ -146,12 +146,6 @@ pub const Live = struct {
     tail: [tail_bytes]u8 = undefined,
     /// A fresh World was asked for (`gk-ctl fresh`, the F5 key); the next boundary exits with `exit_fresh`.
     fresh_requested: bool = false,
-    /// The Loop's copy of the World before the tick in progress is whole (GKIT-D69): a held tick failure restarts from
-    /// it, so the fixed code runs that tick again.
-    pre_ok: bool = false,
-    /// Time spent in the pre-tick capture and the ticks it ran for, logged at the restart.
-    pre_ns: u64 = 0,
-    pre_ticks: u64 = 0,
     /// The overlay notice after a restore that reset fields, until `notice_until` (SDL ticks).
     notice: [192]u8 = undefined,
     notice_len: usize = 0,

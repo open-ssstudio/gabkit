@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+### Rewind and replay with changed code (GKIT-13.24, D1)
+- Dev builds of engine games keep a rewind history: a ring of World images (one a second, `memory.copy` into slots
+  allocated once) and a fixed 16 MiB log of ticks, frames (`alpha`, `frame_dt`: the `frame` hooks replay), events and
+  World edits, with a `cut` record and an image where the World changed in a way the log cannot replay (a snapshot
+  load, resume after a held failure, an event over 4 KiB of text, a dev-tools command that changed the World's hash, a
+  World tunable). Each image stores the seed, and its World hash once something needs it. A load to an earlier tick
+  starts the window at the load. Nothing is allocated per tick or frame. On under `zig build dev` and `--gk-listen`, off
+  for scripts; `--gk-history SECONDS` per run, `Config.history` per game, `-Dhistory-seconds` / `-Dhistory-mb` (30 s,
+  256 MB) as dev-profile host options. Compiled out of release and device builds. `docs/dev-loop.md` "Rewind".
+- `gk-ctl rewind T|-N`, `replay-to T|head [--check] [--stop-on-diverge]`, `history [--hashes]`, `history verify [FROM
+  TO]`, `history diff T`, `history save NAME` (the actions `engine.rewind`, `engine.replay`, `engine.history*`). In
+  history, `step` replays ticks, Play, `resume` and a World edit that applied branch (the future is dropped;
+  `branched_at`); input steps and `run` are `wrong_state`; a dev-tools command that writes the World is undone and a
+  World tunable waits for the branch, keeping the future; lifecycle events reach plugins only, and the latest resize
+  and foreground state reach the game once live; replay is muted and stops the voices it started (`Mixer.stopFrom`),
+  a rewind stops them all. `get engine` adds `history {on, from, head, cursor, in_history}`.
+- A live restart while rewound carries the cursor World, the log to the head, the cut images after the cursor and the
+  hash of each other later image (format `gk.history`, `docs/formats/history.md`; a damaged or inconsistent entry is
+  refused and a new history starts); the new build waits paused in history and `replay-to head` runs the old
+  inputs on the new code, reporting the first interval where the World hash differs (`by: "hash"`) when no type changed,
+  `check_skipped` (why) when one did or a repro comes from another build. Replay takes images past the newest one. In
+  the same build a difference stops the replay and names up to 32 field paths; a logged edit that no longer applies
+  stops it.
+- Repro files: `history save NAME` writes `<out>/world/NAME.gkimg` (every image and the whole log); `--gk-restore FILE`
+  opens it paused at the oldest image.
+- The dev overlay's toolbar has **Back** (one tick; Shift: one image) and **Live**, the status line `hist 30 s | 3410 /
+  3600 | IN HISTORY`, and the console `rewind T` and `replay [T]`.
+- A held tick failure's restart image is rebuilt from the history (in history: the World at the cursor, and the
+  failed tick stays in the carried log); the pre-tick copy (`pre_world`) is gone.
+- `gk_world`: `memory.copyWhole` (all or nothing: `OutOfMemory` leaves the destination unchanged) and `diff` (the
+  differing leaf values of two Worlds as paths, bounded, no allocation, about one hash).
+- Cost (`zig build history-bench`, ReleaseFast, instruction counts): capture 125 instructions a tick at 1k entities
+  (5.6%), 502 at 10k (2.4%), plus a `memcpy` of the World once a second (image hashes are computed only when needed);
+  a frame record 202 instructions; a rewind over 59 ticks 0.1 ms at 1k, 0.2 ms at 10k; a restart in history at 10k
+  writes in 0.3 ms (5 s back) to 1.0 ms (25 s back), 5 to 22 ms in Debug (`history-bench-debug`). The 10k live restart
+  bench stays at about 150 ms.
+
 ### addGame check step is optional (GKIT-64)
 - `GameOptions.check_step` (`?[]const u8`, default `"check"`): the top-level compile-only step's name (after `step_prefix`). `null`
   registers no top-level step, so a game with its own `check` no longer panics on a duplicate name. `Game.check` is the

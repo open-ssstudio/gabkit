@@ -204,7 +204,7 @@ reply buffer held fewer entries than matched.
 | `hello` | none | `version`, `name`, `pid`, `paused`, `speed`, `hz`, `headless`, `fixed_hz` (number or null), and `failure` (one line, `tick hook of game failed: Boom`) only while a game holds a failure |
 | `query` | `path` | `path`, `visible`, `rect` `{x,y,w,h}` in drawable pixels (or null), `text` (string or null), `children` |
 | `tree` | `path` (optional subtree root), `depth` (default 3, at most 32) | `nodes`: list of `{path, visible, rect, text, depth}`, parents before children; `truncated` when the reply limit (about 54 KiB) or a path longer than 512 bytes cut it short |
-| `pause` / `resume` | none | `paused`. A failed hook of a [`host.engine`](../engine.md#errors) game pauses the run through this same state; `resume` clears the failure and runs on |
+| `pause` / `resume` | none | `paused`. A failed hook of a [`host.engine`](../engine.md#errors) game pauses the run through this same state; `resume` clears the failure and runs on. In the rewind history `resume` branches: the future after the cursor is dropped and `branched_at` (the cursor tick) is in the reply |
 | `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran (a tick that failed or was skipped for a held failure is not counted, so a step can report fewer than `n`); an error unless paused |
 | `speed` | `speed` (0.1 to 8) | `speed` |
 | `logs` | `n` (default 50, at most 256) | `lines`: the last `n` log lines, oldest first, each at most 192 bytes |
@@ -238,10 +238,30 @@ the rect is where a `tap` would press. Current UI states are not readable from t
 `log` steps; a game can also route `std.log` through `host.agent.logFn`.
 
 `get engine` is registered by the `engine.agent` plugin of a `host.engine` game: `{"ticks":N,"seed":N,"seed_source":"given"|"entropy","paused":bool}`
-and, while a hook failure is held, `"failure":{"hook":"tick","plugin":"game","error":"Boom"}`. `paused` is true while
+and, while a hook failure is held, `"failure":{"hook":"tick","plugin":"game","error":"Boom"}`. In a build with the rewind
+history (dev builds on desktop) it also has `"history":{"on":bool,"from":N,"head":N,"cursor":N,"in_history":bool}`
+(only `on` when history is off). `paused` is true while
 the agent's pause is on or a failure is held; `seed_source` is `entropy` only in a build without agent control (`-Dagent-control`, default off outside Debug) that nothing drives (no `--gk-seed`, script or `--gk-record`) where the engine took the seed from the OS (it logs it, so the run can repeat with `--gk-seed N`); anything else uses the given seed or `engine.default_seed`. A hook failure is held
 only under live control that no script drives; with `--gk-script`, or with no live control, it ends the run with a
 failure exit that names the hook, the plugin and the error.
+
+### Rewind history actions
+
+An engine game with the rewind history (docs/dev-loop.md "Rewind") registers these actions; `gk-ctl` has short forms.
+Each is a `call` whose `args` is a JSON object. A call while history is off is `wrong_state`.
+
+| Action | gk-ctl | Args | Reply |
+|---|---|---|---|
+| `engine.history` | `history [--hashes]` | `hashes` (bool) | `from`, `head`, `cursor`, `in_history`, `interval`, `images`, `bytes` (the image ring), `log_bytes`, `dropped` (images a full log or a cut forced out; the ring's rotation is not counted), `cuts`, `image_ticks` (ticks, or `{tick, cut, hash}` with `hashes`), and after a restart `carried` `{from_build, hashes, check, diverged, reset, added, dropped}` (`check`: the hash check runs; `diverged`: this pass already reported its first difference) |
+| `engine.rewind` | `rewind T` | `tick`: a tick, or `-N` ticks before the cursor | `tick`, `image_tick` (the image it started from), `replayed`, `ms`, `in_history`. Paused |
+| `engine.replay` | `replay-to T\|head [--check] [--stop-on-diverge]` | `tick` (a number or `"head"`), `check` (default: on after a live restart, off otherwise), `stop_on_diverge` | `tick`, `replayed`, `ms`, `checked`, `in_history`, `diverged` (null, or `{from, to, by, paths}`: `by` is `"image"` in the same build, which stops the replay, or `"hash"` after a restart into changed code, which goes on unless `stop_on_diverge`; `paths` are `{path, old, new}`, empty for `hash`), `stopped` when a record could not be replayed (also "a logged edit did not apply"), and `check_skipped` (why) when the restart changed a type or a repro file came from another build. Paused |
+| `engine.history.verify` | `history verify [FROM TO]` | `from`, `to` | `deterministic` (false on a mismatch or a stop), `checked` (intervals), `mismatch` (null or as `diverged`), `stopped`. The live World is put back |
+| `engine.history.diff` | `history diff T` | `tick`: an image tick | `tick`, `now`, `paths` `{path, then, now}` (at most 32); `not_found` when no image has that tick |
+| `engine.history.save` | `history save NAME` | `name` (letters, digits, `-`, `_`, `.`) | `path` (`<out>/world/NAME.gkimg`), `bytes`, `images`, `from`, `head` |
+
+A tick outside the window (`from` to `head`) is `wrong_state`, and so is `replay` while a hook failure is held. In history
+the input steps (`tap`, `long_press`, `drag`, `hover`, `wheel`, `key`, `key_raw`, `text`) and `run FLOW.zon` are
+`wrong_state`: input is not sent into the past. `step` replays ticks from the log.
 
 `specs` is a JSON object keyed by registered command, action or query name. Each value has `description`,
 `args` (an array of `name`, `type`, `required`, `default` and `doc`), and `example`. A non-null `default`

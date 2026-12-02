@@ -51,6 +51,24 @@ const H = struct {
         return std.process.run(h.a, h.io, .{ .argv = argv, .timeout = .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } } });
     }
 
+    /// The game's tick count from `gk-ctl get engine`.
+    fn ticks(h: H) !u64 {
+        const r = try h.gk(&.{ "get", "engine" });
+        return number(r.stdout, "\"ticks\":") catch {
+            std.debug.print("gk-ctl get engine: {s} {s}\n", .{ r.stdout, r.stderr });
+            return error.UnexpectedReply;
+        };
+    }
+
+    /// Waits until the game has run `n` ticks.
+    fn waitTicks(h: H, n: u64) !void {
+        var waited: u32 = 0;
+        while (try h.ticks() < n) : (waited += 1) {
+            if (waited > 3000) return error.Timeout;
+            try h.io.sleep(.fromMilliseconds(10), .awake);
+        }
+    }
+
     fn expectCtl(h: H, args: []const []const u8, needle: []const u8) !void {
         const r = try h.gk(args);
         if (!std.meta.eql(r.term, std.process.Child.Term{ .exited = 0 }) or std.mem.indexOf(u8, r.stdout, needle) == null) {
@@ -183,7 +201,10 @@ pub fn main(init: std.process.Init) !void {
     const restart_dir = try std.fs.path.join(a, &.{ root, ".gk-dev", "restart" });
     const image = try std.fs.path.join(a, &.{ restart_dir, "live.gkimg" });
     try cwd.access(io, try std.fs.path.join(a, &.{ restart_dir, "live.live" }), .{});
-    try h.expectCtl(&.{ "get", "engine" }, "\"ticks\":");
+    try h.expectCtl(&.{ "get", "engine" }, "\"history\":{\"on\":true");
+    // D1: version 1 rewinds to tick 25 and waits paused in history; the restart carries the World at 25 and the log
+    // after it to version 2, whose World type changed, so its replay skips the hash check and says so.
+    try h.expectCtl(&.{ "rewind", "25" }, "\"in_history\":true");
     // The game runs from its copy of the install path, never from it: the incremental linker rewrites the install path's source.
     const bin = try std.fs.path.join(a, &.{ root, ".gk-dev", "out", "bin", "live" });
     const lock = try std.fs.path.join(a, &.{ root, ".gk-dev", "watcher.lock" });
@@ -191,14 +212,18 @@ pub fn main(init: std.process.Init) !void {
 
     const mark = h.log().len;
     try cwd.writeFile(io, .{ .sub_path = trigger, .data = "" });
-    const first = try h.waitFor("live v2 first tick build=2", mark, 60);
     const frame_at = try h.waitFor("live v2 first frame build=2", mark, 60);
+    _ = try h.waitFor("history: carried", mark, 60);
+    try h.expectCtl(&.{ "get", "engine" }, "\"in_history\":true");
+    try h.expectCtl(&.{ "replay-to", "head" }, "\"check_skipped\"");
+    const first = try h.waitFor("live v2 first tick build=2", mark, 60);
+    try h.expectCtl(&.{"resume"}, "\"paused\":false");
     const text = h.log();
     const tick_line = lineAt(text, first);
     const ticks = try number(tick_line, "ticks=");
     const counter = try number(tick_line, "counter=");
     var bad = false;
-    if (counter != ticks or ticks < 30) bad = true; // the restored tick continues where version 1 stopped
+    if (counter != ticks or ticks != 25) bad = true; // the restored tick continues where version 1 stopped (its rewind)
     if (try number(tick_line, "kept=") != 42) bad = true; // the image's value over the 1 that `start` wrote
     if (!std.mem.eql(u8, field(tick_line, "push=") orelse "", "ok") or !std.mem.eql(u8, field(tick_line, "drops=") orelse "", "2/64")) bad = true;
     if (try number(tick_line, "added=") != 11) bad = true; // `start`'s value, not the default 9
@@ -231,10 +256,19 @@ pub fn main(init: std.process.Init) !void {
     try h.expectCtl(&.{ "get", "engine" }, "\"ticks\":");
 
     // Two builds back to back: the second lands while the game restored for the first starts, before it announces. The
-    // image is still current, so the last build restores it too and the state survives.
+    // image is still current, so the last build restores it too and the state survives. The game is in history first:
+    // build 4 has the same World type but changes `added` every tick, so its replay of the carried log reports where
+    // the run first differs from build 2's (the hash of each image after the cursor).
+    try h.waitTicks(220);
+    try h.expectCtl(&.{ "rewind", "-130" }, "\"in_history\":true");
     const mark2 = h.log().len;
     try cwd.writeFile(io, .{ .sub_path = trigger2, .data = "" });
+    const announced = try h.waitFor("build 4: the game restored from the image has not announced yet", mark2, 60);
+    _ = try h.waitFor("history: carried", announced, 60);
+    _ = try h.waitFor("live v2 first frame build=4", announced, 60);
+    try h.expectCtl(&.{ "replay-to", "head" }, "\"diverged\":{\"from\":");
     const last_at = try h.waitFor("live v2 first tick build=4", mark2, 60);
+    try h.expectCtl(&.{"resume"}, "\"paused\":false");
     const log2 = h.log();
     const last_line = lineAt(log2, last_at);
     const reused = std.mem.indexOfPos(u8, log2, mark2, "build 4: the game restored from the image has not announced yet") != null;

@@ -539,7 +539,9 @@ pub const Control = struct {
         c.kind = cmd;
         const r = &c.req;
         switch (cmd) {
-            .tap, .long_press, .drag, .hover, .wheel, .key, .key_raw, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .log => switch (protocol.toStep(cmd, r)) {
+            .tap, .long_press, .drag, .hover, .wheel, .key, .key_raw, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .log => if (isInput(cmd) and a.inHistory())
+                c.failStructured(.wrong_state, "in history: input is not sent into the past", "gk-ctl resume to branch, or replay-to head")
+            else switch (protocol.toStep(cmd, r)) {
                 .bad => |message| if (cmd == .expect and r.budget != null)
                     c.failStructured(.invalid_arg, message, "Check the budget metric, comparison and frame count.")
                 else
@@ -574,8 +576,13 @@ pub const Control = struct {
                 c.pauseState();
             },
             .@"resume" => {
+                // In the rewind history, resume branches: the future after the cursor is dropped (D1).
+                const branched = a.branchHistory();
                 c.time.setPaused(false);
-                c.pauseState();
+                var rep = c.reply(true);
+                rep.print(",\"paused\":{}", .{c.time.paused});
+                if (branched) |t| rep.print(",\"branched_at\":{d}", .{t});
+                rep.end();
             },
             .step => {
                 const n = r.n orelse return c.fail(.invalid_arg, "step needs n", .{});
@@ -601,7 +608,11 @@ pub const Control = struct {
             // Compiled out with asset hot reload: a release build answers as if the command did not exist.
             .push => if (comptime @import("host_options").asset_hot_reload) c.push(a, r) else c.fail(.unknown_command, "unknown command \"push\"", .{}),
             .record => c.record(a, r),
-            .run => c.runScript(a, r),
+            // A flow sends input, which the past does not take (as for single input steps).
+            .run => if (a.inHistory())
+                c.failStructured(.wrong_state, "in history: a flow's input is not sent into the past", "gk-ctl resume to branch, or replay-to head")
+            else
+                c.runScript(a, r),
             // Nothing is running when a request is read.
             .cancel => {
                 var rep = c.reply(true);
@@ -613,6 +624,13 @@ pub const Control = struct {
                 c.ok();
             },
         }
+    }
+
+    fn isInput(cmd: protocol.Cmd) bool {
+        return switch (cmd) {
+            .tap, .long_press, .drag, .hover, .wheel, .key, .key_raw, .text => true,
+            else => false,
+        };
     }
 
     fn pauseState(c: *Control) void {

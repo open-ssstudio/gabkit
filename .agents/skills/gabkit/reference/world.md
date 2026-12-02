@@ -105,8 +105,11 @@ const h = world.hash(&w); // u64, XXH3-64 (seed 0); ignores capacity and layout
 - The hash is a persisted value (golden runs, desync checks, server verification): its function does not change
   between GabKit versions, only its speed (GKIT-41: a bit-identical XXH3 with vector block loads, ~5x faster in
   ReleaseFast, about the cost of a snapshot write). Hash once per check, not per tick, on a big World.
-- `world.memory.copy(gpa, &dst, &src)` copies one World of a type into another without the codec (a pre-tick copy, a
+- `world.memory.copy(gpa, &dst, &src)` copies one World of a type into another without the codec (a history image, a
   scratch World for a what-if); it allocates only when a runtime container's capacity differs.
+  `world.memory.copyWhole` is the all-or-nothing form: on `OutOfMemory` `dst` is unchanged (the rewind uses it).
+- `world.diff(&a, &b, skip, &out)` lists differing leaf values as paths (`units#12.hp`), at most `out.len`
+  (`world.max_differences` is 32); no allocation, about one hash. Equal hashes mean no differences.
 
 - Restore is all or nothing: it builds the restored World on the side and swaps it in only on success. On failure the
   World is untouched and `report.failedPath()` names the field. At its peak it holds the live World plus the restored

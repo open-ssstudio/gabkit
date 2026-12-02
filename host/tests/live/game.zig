@@ -2,8 +2,11 @@
 //! drops `removed`, turns `kind` from a u32 into an enum the old value cannot convert to, and adds a field to every unit,
 //! so the restore migrates every row. `drops` is a runtime-capacity list version 1 never starts and version 2's `start`
 //! sizes: the image holds it unstarted, so it must be the one `start` made after a restore. In build 4, once the file
-//! `LIVE_FAIL` exists, a tick fails with a partial effect (the GKIT-D69 replay; build 5 is the fix). A plugin reads the
-//! World in `ready`. It prints what the driver checks on stderr.
+//! `LIVE_FAIL` exists, a tick fails with a partial effect (the GKIT-D69 replay; build 5 is the fix), from the tick it was
+//! first seen on, so the history's replay of earlier ticks does not fail. Build 4 also changes `added` every tick: the
+//! same World type with other behaviour, which the rewind history's hash check across a restart reports (D1). A plugin
+//! reads the World in `ready`. It prints what the driver checks on stderr; the first frame is printed by `draw`, which
+//! runs while the game waits paused in history after a restart.
 const std = @import("std");
 const gk_host = @import("gk_host");
 const engine = gk_host.engine;
@@ -42,6 +45,8 @@ var first_frame = true;
 var build: []const u8 = "?";
 /// `LIVE_FAIL`: in build 4, a tick fails once this file exists.
 var fail_path: ?[]const u8 = null;
+/// The first tick that saw `LIVE_FAIL`: ticks before it (replayed by the history) do not fail.
+var fail_from: ?u64 = null;
 
 pub fn main(init: std.process.Init) !void {
     build = init.environ_map.get("GK_DEV_BUILD") orelse "?";
@@ -90,8 +95,11 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void {
     }
     world.counter += 1;
     if (v1 and world.counter == 30) std.debug.print("live v1 tick 30\n", .{});
+    if (!v1 and std.mem.eql(u8, build, "4")) world.added +%= 1;
     if (!v1 and std.mem.eql(u8, build, "4")) if (fail_path) |path| {
         if (std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), path, .{})) |_| {
+            if (fail_from == null) fail_from = ctx.ticks;
+            if (ctx.ticks < fail_from.?) return;
             world.counter += 1000; // the partial effect the image must not hold
             std.debug.print("live v2 tick failed build={s} ticks={d}\n", .{ build, ctx.ticks });
             return error.LiveTestTickFailed;
@@ -99,9 +107,9 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void {
     };
 }
 
-pub fn frame(world: *World, ctx: *engine.Ctx) !void {
+pub fn draw(world: *const World, f: *engine.Frame) !void {
     _ = world;
-    _ = ctx;
+    _ = f;
     if (v1 or !first_frame) return;
     first_frame = false;
     const now = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io()).nanoseconds;

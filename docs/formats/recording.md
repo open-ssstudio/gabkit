@@ -1,5 +1,9 @@
 # Recording format v1
 
+This is the `gk_sequencing` chunk format (`GKRC`), a columnar table store for match and replay data. It is not what
+`--gk-record` writes: that is an input script (`.zon`, docs/formats/agent-script.md), replayed with `--gk-script FILE`
+(there is no `--gk-replay`). The dev rewind history's input log is `gk.history` (docs/formats/history.md).
+
 Implemented by `src/sequencing/recording.zig` (`gk_sequencing`). GabKit's own format; no byte compatibility with
 GabCore's MemoryPack recordings. All integers little-endian; values are written field by field, never as raw structs.
 

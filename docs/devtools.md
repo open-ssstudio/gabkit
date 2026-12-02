@@ -107,8 +107,10 @@ window the layout follows the window size.
   Reset layout), Tools (pause, step, speed, capture, clear log) and Help (hotkeys). **Window opacity** steps the
   focused window (every window when none has the focus) through 100, 85, 70 and 55%; **Fade idle windows** dims every
   window the pointer is not over to 55% of its opacity.
-- The **toolbar** stays a strip: play or pause, step one frame, speed, the quality tier dropdown (Auto, Low, Medium,
-  High), profile capture, save, a button for the Console window, and the build slot at the right.
+- The **toolbar** stays a strip: play or pause, step one frame, **Back** and **Live** (the rewind history of an engine
+  game, docs/dev-loop.md "Rewind"; Shift+Back goes back one image), speed, the quality tier dropdown (Auto, Low, Medium,
+  High), profile capture, save, a button for the Console window, and the build slot at the right. The status bar adds
+  the history line (`hist 30 s | 3410 / 3600 | IN HISTORY`) when the game has one.
 - **Tunables** keeps search over paths and docs, `*` and a reset button on changed rows, per-group reset, exact entry
   and colour editors. **World** browses the game's World by path (below). **Profiler** needs `-Dprofiler`; it
   does not open without it. Its frame-time graph and thread timeline are rect lists in its own body (`setRects` on two

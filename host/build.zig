@@ -4,6 +4,11 @@ const sdl_vulkan_patch = @import("third_party/sdl-vulkan/patch.zig");
 pub const gabkit_build = @import("gabkit");
 pub const gabkit_ui_build = @import("gabkit_ui");
 
+/// `-Dhistory-seconds` and `-Dhistory-mb`: the rewind history's defaults (D1), read once in `build` and given to every host
+/// module's `host_options` by `addHost`.
+var history_seconds: u16 = 30;
+var history_mb: u32 = 256;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Host tool optimization") orelse .fast;
@@ -30,6 +35,8 @@ pub fn build(b: *std.Build) void {
         shaders.dependOn(&b.addFail("Run zig build shaders -Dregenerate-shaders=true to enable shader dependencies").step);
     }
     const profiler = b.option(bool, "profiler", "Compile the frame profiler (CPU scopes, per-frame counters, overlay, gk-ctl profile, profile expects); default on for debug builds only. Off, every profiler call is a no-op with no storage");
+    history_seconds = b.option(u16, "history-seconds", "Rewind history depth in seconds for dev builds (D1, docs/dev-loop.md \"Rewind\"); `Config.history` and --gk-history override it. Default 30") orelse 30;
+    history_mb = b.option(u32, "history-mb", "Rewind history memory cap in MiB for the ring of World images in dev builds; `Config.history` overrides it. Default 256") orelse 256;
     const capture = b.option(bool, "capture", "Compile --gk-capture, --gk-record, the live `record` command and the media_start / media_stop script steps (docs/host.md \"Capture video and audio\"); default on for debug builds only, off for safe, fast and small. Off, they are refused and none of their code is compiled");
     const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
@@ -106,6 +113,18 @@ pub fn build(b: *std.Build) void {
     const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "hw_counters.test", "cache_topology.test", "allocations in an event handler", "profiler budget fails", "window present records" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
     const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, capture orelse false, false) orelse return;
+    // The rewind history (D1) without agent control: compiled out, `--gk-history` rejected, a dev image still restores.
+    if (addHost(b, target, .debug, effekseer, false, false, false, false, profiler, capture, false)) |release_like| {
+        const history_release = b.addTest(.{ .name = "history-release", .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/history_release.zig"),
+            .target = release_like.host.resolved_target.?,
+            .optimize = .debug,
+            .imports = &.{.{ .name = "gk_host", .module = release_like.host }},
+        }) });
+        const run_history_release = b.addRunArtifact(history_release);
+        b.step("test-history-release", "Check the rewind history is compiled out without agent control").dependOn(&run_history_release.step);
+        test_step.dependOn(&run_history_release.step);
+    }
     const profiler_bench = b.step("profiler-bench", "Measure the CPU time to record zones and scopes in Debug and ReleaseFast");
     for ([_]Modules{ debug, bench_host }) |mode| {
         const exe = executable(b, mode, "profiler-bench", "tools/profiler-bench.zig");
@@ -450,6 +469,10 @@ pub fn build(b: *std.Build) void {
             if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse false, capture orelse false, false)) |fast_live| {
                 const bench = addLiveRestart(b, fast_live, gk_ctl, 10_000, "ReleaseFast, 10k entities", "artifacts/live-restart-bench");
                 b.step("live-restart-bench", "Time build finished -> first restored frame with 10k migrated entities (ReleaseFast host with live control)").dependOn(&bench.step);
+                const history_bench = executable(b, fast_live, "history-bench", "tools/history_bench.zig");
+                b.step("history-bench", "Measure the rewind history: per-tick capture at 1k and 10k entities, per-frame log, rewind latency (ReleaseFast host with live control)").dependOn(&b.addRunArtifact(history_bench).step);
+                const history_bench_debug = executable(b, debug, "history-bench-debug", "tools/history_bench.zig");
+                b.step("history-bench-debug", "history-bench on the Debug host (the dev profile): the restart-in-history cost with lazy image hashes").dependOn(&b.addRunArtifact(history_bench_debug).step);
             }
         }
     }
@@ -1575,6 +1598,11 @@ pub const HostOptions = struct {
     asset_hot_reload: ?bool = null,
     /// `ui-hot-reload`: compile `host.ui_reload`, the `.ui.zon` hot reload helper.
     ui_hot_reload: ?bool = null,
+    /// `history-seconds`: the dev profile's rewind history depth (D1; default 30). `Config.history` and `--gk-history SECONDS`
+    /// override it at run time. Passed to the dev profile only: release builds have no history.
+    history_seconds: ?u16 = null,
+    /// `history-mb`: the dev profile's memory cap for the history's ring of World images, in MiB (default 256).
+    history_mb: ?u32 = null,
 };
 
 pub const Game = struct {
@@ -1827,6 +1855,8 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
             .@"check-revision" = host.check_revision,
             .@"asset-hot-reload" = host.asset_hot_reload,
             .@"ui-hot-reload" = host.ui_hot_reload,
+            .@"history-seconds" = if (profile == .dev) host.history_seconds else null,
+            .@"history-mb" = if (profile == .dev) host.history_mb else null,
         });
         const game = options.create_game(b, dep, target, optimize);
         game.addImport("gk_host", dep.module("gk_host"));
@@ -2212,6 +2242,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "capture", capture orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
+    options.addOption(u16, "history_seconds", history_seconds);
+    options.addOption(u64, "history_bytes", @as(u64, history_mb) << 20);
     // `host.shader_reload` exists only here (`materials.live`): Android (an os tag of .linux, so named by its abi) and iOS Debug
     // builds resolve no paths for it and skip the `cache-root` step; the reloader stays inert there.
     const live_shaders = live_control and !android and switch (target.result.os.tag) {

@@ -194,6 +194,60 @@ fn snapshotBench(comptime SnapN: u32) !void {
     std.debug.print("          migration report: added {d}, converted {d}, dropped {d}\n", .{ report.added.count, report.converted.count, report.dropped.count });
 }
 
+// -- rewind (D1): raw copy and diff ---------------------------------------------------------------------------------
+
+/// `memory.copy` (a ring image into the live World: no allocation, capacities match), `diff` of equal Worlds, `diff` of
+/// Worlds with one differing row, and the hash for comparison; ms per call, median of nine.
+fn rewindBench(comptime n: u32) !void {
+    const gpa = std.heap.page_allocator;
+    const a = try gpa.create(World1(n));
+    defer gpa.destroy(a);
+    a.* = .{};
+    for (0..n) |i| _ = try a.units.add(fillUnit(i));
+    const b = try gpa.create(World1(n));
+    defer gpa.destroy(b);
+    b.* = .{};
+    var samples: [9]f64 = undefined;
+    // The first copy touches the pages of `b`; the timed ones are the steady state.
+    try gk.memory.copy(gpa, b, a);
+    for (&samples) |*s| {
+        const t0 = now();
+        try gk.memory.copy(gpa, b, a);
+        std.mem.doNotOptimizeAway(b);
+        s.* = @as(f64, @floatFromInt(now() - t0)) / 1e6;
+    }
+    const copy_ms = medianMs(&samples);
+    var out: [gk.max_differences]gk.Difference = undefined;
+    var found: usize = 0;
+    for (&samples) |*s| {
+        const t0 = now();
+        found = gk.diff(a, b, &.{}, &out).len;
+        s.* = @as(f64, @floatFromInt(now() - t0)) / 1e6;
+    }
+    const same_ms = medianMs(&samples);
+    if (found != 0) return error.DiffOfEqualWorlds;
+    b.units.get(b.units.idAt(@intCast(n - 1)).?).?.burn.* = 1;
+    for (&samples) |*s| {
+        const t0 = now();
+        found = gk.diff(a, b, &.{}, &out).len;
+        s.* = @as(f64, @floatFromInt(now() - t0)) / 1e6;
+    }
+    const last_ms = medianMs(&samples);
+    if (found != 1) return error.DiffMissedRow;
+    var h: u64 = 0;
+    for (&samples) |*s| {
+        const t0 = now();
+        h = gk.hash(a);
+        std.mem.doNotOptimizeAway(h);
+        s.* = @as(f64, @floatFromInt(now() - t0)) / 1e6;
+    }
+    const hash_ms = medianMs(&samples);
+    std.debug.print(
+        "rewind at {d} entities: memory.copy {d:.3} ms  diff equal {d:.3} ms  diff, last row differs {d:.3} ms  hash {d:.3} ms (diff budget: about one hash, {d:.2}x)\n",
+        .{ n, copy_ms, same_ms, last_ms, hash_ms, same_ms / hash_ms },
+    );
+}
+
 // -- save (E6) ----------------------------------------------------------------------------------------------
 
 fn SaveWorld(comptime Row: type, comptime n: u32) type {
@@ -314,6 +368,9 @@ pub fn main() !void {
     try snapshotBench(1_000);
     try snapshotBench(10_000);
     try snapshotBench(100_000);
+    try rewindBench(1_000);
+    try rewindBench(10_000);
+    try rewindBench(100_000);
     try saveBench(Unit, 1_000, "Unit (248 B)", fillUnit);
     try saveBench(Unit, 10_000, "Unit (248 B)", fillUnit);
     try saveBench(Wide, 1_200, "46-field row", fillWide);

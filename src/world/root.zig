@@ -10,6 +10,7 @@ pub const app = @import("app.zig");
 pub const path = @import("path.zig");
 pub const save = @import("save.zig");
 
+const diff_impl = @import("diff.zig");
 const table = @import("table.zig");
 const list = @import("list.zig");
 
@@ -35,6 +36,11 @@ pub const containerCount = memory.containerCount;
 pub const RestoreReport = snapshot.Report;
 pub const hash = snapshot.hash;
 
+pub const diff = diff_impl.diff;
+pub const Difference = diff_impl.Difference;
+pub const Text = diff_impl.Text;
+pub const max_differences = diff_impl.max_differences;
+
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("tests.zig");
@@ -43,4 +49,5 @@ test {
     _ = @import("tests_path.zig");
     _ = @import("tests_list.zig");
     _ = @import("tests_save.zig");
+    _ = @import("tests_diff.zig");
 }
