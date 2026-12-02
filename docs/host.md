@@ -363,7 +363,7 @@ the monotonic clock and fires once per stall, re-arming only after the beat move
 - a debugger attached (`TracerPid` in `/proc/self/status`), or a fatal crash report being written: the stall is not
   reported and does not count;
 - `host.watchdog.allowStall(ms)`: a one-shot grace on top of the threshold for the rest of the frame it is called in,
-  before a known long synchronous load.
+  before a known long synchronous load. Several calls in one frame keep the largest grace.
 
 On Linux and Android the watchdog takes the game thread's stack: it sends the thread the first real-time signal nobody
 handles (from `SIGRTMIN`; with none free, reports carry no stack), whose handler (`SA_ONSTACK | SA_RESTART`) walks the

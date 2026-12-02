@@ -204,6 +204,9 @@ carry over. The catalog lists the cost of that option for each module.
   `gk_dmath` avoids platform libm, FMA and `@mulAdd` by construction, and its vectors are checked on x86_64 in every build
   mode. aarch64 verification is pending: no device or QEMU run exists yet, and assembly inspection is the only check so
   far. Future work: run the dmath vectors and the RNG goldens on an aarch64 device.
+- **Zero allocation per tick and per frame** once warm is proved with a counting allocator, not assumed. The listed
+  exceptions (the engine saves, regrowth after a `low_memory` trim, the profiler's accounting of event allocations) are in
+  [engine.md](engine.md), "Saves" and "Zero allocation, with exceptions".
 - **Boundary tests** call the built library through the generated C# bindings from a small .NET test project, so
   layout drift between `extern struct` and C# struct is caught.
 

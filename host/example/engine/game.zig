@@ -49,14 +49,17 @@ pub fn start(world: *World, ctx: *engine.Ctx) !void {
         u.pos = .{ radius + world.rng.float01() * (arena[0] - 2 * radius), radius + world.rng.float01() * (arena[1] - 2 * radius) };
         u.vel = .{ (world.rng.float01() - 0.5) * 240, (world.rng.float01() - 0.5) * 240 };
     }
-    // A save replaces the new World and the clock (all or nothing); a missing one, or a driven or live run, keeps the
-    // new World. `--fresh` starts a new World and turns the plugin's saving off.
+    // A save replaces the new World and the clock (all or nothing); a missing or corrupt one, or a driven or live run,
+    // keeps the new World. A save from a newer build, one that does not apply or an unreadable one returns its error and
+    // stops the automatic saves until the game decides; this example starts fresh and accepts replacing it after a log
+    // line (a game would tell the player, or copy the file aside). `--fresh` starts a new World and turns saving off.
     const saves = ctx.get(engine.saves).?;
     for (engine.args(ctx)) |arg| if (std.mem.eql(u8, std.mem.span(arg), "--fresh")) {
         saves.enabled = false;
     };
     if (saves.load(ctx) catch |err| blk: {
-        std.log.warn("engine example: save not loaded: {s}", .{@errorName(err)});
+        std.log.warn("engine example: save not loaded: {s}; starting fresh, the next save replaces it", .{@errorName(err)});
+        saves.clearLoadFailure();
         break :blk false;
     }) std.log.info("engine example: loaded the save at tick {d}", .{ctx.ticks});
     // Live control: `gk-ctl get units` answers with the World's hash.

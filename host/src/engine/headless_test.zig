@@ -1707,40 +1707,199 @@ test "engine saves: a draw or present failure (a lost device) still saves, an ev
     try testing.expectEqual(@as(u32, 3), h.world().total);
 }
 
-test "engine saves: a failed load stops automatic saves until the game decides" {
+/// Writes `text` as the slot's save, then runs a game that loads it.
+fn writeSave(tmp: *std.testing.TmpDir, text: []const u8) !void {
+    try tmp.dir.createDirPath(testing.io, "saves");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/run.json", .data = text });
+}
+
+test "engine saves: a corrupt save is nothing loaded and the next background writes a fresh one" {
     app_mod.quiet_in_tests = true;
     defer app_mod.quiet_in_tests = false;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try useTmpRoot(&tmp);
-    try tmp.dir.createDirPath(testing.io, "saves");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "saves/run.json", .data = "{ not a save" });
-    {
-        var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
-        defer h.deinit();
-        try testing.expect(SaveGame.load_error != null);
-        const saves = savesOf(&h);
-        try testing.expect(saves.load_failed != null);
-        var ctx = h.loop.core.context();
-        try testing.expect(!saves.active(&ctx));
-        try h.tick(3);
-        try h.loop.deliver(.background);
-        try h.loop.deliver(.terminating);
-        try testing.expectEqual(@as(u32, 0), saves.written);
-    }
-    // The quit save wrote nothing either (the store itself had set the corrupt file aside on load).
+    try writeSave(&tmp, "{ not a save");
+    var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+    defer h.deinit();
+    // The store set the corrupt file aside: no error, nothing loaded, nothing to protect.
+    try testing.expect(SaveGame.load_error == null);
+    try testing.expect(!SaveGame.loaded);
+    const saves = savesOf(&h);
+    try testing.expect(saves.load_failed == null);
     try testing.expect(!savedFile(&tmp));
-    {
-        // The game accepts the loss: `saveNow` writes and automatic saves resume.
-        var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
-        defer h.deinit();
-        const saves = savesOf(&h);
-        try h.tick(2);
-        var ctx = h.loop.core.context();
-        try testing.expectEqual(true, try saves.saveNow(&ctx));
-        try testing.expect(saves.load_failed == null);
-        try h.tick(1);
-        try h.loop.deliver(.background);
-        try testing.expectEqual(@as(u32, 2), saves.written);
+    try h.tick(3);
+    try h.loop.deliver(.background);
+    try testing.expectEqual(@as(u32, 1), saves.written);
+    try testing.expect(savedFile(&tmp));
+}
+
+test "engine saves: a save from a newer build or one that does not apply stops automatic saves until the game decides" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    const cases = [_]struct { text: []const u8, err: ?anyerror }{
+        .{ .text = "{\"schemaVersion\":99,\"modules\":{}}", .err = error.VersionMismatch },
+        // The world module without the clock module: it does not apply.
+        .{ .text = "{\"schemaVersion\":1,\"modules\":{\"world\":{\"version\":1,\"data\":{}}}}", .err = null },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try useTmpRoot(&tmp);
+        try writeSave(&tmp, case.text);
+        {
+            var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+            defer h.deinit();
+            try testing.expect(SaveGame.load_error != null);
+            if (case.err) |want| try testing.expectEqual(want, SaveGame.load_error.?);
+            const saves = savesOf(&h);
+            try testing.expect(saves.load_failed != null);
+            var ctx = h.loop.core.context();
+            try testing.expect(!saves.active(&ctx));
+            try h.tick(3);
+            try h.loop.deliver(.background);
+            try h.loop.deliver(.terminating);
+            try testing.expectEqual(@as(u32, 0), saves.written);
+            // The refusal is logged once.
+            try testing.expectEqual(@as(u2, 2), saves.refusal_logged);
+        }
+        // The quit save wrote nothing either: the player's file is still the one that failed to load.
+        const kept = try tmp.dir.readFileAlloc(testing.io, "saves/run.json", testing.allocator, .limited(1 << 12));
+        defer testing.allocator.free(kept);
+        try testing.expectEqualStrings(case.text, kept);
+        {
+            // The game accepts the loss: `clearLoadFailure` and automatic saves resume.
+            var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+            defer h.deinit();
+            const saves = savesOf(&h);
+            saves.clearLoadFailure();
+            try h.tick(2);
+            try h.loop.deliver(.background);
+            try testing.expectEqual(@as(u32, 1), saves.written);
+        }
+        {
+            // Or `saveNow` writes and clears it (the file is put back as it was).
+            try writeSave(&tmp, case.text);
+            var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+            defer h.deinit();
+            const saves = savesOf(&h);
+            try testing.expect(saves.load_failed != null);
+            try h.tick(1);
+            var ctx = h.loop.core.context();
+            try testing.expectEqual(true, try saves.saveNow(&ctx));
+            try testing.expect(saves.load_failed == null);
+        }
     }
+}
+
+test "engine saves: a failed frame or after_event hook sets aborted and refuses the saves" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    inline for (.{ .frame, .after_event }) |hook| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try useTmpRoot(&tmp);
+        {
+            var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+            defer h.deinit();
+            const saves = savesOf(&h);
+            try h.tick(3);
+            try testing.expect(!h.loop.app.aborted);
+            try testing.expectError(error.Boom, h.loop.app.check(hook, "game", error.Boom));
+            try testing.expect(h.loop.app.aborted);
+            try h.loop.deliver(.background);
+            try testing.expectEqual(@as(u32, 0), saves.written);
+            try testing.expectEqual(@as(u2, 1), saves.refusal_logged);
+        }
+        try testing.expect(!savedFile(&tmp));
+    }
+}
+
+test "engine saves: a failed write keeps the last key, so the same document is written once the store works again" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try useTmpRoot(&tmp);
+    var h = try engine.headless(SaveGame, testing.allocator, .{ .seed = 1 });
+    defer h.deinit();
+    const saves = savesOf(&h);
+    try h.tick(3);
+    try h.loop.deliver(.background);
+    try testing.expectEqual(@as(u32, 1), saves.written);
+    const key = saves.last_key.?;
+    // The World changed, and the store refuses the slot name: the write fails and the key stays.
+    try h.tick(2);
+    saves.slot = "no/slash";
+    try h.loop.deliver(.background);
+    try testing.expectEqual(@as(u32, 1), saves.written);
+    try testing.expect(saves.last_error != null);
+    try testing.expectEqual(key, saves.last_key.?);
+    // Back to a good slot: the changed document is written.
+    saves.slot = "run";
+    try h.loop.deliver(.terminating);
+    try testing.expectEqual(@as(u32, 2), saves.written);
+    try testing.expect(saves.last_error == null);
+    try testing.expect(saves.last_key.? != key);
+    // The same document under another slot is not "the last one written".
+    saves.slot = "other";
+    try h.loop.deliver(.terminating);
+    try testing.expectEqual(@as(u32, 3), saves.written);
+}
+
+var quit_written: u32 = 0;
+var quit_saw_total: u32 = 0;
+var fill_alive: u32 = 0;
+var fill_dead: u32 = 0;
+
+const QuitProbe = struct {
+    pub const name = "quit_probe";
+    pub const State = struct { deinited: bool = false };
+    pub fn deinit(s: *State, _: *engine.Ctx) void {
+        s.deinited = true;
+    }
+};
+
+/// A game whose save writer reads a plugin added after `engine.defaults`, and whose `quit` looks at the saves plugin.
+const QuitGame = struct {
+    pub const config = SaveGame.config;
+    pub const World = SaveGame.World;
+    pub const start = SaveGame.start;
+    pub const tick = SaveGame.tick;
+
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+        try app.add(QuitProbe);
+        const saves = app.get(engine.saves).?;
+        saves.root = SaveGame.root;
+        saves.setWriter(null, fill);
+    }
+    fn fill(_: ?*anyopaque, ctx: *engine.Ctx, doc: *engine.save.Doc) anyerror!void {
+        if (ctx.get(QuitProbe).?.deinited) fill_dead += 1 else fill_alive += 1;
+        try doc.putApp(SaveGame.Save, ctx);
+    }
+    pub fn quit(world: *World, ctx: *engine.Ctx) void {
+        quit_written = ctx.get(engine.saves).?.written;
+        quit_saw_total = world.total;
+    }
+};
+
+test "engine saves: the quit save runs before the game's quit, while every plugin is alive" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try useTmpRoot(&tmp);
+    quit_written = 0;
+    quit_saw_total = 0;
+    fill_alive = 0;
+    fill_dead = 0;
+    {
+        var h = try engine.headless(QuitGame, testing.allocator, .{ .seed = 1 });
+        defer h.deinit();
+        try h.tick(6);
+    }
+    try testing.expect(savedFile(&tmp));
+    try testing.expectEqual(@as(u32, 1), quit_written);
+    try testing.expectEqual(@as(u32, 6), quit_saw_total);
+    try testing.expectEqual(@as(u32, 1), fill_alive);
+    try testing.expectEqual(@as(u32, 0), fill_dead);
 }

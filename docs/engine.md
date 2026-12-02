@@ -175,21 +175,27 @@ thermal status or worse and restores the game's cap at `.light` or better (`.mod
 
 **Saves (`engine.saves`).** A game opts in by declaring `pub const Save = engine.save.WorldModule(World, .{ .version = 1 })` in its
 module (docs/world.md "Saves"; a `Save` that is not that module for the game's `World` is a compile error); the Loop then wires the
-plugin to it. Loading stays the game's decision, in its `start`, after it built the new World. **Catch the error, never `try` it:**
+plugin to it. Loading stays the game's decision, in its `start`, after it built the new World. **Catch the error, never `try` it, and
+decide what a failure means for the player:**
 
 ```zig
 const saves = ctx.get(engine.saves).?;
 const loaded = saves.load(ctx) catch |err| blk: {
-    std.log.warn("save not loaded: {s}", .{@errorName(err)});   // start fresh; the file stays on disk
-    break :blk false;
+    std.log.warn("save not loaded: {s}", .{@errorName(err)});
+    tellPlayerTheSaveCouldNotBeLoaded(ctx, err);   // or copy <prefs>/saves/run.json aside
+    saves.clearLoadFailure();                      // the game has decided: automatic saves resume
+    break :blk false;                              // start fresh
 };
 ```
 
-`load` returns false when nothing was loaded (a missing save, a driven or live run, the plugin off); the World and the clock are
-replaced all or nothing, and a save that cannot be read or does not apply returns its error and leaves the new World. A `try` there
-would fail the launch on every run. A failed load also sets `load_failed`: automatic saves stop, so the first background of the new
-run does not rotate the player's unreadable file away. The game ends that with `saves.clearLoadFailure()` or a `saveNow`, when
-overwriting is acceptable.
+`load` returns false when nothing was loaded (a missing save, a driven or live run, the plugin off, a corrupt save: the store has
+already moved a corrupt file aside as `.corrupt-<n>` and tried `.bak`, so the first background of the new run writes a fresh save).
+The World and the clock are replaced all or nothing. A save that is newer than this build (`VersionMismatch`), does not apply, or
+cannot be read returns its error and leaves the new World; a `try` there would fail the launch on every run. That failure also sets
+`load_failed`: automatic saves stop, so the first background of the new run does not push the player's file out. The game's decision
+is the call that ends it: tell the player, or copy the file aside, and then `clearLoadFailure()` (or `saveNow`). After that the old
+file survives one more save as `<slot>.json.bak` and is gone after the next (a newer-build file is set aside by that first save as
+`.newer-<n>`). The first skipped save is logged once with the reason.
 
 The plugin writes on `background` (`on_background`), `terminating` (`on_terminating`) and at shutdown (`on_quit`), through the atomic
 `Store.save` of the serialized document (a temporary file, fsync, rename: the previous save survives a kill), synchronously in the
@@ -205,13 +211,14 @@ without a tick is saved. It also skips: a run with no window (unless `State.root
 `inHistory()`, a failed `tick`, `frame`, `event` or `after_event` hook (`App.aborted`, set held or not: the World may be half-mutated,
 so a save would keep that; a `draw` or `present` failure, a lost device, still saves) and a failed load. A failed automatic save is
 logged and kept in `last_error`; the game goes on with the previous save. `saveNow(ctx)` writes a checkpoint on demand (the same
-skips, except it ignores `load_failed` and clears it), `setWriter(userdata, fill)` fills a `save.Doc` yourself for a game with its own
+skips, except it ignores `load_failed` and clears it, and it never skips an unchanged document), `setWriter(userdata, fill)` fills a `save.Doc` yourself for a game with its own
 envelope, and `useWorld(Module, .{ .slot = .. })` picks the module in `plugins`. Opt out by setting `enabled`, `on_background`,
 `on_terminating` or `on_quit` in `plugins` after `add`, or by leaving the plugin out (`engine.defaults` includes it). A save written in
 the game's own `event` or `quit` code (the older recipe) keeps working; delete it when moving to the plugin, or the quit saves twice.
 
-**Zero allocation, with exceptions.** The per-tick and per-frame rule holds once warm, except: the background, terminating and quit
-saves (the document, its bytes and the store are made for the write and freed; a save is rare and the app is about to stop), the
+**Zero allocation, with exceptions.** The per-tick and per-frame rule (docs/architecture.md) holds once warm, except: the background,
+terminating and quit saves and `saveNow` (the document, its bytes and the store are made for the write and freed; a save is rare and
+the app is about to stop or the game chose the moment), the
 regrowth of caches after a `low_memory` trim (the text engine's pages and the drawer's buffers are made again by the first frame that
 needs them: that is what the trim was for), and the profiler, which charges an event's allocations to the next frame.
 

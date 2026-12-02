@@ -319,9 +319,9 @@ _ = try loaded.doc.applyApp(RunSave, ctx, &report, .{}); // false when the slot 
 A game on the engine App does not write this by hand: declaring `pub const Save = gabkit.save.WorldModule(World, .{})` in the game
 module makes the `engine.saves` plugin write it on background, terminating and quit, and the game loads it in `start` with
 `ctx.get(engine.saves).?.load(ctx)`, catching its error (docs/engine.md "Saves"). The engine example (`host/example/engine/game.zig`) does this;
-`--fresh` starts a new World and saves nothing. The plugin keeps no save when a script, a recording or `--gk-seed` drives the
+`--fresh` starts a new World and saves nothing. The plugin keeps no save when a script, a recording, `--gk-seed` or `--gk-restore` drives the
 run, under `zig build dev` (`App.live`: the watcher's image, F5 and `gk-ctl fresh` decide the start), in replays and history, after
-a failed tick, frame or event hook, and after a failed load.
+a failed tick, frame or event hook, and after a load that failed (newer build, does not apply, unreadable) until the game calls `clearLoadFailure()`.
 
 ## Paths
 

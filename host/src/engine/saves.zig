@@ -33,7 +33,8 @@ const Apply = *const fn (ctx: *Ctx, doc: *save.Doc, report: *gk_world.RestoreRep
 
 /// A save slower than this is logged: it holds the callback the OS gives the app before it freezes it.
 pub const slow_save_ms = 250;
-/// The freeze watchdog's grace for one save (`host.watchdog.allowStall`).
+/// The freeze watchdog's grace for one write, asked after the unchanged check (`host.watchdog.allowStall`; the larger of
+/// two graces in a frame wins).
 const save_grace_ms = 10_000;
 
 pub const State = struct {
@@ -53,9 +54,12 @@ pub const State = struct {
     /// A hash of the document last written, so a lifecycle event that changed nothing writes nothing. Events and
     /// `frame` hooks write the World without ticking, so the content is compared, not the tick.
     last_key: ?u64 = null,
-    /// `load` failed with this error: the save on disk is unreadable or does not apply. Automatic saves stop, so the
-    /// player's file is not rotated away by a new run's save, until the game calls `saveNow` or `clearLoadFailure`.
+    /// `load` failed with this error: the save on disk is newer than this build, does not apply, or could not be read.
+    /// Automatic saves stop, so the next save does not push the player's file out (to `.bak`, then gone), until the
+    /// game calls `clearLoadFailure` or `saveNow`. A corrupt file is not this: the store has already set it aside.
     load_failed: ?anyerror = null,
+    /// Which refusals were already logged (bit 0: `App.aborted`, bit 1: `load_failed`), so a refused save says why once.
+    refusal_logged: u2 = 0,
     /// Saves written, and the latest save's error and duration, for tools and tests.
     written: u32 = 0,
     last_error: ?anyerror = null,
@@ -103,7 +107,9 @@ pub const State = struct {
         return s.load_failed == null and s.writable(ctx);
     }
 
-    /// The game accepts overwriting the save that failed to load: automatic saves resume.
+    /// The game has dealt with the save that failed to load (told the player, or copied the file aside) and accepts
+    /// that the next save replaces it: automatic saves resume. The old file then survives one more save as `.bak`
+    /// and is gone after that; a file from a newer build is set aside by the next save as `.newer-<n>`.
     pub fn clearLoadFailure(s: *State) void {
         s.load_failed = null;
     }
@@ -119,10 +125,12 @@ pub const State = struct {
     }
 
     /// Loads the slot into the World and the clock, for the game's `start`. False when nothing was loaded: disabled,
-    /// a driven run, no `Save`, or no save yet. A save that cannot be read or does not apply returns its error and
-    /// leaves the new World as it is (all or nothing), and sets `load_failed`, which stops the automatic saves: catch
-    /// the error, start fresh, and call `clearLoadFailure` or `saveNow` when overwriting is acceptable. Do not `try` it
-    /// in `start`: the game would fail to launch on every run.
+    /// a driven run, no `Save`, no save yet, or a corrupt one (the store moves a corrupt file aside as `.corrupt-<n>`
+    /// and falls back to `.bak` first, so there is nothing left to protect: start fresh and save as usual). A save
+    /// that is newer than this build, does not apply or cannot be read returns its error, leaves the new World as it
+    /// is (all or nothing) and sets `load_failed`, which stops the automatic saves: catch the error, start fresh, tell
+    /// the player or copy the file aside, then call `clearLoadFailure`. Do not `try` it in `start`: the game would
+    /// fail to launch on every run.
     pub fn load(s: *State, ctx: *Ctx) !bool {
         const apply = s.apply orelse return false;
         if (!s.enabled) return false;
@@ -141,7 +149,7 @@ pub const State = struct {
         var store = save.Store.init(rt, save.store.default_dir);
         defer store.deinit();
         var loaded = store.loadDoc(s.slot) catch |err| switch (err) {
-            error.NotFound => return false,
+            error.NotFound, error.CorruptData => return false,
             else => return err,
         };
         defer loaded.doc.deinit();
@@ -162,15 +170,22 @@ pub const State = struct {
     fn write(s: *State, ctx: *Ctx, skip_same: bool) !void {
         const app = appOf(ctx);
         const started = sdl.SDL_GetTicksNS();
-        // Opening the directory and the fsync can outlast the freeze watchdog's threshold.
-        host.watchdog.allowStall(save_grace_ms);
         var doc = save.Doc.init(app.gpa);
         defer doc.deinit();
         try s.fill.?(s.userdata, ctx, &doc);
         const bytes = try doc.write(app.gpa);
         defer app.gpa.free(bytes);
-        const key = std.hash.Wyhash.hash(0, bytes);
+        // The slot and the root are part of the key: a document written elsewhere is not "the last one written".
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(s.slot);
+        hasher.update(&.{0});
+        hasher.update(s.root orelse "");
+        hasher.update(&.{0});
+        hasher.update(bytes);
+        const key = hasher.final();
         if (skip_same and s.last_key == key) return;
+        // Opening the directory and the fsync can outlast the freeze watchdog's threshold.
+        host.watchdog.allowStall(save_grace_ms);
         const rt = try s.openRuntime(app);
         defer rt.destroy();
         var store = save.Store.init(rt, save.store.default_dir);
@@ -185,13 +200,29 @@ pub const State = struct {
     /// A lifecycle save: skipped when nothing changed, and a failure is logged and kept in `last_error` rather than
     /// ending the run (the game goes on with the previous save on disk).
     fn auto(s: *State, ctx: *Ctx, why: [:0]const u8) void {
-        if (!s.active(ctx)) return;
+        if (!s.active(ctx)) return s.noteRefusal(ctx, why);
         s.write(ctx, true) catch |err| {
             s.last_error = err;
             sdl.SDL_Log("engine: the %s save failed: %s", why.ptr, @errorName(err).ptr);
             return;
         };
         s.last_error = null;
+    }
+
+    /// Says once why an automatic save was refused for a failure the game should know about.
+    fn noteRefusal(s: *State, ctx: *const Ctx, why: [:0]const u8) void {
+        if (!s.enabled or s.fill == null or ctx.world_ptr == null or driven(ctx)) return;
+        const app = appOf(ctx);
+        if (app.live or app.past or app.inHistory()) return;
+        if (app.aborted) {
+            if (s.refusal_logged & 1 != 0) return;
+            s.refusal_logged |= 1;
+            sdl.SDL_Log("engine: the %s save is skipped: a tick, frame or event hook failed, so the World may be half-mutated", why.ptr);
+        } else if (s.load_failed) |err| {
+            if (s.refusal_logged & 2 != 0) return;
+            s.refusal_logged |= 2;
+            sdl.SDL_Log("engine: the %s save is skipped: the save failed to load (%s); the game decides with clearLoadFailure", why.ptr, @errorName(err).ptr);
+        }
     }
 
     /// The quit save, called by `Loop.teardown` before the game's `quit` and before any plugin is torn down.

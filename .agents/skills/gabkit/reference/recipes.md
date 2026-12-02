@@ -735,11 +735,16 @@ pub const Save = engine.save.WorldModule(World, .{ .version = 1 });   // declare
 
 pub fn start(w: *World, ctx: *engine.Ctx) !void {
     buildNewRun(w, ctx);                         // the World a missing save starts from
-    // World and clock, all or nothing; false: no save, a driven or dev-watcher run, or the plugin is off. Catch the
-    // error, never `try`: a `try` fails the launch on every run. A failed load stops the automatic saves, so the file
-    // stays on disk until `saves.clearLoadFailure()` or `saveNow`.
-    const loaded = ctx.get(engine.saves).?.load(ctx) catch |err| blk: {
+    // World and clock, all or nothing; false: no save, a corrupt one (set aside by the store), a driven or dev-watcher
+    // run, or the plugin is off. Catch the error, never `try`: a `try` fails the launch on every run. A save from a newer
+    // build, one that does not apply or an unreadable one sets `load_failed` and stops the automatic saves; the game
+    // decides: tell the player or copy the file aside, then `clearLoadFailure()`. After that the old file survives one
+    // more save as `.bak` and is then gone.
+    const saves = ctx.get(engine.saves).?;
+    const loaded = saves.load(ctx) catch |err| blk: {
         std.log.warn("save not loaded: {s}", .{@errorName(err)});
+        showSaveProblem(ctx, err);               // or copy saves/run.json aside
+        saves.clearLoadFailure();
         break :blk false;
     };
     if (loaded) rebuildDerived(w);
