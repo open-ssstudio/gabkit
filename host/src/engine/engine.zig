@@ -59,6 +59,8 @@ pub const devtools = defaults_mod.devtools;
 pub const agent = defaults_mod.agent;
 pub const profiler = defaults_mod.profiler;
 pub const analytics = defaults_mod.analytics;
+/// Writes the game's `Save` when the app goes to the background, is terminated or quits (docs/engine.md "Saves").
+pub const saves = defaults_mod.saves;
 /// Opt-in: caps to 30 fps at `.severe` thermal status or worse (docs/host.md "Device power and thermal").
 pub const thermal = defaults_mod.thermal;
 

@@ -302,6 +302,40 @@ pub const Atlas = struct {
         }
     }
 
+    /// Frees the pixel, snapshot and ownership memory of every dynamic page that holds no pinned glyph, and the
+    /// reclaim scratch, and returns the bytes released. The page's resident glyphs are evicted: a later pin rasterizes
+    /// them again and opens the page afresh, which uploads it whole. A page with any pinned glyph stays as it is, and so
+    /// do baked sets. For a low-memory trim, between frames: the host keeps its GPU texture.
+    pub fn trim(atlas: *Atlas) usize {
+        var freed: usize = 0;
+        for (atlas.pages, 0..) |*page, i| {
+            if (page.pixels.len == 0) continue;
+            var pinned = false;
+            for (atlas.entries.items) |entry| {
+                if (entry.active and entry.page == i and entry.refs != 0) {
+                    pinned = true;
+                    break;
+                }
+            }
+            if (pinned) continue;
+            for (atlas.entries.items, 0..) |entry, id| {
+                if (entry.active and entry.page == i) atlas.evict(@intCast(id));
+            }
+            freed += page.pixels.len + page.snapshot.len + page.owners.len * @sizeOf(u32);
+            page.deinit(atlas.a);
+            page.pixels = &.{};
+            page.snapshot = &.{};
+            page.owners = &.{};
+            page.used = false;
+            page.dirty_top = atlas.size;
+            page.dirty_end = 0;
+        }
+        freed += atlas.ages.len * @sizeOf(u64);
+        atlas.a.free(atlas.ages);
+        atlas.ages = &.{};
+        return freed;
+    }
+
     pub fn bytesUsed(atlas: *const Atlas) usize {
         var used: usize = 0;
         for (atlas.pages) |page| used += page.pixels.len;

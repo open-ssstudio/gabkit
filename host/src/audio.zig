@@ -1760,6 +1760,11 @@ pub const Mixer = struct {
         return self.failed_writes.load(.monotonic);
     }
 
+    /// Whether the game wants the device running: `resume` ran and `pause` has not since (an offline mixer included).
+    pub fn isRunning(self: *const Mixer) bool {
+        return self.running;
+    }
+
     pub fn pause(self: *Mixer) !void {
         self.running = false;
         if (self.offline) return;

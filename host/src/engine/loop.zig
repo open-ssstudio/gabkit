@@ -12,6 +12,7 @@
 //!     pub fn frame(world: *World, ctx: *engine.Ctx) !void                 // optional, once per frame
 //!     pub fn draw(world: *const World, f: *engine.Frame) !void            // optional
 //!     pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void   // optional
+//!     pub const Save = engine.save.WorldModule(World, .{});                // optional: `engine.saves` writes it on background and quit
 //!     pub fn quit(world: *World, ctx: *engine.Ctx) void                    // optional, before plugins deinit
 //!     pub const frame_capacity: engine.FrameCapacity = .{ .world = 8192 }; // optional, see frame.zig
 const std = @import("std");
@@ -23,6 +24,7 @@ const App = app_mod.App;
 const Ctx = app_mod.Ctx;
 const appOf = app_mod.appOf;
 const Hook = app_mod.Hook;
+const saves = @import("saves.zig");
 const Event = app_mod.Event;
 const frame_mod = @import("frame.zig");
 const Frame = frame_mod.Frame;
@@ -90,6 +92,11 @@ pub fn Loop(comptime Game: type) type {
             if (!@hasDecl(Game, decl)) @compileError("engine: the game module needs `pub " ++ decl ++ "`");
         }
         if (@typeInfo(Game.World) != .@"struct") @compileError("engine: World must be a struct");
+        if (@hasDecl(Game, "Save")) {
+            const bad = "engine: `pub const Save` must be `engine.save.WorldModule(World, .{...})` for the game's own World";
+            if (@TypeOf(Game.Save) != type) @compileError(bad);
+            if (!@hasDecl(Game.Save, "World") or !@hasDecl(Game.Save, "id") or Game.Save.World != Game.World) @compileError(bad);
+        }
     }
     return struct {
         const Self = @This();
@@ -184,7 +191,11 @@ pub fn Loop(comptime Game: type) type {
             self.storage = try frame_mod.Storage.init(gpa, capacity);
             errdefer self.storage.deinit(gpa);
             self.app.host = hc;
+            self.app.restored = if (hc) |h| h.restore_image != null else false;
+            if (comptime history_mod.enabled) self.app.history_held = &self.hist.in_history;
             self.app.render_options = config.render;
+            self.app.org = config.org;
+            self.app.app_name = config.app_name orelse config.title;
             self.app.args = args;
             self.app.seed = options.seed;
             self.app.seed_entropy = options.entropy;
@@ -195,6 +206,8 @@ pub fn Loop(comptime Game: type) type {
                 self.app.live = self.live.active;
             }
             if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
+            // A game that declares `Save` gets the saves plugin writing it (docs/engine.md "Saves").
+            if (comptime @hasDecl(Game, "Save")) if (self.app.get(saves)) |s| s.autoWorld(Game.Save);
             errdefer {
                 var ctx: Ctx = .{ .seed = options.seed, .ext = &self.app.ext };
                 self.teardownPlugins(&ctx);
@@ -207,9 +220,12 @@ pub fn Loop(comptime Game: type) type {
             if (comptime live_mod.enabled) self.live.restore = null;
         }
 
-        /// Game `quit`, then plugin `deinit` hooks in reverse order, then the plugin state and the frame storage.
+        /// The quit save (`engine.saves`), then the game's `quit`, then plugin `deinit` hooks in reverse order, then the plugin state and the frame storage.
         pub fn teardown(self: *Self) void {
             var ctx = self.core.context();
+            // Before the game's `quit` and before any plugin deinit: the World and every plugin are whole. What `quit`
+            // writes is not in this save; the background and terminating saves cover it.
+            if (self.started) if (self.app.get(saves)) |s| s.quitSave(&ctx);
             if (self.started and @hasDecl(Game, "quit")) Game.quit(self.core.world, &ctx);
             self.teardownPlugins(&ctx);
             self.app.resumeRun();
@@ -387,6 +403,14 @@ pub fn Loop(comptime Game: type) type {
                 const zone = host.profiler.zone("engine.event.game");
                 defer zone.end();
                 try app.check(.event, "game", Game.event(self.core.world, &ctx, ev));
+            }
+            // After the game, so a plugin acts on what the game's handler just did; the last plugin goes first.
+            var i = app.count;
+            while (i > 0) {
+                i -= 1;
+                const entry = &app.entries[i];
+                const hook = entry.hooks.after_event orelse continue;
+                try app.checkAs(.after_event, entry.name, entry.id, hook(&ctx, entry.state, ev));
             }
         }
 

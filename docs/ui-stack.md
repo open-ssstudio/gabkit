@@ -61,6 +61,8 @@ once code holds pointers to them.
   Consume each frame before requesting the next one on that engine. When a mass update exhausts pinned atlas
   space, flush pending releases through the concrete engine and retry. The raylib backend limits outlines
   to the SDF's sampled distance range and uses plain coverage for bitmap glyphs. See [text engine integration](text.md).
+  Under memory pressure `Engine.trim()` frees the unpinned dynamic atlas pages and the layout scratch above the reserve; `engine.ui`
+  calls it on `low_memory` (see [text.md](text.md#rasterization-and-atlas)).
 - `screen.hitTest` takes device pixels. `screen.read` returns the rect and measured size in canvas pixels
   and effective visibility through the ancestor chain. The rect includes the node’s and its ancestors’ paint
   transforms and position offsets. The measured size comes from layout. Hidden nodes may
