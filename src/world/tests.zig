@@ -1397,3 +1397,19 @@ test "codec.invalidValue: a garbage union tag, enum value and bool byte are reje
     const x: u32 = 0xaaaaaaaa;
     try testing.expectEqual(@as(?u64, null), codec.invalidValue(u32, &x));
 }
+
+test "memory walk checks a union tag before it switches (GKIT-63): a legal tag is walked, an undefined one is what the check rejects" {
+    const W = struct {
+        u: union(enum(u8)) { none, t: TableOf(Tiny, 4, .{ .warn = false }) } = .none,
+    };
+    const w = try testing.allocator.create(W);
+    defer testing.allocator.destroy(w);
+    w.* = .{ .u = .{ .t = .{} } };
+    var out: [gk_world.containerCount(W)]gk_world.MemoryEntry = undefined;
+    try testing.expectEqualStrings("u.t", gk_world.memoryReport(w, &out)[0].path);
+    // `walk` runs `codec.assertValid` on the union first: in a safety build the garbage tag below panics with
+    // "gk_world: invalid tag 0xaa in union ..." instead of reaching the switch. A panic cannot be caught in-process, so
+    // the test pins the predicate the guard uses, on this World's own union.
+    @memset(std.mem.asBytes(&w.u), 0xaa);
+    try testing.expectEqual(@as(?u64, 0xaa), codec.invalidValue(@TypeOf(w.u), &w.u));
+}

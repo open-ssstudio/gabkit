@@ -3,6 +3,7 @@
 const std = @import("std");
 const registry = @import("registry.zig");
 const schema = @import("schema.zig");
+const codec = @import("codec.zig");
 
 /// One container's footprint. `path` is the dotted field path, e.g. `units` or `battle.bullets`.
 pub const Entry = struct {
@@ -32,8 +33,11 @@ pub fn walk(comptime T: type, v: anytype, comptime path: []const u8, ctx: anytyp
         },
         .array => |a| inline for (0..a.len) |i| walk(a.child, &v[i], path ++ std.fmt.comptimePrint("[{d}]", .{i}), ctx),
         .optional => |o| if (v.*) |*p| walk(o.child, p, path ++ ".?", ctx),
-        .@"union" => switch (v.*) {
-            inline else => |*p, tag| walk(@TypeOf(p.*), p, join(path, @tagName(tag)), ctx),
+        .@"union" => {
+            codec.assertValid(T, v); // an undefined tag is illegal behaviour in the switch below (GKIT-63)
+            switch (v.*) {
+                inline else => |*p, tag| walk(@TypeOf(p.*), p, join(path, @tagName(tag)), ctx),
+            }
         },
         else => {},
     }
