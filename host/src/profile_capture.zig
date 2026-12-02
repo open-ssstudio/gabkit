@@ -575,7 +575,7 @@ pub fn compare(a: std.mem.Allocator, baseline: *const Profile, candidate: *const
         const old_values = try counterValues(a, baseline, i, normalise);
         const new_values = try counterValues(a, candidate, i, normalise);
         if (i < base_counter_count) {
-            try counters.append(a, withMedians(makeDiff(name, perFrame(old_counters[i], baseline.frames.len), perFrame(new_counters[i], candidate.frames.len)), old_values, new_values));
+            try counters.append(a, withMedians(makeDiff(name, perFrame(old_counters[i], baseline.frames.len), perFrame(new_counters[i], candidate.frames.len)), old_values, new_values, continuousCounter(i)));
             continue;
         }
         // A hardware event is compared per frame that counted it. A side with no such frame (every version 2 and 3
@@ -594,7 +594,7 @@ pub fn compare(a: std.mem.Allocator, baseline: *const Profile, candidate: *const
             });
             continue;
         }
-        try counters.append(a, withMedians(makeDiff(name, perFrame(old_counters[i], old_frames), perFrame(new_counters[i], new_frames)), old_values, new_values));
+        try counters.append(a, withMedians(makeDiff(name, perFrame(old_counters[i], old_frames), perFrame(new_counters[i], new_frames)), old_values, new_values, true));
     }
     std.mem.sort(DiffEntry, counters.items, {}, diffImpactLess);
     return .{
@@ -622,9 +622,17 @@ fn counterValues(a: std.mem.Allocator, profile: *const Profile, i: usize, legacy
     return values.items;
 }
 
-/// `entry` (a mean comparison) led by the comparison of the per-frame medians of `old` and `new` (ascending, either may be
-/// empty).
-fn withMedians(entry: DiffEntry, old: []const u64, new: []const u64) DiffEntry {
+/// Whether counter `i` is a continuous measure (a time or a hardware count), whose diff ranks by the median delta. The rest
+/// are event counts (allocs, frees, uploads, textures_created, draws, ...), sizes and flags: mostly 0 with sparse spikes, so
+/// their median hides the change and they rank by the mean delta.
+fn continuousCounter(i: usize) bool {
+    return i >= base_counter_count or std.mem.endsWith(u8, counter_names[i], "_ns");
+}
+
+/// `entry` (a mean comparison) with the comparison of the per-frame medians of `old` and `new` (ascending, either may be
+/// empty) added as the `p50` fields. With `lead_median` the row ranks by the median delta, the mean breaking ties, unless
+/// both medians are 0 (the mean then ranks it); without it the mean ranks.
+fn withMedians(entry: DiffEntry, old: []const u64, new: []const u64, lead_median: bool) DiffEntry {
     var row = entry;
     if (old.len == 0 or new.len == 0) return row;
     const median_row = makeDiff(entry.name, median(old), median(new));
@@ -633,8 +641,10 @@ fn withMedians(entry: DiffEntry, old: []const u64, new: []const u64) DiffEntry {
     row.p50_candidate = median_row.candidate;
     row.p50_delta = median_row.delta;
     row.p50_percent = median_row.percent;
-    row.tie = entry.impact;
-    row.impact = median_row.impact;
+    if (lead_median and (median_row.baseline.? != 0 or median_row.candidate.? != 0)) {
+        row.tie = entry.impact;
+        row.impact = median_row.impact;
+    }
     return row;
 }
 
@@ -692,7 +702,7 @@ fn tagDiffs(a: std.mem.Allocator, baseline: *const Profile, candidate: *const Pr
                 const cand_values = if (side_index == 0) theirs else mine;
                 const row_name = try std.fmt.allocPrint(a, "{s}/{s}", .{ tag.name, kind });
                 if (base_values.len != 0 and cand_values.len != 0) {
-                    try rows.append(a, withMedians(makeDiff(row_name, meanOf(base_values), meanOf(cand_values)), base_values, cand_values));
+                    try rows.append(a, withMedians(makeDiff(row_name, meanOf(base_values), meanOf(cand_values)), base_values, cand_values, false));
                 } else {
                     try rows.append(a, .{
                         .name = row_name,
@@ -2081,6 +2091,43 @@ test "summary and diff aggregate hardware counters only over frames that have th
     try std.testing.expectEqual(@as(?f64, 300), found.baseline);
     try std.testing.expect(found.available);
     for (same.counters) |entry| try std.testing.expect(!std.mem.eql(u8, entry.name, "hw_flags"));
+}
+
+test "diff ranks sparse event counters by the mean and times by the median" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const threads = [_][]const u8{"main"};
+    const names = [_][]const u8{"x"};
+    const uploads = counterIndex("uploads");
+    const gpu = counterIndex("gpu_ns");
+    var base: std.Io.Writer.Allocating = .init(a);
+    var cand: std.Io.Writer.Allocating = .init(a);
+    try writeHeader(&base.writer, &threads, &names, 10);
+    try writeHeader(&cand.writer, &threads, &names, 10);
+    for (0..10) |i| {
+        var old = hwTestFrame(i + 1, 0, @splat(0));
+        var new = hwTestFrame(i + 1, 0, @splat(0));
+        old.counters[gpu] = 1000;
+        new.counters[gpu] = 1010;
+        // One spike frame in 10: the median is 0 on both sides, the mean moves by 100.
+        old.counters[uploads] = if (i == 0) 1000 else 0;
+        try writeFrame(&base.writer, old);
+        try writeFrame(&cand.writer, new);
+    }
+    const baseline = try decode(a, base.written());
+    const candidate = try decode(a, cand.written());
+    const report = try compare(a, &baseline, &candidate);
+    var uploads_at: ?usize = null;
+    var gpu_at: ?usize = null;
+    for (report.counters, 0..) |entry, i| {
+        if (std.mem.eql(u8, entry.name, "uploads")) uploads_at = i;
+        if (std.mem.eql(u8, entry.name, "gpu_ns")) gpu_at = i;
+    }
+    try std.testing.expect(uploads_at.? < gpu_at.?);
+    try std.testing.expectEqual(@as(?f64, 0), report.counters[uploads_at.?].p50_delta);
+    try std.testing.expectEqual(@as(?f64, -100), report.counters[uploads_at.?].delta);
+    try std.testing.expectEqual(@as(?f64, 10), report.counters[gpu_at.?].p50_delta);
 }
 
 /// A version 6 frame whose heap tag has `allocs` and `frees` in the frame, with `instructions` counted.

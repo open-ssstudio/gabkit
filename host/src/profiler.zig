@@ -191,9 +191,11 @@ pub const FrameStats = struct {
     frees: u64 = 0,
     free_bytes: u64 = 0,
     alloc_violation: bool = false,
-    /// Per-tag allocation counts of the frame: the first `max_tags` tags seen, ascending by first use. A tag that has
-    /// allocated at some point is listed in every later frame, with zero counts when it was quiet.
+    /// Per-tag allocation counts of the frame: the first `max_tags` tags, ascending by label id (the order their names
+    /// were first interned). A tag that has allocated at some point is listed in every later frame, with zero counts when
+    /// it was quiet; `tags_dropped` counts the tags that did not fit.
     tag_count: u8 = 0,
+    tags_dropped: u8 = 0,
     tags: [max_tags]TagAlloc = @splat(.{}),
     zones_dropped: u32 = 0,
     gpu_sync: bool = false,
@@ -559,9 +561,11 @@ fn readMetric(f: *const FrameStats, name: []const u8) MetricError!f64 {
     // `allocs:TAG` and `frees:TAG`: the frame's counted allocations or frees under an allocation tag.
     for ([_][]const u8{ "allocs:", "frees:" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) {
         const want = name[prefix.len..];
-        _ = timeline.findName(want) orelse return error.UnknownMetric;
+        // Only a name an allocator has tagged is a tag: a zone, scope or plot name is not one, however it is spelled.
+        const id = timeline.findName(want) orelse return error.UnknownMetric;
+        if (!timeline.isTagged(id)) return error.UnknownMetric;
         for (f.tags[0..f.tag_count]) |t| if (std.mem.eql(u8, t.name, want)) return @floatFromInt(if (prefix[0] == 'a') t.allocs else t.frees);
-        return if (f.tag_count < max_tags) 0 else error.DataDropped;
+        return if (f.tags_dropped == 0) 0 else error.DataDropped;
     };
     if (std.mem.startsWith(u8, name, "scope:")) {
         const want = name["scope:".len..];
@@ -763,6 +767,7 @@ pub const Profiler = struct {
             f.free_bytes = frame.memory.free_bytes;
             f.alloc_violation = p.finished != 0 and f.allocs != 0;
             f.tag_count = frame.tag_count;
+            f.tags_dropped = frame.tags_dropped;
             for (frame.tags[0..frame.tag_count], f.tags[0..frame.tag_count]) |t, *out| out.* = .{ .name = timeline.name(t.id), .allocs = t.allocs, .frees = t.frees, .live_bytes = t.live_bytes };
             f.zones_dropped = frame.dropped;
             f.has_timeline = true;
@@ -956,11 +961,11 @@ pub const Profiler = struct {
     }
 };
 
-/// `,"tag_allocs":{"TAG":{"allocs":N,"frees":M,"live_bytes":B}}` for the frame's allocation tags (nothing before the first
-/// counted allocation).
+/// `,"tags_dropped":D,"tag_allocs":{"TAG":{"allocs":N,"frees":M,"live_bytes":B}}` for the frame's allocation tags (nothing
+/// before the first counted allocation); `tags_dropped` counts the tags the fixed table could not hold.
 fn writeTags(w: *std.Io.Writer, f: *const FrameStats) std.Io.Writer.Error!void {
     if (f.tag_count == 0) return;
-    try w.writeAll(",\"tag_allocs\":{");
+    try w.print(",\"tags_dropped\":{d},\"tag_allocs\":{{", .{f.tags_dropped});
     for (f.tags[0..f.tag_count], 0..) |t, i| {
         if (i != 0) try w.writeByte(',');
         try std.json.Stringify.encodeJsonString(t.name, .{}, w);
@@ -1856,6 +1861,71 @@ test "allocations and frees are counted per tag in each frame" {
     try std.testing.expectEqual(@as(f64, 1), try readMetric(second, "frees:tag-heap"));
     try std.testing.expectEqual(@as(f64, 0), try readMetric(second, "allocs:tag-pool"));
     pool.allocator().free(c);
+}
+
+test "a frame's per-tag counts survive an overflow of its zones" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    try init(.{ .history_frames = 3, .frame_events = 16, .lane_events = 256 });
+    defer deinit();
+    const heap: CountingAllocator = .{ .backing = std.testing.allocator, .tag = "overflow-heap" };
+    global.beginFrame();
+    global.endFrame();
+    global.beginFrame();
+    for (0..100) |_| mark("overflowing");
+    const a = try heap.allocator().alloc(u8, 16);
+    const b = try heap.allocator().alloc(u8, 16);
+    heap.allocator().free(a);
+    global.endFrame();
+    const frame = global.recent(0).?;
+    try std.testing.expect(frame.zones_dropped > 0);
+    try std.testing.expectEqual(@as(f64, 2), try readMetric(frame, "allocs:overflow-heap"));
+    try std.testing.expectEqual(@as(f64, 1), try readMetric(frame, "frees:overflow-heap"));
+    var found = false;
+    for (timeline.recent(frame.index).slice()) |event| {
+        if (event.kind == .live_bytes and std.mem.eql(u8, timeline.name(event.name), "overflow-heap")) {
+            found = true;
+            try std.testing.expectEqual(@as(u64, 2), event.allocs);
+            try std.testing.expectEqual(@as(u64, 1), event.frees);
+        }
+    }
+    try std.testing.expect(found);
+    heap.allocator().free(b);
+}
+
+test "tags past the frame table are counted as dropped, and tag metrics name what they cannot read" {
+    if (!enabled) return error.SkipZigTest;
+    deinit();
+    defer deinit();
+    const names = comptime blk: {
+        var out: [max_tags + 1][]const u8 = undefined;
+        for (&out, 0..) |*n, i| n.* = std.fmt.comptimePrint("table-tag-{d}", .{i});
+        break :blk out;
+    };
+    global.beginFrame();
+    global.endFrame();
+    global.beginFrame();
+    mark("only-a-mark");
+    var bufs: [max_tags + 1][]u8 = undefined;
+    inline for (names, 0..) |tag, i| {
+        const counting: CountingAllocator = .{ .backing = std.testing.allocator, .tag = tag };
+        bufs[i] = try counting.allocator().alloc(u8, 8);
+    }
+    global.endFrame();
+    const frame = global.recent(0).?;
+    try std.testing.expectEqual(@as(u8, max_tags), frame.tag_count);
+    try std.testing.expectEqual(@as(u8, 1), frame.tags_dropped);
+    // The 17th tag has the highest label id, so it is the one the table dropped.
+    try std.testing.expectError(error.DataDropped, readMetric(frame, "allocs:" ++ names[max_tags]));
+    try std.testing.expectEqual(@as(f64, 1), try readMetric(frame, "allocs:" ++ names[0]));
+    // A name only a mark (or any zone or plot) uses is not a tag.
+    try std.testing.expectError(error.UnknownMetric, readMetric(frame, "allocs:only-a-mark"));
+    try std.testing.expectError(error.UnknownMetric, readMetric(frame, "frees:only-a-mark"));
+    var json: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer json.deinit();
+    try global.writeJson(&json.writer, 1);
+    try std.testing.expect(std.mem.indexOf(u8, json.written(), "\"tags_dropped\":1,\"tag_allocs\":{") != null);
+    for (bufs) |buf| std.testing.allocator.free(buf);
 }
 
 test "worker allocations between frames count at the next boundary" {

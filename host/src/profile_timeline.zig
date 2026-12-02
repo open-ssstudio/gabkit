@@ -350,6 +350,12 @@ pub fn name(id: u16) []const u8 {
     return labels[id].text.load(.acquire).?.*;
 }
 
+/// Whether `id` has been an allocation tag: some counted allocation has used it.
+pub fn isTagged(id: u16) bool {
+    if (!enabled) return false;
+    return tagged[id / 64].load(.acquire) & (@as(u64, 1) << @as(u6, @truncate(id))) != 0;
+}
+
 pub fn findName(text: []const u8) ?u16 {
     if (!enabled) return null;
     const first = std.hash.Fnv1a_32.hash(text) % max_names;
@@ -634,13 +640,25 @@ pub const Frame = struct {
     events: []Event = &.{},
     memory: Memory = .{},
     dropped: u32 = 0,
-    /// The allocation tags seen so far, ascending by label id, with this frame's allocation and free counts (the first
-    /// `max_tags`; the `live_bytes` events carry all of them).
+    /// The allocation tags seen so far, ascending by label id (the order their names were first interned), with this
+    /// frame's allocation and free counts (the first `max_tags`; `tags_dropped` counts the rest; the `live_bytes` events
+    /// carry all of them).
     tag_count: u8 = 0,
+    /// Tags past `max_tags` that this frame's `tags` table could not hold.
+    tags_dropped: u8 = 0,
     tags: [max_tags]TagCounts = @splat(.{}),
 
     pub fn slice(f: *const Frame) []const Event {
         return f.events[0..f.len];
+    }
+
+    /// Appends a lane event while leaving `reserve` slots for the tag events appended after the lanes drain.
+    fn appendLane(f: *Frame, event: Event, reserve: usize) void {
+        if (f.len + reserve >= f.events.len) {
+            f.dropped +|= 1;
+            return;
+        }
+        f.append(event);
     }
 
     fn append(f: *Frame, event: Event) void {
@@ -677,7 +695,15 @@ pub fn collect(start: u64, now: u64) *const Frame {
     f.memory.add(orphan_memory.drain());
     f.dropped = lost.swap(0, .monotonic);
     f.tag_count = 0;
+    f.tags_dropped = 0;
     const main_lane = producer.ring;
+    // The tag events come after the lanes drain but must survive a zone overflow (a spike frame is the one worth reading):
+    // their slots, at most half the frame's events, are held back from the zones.
+    var tag_events: usize = 0;
+    if (main_lane != null) for (&tagged) |*word| {
+        tag_events += @popCount(word.load(.acquire));
+    };
+    const reserve = @min(tag_events, f.events.len / 2);
     var freed_lane = false;
     for (&lanes) |*ring| {
         const state = ring.state.load(.acquire);
@@ -690,7 +716,7 @@ pub fn collect(start: u64, now: u64) *const Frame {
             while (tail != upto) : (tail +%= 1) {
                 const event = ring.records[tail & mask];
                 if (event.end_ns > now) break;
-                if (main_lane != ring or event.end_ns >= start) f.append(event);
+                if (main_lane != ring or event.end_ns >= start) f.appendLane(event, reserve);
             }
             ring.consumed.store(tail, .release);
         }
@@ -722,6 +748,8 @@ pub fn collect(start: u64, now: u64) *const Frame {
             if (f.tag_count < max_tags) {
                 f.tags[f.tag_count] = counts;
                 f.tag_count += 1;
+            } else {
+                f.tags_dropped +|= 1;
             }
             f.append(.{
                 .kind = .live_bytes,

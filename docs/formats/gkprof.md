@@ -151,7 +151,9 @@ table with an empty or a repeated name.
 Version 6 changed no byte layout. It gives the `allocs` and `frees` fields of every `live_bytes` event a meaning: the
 successful allocations and frees through that tag's `CountingAllocator`s in the frame (growth counts as an allocation,
 shrinking as a free; `alloc_bytes` and `free_bytes` stay 0, `value` is still the bytes live under the tag). Every tag
-that has allocated at some point has an event in every later frame, with 0 and 0 when it was quiet. Those fields are 0
+that has allocated at some point has an event in every later frame, with 0 and 0 when it was quiet. A frame's tag events are never
+crowded out by its zones: when the frame's event buffer fills, the zones are dropped (`dropped`) and room for the tag events,
+up to half the buffer, is held back. They can be lost only when there are more tags than that. Those fields are 0
 in a version 2 to 5 file, where 0 does not mean "no allocation": readers take per-tag counts only from version 6 and up
 (`gk-prof` does; the frame totals `allocs` and `frees` exist in every version). The frame counters
 `allocs` and `frees` count the same operations, but both are read at the frame boundary on their own, so an allocation by a
@@ -173,8 +175,8 @@ median over the selected frames that have the counter: the mean of the two middl
 `frames` 0), and adds `tag_allocs` (below).
 
 `gk-prof diff` prints `baseline_version` and `candidate_version`. When exactly one capture is version 2 it compares
-`cpu_ns` on the version 2 meaning (a version 3, 4 or 5 capture's `cpu_ns + present_wait_ns` is exactly the version 2
-callback span) and adds a `note` saying so; versions 3 to 5 compare directly. It compares a hardware counter per frame
+`cpu_ns` on the version 2 meaning (a version 3 to 6 capture's `cpu_ns + present_wait_ns` is exactly the version 2
+callback span) and adds a `note` saying so; versions 3 to 6 compare directly. It compares a hardware counter per frame
 that has it. Against a capture without hardware counters (any version 2 or 3 file, or a PMU that lacked the event) the
 row is not available: the missing side and `delta` and `percent` are `null` and the row has `"available":false`, never a
 change to or from zero. `hw_flags` is never a row.
@@ -182,12 +184,15 @@ change to or from zero. `hw_flags` is never a row.
 Every row of `counters` leads with the median comparison: `baseline_p50`, `candidate_p50`, `delta_p50` and `percent_p50`
 come first in the row's object, then the existing `baseline`, `candidate`, `delta` and `percent`, which stay the per-frame
 means. The medians are over the frames that have the counter (a hardware counter only over the frames that counted it) and
-the rows are sorted by absolute median change (ties by absolute mean change, then name), the figure to compare builds
-with (instruction counts, not wall time). A row that is not available has no median fields. Zone, plot and live-byte rows
+the rows of times (`*_ns`) and hardware counts are sorted by absolute median change (ties by absolute mean change, then name), the
+figure to compare builds with (instruction counts, not wall time), except a row whose medians are both 0, which the mean ranks. The
+other counters (event counts, sizes, flags) are sorted by absolute mean change: their median is 0 in most captures while a spike
+frame is what changed. A row that is not available has no median fields. Zone, plot and live-byte rows
 are unchanged: means only.
 
 `diff` also returns `tag_allocs`: per allocation tag and kind, a row named `TAG/allocs` or `TAG/frees` of the per-frame
-counts (median fields first, then the means over the frames that sampled the tag), sorted like the counters. A side older
+counts (median fields first, then the means over the frames that sampled the tag), sorted by absolute mean change like the event
+counters. A side older
 than version 6, or a tag only one side has, gives a row with `"available":false` and `null` for the missing side, `delta` and
 `percent`, never a change to or from zero.
 
@@ -247,7 +252,11 @@ the frame's allocation and free counts over the selected frames that sampled it:
 `{"tag":"game","sample_count":N,"allocs":{"sum":..,"p50":..,"p95":..,"max":..},"frees":{...}}` (empty for a file before version 6). The `plots` and `live_bytes` arrays use the newest sample
 for each name or tag in each selected frame and report distributions over frames that contain a sample.
 
-`diff` returns zone, built-in counter, named plot and live-byte tag changes, with each table sorted by absolute delta.
+`diff` returns zone, built-in counter, named plot and live-byte tag changes. Zones, plots and live-byte rows are sorted by absolute
+mean delta. Counter rows that are times (`*_ns`) or hardware counts are sorted by the absolute delta of the medians, the mean delta
+breaking ties and ranking a row whose two medians are both 0; the other counters (event counts such as `allocs`, `frees`, `uploads`
+and `textures_created`, sizes and flags) are mostly 0 with sparse spikes, so they and the `tag_allocs` rows are sorted by the mean
+delta. Every row carries both.
 Zone and built-in counter values are per-frame means, so captures with different frame counts are comparable. Plot
 and live-byte values use the newest sample per name or tag in each frame, then compare the mean over sampled frames.
 Percentages use the baseline as their denominator. A zero baseline is null in JSON; clients can treat a nonzero
