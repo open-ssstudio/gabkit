@@ -1,6 +1,8 @@
 //! The `--gk-*` command-line flags. The host consumes them; the game never sees them in `argv`.
 const std = @import("std");
 
+const device_presets = @import("../device_presets.zig");
+
 const dev_enabled = @import("host_options").agent_control;
 
 pub const Flags = struct {
@@ -16,6 +18,11 @@ pub const Flags = struct {
     capture: ?[]const u8 = null,
     /// Starting window size in points (`--gk-window WxH`), replacing `Config.width` and `Config.height`.
     window: ?[2]u16 = null,
+    /// Fake safe insets in window points, left, top, right, bottom (`--gk-safe-area L,T,R,B`). Wins over the preset's.
+    safe_area: ?[4]f32 = null,
+    /// `--gk-device NAME[:landscape]`: a phone preset's window size, safe and gesture insets and DPI (`device_presets.zig`).
+    /// An explicit `--gk-window` or `--gk-safe-area` wins over the preset's.
+    device: ?device_presets.Selection = null,
     /// Live control listens on 127.0.0.1 at this port; 0 picks one (`--gk-listen`, `--gk-listen=PORT`).
     listen: ?u16 = null,
     /// Shots with a relative path land here.
@@ -101,9 +108,34 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
             flags.history = std.fmt.parseInt(u16, value, 10) catch return error.InvalidFlag;
         } else if (std.mem.eql(u8, name, "window")) {
             flags.window = parseWindow(value) orelse return error.InvalidFlag;
+        } else if (std.mem.eql(u8, name, "safe-area")) {
+            flags.safe_area = parseInsets(value) orelse return error.InvalidFlag;
+        } else if (std.mem.eql(u8, name, "device")) {
+            flags.device = device_presets.parse(value) orelse return error.InvalidFlag;
         } else return error.InvalidFlag;
     }
     return .{ .flags = flags, .rest = args[0..kept] };
+}
+
+/// What a rejected flag expects, for the message after the flag's name; empty for flags that need none.
+pub fn hint(bad: []const u8) []const u8 {
+    if (std.mem.eql(u8, bad, "--gk-safe-area")) return "expected L,T,R,B: four finite numbers, zero or more, in window points (for example 0,47,0,34)";
+    if (std.mem.eql(u8, bad, "--gk-device")) return "expected NAME or NAME:landscape, NAME one of: " ++ device_presets.name_list;
+    return "";
+}
+
+/// `L,T,R,B`: four finite, non-negative decimal numbers separated by commas.
+pub fn parseInsets(value: []const u8) ?[4]f32 {
+    var out: [4]f32 = undefined;
+    var it = std.mem.splitScalar(u8, value, ',');
+    for (&out) |*slot| {
+        const text = it.next() orelse return null;
+        const n = std.fmt.parseFloat(f32, text) catch return null;
+        if (!std.math.isFinite(n) or n < 0) return null;
+        slot.* = n;
+    }
+    if (it.next() != null) return null;
+    return out;
 }
 
 /// `WxH`: two decimal integers in 64...16384 around a lowercase `x`.
@@ -239,4 +271,36 @@ test "--gk-restore takes an image in builds with agent control and is a bad flag
     const parsed = try parse(&argv, &bad);
     try std.testing.expectEqualStrings("a.gkimg", parsed.flags.restore.?);
     try std.testing.expectEqual(@as(usize, 2), parsed.rest.len);
+}
+
+test "--gk-safe-area takes four non-negative numbers and --gk-device a preset name" {
+    var bad: []const u8 = "";
+    var good = [_][*c]u8{ @constCast("g"), @constCast("--gk-safe-area"), @constCast("0,47.5,0,34"), @constCast("--gk-device"), @constCast("iphone_x:landscape"), @constCast("rest") };
+    const parsed = try parse(&good, &bad);
+    try std.testing.expectEqual(@as(?[4]f32, .{ 0, 47.5, 0, 34 }), parsed.flags.safe_area);
+    try std.testing.expect(parsed.flags.device.?.landscape);
+    try std.testing.expectEqualStrings("iphone_x", parsed.flags.device.?.preset.name);
+    try std.testing.expectEqual(@as(usize, 2), parsed.rest.len);
+}
+
+test "bad --gk-safe-area and --gk-device values are named and the hint lists the valid names" {
+    var bad: []const u8 = "";
+    for ([_][]const u8{ "", "1,2,3", "1,2,3,4,5", "1,2,3,", "-1,0,0,0", "0,0,0,-0.5", "nan,0,0,0", "0,inf,0,0", "0,0,0,-inf", "a,b,c,d", "1 ,2,3,4", "1;2;3;4" }) |value| {
+        var buf: [32:0]u8 = undefined;
+        @memcpy(buf[0..value.len], value);
+        buf[value.len] = 0;
+        var argv = [_][*c]u8{ @constCast("g"), @constCast("--gk-safe-area"), &buf };
+        try std.testing.expectError(error.InvalidFlag, parse(&argv, &bad));
+        try std.testing.expectEqualStrings("--gk-safe-area", bad);
+    }
+    for ([_][:0]const u8{ "iphone", "iphone_x:portrait", "" }) |value| {
+        var argv = [_][*c]u8{ @constCast("g"), @constCast("--gk-device"), @constCast(value.ptr) };
+        try std.testing.expectError(error.InvalidFlag, parse(&argv, &bad));
+        try std.testing.expectEqualStrings("--gk-device", bad);
+    }
+    var missing = [_][*c]u8{ @constCast("g"), @constCast("--gk-device") };
+    try std.testing.expectError(error.InvalidFlag, parse(&missing, &bad));
+    try std.testing.expect(std.mem.indexOf(u8, hint("--gk-device"), "iphone_xs_max") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint("--gk-device"), "pixel3xl_landscape_right") != null);
+    try std.testing.expectEqualStrings("", hint("--gk-seed"));
 }

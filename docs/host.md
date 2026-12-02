@@ -59,6 +59,8 @@ whole app lifetime (SDL keeps `FLAG_KEEP_SCREEN_ON`). The host does not pause au
 `ctx.metrics.apply(&tree)` to `ui.layout.ensure` for the screen's declared scaler and drawable-pixel
 safe insets. `ctx.metrics.applyWithScaler(&tree, scaler)` gives a host override precedence over the
 document. See [Canvas scaler](ui-stack.md#canvas-scaler) for sizing and full-bleed layers.
+`metrics.safe` is the platform's safe area, or on desktop the fake one from `--gk-safe-area` or `--gk-device` (`ctx.safe_override`,
+re-applied on every fetch, so a real SAFE_AREA_CHANGED keeps it).
 Refresh drawable-sized targets on `.resized`. Pointer positions are drawable pixels.
 The shell tracks one active mouse or finger and passes its gestures through `ui_policy.input.Tracker`.
 A game can hit-test a press and set
@@ -343,6 +345,8 @@ An unknown `--gk-*` flag exits with code 2.
 | `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. Wins over `Config.fixed_step` and `Config.hz`. |
 | `--gk-seed <u64>` | Exposed as `ctx.agent_seed`; overrides the script's `.seed`. Decimal or `0x` hex. |
 | `--gk-window <W>x<H>` | Starting window size in points, replacing `Config.width` and `Config.height` for the first window; works with `--gk-headless`, so scripted shots and `gk-ctl shot` come out at that size. Decimal integers 64 to 16384 around a lowercase `x`; anything else exits 2. Android and iOS log a warning and ignore it (the window is the screen). Kept in release builds. See Shots for HiDPI. |
+| `--gk-safe-area <L>,<T>,<R>,<B>` | Fake safe insets in window points (four finite numbers, zero or more), replacing the platform's safe area in `ctx.metrics.safe`. Anything else exits 2. Android and iOS log and ignore it. Kept in release builds. See [Fake safe area and device presets](#fake-safe-area-and-device-presets). |
+| `--gk-device <NAME>[:landscape]` | A phone preset: window size, safe insets, gesture insets and screen DPI. An explicit `--gk-window` or `--gk-safe-area` wins over the preset's. An unknown name exits 2 and lists the valid names. Android and iOS log and ignore it. Kept in release builds. See [Fake safe area and device presets](#fake-safe-area-and-device-presets). |
 | `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). Needs `-Dcapture` (on in Debug, off in release): without it the flag exits 2 with `capture is not compiled into this build; -Dcapture or HostOptions.capture`. |
 | `--gk-capture <dir>` | Write every drawn frame as a PNG and the mixer's output as a WAV into `<dir>` (relative to `--gk-out`) for the whole run, warm-up frame included. Implies a fixed step. Needs `-Dcapture` (on in Debug, off in release): without it the flag exits 2 with the same message as `--gk-record`. See [Capture video and audio](#capture-video-and-audio). |
 | `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
@@ -442,6 +446,42 @@ synthesises the same `Event` values through the same paths. Pointer input is del
 shell's pointer tracker (gestures and `ctx.pointer` work) under a reserved pointer id that no real mouse or finger
 has; keys and text enter as SDL key and text events. Under a fixed step every pointer event, scripted or real, is
 stamped with the simulated frame time, so long presses and gesture classes are deterministic.
+
+### Fake safe area and device presets
+
+A desktop window has no notch, so a phone layout never shows its safe insets there. Two flags fake them, for the live game
+and for shots alike (`--gk-headless` works too):
+
+```bash
+cd host && zig build store-demo
+zig-out/bin/host-store-demo --gk-device iphone_x            # 375x812 points, 44 top, 34 bottom
+zig-out/bin/host-store-demo --gk-device iphone_x:landscape  # 812x375, 44 left and right, 21 bottom
+zig-out/bin/host-store-demo --gk-window 360x720 --gk-safe-area 0,48,0,34 --gk-headless --gk-script flows/shop.zon
+```
+
+- `--gk-safe-area L,T,R,B` is in window points, like `--gk-window`. `Metrics.withSafeOverride(raw, override)` (pure) turns
+  them into drawable pixels (points times pixels per point) and clamps them inside the window, so `ctx.metrics.safe` and
+  every layout see them. The host applies it at every `Metrics` fetch (start, resume, resize and a real SAFE_AREA_CHANGED),
+  so the fake area stays whatever the platform reports. There is no `Config` field: a shipped build never fakes it unless
+  its command line says so. Android and iOS log a line and ignore both flags. A fake area logs
+  `gk: fake safe area 0,44,0,34 (--gk-device iphone_x)` at start.
+- `--gk-device NAME[:landscape]` takes a preset from `host/src/device_presets.zig`: `iphone_x`, `iphone_xs_max`,
+  `pixel3xl_landscape_left`, `pixel3xl_landscape_right` (the `SimDevice` table of the C# `SafeArea`, converted from Unity's
+  bottom-left origin: bottom = y, top = height - y - rect height). A preset gives the window size in points (the real
+  screen over its scale: 375x812 for `iphone_x`), the safe insets, the gesture insets and the DPI (163 per point on iOS, 160
+  on Android, times the window's pixels per point, so layouts in dp or points size as on the phone). `--gk-window` and
+  `--gk-safe-area` win over the preset's size and insets; the rest of the preset stays.
+- `ctx.safe_override: ?SafeOverride` holds the active fake: `.insets`, `.gesture` (the device's gesture insets in window points,
+  zero without a device; `host.gestures` will read them on desktop) and `.device`.
+- `gk-ctl get metrics` reports the window, drawable size, density, scale, `safe` in drawable pixels, `screen_dpi`,
+  `safe_source` (`platform`, `safe_area` or `device`), `device` and `gesture`. Read it on a phone, then copy the numbers
+  into `--gk-safe-area` (divide the pixels by `pixels / window`) to reproduce its layout on desktop.
+- In builds with agent control, `gk-ctl call safe_area L,T,R,B` and `gk-ctl call device NAME[:landscape]` change the fake
+  live: they set the override (`safe_area` keeps the device's gesture insets and DPI), `device` also resizes the window, then
+  the host refetches the metrics and delivers `.resized`. A bad value is an error reply, with the valid form in `gk-ctl logs`.
+
+The shot gate takes a tier for it: `.{ .name = "phone", .args = &.{ "--gk-device", "iphone_x" } }`
+([shot-gate.md](shot-gate.md#phone-tiers)).
 
 ### Shots
 
@@ -755,8 +795,8 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
 | `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches |
-| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal") |
-| `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line |
+| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)) |
+| `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line. The host registers `safe_area L,T,R,B` and `device NAME[:landscape]` on desktop ([Fake safe area](#fake-safe-area-and-device-presets)) |
 | `step N`, `speed X` | time (below) |
 | `shot [FILE]` | the PNG, decoded into `FILE` on your side; no `FILE` prints the base64 reply. `--remote PATH` has the game write `PATH` instead |
 | `record start PATH`, `record stop` | `--gk-record` without a restart |

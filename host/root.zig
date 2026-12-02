@@ -10,6 +10,8 @@ pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
 /// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
 pub const power = @import("src/power.zig");
+/// Phone presets of `--gk-device` (docs/host.md "Fake safe area and device presets").
+pub const device_presets = @import("src/device_presets.zig");
 pub const app = @import("src/app.zig");
 /// The engine App and plugin contract: a game declares a World, `start`, `tick` and `draw`, and plugins hold the engine's state (docs/engine.md).
 pub const engine = @import("src/engine/engine.zig");
@@ -202,6 +204,7 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
+    _ = device_presets;
     _ = @import("src/engine/thermal.zig");
     _ = image;
     _ = @import("src/gpu/batch.zig");
