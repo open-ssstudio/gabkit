@@ -852,7 +852,7 @@ test "the grid's indices are two counter-clockwise triangles a quad over (res + 
 }
 
 /// Two scenes of different resolutions in one frame and the pixels of each: their lift over the bare frame.
-fn twoResolutions(rig: *Rig, left_res: u16, right_res: u16) !struct { fogged: Shot, off: Shot } {
+fn twoResolutions(rig: *Rig, left_res: u16, right_res: u16) !struct { fogged: Shot, off: Shot, unindexed: u32 } {
     const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
     var left = floorScene(topDown(), &list, solidFog());
     left.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
@@ -864,14 +864,15 @@ fn twoResolutions(rig: *Rig, left_res: u16, right_res: u16) !struct { fogged: Sh
     const both = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
     try rig.render(.{ .layers = &both });
     const fogged = rig.pixels;
+    const unindexed = rig.fx.stats(&rig.drawer).unindexed;
     left.effects = &.{};
     right.effects = &.{};
     const bare = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
     try rig.render(.{ .layers = &bare });
-    return .{ .fogged = fogged, .off = rig.pixels };
+    return .{ .fogged = fogged, .off = rig.pixels, .unindexed = unindexed };
 }
 
-test "scenes of one frame draw each their own grid resolution, indexed when warmed and non-indexed when not, to the same pixels" {
+test "scenes of one frame draw each their own grid resolution, indexed when warmed or built lazily and non-indexed when the cache is full, to the same pixels" {
     const a = testing.allocator;
     var warm_shot: Shot = undefined;
     {
@@ -879,16 +880,17 @@ test "scenes of one frame draw each their own grid resolution, indexed when warm
         defer rig.deinit(a);
         try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 160 } });
         const shots = try twoResolutions(rig, 160, 64);
+        try testing.expectEqual(@as(u32, 0), shots.unindexed);
         warm_shot = shots.fogged;
         try testing.expect(lift(&shots.fogged, &shots.off, 0, 0, 64, 64) > 0);
         try testing.expect(lift(&shots.fogged, &shots.off, 64, 64, 128, 128) > 0);
         // (The counter is of the last render, which was the bare frame; the fogged frame's is read below.)
     }
     {
-        // Only 64 warmed: the 160 scene is drawn from vertex ids alone, counted, and looks the same.
+        // The cache is full of other resolutions: the 160 scene is drawn from vertex ids alone, counted, and looks the same.
         const rig = try Rig.init(a);
         defer rig.deinit(a);
-        try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{64} });
+        try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 32, 48, 96 } });
         const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
         var left = floorScene(topDown(), &list, solidFog());
         left.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
@@ -904,10 +906,12 @@ test "scenes of one frame draw each their own grid resolution, indexed when warm
         try testing.expect(sameShot(&rig.pixels, &warm_shot));
     }
     {
-        // Nothing warmed but the default: every scene still draws.
+        // Nothing warmed but the default: every scene still draws, and the cache takes the other resolutions at the frame boundary.
         const rig = try Rig.init(a);
         defer rig.deinit(a);
         const shots = try twoResolutions(rig, 160, 64);
+        // The grids are built at the frame boundary before the scenes' first frame: even that frame draws indexed.
+        try testing.expectEqual(@as(u32, 0), shots.unindexed);
         try testing.expect(lift(&shots.fogged, &shots.off, 0, 0, 64, 64) > 0);
         try testing.expect(lift(&shots.fogged, &shots.off, 64, 64, 128, 128) > 0);
         try testing.expect(sameShot(&shots.fogged, &warm_shot));
@@ -2321,4 +2325,40 @@ test "shafts draw only with selected local shadows or sun cascades" {
     const sun_stats = rig.fx.stats(&rig.drawer);
     try testing.expectEqual(@as(u32, 1), sun_stats.shaft_scenes);
     try testing.expectEqual(@as(u32, 0), sun_stats.shadow_lights_selected);
+}
+
+fn unindexedOf(rig: *Rig, res: u16) !u32 {
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var scene = floorScene(topDown(), &list, solidFog());
+    fogOf(&scene).resolution = res;
+    _ = try shoot(rig, scene);
+    return rig.fx.stats(&rig.drawer).unindexed;
+}
+
+test "a failed lazy grid build is counted, not retried, and prepare clears it" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{64} });
+    rig.fx.inject_grid_failures = 1;
+    try testing.expectEqual(@as(u32, 1), try unindexedOf(rig, 160));
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).grid_build_failures);
+    try testing.expectEqual(@as(u32, 1), try unindexedOf(rig, 160)); // not retried: still non-indexed, no second failure
+    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).grid_build_failures);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 160 } });
+    try testing.expectEqual(@as(u32, 0), try unindexedOf(rig, 160));
+}
+
+test "prepare evicts the grids scenes built, and fails when no slot is free for a resolution it was given" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 32, 48, 64 } });
+    try testing.expectEqual(@as(u32, 0), try unindexedOf(rig, 160)); // takes the fourth slot, lazily
+    try testing.expectEqual(@as(u32, 1), try unindexedOf(rig, 96)); // the cache is full
+    // The scene-built 160 gives way to a resolution prepare is given.
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 32, 48, 64, 96 } });
+    try testing.expectEqual(@as(u32, 0), try unindexedOf(rig, 96));
+    // The cache now holds four resolutions prepare asked for: a fifth finds nothing to evict.
+    try testing.expectError(error.GridCacheFull, rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{128} }));
 }

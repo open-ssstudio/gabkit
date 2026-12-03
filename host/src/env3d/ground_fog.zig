@@ -44,7 +44,7 @@ pub const GroundFogCarver = struct {
 /// Ground fog of a scene (docs/3d.md "Ground fog (G3-4d)"), ported from OrdinaryCicada's "Cheap Interactive Ground Fog" (CC0): one
 /// displaced grid mesh around the player, drawn after the scene's opaque geometry in a pass of its own. The height of each vertex is
 /// the fog's thickness, made of two scrolling samples of a seamless noise texture (the hills), a slow coverage noise and the disc's
-/// soft edge; every pixel recomputes it with four taps for a smooth normal and layer depth. The opacity is a fake volume, the length of
+/// soft edge; each vertex also computes it with four taps for a smooth normal and layer depth, which the rasteriser interpolates. The opacity is a fake volume, the length of
 /// the view ray between the fog's surface and the scene's depth behind it. The fog is lit by the sun (with its cascaded shadow) and
 /// the ambient. It needs the scene's depth kept for sampling (the scene's pass stores it); a scene without it renders byte for byte as
 /// before. The field names and defaults are the Godot project's; inputs are sanitised like the other fogs' (non-finite values fall
@@ -53,7 +53,7 @@ pub const GroundFog3d = struct {
     /// Radius (m) of the fog disc around `center` (2 to 64) and the width of its soft edge (0 to `radius`).
     radius: f32 = 24,
     edge_softness: f32 = 16,
-    /// Quads per side of the grid mesh (32 to 512): the mesh covers `2 * radius`; the pixel shader keeps the shape smooth below it.
+    /// Quads per side of the grid mesh (32 to 512): the mesh covers `2 * radius`. The shape is evaluated per vertex and interpolated, so detail below one cell (`2 * radius / resolution`) is lost.
     resolution: u16 = 256,
     /// World Y of the fog layer's base.
     base_y: f32 = 0,
@@ -231,15 +231,19 @@ pub const GroundFog3d = struct {
     }
 };
 
-/// The grid resolutions whose index buffers the effect keeps (`GroundFogHint.resolutions`); a resolution beyond them is drawn non-indexed.
+/// The grid resolutions whose index buffers the effect keeps (`GroundFogHint.resolutions`, then the scenes' own while a slot is free); a
+/// resolution beyond them is drawn non-indexed.
 pub const gfog_max_grids = 4;
 
 /// What `GroundFogEffect.prepare` builds ahead of a frame with ground fog: the noise texture, the samplers, the pipelines and the index
 /// buffer of each grid resolution a scene will use.
 pub const GroundFogHint = struct {
     /// The `GroundFog3d.resolution` values the game will draw (clamped to 32 to 512, at most `gfog_max_grids` distinct, the first ones win):
-    /// each gets an index buffer now (about 1.6 MB at 256), so its scenes draw indexed. A scene with another resolution still draws, from
-    /// vertex ids alone (`Stats.unindexed`): the vertex shader then runs 6 times a quad instead of about once.
+    /// each gets an index buffer now (about 1.6 MB at 256), so its scenes draw indexed. A scene with another resolution gets one at the
+    /// frame boundary before its first frame while the cache has a free slot (a one-time upload; it holds its slot until a `prepare` that
+    /// needs it evicts it); with the cache full, or after a failed build (`Stats.grid_build_failures`, not retried until the next `prepare`),
+    /// it still draws, from vertex ids alone (`Stats.unindexed`): the vertex shader then runs 6 times a quad instead of about once.
+    /// `prepare` fails with `error.GridCacheFull` when a resolution it was given finds no free or evictable slot.
     resolutions: []const u32 = &.{256},
     /// Whether they take the sun's shadow (the lit pipeline; call `prepareLights` for the atlas).
     shadows: bool = true,
@@ -687,7 +691,8 @@ test "flow phases reset only at zero weight and the blended ages are continuous"
         try std.testing.expectApproxEqAbs(l.a * (1 - l.blend) + l.b * l.blend, r.a * (1 - r.blend) + r.b * r.blend, 0.0001);
     }
 }
-const Grid = struct { res: u32 = 0, buffer: ?*sdl.SDL_GPUBuffer = null };
+/// `lazy`: built for a scene's resolution at a frame boundary, not asked for by `prepare`; a later `prepare` may evict it.
+const Grid = struct { res: u32 = 0, buffer: ?*sdl.SDL_GPUBuffer = null, lazy: bool = false };
 /// One slot’s pipelines: plain, shadowed, FX, shadowed FX, shafts, and the three motion FX equivalents.
 const PipeSet = struct {
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
@@ -720,6 +725,8 @@ pub const Stats = struct {
     detail_unprepared: u32 = 0,
     /// Lifetime count of failed detail-atlas builds. A detail prewarm retries the upload.
     detail_prepare_failures: u32 = 0,
+    /// Lifetime count of failed index buffer builds. A scene's resolution that fails draws non-indexed and is not retried until `prepare`.
+    grid_build_failures: u32 = 0,
 };
 
 /// The ground fog effect: owns the noise texture, the samplers, the index buffers and the pipelines. **One per drawer** (its objects belong to one GPU
@@ -733,7 +740,7 @@ pub const GroundFogEffect = struct {
     listened_owner: ?*anyopaque = null,
     /// The pipelines some frame has needed (bit `k` of `PipeSet.pipes`), and what `ensure` built: the noise texture, the 1 x 1
     /// disturbance texture a simulation will replace and the samplers (all together or not at all), and the index buffers of the grid
-    /// resolutions `prepare` was given (`res` 0: free).
+    /// resolutions `prepare` was given and those scenes asked for while a slot was free (`res` 0: free; `Grid.lazy` marks the scenes').
     mask: u8 = 0,
     grids: [gfog_max_grids]Grid = @splat(.{}),
     noise: ?*sdl.SDL_GPUTexture = null,
@@ -744,16 +751,19 @@ pub const GroundFogEffect = struct {
     samplers: [2]?*sdl.SDL_GPUSampler = @splat(null),
     /// The pipelines by the renderer's slot (`EnsureParams.formats`).
     sets: [3]PipeSet = @splat(.{}),
-    /// The grid resolutions `prepare` asked for, built by the next `ensure`.
+    /// The grid resolutions `prepare` or a scene's `accept` asked for, built by the next `ensure`.
     wanted: [gfog_max_grids]u32 = @splat(0),
-    /// `prepare` is running: only then does `ensure` build index buffers, so a grid that fails to build fails that call alone (the scenes
-    /// fall back to the non-indexed draw) and never a frame.
+    /// Resolutions whose lazy build failed: not asked for again until `prepare` clears them.
+    grid_failed: [gfog_max_grids]u32 = @splat(0),
+    /// `prepare` is running: a grid that fails to build then fails that call; otherwise (a scene's own resolution) it is counted
+    /// (`Stats.grid_build_failures`), the scene draws non-indexed and the frame never fails.
     preparing: bool = false,
     counted: u64 = 0,
     counts: Stats = .{},
     drawn: u64 = 0,
     drawn_overflow: std.ArrayList(u64) = .empty,
     inject_fx_failures: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
+    inject_grid_failures: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
 
     pub fn init(a: std.mem.Allocator) GroundFogEffect {
         return .{ .a = a };
@@ -786,11 +796,13 @@ pub const GroundFogEffect = struct {
         return if (g.counted == drawer.scene3dStats().frame) g.counts else .{
             .fx_prepare_failures = g.counts.fx_prepare_failures,
             .detail_prepare_failures = g.counts.detail_prepare_failures,
+            .grid_build_failures = g.counts.grid_build_failures,
         };
     }
 
     /// Builds what scenes with this effect need, now: the noise texture, an index buffer for each of `hint.resolutions` (a scene with another
-    /// resolution draws non-indexed) and the pipelines (with the sun shadow when `hint.shadows`; call `prepareLights` for its atlas), so the first
+    /// resolution gets one at the frame boundary while the cache has a free slot, else it draws non-indexed; `error.GridCacheFull` when a
+    /// resolution given here finds no free slot and no scene-built one to evict) and the pipelines (with the sun shadow when `hint.shadows`; call `prepareLights` for its atlas), so the first
     /// fogged frame creates nothing (docs/3d.md "Ground fog (G3-4d)"). It calls `prepare3d` first. Opt in with `listenFormats` to pre-warm formats built later.
     /// Without a listener, call `prepare` again after the swapchain format is known if the first call ran before the window's first frame.
     /// Frame boundary only (`error.Scene3dPreparedWhileComposing`); idempotent;
@@ -812,8 +824,40 @@ pub const GroundFogEffect = struct {
         var n: usize = 0;
         for (hint.resolutions) |r| {
             if (n == g.wanted.len) break;
-            g.wanted[n] = std.math.clamp(r, 32, 512);
+            const res = std.math.clamp(r, 32, 512);
+            if (std.mem.indexOfScalar(u32, g.wanted[0..n], res) != null) continue;
+            g.wanted[n] = res;
             n += 1;
+        }
+        g.grid_failed = @splat(0);
+        // A resolution a scene already built becomes a kept one; the others take a free slot or evict one a scene built (the device is
+        // known once a grid exists). Too few slots fails the call: its scenes would draw non-indexed for good.
+        var missing: usize = 0;
+        for (g.wanted[0..n]) |res| {
+            var have = false;
+            for (&g.grids) |*entry| {
+                if (entry.res == res) {
+                    entry.lazy = false;
+                    have = true;
+                }
+            }
+            if (!have) missing += 1;
+        }
+        var free: usize = 0;
+        var evictable: usize = 0;
+        for (g.grids) |entry| {
+            if (entry.res == 0) free += 1 else if (entry.lazy) evictable += 1;
+        }
+        if (free + evictable < missing) {
+            g.wanted = @splat(0);
+            return error.GridCacheFull;
+        }
+        for (&g.grids) |*entry| {
+            if (free >= missing) break;
+            if (!entry.lazy) continue;
+            if (entry.buffer) |b| sdl.SDL_ReleaseGPUBuffer(g.device.?.handle, b);
+            entry.* = .{};
+            free += 1;
         }
         g.preparing = true;
         defer {
@@ -867,12 +911,32 @@ pub const GroundFogEffect = struct {
         return n;
     }
 
+    /// Queues the index buffer of `res` for the next `ensure` when the cache has none for it, a free slot, and no failed build of it
+    /// since the last `prepare`.
+    fn wantGrid(g: *GroundFogEffect, res: u32) void {
+        if (std.mem.indexOfScalar(u32, &g.grid_failed, res) != null) return;
+        var free = false;
+        for (g.grids) |entry| {
+            if (entry.res == res) return;
+            free = free or entry.res == 0;
+        }
+        if (!free) return;
+        for (&g.wanted) |*w| {
+            if (w.* == res) return;
+            if (w.* == 0) {
+                w.* = res;
+                return;
+            }
+        }
+    }
+
     fn count(g: *GroundFogEffect, frame: u64) *Stats {
         if (g.counted != frame) {
             g.counted = frame;
             g.counts = .{
                 .fx_prepare_failures = g.counts.fx_prepare_failures,
                 .detail_prepare_failures = g.counts.detail_prepare_failures,
+                .grid_build_failures = g.counts.grid_build_failures,
             };
             g.drawn = 0;
             g.drawn_overflow.clearRetainingCapacity();
@@ -888,6 +952,7 @@ pub const GroundFogEffect = struct {
         var f = @as(*const GroundFog3d, @ptrCast(@alignCast(settings))).sanitized();
         if (!(f.density > 0 and f.fog_height > 0)) return null;
         const st = g.count(p.frame);
+        g.wantGrid(f.resolution);
         const ordinal = st.scenes;
         if (ordinal >= 64 and ordinal % 64 == 0) try g.drawn_overflow.append(g.a, 0);
         st.scenes += 1;
@@ -1099,14 +1164,19 @@ pub const GroundFogEffect = struct {
         }) orelse error.SamplerCreation;
     }
 
-    /// Builds the index buffer of `res` into a free cache entry (nothing when it is there or the cache is full). Frame boundary only.
-    fn ensureGrid(g: *GroundFogEffect, device: hooks.Device, res: u32) !void {
+    /// Builds the index buffer of `res` into a free cache entry (nothing when it is there or the cache is full); `lazy`: a scene asked for
+    /// it, not `prepare`. Frame boundary only.
+    fn ensureGrid(g: *GroundFogEffect, device: hooks.Device, res: u32, lazy: bool) !void {
         var free: ?*Grid = null;
         for (&g.grids) |*entry| {
             if (entry.res == res) return;
             if (entry.res == 0 and free == null) free = entry;
         }
         const slot = free orelse return;
+        if (builtin.is_test and g.inject_grid_failures > 0) {
+            g.inject_grid_failures -= 1;
+            return error.BufferCreation;
+        }
         const indices = try groundFogIndices(g.a, res);
         defer g.a.free(indices);
         const bytes = std.mem.sliceAsBytes(indices);
@@ -1122,7 +1192,7 @@ pub const GroundFogEffect = struct {
         sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = staging }, &.{ .buffer = buffer, .size = @intCast(bytes.len) }, false);
         sdl.SDL_EndGPUCopyPass(copy);
         if (!device.submit(cmd)) return error.GpuSubmit;
-        slot.* = .{ .res = res, .buffer = buffer };
+        slot.* = .{ .res = res, .buffer = buffer, .lazy = lazy };
     }
 
     /// Builds what the ground fog draws with, for the scenes this frame added (and `prepare`): the textures once, the pipelines of the formats
@@ -1154,12 +1224,19 @@ pub const GroundFogEffect = struct {
             if (g.detail == null) g.counts.detail_prepare_failures +|= 1;
         }
         for (&g.sets, p.formats) |*set, format| g.ensureSlot(device, set, format, g.preparing) catch |err| return gpu.hook.narrow(err);
-        if (g.preparing) for (&g.wanted) |*res| {
+        // `prepare` asked for these (a failure fails that call); `accept` asks for a scene's resolution that has no grid (best effort: a
+        // failure leaves the scene on the non-indexed draw, never fails the frame).
+        for (&g.wanted) |*res| {
             if (res.* == 0) continue;
             const wanted = res.*;
             res.* = 0;
-            try g.ensureGrid(device, wanted);
-        };
+            g.ensureGrid(device, wanted, !g.preparing) catch |err| {
+                if (g.preparing) return gpu.hook.narrow(err);
+                g.counts.grid_build_failures +|= 1;
+                const at = std.mem.indexOfScalar(u32, &g.grid_failed, 0) orelse 0;
+                g.grid_failed[at] = wanted;
+            };
+        }
     }
 
     fn makeDetail(g: *GroundFogEffect, device: hooks.Device) !*sdl.SDL_GPUTexture {
@@ -1363,7 +1440,7 @@ pub const GroundFogEffect = struct {
             sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = buffer }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
             sdl.SDL_DrawGPUIndexedPrimitives(pass, rec.resolution * rec.resolution * 6, 1, 0, 0, 0);
         } else {
-            // A resolution `prepare` did not get: two triangles a quad from vertex ids alone (`ground-fog.vert`), no creation mid-frame.
+            // A resolution with no index buffer (the cache is full or its build failed): two triangles a quad from vertex ids alone (`ground-fog.vert`), no creation mid-frame.
             sdl.SDL_DrawGPUPrimitives(pass, rec.resolution * rec.resolution * 6, 1, 0, 0);
         }
     }

@@ -137,6 +137,25 @@ void motionOffsets(vec2 vel, vec2 curl, out vec2 offset_a, out vec2 offset_b, ou
 }
 #endif
 
+// The strongest static carver at a world point (the host sends none with a disturbance texture).
+float carversAt(vec2 world_xz) {
+    float carved = 0.0;
+    int carvers = int(screen.w);
+    for (int i = 0; i < carvers; ++i) carved = max(carved, CARVE_AT(carver[i], world_xz));
+    return carved;
+}
+
+#ifndef MOTION
+// The carved amount of fogDepth (the disturbance texture, else the static carvers), so a fragment can apply the carve at its own position:
+// a hole a simulation or a carver moves then stays smooth across the vertex lattice.
+float carveAt(vec2 world_xz) {
+    float carved = 0.0;
+    vec2 fuv = (world_xz - field.xy) * field.zw;
+    if (field.z > 0.0 && fuv.x >= 0.0 && fuv.x <= 1.0 && fuv.y >= 0.0 && fuv.y <= 1.0) carved = textureLod(t_disturb, fuv, 0.0).r;
+    return max(carved, carversAt(world_xz));
+}
+#endif
+
 // How thick the fog is above the ground at a world point (metres).
 #ifdef MOTION
 float fogDepth(vec2 world_xz, vec2 curl, out vec3 bank, out vec2 offset_a, out vec2 offset_b, out float weight,
@@ -146,7 +165,7 @@ float fogDepth(vec2 world_xz, vec2 curl, out vec3 bank, out vec2 offset_a, out v
 #endif
 ) {
 #else
-float fogDepth(vec2 world_xz, out vec2 bank) {
+float fogDepth(vec2 world_xz, out vec2 bank, out float uncarved) {
 #endif
     // The disturbance texture (G3-5's interaction field): R is carved, 0 at rest, 1 cleared, below 0 piled up. The static carvers
     // stand in when there is no texture (the host sends none of them with one).
@@ -163,24 +182,20 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
         vec3 d = textureLod(t_disturb, fuv, 0.0).rgb;
         carved = d.r;
         // Bring advection to rest before the field window ends, leaving the carve channel unchanged.
-#ifdef MOTION
         if (fx_flow.x > 0.0) {
-#endif
             vec2 to_edge = min(fuv, 1.0 - fuv);
             float flow_fade = smoothstep(0.0, 0.05, min(to_edge.x, to_edge.y));
             vel = (d.gb / max(field.zw, vec2(1e-6))) * flow_fade;
-#ifdef MOTION
         }
-#endif
 #else
         carved = textureLod(t_disturb, fuv, 0.0).r;
 #endif
     }
+#ifdef MOTION_NORMAL
     int carvers = int(screen.w);
     for (int i = 0; i < carvers; ++i) {
         vec4 c = carver[i];
         // A wide, smooth falloff (flat at the centre and at the rim): a dent, not a crater wall.
-#ifdef MOTION_NORMAL
         vec2 radial = world_xz - c.xy;
         float inv_radius = 1.0 / max(c.z, 1e-3);
         float t = clamp(length(radial) * inv_radius, 0.0, 1.0);
@@ -189,10 +204,10 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
             carved = carve;
             fill_slope = (6.0 * c.w * (1.0 - t) * inv_radius * inv_radius) * radial;
         }
-#else
-        carved = max(carved, CARVE_AT(c, world_xz));
-#endif
     }
+#else
+    carved = max(carved, carversAt(world_xz));
+#endif
 #ifdef MOTION
     motionOffsets(vel, curl, offset_a, offset_b, weight);
     vec2 layers = motionHills(world_xz, offset_a, offset_b, weight);
@@ -245,13 +260,26 @@ float fogDepth(vec2 world_xz, out vec2 bank) {
 #else
     bank = vec2(uncut, carved);
     float amount = uncut * coverage;
-    return look.x * amount * mix(0.4, 1.2, hills);
+    // `precise`: both depths round the same whichever sums and differences consume them (a fused multiply-add in one consumer and not in
+    // another differs in the last bit), so a field at rest is the finished depth bit for bit.
+    precise float depth = look.x * amount * mix(0.4, 1.2, hills);
+    // The same product with the carve left out (`uncut` is then the disc's edge alone), for a fragment that applies the carve itself.
+    precise float without_carve = look.x * (edge * coverage) * mix(0.4, 1.2, hills);
+    uncarved = without_carve;
+    return depth;
 #endif
 }
 
 #ifndef MOTION
 float fogDepth(vec2 world_xz) {
     vec2 unused;
-    return fogDepth(world_xz, unused);
+    float unused_uncarved;
+    return fogDepth(world_xz, unused, unused_uncarved);
 }
+#endif
+
+#ifndef MOTION
+// Whether the fragment applies the carve per pixel (a disturbance texture or static carvers): the vertex then sends the layer depth without
+// the carve, which the fragment multiplies by the carve at its own position (a carve of 0 leaves the vertex's value bit for bit).
+bool pixelCarve() { return field.z > 0.0 || screen.w > 0.5; }
 #endif
