@@ -29,8 +29,8 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
 ## Canvas and layout
 
 - Set `.canvas` to the design resolution; optionally declare a `.scaler`. `scale_with_screen_size` with
-  `.screen_match_mode = .expand` gives an edge-to-edge canvas at least as large as the design on every device. Imported
-  Gum screens use `letterbox`. See `docs/ui-stack.md` "Canvas scaler".
+  `.screen_match_mode = .expand` gives an edge-to-edge canvas at least as large as the design on every device. Screens
+  imported from Gum earlier use `letterbox`. See `docs/ui-stack.md` "Canvas scaler".
 - Each frame set `screen.view = ctx.metrics.apply(&screen.runtime)` before hit tests and paint (the `engine.ui` plugin
   does this for attached screens); it carries the drawable
   size and safe insets.
@@ -104,8 +104,8 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
   logs `ui_reload:`. Reference: `host/example/reload.zig`.
 - The UI editor: `cd host && zig build ui-editor -- <project dir | file.ui.zon>` (in a GabKit checkout). It writes every
   committed edit to the `.ui.zon` at once; use `--copy-to DIR` to experiment on a copy.
-- Gum import: `ui/tools/import.zig` converts a `.gumx` project and writes a report of what did not map. Give every
-  imported screen one visual check. Never build on Gum's `InterpolateBetween`, Tweener or `.ganx`.
+- There is no Gum importer any more (GKIT-D142); `.ui.zon` is the only source. Never build on Gum's `InterpolateBetween`,
+  Tweener or `.ganx`.
 
 ## Check a screen
 

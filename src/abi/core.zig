@@ -93,8 +93,6 @@ pub const HandleKind = enum(u8) {
     ttl_table,
     asset_cache,
     ticket,
-    gum_project,
-    gum_tree,
 };
 
 pub const DestroyFn = *const fn (allocator: std.mem.Allocator, ptr: *anyopaque) void;
@@ -115,7 +113,7 @@ pub const max_generation: u32 = (1 << generation_bits) - 1;
 const tag_count = 1 << tag_bits;
 
 // Process-wide pool of runtime tags: one bit per tag, set while a live runtime owns it.
-// 32-bit words: 32-bit targets (armeabi-v7a) have no 64-bit atomic read-modify-write.
+// 32-bit words: 32-bit targets have no 64-bit atomic read-modify-write.
 var tags_in_use: [tag_count / 32]std.atomic.Value(u32) = @splat(.init(0));
 var tag_hint: std.atomic.Value(u32) = .init(0);
 

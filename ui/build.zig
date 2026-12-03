@@ -40,6 +40,10 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     _ = b.option(bool, "mesh", "Build GabKit's glTF mesh baker (fetches cgltf and meshoptimizer; default: on for the root package)");
     _ = b.option(bool, "anim3d", "Build GabKit's gk_anim3d runtime in the GabKit instance this package uses (so a consumer shares one set of modules with it; default: off)");
+    // `suite/build.zig` passes `.suite = true` so the root-only steps (tests, tools, demos) exist although this package is a
+    // dependency there: the whole suite then runs as one build graph with one cache.
+    const suite = b.option(bool, "suite", "Define this package's root-only steps when it is a dependency (set by suite/build.zig)") orelse false;
+    const as_root = b.isRoot() or suite;
     const gabkit = gabkitDep(b, target, optimize);
     const ui = b.addModule("gk_ui", .{
         .root_source_file = b.path("src/root.zig"),
@@ -50,8 +54,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "gk_motion", .module = gabkit.module("gk_motion") },
         },
     });
-    const renderer_enabled = b.option(bool, "renderer", "Build the raylib backend, ui-shot and the text demo") orelse b.isRoot();
-    const text_engine = addText(b, target, optimize, ui, renderer_enabled);
+    const renderer_enabled = b.option(bool, "renderer", "Build the raylib backend, ui-shot and the text demo") orelse as_root;
+    const text_engine = addText(b, target, optimize, ui, renderer_enabled, as_root);
     const renderer = if (renderer_enabled) addRenderer(b, ui) else null;
     _ = b.addModule("gk_ui_shot_view", .{
         .root_source_file = b.path("tools/shot_view.zig"),
@@ -80,9 +84,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
         },
     });
-    if (!b.isRoot()) return;
+    if (!as_root) return;
 
-    const tests = b.step("test", "Run UI format, bake, runtime, importer and renderer tests");
+    const tests = b.step("test", "Run UI format, bake, runtime and renderer tests");
     const controls_tests = b.step("test-controls", "Run the editing model and the text input control");
     const controls_run = &b.addRunArtifact(b.addTest(.{ .root_module = controls })).step;
     tests.dependOn(controls_run);
@@ -96,11 +100,6 @@ pub fn build(b: *std.Build) void {
     const glyph_bake: ?*std.Build.Step.Compile = if (b.modules.get("gk_ui_text")) |shaped| glyphBakeTool(b, ui, shaped) else null;
     addAssetTests(b, gabkit, ui, bake, glyph_bake, tests);
     b.installArtifact(tool(b, ui, "ui-reload-check", "tools/reload_check.zig"));
-
-    const importer = tool(b, ui, "ui-import", "tools/import.zig");
-    importer.root_module.addImport("gk_gum", gabkit.module("gk_gum"));
-    b.installArtifact(importer);
-    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = importer.root_module })).step);
 
     const consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test", "--summary", "all" });
     consumer.setCwd(b.path("tests/consumer"));
@@ -163,9 +162,7 @@ fn addControlsTest(b: *std.Build, bake: *std.Build.Step.Compile, ui: *std.Build.
     return &b.addRunArtifact(b.addTest(.{ .root_module = module })).step;
 }
 
-const ui_source_suffix = ".ui.zon";
 const default_ui_extensions: []const []const u8 = &.{
-    ".gumx", ".gusx", ".gucx", ".gutx", ".ganx",
     ".png",  ".jpg",  ".jpeg", ".webp", ".bmp",
     ".tga",  ".dds",  ".fnt",  ".ttf",  ".otf",
     ".ttc",  ".zon",  ".json",
@@ -174,8 +171,6 @@ const default_ui_extensions: []const []const u8 = &.{
 pub const UiBakeOptions = struct {
     /// A common input directory containing the UI sources and every asset they reference.
     project: std.Build.LazyPath,
-    /// Optional slash-separated .gumx path relative to project. Cannot be mixed with native .ui.zon files.
-    gumx: ?[]const u8 = null,
     /// Case-sensitive file suffixes to stage. Null stages files of every type.
     include_extensions: ?[]const []const u8 = default_ui_extensions,
     /// Case-sensitive file suffixes to skip, taking precedence over include_extensions.
@@ -191,7 +186,6 @@ pub const UiBake = struct {
     font_sidecar: ?std.Build.LazyPath,
     binding_source: std.Build.LazyPath,
     bindings: *std.Build.Module,
-    import_report: ?std.Build.LazyPath,
 };
 
 /// Run the native tools even when the dependency's runtime module targets another platform.
@@ -222,40 +216,20 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
     // Stage a content-keyed directory so the tools' directory arguments track all inputs.
     const snapshot = stageProject(b, options) catch |err|
         std.debug.panic("addUiBake could not read {f}: {s}", .{ options.project, @errorName(err) });
-    var project = snapshot;
-    var import_report: ?std.Build.LazyPath = null;
-    if (options.gumx) |gumx| {
-        if (std.fs.path.isAbsolute(gumx) or std.mem.indexOfAny(u8, gumx, "\\:") != null or
-            !std.mem.endsWith(u8, gumx, ".gumx")) @panic("addUiBake gumx must be a project-relative .gumx path");
-        var parts = std.mem.splitScalar(u8, gumx, '/');
-        while (parts.next()) |part| {
-            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, ".."))
-                @panic("addUiBake gumx must stay within project");
-        }
-        const importer = tool(ui_build, tools_ui, "ui-import", "tools/import.zig");
-        importer.root_module.addImport("gk_gum", gabkit.module("gk_gum"));
-        const stage_import = tool(ui_build, tools_ui, "ui-build-import", "tools/build_import.zig");
-        const run = b.addRunArtifact(stage_import);
-        run.addArtifactArg(importer);
-        run.addDirectoryArg(snapshot);
-        run.addFileArg(snapshot.path(b, gumx));
-        const imported = run.addOutputDirectoryArg("imported");
-        run.addArg(std.fs.path.dirnamePosix(gumx) orelse ".");
-        addBakeInputs(run, options);
-        import_report = imported.path(b, "import-report.txt");
-
-        const stage = b.addWriteFiles();
-        project = stage.addCopyDirectory(snapshot, "project", .{});
-        _ = stage.addCopyDirectory(imported, "project", .{ .include_extensions = &.{ui_source_suffix} });
-    }
-
     const run = b.addRunArtifact(tool(ui_build, tools_ui, "ui-bake", "tools/bake.zig"));
-    run.addDirectoryArg(project);
+    run.addDirectoryArg(snapshot);
     run.addArg("-o");
     const uib = run.addOutputFileArg(options.out_name);
     run.addArg("--emit-zig");
     const source = run.addOutputFileArg("bindings.zig");
-    addBakeInputs(run, options);
+    if (options.fonts) |fonts| {
+        run.addArg("--fonts");
+        run.addFileArg(fonts);
+    }
+    if (options.palette) |palette| {
+        run.addArg("--palette");
+        run.addFileArg(palette);
+    }
     if (options.verify) run.addArg("--verify");
     return .{
         .uib = uib,
@@ -267,7 +241,6 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
             .optimize = ui.optimize,
             .imports = &.{.{ .name = "gk_ui", .module = ui }},
         }),
-        .import_report = import_report,
     };
 }
 
@@ -312,7 +285,6 @@ fn stageProject(b: *std.Build, options: UiBakeOptions) !std.Build.LazyPath {
             if (filters.include_extensions) |included| {
                 if (!matchesSuffix(entry.basename, included)) continue;
             }
-            if (options.gumx != null and std.mem.endsWith(u8, entry.basename, ui_source_suffix)) return error.MixedGumAndNativeUi;
             try files.append(b.allocator, b.dupe(entry.path));
         }
     }
@@ -328,17 +300,6 @@ fn stageProject(b: *std.Build, options: UiBakeOptions) !std.Build.LazyPath {
 fn matchesSuffix(name: []const u8, suffixes: []const []const u8) bool {
     for (suffixes) |suffix| if (std.mem.endsWith(u8, name, suffix)) return true;
     return false;
-}
-
-fn addBakeInputs(run: *std.Build.Step.Run, options: UiBakeOptions) void {
-    if (options.fonts) |fonts| {
-        run.addArg("--fonts");
-        run.addFileArg(fonts);
-    }
-    if (options.palette) |palette| {
-        run.addArg("--palette");
-        run.addFileArg(palette);
-    }
 }
 
 fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Compile, glyph_bake: *std.Build.Step.Compile, ui: *std.Build.Module, fast_ui: *std.Build.Module, shaped: *std.Build.Module, renderer: ?*std.Build.Module) void {
@@ -615,7 +576,6 @@ fn androidSdk(b: *std.Build, target: std.Build.ResolvedTarget) ?Android {
     const sysroot = b.fmt("{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk});
     const triple = switch (target.result.cpu.arch) {
         .aarch64 => "aarch64-linux-android",
-        .arm => "arm-linux-androideabi",
         .x86_64 => "x86_64-linux-android",
         else => @panic("unsupported UI Android architecture"),
     };
@@ -640,11 +600,12 @@ fn textC(
     sources: TextSources,
     android: ?Android,
     comptime pack: bool,
+    optimize: std.builtin.OptimizeMode,
 ) Native {
     const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/text/native.h"),
         .target = target,
-        .optimize = .ReleaseFast,
+        .optimize = optimize,
     });
     translate.addIncludePath(sources.hb);
     translate.addIncludePath(sources.ft.path(b, "include"));
@@ -662,7 +623,7 @@ fn textC(
         .linkage = .static,
         .root_module = b.createModule(.{
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = optimize,
             .link_libc = true,
             .link_libcpp = true,
             .strip = if (android != null or target.result.os.tag == .ios) true else null,
@@ -746,7 +707,7 @@ fn textOptions(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     };
 }
 
-fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, ui: *std.Build.Module, renderer: bool) ?*std.Build.Step {
+fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, ui: *std.Build.Module, renderer: bool, as_root: bool) ?*std.Build.Step {
     const gabkit = gabkitDep(b, target, optimize);
     // The native debug scene editor links both the asset baker and this UI. They must share
     // the text contract's module instance. Other build targets keep their own UI contract.
@@ -761,9 +722,9 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     b.modules.put(b.allocator, "gk_ui_text_api", contract) catch @panic("out of memory");
     ui.addImport("gk_ui_text_api", contract);
-    if (!(b.option(bool, "text", "Expose the shaped text engine") orelse b.isRoot())) return null;
+    if (!(b.option(bool, "text", "Expose the shaped text engine") orelse as_root)) return null;
     const sources = TextSources.get(b) orelse return null;
-    const native = textC(b, target, sources, androidSdk(b, target), false);
+    const native = textC(b, target, sources, androidSdk(b, target), false, .ReleaseFast);
     const shaped = b.addModule("gk_ui_text", textOptions(b, target, optimize, contract, native.bindings));
     _ = b.addModule("gk_ui_font_assets", .{
         .root_source_file = b.path("tools/font_assets.zig"),
@@ -771,14 +732,16 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .optimize = optimize,
         .imports = &.{ .{ .name = "gk_ui", .module = ui }, .{ .name = "gk_ui_text", .module = shaped } },
     });
-    if (!b.isRoot()) return null;
+    if (!as_root) return null;
 
     const test_step = b.step("test-text", "Run text engine and Unicode conformance tests");
     if (b.lazyDependency("unicode_ucd", .{})) |ucd| {
         const test_module = b.createModule(textOptions(b, target, optimize, contract, native.bindings));
         test_module.addAnonymousImport("LineBreakTest.txt", .{ .root_source_file = ucd.path("auxiliary/LineBreakTest.txt") });
         test_module.addAnonymousImport("GraphemeBreakTest.txt", .{ .root_source_file = ucd.path("auxiliary/GraphemeBreakTest.txt") });
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_module })).step);
+        const run_text = b.addRunArtifact(b.addTest(.{ .root_module = test_module }));
+        run_text.setCwd(b.path(".")); // fonts load by relative path; `suite/` builds this package as a dependency
+        test_step.dependOn(&run_text.step);
     }
 
     const pack = b.addExecutable(.{
@@ -787,7 +750,7 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .root_source_file = b.path("tools/font_pack.zig"),
             .target = b.graph.host,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "text_native", .module = textC(b, b.graph.host, sources, null, true).bindings }},
+            .imports = &.{.{ .name = "text_native", .module = textC(b, b.graph.host, sources, null, true, .ReleaseFast).bindings }},
         }),
     });
     b.installArtifact(pack);
@@ -806,15 +769,17 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     check_step.dependOn(&check_run.step);
     if (renderer) addTextDemo(b, fast_text);
 
-    const cross = b.step("cross", "Build the text engine for Android API 29 and iOS");
+    // A compile check like the core's `cross`: Debug by default, since nothing consumes the output.
+    const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Optimize mode of the cross text engine (default Debug: `cross` is a compile check)") orelse .debug;
+    const cross = b.step("cross", "Build the text engine for Android API 29 and iOS (Debug compile check)");
     for ([_][]const u8{
-        "aarch64-linux-android.29", "x86_64-linux-android.29",    "arm-linux-androideabi.29",
+        "aarch64-linux-android.29", "x86_64-linux-android.29",
         "aarch64-ios.14.0",         "aarch64-ios.14.0-simulator",
     }) |triple| {
         const mobile = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("invalid UI cross target"));
         const sdk = androidSdk(b, mobile);
-        const mobile_native = textC(b, mobile, sources, sdk, false);
-        const module = b.createModule(textOptions(b, mobile, .ReleaseSafe, contract, mobile_native.bindings));
+        const mobile_native = textC(b, mobile, sources, sdk, false, cross_optimize);
+        const module = b.createModule(textOptions(b, mobile, cross_optimize, contract, mobile_native.bindings));
         const lib = b.addLibrary(.{
             .name = "gabkit_ui_text",
             .linkage = if (sdk == null) .static else .dynamic,
@@ -822,7 +787,7 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
                 .root_source_file = b.path("src/text/cross.zig"),
                 .strip = true,
                 .target = mobile,
-                .optimize = .ReleaseSafe,
+                .optimize = cross_optimize,
                 .imports = &.{.{ .name = "gk_ui_text", .module = module }},
             }),
         });

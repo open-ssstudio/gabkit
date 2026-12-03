@@ -34,6 +34,20 @@
   dev app for an emulator, or `&.{.arm64_v8a}` on a release app to ship arm64 only. An ABI left out is not compiled, stripped,
   archived as symbols, packed, listed in the Gradle `abiFilters` or uploaded as Crashlytics symbols. `zig build cross` still
   compile-checks both. `docs/host.md` "Android APK".
+- **Removed:** the Gum runtime (`gum/`, `docs/gum-runtime.md`), the Gum importer (`ui/tools/import.zig`, the `ui-import` tool and
+  `addUiBake`'s `.gumx` option with `UiBake.import_report`), GabKit.Mono (`mono/`), the C# bindings (`GabKit.g.cs`; `gk-bindgen`
+  writes only `gabkit.h` now), the `gk_gum_*` exports of the C ABI (and the `gk_gum` module), the C# smoke test and conformance scripts
+  (`tests/csharp/`, `scripts/csharp-smoke.sh`, `scripts/mono-conformance.sh`) and armv7 Android (`arm-linux-androideabi`,
+  `armeabi-v7a`: `zig build cross` and the UI text engine build arm64 and x86_64 only). Owner decision GKIT-D142: not used any more.
+  The C ABI and `gabkit.h` stay as a generic C boundary. `gum:` font style names that earlier imports wrote still resolve
+  (`ui/src/gum_style.zig`). A C# consumer must pin an older GabKit.
+- One suite command, `cd suite && zig build test-all` (GKIT-97): the core, ui and host packages instantiated in one build graph with
+  one cache (`.suite = true`), so each shared tool compiles once and the tests run in parallel. Each package keeps its own
+  `zig build test`; the root `zig build test` no longer nests the ui tests. `zig build cross` in `suite/` does the same for the
+  cross builds, which are now Debug compile checks (no consumer installs their output any more; `-Dcross-optimize=safe` builds
+  libraries to ship). The suite builds the bakers' own Zig code in Debug (`tool_optimize`); a game's bake keeps ReleaseSafe. `zig build test-package` no longer builds an APK
+  (the template's tarball APK check is dropped; `test-android-gradle` covers the host APK from a path checkout) and the
+  `-Dpackage-android` option is gone. It stays in stage 3 until CI runs it on tags (GKIT-98).
 
 ## 0.1.1 (2026-12-03)
 

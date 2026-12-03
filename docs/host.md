@@ -3916,8 +3916,9 @@ sources with the NDK sysroot. Set `ANDROID_NDK_HOME` to override the checkout at
 includes Android video, events, touch and IME, Vulkan GPU, AAudio and OpenSL ES, and the core filesystem,
 JNI, threading and timing support. SDL_Renderer backends, GL/GLES, sensors, camera, joystick, haptics
 and HIDAPI are disabled. SDL's no-op HID JNI registrations keep the Java glue compatible. Android
-outputs are linked with 16 KiB ELF load alignment. The cross build defaults to ReleaseSafe and strips the
-libraries. Root `-Dcross-optimize` and `-Dcross-strip` also configure the host cross build.
+outputs are linked with 16 KiB ELF load alignment. The cross build defaults to Debug (a compile check: nothing consumes
+its output) and strips the libraries; pass `-Dcross-optimize=safe` for libraries to ship. Root `-Dcross-optimize` and
+`-Dcross-strip` also configure the host cross build. `cd suite && zig build cross` runs the core, ui and host cross builds in one graph.
 
 A consumer declares a path or package dependency on `gabkit_host`, passes its own `target` and
 `optimize` to `b.dependency`, and uses the resulting `gk_host` module. The target-configured shaped

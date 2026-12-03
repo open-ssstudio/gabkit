@@ -10,14 +10,9 @@ Toolchain: **Zig 0.17.1** (installed at `~/.local/bin/zig`). Every std API named
 
 ## 1. Two rules
 
-1. **Game logic runs in one of two host modes.** GabKit replaces GabCore in both.
-   - **Zig logic** (the default; resss02 and new games): the sim, meta progression, content behaviours (perks,
-     skills, enemies, rules), config tables, saves and RNG live in GabKit or in the game's own Zig code built on
-     it. No game rule stays in the host language.
-   - **C# logic on a Zig core** (existing C# games; snkrx): the game's rules stay in C#. Coarse-grained services
-     run in Zig behind the C ABI: config baking, saves, the Gum UI runtime, hashing and I/O. What C# logic calls
-     many times per frame lives in **GabKit.Mono** (§3), a C# module in this repo: RNG draws, keys, behaviour
-     dispatch, columnar stores. No GabCore code remains in such a game.
+1. **Game logic runs in Zig.** GabKit replaces GabCore: the sim, meta progression, content behaviours (perks,
+   skills, enemies, rules), config tables, saves and RNG live in GabKit or in the game's own Zig code built on
+   it (resss02 and new games). No game rule stays in the host language.
 2. **Async is for I/O only.** Zig's `std.Io` (`io.async`, `io.concurrent`, `Future.await`/`cancel`, `Io.Group`)
    is used for loading resources, reading and writing saves, and network calls. State machines, battle flow,
    timelines and stage flow are synchronous and driven by ticks. Nothing is ported from C#'s
@@ -32,7 +27,7 @@ Toolchain: **Zig 0.17.1** (installed at `~/.local/bin/zig`). Every std API named
    │                  flow, ui-policy, sprite presentation, boundary helpers
    │  C ABI (generated header + bindings)
    ▼
- Host                 rendering, audio playback, input sampling,        ← SDL3/Zig (new games), MonoGame/C# (snkrx)
+ Host                 rendering, audio playback, input sampling,        ← SDL3/Zig
                       platform SDKs (IAP, ads, sign-in UI), packaged asset bytes
 ```
 
@@ -42,7 +37,7 @@ Toolchain: **Zig 0.17.1** (installed at `~/.local/bin/zig`). Every std API named
   phone soft keyboard and IME, audio, and platform glue (JNI through SDL's Android activity, Objective-C on iOS).
   It draws GabKit's draw list with SDL's GPU API only (Vulkan on Android, Metal on iOS, Vulkan/D3D12 on desktop;
   no GLES), so Android needs Vulkan 1.1 (Android 10+); shaders are compiled offline per backend. raylib stays for
-  GabKit's desktop tools and test screenshots. MonoGame is only for existing C# games.
+  GabKit's desktop tools and test screenshots.
   The shared SDL package is documented in [host.md](host.md).
 - **A Zig host calls GabKit directly** as a Zig package, with no C ABI in between. The C ABI exists for hosts in
   other languages.
@@ -88,43 +83,11 @@ Rules for every exported function:
 A build step (`zig build bindings`) runs a small Zig program that `@import`s the ABI module, walks
 `@typeInfo` of every exported declaration, and writes:
 
-- `gabkit.h` for C hosts and as documentation;
-- `GabKit.g.cs` for C# hosts: `[LibraryImport("gabkit")]` declarations, `[StructLayout(LayoutKind.Sequential)]`
-  mirrors of every `extern struct`, enums with explicit values, and `delegate* unmanaged` callback types.
+- `gabkit.h` for C hosts and as documentation.
+
+The C ABI is a generic C boundary for hosts in other languages; GabKit ships no bindings for a specific one.
 
 Zig's own C-header emission is not used; it is unreliable in current releases.
-
-### MonoGame host (C#)
-
-- **Loading the library:**
-  - Desktop: native assets under `runtimes/<rid>/native/`.
-  - Android: one `.so` per ABI (`arm64-v8a` required; `armeabi-v7a` and `x86_64` for older devices and
-    emulators) packed through `AndroidNativeLibrary` items.
-  - iOS: static link, so imports resolve against `__Internal`.
-- **Calling:** `[LibraryImport]` is source-generated and works under NativeAOT/trimming. Never use `[DllImport]`
-  with marshalling, because hidden marshalling allocates.
-- **Reading events and views:** read GabKit-owned buffers through `unsafe` pointers or `ReadOnlySpan<T>` over
-  them. No copying is needed until the C# side keeps data past the next step.
-- **What C# still does:** rendering (including the Gum draw list), animation playback (driven by events), audio,
-  input sampling, platform SDK bindings. In the Zig-logic mode it never computes a game number; in the C#-logic
-  mode it also runs the game's rules (§1).
-
-### GabKit.Mono (C#)
-
-`mono/GabKit.Mono/` holds the C# a MonoGame host needs that cannot live behind the boundary. It ships the
-generated bindings with it, so a host references one project.
-
-| Part | What | When |
-|---|---|---|
-| Bindings | `GabKit.g.cs` from `zig build bindings`, compiled in | always |
-| Gum | Tree handle wrapper, and an executor that draws the cached draw list with `SpriteBatch` (quads, nine-slices, scissor) | Gum stage |
-| C#-logic support | RNG with GabKit's `gk_rng` draw contract (shared golden test with Zig); read-only config accessors over GabKit blobs, generated by bindgen; behaviour dispatch; columnar stores | as a C#-logic game migrates each one |
-
-- **Contents:** only code that a host calls per draw or per rule evaluation, or generated code. Everything else
-  goes behind the C ABI.
-- **Framework:** targets the lowest consumer's framework (net10.0, snkrx). Compiles against
-  `MonoGame.Framework.DesktopGL` 3.8.6 with `PrivateAssets="all"`, so each head brings its own MonoGame
-  platform package. No other NuGet dependencies.
 
 ## 4. Determinism
 
@@ -148,7 +111,7 @@ recomputing it. GabKit guarantees:
 
 ## 5. I/O and async
 
-- **One `std.Io` per runtime.** A library loaded by MonoGame has no Zig `main`, so `gk_runtime_create` builds its
+- **One `std.Io` per runtime.** A library loaded by a host has no Zig `main`, so `gk_runtime_create` builds its
   own `std.Io.Threaded`. A Zig host passes its `Io` in instead.
 - **The sim never receives an `Io`.** Only the loader, the save store and the network client do. That keeps
   determinism and headless tests trivial.
@@ -179,9 +142,6 @@ most generators become plain comptime functions:
 | Runestone generator | Comptime field collection over save structs; the lock-file check runs as a build step |
 | UiContract | Not portable (it pattern-matches C# method bodies); replaced by declarative screen and event tables if needed |
 
-In the Zig-logic mode the only generated C# is the boundary binding (§3); C# never gets generated rule or config
-accessors, because C# never runs rules. A C#-logic game additionally gets read-only config accessors over GabKit
-blobs, generated by bindgen into GabKit.Mono.
 
 ## 7. Compatibility with GabCore data
 
@@ -207,8 +167,8 @@ carry over. The catalog lists the cost of that option for each module.
 - **Zero allocation per tick and per frame** once warm is proved with a counting allocator, not assumed. The listed
   exceptions (the engine saves, regrowth after a `low_memory` trim, the profiler's accounting of event allocations) are in
   [engine.md](engine.md), "Saves" and "Zero allocation, with exceptions".
-- **Boundary tests** call the built library through the generated C# bindings from a small .NET test project, so
-  layout drift between `extern struct` and C# struct is caught.
+- **Boundary tests:** `gabkit.h` carries `GK_STATIC_ASSERT`s of Zig's layout for every portable `extern struct`, so a C
+  compiler catches layout drift; `zig build test-bindgen` tests the generator.
 
 ## 9. Repository layout
 
@@ -242,10 +202,7 @@ src/
 tools/
   bake/                 config baker CLI (JSON/CSV → blob, constants)
   sprite-bake/          sprite set baker (PNG frames or JSON-hash sheets → GKSS, atlases, Zig IDs)
-  bindgen/              gabkit.h + GabKit.g.cs generator
-mono/GabKit.Mono/       C# module for MonoGame hosts: bindings, Gum draw-list executor, C#-logic support (§3)
-tests/csharp/           C# smoke test against the real library (scripts/csharp-smoke.sh)
-gum/                    Gum runtime, a separate package (gum-runtime.md)
+  bindgen/              gabkit.h generator
 docs/                   design docs; docs/formats/ holds the on-disk formats
 ```
 

@@ -2,7 +2,7 @@
 """Pack GabKit as one fetchable package and prove a game can build against it.
 
     python3 -I scripts/package.py pack <outdir> --zig <zig> [--allow-dirty]
-    python3 -I scripts/package.py test <workdir> --zig <zig> [--android auto|yes|no]
+    python3 -I scripts/package.py test <workdir> --zig <zig>
 
 A fetched package may not reach outside its own root with `..`, and the consumer imports the host's build.zig as
 `gabkit_host`. So the release tarball is rooted at host/, with the core nested in `gabkit/` and the UI package in `ui/`;
@@ -117,18 +117,13 @@ def pack(out: Path, zig: str, allow_dirty: bool = False) -> tuple[Path, str]:
     return tarball, hash_
 
 
-def android_available() -> bool:
-    sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or str(Path.home() / "Android" / "Sdk")
-    return (Path(sdk) / "build-tools").is_dir()
-
-
 def run(zig: str, cwd: Path, cache: Path, glob: Path, step: str) -> None:
     cmd = [zig, "build", step, "--cache-dir", str(cache), "--summary", "all"]
     print("+", " ".join(cmd), f"(in {cwd}, ZIG_GLOBAL_CACHE_DIR={glob})", flush=True)
     subprocess.run(cmd, cwd=cwd, check=True, env={**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(glob)})
 
 
-def test(work: Path, zig: str, android: str) -> None:
+def test(work: Path, zig: str) -> None:
     work.mkdir(parents=True, exist_ok=True)
     tarball, hash_ = pack(work, zig, allow_dirty=True)
     print(f"packed {tarball} ({tarball.stat().st_size / 1e6:.1f} MB), hash {hash_}", flush=True)
@@ -161,12 +156,6 @@ def test(work: Path, zig: str, android: str) -> None:
         raise SystemExit("the template's dev-build installed no dev binary or no main.gkpack under zig-out/dev/assets")
     if not (game / "zig-out" / "assets" / "main.gkpack").exists():
         raise SystemExit("the template's install put no main.gkpack under zig-out/assets")
-    if android == "yes" or (android == "auto" and android_available()):
-        run(zig, game, cache, glob, "apk")
-        if not (game / "zig-out" / "minimal.apk").exists():
-            raise SystemExit("the template built no APK")
-    else:
-        print("skipping the APK: no Android SDK", flush=True)
     for leftover in ("cache", "global-cache", "stage"):  # ~1.3 GB; the log and the tarball stay
         shutil.rmtree(work / leftover, ignore_errors=True)
     print("test-package: ok", flush=True)
@@ -178,14 +167,13 @@ def main() -> None:
     parser.add_argument("dir", type=Path)
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--allow-dirty", action="store_true", help="pack: pack a tree with uncommitted changes (test builds only, never a release)")
-    parser.add_argument("--android", choices=["auto", "yes", "no"], default="auto")
     args = parser.parse_args()
     if args.command == "pack":
         tarball, hash_ = pack(args.dir, args.zig, args.allow_dirty)
         print(tarball)
         print(hash_)
     else:
-        test(args.dir, args.zig, args.android)
+        test(args.dir, args.zig)
 
 
 if __name__ == "__main__":

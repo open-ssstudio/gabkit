@@ -1,4 +1,4 @@
-//! gk-bindgen: walks gk_abi and writes gabkit.h and GabKit.g.cs into the directory given as argv[1].
+//! gk-bindgen: walks gk_abi and writes gabkit.h into the directory given as argv[1].
 //!
 //! Input: every `pub` declaration of the ABI namespace whose value is a function with the C calling convention.
 //! The namespace is the ABI root plus every type listed in its optional `pub const namespaces = .{ ... }` tuple,
@@ -26,8 +26,6 @@ pub fn main(init: std.process.Init) !void {
 
     var header: Writer.Allocating = .init(arena);
     try writeHeader(abi, &header.writer);
-    var cs: Writer.Allocating = .init(arena);
-    try writeCSharp(abi, &cs.writer);
 
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
@@ -35,7 +33,6 @@ pub fn main(init: std.process.Init) !void {
     var out = try cwd.openDir(io, args[1], .{});
     defer out.close(io);
     try out.writeFile(io, .{ .sub_path = "gabkit.h", .data = header.written() });
-    try out.writeFile(io, .{ .sub_path = "GabKit.g.cs", .data = cs.written() });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -174,7 +171,7 @@ fn surfaceTypes(comptime Abi: type) []const type {
     }
 }
 
-/// The C/C# name of a type: the ABI declaration that aliases it, else the last segment of its Zig name.
+/// The C name of a type: the ABI declaration that aliases it, else the last segment of its Zig name.
 fn nameOf(comptime Abi: type, comptime T: type) []const u8 {
     comptime {
         @setEvalBranchQuota(1_000_000);
@@ -247,12 +244,10 @@ fn isPortable(comptime T: type) bool {
 // ---------------------------------------------------------------------------------------------------------------
 // Type mapping
 
-const Lang = enum { c, cs };
-
-fn primName(comptime T: type, comptime lang: Lang, comptime ctx: []const u8) []const u8 {
+fn primName(comptime T: type, comptime ctx: []const u8) []const u8 {
     comptime {
-        if (T == usize) return if (lang == .c) "size_t" else "nuint";
-        if (T == isize) return if (lang == .c) "ptrdiff_t" else "nint";
+        if (T == usize) return "size_t";
+        if (T == isize) return "ptrdiff_t";
         switch (@typeInfo(T)) {
             .void => return "void",
             .float => |f| switch (f.bits) {
@@ -263,10 +258,10 @@ fn primName(comptime T: type, comptime lang: Lang, comptime ctx: []const u8) []c
             .int => |i| {
                 const s = i.signedness == .signed;
                 switch (i.bits) {
-                    8 => return if (lang == .c) (if (s) "int8_t" else "uint8_t") else (if (s) "sbyte" else "byte"),
-                    16 => return if (lang == .c) (if (s) "int16_t" else "uint16_t") else (if (s) "short" else "ushort"),
-                    32 => return if (lang == .c) (if (s) "int32_t" else "uint32_t") else (if (s) "int" else "uint"),
-                    64 => return if (lang == .c) (if (s) "int64_t" else "uint64_t") else (if (s) "long" else "ulong"),
+                    8 => return if (s) "int8_t" else "uint8_t",
+                    16 => return if (s) "int16_t" else "uint16_t",
+                    32 => return if (s) "int32_t" else "uint32_t",
+                    64 => return if (s) "int64_t" else "uint64_t",
                     else => {},
                 }
             },
@@ -289,7 +284,7 @@ fn writeCType(comptime Abi: type, w: *Writer, comptime T: type, comptime ctx: []
     if (comptime fnPtrInfo(T) != null)
         @compileError("bindgen: " ++ ctx ++ ": function pointers are only supported as parameters and struct fields");
     switch (comptime @typeInfo(T)) {
-        .void, .int, .float => try w.writeAll(comptime primName(T, .c, ctx)),
+        .void, .int, .float => try w.writeAll(comptime primName(T, ctx)),
         .pointer => |p| {
             if (p.attrs.@"const") {
                 if (comptime isPointerLike(p.child)) {
@@ -342,67 +337,8 @@ fn writeCDecl(comptime Abi: type, w: *Writer, comptime T: type, name: []const u8
     }
 }
 
-fn csKeyword(name: []const u8) bool {
-    const words = [_][]const u8{
-        "abstract", "as",      "base",    "bool",       "break",    "byte",     "case",      "catch",     "char",
-        "checked",  "class",   "const",   "continue",   "decimal",  "default",  "delegate",  "do",        "double",
-        "else",     "enum",    "event",   "explicit",   "extern",   "false",    "finally",   "fixed",     "float",
-        "for",      "foreach", "goto",    "if",         "implicit", "in",       "int",       "interface", "internal",
-        "is",       "lock",    "long",    "namespace",  "new",      "null",     "object",    "operator",  "out",
-        "override", "params",  "private", "protected",  "public",   "readonly", "ref",       "return",    "sbyte",
-        "sealed",   "short",   "sizeof",  "stackalloc", "static",   "string",   "struct",    "switch",    "this",
-        "throw",    "true",    "try",     "typeof",     "uint",     "ulong",    "unchecked", "unsafe",    "ushort",
-        "using",    "virtual", "void",    "volatile",   "while",
-    };
-    for (words) |k| if (std.mem.eql(u8, k, name)) return true;
-    return false;
-}
-
-fn writeCsIdent(w: *Writer, name: []const u8) Writer.Error!void {
-    if (csKeyword(name)) try w.writeByte('@');
-    try w.writeAll(name);
-}
-
-fn writeCsType(comptime Abi: type, w: *Writer, comptime T: type, comptime ctx: []const u8) Writer.Error!void {
-    if (T == anyopaque) return w.writeAll("void");
-    if (comptime fnPtrInfo(T)) |f| {
-        try w.writeAll("delegate* unmanaged[Cdecl]<");
-        inline for (f.param_types) |p| {
-            try writeCsType(Abi, w, p.?, ctx);
-            try w.writeAll(", ");
-        }
-        try writeCsType(Abi, w, f.return_type.?, ctx);
-        try w.writeByte('>');
-        return;
-    }
-    switch (comptime @typeInfo(T)) {
-        .void, .int, .float => try w.writeAll(comptime primName(T, .cs, ctx)),
-        .pointer => |p| {
-            try writeCsType(Abi, w, p.child, ctx);
-            try w.writeByte('*');
-        },
-        .optional => |o| {
-            if (@typeInfo(o.child) != .pointer) @compileError("bindgen: " ++ ctx ++ ": only optional pointers cross the ABI");
-            try writeCsType(Abi, w, o.child, ctx);
-        },
-        .@"enum", .@"struct", .@"opaque" => try w.writeAll(comptime nameOf(Abi, T)),
-        .array => @compileError("bindgen: " ++ ctx ++ ": arrays are only supported as struct fields (pass a pointer)"),
-        .bool => @compileError("bindgen: " ++ ctx ++ ": bool does not cross the ABI; use u8"),
-        else => @compileError("bindgen: " ++ ctx ++ ": unsupported type " ++ @typeName(T)),
-    }
-}
-
 fn writeUpper(w: *Writer, s: []const u8) Writer.Error!void {
     for (s) |c| try w.writeByte(std.ascii.toUpper(c));
-}
-
-fn writeXmlEscaped(w: *Writer, s: []const u8) Writer.Error!void {
-    for (s) |c| switch (c) {
-        '<' => try w.writeAll("&lt;"),
-        '>' => try w.writeAll("&gt;"),
-        '&' => try w.writeAll("&amp;"),
-        else => try w.writeByte(c),
-    };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -438,7 +374,7 @@ pub fn writeHeader(comptime Abi: type, w: *Writer) Writer.Error!void {
     inline for (types) |T| {
         const name = comptime nameOf(Abi, T);
         switch (@typeInfo(T)) {
-            .@"enum" => |e| try w.print("typedef {s} {s};\n", .{ comptime primName(e.tag_type, .c, name), name }),
+            .@"enum" => |e| try w.print("typedef {s} {s};\n", .{ comptime primName(e.tag_type, name), name }),
             else => try w.print("typedef struct {0s} {0s};\n", .{name}),
         }
     }
@@ -515,104 +451,6 @@ pub fn writeHeader(comptime Abi: type, w: *Writer) Writer.Error!void {
         \\#endif /* GABKIT_H */
         \\
     );
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// GabKit.g.cs
-
-pub fn writeCSharp(comptime Abi: type, w: *Writer) Writer.Error!void {
-    const types = comptime surfaceTypes(Abi);
-    try w.writeAll(
-        \\// <auto-generated>
-        \\// C# bindings of the GabKit C ABI. Generated by gk-bindgen from src/abi; do not edit.
-        \\// </auto-generated>
-        \\#nullable enable
-        \\#pragma warning disable
-        \\using System;
-        \\using System.Runtime.CompilerServices;
-        \\using System.Runtime.InteropServices;
-        \\
-        \\namespace GabKit;
-        \\
-        \\
-    );
-
-    inline for (types) |T| {
-        const name = comptime nameOf(Abi, T);
-        switch (@typeInfo(T)) {
-            .@"enum" => |e| {
-                if (e.mode == .nonexhaustive) try w.writeAll("// open enum: hosts must tolerate unknown values\n");
-                try w.print("public enum {s} : {s}\n{{\n", .{ name, comptime primName(e.tag_type, .cs, name) });
-                inline for (e.field_names, e.field_values) |fname, value| {
-                    try w.writeAll("    ");
-                    try writeCsIdent(w, fname);
-                    try w.print(" = {d},\n", .{value});
-                }
-                try w.writeAll("}\n\n");
-            },
-            .@"opaque" => try w.print("/// <summary>Opaque; only ever used through a pointer.</summary>\npublic struct {s} {{ }}\n\n", .{name}),
-            .@"struct" => |s| {
-                if (s.field_names.len == 0) @compileError("bindgen: struct " ++ name ++ " has no fields; empty structs are not valid C");
-                try w.print("[StructLayout(LayoutKind.Sequential)]\npublic unsafe struct {s}\n{{\n", .{name});
-                inline for (s.field_names, s.field_types) |fname, FT| {
-                    try w.writeAll("    public ");
-                    switch (@typeInfo(FT)) {
-                        .array => |a| {
-                            const fixed_ok = comptime (a.child != usize and a.child != isize and (@typeInfo(a.child) == .int or @typeInfo(a.child) == .float));
-                            if (!fixed_ok) @compileError("bindgen: " ++ name ++ "." ++ fname ++ ": C# fixed buffers need a fixed-size integer or float element type");
-                            try w.print("fixed {s} ", .{comptime primName(a.child, .cs, name)});
-                            try writeCsIdent(w, fname);
-                            try w.print("[{d}];\n", .{a.len});
-                        },
-                        else => {
-                            try writeCsType(Abi, w, FT, name ++ "." ++ fname);
-                            try w.writeByte(' ');
-                            try writeCsIdent(w, fname);
-                            try w.writeAll(";\n");
-                        },
-                    }
-                }
-                if (comptime isPortable(T)) {
-                    try w.print("\n    /// <summary>Layout as computed by Zig, for tests.</summary>\n    public const int ZigSize = {d};\n    public const int ZigAlign = {d};\n", .{ @sizeOf(T), @alignOf(T) });
-                    inline for (s.field_names) |fname| try w.print("    public const int ZigOffset_{s} = {d};\n", .{ fname, @offsetOf(T, fname) });
-                }
-                try w.writeAll("}\n\n");
-            },
-            else => unreachable,
-        }
-    }
-
-    try w.writeAll(
-        \\public static unsafe partial class GabKitNative
-        \\{
-        \\#if GABKIT_STATIC
-        \\    public const string Lib = "__Internal";
-        \\#else
-        \\    public const string Lib = "gabkit";
-        \\#endif
-        \\
-    );
-    inline for (comptime functions(Abi)) |ref| {
-        const fname = ref.name;
-        const f = comptime fnInfo(ref);
-        try w.writeByte('\n');
-        if (comptime fullDoc(ref, f)) |doc| {
-            try w.writeAll("    /// <summary>");
-            try writeXmlEscaped(w, doc);
-            try w.writeAll("</summary>\n");
-        }
-        try w.writeAll("    [LibraryImport(Lib)]\n    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]\n    public static partial ");
-        try writeCsType(Abi, w, f.return_type.?, fname);
-        try w.print(" {s}(", .{fname});
-        inline for (f.param_types, 0..) |p, i| {
-            if (i != 0) try w.writeAll(", ");
-            try writeCsType(Abi, w, p.?, fname);
-            try w.writeByte(' ');
-            try writeCsIdent(w, comptime paramName(ref.ns, fname, i, f.param_types.len));
-        }
-        try w.writeAll(");\n");
-    }
-    try w.writeAll("}\n");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -725,11 +563,6 @@ test "functions and types from listed namespaces" {
     try expectContains(h, "/* Fills out. Must be non-null: `out`. */\nGK_API gk_extra_mode gk_extra_get(gk_extra_info* out);\n");
     try expectContains(h, "GK_API uint32_t gk_root_fn(void);\n");
     try std.testing.expect(std.mem.find(u8, h, "not_exported") == null);
-
-    var c: Writer.Allocating = .init(std.testing.allocator);
-    defer c.deinit();
-    try writeCSharp(SplitNs, &c.writer);
-    try expectContains(c.written(), "public static partial gk_extra_mode gk_extra_get(gk_extra_info* @out);");
 }
 
 test "C header" {
@@ -764,30 +597,6 @@ test "C header" {
     try std.testing.expect(std.mem.find(u8, h, "skipped_zig_cc") == null);
 }
 
-test "C# bindings" {
-    var a: Writer.Allocating = .init(std.testing.allocator);
-    defer a.deinit();
-    try writeCSharp(Fixture, &a.writer);
-    const s = a.written();
-    try expectContains(s, "// open enum: hosts must tolerate unknown values\npublic enum gk_color : byte\n{\n    red = 1,\n    green = 2,\n}\n");
-    try expectContains(s, "public struct gk_ctx { }");
-    try expectContains(s, "[StructLayout(LayoutKind.Sequential)]\npublic unsafe struct gk_vec\n{\n    public float x;\n    public float y;\n");
-    try expectContains(s, "    public const int ZigSize = 8;\n");
-    try expectContains(s, "    public const int ZigOffset_counts = 20;\n");
-    try expectContains(s, "    public gk_color tint;\n    public gk_vec vec;\n    public fixed uint counts[3];\n");
-    try expectContains(s, "    public delegate* unmanaged[Cdecl]<uint, byte*, nuint, void*, void> log;\n");
-    try expectContains(s, "    public gk_ctx* ctx;\n");
-    try expectContains(s, "    public fixed ushort words[4];\n");
-    try expectOrder(s, "struct gk_vec", "struct gk_blob");
-    try expectContains(s, "/// <summary>Makes a &lt;blob&gt; &amp; more. Must be non-null: `out`.</summary>\n");
-    // `out` and `in` are C# keywords and get escaped.
-    try expectContains(s, "[LibraryImport(Lib)]\n    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]\n    public static partial gk_color gk_make(ulong seed, gk_blob* @out);\n");
-    try expectContains(s, "public static partial nuint gk_count(gk_ctx* ctx, int* @in);\n");
-    try expectContains(s, "public static partial void gk_poll(delegate* unmanaged[Cdecl]<uint, long> arg0);\n");
-    try expectContains(s, "public static partial double gk_noargs();\n");
-    try std.testing.expect(std.mem.find(u8, s, "skipped_zig_cc") == null);
-}
-
 test "real ABI emits" {
     const abi = @import("gk_abi");
     var h: Writer.Allocating = .init(std.testing.allocator);
@@ -796,8 +605,4 @@ test "real ABI emits" {
     try expectContains(h.written(), "GK_API uint64_t gk_fnv64(const uint8_t* ptr, size_t len);");
     try expectContains(h.written(), "#define GK_STATUS_INVALID_ARGUMENT ((gk_status)1)");
     try expectContains(h.written(), "Must be non-null: `r`. */\nGK_API uint64_t gk_rng_next(");
-    var c: Writer.Allocating = .init(std.testing.allocator);
-    defer c.deinit();
-    try writeCSharp(abi, &c.writer);
-    try expectContains(c.written(), "public fixed ulong s[4];");
 }

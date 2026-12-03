@@ -17,6 +17,10 @@ pub fn build(b: *std.Build) void {
     const check_revision = b.option(bool, "check-revision", "Make the drawer verify that a UI or sprite layer's revision advanced whenever its contents changed (fingerprints every layer each frame); default on for debug builds only, off for safe, fast and small. The combat bench's check enables it");
     const asset_hot_reload = b.option(bool, "asset-hot-reload", "Compile host.asset_reload, the asset watcher and live `push` (docs/assets.md \"Hot reload (A3)\"); default on for debug builds only");
     const ui_hot_reload = b.option(bool, "ui-hot-reload", "Compile host.ui_reload, the .ui.zon hot reload helper; default on for debug builds only (see docs/host.md)");
+    // `suite/build.zig` passes `.suite = true` so the root-only steps (tests, tools, demos) exist although this package is a
+    // dependency there: the whole suite then runs as one build graph with one cache.
+    const suite = b.option(bool, "suite", "Define this package's root-only steps when it is a dependency (set by suite/build.zig)") orelse false;
+    const as_root = b.isRoot() or suite;
     const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
     const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
     const cross = b.step("cross", "Build Android libraries and compile-check the iOS host, plus the Android and iOS Debug host with agent control (compile only)");
@@ -57,10 +61,10 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
         .imports = &.{.{ .name = "profile_capture", .module = profileCapture(b, b.graph.host, .safe) }},
     }) });
-    if (!b.isRoot()) b.installArtifact(gk_prof_native);
+    if (!as_root) b.installArtifact(gk_prof_native);
     // The gate's image tool is part of the package so a consumer's `addShotGate` finds it as `dep.artifact("shot-diff")`.
     const shot_diff = addShotDiff(b, b.lazyDependency("stb", .{}) orelse return, test_step);
-    if (!b.isRoot()) return;
+    if (!as_root) return;
 
     const gk_prof_tests = b.addTest(.{ .root_module = profileCapture(b, b.graph.host, .debug) });
     const run_gk_prof_tests = b.addRunArtifact(gk_prof_tests);
@@ -83,7 +87,10 @@ pub fn build(b: *std.Build) void {
 
     const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    const run_tests = b.addRunArtifact(tests);
+    // Tests open fixtures by path relative to the package, also when `suite/` builds this package as a dependency.
+    run_tests.setCwd(b.path("."));
+    test_step.dependOn(&run_tests.step);
     // The capture-off side: the same host with `capture` off runs only the tests that name that case (the others check the on side).
     const capture_off = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false, false) orelse return;
     const capture_off_tests = b.addTest(.{ .name = "capture-off-tests", .root_module = capture_off.host, .filters = &.{"capture is not compiled"} });
@@ -1420,7 +1427,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&anim_edit_check.step);
     edit_test.dependOn(&anim_edit_check.step);
 
-    const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
+    const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization (default Debug: `cross` is a compile check)") orelse .debug;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
     const consumer = b.step("consumer", "Build the host consumer natively and for both Android ABIs");
     const desktop_consumer = consumerBuild(b, &.{ "install", "apk-modules" });
