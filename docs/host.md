@@ -1343,33 +1343,42 @@ SDL 3.4.20's Vulkan backend creates every graphics and compute pipeline with `VK
 has no property or API to supply one, so a driver recompiles all of them on every launch (resss04 measured about a minute
 of CPU in the Mali-G57 `mali-compiler` thread). The [SDL Vulkan patch](#sdl-vulkan-patch) gives the renderer one
 `VkPipelineCache`, created right after the logical device, used for every `vkCreateGraphicsPipelines` and
-`vkCreateComputePipelines`, destroyed with the device. Three exports reach it: `GK_SetVulkanPipelineCacheSeed(data, size)`
-(the previous run's blob, set before `SDL_CreateGPUDevice`), `GK_GetVulkanPipelineCacheLoadedBytes(device)` (the seed size
-the cache was created with, 0 when none or rejected) and `GK_GetVulkanPipelineCacheData(device, out, size)`
+`vkCreateComputePipelines`, destroyed with the device. Three exports reach it: `GK_SetVulkanPipelineCacheSeed(data, size, driver_version)`
+(the previous run's driver bytes, set before `SDL_CreateGPUDevice`), `GK_GetVulkanPipelineCacheLoadedBytes(device)` (the seed size
+the cache was created with, 0 when none or rejected) and `GK_GetVulkanPipelineCacheData(device, out, size, driver_version)`
 (`vkGetPipelineCacheData`). The patch checks the blob's header (`VkPipelineCacheHeaderVersionOne`: length, version 1, vendor
-id, device id, `pipelineCacheUUID`) against the physical device and drops a mismatch, so a blob from another GPU or driver
+id, device id, `pipelineCacheUUID`, and the seed's `driverVersion`) against the physical device and drops a mismatch, so a blob from another GPU or driver
 is never handed to Vulkan; if `vkCreatePipelineCache` fails the renderer runs uncached as before. File handling stays in
 the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
 
-- **Where.** `pipeline-cache.bin` in the app's writable directory, `SDL_GetPrefPath(config.org, app name)`: the platform
-  data directory on desktop and the app's internal files directory on Android, next to the crash reports and saves. The host
-  app passes it as `Device.Options.pipeline_cache_dir`; `Device.init()` (tools, tests) has no cache.
-- **Load.** Before the device exists the file is read (cap 32 MB) and checked structurally (at least 32 bytes, header length
-  and version 1). A missing, oversized, truncated or foreign file is ignored with one log line and never fails startup.
-- **Save.** `Device.savePipelineCache()` on background (`DID_ENTER_BACKGROUND`, the last chance on Android) and at quit,
-  on the main thread under a 5 s watchdog grace. It reads the cache data, skips the write when the size equals the last load
-  or save (no new pipeline), and otherwise writes `pipeline-cache.bin.tmp` and renames it, so a reader or a crash sees the
-  old blob or the whole new one. A failure is logged and ignored. There is no per-frame work and no allocation after
-  startup beyond the blob buffer of a save. No save after warm-up: a game that is killed before it ever backgrounds loses
+- **Where.** `pipeline-cache.bin` in the app's cache directory. Desktop: `SDL_GetPrefPath(config.org, app name)`, the platform
+  data directory next to crash reports and saves. Android: `Context.getCodeCacheDir()` (`src/code_cache_android.zig`, raw JNI
+  like `power_android.zig`), which Android neither backs up nor keeps across an app update. The host app passes it as
+  `Device.Options.pipeline_cache_dir` with the app version as `pipeline_cache_build`; `Device.init()` (tools, tests) has no cache.
+- **File.** The driver's bytes sit in a GabKit envelope (magic, version, payload length, FNV digest, `driverVersion`, build
+  identity), [formats/pipeline-cache.md](formats/pipeline-cache.md). It is verified before the driver sees a byte, because
+  Vulkan requires `initialDataSize` to equal what the driver returned: a truncated, padded, torn or foreign file is ignored
+  (the driver's own 32-byte header says nothing about the rest). A file from another app version is deleted, so the cache is
+  rebuilt after each update and never grows across updates; set `Config.app_version` for that to work.
+- **Load.** Before the device exists the file is read (payload cap 32 MB, inclusive on load and save) and the envelope
+  verified; the patch then also checks vendor id, device id, `pipelineCacheUUID` and `driverVersion` against the GPU. Any
+  mismatch is ignored with one log line and never fails startup.
+- **Save.** `Device.savePipelineCache()` on background (`DID_ENTER_BACKGROUND`, the last chance on Android), after the game's
+  own `.background` handler, and at quit under a 5 s watchdog grace (the watchdog is already suspended in the background).
+  Main thread. It skips the write when the size equals the last load or save: change detection is by size only. Otherwise
+  it writes through `gk_io.files.writeAtomic` (temporary file, fsync, rename). A failure, or `VK_INCOMPLETE` because the driver
+  grew the cache between the size query and the read, is logged and ignored. There is no per-frame work and no allocation
+  after startup beyond the buffer of a save. No save after warm-up: a game that is killed before it ever backgrounds loses
   that run's pipelines.
-- **Off.** Metal, a headless video driver (`offscreen`, `dummy`: tests, tools, scripted runs, so a run never depends on an
-  earlier one) and `Device.init()`.
+- **Off.** Metal (no patch exports are linked there), a headless video driver (`offscreen`, `dummy`: tests, tools, scripted
+  runs, so a run never depends on an earlier one) and `Device.init()`.
 - **Evidence.** One log line each, `loaded N bytes` or `ignored ...` at startup and `saved N bytes`, as `gk pipeline cache: ...`; `gk-ctl get gpu` answers `{"pipeline_cache":{"enabled","loaded_bytes","saved_bytes","saves"}}`.
   `loaded_bytes` 0 on a run that had a file means the driver or GPU changed.
-- **Tests.** `src/gpu/pipeline_cache.zig` (header check, path, atomic write, cap, garbage) and `tests/drawer.zig` ("the
-  pipeline cache is saved, loaded by the next device, and a foreign or corrupt file is ignored") run a real Vulkan device
-  (lavapipe here): first run saves, second run loads the same byte count, a vendor-flipped blob loads 0 bytes, garbage
-  loads 0 bytes.
+- **Tests.** `src/gpu/pipeline_cache.zig` (envelope round trip; truncated, padded, torn, wrong-version and other-build files;
+  the inclusive cap; atomic replace) and `tests/drawer.zig` ("the pipeline cache is saved, loaded by the next device, and a
+  foreign, torn or stale file is ignored") on a real Vulkan device: another GPU's header, a torn file, another driver version
+  and garbage load 0 bytes; a first run saves and the second loads the same byte count (skipped on a driver such as lavapipe
+  that keeps nothing in the cache). `zig build test-pipeline-cache` runs them.
 
 ### Soft masks
 

@@ -438,12 +438,16 @@ const edits = [_]Edit{
         \\// atomic writes stay in the host. Valid only on the thread that creates the device.
         \\static const void *gkPipelineCacheSeed;
         \\static size_t gkPipelineCacheSeedSize;
+        \\static Uint32 gkPipelineCacheSeedDriverVersion;
         \\
-        \\SDL_DECLSPEC void SDLCALL GK_SetVulkanPipelineCacheSeed(const void *data, size_t size);
-        \\SDL_DECLSPEC void SDLCALL GK_SetVulkanPipelineCacheSeed(const void *data, size_t size)
+        \\// The host verifies its own file envelope first (docs/formats/pipeline-cache.md) and passes only the driver's bytes
+        \\// and the driverVersion they were saved with; Vulkan needs initialDataSize to be exactly what the driver returned.
+        \\SDL_DECLSPEC void SDLCALL GK_SetVulkanPipelineCacheSeed(const void *data, size_t size, Uint32 driverVersion);
+        \\SDL_DECLSPEC void SDLCALL GK_SetVulkanPipelineCacheSeed(const void *data, size_t size, Uint32 driverVersion)
         \\{
         \\    gkPipelineCacheSeed = data;
         \\    gkPipelineCacheSeedSize = data != NULL ? size : 0;
+        \\    gkPipelineCacheSeedDriverVersion = driverVersion;
         \\}
         \\
         \\// VkPipelineCacheHeaderVersionOne: u32 length, u32 version, u32 vendorID, u32 deviceID, u8 pipelineCacheUUID[16]. Vulkan
@@ -460,6 +464,7 @@ const edits = [_]Edit{
         \\    return header[0] >= headerBytes && header[0] <= gkPipelineCacheSeedSize &&
         \\           header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
         \\           header[2] == properties->vendorID && header[3] == properties->deviceID &&
+        \\           gkPipelineCacheSeedDriverVersion == properties->driverVersion &&
         \\           SDL_memcmp((const Uint8 *)gkPipelineCacheSeed + 16, properties->pipelineCacheUUID, VK_UUID_SIZE) == 0;
         \\}
         \\
@@ -569,14 +574,16 @@ const edits = [_]Edit{
         \\}
         \\
         \\// vkGetPipelineCacheData: with out == NULL, stores the current size in *size; otherwise copies up to *size bytes and
-        \\// stores the count. False when the device has no cache or the driver fails or truncates.
-        \\SDL_DECLSPEC bool SDLCALL GK_GetVulkanPipelineCacheData(SDL_GPUDevice *device, void *out, size_t *size);
-        \\SDL_DECLSPEC bool SDLCALL GK_GetVulkanPipelineCacheData(SDL_GPUDevice *device, void *out, size_t *size)
+        \\// stores the count. Also stores the physical device's driverVersion. False when the device has no cache or the driver
+        \\// fails or truncates (VK_INCOMPLETE).
+        \\SDL_DECLSPEC bool SDLCALL GK_GetVulkanPipelineCacheData(SDL_GPUDevice *device, void *out, size_t *size, Uint32 *driverVersion);
+        \\SDL_DECLSPEC bool SDLCALL GK_GetVulkanPipelineCacheData(SDL_GPUDevice *device, void *out, size_t *size, Uint32 *driverVersion)
         \\{
         \\    VulkanRenderer *renderer = VULKAN_INTERNAL_PipelineCacheRenderer(device);
-        \\    if (renderer == NULL || renderer->pipelineCache == VK_NULL_HANDLE || size == NULL) {
+        \\    if (renderer == NULL || renderer->pipelineCache == VK_NULL_HANDLE || size == NULL || driverVersion == NULL) {
         \\        return false;
         \\    }
+        \\    *driverVersion = renderer->physicalDeviceProperties.properties.driverVersion;
         \\    return renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, size, out) == VK_SUCCESS;
         \\}
         \\

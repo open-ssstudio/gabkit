@@ -4,9 +4,11 @@
 
 - Vulkan pipeline cache persists across launches (GKIT-85). SDL's Vulkan backend created every pipeline uncached, so a Mali driver
   recompiled all of them on each start (about a minute of `mali-compiler` CPU on a Mali-G57). A small addition to the SDL
-  Vulkan patch gives the renderer one `VkPipelineCache`; the host seeds it from `pipeline-cache.bin` in `SDL_GetPrefPath` (the
-  files dir on Android) and writes it back atomically on background and quit. A missing, foreign or corrupt file is ignored
-  with one log line; the file is capped at 32 MB. Off under a headless video driver and in `Device.init()`.
+  Vulkan patch gives the renderer one `VkPipelineCache`; the host seeds it from `pipeline-cache.bin` (`SDL_GetPrefPath` on desktop, `Context.getCodeCacheDir()` on Android, so it
+  is not backed up and not kept across an update) and writes it back atomically on background and quit. The driver's bytes sit
+  in a GabKit envelope (length, digest, driver version, build identity: `docs/formats/pipeline-cache.md`), so a truncated,
+  torn, foreign or other-build file is ignored with one log line (an other-build file is deleted); the payload is capped at 32 MB.
+  Set `Config.app_version` so an update drops the old cache. Off under a headless video driver and in `Device.init()`.
   `gk-ctl get gpu` shows the loaded and saved bytes. Nothing to change in games.
 - **Performance: an empty world pass after a `scene3d` layer is no longer recorded (GKIT-88).** Inside a `post_world` bracket the pass
   that resumed after the scene was opened and closed as LOAD/STORE even when nothing drew after the scene (no run, no clear), which

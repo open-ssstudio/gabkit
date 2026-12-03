@@ -3162,13 +3162,13 @@ test "SDL Vulkan patch: textures destroyed while pending leave the list empty an
 
 extern fn GK_GetVulkanPipelineCacheLoadedBytes(device: *sdl.SDL_GPUDevice) usize;
 
-/// A device whose Vulkan pipeline cache lives in `dir`, warmed so pipelines were compiled through it.
-fn cachedDevice(dir: []const u8) !gpu.Device {
+/// A device whose Vulkan pipeline cache lives in `dir`, bound to the app version `build`.
+fn cachedDevice(dir: []const u8, build: []const u8) !gpu.Device {
     sdl.SDL_SetMainReady();
     try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
     errdefer sdl.SDL_Quit();
-    var device = gpu.Device.initWith(.{ .pipeline_cache_dir = dir }) catch return error.SkipZigTest;
+    var device = gpu.Device.initWith(.{ .pipeline_cache_dir = dir, .pipeline_cache_build = build }) catch return error.SkipZigTest;
     if (device.metal) {
         device.deinit();
         return error.SkipZigTest;
@@ -3182,70 +3182,103 @@ fn warmPipelines(device: gpu.Device) !void {
     try drawer.warm(.{ .width = 64, .height = 64, .swapchain_format = devmod.rgba });
 }
 
-test "SDL Vulkan patch: the pipeline cache is saved, loaded by the next device, and a foreign or corrupt file is ignored" {
+/// Starts a device on `dir` and checks that the driver cache was created with `expect` seed bytes. A nonzero `expect` needs the
+/// GPU that saved the file (`saver`): an offscreen process can pick another Vulkan device (lavapipe) from one device
+/// creation to the next, and a file from another GPU is rightly refused.
+fn expectSeeded(dir: []const u8, build: []const u8, expect: usize, saver: []const u8) !void {
     const cache = devmod.pipeline_cache;
+    for (0..6) |_| {
+        var device = try cachedDevice(dir, build);
+        defer sdl.SDL_Quit();
+        defer device.deinit();
+        if (expect != 0 and !std.mem.eql(u8, std.mem.span(device.name()), saver)) continue;
+        try std.testing.expectEqual(expect, GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
+        try std.testing.expectEqual(@as(u64, expect), cache.status().loaded_bytes);
+        try warmPipelines(device);
+        return;
+    }
+    return error.SkipZigTest;
+}
+
+test "SDL Vulkan patch: the pipeline cache is saved, loaded by the next device, and a foreign, torn or stale file is ignored" {
+    const cache = devmod.pipeline_cache;
+    const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = dir_buf[0..try tmp.dir.realPathFile(io, ".", &dir_buf)];
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = cache.pathIn(&path_buf, dir).?;
+    const build = "1.0.0";
 
-    // Files that are never handed to the driver: another GPU's header (a well-formed one, vendor 0xdead) and garbage.
-    var foreign: [64]u8 = @splat(0);
-    std.mem.writeInt(u32, foreign[0..4], 32, .little);
-    std.mem.writeInt(u32, foreign[4..8], 1, .little);
-    std.mem.writeInt(u32, foreign[8..12], 0xdead, .little);
-    for ([_][]const u8{ &foreign, "garbage garbage garbage garbage garbage garbage" }) |bad| {
-        try cache.writeAtomic(path, bad);
-        var device = try cachedDevice(dir);
-        defer sdl.SDL_Quit();
-        defer device.deinit();
-        try std.testing.expectEqual(@as(usize, 0), GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
-        try std.testing.expectEqual(@as(u64, 0), cache.status().loaded_bytes);
-        try warmPipelines(device);
+    // Files that never reach the driver, or that the patch drops: a sound envelope around another GPU's driver header
+    // (vendor 0xdead), the same torn by one byte, an envelope around a blob that is no driver header, and garbage.
+    const foreign = try a.alloc(u8, cache.envelope_bytes + 64);
+    defer a.free(foreign);
+    @memset(foreign[cache.envelope_bytes..], 0);
+    std.mem.writeInt(u32, foreign[cache.envelope_bytes..][0..4], 32, .little);
+    std.mem.writeInt(u32, foreign[cache.envelope_bytes..][4..8], 1, .little);
+    std.mem.writeInt(u32, foreign[cache.envelope_bytes..][8..12], 0xdead, .little);
+    cache.writeEnvelope(foreign, 64, 1, cache.buildId(build));
+    const not_a_header = try a.dupe(u8, foreign);
+    defer a.free(not_a_header);
+    @memset(not_a_header[cache.envelope_bytes..], 0x55);
+    cache.writeEnvelope(not_a_header, 64, 1, cache.buildId(build));
+    const bad_files = [_][]const u8{ foreign, foreign[0 .. foreign.len - 1], not_a_header, "garbage garbage garbage garbage garbage garbage" };
+    for (bad_files) |bad| {
+        try cache.writeAtomic(a, dir, bad);
+        try expectSeeded(dir, build, 0, "");
     }
     try tmp.dir.deleteFile(io, cache.file_name);
 
     // First run: no file, pipelines compile through the new cache, and saving writes it.
+    var saver_name: [128]u8 = undefined;
+    var saver_len: usize = 0;
     {
-        var device = try cachedDevice(dir);
+        var device = try cachedDevice(dir, build);
         defer sdl.SDL_Quit();
         defer device.deinit();
         try std.testing.expectEqual(@as(usize, 0), GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
         try warmPipelines(device);
+        const name = std.mem.span(device.name());
+        saver_len = @min(name.len, saver_name.len);
+        @memcpy(saver_name[0..saver_len], name[0..saver_len]);
         device.savePipelineCache();
         // A driver that keeps nothing in a VkPipelineCache (lavapipe) has no data to round trip.
         if (cache.status().saves == 0) return error.SkipZigTest;
-        try std.testing.expect(cache.status().saved_bytes > cache.header_bytes);
+        try std.testing.expect(cache.status().saved_bytes > cache.driver_header_bytes);
         // Unchanged since the save: no second write.
         device.savePipelineCache();
         try std.testing.expectEqual(@as(u32, 1), cache.status().saves);
     }
-    const saved = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(cache.max_bytes));
-    defer std.testing.allocator.free(saved);
-    try std.testing.expectEqual(cache.Verdict.ok, cache.check(saved));
+    const loaded = cache.read(a, dir, cache.buildId(build)).?;
+    defer a.free(loaded.file);
+    const payload_len = loaded.payload.bytes.len;
+    try std.testing.expectEqual(@as(u64, payload_len), cache.status().saved_bytes);
+    const file = try a.dupe(u8, loaded.file);
+    defer a.free(file);
 
-    // Second run: the driver cache starts from the file.
-    {
-        var device = try cachedDevice(dir);
-        defer sdl.SDL_Quit();
-        defer device.deinit();
-        try std.testing.expectEqual(saved.len, GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
-        try std.testing.expectEqual(@as(u64, saved.len), cache.status().loaded_bytes);
-        try warmPipelines(device);
-    }
+    // Torn (a byte lost, a byte flipped) and driver-version mismatches never reach the driver.
+    try cache.writeAtomic(a, dir, file[0 .. file.len - 1]);
+    try expectSeeded(dir, build, 0, "");
+    const flipped = try a.dupe(u8, file);
+    defer a.free(flipped);
+    flipped[file.len - 1] ^= 1;
+    try cache.writeAtomic(a, dir, flipped);
+    try expectSeeded(dir, build, 0, "");
+    const other_driver = try a.dupe(u8, file);
+    defer a.free(other_driver);
+    std.mem.writeInt(u32, other_driver[12..16], std.mem.readInt(u32, other_driver[12..16], .little) +% 1, .little);
+    try cache.writeAtomic(a, dir, other_driver);
+    try expectSeeded(dir, build, 0, "");
 
-    // The same blob with another vendor id: structurally fine, dropped by the patch's header check.
-    const other = try std.testing.allocator.dupe(u8, saved);
-    defer std.testing.allocator.free(other);
-    other[8] ^= 0xff;
-    try cache.writeAtomic(path, other);
-    var device = try cachedDevice(dir);
-    defer sdl.SDL_Quit();
-    defer device.deinit();
-    try std.testing.expectEqual(@as(usize, 0), GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
+    // Another app version drops the file.
+    try cache.writeAtomic(a, dir, file);
+    try expectSeeded(dir, "2.0.0", 0, "");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, cache.file_name, .{}));
+
+    // Last, on the GPU that saved it: the driver cache starts from the file.
+    try cache.writeAtomic(a, dir, file);
+    try expectSeeded(dir, build, payload_len, saver_name[0..saver_len]);
 }
 
 test "deferred uploads start 16-byte aligned, and a texture that cannot be created draws as a solid without failing the frame" {

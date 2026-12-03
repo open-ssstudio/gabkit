@@ -224,6 +224,8 @@ pub const Device = struct {
         /// (docs/host.md "Pipeline cache"). Null and Metal leave the cache off; the host app passes null under a headless video
         /// driver (`Device.videoIsHeadless`), where a cache would only make runs depend on earlier ones.
         pipeline_cache_dir: ?[]const u8 = null,
+        /// The pipeline cache file is bound to this build (the app's version string): another one drops it.
+        pipeline_cache_build: []const u8 = "",
     };
 
     /// SDL_GetError carries a diagnostic usable by the game's startup UI.
@@ -263,7 +265,7 @@ pub const Device = struct {
         }
 
         const cached = !metal and options.pipeline_cache_dir != null;
-        if (cached) pipeline_cache.prepare(options.pipeline_cache_dir.?);
+        if (cached) pipeline_cache.prepare(options.pipeline_cache_dir.?, options.pipeline_cache_build);
         const handle = sdl.SDL_CreateGPUDeviceWithProperties(props) orelse {
             if (cached) pipeline_cache.abandon();
             var detail: [512]u8 = undefined;

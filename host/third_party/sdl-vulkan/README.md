@@ -73,12 +73,12 @@ What it changes (about 90 added lines, all additions except the two cache argume
   `VULKAN_INTERNAL_CreateLogicalDevice` and creates one `VkPipelineCache`, seeded with the host's blob when it matches. A failed
   create (retried once without the seed) leaves the handle `VK_NULL_HANDLE`: pipelines then compile uncached, as before.
 - Both `vkCreate*Pipelines` calls pass `renderer->pipelineCache`. `VULKAN_DestroyDevice` destroys it before `vkDestroyDevice`.
-- `GK_SetVulkanPipelineCacheSeed(data, size)` stores a pointer the host keeps valid until `SDL_CreateGPUDevice` returns (the
+- `GK_SetVulkanPipelineCacheSeed(data, size, driverVersion)` stores a pointer the host keeps valid until `SDL_CreateGPUDevice` returns (the
   driver copies it at creation); `GK_GetVulkanPipelineCacheLoadedBytes(device)` and `GK_GetVulkanPipelineCacheData(device, out,
-  size)` read back. They return 0 or false for a non-Vulkan device. No paths and no file I/O are in SDL: `host/src/gpu/pipeline_cache.zig`
+  size, &driverVersion)` read back (the latter also reports the device's `driverVersion`). They return 0 or false for a non-Vulkan device. No paths and no file I/O are in SDL: `host/src/gpu/pipeline_cache.zig`
   owns them.
 - The seed is accepted only if its `VkPipelineCacheHeaderVersionOne` (length, version, vendor id, device id,
-  `pipelineCacheUUID`) matches the selected physical device; drivers validate this too, the patch makes the outcome observable.
+  `pipelineCacheUUID`) and the seed's `driverVersion` match the selected physical device; drivers validate this too, the patch makes the outcome observable.
 
 Limits: the seed is a process global read on the thread that creates the device (one device at a time); the cache is not
 shared between devices; Mali behaviour is untested here (desktop lavapipe covers load, save and rejection). Re-check on an SDL
