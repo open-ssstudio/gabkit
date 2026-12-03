@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 2ccd2cba84c55be8f16f818f0db29e3eb28e2a7b77e7693bb1cb3fe56c8461b2
+// GabKit source SHA-256: 95504f435194944d360dd0fa7d1721eb34f336a44f666b1b1e87b72c89bcafd8
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -701,27 +701,31 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _270 [[buffer
         _1962 = fast::normalize(_270.camera.xyz - in.v_world);
     }
     float3 v = _1962;
-    float4 mr = t_mr.sample(t_mrSmplr, in.v_uv);
-    float _1987;
+    float4 mr = float4(1.0);
+    if ((_1836.flags.x & 8u) != 0u)
+    {
+        mr = t_mr.sample(t_mrSmplr, in.v_uv);
+    }
+    float _1994;
     if (in.v_override.x >= 0.0)
     {
-        _1987 = in.v_override.x;
+        _1994 = in.v_override.x;
     }
     else
     {
-        _1987 = mr.z * _1836.params.x;
+        _1994 = mr.z * _1836.params.x;
     }
-    float metallic = _1987;
-    float _2003;
+    float metallic = _1994;
+    float _2010;
     if (in.v_override.y >= 0.0)
     {
-        _2003 = in.v_override.y;
+        _2010 = in.v_override.y;
     }
     else
     {
-        _2003 = mr.y * _1836.params.y;
+        _2010 = mr.y * _1836.params.y;
     }
-    float roughness = _2003;
+    float roughness = _2010;
     metallic = fast::clamp(metallic, 0.0, 1.0);
     roughness = fast::clamp(roughness, 0.04500000178813934326171875, 1.0);
     float spec_boost = 1.0;
@@ -737,11 +741,11 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _270 [[buffer
         float3 param_2 = ng;
         float expo = rainExposure(param_1, param_2, _270, t_rain, t_rainSmplr);
         float w = (_270.wet.x * expo) * mix(0.5, 1.0, fast::clamp(ng.y, 0.0, 1.0));
-        float4 _2058 = base;
-        float3 _2060 = _2058.xyz * (1.0 - ((0.5 * w) * _1836.wet_params.x));
-        base.x = _2060.x;
-        base.y = _2060.y;
-        base.z = _2060.z;
+        float4 _2065 = base;
+        float3 _2067 = _2065.xyz * (1.0 - ((0.5 * w) * _1836.wet_params.x));
+        base.x = _2067.x;
+        base.y = _2067.y;
+        base.z = _2067.z;
         roughness = mix(roughness, fast::max(roughness * 0.4000000059604644775390625, 0.070000000298023223876953125), w * 0.89999997615814208984375);
         spec_boost = 1.0 + (0.60000002384185791015625 * w);
         float flat_ground = (smoothstep(0.87999999523162841796875, 0.98500001430511474609375, ng.y) * expo) * (1.0 - smoothstep(0.1500000059604644775390625, 0.5, in.v_world.y - (_270.wet_map2.x - _270.wet_map2.y)));
@@ -761,23 +765,31 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _270 [[buffer
             float2 slope = rippleSlope(param_5, _270);
             float3 flat_n = fast::normalize(float3(-slope.x, 1.0, -slope.y));
             n = fast::normalize(mix(n, flat_n, float3(puddle_w)));
-            float4 _2160 = base;
-            float3 _2162 = _2160.xyz * (1.0 - (0.7200000286102294921875 * puddle_w));
-            base.x = _2162.x;
-            base.y = _2162.y;
-            base.z = _2162.z;
+            float4 _2167 = base;
+            float3 _2169 = _2167.xyz * (1.0 - (0.7200000286102294921875 * puddle_w));
+            base.x = _2169.x;
+            base.y = _2169.y;
+            base.z = _2169.z;
             roughness = mix(roughness, 0.0500000007450580596923828125, puddle_w);
             metallic = mix(metallic, 0.0, puddle_w);
             spec_boost = mix(spec_boost, _270.wet2.x * ((1.0 + (1.5 * rim)) + (5.0 * fast::min(length(slope), 1.0))), puddle_w);
         }
     }
-    float ao = 1.0 + (_1836.emissive.w * (t_occlusion.sample(t_occlusionSmplr, in.v_uv).x - 1.0));
-    ao *= t_ao.sample(t_aoSmplr, (gl_FragCoord.xy / float2(int2(t_ao.get_width(), t_ao.get_height())))).x;
-    float3 glow = t_emissive.sample(t_emissiveSmplr, in.v_uv).xyz;
-    if ((_1836.flags.x & 4u) != 0u)
+    float ao = 1.0;
+    if ((_1836.flags.x & 16u) != 0u)
     {
-        float3 param_6 = glow;
-        glow = srgbToLinear(param_6);
+        ao += (_1836.emissive.w * (t_occlusion.sample(t_occlusionSmplr, in.v_uv).x - 1.0));
+    }
+    ao *= t_ao.sample(t_aoSmplr, (gl_FragCoord.xy / float2(int2(t_ao.get_width(), t_ao.get_height())))).x;
+    float3 glow = float3(1.0);
+    if ((_1836.flags.x & 32u) != 0u)
+    {
+        glow = t_emissive.sample(t_emissiveSmplr, in.v_uv).xyz;
+        if ((_1836.flags.x & 4u) != 0u)
+        {
+            float3 param_6 = glow;
+            glow = srgbToLinear(param_6);
+        }
     }
     glow = (glow * _1836.emissive.xyz) + in.v_emissive;
     float3 f0 = mix(float3(0.039999999105930328369140625), base.xyz, float3(metallic));
@@ -838,10 +850,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _270 [[buffer
     }
     if (_270.cfog.color.w > 0.0)
     {
-        float _2428;
+        float _2451;
         if (_270.cfog.mode.y > 0.5)
         {
-            _2428 = in.v_cfog;
+            _2451 = in.v_cfog;
         }
         else
         {
@@ -852,9 +864,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _270 [[buffer
             param_35.view_z = _270.cfog.view_z;
             param_35.eye = _270.cfog.eye;
             float3 param_36 = in.v_world;
-            _2428 = classicFogFactor(param_35, param_36);
+            _2451 = classicFogFactor(param_35, param_36);
         }
-        float cf = _2428;
+        float cf = _2451;
         color = mix(color, _270.cfog.color.xyz, float3(cf));
     }
     if (_270.misc.x > 1.5)
@@ -866,8 +878,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _270 [[buffer
         if (_270.misc.x > 0.5)
         {
             float3 param_37 = color;
-            float3 _2478 = linearToSrgb(param_37);
-            color = _2478;
+            float3 _2501 = linearToSrgb(param_37);
+            color = _2501;
         }
     }
     out.out_color = float4(color, alpha);

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 979326fc5ff561b6489291b15ddfb6b0baf7e24a149abb870aeccb360bb035f1
+// GabKit source SHA-256: 262dd3675f10f47eb65b81b9b57c7e9454d84047cf4c80308c0ad44777797ce3
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -120,8 +120,8 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _152 [[buffer(0
     float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
     float3x3 normal_matrix = float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip;
     out.v_world = world;
-    out.v_normal = normal_matrix * in.a_normal.xyz;
-    out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * in.a_tangent.xyz, in.a_tangent.w);
+    out.v_normal = fast::normalize(normal_matrix * in.a_normal.xyz);
+    out.v_tangent = float4(fast::normalize(float3x3(float3(c0), float3(c1), float3(c2)) * in.a_tangent.xyz), in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
     out.v_override = w4.xy;
@@ -129,7 +129,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _152 [[buffer(0
     float param = w5.z;
     float param_1 = w5.w;
     out.v_flash = instanceFlash(param, param_1);
-    float _357;
+    float _359;
     if (_152.cfog.mode.y > 0.5)
     {
         ClassicFog param_2;
@@ -139,13 +139,13 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _152 [[buffer(0
         param_2.view_z = _152.cfog.view_z;
         param_2.eye = _152.cfog.eye;
         float3 param_3 = world;
-        _357 = classicFogFactor(param_2, param_3);
+        _359 = classicFogFactor(param_2, param_3);
     }
     else
     {
-        _357 = 0.0;
+        _359 = 0.0;
     }
-    out.v_cfog = _357;
+    out.v_cfog = _359;
     out.gl_Position = _152.view_proj * float4(world, 1.0);
     return out;
 }

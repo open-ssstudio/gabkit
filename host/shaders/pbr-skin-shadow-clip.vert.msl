@@ -1,4 +1,4 @@
-// GabKit source SHA-256: e9731305e383bf3a179abf7ae4bfe315f3ef1a928e084354ae2b9723ef6f08d7
+// GabKit source SHA-256: 0b1077edf6f4a20124520ae058ed2798d34cf57967a2a631dd8d14d46b7da337
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -110,7 +110,7 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
     return fast::min(t, 1.0) * f.color.w;
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _158 [[buffer(1)]], constant Scene& _468 [[buffer(0)]], const device Palette& _225 [[buffer(2)]])
+vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _158 [[buffer(1)]], constant Scene& _470 [[buffer(0)]], const device Palette& _225 [[buffer(2)]])
 {
     main0_out out = {};
     uint at = in.a_caster_record * 6u;
@@ -140,44 +140,44 @@ vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _158 [[
     float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
     float3x3 normal_matrix = float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip;
     out.v_world = world;
-    out.v_normal = normal_matrix * (skin3 * in.a_normal.xyz);
-    out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * (skin3 * in.a_tangent.xyz), in.a_tangent.w);
+    out.v_normal = fast::normalize(normal_matrix * (skin3 * in.a_normal.xyz));
+    out.v_tangent = float4(fast::normalize(float3x3(float3(c0), float3(c1), float3(c2)) * (skin3 * in.a_tangent.xyz)), in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
     out.v_override = w4.xy;
     out.v_emissive = float3(w4.zw, w5.x);
     float param = w5.z;
     float param_1 = w5.w;
-    float4 _454 = instanceFlash(param, param_1);
-    out.v_flash = _454;
+    float4 _456 = instanceFlash(param, param_1);
+    out.v_flash = _456;
     bool wade = (as_type<uint>(w5.z) >> 31u) != 0u;
-    float _473;
-    if (_468.cfog.mode.y > 0.5)
+    float _475;
+    if (_470.cfog.mode.y > 0.5)
     {
         ClassicFog param_2;
-        param_2.color = _468.cfog.color;
-        param_2.curve = _468.cfog.curve;
-        param_2.mode = _468.cfog.mode;
-        param_2.view_z = _468.cfog.view_z;
-        param_2.eye = _468.cfog.eye;
+        param_2.color = _470.cfog.color;
+        param_2.curve = _470.cfog.curve;
+        param_2.mode = _470.cfog.mode;
+        param_2.view_z = _470.cfog.view_z;
+        param_2.eye = _470.cfog.eye;
         float3 param_3 = world;
-        _473 = classicFogFactor(param_2, param_3);
+        _475 = classicFogFactor(param_2, param_3);
     }
     else
     {
-        _473 = 0.0;
+        _475 = 0.0;
     }
-    out.v_cfog = _473;
-    out.gl_Position = _468.view_proj * float4(world, 1.0);
-    float _509;
+    out.v_cfog = _475;
+    out.gl_Position = _470.view_proj * float4(world, 1.0);
+    float _511;
     if (wade)
     {
-        _509 = world.y - as_type<float>(_468.draw.y);
+        _511 = world.y - as_type<float>(_470.draw.y);
     }
     else
     {
-        _509 = 1.0;
+        _511 = 1.0;
     }
-    out.gl_ClipDistance[0] = _509;
+    out.gl_ClipDistance[0] = _511;
     return out;
 }
