@@ -251,7 +251,7 @@ vec2 rippleSlope(vec2 p) {
 
 // One light's diffuse and specular on the surface: `l` points to the light, `light_color` is its radiance scale (the sun's
 // intensity, or a point light's intensity times its falloff and shadow); 1 lights a white diffuse surface facing it to 1.
-vec3 surfaceLight(vec3 l, vec3 light_color, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, float a2, float n_dot_v) {
+vec3 surfaceLight(vec3 l, vec3 light_color, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float a2, float n_dot_v) {
     vec3 h = normalize(l + v);
     float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
     float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
@@ -274,11 +274,12 @@ float shadowSlice(uint slice, vec3 world, bool wide) {
     vec3 ndc = clip.xyz / clip.w;
     vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) return 1.0;
-    vec4 rect = ld(at + 4u);
+    // The tile's size now and its origin when the tap position is known, so the rect is never live as a whole.
+    vec2 size = ld(at + 4u).zw;
     // Keep the taps inside the slice's tile: the neighbouring tile is another light's map.
-    vec2 inset = 2.0 / rect.zw;
+    vec2 inset = 2.0 / size;
     uv = clamp(uv, inset, 1.0 - inset);
-    vec2 base = (rect.xy + uv * rect.zw) * shadow_bias.zw;
+    vec2 base = (ld(at + 4u).xy + uv * size) * shadow_bias.zw;
     float lit_sum = 0.0;
     if (wide) {
         for (int y = -1; y <= 1; ++y)
@@ -312,9 +313,11 @@ float sunShadow(vec3 world, vec3 n, vec3 l, float n_dot_l, float depth) {
     return mix(lit_amount, 1.0, fade);
 }
 
-// Point and spot lights of the fragment's cluster. `world` is the fragment, `n` the shading normal.
-vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, float rough_a, float a2, float n_dot_v, float depth, float widen) {
-    vec3 sum = vec3(0.0);
+// Point and spot lights of the fragment's cluster, added to `sum` (the sun's light so far). `world` is the fragment, `n` the shading normal.
+// Mali (docs/3d.md "Mali: register pressure"): a light's record is read a component group at a time, as the light survives each early
+// exit, so the loop does not hold four vec4s of record; the colour is read last. Only `f0` and `diffuse_color` are mediump (the light sum is HDR and overflows half floats), and the
+// caller adds the ambient, the occlusion and the emissive after the loop so none of them is live across it.
+vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float rough_a, float a2, float n_dot_v, float depth, float widen) {
     uint nx = uint(grid.x);
     uint ny = uint(grid.y);
     float slice = grid.w > 0.5 ? (depth - depth_map.x) * depth_map.z : log(max(depth, depth_map.x) / depth_map.x) * depth_map.z;
@@ -324,23 +327,21 @@ vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, floa
     // A NaN depth or position must not index past the cell table (a cell is a 32-bit word of the light buffer).
     uint cell = min((k * ny + j) * nx + i, uint(grid.x * grid.y * grid.z) - 1u);
     uint entry = lit[lit_info.z + (cell >> 2u)][cell & 3u];
-    uint count = min(entry & 255u, 48u);
-    uint first = entry >> 8u;
-    for (uint e = 0u; e < count; ++e) {
-        uint at = first + e;
+    uint last = (entry >> 8u) + min(entry & 255u, 48u);
+    for (uint at = entry >> 8u; at < last; ++at) {
         uint li = lit[lit_info.w + (at >> 2u)][at & 3u];
         uint rec = lit_info.x + li * 4u;
         vec4 a = ld(rec);        // xyz: position, w: 1 / range
-        vec4 b = ld(rec + 1u);   // rgb: colour * intensity, w: 1 for a spot
-        vec4 c = ld(rec + 2u);   // xyz: spot axis, w: spot scale
-        vec4 d = ld(rec + 3u);   // x: spot offset, y: first shadow slice or -1
         vec3 to_light = a.xyz - world;
         float dist2 = dot(to_light, to_light);
         float ratio = dist2 * a.w * a.w;
         float window = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+        if (window <= 0.0) continue;
         float atten = window * window / (dist2 + 0.0625);
-        if (b.w > 0.5) {
-            float cone = clamp(dot(-to_light, c.xyz) * inversesqrt(max(dist2, 1e-8)) * c.w + d.x, 0.0, 1.0);
+        bool spot = uintBitsToFloat(lit[rec + 1u].w) > 0.5;
+        if (spot) {                                         // axis and scale, offset
+            vec4 c = ld(rec + 2u);
+            float cone = clamp(dot(-to_light, c.xyz) * inversesqrt(max(dist2, 1e-8)) * c.w + uintBitsToFloat(lit[rec + 3u].x), 0.0, 1.0);
             atten *= cone * cone;
         }
         if (atten <= 0.0) continue;
@@ -348,9 +349,10 @@ vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, floa
         vec3 l = to_light / max(dist, 1e-4);
         float n_dot_l = dot(n, l);
         if (n_dot_l <= 0.0) continue;
-        if (d.y >= 0.0) {
-            uint slice_id = uint(d.y);
-            if (b.w < 0.5) {
+        float shadow_at = uintBitsToFloat(lit[rec + 3u].y);   // the first shadow slice, or -1
+        if (shadow_at >= 0.0) {
+            uint slice_id = uint(shadow_at);
+            if (!spot) {
                 // A point light: the cube face is the one of the dominant axis of the light-to-fragment direction.
                 vec3 m = -to_light;
                 vec3 am = abs(m);
@@ -365,7 +367,7 @@ vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, floa
             float aw = min(rough_a + widen / (2.0 * max(dist, 0.3)), 1.0);
             a2l = aw * aw;
         }
-        sum += surfaceLight(l, b.rgb * atten, n, v, f0, diffuse_color, a2l, n_dot_v);
+        sum += surfaceLight(l, ld(rec + 1u).rgb * atten, n, v, f0, diffuse_color, a2l, n_dot_v);
     }
     return sum;
 }
@@ -446,21 +448,8 @@ void main() {
         }
     }
 #endif
-    float ao = 1.0;
-    if ((flags.x & 16u) != 0u) ao += emissive.w * (texture(t_occlusion, v_uv).r - 1.0);
-#ifdef AO
-    // The screen-space occlusion texture covers the whole target: its texel is the fragment's.
-    ao *= texture(t_ao, gl_FragCoord.xy / vec2(textureSize(t_ao, 0))).r;
-#endif
-    vec3 glow = vec3(1.0);
-    if ((flags.x & 32u) != 0u) {
-        glow = texture(t_emissive, v_uv).rgb;
-        if ((flags.x & 4u) != 0u) glow = srgbToLinear(glow);
-    }
-    glow = glow * emissive.rgb + v_emissive;
-
-    vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
-    vec3 diffuse_color = base.rgb * (1.0 - metallic);
+    mediump vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
+    mediump vec3 diffuse_color = base.rgb * (1.0 - metallic);
     float a = roughness * roughness;
     float a2 = a * a;
     float n_dot_v = max(dot(n, v), 1e-4);
@@ -494,8 +483,21 @@ void main() {
 #endif
     }
 #ifdef LIGHTS
-    color += clusterLights(v_world, n, v, f0, diffuse_color, a, a2, n_dot_v, depth, wet2.y * puddle_w);
+    color = clusterLights(color, v_world, n, v, f0, diffuse_color, a, a2, n_dot_v, depth, wet2.y * puddle_w);
 #endif
+    // The occlusion and the emissive are read after the lights: nothing of them is live across the light loop (docs/3d.md "Mali: register pressure").
+    float ao = 1.0;
+    if ((flags.x & 16u) != 0u) ao += emissive.w * (texture(t_occlusion, v_uv).r - 1.0);
+#ifdef AO
+    // The screen-space occlusion texture covers the whole target: its texel is the fragment's.
+    ao *= texture(t_ao, gl_FragCoord.xy / vec2(textureSize(t_ao, 0))).r;
+#endif
+    vec3 glow = vec3(1.0);
+    if ((flags.x & 32u) != 0u) {
+        glow = texture(t_emissive, v_uv).rgb;
+        if ((flags.x & 4u) != 0u) glow = srgbToLinear(glow);
+    }
+    glow = glow * emissive.rgb + v_emissive;
     vec3 r = reflect(-v, n);
     vec3 env = ambientAt(normalize(mix(r, n, a)));
 #ifdef LIGHTS
