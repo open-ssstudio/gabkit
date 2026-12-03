@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.1 (2026-12-03)
+
+Mobile support: multi-touch, touch controls, haptics, system bars and gestures, lifecycle defaults, freeze watchdog, thermal and battery, Android dev loop; phone frame optimizations: pipeline cache, cheaper ground fog, mediump PBR varyings, fewer empty passes. What a game must act on is in [docs/migrations/0.1.1.md](docs/migrations/0.1.1.md).
+
 - Ground fog is much cheaper per pixel at full resolution (GKIT-87). The vertex shader now evaluates the fog's smooth shape (layer
   depth, slope and bank, four taps one texel apart) and the rasteriser interpolates it, so the plain, lit, FX and shafts fragment
   shaders make no height-field noise tap: with detail off about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit
@@ -18,7 +22,7 @@
   in a GabKit envelope (length, digest, driver version, build identity: `docs/formats/pipeline-cache.md`), so a truncated,
   torn, foreign or other-build file is ignored with one log line (an other-build file is deleted); the payload is capped at 32 MB.
   A new build (its GNU build id plus `Config.app_version`) drops the old cache. Off under a headless video driver and in `Device.init()`.
-  `gk-ctl get gpu` shows the loaded and saved bytes. Nothing to change in games.
+  `gk-ctl get gpu` shows the loaded and saved bytes. Nothing has to change in games; set `Config.app_version` to the game's release version so the build identity is stable and readable (docs/migrations/0.1.1.md section 5).
 - 3D vertex cost on tile-based GPUs (GKIT-89, GKIT-90): the PBR mesh vertex stages write every varying but the world position and
   the UV at `mediump` (about 120 to 78 bytes a shaded vertex), and `pbr.frag` skips the metal-roughness, occlusion and emissive taps of
   a material that has no such map (`flags.x` bits 3 to 5, set from the textures that resolved). The normal and tangent are normalized
