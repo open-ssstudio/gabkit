@@ -1452,6 +1452,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   | `scene3d`, `shadow`, `occlusion`, `ao` | a 3D scene's main pass; the shadow atlas; the top-down occlusion map; the occlusion's four passes |
   | `fog_inject`, `fog_integrate` | the volumetric fog's two compute passes |
   | `scene_fx` | environment effects drawn after a scene's main pass (ground fog, rain, water): one label for all of them |
+  | `fog_shape` | the `MOTION` ground fog's bake (GKIT-102): its shape and lighting drawn once per frame into a world-space target, inside the span of `scene_fx` |
   | `field_upload`, `field_sim` | the interaction field's step (`Field3d`, read by the ground fog): the crowd's copy pass, and one simulation pass per substep (1 to 4, more when frames are slow) with the crowd's discs drawn inside it. Before GKIT-102 these showed as `render` and `copy` |
   | `render`, `compute`, `copy`, `other` | a pass nobody labelled, by kind; passes past the per-frame cap |
 
