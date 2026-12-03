@@ -315,9 +315,9 @@ float sunShadow(vec3 world, vec3 n, vec3 l, float n_dot_l, float depth) {
 
 // Point and spot lights of the fragment's cluster, added to `sum` (the sun's light so far). `world` is the fragment, `n` the shading normal.
 // Mali (docs/3d.md "Mali: register pressure"): a light's record is read a component group at a time, as the light survives each early
-// exit, so the loop does not hold four vec4s of record; the colour is read last. The accumulator and the colours are mediump, and the
+// exit, so the loop does not hold four vec4s of record; the colour is read last. Only `f0` and `diffuse_color` are mediump (the light sum is HDR and overflows half floats), and the
 // caller adds the ambient, the occlusion and the emissive after the loop so none of them is live across it.
-mediump vec3 clusterLights(mediump vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float rough_a, float a2, float n_dot_v, float depth, float widen) {
+vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float rough_a, float a2, float n_dot_v, float depth, float widen) {
     uint nx = uint(grid.x);
     uint ny = uint(grid.y);
     float slice = grid.w > 0.5 ? (depth - depth_map.x) * depth_map.z : log(max(depth, depth_map.x) / depth_map.x) * depth_map.z;
@@ -453,7 +453,7 @@ void main() {
     float a = roughness * roughness;
     float a2 = a * a;
     float n_dot_v = max(dot(n, v), 1e-4);
-    mediump vec3 color = vec3(0.0);
+    vec3 color = vec3(0.0);
 #ifdef LIGHTS
     float depth = dot(view_z.xyz, v_world) + view_z.w;
 #endif
