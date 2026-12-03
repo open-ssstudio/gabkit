@@ -10,6 +10,7 @@
 //!   zig build crowd-demo -- --bench [--frames N] [--units N]   median and p95 frame times, draws, bytes uploaded
 //!   zig build crowd-demo -- --bench [--no-hw]                  with the profiler on (-Dprofiler=true): user-space instructions of each render (an own
 //!                                                              perf counter; `--no-hw` turns the host's hardware counters off, to measure their overhead)
+//!   zig build crowd-demo -- --bench --gpu-passes                the frame's GPU passes, slowest first (median and p90 over the frames): what `gk-ctl get gpu` answers (GKIT-93)
 //!   zig build crowd-demo -- --bench --passes P [--units N]     per-pass prepare (time, instructions, LLC misses), render CPU and GPU wait, P renders per frame
 //!   zig build crowd-demo -- --ground-fog [--thick] --iso --bench --fog-pair [--frames N]   the ground fog's GPU cost: frames with it on and off in an ABBA order, medians and their difference
 //!   zig build crowd-demo -- --ground-fog --iso --fog-radius R --fog-res N --fog-view H [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--no-cull]   the fog's disc radius, grid resolution, the isometric camera's height (m) and
@@ -53,7 +54,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -1559,6 +1560,8 @@ const Demo = struct {
 
 /// `--no-hw`: the bench turns the host profiler's hardware counters off (the stage scopes then cost their off path).
 var bench_no_hw = false;
+/// `--bench --gpu-passes`: time the frame's GPU passes (docs/host.md "GPU pass timing") and print what `gk-ctl get gpu` answers.
+var bench_gpu_passes = false;
 
 /// A user-space instruction counter of this thread, separate from the host profiler's, so a bench can count the frame's
 /// instructions with the profiler's counters off. Linux only; `read` is 0 elsewhere or when the kernel refuses.
@@ -1814,6 +1817,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             fog_pair = true;
         } else if (std.mem.eql(u8, arg, "--no-hw")) {
             bench_no_hw = true;
+        } else if (std.mem.eql(u8, arg, "--gpu-passes")) {
+            bench_gpu_passes = true;
         } else if (std.mem.eql(u8, arg, "--bench")) {
             mode = .bench;
         } else if (std.mem.eql(u8, arg, "--check")) {
@@ -1876,9 +1881,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     // `--water` opts in too: units standing in the pool are cut at its level (the demo sets `wade` per unit by the water map).
-    var device = try gpu.Device.initWith(.{ .wading_clip = wade or water });
+    var device = try gpu.Device.initWith(.{ .wading_clip = wade or water, .gpu_timing = bench_gpu_passes });
     defer device.deinit();
-    var drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
+    var drawer = try gpu.Drawer.init(a, device, .{ .linear = true, .gpu_timing = bench_gpu_passes });
     defer drawer.deinit();
     // The check renders small (CI runs it on a software rasteriser); the others at the real size.
     const small = chosen == .check;
@@ -2139,6 +2144,12 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
             staged.records + staged.palette + staged.vertices + staged.caster_indices, staged.records,                     staged.palette,           staged.caster_indices,
         },
     );
+    if (bench_gpu_passes) {
+        var buf: [8192]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        gpu.Device.query(null, &out) catch return error.GpuPassesReply;
+        std.debug.print("crowd-demo gpu passes (what `gk-ctl get gpu` answers):\n{s}\n", .{out.buffered()});
+    }
 }
 
 /// `--bench --passes P`: the per-instance cost of the 3D path the way a game with several render passes per host frame pays it

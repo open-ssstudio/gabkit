@@ -31,7 +31,10 @@ pub fn options(ctx: *const Ctx) gpu.Options {
 
 pub fn start(s: *State, ctx: *Ctx) !void {
     const hc = hostOf(ctx) orelse return;
-    s.drawer = try gpu.Drawer.init(s.counting.allocator(), hc.device, options(ctx));
+    // The engine's drawer presents the game's frames: the one drawer whose frames the GPU pass timing follows.
+    var drawer_options = options(ctx);
+    drawer_options.gpu_timing = true;
+    s.drawer = try gpu.Drawer.init(s.counting.allocator(), hc.device, drawer_options);
 }
 
 pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) void {

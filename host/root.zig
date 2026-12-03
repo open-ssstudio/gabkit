@@ -233,6 +233,8 @@ test {
     _ = @import("tests/cards3d.zig");
     _ = @import("tests/lights3d.zig");
     _ = @import("tests/fog3d.zig");
+    _ = @import("tests/gpu_timing.zig");
+    _ = @import("src/gpu/gpu_timing.zig");
     _ = @import("tests/classic_fog3d.zig");
     _ = @import("tests/ao3d.zig");
     _ = @import("tests/wet3d.zig");

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Per-pass GPU timing (GKIT-93): which passes cost GPU time per frame, in a time-ordered list like a CPU profile, and on a phone
+  (Vulkan; written for Mali, verified on desktop Vulkan only). SDL has no timestamp queries, so the SDL Vulkan patch gains a third edit: a `VkQueryPool` per frame slot,
+  a bottom-of-pipe timestamp pair around every render, compute and copy pass of the frame's command buffer, and a read-back that waits
+  for nothing (after the frame's fence). The drawer and the 3D renderer label their passes (`scene3d`, `shadow`, `fog_inject`, `ao`,
+  `upload`, `ui`, `resolve`, `upscale`, ...); `gk-ctl gpu` (`get gpu`) answers `passes` slowest first with a median and p90 over 120 frames,
+  the sum of the passes and the frame's GPU span, so gaps show; the profiler overlay lists the slowest four. On when the profiler is compiled
+  in (`-Dprofiler`, on in Debug) and the video driver is not headless; `gk-ctl profile gpu-passes-off|on` switches it at run time, and
+  `gpu-passes-split-on` splits a 3D scene's pass between opaque and blended draws (approximate, it costs a store and a load). A tiling
+  GPU times whole passes only, never draws inside one. Off on Metal, headless drivers and GPUs without timestamps. The engine's drawer follows its frames; a `host.app` game sets `Drawer.Options.gpu_timing` on the one drawer that presents (the slots and statistics are process-wide, so a tool panel's drawer must not). `get gpu` also reports `interval_ms` and `busy` (GPU span over the frame interval): under a frame cap or vsync a low `busy` means the GPU may have downclocked and every row reads high, so quote uncapped runs. Nothing to change in games on the engine.
 - Ground fog vertex cost follows the visible ground (GKIT-87.1). The grid is cut into tiles of 16 x 16 quads; each frame the CPU
   drops the tiles outside the camera's clip volume (a tile on the edge is kept; the box covers the fog's greatest height) and those
   beyond the disc, and one instanced indexed draw shades the rest from a single 17 x 17 tile index buffer. A camera that sees a fifth

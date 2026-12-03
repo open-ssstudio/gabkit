@@ -17,6 +17,7 @@ const pipeline = @import("pipeline.zig");
 const hooks = @import("hooks3d.zig");
 const hdr_format = @import("post.zig").hdr_format;
 const profiler = @import("../profiler.zig");
+const gpu_timing = dev.gpu_timing;
 
 pub const Texture = batch.Texture;
 pub const Filter = batch.Filter;
@@ -4003,6 +4004,8 @@ pub const State = struct {
     /// horizon search into the R8 texture, then the bilateral blur along x and, along y, into the full-size texture the lit
     /// shaders read. Four passes before the scene's colour pass; `vp` and `box` are its viewport and clipped rectangle.
     fn encodeAo(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, vp: [4]f32, box: [4]i32, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
+        const timing = gpu_timing.scope(cmd, .ao);
+        defer timing.end();
         const a = scene.ao.?;
         const depth = scene.depth.?;
         {
@@ -4534,6 +4537,8 @@ pub const State = struct {
         const linear = s.billboardSampler(sdl.SDL_GPU_FILTER_LINEAR);
         {
             const target = [1]sdl.SDL_GPUStorageTextureReadWriteBinding{.{ .texture = s.fog_volumes.scatter[cur], .cycle = false }};
+            const timing = gpu_timing.scope(cmd, .fog_inject);
+            defer timing.end();
             const pass = sdl.SDL_BeginGPUComputePass(cmd, &target, 1, null, 0);
             defer sdl.SDL_EndGPUComputePass(pass);
             sdl.SDL_BindGPUComputePipeline(pass, s.fog_compute[0]);
@@ -4551,6 +4556,8 @@ pub const State = struct {
         }
         {
             const target = [1]sdl.SDL_GPUStorageTextureReadWriteBinding{.{ .texture = s.fog_volumes.integrated, .cycle = false }};
+            const timing = gpu_timing.scope(cmd, .fog_integrate);
+            defer timing.end();
             const pass = sdl.SDL_BeginGPUComputePass(cmd, &target, 1, null, 0);
             defer sdl.SDL_EndGPUComputePass(pass);
             sdl.SDL_BindGPUComputePipeline(pass, s.fog_compute[1]);
@@ -5277,6 +5284,8 @@ pub const State = struct {
 
     /// One depth-only pass over the occlusion map: clears it and draws the occluders from above.
     fn encodeOcclusion(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, od: *const OccDraw, clip_bits: u32, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
+        const timing = gpu_timing.scope(cmd, .occlusion);
+        defer timing.end();
         const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
             .texture = s.occ_tex,
             .clear_depth = 0,
@@ -5425,15 +5434,19 @@ pub const State = struct {
             s.encodeAo(cmd, slot, &scene, vp, scissor.?, solid, resolver);
         }
         const ao_texture: ?*sdl.SDL_GPUTexture = if (ao_pipes != null) s.ao_tex[2] else null;
+        // The debug split (`gpu_timing.scene_split`) ends the pass between the opaque and the blended draws, which needs the depth stored.
+        const split_pass = gpu_timing.scene_split and gpu_timing.timed(cmd);
         const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
             .texture = scene.depth,
             .clear_depth = 0,
             .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
-            .store_op = if (scene.depth_sampled) sdl.SDL_GPU_STOREOP_STORE else sdl.SDL_GPU_STOREOP_DONT_CARE,
+            .store_op = if (scene.depth_sampled or split_pass) sdl.SDL_GPU_STOREOP_STORE else sdl.SDL_GPU_STOREOP_DONT_CARE,
             .stencil_load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
             .stencil_store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
         };
-        const pass = sdl.SDL_BeginGPURenderPass(cmd, &color_info, 1, if (drawable) &depth_info else null);
+        const timing = gpu_timing.scope(cmd, if (split_pass) .scene3d_opaque else .scene3d);
+        defer timing.end();
+        var pass = sdl.SDL_BeginGPURenderPass(cmd, &color_info, 1, if (drawable) &depth_info else null);
         var pass_open = true;
         defer if (pass_open) sdl.SDL_EndGPURenderPass(pass);
         if (!drawable) return 0;
@@ -5515,6 +5528,31 @@ pub const State = struct {
                     pushScene(cmd, lit, &lit_full, &scene_full);
                     if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
                 }
+            }
+            if (phase_index != 0 and split_pass and phase.len != 0) {
+                // Debug split: the second pass loads what the first stored, so a tiler times the two groups apart (at the cost of that store and load).
+                sdl.SDL_EndGPURenderPass(pass);
+                _ = gpu_timing.label(cmd, .scene3d_blended);
+                const resume_color: sdl.SDL_GPUColorTargetInfo = .{ .texture = target, .load_op = sdl.SDL_GPU_LOADOP_LOAD, .store_op = sdl.SDL_GPU_STOREOP_STORE };
+                const resume_depth: sdl.SDL_GPUDepthStencilTargetInfo = .{
+                    .texture = scene.depth,
+                    .load_op = sdl.SDL_GPU_LOADOP_LOAD,
+                    .store_op = if (scene.depth_sampled) sdl.SDL_GPU_STOREOP_STORE else sdl.SDL_GPU_STOREOP_DONT_CARE,
+                    .stencil_load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
+                    .stencil_store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
+                };
+                pass = sdl.SDL_BeginGPURenderPass(cmd, &resume_color, 1, &resume_depth);
+                if (pass == null) {
+                    pass_open = false;
+                    colour_counted.end();
+                    return draws;
+                }
+                sdl.SDL_SetGPUViewport(pass, &.{ .x = @floatFromInt(box[0]), .y = @floatFromInt(box[1]), .w = @floatFromInt(box[2]), .h = @floatFromInt(box[3]), .min_depth = 0, .max_depth = 1 });
+                sdl.SDL_SetGPUScissor(pass, &.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
+                active = null;
+                slot0_billboard = false;
+                pushScene(cmd, lit, &lit_full, &scene_full);
+                if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
             }
             const phase_zone = if (phase_index == 0) profiler.zone("host.scene3d.opaque") else profiler.zone("host.scene3d.blended");
             defer phase_zone.end();
@@ -5639,6 +5677,8 @@ pub const State = struct {
             pass_open = false;
             // The depth is stored and sampleable only when an effect asked for it (`Needs.depth`); one that did cannot draw without it.
             if (scene.effects_depth) params.depth = scene.depth orelse return draws;
+            const fx_timing = gpu_timing.scope(cmd, .scene_fx);
+            defer fx_timing.end();
             const zone = profiler.zone("host.scene3d.hooks.post_scene");
             defer zone.end();
             for (effects) |e| e.vtable.draw(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), params);
@@ -5715,6 +5755,8 @@ pub const State = struct {
 
     /// One depth-only pass over the shadow atlas: clears it, then draws each shadow map's casters into its tile.
     fn encodeShadow(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
+        const timing = gpu_timing.scope(cmd, .shadow);
+        defer timing.end();
         const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
             .texture = s.atlas,
             .clear_depth = 0,

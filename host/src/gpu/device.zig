@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sdl = @import("../../root.zig").sdl;
 pub const pipeline_cache = @import("pipeline_cache.zig");
+pub const gpu_timing = @import("gpu_timing.zig");
 
 const VulkanDevices = opaque {};
 extern fn gk_probe_vulkan() ?*VulkanDevices;
@@ -226,6 +227,9 @@ pub const Device = struct {
         pipeline_cache_dir: ?[]const u8 = null,
         /// The pipeline cache file is bound to this build (the app's version string): another one drops it.
         pipeline_cache_build: []const u8 = "",
+        /// Create the Vulkan timestamp pools behind per-pass GPU timing (docs/host.md "GPU pass timing"). The host app sets it when the profiler is
+        /// compiled in and the video driver is not headless; tools and tests opt in. Metal ignores it.
+        gpu_timing: bool = false,
     };
 
     /// SDL_GetError carries a diagnostic usable by the game's startup UI.
@@ -275,6 +279,8 @@ pub const Device = struct {
         };
         errdefer sdl.SDL_DestroyGPUDevice(handle);
         if (cached) pipeline_cache.attach(handle);
+        if (!metal and options.gpu_timing) gpu_timing.attach(handle);
+        errdefer gpu_timing.detachDevice(handle);
         if (!sdl.SDL_GPUTextureSupportsFormat(handle, coverage, sdl.SDL_GPU_TEXTURETYPE_2D_ARRAY, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER) or
             !sdl.SDL_GPUTextureSupportsFormat(handle, rgba, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER | sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET))
         {
@@ -300,13 +306,20 @@ pub const Device = struct {
     }
 
     pub fn deinit(device: *Device) void {
+        gpu_timing.detachDevice(device.handle);
         sdl.SDL_DestroyGPUDevice(device.handle);
         device.* = undefined;
     }
 
     pub const videoIsHeadless = headlessVideoDriver;
-    /// The `gk-ctl get gpu` answer: the pipeline cache's loaded and saved bytes.
-    pub const pipeline_cache_query = pipeline_cache.query;
+    /// The `gk-ctl get gpu` answer: the pipeline cache's loaded and saved bytes, then the per-pass GPU timing.
+    pub fn query(_: ?*anyopaque, w: *std.Io.Writer) !void {
+        try w.writeAll("{");
+        try pipeline_cache.writeJson(w);
+        try w.writeAll(",");
+        try gpu_timing.writeJson(w);
+        try w.writeAll("}");
+    }
 
     /// Writes the Vulkan pipeline cache to its file when it grew since the last load or save; nothing when the cache is off.
     /// Main thread: lifecycle background and quit.

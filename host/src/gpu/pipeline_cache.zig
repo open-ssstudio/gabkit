@@ -217,10 +217,10 @@ pub fn save(device: *sdl.SDL_GPUDevice) void {
     log.info("saved {d} bytes", .{got});
 }
 
-/// Writes `status()` for `gk-ctl get gpu`.
-pub fn query(_: ?*anyopaque, w: *std.Io.Writer) !void {
+/// Writes `"pipeline_cache":{...}` (a member of `gk-ctl get gpu`'s object) from `status()`.
+pub fn writeJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
     const s = stats;
-    try w.print("{{\"pipeline_cache\":{{\"enabled\":{},\"loaded_bytes\":{d},\"saved_bytes\":{d},\"saves\":{d}}}}}", .{ s.enabled, s.loaded_bytes, s.saved_bytes, s.saves });
+    try w.print("\"pipeline_cache\":{{\"enabled\":{},\"loaded_bytes\":{d},\"saved_bytes\":{d},\"saves\":{d}}}", .{ s.enabled, s.loaded_bytes, s.saved_bytes, s.saves });
 }
 
 fn testEnvelope(gpa: std.mem.Allocator, payload_len: usize, driver_version: u32, build: u64) ![]u8 {
