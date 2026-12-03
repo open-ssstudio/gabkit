@@ -27,11 +27,11 @@ layout(location=6) flat in mediump vec3 v_emissive;
 layout(location=7) in mediump float v_cfog;
 layout(location=8) flat in mediump vec4 v_flash;
 layout(location=0) out vec4 out_color;
-layout(set=2,binding=0) uniform mediump sampler2D t_base;
-layout(set=2,binding=1) uniform mediump sampler2D t_mr;
-layout(set=2,binding=2) uniform mediump sampler2D t_normal;
-layout(set=2,binding=3) uniform mediump sampler2D t_occlusion;
-layout(set=2,binding=4) uniform mediump sampler2D t_emissive;
+layout(set=2,binding=0) uniform sampler2D t_base;
+layout(set=2,binding=1) uniform sampler2D t_mr;
+layout(set=2,binding=2) uniform sampler2D t_normal;
+layout(set=2,binding=3) uniform sampler2D t_occlusion;
+layout(set=2,binding=4) uniform sampler2D t_emissive;
 layout(set=3,binding=0,std140) uniform Scene {
     vec4 sun_dir;    // xyz: unit vector towards the light, w: 1 when the sun is on
     vec4 sun_color;  // rgb: colour * intensity (1 lights a white diffuse surface to 1)
@@ -64,7 +64,7 @@ layout(set=2,binding=5) uniform sampler2DShadow t_shadow;
 #ifdef FOG
 layout(set=2,binding=6) uniform sampler3D t_fog;
 #ifdef AO
-layout(set=2,binding=7) uniform mediump sampler2D t_ao;
+layout(set=2,binding=7) uniform sampler2D t_ao;
 layout(set=2,binding=8) uniform sampler2D t_rain;
 layout(set=2,binding=9,std430) readonly buffer Lit { uvec4 lit[]; };
 #else
@@ -73,7 +73,7 @@ layout(set=2,binding=8,std430) readonly buffer Lit { uvec4 lit[]; };
 #endif
 #else
 #ifdef AO
-layout(set=2,binding=6) uniform mediump sampler2D t_ao;
+layout(set=2,binding=6) uniform sampler2D t_ao;
 layout(set=2,binding=7) uniform sampler2D t_rain;
 layout(set=2,binding=8,std430) readonly buffer Lit { uvec4 lit[]; };
 #else
@@ -84,10 +84,10 @@ layout(set=2,binding=7,std430) readonly buffer Lit { uvec4 lit[]; };
 #elif defined(FOG)
 layout(set=2,binding=5) uniform sampler3D t_fog;
 #ifdef AO
-layout(set=2,binding=6) uniform mediump sampler2D t_ao;
+layout(set=2,binding=6) uniform sampler2D t_ao;
 #endif
 #elif defined(AO)
-layout(set=2,binding=5) uniform mediump sampler2D t_ao;
+layout(set=2,binding=5) uniform sampler2D t_ao;
 #endif
 layout(set=3,binding=1,std140) uniform Material {
     vec4 base_color;
@@ -374,10 +374,10 @@ mediump vec3 clusterLights(mediump vec3 sum, vec3 world, vec3 n, vec3 v, mediump
 #endif
 
 void main() {
-    mediump vec4 base = texture(t_base, v_uv);
+    vec4 base = texture(t_base, v_uv);
     if ((flags.x & 2u) != 0u) base.rgb = srgbToLinear(base.rgb);
     base *= base_color * v_color;
-    mediump float alpha = base.a;
+    float alpha = base.a;
 #if defined(ALPHA_MASK)
     if (alpha < params.w) discard;
     alpha = 1.0;
@@ -406,7 +406,7 @@ void main() {
     vec3 v = camera.w > 0.5 ? camera.xyz : normalize(camera.xyz - v_world);
 
     // A map the material lacks is skipped (one uniform branch, no tap): the stand-in is white, so the values below are what its sample gave.
-    mediump vec4 mr = vec4(1.0);
+    vec4 mr = vec4(1.0);
     if ((flags.x & 8u) != 0u) mr = texture(t_mr, v_uv);
     float metallic = v_override.x >= 0.0 ? v_override.x : mr.b * params.x;
     float roughness = v_override.y >= 0.0 ? v_override.y : mr.g * params.y;
@@ -486,13 +486,13 @@ void main() {
     color = clusterLights(color, v_world, n, v, f0, diffuse_color, a, a2, n_dot_v, depth, wet2.y * puddle_w);
 #endif
     // The occlusion and the emissive are read after the lights: nothing of them is live across the light loop (docs/3d.md "Mali: register pressure").
-    mediump float ao = 1.0;
+    float ao = 1.0;
     if ((flags.x & 16u) != 0u) ao += emissive.w * (texture(t_occlusion, v_uv).r - 1.0);
 #ifdef AO
     // The screen-space occlusion texture covers the whole target: its texel is the fragment's.
     ao *= texture(t_ao, gl_FragCoord.xy / vec2(textureSize(t_ao, 0))).r;
 #endif
-    mediump vec3 glow = vec3(1.0);
+    vec3 glow = vec3(1.0);
     if ((flags.x & 32u) != 0u) {
         glow = texture(t_emissive, v_uv).rgb;
         if ((flags.x & 4u) != 0u) glow = srgbToLinear(glow);
