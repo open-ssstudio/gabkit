@@ -58,6 +58,10 @@ pub const Label = enum(u16) {
     fog_integrate,
     /// Environment effects drawn after a scene's main pass: ground fog, rain, water.
     scene_fx,
+    /// The interaction field's step (`env3d.Field3d`, which the ground fog reads): its copy pass, its simulation passes, its crowd passes.
+    field_upload,
+    field_sim,
+    field_crowd,
 };
 pub const label_count = std.enums.values(Label).len;
 

@@ -1060,6 +1060,8 @@ pub const Field = struct {
 
     /// Copies the staged points into the same fenced slot's instance buffer before the sim passes.
     fn uploadCrowd(f: *Field, cmd: *sdl.SDL_GPUCommandBuffer, slot: CrowdSlot) bool {
+        const timing = host.gpu.gpu_timing.scope(cmd, .field_upload);
+        defer timing.end();
         const copy = sdl.SDL_BeginGPUCopyPass(cmd) orelse {
             f.core.stats.crowd_failed += 1;
             return false;
@@ -1073,6 +1075,8 @@ pub const Field = struct {
     /// The crowd's discs over `target` (a sim pass's output, LOAD): per batch one instanced draw of the carve (R) and, for a moving batch,
     /// one of the velocity (GB). False when the pass could not begin.
     fn crowdPass(f: *Field, cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture, vertices: *sdl.SDL_GPUBuffer) bool {
+        const timing = host.gpu.gpu_timing.scope(cmd, .field_crowd);
+        defer timing.end();
         const pipes = f.crowd_gpu.?.pipes;
         const rp = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = target,
@@ -1109,6 +1113,8 @@ pub const Field = struct {
 
     /// One fullscreen triangle into `target`, reading `input`; false when the pass could not begin.
     fn stepPass(cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture, p: *sdl.SDL_GPUGraphicsPipeline, input: *sdl.SDL_GPUTexture, sampler: *sdl.SDL_GPUSampler, data: *const anyopaque, bytes: u32) bool {
+        const timing = host.gpu.gpu_timing.scope(cmd, .field_sim);
+        defer timing.end();
         const rp = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = target,
             .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
