@@ -255,3 +255,51 @@ float fogDepth(vec2 world_xz) {
     return fogDepth(world_xz, unused);
 }
 #endif
+
+#ifndef MOTION
+// The two halves of fogDepth (`look.x * uncut * coverage * hills`, with `uncut` the carve and the disc's edge), so the vertex stage can
+// take the hills and the fragment can apply the carve per pixel: a hole a simulation or a carver moves stays smooth across the lattice.
+// `carveAt` is the carved amount of fogDepth (the disturbance texture, or the static carvers) and `baseDepth` its thickness before the
+// carve and the disc.
+float carveAt(vec2 world_xz) {
+    float carved = 0.0;
+    vec2 fuv = (world_xz - field.xy) * field.zw;
+    if (field.z > 0.0 && fuv.x >= 0.0 && fuv.x <= 1.0 && fuv.y >= 0.0 && fuv.y <= 1.0) carved = textureLod(t_disturb, fuv, 0.0).r;
+    int carvers = int(screen.w);
+    for (int i = 0; i < carvers; ++i) carved = max(carved, CARVE_AT(carver[i], world_xz));
+    return carved;
+}
+
+float baseDepth(vec2 world_xz) {
+#ifdef FX
+    vec2 vel = vec2(0.0);
+    vec2 fuv = (world_xz - field.xy) * field.zw;
+    if (field.z > 0.0 && fuv.x >= 0.0 && fuv.x <= 1.0 && fuv.y >= 0.0 && fuv.y <= 1.0) {
+        vec2 to_edge = min(fuv, 1.0 - fuv);
+        float flow_fade = smoothstep(0.0, 0.05, min(to_edge.x, to_edge.y));
+        vel = (textureLod(t_disturb, fuv, 0.0).gb / max(field.zw, vec2(1e-6))) * flow_fade;
+    }
+#endif
+    vec2 p = world_xz * look.z;
+#ifdef FX
+    float n;
+    if (fx_flow.x > 0.0 && dot(vel, vel) > 1e-8) {
+        vec2 oa = flowOffset(vel, fx_phase.x) * look.z;
+        vec2 ob = flowOffset(vel, fx_phase.y) * look.z;
+        float n1 = mix(noiseAt(p + drift.xy - oa), noiseAt(p + drift.xy - ob), fx_flow.w);
+        float n2 = mix(noiseAt(p * 1.7 + drift.zw - oa * 1.7), noiseAt(p * 1.7 + drift.zw - ob * 1.7), fx_flow.w);
+        n = n1 * 0.6 + n2 * 0.4;
+    } else {
+        n = noiseAt(p + drift.xy) * 0.6 + noiseAt(p * 1.7 + drift.zw) * 0.4;
+    }
+#else
+    float n = noiseAt(p + drift.xy) * 0.6 + noiseAt(p * 1.7 + drift.zw) * 0.4;
+#endif
+    float coverage = smoothstep(cover.z, cover.z + max(cover.w, 1e-3), noiseAt(world_xz * look.w + cover.xy));
+    return look.x * coverage * mix(0.4, 1.2, smoothstep(0.2, 0.8, n));
+}
+
+// Whether the fragment applies the carve per pixel (a disturbance texture or static carvers): the vertex then sends the hills' thickness
+// instead of the finished layer depth.
+bool pixelCarve() { return field.z > 0.0 || screen.w > 0.5; }
+#endif

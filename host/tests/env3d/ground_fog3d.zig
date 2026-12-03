@@ -871,7 +871,7 @@ fn twoResolutions(rig: *Rig, left_res: u16, right_res: u16) !struct { fogged: Sh
     return .{ .fogged = fogged, .off = rig.pixels };
 }
 
-test "scenes of one frame draw each their own grid resolution, indexed when warmed and non-indexed when not, to the same pixels" {
+test "scenes of one frame draw each their own grid resolution, indexed when warmed or built lazily and non-indexed when the cache is full, to the same pixels" {
     const a = testing.allocator;
     var warm_shot: Shot = undefined;
     {
@@ -885,10 +885,10 @@ test "scenes of one frame draw each their own grid resolution, indexed when warm
         // (The counter is of the last render, which was the bare frame; the fogged frame's is read below.)
     }
     {
-        // Only 64 warmed: the 160 scene is drawn from vertex ids alone, counted, and looks the same.
+        // The cache is full of other resolutions: the 160 scene is drawn from vertex ids alone, counted, and looks the same.
         const rig = try Rig.init(a);
         defer rig.deinit(a);
-        try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{64} });
+        try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 32, 48, 96 } });
         const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
         var left = floorScene(topDown(), &list, solidFog());
         left.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
@@ -904,7 +904,7 @@ test "scenes of one frame draw each their own grid resolution, indexed when warm
         try testing.expect(sameShot(&rig.pixels, &warm_shot));
     }
     {
-        // Nothing warmed but the default: every scene still draws.
+        // Nothing warmed but the default: every scene still draws, and the cache takes the other resolutions at the frame boundary.
         const rig = try Rig.init(a);
         defer rig.deinit(a);
         const shots = try twoResolutions(rig, 160, 64);

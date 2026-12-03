@@ -1,7 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // Ground fog: the fragment. The fog's shape (a smooth layer depth for the opacity, a smooth normal for the shading) comes from the vertex
-// stage, which evaluates it with four taps one texel apart and lets the rasteriser interpolate it (MOTION still recomputes it per pixel).
+// stage, which evaluates it with four taps one texel apart and lets the rasteriser interpolate it (with a disturbance texture or carvers the
+// carve is applied per pixel; MOTION still recomputes it all per pixel).
 // The opacity is a fake volume: the length of the view ray between the fog's surface and the scene behind it (the scene's depth, kept by
 // its pass), shaped so that the fog thins to nothing at its top. The fog is lit like a rough surface (a wrapped Lambert of the sun with its cascaded shadow plus the ambient, SHADOW)
 // mixed with its own colour by `lighting`. Output is encoded like the scene's (misc.x).
@@ -263,6 +264,14 @@ void main() {
     vec2 xz = v_world.xz;
     vec2 bank = vec2(v_shape.w, v_carved);
     float layer = v_shape.x;
+    if (pixelCarve()) {
+        // The vertex sent the hills' thickness: the carve and the disc are exact per pixel, so a moving hole does not step across the
+        // lattice. The slope stays the vertex's (smooth, one cell wide).
+        float carved = carveAt(xz);
+        float uncut = clamp(1.0 - carved, 0.0, 2.0) * DISC_EDGE_AT(xz);
+        layer *= uncut;
+        bank = vec2(uncut, carved);
+    }
     if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
     vec3 n = normalize(vec3(-v_shape.y, 2.0 * e, -v_shape.z));
 #endif

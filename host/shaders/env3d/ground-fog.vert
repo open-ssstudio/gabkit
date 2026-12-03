@@ -4,7 +4,8 @@
 // indexed over (quads + 1)^2 unique vertices (`fwd.w` = 1: an index buffer of the scene's resolution, so a vertex is shaded about once)
 // or, for a resolution without one, non-indexed with 6 vertices a quad (the quad and its corner from gl_VertexIndex). The mesh is
 // centred on the player, snapped to a texel by the CPU. Without MOTION the vertex also computes the fog's smooth shape (the layer depth,
-// the slope and the bank, four taps one texel apart) and the rasteriser interpolates it: the fragment makes no height or disturbance taps.
+// the slope and the bank, four taps one texel apart) and the rasteriser interpolates it: the fragment makes no height-field noise taps. With a
+// disturbance texture or carvers it sends the hills' thickness and the finished slope instead, and the fragment applies the carve per pixel.
 layout(location=0) out vec3 v_world;
 #ifdef MOTION
 layout(location=1) out vec2 v_curl;
@@ -43,14 +44,32 @@ void main() {
 #else
     vec3 world = vec3(xz.x, look.y + 0.02 + fogDepth(xz), xz.y);
     float e = grid.z / grid.w;
-    vec2 b0, b1, b2, b3;
-    float d0 = fogDepth(xz + vec2(e, 0.0), b0);
-    float d1 = fogDepth(xz - vec2(e, 0.0), b1);
-    float d2 = fogDepth(xz + vec2(0.0, e), b2);
-    float d3 = fogDepth(xz - vec2(0.0, e), b3);
-    vec2 bank = (b0 + b1 + b2 + b3) * 0.25;
-    v_shape = vec4((d0 + d1 + d2 + d3) * 0.25, clamp(d0 - d1, -4.0 * e, 4.0 * e), clamp(d2 - d3, -4.0 * e, 4.0 * e), bank.x);
-    v_carved = bank.y;
+    if (pixelCarve()) {
+        // Hills and carve apart: the slope is the finished shape's (fogDepth's four taps), the thickness the hills' alone.
+        vec2 o0 = xz + vec2(e, 0.0);
+        vec2 o1 = xz - vec2(e, 0.0);
+        vec2 o2 = xz + vec2(0.0, e);
+        vec2 o3 = xz - vec2(0.0, e);
+        float h0 = baseDepth(o0);
+        float h1 = baseDepth(o1);
+        float h2 = baseDepth(o2);
+        float h3 = baseDepth(o3);
+        float d0 = h0 * clamp(1.0 - carveAt(o0), 0.0, 2.0) * DISC_EDGE_AT(o0);
+        float d1 = h1 * clamp(1.0 - carveAt(o1), 0.0, 2.0) * DISC_EDGE_AT(o1);
+        float d2 = h2 * clamp(1.0 - carveAt(o2), 0.0, 2.0) * DISC_EDGE_AT(o2);
+        float d3 = h3 * clamp(1.0 - carveAt(o3), 0.0, 2.0) * DISC_EDGE_AT(o3);
+        v_shape = vec4((h0 + h1 + h2 + h3) * 0.25, clamp(d0 - d1, -4.0 * e, 4.0 * e), clamp(d2 - d3, -4.0 * e, 4.0 * e), 0.0);
+        v_carved = 0.0;
+    } else {
+        vec2 b0, b1, b2, b3;
+        float d0 = fogDepth(xz + vec2(e, 0.0), b0);
+        float d1 = fogDepth(xz - vec2(e, 0.0), b1);
+        float d2 = fogDepth(xz + vec2(0.0, e), b2);
+        float d3 = fogDepth(xz - vec2(0.0, e), b3);
+        vec2 bank = (b0 + b1 + b2 + b3) * 0.25;
+        v_shape = vec4((d0 + d1 + d2 + d3) * 0.25, clamp(d0 - d1, -4.0 * e, 4.0 * e), clamp(d2 - d3, -4.0 * e, 4.0 * e), bank.x);
+        v_carved = bank.y;
+    }
 #endif
     v_world = world;
     gl_Position = view_proj * vec4(world, 1.0);

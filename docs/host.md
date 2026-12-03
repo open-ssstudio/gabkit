@@ -2831,9 +2831,9 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   colour, camera, the sun, the disturbance's world rectangle and eight carvers, the scene's classic distance fog, plus the lit scene's shadow
   fields) and `fogDepth`, the fog's height field. The vertex shader has no vertex input: a vertex's position comes from `gl_VertexIndex`, over an
   index buffer of (`resolution` + 1)^2 unique vertices (a cache of up to 4 resolutions, built by `GroundFogEffect.prepare` from `GroundFogHint.resolutions`;
-  `fwd.w` = 1) or, for a resolution not in it, `6 * resolution^2` non-indexed vertices (`fwd.w` = 0, counted in `GroundFogEffect.stats(&drawer).unindexed`);
+  `fwd.w` = 1) or, on the first frame of a resolution not in it (its buffer is then built at the frame boundary) or with the cache full, `6 * resolution^2` non-indexed vertices (`fwd.w` = 0, counted in `GroundFogEffect.stats(&drawer).unindexed`);
   each scene draws its own resolution. The vertex shader also writes the smooth shape (layer depth, slope and bank at four taps one texel apart: locations 1 and 2) that
-  the fragment reads, so a non-`MOTION` fragment makes no noise or disturbance tap (cost model: [3d.md](3d.md#ground-fog-cost-model)). Samplers are the noise
+  the fragment reads, so a non-`MOTION` fragment makes no height-field noise tap (with a disturbance texture or carvers it applies the carve per pixel; cost model: [3d.md](3d.md#ground-fog-cost-model)). Samplers are the noise
   (repeat, one level), the disturbance (clamp) and, in the fragment, the scene's depth and the optional detail atlas, then the shadow atlas and the light buffer for the lit
   variant. The plain, lit, FX and shafts pipelines are created by the effect's `ensure` hook at the frame boundary (`GroundFogEffect.prepare`, through `Drawer.prepareSceneEffect`
   warms them), with a colour target only (straight alpha blend), no depth target and back-face culling; the scene's own pass is ended and the

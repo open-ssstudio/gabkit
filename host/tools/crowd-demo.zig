@@ -1829,7 +1829,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         return error.InvalidArguments;
     }
     if (bench_mix != null and (!thick or chosen != .bench)) return error.InvalidArguments;
-    if (fog_pair and (!ground or chosen != .bench or rain or water or bench_mix != null)) return error.InvalidArguments;
+    if (fog_pair and (!ground or chosen != .bench or rain or water or bench_mix != null or alternate or frames == 0)) return error.InvalidArguments;
     if (thick) {
         night = true;
         fog = !water or water_fog;
@@ -1928,7 +1928,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (thick) try drawer.prepareLights(.{ .shadows = demo.thick.?.shadows(), .skinned = true, .vat = true });
     if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
     if (ground) {
-        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .motion = ground_dense, .shafts = shafts, .detail = ground_dense, .viewport = world_px, .resolutions = if (ground_unindexed) &.{} else &.{256} });
+        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .motion = ground_dense, .shafts = shafts, .detail = ground_dense, .viewport = world_px, .resolutions = if (ground_unindexed) &.{ 32, 48, 64, 96 } else &.{256} });
         try demo.gfx.listenFormats();
     }
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
@@ -2189,8 +2189,9 @@ fn mean(samples: []const u64) f64 {
 /// the other flags chose (`--ground-fog [--iso]`, `--thick`), the fog's CPU work included.
 fn benchFogPair(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, frames: usize) !void {
     const warm = 60;
-    const sides = [2][]u64{ try a.alloc(u64, frames), try a.alloc(u64, frames) };
-    defer for (sides) |s| a.free(s);
+    const samples = try a.alloc(u64, 2 * frames);
+    defer a.free(samples);
+    const sides = [2][]u64{ samples[0..frames], samples[frames..] };
     var filled = [2]usize{ 0, 0 };
     var n: usize = 0;
     while (filled[0] < frames or filled[1] < frames) : (n += 1) {

@@ -4,11 +4,13 @@
 
 - Ground fog is much cheaper per pixel at full resolution (GKIT-87). The vertex shader now evaluates the fog's smooth shape (layer
   depth, slope and bank, four taps one texel apart) and the rasteriser interpolates it, so the plain, lit, FX and shafts fragment
-  shaders make no noise or disturbance tap: about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit), and the
-  fragment's common path loses about 55% of its instructions. FX light terms skip a light the pixel is out of range of. The picture
-  changes by at most 15 / 255 on the demo scenes (mean 0.1 / 255, none over delta 24); no API, uniform or pipeline set changes, and
-  the `MOTION` variants (`idle_morph`, `detail_flow`, `carve_density_power`) are unchanged. `crowd-demo ... --ground-fog [--thick]
-  --iso --bench --fog-pair` times the fog with it on and off. Cost model: `docs/3d.md` "Ground fog cost model".
+  shaders make no height-field noise tap: with detail off about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit
+  and one disturbance tap with a carve); the detail, shafts march and FX flow paths keep their own taps. A moving carve stays exact
+  per pixel. FX light terms skip a light the pixel is out of range of. A grid resolution outside `GroundFogHint.resolutions` now gets
+  its index buffer at the frame boundary of its first frame instead of drawing non-indexed for good. The picture changes by a few
+  levels on the demo scenes; no API, uniform or pipeline set changes, and the `MOTION` variants (`idle_morph`, `detail_flow`,
+  `carve_density_power`) render identically. `crowd-demo ... --ground-fog [--thick] --iso --bench --fog-pair` times the fog with it
+  on and off. Cost model: `docs/3d.md` "Ground fog cost model".
 - **Performance: an empty world pass after a `scene3d` layer is no longer recorded (GKIT-88).** Inside a `post_world` bracket the pass
   that resumed after the scene was opened and closed as LOAD/STORE even when nothing drew after the scene (no run, no clear), which
   on a tile-based GPU reads and writes the whole world target every frame. It is now dropped; the picture is unchanged and

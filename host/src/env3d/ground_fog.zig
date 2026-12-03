@@ -53,7 +53,7 @@ pub const GroundFog3d = struct {
     /// Radius (m) of the fog disc around `center` (2 to 64) and the width of its soft edge (0 to `radius`).
     radius: f32 = 24,
     edge_softness: f32 = 16,
-    /// Quads per side of the grid mesh (32 to 512): the mesh covers `2 * radius`; the pixel shader keeps the shape smooth below it.
+    /// Quads per side of the grid mesh (32 to 512): the mesh covers `2 * radius`. The shape is evaluated per vertex and interpolated, so detail below one cell (`2 * radius / resolution`) is lost.
     resolution: u16 = 256,
     /// World Y of the fog layer's base.
     base_y: f32 = 0,
@@ -238,7 +238,8 @@ pub const gfog_max_grids = 4;
 /// buffer of each grid resolution a scene will use.
 pub const GroundFogHint = struct {
     /// The `GroundFog3d.resolution` values the game will draw (clamped to 32 to 512, at most `gfog_max_grids` distinct, the first ones win):
-    /// each gets an index buffer now (about 1.6 MB at 256), so its scenes draw indexed. A scene with another resolution still draws, from
+    /// each gets an index buffer now (about 1.6 MB at 256), so its scenes draw indexed. A scene with another resolution gets one at the
+    /// frame boundary of its first frame while the cache has a free slot (a one-time upload); with the cache full it still draws, from
     /// vertex ids alone (`Stats.unindexed`): the vertex shader then runs 6 times a quad instead of about once.
     resolutions: []const u32 = &.{256},
     /// Whether they take the sun's shadow (the lit pipeline; call `prepareLights` for the atlas).
@@ -867,6 +868,23 @@ pub const GroundFogEffect = struct {
         return n;
     }
 
+    /// Queues the index buffer of `res` for the next `ensure` when the cache has none for it and a free slot.
+    fn wantGrid(g: *GroundFogEffect, res: u32) void {
+        var free = false;
+        for (g.grids) |entry| {
+            if (entry.res == res) return;
+            free = free or entry.res == 0;
+        }
+        if (!free) return;
+        for (&g.wanted) |*w| {
+            if (w.* == res) return;
+            if (w.* == 0) {
+                w.* = res;
+                return;
+            }
+        }
+    }
+
     fn count(g: *GroundFogEffect, frame: u64) *Stats {
         if (g.counted != frame) {
             g.counted = frame;
@@ -888,6 +906,7 @@ pub const GroundFogEffect = struct {
         var f = @as(*const GroundFog3d, @ptrCast(@alignCast(settings))).sanitized();
         if (!(f.density > 0 and f.fog_height > 0)) return null;
         const st = g.count(p.frame);
+        g.wantGrid(f.resolution);
         const ordinal = st.scenes;
         if (ordinal >= 64 and ordinal % 64 == 0) try g.drawn_overflow.append(g.a, 0);
         st.scenes += 1;
@@ -1154,12 +1173,14 @@ pub const GroundFogEffect = struct {
             if (g.detail == null) g.counts.detail_prepare_failures +|= 1;
         }
         for (&g.sets, p.formats) |*set, format| g.ensureSlot(device, set, format, g.preparing) catch |err| return gpu.hook.narrow(err);
-        if (g.preparing) for (&g.wanted) |*res| {
+        // `prepare` asked for these (a failure fails that call); `accept` asks for a scene's resolution that has no grid (best effort: a
+        // failure leaves the scene on the non-indexed draw, never fails the frame).
+        for (&g.wanted) |*res| {
             if (res.* == 0) continue;
             const wanted = res.*;
             res.* = 0;
-            try g.ensureGrid(device, wanted);
-        };
+            g.ensureGrid(device, wanted) catch |err| if (g.preparing) return gpu.hook.narrow(err);
+        }
     }
 
     fn makeDetail(g: *GroundFogEffect, device: hooks.Device) !*sdl.SDL_GPUTexture {
