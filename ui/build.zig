@@ -222,7 +222,14 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
     const uib = run.addOutputFileArg(options.out_name);
     run.addArg("--emit-zig");
     const source = run.addOutputFileArg("bindings.zig");
-    addBakeInputs(run, options);
+    if (options.fonts) |fonts| {
+        run.addArg("--fonts");
+        run.addFileArg(fonts);
+    }
+    if (options.palette) |palette| {
+        run.addArg("--palette");
+        run.addFileArg(palette);
+    }
     if (options.verify) run.addArg("--verify");
     return .{
         .uib = uib,
@@ -293,17 +300,6 @@ fn stageProject(b: *std.Build, options: UiBakeOptions) !std.Build.LazyPath {
 fn matchesSuffix(name: []const u8, suffixes: []const []const u8) bool {
     for (suffixes) |suffix| if (std.mem.endsWith(u8, name, suffix)) return true;
     return false;
-}
-
-fn addBakeInputs(run: *std.Build.Step.Run, options: UiBakeOptions) void {
-    if (options.fonts) |fonts| {
-        run.addArg("--fonts");
-        run.addFileArg(fonts);
-    }
-    if (options.palette) |palette| {
-        run.addArg("--palette");
-        run.addFileArg(palette);
-    }
 }
 
 fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Compile, glyph_bake: *std.Build.Step.Compile, ui: *std.Build.Module, fast_ui: *std.Build.Module, shaped: *std.Build.Module, renderer: ?*std.Build.Module) void {
@@ -773,7 +769,8 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     check_step.dependOn(&check_run.step);
     if (renderer) addTextDemo(b, fast_text);
 
-    // A compile check like the core's `cross`: Debug, since nothing consumes the output.
+    // A compile check like the core's `cross`: Debug by default, since nothing consumes the output.
+    const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Optimize mode of the cross text engine (default Debug: `cross` is a compile check)") orelse .debug;
     const cross = b.step("cross", "Build the text engine for Android API 29 and iOS (Debug compile check)");
     for ([_][]const u8{
         "aarch64-linux-android.29", "x86_64-linux-android.29",
@@ -781,8 +778,8 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }) |triple| {
         const mobile = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("invalid UI cross target"));
         const sdk = androidSdk(b, mobile);
-        const mobile_native = textC(b, mobile, sources, sdk, false, .Debug);
-        const module = b.createModule(textOptions(b, mobile, .Debug, contract, mobile_native.bindings));
+        const mobile_native = textC(b, mobile, sources, sdk, false, cross_optimize);
+        const module = b.createModule(textOptions(b, mobile, cross_optimize, contract, mobile_native.bindings));
         const lib = b.addLibrary(.{
             .name = "gabkit_ui_text",
             .linkage = if (sdk == null) .static else .dynamic,
@@ -790,7 +787,7 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
                 .root_source_file = b.path("src/text/cross.zig"),
                 .strip = true,
                 .target = mobile,
-                .optimize = .Debug,
+                .optimize = cross_optimize,
                 .imports = &.{.{ .name = "gk_ui_text", .module = module }},
             }),
         });
