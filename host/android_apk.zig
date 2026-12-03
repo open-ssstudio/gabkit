@@ -685,7 +685,10 @@ pub fn stripLibs(b: *Build, dep: *Build.Dependency, sdk: Sdk, ndk: Android, opti
     report.has_side_effects = true;
     const out = b.allocator.alloc(Lib, libs.len) catch @panic("out of memory");
     // An ABI this app does not build keeps no symbols from an earlier build: a stale `<symbols_dir>/<abi>` would be archived
-    // and uploaded as this build's.
+    // and uploaded as this build's. The removal is recursive, so `symbols_dir` must stay inside the install prefix.
+    if (options.symbols_dir.len == 0 or std.fs.path.isAbsolute(options.symbols_dir) or
+        std.mem.indexOf(u8, options.symbols_dir, "..") != null)
+        std.debug.panic("symbols_dir '{s}' must be a non-empty relative path inside the install prefix", .{options.symbols_dir});
     for (std.enums.values(Abi)) |abi| {
         const selected = for (libs) |lib| {
             if (lib.abi == abi) break true;
