@@ -47,11 +47,21 @@ fn indexOf(name: []const u8) usize {
     @panic("unknown GabKit module");
 }
 
+/// Optimize mode of the bakers' own Zig code (`gk-sprite-bake`, `gk-loc-bake`, `gk-asset-bake` and the libraries they share), and
+/// the identity tool beside the asset baker. A game's build gets ReleaseSafe. `suite/build.zig` sets Debug before it instantiates
+/// the packages: the suite only runs the bakers on small fixtures, and Zig's own x86_64 backend compiles them in a fraction of
+/// LLVM's time. The C and C++ libraries they link (astc-encoder, cgltf, meshoptimizer, ozz) stay ReleaseSafe.
+pub var tool_optimize: std.builtin.OptimizeMode = .ReleaseSafe;
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const test_all = b.step("test", "Run every module's tests");
+    // `suite/build.zig` instantiates this package with `.suite = true` so its test steps exist although it is not the root
+    // package: the whole suite then runs as one build graph with one cache (AGENTS.md "Build and verify").
+    const suite = b.option(bool, "suite", "Define this package's root-only test steps when it is a dependency (set by suite/build.zig)") orelse false;
+    const as_root = b.isRoot() or suite;
+    const test_all = b.step("test", "Run every module's tests (the ui, host and suite steps are in their own packages: zig build test-all in suite/)");
 
     if (b.isRoot()) {
         if (b.root.access(b.graph.io, "host/build.zig", .{})) |_| {
@@ -76,24 +86,14 @@ pub fn build(b: *std.Build) void {
         }
         // Packs the release tarball (scripts/package.py: host at the root, core in gabkit/, UI in ui/) and builds templates/minimal against
         // it from file:// in an empty cache. The inner builds run the toolchain directly: this step already holds a build-gate slot.
-        const Android = enum { auto, yes, no };
-        const package_android = b.option(Android, "package-android", "test-package: also build the template APK (auto: when an Android SDK is installed)") orelse .auto;
         const test_package = b.addSystemCommand(&.{ "python3", "-I" });
         test_package.addFileArg(b.path("scripts/package.py"));
-        test_package.addArgs(&.{ "test", b.root.joinString(b.allocator, "zig-out/test-package") catch @panic("out of memory"), "--zig", b.graph.zig_exe, "--android", @tagName(package_android) });
+        test_package.addArgs(&.{ "test", b.root.joinString(b.allocator, "zig-out/test-package") catch @panic("out of memory"), "--zig", b.graph.zig_exe });
         test_package.stdio = .inherit;
         test_package.has_side_effects = true;
         b.step("test-package", "Pack GabKit as a release tarball and build templates/minimal (release and dev-build) from it in an empty cache (needs network)").dependOn(&test_package.step);
         // The published core package omits the separate UI package.
         b.dependOnDirectoryMetadata(b.path("."));
-        if (b.root.access(b.graph.io, "ui/build.zig", .{})) |_| {
-            const ui_tests = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test", "--summary", "all" });
-            ui_tests.setCwd(b.path("ui"));
-            ui_tests.has_side_effects = true;
-            test_all.dependOn(&ui_tests.step);
-        } else |err| {
-            if (err != error.FileNotFound) std.debug.panic("could not check ui/build.zig: {s}", .{@errorName(err)});
-        }
     }
 
     var made: [mods.len]*std.Build.Module = undefined;
@@ -166,7 +166,7 @@ pub fn build(b: *std.Build) void {
         test_all.dependOn(save_errors);
     }
 
-    if (b.isRoot()) {
+    if (as_root) {
         // The shipped example effects (host/tools/fx) import with the Effect type at compile time and equal their run-time parse.
         const fx_examples = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path("host/tools/fx/examples_test.zig"),
@@ -196,8 +196,8 @@ pub fn build(b: *std.Build) void {
 
     // The animation runtime links ozz-animation (C++), so it is its own optional module and never part of the umbrella or the ABI
     // library (docs/3d.md "Animation"). Opt out with -Danim3d=false; a package that depends on GabKit opts in with `.anim3d = true`.
-    const anim3d_enabled = b.option(bool, "anim3d", "Build the gk_anim3d skeletal animation runtime and its tests (fetches ozz-animation; default: on when GabKit is the root package)") orelse b.isRoot();
-    if (anim3d_enabled) addAnim3d(b, target, optimize, mobile, &made, test_all);
+    const anim3d_enabled = b.option(bool, "anim3d", "Build the gk_anim3d skeletal animation runtime and its tests (fetches ozz-animation; default: on when GabKit is the root package)") orelse as_root;
+    if (anim3d_enabled) addAnim3d(b, target, optimize, mobile, &made, test_all, as_root);
 
     // C ABI library (exported `gk_*` functions). Owned by the abi work unit.
     // Desktop Linux links libc: std's no-libc Linux path expects a `getauxval` provided by executable startup code,
@@ -211,7 +211,6 @@ pub fn build(b: *std.Build) void {
     });
     abi.addImport("gabkit", gabkit);
     for (mods, 0..) |m, i| abi.addImport(m.name, made[i]);
-    abi.addImport("gk_gum", gumModule(b, target, optimize, null, &made, "gk_gum"));
 
     const lib_dyn = b.addLibrary(.{ .linkage = .dynamic, .name = "gabkit", .root_module = abi });
     const lib_static = b.addLibrary(.{ .linkage = .static, .name = "gabkit", .root_module = abi });
@@ -343,14 +342,14 @@ pub fn build(b: *std.Build) void {
     const host_anim = host_gabkit.import_table.get("gk_anim").?;
     const sprite_baker = b.addExecutable(.{
         .name = "gk-sprite-bake",
-        .root_module = spriteBakeModule(b, stb, astcenc, host_anim, "main.zig", .ReleaseSafe),
+        .root_module = spriteBakeModule(b, stb, astcenc, host_anim, "main.zig", tool_optimize),
     }).getEmittedBin();
     b.addNamedLazyPath("gk-sprite-bake", sprite_baker);
     // The baker as a library for the target (the animation editor bakes in process), without astc-encoder.
     const sprite_lib = spriteBakeModule(b, stb, null, made[indexOf("gk_anim")], "lib.zig", optimize);
     sprite_lib.resolved_target = target;
     b.modules.put(b.allocator, "gk_sprite_bake", sprite_lib) catch @panic("OOM");
-    if (b.isRoot()) {
+    if (as_root) {
         const sprite_run = b.addRunFile(sprite_baker);
         sprite_run.addPassthruArgs();
         sprite_run.has_side_effects = true;
@@ -370,7 +369,7 @@ pub fn build(b: *std.Build) void {
         const loc_baker_module = b.createModule(.{
             .root_source_file = b.path("tools/loc-bake/main.zig"),
             .target = host,
-            .optimize = .ReleaseSafe,
+            .optimize = tool_optimize,
             .imports = &.{
                 .{ .name = "gk_loc", .module = host_gabkit.import_table.get("gk_loc").? },
                 .{ .name = "gk_ui_text_api", .module = text_api },
@@ -380,8 +379,8 @@ pub fn build(b: *std.Build) void {
         b.addNamedLazyPath("gk-loc-bake", loc_baker);
         // glTF baking needs cgltf and meshoptimizer, fetched only when asked for: on in this repository, off for a package
         // that depends on GabKit unless it passes `.mesh = true` (docs/3d.md "Libraries").
-        const mesh_enabled = b.option(bool, "mesh", "Build the glTF mesh baker (fetches cgltf, meshoptimizer and ozz-animation; default: on when GabKit is the root package)") orelse b.isRoot();
-        addAssetBake(b, host_gabkit, stb, astcenc, host_anim, text_api, test_all, mesh_enabled, mobile);
+        const mesh_enabled = b.option(bool, "mesh", "Build the glTF mesh baker (fetches cgltf, meshoptimizer and ozz-animation; default: on when GabKit is the root package)") orelse as_root;
+        addAssetBake(b, host_gabkit, stb, astcenc, host_anim, text_api, test_all, mesh_enabled, mobile, as_root);
 
         // A game that uses GabKit UI and bakes meshes passes `.mesh = true` to both packages; this builds one and fails if
         // the build ends up with two GabKit instances. Not part of `test`: it compiles the baker in its own cache.
@@ -389,7 +388,7 @@ pub fn build(b: *std.Build) void {
         mesh_consumer.setCwd(b.path("tests/mesh-consumer"));
         mesh_consumer.has_side_effects = true;
         b.step("test-mesh-consumer", "Build a consumer of gabkit and gabkit_ui that bakes a glTF (one GabKit instance)").dependOn(&mesh_consumer.step);
-        if (b.isRoot()) {
+        if (as_root) {
             const loc_run = b.addRunFile(loc_baker);
             loc_run.addPassthruArgs();
             loc_run.has_side_effects = true;
@@ -425,7 +424,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-bake", "Run baker tests").dependOn(&bake_test.step);
     test_all.dependOn(&bake_test.step);
 
-    // Bindings generator: walks the abi module and writes gabkit.h + GabKit.g.cs.
+    // Bindings generator: walks the abi module and writes gabkit.h.
     const host_abi = abiModule(b, host, .Debug, true, false); // the runtime allocator is libc malloc
     const bindgen = b.addExecutable(.{
         .name = "gk-bindgen",
@@ -443,7 +442,7 @@ pub fn build(b: *std.Build) void {
         .install_dir = .prefix,
         .install_subdir = "bindings",
     }).step);
-    b.step("bindings", "Generate gabkit.h and GabKit.g.cs into zig-out/bindings").dependOn(&b.addInstallDirectory(.{
+    b.step("bindings", "Generate gabkit.h into zig-out/bindings").dependOn(&b.addInstallDirectory(.{
         .source_dir = out_dir,
         .install_dir = .prefix,
         .install_subdir = "bindings",
@@ -452,33 +451,17 @@ pub fn build(b: *std.Build) void {
     b.step("test-bindgen", "Run bindgen tests").dependOn(&bindgen_test.step);
     test_all.dependOn(&bindgen_test.step);
 
-    // Gum fixture bake for the ABI tests and the C# smoke test: zig-out/gum-fixture.bin.
-    const gum_fixture = b.addExecutable(.{
-        .name = "gum-fixture",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/abi/gum_fixture.zig"),
-            .target = host,
-            .optimize = .Debug,
-            .imports = &.{.{ .name = "gk_gum", .module = host_abi.import_table.get("gk_gum").? }},
-        }),
-    });
-    const fixture_run = b.addRunArtifact(gum_fixture);
-    const fixture_bin = fixture_run.addOutputFileArg("gum-fixture.bin");
-    const bindings_fixture_bin = fixture_run.addOutputFileArg("gum-bindings-fixture.bin");
-    const fixture_step = b.step("gum-fixture", "Write the Gum test fixture bakes to zig-out");
-    fixture_step.dependOn(&b.addInstallFile(fixture_bin, "gum-fixture.bin").step);
-    fixture_step.dependOn(&b.addInstallFile(bindings_fixture_bin, "gum-bindings-fixture.bin").step);
-
     // Cross-compiled libraries for mobile hosts: `zig build cross` builds them all into zig-out/cross/<dir>/.
-    // Optimize mode is -Dcross-optimize (default safe: ReleaseSafe keeps the runtime safety checks, so a host mistake
-    // that slips past the ABI validation traps instead of corrupting memory). Android links bionic through a generated --libc file that
+    // `cross` is a compile check: nothing installs its output into a game (the C# hosts that used it are gone), so the
+    // optimize mode -Dcross-optimize defaults to Debug, which also keeps every runtime safety check. Pass ReleaseSafe or
+    // ReleaseFast for libraries to ship. Android links bionic through a generated --libc file that
     // points at the NDK sysroot at -Dandroid-api, because std's no-libc Linux path expects a `getauxval` from
     // executable startup code that a shared object does not have. The default is API 29: `gk_io` runs on
     // `std.Io.Threaded`, whose threadlocals give the .so a (13 byte) TLS segment, and bionic loads one from API 29
     // on; it also needs `arc4random_buf` (API 28). iOS output is a static archive, so nothing is linked here.
-    const cross_optimize = b.option(std.builtin.Optimize, "cross-optimize", "Optimize mode for cross targets (default safe)") orelse .safe;
-    // Cross outputs are shipped inside apps, so they are stripped by default (the symbols the host needs are the
-    // dynamic ones, which strip keeps); -Dcross-strip=false keeps debug info for symbolication.
+    const cross_optimize = b.option(std.builtin.Optimize, "cross-optimize", "Optimize mode for cross targets (default Debug: `cross` is a compile check)") orelse .debug;
+    // Cross outputs are stripped by default (the symbols the host needs are the dynamic ones, which strip keeps);
+    // -Dcross-strip=false keeps debug info for symbolication.
     const cross_strip = b.option(bool, "cross-strip", "Strip cross-compiled libraries (default true)") orelse true;
     const cross_all = b.step("cross", "Build GabKit and the SDL host for Android and iOS");
     if (b.isRoot()) {
@@ -525,7 +508,7 @@ pub fn build(b: *std.Build) void {
     // A build proof only; nothing here is part of `zig build cross` or `zig build test`.
     // Opt in with -Dcheck-3d-libs: declaring the steps fetches all four packages, so they are not defined by default.
     const check_3d = b.option(bool, "check-3d-libs", "Define the check-3d-libs steps (fetches cgltf, meshoptimizer, bc7enc_rdo and ozz-animation)") orelse false;
-    if (b.isRoot() and check_3d) {
+    if (as_root and check_3d) {
         const check_all = b.step("check-3d-libs", "Build cgltf, meshoptimizer, bc7enc_rdo and ozz-animation for Linux, Android arm64 and iOS arm64");
         const check_targets = [_]struct { name: []const u8, triple: []const u8 }{
             .{ .name = "linux-x86_64", .triple = "x86_64-linux-gnu" },
@@ -654,7 +637,7 @@ fn addAnim3dProbe(b: *std.Build, ozz_dep: *std.Build.Dependency, target: std.Bui
 
 /// `gk_anim3d` and its tests. The C++ side (ozz plus `src/anim3d/c`) is built for `target`; the tests also link the offline
 /// builders, because they author rigs with hand-computed keys.
-fn addAnim3d(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mobile: Mobile, made: *const [mods.len]*std.Build.Module, test_all: *std.Build.Step) void {
+fn addAnim3d(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, mobile: Mobile, made: *const [mods.len]*std.Build.Module, test_all: *std.Build.Step, as_root: bool) void {
     const ozz_dep = b.lazyDependency("ozz_animation", .{}) orelse return;
     const rt = anim3dRuntimeC(b, ozz_dep, target, optimize, mobile);
     const runtime_c = rt.module;
@@ -668,7 +651,7 @@ fn addAnim3d(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
             .{ .name = "gk_ozz", .module = runtime_c },
         },
     });
-    if (!b.isRoot()) return;
+    if (!as_root) return;
     const offline_c = b.addTranslateC(.{ .root_source_file = b.path("tools/asset-bake/ozz_offline.h"), .target = target, .optimize = optimize, .link_libc = true }).createModule();
     offline_c.linkLibrary(libs3d.ozzOffline(b, ozz_dep, target, optimize, rt.lib));
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
@@ -698,7 +681,6 @@ const CrossTarget = struct {
 const cross_targets = [_]CrossTarget{
     .{ .step = "android-arm64", .triple = "aarch64-linux-android", .linkage = .dynamic, .dir = "android/arm64-v8a" },
     .{ .step = "android-x86_64", .triple = "x86_64-linux-android", .linkage = .dynamic, .dir = "android/x86_64" },
-    .{ .step = "android-arm", .triple = "arm-linux-androideabi", .linkage = .dynamic, .dir = "android/armeabi-v7a" },
     .{ .step = "ios-arm64", .triple = "aarch64-ios.14.0", .linkage = .static, .dir = "ios/arm64" },
     .{ .step = "ios-sim-arm64", .triple = "aarch64-ios.14.0-simulator", .linkage = .static, .dir = "ios-simulator/arm64" },
 };
@@ -718,21 +700,9 @@ fn abiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const abi = b.createModule(.{ .root_source_file = b.path("src/abi/root.zig"), .target = target, .optimize = optimize, .link_libc = if (link_libc) true else null, .strip = strip_opt });
     abi.addImport("gabkit", gabkit);
     for (mods, 0..) |m, i| abi.addImport(m.name, made[i]);
-    abi.addImport("gk_gum", gumModule(b, target, optimize, strip_opt, &made, null));
     return abi;
 }
 
-/// The Gum runtime (gum/src/root.zig) for `target`, over the subsystem modules `made` (indexed like `mods`). It is
-/// part of the one native library; gum/build.zig builds the same module for its own tests and tools.
-fn gumModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, strip: ?bool, made: []const *std.Build.Module, module_name: ?[]const u8) *std.Build.Module {
-    const module_options: std.Build.Module.CreateOptions = .{ .root_source_file = b.path("gum/src/root.zig"), .target = target, .optimize = optimize, .strip = strip };
-    const gum = if (module_name) |export_name| b.addModule(export_name, module_options) else b.createModule(module_options);
-    for ([_][]const u8{ "gk_foundation", "gk_hash", "gk_ui_policy" }) |name| gum.addImport(name, made[indexOf(name)]);
-    const options = b.addOptions();
-    options.addOption(?[]const u8, "gum_project", null);
-    gum.addImport("gk_gum_options", options.createModule());
-    return gum;
-}
 
 /// ASTC block footprints the baker can encode; all square.
 pub const AstcBlock = enum { @"4x4", @"5x5", @"6x6", @"8x8" };
@@ -1324,13 +1294,14 @@ fn addAssetBake(
     test_all: *std.Build.Step,
     mesh_enabled: bool,
     mobile: Mobile,
+    as_root: bool,
 ) void {
     const host = b.graph.host;
-    const sprite_lib = spriteBakeModule(b, stb, astcenc, anim, "lib.zig", .ReleaseSafe);
+    const sprite_lib = spriteBakeModule(b, stb, astcenc, anim, "lib.zig", tool_optimize);
     const loc_lib = b.createModule(.{
         .root_source_file = b.path("tools/loc-bake/root.zig"),
         .target = host,
-        .optimize = .ReleaseSafe,
+        .optimize = tool_optimize,
         .imports = &.{
             .{ .name = "gk_loc", .module = host_gabkit.import_table.get("gk_loc").? },
             .{ .name = "gk_ui_text_api", .module = text_api },
@@ -1339,7 +1310,7 @@ fn addAssetBake(
     const demo_schema = b.createModule(.{
         .root_source_file = b.path("tools/bake/demo_schema.zig"),
         .target = host,
-        .optimize = .ReleaseSafe,
+        .optimize = tool_optimize,
         .imports = &.{.{ .name = "gabkit", .module = host_gabkit }},
     });
     // The mesh kind's bake-time libraries (docs/3d.md "Libraries"): never part of a game's runtime.
@@ -1371,7 +1342,7 @@ fn addAssetBake(
         const anim3d_host = b.createModule(.{
             .root_source_file = b.path("src/anim3d/root.zig"),
             .target = host,
-            .optimize = .ReleaseSafe,
+            .optimize = tool_optimize,
             .imports = &.{
                 .{ .name = "gk_gkan", .module = host_gabkit.import_table.get("gk_gkan").? },
                 .{ .name = "gk_mesh", .module = host_gabkit.import_table.get("gk_mesh").? },
@@ -1390,7 +1361,7 @@ fn addAssetBake(
     const lib_module = b.createModule(.{
         .root_source_file = b.path("tools/asset-bake/root.zig"),
         .target = host,
-        .optimize = .ReleaseSafe,
+        .optimize = tool_optimize,
         .imports = imports,
     });
     b.modules.put(b.allocator, "gk_asset_bake", lib_module) catch @panic("OOM");
@@ -1409,7 +1380,7 @@ fn addAssetBake(
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/asset-bake/main.zig"),
             .target = host,
-            .optimize = .ReleaseSafe,
+            .optimize = tool_optimize,
             .imports = imports,
         }),
     }).getEmittedBin();
@@ -1430,7 +1401,7 @@ fn addAssetBake(
         .root_module = b.createModule(.{
             .root_source_file = b.path("tools/asset-bake/identity.zig"),
             .target = host,
-            .optimize = .ReleaseSafe,
+            .optimize = tool_optimize,
         }),
     }));
     identity.addFileArg(scene_identity_probe.getEmittedBin());
@@ -1451,7 +1422,7 @@ fn addAssetBake(
         }),
     });
     b.addNamedLazyPath("gk-asset-bake-e2e", e2e.getEmittedBin());
-    if (!b.isRoot()) return;
+    if (!as_root) return;
 
     const run = b.addRunFile(baker);
     run.addPassthruArgs();

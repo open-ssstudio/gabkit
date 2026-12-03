@@ -1,0 +1,12 @@
+.{
+    .name = .gabkit_suite,
+    .version = "0.0.0",
+    .fingerprint = 0x4424279579977d1d,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .gabkit = .{ .path = ".." },
+        .gabkit_host = .{ .path = "../host" },
+        .gabkit_ui = .{ .path = "../ui" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon" },
+}
