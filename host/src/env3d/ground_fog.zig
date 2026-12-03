@@ -844,7 +844,15 @@ const bake_size = 512;
 /// Where and how finely a frame bakes: the world rectangle of the drawn tiles from `min`, in texels of `texel` metres, `size` of them a side
 /// (`bake_size` at most). A tile is 32 texels a side, fewer when the whole grid would not fit, so the texels sit on the grid's lattice and keep their size
 /// whatever the cull leaves, and the baked detail does not swim.
-const BakeExtent = struct { min: [2]f32, texel: f32, size: [2]u32 };
+const BakeExtent = struct {
+    min: [2]f32,
+    texel: f32,
+    size: [2]u32,
+
+    fn texels(e: BakeExtent) u32 {
+        return e.size[0] * e.size[1];
+    }
+};
 
 fn bakeExtent(view: TileView, ids: []const u32) BakeExtent {
     var lo: [2]f32 = .{ std.math.floatMax(f32), std.math.floatMax(f32) };
@@ -964,6 +972,8 @@ pub const Stats = struct {
     tiles_total: u32 = 0,
     /// Quads the drawn tiles hold (`tiles_drawn * fog_tile_quads^2`); tiles on the grid's far edge hold some past it, which collapse.
     quads_drawn: u32 = 0,
+    /// Texels the MOTION fog's bake drew this frame, summed over the scenes (the bake is `bake_size` square at most).
+    bake_texels: u32 = 0,
     fx_scenes: u32 = 0,
     lights_considered: u32 = 0,
     lights_selected: u32 = 0,
@@ -1628,6 +1638,7 @@ pub const GroundFogEffect = struct {
             st.tiles_total += per_side * per_side;
             st.tiles_drawn += tile_count;
             st.quads_drawn += tile_count * fog_tile_quads * fog_tile_quads;
+            if (baked != null) st.bake_texels += bakeExtent(view, tiles[0..tile_count]).texels();
             if (shafts_on) {
                 st.shaft_scenes += 1;
                 st.shadow_lights_selected += shafts.?.params[0];

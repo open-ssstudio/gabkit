@@ -2117,10 +2117,11 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
         const gf = demo.gfx.stats(drawer);
         const grid_res = std.math.clamp(@as(u32, demo.gf_res orelse 256), 32, 512);
         const grid_vertices = (grid_res + 1) * (grid_res + 1);
-        std.debug.print("  ground fog: {d} scenes ({s} camera, {s}, {s}): {d} of {d} tiles drawn ({d} quads, {d} vertices shaded of {d} in the grid)\n", .{
+        std.debug.print("  ground fog: {d} scenes ({s} camera, {s}, {s}): {d} of {d} tiles drawn ({d} quads, {d} vertices shaded of {d} in the grid, {d} bake texels)\n", .{
             gf.scenes,                                              if (demo.iso) "orthographic" else "perspective", if (demo.effectsOn()) "on" else "off", if (demo.gfx.no_cull) "no cull" else "tile cull",
             gf.tiles_drawn,                                         gf.tiles_total,                                  gf.quads_drawn,                                           gf.tiles_drawn * (env3d.ground_fog_tile_quads + 1) * (env3d.ground_fog_tile_quads + 1),
             grid_vertices,
+            gf.bake_texels,
         });
     }
     if (demo.classic != .none) std.debug.print("  classic fog: {d} scenes ({s}, per-vertex {s}); the volumetric fog: {d} scenes\n", .{ scene.distance_fog_scenes, @tagName(demo.classic), if (demo.classic == .retro) "on" else "off", scene.fog_scenes });

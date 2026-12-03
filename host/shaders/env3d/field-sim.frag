@@ -132,14 +132,19 @@ void main() {
         vec4 s0 = stamps[i * 3];
         vec4 s1 = stamps[i * 3 + 1];
         vec4 s2 = stamps[i * 3 + 2];
-        vec2 ab = s0.zw - s0.xy;
-        float t = clamp(dot(uv - s0.xy, ab) / max(dot(ab, ab), 1e-12), 0.0, 1.0);
-        vec2 offset = uv - (s0.xy + ab * t);
-        float dist = length(offset);
-        // Past a stamp's reach (the capsule's shove, the disc's rim or the ring's outer tail) it does nothing:
-        // skip its smoothsteps and exponentials, which is most of the stamps for most texels.
+        // Past a stamp's reach (the capsule's shove, the disc's rim or the ring's outer tail) it does nothing. Each kind rejects
+        // with the cheapest test first (a box, a squared distance): a texel meets most of the stamps outside their reach, and a
+        // GPU runs a block of texels together, so the work a stamp costs there is what a rejection leaves.
         if (s2.x < 0.5) {
-            if (dist > s1.x * 2.0 + c.w + px.x) continue;
+            float reach = s1.x * 2.0 + c.w + px.x;
+            vec2 lo = min(s0.xy, s0.zw) - reach;
+            vec2 hi = max(s0.xy, s0.zw) + reach;
+            if (any(lessThan(uv, lo)) || any(greaterThan(uv, hi))) continue;
+            vec2 ab = s0.zw - s0.xy;
+            float t = clamp(dot(uv - s0.xy, ab) / max(dot(ab, ab), 1e-12), 0.0, 1.0);
+            vec2 offset = uv - (s0.xy + ab * t);
+            float dist = length(offset);
+            if (dist > reach) continue;
             // Capsule: carves its own shape, and drags the fog along and shoves it out as fast as the body moves (capped at
             // the push speed); a body that stands still leaves the flow alone.
             float cover = 1.0 - sstep(s1.x * 0.7, s1.x * 1.1 + px.x, dist);
@@ -151,13 +156,18 @@ void main() {
             v = mix(v, s1.zw * d.z + outward * min(speed, c.z), m * inject_k);
         } else if (s2.x < 1.5) {
             // Disc: a sustained clear, full inside and soft toward the rim.
-            if (length(uv - s0.xy) > s1.x) continue;
-            float cover = 1.0 - sstep(s1.x * (1.0 - s2.y), s1.x, length(uv - s0.xy));
+            vec2 from = uv - s0.xy;
+            float dist2 = dot(from, from);
+            if (dist2 > s1.x * s1.x) continue;
+            float cover = 1.0 - sstep(s1.x * (1.0 - s2.y), s1.x, sqrt(dist2));
             carved = mix(carved, 1.0, cover * s1.y * carve_k);
         } else {
             // Ring: a burst's front pushes outward and clears inside, so the fog piles at the rim.
-            float rd0 = length(uv - s0.xy);
-            if (rd0 > s1.x + (rim.z > 0.0 ? 4.0 : 3.0) * s2.y) continue;
+            vec2 from = uv - s0.xy;
+            float outer = s1.x + (rim.z > 0.0 ? 4.0 : 3.0) * s2.y;
+            float dist2 = dot(from, from);
+            if (dist2 > outer * outer) continue;
+            float rd0 = sqrt(dist2);
             vec2 out_dir = (uv - s0.xy) / max(rd0, 1e-5);
             // exp(-x * x), not pow(x, 2): pow of a negative base is undefined (NaN on real drivers), and a NaN stays in the field.
             float ring_x = (rd0 - s1.x) / max(s2.y, 1e-5);
