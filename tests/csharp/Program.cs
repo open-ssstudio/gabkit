@@ -25,7 +25,7 @@ static unsafe partial class Program
 
     static int Main()
     {
-        Eq(0x000100u, GabKitNative.gk_version(), "gk_version packs 0.1.0");
+        Eq(0x000101u, GabKitNative.gk_version(), "gk_version packs 0.1.1");
 
         // Replay contract: pinned xoshiro256** sequence for seed 42.
         gk_rng r;
