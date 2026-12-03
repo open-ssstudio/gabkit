@@ -72,9 +72,9 @@ Verify cheapest first. A later stage never runs per feature; each runs once per 
 
 | Stage | When | What runs |
 |---|---|---|
-| 1. Feature | each branch | The dev watcher (`zig build dev`, below) or a desktop build, plus only the steps covering the change: `test-<module>`, the touched package's own `test-*` step, and for visual work a desktop demo or `zig build shot` and `check-shots` where the package has a shot gate. Code that only exists on Android or iOS (JNI, Vulkan-on-Mali paths, platform bridges) uses `zig build cross` or an APK as its feature check. Nothing else: no full suite, `cross`, APK or bench |
+| 1. Feature | each branch | The dev watcher (`zig build dev`, below) or a desktop build, plus only the steps covering the change: `test-<module>`, the touched package's own `test-*` step, and for visual work a desktop demo or `zig build shot` and `check-shots` where the package has a shot gate. Code that only exists on Android or iOS (JNI, Vulkan-on-Mali paths, platform bridges) uses `zig build cross` or an APK as its feature check. A change to a module that `ui/` or `host/` imports (`gk_hash`, `gk_motion`, `gk_numfmt`, `gk_rng`, `ui/src/text_api.zig`, `rich*.zig`, `gum_style.zig`) also runs that package's `test`. Nothing else: no full suite, `cross`, APK or bench |
 | 2. Merge | after review | The feature merges into the current release branch `release-<version>` (worktree `~/ws/gabkit-release-<version>`); the reviewer reruns only the feature's steps |
-| 3. Integration | every planned feature merged | `test-all` and `cross` below, once, on the release branch, desktop; fixes batched, then only the steps covering them. Then the API and documentation pass (doctrine) over every public module the release changed: Zig doc comments written as public developer documentation |
+| 3. Integration | every planned feature merged | `test-all`, `cross` and `test-package` below, once, on the release branch, desktop; fixes batched, then only the steps covering them. Then the API and documentation pass (doctrine) over every public module the release changed: Zig doc comments written as public developer documentation |
 | 4. Profile | after 3 | Desktop profiling and the combat bench (`check`, then `bench`); fix what is clearly expensive |
 | 5. Emulator | after 4 | One Android build with x86_64 opted in, run on an x86_64 emulator: it starts, draws and takes input |
 | 6. Device | after 5 | The arm64 build on the owner's phone and the device check (`host/tests/consumer/CHECK.md`) |
@@ -82,12 +82,13 @@ Verify cheapest first. A later stage never runs per feature; each runs once per 
 
 A task whose result is a measurement (an optimisation) runs the combat bench or its own bench as its stage-1 check.
 
-Stage 3 is two commands, run once on the release branch (`suite/` builds the core, `ui/` and `host/` as one graph with one
+Stage 3 is three commands, run once on the release branch (`suite/` builds the core, `ui/` and `host/` as one graph with one
 cache, so a tool shared by several packages compiles once):
 
 ```bash
 cd suite && zig build test-all -j10 --summary all   # every package's tests: core modules, bakers, abi, 3d, ui, text, assets, host, anim-edit, Android Gradle checks
 cd suite && zig build cross -j10 --summary all      # compile checks (Debug) for Android arm64 and x86_64 and iOS: libgabkit, the text engine, the SDL host with agent control
+zig build test-package --summary all             # the packed release tarball, from the repo root (until CI runs it, GKIT-98)
 ```
 
 `-j10` keeps a cold cache (a fresh `suite/.zig-cache`) under the gate's 11G cap: the default 20 jobs was killed twice at start.
@@ -96,6 +97,14 @@ them on small fixtures (`tool_optimize` in the root `build.zig`; a game's build 
 libraries they link, the text engine and the determinism and world-hash tests stay optimised. `cross` is Debug for the same
 reason: it checks that the code compiles for the device and nothing consumes its output; pass `-Dcross-optimize=safe` to a
 package's own `zig build cross` for libraries to ship.
+
+`-j` caps only the suite's own graph. The nested `zig build` children (the consumer builds in the host `cross`, `ui/tests/consumer`,
+the Android Gradle checks) use default jobs in their own caches; the cold `cross -j10` (6m41, 182 steps) and cold
+`test-all -j10` (12m32, 612 steps) both stayed under the 11G cap with that, as measured on this machine.
+
+Release-mode compile coverage in stage 3 is `test-android-gradle` inside `test-all`: it builds the Android host with LLVM
+ReleaseSafe from a path checkout. The bakers' ReleaseSafe compile (what a game's build uses) is first exercised by a game build
+at stage 5; stage 3 builds them in Debug.
 
 Single steps for stage 1, each from its own package:
 
@@ -114,11 +123,13 @@ Profile (stage 4): `cd tools/combat-bench && zig build check` (headless replays,
 and `zig build bench` (GPU timing on the RTX 3060 against `baselines/`, `VK_DRIVER_FILES` unset).
 
 `test-package` (the release tarball, `scripts/package.py`, built from `file://` in an empty cache: templates/minimal desktop
-in release and `dev-build`) is not in the local stages: CI runs it on tags (GKIT-98). It needs network (every lazy
-dependency is fetched into an empty cache) and about 1.3 GB under `zig-out/test-package/` while it runs; on success the script
-deletes `cache`, `global-cache` and `stage` there and keeps the tarball and the log. `scripts/package.py pack` refuses a tree
-with uncommitted or untracked changes under the shipped paths and stages only git-tracked files; `test` (and
-`pack --allow-dirty`) warns instead. The Android APK is covered by `test-android-gradle`, not by the package test.
+in release and `dev-build`) stays in stage 3 until CI exists; it moves to CI on tags with GKIT-98. It checks that the shipped
+`.paths` are complete, which `test-android-gradle` (a path checkout) does not. Run it from the root of a committed tree: it
+needs network (every lazy dependency is fetched into an empty cache) and about 1.3 GB under `zig-out/test-package/` while it
+runs; on success the script deletes `cache`, `global-cache` and `stage` there and keeps the tarball and the log.
+`scripts/package.py pack` refuses a tree with uncommitted or untracked changes under the shipped paths and stages only
+git-tracked files; `test` (and `pack --allow-dirty`) warns instead. The template's tarball APK check was dropped (GKIT-97);
+`test-android-gradle` covers the host APK from the path checkout, not from the tarball.
 
 - Tests are hermetic: they pass in a fresh clone with only the Zig global cache. Test data is committed (small) or a
   pinned `build.zig.zon` dependency, never a file in a git-ignored folder.

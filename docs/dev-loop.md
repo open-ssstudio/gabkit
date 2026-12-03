@@ -91,7 +91,7 @@ relaunch. A release app refuses agent control and capture at configure time.
 `tool-check`, `tool-release`, `tool-gk-ctl`, `tool-gk-ctl-bin`, `tool-gk-prof`, `tool-gk-prof-bin`), so a second `addGame` in the same `build.zig` does not collide on step names. A prefixed game's watcher
 keeps its state in `.gk-dev-tool` instead of `.gk-dev`.
 
-CI, the reviewer's full suite and every release build stay clean one-shot LLVM builds.
+The stage-3 suite (`suite/`: `test-all`, `cross`) and every release build run one-shot, not under the watcher; `zig build release` is the clean LLVM build.
 
 ## `zig build dev`
 
