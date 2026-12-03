@@ -936,7 +936,22 @@ pub fn Callbacks(comptime Game: type) type {
                     if (!windowIs(m, want)) warnWindowSize(m, want);
                 } else |_| {}
             }
-            var device = host.gpu.Device.initWith(.{ .wading_clip = config.wading_clip }) catch |failure| {
+            // Android: the code cache dir (not backed up, cleared on update). Elsewhere the app's data dir, as crash reports and saves.
+            var cache_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const pref = if (host.code_cache_android.supported) null else sdl.SDL_GetPrefPath(config.org.ptr, (config.app_name orelse config.title).ptr);
+            defer if (pref) |dir| sdl.SDL_free(dir);
+            const cache_dir: ?[]const u8 = if (host.gpu.Device.videoIsHeadless()) null else if (pref) |dir| std.mem.span(dir) else host.code_cache_android.path(&cache_dir_buf);
+            if (cache_dir == null and !host.gpu.Device.videoIsHeadless()) sdl.SDL_Log("gk pipeline cache: disabled, the cache directory is unavailable");
+            // The file is bound to this executable (its GNU build id, set by `crash.init` above) and the app version, so a rebuild that keeps
+            // the default version still drops it.
+            var build_buf: [256]u8 = undefined;
+            const exe_id = host.crash.buildId();
+            const cache_build = if (exe_id.len == 0) config.app_version else std.fmt.bufPrint(&build_buf, "{s}/{s}", .{ exe_id, config.app_version }) catch config.app_version;
+            var device = host.gpu.Device.initWith(.{
+                .wading_clip = config.wading_clip,
+                .pipeline_cache_dir = cache_dir,
+                .pipeline_cache_build = cache_build,
+            }) catch |failure| {
                 sdl.SDL_Log("GabKit GPU startup: %s", sdl.SDL_GetError());
                 _ = sdl.SDL_ShowSimpleMessageBox(sdl.SDL_MESSAGEBOX_ERROR, "Graphics unavailable", sdl.SDL_GetError(), window);
                 return failure;
@@ -979,6 +994,7 @@ pub fn Callbacks(comptime Game: type) type {
             };
             state.ctx.agent = control.*;
             try state.ctx.agent.registerQuery("power", null, host.power.query);
+            try state.ctx.agent.registerQuery("gpu", null, host.gpu.Device.pipeline_cache_query);
             try state.ctx.agent.registerQuery("haptics", null, host.haptics.query);
             try state.ctx.agent.registerQuery("gestures", null, host.gestures.query);
             state.ctx.syncGestures();
@@ -1050,6 +1066,9 @@ pub fn Callbacks(comptime Game: type) type {
                 try cancelPointer(state);
                 try cancelFingers(state);
                 try deliverGame(state, .background);
+                // After the game's own save; the watchdog is suspended (`watchdog.background`), so the write needs no grace. It may be
+                // the last chance to persist the cache (Android kills the process without a quit).
+                ctx.device.savePipelineCache();
             }
             if (life.low_memory) try deliverGame(state, .low_memory);
             if (life.resumed) {
@@ -1772,6 +1791,8 @@ pub fn Callbacks(comptime Game: type) type {
                 const writer_stalled = host.profiler.enabled and ctx.agent.captureWriterStalled();
                 ctx.agent.deinit();
                 ctx.destroyCursors();
+                host.watchdog.allowStall(5_000);
+                ctx.device.savePipelineCache();
                 sdl.SDL_ReleaseWindowFromGPUDevice(ctx.device.handle, ctx.window);
                 ctx.device.deinit();
                 sdl.SDL_DestroyWindow(ctx.window);

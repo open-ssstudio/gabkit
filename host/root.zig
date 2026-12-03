@@ -15,6 +15,7 @@ pub const gestures = @import("src/gestures.zig");
 pub const power = @import("src/power.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
 pub const haptics = @import("src/haptics.zig");
+pub const code_cache_android = @import("src/code_cache_android.zig");
 /// Phone presets of `--gk-device` (docs/host.md "Fake safe area and device presets").
 pub const device_presets = @import("src/device_presets.zig");
 pub const app = @import("src/app.zig");
