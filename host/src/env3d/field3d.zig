@@ -1038,15 +1038,13 @@ pub const Field = struct {
         for (0..f.core.step.substeps) |pass| {
             const uniform = simUniform(&f.core, @intCast(pass));
             const next = at +% 1;
-            if (!stepPass(cmd, f.state[next], f.sim_pipe, f.state[at], f.sampler, &uniform, @sizeOf(SimUniform))) {
+            // The crowd lands on the pass's own output, with that pass's dt, before the next pass reads it: in the same render pass, so
+            // a tiler keeps the texture in tile memory between the sim's draw and the discs.
+            const with_crowd: ?Crowd = if (drawn) .{ .field = f, .vertices = crowd_slot.?.vertices } else null;
+            if (!stepPass(cmd, f.state[next], f.sim_pipe, f.state[at], f.sampler, &uniform, @sizeOf(SimUniform), with_crowd)) {
                 // Pass 0 writes the other texture; pass 1 writes `state[cur]`, the committed one. A failure at pass 2 or later has
                 // therefore damaged it (a failure at pass 1 means only pass 0 ran), so the field starts from rest next time.
                 if (pass >= 2) f.core.force_reset = true;
-                return error.GpuCommand;
-            }
-            // The crowd lands on the pass's own output, with that pass's dt, before the next pass reads it.
-            if (drawn and !f.crowdPass(cmd, f.state[next], crowd_slot.?.vertices)) {
-                if (pass + 1 >= 2) f.core.force_reset = true;
                 return error.GpuCommand;
             }
             at = next;
@@ -1054,7 +1052,7 @@ pub const Field = struct {
         f.recorded = true;
         if (f.debug) |t| {
             const du: DebugUniform = .{ .a = .{ f.core.config.size, 0, 0, 0 } };
-            _ = stepPass(cmd, t, f.debug_pipe.?, f.state[at], f.sampler, &du, @sizeOf(DebugUniform));
+            _ = stepPass(cmd, t, f.debug_pipe.?, f.state[at], f.sampler, &du, @sizeOf(DebugUniform), null);
         }
     }
 
@@ -1072,18 +1070,12 @@ pub const Field = struct {
         return true;
     }
 
-    /// The crowd's discs over `target` (a sim pass's output, LOAD): per batch one instanced draw of the carve (R) and, for a moving batch,
-    /// one of the velocity (GB). False when the pass could not begin.
-    fn crowdPass(f: *Field, cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture, vertices: *sdl.SDL_GPUBuffer) bool {
-        const timing = host.gpu.gpu_timing.scope(cmd, .field_crowd);
-        defer timing.end();
+    const Crowd = struct { field: *Field, vertices: *sdl.SDL_GPUBuffer };
+
+    /// The crowd's discs over the sim's output in the open pass `rp`: per batch one instanced draw of the carve (R) and, for a moving
+    /// batch, one of the velocity (GB).
+    fn crowdDraws(f: *Field, cmd: *sdl.SDL_GPUCommandBuffer, rp: *sdl.SDL_GPURenderPass, vertices: *sdl.SDL_GPUBuffer) void {
         const pipes = f.crowd_gpu.?.pipes;
-        const rp = sdl.SDL_BeginGPURenderPass(cmd, &.{
-            .texture = target,
-            .load_op = sdl.SDL_GPU_LOADOP_LOAD,
-            .store_op = sdl.SDL_GPU_STOREOP_STORE,
-        }, 1, null) orelse return false;
-        defer sdl.SDL_EndGPURenderPass(rp);
         for (f.core.crowd_batch[0..f.core.crowd_batch_count]) |b| {
             for ([2]bool{ false, true }) |velocity| {
                 if (velocity and !b.moving) continue;
@@ -1095,7 +1087,6 @@ pub const Field = struct {
                 sdl.SDL_DrawGPUPrimitives(rp, 4, b.count, 0, 0);
             }
         }
-        return true;
     }
 
     fn finishFn(owner: *anyopaque, submitted: bool) void {
@@ -1111,8 +1102,8 @@ pub const Field = struct {
         f.core.commit();
     }
 
-    /// One fullscreen triangle into `target`, reading `input`; false when the pass could not begin.
-    fn stepPass(cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture, p: *sdl.SDL_GPUGraphicsPipeline, input: *sdl.SDL_GPUTexture, sampler: *sdl.SDL_GPUSampler, data: *const anyopaque, bytes: u32) bool {
+    /// One fullscreen triangle into `target`, reading `input`, then the crowd's discs over it in the same pass; false when the pass could not begin.
+    fn stepPass(cmd: *sdl.SDL_GPUCommandBuffer, target: *sdl.SDL_GPUTexture, p: *sdl.SDL_GPUGraphicsPipeline, input: *sdl.SDL_GPUTexture, sampler: *sdl.SDL_GPUSampler, data: *const anyopaque, bytes: u32, discs: ?Crowd) bool {
         const timing = host.gpu.gpu_timing.scope(cmd, .field_sim);
         defer timing.end();
         const rp = sdl.SDL_BeginGPURenderPass(cmd, &.{
@@ -1125,6 +1116,7 @@ pub const Field = struct {
         sdl.SDL_BindGPUFragmentSamplers(rp, 0, &[1]sdl.SDL_GPUTextureSamplerBinding{.{ .texture = input, .sampler = sampler }}, 1);
         sdl.SDL_PushGPUFragmentUniformData(cmd, 0, data, bytes);
         sdl.SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+        if (discs) |c| c.field.crowdDraws(cmd, rp, c.vertices);
         return true;
     }
 };
