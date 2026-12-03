@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `gk-ctl --adb` finds the newest game again when the app holds several discovery files: it lists them with `ls -1t` and splits
+  on any whitespace, since toybox `ls` without a terminal printed them on one line on a Xiaomi (Android 16), so no game was found
+  after a restart.
 - Ground fog is much cheaper per pixel at full resolution (GKIT-87). The vertex shader now evaluates the fog's smooth shape (layer
   depth, slope and bank, four taps one texel apart) and the rasteriser interpolates it, so the plain, lit, FX and shafts fragment
   shaders make no height-field noise tap: with detail off about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit
