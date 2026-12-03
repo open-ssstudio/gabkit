@@ -1,5 +1,5 @@
 //! Scroll physics for a scroll view: drag, inertia, hard clamping. Pure arithmetic, no tree; `controls.zig` binds it
-//! to the scroll view's inner panel (ported from `gum/src/controls/scroll.zig`).
+//! to the scroll view's inner panel .
 //!
 //! Gum Forms' ScrollViewer has no drag or inertia of its own (mouse wheel and scroll bars only), and its scroll bars
 //! clamp the value to `[0, max(0, innerPanel size - clipContainer size)]` (`ScrollViewer.UpdateVerticalScrollBarValues`,

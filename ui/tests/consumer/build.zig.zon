@@ -4,5 +4,5 @@
     .fingerprint = 0x2da6ff6ea93ceacb,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{ .gabkit_ui = .{ .path = "../.." } },
-    .paths = .{ "build.zig", "build.zig.zon", "test.zig", "project", "native", "fonts.zon" },
+    .paths = .{ "build.zig", "build.zig.zon", "test.zig", "native" },
 }

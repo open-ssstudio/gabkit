@@ -16,10 +16,9 @@ const config = @import("config.zig");
 const format = @import("format.zig");
 const ui = @import("ui.zig");
 const ui_nav = @import("ui_nav.zig");
-const gum = @import("gum.zig");
 
 /// Files whose `pub export fn`s and types belong to the ABI in addition to this one's declarations.
-pub const namespaces = .{ io, save, config, format, ui, ui_nav, gum };
+pub const namespaces = .{ io, save, config, format, ui, ui_nav };
 
 /// A library must not print a stack trace through std's default handler: it keeps a threadlocal, and a TLS segment
 /// in a shared object does not load on Android below API 29. Print the message and trap instead.
@@ -117,7 +116,6 @@ const out_only_enums = .{
     ui.gk_button_event,
     ui_nav.gk_nav_op_kind,
     ui_nav.gk_nav_layer,
-    gum.gk_gum_cmd_kind,
 };
 
 fn isOutOnly(comptime T: type) bool {

@@ -1,5 +1,5 @@
 //! Controls for GabKit UI over a `Screen`: button, toggle, check box, radio button (grouped), tab group, scroll view,
-//! text input focus and a generic draggable. A port of `gum/src/controls/ui.zig` onto node `Id`s. The host feeds
+//! text input focus and a generic draggable. Built on node `Id`s. The host feeds
 //! pointer, hover, wheel and key input and `step(dt)`; the controls write the visual states into the tree and queue
 //! `Event`s that the caller drains with `poll`. Nothing calls back into host code.
 //!
