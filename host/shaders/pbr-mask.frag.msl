@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 2ccd2cba84c55be8f16f818f0db29e3eb28e2a7b77e7693bb1cb3fe56c8461b2
+// GabKit source SHA-256: 95504f435194944d360dd0fa7d1721eb34f336a44f666b1b1e87b72c89bcafd8
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -177,35 +177,47 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _175 [[buffer
         _385 = fast::normalize(_175.camera.xyz - in.v_world);
     }
     float3 v = _385;
-    float4 mr = t_mr.sample(t_mrSmplr, in.v_uv);
-    float _410;
+    float4 mr = float4(1.0);
+    if ((_254.flags.x & 8u) != 0u)
+    {
+        mr = t_mr.sample(t_mrSmplr, in.v_uv);
+    }
+    float _418;
     if (in.v_override.x >= 0.0)
     {
-        _410 = in.v_override.x;
+        _418 = in.v_override.x;
     }
     else
     {
-        _410 = mr.z * _254.params.x;
+        _418 = mr.z * _254.params.x;
     }
-    float metallic = _410;
-    float _426;
+    float metallic = _418;
+    float _434;
     if (in.v_override.y >= 0.0)
     {
-        _426 = in.v_override.y;
+        _434 = in.v_override.y;
     }
     else
     {
-        _426 = mr.y * _254.params.y;
+        _434 = mr.y * _254.params.y;
     }
-    float roughness = _426;
+    float roughness = _434;
     metallic = fast::clamp(metallic, 0.0, 1.0);
     roughness = fast::clamp(roughness, 0.04500000178813934326171875, 1.0);
-    float ao = 1.0 + (_254.emissive.w * (t_occlusion.sample(t_occlusionSmplr, in.v_uv).x - 1.0));
-    float3 glow = t_emissive.sample(t_emissiveSmplr, in.v_uv).xyz;
-    if ((_254.flags.x & 4u) != 0u)
+    float ao = 1.0;
+    if ((_254.flags.x & 16u) != 0u)
     {
-        float3 param_1 = glow;
-        glow = srgbToLinear(param_1);
+        ao += (_254.emissive.w * (t_occlusion.sample(t_occlusionSmplr, in.v_uv).x - 1.0));
+    }
+    float3 glow = float3(1.0);
+    if ((_254.flags.x & 32u) != 0u)
+    {
+        glow = t_emissive.sample(t_emissiveSmplr, in.v_uv).xyz;
+        if ((_254.flags.x & 4u) != 0u)
+        {
+            float3 param_1 = glow;
+            glow = srgbToLinear(param_1);
+        }
     }
     glow = (glow * _254.emissive.xyz) + in.v_emissive;
     float3 f0 = mix(float3(0.039999999105930328369140625), base.xyz, float3(metallic));
@@ -244,10 +256,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _175 [[buffer
     }
     if (_175.cfog.color.w > 0.0)
     {
-        float _676;
+        float _700;
         if (_175.cfog.mode.y > 0.5)
         {
-            _676 = in.v_cfog;
+            _700 = in.v_cfog;
         }
         else
         {
@@ -258,9 +270,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _175 [[buffer
             param_7.view_z = _175.cfog.view_z;
             param_7.eye = _175.cfog.eye;
             float3 param_8 = in.v_world;
-            _676 = classicFogFactor(param_7, param_8);
+            _700 = classicFogFactor(param_7, param_8);
         }
-        float cf = _676;
+        float cf = _700;
         color = mix(color, _175.cfog.color.xyz, float3(cf));
     }
     if (_175.misc.x > 1.5)
@@ -272,8 +284,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _175 [[buffer
         if (_175.misc.x > 0.5)
         {
             float3 param_9 = color;
-            float3 _726 = linearToSrgb(param_9);
-            color = _726;
+            float3 _750 = linearToSrgb(param_9);
+            color = _750;
         }
     }
     out.out_color = float4(color, alpha);

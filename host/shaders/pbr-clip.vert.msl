@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 979326fc5ff561b6489291b15ddfb6b0baf7e24a149abb870aeccb360bb035f1
+// GabKit source SHA-256: 262dd3675f10f47eb65b81b9b57c7e9454d84047cf4c80308c0ad44777797ce3
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -122,18 +122,18 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _154 [[buffer(0
     float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
     float3x3 normal_matrix = float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip;
     out.v_world = world;
-    out.v_normal = normal_matrix * in.a_normal.xyz;
-    out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * in.a_tangent.xyz, in.a_tangent.w);
+    out.v_normal = fast::normalize(normal_matrix * in.a_normal.xyz);
+    out.v_tangent = float4(fast::normalize(float3x3(float3(c0), float3(c1), float3(c2)) * in.a_tangent.xyz), in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
     out.v_override = w4.xy;
     out.v_emissive = float3(w4.zw, w5.x);
     float param = w5.z;
     float param_1 = w5.w;
-    float4 _352 = instanceFlash(param, param_1);
-    out.v_flash = _352;
+    float4 _354 = instanceFlash(param, param_1);
+    out.v_flash = _354;
     bool wade = (as_type<uint>(w5.z) >> 31u) != 0u;
-    float _367;
+    float _369;
     if (_154.cfog.mode.y > 0.5)
     {
         ClassicFog param_2;
@@ -143,23 +143,23 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _154 [[buffer(0
         param_2.view_z = _154.cfog.view_z;
         param_2.eye = _154.cfog.eye;
         float3 param_3 = world;
-        _367 = classicFogFactor(param_2, param_3);
+        _369 = classicFogFactor(param_2, param_3);
     }
     else
     {
-        _367 = 0.0;
+        _369 = 0.0;
     }
-    out.v_cfog = _367;
+    out.v_cfog = _369;
     out.gl_Position = _154.view_proj * float4(world, 1.0);
-    float _404;
+    float _406;
     if (wade)
     {
-        _404 = world.y - as_type<float>(_154.draw.y);
+        _406 = world.y - as_type<float>(_154.draw.y);
     }
     else
     {
-        _404 = 1.0;
+        _406 = 1.0;
     }
-    out.gl_ClipDistance[0] = _404;
+    out.gl_ClipDistance[0] = _406;
     return out;
 }

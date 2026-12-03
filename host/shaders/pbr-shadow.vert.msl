@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 979326fc5ff561b6489291b15ddfb6b0baf7e24a149abb870aeccb360bb035f1
+// GabKit source SHA-256: 262dd3675f10f47eb65b81b9b57c7e9454d84047cf4c80308c0ad44777797ce3
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -101,7 +101,7 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
     return fast::min(t, 1.0) * f.color.w;
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _156 [[buffer(1)]], constant Scene& _347 [[buffer(0)]])
+vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _156 [[buffer(1)]], constant Scene& _349 [[buffer(0)]])
 {
     main0_out out = {};
     uint at = in.a_caster_record * 6u;
@@ -121,8 +121,8 @@ vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _156 [[
     float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
     float3x3 normal_matrix = float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip;
     out.v_world = world;
-    out.v_normal = normal_matrix * in.a_normal.xyz;
-    out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * in.a_tangent.xyz, in.a_tangent.w);
+    out.v_normal = fast::normalize(normal_matrix * in.a_normal.xyz);
+    out.v_tangent = float4(fast::normalize(float3x3(float3(c0), float3(c1), float3(c2)) * in.a_tangent.xyz), in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
     out.v_override = w4.xy;
@@ -130,23 +130,23 @@ vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _156 [[
     float param = w5.z;
     float param_1 = w5.w;
     out.v_flash = instanceFlash(param, param_1);
-    float _352;
-    if (_347.cfog.mode.y > 0.5)
+    float _354;
+    if (_349.cfog.mode.y > 0.5)
     {
         ClassicFog param_2;
-        param_2.color = _347.cfog.color;
-        param_2.curve = _347.cfog.curve;
-        param_2.mode = _347.cfog.mode;
-        param_2.view_z = _347.cfog.view_z;
-        param_2.eye = _347.cfog.eye;
+        param_2.color = _349.cfog.color;
+        param_2.curve = _349.cfog.curve;
+        param_2.mode = _349.cfog.mode;
+        param_2.view_z = _349.cfog.view_z;
+        param_2.eye = _349.cfog.eye;
         float3 param_3 = world;
-        _352 = classicFogFactor(param_2, param_3);
+        _354 = classicFogFactor(param_2, param_3);
     }
     else
     {
-        _352 = 0.0;
+        _354 = 0.0;
     }
-    out.v_cfog = _352;
-    out.gl_Position = _347.view_proj * float4(world, 1.0);
+    out.v_cfog = _354;
+    out.gl_Position = _349.view_proj * float4(world, 1.0);
     return out;
 }

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: e9731305e383bf3a179abf7ae4bfe315f3ef1a928e084354ae2b9723ef6f08d7
+// GabKit source SHA-256: 0b1077edf6f4a20124520ae058ed2798d34cf57967a2a631dd8d14d46b7da337
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -139,18 +139,18 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _154 [[buffer(0
     float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
     float3x3 normal_matrix = float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip;
     out.v_world = world;
-    out.v_normal = normal_matrix * (skin3 * in.a_normal.xyz);
-    out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * (skin3 * in.a_tangent.xyz), in.a_tangent.w);
+    out.v_normal = fast::normalize(normal_matrix * (skin3 * in.a_normal.xyz));
+    out.v_tangent = float4(fast::normalize(float3x3(float3(c0), float3(c1), float3(c2)) * (skin3 * in.a_tangent.xyz)), in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
     out.v_override = w4.xy;
     out.v_emissive = float3(w4.zw, w5.x);
     float param = w5.z;
     float param_1 = w5.w;
-    float4 _464 = instanceFlash(param, param_1);
-    out.v_flash = _464;
+    float4 _466 = instanceFlash(param, param_1);
+    out.v_flash = _466;
     bool wade = (as_type<uint>(w5.z) >> 31u) != 0u;
-    float _479;
+    float _481;
     if (_154.cfog.mode.y > 0.5)
     {
         ClassicFog param_2;
@@ -160,23 +160,23 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _154 [[buffer(0
         param_2.view_z = _154.cfog.view_z;
         param_2.eye = _154.cfog.eye;
         float3 param_3 = world;
-        _479 = classicFogFactor(param_2, param_3);
+        _481 = classicFogFactor(param_2, param_3);
     }
     else
     {
-        _479 = 0.0;
+        _481 = 0.0;
     }
-    out.v_cfog = _479;
+    out.v_cfog = _481;
     out.gl_Position = _154.view_proj * float4(world, 1.0);
-    float _515;
+    float _517;
     if (wade)
     {
-        _515 = world.y - as_type<float>(_154.draw.y);
+        _517 = world.y - as_type<float>(_154.draw.y);
     }
     else
     {
-        _515 = 1.0;
+        _517 = 1.0;
     }
-    out.gl_ClipDistance[0] = _515;
+    out.gl_ClipDistance[0] = _517;
     return out;
 }
