@@ -301,7 +301,7 @@ const Uniform = extern struct {
     finish: [4]f32 = @splat(0),
     pixel: [4]f32 = @splat(0),
     /// The baked shape's world rectangle (min x, min z, max x, max z) and its texel (`bake_map`: the texel's size in metres, then 1 / (that size * the target's
-    /// size)); `draw` sets them for the MOTION fog.
+    /// size), then the drawn part of the target in texels); `draw` sets them for the MOTION fog.
     bake_rect: [4]f32 = @splat(0),
     bake_map: [4]f32 = @splat(0),
 };
@@ -977,7 +977,7 @@ pub const Stats = struct {
     tiles_total: u32 = 0,
     /// Quads the drawn tiles hold (`tiles_drawn * fog_tile_quads^2`); tiles on the grid's far edge hold some past it, which collapse.
     quads_drawn: u32 = 0,
-    /// Texels of the tiles the MOTION fog's bake drew this frame, summed over the scenes (the target holds `bake_size` squared at most; a quad a tile also covers a texel of margin).
+    /// Texels of the tiles the MOTION fog's bake drew this frame, counted as whole tiles and summed over the scenes (the target holds `bake_size` squared at most; a quad a tile also covers a texel of margin).
     bake_texels: u32 = 0,
     fx_scenes: u32 = 0,
     lights_considered: u32 = 0,

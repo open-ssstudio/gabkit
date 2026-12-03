@@ -985,7 +985,7 @@ test "a MOTION fog with no tile in view bakes nothing, one in view bakes its tex
     try testing.expectEqual(@as(u32, 0), some.fx_fallbacks);
 }
 
-test "a MOTION fog whose bake pipelines fail draws as the FX fog and counts a fallback" {
+test "a MOTION fog whose bake and FX pipelines fail falls back to the plain fog and counts a fallback" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
     defer rig.deinit(a);
