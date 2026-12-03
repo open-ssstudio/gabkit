@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Ground fog and interaction field on a tiler (GKIT-102). Two new GPU pass labels, `field_upload` and `field_sim` (the interaction field's step: the crowd copy and the simulation passes), name what showed as `render` and `copy` in `gk-ctl gpu`; the field's crowd discs now draw inside the sim's render pass, so a step is one render pass per substep instead of two and keeps the field in tile memory in between (output byte-identical: `--ground-fog`, `--thick --iso --shafts` and `--field-showcase` shots at t = 3 compare equal). The fog draw itself is unchanged; `docs/3d.md` "Ground fog on a tiler" has resss04's phone counters, the pass count and the per-fragment tap count of the `MOTION` variant, and the changes that would alter the look.
 - Per-pass GPU timing (GKIT-93): which passes cost GPU time per frame, in a time-ordered list like a CPU profile, and on a phone
   (Vulkan; written for Mali, verified on desktop Vulkan only). SDL has no timestamp queries, so the SDL Vulkan patch gains a third edit: a `VkQueryPool` per frame slot,
   a bottom-of-pipe timestamp pair around every render, compute and copy pass of the frame's command buffer, and a read-back that waits
