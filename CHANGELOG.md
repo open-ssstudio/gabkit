@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Per-pass GPU timing (GKIT-93): which passes cost GPU time per frame, in a time-ordered list like a CPU profile, and on a phone
+  (Vulkan, Mali included). SDL has no timestamp queries, so the SDL Vulkan patch gains a third edit: a `VkQueryPool` per frame slot,
+  a bottom-of-pipe timestamp pair around every render, compute and copy pass of the frame's command buffer, and a read-back that waits
+  for nothing (after the frame's fence). The drawer and the 3D renderer label their passes (`scene3d`, `shadow`, `fog_inject`, `ao`,
+  `upload`, `ui`, `resolve`, `upscale`, ...); `gk-ctl gpu` (`get gpu`) answers `passes` slowest first with a median and p90 over 120 frames,
+  the sum of the passes and the frame's GPU span, so gaps show; the profiler overlay lists the slowest four. On when the profiler is compiled
+  in (`-Dprofiler`, on in Debug) and the video driver is not headless; `gk-ctl profile gpu-passes-off|on` switches it at run time, and
+  `gpu-passes-split-on` splits a 3D scene's pass between opaque and blended draws (approximate, it costs a store and a load). A tiling
+  GPU times whole passes only, never draws inside one. Off on Metal, headless drivers and GPUs without timestamps. Nothing to change in games.
 - Ground fog is much cheaper per pixel at full resolution (GKIT-87). The vertex shader now evaluates the fog's smooth shape (layer
   depth, slope and bank, four taps one texel apart) and the rasteriser interpolates it, so the plain, lit, FX and shafts fragment
   shaders make no height-field noise tap: with detail off about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit
