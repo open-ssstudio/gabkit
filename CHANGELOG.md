@@ -7,8 +7,8 @@
   shaders make no height-field noise tap: with detail off about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit
   and one disturbance tap with a carve); the detail, shafts march and FX flow paths keep their own taps. A moving carve stays exact
   per pixel. FX light terms skip a light the pixel is out of range of. A grid resolution outside `GroundFogHint.resolutions` now gets
-  its index buffer at the frame boundary before its first frame (while the cache has a free slot) instead of drawing non-indexed for good; `prepare` can evict those and fails with `error.GridCacheFull` when a resolution it was given has no slot, and `Stats.grid_build_failures` counts failed builds. The picture changes by a few
-  levels on the demo scenes; no API, uniform or pipeline set changes, and the `MOTION` variants (`idle_morph`, `detail_flow`,
+  its index buffer at the frame boundary before its first frame (while the cache has a free slot) instead of drawing non-indexed for good; `prepare` can evict those and fails with `error.GridCacheFull` when a resolution it was given has no slot, and `Stats.grid_build_failures` counts failed builds. The picture changes by at most 5 to 9 of 255 on the
+  plain demo scenes and up to 74 on the thick ones (a slightly smoother light cone edge); the fog's GPU cost on an RTX 3060 drops from 0.14 to 0.095 ms (iso), 0.25 to 0.165 ms (thick iso) and 0.31 to 0.19 ms (perspective); no API, uniform or pipeline set changes, and the `MOTION` variants (`idle_morph`, `detail_flow`,
   `carve_density_power`) render identically. `crowd-demo ... --ground-fog [--thick] --iso --bench --fog-pair` times the fog with it
   on and off. Cost model: `docs/3d.md` "Ground fog cost model".
 - Vulkan pipeline cache persists across launches (GKIT-85). SDL's Vulkan backend created every pipeline uncached, so a Mali driver
