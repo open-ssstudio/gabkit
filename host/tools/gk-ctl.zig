@@ -1225,7 +1225,8 @@ fn parseStaleForwards(arena: std.mem.Allocator, list: []const u8, serial: []cons
 }
 
 fn adbListArgv(arena: std.mem.Allocator, package: []const u8) ![]const []const u8 {
-    return arena.dupe([]const u8, &.{ "adb", "exec-out", "run-as", package, "ls", "-t", "files/gk-ctl" });
+    // `-1`: without a terminal, toybox `ls` on some devices (Xiaomi, Android 16) prints several names on one line.
+    return arena.dupe([]const u8, &.{ "adb", "exec-out", "run-as", package, "ls", "-1t", "files/gk-ctl" });
 }
 
 fn adbCatArgv(arena: std.mem.Allocator, package: []const u8, file: []const u8) ![]const []const u8 {
@@ -1266,7 +1267,7 @@ fn adbConnect(arena: std.mem.Allocator, io: Io, package: []const u8, game: ?[]co
     const listing = try adbOutput(arena, io, try adbListArgv(arena, package)) orelse return null;
     const running = try adbOutput(arena, io, try adbPidofArgv(arena, package)) orelse return null;
     const pids = try parsePids(arena, running);
-    var names = std.mem.tokenizeAny(u8, listing, "\r\n");
+    var names = std.mem.tokenizeAny(u8, listing, " \t\r\n");
     while (names.next()) |file| {
         if (!validDiscoveryName(file)) continue;
         const text = try adbOutput(arena, io, try adbCatArgv(arena, package, file)) orelse continue;
@@ -1357,7 +1358,7 @@ test "adb argument lists keep every word apart and forward loopback only" {
     try std.testing.expectEqualStrings("files/gk-ctl/game-1.zon", cat[5]);
     const list = try adbListArgv(a, "dev.gabkit.x");
     try std.testing.expectEqualStrings("dev.gabkit.x", list[3]);
-    try std.testing.expectEqualStrings("-t", list[5]);
+    try std.testing.expectEqualStrings("-1t", list[5]);
     const forward = try adbForwardArgv(a, 4021);
     try std.testing.expectEqualDeep(&[_][]const u8{ "adb", "forward", "tcp:0", "tcp:4021" }, forward);
     for ([_][]const []const u8{ cat, list, forward, try adbPidofArgv(a, "dev.gabkit.x"), try adbRemoveArgv(a, 5555) }) |argv| {

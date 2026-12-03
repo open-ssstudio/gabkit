@@ -15,7 +15,7 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     vec4 tint;       // rgb: fog colour (linear), a: density
     vec4 shading;    // x: lighting, y: ground softness, z: camera fade, w: output encoding (0 linear, 1 sRGB, 2 gamma 2.2)
     vec4 eye;        // xyz: the camera, or the unit vector towards an orthographic one; w: 1 when orthographic
-    vec4 fwd;        // xyz: the camera's forward axis, w: 1 when the draw is indexed over (quads + 1)^2 unique vertices, 0 for 6 vertices a quad
+    vec4 fwd;        // xyz: the camera's forward axis, w: quads a side of a fog tile (the vertex shader)
     vec4 clip_map;   // clip z = x * d + y and clip w = z * d + w at view depth d
     vec4 screen;     // xy: the target's size in pixels, z: 1 when the sun shadow is on, w: carver count
     vec4 sun;        // xyz: unit vector towards the sun, w: 1 when it is on

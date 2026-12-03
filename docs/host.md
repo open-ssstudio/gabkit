@@ -2895,9 +2895,10 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
 - Ground fog ([Ground fog](3d.md#ground-fog-g3-4d); in the optional module `gk_env3d`: `shaders/env3d/`, embedded by `src/env3d/shaders.zig`, listed in `shaders/env3d/SHA256SUMS`): `ground-fog.vert` and `ground-fog.frag` (and `ground-fog-lit.frag`, the same source with
   `-DSHADOW`) with the include `ground-fog.glsl`, which declares the `Fog` block (the view-projection, the grid, the noise offsets, the disc,
   colour, camera, the sun, the disturbance's world rectangle and eight carvers, the scene's classic distance fog, plus the lit scene's shadow
-  fields) and `fogDepth`, the fog's height field. The vertex shader has no vertex input: a vertex's position comes from `gl_VertexIndex`, over an
-  index buffer of (`resolution` + 1)^2 unique vertices (a cache of up to 4 resolutions, built by `GroundFogEffect.prepare` from `GroundFogHint.resolutions`;
-  `fwd.w` = 1) or, for a resolution that found no free slot or whose build failed (a scene's resolution not in it is built at the frame boundary before its first frame), `6 * resolution^2` non-indexed vertices (`fwd.w` = 0, counted in `GroundFogEffect.stats(&drawer).unindexed`);
+  fields) and `fogDepth`, the fog's height field. The vertex shader has no vertex input: an instance is a tile of 16 x 16 quads of the grid (its column and row packed, four to a `uvec4`, in the
+  second vertex uniform block `Tiles`, set 1 binding 1, at most 256 `uvec4`) and `gl_VertexIndex` a vertex of the one 17 x 17 tile index buffer, so a vertex's cell is
+  the tile's origin times 16 plus its own, clamped to the grid's `resolution` (`fwd.w` is the tile's quads a side). The CPU culls the tiles to the
+  camera and the disc (`cullTiles`, docs/3d.md "How it draws") and draws them in one `SDL_DrawGPUIndexedPrimitives` with the visible count as instances;
   each scene draws its own resolution. The vertex shader also writes the smooth shape (layer depth, slope and bank at four taps one texel apart: locations 1 and 2) that
   the fragment reads, so a non-`MOTION` fragment makes no height-field noise tap (with a disturbance texture or carvers it applies the carve per pixel; cost model: [3d.md](3d.md#ground-fog-cost-model)). Samplers are the noise
   (repeat, one level), the disturbance (clamp) and, in the fragment, the scene's depth and the optional detail atlas, then the shadow atlas and the light buffer for the lit
