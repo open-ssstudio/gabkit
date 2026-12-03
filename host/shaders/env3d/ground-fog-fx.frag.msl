@@ -1,4 +1,4 @@
-// GabKit source SHA-256: d4b94b09aaa6573a82b6f17f901ef1df164e9d56201d7355324500c2850b5c83
+// GabKit source SHA-256: 890e45ce3c39d51951d3de7a45fa16d5d2082566ec73752e8d51dad0d94d38d9
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -61,6 +61,8 @@ struct Fog
     float4 ribbon;
     float4 finish;
     float4 pixel;
+    float4 bake_rect;
+    float4 bake_map;
     float4 fx_flow;
     float4 fx_phase;
     float4 fx_light;
@@ -80,87 +82,87 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-bool pixelCarve(constant Fog& _180)
+bool pixelCarve(constant Fog& _191)
 {
-    bool _276 = _180.field.z > 0.0;
-    bool _283;
-    if (!_276)
+    bool _287 = _191.field.z > 0.0;
+    bool _294;
+    if (!_287)
     {
-        _283 = _180.screen.w > 0.5;
+        _294 = _191.screen.w > 0.5;
     }
     else
     {
-        _283 = _276;
+        _294 = _287;
     }
-    return _283;
+    return _294;
 }
 
 static inline __attribute__((always_inline))
-float carversAt(thread const float2& world_xz, constant Fog& _180)
+float carversAt(thread const float2& world_xz, constant Fog& _191)
 {
     float carved = 0.0;
-    int carvers = int(_180.screen.w);
+    int carvers = int(_191.screen.w);
     for (int i = 0; i < carvers; i++)
     {
-        carved = fast::max(carved, _180.carver[i].w * (1.0 - smoothstep(0.0, fast::max(_180.carver[i].z, 0.001000000047497451305389404296875), distance(world_xz, _180.carver[i].xy))));
+        carved = fast::max(carved, _191.carver[i].w * (1.0 - smoothstep(0.0, fast::max(_191.carver[i].z, 0.001000000047497451305389404296875), distance(world_xz, _191.carver[i].xy))));
     }
     return carved;
 }
 
 static inline __attribute__((always_inline))
-float carveAt(thread const float2& world_xz, constant Fog& _180, texture2d<float> t_disturb, sampler t_disturbSmplr)
+float carveAt(thread const float2& world_xz, constant Fog& _191, texture2d<float> t_disturb, sampler t_disturbSmplr)
 {
     float carved = 0.0;
-    float2 fuv = (world_xz - _180.field.xy) * _180.field.zw;
-    bool _235 = _180.field.z > 0.0;
-    bool _241;
-    if (_235)
+    float2 fuv = (world_xz - _191.field.xy) * _191.field.zw;
+    bool _246 = _191.field.z > 0.0;
+    bool _252;
+    if (_246)
     {
-        _241 = fuv.x >= 0.0;
+        _252 = fuv.x >= 0.0;
     }
     else
     {
-        _241 = _235;
+        _252 = _246;
     }
-    bool _247;
-    if (_241)
+    bool _258;
+    if (_252)
     {
-        _247 = fuv.x <= 1.0;
+        _258 = fuv.x <= 1.0;
     }
     else
     {
-        _247 = _241;
+        _258 = _252;
     }
-    bool _253;
-    if (_247)
+    bool _264;
+    if (_258)
     {
-        _253 = fuv.y >= 0.0;
+        _264 = fuv.y >= 0.0;
     }
     else
     {
-        _253 = _247;
+        _264 = _258;
     }
-    bool _259;
-    if (_253)
+    bool _270;
+    if (_264)
     {
-        _259 = fuv.y <= 1.0;
+        _270 = fuv.y <= 1.0;
     }
     else
     {
-        _259 = _253;
+        _270 = _264;
     }
-    if (_259)
+    if (_270)
     {
         carved = t_disturb.sample(t_disturbSmplr, fuv, level(0.0)).x;
     }
     float2 param = world_xz;
-    return fast::max(carved, carversAt(param, _180));
+    return fast::max(carved, carversAt(param, _191));
 }
 
 static inline __attribute__((always_inline))
-float viewDepth(thread const float& z, constant Fog& _180)
+float viewDepth(thread const float& z, constant Fog& _191)
 {
-    return ((z * _180.clip_map.w) - _180.clip_map.y) / (_180.clip_map.x - (z * _180.clip_map.z));
+    return ((z * _191.clip_map.w) - _191.clip_map.y) / (_191.clip_map.x - (z * _191.clip_map.z));
 }
 
 static inline __attribute__((always_inline))
@@ -190,21 +192,21 @@ float3 fieldAt(thread const float2& xy, thread const float& z, texture2d<float> 
 }
 
 static inline __attribute__((always_inline))
-float ditherAlpha(thread const float& alpha, constant Fog& _180, texture2d<float> t_detail, sampler t_detailSmplr, thread float4& gl_FragCoord)
+float ditherAlpha(thread const float& alpha, constant Fog& _191, texture2d<float> t_detail, sampler t_detailSmplr, thread float4& gl_FragCoord)
 {
-    int2 cell = (int2(gl_FragCoord.xy) + int2(_180.pixel.xy)) & int2(31);
+    int2 cell = (int2(gl_FragCoord.xy) + int2(_191.pixel.xy)) & int2(31);
     float threshold = ((t_detail.read(uint2(cell), 0).w * 255.0) + 0.5) / 256.0;
     float levels = 24.0;
     float a = alpha * levels;
-    return mix(alpha, (floor(a) + step(threshold, fract(a))) / levels, _180.finish.z);
+    return mix(alpha, (floor(a) + step(threshold, fract(a))) / levels, _191.finish.z);
 }
 
 static inline __attribute__((always_inline))
-float fxAtten(thread const int& i, thread const float3& to_light, thread const float& core, thread const float& bowl_core, thread float& bowl, constant Fog& _180)
+float fxAtten(thread const int& i, thread const float3& to_light, thread const float& core, thread const float& bowl_core, thread float& bowl, constant Fog& _191)
 {
-    float4 a = _180.fx_lights[i * 3];
-    float4 b = _180.fx_lights[(i * 3) + 1];
-    float4 c = _180.fx_lights[(i * 3) + 2];
+    float4 a = _191.fx_lights[i * 3];
+    float4 b = _191.fx_lights[(i * 3) + 1];
+    float4 c = _191.fx_lights[(i * 3) + 2];
     float dist2 = dot(to_light, to_light);
     float ratio = (dist2 * a.w) * a.w;
     bowl = 0.0;
@@ -214,26 +216,26 @@ float fxAtten(thread const int& i, thread const float3& to_light, thread const f
     }
     float window = 1.0 - (ratio * ratio);
     float falloff = window * window;
-    float _333;
+    float _344;
     if (core > 0.0)
     {
-        _333 = falloff / (dist2 + core);
+        _344 = falloff / (dist2 + core);
     }
     else
     {
-        _333 = 0.0;
+        _344 = 0.0;
     }
-    float atten = _333;
-    float _345;
+    float atten = _344;
+    float _356;
     if (bowl_core > 0.0)
     {
-        _345 = falloff / (dist2 + bowl_core);
+        _356 = falloff / (dist2 + bowl_core);
     }
     else
     {
-        _345 = 0.0;
+        _356 = 0.0;
     }
-    bowl = _345;
+    bowl = _356;
     if (c.w > 0.0)
     {
         float cone = fast::clamp(((dot(-to_light, c.xyz) * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09))) * c.w) + b.w, 0.0, 1.0);
@@ -244,18 +246,122 @@ float fxAtten(thread const int& i, thread const float3& to_light, thread const f
 }
 
 static inline __attribute__((always_inline))
+float3 shadeFog(thread const float3& surface, thread const float3& dir, thread const float3& n, thread const float& layer, thread const float& bank_y, thread const float& ray_limit, thread const float& frag_depth, thread const float& tone, constant Fog& _191)
+{
+    float3 sun_light = float3(0.0);
+    if (_191.sun.w > 0.5)
+    {
+        float n_dot_l = dot(n, _191.sun.xyz);
+        float shadow = 1.0;
+        sun_light = ((_191.sun_color.xyz * (fast::clamp(n_dot_l, -1.0, 1.0) + 1.0)) * 0.25) * shadow;
+    }
+    float3 ambient = mix(_191.ground.xyz, _191.sky.xyz, float3((n.y * 0.5) + 0.5));
+    float3 c = ((_191.tint.xyz * _191.shading.x) * (sun_light + ambient)) + (_191.tint.xyz * (1.0 - _191.shading.x));
+    c *= tone;
+    int n_lights = min(int(_191.fx_phase.z), 16);
+    if (n_lights > 0)
+    {
+        float3 diffuse = float3(0.0);
+        float3 glow = float3(0.0);
+        float3 bowls = float3(0.0);
+        float3 inside = float3(surface.x, (_191.look.y + 0.0199999995529651641845703125) + (_191.fx_light.z * layer), surface.z);
+        float bowl_gain = 0.0;
+        if (_191.finish.y > 0.0)
+        {
+            float rim = smoothstep(0.039999999105930328369140625, 0.4699999988079071044921875, bank_y) * (1.0 - smoothstep(0.4699999988079071044921875, 0.9700000286102294921875, bank_y));
+            bowl_gain = _191.finish.y * (0.4199999868869781494140625 + (1.5499999523162841796875 * rim));
+        }
+        float _691;
+        if (_191.fx_light.y > 0.0)
+        {
+            _691 = fast::max(_191.fx_light.w, 0.001000000047497451305389404296875);
+        }
+        else
+        {
+            _691 = 0.0;
+        }
+        float glow_core = _691;
+        float _702;
+        if (bowl_gain > 0.0)
+        {
+            _702 = fast::max(0.1500000059604644775390625, _191.fx_light.w * 1.60000002384185791015625);
+        }
+        else
+        {
+            _702 = 0.0;
+        }
+        float bowl_core = _702;
+        float param_4;
+        float param_9;
+        for (int i = 0; i < n_lights; i++)
+        {
+            float3 colour = _191.fx_lights[(i * 3) + 1].xyz;
+            float3 lp = _191.fx_lights[i * 3].xyz;
+            if (_191.fx_light.x > 0.0)
+            {
+                float3 to_light = lp - surface;
+                int param = i;
+                float3 param_1 = to_light;
+                float param_2 = 0.0625;
+                float param_3 = 0.0;
+                float _754 = fxAtten(param, param_1, param_2, param_3, param_4, _191);
+                float unused_bowl = param_4;
+                float atten = _754;
+                if (atten > 0.0)
+                {
+                    float l_dot = dot(n, to_light) * rsqrt(fast::max(dot(to_light, to_light), 9.9999999392252902907785028219223e-09));
+                    diffuse += (((colour * atten) * (fast::clamp(l_dot, -1.0, 1.0) + 1.0)) * 0.25);
+                }
+            }
+            if ((glow_core > 0.0) || (bowl_core > 0.0))
+            {
+                int param_5 = i;
+                float3 param_6 = lp - inside;
+                float param_7 = glow_core;
+                float param_8 = bowl_core;
+                float _800 = fxAtten(param_5, param_6, param_7, param_8, param_9, _191);
+                float bowl = param_9;
+                float atten_1 = _800;
+                if (glow_core > 0.0)
+                {
+                    glow += (colour * atten_1);
+                }
+                if (bowl_core > 0.0)
+                {
+                    bowls += (colour * bowl);
+                }
+            }
+        }
+        float3 albedo = mix(float3(1.0), _191.tint.xyz / float3(fast::max(fast::max(_191.tint.x, fast::max(_191.tint.y, _191.tint.z)), 9.9999997473787516355514526367188e-05)), float3(0.5));
+        float3 scatter = (albedo * glow) * _191.fx_light.y;
+        if (bowl_gain > 0.0)
+        {
+            scatter += ((albedo * bowls) * bowl_gain);
+        }
+        if (_191.fx_phase.w > 0.0)
+        {
+            scatter = fast::clamp(scatter, float3(0.0), float3(100000002004087734272.0));
+            float peak = fast::max(scatter.x, fast::max(scatter.y, scatter.z));
+            scatter *= (_191.fx_phase.w / fast::max(_191.fx_phase.w + peak, 9.9999999747524270787835121154785e-07));
+        }
+        c += ((((_191.tint.xyz * _191.shading.x) * _191.fx_light.x) * diffuse) + scatter);
+    }
+    return c;
+}
+
+static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _72;
+    float _83;
     if (f.mode.x > 0.5)
     {
-        _72 = distance(world, f.eye.xyz);
+        _83 = distance(world, f.eye.xyz);
     }
     else
     {
-        _72 = dot(f.view_z.xyz, world) + f.view_z.w;
+        _83 = dot(f.view_z.xyz, world) + f.view_z.w;
     }
-    float d = _72;
+    float d = _83;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -277,13 +383,13 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 }
 
 static inline __attribute__((always_inline))
-float3 encodeOut(thread float3& c, constant Fog& _180)
+float3 encodeOut(thread float3& c, constant Fog& _191)
 {
-    if (_180.shading.w > 1.5)
+    if (_191.shading.w > 1.5)
     {
         return powr(fast::max(c, float3(0.0)), float3(0.4545454680919647216796875));
     }
-    if (_180.shading.w > 0.5)
+    if (_191.shading.w > 0.5)
     {
         c = fast::clamp(c, float3(0.0), float3(1.0));
         return mix(c * 12.9200000762939453125, (powr(c, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), c));
@@ -291,354 +397,262 @@ float3 encodeOut(thread float3& c, constant Fog& _180)
     return c;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _180 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], texture2d<float> t_depth [[texture(2)]], texture2d<float> t_detail [[texture(3)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], sampler t_depthSmplr [[sampler(2)]], sampler t_detailSmplr [[sampler(3)]], float4 gl_FragCoord [[position]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _191 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], texture2d<float> t_depth [[texture(2)]], texture2d<float> t_detail [[texture(3)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], sampler t_depthSmplr [[sampler(2)]], sampler t_detailSmplr [[sampler(3)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
-    float e = _180.grid.z / _180.grid.w;
+    float e = _191.grid.z / _191.grid.w;
     float2 xz = in.v_world.xz;
     float2 bank = float2(in.v_shape.w, in.v_carved);
     float layer = in.v_shape.x;
-    if (pixelCarve(_180))
+    if (pixelCarve(_191))
     {
         float2 param = xz;
-        float carved = carveAt(param, _180, t_disturb, t_disturbSmplr);
+        float carved = carveAt(param, _191, t_disturb, t_disturbSmplr);
         float keep = fast::clamp(1.0 - carved, 0.0, 2.0);
         layer *= keep;
         bank = float2(bank.x * keep, carved);
     }
-    bool _602 = layer <= 0.0;
-    bool _616;
-    if (_602)
+    bool _950 = layer <= 0.0;
+    bool _964;
+    if (_950)
     {
-        bool _608 = _180.detail.w <= 0.0;
-        bool _615;
-        if (!_608)
+        bool _956 = _191.detail.w <= 0.0;
+        bool _963;
+        if (!_956)
         {
-            _615 = bank.x <= 0.0;
+            _963 = bank.x <= 0.0;
         }
         else
         {
-            _615 = _608;
+            _963 = _956;
         }
-        _616 = _615;
+        _964 = _963;
     }
     else
     {
-        _616 = _602;
+        _964 = _950;
     }
-    if (_616)
+    if (_964)
     {
         discard_fragment();
     }
     float3 n = fast::normalize(float3(-in.v_shape.y, 2.0 * e, -in.v_shape.z));
-    bool ortho = _180.eye.w > 0.5;
-    float3 to_frag = in.v_world - _180.eye.xyz;
-    float _645;
+    bool ortho = _191.eye.w > 0.5;
+    float3 to_frag = in.v_world - _191.eye.xyz;
+    float _993;
     if (ortho)
     {
         float param_1 = gl_FragCoord.z;
-        _645 = viewDepth(param_1, _180);
+        _993 = viewDepth(param_1, _191);
     }
     else
     {
-        _645 = length(to_frag);
+        _993 = length(to_frag);
     }
-    float frag_dist = _645;
-    float3 _658;
+    float frag_dist = _993;
+    float3 _1006;
     if (ortho)
     {
-        _658 = _180.fwd.xyz;
+        _1006 = _191.fwd.xyz;
     }
     else
     {
-        _658 = to_frag / float3(fast::max(frag_dist, 9.9999997473787516355514526367188e-05));
+        _1006 = to_frag / float3(fast::max(frag_dist, 9.9999997473787516355514526367188e-05));
     }
-    float3 dir = _658;
-    float param_2 = t_depth.sample(t_depthSmplr, (gl_FragCoord.xy / _180.screen.xy), level(0.0)).x;
-    float scene_depth = viewDepth(param_2, _180);
+    float3 dir = _1006;
+    float param_2 = t_depth.sample(t_depthSmplr, (gl_FragCoord.xy / _191.screen.xy), level(0.0)).x;
+    float scene_depth = viewDepth(param_2, _191);
     float param_3 = gl_FragCoord.z;
-    float frag_depth = viewDepth(param_3, _180);
-    float forward_cos = fast::max(dot(dir, _180.fwd.xyz), 9.9999997473787516355514526367188e-05);
+    float frag_depth = viewDepth(param_3, _191);
+    float forward_cos = fast::max(dot(dir, _191.fwd.xyz), 9.9999997473787516355514526367188e-05);
     float ray_len = fast::max(scene_depth - frag_depth, 0.0) / forward_cos;
     float descent = fast::max(-dir.y, 0.0199999995529651641845703125);
     float3 surface = in.v_world;
-    float density = _180.tint.w;
+    float density = _191.tint.w;
     float crease = 1.0;
     float streamer = 0.0;
-    if (any(_180.detail > float4(0.0)))
+    if (any(_191.detail > float4(0.0)))
     {
-        float2 local = xz - _180.grid.xy;
+        float2 local = xz - _191.grid.xy;
         float macro_layer = layer;
-        float cover = fast::clamp(layer / fast::max(_180.look.x, 0.001000000047497451305389404296875), 0.0, 1.0);
+        float cover = fast::clamp(layer / fast::max(_191.look.x, 0.001000000047497451305389404296875), 0.0, 1.0);
         float edge = 1.0 - smoothstep(0.2800000011920928955078125, 0.7799999713897705078125, cover);
-        bool _750 = cover > 0.0;
-        bool _763;
-        if (!_750)
+        bool _1095 = cover > 0.0;
+        bool _1108;
+        if (!_1095)
         {
-            bool _756 = _180.detail.w > 0.0;
-            bool _762;
-            if (_756)
+            bool _1101 = _191.detail.w > 0.0;
+            bool _1107;
+            if (_1101)
             {
-                _762 = bank.x > 0.0;
+                _1107 = bank.x > 0.0;
             }
             else
             {
-                _762 = _756;
+                _1107 = _1101;
             }
-            _763 = _762;
+            _1108 = _1107;
         }
         else
         {
-            _763 = _750;
+            _1108 = _1095;
         }
-        bool _776;
-        if (_763)
+        bool _1121;
+        if (_1108)
         {
-            bool _768 = _180.detail.x > 0.0;
-            bool _775;
-            if (!_768)
+            bool _1113 = _191.detail.x > 0.0;
+            bool _1120;
+            if (!_1113)
             {
-                _775 = _180.detail.y > 0.0;
+                _1120 = _191.detail.y > 0.0;
             }
             else
             {
-                _775 = _768;
+                _1120 = _1113;
             }
-            _776 = _775;
+            _1121 = _1120;
         }
         else
         {
-            _776 = _763;
+            _1121 = _1108;
         }
-        bool sample_billows = _776;
-        bool _779 = edge > 0.0;
-        bool _792;
-        if (_779)
+        bool sample_billows = _1121;
+        bool _1124 = edge > 0.0;
+        bool _1137;
+        if (_1124)
         {
-            bool _784 = _180.detail.z > 0.0;
-            bool _791;
-            if (!_784)
+            bool _1129 = _191.detail.z > 0.0;
+            bool _1136;
+            if (!_1129)
             {
-                _791 = _180.detail.w > 0.0;
+                _1136 = _191.detail.w > 0.0;
             }
             else
             {
-                _791 = _784;
+                _1136 = _1129;
             }
-            _792 = _791;
+            _1137 = _1136;
         }
         else
         {
-            _792 = _779;
+            _1137 = _1124;
         }
-        bool sample_ribbons = _792;
-        float _797;
+        bool sample_ribbons = _1137;
+        float _1142;
         if (sample_billows || sample_ribbons)
         {
             float2 param_4 = (xz / float2(12.94427204132080078125)) + float2(0.123700000345706939697265625, 0.3890999853610992431640625);
-            _797 = 0.300000011920928955078125 * noiseAt(param_4, t_noise, t_noiseSmplr);
+            _1142 = 0.300000011920928955078125 * noiseAt(param_4, t_noise, t_noiseSmplr);
         }
         else
         {
-            _797 = 0.0;
+            _1142 = 0.0;
         }
-        float slice_warp = _797;
+        float slice_warp = _1142;
         if (sample_billows)
         {
-            float2 param_5 = (local * 0.125) + _180.detail_phase.xy;
-            float param_6 = (_180.detail_phase.z + dot(local, _180.pixel.zw)) + slice_warp;
+            float2 param_5 = (local * 0.125) + _191.detail_phase.xy;
+            float param_6 = (_191.detail_phase.z + dot(local, _191.pixel.zw)) + slice_warp;
             float3 billow = fieldAt(param_5, param_6, t_detail, t_detailSmplr);
             float lobe = smoothstep(0.17000000178813934326171875, 0.829999983310699462890625, billow.x);
-            layer *= (1.0 + ((_180.detail.x * (lobe - 0.5)) * 1.10000002384185791015625));
-            density *= (1.0 + ((_180.detail.x * (lobe - 0.5)) * 1.35000002384185791015625));
-            if (_180.detail.y > 0.0)
+            layer *= (1.0 + ((_191.detail.x * (lobe - 0.5)) * 1.10000002384185791015625));
+            density *= (1.0 + ((_191.detail.x * (lobe - 0.5)) * 1.35000002384185791015625));
+            if (_191.detail.y > 0.0)
             {
-                n = fast::normalize(n - (float3(billow.y - 0.5, 0.0, billow.z - 0.5) * ((9.0 * _180.detail.y) * smoothstep(0.0, 0.300000011920928955078125, cover))));
-                crease = 1.0 - ((_180.detail.y * 0.62000000476837158203125) * (1.0 - smoothstep(0.14000000059604644775390625, 0.63999998569488525390625, billow.x)));
+                n = fast::normalize(n - (float3(billow.y - 0.5, 0.0, billow.z - 0.5) * ((9.0 * _191.detail.y) * smoothstep(0.0, 0.300000011920928955078125, cover))));
+                crease = 1.0 - ((_191.detail.y * 0.62000000476837158203125) * (1.0 - smoothstep(0.14000000059604644775390625, 0.63999998569488525390625, billow.x)));
             }
         }
         if (sample_ribbons)
         {
-            float2 axes = float2(dot(local, _180.ribbon.xy), dot(local, float2(-_180.ribbon.y, _180.ribbon.x)));
-            float2 param_7 = (axes / float2(18.0, 4.0)) + _180.ribbon.zw;
-            float param_8 = (_180.detail_phase.w + dot(axes, _180.pixel.zw)) + slice_warp;
+            float2 axes = float2(dot(local, _191.ribbon.xy), dot(local, float2(-_191.ribbon.y, _191.ribbon.x)));
+            float2 param_7 = (axes / float2(18.0, 4.0)) + _191.ribbon.zw;
+            float param_8 = (_191.detail_phase.w + dot(axes, _191.pixel.zw)) + slice_warp;
             float strand = fieldAt(param_7, param_8, t_detail, t_detailSmplr).x;
-            layer *= (1.0 - ((_180.detail.z * edge) * smoothstep(0.36000001430511474609375, 0.589999973773956298828125, strand)));
-            streamer = ((_180.detail.w * fast::clamp(bank.x, 0.0, 1.0)) * edge) * smoothstep(0.4799999892711639404296875, 0.7799999713897705078125, strand);
-            layer += ((_180.look.x * 0.36000001430511474609375) * streamer);
+            layer *= (1.0 - ((_191.detail.z * edge) * smoothstep(0.36000001430511474609375, 0.589999973773956298828125, strand)));
+            streamer = ((_191.detail.w * fast::clamp(bank.x, 0.0, 1.0)) * edge) * smoothstep(0.4799999892711639404296875, 0.7799999713897705078125, strand);
+            layer += ((_191.look.x * 0.36000001430511474609375) * streamer);
         }
         float shift = ((macro_layer - layer) / descent) * smoothstep(0.0199999995529651641845703125, 0.2199999988079071044921875, -dir.y);
         surface += (dir * shift);
         frag_depth += (shift * forward_cos);
-        float _997;
+        float _1342;
         if (ortho)
         {
-            _997 = frag_depth;
+            _1342 = frag_depth;
         }
         else
         {
-            _997 = fast::max(frag_dist + shift, 0.0);
+            _1342 = fast::max(frag_dist + shift, 0.0);
         }
-        frag_dist = _997;
+        frag_dist = _1342;
         ray_len = fast::max(scene_depth - frag_depth, 0.0) / forward_cos;
     }
     float slab = fast::max(layer, 0.001000000047497451305389404296875);
     float t_base = slab / descent;
-    float _1024;
+    float _1369;
     if (ray_len <= t_base)
     {
-        _1024 = ((ray_len * ray_len) * descent) / slab;
+        _1369 = ((ray_len * ray_len) * descent) / slab;
     }
     else
     {
-        _1024 = ray_len;
+        _1369 = ray_len;
     }
-    float thickness = _1024;
-    float floor_fade = smoothstep(0.0, fast::max(_180.shading.y, 0.001000000047497451305389404296875), layer);
+    float thickness = _1369;
+    float floor_fade = smoothstep(0.0, fast::max(_191.shading.y, 0.001000000047497451305389404296875), layer);
     if (streamer > 0.0)
     {
         floor_fade = fast::max(floor_fade, streamer * 0.75);
     }
-    float alpha = ((1.0 - exp((-thickness) * density)) * floor_fade) * smoothstep(0.0, fast::max(_180.shading.z, 0.001000000047497451305389404296875), frag_dist);
-    float height_above_floor = (surface.y - _180.finish.w) + (dir.y * ray_len);
-    if ((_180.finish.x > 0.0) && (height_above_floor > 0.00200000009499490261077880859375))
+    float alpha = ((1.0 - exp((-thickness) * density)) * floor_fade) * smoothstep(0.0, fast::max(_191.shading.z, 0.001000000047497451305389404296875), frag_dist);
+    float height_above_floor = (surface.y - _191.finish.w) + (dir.y * ray_len);
+    if ((_191.finish.x > 0.0) && (height_above_floor > 0.00200000009499490261077880859375))
     {
-        float _1089;
+        float _1434;
         if (ortho)
         {
-            _1089 = 0.0199999995529651641845703125;
+            _1434 = 0.0199999995529651641845703125;
         }
         else
         {
-            _1089 = fast::max(0.0199999995529651641845703125, 0.001000000047497451305389404296875 * frag_depth);
+            _1434 = fast::max(0.0199999995529651641845703125, 0.001000000047497451305389404296875 * frag_depth);
         }
-        float blend_height = _1089;
+        float blend_height = _1434;
         float contact = smoothstep(0.00200000009499490261077880859375, 0.00200000009499490261077880859375 + blend_height, height_above_floor);
-        alpha *= mix(1.0, smoothstep(0.0, _180.finish.x, ray_len), contact);
+        alpha *= mix(1.0, smoothstep(0.0, _191.finish.x, ray_len), contact);
     }
-    if ((_180.finish.z > 0.0) && (alpha >= 0.00200000009499490261077880859375))
+    if ((_191.finish.z > 0.0) && (alpha >= 0.00200000009499490261077880859375))
     {
         float param_9 = alpha;
-        alpha = ditherAlpha(param_9, _180, t_detail, t_detailSmplr, gl_FragCoord);
+        alpha = ditherAlpha(param_9, _191, t_detail, t_detailSmplr, gl_FragCoord);
     }
     if (alpha < 0.00200000009499490261077880859375)
     {
         discard_fragment();
     }
-    float3 sun_light = float3(0.0);
-    if (_180.sun.w > 0.5)
+    float3 param_10 = surface;
+    float3 param_11 = dir;
+    float3 param_12 = n;
+    float param_13 = layer;
+    float param_14 = bank.y;
+    float param_15 = ray_len;
+    float param_16 = frag_depth;
+    float param_17 = crease;
+    float3 c = shadeFog(param_10, param_11, param_12, param_13, param_14, param_15, param_16, param_17, _191);
+    if (_191.dfog.color.w > 0.0)
     {
-        float n_dot_l = dot(n, _180.sun.xyz);
-        float shadow = 1.0;
-        sun_light = ((_180.sun_color.xyz * (fast::clamp(n_dot_l, -1.0, 1.0) + 1.0)) * 0.25) * shadow;
+        ClassicFog param_18;
+        param_18.color = _191.dfog.color;
+        param_18.curve = _191.dfog.curve;
+        param_18.mode = _191.dfog.mode;
+        param_18.view_z = _191.dfog.view_z;
+        param_18.eye = _191.dfog.eye;
+        float3 param_19 = surface;
+        c = mix(c, _191.dfog.color.xyz, float3(classicFogFactor(param_18, param_19)));
     }
-    float3 ambient = mix(_180.ground.xyz, _180.sky.xyz, float3((n.y * 0.5) + 0.5));
-    float3 c = ((_180.tint.xyz * _180.shading.x) * (sun_light + ambient)) + (_180.tint.xyz * (1.0 - _180.shading.x));
-    if (_180.detail.y > 0.0)
-    {
-        c *= crease;
-    }
-    int n_lights = min(int(_180.fx_phase.z), 16);
-    if (n_lights > 0)
-    {
-        float3 diffuse = float3(0.0);
-        float3 glow = float3(0.0);
-        float3 bowls = float3(0.0);
-        float3 inside = float3(surface.x, (_180.look.y + 0.0199999995529651641845703125) + (_180.fx_light.z * layer), surface.z);
-        float bowl_gain = 0.0;
-        if (_180.finish.y > 0.0)
-        {
-            float rim = smoothstep(0.039999999105930328369140625, 0.4699999988079071044921875, bank.y) * (1.0 - smoothstep(0.4699999988079071044921875, 0.9700000286102294921875, bank.y));
-            bowl_gain = _180.finish.y * (0.4199999868869781494140625 + (1.5499999523162841796875 * rim));
-        }
-        float _1253;
-        if (_180.fx_light.y > 0.0)
-        {
-            _1253 = fast::max(_180.fx_light.w, 0.001000000047497451305389404296875);
-        }
-        else
-        {
-            _1253 = 0.0;
-        }
-        float glow_core = _1253;
-        float _1264;
-        if (bowl_gain > 0.0)
-        {
-            _1264 = fast::max(0.1500000059604644775390625, _180.fx_light.w * 1.60000002384185791015625);
-        }
-        else
-        {
-            _1264 = 0.0;
-        }
-        float bowl_core = _1264;
-        float param_14;
-        float param_19;
-        for (int i = 0; i < n_lights; i++)
-        {
-            float3 colour = _180.fx_lights[(i * 3) + 1].xyz;
-            float3 lp = _180.fx_lights[i * 3].xyz;
-            if (_180.fx_light.x > 0.0)
-            {
-                float3 to_light = lp - surface;
-                int param_10 = i;
-                float3 param_11 = to_light;
-                float param_12 = 0.0625;
-                float param_13 = 0.0;
-                float _1316 = fxAtten(param_10, param_11, param_12, param_13, param_14, _180);
-                float unused_bowl = param_14;
-                float atten = _1316;
-                if (atten > 0.0)
-                {
-                    float l_dot = dot(n, to_light) * rsqrt(fast::max(dot(to_light, to_light), 9.9999999392252902907785028219223e-09));
-                    diffuse += (((colour * atten) * (fast::clamp(l_dot, -1.0, 1.0) + 1.0)) * 0.25);
-                }
-            }
-            if ((glow_core > 0.0) || (bowl_core > 0.0))
-            {
-                int param_15 = i;
-                float3 param_16 = lp - inside;
-                float param_17 = glow_core;
-                float param_18 = bowl_core;
-                float _1362 = fxAtten(param_15, param_16, param_17, param_18, param_19, _180);
-                float bowl = param_19;
-                float atten_1 = _1362;
-                if (glow_core > 0.0)
-                {
-                    glow += (colour * atten_1);
-                }
-                if (bowl_core > 0.0)
-                {
-                    bowls += (colour * bowl);
-                }
-            }
-        }
-        float3 albedo = mix(float3(1.0), _180.tint.xyz / float3(fast::max(fast::max(_180.tint.x, fast::max(_180.tint.y, _180.tint.z)), 9.9999997473787516355514526367188e-05)), float3(0.5));
-        float3 scatter = (albedo * glow) * _180.fx_light.y;
-        if (bowl_gain > 0.0)
-        {
-            scatter += ((albedo * bowls) * bowl_gain);
-        }
-        if (_180.fx_phase.w > 0.0)
-        {
-            scatter = fast::clamp(scatter, float3(0.0), float3(100000002004087734272.0));
-            float peak = fast::max(scatter.x, fast::max(scatter.y, scatter.z));
-            scatter *= (_180.fx_phase.w / fast::max(_180.fx_phase.w + peak, 9.9999999747524270787835121154785e-07));
-        }
-        c += ((((_180.tint.xyz * _180.shading.x) * _180.fx_light.x) * diffuse) + scatter);
-    }
-    if (_180.dfog.color.w > 0.0)
-    {
-        ClassicFog param_20;
-        param_20.color = _180.dfog.color;
-        param_20.curve = _180.dfog.curve;
-        param_20.mode = _180.dfog.mode;
-        param_20.view_z = _180.dfog.view_z;
-        param_20.eye = _180.dfog.eye;
-        float3 param_21 = surface;
-        c = mix(c, _180.dfog.color.xyz, float3(classicFogFactor(param_20, param_21)));
-    }
-    float3 param_22 = c;
-    float3 _1497 = encodeOut(param_22, _180);
-    out.out_color = float4(_1497, alpha);
+    float3 param_20 = c;
+    float3 _1523 = encodeOut(param_20, _191);
+    out.out_color = float4(_1523, alpha);
     return out;
 }

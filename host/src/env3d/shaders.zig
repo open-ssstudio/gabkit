@@ -8,9 +8,13 @@ pub const ground_fog_fx = .{ @embedFile("../../shaders/env3d/ground-fog-fx.frag.
 pub const ground_fog_fx_lit = .{ @embedFile("../../shaders/env3d/ground-fog-fx-lit.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-fx-lit.frag.msl") };
 pub const ground_fog_shafts = .{ @embedFile("../../shaders/env3d/ground-fog-shafts.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-shafts.frag.msl") };
 pub const ground_fog_motion_vertex = .{ @embedFile("../../shaders/env3d/ground-fog-motion.vert.spv"), @embedFile("../../shaders/env3d/ground-fog-motion.vert.msl") };
-pub const ground_fog_motion = .{ @embedFile("../../shaders/env3d/ground-fog-motion.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-motion.frag.msl") };
-pub const ground_fog_motion_lit = .{ @embedFile("../../shaders/env3d/ground-fog-motion-lit.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-motion-lit.frag.msl") };
-pub const ground_fog_motion_shafts = .{ @embedFile("../../shaders/env3d/ground-fog-motion-shafts.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-motion-shafts.frag.msl") };
+/// The MOTION fog is baked into a world-space target (docs/3d.md "Ground fog on a tiler"): the bake's vertex and three fragment shaders (plain, shadowed, shafts),
+/// and the fragment of the mesh that shows the result.
+pub const ground_fog_bake_vertex = .{ @embedFile("../../shaders/env3d/ground-fog-bake.vert.spv"), @embedFile("../../shaders/env3d/ground-fog-bake.vert.msl") };
+pub const ground_fog_bake = .{ @embedFile("../../shaders/env3d/ground-fog-bake.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-bake.frag.msl") };
+pub const ground_fog_bake_lit = .{ @embedFile("../../shaders/env3d/ground-fog-bake-lit.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-bake-lit.frag.msl") };
+pub const ground_fog_bake_shafts = .{ @embedFile("../../shaders/env3d/ground-fog-bake-shafts.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-bake-shafts.frag.msl") };
+pub const ground_fog_baked = .{ @embedFile("../../shaders/env3d/ground-fog-baked.frag.spv"), @embedFile("../../shaders/env3d/ground-fog-baked.frag.msl") };
 /// The interaction field (docs/3d.md "Interaction field (G3-5a)"): the sim step and the debug view of its state.
 pub const field_sim = .{ @embedFile("../../shaders/env3d/field-sim.frag.spv"), @embedFile("../../shaders/env3d/field-sim.frag.msl") };
 pub const field_debug = .{ @embedFile("../../shaders/env3d/field-debug.frag.spv"), @embedFile("../../shaders/env3d/field-debug.frag.msl") };

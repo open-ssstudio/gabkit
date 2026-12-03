@@ -58,6 +58,8 @@ pub const Label = enum(u16) {
     fog_integrate,
     /// Environment effects drawn after a scene's main pass: ground fog, rain, water.
     scene_fx,
+    /// The MOTION ground fog's bake (`GroundFogEffect`): its shape, detail and lighting drawn once into a world-space target, inside `scene_fx`'s span.
+    fog_shape,
     /// The interaction field's step (`env3d.Field3d`, which the ground fog reads): its copy pass and its simulation passes (the crowd's discs draw inside them).
     field_upload,
     field_sim,

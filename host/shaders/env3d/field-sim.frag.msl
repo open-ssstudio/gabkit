@@ -1,4 +1,4 @@
-// GabKit source SHA-256: a4f6b1b7c08f297cf07ee8198c0ee50b2d57cea835e1732642d807bd8760f535
+// GabKit source SHA-256: c64f5e34d32067f31f122903b68e79561c3ba8cf02ff7137a1e84d49f03599b1
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -194,19 +194,36 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _44 [[buffer
     float inject_k = 1.0 - exp((-_44.b.w) * dt);
     float burst_k = 1.0 - exp((-12.0) * dt);
     int count = int(_44.d.y);
-    float _1164;
+    float _1214;
     for (int i = 0; i < count; i++)
     {
         float4 s0 = _44.stamps[i * 3];
         float4 s1 = _44.stamps[(i * 3) + 1];
         float4 s2 = _44.stamps[(i * 3) + 2];
-        float2 ab = s0.zw - s0.xy;
-        float t = fast::clamp(dot(in.uv - s0.xy, ab) / fast::max(dot(ab, ab), 9.9999999600419720025001879548654e-13), 0.0, 1.0);
-        float2 offset = in.uv - (s0.xy + (ab * t));
-        float dist = length(offset);
         if (s2.x < 0.5)
         {
-            if (dist > (((s1.x * 2.0) + _44.c.w) + px.x))
+            float reach = ((s1.x * 2.0) + _44.c.w) + px.x;
+            float2 lo = fast::min(s0.xy, s0.zw) - float2(reach);
+            float2 hi = fast::max(s0.xy, s0.zw) + float2(reach);
+            bool _822 = any(in.uv < lo);
+            bool _830;
+            if (!_822)
+            {
+                _830 = any(in.uv > hi);
+            }
+            else
+            {
+                _830 = _822;
+            }
+            if (_830)
+            {
+                continue;
+            }
+            float2 ab = s0.zw - s0.xy;
+            float t = fast::clamp(dot(in.uv - s0.xy, ab) / fast::max(dot(ab, ab), 9.9999999600419720025001879548654e-13), 0.0, 1.0);
+            float2 offset = in.uv - (s0.xy + (ab * t));
+            float dist = length(offset);
+            if (dist > reach)
             {
                 continue;
             }
@@ -231,39 +248,44 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _44 [[buffer
         {
             if (s2.x < 1.5)
             {
-                if (length(in.uv - s0.xy) > s1.x)
+                float2 from = in.uv - s0.xy;
+                float dist2 = dot(from, from);
+                if (dist2 > (s1.x * s1.x))
                 {
                     continue;
                 }
                 float param_32 = s1.x * (1.0 - s2.y);
                 float param_33 = s1.x;
-                float param_34 = length(in.uv - s0.xy);
+                float param_34 = sqrt(dist2);
                 float cover_1 = 1.0 - sstep(param_32, param_33, param_34);
                 carved = mix(carved, 1.0, (cover_1 * s1.y) * carve_k);
             }
             else
             {
-                float rd0 = length(in.uv - s0.xy);
-                if (rd0 > (s1.x + (((_44.rim.z > 0.0) ? 4.0 : 3.0) * s2.y)))
+                float2 from_1 = in.uv - s0.xy;
+                float outer = s1.x + (((_44.rim.z > 0.0) ? 4.0 : 3.0) * s2.y);
+                float dist2_1 = dot(from_1, from_1);
+                if (dist2_1 > (outer * outer))
                 {
                     continue;
                 }
+                float rd0 = sqrt(dist2_1);
                 float2 out_dir = (in.uv - s0.xy) / float2(fast::max(rd0, 9.9999997473787516355514526367188e-06));
                 float ring_x = (rd0 - s1.x) / fast::max(s2.y, 9.9999997473787516355514526367188e-06);
                 float front = ring_x;
                 float crest = 0.5;
                 float crest_blend = 0.0;
-                bool _1010 = _44.rim.z > 0.0;
-                bool _1016;
-                if (_1010)
+                bool _1060 = _44.rim.z > 0.0;
+                bool _1066;
+                if (_1060)
                 {
-                    _1016 = s2.z > 0.0;
+                    _1066 = s2.z > 0.0;
                 }
                 else
                 {
-                    _1016 = _1010;
+                    _1066 = _1060;
                 }
-                if (_1016 && (ring_x > (-2.5)))
+                if (_1066 && (ring_x > (-2.5)))
                 {
                     crest_blend = smoothstep(-2.5, -1.5, ring_x);
                     float2 param_35 = _44.rim.xy + (in.uv * _44.rim.z);
@@ -297,13 +319,13 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _44 [[buffer
                     }
                     if (_44.rim.z > 0.0)
                     {
-                        _1164 = pile_weight * s1.y;
+                        _1214 = pile_weight * s1.y;
                     }
                     else
                     {
-                        _1164 = (ring * s1.y) * burst_k;
+                        _1214 = (ring * s1.y) * burst_k;
                     }
-                    carved = mix(carved, -s2.z, _1164);
+                    carved = mix(carved, -s2.z, _1214);
                 }
             }
         }

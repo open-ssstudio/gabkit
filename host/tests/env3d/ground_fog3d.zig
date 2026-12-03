@@ -885,6 +885,12 @@ test "scenes of one frame draw each their own grid resolution, whatever the hint
 
 /// The tile cull's picture and the full grid's of one scene: the pixels must be the same, and the cull must have dropped tiles.
 fn expectCullInvisible(rig: *Rig, scene: gpu.Scene3d, max_kept_percent: u32) !void {
+    return expectCullWithin(rig, scene, max_kept_percent, 0);
+}
+
+/// `expectCullInvisible` that lets up to `slack` pixels differ by one level: the baked MOTION fog samples a texture whose origin follows the cull, so
+/// a few pixels round differently.
+fn expectCullWithin(rig: *Rig, scene: gpu.Scene3d, max_kept_percent: u32, slack: usize) !void {
     rig.fx.no_cull = false;
     const culled = try shoot(rig, scene);
     const kept = rig.fx.stats(&rig.drawer);
@@ -898,7 +904,12 @@ fn expectCullInvisible(rig: *Rig, scene: gpu.Scene3d, max_kept_percent: u32) !vo
     try testing.expectEqual(kept.tiles_drawn * env.fog_tile_quads * env.fog_tile_quads, kept.quads_drawn);
     try testing.expect(kept.tiles_drawn * 100 <= all.tiles_drawn * max_kept_percent);
     try testing.expect(total(&culled) > 0);
-    try testing.expect(sameShot(&culled, &full));
+    var off: usize = 0;
+    for (culled, full) |a, b| {
+        try testing.expect(@abs(@as(i32, a) - b) <= @intFromBool(slack > 0));
+        off += @intFromBool(a != b);
+    }
+    try testing.expect(off <= slack);
 }
 
 test "the tile cull leaves the picture of the full grid, for an overhead, an orthographic and a grazing camera and for the disc's edge" {
@@ -947,11 +958,47 @@ test "the tile cull leaves the picture with a piled field, for the plain, FX and
     var motion: Fog = .denseBank();
     motion.time = 0.6;
     motion.field = on_field;
-    for ([_]Fog{ plain, flowing, motion }) |fog| {
-        try expectCullInvisible(rig, floorScene(topDown(), &list, fog), 50);
-        try expectCullInvisible(rig, floorScene(grazing(), &list, fog), 100);
-        try expectCullInvisible(rig, floorScene(fogV2Camera(2.5, -1.5), &list, fog), 50);
+    for ([_]Fog{ plain, flowing, motion }, [_]usize{ 0, 0, 32 }) |fog, slack| {
+        try expectCullWithin(rig, floorScene(topDown(), &list, fog), 50, slack);
+        try expectCullWithin(rig, floorScene(grazing(), &list, fog), 100, slack);
+        try expectCullWithin(rig, floorScene(fogV2Camera(2.5, -1.5), &list, fog), 50, slack);
     }
+}
+
+test "a MOTION fog with no tile in view bakes nothing, one in view bakes its texels" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .fx = true, .detail = true, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var away: Fog = .denseBank();
+    away.center = .{ 500, 500 };
+    away.radius = 3;
+    _ = try shoot(rig, floorScene(topDown(), &list, away));
+    const none = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 0), none.tiles_drawn);
+    try testing.expectEqual(@as(u32, 0), none.bake_texels);
+    _ = try shoot(rig, floorScene(topDown(), &list, .denseBank()));
+    const some = rig.fx.stats(&rig.drawer);
+    try testing.expect(some.tiles_drawn > 0);
+    try testing.expect(some.bake_texels > 0);
+    try testing.expectEqual(@as(u32, 0), some.fx_fallbacks);
+}
+
+test "a MOTION fog whose bake and FX pipelines fail falls back to the plain fog and counts a fallback" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // The FX pipeline, the MOTION mesh fragment and the bake build in that order: the first three fail.
+    rig.fx.inject_fx_failures = 3;
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .fx = true, .detail = true, .motion = true, .viewport = .{ size, size } });
+    try testing.expectEqual(@as(u32, 3), rig.fx.stats(&rig.drawer).fx_prepare_failures);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const shot = try shoot(rig, floorScene(topDown(), &list, .denseBank()));
+    const st = rig.fx.stats(&rig.drawer);
+    try testing.expect(total(&shot) > 0);
+    try testing.expectEqual(@as(u32, 1), st.fx_fallbacks);
+    try testing.expectEqual(@as(u32, 0), st.bake_texels);
 }
 
 test "alternating the resolutions frame to frame never leaves a scene without fog" {
