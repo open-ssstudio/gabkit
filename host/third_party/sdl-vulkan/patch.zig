@@ -1,8 +1,11 @@
-//! Build-time patch of SDL 3.4.20's Vulkan GPU backend (`gpu/vulkan/SDL_gpu_vulkan.c`), two independent edits:
+//! Build-time patch of SDL 3.4.20's Vulkan GPU backend (`gpu/vulkan/SDL_gpu_vulkan.c`), three independent edits:
 //! 1. texture creation no longer acquires and submits a command buffer of its own. Its first layout transition is recorded
 //!    at the next submit, into a preamble command buffer that goes into the same `vkQueueSubmit` ahead of the submitted buffer.
 //! 2. one VkPipelineCache for every graphics and compute pipeline, seeded by the host with the previous run's blob
 //!    (GKIT-85; `GK_SetVulkanPipelineCacheSeed`, `GK_GetVulkanPipelineCacheData`, `GK_GetVulkanPipelineCacheLoadedBytes`).
+//! 3. per-pass GPU timestamp queries (GKIT-93; `GK_GpuTimingInit`, `GK_GpuTimingBegin`, `GK_GpuTimingLabel`, `GK_GpuTimingRead`): a
+//!    VkQueryPool per frame slot, a bottom-of-pipe timestamp pair around every render, compute and copy pass of a command buffer the host
+//!    attached, and a non-blocking read-back.
 //! Reason, behaviour and limits: `third_party/sdl-vulkan/README.md` and `docs/host.md` ("SDL Vulkan patch").
 //!
 //! The pinned source stays untouched: `apply` reads it, checks its SHA-256 against the reviewed file, replaces exact text
@@ -585,6 +588,541 @@ const edits = [_]Edit{
         \\    }
         \\    *driverVersion = renderer->physicalDeviceProperties.properties.driverVersion;
         \\    return renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, size, out) == VK_SUCCESS;
+        \\}
+        \\
+        \\static SDL_PropertiesID VULKAN_GetDeviceProperties(
+        ,
+    },
+    // GPU pass timing (GKIT-93): the slot type and the command buffer's timing state.
+    .{
+        .old =
+        \\typedef struct VulkanCommandBuffer
+        \\{
+        \\    CommandBufferCommonHeader common;
+        \\    VulkanRenderer *renderer;
+        ,
+        .new =
+        \\// gabkit patch: GPU pass timing (GKIT-93, docs/host.md "GPU pass timing"). One VkQueryPool per host frame slot.
+        \\#define GK_TIMING_MAX_SLOTS 8
+        \\#define GK_TIMING_PAIRS 64 // timestamp pairs per frame: GK_TIMING_PAIRS - 1 passes, then one shared "other" pair
+        \\#define GK_TIMING_QUERIES (2 + 2 * GK_TIMING_PAIRS)
+        \\#define GK_TIMING_NO_LABEL 0xFFFF
+        \\#define GK_TIMING_OTHER_LABEL 0xFFFE
+        \\
+        \\typedef struct GkTimingSlot
+        \\{
+        \\    VkQueryPool pool;
+        \\    SDL_AtomicInt state; // 0 idle, 1 recording, 2 finished recording, 3 submitted (readable once the fence signals)
+        \\    Uint32 passes; // bracketed passes, without the "other" pair
+        \\    bool hasOther;
+        \\    Uint32 dropped; // passes that went into the "other" pair
+        \\    Uint16 labels[GK_TIMING_PAIRS];
+        \\    Uint8 kinds[GK_TIMING_PAIRS]; // 0 render, 1 compute, 2 copy, 3 other
+        \\} GkTimingSlot;
+        \\
+        \\typedef struct GkGpuTimingPass
+        \\{
+        \\    Uint16 label;
+        \\    Uint8 kind;
+        \\    Uint8 reserved;
+        \\    Uint32 ns;
+        \\} GkGpuTimingPass;
+        \\
+        \\typedef struct VulkanCommandBuffer
+        \\{
+        \\    CommandBufferCommonHeader common;
+        \\    VulkanRenderer *renderer;
+        \\
+        \\    Sint32 gkTimingSlot; // gabkit patch: the timing slot this buffer records into, -1 when it is not timed
+        \\    Uint32 gkTimingPass; // pairs written so far
+        \\    Uint32 gkTimingLabel; // label of the passes begun now, GK_TIMING_NO_LABEL when none was given
+        \\    Sint32 gkTimingOpen; // pair of the pass being recorded, -1 between passes
+        \\    bool gkTimingOther; // the "other" pair has begun
+        ,
+    },
+    .{
+        .old =
+        \\    size_t pipelineCacheLoadedBytes; // gabkit patch: seed bytes the cache was created with, 0 when none or rejected
+        ,
+        .new =
+        \\    size_t pipelineCacheLoadedBytes; // gabkit patch: seed bytes the cache was created with, 0 when none or rejected
+        \\    Uint32 gkTimingSlotCount; // gabkit patch (GKIT-93): 0 until GK_GpuTimingInit succeeds
+        \\    double gkTimingPeriod; // nanoseconds per timestamp tick
+        \\    Uint64 gkTimingMask; // valid timestamp bits of the queue family
+        \\    GkTimingSlot gkTimingSlots[GK_TIMING_MAX_SLOTS];
+        \\    PFN_vkCreateQueryPool gkCreateQueryPool;
+        \\    PFN_vkDestroyQueryPool gkDestroyQueryPool;
+        \\    PFN_vkCmdResetQueryPool gkCmdResetQueryPool;
+        \\    PFN_vkCmdWriteTimestamp gkCmdWriteTimestamp;
+        \\    PFN_vkGetQueryPoolResults gkGetQueryPoolResults;
+        ,
+    },
+    .{
+        .old =
+        \\static bool VULKAN_INTERNAL_EndCommandBuffer(
+        \\    VulkanRenderer *renderer,
+        \\    VulkanCommandBuffer *commandBuffer)
+        \\{
+        ,
+        .new =
+        \\// gabkit patch: per-pass GPU timestamps (GKIT-93).
+        \\//
+        \\// The host attaches a timing slot to the one command buffer it submits each frame (GK_GpuTimingBegin): the slot's pool is reset
+        \\// at the start of the buffer and a first timestamp written. Every render, compute and copy pass recorded afterwards is bracketed by
+        \\// a pair of bottom-of-pipe timestamps written outside the pass (the begin before SDL's barriers, the end after its
+        \\// transitions); VULKAN_Submit writes the frame's last one. Inside a render pass nothing is written: a tiler runs a pass's draws
+        \\// together per tile, so only the pass is a meaningful unit. Passes past the slot's capacity share one "other" pair. The host reads
+        \\// the slot back with GK_GpuTimingRead after the frame's fence has signalled; nothing here waits.
+        \\static void VULKAN_INTERNAL_TimingStamp(VulkanCommandBuffer *commandBuffer, Uint32 query)
+        \\{
+        \\    VulkanRenderer *renderer = commandBuffer->renderer;
+        \\    renderer->gkCmdWriteTimestamp(
+        \\        commandBuffer->commandBuffer,
+        \\        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        \\        renderer->gkTimingSlots[commandBuffer->gkTimingSlot].pool,
+        \\        query);
+        \\}
+        \\
+        \\static void VULKAN_INTERNAL_TimingPassBegin(VulkanCommandBuffer *commandBuffer, Uint8 kind)
+        \\{
+        \\    if (commandBuffer->gkTimingSlot < 0) {
+        \\        return;
+        \\    }
+        \\    GkTimingSlot *slot = &commandBuffer->renderer->gkTimingSlots[commandBuffer->gkTimingSlot];
+        \\    Uint16 label = (Uint16)commandBuffer->gkTimingLabel;
+        \\    commandBuffer->gkTimingOpen = -1;
+        \\    if (commandBuffer->gkTimingPass + 1 < GK_TIMING_PAIRS) {
+        \\        Uint32 pair = commandBuffer->gkTimingPass;
+        \\        commandBuffer->gkTimingPass += 1;
+        \\        slot->labels[pair] = label;
+        \\        slot->kinds[pair] = kind;
+        \\        commandBuffer->gkTimingOpen = (Sint32)pair;
+        \\        VULKAN_INTERNAL_TimingStamp(commandBuffer, 2 + 2 * pair);
+        \\        return;
+        \\    }
+        \\    slot->dropped += 1;
+        \\    if (!commandBuffer->gkTimingOther) {
+        \\        Uint32 pair = commandBuffer->gkTimingPass;
+        \\        commandBuffer->gkTimingOther = true;
+        \\        slot->labels[pair] = GK_TIMING_OTHER_LABEL;
+        \\        slot->kinds[pair] = 3;
+        \\        VULKAN_INTERNAL_TimingStamp(commandBuffer, 2 + 2 * pair);
+        \\    }
+        \\}
+        \\
+        \\static void VULKAN_INTERNAL_TimingPassEnd(VulkanCommandBuffer *commandBuffer)
+        \\{
+        \\    if (commandBuffer->gkTimingSlot < 0 || commandBuffer->gkTimingOpen < 0) {
+        \\        return;
+        \\    }
+        \\    VULKAN_INTERNAL_TimingStamp(commandBuffer, 3 + 2 * (Uint32)commandBuffer->gkTimingOpen);
+        \\    commandBuffer->gkTimingOpen = -1;
+        \\}
+        \\
+        \\// Called by VULKAN_Submit before the present transition and the end of the buffer.
+        \\static void VULKAN_INTERNAL_TimingFinish(VulkanCommandBuffer *commandBuffer)
+        \\{
+        \\    if (commandBuffer->gkTimingSlot < 0) {
+        \\        return;
+        \\    }
+        \\    GkTimingSlot *slot = &commandBuffer->renderer->gkTimingSlots[commandBuffer->gkTimingSlot];
+        \\    VULKAN_INTERNAL_TimingPassEnd(commandBuffer);
+        \\    if (commandBuffer->gkTimingOther) {
+        \\        VULKAN_INTERNAL_TimingStamp(commandBuffer, 3 + 2 * commandBuffer->gkTimingPass);
+        \\    }
+        \\    VULKAN_INTERNAL_TimingStamp(commandBuffer, 1);
+        \\    slot->passes = commandBuffer->gkTimingPass;
+        \\    slot->hasOther = commandBuffer->gkTimingOther;
+        \\    SDL_SetAtomicInt(&slot->state, 2);
+        \\}
+        \\
+        \\static void VULKAN_INTERNAL_TimingDestroy(VulkanRenderer *renderer)
+        \\{
+        \\    for (Uint32 i = 0; i < renderer->gkTimingSlotCount; i += 1) {
+        \\        if (renderer->gkTimingSlots[i].pool != VK_NULL_HANDLE) {
+        \\            renderer->gkDestroyQueryPool(renderer->logicalDevice, renderer->gkTimingSlots[i].pool, NULL);
+        \\            renderer->gkTimingSlots[i].pool = VK_NULL_HANDLE;
+        \\        }
+        \\    }
+        \\    renderer->gkTimingSlotCount = 0;
+        \\}
+        \\
+        \\static bool VULKAN_INTERNAL_EndCommandBuffer(
+        \\    VulkanRenderer *renderer,
+        \\    VulkanCommandBuffer *commandBuffer)
+        \\{
+        ,
+    },
+    .{
+        .old =
+        \\    if (renderer->pipelineCache != VK_NULL_HANDLE) { // gabkit patch
+        ,
+        .new =
+        \\    VULKAN_INTERNAL_TimingDestroy(renderer); // gabkit patch
+        \\    if (renderer->pipelineCache != VK_NULL_HANDLE) { // gabkit patch
+        ,
+    },
+    .{
+        .old =
+        \\    commandBuffer->autoReleaseFence = true;
+        \\
+        \\    commandBuffer->swapchainRequested = false;
+        ,
+        .new =
+        \\    commandBuffer->autoReleaseFence = true;
+        \\    commandBuffer->gkTimingSlot = -1; // gabkit patch: untimed until GK_GpuTimingBegin
+        \\
+        \\    commandBuffer->swapchainRequested = false;
+        ,
+    },
+    .{
+        .old =
+        \\    SDL_LockMutex(renderer->submitLock);
+        \\
+        \\    // FIXME: Can this just be permanent?
+        ,
+        .new =
+        \\    VULKAN_INTERNAL_TimingFinish(vulkanCommandBuffer); // gabkit patch
+        \\
+        \\    SDL_LockMutex(renderer->submitLock);
+        \\
+        \\    // FIXME: Can this just be permanent?
+        ,
+    },
+    .{
+        .old =
+        \\    (void)SDL_AddAtomicInt(&gkQueueSubmits, 1);
+        ,
+        .new =
+        \\    (void)SDL_AddAtomicInt(&gkQueueSubmits, 1);
+        \\    if (vulkanCommandBuffer->gkTimingSlot >= 0) {
+        \\        GkTimingSlot *timingSlot = &renderer->gkTimingSlots[vulkanCommandBuffer->gkTimingSlot];
+        \\        if (SDL_GetAtomicInt(&timingSlot->state) == 2) {
+        \\            SDL_SetAtomicInt(&timingSlot->state, 3);
+        \\        }
+        \\    }
+        ,
+    },
+    .{
+        .old =
+        \\static void VULKAN_BeginRenderPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer,
+        \\    const SDL_GPUColorTargetInfo *colorTargetInfos,
+        \\    Uint32 numColorTargets,
+        \\    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
+        \\{
+        ,
+        .new =
+        \\static void VULKAN_INTERNAL_BeginRenderPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer,
+        \\    const SDL_GPUColorTargetInfo *colorTargetInfos,
+        \\    Uint32 numColorTargets,
+        \\    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo);
+        \\
+        \\// gabkit patch: the timestamp pair around a pass wraps SDL's own pass functions, which stay as they were.
+        \\static void VULKAN_BeginRenderPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer,
+        \\    const SDL_GPUColorTargetInfo *colorTargetInfos,
+        \\    Uint32 numColorTargets,
+        \\    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
+        \\{
+        \\    VULKAN_INTERNAL_TimingPassBegin((VulkanCommandBuffer *)commandBuffer, 0);
+        \\    VULKAN_INTERNAL_BeginRenderPass(commandBuffer, colorTargetInfos, numColorTargets, depthStencilTargetInfo);
+        \\}
+        \\
+        \\static void VULKAN_INTERNAL_BeginRenderPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer,
+        \\    const SDL_GPUColorTargetInfo *colorTargetInfos,
+        \\    Uint32 numColorTargets,
+        \\    const SDL_GPUDepthStencilTargetInfo *depthStencilTargetInfo)
+        \\{
+        ,
+    },
+    .{
+        .old =
+        \\static void VULKAN_EndRenderPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        ,
+        .new =
+        \\static void VULKAN_INTERNAL_EndRenderPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer);
+        \\
+        \\static void VULKAN_EndRenderPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        \\    VULKAN_INTERNAL_EndRenderPass(commandBuffer);
+        \\    VULKAN_INTERNAL_TimingPassEnd((VulkanCommandBuffer *)commandBuffer);
+        \\}
+        \\
+        \\static void VULKAN_INTERNAL_EndRenderPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        ,
+    },
+    .{
+        .old =
+        \\static void VULKAN_BeginComputePass(
+        \\    SDL_GPUCommandBuffer *commandBuffer,
+        \\    const SDL_GPUStorageTextureReadWriteBinding *storageTextureBindings,
+        \\    Uint32 numStorageTextureBindings,
+        \\    const SDL_GPUStorageBufferReadWriteBinding *storageBufferBindings,
+        \\    Uint32 numStorageBufferBindings)
+        \\{
+        ,
+        .new =
+        \\static void VULKAN_INTERNAL_BeginComputePass(
+        \\    SDL_GPUCommandBuffer *commandBuffer,
+        \\    const SDL_GPUStorageTextureReadWriteBinding *storageTextureBindings,
+        \\    Uint32 numStorageTextureBindings,
+        \\    const SDL_GPUStorageBufferReadWriteBinding *storageBufferBindings,
+        \\    Uint32 numStorageBufferBindings);
+        \\
+        \\static void VULKAN_BeginComputePass(
+        \\    SDL_GPUCommandBuffer *commandBuffer,
+        \\    const SDL_GPUStorageTextureReadWriteBinding *storageTextureBindings,
+        \\    Uint32 numStorageTextureBindings,
+        \\    const SDL_GPUStorageBufferReadWriteBinding *storageBufferBindings,
+        \\    Uint32 numStorageBufferBindings)
+        \\{
+        \\    VULKAN_INTERNAL_TimingPassBegin((VulkanCommandBuffer *)commandBuffer, 1);
+        \\    VULKAN_INTERNAL_BeginComputePass(commandBuffer, storageTextureBindings, numStorageTextureBindings, storageBufferBindings, numStorageBufferBindings);
+        \\}
+        \\
+        \\static void VULKAN_INTERNAL_BeginComputePass(
+        \\    SDL_GPUCommandBuffer *commandBuffer,
+        \\    const SDL_GPUStorageTextureReadWriteBinding *storageTextureBindings,
+        \\    Uint32 numStorageTextureBindings,
+        \\    const SDL_GPUStorageBufferReadWriteBinding *storageBufferBindings,
+        \\    Uint32 numStorageBufferBindings)
+        \\{
+        ,
+    },
+    .{
+        .old =
+        \\static void VULKAN_EndComputePass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        ,
+        .new =
+        \\static void VULKAN_INTERNAL_EndComputePass(
+        \\    SDL_GPUCommandBuffer *commandBuffer);
+        \\
+        \\static void VULKAN_EndComputePass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        \\    VULKAN_INTERNAL_EndComputePass(commandBuffer);
+        \\    VULKAN_INTERNAL_TimingPassEnd((VulkanCommandBuffer *)commandBuffer);
+        \\}
+        \\
+        \\static void VULKAN_INTERNAL_EndComputePass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        ,
+    },
+    .{
+        .old =
+        \\static void VULKAN_BeginCopyPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        \\    // no-op
+        \\    (void)commandBuffer;
+        \\}
+        ,
+        .new =
+        \\static void VULKAN_BeginCopyPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        \\    // gabkit patch: SDL records nothing here; the timestamp pair still marks where the copies start and end
+        \\    VULKAN_INTERNAL_TimingPassBegin((VulkanCommandBuffer *)commandBuffer, 2);
+        \\}
+        ,
+    },
+    .{
+        .old =
+        \\static void VULKAN_EndCopyPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        \\    // no-op
+        \\    (void)commandBuffer;
+        \\}
+        ,
+        .new =
+        \\static void VULKAN_EndCopyPass(
+        \\    SDL_GPUCommandBuffer *commandBuffer)
+        \\{
+        \\    VULKAN_INTERNAL_TimingPassEnd((VulkanCommandBuffer *)commandBuffer); // gabkit patch
+        \\}
+        ,
+    },
+    .{
+        .old =
+        \\static SDL_PropertiesID VULKAN_GetDeviceProperties(
+        ,
+        .new =
+        \\// gabkit patch: the host side of the per-pass timestamps (VULKAN_INTERNAL_TimingStamp). Result codes of GK_GpuTimingInit: 0 ready,
+        \\// 1 the device is not Vulkan, 2 the queue family has no valid timestamp bits, 3 timestamps are not supported on all graphics and
+        \\// compute queues, 4 the timestamp period is zero, 5 an entry point is missing, 6 vkCreateQueryPool failed, 7 bad arguments.
+        \\// Valid on the thread that created the device, once, after SDL_CreateGPUDevice.
+        \\SDL_DECLSPEC int SDLCALL GK_GpuTimingInit(SDL_GPUDevice *device, Uint32 slotCount, double *periodNs, Uint32 *validBits);
+        \\SDL_DECLSPEC int SDLCALL GK_GpuTimingInit(SDL_GPUDevice *device, Uint32 slotCount, double *periodNs, Uint32 *validBits)
+        \\{
+        \\    VulkanRenderer *renderer = VULKAN_INTERNAL_PipelineCacheRenderer(device);
+        \\    VkQueueFamilyProperties *families;
+        \\    Uint32 familyCount = 0;
+        \\    Uint32 bits;
+        \\    if (renderer == NULL) {
+        \\        return 1;
+        \\    }
+        \\    if (slotCount == 0 || slotCount > GK_TIMING_MAX_SLOTS || periodNs == NULL || validBits == NULL) {
+        \\        return 7;
+        \\    }
+        \\    const VkPhysicalDeviceLimits *limits = &renderer->physicalDeviceProperties.properties.limits;
+        \\    renderer->vkGetPhysicalDeviceQueueFamilyProperties(renderer->physicalDevice, &familyCount, NULL);
+        \\    if (renderer->queueFamilyIndex >= familyCount) {
+        \\        return 2;
+        \\    }
+        \\    families = SDL_stack_alloc(VkQueueFamilyProperties, familyCount);
+        \\    renderer->vkGetPhysicalDeviceQueueFamilyProperties(renderer->physicalDevice, &familyCount, families);
+        \\    bits = renderer->queueFamilyIndex < familyCount ? families[renderer->queueFamilyIndex].timestampValidBits : 0;
+        \\    SDL_stack_free(families);
+        \\    *validBits = bits;
+        \\    *periodNs = limits->timestampPeriod;
+        \\    if (renderer->gkTimingSlotCount != 0) {
+        \\        return 0;
+        \\    }
+        \\    if (bits == 0) {
+        \\        return 2;
+        \\    }
+        \\    if (!limits->timestampComputeAndGraphics) {
+        \\        return 3;
+        \\    }
+        \\    if (!(limits->timestampPeriod > 0.0f)) {
+        \\        return 4;
+        \\    }
+        \\    renderer->gkCreateQueryPool = (PFN_vkCreateQueryPool)renderer->vkGetDeviceProcAddr(renderer->logicalDevice, "vkCreateQueryPool");
+        \\    renderer->gkDestroyQueryPool = (PFN_vkDestroyQueryPool)renderer->vkGetDeviceProcAddr(renderer->logicalDevice, "vkDestroyQueryPool");
+        \\    renderer->gkCmdResetQueryPool = (PFN_vkCmdResetQueryPool)renderer->vkGetDeviceProcAddr(renderer->logicalDevice, "vkCmdResetQueryPool");
+        \\    renderer->gkCmdWriteTimestamp = (PFN_vkCmdWriteTimestamp)renderer->vkGetDeviceProcAddr(renderer->logicalDevice, "vkCmdWriteTimestamp");
+        \\    renderer->gkGetQueryPoolResults = (PFN_vkGetQueryPoolResults)renderer->vkGetDeviceProcAddr(renderer->logicalDevice, "vkGetQueryPoolResults");
+        \\    if (renderer->gkCreateQueryPool == NULL || renderer->gkDestroyQueryPool == NULL || renderer->gkCmdResetQueryPool == NULL ||
+        \\        renderer->gkCmdWriteTimestamp == NULL || renderer->gkGetQueryPoolResults == NULL) {
+        \\        return 5;
+        \\    }
+        \\    VkQueryPoolCreateInfo createInfo;
+        \\    SDL_zero(createInfo);
+        \\    createInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        \\    createInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        \\    createInfo.queryCount = GK_TIMING_QUERIES;
+        \\    for (Uint32 i = 0; i < slotCount; i += 1) {
+        \\        renderer->gkTimingSlotCount = i; // so a failure below destroys the pools made so far
+        \\        if (renderer->gkCreateQueryPool(renderer->logicalDevice, &createInfo, NULL, &renderer->gkTimingSlots[i].pool) != VK_SUCCESS) {
+        \\            renderer->gkTimingSlots[i].pool = VK_NULL_HANDLE;
+        \\            VULKAN_INTERNAL_TimingDestroy(renderer);
+        \\            return 6;
+        \\        }
+        \\    }
+        \\    renderer->gkTimingSlotCount = slotCount;
+        \\    renderer->gkTimingPeriod = (double)limits->timestampPeriod;
+        \\    renderer->gkTimingMask = bits >= 64 ? ~(Uint64)0 : (((Uint64)1 << bits) - 1);
+        \\    return 0;
+        \\}
+        \\
+        \\// Attaches `slotIndex` to the command buffer: resets the slot's queries and writes the frame's first timestamp. Call right after
+        \\// acquiring the buffer, outside any pass. False when timing is not ready, the slot does not exist or the buffer is already timed.
+        \\SDL_DECLSPEC bool SDLCALL GK_GpuTimingBegin(SDL_GPUCommandBuffer *commandBuffer, Uint32 slotIndex);
+        \\SDL_DECLSPEC bool SDLCALL GK_GpuTimingBegin(SDL_GPUCommandBuffer *commandBuffer, Uint32 slotIndex)
+        \\{
+        \\    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+        \\    if (vulkanCommandBuffer == NULL) {
+        \\        return false;
+        \\    }
+        \\    VulkanRenderer *renderer = vulkanCommandBuffer->renderer;
+        \\    if (slotIndex >= renderer->gkTimingSlotCount || vulkanCommandBuffer->gkTimingSlot >= 0) {
+        \\        return false;
+        \\    }
+        \\    GkTimingSlot *slot = &renderer->gkTimingSlots[slotIndex];
+        \\    vulkanCommandBuffer->gkTimingSlot = (Sint32)slotIndex;
+        \\    vulkanCommandBuffer->gkTimingPass = 0;
+        \\    vulkanCommandBuffer->gkTimingLabel = GK_TIMING_NO_LABEL;
+        \\    vulkanCommandBuffer->gkTimingOpen = -1;
+        \\    vulkanCommandBuffer->gkTimingOther = false;
+        \\    slot->passes = 0;
+        \\    slot->hasOther = false;
+        \\    slot->dropped = 0;
+        \\    SDL_SetAtomicInt(&slot->state, 1);
+        \\    renderer->gkCmdResetQueryPool(vulkanCommandBuffer->commandBuffer, slot->pool, 0, GK_TIMING_QUERIES);
+        \\    VULKAN_INTERNAL_TimingStamp(vulkanCommandBuffer, 0);
+        \\    return true;
+        \\}
+        \\
+        \\// Names the passes begun on a timed command buffer from now on, until the next call (an opaque 16-bit id the host maps back to a
+        \\// name; GK_TIMING_NO_LABEL clears it). Returns the previous label so scopes nest. Does nothing on an untimed buffer.
+        \\SDL_DECLSPEC Uint32 SDLCALL GK_GpuTimingLabel(SDL_GPUCommandBuffer *commandBuffer, Uint32 label);
+        \\SDL_DECLSPEC Uint32 SDLCALL GK_GpuTimingLabel(SDL_GPUCommandBuffer *commandBuffer, Uint32 label)
+        \\{
+        \\    VulkanCommandBuffer *vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+        \\    if (vulkanCommandBuffer == NULL || vulkanCommandBuffer->gkTimingSlot < 0) {
+        \\        return GK_TIMING_NO_LABEL;
+        \\    }
+        \\    Uint32 previous = vulkanCommandBuffer->gkTimingLabel;
+        \\    vulkanCommandBuffer->gkTimingLabel = label;
+        \\    return previous;
+        \\}
+        \\
+        \\// Reads a submitted slot without waiting: 1 and `out[0..*count]` (capacity at least GK_TIMING_PAIRS) with the passes' durations in
+        \\// nanoseconds, `*dropped` passes folded into the last "other" entry and `*frameNs` from the first to the last timestamp; 0 when the
+        \\// slot was not submitted or its results are not all available; -1 when Vulkan reports an error (device loss). Call after the frame's
+        \\// fence has signalled and before the slot is begun again.
+        \\SDL_DECLSPEC int SDLCALL GK_GpuTimingRead(SDL_GPUDevice *device, Uint32 slotIndex, GkGpuTimingPass *out, Uint32 capacity, Uint32 *count, Uint32 *dropped, Uint64 *frameNs);
+        \\SDL_DECLSPEC int SDLCALL GK_GpuTimingRead(SDL_GPUDevice *device, Uint32 slotIndex, GkGpuTimingPass *out, Uint32 capacity, Uint32 *count, Uint32 *dropped, Uint64 *frameNs)
+        \\{
+        \\    VulkanRenderer *renderer = VULKAN_INTERNAL_PipelineCacheRenderer(device);
+        \\    if (renderer == NULL || slotIndex >= renderer->gkTimingSlotCount || out == NULL || count == NULL || dropped == NULL || frameNs == NULL) {
+        \\        return 0;
+        \\    }
+        \\    GkTimingSlot *slot = &renderer->gkTimingSlots[slotIndex];
+        \\    if (SDL_GetAtomicInt(&slot->state) != 3) {
+        \\        return 0;
+        \\    }
+        \\    Uint32 pairs = slot->passes + (slot->hasOther ? 1 : 0);
+        \\    Uint32 queries = 2 + 2 * pairs;
+        \\    Uint64 data[2 * GK_TIMING_QUERIES];
+        \\    if (pairs > capacity) {
+        \\        return 0;
+        \\    }
+        \\    VkResult result = renderer->gkGetQueryPoolResults(
+        \\        renderer->logicalDevice,
+        \\        slot->pool,
+        \\        0,
+        \\        queries,
+        \\        sizeof(Uint64) * 2 * queries,
+        \\        data,
+        \\        sizeof(Uint64) * 2,
+        \\        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        \\    if (result != VK_SUCCESS && result != VK_NOT_READY) {
+        \\        return -1;
+        \\    }
+        \\    for (Uint32 i = 0; i < queries; i += 1) {
+        \\        if (data[2 * i + 1] == 0) {
+        \\            return 0;
+        \\        }
+        \\    }
+        \\    SDL_SetAtomicInt(&slot->state, 0);
+        \\    const Uint64 mask = renderer->gkTimingMask;
+        \\    const double period = renderer->gkTimingPeriod;
+        \\    *frameNs = (Uint64)((double)(((data[2] & mask) - (data[0] & mask)) & mask) * period);
+        \\    for (Uint32 p = 0; p < pairs; p += 1) {
+        \\        Uint64 ticks = ((data[2 * (3 + 2 * p)] & mask) - (data[2 * (2 + 2 * p)] & mask)) & mask;
+        \\        double ns = (double)ticks * period;
+        \\        out[p].label = slot->labels[p];
+        \\        out[p].kind = slot->kinds[p];
+        \\        out[p].reserved = 0;
+        \\        out[p].ns = ns >= 4294967295.0 ? 0xFFFFFFFFu : (Uint32)ns;
+        \\    }
+        \\    *count = pairs;
+        \\    *dropped = slot->dropped;
+        \\    return 1;
         \\}
         \\
         \\static SDL_PropertiesID VULKAN_GetDeviceProperties(

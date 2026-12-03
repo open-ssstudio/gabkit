@@ -30,6 +30,8 @@ const usage =
     \\  profile [N | --frames N] | profile top [--frames N] | profile zones | profile spikes [--frames N] [--ms T]
     \\  profile capture N [--out FILE] | profile capture-spike --ms T [--before K] [--out FILE]
     \\  profile show|hide|toggle|gpu-sync-on|gpu-sync-off|gpu-split-on|gpu-split-off
+    \\  profile gpu-passes-on|gpu-passes-off|gpu-passes-split-on|gpu-passes-split-off   per-pass GPU timing (read it with `gpu`)
+    \\  gpu                 the GPU passes of the last 120 frames, slowest first, and the pipeline cache (same as `get gpu`)
     \\  zones | spikes | capture N [--out FILE] | capture spike --ms T [--before K] [--out FILE]
     \\  query PATH | tree [PATH] [--depth N] | get NAME | set PATH VALUE | call NAME [ARGS...] | call NAME --json '{...}' | log WORDS... | logs [N]
     \\  step N | speed X | record start PATH | record stop | run FLOW.zon
@@ -175,6 +177,7 @@ fn normalize(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
 const Dispatched = struct { name: []const u8, args: []const []const u8 };
 
 fn dispatchProfile(name: []const u8, args: []const []const u8) Dispatched {
+    if (args.len == 0 and std.mem.eql(u8, name, "gpu")) return .{ .name = "get", .args = &.{"gpu"} };
     if (args.len == 0) return .{ .name = name, .args = args };
     if (std.mem.eql(u8, name, "capture") and std.mem.eql(u8, args[0], "spike"))
         return .{ .name = "capture-spike", .args = args[1..] };
@@ -575,8 +578,8 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
             if (std.fmt.parseUnsigned(u32, arg, 10)) |n| {
                 try w.print(",\"n\":{d}", .{n});
             } else |_| {
-                const action: []const u8 = if (eql(u8, arg, "gpu-sync-on")) "gpu_sync_on" else if (eql(u8, arg, "gpu-sync-off")) "gpu_sync_off" else if (eql(u8, arg, "gpu-split-on")) "gpu_split_on" else if (eql(u8, arg, "gpu-split-off")) "gpu_split_off" else arg;
-                if (!(eql(u8, action, "show") or eql(u8, action, "hide") or eql(u8, action, "toggle") or eql(u8, action, "gpu_sync_on") or eql(u8, action, "gpu_sync_off") or eql(u8, action, "gpu_split_on") or eql(u8, action, "gpu_split_off"))) return error.Usage;
+                const action: []const u8 = if (eql(u8, arg, "gpu-sync-on")) "gpu_sync_on" else if (eql(u8, arg, "gpu-sync-off")) "gpu_sync_off" else if (eql(u8, arg, "gpu-split-on")) "gpu_split_on" else if (eql(u8, arg, "gpu-split-off")) "gpu_split_off" else if (eql(u8, arg, "gpu-passes-on")) "gpu_passes_on" else if (eql(u8, arg, "gpu-passes-off")) "gpu_passes_off" else if (eql(u8, arg, "gpu-passes-split-on")) "gpu_passes_split_on" else if (eql(u8, arg, "gpu-passes-split-off")) "gpu_passes_split_off" else arg;
+                if (!(eql(u8, action, "show") or eql(u8, action, "hide") or eql(u8, action, "toggle") or eql(u8, action, "gpu_sync_on") or eql(u8, action, "gpu_sync_off") or eql(u8, action, "gpu_split_on") or eql(u8, action, "gpu_split_off") or eql(u8, action, "gpu_passes_on") or eql(u8, action, "gpu_passes_off") or eql(u8, action, "gpu_passes_split_on") or eql(u8, action, "gpu_passes_split_off"))) return error.Usage;
                 try w.print(",\"action\":\"{s}\"", .{action});
             }
         }
