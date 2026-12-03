@@ -34,8 +34,71 @@ pub const Options = struct {
     /// Dev profile: the port live control listens on. 0 picks a free one (`gk-ctl --adb` reads it from the discovery file).
     /// An intent extra `gk_listen` overrides it per launch.
     dev_listen_port: u16 = 0,
+    /// The native ABIs the app builds, packs and ships. Null picks the profile's default: `.dev` arm64-v8a only (a phone; the
+    /// x86_64 compile is the long half of a dev build), `.release` both. Add `.x86_64` to a dev app to run it on an emulator;
+    /// give a release app `&.{.arm64_v8a}` to drop x86_64. An ABI left out is not compiled, stripped, archived as symbols or
+    /// listed in the Gradle `abiFilters`.
+    abis: ?[]const Abi = null,
     create_game: *const fn (*Build, *Build.Dependency, Build.ResolvedTarget, std.builtin.OptimizeMode, Modules) *Build.Module,
 };
+
+/// A native ABI an app can ship. `zig build cross` keeps compiling both (a compile check, not an app).
+pub const Abi = enum {
+    arm64_v8a,
+    x86_64,
+
+    /// The APK `lib/<dir>/` and symbols directory name.
+    pub fn dir(abi: Abi) []const u8 {
+        return switch (abi) {
+            .arm64_v8a => "arm64-v8a",
+            .x86_64 => "x86_64",
+        };
+    }
+
+    pub fn arch(abi: Abi) std.Target.Cpu.Arch {
+        return switch (abi) {
+            .arm64_v8a => .aarch64,
+            .x86_64 => .x86_64,
+        };
+    }
+};
+
+const all_abis: []const Abi = &.{ .arm64_v8a, .x86_64 };
+const arm64_only: []const Abi = &.{.arm64_v8a};
+
+/// The ABIs of an app: `Options.abis`, or the profile's default.
+pub fn abisOf(options: Options) []const Abi {
+    return options.abis orelse switch (options.profile) {
+        .dev => arm64_only,
+        .release => all_abis,
+    };
+}
+
+/// A reason `abis` is unusable (empty or repeated), or null.
+pub fn validateAbis(abis: ?[]const Abi) ?[]const u8 {
+    const list = abis orelse return null;
+    if (list.len == 0) return "Options.abis is empty: an app needs at least one ABI";
+    for (list, 0..) |abi, i| for (list[0..i]) |earlier| if (abi == earlier) return "Options.abis lists an ABI twice";
+    return null;
+}
+
+test "abis default to arm64 for a dev app and both for a release app" {
+    const t = std.testing;
+    const base: Options = .{ .identity = undefined, .create_game = undefined };
+    var dev = base;
+    dev.profile = .dev;
+    try t.expectEqualSlices(Abi, &.{.arm64_v8a}, abisOf(dev));
+    try t.expectEqualSlices(Abi, &.{ .arm64_v8a, .x86_64 }, abisOf(base));
+    dev.abis = &.{ .arm64_v8a, .x86_64 };
+    try t.expectEqual(@as(usize, 2), abisOf(dev).len);
+    var release = base;
+    release.abis = &.{.arm64_v8a};
+    try t.expectEqualSlices(Abi, &.{.arm64_v8a}, abisOf(release));
+    try t.expect(validateAbis(null) == null);
+    try t.expect(validateAbis(&.{.x86_64}) == null);
+    try t.expect(validateAbis(&.{}) != null);
+    try t.expect(validateAbis(&.{ .x86_64, .x86_64 }) != null);
+}
 
 /// Maven dependencies and the game's own Android sources. Any field set routes the build through Gradle.
 pub const Maven = struct {
@@ -490,7 +553,7 @@ pub fn sdlJava(b: *Build, sdl: *Build.Dependency, name: []const u8) Path {
     return b.addWriteFiles().add("SDLActivity.java", patched);
 }
 
-pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: Sdk, options: Options, libs: [2]Path, ndk: Android) Path {
+pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: Sdk, options: Options, libs: []const Lib, ndk: Android) Path {
     const id = options.identity;
     const activity = activitySource(b, id, options.profile, options.dev_listen_port);
     const src_manifest = b.addWriteFiles().add("AndroidManifest.xml", manifest(b, id, false, options.profile));
@@ -540,7 +603,11 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
     pack.addFileArg(base);
     pack.addFileArg(dex);
     const stripped = stripLibs(b, ndk, options, libs);
-    for (stripped.libs) |lib| pack.addFileArg(lib);
+    pack.addArg(b.fmt("{d}", .{stripped.libs.len}));
+    for (stripped.libs) |lib| {
+        pack.addArg(lib.abi.dir());
+        pack.addFileArg(lib.path);
+    }
     const report = stripped.report;
     if (options.assets) |assets| {
         pack.addDirectoryArg(stageAssets(b, dep, sdk, assets));
@@ -606,26 +673,30 @@ pub fn resourceFiles(b: *Build, id: Identity) *Build.Step.WriteFile {
     return res;
 }
 
-pub const Stripped = struct { libs: [2]Path, report: *Run };
+/// A built `libmain.so` for one ABI.
+pub const Lib = struct { abi: Abi, path: Path };
+
+pub const Stripped = struct { libs: []const Lib, report: *Run };
 
 /// Installs the unstripped libraries as symbols, strips the APK copies and prints their build IDs.
-pub fn stripLibs(b: *Build, ndk: Android, options: Options, libs: [2]Path) Stripped {
+pub fn stripLibs(b: *Build, ndk: Android, options: Options, libs: []const Lib) Stripped {
     const report = command(b, ndk.tool(b, "llvm-readelf"));
     report.addArg("--notes");
     report.has_side_effects = true;
-    var result: Stripped = .{ .libs = undefined, .report = report };
-    for ([_][]const u8{ "arm64-v8a", "x86_64" }, libs, &result.libs) |abi, lib, *out| {
-        const symbols = b.addInstallFile(lib, b.pathJoin(&.{ options.symbols_dir, abi, "libmain.so" }));
+    const out = b.allocator.alloc(Lib, libs.len) catch @panic("out of memory");
+    for (libs, out) |lib, *stripped_lib| {
+        const abi = lib.abi.dir();
+        const symbols = b.addInstallFile(lib.path, b.pathJoin(&.{ options.symbols_dir, abi, "libmain.so" }));
         report.step.dependOn(&symbols.step);
 
         const strip = command(b, ndk.tool(b, "llvm-strip"));
         strip.addArgs(&.{ "--strip-all", "-o" });
         const stripped = strip.addOutputFileArg(b.fmt("{s}-libmain.so", .{abi}));
-        strip.addFileArg(lib);
+        strip.addFileArg(lib.path);
         report.addFileArg(stripped);
-        out.* = stripped;
+        stripped_lib.* = .{ .abi = lib.abi, .path = stripped };
     }
-    return result;
+    return .{ .libs = out, .report = report };
 }
 
 /// The release activity has no `getArguments` override: no argument of the launch reaches the game. The dev one starts live

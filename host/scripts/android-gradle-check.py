@@ -290,6 +290,11 @@ def apkanalyzer():
     return path if path.is_file() else None
 
 
+def native_libs(apk):
+    with zipfile.ZipFile(apk) as z:
+        return sorted(n for n in z.namelist() if n.startswith("lib/"))
+
+
 def apk_manifest(apk):
     analyzer = apkanalyzer()
     return subprocess.run([str(analyzer), "manifest", "print", str(apk)], capture_output=True, text=True, check=True).stdout
@@ -323,6 +328,12 @@ def check_profiles():
         assert b"gkSetGestureExclusion" in dex and b"gkGestureInsets" in dex, name + " has no system UI code"
         library = (out / symbols / "arm64-v8a" / "libmain.so").read_bytes()
         assert b"gk_net_listen" in library, name + " has no live control (gk_net_listen)"
+        # GKIT-D139: a dev APK ships arm64-v8a only, and nothing of x86_64 is built, stripped or archived.
+        assert native_libs(out / name) == ["lib/arm64-v8a/libmain.so"], (name, native_libs(out / name))
+        assert not (out / symbols / "x86_64").exists(), name + " archived x86_64 symbols"
+    both = ["lib/arm64-v8a/libmain.so", "lib/x86_64/libmain.so"]
+    for name in ("dev.gabkit.consumer.apk", DEV_ID + "reldebug.apk"):
+        assert native_libs(out / name) == both, (name, native_libs(out / name))
     with zipfile.ZipFile(out / "dev.gabkit.consumer.apk") as z:
         dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
     assert b"gk_listen" not in dex, "the release activity reads launch arguments"
@@ -342,7 +353,7 @@ def check_profiles():
     assert b"gk_listen" not in dex, "the release+Debug activity reads launch arguments"
     # The Gradle dev build has its own work directory, apart from the release build's.
     assert (CONSUMER / ".zig-cache" / "gabkit-gradle" / "dev.gabkit.consumer.devgradle-dev").is_dir(), "no -dev Gradle work directory"
-    print("profiles: ok (release, also on Debug, has no INTERNET, debuggable or live control; dev has all three; the Gradle dev build is debuggable)")
+    print("profiles: ok (release, also on Debug, has no INTERNET, debuggable or live control; dev has all three and arm64-v8a only; the Gradle dev build is debuggable)")
 
 
 FAKE_FIREBASE = """#!/bin/sh

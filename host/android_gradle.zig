@@ -280,7 +280,7 @@ pub fn package(
     sdl: *Build.Dependency,
     sdk: apk.Sdk,
     options: Options,
-    libs: [2]Path,
+    libs: []const apk.Lib,
     ndk: Android,
 ) App {
     const id = options.identity;
@@ -427,7 +427,7 @@ fn tool(b: *Build, dep: *Build.Dependency, sdk: apk.Sdk, options: Options, proje
 }
 
 /// The Gradle project: wrapper, generated build files, sources, resources, libraries and assets.
-fn project(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: apk.Sdk, options: Options, libs: [2]Path, unstripped: [2]Path, with_locks: bool) Path {
+fn project(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: apk.Sdk, options: Options, libs: []const apk.Lib, unstripped: []const apk.Lib, with_locks: bool) Path {
     const id = options.identity;
     const maven = options.maven;
     const files = b.addWriteFiles();
@@ -458,11 +458,12 @@ fn project(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: apk.S
     }
     for (maven.java_sources, 0..) |dir, index| _ = files.addCopyDirectory(dir, b.fmt("app/java-game-{d}", .{index}), .{});
 
-    for ([_][]const u8{ "arm64-v8a", "x86_64" }, libs, unstripped) |abi, lib, full| {
-        _ = files.addCopyFile(lib, b.fmt("app/src/main/jniLibs/{s}/libmain.so", .{abi}));
+    for (libs, unstripped) |lib, full| {
+        const abi = lib.abi.dir();
+        _ = files.addCopyFile(lib.path, b.fmt("app/src/main/jniLibs/{s}/libmain.so", .{abi}));
         // Crashlytics reads the symbols from the unstripped copies (the same files as `symbols_dir`, so the build IDs match).
         if (maven.glue.firebase) |firebase| if (firebase.crashlytics) {
-            _ = files.addCopyFile(full, b.fmt("app/symbols/{s}/libmain.so", .{abi}));
+            _ = files.addCopyFile(full.path, b.fmt("app/symbols/{s}/libmain.so", .{abi}));
         };
     }
     if (options.assets) |assets| {
@@ -519,6 +520,10 @@ fn appBuild(b: *Build, options: Options) []const u8 {
     var no_compress: std.ArrayList(u8) = .empty;
     for (options.stored_asset_extensions, 0..) |extension, index| {
         no_compress.appendSlice(b.allocator, b.fmt("{s}\"{s}\"", .{ if (index == 0) "" else ", ", kotlin(b, extension) })) catch @panic("out of memory");
+    }
+    var abi_filters: std.ArrayList(u8) = .empty;
+    for (apk.abisOf(options), 0..) |abi, index| {
+        abi_filters.appendSlice(b.allocator, b.fmt("{s}\"{s}\"", .{ if (index == 0) "" else ", ", abi.dir() })) catch @panic("out of memory");
     }
     var rules: std.ArrayList(u8) = .empty;
     for (0..maven.proguard_rules.len) |index| {
@@ -589,7 +594,7 @@ fn appBuild(b: *Build, options: Options) []const u8 {
         \\        versionName = "@@NAME@@"
         \\        // Only the ABIs this build has libmain.so for: an SDK's other native libraries must not claim more.
         \\        ndk {
-        \\            abiFilters += listOf("arm64-v8a", "x86_64")
+        \\            abiFilters += listOf(@@ABIS@@)
         \\        }
         \\    }
         \\
@@ -648,6 +653,7 @@ fn appBuild(b: *Build, options: Options) []const u8 {
         .{ "@@CODE@@", b.fmt("{d}", .{id.version_code}) },
         .{ "@@NAME@@", kotlin(b, id.version_name) },
         .{ "@@STORED@@", no_compress.items },
+        .{ "@@ABIS@@", abi_filters.items },
         .{ "@@SHRINK@@", if (maven.shrink) "true" else "false" },
         // The dev profile's `gk-ctl --adb` reads the discovery file with `run-as`, which needs a debuggable build.
         .{ "@@DEBUGGABLE@@", if (options.profile == .dev) "\n            isDebuggable = true" else "" },

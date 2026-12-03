@@ -157,10 +157,15 @@ pub fn build(b: *std.Build) void {
 
     // Pure checks of the build-time glue helpers (android_gradle.zig).
     const gradle_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_gradle.zig"), .target = b.graph.host }) });
-    test_step.dependOn(&b.addRunArtifact(gradle_tests).step);
-    // The profile rules (validateProfile) and the Android option types.
+    const run_gradle_tests = b.addRunArtifact(gradle_tests);
+    test_step.dependOn(&run_gradle_tests.step);
+    // The profile rules (validateProfile), the ABI defaults and the Android option types.
     const apk_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_apk.zig"), .target = b.graph.host }) });
-    test_step.dependOn(&b.addRunArtifact(apk_tests).step);
+    const run_apk_tests = b.addRunArtifact(apk_tests);
+    test_step.dependOn(&run_apk_tests.step);
+    const android_build_tests = b.step("test-android-build", "Unit tests of the Android packaging helpers (android_apk.zig, android_gradle.zig)");
+    android_build_tests.dependOn(&run_gradle_tests.step);
+    android_build_tests.dependOn(&run_apk_tests.step);
 
     // The Android Gradle packaging tool's manifest merge needs only a JDK. The signing check runs Gradle, so it is
     // the separate `android-gradle-signing` step.
@@ -2028,6 +2033,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
 
 pub const AndroidApkOptions = android_apk.Options;
 pub const AndroidApkModules = android_apk.Modules;
+pub const AndroidAbi = android_apk.Abi;
 pub const AndroidMaven = android_apk.Maven;
 pub const AndroidGlue = android_apk.Glue;
 pub const AndroidApp = android_gradle.App;
@@ -2088,7 +2094,7 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
     // Present whether or not the APK can be built, so a build.zig that wires it works on a machine without the Android SDK.
     const ctl: ?*std.Build.Step.Run = if (requested.profile == .dev) addAdbCtl(b, dep, requested.identity.application_id) else null;
     if (android_apk.validate(b, requested.identity) orelse android_gradle.validate(b, requested.maven) orelse
-        android_apk.validateProfile(android_apk.profileCheck(requested))) |message|
+        android_apk.validateAbis(requested.abis) orelse android_apk.validateProfile(android_apk.profileCheck(requested))) |message|
     {
         const app = failedApp(b, message, requested, ctl);
         if (requested.native_step) |step| app.apk.addStepDependencies(step);
@@ -2109,9 +2115,10 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
         return failedApp(b, "missing pinned SDL release", requested, ctl);
     const host_options = options.host;
     const dev = options.profile == .dev;
-    var libs: [2]std.Build.LazyPath = undefined;
-    for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
-        const target = androidTarget(b, arch);
+    const abis = android_apk.abisOf(options);
+    const libs = b.allocator.alloc(android_apk.Lib, abis.len) catch @panic("out of memory");
+    for (abis, libs) |abi, *lib| {
+        const target = androidTarget(b, abi.arch());
         // Only options the game set are passed (null leaves an option out), so a game that sets none gets the dependency it
         // got before options existed. The dev profile has live control on and, unless the game says otherwise, the profiler and
         // capture; history is never passed (Android compiles it out).
@@ -2140,7 +2147,7 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
         const compile = addMobileApp(b, mobile, game);
         compile.root_module.strip = false;
         if (options.native_step) |step| step.dependOn(&compile.step);
-        lib.* = compile.getEmittedBin();
+        lib.* = .{ .abi = abi, .path = compile.getEmittedBin() };
     }
     if (sdk == .missing) return failedApp(b, sdk.missing, requested, ctl);
     const ndk = Android.init(b, androidTarget(b, .aarch64));

@@ -61,12 +61,15 @@ final class AndroidApk {
         try (var zip = new ZipOutputStream(new BufferedOutputStream(Files.newOutputStream(output)))) {
             copyArchive(zip, Path.of(args[2]), false);
             copyArchive(zip, Path.of(args[3]), true);
-            addFile(zip, Path.of(args[4]), "lib/arm64-v8a/libmain.so", true);
-            addFile(zip, Path.of(args[5]), "lib/x86_64/libmain.so", true);
-            if (args.length > 6) {
-                var extensions = Arrays.stream(args, 7, args.length)
+            int libs = Integer.parseInt(args[4]);
+            int next = 5;
+            for (int i = 0; i < libs; i++, next += 2) {
+                addFile(zip, Path.of(args[next + 1]), "lib/" + args[next] + "/libmain.so", true);
+            }
+            if (args.length > next) {
+                var extensions = Arrays.stream(args, next + 1, args.length)
                     .map(type -> type.toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
-                addAssets(zip, Path.of(args[6]).resolve("assets"), extensions);
+                addAssets(zip, Path.of(args[next]).resolve("assets"), extensions);
             }
         }
     }
