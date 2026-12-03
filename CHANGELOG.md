@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Ground fog vertex cost follows the visible ground (GKIT-87.1). The grid is cut into tiles of 16 x 16 quads; each frame the CPU
+  drops the tiles outside the camera's clip volume (a tile on the edge is kept; the box covers the fog's greatest height) and those
+  beyond the disc, and one instanced indexed draw shades the rest from a single 17 x 17 tile index buffer. A camera that sees a fifth
+  of a 43 m patch shades about a quarter of its vertices. The vertices are the whole grid's, computed from the same integer cell, so
+  an on-screen patch is bit-identical to the uncut grid's (`GroundFogEffect.no_cull` draws every tile; tests and
+  `crowd-demo --ground-fog --check` compare). Where fog surfaces overlap on screen they may blend in a different order than
+  before the tiles (the tiles draw tile by tile): isometric views and the thick scene are byte-identical to main's, grazing perspective views differ by at most 1 363 of 2 073 600 pixels (0.07 %), largest channel difference 59 of 255.
+  On the RTX 3060 the fog's cost (on minus off, median of 3 rounds) goes from 0.108 to 0.098 ms (`--ground-fog --iso`), 0.198 to 0.186 ms
+  (perspective), 0.061 to 0.057 ms (resss04's 288-quad phone tier) and 0.094 to 0.074 ms (the same at 430 quads): modest, as the vertex
+  stage is a small share there; the 63 to 71 % cut of the fog's vertices is aimed at tile-based mobile GPUs (phone numbers come with GKIT-93).
+  `GroundFogEffect.stats(&drawer)` gains `tiles_drawn`, `tiles_total` and `quads_drawn`. `GroundFogHint.resolutions`, `error.GridCacheFull` (still
+  in the new `PrepareError` set), `Stats.unindexed` and `Stats.grid_build_failures` remain for source compatibility but are inert: the
+  per-resolution index cache and the non-indexed fallback of 0.1.1 (GKIT-87) are gone, so `prepare` never returns `GridCacheFull`
+  and the two counters read 0. `ground-fog.vert` reads a second vertex uniform block (the tile list, 4 KB), so its shader has two
+  uniform buffers. `crowd-demo` gains `--no-cull`, `--fog-radius`, `--fog-res`, `--fog-view`, `--fog-px`, `--fog-yaw` and `--fog-pitch`
+  and loses `--no-grid`. Cost model: `docs/3d.md` "Ground fog cost model".
+
 ## 0.1.1 (2026-12-03)
 
 Mobile support: multi-touch, touch controls, haptics, system bars and gestures, lifecycle defaults, freeze watchdog, thermal and battery, Android dev loop; phone frame optimizations: pipeline cache, cheaper ground fog, mediump PBR varyings, fewer empty passes. What a game must act on is in [docs/migrations/0.1.1.md](docs/migrations/0.1.1.md).

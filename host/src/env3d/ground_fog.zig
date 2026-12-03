@@ -231,21 +231,29 @@ pub const GroundFog3d = struct {
     }
 };
 
-/// The grid resolutions whose index buffers the effect keeps (`GroundFogHint.resolutions`, then the scenes' own while a slot is free); a
-/// resolution beyond them is drawn non-indexed.
-pub const gfog_max_grids = 4;
+/// Quads per side of a fog tile: the grid is drawn as the tiles that touch the camera's view, all from one index buffer of this size.
+/// `ground-fog.vert` reads it from `Uniform.fwd.w`, and the tile list it indexes is `fog_max_tiles` long.
+pub const fog_tile_quads: u32 = 16;
+const grid_max_quads = 512;
+const tiles_axis_max = (grid_max_quads + fog_tile_quads - 1) / fog_tile_quads;
+/// The tile list's capacity: every tile of the largest grid (`GroundFog3d.resolution` 512).
+pub const fog_max_tiles = tiles_axis_max * tiles_axis_max;
+// `ground-fog.vert` declares `uvec4 tile_list[256]` (four tiles to a uvec4), and SDL's Vulkan backend limits a pushed uniform block
+// (`MAX_UBO_SECTION_SIZE`) to 4096 bytes; `draw` always pushes the whole list.
+comptime {
+    std.debug.assert(fog_max_tiles == 4 * 256);
+    std.debug.assert(fog_max_tiles * @sizeOf(u32) <= 4096);
+}
 
-/// What `GroundFogEffect.prepare` builds ahead of a frame with ground fog: the noise texture, the samplers, the pipelines and the index
-/// buffer of each grid resolution a scene will use.
+/// The errors of `GroundFogEffect.prepare`. `GridCacheFull` is never returned since 0.1.2 (the grid is drawn as tiles from one index buffer, so
+/// there is no per-resolution cache to fill); it stays in the set so a game's `switch` on it still compiles.
+pub const PrepareError = error{GridCacheFull} || @typeInfo(@typeInfo(@TypeOf(gpu.Drawer.prepareSceneEffect)).@"fn".return_type.?).error_union.error_set;
+
+/// What `GroundFogEffect.prepare` builds ahead of a frame with ground fog: the noise texture, the samplers, the tile index buffer and the pipelines.
 pub const GroundFogHint = struct {
-    /// The `GroundFog3d.resolution` values the game will draw (clamped to 32 to 512, at most `gfog_max_grids` distinct, the first ones win):
-    /// each gets an index buffer now (about 1.6 MB at 256), so its scenes draw indexed. A scene with another resolution gets one at the
-    /// frame boundary before its first frame while the cache has a free slot (a one-time upload; it holds its slot until a `prepare` that
-    /// needs it evicts it); with the cache full, or after a failed build (`Stats.grid_build_failures`, not retried until the next `prepare`),
-    /// it still draws, from vertex ids alone (`Stats.unindexed`): the vertex shader then runs 6 times a quad instead of about once.
-    /// `prepare` fails with `error.GridCacheFull` when a resolution it was given finds no free or evictable slot.
+    /// Ignored since the grid is drawn as tiles from one index buffer (GKIT-87.1); kept so a call that names it still compiles.
     resolutions: []const u32 = &.{256},
-    /// Whether they take the sun's shadow (the lit pipeline; call `prepareLights` for the atlas).
+    /// Whether scenes take the sun's shadow (the lit pipeline; call `prepareLights` for the atlas).
     shadows: bool = true,
     /// The world target's size in physical pixels (`Drawer.worldPixels`; 0: unknown): when set, the readable depth texture the fog samples
     /// is built for that size now, so the first fogged frame creates no texture. A size not warmed here is built by the first frame that has it.
@@ -608,8 +616,8 @@ pub fn groundFogNoise(a: std.mem.Allocator, out: []u8, seed: u64) !void {
     for (out, field) |*o, v| o.* = @intFromFloat(@round(std.math.clamp((v - lo) / span, 0, 1) * 255));
 }
 
-/// The grid's index buffer: `res` x `res` quads over (res + 1)^2 vertices, two counter-clockwise (seen from above) triangles each.
-/// The vertex shader finds a vertex's position from its id.
+/// An index buffer of `res` x `res` quads over (res + 1)^2 vertices, two counter-clockwise (seen from above) triangles each; the fog draws
+/// it with `res` = `fog_tile_quads` once per visible tile. The vertex shader finds a vertex's position from its id and its tile.
 pub fn groundFogIndices(a: std.mem.Allocator, res: u32) ![]u32 {
     const out = try a.alloc(u32, res * res * 6);
     const side = res + 1;
@@ -623,6 +631,203 @@ pub fn groundFogIndices(a: std.mem.Allocator, res: u32) ![]u32 {
     };
     return out;
 }
+
+/// What `cullTiles` needs of a scene's fog and camera.
+const TileView = struct {
+    /// The matrix the vertex shader uses (column-major), mapping a world point to the target's clip space.
+    view_proj: [16]f32,
+    /// `Uniform.grid`: the mesh centre, its size in metres and its quads per side.
+    origin: [2]f32,
+    size: f32,
+    res: u32,
+    /// The disc: centre x and z, and radius.
+    disc: [3]f32,
+    /// The fog surface's lowest and highest world Y.
+    y: [2]f32,
+};
+
+/// The tiles of a `fog_tile_quads` grid over `view.res` quads that can show fog: those whose box (the tile's rectangle between the lowest and the highest
+/// the surface reaches) touches the clip volume (a box is dropped only when all its corners lie beyond one plane, so a tile on the frustum's edge is kept) and
+/// whose rectangle reaches the disc (beyond its radius the fog is exactly 0; two cells of margin cover the taps a vertex reads one cell away). Writes
+/// each kept tile's `x | z << 16` in row order to `ids` and returns their count. Positions use the shader's formula in the same grid coordinates, so a
+/// tile's edge is the world line its neighbour's is.
+fn cullTiles(ids: *[fog_max_tiles]u32, view: TileView) u32 {
+    const tile: u32 = fog_tile_quads;
+    const quads = std.math.clamp(view.res, 1, grid_max_quads);
+    const n = (quads + tile - 1) / tile;
+    const res: f32 = @floatFromInt(quads);
+    const m = view.view_proj;
+    var coord: [tiles_axis_max + 1][2]f32 = undefined;
+    for (0..n + 1) |i| {
+        const cell: f32 = @floatFromInt(@min(@as(u32, @intCast(i)) * tile, quads));
+        coord[i] = .{ view.origin[0] + (cell / res - 0.5) * view.size, view.origin[1] + (cell / res - 0.5) * view.size };
+    }
+    // Which clip planes each corner lies outside of: six bits, left, right, bottom, top, near, far (z in 0 to w), beyond a slack of 1 % of w.
+    var codes: [2][tiles_axis_max + 1][tiles_axis_max + 1]u8 = undefined;
+    for (0..2) |level| for (0..n + 1) |k| for (0..n + 1) |i| {
+        const x = coord[i][0];
+        const z = coord[k][1];
+        const y = view.y[level];
+        const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+        const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+        const cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+        const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+        const tol = 0.01 * @abs(cw);
+        var code: u8 = 0;
+        if (cx + cw < -tol) code |= 1;
+        if (cw - cx < -tol) code |= 2;
+        if (cy + cw < -tol) code |= 4;
+        if (cw - cy < -tol) code |= 8;
+        if (cz < -tol) code |= 16;
+        if (cw - cz < -tol) code |= 32;
+        codes[level][k][i] = code;
+    };
+    const reach = view.disc[2] + 2 * view.size / res;
+    var count: u32 = 0;
+    for (0..n) |k| for (0..n) |i| {
+        const dx = @max(coord[i][0] - view.disc[0], 0, view.disc[0] - coord[i + 1][0]);
+        const dz = @max(coord[k][1] - view.disc[1], 0, view.disc[1] - coord[k + 1][1]);
+        if (dx * dx + dz * dz > reach * reach) continue;
+        var all: u8 = 0xff;
+        for (0..2) |level| all &= codes[level][k][i] & codes[level][k][i + 1] & codes[level][k + 1][i] & codes[level][k + 1][i + 1];
+        if (all != 0) continue;
+        ids[count] = @as(u32, @intCast(i)) | @as(u32, @intCast(k)) << 16;
+        count += 1;
+    };
+    return count;
+}
+
+/// Every tile of the grid, in `cullTiles`' order (`GroundFogEffect.no_cull`).
+fn allTiles(ids: *[fog_max_tiles]u32, res: u32) u32 {
+    const n = (std.math.clamp(res, 1, grid_max_quads) + fog_tile_quads - 1) / fog_tile_quads;
+    var count: u32 = 0;
+    for (0..n) |k| for (0..n) |i| {
+        ids[count] = @as(u32, @intCast(i)) | @as(u32, @intCast(k)) << 16;
+        count += 1;
+    };
+    return count;
+}
+
+/// The highest the fog surface reaches: the lift of `ground-fog.vert` above `base_y` plus the height times the hills' and coverage's at most 1.2 and
+/// the carve's `1 - carved`, which clamps to 2: a disturbance texture can pile fog (R below 0), a carver cannot (it only carves, 0 to 1).
+fn tileTop(f: *const Uniform, piled: bool) f32 {
+    return f.look[1] + 0.02 + f.look[0] * 1.2 * @as(f32, if (piled) 2.0 else 1.0);
+}
+
+/// An orthographic camera looking straight down at the world rectangle `x0..x1`, `z0..z1` (column-major, reversed-Z over Y 0 to 20).
+fn orthoDown(x0: f32, x1: f32, z0: f32, z1: f32) [16]f32 {
+    var m: [16]f32 = @splat(0);
+    m[0] = 2 / (x1 - x0);
+    m[12] = -(x1 + x0) / (x1 - x0);
+    m[9] = 2 / (z1 - z0);
+    m[13] = -(z1 + z0) / (z1 - z0);
+    m[6] = -1.0 / 20.0;
+    m[14] = 1;
+    m[15] = 1;
+    return m;
+}
+
+fn tileRect(view: TileView, id: u32) [4]f32 {
+    const tile: u32 = fog_tile_quads;
+    const res: f32 = @floatFromInt(view.res);
+    const lo = [2]u32{ (id & 0xffff) * tile, (id >> 16) * tile };
+    var r: [4]f32 = undefined;
+    for (0..2) |a| {
+        const c0: f32 = @floatFromInt(@min(lo[a], view.res));
+        const c1: f32 = @floatFromInt(@min(lo[a] + tile, view.res));
+        r[a] = view.origin[a] + (c0 / res - 0.5) * view.size;
+        r[a + 2] = view.origin[a] + (c1 / res - 0.5) * view.size;
+    }
+    return r;
+}
+
+fn testView(m: [16]f32, radius: f32) TileView {
+    return .{ .view_proj = m, .origin = .{ 0, 0 }, .size = 48, .res = 256, .disc = .{ 0, 0, radius }, .y = .{ 0.02, 1.22 } };
+}
+
+test "the tile cull drops tiles out of view and keeps one straddling the frustum's edge" {
+    var ids: [fog_max_tiles]u32 = undefined;
+    // 256 quads over 48 m: a tile is 3 m, tile column c spans x = -24 + 3c to -21 + 3c.
+    const view = testView(orthoDown(-4.4, 4.4, -4.4, 4.4), 24);
+    const n = cullTiles(&ids, view);
+    try std.testing.expect(n > 0 and n < 16 * 16 / 4);
+    var seen: [16 * 16]bool = @splat(false);
+    for (ids[0..n]) |id| {
+        const r = tileRect(view, id);
+        // Kept tiles reach into the view (a margin of 1 % of the view's half width is allowed)...
+        try std.testing.expect(r[2] >= -4.4 - 0.1 and r[0] <= 4.4 + 0.1 and r[3] >= -4.4 - 0.1 and r[1] <= 4.4 + 0.1);
+        seen[(id >> 16) * 16 + (id & 0xffff)] = true;
+    }
+    // ...and every tile that reaches into the view is kept, including the ones the edge cuts through (column 6 spans -6 to -3, cut at -4.4).
+    for (0..16) |k| for (0..16) |i| {
+        const x0 = -24.0 + 3.0 * @as(f32, @floatFromInt(i));
+        const z0 = -24.0 + 3.0 * @as(f32, @floatFromInt(k));
+        const inside = x0 + 3 > -4.4 and x0 < 4.4 and z0 + 3 > -4.4 and z0 < 4.4;
+        if (inside) try std.testing.expect(seen[k * 16 + i]);
+    };
+    try std.testing.expect(seen[6 * 16 + 6] and seen[9 * 16 + 9]);
+    try std.testing.expect(!seen[0] and !seen[15 * 16 + 15] and !seen[7 * 16 + 12]);
+}
+
+test "a camera looking at the whole disc keeps every tile the disc reaches and no tile beyond it" {
+    var ids: [fog_max_tiles]u32 = undefined;
+    const view = testView(orthoDown(-30, 30, -30, 30), 11);
+    const n = cullTiles(&ids, view);
+    var kept: [16 * 16]bool = @splat(false);
+    for (ids[0..n]) |id| kept[(id >> 16) * 16 + (id & 0xffff)] = true;
+    var reached: u32 = 0;
+    for (0..16) |k| for (0..16) |i| {
+        const r = tileRect(view, @intCast(i | k << 16));
+        const dx = @max(r[0], 0, -r[2]);
+        const dz = @max(r[1], 0, -r[3]);
+        const d = @sqrt(dx * dx + dz * dz);
+        if (d < 11) {
+            try std.testing.expect(kept[k * 16 + i]); // the disc reaches it
+            reached += 1;
+        } else if (d > 11 + 2 * 48.0 / 256.0 + 0.01) {
+            try std.testing.expect(!kept[k * 16 + i]); // beyond the radius and the margin
+        }
+    };
+    try std.testing.expect(reached > 0 and n >= reached and n < 16 * 16);
+    // With the disc as wide as the grid every tile of a view that sees all of them is kept.
+    try std.testing.expectEqual(@as(u32, 16 * 16), cullTiles(&ids, testView(orthoDown(-30, 30, -30, 30), 40)));
+}
+
+test "the tile cull bounds each tile by the fog's height and by the depth range" {
+    var ids: [fog_max_tiles]u32 = undefined;
+    // A camera looking along +z at a band of heights: x spans the grid, y 10 to 11, so no fog at 0 to 1.22 m is in view...
+    var m: [16]f32 = @splat(0);
+    m[0] = 1.0 / 30.0;
+    m[5] = 2.0;
+    m[13] = -21;
+    m[10] = 1.0 / 60.0;
+    m[14] = 0.5;
+    m[15] = 1;
+    var view = testView(m, 40);
+    try std.testing.expectEqual(@as(u32, 0), cullTiles(&ids, view));
+    // ...and a surface that reaches into it is kept.
+    view.y[1] = 10.5;
+    try std.testing.expectEqual(@as(u32, 16 * 16), cullTiles(&ids, view));
+    // Beyond the far plane (clip z over w) nothing is kept.
+    m[14] = 1.5;
+    view.view_proj = m;
+    try std.testing.expectEqual(@as(u32, 0), cullTiles(&ids, view));
+}
+
+test "tiles past the grid's edge exist for a resolution that is no multiple of the tile, and the list holds the largest grid" {
+    var ids: [fog_max_tiles]u32 = undefined;
+    var view = testView(orthoDown(-30, 30, -30, 30), 40);
+    view.res = 50; // 4 tiles of 16 a side: the last holds 2 quads
+    try std.testing.expectEqual(@as(u32, 16), cullTiles(&ids, view));
+    view.res = 0; // clamped to 1..512, never an empty or overlong grid
+    try std.testing.expectEqual(@as(u32, 1), cullTiles(&ids, view));
+    view.res = 100000;
+    try std.testing.expectEqual(@as(u32, fog_max_tiles), cullTiles(&ids, view));
+    view.res = grid_max_quads;
+    try std.testing.expectEqual(@as(u32, fog_max_tiles), cullTiles(&ids, view));
+    try std.testing.expectEqual(@as(u32, fog_max_tiles), allTiles(&ids, grid_max_quads));
+}
+
 
 /// A scene's ground fog as `accept` built it (all that does not depend on the target): the record the renderer keeps for the frame.
 const Record = struct {
@@ -691,8 +896,6 @@ test "flow phases reset only at zero weight and the blended ages are continuous"
         try std.testing.expectApproxEqAbs(l.a * (1 - l.blend) + l.b * l.blend, r.a * (1 - r.blend) + r.b * r.blend, 0.0001);
     }
 }
-/// `lazy`: built for a scene's resolution at a frame boundary, not asked for by `prepare`; a later `prepare` may evict it.
-const Grid = struct { res: u32 = 0, buffer: ?*sdl.SDL_GPUBuffer = null, lazy: bool = false };
 /// One slot’s pipelines: plain, shadowed, FX, shadowed FX, shafts, and the three motion FX equivalents.
 const PipeSet = struct {
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
@@ -707,12 +910,19 @@ const PipeSet = struct {
     }
 };
 
-/// Per-frame counts of fog scenes, non-indexed draws, FX draws, and `fx_fallbacks` for shafts falling back to FX or plain fog and FX falling back to plain fog.
+/// Per-frame counts of fog scenes, drawn tiles, FX draws, and `fx_fallbacks` for shafts falling back to FX or plain fog and FX falling back to plain fog.
 /// The light counts cover scenes with positive diffuse or glow gains and count submitted, selected (up to `fog_max_lights` per scene),
 /// and discarded lights. `fx_prepare_failures` counts individual FX pipeline creation failures during pre-warm over the effect's lifetime.
 pub const Stats = struct {
     scenes: u32 = 0,
+    /// Always 0 since 0.1.2: the grid is always drawn indexed, as tiles (kept for source compatibility).
     unindexed: u32 = 0,
+    /// Tiles drawn this frame, summed over the scenes: the tiles of the grid that touch the view and the disc.
+    tiles_drawn: u32 = 0,
+    /// Tiles of the grids of the scenes that drew (`ceil(resolution / fog_tile_quads)^2` each), for the share the cull dropped.
+    tiles_total: u32 = 0,
+    /// Quads the drawn tiles hold (`tiles_drawn * fog_tile_quads^2`); tiles on the grid's far edge hold some past it, which collapse.
+    quads_drawn: u32 = 0,
     fx_scenes: u32 = 0,
     lights_considered: u32 = 0,
     lights_selected: u32 = 0,
@@ -721,15 +931,15 @@ pub const Stats = struct {
     shaft_scenes: u32 = 0,
     shadow_lights_selected: u32 = 0,
     fx_prepare_failures: u32 = 0,
+    /// Always 0 since 0.1.2: there are no per-resolution index buffers to fail to build (kept for source compatibility).
+    grid_build_failures: u32 = 0,
     /// Scenes this frame whose requested texture-driven detail could not draw because the atlas was unavailable.
     detail_unprepared: u32 = 0,
     /// Lifetime count of failed detail-atlas builds. A detail prewarm retries the upload.
     detail_prepare_failures: u32 = 0,
-    /// Lifetime count of failed index buffer builds. A scene's resolution that fails draws non-indexed and is not retried until `prepare`.
-    grid_build_failures: u32 = 0,
 };
 
-/// The ground fog effect: owns the noise texture, the samplers, the index buffers and the pipelines. **One per drawer** (its objects belong to one GPU
+/// The ground fog effect: owns the noise texture, the samplers, the tile index buffer and the pipelines. **One per drawer** (its objects belong to one GPU
 /// device: `ensure` asserts the device does not change, and `stats` answers for that drawer only); it must not
 /// move once a frame holds `effect()` or after `listenFormats`. `prepare` builds everything ahead of the first frame; without it the first fogged frame builds it at the
 /// frame boundary.
@@ -739,10 +949,9 @@ pub const GroundFogEffect = struct {
     prepared_drawer: ?*gpu.Drawer = null,
     listened_owner: ?*anyopaque = null,
     /// The pipelines some frame has needed (bit `k` of `PipeSet.pipes`), and what `ensure` built: the noise texture, the 1 x 1
-    /// disturbance texture a simulation will replace and the samplers (all together or not at all), and the index buffers of the grid
-    /// resolutions `prepare` was given and those scenes asked for while a slot was free (`res` 0: free; `Grid.lazy` marks the scenes').
+    /// disturbance texture a simulation will replace, the samplers and the tile index buffer (all together or not at all).
     mask: u8 = 0,
-    grids: [gfog_max_grids]Grid = @splat(.{}),
+    tile_indices: ?*sdl.SDL_GPUBuffer = null,
     noise: ?*sdl.SDL_GPUTexture = null,
     detail: ?*sdl.SDL_GPUTexture = null,
     preparing_detail: bool = false,
@@ -751,19 +960,15 @@ pub const GroundFogEffect = struct {
     samplers: [2]?*sdl.SDL_GPUSampler = @splat(null),
     /// The pipelines by the renderer's slot (`EnsureParams.formats`).
     sets: [3]PipeSet = @splat(.{}),
-    /// The grid resolutions `prepare` or a scene's `accept` asked for, built by the next `ensure`.
-    wanted: [gfog_max_grids]u32 = @splat(0),
-    /// Resolutions whose lazy build failed: not asked for again until `prepare` clears them.
-    grid_failed: [gfog_max_grids]u32 = @splat(0),
-    /// `prepare` is running: a grid that fails to build then fails that call; otherwise (a scene's own resolution) it is counted
-    /// (`Stats.grid_build_failures`), the scene draws non-indexed and the frame never fails.
+    /// `prepare` is running: a pipeline that fails to build then fails that call.
     preparing: bool = false,
     counted: u64 = 0,
     counts: Stats = .{},
     drawn: u64 = 0,
     drawn_overflow: std.ArrayList(u64) = .empty,
+    /// Draws every tile of the grid, with no view or disc cull: the picture the cull must leave as it is (the tests' and the demo's check).
+    no_cull: bool = false,
     inject_fx_failures: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
-    inject_grid_failures: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
 
     pub fn init(a: std.mem.Allocator) GroundFogEffect {
         return .{ .a = a };
@@ -779,7 +984,7 @@ pub const GroundFogEffect = struct {
             if (g.noise) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (g.detail) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             if (g.zero) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
-            for (g.grids) |grid| if (grid.buffer) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+            if (g.tile_indices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
         }
         g.drawn_overflow.deinit(g.a);
         g.* = undefined;
@@ -796,18 +1001,16 @@ pub const GroundFogEffect = struct {
         return if (g.counted == drawer.scene3dStats().frame) g.counts else .{
             .fx_prepare_failures = g.counts.fx_prepare_failures,
             .detail_prepare_failures = g.counts.detail_prepare_failures,
-            .grid_build_failures = g.counts.grid_build_failures,
         };
     }
 
-    /// Builds what scenes with this effect need, now: the noise texture, an index buffer for each of `hint.resolutions` (a scene with another
-    /// resolution gets one at the frame boundary while the cache has a free slot, else it draws non-indexed; `error.GridCacheFull` when a
-    /// resolution given here finds no free slot and no scene-built one to evict) and the pipelines (with the sun shadow when `hint.shadows`; call `prepareLights` for its atlas), so the first
+    /// Builds what scenes with this effect need, now: the noise texture, the tile index buffer and the pipelines (with the sun shadow when
+    /// `hint.shadows`; call `prepareLights` for its atlas), so the first
     /// fogged frame creates nothing (docs/3d.md "Ground fog (G3-4d)"). It calls `prepare3d` first. Opt in with `listenFormats` to pre-warm formats built later.
     /// Without a listener, call `prepare` again after the swapchain format is known if the first call ran before the window's first frame.
     /// Frame boundary only (`error.Scene3dPreparedWhileComposing`); idempotent;
     /// a no-op on a headless drawer. Failed optional FX pipelines are counted in `stats` and retried when their target format changes.
-    pub fn prepare(g: *GroundFogEffect, drawer: *gpu.Drawer, hint: GroundFogHint) !void {
+    pub fn prepare(g: *GroundFogEffect, drawer: *gpu.Drawer, hint: GroundFogHint) PrepareError!void {
         std.debug.assert(g.prepared_drawer == null or g.prepared_drawer == drawer);
         if (drawer.headless) {
             g.prepared_drawer = drawer;
@@ -821,49 +1024,10 @@ pub const GroundFogEffect = struct {
             if (hint.shafts) g.mask |= motion_shaft_bit;
         }
         g.preparing_detail = hint.detail;
-        var n: usize = 0;
-        for (hint.resolutions) |r| {
-            if (n == g.wanted.len) break;
-            const res = std.math.clamp(r, 32, 512);
-            if (std.mem.indexOfScalar(u32, g.wanted[0..n], res) != null) continue;
-            g.wanted[n] = res;
-            n += 1;
-        }
-        g.grid_failed = @splat(0);
-        // A resolution a scene already built becomes a kept one; the others take a free slot or evict one a scene built (the device is
-        // known once a grid exists). Too few slots fails the call: its scenes would draw non-indexed for good.
-        var missing: usize = 0;
-        for (g.wanted[0..n]) |res| {
-            var have = false;
-            for (&g.grids) |*entry| {
-                if (entry.res == res) {
-                    entry.lazy = false;
-                    have = true;
-                }
-            }
-            if (!have) missing += 1;
-        }
-        var free: usize = 0;
-        var evictable: usize = 0;
-        for (g.grids) |entry| {
-            if (entry.res == 0) free += 1 else if (entry.lazy) evictable += 1;
-        }
-        if (free + evictable < missing) {
-            g.wanted = @splat(0);
-            return error.GridCacheFull;
-        }
-        for (&g.grids) |*entry| {
-            if (free >= missing) break;
-            if (!entry.lazy) continue;
-            if (entry.buffer) |b| sdl.SDL_ReleaseGPUBuffer(g.device.?.handle, b);
-            entry.* = .{};
-            free += 1;
-        }
         g.preparing = true;
         defer {
             g.preparing = false;
             g.preparing_detail = false;
-            g.wanted = @splat(0);
         }
         try drawer.prepareSceneEffect(g, ensure, hint.viewport);
         g.prepared_drawer = drawer;
@@ -911,32 +1075,12 @@ pub const GroundFogEffect = struct {
         return n;
     }
 
-    /// Queues the index buffer of `res` for the next `ensure` when the cache has none for it, a free slot, and no failed build of it
-    /// since the last `prepare`.
-    fn wantGrid(g: *GroundFogEffect, res: u32) void {
-        if (std.mem.indexOfScalar(u32, &g.grid_failed, res) != null) return;
-        var free = false;
-        for (g.grids) |entry| {
-            if (entry.res == res) return;
-            free = free or entry.res == 0;
-        }
-        if (!free) return;
-        for (&g.wanted) |*w| {
-            if (w.* == res) return;
-            if (w.* == 0) {
-                w.* = res;
-                return;
-            }
-        }
-    }
-
     fn count(g: *GroundFogEffect, frame: u64) *Stats {
         if (g.counted != frame) {
             g.counted = frame;
             g.counts = .{
                 .fx_prepare_failures = g.counts.fx_prepare_failures,
                 .detail_prepare_failures = g.counts.detail_prepare_failures,
-                .grid_build_failures = g.counts.grid_build_failures,
             };
             g.drawn = 0;
             g.drawn_overflow.clearRetainingCapacity();
@@ -952,7 +1096,6 @@ pub const GroundFogEffect = struct {
         var f = @as(*const GroundFog3d, @ptrCast(@alignCast(settings))).sanitized();
         if (!(f.density > 0 and f.fog_height > 0)) return null;
         const st = g.count(p.frame);
-        g.wantGrid(f.resolution);
         const ordinal = st.scenes;
         if (ordinal >= 64 and ordinal % 64 == 0) try g.drawn_overflow.append(g.a, 0);
         st.scenes += 1;
@@ -1164,20 +1307,9 @@ pub const GroundFogEffect = struct {
         }) orelse error.SamplerCreation;
     }
 
-    /// Builds the index buffer of `res` into a free cache entry (nothing when it is there or the cache is full); `lazy`: a scene asked for
-    /// it, not `prepare`. Frame boundary only.
-    fn ensureGrid(g: *GroundFogEffect, device: hooks.Device, res: u32, lazy: bool) !void {
-        var free: ?*Grid = null;
-        for (&g.grids) |*entry| {
-            if (entry.res == res) return;
-            if (entry.res == 0 and free == null) free = entry;
-        }
-        const slot = free orelse return;
-        if (builtin.is_test and g.inject_grid_failures > 0) {
-            g.inject_grid_failures -= 1;
-            return error.BufferCreation;
-        }
-        const indices = try groundFogIndices(g.a, res);
+    /// Uploads the index buffer of one tile. Frame boundary only.
+    fn makeTileIndices(g: *GroundFogEffect, device: hooks.Device) !*sdl.SDL_GPUBuffer {
+        const indices = try groundFogIndices(g.a, fog_tile_quads);
         defer g.a.free(indices);
         const bytes = std.mem.sliceAsBytes(indices);
         const buffer = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_INDEX, .size = @intCast(bytes.len) }) orelse return error.BufferCreation;
@@ -1192,7 +1324,7 @@ pub const GroundFogEffect = struct {
         sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = staging }, &.{ .buffer = buffer, .size = @intCast(bytes.len) }, false);
         sdl.SDL_EndGPUCopyPass(copy);
         if (!device.submit(cmd)) return error.GpuSubmit;
-        slot.* = .{ .res = res, .buffer = buffer, .lazy = lazy };
+        return buffer;
     }
 
     /// Builds what the ground fog draws with, for the scenes this frame added (and `prepare`): the textures once, the pipelines of the formats
@@ -1215,6 +1347,9 @@ pub const GroundFogEffect = struct {
             const repeat = try makeSampler(device, true);
             errdefer sdl.SDL_ReleaseGPUSampler(device.handle, repeat);
             const clamped = try makeSampler(device, false);
+            errdefer sdl.SDL_ReleaseGPUSampler(device.handle, clamped);
+            const indices = try g.makeTileIndices(device);
+            g.tile_indices = indices;
             g.noise = noise;
             g.zero = zero;
             g.samplers = .{ repeat, clamped };
@@ -1224,19 +1359,6 @@ pub const GroundFogEffect = struct {
             if (g.detail == null) g.counts.detail_prepare_failures +|= 1;
         }
         for (&g.sets, p.formats) |*set, format| g.ensureSlot(device, set, format, g.preparing) catch |err| return gpu.hook.narrow(err);
-        // `prepare` asked for these (a failure fails that call); `accept` asks for a scene's resolution that has no grid (best effort: a
-        // failure leaves the scene on the non-indexed draw, never fails the frame).
-        for (&g.wanted) |*res| {
-            if (res.* == 0) continue;
-            const wanted = res.*;
-            res.* = 0;
-            g.ensureGrid(device, wanted, !g.preparing) catch |err| {
-                if (g.preparing) return gpu.hook.narrow(err);
-                g.counts.grid_build_failures +|= 1;
-                const at = std.mem.indexOfScalar(u32, &g.grid_failed, 0) orelse 0;
-                g.grid_failed[at] = wanted;
-            };
-        }
     }
 
     fn makeDetail(g: *GroundFogEffect, device: hooks.Device) !*sdl.SDL_GPUTexture {
@@ -1284,7 +1406,7 @@ pub const GroundFogEffect = struct {
     }
 
     fn buildPipeline(device: hooks.Device, vertex: *?*sdl.SDL_GPUShader, vertex_files: [2][]const u8, files: [2][]const u8, format: sdl.SDL_GPUTextureFormat, lit: u32) !*sdl.SDL_GPUGraphicsPipeline {
-        if (vertex.* == null) vertex.* = try hooks.shader(device, vertex_files, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 2, 1, 0);
+        if (vertex.* == null) vertex.* = try hooks.shader(device, vertex_files, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 2, 2, 0);
         const fs = try hooks.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 4 + lit, 1, lit);
         defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
         return createPipeline(device, vertex.*.?, fs, format);
@@ -1311,7 +1433,7 @@ pub const GroundFogEffect = struct {
         }) orelse error.PipelineCreation;
     }
 
-    /// The ground fog pass of a scene: one draw of the grid over the target the scene just drew into, sampling the depth its pass stored.
+    /// The ground fog pass of a scene: one instanced draw of the tiles of the grid in view over the target the scene just drew into, sampling the depth its pass stored.
     /// Skipped (the scene shows without fog) when anything it needs is missing.
     fn draw(owner: *anyopaque, payload: []align(16) const u8, p: *const hooks.PassParams) void {
         const g: *GroundFogEffect = @ptrCast(@alignCast(owner));
@@ -1362,11 +1484,17 @@ pub const GroundFogEffect = struct {
                 }
             }
         }
-        var grid: ?*sdl.SDL_GPUBuffer = null;
-        for (g.grids) |entry| if (entry.res == rec.resolution) {
-            grid = entry.buffer;
-        };
-        u.fwd[3] = if (grid != null) 1 else 0; // the vertex shader reads unique vertices (indexed) or 6 a quad
+        const indices = g.tile_indices orelse return;
+        u.fwd[3] = @floatFromInt(fog_tile_quads);
+        var tiles: [fog_max_tiles]u32 align(16) = undefined;
+        const tile_count = if (g.no_cull) allTiles(&tiles, rec.resolution) else cullTiles(&tiles, .{
+            .view_proj = p.view_proj,
+            .origin = .{ u.grid[0], u.grid[1] },
+            .size = u.grid[2],
+            .res = rec.resolution,
+            .disc = .{ u.disc[0], u.disc[1], u.disc[2] },
+            .y = .{ u.look[1] + 0.02, tileTop(&u, rec.field != null) },
+        });
         if (p.lit) |l| if (bind_lit) {
             u.lit_info = l.info;
             u.sun_shadow = l.sun_shadow;
@@ -1379,7 +1507,10 @@ pub const GroundFogEffect = struct {
         const bit = @as(u64, 1) << @as(u6, @truncate(rec.ordinal));
         if (word.* & bit == 0) {
             word.* |= bit;
-            if (grid == null) st.unindexed += 1;
+            const per_side = (rec.resolution + fog_tile_quads - 1) / fog_tile_quads;
+            st.tiles_total += per_side * per_side;
+            st.tiles_drawn += tile_count;
+            st.quads_drawn += tile_count * fog_tile_quads * fog_tile_quads;
             if (shaft_pipe != null) {
                 st.shaft_scenes += 1;
                 st.shadow_lights_selected += shafts.?.params[0];
@@ -1389,6 +1520,7 @@ pub const GroundFogEffect = struct {
                 st.fx_scenes += 1;
             }
         }
+        if (tile_count == 0) return;
         const box = p.box;
         const color_info: sdl.SDL_GPUColorTargetInfo = .{ .texture = p.target, .load_op = sdl.SDL_GPU_LOADOP_LOAD, .store_op = sdl.SDL_GPU_STOREOP_STORE };
         const pass = sdl.SDL_BeginGPURenderPass(p.cmd, &color_info, 1, null);
@@ -1424,6 +1556,7 @@ pub const GroundFogEffect = struct {
             sdl.SDL_PushGPUVertexUniformData(p.cmd, 0, &u, @sizeOf(Uniform));
             sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &u, @sizeOf(Uniform));
         }
+        sdl.SDL_PushGPUVertexUniformData(p.cmd, 1, &tiles, @sizeOf(@TypeOf(tiles))); // the whole block, as Metal wants
         const vertex_bindings = [2]sdl.SDL_GPUTextureSamplerBinding{ .{ .texture = noise, .sampler = repeat }, .{ .texture = disturb, .sampler = clamped } };
         sdl.SDL_BindGPUVertexSamplers(pass, 0, &vertex_bindings, 2);
         var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = .{
@@ -1436,13 +1569,8 @@ pub const GroundFogEffect = struct {
         if (bind_lit) bindings[4] = .{ .texture = p.lit.?.atlas, .sampler = p.lit.?.atlas_sampler };
         sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (bind_lit) 5 else 4);
         if (bind_lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &p.lit.?.lights, 1);
-        if (grid) |buffer| {
-            sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = buffer }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
-            sdl.SDL_DrawGPUIndexedPrimitives(pass, rec.resolution * rec.resolution * 6, 1, 0, 0, 0);
-        } else {
-            // A resolution with no index buffer (the cache is full or its build failed): two triangles a quad from vertex ids alone (`ground-fog.vert`), no creation mid-frame.
-            sdl.SDL_DrawGPUPrimitives(pass, rec.resolution * rec.resolution * 6, 1, 0, 0);
-        }
+        sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = indices }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        sdl.SDL_DrawGPUIndexedPrimitives(pass, fog_tile_quads * fog_tile_quads * 6, tile_count, 0, 0, 0);
     }
 };
 
