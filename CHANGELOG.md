@@ -11,6 +11,14 @@
   levels on the demo scenes; no API, uniform or pipeline set changes, and the `MOTION` variants (`idle_morph`, `detail_flow`,
   `carve_density_power`) render identically. `crowd-demo ... --ground-fog [--thick] --iso --bench --fog-pair` times the fog with it
   on and off. Cost model: `docs/3d.md` "Ground fog cost model".
+- Vulkan pipeline cache persists across launches (GKIT-85). SDL's Vulkan backend created every pipeline uncached, so a Mali driver
+  recompiled all of them on each start (about a minute of `mali-compiler` CPU on a Mali-G57). A small addition to the SDL
+  Vulkan patch gives the renderer one `VkPipelineCache`; the host seeds it from `pipeline-cache.bin` (`SDL_GetPrefPath` on desktop, `Context.getCodeCacheDir()` on Android, so it
+  is not backed up and not kept across an update) and writes it back atomically on background and quit. The driver's bytes sit
+  in a GabKit envelope (length, digest, driver version, build identity: `docs/formats/pipeline-cache.md`), so a truncated,
+  torn, foreign or other-build file is ignored with one log line (an other-build file is deleted); the payload is capped at 32 MB.
+  A new build (its GNU build id plus `Config.app_version`) drops the old cache. Off under a headless video driver and in `Device.init()`.
+  `gk-ctl get gpu` shows the loaded and saved bytes. Nothing to change in games.
 - 3D vertex cost on tile-based GPUs (GKIT-89, GKIT-90): the PBR mesh vertex stages write every varying but the world position and
   the UV at `mediump` (about 120 to 78 bytes a shaded vertex), and `pbr.frag` skips the metal-roughness, occlusion and emissive taps of
   a material that has no such map (`flags.x` bits 3 to 5, set from the textures that resolved). The normal and tangent are normalized

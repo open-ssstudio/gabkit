@@ -3160,6 +3160,111 @@ test "SDL Vulkan patch: textures destroyed while pending leave the list empty an
     try std.testing.expectEqual(base + 1, GK_GetVulkanQueueSubmits());
 }
 
+extern fn GK_GetVulkanPipelineCacheLoadedBytes(device: *sdl.SDL_GPUDevice) usize;
+
+/// A device whose Vulkan pipeline cache lives in `dir`, bound to the app version `build`.
+fn cachedDevice(dir: []const u8, build: []const u8) !gpu.Device {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    errdefer sdl.SDL_Quit();
+    var device = gpu.Device.initWith(.{ .pipeline_cache_dir = dir, .pipeline_cache_build = build }) catch return error.SkipZigTest;
+    if (device.metal) {
+        device.deinit();
+        return error.SkipZigTest;
+    }
+    return device;
+}
+
+fn warmPipelines(device: gpu.Device) !void {
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    try drawer.warm(.{ .width = 64, .height = 64, .swapchain_format = devmod.rgba });
+}
+
+/// Starts a device on `dir`, checks that the driver cache was created with `expect` seed bytes, and warms pipelines. With
+/// `saver` the device must be the GPU that saved the file: an offscreen process stops getting the hardware GPU after about a
+/// dozen Vulkan instances (the loader lists llvmpipe only), so these checks come right after the save, and failing to
+/// recreate the saving GPU is a failure, not a skip.
+fn expectSeeded(dir: []const u8, build: []const u8, expect: usize, saver: ?[]const u8) !void {
+    const cache = devmod.pipeline_cache;
+    var device = try cachedDevice(dir, build);
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    if (saver) |name| try std.testing.expectEqualStrings(name, std.mem.span(device.name()));
+    try std.testing.expectEqual(expect, GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
+    try std.testing.expectEqual(@as(u64, expect), cache.status().loaded_bytes);
+    try warmPipelines(device);
+}
+
+// At most 5 devices: the save, the hit, the driver-version rejection, then two patch-level rejections. Host-side rejections
+// (torn, flipped, wrong build) need no device: `pipeline_cache.zig` tests them.
+test "SDL Vulkan patch: the pipeline cache is saved, loaded by the next device on the same GPU, and a foreign or other-driver file is ignored" {
+    const cache = devmod.pipeline_cache;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPathFile(io, ".", &dir_buf)];
+    const build = "1.0.0";
+
+    // 1. No file: pipelines compile through the new cache, and saving writes it.
+    var saver_name: [128]u8 = undefined;
+    var saver_len: usize = 0;
+    {
+        var device = try cachedDevice(dir, build);
+        defer sdl.SDL_Quit();
+        defer device.deinit();
+        try std.testing.expectEqual(@as(usize, 0), GK_GetVulkanPipelineCacheLoadedBytes(device.handle));
+        try warmPipelines(device);
+        const name = std.mem.span(device.name());
+        saver_len = @min(name.len, saver_name.len);
+        @memcpy(saver_name[0..saver_len], name[0..saver_len]);
+        device.savePipelineCache();
+        // A driver that keeps nothing in a VkPipelineCache (lavapipe) has no data to round trip.
+        if (cache.status().saves == 0) return error.SkipZigTest;
+        try std.testing.expect(cache.status().saved_bytes > cache.driver_header_bytes);
+        // Unchanged since the save: no second write.
+        device.savePipelineCache();
+        try std.testing.expectEqual(@as(u32, 1), cache.status().saves);
+    }
+    const saver = saver_name[0..saver_len];
+    const loaded = cache.read(a, dir, cache.buildId(build)).?;
+    defer a.free(loaded.file);
+    const payload_len = loaded.payload.bytes.len;
+    try std.testing.expectEqual(@as(u64, payload_len), cache.status().saved_bytes);
+    const file = try a.dupe(u8, loaded.file);
+    defer a.free(file);
+
+    // 2. The hit: the next device on the saving GPU creates its cache from the file.
+    try expectSeeded(dir, build, payload_len, saver);
+
+    // 3. Only the driver version differs (vendor, device and UUID still match): the patch's driverVersion check refuses it.
+    const other_driver = try a.dupe(u8, file);
+    defer a.free(other_driver);
+    std.mem.writeInt(u32, other_driver[12..16], std.mem.readInt(u32, other_driver[12..16], .little) +% 1, .little);
+    try cache.writeAtomic(a, dir, other_driver);
+    try expectSeeded(dir, build, 0, saver);
+
+    // 4, 5. A sound envelope around another GPU's driver header (vendor 0xdead), and around a blob that is no driver header.
+    const foreign = try a.alloc(u8, cache.envelope_bytes + 64);
+    defer a.free(foreign);
+    @memset(foreign[cache.envelope_bytes..], 0);
+    std.mem.writeInt(u32, foreign[cache.envelope_bytes..][0..4], 32, .little);
+    std.mem.writeInt(u32, foreign[cache.envelope_bytes..][4..8], 1, .little);
+    std.mem.writeInt(u32, foreign[cache.envelope_bytes..][8..12], 0xdead, .little);
+    cache.writeEnvelope(foreign, 64, 1, cache.buildId(build));
+    const not_a_header = try a.dupe(u8, foreign);
+    defer a.free(not_a_header);
+    @memset(not_a_header[cache.envelope_bytes..], 0x55);
+    cache.writeEnvelope(not_a_header, 64, 1, cache.buildId(build));
+    for ([_][]const u8{ foreign, not_a_header }) |bad| {
+        try cache.writeAtomic(a, dir, bad);
+        try expectSeeded(dir, build, 0, null);
+    }
+}
+
 test "deferred uploads start 16-byte aligned, and a texture that cannot be created draws as a solid without failing the frame" {
     sdl.SDL_SetMainReady();
     try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));

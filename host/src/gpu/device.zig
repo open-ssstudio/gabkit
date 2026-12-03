@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sdl = @import("../../root.zig").sdl;
+pub const pipeline_cache = @import("pipeline_cache.zig");
 
 const VulkanDevices = opaque {};
 extern fn gk_probe_vulkan() ?*VulkanDevices;
@@ -20,9 +21,14 @@ pub fn failFastAssertions() void {
 }
 var default_handler: sdl.SDL_AssertionHandler = null;
 
-fn headless() bool {
+/// The offscreen or dummy video driver (or none): tests, tools and scripted runs that have no display.
+pub fn headlessVideoDriver() bool {
     const driver = sdl.SDL_GetCurrentVideoDriver() orelse return true;
-    if (std.mem.eql(u8, std.mem.span(driver), "offscreen") or std.mem.eql(u8, std.mem.span(driver), "dummy")) return true;
+    return std.mem.eql(u8, std.mem.span(driver), "offscreen") or std.mem.eql(u8, std.mem.span(driver), "dummy");
+}
+
+fn headless() bool {
+    if (headlessVideoDriver()) return true;
     var count: c_int = 0;
     const windows = sdl.SDL_GetWindows(&count);
     defer sdl.SDL_free(@ptrCast(windows));
@@ -214,6 +220,12 @@ pub const Device = struct {
     pub const Options = struct {
         /// Opt in to the wading clip (docs/3d.md "Wading clip"). Costs one clip float per vertex on every 3D draw, and a varying on Metal.
         wading_clip: bool = false,
+        /// The app's writable directory (`SDL_GetPrefPath`): Vulkan keeps a pipeline cache file there across launches
+        /// (docs/host.md "Pipeline cache"). Null and Metal leave the cache off; the host app passes null under a headless video
+        /// driver (`Device.videoIsHeadless`), where a cache would only make runs depend on earlier ones.
+        pipeline_cache_dir: ?[]const u8 = null,
+        /// The pipeline cache file is bound to this build (the app's version string): another one drops it.
+        pipeline_cache_build: []const u8 = "",
     };
 
     /// SDL_GetError carries a diagnostic usable by the game's startup UI.
@@ -252,13 +264,17 @@ pub const Device = struct {
             if (!sdl.SDL_SetBooleanProperty(props, sdl.SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, clip_distance)) return error.GpuProperties;
         }
 
+        const cached = !metal and options.pipeline_cache_dir != null;
+        if (cached) pipeline_cache.prepare(options.pipeline_cache_dir.?, options.pipeline_cache_build);
         const handle = sdl.SDL_CreateGPUDeviceWithProperties(props) orelse {
+            if (cached) pipeline_cache.abandon();
             var detail: [512]u8 = undefined;
             _ = sdl.SDL_strlcpy(&detail, sdl.SDL_GetError(), detail.len);
             _ = sdl.SDL_SetError("%s required: %s", if (metal) @as([*:0]const u8, "Metal") else "Vulkan 1.1", &detail);
             return error.GpuUnavailable;
         };
         errdefer sdl.SDL_DestroyGPUDevice(handle);
+        if (cached) pipeline_cache.attach(handle);
         if (!sdl.SDL_GPUTextureSupportsFormat(handle, coverage, sdl.SDL_GPU_TEXTURETYPE_2D_ARRAY, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER) or
             !sdl.SDL_GPUTextureSupportsFormat(handle, rgba, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER | sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET))
         {
@@ -286,6 +302,16 @@ pub const Device = struct {
     pub fn deinit(device: *Device) void {
         sdl.SDL_DestroyGPUDevice(device.handle);
         device.* = undefined;
+    }
+
+    pub const videoIsHeadless = headlessVideoDriver;
+    /// The `gk-ctl get gpu` answer: the pipeline cache's loaded and saved bytes.
+    pub const pipeline_cache_query = pipeline_cache.query;
+
+    /// Writes the Vulkan pipeline cache to its file when it grew since the last load or save; nothing when the cache is off.
+    /// Main thread: lifecycle background and quit.
+    pub fn savePipelineCache(device: Device) void {
+        pipeline_cache.save(device.handle);
     }
 
     pub fn name(device: Device) [*:0]const u8 {
