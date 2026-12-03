@@ -132,7 +132,7 @@ Code that uses a feature checks its flag at comptime: `host.profiler.enabled`, `
 ## Android
 
 `host.addAndroidApk(b, dep, .{ .optimize, .native_step, .create_game, .assets, .identity })` builds a signed debug APK
-for both ABIs. `create_game` gets `host.AndroidApkModules` and returns the game module built against
+for both ABIs (a `profile = .dev` app: arm64-v8a only unless `.abis` says otherwise). `create_game` gets `host.AndroidApkModules` and returns the game module built against
 `modules.gk_host`. See `templates/minimal/build.zig` and `docs/host.md`.
 
 - Android games are immersive by default (`.identity.system_bars = .immersive`: bars hidden until a swipe, drawing behind the

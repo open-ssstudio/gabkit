@@ -31,7 +31,7 @@ fails with a message pointing at `-Deffekseer=true`. The drawer itself has no Ef
 is a generic layer callback (`gpu.ExternalLayer`: an owner pointer, a layer number and a prepare and a draw function) and a
 frame with no external layer pays nothing. `src/efk/shaders.zig`, the shader artifacts and `tests/efk_shaders.zig` need no
 C++ and stay in the default build. An APK gets `host.efk` from `AndroidApkOptions.host`: `.host = .{ .effekseer = true }` on
-`addAndroidApp` builds both ABIs' host with the runtime (the consumer's `apk-dev` plays a sample from APK assets; docs/host.md
+`addAndroidApp` builds each of the app's ABIs' host with the runtime (the consumer's `apk-dev` plays a sample from APK assets; docs/host.md
 "Android dev loop"). Without it the APK's host is the default-off dependency.
 
 With it on, `host/build.zig` builds the 73 Effekseer C++17 files, `src/efk/gk_efk.cpp` and `src/efk/renderer.cpp` as one

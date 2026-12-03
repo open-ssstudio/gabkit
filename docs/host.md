@@ -3834,11 +3834,19 @@ for both Android ABIs. The host cross step runs the same fixture.
 ### Android APK
 
 Use `host.addAndroidApk(b, dep, options)` for an installable APK. Its game callback runs once per
-ABI and returns the game module for the supplied target and optimization mode. The helper
+selected ABI (see "ABIs per profile" below) and returns the game module for the supplied target and optimization mode. The helper
 adds the `gk_host` import and uses `addMobileApp` to statically link SDL into each `libmain.so`.
 The generated `<application_id>.MainActivity` subclasses the pinned SDL Java activity and loads
-`main`. The APK bundles DEX and both native libraries. The libraries are stored with 16 KiB
+`main`. The APK bundles DEX and the native libraries of the selected ABIs. The libraries are stored with 16 KiB
 alignment and Android loads them directly from the APK.
+
+**ABIs per profile (GKIT-D139).** `Options.abis` (`host.AndroidApkOptions`, a slice of `host.AndroidAbi`: `.arm64_v8a`,
+`.x86_64`) picks the native ABIs an app builds. Null takes the profile's default: a `profile = .dev` app builds `arm64-v8a`
+only (a phone; the x86_64 compile is the long half of a dev build), a `profile = .release` app builds both. A dev APK
+therefore does not run on an x86_64 emulator or Chromebook: add `.abis = &.{ .arm64_v8a, .x86_64 }` to the dev app for that,
+or `.abis = &.{.arm64_v8a}` to a release app to ship arm64 only. An ABI left out is not compiled, stripped, archived under
+`symbols_dir`, packed into the APK or AAB, listed in the Gradle `abiFilters`, or uploaded to Crashlytics. An empty or repeated
+list is a configure-time error. `zig build cross` still compile-checks both ABIs.
 
 To migrate, change `create_game(b, dep, target, optimize)` to
 `create_game(b, dep, target, optimize, modules: host.AndroidApkModules)`. Use `modules.gk_host`,
@@ -4047,6 +4055,7 @@ const dev = host.addAndroidApp(b, dep, .{
     .host = .{ .effekseer = true },          // host.efk in the APK (docs/effects.md)
     .dev_listen_port = 0,                    // 0: a free port, read back from the discovery file
     .symbols_dir = "dev-symbols",            // apart from the release app's
+    // .abis = &.{ .arm64_v8a, .x86_64 },    // dev builds arm64-v8a only unless the game opts x86_64 in (an emulator)
     .identity = .{ .application_id = "dev.example.game.dev", ... },   // its own id: it installs beside the release app
     ...                                      // assets, create_game, maven as for the release app
 });
@@ -4056,6 +4065,8 @@ b.step("apk-dev-ctl", "gk-ctl over adb").dependOn(&dev.gk_ctl.?.step);   // zig 
 
 What the dev profile changes, and only it:
 
+- The app builds arm64-v8a only unless `abis` says otherwise (GKIT-D139; "ABIs per profile" under "Android APK"): it does not
+  run on an x86_64 emulator without `.abis = &.{ .arm64_v8a, .x86_64 }`.
 - The host has agent control on (profiler and capture too unless `.host` sets them) and the app keeps the caller's
   `optimize`. The libraries stay unstripped in `<symbols_dir>` as for any app.
 - `MainActivity.getArguments()` returns `--gk-listen=<port> --gk-out <getFilesDir()>` and nothing else: the launcher is exported, so no
@@ -4149,7 +4160,7 @@ builds of one id. Gradle runs on the JDK that runs the tool (`JAVA_HOME` is set 
 `<application_id>.aab`. The APK matches the Gradle-free one in identity (id, version, SDK levels, orientation, label,
 icons, permissions, the activity attributes), 16 KiB alignment and APK signing (apksigner, schemes v2 and v3), plus a jarsigner-signed AAB. The one deliberate difference is the
 activity's `launchMode`: `Identity.launch_mode` defaults to `singleTask` here and `singleInstance` on the Gradle-free path, because
-`singleInstance` would put an SDK's ad or billing activity in a separate task that the game icon cannot return to. Only arm64-v8a and x86_64 are packaged (`abiFilters`), so an SDK's armeabi-v7a or x86 libraries are dropped.
+`singleInstance` would put an SDK's ad or billing activity in a separate task that the game icon cannot return to. Only the app's ABIs (`Options.abis`; arm64-v8a and x86_64 at most) are packaged (`abiFilters`), so an SDK's armeabi-v7a or x86 libraries are dropped.
 
 **Pinned versions** (update these three together):
 
@@ -4717,7 +4728,7 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
 ### Android text stress
 
 Run `zig build text-stress-apk` from `host/tests/consumer` to build the debug-signed ReleaseFast
-`zig-out/dev.gabkit.textstress.apk` for arm64-v8a and x86_64. The portrait app uses the desktop stress
+`zig-out/dev.gabkit.textstress.apk` for arm64-v8a and x86_64 (a release-profile app). The portrait app uses the desktop stress
 scene on a 1080 × 2160 reference canvas and loads four Liberation Mono 2.1.5 faces from APK assets.
 It runs all phases for standard and dense SDF, then standard and dense bitmap, and repeats.
 Each phase runs for eight active seconds after warm-up, with tap advancing and Back quitting.
@@ -4811,6 +4822,9 @@ const smoke = host.addAndroidSmoke(b, dep, .{
 });
 b.step("android-smoke", "Exercise the APK in an emulator").dependOn(smoke);
 ```
+
+The emulator is x86_64, so the APK must include x86_64: a release app, or a dev app with `.abis` including `.x86_64` (the
+consumer's `apk-dev-emulator`). Otherwise the install fails with `INSTALL_FAILED_NO_MATCHING_ABIS`.
 
 The smoke step is a Python 3 development tool. It also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
 platform-tools (`adb`), the emulator, an installed API 34 Google APIs x86_64 system image,

@@ -284,6 +284,28 @@ pub fn build(b: *std.Build) void {
         .source = .{ .app = dev_app },
         .firebase_app_id = placeholder_firebase_app_id,
     }));
+    // The stage-5 emulator build: the dev profile with x86_64 opted in (it builds arm64-v8a only by default, GKIT-D139). Built only
+    // when this step runs.
+    const dev_emulator_app = host.addAndroidApp(b, dep, .{
+        .optimize = optimize,
+        .profile = .dev,
+        .abis = &.{ .arm64_v8a, .x86_64 },
+        .host = .{ .effekseer = true },
+        .create_game = efkGame,
+        .assets = dev_assets.getDirectory(),
+        .symbols_dir = "dev-emulator-symbols",
+        .identity = .{
+            .application_id = dev_id ++ "emulator",
+            .label = "GabKit Consumer Dev Emulator",
+            .version_code = 1,
+            .version_name = "1.0",
+            .icons = icons,
+            .vibrate = true,
+        },
+    });
+    b.step("apk-dev-emulator", "Build the dev-profile consumer APK with arm64-v8a and x86_64 (for an x86_64 emulator)").dependOn(
+        &b.addInstallFile(dev_emulator_app.apk, dev_id ++ "emulator.apk").step,
+    );
     // The same profile through Gradle: the debuggable build type and its own `-dev` work directory.
     const dev_gradle_app = host.addAndroidApp(b, dep, .{
         .optimize = optimize,

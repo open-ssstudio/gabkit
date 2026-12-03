@@ -18,6 +18,13 @@
   and the two counters read 0. `ground-fog.vert` reads a second vertex uniform block (the tile list, 4 KB), so its shader has two
   uniform buffers. `crowd-demo` gains `--no-cull`, `--fog-radius`, `--fog-res`, `--fog-view`, `--fog-px`, `--fog-yaw` and `--fog-pitch`
   and loses `--no-grid`. Cost model: `docs/3d.md` "Ground fog cost model".
+- Android dev APKs build arm64-v8a only (GKIT-96, GKIT-D139). The x86_64 compile of the game and host was about half of a dev
+  `apk-dev` build (20 of 40 minutes on resss04). **Behaviour change: a dev APK no longer runs on an x86_64 emulator unless the
+  game opts in.** New `AndroidApkOptions.abis` (`host.AndroidAbi`: `.arm64_v8a`, `.x86_64`); null means arm64-v8a for
+  `profile = .dev` and both for `.release`, so release APKs and AABs are unchanged. Set `.abis = &.{ .arm64_v8a, .x86_64 }` on the
+  dev app for an emulator, or `&.{.arm64_v8a}` on a release app to ship arm64 only. An ABI left out is not compiled, stripped,
+  archived as symbols, packed, listed in the Gradle `abiFilters` or uploaded as Crashlytics symbols. `zig build cross` still
+  compile-checks both. `docs/host.md` "Android APK".
 
 ## 0.1.1 (2026-12-03)
 
