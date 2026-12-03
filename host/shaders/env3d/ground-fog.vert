@@ -19,7 +19,8 @@ layout(set=0,binding=0) uniform sampler2D t_noise;
 layout(set=0,binding=1) uniform sampler2D t_disturb;
 #define GFOG_UBO_SET 1
 #include "ground-fog.glsl"
-// The visible tiles, four to a uvec4: a grid of 512 quads is 32 x 32 tiles of 16 (`fog_max_tiles` in ground_fog.zig).
+// The visible tiles, four to a uvec4: a grid of 512 quads is 32 x 32 tiles of 16, 1024 tiles in 4096 bytes (`fog_max_tiles` in ground_fog.zig asserts the two, and
+// the size against SDL Vulkan's `MAX_UBO_SECTION_SIZE`; `draw` always pushes the whole block).
 layout(set=1,binding=1,std140) uniform Tiles { uvec4 tile_list[256]; };
 
 void main() {

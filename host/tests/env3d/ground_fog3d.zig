@@ -922,6 +922,38 @@ test "the tile cull leaves the picture of the full grid, for an overhead, an ort
     try expectCullInvisible(rig, floorScene(topDown(), &list, carved), 50);
 }
 
+test "the tile cull leaves the picture with a piled field, for the plain, FX and MOTION vertex shaders" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .fx = true, .detail = true, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var field = try sim_field.Field.init(a, &rig.drawer, .{ .size = 12, .resolution = 96, .params = .denseBank() });
+    defer {
+        rig.drawer.wait() catch {};
+        field.deinit();
+    }
+    // A burst raises a lip of fog (R below 0) round its hole; the surface there reaches past the fog's own height.
+    for (0..24) |i| {
+        field.begin(.{ 0, 0 }, 1.0 / 60.0);
+        if (i == 0) field.burst(.{ .radius = 0.6, .reach = 0.9, .life = 0.3, .width = 0.35, .spin = 0.95, .pile = 0.9, .center = .{ 0, 0 } });
+        _ = try rig.drawer.render(rig.target, .{ .layers = &.{field.layer()} });
+    }
+    const on_field: env.GroundFogField = .{ .texture = field.texture(), .rect = field.rect() };
+    var plain = solidFog();
+    plain.field = on_field;
+    var flowing = plain;
+    flowing.flow = 1;
+    var motion: Fog = .denseBank();
+    motion.time = 0.6;
+    motion.field = on_field;
+    for ([_]Fog{ plain, flowing, motion }) |fog| {
+        try expectCullInvisible(rig, floorScene(topDown(), &list, fog), 50);
+        try expectCullInvisible(rig, floorScene(grazing(), &list, fog), 100);
+        try expectCullInvisible(rig, floorScene(fogV2Camera(2.5, -1.5), &list, fog), 50);
+    }
+}
+
 test "alternating the resolutions frame to frame never leaves a scene without fog" {
     const a = testing.allocator;
     const rig = try Rig.init(a);

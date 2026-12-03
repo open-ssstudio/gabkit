@@ -5,13 +5,16 @@
 - Ground fog vertex cost follows the visible ground (GKIT-87.1). The grid is cut into tiles of 16 x 16 quads; each frame the CPU
   drops the tiles outside the camera's clip volume (a tile on the edge is kept; the box covers the fog's greatest height) and those
   beyond the disc, and one instanced indexed draw shades the rest from a single 17 x 17 tile index buffer. A camera that sees a fifth
-  of a 43 m patch shades about a fifth of its vertices. Vertex positions come from the same integer cell as before, so the picture is
-  bit-identical to the whole grid (`GroundFogEffect.no_cull` draws every tile; tests and `crowd-demo --ground-fog --check` compare).
-  `GroundFogEffect.stats(&drawer)` gains `tiles_drawn`, `tiles_total` and `quads_drawn`. The per-resolution index-buffer cache, the
-  non-indexed fallback, `error.GridCacheFull` and `Stats.grid_build_failures` of the entry below are gone, `Stats.unindexed` is always 0 and
-  `GroundFogHint.resolutions` is accepted and ignored, so `prepare` calls compile unchanged. `ground-fog.vert` reads a second vertex
-  uniform block (the tile list, 4 KB at most), so its shader has two uniform buffers. `crowd-demo` gains `--no-cull`, `--fog-radius`,
-  `--fog-res`, `--fog-view` and `--fog-px` and loses `--no-grid`. Cost model: `docs/3d.md` "Ground fog cost model".
+  of a 43 m patch shades about a quarter of its vertices. The vertices are the whole grid's, computed from the same integer cell, so
+  an on-screen patch is bit-identical to the uncut grid's (`GroundFogEffect.no_cull` draws every tile; tests and
+  `crowd-demo --ground-fog --check` compare). Where fog surfaces overlap on screen they may blend in a different order than
+  before the tiles (the tiles draw tile by tile): isometric views and the thick scene are byte-identical to main's, grazing perspective views differ by at most 1 363 of 2 073 600 pixels (0.07 %), largest channel difference 59 of 255.
+  `GroundFogEffect.stats(&drawer)` gains `tiles_drawn`, `tiles_total` and `quads_drawn`. `GroundFogHint.resolutions`, `error.GridCacheFull` (still
+  in the new `PrepareError` set), `Stats.unindexed` and `Stats.grid_build_failures` remain for source compatibility but are inert: the
+  per-resolution index cache and the non-indexed fallback of the entry below are gone, so `prepare` never returns `GridCacheFull`
+  and the two counters read 0. `ground-fog.vert` reads a second vertex uniform block (the tile list, 4 KB), so its shader has two
+  uniform buffers. `crowd-demo` gains `--no-cull`, `--fog-radius`, `--fog-res`, `--fog-view`, `--fog-px`, `--fog-yaw` and `--fog-pitch`
+  and loses `--no-grid`. Cost model: `docs/3d.md` "Ground fog cost model".
 - Ground fog is much cheaper per pixel at full resolution (GKIT-87). The vertex shader now evaluates the fog's smooth shape (layer
   depth, slope and bank, four taps one texel apart) and the rasteriser interpolates it, so the plain, lit, FX and shafts fragment
   shaders make no height-field noise tap: with detail off about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit

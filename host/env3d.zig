@@ -39,11 +39,8 @@ pub const ground_fog_max_carvers = ground_fog.ground_fog_max_carvers;
 pub const ground_fog_noise = ground_fog.groundFogNoise;
 pub const ground_fog_indices = ground_fog.groundFogIndices;
 pub const ground_fog_noise_size = ground_fog.gfog_noise_size;
-/// Quads a side of one fog tile, and the most tiles a scene draws (the grid of resolution 512).
+/// Quads a side of one fog tile (the grid is drawn as the tiles in view; `GroundFogEffect.stats` counts them).
 pub const ground_fog_tile_quads = ground_fog.fog_tile_quads;
-pub const ground_fog_max_tiles = ground_fog.fog_max_tiles;
-pub const ground_fog_cull_tiles = ground_fog.cullTiles;
-pub const GroundFogTileView = ground_fog.TileView;
 
 /// Rain: `RainEffect` is the effect object (one per game); `Rain3d` the settings of a scene (`Scene3d.effects`, with `Scene3d.wet` for the wet
 /// surfaces and `Instance3d.occluder` for the roofs). `Rain3d.wetFor` gives the scene's `Wet3d` the rain's intensity, clock and floor.

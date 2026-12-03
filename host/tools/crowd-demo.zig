@@ -12,7 +12,7 @@
 //!                                                              perf counter; `--no-hw` turns the host's hardware counters off, to measure their overhead)
 //!   zig build crowd-demo -- --bench --passes P [--units N]     per-pass prepare (time, instructions, LLC misses), render CPU and GPU wait, P renders per frame
 //!   zig build crowd-demo -- --ground-fog [--thick] --iso --bench --fog-pair [--frames N]   the ground fog's GPU cost: frames with it on and off in an ABBA order, medians and their difference
-//!   zig build crowd-demo -- --ground-fog --iso --fog-radius R --fog-res N --fog-view H [--fog-px N] [--no-cull]   the fog's disc radius, grid resolution, the isometric camera's height (m) and
+//!   zig build crowd-demo -- --ground-fog --iso --fog-radius R --fog-res N --fog-view H [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--no-cull]   the fog's disc radius, grid resolution, the isometric camera's height (m) and
 //!                                                              the HDR world's height (px), and `--no-cull` to draw every tile; `--fog-radius 43 --fog-res 288 --fog-view 20.5 --fog-px 360` is resss04's phone tier
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
@@ -53,7 +53,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -1645,6 +1645,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var fog_res: ?u16 = null;
     var fog_view: ?f32 = null;
     var fog_px: ?u32 = null;
+    var fog_yaw: ?f32 = null;
+    var fog_pitch: ?f32 = null;
     var ground_seed: u32 = gf_seed;
     var seed_given = false;
     var rain = false;
@@ -1771,6 +1773,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--fog-view") and has_value) {
             i += 1;
             fog_view = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--fog-yaw") and has_value) {
+            i += 1;
+            fog_yaw = try std.fmt.parseFloat(f32, args[i]) * std.math.pi / 180.0;
+        } else if (std.mem.eql(u8, arg, "--fog-pitch") and has_value) {
+            i += 1;
+            fog_pitch = try std.fmt.parseFloat(f32, args[i]) * std.math.pi / 180.0;
         } else if (std.mem.eql(u8, arg, "--fog-px") and has_value) {
             i += 1;
             fog_px = try std.fmt.parseInt(u32, args[i], 10);
@@ -1932,6 +1940,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.gf_radius = fog_radius;
     demo.gf_res = fog_res;
     demo.gf_view = fog_view;
+    demo.gf_over.yaw = fog_yaw;
+    demo.gf_over.pitch = fog_pitch;
     demo.gfx.no_cull = ground_no_cull;
     if (ground and (!rain or thick)) try demo.setGroundFog(iso);
     demo.gf_rain = ground and rain;
@@ -2100,10 +2110,12 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     }
     if (demo.gfog) {
         const gf = demo.gfx.stats(drawer);
+        const grid_res = std.math.clamp(@as(u32, demo.gf_res orelse 256), 32, 512);
+        const grid_vertices = (grid_res + 1) * (grid_res + 1);
         std.debug.print("  ground fog: {d} scenes ({s} camera, {s}, {s}): {d} of {d} tiles drawn ({d} quads, {d} vertices shaded of {d} in the grid)\n", .{
             gf.scenes,                                              if (demo.iso) "orthographic" else "perspective", if (demo.effectsOn()) "on" else "off", if (demo.gfx.no_cull) "no cull" else "tile cull",
             gf.tiles_drawn,                                         gf.tiles_total,                                  gf.quads_drawn,                                           gf.tiles_drawn * (env3d.ground_fog_tile_quads + 1) * (env3d.ground_fog_tile_quads + 1),
-            (@as(u32, demo.gf_res orelse 256) + 1) * (@as(u32, demo.gf_res orelse 256) + 1),
+            grid_vertices,
         });
     }
     if (demo.classic != .none) std.debug.print("  classic fog: {d} scenes ({s}, per-vertex {s}); the volumetric fog: {d} scenes\n", .{ scene.distance_fog_scenes, @tagName(demo.classic), if (demo.classic == .retro) "on" else "off", scene.fog_scenes });
@@ -3723,6 +3735,7 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     const t: f32 = gf_check_time;
     try groundShot(drawer, target, demo, px, .{ .t = t, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
     const stats = drawer.scene3dStats();
+    const culled = demo.gfx.stats(drawer); // the tile counts of the `px` frame, for the cull check below
     try expect(drawer.hdrActive(), "the HDR world target is active");
     const ref = demo.gf_ref;
     try expect(demo.gfx.stats(drawer).scenes == 1 and stats.fog_scenes == 0, "one ground-fogged scene and no volumetric fog");
@@ -3736,7 +3749,6 @@ fn checkGround(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen
     try expect(pixelHash(px) != pixelHash(other), "a later time renders different pixels");
     // The tile cull draws the pixels of the whole grid: the same bytes, from a part of the tiles (`other` is the same frame as `px`).
     {
-        const culled = demo.gfx.stats(drawer);
         demo.gfx.no_cull = true;
         defer demo.gfx.no_cull = false;
         try groundShot(drawer, target, demo, other, .{ .t = t, .pitch = view_pitch, .yaw = if (demo.iso) null else 0.9 });
