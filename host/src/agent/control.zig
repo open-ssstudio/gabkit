@@ -1555,6 +1555,20 @@ test "live control answers over a real socket, in order, with the scripted steps
         try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_split_on\"}", &.{ "\"gpu_sync\":true", "\"gpu_split\":true" });
         try std.testing.expect(p.gpu_sync and p.gpu_split);
         try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_split_off\"}", &.{ "\"gpu_sync\":true", "\"gpu_split\":false" });
+        const old_passes = gpu_timing.enabled;
+        const old_passes_split = gpu_timing.scene_split;
+        defer {
+            gpu_timing.enabled = old_passes;
+            gpu_timing.scene_split = old_passes_split;
+        }
+        try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_passes_off\"}", &.{ "\"gpu_passes\":false" });
+        try std.testing.expect(!gpu_timing.enabled);
+        try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_passes_on\"}", &.{ "\"gpu_passes\":true" });
+        try std.testing.expect(gpu_timing.enabled);
+        try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_passes_split_on\"}", &.{ "\"gpu_passes_split\":true" });
+        try std.testing.expect(gpu_timing.scene_split);
+        try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_passes_split_off\"}", &.{ "\"gpu_passes_split\":false" });
+        try std.testing.expect(!gpu_timing.scene_split);
         try r.expectReply(
             "{\"cmd\":\"expect\",\"budget\":{\"metric\":\"draws\",\"op\":\"lt\",\"value\":-1}}",
             &.{ "\"ok\":false", "\"error\":", "\"code\":\"expect_failed\"", "\"hint\":" },

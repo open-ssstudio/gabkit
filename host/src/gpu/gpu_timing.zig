@@ -14,8 +14,8 @@ const sdl = @import("../../root.zig").sdl;
 
 const vulkan_possible = !(builtin.os.tag == .ios or builtin.os.tag == .macos);
 
-/// Timing slots the device creates (one query pool each). The drawer uses one per frame slot.
-pub const slots = 4;
+/// Timing slots the device creates (one query pool each): one per frame slot of the drawer (`drawer.slot_count`).
+pub const slots = 3;
 /// Largest `Pass` list of one frame: the patch's `GK_TIMING_PAIRS`, the last entry being the shared "other" one on overflow.
 pub const max_passes = 64;
 /// Frames the rolling statistics cover.
@@ -109,6 +109,9 @@ pub const Store = struct {
     gap_ns: [window]u32 = @splat(0),
     label_ns: [label_count][window]u32 = @splat(@splat(0)),
     label_n: [label_count][window]u16 = @splat(@splat(0)),
+    /// Start-to-start time of consecutive timed frames (a frame's first timestamp to the next one's).
+    interval_ns: [window]u32 = @splat(0),
+    intervals: u64 = 0,
 
     pub fn clear(s: *Store) void {
         s.* = .{};
@@ -140,6 +143,28 @@ pub const Store = struct {
         }
         s.cursor = (at + 1) % window;
         s.total += 1;
+    }
+
+    pub fn ingestInterval(s: *Store, ns: u64) void {
+        s.interval_ns[@intCast(s.intervals % window)] = clamp(ns);
+        s.intervals += 1;
+    }
+
+    /// Median interval between consecutive timed frames; 0 until there is one.
+    pub fn intervalMedian(s: *const Store) u32 {
+        const n: usize = @intCast(@min(s.intervals, window));
+        if (n == 0) return 0;
+        var sorted: [window]u32 = undefined;
+        @memcpy(sorted[0..n], s.interval_ns[0..n]);
+        return percentiles(sorted[0..n]).median_ns;
+    }
+
+    /// The median frame's GPU span over the median interval: near 1 when the GPU is the limit, small when a cap or vsync leaves it idle
+    /// (and may let it downclock). 0 without an interval.
+    pub fn busy(s: *const Store) f64 {
+        const interval = s.intervalMedian();
+        if (interval == 0) return 0;
+        return @as(f64, @floatFromInt(s.frameSummary().median_ns)) / @as(f64, @floatFromInt(interval));
     }
 
     fn clamp(v: u64) u32 {
@@ -232,7 +257,7 @@ pub const Status = enum {
 extern fn GK_GpuTimingInit(device: *sdl.SDL_GPUDevice, slot_count: u32, period_ns: *f64, valid_bits: *u32) c_int;
 extern fn GK_GpuTimingBegin(cmd: *sdl.SDL_GPUCommandBuffer, slot: u32) bool;
 extern fn GK_GpuTimingLabel(cmd: *sdl.SDL_GPUCommandBuffer, label: u32) u32;
-extern fn GK_GpuTimingRead(device: *sdl.SDL_GPUDevice, slot: u32, out: [*]Pass, capacity: u32, count: *u32, dropped: *u32, frame_ns: *u64) c_int;
+extern fn GK_GpuTimingRead(device: *sdl.SDL_GPUDevice, slot: u32, out: [*]Pass, capacity: u32, count: *u32, dropped: *u32, frame_ns: *u64, start_ticks: *u64) c_int;
 
 /// A one-line SDL log tagged for logcat, like the pipeline cache's.
 fn log(comptime fmt: []const u8, args: anytype) void {
@@ -242,6 +267,10 @@ fn log(comptime fmt: []const u8, args: anytype) void {
 }
 
 var device_handle: ?*sdl.SDL_GPUDevice = null;
+/// The device `attach` last ran for, whatever came of it: only its owner may `detach` it.
+var owner: ?*sdl.SDL_GPUDevice = null;
+/// The first timestamp of the last frame read, in the queue's masked ticks, for the interval between timed frames.
+var last_start: ?u64 = null;
 var status_now: Status = .off;
 var reason_text: []const u8 = "";
 var period_ns: f64 = 0;
@@ -264,7 +293,6 @@ fn reasonOf(code: c_int) []const u8 {
     return switch (code) {
         1 => "not a Vulkan device",
         2 => "the queue family has no valid timestamp bits",
-        3 => "timestamps are not supported on all graphics and compute queues",
         4 => "the timestamp period is zero",
         5 => "a query entry point is missing",
         6 => "vkCreateQueryPool failed",
@@ -274,8 +302,9 @@ fn reasonOf(code: c_int) []const u8 {
 
 /// After device creation: asks the Vulkan backend for `slots` query pools. Reports once and stays off when the GPU cannot.
 pub fn attach(device: *sdl.SDL_GPUDevice) void {
-    detach();
     if (!vulkan_possible) return;
+    detach();
+    owner = device;
     var period: f64 = 0;
     var bits: u32 = 0;
     const code = GK_GpuTimingInit(device, slots, &period, &bits);
@@ -292,9 +321,15 @@ pub fn attach(device: *sdl.SDL_GPUDevice) void {
     log("on: {d} slots, {d:.3} ns per tick, {d} valid bits", .{ slots, period, bits });
 }
 
-/// Before the device is destroyed (its pools go with it).
-pub fn detach() void {
+/// Before `device` is destroyed (its pools go with it). Another device's timing is left alone.
+pub fn detachDevice(device: *sdl.SDL_GPUDevice) void {
+    if (owner == device) detach();
+}
+
+fn detach() void {
     device_handle = null;
+    owner = null;
+    last_start = null;
     active = null;
     status_now = .off;
     reason_text = "";
@@ -320,11 +355,24 @@ var pending: [slots]bool = @splat(false);
 /// Right after acquiring the frame's command buffer, outside any pass: gives it `slot`. False when timing is not running; then nothing
 /// is recorded and `collect` has nothing to read.
 pub fn begin(cmd: *sdl.SDL_GPUCommandBuffer, slot: usize) bool {
+    if (!vulkan_possible) return false;
+    // SDL recycles command buffer structs: a pointer left from an earlier frame must never match this one.
+    active = null;
     if (!running() or slot >= slots) return false;
     if (!GK_GpuTimingBegin(cmd, @intCast(slot))) return false;
     active = cmd;
     pending[slot] = true;
     return true;
+}
+
+/// After the frame's submit or cancel: `cmd` is no longer the timed buffer.
+pub fn release(cmd: *sdl.SDL_GPUCommandBuffer) void {
+    if (active == cmd) active = null;
+}
+
+/// Whether a command buffer is still marked as the timed frame buffer (tests: it must be clear between frames).
+pub fn hasActive() bool {
+    return active != null;
 }
 
 /// Names the passes `cmd` begins from now on; returns what to pass to `restore`. Nothing unless `cmd` is the timed frame buffer.
@@ -368,7 +416,8 @@ pub fn collect(slot: usize) void {
     var count: u32 = 0;
     var dropped: u32 = 0;
     var frame: u64 = 0;
-    const result = GK_GpuTimingRead(device, @intCast(slot), &passes, max_passes, &count, &dropped, &frame);
+    var start: u64 = 0;
+    const result = GK_GpuTimingRead(device, @intCast(slot), &passes, max_passes, &count, &dropped, &frame, &start);
     if (result < 0) {
         status_now = .failed;
         reason_text = "reading the query results failed (device loss)";
@@ -387,6 +436,14 @@ pub fn collect(slot: usize) void {
         }
     }
     store.ingest(frame, passes[0..count]);
+    if (last_start) |previous| {
+        const mask: u64 = if (valid_bits >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(valid_bits)) - 1;
+        const ticks = (start -% previous) & mask;
+        const interval = @as(f64, @floatFromInt(ticks)) * period_ns;
+        // Frames read out of order or long idle gaps are not an interval of a running game.
+        if (interval > 0 and interval < 2e9) store.ingestInterval(@intFromFloat(interval));
+    }
+    last_start = start;
 }
 
 /// The rolling statistics.
@@ -396,6 +453,7 @@ pub fn stats() *const Store {
 
 /// Forgets the statistics and the counters (a new measurement).
 pub fn resetStats() void {
+    last_start = null;
     store.clear();
     lost = 0;
     dropped_total = 0;
@@ -431,6 +489,7 @@ pub fn writeJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try writeSummary(w, "passes_ms", s.passesSummary());
     try w.writeAll(",");
     try writeSummary(w, "gap_ms", s.gapSummary());
+    try w.print(",\"interval_ms\":{d:.3},\"busy\":{d:.3}", .{ ms(s.intervalMedian()), s.busy() });
     try w.writeAll("},\"passes\":[");
     var rows: [label_count]Row = undefined;
     const n = s.ranked(&rows);
@@ -547,4 +606,20 @@ test "a full frame is a fixed-size record: no allocation to ingest" {
     // The standard testing allocator is never given to the store: ingestion has no allocator to call.
     for (0..3 * window) |_| s.ingest(100_000, &passes);
     try std.testing.expectEqual(@as(usize, window), s.frames());
+}
+
+test "the interval between timed frames and the busy share" {
+    var s: Store = .{};
+    try std.testing.expectEqual(@as(u32, 0), s.intervalMedian());
+    try std.testing.expectEqual(@as(f64, 0), s.busy());
+    // A 16.6 ms cadence with a 2 ms GPU frame: the GPU is idle most of the time (and may downclock).
+    for (0..50) |_| {
+        s.ingest(2_000_000, &.{mk(.ui, 2_000_000)});
+        s.ingestInterval(16_600_000);
+    }
+    try std.testing.expectEqual(@as(u32, 16_600_000), s.intervalMedian());
+    try std.testing.expect(@abs(s.busy() - 2.0 / 16.6) < 1e-6);
+    // The interval window forgets like the others.
+    for (0..window) |_| s.ingestInterval(4_000_000);
+    try std.testing.expectEqual(@as(u32, 4_000_000), s.intervalMedian());
 }

@@ -792,6 +792,19 @@ test "gk-ctl builds profiler query and capture requests" {
     try buildRequest(allocator, io, "profile", &.{"gpu-split-on"}, &split.writer, &save_to, &wait);
     try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"gpu_split_on\"}", split.written());
 
+    var passes_split: Io.Writer.Allocating = .init(allocator);
+    try buildRequest(allocator, io, "profile", &.{"gpu-passes-split-on"}, &passes_split.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"gpu_passes_split_on\"}", passes_split.written());
+    var passes_off: Io.Writer.Allocating = .init(allocator);
+    try buildRequest(allocator, io, "profile", &.{"gpu-passes-off"}, &passes_off.writer, &save_to, &wait);
+    try std.testing.expectEqualStrings("{\"cmd\":\"profile\",\"action\":\"gpu_passes_off\"}", passes_off.written());
+
+    // `gpu` alone is `get gpu`.
+    const gpu_alias = dispatchProfile("gpu", &.{});
+    try std.testing.expectEqualStrings("get", gpu_alias.name);
+    try std.testing.expectEqual(@as(usize, 1), gpu_alias.args.len);
+    try std.testing.expectEqualStrings("gpu", gpu_alias.args[0]);
+
     var count_capture: Io.Writer.Allocating = .init(allocator);
     wait = .{};
     try buildRequest(allocator, io, "capture", &.{ "120", "--out", "battle.gkprof" }, &count_capture.writer, &save_to, &wait);

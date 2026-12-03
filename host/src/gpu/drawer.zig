@@ -305,6 +305,9 @@ pub const Options = struct {
     max_atlas_layers: u16 = 64,
     /// Default sprite and UI quad filter when no command override is supplied.
     linear: bool = false,
+    /// Time this drawer's frames' GPU passes (docs/host.md "GPU pass timing"). Set it on the one drawer that presents the game's frames:
+    /// the timing slots and statistics are process-wide, so a second drawer (a tool panel, an offscreen render) must leave it off.
+    gpu_timing: bool = false,
     sdf_spread: f32 = 6,
     /// Override the device pixels per SDF texel carried by the glyph command.
     sdf_scale_override: ?f32 = null,
@@ -608,6 +611,7 @@ const VertexRange = struct {
 const slot_count = 3;
 comptime {
     std.debug.assert(s3.slots == slot_count);
+    std.debug.assert(gpu_timing.slots == slot_count);
 }
 // Vulkan: a readback or atlas copy can acquire before SDL's next submit recycles the frame buffers.
 // Metal's fence wait does not recycle, so a GPU-bound ring can hold all slots plus the new buffer;
@@ -6339,6 +6343,7 @@ pub const Drawer = struct {
         var cmd: *sdl.SDL_GPUCommandBuffer = undefined;
         var output = target;
         var timed = false;
+        defer if (timed) gpu_timing.release(cmd);
         var frame_recording = false;
         defer {
             if (frame_recording) dev.Guard.frame_recording = false;
@@ -6387,7 +6392,7 @@ pub const Drawer = struct {
                 dev.Guard.frame_recording = true;
                 frame_recording = true;
             }
-            timed = gpu_timing.begin(cmd, drawer.slotIndex(slot));
+            timed = drawer.options.gpu_timing and gpu_timing.begin(cmd, drawer.slotIndex(slot));
             if (target.window) |window| {
                 const blocked = PresentWait.begin();
                 const got_swapchain = sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height);

@@ -58,6 +58,15 @@ fn frames(drawer: *gpu.Drawer, target: gpu.Offscreen, cube: gpu.MeshId, glass: g
     }
 }
 
+fn frameOne(drawer: *gpu.Drawer, target: gpu.Offscreen, cube: gpu.MeshId, glass: gpu.MeshId, instances: []gpu.Instance3d, tick: usize, fog: bool) !void {
+    var sc = scene(cube, glass, instances, tick);
+    if (!fog) sc.fog = null;
+    const layers = [_]gpu.Layer{ .{ .scene3d = sc }, .{ .world = &quads } };
+    gpu.Guard.compose_open = true;
+    defer gpu.Guard.compose_open = false;
+    _ = try drawer.render(target, .{ .layers = &layers });
+}
+
 const Fixture = struct {
     device: gpu.Device,
     drawer: gpu.Drawer,
@@ -72,7 +81,7 @@ const Fixture = struct {
         errdefer sdl.SDL_Quit();
         errdefer f.device.deinit();
         f.counter = std.testing.FailingAllocator.init(testing.allocator, .{});
-        f.drawer = try gpu.Drawer.init(f.counter.allocator(), f.device, .{ .max_quads = 64 });
+        f.drawer = try gpu.Drawer.init(f.counter.allocator(), f.device, .{ .max_quads = 64, .gpu_timing = true });
         errdefer f.drawer.deinit();
         f.target = try gpu.Offscreen.init(f.device, size, size);
         errdefer f.target.deinit();
@@ -152,7 +161,21 @@ test "GPU pass timing: a frame's passes are timed, positive, and add up to no mo
     defer parsed.deinit();
     const list = parsed.value.object.get("passes").?.array;
     try testing.expect(list.items.len == n);
-    try testing.expectEqualStrings("on", parsed.value.object.get("gpu_timing").?.object.get("state").?.string);
+    const info = parsed.value.object.get("gpu_timing").?.object;
+    try testing.expectEqualStrings("on", info.get("state").?.string);
+    // Frames submitted back to back: an interval exists, and the GPU was busy a real share of it.
+    try testing.expect(jsonNumber(info.get("interval_ms").?) > 0);
+    try testing.expect(jsonNumber(info.get("busy").?) > 0);
+    // No command buffer stays marked as the timed one between frames.
+    try testing.expect(!timing.hasActive());
+}
+
+fn jsonNumber(v: std.json.Value) f64 {
+    return switch (v) {
+        .float => |x| x,
+        .integer => |x| @floatFromInt(x),
+        else => 0,
+    };
 }
 
 test "GPU pass timing: the runtime switch stops recording, and the split mode times the opaque and blended draws apart" {
@@ -170,6 +193,8 @@ test "GPU pass timing: the runtime switch stops recording, and the split mode ti
     try frames(&f.drawer, f.target, f.cube, f.glass, &f.instances, 8, 16);
     try f.drawer.wait();
     try testing.expectEqual(total, timing.stats().total);
+    // Switched off, no command buffer is marked timed: a recycled one must not take the split or the labels of an older frame.
+    try testing.expect(!timing.hasActive());
     timing.enabled = true;
 
     // Split: a fresh store, so only the split frames count.
@@ -217,4 +242,61 @@ test "GPU pass timing: a frame with more passes than the cap folds the rest into
     var w: std.Io.Writer = .fixed(&buf);
     try timing.writeJson(&w);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "\"dropped_passes\":0") == null);
+}
+
+test "GPU pass timing: a second drawer on the same device never touches the timing slots or the statistics" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    timing.enabled = true;
+    timing.scene_split = false;
+    var other = try gpu.Drawer.init(testing.allocator, f.device, .{ .max_quads = 64 });
+    defer other.deinit();
+    try frames(&f.drawer, f.target, f.cube, f.glass, &f.instances, 0, 6);
+    try f.drawer.wait();
+    timing.resetStats();
+    // The owner's frames are stored; a tool panel's or an offscreen render's, begun between them on the same device, are not.
+    var other_instances: [4]gpu.Instance3d = undefined;
+    var side = try gpu.Offscreen.init(f.device, size, size);
+    defer side.deinit();
+    const other_cube = blk: {
+        const bytes = try host.shapes.cube(testing.allocator, 1, .{ .metallic = 0, .roughness = 1 }, &.{});
+        defer testing.allocator.free(bytes);
+        break :blk try other.loadMesh(bytes, null);
+    };
+    for (0..10) |t| {
+        try frames(&f.drawer, f.target, f.cube, f.glass, &f.instances, 6 + t, 7 + t);
+        const layers = [_]gpu.Layer{ .{ .scene3d = scene(other_cube, other_cube, &other_instances, t) }, .{ .world = &quads } };
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        _ = try other.render(side, .{ .layers = &layers });
+    }
+    try f.drawer.wait();
+    try other.wait();
+    try testing.expectEqual(@as(u64, 10), timing.stats().total);
+    // Every stored frame is the owner's: its passes (the 3D scene and the one 2D layer) and no more.
+    try testing.expect(rowOf(.scene3d).?.frames == 10);
+    try testing.expect(!timing.hasActive());
+    try testing.expect(timing.stats().frameSummary().median_ns > 0);
+}
+
+test "GPU pass timing: splitting a scene's pass changes no pixel" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    timing.enabled = true;
+    defer timing.scene_split = false;
+    var plain: [size * size * 4]u8 = undefined;
+    var split: [size * size * 4]u8 = undefined;
+    timing.scene_split = false;
+    try frameOne(&f.drawer, f.target, f.cube, f.glass, &f.instances, 4, false);
+    try frameOne(&f.drawer, f.target, f.cube, f.glass, &f.instances, 4, false);
+    try f.drawer.wait();
+    try f.target.readRgba(&plain);
+    timing.scene_split = true;
+    try frameOne(&f.drawer, f.target, f.cube, f.glass, &f.instances, 4, false);
+    try f.drawer.wait();
+    try f.target.readRgba(&split);
+    try testing.expectEqualSlices(u8, &plain, &split);
+    try testing.expect(rowOf(.scene3d_blended) != null);
 }

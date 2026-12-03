@@ -1883,7 +1883,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     // `--water` opts in too: units standing in the pool are cut at its level (the demo sets `wade` per unit by the water map).
     var device = try gpu.Device.initWith(.{ .wading_clip = wade or water, .gpu_timing = bench_gpu_passes });
     defer device.deinit();
-    var drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
+    var drawer = try gpu.Drawer.init(a, device, .{ .linear = true, .gpu_timing = bench_gpu_passes });
     defer drawer.deinit();
     // The check renders small (CI runs it on a software rasteriser); the others at the real size.
     const small = chosen == .check;

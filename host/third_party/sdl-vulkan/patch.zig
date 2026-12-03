@@ -805,6 +805,22 @@ const edits = [_]Edit{
     },
     .{
         .old =
+        \\    vulkanCommandBuffer->autoReleaseFence = false;
+        \\    SDL_LockMutex(renderer->submitLock);
+        \\    VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
+        ,
+        .new =
+        \\    if (vulkanCommandBuffer->gkTimingSlot >= 0) { // gabkit patch: a cancelled frame frees its timing slot
+        \\        SDL_SetAtomicInt(&renderer->gkTimingSlots[vulkanCommandBuffer->gkTimingSlot].state, 0);
+        \\        vulkanCommandBuffer->gkTimingSlot = -1;
+        \\    }
+        \\    vulkanCommandBuffer->autoReleaseFence = false;
+        \\    SDL_LockMutex(renderer->submitLock);
+        \\    VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
+        ,
+    },
+    .{
+        .old =
         \\static void VULKAN_BeginRenderPass(
         \\    SDL_GPUCommandBuffer *commandBuffer,
         \\    const SDL_GPUColorTargetInfo *colorTargetInfos,
@@ -961,8 +977,8 @@ const edits = [_]Edit{
         ,
         .new =
         \\// gabkit patch: the host side of the per-pass timestamps (VULKAN_INTERNAL_TimingStamp). Result codes of GK_GpuTimingInit: 0 ready,
-        \\// 1 the device is not Vulkan, 2 the queue family has no valid timestamp bits, 3 timestamps are not supported on all graphics and
-        \\// compute queues, 4 the timestamp period is zero, 5 an entry point is missing, 6 vkCreateQueryPool failed, 7 bad arguments.
+        \\// 1 the device is not Vulkan, 2 the queue family has no valid timestamp bits, 3 unused (timestampComputeAndGraphics is not checked:
+        \\// the queue family's timestampValidBits is the test), 4 the timestamp period is zero, 5 an entry point is missing, 6 vkCreateQueryPool failed, 7 bad arguments.
         \\// Valid on the thread that created the device, once, after SDL_CreateGPUDevice.
         \\SDL_DECLSPEC int SDLCALL GK_GpuTimingInit(SDL_GPUDevice *device, Uint32 slotCount, double *periodNs, Uint32 *validBits);
         \\SDL_DECLSPEC int SDLCALL GK_GpuTimingInit(SDL_GPUDevice *device, Uint32 slotCount, double *periodNs, Uint32 *validBits)
@@ -993,9 +1009,6 @@ const edits = [_]Edit{
         \\    }
         \\    if (bits == 0) {
         \\        return 2;
-        \\    }
-        \\    if (!limits->timestampComputeAndGraphics) {
-        \\        return 3;
         \\    }
         \\    if (!(limits->timestampPeriod > 0.0f)) {
         \\        return 4;
@@ -1029,7 +1042,8 @@ const edits = [_]Edit{
         \\}
         \\
         \\// Attaches `slotIndex` to the command buffer: resets the slot's queries and writes the frame's first timestamp. Call right after
-        \\// acquiring the buffer, outside any pass. False when timing is not ready, the slot does not exist or the buffer is already timed.
+        \\// acquiring the buffer, outside any pass. False when timing is not ready, the slot does not exist, the buffer is already timed or the slot
+        \\// is being recorded or submitted by another buffer.
         \\SDL_DECLSPEC bool SDLCALL GK_GpuTimingBegin(SDL_GPUCommandBuffer *commandBuffer, Uint32 slotIndex);
         \\SDL_DECLSPEC bool SDLCALL GK_GpuTimingBegin(SDL_GPUCommandBuffer *commandBuffer, Uint32 slotIndex)
         \\{
@@ -1042,6 +1056,10 @@ const edits = [_]Edit{
         \\        return false;
         \\    }
         \\    GkTimingSlot *slot = &renderer->gkTimingSlots[slotIndex];
+        \\    Sint32 busy = SDL_GetAtomicInt(&slot->state);
+        \\    if (busy == 1 || busy == 2) {
+        \\        return false; // another buffer is recording into or about to submit this slot: never overwrite its labels and queries
+        \\    }
         \\    vulkanCommandBuffer->gkTimingSlot = (Sint32)slotIndex;
         \\    vulkanCommandBuffer->gkTimingPass = 0;
         \\    vulkanCommandBuffer->gkTimingLabel = GK_TIMING_NO_LABEL;
@@ -1071,14 +1089,14 @@ const edits = [_]Edit{
         \\}
         \\
         \\// Reads a submitted slot without waiting: 1 and `out[0..*count]` (capacity at least GK_TIMING_PAIRS) with the passes' durations in
-        \\// nanoseconds, `*dropped` passes folded into the last "other" entry and `*frameNs` from the first to the last timestamp; 0 when the
+        \\// nanoseconds, `*dropped` passes folded into the last "other" entry and `*frameNs` from the first to the last timestamp and `*startTicks` the first timestamp (masked ticks, for the interval between frames); 0 when the
         \\// slot was not submitted or its results are not all available; -1 when Vulkan reports an error (device loss). Call after the frame's
         \\// fence has signalled and before the slot is begun again.
-        \\SDL_DECLSPEC int SDLCALL GK_GpuTimingRead(SDL_GPUDevice *device, Uint32 slotIndex, GkGpuTimingPass *out, Uint32 capacity, Uint32 *count, Uint32 *dropped, Uint64 *frameNs);
-        \\SDL_DECLSPEC int SDLCALL GK_GpuTimingRead(SDL_GPUDevice *device, Uint32 slotIndex, GkGpuTimingPass *out, Uint32 capacity, Uint32 *count, Uint32 *dropped, Uint64 *frameNs)
+        \\SDL_DECLSPEC int SDLCALL GK_GpuTimingRead(SDL_GPUDevice *device, Uint32 slotIndex, GkGpuTimingPass *out, Uint32 capacity, Uint32 *count, Uint32 *dropped, Uint64 *frameNs, Uint64 *startTicks);
+        \\SDL_DECLSPEC int SDLCALL GK_GpuTimingRead(SDL_GPUDevice *device, Uint32 slotIndex, GkGpuTimingPass *out, Uint32 capacity, Uint32 *count, Uint32 *dropped, Uint64 *frameNs, Uint64 *startTicks)
         \\{
         \\    VulkanRenderer *renderer = VULKAN_INTERNAL_PipelineCacheRenderer(device);
-        \\    if (renderer == NULL || slotIndex >= renderer->gkTimingSlotCount || out == NULL || count == NULL || dropped == NULL || frameNs == NULL) {
+        \\    if (renderer == NULL || slotIndex >= renderer->gkTimingSlotCount || out == NULL || count == NULL || dropped == NULL || frameNs == NULL || startTicks == NULL) {
         \\        return 0;
         \\    }
         \\    GkTimingSlot *slot = &renderer->gkTimingSlots[slotIndex];
@@ -1112,6 +1130,7 @@ const edits = [_]Edit{
         \\    const Uint64 mask = renderer->gkTimingMask;
         \\    const double period = renderer->gkTimingPeriod;
         \\    *frameNs = (Uint64)((double)(((data[2] & mask) - (data[0] & mask)) & mask) * period);
+        \\    *startTicks = data[0] & mask;
         \\    for (Uint32 p = 0; p < pairs; p += 1) {
         \\        Uint64 ticks = ((data[2 * (3 + 2 * p)] & mask) - (data[2 * (2 + 2 * p)] & mask)) & mask;
         \\        double ns = (double)ticks * period;

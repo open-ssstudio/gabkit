@@ -279,7 +279,8 @@ pub const Device = struct {
         };
         errdefer sdl.SDL_DestroyGPUDevice(handle);
         if (cached) pipeline_cache.attach(handle);
-        if (!metal and options.gpu_timing) gpu_timing.attach(handle) else gpu_timing.detach();
+        if (!metal and options.gpu_timing) gpu_timing.attach(handle);
+        errdefer gpu_timing.detachDevice(handle);
         if (!sdl.SDL_GPUTextureSupportsFormat(handle, coverage, sdl.SDL_GPU_TEXTURETYPE_2D_ARRAY, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER) or
             !sdl.SDL_GPUTextureSupportsFormat(handle, rgba, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER | sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET))
         {
@@ -305,7 +306,7 @@ pub const Device = struct {
     }
 
     pub fn deinit(device: *Device) void {
-        gpu_timing.detach();
+        gpu_timing.detachDevice(device.handle);
         sdl.SDL_DestroyGPUDevice(device.handle);
         device.* = undefined;
     }
