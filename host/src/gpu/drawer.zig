@@ -6283,7 +6283,11 @@ pub const Drawer = struct {
         drawer.frame_uploads = 0;
         drawer.frame_upload_bytes = 0;
         if (profiler.enabled) for (&drawer.slots) |*other| other.observe(device);
-        for (&drawer.slots) |*other| other.observeTiming(device);
+        if (drawer.options.gpu_timing) {
+            gpu_timing.frameStart();
+            // Oldest frame first, so the statistics see the frames in the order they were rendered.
+            for (0..drawer.slots.len) |i| drawer.slots[(drawer.next_slot + i) % drawer.slots.len].observeTiming(device);
+        }
         // Textures the game requested while composing are created now, before this frame's command buffer exists.
         if (drawer.lazy_dirty) try drawer.createLazy();
         var cpu: CpuFrame = undefined;
@@ -6392,7 +6396,6 @@ pub const Drawer = struct {
                 dev.Guard.frame_recording = true;
                 frame_recording = true;
             }
-            timed = drawer.options.gpu_timing and gpu_timing.begin(cmd, drawer.slotIndex(slot));
             if (target.window) |window| {
                 const blocked = PresentWait.begin();
                 const got_swapchain = sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height);
@@ -6422,6 +6425,8 @@ pub const Drawer = struct {
                     _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
                 }
             }
+            // Only a frame that has its target and reaches the fenced submit is timed.
+            timed = drawer.options.gpu_timing and gpu_timing.begin(cmd, drawer.slotIndex(slot));
             // Deferred textures are uploaded before the external layers prepare, which may sample them (compute steps do).
             if (!split_sync and drawer.lazy_dirty) drawer.encodeLazy(cmd);
             // After the acquire: a window frame cannot cancel its command buffer any more, so a failure here submits it.
@@ -6469,6 +6474,7 @@ pub const Drawer = struct {
                 // SDL may have submitted the copy before the swapchain presentation failed.
                 drawer.unfenced_submit = true;
                 drawer.finishExternal(false);
+                if (timed) gpu_timing.abandon(drawer.slotIndex(slot));
                 return error.GpuSubmit;
             });
             if (timed) slot.timing = @intCast(drawer.slotIndex(slot));

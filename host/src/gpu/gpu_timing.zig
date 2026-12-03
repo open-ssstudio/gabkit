@@ -256,6 +256,7 @@ pub const Status = enum {
 
 extern fn GK_GpuTimingInit(device: *sdl.SDL_GPUDevice, slot_count: u32, period_ns: *f64, valid_bits: *u32) c_int;
 extern fn GK_GpuTimingBegin(cmd: *sdl.SDL_GPUCommandBuffer, slot: u32) bool;
+extern fn GK_GpuTimingAbandon(device: *sdl.SDL_GPUDevice, slot: u32) void;
 extern fn GK_GpuTimingLabel(cmd: *sdl.SDL_GPUCommandBuffer, label: u32) u32;
 extern fn GK_GpuTimingRead(device: *sdl.SDL_GPUDevice, slot: u32, out: [*]Pass, capacity: u32, count: *u32, dropped: *u32, frame_ns: *u64, start_ticks: *u64) c_int;
 
@@ -269,8 +270,14 @@ fn log(comptime fmt: []const u8, args: anytype) void {
 var device_handle: ?*sdl.SDL_GPUDevice = null;
 /// The device `attach` last ran for, whatever came of it: only its owner may `detach` it.
 var owner: ?*sdl.SDL_GPUDevice = null;
-/// The first timestamp of the last frame read, in the queue's masked ticks, for the interval between timed frames.
-var last_start: ?u64 = null;
+/// Frame sequence numbers: `frameStart` counts every frame the timing drawer renders, a timed one keeps its number (`pending`), and an
+/// interval between frames is only taken between two consecutive numbers, so a frame nobody collected never stretches it.
+var frame_seq: u64 = 0;
+var last_seq: ?u64 = null;
+/// The first timestamp of the frame `last_seq` names, in the queue's masked ticks.
+var last_start: u64 = 0;
+/// Whether the last `begin` found timing running: a switch off and on starts a new run.
+var was_running = false;
 var status_now: Status = .off;
 var reason_text: []const u8 = "";
 var period_ns: f64 = 0;
@@ -329,7 +336,8 @@ pub fn detachDevice(device: *sdl.SDL_GPUDevice) void {
 fn detach() void {
     device_handle = null;
     owner = null;
-    last_start = null;
+    last_seq = null;
+    was_running = false;
     active = null;
     status_now = .off;
     reason_text = "";
@@ -337,7 +345,7 @@ fn detach() void {
     lost = 0;
     dropped_total = 0;
     warned_overflow = false;
-    pending = @splat(false);
+    pending = @splat(null);
 }
 
 pub fn status() Status {
@@ -349,8 +357,13 @@ pub fn running() bool {
     return vulkan_possible and status_now == .on and enabled;
 }
 
-/// Slots whose frame was begun and not read yet.
-var pending: [slots]bool = @splat(false);
+/// Slots whose frame was begun and not read yet, with the frame's sequence number.
+var pending: [slots]?u64 = @splat(null);
+
+/// Start of every frame the timing drawer renders, timed or not (before `begin`).
+pub fn frameStart() void {
+    frame_seq += 1;
+}
 
 /// Right after acquiring the frame's command buffer, outside any pass: gives it `slot`. False when timing is not running; then nothing
 /// is recorded and `collect` has nothing to read.
@@ -358,11 +371,28 @@ pub fn begin(cmd: *sdl.SDL_GPUCommandBuffer, slot: usize) bool {
     if (!vulkan_possible) return false;
     // SDL recycles command buffer structs: a pointer left from an earlier frame must never match this one.
     active = null;
-    if (!running() or slot >= slots) return false;
+    if (!running()) {
+        was_running = false;
+        return false;
+    }
+    if (slot >= slots) return false;
+    if (!was_running) {
+        // A new run (attached, or switched off and on): frames in between were not timed, so no interval reaches back across them.
+        was_running = true;
+        last_seq = null;
+        frame_seq += 2;
+    }
     if (!GK_GpuTimingBegin(cmd, @intCast(slot))) return false;
     active = cmd;
-    pending[slot] = true;
+    pending[slot] = frame_seq;
     return true;
+}
+
+/// The frame `begin` timed was never submitted (the drawer's submit failed): frees the slot in the patch, which otherwise refuses it.
+pub fn abandon(slot: usize) void {
+    if (!vulkan_possible or slot >= slots) return;
+    pending[slot] = null;
+    if (device_handle) |device| GK_GpuTimingAbandon(device, @intCast(slot));
 }
 
 /// After the frame's submit or cancel: `cmd` is no longer the timed buffer.
@@ -409,8 +439,9 @@ pub fn scope(cmd: *sdl.SDL_GPUCommandBuffer, l: Label) Scope {
 /// (the drawer does, after its own non-blocking query or its slot-reuse wait): the read itself never waits, and a frame whose results
 /// are missing is skipped and counted in `lost`.
 pub fn collect(slot: usize) void {
-    if (!vulkan_possible or slot >= slots or !pending[slot]) return;
-    pending[slot] = false;
+    if (!vulkan_possible or slot >= slots) return;
+    const seq = pending[slot] orelse return;
+    pending[slot] = null;
     const device = device_handle orelse return;
     var passes: [max_passes]Pass = undefined;
     var count: u32 = 0;
@@ -436,13 +467,22 @@ pub fn collect(slot: usize) void {
         }
     }
     store.ingest(frame, passes[0..count]);
-    if (last_start) |previous| {
-        const mask: u64 = if (valid_bits >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(valid_bits)) - 1;
-        const ticks = (start -% previous) & mask;
-        const interval = @as(f64, @floatFromInt(ticks)) * period_ns;
-        // Frames read out of order or long idle gaps are not an interval of a running game.
-        if (interval > 0 and interval < 2e9) store.ingestInterval(@intFromFloat(interval));
+    noteStart(seq, start);
+}
+
+/// The interval between a frame's first timestamp and the previous frame's, only for two consecutive frame numbers. A frame read late
+/// (an older number) leaves the reference alone, so the reference only moves forward.
+fn noteStart(seq: u64, start: u64) void {
+    if (last_seq) |previous| {
+        if (seq <= previous) return;
+        if (seq == previous + 1) {
+            const mask: u64 = if (valid_bits >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(valid_bits)) - 1;
+            const ticks = (start -% last_start) & mask;
+            const interval = @as(f64, @floatFromInt(ticks)) * period_ns;
+            if (interval > 0 and interval < 2e9) store.ingestInterval(@intFromFloat(interval));
+        }
     }
+    last_seq = seq;
     last_start = start;
 }
 
@@ -453,7 +493,7 @@ pub fn stats() *const Store {
 
 /// Forgets the statistics and the counters (a new measurement).
 pub fn resetStats() void {
-    last_start = null;
+    last_seq = null;
     store.clear();
     lost = 0;
     dropped_total = 0;
@@ -622,4 +662,45 @@ test "the interval between timed frames and the busy share" {
     // The interval window forgets like the others.
     for (0..window) |_| s.ingestInterval(4_000_000);
     try std.testing.expectEqual(@as(u32, 4_000_000), s.intervalMedian());
+}
+
+test "an interval is taken only between consecutive frames: a skipped frame, a late read and a toggle never stretch it" {
+    const saved_bits, const saved_period = .{ valid_bits, period_ns };
+    defer {
+        valid_bits = saved_bits;
+        period_ns = saved_period;
+        resetStats();
+        was_running = false;
+    }
+    valid_bits = 64;
+    period_ns = 1.0;
+    resetStats();
+    const ms_ticks: u64 = 1_000_000;
+    // Frames 1, 2, 3 in order: two 1 ms intervals.
+    noteStart(1, 1 * ms_ticks);
+    noteStart(2, 2 * ms_ticks);
+    noteStart(3, 3 * ms_ticks);
+    try std.testing.expectEqual(@as(u64, 2), store.intervals);
+    // Frame 4 was never collected: 5 has no consecutive predecessor, and 6 is an interval again.
+    noteStart(5, 5 * ms_ticks);
+    try std.testing.expectEqual(@as(u64, 2), store.intervals);
+    noteStart(6, 6 * ms_ticks);
+    try std.testing.expectEqual(@as(u64, 3), store.intervals);
+    // Frame 8 arrives before 7 (a stall): 8 follows a gap, the late 7 changes nothing, 9 follows 8.
+    noteStart(8, 8 * ms_ticks);
+    noteStart(7, 7 * ms_ticks);
+    try std.testing.expectEqual(@as(u64, 3), store.intervals);
+    noteStart(9, 9 * ms_ticks);
+    try std.testing.expectEqual(@as(u64, 4), store.intervals);
+    // A switch off and on starts a new run: the first frame of it has no reference, and an old frame read after it neither.
+    was_running = true;
+    last_seq = null;
+    frame_seq += 2;
+    noteStart(4, 4 * ms_ticks);
+    noteStart(frame_seq + 1, 100 * ms_ticks);
+    try std.testing.expectEqual(@as(u64, 4), store.intervals);
+    // Every interval taken is one frame long, so `busy` reads the real share and not half of it.
+    try std.testing.expectEqual(@as(u32, 1_000_000), store.intervalMedian());
+    store.ingest(700_000, &.{mk(.ui, 700_000)});
+    try std.testing.expect(@abs(store.busy() - 0.7) < 1e-9);
 }

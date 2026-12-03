@@ -1413,7 +1413,9 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   each). `GK_GpuTimingBegin(cmd, slot)` attaches a slot to the frame's command buffer right after it is acquired: it resets the
   slot's queries with `vkCmdResetQueryPool` (core Vulkan 1.0, recorded in the buffer outside any pass, so a Mali on 1.1 needs no host
   reset) and writes the first timestamp; it refuses (false) while another command buffer is recording into or submitting that slot, and a cancelled
-  frame frees its slot. From then on SDL's own `BeginRenderPass`, `BeginComputePass` and `BeginCopyPass` write a
+  frame frees its slot (`VULKAN_Cancel`, before anything there can fail). `GK_GpuTimingAbandon(device, slot)` frees the slot of a frame whose fenced submit failed (the
+  drawer calls it); `GK_GpuTimingInit` again also clears every slot. What stays: after a device loss the timing is `failed` and off until the next device,
+  and a submit that fails inside SDL without the drawer seeing it (a frame without a swapchain image is never timed, so it does not count) can refuse its slot until a re-attach. From then on SDL's own `BeginRenderPass`, `BeginComputePass` and `BeginCopyPass` write a
   bottom-of-pipe timestamp before the pass (ahead of SDL's layout barriers) and its `End` counterpart writes one after it (after the
   transitions), so every pass of that buffer is bracketed without the drawer listing them; `VULKAN_Submit` writes the last one. Nothing is
   written inside a render pass. `GK_GpuTimingLabel(cmd, id)` names the passes begun from then on (the drawer and the 3D renderer
@@ -1437,7 +1439,8 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   timestamp; `passes_ms` is the sum of the passes in it; `gap_ms` is the difference: work outside any pass (a blit) and any time the queue sat idle between passes (SDL's own barriers sit inside a pass's pair). Because every timestamp waits for the earlier work (bottom of pipe), the first
   one also absorbs the previous frame when the GPU is behind. On a presenting frame the first colour pass and `frame_ms` also include the swapchain acquire
   wait (the pass waits at the colour-attachment-output stage for the image), so quote offscreen or vsync-off numbers for a pass's cost. `interval_ms` is the
-  median start-to-start time of consecutive timed frames and `busy` is `frame_ms` over it: with a frame cap or vsync, a `busy` well under about 0.5 means the GPU
+  median start-to-start time of consecutive timed frames (every frame the drawer renders has a sequence number, and an interval is taken only between two
+  consecutive ones: a frame that was not collected, was read late or fell in a switch off and on never stretches it) and `busy` is `frame_ms` over it: with a frame cap or vsync, a `busy` well under about 0.5 means the GPU
   sat idle most of the time and may have downclocked, so every row is inflated (an RTX measured at 210 MHz under a 60 Hz cap read about 8.5 times high): quote
   uncapped runs. The labels:
 

@@ -99,11 +99,11 @@ SDL 3.4.20's GPU API has no timestamp queries. This edit gives the Vulkan backen
   `VULKAN_INTERNAL_*`; the old names are thin wrappers that write a bottom-of-pipe timestamp before the begin (so before SDL's layout barriers)
   and after the end (after its transitions). SDL's copy pass begin and end are empty; they now write the pair. `VULKAN_Submit`
   writes the frame's last timestamp (before the present transition and `vkEndCommandBuffer`) and, after a successful `vkQueueSubmit`, marks the
-  slot readable. `VULKAN_AcquireCommandBuffer` marks the buffer untimed; `VULKAN_Cancel` frees the slot of a cancelled frame; `VULKAN_DestroyDevice` destroys the pools.
+  slot readable. `VULKAN_AcquireCommandBuffer` marks the buffer untimed; `VULKAN_Cancel` frees the slot of a cancelled frame (first thing in it, above `vkResetCommandBuffer`, so a failing reset cannot wedge it); `VULKAN_DestroyDevice` destroys the pools.
 - Exports: `GK_GpuTimingInit(device, slots, &period_ns, &valid_bits)` (checks `timestampValidBits` of the queue family,
   and the period, and returns a reason code instead of enabling on a GPU that cannot; `timestampComputeAndGraphics` is not checked), `GK_GpuTimingBegin(cmd, slot)`
   (`vkCmdResetQueryPool` in the buffer, outside any pass, then the first timestamp; false while another buffer is recording into or about to submit that slot, so two drawers never share one), `GK_GpuTimingLabel(cmd, id)` (names the passes begun from
-  then on, returns the previous id) and `GK_GpuTimingRead(device, slot, out, capacity, &count, &dropped, &frame_ns, &start_ticks)` (`vkGetQueryPoolResults` with
+  then on, returns the previous id), `GK_GpuTimingAbandon(device, slot)` (idle again: the host's submit failed after `GK_GpuTimingBegin`; a repeated `GK_GpuTimingInit` clears every slot too) and `GK_GpuTimingRead(device, slot, out, capacity, &count, &dropped, &frame_ns, &start_ticks)` (`vkGetQueryPoolResults` with
   availability and no wait; `start_ticks` is the first timestamp, masked, for the interval between frames; 1 results, 0 not there, -1 Vulkan error). They return a failure for a non-Vulkan device. No policy lives in SDL:
   labels are opaque ids and the statistics are the host's (`host/src/gpu/gpu_timing.zig`).
 - Placement: only outside render passes, because a tiling GPU runs a pass's draws together per tile and a timestamp inside one means nothing.

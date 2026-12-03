@@ -805,18 +805,31 @@ const edits = [_]Edit{
     },
     .{
         .old =
+        \\    vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+        \\    renderer = vulkanCommandBuffer->renderer;
+        \\
+        \\    result = renderer->vkResetCommandBuffer(
+        \\        vulkanCommandBuffer->commandBuffer,
+        \\        VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+        \\    CHECK_VULKAN_ERROR_AND_RETURN(result, vkResetCommandBuffer, false);
+        \\
         \\    vulkanCommandBuffer->autoReleaseFence = false;
-        \\    SDL_LockMutex(renderer->submitLock);
-        \\    VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
         ,
         .new =
-        \\    if (vulkanCommandBuffer->gkTimingSlot >= 0) { // gabkit patch: a cancelled frame frees its timing slot
+        \\    vulkanCommandBuffer = (VulkanCommandBuffer *)commandBuffer;
+        \\    renderer = vulkanCommandBuffer->renderer;
+        \\
+        \\    if (vulkanCommandBuffer->gkTimingSlot >= 0) { // gabkit patch: a cancelled frame frees its timing slot, before anything here can fail
         \\        SDL_SetAtomicInt(&renderer->gkTimingSlots[vulkanCommandBuffer->gkTimingSlot].state, 0);
         \\        vulkanCommandBuffer->gkTimingSlot = -1;
         \\    }
+        \\
+        \\    result = renderer->vkResetCommandBuffer(
+        \\        vulkanCommandBuffer->commandBuffer,
+        \\        VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+        \\    CHECK_VULKAN_ERROR_AND_RETURN(result, vkResetCommandBuffer, false);
+        \\
         \\    vulkanCommandBuffer->autoReleaseFence = false;
-        \\    SDL_LockMutex(renderer->submitLock);
-        \\    VULKAN_INTERNAL_CleanCommandBuffer(renderer, vulkanCommandBuffer, true);
         ,
     },
     .{
@@ -1005,6 +1018,9 @@ const edits = [_]Edit{
         \\    *validBits = bits;
         \\    *periodNs = limits->timestampPeriod;
         \\    if (renderer->gkTimingSlotCount != 0) {
+        \\        for (Uint32 i = 0; i < renderer->gkTimingSlotCount; i += 1) {
+        \\            SDL_SetAtomicInt(&renderer->gkTimingSlots[i].state, 0); // a re-attach clears any slot a failed submit left wedged
+        \\        }
         \\        return 0;
         \\    }
         \\    if (bits == 0) {
@@ -1072,6 +1088,17 @@ const edits = [_]Edit{
         \\    renderer->gkCmdResetQueryPool(vulkanCommandBuffer->commandBuffer, slot->pool, 0, GK_TIMING_QUERIES);
         \\    VULKAN_INTERNAL_TimingStamp(vulkanCommandBuffer, 0);
         \\    return true;
+        \\}
+        \\
+        \\// Frees a slot whose frame was never submitted for timing (the host's submit failed after GK_GpuTimingBegin): its state goes back to
+        \\// idle so the next frame can take it. Only the drawer that begins a slot submits it, so nothing is recording into it.
+        \\SDL_DECLSPEC void SDLCALL GK_GpuTimingAbandon(SDL_GPUDevice *device, Uint32 slotIndex);
+        \\SDL_DECLSPEC void SDLCALL GK_GpuTimingAbandon(SDL_GPUDevice *device, Uint32 slotIndex)
+        \\{
+        \\    VulkanRenderer *renderer = VULKAN_INTERNAL_PipelineCacheRenderer(device);
+        \\    if (renderer != NULL && slotIndex < renderer->gkTimingSlotCount) {
+        \\        SDL_SetAtomicInt(&renderer->gkTimingSlots[slotIndex].state, 0);
+        \\    }
         \\}
         \\
         \\// Names the passes begun on a timed command buffer from now on, until the next call (an opaque 16-bit id the host maps back to a
