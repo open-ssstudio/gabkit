@@ -74,7 +74,7 @@ Verify cheapest first. A later stage never runs per feature; each runs once per 
 |---|---|---|
 | 1. Feature | each branch | The dev watcher (`zig build dev`, below) or a desktop build, plus only the steps covering the change: `test-<module>`, the touched package's own `test-*` step, and for visual work a desktop demo or `zig build shot` and `check-shots` where the package has a shot gate. Code that only exists on Android or iOS (JNI, Vulkan-on-Mali paths, platform bridges) uses `zig build cross` or an APK as its feature check. Nothing else: no full suite, `cross`, APK or bench |
 | 2. Merge | after review | The feature merges into the current release branch `release-<version>` (worktree `~/ws/gabkit-release-<version>`); the reviewer reruns only the feature's steps |
-| 3. Integration | every planned feature merged | `test-all` and `cross` below, once, on the release branch, desktop; fixes batched, then only the steps covering them |
+| 3. Integration | every planned feature merged | `test-all` and `cross` below, once, on the release branch, desktop; fixes batched, then only the steps covering them. Then the API and documentation pass (doctrine) over every public module the release changed: Zig doc comments written as public developer documentation |
 | 4. Profile | after 3 | Desktop profiling and the combat bench (`check`, then `bench`); fix what is clearly expensive |
 | 5. Emulator | after 4 | One Android build with x86_64 opted in, run on an x86_64 emulator: it starts, draws and takes input |
 | 6. Device | after 5 | The arm64 build on the owner's phone and the device check (`host/tests/consumer/CHECK.md`) |
