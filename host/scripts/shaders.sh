@@ -333,6 +333,9 @@ done
         set -- "$@" -DFX -DMOTION
         ;;
       # The MOTION fog is baked into a world-space target (docs/3d.md "Ground fog on a tiler"): the bake shaders, and the fragment that draws it.
+      ground-fog-bake.vert)
+        set -- "$@" -DFX -DMOTION
+        ;;
       ground-fog-baked.frag)
         set -- "$@" -DFX -DMOTION
         ;;

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: ac63011f4534644b36b06caefc55d427a294dd10e53554684a697c2da04e05d8
+// GabKit source SHA-256: 574b74b9485278a75e8fc6908a2ca010800dbf77102a3946f6f416330b1c3c2c
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -237,7 +237,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _136 [[buffer(0
     {
         discard_fragment();
     }
-    float3 c = t_bake_color.sample(t_bake_colorSmplr, uv, level(0.0)).xyz;
+    float4 lit = t_bake_color.sample(t_bake_colorSmplr, uv, level(0.0));
+    float3 c = lit.xyz / float3(fast::max(lit.w, 9.9999997473787516355514526367188e-05));
     if (_136.dfog.color.w > 0.0)
     {
         ClassicFog param_4;
@@ -250,7 +251,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _136 [[buffer(0
         c = mix(c, _136.dfog.color.xyz, float3(classicFogFactor(param_4, param_5)));
     }
     float3 param_6 = c;
-    float3 _578 = encodeOut(param_6, _136);
-    out.out_color = float4(_578, alpha);
+    float3 _585 = encodeOut(param_6, _136);
+    out.out_color = float4(_585, alpha);
     return out;
 }

@@ -13,7 +13,7 @@
 #error MOTION is only built with BAKE
 #endif
 #define MOTION_NORMAL
-layout(location=1) out vec4 out_color; // the lit colour, before the scene's distance fog and the output encoding
+layout(location=1) out vec4 out_color; // rgb: the lit colour (a: 1 where there is fog, 0 where there is none), before the scene's distance fog and the output encoding
 layout(location=0) out vec4 out_shape; // x: layer depth, y: density, z: floor fade (0: no fog)
 layout(set=2,binding=0) uniform sampler2D t_noise;
 layout(set=2,binding=1) uniform sampler2D t_disturb;
@@ -262,6 +262,111 @@ float ditherAlpha(float alpha) {
     return mix(alpha, (floor(a) + step(threshold, fract(a))) / levels, finish.z);
 }
 
+// The colour of the fog surface at `surface` with normal `n` (before the scene's distance fog and the output encoding): the sun with its shadow, the
+// sky and ground, the FX lights and the shafts. `ray_limit` is how far along `dir` the shafts march at most (the slab's exit when smaller), `tone` the
+// surface's own shading (creases, lips), and `bank_y` the carve of the bank, which sets the light bowls' rim.
+vec3 shadeFog(vec3 surface, vec3 dir, vec3 n, float layer, float bank_y, float ray_limit, float frag_depth, float tone) {
+#ifdef SHAFTS
+    float sun_visibility;
+    vec3 marched_glow;
+    vec3 marched_bowls;
+    float slab_exit = max(surface.y - look.y, 0.0) / max(-dir.y, 0.02);
+    marchShafts(surface, dir, min(ray_limit, slab_exit), frag_depth, sun_visibility, marched_glow, marched_bowls);
+#endif
+    vec3 sun_light = vec3(0.0);
+    if (sun.w > 0.5) {
+        float n_dot_l = dot(n, sun.xyz);
+        float shadow = 1.0;
+#ifdef SHAFTS
+        shadow = sun_visibility;
+#elif defined(SHADOW)
+        if (screen.z > 0.5) shadow = sunShadowAt(surface, n, clamp(n_dot_l, 0.0, 1.0), frag_depth);
+#endif
+        // Godot's diffuse_lambert_wrap at the fog's roughness of 1: (n.l + 1) / 4 (the light's pi cancels the BRDF's 1 / pi), so the
+        // fog never goes black on its far side and a crest facing the sun gets half the light a plain Lambert surface would.
+        sun_light = sun_color.rgb * (clamp(n_dot_l, -1.0, 1.0) + 1.0) * 0.25 * shadow;
+    }
+    vec3 ambient = mix(ground.rgb, sky.rgb, n.y * 0.5 + 0.5);
+    vec3 c = tint.rgb * shading.x * (sun_light + ambient) + tint.rgb * (1.0 - shading.x);
+    c *= tone;
+#ifdef FX
+    int n_lights = min(int(fx_phase.z), 16);
+#ifdef SHAFTS
+    if (n_lights > 0 || shaft_params.x > 0u) {
+#else
+    if (n_lights > 0) {
+#endif
+        // The lights near the fog (the top few of the scene's, chosen on the CPU): a wrapped Lambert on the surface like the sun's, and an
+        // in-scatter glow evaluated inside the column with a softer core so a lantern does not hot-spot. Unshadowed.
+        vec3 diffuse = vec3(0.0);
+#ifdef SHAFTS
+        vec3 glow = marched_glow;
+        vec3 bowls = marched_bowls;
+#else
+        vec3 glow = vec3(0.0);
+        vec3 bowls = vec3(0.0);
+#endif
+        vec3 inside = vec3(surface.x, look.y + 0.02 + fx_light.z * layer, surface.z);
+        float bowl_gain = 0.0;
+        if (finish.y > 0.0) {
+            float rim = smoothstep(0.04, 0.47, bank_y) * (1.0 - smoothstep(0.47, 0.97, bank_y));
+            bowl_gain = finish.y * (0.42 + 1.55 * rim);
+        }
+        float glow_core = fx_light.y > 0.0 ? max(fx_light.w, 1e-3) : 0.0;
+        float bowl_core = bowl_gain > 0.0 ? max(0.15, fx_light.w * 1.6) : 0.0;
+        for (int i = 0; i < n_lights; ++i) {
+            vec3 colour = fx_lights[i * 3 + 1].rgb;
+            vec3 lp = fx_lights[i * 3].xyz;
+#ifdef SHAFTS
+            bool masked = (shaft_params.z & (1u << uint(i))) != 0u;
+#endif
+            if (fx_light.x > 0.0) {
+                vec3 to_light = lp - surface;
+                float unused_bowl;
+                float atten = fxAtten(i, to_light, 0.0625, 0.0, unused_bowl);
+                if (atten > 0.0) {
+                    float l_dot = dot(n, to_light) * inversesqrt(max(dot(to_light, to_light), 1e-8));
+#ifdef SHAFTS
+                    if (masked) {
+                        int slot = int((shaft_params.w >> (2u * uint(i))) & 3u);
+                        uint slice = localShaftSlice(slot, fx_lights[i * 3 + 2].w > 0.0, to_light);
+                        vec4 p = ld(lit_info.y + slice * 6u + 5u);
+                        float dist = length(to_light);
+                        float texel = p.x + p.y * dist;
+                        float cos_theta = clamp(l_dot, 0.0, 1.0);
+                        float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+                        vec3 receiver = surface + n * (shadow_bias.x * texel * sin_theta)
+                            + to_light * (shadow_bias.y * texel / max(dist, 1e-4));
+                        atten *= shaftShadow(slice, receiver, 1u);
+                    }
+#endif
+                    diffuse += colour * atten * (clamp(l_dot, -1.0, 1.0) + 1.0) * 0.25;
+                }
+            }
+#ifdef SHAFTS
+            if (masked) continue;
+#endif
+            if (glow_core > 0.0 || bowl_core > 0.0) {
+                float bowl;
+                float atten = fxAtten(i, lp - inside, glow_core, bowl_core, bowl);
+                if (glow_core > 0.0) glow += colour * atten;
+                if (bowl_core > 0.0) bowls += colour * bowl;
+            }
+        }
+        vec3 albedo = mix(vec3(1.0), tint.rgb / max(max(tint.r, max(tint.g, tint.b)), 1e-4), 0.5);
+        vec3 scatter = albedo * glow * fx_light.y;
+        if (bowl_gain > 0.0) scatter += albedo * bowls * bowl_gain;
+        if (fx_phase.w > 0.0) {
+            scatter = clamp(scatter, vec3(0.0), vec3(1e20));
+            float peak = max(scatter.r, max(scatter.g, scatter.b));
+            scatter *= fx_phase.w / max(fx_phase.w + peak, 1e-6);
+        }
+        c += tint.rgb * shading.x * fx_light.x * diffuse + scatter;
+    }
+#endif
+    return c;
+}
+
 #ifdef BAKE
 // One texel of the baked fog (docs/3d.md "Ground fog on a tiler"): the shape, the detail and the lighting of the fog at a world position, seen along
 // the view direction of its surface point. ground-fog-baked.frag takes the opacity from the layer depth and the density and the colour from the
@@ -373,106 +478,9 @@ void main() {
     vec3 n = normalize(vec3(-rise.x, e, -rise.y));
     if (any(notEqual(billow_slope, vec2(0.0)))) n = normalize(n - vec3(billow_slope.x, 0.0, billow_slope.y));
 
-#ifdef SHAFTS
-    float sun_visibility;
-    vec3 marched_glow;
-    vec3 marched_bowls;
-    float slab_exit = max(surface.y - look.y, 0.0) / max(-dir.y, 0.02);
-    marchShafts(surface, dir, slab_exit, frag_depth, sun_visibility, marched_glow, marched_bowls);
-#endif
-    vec3 sun_light = vec3(0.0);
-    if (sun.w > 0.5) {
-        float n_dot_l = dot(n, sun.xyz);
-        float shadow = 1.0;
-#ifdef SHAFTS
-        shadow = sun_visibility;
-#elif defined(SHADOW)
-        if (screen.z > 0.5) shadow = sunShadowAt(surface, n, clamp(n_dot_l, 0.0, 1.0), frag_depth);
-#endif
-        // Godot's diffuse_lambert_wrap at the fog's roughness of 1: (n.l + 1) / 4 (the light's pi cancels the BRDF's 1 / pi), so the
-        // fog never goes black on its far side and a crest facing the sun gets half the light a plain Lambert surface would.
-        sun_light = sun_color.rgb * (clamp(n_dot_l, -1.0, 1.0) + 1.0) * 0.25 * shadow;
-    }
-    vec3 ambient = mix(ground.rgb, sky.rgb, n.y * 0.5 + 0.5);
-    vec3 c = tint.rgb * shading.x * (sun_light + ambient) + tint.rgb * (1.0 - shading.x);
-    if (detail.y > 0.0) c *= crease;
-    c *= (1.0 + 0.62 * lip) * lip_crease * curl_shade;
-#ifdef FX
-    int n_lights = min(int(fx_phase.z), 16);
-#ifdef SHAFTS
-    if (n_lights > 0 || shaft_params.x > 0u) {
-#else
-    if (n_lights > 0) {
-#endif
-        // The lights near the fog (the top few of the scene's, chosen on the CPU): a wrapped Lambert on the surface like the sun's, and an
-        // in-scatter glow evaluated inside the column with a softer core so a lantern does not hot-spot. Unshadowed.
-        vec3 diffuse = vec3(0.0);
-#ifdef SHAFTS
-        vec3 glow = marched_glow;
-        vec3 bowls = marched_bowls;
-#else
-        vec3 glow = vec3(0.0);
-        vec3 bowls = vec3(0.0);
-#endif
-        vec3 inside = vec3(surface.x, look.y + 0.02 + fx_light.z * layer, surface.z);
-        float bowl_gain = 0.0;
-        if (finish.y > 0.0) {
-            float rim = smoothstep(0.04, 0.47, bank.y) * (1.0 - smoothstep(0.47, 0.97, bank.y));
-            bowl_gain = finish.y * (0.42 + 1.55 * rim);
-        }
-        float glow_core = fx_light.y > 0.0 ? max(fx_light.w, 1e-3) : 0.0;
-        float bowl_core = bowl_gain > 0.0 ? max(0.15, fx_light.w * 1.6) : 0.0;
-        for (int i = 0; i < n_lights; ++i) {
-            vec3 colour = fx_lights[i * 3 + 1].rgb;
-            vec3 lp = fx_lights[i * 3].xyz;
-#ifdef SHAFTS
-            bool masked = (shaft_params.z & (1u << uint(i))) != 0u;
-#endif
-            if (fx_light.x > 0.0) {
-                vec3 to_light = lp - surface;
-                float unused_bowl;
-                float atten = fxAtten(i, to_light, 0.0625, 0.0, unused_bowl);
-                if (atten > 0.0) {
-                    float l_dot = dot(n, to_light) * inversesqrt(max(dot(to_light, to_light), 1e-8));
-#ifdef SHAFTS
-                    if (masked) {
-                        int slot = int((shaft_params.w >> (2u * uint(i))) & 3u);
-                        uint slice = localShaftSlice(slot, fx_lights[i * 3 + 2].w > 0.0, to_light);
-                        vec4 p = ld(lit_info.y + slice * 6u + 5u);
-                        float dist = length(to_light);
-                        float texel = p.x + p.y * dist;
-                        float cos_theta = clamp(l_dot, 0.0, 1.0);
-                        float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
-                        vec3 receiver = surface + n * (shadow_bias.x * texel * sin_theta)
-                            + to_light * (shadow_bias.y * texel / max(dist, 1e-4));
-                        atten *= shaftShadow(slice, receiver, 1u);
-                    }
-#endif
-                    diffuse += colour * atten * (clamp(l_dot, -1.0, 1.0) + 1.0) * 0.25;
-                }
-            }
-#ifdef SHAFTS
-            if (masked) continue;
-#endif
-            if (glow_core > 0.0 || bowl_core > 0.0) {
-                float bowl;
-                float atten = fxAtten(i, lp - inside, glow_core, bowl_core, bowl);
-                if (glow_core > 0.0) glow += colour * atten;
-                if (bowl_core > 0.0) bowls += colour * bowl;
-            }
-        }
-        vec3 albedo = mix(vec3(1.0), tint.rgb / max(max(tint.r, max(tint.g, tint.b)), 1e-4), 0.5);
-        vec3 scatter = albedo * glow * fx_light.y;
-        if (bowl_gain > 0.0) scatter += albedo * bowls * bowl_gain;
-        if (fx_phase.w > 0.0) {
-            scatter = clamp(scatter, vec3(0.0), vec3(1e20));
-            float peak = max(scatter.r, max(scatter.g, scatter.b));
-            scatter *= fx_phase.w / max(fx_phase.w + peak, 1e-6);
-        }
-        c += tint.rgb * shading.x * fx_light.x * diffuse + scatter;
-    }
-#endif
-    out_color = vec4(c, 0.0);
+    vec3 c = shadeFog(surface, dir, n, layer, bank.y, 1e30, frag_depth, (detail.y > 0.0 ? crease : 1.0) * (1.0 + 0.62 * lip) * lip_crease * curl_shade);
+    // The alpha is the weight of a lit texel: a bilinear tap across the edge of the fog averages colour and weight, and the fragment divides them.
+    out_color = vec4(c, 1.0);
 }
 #else
 void main() {
@@ -559,104 +567,7 @@ void main() {
     if (alpha < 0.002) discard;
 
 
-#ifdef SHAFTS
-    float sun_visibility;
-    vec3 marched_glow;
-    vec3 marched_bowls;
-    float slab_exit = max(surface.y - look.y, 0.0) / max(-dir.y, 0.02);
-    marchShafts(surface, dir, min(ray_len, slab_exit), frag_depth, sun_visibility, marched_glow, marched_bowls);
-#endif
-    vec3 sun_light = vec3(0.0);
-    if (sun.w > 0.5) {
-        float n_dot_l = dot(n, sun.xyz);
-        float shadow = 1.0;
-#ifdef SHAFTS
-        shadow = sun_visibility;
-#elif defined(SHADOW)
-        if (screen.z > 0.5) shadow = sunShadowAt(surface, n, clamp(n_dot_l, 0.0, 1.0), frag_depth);
-#endif
-        // Godot's diffuse_lambert_wrap at the fog's roughness of 1: (n.l + 1) / 4 (the light's pi cancels the BRDF's 1 / pi), so the
-        // fog never goes black on its far side and a crest facing the sun gets half the light a plain Lambert surface would.
-        sun_light = sun_color.rgb * (clamp(n_dot_l, -1.0, 1.0) + 1.0) * 0.25 * shadow;
-    }
-    vec3 ambient = mix(ground.rgb, sky.rgb, n.y * 0.5 + 0.5);
-    vec3 c = tint.rgb * shading.x * (sun_light + ambient) + tint.rgb * (1.0 - shading.x);
-    if (detail.y > 0.0) c *= crease;
-#ifdef FX
-    int n_lights = min(int(fx_phase.z), 16);
-#ifdef SHAFTS
-    if (n_lights > 0 || shaft_params.x > 0u) {
-#else
-    if (n_lights > 0) {
-#endif
-        // The lights near the fog (the top few of the scene's, chosen on the CPU): a wrapped Lambert on the surface like the sun's, and an
-        // in-scatter glow evaluated inside the column with a softer core so a lantern does not hot-spot. Unshadowed.
-        vec3 diffuse = vec3(0.0);
-#ifdef SHAFTS
-        vec3 glow = marched_glow;
-        vec3 bowls = marched_bowls;
-#else
-        vec3 glow = vec3(0.0);
-        vec3 bowls = vec3(0.0);
-#endif
-        vec3 inside = vec3(surface.x, look.y + 0.02 + fx_light.z * layer, surface.z);
-        float bowl_gain = 0.0;
-        if (finish.y > 0.0) {
-            float rim = smoothstep(0.04, 0.47, bank.y) * (1.0 - smoothstep(0.47, 0.97, bank.y));
-            bowl_gain = finish.y * (0.42 + 1.55 * rim);
-        }
-        float glow_core = fx_light.y > 0.0 ? max(fx_light.w, 1e-3) : 0.0;
-        float bowl_core = bowl_gain > 0.0 ? max(0.15, fx_light.w * 1.6) : 0.0;
-        for (int i = 0; i < n_lights; ++i) {
-            vec3 colour = fx_lights[i * 3 + 1].rgb;
-            vec3 lp = fx_lights[i * 3].xyz;
-#ifdef SHAFTS
-            bool masked = (shaft_params.z & (1u << uint(i))) != 0u;
-#endif
-            if (fx_light.x > 0.0) {
-                vec3 to_light = lp - surface;
-                float unused_bowl;
-                float atten = fxAtten(i, to_light, 0.0625, 0.0, unused_bowl);
-                if (atten > 0.0) {
-                    float l_dot = dot(n, to_light) * inversesqrt(max(dot(to_light, to_light), 1e-8));
-#ifdef SHAFTS
-                    if (masked) {
-                        int slot = int((shaft_params.w >> (2u * uint(i))) & 3u);
-                        uint slice = localShaftSlice(slot, fx_lights[i * 3 + 2].w > 0.0, to_light);
-                        vec4 p = ld(lit_info.y + slice * 6u + 5u);
-                        float dist = length(to_light);
-                        float texel = p.x + p.y * dist;
-                        float cos_theta = clamp(l_dot, 0.0, 1.0);
-                        float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
-                        vec3 receiver = surface + n * (shadow_bias.x * texel * sin_theta)
-                            + to_light * (shadow_bias.y * texel / max(dist, 1e-4));
-                        atten *= shaftShadow(slice, receiver, 1u);
-                    }
-#endif
-                    diffuse += colour * atten * (clamp(l_dot, -1.0, 1.0) + 1.0) * 0.25;
-                }
-            }
-#ifdef SHAFTS
-            if (masked) continue;
-#endif
-            if (glow_core > 0.0 || bowl_core > 0.0) {
-                float bowl;
-                float atten = fxAtten(i, lp - inside, glow_core, bowl_core, bowl);
-                if (glow_core > 0.0) glow += colour * atten;
-                if (bowl_core > 0.0) bowls += colour * bowl;
-            }
-        }
-        vec3 albedo = mix(vec3(1.0), tint.rgb / max(max(tint.r, max(tint.g, tint.b)), 1e-4), 0.5);
-        vec3 scatter = albedo * glow * fx_light.y;
-        if (bowl_gain > 0.0) scatter += albedo * bowls * bowl_gain;
-        if (fx_phase.w > 0.0) {
-            scatter = clamp(scatter, vec3(0.0), vec3(1e20));
-            float peak = max(scatter.r, max(scatter.g, scatter.b));
-            scatter *= fx_phase.w / max(fx_phase.w + peak, 1e-6);
-        }
-        c += tint.rgb * shading.x * fx_light.x * diffuse + scatter;
-    }
-#endif
+    vec3 c = shadeFog(surface, dir, n, layer, bank.y, ray_len, frag_depth, crease);
     if (dfog.color.w > 0.0) c = mix(c, dfog.color.rgb, classicFogFactor(dfog, surface));
     out_color = vec4(encodeOut(c), alpha);
 }

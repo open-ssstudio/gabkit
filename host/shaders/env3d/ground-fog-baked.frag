@@ -77,7 +77,8 @@ void main() {
     if (finish.z > 0.0 && alpha >= 0.002) alpha = ditherAlpha(alpha);
     if (alpha < 0.002) discard;
 
-    vec3 c = textureLod(t_bake_color, uv, 0.0).rgb;
+    vec4 lit = textureLod(t_bake_color, uv, 0.0);
+    vec3 c = lit.rgb / max(lit.a, 1e-4);
     if (dfog.color.w > 0.0) c = mix(c, dfog.color.rgb, classicFogFactor(dfog, surface));
     out_color = vec4(encodeOut(c), alpha);
 }

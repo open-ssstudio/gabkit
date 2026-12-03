@@ -32,7 +32,7 @@ layout(set=GFOG_UBO_SET,binding=0,std140) uniform Fog {
     vec4 finish;     // contact fade (m), light bowls, alpha dither gain, contact floor world Y
     vec4 pixel;      // xy: world-pixel offset modulo the dither tile; zw: detail atlas slice tilt per metre
     vec4 bake_rect;  // the baked shape's world rectangle (MOTION): xy min, zw max, in metres
-    vec4 bake_map;   // x: the bake's texel size (m), y: 1 / (texel size * bake target size)
+    vec4 bake_map;   // x: the bake's texel size (m), y: 1 / (texel size * bake target size), zw: the drawn part of the target in texels
 #ifdef FX
     // G3-4e, the FX variants only: flow-map advection and the lights in the fog.
     vec4 fx_flow;     // x: flow gain (0: off), y: period (s), z: largest displacement (m), w: weight of phase b

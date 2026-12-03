@@ -965,6 +965,42 @@ test "the tile cull leaves the picture with a piled field, for the plain, FX and
     }
 }
 
+test "a MOTION fog with no tile in view bakes nothing, one in view bakes its texels" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .fx = true, .detail = true, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var away: Fog = .denseBank();
+    away.center = .{ 500, 500 };
+    away.radius = 3;
+    _ = try shoot(rig, floorScene(topDown(), &list, away));
+    const none = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 0), none.tiles_drawn);
+    try testing.expectEqual(@as(u32, 0), none.bake_texels);
+    _ = try shoot(rig, floorScene(topDown(), &list, .denseBank()));
+    const some = rig.fx.stats(&rig.drawer);
+    try testing.expect(some.tiles_drawn > 0);
+    try testing.expect(some.bake_texels > 0);
+    try testing.expectEqual(@as(u32, 0), some.fx_fallbacks);
+}
+
+test "a MOTION fog whose bake pipelines fail draws as the FX fog and counts a fallback" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // The FX pipeline, the MOTION mesh fragment and the bake build in that order: the first three fail.
+    rig.fx.inject_fx_failures = 3;
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .fx = true, .detail = true, .motion = true, .viewport = .{ size, size } });
+    try testing.expectEqual(@as(u32, 3), rig.fx.stats(&rig.drawer).fx_prepare_failures);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const shot = try shoot(rig, floorScene(topDown(), &list, .denseBank()));
+    const st = rig.fx.stats(&rig.drawer);
+    try testing.expect(total(&shot) > 0);
+    try testing.expectEqual(@as(u32, 1), st.fx_fallbacks);
+    try testing.expectEqual(@as(u32, 0), st.bake_texels);
+}
+
 test "alternating the resolutions frame to frame never leaves a scene without fog" {
     const a = testing.allocator;
     const rig = try Rig.init(a);

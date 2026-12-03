@@ -834,7 +834,7 @@ test "tiles past the grid's edge exist for a resolution that is no multiple of t
 
 
 /// The pipelines of a MOTION fog's frame: the mesh fragment that shows the baked shape, and the bake (with the shafts or not).
-const Baked = struct { mesh: *sdl.SDL_GPUGraphicsPipeline, bake: *sdl.SDL_GPUGraphicsPipeline, shafts: bool };
+const Baked = struct { mesh: *sdl.SDL_GPUGraphicsPipeline, bake: *sdl.SDL_GPUGraphicsPipeline, shafts: bool, targets: [2]*sdl.SDL_GPUTexture };
 
 /// The bake's targets: the layer depth, the density and the floor fade in the first, the lit colour in the second. Both are `bake_size` square;
 /// a frame bakes the part it needs.
@@ -843,18 +843,17 @@ const bake_size = 512;
 
 /// Where and how finely a frame bakes: the world rectangle of the drawn tiles from `min`, in texels of `texel` metres, `size` of them a side
 /// (`bake_size` at most). A tile is 32 texels a side, fewer when the whole grid would not fit, so the texels sit on the grid's lattice and keep their size
-/// whatever the cull leaves, and the baked detail does not swim.
+/// whatever the cull leaves, and the baked detail does not swim. The rectangle has one texel of margin.
 const BakeExtent = struct {
     min: [2]f32,
     texel: f32,
     size: [2]u32,
-
-    fn texels(e: BakeExtent) u32 {
-        return e.size[0] * e.size[1];
-    }
+    /// Texels along a tile.
+    per_tile: u32,
 };
 
 fn bakeExtent(view: TileView, ids: []const u32) BakeExtent {
+    std.debug.assert(ids.len > 0);
     var lo: [2]f32 = .{ std.math.floatMax(f32), std.math.floatMax(f32) };
     var hi: [2]f32 = .{ -std.math.floatMax(f32), -std.math.floatMax(f32) };
     for (ids) |id| {
@@ -864,11 +863,17 @@ fn bakeExtent(view: TileView, ids: []const u32) BakeExtent {
     }
     const tile_m = @as(f32, fog_tile_quads) * view.size / @as(f32, @floatFromInt(std.math.clamp(view.res, 1, grid_max_quads)));
     const per_side = (std.math.clamp(view.res, 1, grid_max_quads) + fog_tile_quads - 1) / fog_tile_quads;
-    const per_tile: f32 = @floatFromInt(@min(32, std.math.floorPowerOfTwo(u32, bake_size / per_side)));
-    const texel = tile_m / per_tile;
+    const per_tile = @min(32, std.math.floorPowerOfTwo(u32, bake_size / per_side));
+    const texel = tile_m / @as(f32, @floatFromInt(per_tile));
     var size: [2]u32 = undefined;
-    for (&size, lo, hi) |*n, a, b| n.* = std.math.clamp(@as(u32, @intFromFloat(@ceil((b - a) / texel - 0.01))), 1, bake_size);
-    return .{ .min = lo, .texel = texel, .size = size };
+    for (&size, lo, hi) |*n, a_, b_| n.* = std.math.clamp(@as(u32, @intFromFloat(@ceil((b_ - a_) / texel - 0.01))), 1, bake_size);
+    // One texel of margin all round, which the tile quads cover too, so a bilinear tap at the edge of a drawn tile finds baked texels and not those of a
+    // tile the cull dropped. A bake as large as the target is the whole grid, with nothing past its edge to tap.
+    if (size[0] + 2 <= bake_size and size[1] + 2 <= bake_size) {
+        lo = .{ lo[0] - texel, lo[1] - texel };
+        size = .{ size[0] + 2, size[1] + 2 };
+    }
+    return .{ .min = lo, .texel = texel, .size = size, .per_tile = per_tile };
 }
 
 /// A scene's ground fog as `accept` built it (all that does not depend on the target): the record the renderer keeps for the frame.
@@ -972,7 +977,7 @@ pub const Stats = struct {
     tiles_total: u32 = 0,
     /// Quads the drawn tiles hold (`tiles_drawn * fog_tile_quads^2`); tiles on the grid's far edge hold some past it, which collapse.
     quads_drawn: u32 = 0,
-    /// Texels the MOTION fog's bake drew this frame, summed over the scenes (the bake is `bake_size` square at most).
+    /// Texels of the tiles the MOTION fog's bake drew this frame, summed over the scenes (the target holds `bake_size` squared at most; a quad a tile also covers a texel of margin).
     bake_texels: u32 = 0,
     fx_scenes: u32 = 0,
     lights_considered: u32 = 0,
@@ -988,19 +993,22 @@ pub const Stats = struct {
     detail_unprepared: u32 = 0,
     /// Lifetime count of failed detail-atlas builds. A detail prewarm retries the upload.
     detail_prepare_failures: u32 = 0,
+    /// Lifetime count of failed builds of the MOTION fog's bake targets. A `prepare` retries them; until then the MOTION fog draws as the FX fog.
+    bake_prepare_failures: u32 = 0,
 };
 
-/// Draws the bake of a MOTION fog: one triangle over `extent` texels of the two bake targets, in a render pass of its own (`fog_shape` in GPU pass timing).
-/// False when it could not begin, and the scene then shows without fog.
-fn bakeShape(g: *const GroundFogEffect, p: *const hooks.PassParams, b: Baked, uniform: *const UniformMotion, shafts: ?*const ShaftBlock, extent: BakeExtent, disturb: *sdl.SDL_GPUTexture, lit: bool) bool {
-    const noise = g.noise orelse return false;
-    const repeat = g.samplers[0] orelse return false;
-    const clamped = g.samplers[1] orelse return false;
+/// What `draw` has already unwrapped for the bake: the noise, the disturbance and the detail atlas, and the repeat and clamp samplers.
+const BakeInputs = struct { noise: *sdl.SDL_GPUTexture, disturb: *sdl.SDL_GPUTexture, detail: *sdl.SDL_GPUTexture, repeat: *sdl.SDL_GPUSampler, clamped: *sdl.SDL_GPUSampler };
+
+/// Draws the bake of a MOTION fog: one quad per visible tile (`tiles`) over `extent` texels of the two bake targets, in a render pass of its own (`fog_shape`
+/// in GPU pass timing). The targets are cleared, so a texel of a tile the cull dropped reads as no fog. False when the pass could not begin, and the scene
+/// then shows without fog.
+fn bakeShape(p: *const hooks.PassParams, b: Baked, uniform: *const UniformMotion, shafts: ?*const ShaftBlock, extent: BakeExtent, tiles: *align(16) const [fog_max_tiles]u32, tile_count: u32, in: BakeInputs, lit: bool) bool {
     const timing = gpu.gpu_timing.scope(p.cmd, .fog_shape);
     defer timing.end();
     const targets = [2]sdl.SDL_GPUColorTargetInfo{
-        .{ .texture = g.bake[0].?, .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE, .store_op = sdl.SDL_GPU_STOREOP_STORE },
-        .{ .texture = g.bake[1].?, .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE, .store_op = sdl.SDL_GPU_STOREOP_STORE },
+        .{ .texture = b.targets[0], .load_op = sdl.SDL_GPU_LOADOP_CLEAR, .store_op = sdl.SDL_GPU_STOREOP_STORE },
+        .{ .texture = b.targets[1], .load_op = sdl.SDL_GPU_LOADOP_CLEAR, .store_op = sdl.SDL_GPU_STOREOP_STORE },
     };
     const pass = sdl.SDL_BeginGPURenderPass(p.cmd, &targets, 2, null) orelse return false;
     defer sdl.SDL_EndGPURenderPass(pass);
@@ -1009,6 +1017,8 @@ fn bakeShape(g: *const GroundFogEffect, p: *const hooks.PassParams, b: Baked, un
     sdl.SDL_SetGPUViewport(pass, &.{ .x = 0, .y = 0, .w = w, .h = h, .min_depth = 0, .max_depth = 1 });
     sdl.SDL_SetGPUScissor(pass, &.{ .x = 0, .y = 0, .w = @intCast(extent.size[0]), .h = @intCast(extent.size[1]) });
     sdl.SDL_BindGPUGraphicsPipeline(pass, b.bake);
+    sdl.SDL_PushGPUVertexUniformData(p.cmd, 0, uniform, @sizeOf(UniformMotion));
+    sdl.SDL_PushGPUVertexUniformData(p.cmd, 1, tiles, @sizeOf(@TypeOf(tiles.*))); // the whole block, as Metal wants
     if (b.shafts) {
         const full: UniformMotionShafts = .{ .motion = uniform.*, .shafts = shafts.?.* };
         sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &full, @sizeOf(UniformMotionShafts));
@@ -1016,15 +1026,15 @@ fn bakeShape(g: *const GroundFogEffect, p: *const hooks.PassParams, b: Baked, un
         sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform, @sizeOf(UniformMotion));
     }
     var bindings: [4]sdl.SDL_GPUTextureSamplerBinding = .{
-        .{ .texture = noise, .sampler = repeat },
-        .{ .texture = disturb, .sampler = clamped },
-        .{ .texture = g.detail orelse g.zero.?, .sampler = clamped },
+        .{ .texture = in.noise, .sampler = in.repeat },
+        .{ .texture = in.disturb, .sampler = in.clamped },
+        .{ .texture = in.detail, .sampler = in.clamped },
         undefined,
     };
     if (lit) bindings[3] = .{ .texture = p.lit.?.atlas, .sampler = p.lit.?.atlas_sampler };
     sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (lit) 4 else 3);
     if (lit) sdl.SDL_BindGPUFragmentStorageBuffers(pass, 0, &p.lit.?.lights, 1);
-    sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    sdl.SDL_DrawGPUPrimitives(pass, 6, tile_count, 0, 0);
     return true;
 }
 
@@ -1045,6 +1055,8 @@ pub const GroundFogEffect = struct {
     detail: ?*sdl.SDL_GPUTexture = null,
     /// The MOTION fog's bake targets (`bake_format`, `bake_size` square): the layer depth, density and floor fade, then the lit colour.
     bake: [2]?*sdl.SDL_GPUTexture = @splat(null),
+    /// The bake targets failed to build and `prepare` has not asked again: a frame does not retry.
+    bake_failed: bool = false,
     preparing_detail: bool = false,
     zero: ?*sdl.SDL_GPUTexture = null,
     /// Repeat and clamp, both linear.
@@ -1093,6 +1105,7 @@ pub const GroundFogEffect = struct {
         return if (g.counted == drawer.scene3dStats().frame) g.counts else .{
             .fx_prepare_failures = g.counts.fx_prepare_failures,
             .detail_prepare_failures = g.counts.detail_prepare_failures,
+            .bake_prepare_failures = g.counts.bake_prepare_failures,
         };
     }
 
@@ -1174,6 +1187,7 @@ pub const GroundFogEffect = struct {
             g.counts = .{
                 .fx_prepare_failures = g.counts.fx_prepare_failures,
                 .detail_prepare_failures = g.counts.detail_prepare_failures,
+                .bake_prepare_failures = g.counts.bake_prepare_failures,
             };
             g.drawn = 0;
             g.drawn_overflow.clearRetainingCapacity();
@@ -1451,7 +1465,15 @@ pub const GroundFogEffect = struct {
             g.detail = g.makeDetail(device) catch null;
             if (g.detail == null) g.counts.detail_prepare_failures +|= 1;
         }
-        if (g.bake[0] == null and g.mask & (@as(u16, 1) << baked_pipeline) != 0) g.makeBake(device);
+        if (g.preparing) g.bake_failed = false;
+        if (g.bake[0] == null and !g.bake_failed and g.mask & (@as(u16, 1) << baked_pipeline) != 0) {
+            g.makeBake(device);
+            if (g.bake[0] == null) {
+                g.bake_failed = true;
+                g.counts.bake_prepare_failures +|= 1;
+                std.log.warn("ground fog: the MOTION fog's bake targets could not be created; it draws as the FX fog", .{});
+            }
+        }
         for (&g.sets, p.formats) |*set, format| g.ensureSlot(device, set, format, g.preparing) catch |err| return gpu.hook.narrow(err);
     }
 
@@ -1511,17 +1533,17 @@ pub const GroundFogEffect = struct {
     }
 
     /// Pipeline `k` (an index of `PipeSet.pipes`). The bakes take the noise, the disturbance and the detail atlas (and the shadow atlas and the light buffer when
-    /// lit) and draw one triangle into the two bake targets; the others take the noise, the disturbance, the depth and the detail atlas.
+    /// lit) and draw a quad a tile into the two bake targets; the others take the noise, the disturbance, the depth and the detail atlas.
     fn buildPipeline(device: hooks.Device, vertex: *?*sdl.SDL_GPUShader, vertex_files: [2][]const u8, files: [2][]const u8, format: sdl.SDL_GPUTextureFormat, k: usize) !*sdl.SDL_GPUGraphicsPipeline {
         const bake = k >= bake_pipeline;
         const lit: u32 = @intFromBool(k == 1 or k == 3 or k == shaft_pipeline or k == bake_pipeline + 1 or k == bake_shaft_pipeline);
-        if (vertex.* == null) vertex.* = try hooks.shader(device, vertex_files, sdl.SDL_GPU_SHADERSTAGE_VERTEX, if (bake) 0 else 2, if (bake) 0 else 2, 0);
+        if (vertex.* == null) vertex.* = try hooks.shader(device, vertex_files, sdl.SDL_GPU_SHADERSTAGE_VERTEX, if (bake) 0 else 2, 2, 0);
         const fs = try hooks.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, @as(u32, if (bake) 3 else 4) + lit, 1, lit);
         defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
         return if (bake) createBakePipeline(device, vertex.*.?, fs) else createPipeline(device, vertex.*.?, fs, format);
     }
 
-    /// The bake's pipeline: one triangle into its two targets, no blending, no culling.
+    /// The bake's pipeline: quads into its two targets, no blending, no culling.
     fn createBakePipeline(device: hooks.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader) !*sdl.SDL_GPUGraphicsPipeline {
         const color = [2]sdl.SDL_GPUColorTargetDescription{ .{ .format = bake_format }, .{ .format = bake_format } };
         return sdl.SDL_CreateGPUGraphicsPipeline(device.handle, &.{
@@ -1577,7 +1599,7 @@ pub const GroundFogEffect = struct {
         const baked: ?Baked = if (rec.motion and g.bake[0] != null) blk: {
             const mesh = set.pipes[baked_pipeline] orelse break :blk null;
             const bake = set.pipes[bake_k] orelse break :blk null;
-            break :blk .{ .mesh = mesh, .bake = bake, .shafts = bake_k == bake_shaft_pipeline };
+            break :blk .{ .mesh = mesh, .bake = bake, .shafts = bake_k == bake_shaft_pipeline, .targets = .{ g.bake[0].?, g.bake[1].? } };
         } else null;
         const shaft_pipe = if (baked == null and want_shafts and p.lit != null) set.pipes[shaft_pipeline] else null;
         const fx_pipe = if (baked) |b| b.mesh else if (rec.fx) set.pipes[lit_k + fx_pipeline] else null;
@@ -1632,14 +1654,14 @@ pub const GroundFogEffect = struct {
         const st = g.count(p.frame);
         const word = if (rec.ordinal < 64) &g.drawn else &g.drawn_overflow.items[rec.ordinal / 64 - 1];
         const bit = @as(u64, 1) << @as(u6, @truncate(rec.ordinal));
-        if (word.* & bit == 0) {
+        const first = word.* & bit == 0;
+        if (first) {
             word.* |= bit;
             const per_side = (rec.resolution + fog_tile_quads - 1) / fog_tile_quads;
             st.tiles_total += per_side * per_side;
             st.tiles_drawn += tile_count;
             st.quads_drawn += tile_count * fog_tile_quads * fog_tile_quads;
-            if (baked != null) st.bake_texels += bakeExtent(view, tiles[0..tile_count]).texels();
-            if (shafts_on) {
+            if (shafts_on and baked == null) {
                 st.shaft_scenes += 1;
                 st.shadow_lights_selected += shafts.?.params[0];
             }
@@ -1653,12 +1675,23 @@ pub const GroundFogEffect = struct {
         if (baked) |b| {
             const extent = bakeExtent(view, tiles[0..tile_count]);
             u.bake_rect = .{ extent.min[0], extent.min[1], extent.min[0] + @as(f32, @floatFromInt(extent.size[0])) * extent.texel, extent.min[1] + @as(f32, @floatFromInt(extent.size[1])) * extent.texel };
-            u.bake_map = .{ extent.texel, 1 / (extent.texel * bake_size), 0, 0 };
+            u.bake_map = .{ extent.texel, 1 / (extent.texel * bake_size), @floatFromInt(extent.size[0]), @floatFromInt(extent.size[1]) };
             motion_uniform = .{
                 .fx = .{ .base = u, .fx = hooks.payloadAs(FxBlock, payload[fx_offset..]).* },
                 .motion = hooks.payloadAs(MotionBlock, payload[motion_offset..]).*,
             };
-            if (!bakeShape(g, p, b, &motion_uniform, shafts, extent, disturb, bind_lit)) return;
+            const inputs: BakeInputs = .{ .noise = noise, .disturb = disturb, .detail = g.detail orelse zero, .repeat = repeat, .clamped = clamped };
+            const drawn = bakeShape(p, b, &motion_uniform, shafts, extent, &tiles, tile_count, inputs, bind_lit);
+            if (first) {
+                if (drawn) {
+                    st.bake_texels += tile_count * extent.per_tile * extent.per_tile;
+                    if (b.shafts) {
+                        st.shaft_scenes += 1;
+                        st.shadow_lights_selected += shafts.?.params[0];
+                    }
+                } else st.fx_fallbacks += 1;
+            }
+            if (!drawn) return;
         }
         const box = p.box;
         const color_info: sdl.SDL_GPUColorTargetInfo = .{ .texture = p.target, .load_op = sdl.SDL_GPU_LOADOP_LOAD, .store_op = sdl.SDL_GPU_STOREOP_STORE };
@@ -1698,8 +1731,8 @@ pub const GroundFogEffect = struct {
         };
         if (baked != null) {
             // The mesh fragment reads the bake, not the noise and the disturbance, and no shadow.
-            bindings[0] = .{ .texture = g.bake[0].?, .sampler = clamped };
-            bindings[1] = .{ .texture = g.bake[1].?, .sampler = clamped };
+            bindings[0] = .{ .texture = baked.?.targets[0], .sampler = clamped };
+            bindings[1] = .{ .texture = baked.?.targets[1], .sampler = clamped };
             sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, 4);
         } else {
             if (bind_lit) bindings[4] = .{ .texture = p.lit.?.atlas, .sampler = p.lit.?.atlas_sampler };
