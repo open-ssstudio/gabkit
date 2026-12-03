@@ -8,7 +8,7 @@
   is not backed up and not kept across an update) and writes it back atomically on background and quit. The driver's bytes sit
   in a GabKit envelope (length, digest, driver version, build identity: `docs/formats/pipeline-cache.md`), so a truncated,
   torn, foreign or other-build file is ignored with one log line (an other-build file is deleted); the payload is capped at 32 MB.
-  Set `Config.app_version` so an update drops the old cache. Off under a headless video driver and in `Device.init()`.
+  A new build (its GNU build id plus `Config.app_version`) drops the old cache. Off under a headless video driver and in `Device.init()`.
   `gk-ctl get gpu` shows the loaded and saved bytes. Nothing to change in games.
 - 3D vertex cost on tile-based GPUs (GKIT-89, GKIT-90): the PBR mesh vertex stages write every varying but the world position and
   the UV at `mediump` (about 120 to 78 bytes a shaded vertex), and `pbr.frag` skips the metal-roughness, occlusion and emissive taps of

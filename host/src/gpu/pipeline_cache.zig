@@ -2,7 +2,7 @@
 //! Vulkan backend creates every pipeline uncached, so a driver such as Mali's recompiles them all on each launch. The SDL
 //! Vulkan patch (`third_party/sdl-vulkan`) makes one `VkPipelineCache` for all of them; this module owns the file side: the
 //! blob is read before the device exists and handed in as the seed, and written back atomically on background and quit.
-//! The driver's bytes travel inside a GabKit envelope (magic, version, length, digest, driver version, build identity) that
+//! The driver's bytes travel inside a GabKit envelope (magic, version, length, driver version, digest, build identity) that
 //! is verified before the driver sees a byte, because Vulkan requires `initialDataSize` to be exactly what the driver once
 //! returned and a truncated file would break that. A missing, torn, foreign (another GPU, driver or build) or oversized
 //! file is ignored with one log line and never fails startup.
@@ -49,8 +49,15 @@ pub const Payload = struct {
     driver_version: u32,
 };
 
-/// The identity a file is bound to: the app's version string. An update changes it, so a cache never outlives its build (and
-/// never grows across updates). An empty string, or the default "unknown", never invalidates.
+/// XXH64 (seed 0) of the payload: a torn-write check, not a security one, at memory speed (FNV byte-at-a-time costs tens of ms at
+/// the 32 MiB cap, on every load and save).
+fn digest(payload: []const u8) u64 {
+    return std.hash.XxHash64.hash(0, payload);
+}
+
+/// The identity a file is bound to: FNV-1a 64 of the build string, which the host makes from the executable's GNU build id and the
+/// app's version string, so a new build (even one that keeps the default version) never reuses an old cache and the file never grows
+/// across builds. A build with neither keeps its cache for good.
 pub fn buildId(build: []const u8) u64 {
     return hash.fnv64(build);
 }
@@ -61,7 +68,7 @@ pub fn writeEnvelope(out: []u8, payload_len: usize, driver_version: u32, build: 
     std.mem.writeInt(u32, out[4..8], format_version, .little);
     std.mem.writeInt(u32, out[8..12], @intCast(payload_len), .little);
     std.mem.writeInt(u32, out[12..16], driver_version, .little);
-    std.mem.writeInt(u64, out[16..24], hash.fnv64(out[envelope_bytes..][0..payload_len]), .little);
+    std.mem.writeInt(u64, out[16..24], digest(out[envelope_bytes..][0..payload_len]), .little);
     std.mem.writeInt(u64, out[24..32], build, .little);
 }
 
@@ -76,7 +83,7 @@ pub fn decode(file: []const u8, build: u64) Reject!Payload {
     if (file.len != envelope_bytes + length) return error.BadLength;
     if (length < driver_header_bytes) return error.TooSmall;
     const payload = file[envelope_bytes..];
-    if (std.mem.readInt(u64, file[16..24], .little) != hash.fnv64(payload)) return error.BadDigest;
+    if (std.mem.readInt(u64, file[16..24], .little) != digest(payload)) return error.BadDigest;
     if (std.mem.readInt(u64, file[24..32], .little) != build) return error.OtherBuild;
     return .{ .bytes = payload, .driver_version = std.mem.readInt(u32, file[12..16], .little) };
 }
@@ -101,6 +108,18 @@ pub fn read(gpa: std.mem.Allocator, dir_path: []const u8, build: u64) ?Loaded {
         return null;
     };
     return .{ .file = file, .payload = payload };
+}
+
+/// Deletes `pipeline-cache.bin.<random>.tmp` files an interrupted save left behind (up to a cap's worth each).
+pub fn removeStaleTemps(dir_path: []const u8) void {
+    var dir = std.Io.Dir.cwd().openDir(std_io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(std_io);
+    var it = dir.iterate();
+    while (it.next(std_io) catch return) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.startsWith(u8, entry.name, file_name ++ ".") or !std.mem.endsWith(u8, entry.name, ".tmp")) continue;
+        dir.deleteFile(std_io, entry.name) catch {};
+    }
 }
 
 /// Replaces the file whole (temporary file, fsync, rename, directory sync: `gk_io.files.writeAtomic`).
@@ -148,6 +167,7 @@ pub fn prepare(dir: []const u8, build: []const u8) void {
     dir_len = dir.len;
     build_id = buildId(build);
     stats.enabled = true;
+    removeStaleTemps(dir);
     if (read(std.heap.c_allocator, dir, build_id)) |loaded| {
         seed = loaded.file;
         GK_SetVulkanPipelineCacheSeed(loaded.payload.bytes.ptr, loaded.payload.bytes.len, loaded.payload.driver_version);
@@ -276,6 +296,22 @@ test "the cap is inclusive: a payload of max_bytes loads, one more does not" {
     const loaded = read(a, dir, build).?;
     defer a.free(loaded.file);
     try std.testing.expectEqual(max_bytes, loaded.payload.bytes.len);
+}
+
+test "removeStaleTemps deletes interrupted saves and nothing else" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_storage: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_storage[0..try tmp.dir.realPathFile(std_io, ".", &dir_storage)];
+    const names = [_][]const u8{ file_name, file_name ++ ".1a2b3c4d5e6f7a8b.tmp", file_name ++ ".ffff.tmp", "other.bin.1.tmp", "other.bin" };
+    for (names) |name| try tmp.dir.writeFile(std_io, .{ .sub_path = name, .data = "x" });
+    removeStaleTemps(dir);
+    try tmp.dir.access(std_io, file_name, .{});
+    try tmp.dir.access(std_io, "other.bin.1.tmp", .{});
+    try tmp.dir.access(std_io, "other.bin", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std_io, names[1], .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std_io, names[2], .{}));
+    removeStaleTemps("/nonexistent-gk-dir");
 }
 
 test "read ignores each damaged file and removes one from another build" {

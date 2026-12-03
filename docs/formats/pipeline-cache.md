@@ -13,8 +13,8 @@ All integers are little-endian. A file is `32 + payload length` bytes, and the p
 | 4 | 4 | `version`, 1 |
 | 8 | 4 | `payload_len`, the driver blob's size in bytes (32 ..= 33554432) |
 | 12 | 4 | `driver_version`, `VkPhysicalDeviceProperties.driverVersion` of the device that produced the payload |
-| 16 | 8 | `digest`, FNV-1a 64 (`gk_hash.fnv64`) of the payload |
-| 24 | 8 | `build`, FNV-1a 64 of the app's version string (`Config.app_version`) |
+| 16 | 8 | `digest`, XXH64 (`std.hash.XxHash64`, seed 0) of the payload: a torn-write check, not a security one |
+| 24 | 8 | `build`, FNV-1a 64 (`gk_hash.fnv64`) of the build string: the executable's GNU build id (`host.crash.buildId()`, hex) and `Config.app_version` joined as `<build id>/<app version>`, or the app version alone when the executable has no build id |
 | 32 | `payload_len` | the driver's cache data, exactly as `vkGetPipelineCacheData` returned it |
 
 Why an envelope: Vulkan requires `initialDataSize` to be the size the driver returned, so a file cut short, padded or
@@ -25,7 +25,7 @@ Loading refuses, with one log line and no failure, a file that is: shorter than 
 (`TooSmall`); the wrong magic or version (`BadMagic`, `BadVersion`); a payload over the cap (`TooLarge`); not exactly
 `32 + payload_len` bytes, which covers truncation and trailing bytes (`BadLength`); or whose digest does not match
 (`BadDigest`). A file from another build (`OtherBuild`) is refused and **deleted**, so a cache neither outlives an update nor
-grows across updates; an app whose `app_version` is empty or the default `unknown` is never invalidated this way. The
+grows across updates; a rebuild changes the GNU build id, so even an app that keeps the default `app_version` drops its cache on every new build; only an executable with neither a build id nor an `app_version` keeps it for good. The
 payload then goes to the SDL Vulkan patch with `driver_version`, which seeds the driver only if the payload's own header
 matches the selected GPU (vendor id, device id, `pipelineCacheUUID`) and `driver_version` equals the device's; otherwise the
 cache starts empty and the next save replaces the file.

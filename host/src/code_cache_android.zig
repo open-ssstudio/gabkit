@@ -52,7 +52,10 @@ const Impl = struct {
         const jstr = c.jni.CallObjectMethodA.?(env, file, get_path, null);
         if (clear(c) or jstr == null) return null;
         defer deleteLocal(c, jstr);
-        const chars = c.jni.GetStringUTFChars.?(env, jstr, null) orelse return null;
+        const chars = c.jni.GetStringUTFChars.?(env, jstr, null) orelse {
+            _ = clear(c); // an OutOfMemoryError is pending
+            return null;
+        };
         defer c.jni.ReleaseStringUTFChars.?(env, jstr, chars);
         const text = std.mem.span(chars);
         if (text.len == 0 or text.len > buf.len) return null;

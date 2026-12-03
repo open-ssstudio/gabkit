@@ -1355,11 +1355,13 @@ the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
   data directory next to crash reports and saves. Android: `Context.getCodeCacheDir()` (`src/code_cache_android.zig`, raw JNI
   like `power_android.zig`), which Android neither backs up nor keeps across an app update. The host app passes it as
   `Device.Options.pipeline_cache_dir` with the app version as `pipeline_cache_build`; `Device.init()` (tools, tests) has no cache.
-- **File.** The driver's bytes sit in a GabKit envelope (magic, version, payload length, FNV digest, `driverVersion`, build
+- **File.** The driver's bytes sit in a GabKit envelope (magic, version, payload length, `driverVersion`, XXH64 digest, build
   identity), [formats/pipeline-cache.md](formats/pipeline-cache.md). It is verified before the driver sees a byte, because
   Vulkan requires `initialDataSize` to equal what the driver returned: a truncated, padded, torn or foreign file is ignored
-  (the driver's own 32-byte header says nothing about the rest). A file from another app version is deleted, so the cache is
-  rebuilt after each update and never grows across updates; set `Config.app_version` for that to work.
+  (the driver's own 32-byte header says nothing about the rest). A file from another build is deleted (the build identity is the executable's GNU build id
+  plus `Config.app_version`), so the cache is rebuilt after each build or update and never grows across builds. At startup the
+  host also deletes `pipeline-cache.bin.*.tmp` files an interrupted save left behind. If the cache directory is unavailable the
+  host logs one line and runs uncached.
 - **Load.** Before the device exists the file is read (payload cap 32 MB, inclusive on load and save) and the envelope
   verified; the patch then also checks vendor id, device id, `pipelineCacheUUID` and `driverVersion` against the GPU. Any
   mismatch is ignored with one log line and never fails startup.
@@ -1376,9 +1378,12 @@ the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
   `loaded_bytes` 0 on a run that had a file means the driver or GPU changed.
 - **Tests.** `src/gpu/pipeline_cache.zig` (envelope round trip; truncated, padded, torn, wrong-version and other-build files;
   the inclusive cap; atomic replace) and `tests/drawer.zig` ("the pipeline cache is saved, loaded by the next device, and a
-  foreign, torn or stale file is ignored") on a real Vulkan device: another GPU's header, a torn file, another driver version
-  and garbage load 0 bytes; a first run saves and the second loads the same byte count (skipped on a driver such as lavapipe
-  that keeps nothing in the cache). `zig build test-pipeline-cache` runs them.
+  foreign or other-driver file is ignored") on a real Vulkan device: the first run saves, the next device on the same GPU loads
+  the same byte count (a failure if that GPU cannot be created again; the test only skips on a driver such as lavapipe that
+  keeps nothing in the cache), then a file with only another `driverVersion`, another GPU's header and a non-header blob load 0
+  bytes. Files that are torn, flipped or from another build are rejected before any device exists and are covered by the unit
+  tests. An offscreen process stops seeing the hardware GPU after about a dozen Vulkan instances, so the device test keeps to
+  five devices and checks the hit second. `zig build test-pipeline-cache` runs them.
 
 ### Soft masks
 
