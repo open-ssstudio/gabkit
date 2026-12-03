@@ -9,8 +9,7 @@ and opencode read it directly. A game that **uses** GabKit reads the consumer sk
 
 GabKit is the Zig rewrite of Hexpion's C# framework GabCore, with no engine dependency. Games put all their rules in
 Zig on GabKit; a host only renders, plays audio, samples input and binds platform SDKs. Consumers: **resss02**
-(`~/ws/idle-001`, Zig logic, SDL3 host) and **snkrx** (`~/ws/snkrx-inspr`; its Zig game is on GabKit UI and the SDL3 host since 2026-11-19, and its C#
-game stays as the parity reference on the C ABI and GabKit.Mono until snkrx deletes it). New games use an SDL3 host drawing through SDL's GPU API only (`docs/architecture.md` §2).
+(`~/ws/idle-001`, Zig logic, SDL3 host) and **snkrx** (`~/ws/snkrx-inspr`; its Zig game is on GabKit UI and the SDL3 host since 2026-11-19). New games use an SDL3 host drawing through SDL's GPU API only (`docs/architecture.md` §2).
 
 ## Sources of truth
 
@@ -24,7 +23,6 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | Visual regression gate: approved shots per scene and tier, `check-shots`, `approve-shots`, `shot-diff` | `docs/shot-gate.md` |
 | Effects, opt-in (`.effekseer = true`; GabKit particles are the default): Effekseer renderer, external layer, GPU particles, unsupported-feature check, hot reload, Unity concept map | `docs/effects.md` |
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
-| Gum-format runtime (`gum/`, used only by snkrx's C# parity reference) | `docs/gum-runtime.md` |
 | Frame-by-frame sprites: sprite-bake, scale, `anim` players, host sprite loading | `docs/anim.md` |
 | Particle effects: `.zon` format, modules, `particles.System`, hot reload, `fx-preview`, particles vs Effekseer | `docs/particles.md` |
 | Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog`, generated key enums, `gk_ui.LocBridge`, pseudo-locale | `docs/loc.md` |
@@ -46,17 +44,16 @@ the same change. A module the catalog has not built is "to port"; never describe
 |---|---|
 | `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
-| `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` and `GabKit.g.cs` |
+| `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` |
 | `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |
 | `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
 | `tools/asset-bake` | Unified incremental asset baker (`zig build asset-bake`, `gabkit.addAssets`): textures, audio, fonts, sprites, configs, loc, particles, UI to `.gkpack` packs, typed ids and generated sources; runtime in `src/assets` (`gk_assets`) |
 | `tools/render-bench` | Device GPU benchmark (separate package) |
 | `tools/combat-bench` | Combat performance gate (separate package): a portrait battle and a 480-enemy siege through the real UI and host drawer; `zig build check` (headless: goldens, zero allocation, caps) and `zig build bench` (RTX 3060 timing against `baselines/`) |
-| `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
-| `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
-| `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `src/controls/` the controls (`gk_ui_controls`: `Controls`, `TextInput`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
+| `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `src/controls/` the controls (`gk_ui_controls`: `Controls`, `TextInput`); `render/` raylib backend and shaders; `tools/` bake, shot, bench, font pack, text demo |
 | `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example, the horde and army sprite demos, the motion demo (`tools/motion-demo.zig`, sources in `tools/motion/`), the shared Dear ImGui tool shell (`tools/imgui/`), the `anim-edit` sprite animation editor on it, the particle preview (`tools/fx-preview.zig`, example effects in `tools/fx/`), the UI controls gallery (`tools/controls-demo.zig`, sources in `tools/controls/`) the editor widgets demo (`tools/dataviews-demo.zig`, sources in `tools/dataviews/`) and the editor skin demo (`tools/editkit-demo.zig`, sources in `tools/editkit/`, icons from `tools/editkit-icons.zig`) |
-| `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
+| `suite/` | The full suite as one build graph (`zig build test-all`, `zig build cross`; see Build and verify) |
+| `scripts/` | `package.py`, the release tarball packer behind `test-package` |
 
 `gk_ui` core imports only std, `gk_hash`, `gk_motion` (easing and the `Motions` bank, which pulls in `gk_rng` and
 `gk_numeric` for `dmath`) and `gk_ui_text_api`. raylib appears only in `render/` directories and tools,
@@ -77,7 +74,7 @@ Verify cheapest first. A later stage never runs per feature; each runs once per 
 |---|---|---|
 | 1. Feature | each branch | The dev watcher (`zig build dev`, below) or a desktop build, plus only the steps covering the change: `test-<module>`, the touched package's own `test-*` step, and for visual work a desktop demo or `zig build shot` and `check-shots` where the package has a shot gate. Code that only exists on Android or iOS (JNI, Vulkan-on-Mali paths, platform bridges) uses `zig build cross` or an APK as its feature check. Nothing else: no full suite, `cross`, APK or bench |
 | 2. Merge | after review | The feature merges into the current release branch `release-<version>` (worktree `~/ws/gabkit-release-<version>`); the reviewer reruns only the feature's steps |
-| 3. Integration | every planned feature merged | The full suite below, once, on the release branch, desktop; fixes batched, then only the steps covering them |
+| 3. Integration | every planned feature merged | `test-all` and `cross` below, once, on the release branch, desktop; fixes batched, then only the steps covering them |
 | 4. Profile | after 3 | Desktop profiling and the combat bench (`check`, then `bench`); fix what is clearly expensive |
 | 5. Emulator | after 4 | One Android build with x86_64 opted in, run on an x86_64 emulator: it starts, draws and takes input |
 | 6. Device | after 5 | The arm64 build on the owner's phone and the device check (`host/tests/consumer/CHECK.md`) |
@@ -85,36 +82,43 @@ Verify cheapest first. A later stage never runs per feature; each runs once per 
 
 A task whose result is a measurement (an optimisation) runs the combat bench or its own bench as its stage-1 check.
 
-Full suite (stage 3), plus single steps for stage 1:
+Stage 3 is two commands, run once on the release branch (`suite/` builds the core, `ui/` and `host/` as one graph with one
+cache, so a tool shared by several packages compiles once):
 
 ```bash
-zig build test --summary all                 # root: every module (headless)
+cd suite && zig build test-all -j10 --summary all   # every package's tests: core modules, bakers, abi, 3d, ui, text, assets, host, anim-edit, Android Gradle checks
+cd suite && zig build cross -j10 --summary all      # compile checks (Debug) for Android arm64 and x86_64 and iOS: libgabkit, the text engine, the SDL host with agent control
+```
+
+`-j10` keeps a cold cache (a fresh `suite/.zig-cache`) under the gate's 11G cap: the default 20 jobs was killed twice at start.
+`test-all` builds the bakers' own Zig code (`gk-sprite-bake`, `gk-loc-bake`, `gk-asset-bake`) in Debug, because it only runs
+them on small fixtures (`tool_optimize` in the root `build.zig`; a game's build still gets ReleaseSafe). The C and C++
+libraries they link, the text engine and the determinism and world-hash tests stay optimised. `cross` is Debug for the same
+reason: it checks that the code compiles for the device and nothing consumes its output; pass `-Dcross-optimize=safe` to a
+package's own `zig build cross` for libraries to ship.
+
+Single steps for stage 1, each from its own package:
+
+```bash
 zig build test-<module>                      # one module
 zig build test-sprite-bake                   # sprite baker: import, pack, scale
 zig build test-asset-bake                    # asset baker: scan, cache, packs, incremental e2e, build helper
 cd ui && zig build test-assets               # asset bake with a UI bundle (ui-bake)
-cd host && zig build test --summary all      # SDL3 host, GPU drawer, agent control, tools
-cd host && zig build test-anim-edit            # animation editor: manifest model, project discovery, pivots, headless UI shot and sessions
-cd host && zig build test-android-gradle     # Android app builders (Gradle project, APK, symbols)
-zig build test-package                      # release tarball (scripts/package.py) built from file:// in an empty cache: templates/minimal desktop (release and `dev-build`) and, with an Android SDK, the APK
-zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS, plus a compile-only Debug host with agent control for Android and iOS
-cd gum && zig build test --summary all       # Gum runtime (test-core: no GL window)
-cd ui && zig build test --summary all        # GabKit UI: format, bake, runtime, importer
 cd ui && zig build test-text --summary all   # text engine and Unicode conformance
-cd ui && zig build cross                     # text engine for Android and iOS
-scripts/csharp-smoke.sh                      # C# against the real library
-scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixels or per-frame cost (needs a GL desktop)
+cd host && zig build test --summary all      # SDL3 host, GPU drawer, agent control, tools
+cd host && zig build test-anim-edit          # animation editor: manifest model, project discovery, pivots, headless UI shot and sessions
+cd host && zig build test-android-gradle     # Android app builders (Gradle project, APK, symbols)
 ```
 
 Profile (stage 4): `cd tools/combat-bench && zig build check` (headless replays, goldens, zero allocation, caps; no GPU)
 and `zig build bench` (GPU timing on the RTX 3060 against `baselines/`, `VK_DRIVER_FILES` unset).
 
-`test-package` in CI: pass `-Dpackage-android=yes` (the default `auto` silently skips the APK when `~/Android/Sdk/build-tools` is
-missing; with `yes` a partial SDK, one without build-tools for example, fails hard), have network (every lazy dependency
-is fetched into an empty cache) and expect about 1.3 GB of output under `zig-out/test-package/` while it runs. On success
-the script deletes `cache`, `global-cache` and `stage` there and keeps the tarball and the log. `scripts/package.py pack`
-refuses a tree with uncommitted or untracked changes under the shipped paths and stages only git-tracked files; `test`
-(and `pack --allow-dirty`) warns instead.
+`test-package` (the release tarball, `scripts/package.py`, built from `file://` in an empty cache: templates/minimal desktop
+in release and `dev-build`) is not in the local stages: CI runs it on tags (GKIT-98). It needs network (every lazy
+dependency is fetched into an empty cache) and about 1.3 GB under `zig-out/test-package/` while it runs; on success the script
+deletes `cache`, `global-cache` and `stage` there and keeps the tarball and the log. `scripts/package.py pack` refuses a tree
+with uncommitted or untracked changes under the shipped paths and stages only git-tracked files; `test` (and
+`pack --allow-dirty`) warns instead. The Android APK is covered by `test-android-gradle`, not by the package test.
 
 - Tests are hermetic: they pass in a fresh clone with only the Zig global cache. Test data is committed (small) or a
   pinned `build.zig.zon` dependency, never a file in a git-ignored folder.
@@ -150,30 +154,18 @@ refuses a tree with uncommitted or untracked changes under the shipped paths and
   the contract (`docs/architecture.md` §4, §8).
 - **Expected failures are error returns** with diagnostics; assertions are for internal invariants.
 - **Formats are versioned** and documented in `docs/formats/`; a layout change bumps the version and its doc.
-- **Bindings are generated** (`zig build bindings`), never hand-written; never `[DllImport]` with marshalling.
+- **The C header is generated** (`zig build bindings` writes `gabkit.h`), never hand-written.
 - **Text:** no emoji or colour fonts, ever (no COLR/CBDT/sbix, no colour atlas); text symbols such as © ™ ♥ must
   render.
 - **GabCore** (`~/ws/snkrx-deps/GabCore`) is read-only: never edit, commit, switch branches, pull or clean it.
 - Comments only for non-obvious constraints. Do not touch unrelated code.
 
-## After a merge to `main`
-
-snkrx builds against this checkout's `zig-out` (bindings, desktop and Android libraries), which is not in git. After a
-merge that touches `src/abi`, `mono/`, `gum/` or the cross targets, rebuild in `~/ws/gabkit`, then tell snkrx:
-
-```bash
-zig build abi bindings -Doptimize=ReleaseSafe
-(cd gum && zig build -Doptimize=ReleaseSafe)
-zig build cross
-```
-
 ## Parallel work
 
 - One git worktree per job, beside the main checkout, made with `~/ws/bin/gk-worktree-new <job> release-<version>`: it
   creates `~/ws/gabkit-<job>` on branch `<job>` from the release branch, links the large git-ignored inputs from the main
-  checkout (`gum/artifacts`, `artifacts/packages`, `artifacts/nuget-http-cache`; read through those links, never write
-  through or delete them) and seeds each `.zig-cache` from the warmest worktree, so the first build is incremental.
-- Scratch output goes under the package's `artifacts/` (`ui/artifacts/`, `gum/artifacts/` in the main checkout only), never
+  checkout (read through such links, never write through or delete them) and seeds each `.zig-cache` from the warmest worktree, so the first build is incremental.
+- Scratch output goes under the package's `artifacts/` (`ui/artifacts/` in the main checkout only), never
   `/tmp` or the agent scratchpad (RAM-backed here; GKIT-D140).
 - Remove the worktree after its branch merges (`git worktree remove`, then delete the branch).
 

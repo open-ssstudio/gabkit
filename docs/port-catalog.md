@@ -2,7 +2,7 @@
 
 One entry per GabCore system: what it does, how big it is, what GabKit does with it, and what it costs. It is
 the menu for choosing what to port first. The rules behind every verdict are in [architecture.md](architecture.md):
-**game logic is Zig, or C# on GabKit.Mono for existing C# games**, and **async is for I/O only**.
+**game logic is Zig**, and **async is for I/O only**.
 
 Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, read in the local checkout
 `~/ws/snkrx-deps/GabCore`. Sizes are non-test C# lines; "+N tests" counts test lines. Surveyed 2026-11-18.
@@ -576,7 +576,7 @@ commands, agent control and frame profiling.
 ## D. Presentation policy (optional)
 
 These are not game rules, so by rule 1 a host could own them. They are worth porting only to make several hosts
-behave the same: MonoGame now, and a raylib Zig host later, which could use them directly. Most of them already
+behave the same: the SDL3 and raylib Zig hosts use them directly. Most of them already
 have golden traces from GabCore's Wave 5 extraction.
 
 ### D1. HostPolicies — Optional (S–M)
@@ -685,7 +685,7 @@ The frozen code is never ported; each finding is designed out or stated as a req
 
 ## Consumers
 
-| Needs | snkrx today (MonoGame + GabCore, `snkrx-deps`) | resss02 plan (technical doc §2.3) |
+| Needs | snkrx (GabCore, `snkrx-deps`) | resss02 plan (technical doc §2.3) |
 |---|---|---|
 | Errors, hashing, bits | A1 | A1 |
 | RNG | A1 `StateRandom` (bit-exact replays, mid-run resume) | A1 + B4 (weighted loot/recruit) |
@@ -698,22 +698,9 @@ The frozen code is never ported; each finding is designed out or stated as a req
 | Meta UI state | – | B9 badges, A7 big numbers |
 | Presentation policy | – | D1 (view stack, safe area, tooltip clamp, input) |
 
-snkrx's own read of its usage (from its session, 2026-11-18): its sim uses `StateRandom`, `Result`, fixed-string
-keys, the TypedConfig runtime and TypeBinder, and all its content behaviours are C# classes that the sim calls
-through hooks. Moving its `Logic`/`Meta` to Zig would be a game rewrite (about 31k C# lines plus 19k of tests),
-so **snkrx migrates in the C#-logic mode** (architecture §1, decision 7): its rules stay C#, and each GabCore part
-moves as follows.
-
-| snkrx's GabCore use | Moves to |
-|---|---|
-| Gum.MonoGame runtime (UI, not GabCore, but the first stage) | GabKit Gum runtime through GabKit.Mono |
-| C1–C3 config (29 tables, 17 schema locks) | GabKit baker and constants; C# accessors generated into GabKit.Mono |
-| C8 Runestone saves | GabKit `save` behind the ABI; tester saves converted once or reset |
-| A1 `StateRandom` (16 sites) | GabKit.Mono RNG with the `gk_rng` contract; fight fingerprints re-pinned |
-| A5 fixed-string keys, C6 TypeBinder (about 97 behaviours), B7 columnar (1 store) | GabKit.Mono or plain .NET |
-
-Stages: Gum (it also proves the Android `.so` path), then saves and config, then RNG and dispatch, then the GabCore
-references are removed.
+snkrx's Zig game runs on GabKit UI and the SDL3 host. The C#-logic mode for existing C# games (GabKit.Mono, the C#
+bindings and the Gum runtime) was removed (owner decision GKIT-D142: not used any more), so no consumer keeps its rules in
+C# on a Zig core; the C ABI remains as a generic C boundary.
 
 resss02 has no game code yet, so it can start on GabKit directly with native formats.
 
@@ -721,15 +708,14 @@ resss02 has no game code yet, so it can start on GabKit directly with native for
 
 ## Suggested waves
 
-This is a proposal to choose from, not a decision. Each wave ends with `zig build test` green and the C# smoke
-test (wave 1) still passing.
+This is a proposal to choose from, not a decision. Each wave ends with `zig build test` green.
 
 1. **Kernel, and proof the boundary works.**
    - Modules: A1 (status codes, RNG, FNV, bits, saturating math), D7's generational handle pool, B4 core
      (weighted pick, unstable pool).
    - The `abi/` skeleton and `tools/bindgen`.
-   - **Gate:** a MonoGame app on a real Android device calls the `.so` through generated `[LibraryImport]`
-     bindings and reads a GabKit-owned event buffer, and an iOS `.a` links in an Xcode build.
+   - **Gate:** a host on a real Android device calls the `.so` through the C ABI and reads a GabKit-owned event
+     buffer, and an iOS `.a` links in an Xcode build.
 2. **Numbers and data.** B2, B1, C1, C2 (core features), C3, C6, C7, A7 (`BigNumberVisualizer`). After this
    wave a game can write its battle sim and content behaviours in Zig.
 3. **Flow and persistence.** B6, B9, C8 (envelope, versions, declarative migrations, `std.Io` store), B7
@@ -745,10 +731,9 @@ test (wave 1) still passing.
    .NET's Knuth subtractive generator is not ported, so snkrx replays do not carry over.
 3. **Saves:** JSON envelope. Migrations run as declarative operations (rename, move, remove, default) and custom
    steps over `std.json.Value` trees, then the result is parsed into the current typed struct.
-4. **Scope:** everything except the services (E1, E2, built later as new designs) is built in one pass, including section D and the
-   Gum runtime (`gum/`, [gum-runtime.md](gum-runtime.md)).
+4. **Scope:** everything except the services (E1, E2, built later as new designs) is built in one pass, including section D.
 5. **Zig pin:** 0.17.1 for the whole repo. Moving the pin is a deliberate change that re-runs every test.
 6. **Android minimum:** API 29 (Android 10, about 94.6% of active devices in August 2026). The library's threaded
    I/O uses ELF TLS, which bionic loads only from API 29, and imports `arc4random_buf` (API 28).
-7. **Host modes (2026-11-19):** existing C# games keep their rules in C# on a Zig core, with the C# GabKit cannot
-   hold in a separate module, GabKit.Mono (architecture §1, §3). snkrx is the first; resss02 stays Zig-logic.
+7. **Host modes (2026-11-19, superseded by GKIT-D142):** existing C# games were to keep their rules in C# on a Zig
+   core (GabKit.Mono). That mode and its code were removed; game logic is Zig (architecture §1).

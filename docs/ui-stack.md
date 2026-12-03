@@ -1,8 +1,8 @@
 # GabKit UI: our own UI stack
 
-**Status: U1 source format, bake and importer implemented.** Decided 2026-11-19: GabKit stops depending on Gum (editor, `.gumx` files, gumcli,
-Gum.MonoGame) and owns the whole UI stack. resss02 and snkrx both move to it. The current Gum runtime
-([gum-runtime.md](gum-runtime.md)) stays in service until each game has migrated; this document is the target.
+**Status: U1 source format and bake implemented.** Decided 2026-11-19: GabKit stops depending on Gum (editor, `.gumx` files, gumcli,
+Gum.MonoGame) and owns the whole UI stack. resss02 and snkrx both moved to it. The Gum runtime, the Gum importer
+(`ui-import`, `addUiBake`'s `.gumx` option) and GabKit.Mono were removed (owner decision GKIT-D142: not used any more); this document is the whole UI stack.
 
 | Decision | Choice |
 |---|---|
@@ -11,19 +11,18 @@ Gum.MonoGame) and owns the whole UI stack. resss02 and snkrx both move to it. Th
 | Source format | ZON text files, baked to a binary the runtime loads |
 | Layout | Our own one-pass measure/arrange model, not Gum's semantics |
 | Text | Our own shaped engine for every script ([§5](#5-text)), replacing Gum's BMFont pages |
-| Migration | An importer from Gum projects; each imported screen gets one visual check |
 | Editor stack | Native Zig app, Dear ImGui (docking branch, through cimgui) for panels, the runtime in-process for the canvas |
 
 ## 1. Why
 
 - **Text.** Gum draws baked bitmap pages, one glyph per UTF-16 `char`: no CJK at scale, no shaping, no right-to-left.
 - **Layout.** Gum's layout reads sizes before the pass computes them, so one pass is not always final
-  (`gum-runtime.md`, "Fixed point"). Incremental updates have to run a probe pass to stay correct, and some trees
+  (Gum's "fixed point" problem). Incremental updates have to run a probe pass to stay correct, and some trees
   never settle. A model without stale reads is incremental by construction.
 - **Parity cost.** Every Gum feature we use has to be reverse-engineered and kept pixel-identical to a moving
   upstream. Once nobody authors in the Gum editor, that cost buys nothing.
-- **We already own most of it.** The runtime, the bake, the draw list, the controls, GabKit.Mono and resss02's
-  generator (`gumkit`, ZON-only since U4b) are ours. Gum still supplies gumcli and the reference renders for snkrx's C# parity build.
+- **We already own most of it.** The runtime, the bake, the draw list, the controls and resss02's
+  generator (`gumkit`, ZON-only since U4b) are ours.
 
 ## 2. Pieces
 
@@ -76,9 +75,6 @@ once code holds pointers to them.
   and `setState("category", .state_name)` on a handle for a stateful instance. Generated components also
   expose `reserve(&screen, count)` and `add(&screen, parent_id)`. The latter returns handles for that item.
 
-GabKit.Mono and the `gum/` runtime are legacy. snkrx's Zig game is on GabKit UI (since 2026-11-19); they stay only
-for snkrx's C# parity reference and are removed when snkrx deletes its C# game. See [Gum-format runtime](gum-runtime.md).
-
 ### Bake from a dependent build
 
 A game that fetched the release tarball (`scripts/package.py`) has one dependency, `gabkit_host`, and reaches the UI
@@ -107,26 +103,22 @@ game.addAnonymousImport("game.uib.fonts.zon", .{ .root_source_file = baked.font_
 ```
 
 `project` is the common input root for source documents and referenced assets. The staging filter includes
-Gum documents and animations, image files, fonts, and `.zon` and `.json` data by default. Set
+image files, fonts, and `.zon` and `.json` data by default. Set
 `include_extensions` to a list of case-sensitive suffixes to override those defaults, or to null to
 stage all file types. `exclude_extensions` takes precedence. For source directories the helper skips
 `.git`, `.zig-cache`, `zig-pkg`, `zig-out`, `bin` and `obj` directories. Staging copies regular
 files, so put linked assets directly in the source tree. The cache tracks staged file contents and the font
 map and palette files. Editing an unrelated file such as a C# source leaves the staged inputs unchanged.
 
-Set `.gumx` to a slash-separated path relative to the project root to import its screens and components
-before baking. A Gum project's staged inputs must be free of native `.ui.zon` files. Split mixed sources
-into separate project roots. For a Gum tree that references sibling art directories, choose their common
-parent as the root. Baked texture paths are relative to that parent and can be used for packaging.
-`baked.import_report` is available for a Gum build. `baked.binding_source` is the generated Zig file,
+`project` must hold native `.ui.zon` documents. `baked.binding_source` is the generated Zig file,
 and `baked.font_sidecar` is available when a font map is passed. `palette` and `verify` forward to the
 existing tools. Ship the texture and font files the outputs reference alongside the blob or in the
 application's asset package. The font map's file paths are copied to the catalog and resolve relative to
 the game's chosen font asset root.
 
 The `test` step runs the dependent-build fixture as part of the UI test suite. To run the fixture on its
-own, use `cd ui && zig build test-consumer`. It bakes a two-screen Gum fixture and a native project, then
-loads both outputs through the generated bindings in a headless test.
+own, use `cd ui && zig build test-consumer`. It bakes a native project, then loads the output through the
+generated bindings in a headless test.
 
 ### Hot reload
 
@@ -397,7 +389,7 @@ Match ranges from 0 (width, default) to 1 (height). `reference_resolution` overr
 reference within `scale_with_screen_size`. `layout.defaultView` uses the document canvas as the design
 reference, falling back to the drawable extent. For example, `expand` on a 720 × 1600 drawable with
 a 270 × 480 reference gives a 270 × 600 canvas. The host override takes precedence over the document.
-Set it with `View.scaler` or `Screen.setScaler`. The Gum importer uses the default `letterbox` policy for its fixed canvases.
+Set it with `View.scaler` or `Screen.setScaler`. 
 
 The physical mode supports `centimeter`, `millimeter`, `inch`, `point` (default), and `pica`, with
 2.54, 25.4, 1, 72, and 6 units per inch respectively. The host can supply drawable DPI with
@@ -637,8 +629,7 @@ One engine for all text, every script, English included. The U3 [text implementa
   write the same property, a restore returns the instantiation-time value, not the one on screen. Runtime state
   writes validate the batch before publishing any changes.
 - **Controls** are the module `gk_ui_controls` (`ui/src/controls/`, built on `gk_ui`, `gk_ui_policy` and the text
-  API; core does not import it). `Controls` is a port of `gum/src/controls` onto a `Screen` and node IDs, with the same
-  rules and tests: button, toggle, check box, radio button (group = same parent and group name), tab group, scroll
+  API; core does not import it). `Controls` works on a `Screen` and node IDs: button, toggle, check box, radio button (group = same parent and group name), tab group, scroll
   view, text input and a generic `draggable`. It binds by the behavior names baked on a document (`.behaviors = .{
   "button" }`) or by `bind(id, kind)`. The native spellings are `button`, `toggle`, `check_box`, `radio_button`,
   `tab_group`, `scroll_view`, `text_input` and `draggable`, with state categories of the same names and the states
@@ -713,7 +704,6 @@ One engine for all text, every script, English included. The U3 [text implementa
     with the drawn text. The preedit underline is
     drawn under the first line of the composition. Mouse selection and wheel scrolling of the text are not built.
     A multi-line input still enforces the byte and codepoint limits; `\n` counts as one codepoint and one byte.
-  GabKit.Mono and the `gum/` runtime remain solely for snkrx's C# parity reference, then both are removed.
 - **Game widgets (U4d)** live in `gk_ui_controls.widgets` behind `Controls` (header of `controls.zig` has the
   node names and states). **Slider** (`slider`, Gum `SliderBehavior`; nodes `Track` and `Thumb`, Gum `TrackInstance`
   and `ThumbInstance`): press on the track jumps, the thumb drags with no slop, keys and the wheel step it,
@@ -1491,38 +1481,31 @@ edits.
 - **Twin check:** incremental against full layout and emission under random writes. `zig build test` runs the
   fixture check. `ui-bench <file.uib> <element> <W> <H> <font project dir> --verify <steps> [seed ...]`
   runs it on imported projects.
-- **Golden renders** from our own raylib backend and from GabKit.Mono, tolerance 0 on one GL driver, for every
+- **Golden renders** from our own raylib backend, tolerance 0 on one GL driver, for every
   screen and gallery.
 - **Layout unit tests** per size mode and container, including right-to-left mirroring.
 - **Text:** shaped output compared with HarfBuzz's own `hb-shape` on a corpus per script; line breaks compared with
   the Unicode test files; one visual review per language by eye.
-- **Importer:** each imported resss02 and snkrx screen is rendered beside Gum's render. `ui-shot <file.uib>
-  <element> <W> <H> <out.png> <font project dir>` renders with the optional raylib backend (`-Drenderer=true`).
-  Use the original
-  project's texture filter (`--filter point` or `linear`) for comparison.
-- **Performance:** `gum-bench`'s cases carried over; the frame budget measured on the Redmi (720 x 1600, Mali-G57).
+- **Renders:** `ui-shot <file.uib> <element> <W> <H> <out.png> <font project dir>` renders with the optional raylib
+  backend (`-Drenderer=true`). Pass `--filter point` or `linear` to match a reference's texture filter.
+- **Performance:** the frame budget measured on the Redmi (720 x 1600, Mali-G57).
 
 ## 9. Migration
 
-1. **Importer:** Gum project → ZON. The bake already parses `.gumx`/`.gucx`/`.gusx`. Units map per the table in
-   §4. Gum's stack and origin rules map to rows, columns and anchors, and `Rotation` maps directly
-   to `rotation`. The report lists unmapped properties per node.
-2. **resss02: done (U4b).** `gumkit` writes ZON instead of `.gucx`; the Kit galleries, Forge and Shop are baked with
+1. **resss02: done (U4b).** `gumkit` writes ZON instead of `.gucx`; the Kit galleries, Forge and Shop are baked with
    `ui-bake --verify` and rendered with `ui-shot`, then checked against their mockup boards. resss02's Gum project
    and .NET tooling are removed.
-3. **snkrx: Zig game done (2026-11-19).** `Snapback.gumx` was imported once (45 screens, 249 components); its
-   `.ui.zon` files are now the source, baked with `addUiBake`, and the Zig game uses no Gum, GabKit.Mono or `.fnt`
-   bakes. Its C# game (Gum.MonoGame, GabKit.Mono, gumcli) stays as the parity reference until snkrx deletes it.
-4. **Retire:** gumcli, the `.fnt` FontCache bakes, `snkrx-bake.sh`'s text-scale pages, and the Gum runtime under
-   `gum/` and GabKit.Mono once snkrx deletes its C# game.
+2. **snkrx: done (2026-11-19).** `Snapback.gumx` was imported once (45 screens, 249 components); its `.ui.zon` files
+   are now the source, baked with `addUiBake`. The importer, the Gum runtime and GabKit.Mono were then removed
+   (GKIT-D142). Font names the importer wrote (`gum:...`) still resolve (`ui/src/gum_style.zig`).
 
 ## 10. Milestones
 
 | | Scope | Done when |
 |---|---|---|
-| U1 | Format, bake, importer | resss02's Kit and snkrx's Home round-trip Gum → ZON → `.uib`; the bake validates every field |
-| U2 | Layout and runtime | Imported Forge, Shop and snkrx Home render, with measured differences reviewed; twin check passes; per-change cost at or below the Gum runtime's |
-| U3 | Text, Latin and CJK | English, Vietnamese and Japanese strings shaped, wrapped and drawn from the atlas in raylib and GabKit.Mono; pre-warming; zero allocations per frame once warm |
+| U1 | Format, bake (and, until GKIT-D142, the importer) | resss02's Kit and snkrx's Home round-trip Gum → ZON → `.uib`; the bake validates every field |
+| U2 | Layout and runtime | Imported Forge, Shop and snkrx Home render, with measured differences reviewed; twin check passes; per-change cost at or below the (since removed) Gum runtime's |
+| U3 | Text, Latin and CJK | English, Vietnamese and Japanese strings shaped, wrapped and drawn from the atlas in raylib; pre-warming; zero allocations per frame once warm |
 | U3b | Rich text | The §5 tag set parsed at bake and localization import with errors; icons and links in the draw list and hit test; translated strings validated against their source; zero allocations per frame once warm |
 | U4a | Zig host API, states, hit testing, runtime item factory, rect and size read-back, paint-only scrolling and transforms, shaped text and baked font catalogs, generated typed Zig bindings | Zig hosts can drive imported screens with real text, typed access and runtime items. snkrx’s Name input follows in U4b |
 | U4b | Paint rotation (P9 done), state transitions (done), text input and soft keyboard, resss02's gumkit emits ZON (done) | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed (done: resss02 gumkit writes ZON only) |

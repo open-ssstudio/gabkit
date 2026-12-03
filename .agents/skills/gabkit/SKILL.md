@@ -5,8 +5,8 @@ description: Use before writing or changing game code that runs on GabKit - addi
 
 # Using GabKit from a game
 
-GabKit is a Zig 0.17.1 engine, consumed as a Zig package. A Zig game calls it directly. The C ABI exists for hosts in
-other languages (GabKit.Mono is legacy). Paths below such as `docs/` and `templates/` are relative to a GabKit checkout
+GabKit is a Zig 0.17.1 engine, consumed as a Zig package. A Zig game calls it directly. The C ABI (`gabkit.h`) exists for hosts in
+other languages. Paths below such as `docs/` and `templates/` are relative to a GabKit checkout
 (`<gabkit checkout>`); the release tarball also ships them under `gabkit/`. Changing GabKit itself follows its
 `AGENTS.md`, not this skill.
 

@@ -48,7 +48,7 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   re-parenting a node that holds one (that would delete, copy or re-path generated content through its ancestor);
   replacing or removing its `children` field, or setting or removing `generated` by hand, is refused too. Reordering
   such a node among its siblings, adding children to it, and renaming the root (paths start below it) stay allowed.
-- Percentages use 100 for a full extent. In free placement and imported Gum stacks, the optional
+- Percentages use 100 for a full extent. In free placement and stacks that set `gum_positions`, the optional
   `x_percent` and `y_percent` fields set the axis origin relative to the parent content extent and can
   be cleared with `null`. The pixel offset still applies. The pivot uses fractions from start/top, padding is symmetric
   horizontal/vertical, and a sprite or nine-slice can specify an optional four-integer PNG region.
@@ -89,13 +89,6 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   and `.fx` lists map names to numeric catalog IDs. For a generated font sidecar, rich style IDs must
   be consecutive from zero. A custom host catalog must use the IDs supplied at bake. Named colors
   use the project palette.
-- The Gum importer records the original project directory relative to its output directory and references
-  existing assets there. It preserves component references and declared state assignments. With `--palette`,
-  it emits matching colors as palette tokens. Pass the same palette to the baker. Gum-only
-  properties and approximate combinations are listed in `import-report.txt`. This includes default state
-  selections evaluated into properties and reparenting that falls outside the source hierarchy model.
-  The report also lists the generated style names and associated files. A repeat import updates the
-  matching files and reports stale ZON paths for the caller to resolve.
 
 ## Binary
 
