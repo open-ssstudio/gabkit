@@ -9,6 +9,9 @@
   an on-screen patch is bit-identical to the uncut grid's (`GroundFogEffect.no_cull` draws every tile; tests and
   `crowd-demo --ground-fog --check` compare). Where fog surfaces overlap on screen they may blend in a different order than
   before the tiles (the tiles draw tile by tile): isometric views and the thick scene are byte-identical to main's, grazing perspective views differ by at most 1 363 of 2 073 600 pixels (0.07 %), largest channel difference 59 of 255.
+  On the RTX 3060 the fog's cost (on minus off, median of 3 rounds) goes from 0.108 to 0.098 ms (`--ground-fog --iso`), 0.198 to 0.186 ms
+  (perspective), 0.061 to 0.057 ms (resss04's 288-quad phone tier) and 0.094 to 0.074 ms (the same at 430 quads): modest, as the vertex
+  stage is a small share there; the 63 to 71 % cut of the fog's vertices is aimed at tile-based mobile GPUs (phone numbers come with GKIT-93).
   `GroundFogEffect.stats(&drawer)` gains `tiles_drawn`, `tiles_total` and `quads_drawn`. `GroundFogHint.resolutions`, `error.GridCacheFull` (still
   in the new `PrepareError` set), `Stats.unindexed` and `Stats.grid_build_failures` remain for source compatibility but are inert: the
   per-resolution index cache and the non-indexed fallback of the entry below are gone, so `prepare` never returns `GridCacheFull`
