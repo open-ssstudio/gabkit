@@ -1,8 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// Ground fog: the displaced grid, with no vertex input; the height is the fog's thickness over the flat ground (`look.y`). Two draws:
-// indexed over (quads + 1)^2 unique vertices (`fwd.w` = 1: an index buffer of the scene's resolution, so a vertex is shaded about once)
-// or, for a resolution without one, non-indexed with 6 vertices a quad (the quad and its corner from gl_VertexIndex). The mesh is
+// Ground fog: the displaced grid, with no vertex input; the height is the fog's thickness over the flat ground (`look.y`). The CPU culls the grid
+// to the tiles that touch the camera's view and the disc, and one instanced indexed draw shades them: an instance is a tile of `fwd.w` quads a side,
+// its column and row packed (x | z << 16) in the tile list, and gl_VertexIndex a vertex of the shared tile index buffer. A tile's cell is its
+// column and row times `fwd.w` plus the vertex's, clamped to the grid (`grid.w` quads) so a tile past the grid's edge collapses onto it; the
+// position is computed from the integer cell as for the whole grid, so adjacent tiles share their edge vertices to the bit. The mesh is
 // centred on the player, snapped to a texel by the CPU. Without MOTION the vertex also computes the fog's smooth shape (the layer depth,
 // the slope and the bank, four taps one texel apart) and the rasteriser interpolates it: the fragment makes no height-field noise taps. With a
 // disturbance texture or carvers the layer depth is sent without the carve, and the fragment applies the carve per pixel.
@@ -17,22 +19,17 @@ layout(set=0,binding=0) uniform sampler2D t_noise;
 layout(set=0,binding=1) uniform sampler2D t_disturb;
 #define GFOG_UBO_SET 1
 #include "ground-fog.glsl"
+// The visible tiles, four to a uvec4: a grid of 512 quads is 32 x 32 tiles of 16 (`fog_max_tiles` in ground_fog.zig).
+layout(set=1,binding=1,std140) uniform Tiles { uvec4 tile_list[256]; };
 
 void main() {
     uint res = uint(grid.w);
+    uint tile = uint(fwd.w);
+    uint instance = uint(gl_InstanceIndex);
+    uint packed_tile = tile_list[instance >> 2u][instance & 3u];
     uint id = uint(gl_VertexIndex);
-    vec2 cell;
-    if (fwd.w > 0.5) {
-        uint side = res + 1u;
-        cell = vec2(float(id % side), float(id / side));
-    } else {
-        uint quad = id / 6u;
-        uint corner = id % 6u;
-        // (0,0) (0,1) (1,0) (1,0) (0,1) (1,1): a cell's corners as (x, z).
-        uint cx = (corner == 2u || corner == 3u || corner == 5u) ? 1u : 0u;
-        uint cz = (corner == 1u || corner == 4u || corner == 5u) ? 1u : 0u;
-        cell = vec2(float(quad % res + cx), float(quad / res + cz));
-    }
+    uint side = tile + 1u;
+    vec2 cell = vec2(float(min((packed_tile & 0xffffu) * tile + id % side, res)), float(min((packed_tile >> 16u) * tile + id / side, res)));
     vec2 xz = grid.xy + (cell / grid.w - 0.5) * grid.z;
     // A small lift keeps a cleared surface from z-fighting with the ground.
 #ifdef MOTION
