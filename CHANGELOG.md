@@ -11,6 +11,30 @@
   in (`-Dprofiler`, on in Debug) and the video driver is not headless; `gk-ctl profile gpu-passes-off|on` switches it at run time, and
   `gpu-passes-split-on` splits a 3D scene's pass between opaque and blended draws (approximate, it costs a store and a load). A tiling
   GPU times whole passes only, never draws inside one. Off on Metal, headless drivers and GPUs without timestamps. Nothing to change in games.
+- Ground fog vertex cost follows the visible ground (GKIT-87.1). The grid is cut into tiles of 16 x 16 quads; each frame the CPU
+  drops the tiles outside the camera's clip volume (a tile on the edge is kept; the box covers the fog's greatest height) and those
+  beyond the disc, and one instanced indexed draw shades the rest from a single 17 x 17 tile index buffer. A camera that sees a fifth
+  of a 43 m patch shades about a quarter of its vertices. The vertices are the whole grid's, computed from the same integer cell, so
+  an on-screen patch is bit-identical to the uncut grid's (`GroundFogEffect.no_cull` draws every tile; tests and
+  `crowd-demo --ground-fog --check` compare). Where fog surfaces overlap on screen they may blend in a different order than
+  before the tiles (the tiles draw tile by tile): isometric views and the thick scene are byte-identical to main's, grazing perspective views differ by at most 1 363 of 2 073 600 pixels (0.07 %), largest channel difference 59 of 255.
+  On the RTX 3060 the fog's cost (on minus off, median of 3 rounds) goes from 0.108 to 0.098 ms (`--ground-fog --iso`), 0.198 to 0.186 ms
+  (perspective), 0.061 to 0.057 ms (resss04's 288-quad phone tier) and 0.094 to 0.074 ms (the same at 430 quads): modest, as the vertex
+  stage is a small share there; the 63 to 71 % cut of the fog's vertices is aimed at tile-based mobile GPUs (phone numbers come with GKIT-93).
+  `GroundFogEffect.stats(&drawer)` gains `tiles_drawn`, `tiles_total` and `quads_drawn`. `GroundFogHint.resolutions`, `error.GridCacheFull` (still
+  in the new `PrepareError` set), `Stats.unindexed` and `Stats.grid_build_failures` remain for source compatibility but are inert: the
+  per-resolution index cache and the non-indexed fallback of 0.1.1 (GKIT-87) are gone, so `prepare` never returns `GridCacheFull`
+  and the two counters read 0. `ground-fog.vert` reads a second vertex uniform block (the tile list, 4 KB), so its shader has two
+  uniform buffers. `crowd-demo` gains `--no-cull`, `--fog-radius`, `--fog-res`, `--fog-view`, `--fog-px`, `--fog-yaw` and `--fog-pitch`
+  and loses `--no-grid`. Cost model: `docs/3d.md` "Ground fog cost model".
+
+## 0.1.1 (2026-12-03)
+
+Mobile support: multi-touch, touch controls, haptics, system bars and gestures, lifecycle defaults, freeze watchdog, thermal and battery, Android dev loop; phone frame optimizations: pipeline cache, cheaper ground fog, mediump PBR varyings, fewer empty passes. What a game must act on is in [docs/migrations/0.1.1.md](docs/migrations/0.1.1.md).
+
+- `gk-ctl --adb` finds the newest game again when the app holds several discovery files: it lists them with `ls -1t` and splits
+  on any whitespace, since toybox `ls` without a terminal printed them on one line on a Xiaomi (Android 16), so no game was found
+  after a restart.
 - Ground fog is much cheaper per pixel at full resolution (GKIT-87). The vertex shader now evaluates the fog's smooth shape (layer
   depth, slope and bank, four taps one texel apart) and the rasteriser interpolates it, so the plain, lit, FX and shafts fragment
   shaders make no height-field noise tap: with detail off about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit
@@ -27,7 +51,7 @@
   in a GabKit envelope (length, digest, driver version, build identity: `docs/formats/pipeline-cache.md`), so a truncated,
   torn, foreign or other-build file is ignored with one log line (an other-build file is deleted); the payload is capped at 32 MB.
   A new build (its GNU build id plus `Config.app_version`) drops the old cache. Off under a headless video driver and in `Device.init()`.
-  `gk-ctl get gpu` shows the loaded and saved bytes. Nothing to change in games.
+  `gk-ctl get gpu` shows the loaded and saved bytes. Nothing has to change in games; set `Config.app_version` to the game's release version so the build identity is stable and readable (docs/migrations/0.1.1.md section 5).
 - 3D vertex cost on tile-based GPUs (GKIT-89, GKIT-90): the PBR mesh vertex stages write every varying but the world position and
   the UV at `mediump` (about 120 to 78 bytes a shaded vertex), and `pbr.frag` skips the metal-roughness, occlusion and emissive taps of
   a material that has no such map (`flags.x` bits 3 to 5, set from the textures that resolved). The normal and tangent are normalized

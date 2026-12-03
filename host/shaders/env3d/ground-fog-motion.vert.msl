@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 96b825ebddc16012a45af6960466e223f437e8d97e5277effa1d98da59c2ed80
+// GabKit source SHA-256: 7fb102703bbd18ee8d71a34035d8eb418948696c44e734cdd5803f0455602d45
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -51,6 +51,11 @@ struct Fog
     float4 fx_lights[48];
     float4 fx_motion;
     float4 fx_detail_wind_and_carve;
+};
+
+struct Tiles
+{
+    uint4 tile_list[256];
 };
 
 struct main0_out
@@ -274,37 +279,28 @@ float fogDepth(thread const float2& world_xz, thread const float2& curl, thread 
     return (_89.look.x * (fill * edge)) * motionProfile(param_11, param_12, t_noise, t_noiseSmplr, _89);
 }
 
-vertex main0_out main0(constant Fog& _89 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], uint gl_VertexIndex [[vertex_id]])
+vertex main0_out main0(constant Fog& _89 [[buffer(0)]], constant Tiles& _594 [[buffer(1)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
 {
     main0_out out = {};
     uint res = uint(_89.grid.w);
+    uint tile = uint(_89.fwd.w);
+    uint instance = uint(int(gl_InstanceIndex));
+    uint packed_tile = _594.tile_list[instance >> 2u][instance & 3u];
     uint id = uint(int(gl_VertexIndex));
-    float2 cell;
-    if (_89.fwd.w > 0.5)
-    {
-        uint side = res + 1u;
-        cell = float2(float(id % side), float(id / side));
-    }
-    else
-    {
-        uint quad = id / 6u;
-        uint corner = id % 6u;
-        uint cx = uint(((corner == 2u) || (corner == 3u)) || (corner == 5u));
-        uint cz = uint(((corner == 1u) || (corner == 4u)) || (corner == 5u));
-        cell = float2(float((quad % res) + cx), float((quad / res) + cz));
-    }
+    uint side = tile + 1u;
+    float2 cell = float2(float(min((((packed_tile & 65535u) * tile) + (id % side)), res)), float(min((((packed_tile >> 16u) * tile) + (id / side)), res)));
     float2 xz = _89.grid.xy + (((cell / float2(_89.grid.w)) - float2(0.5)) * _89.grid.z);
-    float2 _667;
+    float2 _656;
     if (_89.fx_motion.x > 0.0)
     {
         float2 param = xz;
-        _667 = idleCurl(param, t_noise, t_noiseSmplr, _89);
+        _656 = idleCurl(param, t_noise, t_noiseSmplr, _89);
     }
     else
     {
-        _667 = float2(0.0);
+        _656 = float2(0.0);
     }
-    out.v_curl = _667;
+    out.v_curl = _656;
     float2 param_1 = xz;
     float2 param_2 = out.v_curl;
     float3 param_3;
@@ -312,13 +308,13 @@ vertex main0_out main0(constant Fog& _89 [[buffer(0)]], texture2d<float> t_noise
     float2 param_5;
     float param_6;
     float2 param_7;
-    float _695 = fogDepth(param_1, param_2, param_3, param_4, param_5, param_6, param_7, t_noise, t_noiseSmplr, _89, t_disturb, t_disturbSmplr);
+    float _684 = fogDepth(param_1, param_2, param_3, param_4, param_5, param_6, param_7, t_noise, t_noiseSmplr, _89, t_disturb, t_disturbSmplr);
     float3 bank = param_3;
     float2 offset_a = param_4;
     float2 offset_b = param_5;
     float weight = param_6;
     float2 coverage_xz = param_7;
-    float3 world = float3(xz.x, (_89.look.y + 0.0199999995529651641845703125) + _695, xz.y);
+    float3 world = float3(xz.x, (_89.look.y + 0.0199999995529651641845703125) + _684, xz.y);
     out.v_world = world;
     out.gl_Position = _89.view_proj * float4(world, 1.0);
     return out;

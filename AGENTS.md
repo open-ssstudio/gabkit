@@ -65,7 +65,27 @@ behind a build option. HarfBuzz, FreeType, libunibreak and zstd appear only in `
 ## Build and verify
 
 Zig **0.17.1**. Build settings live in the build files: never vary `-D` options, `-O` modes or env per command, apart
-from the release steps listed below, which every agent runs identically.
+from the release steps listed below, which every agent runs identically. Every build goes through `~/ws/bin/gk-build-gate`
+(two machine-wide slots); a single warm step such as one `test-<module>` may use its fast lane `gk-build-gate --small`
+(own slot, 4G cap).
+
+### Stages (owner GKIT-D141)
+
+Verify cheapest first. A later stage never runs per feature; each runs once per release, after the one before it passes.
+
+| Stage | When | What runs |
+|---|---|---|
+| 1. Feature | each branch | The dev watcher (`zig build dev`, below) or a desktop build, plus only the steps covering the change: `test-<module>`, the touched package's own `test-*` step, and for visual work a desktop demo or `zig build shot` and `check-shots` where the package has a shot gate. Code that only exists on Android or iOS (JNI, Vulkan-on-Mali paths, platform bridges) uses `zig build cross` or an APK as its feature check. Nothing else: no full suite, `cross`, APK or bench |
+| 2. Merge | after review | The feature merges into the current release branch `release-<version>` (worktree `~/ws/gabkit-release-<version>`); the reviewer reruns only the feature's steps |
+| 3. Integration | every planned feature merged | The full suite below, once, on the release branch, desktop; fixes batched, then only the steps covering them |
+| 4. Profile | after 3 | Desktop profiling and the combat bench (`check`, then `bench`); fix what is clearly expensive |
+| 5. Emulator | after 4 | One Android build with x86_64 opted in, run on an x86_64 emulator: it starts, draws and takes input |
+| 6. Device | after 5 | The arm64 build on the owner's phone and the device check (`host/tests/consumer/CHECK.md`) |
+| Release | after 6 | Merge the release branch into `main`, tag `v<version>`, open the next `release-<version>` from it. `main` is always the last verified release |
+
+A task whose result is a measurement (an optimisation) runs the combat bench or its own bench as its stage-1 check.
+
+Full suite (stage 3), plus single steps for stage 1:
 
 ```bash
 zig build test --summary all                 # root: every module (headless)
@@ -73,18 +93,21 @@ zig build test-<module>                      # one module
 zig build test-sprite-bake                   # sprite baker: import, pack, scale
 zig build test-asset-bake                    # asset baker: scan, cache, packs, incremental e2e, build helper
 cd ui && zig build test-assets               # asset bake with a UI bundle (ui-bake)
+cd host && zig build test --summary all      # SDL3 host, GPU drawer, agent control, tools
 cd host && zig build test-anim-edit            # animation editor: manifest model, project discovery, pivots, headless UI shot and sessions
+cd host && zig build test-android-gradle     # Android app builders (Gradle project, APK, symbols)
 zig build test-package                      # release tarball (scripts/package.py) built from file:// in an empty cache: templates/minimal desktop (release and `dev-build`) and, with an Android SDK, the APK
 zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS, plus a compile-only Debug host with agent control for Android and iOS
 cd gum && zig build test --summary all       # Gum runtime (test-core: no GL window)
 cd ui && zig build test --summary all        # GabKit UI: format, bake, runtime, importer
 cd ui && zig build test-text --summary all   # text engine and Unicode conformance
 cd ui && zig build cross                     # text engine for Android and iOS
-cd tools/combat-bench && zig build check     # per-frame code only: headless replays, goldens, zero allocation, caps (no GPU)
-cd tools/combat-bench && zig build bench     # per-frame code only: GPU timing on the RTX 3060 against baselines/ (VK_DRIVER_FILES unset)
 scripts/csharp-smoke.sh                      # C# against the real library
 scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixels or per-frame cost (needs a GL desktop)
 ```
+
+Profile (stage 4): `cd tools/combat-bench && zig build check` (headless replays, goldens, zero allocation, caps; no GPU)
+and `zig build bench` (GPU timing on the RTX 3060 against `baselines/`, `VK_DRIVER_FILES` unset).
 
 `test-package` in CI: pass `-Dpackage-android=yes` (the default `auto` silently skips the APK when `~/Android/Sdk/build-tools` is
 missing; with `yes` a partial SDK, one without build-tools for example, fails hard), have network (every lazy dependency
@@ -93,11 +116,10 @@ the script deletes `cache`, `global-cache` and `stage` there and keeps the tarba
 refuses a tree with uncommitted or untracked changes under the shipped paths and stages only git-tracked files; `test`
 (and `pack --allow-dirty`) warns instead.
 
-- Run the tests of every package a change touches, plus `zig build cross` for anything that ships on devices.
 - Tests are hermetic: they pass in a fresh clone with only the Zig global cache. Test data is committed (small) or a
   pinned `build.zig.zon` dependency, never a file in a git-ignored folder.
-- After visual work in a package that has a shot gate (`host/`: the horde demo; `host/tests/consumer`), run `zig build check-shots`
-  and look at any diff image under `zig-out/shots/diff/`. Never run `approve-shots`: the owner approves a new look
+- `check-shots` (stage 1 for visual work in a package with a shot gate: `host/`, the horde demo; `host/tests/consumer`):
+  look at any diff image under `zig-out/shots/diff/`. Never run `approve-shots`: the owner approves a new look
   (`docs/shot-gate.md`).
 - Visual changes end with renders (`zig build shot`, the text demo, or conformance) that a person looks at. A passing
   test is not a visual check.
@@ -113,12 +135,11 @@ refuses a tree with uncommitted or untracked changes under the shipped paths and
   watched roots or the watcher is down or busy (`docs/dev-loop.md`): never trust an older status. There is no
   touch-`build.zig` fallback. Do not run one-shot dev-profile builds. The watcher also relaunches the game when its binary
   changed. Stop it by PID when done. `zig build release` is the clean LLVM build (`docs/dev-loop.md`).
-- **Combat bench.** Run `cd tools/combat-bench && zig build check` and `zig build bench` (RTX 3060; cite the numbers
-  against `baselines/`) only for changes to per-frame code (host rendering, UI layout, draw and text, anim, sequencing
-  and similar hot paths) or when asked. Other changes skip it; it is in no default or root test step. A change that
-  slows a frame on purpose re-records the baseline (`zig build bench -- --record`) in the same commit, with the reason in
-  the message; a legitimate change to the replay outcome edits `src/golden.zig` the same way. A hardware adapter with no
-  baseline fails (`--record` it, or `--no-gate`); software adapters run for correctness only.
+- **Combat bench** (stage 4, or the stage-1 check of a per-frame optimisation: host rendering, UI layout, draw and text,
+  anim, sequencing and similar hot paths). Cite the numbers against `baselines/`; it is in no default or root test step. A
+  change that slows a frame on purpose re-records the baseline (`zig build bench -- --record`) in the same commit, with the
+  reason in the message; a legitimate change to the replay outcome edits `src/golden.zig` the same way. A hardware adapter
+  with no baseline fails (`--record` it, or `--no-gate`); software adapters run for correctness only.
 
 ## Rules
 
@@ -148,13 +169,16 @@ zig build cross
 
 ## Parallel work
 
-- One git worktree per job, beside the main checkout: `~/ws/gabkit-<job>` on branch `<job>`. Link the large
-  git-ignored inputs from the main checkout instead of copying them: `gum/artifacts`, `artifacts/packages`,
-  `artifacts/nuget-http-cache`. Read through those links; never write through or delete them.
-- Scratch output goes under the package's `artifacts/` (`ui/artifacts/`, `gum/artifacts/` in the main checkout only).
+- One git worktree per job, beside the main checkout, made with `~/ws/bin/gk-worktree-new <job> release-<version>`: it
+  creates `~/ws/gabkit-<job>` on branch `<job>` from the release branch, links the large git-ignored inputs from the main
+  checkout (`gum/artifacts`, `artifacts/packages`, `artifacts/nuget-http-cache`; read through those links, never write
+  through or delete them) and seeds each `.zig-cache` from the warmest worktree, so the first build is incremental.
+- Scratch output goes under the package's `artifacts/` (`ui/artifacts/`, `gum/artifacts/` in the main checkout only), never
+  `/tmp` or the agent scratchpad (RAM-backed here; GKIT-D140).
 - Remove the worktree after its branch merges (`git worktree remove`, then delete the branch).
 
 ## Git
 
-- Remote `origin` is `gabins123/gabkit`; the branch is `main`. Commit or push only when asked.
+- Remote `origin` is `gabins123/gabkit`. Features merge into the current `release-<version>` branch; only a verified
+  release merges into `main` (stages above). The main checkout `~/ws/gabkit` stays on `main`. Commit or push only when asked.
 - One-line commit messages. Never stage `artifacts/`, `zig-out/`, `.zig-cache/` or anything secret.
