@@ -2765,10 +2765,16 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   override, emissive and flash, and the per-vertex fog factor. A shaded vertex's varyings go from 104 to 62 bytes
   (26 floats; 5 floats and 21 halves) beside the 16-byte position; the fragment inputs and `shadow-mask.frag`'s colour are `mediump` too. The vertex stages
   normalize the normal and the tangent before writing them (the instance scale squared would overflow a half float; the fragment
-  stage normalized them anyway). SPIRV-Cross keeps `float` on the Metal interface, so the MSL differs only by the added code.
+  stage normalized them anyway), and the instance record clamps `Instance.emissive` to the half float range (`half_max`, 65504),
+  so a larger value does not become infinite on fp16 hardware. Pixels can move: most by 1 or 2 of 255, but a specular highlight
+  on a glossy surface by more (109 of 255 on one pixel of the scene3d demo on desktop), because of the per-vertex normalize.
+  Interpolation on a non-uniformly scaled instance also changes, since a longer normal no longer outweighs the others. On fp16
+  hardware a large, smooth, very glossy surface near the roughness floor may show stepped highlights (not yet checked on a device).
+  SPIRV-Cross keeps `float` on the Metal interface, so the MSL differs only by the added code.
   `pbr.frag` reads `flags.x` bits 3, 4 and 5 (metal-roughness, occlusion and emissive map resolved, set by
   `fillMaterial` like bit 0 for the normal map) and skips the tap of a missing map under a uniform branch, with the white
-  stand-in's values in its place (`mr = 1`, occlusion 1, emissive map 1), so a material without those maps draws the same pixels.
+  stand-in's values in its place (`mr = 1`, occlusion 1, emissive map 1), so a material without those maps draws the same pixels. A map the
+  material references but the resolver did not return counts as missing.
 - Local light shadow casters (GKIT-51): before a point or spot light's maps cull their casters, one conservative reach test
   per instance and light (a point light's six faces share it: a cube of half side `tan_half * (far + r) + r * sqrt(1 +
   tan_half^2)` around the light, which the faces' union fits in; a spot's square cone along its map's view axis) leaves

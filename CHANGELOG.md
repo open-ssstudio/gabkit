@@ -4,8 +4,12 @@
 
 - 3D vertex cost on tile-based GPUs (GKIT-89, GKIT-90): the PBR mesh vertex stages write every varying but the world position and
   the UV at `mediump` (about 120 to 78 bytes a shaded vertex), and `pbr.frag` skips the metal-roughness, occlusion and emissive taps of
-  a material that has no such map (`flags.x` bits 3 to 5). The normal and tangent are normalized in the vertex stage. Pixels may
-  differ in the last bit of a half float; a game with a shot gate re-checks its shots.
+  a material that has no such map (`flags.x` bits 3 to 5, set from the textures that resolved). The normal and tangent are normalized
+  in the vertex stage, and `Instance.emissive` is clamped to the half float range in the record. **Pixels can move:** most differ by
+  at most 1 or 2 of 255, but specular highlights on glossy surfaces can move more (up to 109 of 255 on one pixel of the scene3d demo
+  on desktop, from the per-vertex normalize). Interpolation on a non-uniformly scaled instance also changes, because a longer
+  normal no longer outweighs the others. On fp16 hardware (Mali) a large, smooth, very glossy surface near the roughness floor may
+  show stepped highlights; check it on a device. A game with a shot gate re-checks its shots.
 - **Performance: an empty world pass after a `scene3d` layer is no longer recorded (GKIT-88).** Inside a `post_world` bracket the pass
   that resumed after the scene was opened and closed as LOAD/STORE even when nothing drew after the scene (no run, no clear), which
   on a tile-based GPU reads and writes the whole world target every frame. It is now dropped; the picture is unchanged and

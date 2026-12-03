@@ -357,6 +357,13 @@ fn flashBytes(f: draw.Color) [4]u8 {
     return .{ f.r, f.g, f.b, f.a };
 }
 
+/// The largest finite half float: the mesh vertex stages write the emissive as a `mediump` varying, which is infinite above it on fp16 hardware.
+const half_max: f32 = 65504;
+
+fn halfClamp(v: f32) f32 {
+    return std.math.clamp(v, -half_max, half_max);
+}
+
 /// An instance's flash as the two record floats (pbr.vert): 12 bits each of red and green in the first, blue and the amount in the
 /// second, as integers a float holds exactly. An amount that rounds to zero is two zeros, whatever the colour.
 fn flashFloats(f: [4]f32) [2]f32 {
@@ -5029,7 +5036,7 @@ pub const State = struct {
             m[12],            m[13],                   m[14],
             inst.tint[0],     inst.tint[1],            inst.tint[2],
             inst.tint[3],     inst.metallic orelse -1, inst.roughness orelse -1,
-            inst.emissive[0], inst.emissive[1],        inst.emissive[2],
+            halfClamp(inst.emissive[0]), halfClamp(inst.emissive[1]), halfClamp(inst.emissive[2]),
             0,                flash[0],                flash[1],
         } };
     }
@@ -5922,7 +5929,7 @@ test "pooled static caster records retain each node transform across shadow view
     try testing.expectEqual(prims.len * @sizeOf(Record), state.stats.shadow_record_bytes);
 }
 
-test "material flags name the maps that resolved (GKIT-90)" {
+test "material flags name the maps that resolved, not the ones referenced (GKIT-90)" {
     const testing = std.testing;
     const a = testing.allocator;
     var drawer = try host.gpu.HeadlessDrawer.initWith(a, .{ .max_quads = 16 }, .{});
@@ -5933,26 +5940,42 @@ test "material flags name the maps that resolved (GKIT-90)" {
     var textures: [gk_mesh.format.slot_count]gk_mesh.write.TextureIn = @splat(.{});
     textures[@intFromEnum(gk_mesh.format.Slot.base_color)] = .{ .image = 0, .srgb = true };
     textures[@intFromEnum(gk_mesh.format.Slot.metallic_roughness)] = .{ .image = 0 };
+    textures[@intFromEnum(gk_mesh.format.Slot.occlusion)] = .{ .image = 2 };
     textures[@intFromEnum(gk_mesh.format.Slot.emissive)] = .{ .image = 1, .srgb = true };
     const bytes = try gk_mesh.write.build(a, .{
         .nodes = &.{.{ .mesh = 0 }},
         .meshes = &.{.{ .first_primitive = 0, .primitive_count = 2 }},
         .primitives = &.{ .{ .material = 0, .vertices = prim.vertices, .indices = prim.indices }, prim },
         .materials = &.{.{ .textures = textures }},
-        .images = &.{ .{ .uri = "mr.png" }, .{ .uri = "glow.png" } },
+        .images = &.{ .{ .uri = "mr.png" }, .{ .uri = "glow.png" }, .{ .uri = "ao.png" } },
     });
     defer a.free(bytes);
     const Resolve = struct {
-        fn run(_: ?*anyopaque, _: []const u8) ?Texture {
+        fn run(ctx: ?*anyopaque, uri: []const u8) ?Texture {
+            const ao_resolves: *const bool = @ptrCast(@alignCast(ctx.?));
+            if (!ao_resolves.* and std.mem.eql(u8, uri, "ao.png")) return null;
             return .{ .handle = @ptrFromInt(8), .width = 1, .height = 1 };
         }
     };
-    const mesh = try drawer.loadMesh(bytes, .{ .resolve = Resolve.run });
-    const prims = drawer.inner.scene.meshRec(mesh).?.prims;
-    // Base colour sRGB (2), emissive sRGB (4), metal-roughness map (8), emissive map (32); no normal map, no occlusion map.
-    try testing.expectEqual(@as(u32, 2 | 4 | 8 | 32), prims[0].material.flags[0]);
+    // Base colour sRGB (2), emissive sRGB (4), metal-roughness map (8), emissive map (32); no normal map. The occlusion map (16) is
+    // referenced in both loads and set only when its texture resolved.
+    var ao_resolves = false;
+    const missing = try drawer.loadMesh(bytes, .{ .ctx = &ao_resolves, .resolve = Resolve.run });
+    const missing_prims = drawer.inner.scene.meshRec(missing).?.prims;
+    try testing.expectEqual(@as(u32, 2 | 4 | 8 | 32), missing_prims[0].material.flags[0]);
     // A primitive without a material has no maps and no flags: pbr.frag takes the white stand-in's values.
-    try testing.expectEqual(@as(u32, 0), prims[1].material.flags[0]);
+    try testing.expectEqual(@as(u32, 0), missing_prims[1].material.flags[0]);
+    ao_resolves = true;
+    const found = try drawer.loadMesh(bytes, .{ .ctx = &ao_resolves, .resolve = Resolve.run });
+    try testing.expectEqual(@as(u32, 2 | 4 | 8 | 16 | 32), drawer.inner.scene.meshRec(found).?.prims[0].material.flags[0]);
+}
+
+test "the record's emissive stays inside the half float range (GKIT-89)" {
+    const inst: Instance = .{ .mesh = @fromBackingInt(1), .emissive = .{ 1e6, -1e6, 3 } };
+    const record = State.recordFrom(&inst, Mat4.identity, false);
+    try std.testing.expectEqual(@as(f32, half_max), record.v[18]);
+    try std.testing.expectEqual(@as(f32, -half_max), record.v[19]);
+    try std.testing.expectEqual(@as(f32, 3), record.v[20]);
 }
 
 test "local light reach rejects only casters that every shadow map of the light rejects (GKIT-51)" {

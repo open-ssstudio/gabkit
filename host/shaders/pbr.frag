@@ -15,8 +15,8 @@
 // flat colour by the distance, per pixel or from the vertex stage, after the volumetric fog.
 // AO multiplies the screen-space ambient occlusion into the ambient and indirect term, never the direct sun or point lights.
 layout(location=0) in vec3 v_world;
-// Every varying but the world position and the UV is mediump (RelaxedPrecision): the vertex stage writes them as half floats, which halves
-// the tile-based GPU's varying traffic. The world position feeds the lighting distance, shadow and cluster lookups and stays highp; so does the
+// Every varying but the world position and the UV is mediump (RelaxedPrecision): the vertex stage writes them as half floats, which cuts
+// the tile-based GPU's varying traffic by about 40% (104 to 62 bytes a vertex). The world position feeds the lighting distance, shadow and cluster lookups and stays highp; so does the
 // UV, which is a texture coordinate that tiles far past 1.
 layout(location=1) in mediump vec3 v_normal;
 layout(location=2) in mediump vec4 v_tangent;
