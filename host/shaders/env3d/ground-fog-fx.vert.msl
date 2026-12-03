@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 7fb102703bbd18ee8d71a34035d8eb418948696c44e734cdd5803f0455602d45
+// GabKit source SHA-256: 3ae1eeada50afb9029ee1ec1a661e0e2ad8d385d0da8fc39a09133b9b2693db4
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -107,6 +107,8 @@ struct Fog
     float4 ribbon;
     float4 finish;
     float4 pixel;
+    float4 bake_rect;
+    float4 bake_map;
     float4 fx_flow;
     float4 fx_phase;
     float4 fx_light;

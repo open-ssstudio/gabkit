@@ -2,18 +2,30 @@
 #extension GL_GOOGLE_include_directive : require
 // Ground fog: the fragment. The fog's shape (a smooth layer depth for the opacity, a smooth normal for the shading) comes from the vertex
 // stage, which evaluates it with four taps one texel apart and lets the rasteriser interpolate it (with a disturbance texture or carvers the
-// carve is applied per pixel; MOTION still recomputes it all per pixel).
+// carve is applied per pixel). The MOTION variants bake it all into a world-space target instead (see BAKE below).
 // The opacity is a fake volume: the length of the view ray between the fog's surface and the scene behind it (the scene's depth, kept by
 // its pass), shaped so that the fog thins to nothing at its top. The fog is lit like a rough surface (a wrapped Lambert of the sun with its cascaded shadow plus the ambient, SHADOW)
 // mixed with its own colour by `lighting`. Output is encoded like the scene's (misc.x).
-layout(location=0) in vec3 v_world;
 #ifdef MOTION
-layout(location=1) in vec2 v_curl;
+// The MOTION fog is baked (ground-fog-baked.frag draws it): this shader, built with BAKE, evaluates its shape and lighting once per texel of
+// a world-space target instead of once per pixel.
+#ifndef BAKE
+#error MOTION is only built with BAKE
+#endif
 #define MOTION_NORMAL
+layout(location=1) out vec4 out_color; // the lit colour, before the scene's distance fog and the output encoding
+layout(location=0) out vec4 out_shape; // x: layer depth, y: density, z: floor fade (0: no fog)
+layout(set=2,binding=0) uniform sampler2D t_noise;
+layout(set=2,binding=1) uniform sampler2D t_disturb;
+layout(set=2,binding=2) uniform sampler2D t_detail;
+#ifdef SHADOW
+layout(set=2,binding=3) uniform sampler2DShadow t_shadow;
+layout(set=2,binding=4,std430) readonly buffer Lit { uvec4 lit[]; };
+#endif
 #else
+layout(location=0) in vec3 v_world;
 layout(location=1) in vec4 v_shape;
 layout(location=2) in float v_carved;
-#endif
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_noise;
 layout(set=2,binding=1) uniform sampler2D t_disturb;
@@ -22,6 +34,7 @@ layout(set=2,binding=3) uniform sampler2D t_detail;
 #ifdef SHADOW
 layout(set=2,binding=4) uniform sampler2DShadow t_shadow;
 layout(set=2,binding=5,std430) readonly buffer Lit { uvec4 lit[]; };
+#endif
 #endif
 #define GFOG_UBO_SET 3
 #include "ground-fog.glsl"
@@ -249,17 +262,220 @@ float ditherAlpha(float alpha) {
     return mix(alpha, (floor(a) + step(threshold, fract(a))) / levels, finish.z);
 }
 
+#ifdef BAKE
+// One texel of the baked fog (docs/3d.md "Ground fog on a tiler"): the shape, the detail and the lighting of the fog at a world position, seen along
+// the view direction of its surface point. ground-fog-baked.frag takes the opacity from the layer depth and the density and the colour from the
+// lighting, so it makes no noise, detail or shadow tap. What this drops against a per-pixel evaluation is the scene's depth: the shafts march to
+// the bottom of the slab, never to an object standing in it.
 void main() {
-#ifdef MOTION
-    vec2 xz = v_world.xz;
+    vec2 xz = bake_rect.xy + gl_FragCoord.xy * bake_map.x;
+    vec2 curl = fx_motion.x > 0.0 ? idleCurl(xz) : vec2(0.0);
     vec3 bank;
     vec2 offset_a, offset_b, coverage_xz;
     float weight, profile, amount, disc_edge;
     vec2 amount_slope;
-    float layer = fogDepth(xz, v_curl, bank, offset_a, offset_b, weight, coverage_xz, profile, amount, amount_slope, disc_edge);
-    if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
+    float layer = fogDepth(xz, curl, bank, offset_a, offset_b, weight, coverage_xz, profile, amount, amount_slope, disc_edge);
+    out_color = vec4(0.0);
+    out_shape = vec4(0.0);
+    if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) return;
+    // The fog's surface as the mesh has it, and the view ray through it.
+    float macro_layer = layer;
+    vec3 surface = vec3(xz.x, look.y + 0.02 + macro_layer, xz.y);
+    bool ortho = eye.w > 0.5;
+    vec3 dir = ortho ? fwd.xyz : normalize(surface - eye.xyz);
+    float forward_cos = max(dot(dir, fwd.xyz), 1e-4);
+    float descent = max(-dir.y, 0.02);
+    vec4 clip = view_proj * vec4(surface, 1.0);
+    float frag_depth = viewDepth(clip.z / clip.w);
+
+    float density = tint.a;
+    float lip = 0.0;
+    float lip_crease = 1.0;
+    float curl_shade = 1.0;
+    if (fx_detail_wind_and_carve.z > 0.0) {
+        if (bank.y > 0.0) density *= pow(max(1.0 - bank.y, 0.0), fx_detail_wind_and_carve.z);
+        lip = smoothstep(0.025, 0.48, -bank.y);
+    }
+    float crease = 1.0;
+    float streamer = 0.0;
     vec2 billow_slope = vec2(0.0);
+    if (any(greaterThan(detail, vec4(0.0)))) {
+        vec2 local = xz - grid.xy;
+        float cover = clamp(layer / max(look.x, 0.001), 0.0, 1.0);
+        float edge = 1.0 - smoothstep(0.28, 0.78, cover);
+        edge = max(edge, lip * 0.62);
+        bool sample_billows = (cover > 0.0 || (detail.w > 0.0 && bank.x > 0.0)) && (detail.x > 0.0 || detail.y > 0.0);
+        // Blend the small idle displacements into a shared detail anchor. Field advection still samples
+        // both phases independently, so a strong local flow can wrap without smearing the atlas.
+        vec2 idle_a = curl * fx_motion.z;
+        vec2 idle_b = curl * fx_motion.w;
+        vec2 idle = mix(idle_a, idle_b, weight);
+        vec2 detail_a = fx_motion.y > 0.5 ? offset_a - idle_a : vec2(0.0);
+        vec2 detail_b = fx_motion.y > 0.5 ? offset_b - idle_b : vec2(0.0);
+        vec2 flow_anchor = mix(detail_a, detail_b, weight);
+        // Let advected filaments show through the lip while the disturbed fog is still moving.
+        float curl_amount = smoothstep(0.035, 0.38, length(flow_anchor));
+        edge = max(edge, curl_amount * 0.65);
+        bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
+        vec2 local_a = local - idle - (weight >= 1.0 ? detail_b : detail_a);
+        vec2 local_b = local - idle - detail_b;
+        bool blend = weight > 0.0 && weight < 1.0 && any(notEqual(detail_a, detail_b));
+        // The low-frequency slice warp is shared across the two phases.
+        float warp_a = (sample_billows || sample_ribbons) ? sliceWarp(xz - idle - flow_anchor) : 0.0;
+        if (sample_billows) {
+            vec3 billow = billowAt(local_a, warp_a);
+            if (blend) billow = mix(billow, billowAt(local_b, warp_a), weight);
+            float lobe = billow.r;
+            // Anchor the broad body to the primary hill while the atlas changes the fine surface.
+            if (fx_motion.x > 0.0) lobe = mix(lobe, bank.z, 0.72 * (1.0 - lip));
+            float swell = smoothstep(0.17, 0.83, lobe);
+            layer *= 1.0 + detail.x * (swell - 0.5) * 1.1;
+            density *= 1.0 + detail.x * (swell - 0.5) * 1.35;
+            if (detail.y > 0.0) {
+                billow_slope = (billow.gb - 0.5) * (9.0 * detail.y * smoothstep(0.0, 0.3, cover));
+                crease = 1.0 - detail.y * 0.62 * (1.0 - smoothstep(0.14, 0.64, lobe));
+            }
+        }
+        if (sample_ribbons) {
+            float strand = strandAt(local_a, warp_a);
+            if (blend) strand = mix(strand, strandAt(local_b, warp_a), weight);
+            lip_crease = mix(1.0, 0.68 + 0.5 * smoothstep(0.24, 0.65, strand), lip);
+            curl_shade = 1.0 - 0.58 * curl_amount * smoothstep(0.38, 0.68, strand);
+            layer *= 1.0 - detail.z * edge * smoothstep(0.36, 0.59, strand);
+            streamer = detail.w * clamp(bank.x, 0.0, 1.0) * edge * smoothstep(0.48, 0.78, strand);
+            layer += look.x * 0.36 * streamer;
+        }
+        // Move the effective top along the same ray. The original mesh remains the raster proxy.
+        float shift = (macro_layer - layer) / descent * smoothstep(0.02, 0.22, -dir.y);
+        surface += dir * shift;
+        frag_depth += shift * forward_cos;
+    }
+    float floor_fade = smoothstep(0.0, max(shading.y, 1e-3), layer);
+    if (streamer > 0.0) floor_fade = max(floor_fade, streamer * 0.75);
+    out_shape = vec4(layer, density, floor_fade, 0.0);
+    if (floor_fade <= 0.0) return;
+
+    if (field.z > 0.0 && profile > 0.0 && disc_edge > 0.0) {
+        vec2 uv = (xz - field.xy) * field.zw;
+        if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+            amount_slope += disc_edge * fieldFillSlope(uv, bank.y);
+        }
+    }
+    // Span the bilinear noise texels with two taps that share the centre's phase offsets.
+    // The product rule adds the independent slope of the carve, pile and disc fade.
+    float e = max(grid.z / grid.w, 0.19);
+    vec2 dx = vec2(e, 0.0);
+    vec2 dz = dx.yx;
+    vec2 profiles = vec2(motionProfile(motionHills(xz + dx, offset_a, offset_b, weight), coverage_xz + dx),
+                         motionProfile(motionHills(xz + dz, offset_a, offset_b, weight), coverage_xz + dz));
+    vec2 rise = look.x * (amount * (profiles - profile) + (profile * e) * amount_slope);
+    rise = clamp(rise, -2.0 * e, 2.0 * e);
+    vec3 n = normalize(vec3(-rise.x, e, -rise.y));
+    if (any(notEqual(billow_slope, vec2(0.0)))) n = normalize(n - vec3(billow_slope.x, 0.0, billow_slope.y));
+
+#ifdef SHAFTS
+    float sun_visibility;
+    vec3 marched_glow;
+    vec3 marched_bowls;
+    float slab_exit = max(surface.y - look.y, 0.0) / max(-dir.y, 0.02);
+    marchShafts(surface, dir, slab_exit, frag_depth, sun_visibility, marched_glow, marched_bowls);
+#endif
+    vec3 sun_light = vec3(0.0);
+    if (sun.w > 0.5) {
+        float n_dot_l = dot(n, sun.xyz);
+        float shadow = 1.0;
+#ifdef SHAFTS
+        shadow = sun_visibility;
+#elif defined(SHADOW)
+        if (screen.z > 0.5) shadow = sunShadowAt(surface, n, clamp(n_dot_l, 0.0, 1.0), frag_depth);
+#endif
+        // Godot's diffuse_lambert_wrap at the fog's roughness of 1: (n.l + 1) / 4 (the light's pi cancels the BRDF's 1 / pi), so the
+        // fog never goes black on its far side and a crest facing the sun gets half the light a plain Lambert surface would.
+        sun_light = sun_color.rgb * (clamp(n_dot_l, -1.0, 1.0) + 1.0) * 0.25 * shadow;
+    }
+    vec3 ambient = mix(ground.rgb, sky.rgb, n.y * 0.5 + 0.5);
+    vec3 c = tint.rgb * shading.x * (sun_light + ambient) + tint.rgb * (1.0 - shading.x);
+    if (detail.y > 0.0) c *= crease;
+    c *= (1.0 + 0.62 * lip) * lip_crease * curl_shade;
+#ifdef FX
+    int n_lights = min(int(fx_phase.z), 16);
+#ifdef SHAFTS
+    if (n_lights > 0 || shaft_params.x > 0u) {
 #else
+    if (n_lights > 0) {
+#endif
+        // The lights near the fog (the top few of the scene's, chosen on the CPU): a wrapped Lambert on the surface like the sun's, and an
+        // in-scatter glow evaluated inside the column with a softer core so a lantern does not hot-spot. Unshadowed.
+        vec3 diffuse = vec3(0.0);
+#ifdef SHAFTS
+        vec3 glow = marched_glow;
+        vec3 bowls = marched_bowls;
+#else
+        vec3 glow = vec3(0.0);
+        vec3 bowls = vec3(0.0);
+#endif
+        vec3 inside = vec3(surface.x, look.y + 0.02 + fx_light.z * layer, surface.z);
+        float bowl_gain = 0.0;
+        if (finish.y > 0.0) {
+            float rim = smoothstep(0.04, 0.47, bank.y) * (1.0 - smoothstep(0.47, 0.97, bank.y));
+            bowl_gain = finish.y * (0.42 + 1.55 * rim);
+        }
+        float glow_core = fx_light.y > 0.0 ? max(fx_light.w, 1e-3) : 0.0;
+        float bowl_core = bowl_gain > 0.0 ? max(0.15, fx_light.w * 1.6) : 0.0;
+        for (int i = 0; i < n_lights; ++i) {
+            vec3 colour = fx_lights[i * 3 + 1].rgb;
+            vec3 lp = fx_lights[i * 3].xyz;
+#ifdef SHAFTS
+            bool masked = (shaft_params.z & (1u << uint(i))) != 0u;
+#endif
+            if (fx_light.x > 0.0) {
+                vec3 to_light = lp - surface;
+                float unused_bowl;
+                float atten = fxAtten(i, to_light, 0.0625, 0.0, unused_bowl);
+                if (atten > 0.0) {
+                    float l_dot = dot(n, to_light) * inversesqrt(max(dot(to_light, to_light), 1e-8));
+#ifdef SHAFTS
+                    if (masked) {
+                        int slot = int((shaft_params.w >> (2u * uint(i))) & 3u);
+                        uint slice = localShaftSlice(slot, fx_lights[i * 3 + 2].w > 0.0, to_light);
+                        vec4 p = ld(lit_info.y + slice * 6u + 5u);
+                        float dist = length(to_light);
+                        float texel = p.x + p.y * dist;
+                        float cos_theta = clamp(l_dot, 0.0, 1.0);
+                        float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+                        vec3 receiver = surface + n * (shadow_bias.x * texel * sin_theta)
+                            + to_light * (shadow_bias.y * texel / max(dist, 1e-4));
+                        atten *= shaftShadow(slice, receiver, 1u);
+                    }
+#endif
+                    diffuse += colour * atten * (clamp(l_dot, -1.0, 1.0) + 1.0) * 0.25;
+                }
+            }
+#ifdef SHAFTS
+            if (masked) continue;
+#endif
+            if (glow_core > 0.0 || bowl_core > 0.0) {
+                float bowl;
+                float atten = fxAtten(i, lp - inside, glow_core, bowl_core, bowl);
+                if (glow_core > 0.0) glow += colour * atten;
+                if (bowl_core > 0.0) bowls += colour * bowl;
+            }
+        }
+        vec3 albedo = mix(vec3(1.0), tint.rgb / max(max(tint.r, max(tint.g, tint.b)), 1e-4), 0.5);
+        vec3 scatter = albedo * glow * fx_light.y;
+        if (bowl_gain > 0.0) scatter += albedo * bowls * bowl_gain;
+        if (fx_phase.w > 0.0) {
+            scatter = clamp(scatter, vec3(0.0), vec3(1e20));
+            float peak = max(scatter.r, max(scatter.g, scatter.b));
+            scatter *= fx_phase.w / max(fx_phase.w + peak, 1e-6);
+        }
+        c += tint.rgb * shading.x * fx_light.x * diffuse + scatter;
+    }
+#endif
+    out_color = vec4(c, 0.0);
+}
+#else
+void main() {
     float e = grid.z / grid.w;
     vec2 xz = v_world.xz;
     vec2 bank = vec2(v_shape.w, v_carved);
@@ -274,7 +490,6 @@ void main() {
     }
     if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
     vec3 n = normalize(vec3(-v_shape.y, 2.0 * e, -v_shape.z));
-#endif
 
     // The scene behind the fog, along the view ray.
     bool ortho = eye.w > 0.5;
@@ -292,15 +507,6 @@ void main() {
     float descent = max(-dir.y, 0.02);
     vec3 surface = v_world;
     float density = tint.a;
-#ifdef MOTION
-    float lip = 0.0;
-    float lip_crease = 1.0;
-    float curl_shade = 1.0;
-    if (fx_detail_wind_and_carve.z > 0.0) {
-        if (bank.y > 0.0) density *= pow(max(1.0 - bank.y, 0.0), fx_detail_wind_and_carve.z);
-        lip = smoothstep(0.025, 0.48, -bank.y);
-    }
-#endif
     float crease = 1.0;
     float streamer = 0.0;
     if (any(greaterThan(detail, vec4(0.0)))) {
@@ -308,54 +514,7 @@ void main() {
         float macro_layer = layer;
         float cover = clamp(layer / max(look.x, 0.001), 0.0, 1.0);
         float edge = 1.0 - smoothstep(0.28, 0.78, cover);
-#ifdef MOTION
-        edge = max(edge, lip * 0.62);
-#endif
         bool sample_billows = (cover > 0.0 || (detail.w > 0.0 && bank.x > 0.0)) && (detail.x > 0.0 || detail.y > 0.0);
-#ifdef MOTION
-        // Blend the small idle displacements into a shared detail anchor. Field advection still samples
-        // both phases independently, so a strong local flow can wrap without smearing the atlas.
-        vec2 idle_a = v_curl * fx_motion.z;
-        vec2 idle_b = v_curl * fx_motion.w;
-        vec2 idle = mix(idle_a, idle_b, weight);
-        vec2 detail_a = fx_motion.y > 0.5 ? offset_a - idle_a : vec2(0.0);
-        vec2 detail_b = fx_motion.y > 0.5 ? offset_b - idle_b : vec2(0.0);
-        vec2 flow_anchor = mix(detail_a, detail_b, weight);
-        // Let advected filaments show through the lip while the disturbed fog is still moving.
-        float curl = smoothstep(0.035, 0.38, length(flow_anchor));
-        edge = max(edge, curl * 0.65);
-        bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
-        vec2 local_a = local - idle - (weight >= 1.0 ? detail_b : detail_a);
-        vec2 local_b = local - idle - detail_b;
-        bool blend = weight > 0.0 && weight < 1.0 && any(notEqual(detail_a, detail_b));
-        // The low-frequency slice warp is shared across the two phases.
-        float warp_a = (sample_billows || sample_ribbons) ? sliceWarp(xz - idle - flow_anchor) : 0.0;
-        if (sample_billows) {
-            vec3 billow = billowAt(local_a, warp_a);
-            if (blend) billow = mix(billow, billowAt(local_b, warp_a), weight);
-            float lobe = billow.r;
-#ifdef FX
-            // Anchor the broad body to the primary hill while the atlas changes the fine surface.
-            if (fx_motion.x > 0.0) lobe = mix(lobe, bank.z, 0.72 * (1.0 - lip));
-#endif
-            float swell = smoothstep(0.17, 0.83, lobe);
-            layer *= 1.0 + detail.x * (swell - 0.5) * 1.1;
-            density *= 1.0 + detail.x * (swell - 0.5) * 1.35;
-            if (detail.y > 0.0) {
-                billow_slope = (billow.gb - 0.5) * (9.0 * detail.y * smoothstep(0.0, 0.3, cover));
-                crease = 1.0 - detail.y * 0.62 * (1.0 - smoothstep(0.14, 0.64, lobe));
-            }
-        }
-        if (sample_ribbons) {
-            float strand = strandAt(local_a, warp_a);
-            if (blend) strand = mix(strand, strandAt(local_b, warp_a), weight);
-            lip_crease = mix(1.0, 0.68 + 0.5 * smoothstep(0.24, 0.65, strand), lip);
-            curl_shade = 1.0 - 0.58 * curl * smoothstep(0.38, 0.68, strand);
-            layer *= 1.0 - detail.z * edge * smoothstep(0.36, 0.59, strand);
-            streamer = detail.w * clamp(bank.x, 0.0, 1.0) * edge * smoothstep(0.48, 0.78, strand);
-            layer += look.x * 0.36 * streamer;
-        }
-#else
         bool sample_ribbons = edge > 0.0 && (detail.z > 0.0 || detail.w > 0.0);
         // Both planes share a stationary world-space tap with a period of 8 times the golden ratio.
         float slice_warp = (sample_billows || sample_ribbons) ? 0.3 * noiseAt(xz / (8.0 * 1.618034) + vec2(0.1237, 0.3891)) : 0.0;
@@ -376,11 +535,7 @@ void main() {
             streamer = detail.w * clamp(bank.x, 0.0, 1.0) * edge * smoothstep(0.48, 0.78, strand);
             layer += look.x * 0.36 * streamer;
         }
-#endif
         // Move the effective top along the same pixel's ray. The original mesh remains the raster proxy.
-#ifdef MOTION
-        macro_layer = v_world.y - look.y - 0.02;
-#endif
         float shift = (macro_layer - layer) / descent * smoothstep(0.02, 0.22, -dir.y);
         surface += dir * shift;
         frag_depth += shift * forward_cos;
@@ -403,25 +558,6 @@ void main() {
     if (finish.z > 0.0 && alpha >= 0.002) alpha = ditherAlpha(alpha);
     if (alpha < 0.002) discard;
 
-#ifdef MOTION
-    if (field.z > 0.0 && profile > 0.0 && disc_edge > 0.0) {
-        vec2 uv = (xz - field.xy) * field.zw;
-        if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
-            amount_slope += disc_edge * fieldFillSlope(uv, bank.y);
-        }
-    }
-    // Span the bilinear noise texels with two taps that share the centre's phase offsets.
-    // The product rule adds the independent slope of the carve, pile and disc fade.
-    float e = max(grid.z / grid.w, 0.19);
-    vec2 dx = vec2(e, 0.0);
-    vec2 dz = dx.yx;
-    vec2 profiles = vec2(motionProfile(motionHills(xz + dx, offset_a, offset_b, weight), coverage_xz + dx),
-                         motionProfile(motionHills(xz + dz, offset_a, offset_b, weight), coverage_xz + dz));
-    vec2 rise = look.x * (amount * (profiles - profile) + (profile * e) * amount_slope);
-    rise = clamp(rise, -2.0 * e, 2.0 * e);
-    vec3 n = normalize(vec3(-rise.x, e, -rise.y));
-    if (any(notEqual(billow_slope, vec2(0.0)))) n = normalize(n - vec3(billow_slope.x, 0.0, billow_slope.y));
-#endif
 
 #ifdef SHAFTS
     float sun_visibility;
@@ -446,9 +582,6 @@ void main() {
     vec3 ambient = mix(ground.rgb, sky.rgb, n.y * 0.5 + 0.5);
     vec3 c = tint.rgb * shading.x * (sun_light + ambient) + tint.rgb * (1.0 - shading.x);
     if (detail.y > 0.0) c *= crease;
-#ifdef MOTION
-    c *= (1.0 + 0.62 * lip) * lip_crease * curl_shade;
-#endif
 #ifdef FX
     int n_lights = min(int(fx_phase.z), 16);
 #ifdef SHAFTS
@@ -527,3 +660,4 @@ void main() {
     if (dfog.color.w > 0.0) c = mix(c, dfog.color.rgb, classicFogFactor(dfog, surface));
     out_color = vec4(encodeOut(c), alpha);
 }
+#endif

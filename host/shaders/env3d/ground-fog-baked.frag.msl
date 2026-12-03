@@ -1,0 +1,256 @@
+// GabKit source SHA-256: ac63011f4534644b36b06caefc55d427a294dd10e53554684a697c2da04e05d8
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct ClassicFog
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct ClassicFog_1
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct Fog
+{
+    float4x4 view_proj;
+    float4 grid;
+    float4 look;
+    float4 drift;
+    float4 cover;
+    float4 disc;
+    float4 tint;
+    float4 shading;
+    float4 eye;
+    float4 fwd;
+    float4 clip_map;
+    float4 screen;
+    float4 sun;
+    float4 sun_color;
+    float4 sky;
+    float4 ground;
+    float4 field;
+    float4 carver[8];
+    uint4 lit_info;
+    float4 sun_shadow;
+    float4 splits;
+    float4 shadow_bias;
+    ClassicFog_1 dfog;
+    float4 detail;
+    float4 detail_phase;
+    float4 ribbon;
+    float4 finish;
+    float4 pixel;
+    float4 bake_rect;
+    float4 bake_map;
+    float4 fx_flow;
+    float4 fx_phase;
+    float4 fx_light;
+    float4 fx_lights[48];
+    float4 fx_motion;
+    float4 fx_detail_wind_and_carve;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float3 v_world [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float viewDepth(thread const float& z, constant Fog& _136)
+{
+    return ((z * _136.clip_map.w) - _136.clip_map.y) / (_136.clip_map.x - (z * _136.clip_map.z));
+}
+
+static inline __attribute__((always_inline))
+float ditherAlpha(thread const float& alpha, constant Fog& _136, thread float4& gl_FragCoord, texture2d<float> t_detail, sampler t_detailSmplr)
+{
+    int2 cell = (int2(gl_FragCoord.xy) + int2(_136.pixel.xy)) & int2(31);
+    float threshold = ((t_detail.read(uint2(cell), 0).w * 255.0) + 0.5) / 256.0;
+    float levels = 24.0;
+    float a = alpha * levels;
+    return mix(alpha, (floor(a) + step(threshold, fract(a))) / levels, _136.finish.z);
+}
+
+static inline __attribute__((always_inline))
+float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
+{
+    float _39;
+    if (f.mode.x > 0.5)
+    {
+        _39 = distance(world, f.eye.xyz);
+    }
+    else
+    {
+        _39 = dot(f.view_z.xyz, world) + f.view_z.w;
+    }
+    float d = _39;
+    float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
+    if (t >= 1.0)
+    {
+        return f.color.w;
+    }
+    if (f.curve.z > 1.5)
+    {
+        float u = f.curve.w * t;
+        t = (1.0 - exp((-u) * u)) * f.mode.w;
+    }
+    else
+    {
+        if (f.curve.z > 0.5)
+        {
+            t = (1.0 - exp((-f.curve.w) * t)) * f.mode.w;
+        }
+    }
+    return fast::min(t, 1.0) * f.color.w;
+}
+
+static inline __attribute__((always_inline))
+float3 encodeOut(thread float3& c, constant Fog& _136)
+{
+    if (_136.shading.w > 1.5)
+    {
+        return powr(fast::max(c, float3(0.0)), float3(0.4545454680919647216796875));
+    }
+    if (_136.shading.w > 0.5)
+    {
+        c = fast::clamp(c, float3(0.0), float3(1.0));
+        return mix(c * 12.9200000762939453125, (powr(c, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), c));
+    }
+    return c;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _136 [[buffer(0)]], texture2d<float> t_bake_shape [[texture(0)]], texture2d<float> t_bake_color [[texture(1)]], texture2d<float> t_depth [[texture(2)]], texture2d<float> t_detail [[texture(3)]], sampler t_bake_shapeSmplr [[sampler(0)]], sampler t_bake_colorSmplr [[sampler(1)]], sampler t_depthSmplr [[sampler(2)]], sampler t_detailSmplr [[sampler(3)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float2 xz = fast::clamp(in.v_world.xz, _136.bake_rect.xy + float2(0.5 * _136.bake_map.x), _136.bake_rect.zw - float2(0.5 * _136.bake_map.x));
+    float2 uv = (xz - _136.bake_rect.xy) * _136.bake_map.y;
+    float4 shape = t_bake_shape.sample(t_bake_shapeSmplr, uv, level(0.0));
+    float layer = shape.x;
+    float density = shape.y;
+    float floor_fade = shape.z;
+    if (floor_fade <= 0.0)
+    {
+        discard_fragment();
+    }
+    bool ortho = _136.eye.w > 0.5;
+    float3 to_frag = in.v_world - _136.eye.xyz;
+    float _321;
+    if (ortho)
+    {
+        float param = gl_FragCoord.z;
+        _321 = viewDepth(param, _136);
+    }
+    else
+    {
+        _321 = length(to_frag);
+    }
+    float frag_dist = _321;
+    float3 _335;
+    if (ortho)
+    {
+        _335 = _136.fwd.xyz;
+    }
+    else
+    {
+        _335 = to_frag / float3(fast::max(frag_dist, 9.9999997473787516355514526367188e-05));
+    }
+    float3 dir = _335;
+    float param_1 = t_depth.sample(t_depthSmplr, (gl_FragCoord.xy / _136.screen.xy), level(0.0)).x;
+    float scene_depth = viewDepth(param_1, _136);
+    float param_2 = gl_FragCoord.z;
+    float frag_depth = viewDepth(param_2, _136);
+    float forward_cos = fast::max(dot(dir, _136.fwd.xyz), 9.9999997473787516355514526367188e-05);
+    float descent = fast::max(-dir.y, 0.0199999995529651641845703125);
+    float3 surface = in.v_world;
+    if (any(_136.detail > float4(0.0)))
+    {
+        float macro_layer = (in.v_world.y - _136.look.y) - 0.0199999995529651641845703125;
+        float shift = ((macro_layer - layer) / descent) * smoothstep(0.0199999995529651641845703125, 0.2199999988079071044921875, -dir.y);
+        surface += (dir * shift);
+        frag_depth += (shift * forward_cos);
+        float _423;
+        if (ortho)
+        {
+            _423 = frag_depth;
+        }
+        else
+        {
+            _423 = fast::max(frag_dist + shift, 0.0);
+        }
+        frag_dist = _423;
+    }
+    float ray_len = fast::max(scene_depth - frag_depth, 0.0) / forward_cos;
+    float slab = fast::max(layer, 0.001000000047497451305389404296875);
+    float t_base = slab / descent;
+    float _452;
+    if (ray_len <= t_base)
+    {
+        _452 = ((ray_len * ray_len) * descent) / slab;
+    }
+    else
+    {
+        _452 = ray_len;
+    }
+    float thickness = _452;
+    float alpha = ((1.0 - exp((-thickness) * density)) * floor_fade) * smoothstep(0.0, fast::max(_136.shading.z, 0.001000000047497451305389404296875), frag_dist);
+    float height_above_floor = (surface.y - _136.finish.w) + (dir.y * ray_len);
+    if ((_136.finish.x > 0.0) && (height_above_floor > 0.00200000009499490261077880859375))
+    {
+        float _502;
+        if (ortho)
+        {
+            _502 = 0.0199999995529651641845703125;
+        }
+        else
+        {
+            _502 = fast::max(0.0199999995529651641845703125, 0.001000000047497451305389404296875 * frag_depth);
+        }
+        float blend_height = _502;
+        float contact = smoothstep(0.00200000009499490261077880859375, 0.00200000009499490261077880859375 + blend_height, height_above_floor);
+        alpha *= mix(1.0, smoothstep(0.0, _136.finish.x, ray_len), contact);
+    }
+    if ((_136.finish.z > 0.0) && (alpha >= 0.00200000009499490261077880859375))
+    {
+        float param_3 = alpha;
+        alpha = ditherAlpha(param_3, _136, gl_FragCoord, t_detail, t_detailSmplr);
+    }
+    if (alpha < 0.00200000009499490261077880859375)
+    {
+        discard_fragment();
+    }
+    float3 c = t_bake_color.sample(t_bake_colorSmplr, uv, level(0.0)).xyz;
+    if (_136.dfog.color.w > 0.0)
+    {
+        ClassicFog param_4;
+        param_4.color = _136.dfog.color;
+        param_4.curve = _136.dfog.curve;
+        param_4.mode = _136.dfog.mode;
+        param_4.view_z = _136.dfog.view_z;
+        param_4.eye = _136.dfog.eye;
+        float3 param_5 = surface;
+        c = mix(c, _136.dfog.color.xyz, float3(classicFogFactor(param_4, param_5)));
+    }
+    float3 param_6 = c;
+    float3 _578 = encodeOut(param_6, _136);
+    out.out_color = float4(_578, alpha);
+    return out;
+}

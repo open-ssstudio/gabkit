@@ -885,6 +885,12 @@ test "scenes of one frame draw each their own grid resolution, whatever the hint
 
 /// The tile cull's picture and the full grid's of one scene: the pixels must be the same, and the cull must have dropped tiles.
 fn expectCullInvisible(rig: *Rig, scene: gpu.Scene3d, max_kept_percent: u32) !void {
+    return expectCullWithin(rig, scene, max_kept_percent, 0);
+}
+
+/// `expectCullInvisible` that lets up to `slack` pixels differ by one level: the baked MOTION fog samples a texture whose origin follows the cull, so
+/// a few pixels round differently.
+fn expectCullWithin(rig: *Rig, scene: gpu.Scene3d, max_kept_percent: u32, slack: usize) !void {
     rig.fx.no_cull = false;
     const culled = try shoot(rig, scene);
     const kept = rig.fx.stats(&rig.drawer);
@@ -898,7 +904,12 @@ fn expectCullInvisible(rig: *Rig, scene: gpu.Scene3d, max_kept_percent: u32) !vo
     try testing.expectEqual(kept.tiles_drawn * env.fog_tile_quads * env.fog_tile_quads, kept.quads_drawn);
     try testing.expect(kept.tiles_drawn * 100 <= all.tiles_drawn * max_kept_percent);
     try testing.expect(total(&culled) > 0);
-    try testing.expect(sameShot(&culled, &full));
+    var off: usize = 0;
+    for (culled, full) |a, b| {
+        try testing.expect(@abs(@as(i32, a) - b) <= @intFromBool(slack > 0));
+        off += @intFromBool(a != b);
+    }
+    try testing.expect(off <= slack);
 }
 
 test "the tile cull leaves the picture of the full grid, for an overhead, an orthographic and a grazing camera and for the disc's edge" {
@@ -947,10 +958,10 @@ test "the tile cull leaves the picture with a piled field, for the plain, FX and
     var motion: Fog = .denseBank();
     motion.time = 0.6;
     motion.field = on_field;
-    for ([_]Fog{ plain, flowing, motion }) |fog| {
-        try expectCullInvisible(rig, floorScene(topDown(), &list, fog), 50);
-        try expectCullInvisible(rig, floorScene(grazing(), &list, fog), 100);
-        try expectCullInvisible(rig, floorScene(fogV2Camera(2.5, -1.5), &list, fog), 50);
+    for ([_]Fog{ plain, flowing, motion }, [_]usize{ 0, 0, 32 }) |fog, slack| {
+        try expectCullWithin(rig, floorScene(topDown(), &list, fog), 50, slack);
+        try expectCullWithin(rig, floorScene(grazing(), &list, fog), 100, slack);
+        try expectCullWithin(rig, floorScene(fogV2Camera(2.5, -1.5), &list, fog), 50, slack);
     }
 }
 

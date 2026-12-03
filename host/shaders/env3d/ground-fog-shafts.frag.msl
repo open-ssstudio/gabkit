@@ -1,4 +1,4 @@
-// GabKit source SHA-256: d4b94b09aaa6573a82b6f17f901ef1df164e9d56201d7355324500c2850b5c83
+// GabKit source SHA-256: dfee053c6cb74cc408bae2e8c448eee3b15ef26ba46f2853d70c74ff57a38855
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -85,6 +85,8 @@ struct Fog
     float4 ribbon;
     float4 finish;
     float4 pixel;
+    float4 bake_rect;
+    float4 bake_map;
     float4 fx_flow;
     float4 fx_phase;
     float4 fx_light;
@@ -638,54 +640,54 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _227 [[buffer(0
         layer *= keep;
         bank = float2(bank.x * keep, carved);
     }
-    bool _1370 = layer <= 0.0;
-    bool _1384;
-    if (_1370)
+    bool _1371 = layer <= 0.0;
+    bool _1385;
+    if (_1371)
     {
-        bool _1376 = _227.detail.w <= 0.0;
-        bool _1383;
-        if (!_1376)
+        bool _1377 = _227.detail.w <= 0.0;
+        bool _1384;
+        if (!_1377)
         {
-            _1383 = bank.x <= 0.0;
+            _1384 = bank.x <= 0.0;
         }
         else
         {
-            _1383 = _1376;
+            _1384 = _1377;
         }
-        _1384 = _1383;
+        _1385 = _1384;
     }
     else
     {
-        _1384 = _1370;
+        _1385 = _1371;
     }
-    if (_1384)
+    if (_1385)
     {
         discard_fragment();
     }
     float3 n = fast::normalize(float3(-in.v_shape.y, 2.0 * e, -in.v_shape.z));
     bool ortho = _227.eye.w > 0.5;
     float3 to_frag = in.v_world - _227.eye.xyz;
-    float _1412;
+    float _1413;
     if (ortho)
     {
         float param_1 = gl_FragCoord.z;
-        _1412 = viewDepth(param_1, _227);
+        _1413 = viewDepth(param_1, _227);
     }
     else
     {
-        _1412 = length(to_frag);
+        _1413 = length(to_frag);
     }
-    float frag_dist = _1412;
-    float3 _1425;
+    float frag_dist = _1413;
+    float3 _1426;
     if (ortho)
     {
-        _1425 = _227.fwd.xyz;
+        _1426 = _227.fwd.xyz;
     }
     else
     {
-        _1425 = to_frag / float3(fast::max(frag_dist, 9.9999997473787516355514526367188e-05));
+        _1426 = to_frag / float3(fast::max(frag_dist, 9.9999997473787516355514526367188e-05));
     }
-    float3 dir = _1425;
+    float3 dir = _1426;
     float param_2 = t_depth.sample(t_depthSmplr, (gl_FragCoord.xy / _227.screen.xy), level(0.0)).x;
     float scene_depth = viewDepth(param_2, _227);
     float param_3 = gl_FragCoord.z;
@@ -703,78 +705,78 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _227 [[buffer(0
         float macro_layer = layer;
         float cover = fast::clamp(layer / fast::max(_227.look.x, 0.001000000047497451305389404296875), 0.0, 1.0);
         float edge = 1.0 - smoothstep(0.2800000011920928955078125, 0.7799999713897705078125, cover);
-        bool _1514 = cover > 0.0;
-        bool _1527;
-        if (!_1514)
+        bool _1515 = cover > 0.0;
+        bool _1528;
+        if (!_1515)
         {
-            bool _1520 = _227.detail.w > 0.0;
-            bool _1526;
-            if (_1520)
+            bool _1521 = _227.detail.w > 0.0;
+            bool _1527;
+            if (_1521)
             {
-                _1526 = bank.x > 0.0;
+                _1527 = bank.x > 0.0;
             }
             else
             {
-                _1526 = _1520;
+                _1527 = _1521;
             }
-            _1527 = _1526;
+            _1528 = _1527;
         }
         else
         {
-            _1527 = _1514;
+            _1528 = _1515;
         }
-        bool _1540;
-        if (_1527)
+        bool _1541;
+        if (_1528)
         {
-            bool _1532 = _227.detail.x > 0.0;
-            bool _1539;
-            if (!_1532)
+            bool _1533 = _227.detail.x > 0.0;
+            bool _1540;
+            if (!_1533)
             {
-                _1539 = _227.detail.y > 0.0;
+                _1540 = _227.detail.y > 0.0;
             }
             else
             {
-                _1539 = _1532;
+                _1540 = _1533;
             }
-            _1540 = _1539;
+            _1541 = _1540;
         }
         else
         {
-            _1540 = _1527;
+            _1541 = _1528;
         }
-        bool sample_billows = _1540;
-        bool _1543 = edge > 0.0;
-        bool _1556;
-        if (_1543)
+        bool sample_billows = _1541;
+        bool _1544 = edge > 0.0;
+        bool _1557;
+        if (_1544)
         {
-            bool _1548 = _227.detail.z > 0.0;
-            bool _1555;
-            if (!_1548)
+            bool _1549 = _227.detail.z > 0.0;
+            bool _1556;
+            if (!_1549)
             {
-                _1555 = _227.detail.w > 0.0;
+                _1556 = _227.detail.w > 0.0;
             }
             else
             {
-                _1555 = _1548;
+                _1556 = _1549;
             }
-            _1556 = _1555;
+            _1557 = _1556;
         }
         else
         {
-            _1556 = _1543;
+            _1557 = _1544;
         }
-        bool sample_ribbons = _1556;
-        float _1561;
+        bool sample_ribbons = _1557;
+        float _1562;
         if (sample_billows || sample_ribbons)
         {
             float2 param_4 = (xz / float2(12.94427204132080078125)) + float2(0.123700000345706939697265625, 0.3890999853610992431640625);
-            _1561 = 0.300000011920928955078125 * noiseAt(param_4, t_noise, t_noiseSmplr);
+            _1562 = 0.300000011920928955078125 * noiseAt(param_4, t_noise, t_noiseSmplr);
         }
         else
         {
-            _1561 = 0.0;
+            _1562 = 0.0;
         }
-        float slice_warp = _1561;
+        float slice_warp = _1562;
         if (sample_billows)
         {
             float2 param_5 = (local * 0.125) + _227.detail_phase.xy;
@@ -802,30 +804,30 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _227 [[buffer(0
         float shift = ((macro_layer - layer) / descent) * smoothstep(0.0199999995529651641845703125, 0.2199999988079071044921875, -dir.y);
         surface += (dir * shift);
         frag_depth += (shift * forward_cos);
-        float _1760;
+        float _1761;
         if (ortho)
         {
-            _1760 = frag_depth;
+            _1761 = frag_depth;
         }
         else
         {
-            _1760 = fast::max(frag_dist + shift, 0.0);
+            _1761 = fast::max(frag_dist + shift, 0.0);
         }
-        frag_dist = _1760;
+        frag_dist = _1761;
         ray_len = fast::max(scene_depth - frag_depth, 0.0) / forward_cos;
     }
     float slab = fast::max(layer, 0.001000000047497451305389404296875);
     float t_base = slab / descent;
-    float _1787;
+    float _1788;
     if (ray_len <= t_base)
     {
-        _1787 = ((ray_len * ray_len) * descent) / slab;
+        _1788 = ((ray_len * ray_len) * descent) / slab;
     }
     else
     {
-        _1787 = ray_len;
+        _1788 = ray_len;
     }
-    float thickness = _1787;
+    float thickness = _1788;
     float floor_fade = smoothstep(0.0, fast::max(_227.shading.y, 0.001000000047497451305389404296875), layer);
     if (streamer > 0.0)
     {
@@ -835,16 +837,16 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Fog& _227 [[buffer(0
     float height_above_floor = (surface.y - _227.finish.w) + (dir.y * ray_len);
     if ((_227.finish.x > 0.0) && (height_above_floor > 0.00200000009499490261077880859375))
     {
-        float _1852;
+        float _1853;
         if (ortho)
         {
-            _1852 = 0.0199999995529651641845703125;
+            _1853 = 0.0199999995529651641845703125;
         }
         else
         {
-            _1852 = fast::max(0.0199999995529651641845703125, 0.001000000047497451305389404296875 * frag_depth);
+            _1853 = fast::max(0.0199999995529651641845703125, 0.001000000047497451305389404296875 * frag_depth);
         }
-        float blend_height = _1852;
+        float blend_height = _1853;
         float contact = smoothstep(0.00200000009499490261077880859375, 0.00200000009499490261077880859375 + blend_height, height_above_floor);
         alpha *= mix(1.0, smoothstep(0.0, _227.finish.x, ray_len), contact);
     }
