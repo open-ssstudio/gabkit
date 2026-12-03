@@ -1389,22 +1389,31 @@ the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
 
 SDL 3.4.20's GPU API has no timestamp queries, so the [SDL Vulkan patch](#sdl-vulkan-patch) adds them (GKIT-93): the profiler's
 `GPU~` is a fence time (submit to signal, queueing and presentation included), while this answers "what costs GPU time per frame",
-pass by pass, like a CPU profile, and it works on a phone (Mali, Vulkan). The target output of `gk-ctl gpu` (`get gpu`) is a list of
-the frame's GPU passes, slowest first, with a median and a p90 over the last 120 frames:
+pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and verified on desktop Vulkan only; on a device it is unverified. `gk-ctl gpu`
+(`get gpu`) answers a list of the frame's GPU passes, slowest first, with a median and a p90 over the last 120 frames. A real reply of a desktop run
+(`crowd-demo --fog --ao --bench --gpu-passes`, RTX 3060, uncapped, the `pipeline_cache` member left out; `busy` 0.74 means the GPU was busy for that share of each frame interval):
 
+```json
+{"gpu_timing":{"enabled":true,"state":"on","reason":"","scene_split":false,"frames":120,"window":120,"lost":0,"dropped_passes":0,"period_ns":1.0000,"valid_bits":64,"frame_ms":{"median":1.194,"p90":1.283},"passes_ms":{"median":1.194,"p90":1.283},"gap_ms":{"median":0.000,"p90":0.001},"interval_ms":1.617,"busy":0.738},
+"passes":[
+  {"label":"scene3d","median_ms":0.461,"p90_ms":0.499,"count":1.00,"frames":120},
+  {"label":"ao","median_ms":0.268,"p90_ms":0.291,"count":4.00,"frames":120},
+  {"label":"shadow","median_ms":0.207,"p90_ms":0.223,"count":1.00,"frames":120},
+  {"label":"fog_inject","median_ms":0.100,"p90_ms":0.103,"count":1.00,"frames":120},
+  {"label":"bloom","median_ms":0.038,"p90_ms":0.041,"count":5.00,"frames":120},
+  {"label":"ui","median_ms":0.035,"p90_ms":0.038,"count":1.00,"frames":120},
+  {"label":"upload","median_ms":0.030,"p90_ms":0.032,"count":1.00,"frames":120},
+  {"label":"resolve","median_ms":0.030,"p90_ms":0.032,"count":1.00,"frames":120},
+  {"label":"fog_integrate","median_ms":0.025,"p90_ms":0.025,"count":1.00,"frames":120}]
+}
 ```
-$ zig build crowd-demo -- --fog --ao --bench --gpu-passes      (RTX 3060, 120-frame window, `gk-ctl get gpu` `passes`)
-frame 1.19 ms (p90 1.19)   passes 1.19 ms   outside any pass 0.00 ms
-scene3d 0.457 ms   p90 0.462   x1        ao 0.266   x4          shadow 0.205   x1
-fog_inject 0.100   x1                    bloom 0.038   x5        ui 0.034   x1
-upload 0.032   x1                        resolve 0.030   x1      fog_integrate 0.025   x1
-```
 
 
-- **Mechanism.** The patch keeps one `VkQueryPool` of timestamp queries per host frame slot (`gpu_timing.slots` = 4, 130 queries
+- **Mechanism.** The patch keeps one `VkQueryPool` of timestamp queries per host frame slot (`gpu_timing.slots` = 3, the drawer's frame slots, 130 queries
   each). `GK_GpuTimingBegin(cmd, slot)` attaches a slot to the frame's command buffer right after it is acquired: it resets the
   slot's queries with `vkCmdResetQueryPool` (core Vulkan 1.0, recorded in the buffer outside any pass, so a Mali on 1.1 needs no host
-  reset) and writes the first timestamp. From then on SDL's own `BeginRenderPass`, `BeginComputePass` and `BeginCopyPass` write a
+  reset) and writes the first timestamp; it refuses (false) while another command buffer is recording into or submitting that slot, and a cancelled
+  frame frees its slot. From then on SDL's own `BeginRenderPass`, `BeginComputePass` and `BeginCopyPass` write a
   bottom-of-pipe timestamp before the pass (ahead of SDL's layout barriers) and its `End` counterpart writes one after it (after the
   transitions), so every pass of that buffer is bracketed without the drawer listing them; `VULKAN_Submit` writes the last one. Nothing is
   written inside a render pass. `GK_GpuTimingLabel(cmd, id)` names the passes begun from then on (the drawer and the 3D renderer
@@ -1412,21 +1421,25 @@ upload 0.032   x1                        resolve 0.030   x1      fog_integrate 0
   `GK_GpuTimingRead(device, slot, ...)` returns a submitted slot's durations in nanoseconds
   (`vkGetQueryPoolResults` with availability, no wait, converted with `timestampPeriod` and masked to the queue family's
   `timestampValidBits`). Only the command buffer the drawer submits for the frame is timed: uploads, the 3D mesh load and other
-  command buffers are not, and a blit (not a pass) lands in the gap. `Device.Options.gpu_timing` creates the pools; at init the
-  host checks the queue family's `timestampValidBits`, `timestampComputeAndGraphics` and the period, and on any failure logs one line
+  command buffers are not, and a blit (not a pass) lands in the gap. `Device.Options.gpu_timing` creates the pools, and `Drawer.Options.gpu_timing` makes one drawer follow its frames: the slots and the statistics are process-wide, so only the drawer that presents the game's frames sets it (the engine's does; a tool panel's drawer, an offscreen `render` and every other drawer leave it off, and a game on `host.app` callbacks sets it on its own).  at init the
+  host checks the queue family's `timestampValidBits` (the real test: `timestampComputeAndGraphics` is not required) and the period, and on any failure logs one line
   (`gk gpu timing: off: <reason>`) and stays off (`get gpu` shows `state` `unsupported` and the `reason`).
 - **Reading results never stalls.** The drawer reads a slot only after that frame's fence has signalled (the non-blocking
   `SDL_QueryGPUFence` at the start of each present, or the slot-reuse wait it already does), so the results are there; a slot whose
-  results are missing (a cancelled or failed frame) is skipped and counted in `lost`. A Vulkan error reading them (device loss)
+  results are missing after its fence signalled is skipped and counted in `lost` (a frame that was cancelled or failed before it was submitted is never read, so it is not counted). A Vulkan error reading them (device loss)
   turns the timing off (`state` `failed`) until the next device.
-- **Fixed capacity.** A frame has 63 passes plus one shared pair labelled `other`: passes past the cap are summed into it, the
+- **Fixed capacity.** A frame has 63 passes plus one shared pair labelled `other`: `other` is a span, not a sum: it runs from the start of the first pass past the cap to the end of the frame, so it also holds any work between those passes; the
   frame still totals correctly, `dropped_passes` counts them and the host logs a warning once. The rolling statistics
   (`gpu_timing.Store`) hold 120 frames per label in fixed arrays: no allocation in the frame or in a read.
 - **How to read the list.** Each row is one label: `median_ms` and `p90_ms` are over the frames that had it, of that label's summed
   time in the frame; `count` is how many passes of it the frame has (a bloom chain is several); `frames` is in how many of the window's frames it
   ran (a shadow pass that refreshes every few frames shows fewer). `gpu_timing.frame_ms` is the span from the frame buffer's first to its last
   timestamp; `passes_ms` is the sum of the passes in it; `gap_ms` is the difference: work outside any pass (a blit) and any time the queue sat idle between passes (SDL's own barriers sit inside a pass's pair). Because every timestamp waits for the earlier work (bottom of pipe), the first
-  one also absorbs the previous frame when the GPU is behind: the span is this frame's own GPU time. The labels:
+  one also absorbs the previous frame when the GPU is behind. On a presenting frame the first colour pass and `frame_ms` also include the swapchain acquire
+  wait (the pass waits at the colour-attachment-output stage for the image), so quote offscreen or vsync-off numbers for a pass's cost. `interval_ms` is the
+  median start-to-start time of consecutive timed frames and `busy` is `frame_ms` over it: with a frame cap or vsync, a `busy` well under about 0.5 means the GPU
+  sat idle most of the time and may have downclocked, so every row is inflated (an RTX measured at 210 MHz under a 60 Hz cap read about 8.5 times high): quote
+  uncapped runs. The labels:
 
   | Label | Pass |
   |---|---|
@@ -1455,14 +1468,15 @@ upload 0.032   x1                        resolve 0.030   x1      fog_integrate 0
   stop and resume recording; `profile` shows `gpu_passes` and `gpu_passes_split`. Off for good: Metal (iOS, macOS: the patch is not linked and the code
   is dead at compile time), a headless video driver (`offscreen`, `dummy`; tests that want it pass `.gpu_timing = true`) and a GPU
   that cannot take timestamps.
-- **`gk-ctl gpu` / `get gpu`.** `{"pipeline_cache":{...},"gpu_timing":{"enabled","state","reason","scene_split","frames","window","lost","dropped_passes","period_ns","valid_bits","frame_ms":{"median","p90"},"passes_ms":{...},"gap_ms":{...}},"passes":[{"label","median_ms","p90_ms","count","frames"},...]}`,
+- **`gk-ctl gpu` / `get gpu`.** `{"pipeline_cache":{...},"gpu_timing":{"enabled","state","reason","scene_split","frames","window","lost","dropped_passes","period_ns","valid_bits","frame_ms":{"median","p90"},"passes_ms":{...},"gap_ms":{...},"interval_ms","busy"},"passes":[{"label","median_ms","p90_ms","count","frames"},...]}`,
   `passes` slowest first. For a phone, `gk-ctl --adb PACKAGE gpu`; in a game `host.gpu.gpu_timing.stats()` gives the same numbers (`row`,
   `ranked`, `frameSummary`).
 - **Desktop sample.** `zig build crowd-demo -- --fog --ao --bench --gpu-passes` (or `--ground-fog`) renders the scene headless with timing on and prints the `get gpu` reply.
 - **Tests.** `src/gpu/gpu_timing.zig` (the rolling median and p90, label table, window, saturation, JSON) and
   `tests/gpu_timing.zig` on a real Vulkan device (`zig build test-gpu-timing`): a lit, shadowed, fogged 3D scene under 2D quads is rendered
   for 46 frames, and every labelled pass is present and positive, the passes of every frame add up to no more than its span, nothing allocates once warm,
-  the switch stops recording, the split mode renames the two halves, and a 90-pass frame folds into `other`.
+  the switch stops recording (and leaves no command buffer marked), the split mode renames the two halves and changes no pixel, a second drawer on the
+  device leaves the slots and the statistics alone, and a 90-pass frame folds into `other`. The step also runs the live-control test, which drives the `gpu_passes_*` actions.
 
 ### Soft masks
 
