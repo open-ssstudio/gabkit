@@ -7,7 +7,7 @@
   shaders make no height-field noise tap: with detail off about 17 texture taps a pixel become 1 (plus the 4 sun-shadow taps when lit
   and one disturbance tap with a carve); the detail, shafts march and FX flow paths keep their own taps. A moving carve stays exact
   per pixel. FX light terms skip a light the pixel is out of range of. A grid resolution outside `GroundFogHint.resolutions` now gets
-  its index buffer at the frame boundary of its first frame instead of drawing non-indexed for good. The picture changes by a few
+  its index buffer at the frame boundary before its first frame (while the cache has a free slot) instead of drawing non-indexed for good; `prepare` can evict those and fails with `error.GridCacheFull` when a resolution it was given has no slot, and `Stats.grid_build_failures` counts failed builds. The picture changes by a few
   levels on the demo scenes; no API, uniform or pipeline set changes, and the `MOTION` variants (`idle_morph`, `detail_flow`,
   `carve_density_power`) render identically. `crowd-demo ... --ground-fog [--thick] --iso --bench --fog-pair` times the fog with it
   on and off. Cost model: `docs/3d.md` "Ground fog cost model".

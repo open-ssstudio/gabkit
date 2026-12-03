@@ -265,12 +265,12 @@ void main() {
     vec2 bank = vec2(v_shape.w, v_carved);
     float layer = v_shape.x;
     if (pixelCarve()) {
-        // The vertex sent the hills' thickness: the carve and the disc are exact per pixel, so a moving hole does not step across the
-        // lattice. The slope stays the vertex's (smooth, one cell wide).
+        // The vertex sent the layer depth without the carve: the carve is exact per pixel, so a moving hole does not step across the
+        // lattice. At rest (0) it leaves the vertex's value untouched.
         float carved = carveAt(xz);
-        float uncut = clamp(1.0 - carved, 0.0, 2.0) * DISC_EDGE_AT(xz);
-        layer *= uncut;
-        bank = vec2(uncut, carved);
+        float keep = clamp(1.0 - carved, 0.0, 2.0);
+        layer *= keep;
+        bank = vec2(bank.x * keep, carved);
     }
     if (layer <= 0.0 && (detail.w <= 0.0 || bank.x <= 0.0)) discard;
     vec3 n = normalize(vec3(-v_shape.y, 2.0 * e, -v_shape.z));
