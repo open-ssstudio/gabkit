@@ -95,6 +95,7 @@ zig build test-asset-bake                    # asset baker: scan, cache, packs, 
 cd ui && zig build test-assets               # asset bake with a UI bundle (ui-bake)
 cd host && zig build test --summary all      # SDL3 host, GPU drawer, agent control, tools
 cd host && zig build test-anim-edit            # animation editor: manifest model, project discovery, pivots, headless UI shot and sessions
+cd host && zig build test-android-build      # Android packaging helpers' unit tests (profile rules, ABIs): the stage-1 check for Android build changes
 cd host && zig build test-android-gradle     # Android app builders (Gradle project, APK, symbols)
 zig build test-package                      # release tarball (scripts/package.py) built from file:// in an empty cache: templates/minimal desktop (release and `dev-build`) and, with an Android SDK, the APK
 zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS, plus a compile-only Debug host with agent control for Android and iOS

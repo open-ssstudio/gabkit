@@ -311,7 +311,7 @@ def check_profiles():
     if not apkanalyzer():
         print("profiles: skipped (no cmdline-tools/latest/apkanalyzer under %s)" % sdk)
         return
-    subprocess.run(["zig", "build", "apk", "apk-dev", "apk-dev-gradle", "apk-release-debug"], cwd=CONSUMER, check=True)
+    subprocess.run(["zig", "build", "apk", "apk-dev", "apk-dev-gradle", "apk-dev-emulator", "apk-release-debug"], cwd=CONSUMER, check=True)
     out = CONSUMER / "zig-out"
     release = apk_manifest(out / "dev.gabkit.consumer.apk")
     assert "android.permission.INTERNET" not in release, "the release APK asks for INTERNET"
@@ -332,7 +332,7 @@ def check_profiles():
         assert native_libs(out / name) == ["lib/arm64-v8a/libmain.so"], (name, native_libs(out / name))
         assert not (out / symbols / "x86_64").exists(), name + " archived x86_64 symbols"
     both = ["lib/arm64-v8a/libmain.so", "lib/x86_64/libmain.so"]
-    for name in ("dev.gabkit.consumer.apk", DEV_ID + "reldebug.apk"):
+    for name in ("dev.gabkit.consumer.apk", DEV_ID + "reldebug.apk", DEV_ID + "emulator.apk"):
         assert native_libs(out / name) == both, (name, native_libs(out / name))
     with zipfile.ZipFile(out / "dev.gabkit.consumer.apk") as z:
         dex = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))

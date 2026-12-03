@@ -40,11 +40,19 @@ final class AndroidApk {
     public static void main(String[] args) throws IOException, InterruptedException {
         switch (args[0]) {
             case "pack" -> pack(Path.of(args[1]), args);
+            case "remove-tree" -> removeTree(Path.of(args[1]));
             case "check-assets" -> checkAssets(Path.of(args[1]));
             case "debug-key" -> debugKey(Path.of(args[1]), args[2]);
             case "gradle" -> GradleBuild.run(Arrays.copyOfRange(args, 1, args.length));
             case "merge-manifests" -> GradleBuild.mergeCommand(Arrays.copyOfRange(args, 1, args.length));
             default -> throw new IllegalArgumentException("Unknown APK tool action: " + args[0]);
+        }
+    }
+
+    private static void removeTree(Path root) throws IOException {
+        if (Files.notExists(root)) return;
+        try (var paths = Files.walk(root)) {
+            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
         }
     }
 

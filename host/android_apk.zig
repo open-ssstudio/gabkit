@@ -19,9 +19,9 @@ pub const Options = struct {
     symbols_dir: []const u8 = "symbols",
     /// Third-party SDKs and game Java/Kotlin glue. Non-empty selects the Gradle packaging path (android_gradle.zig).
     maven: Maven = .{},
-    /// Also build both native libraries when this step runs, with only the NDK required.
+    /// Also build the app's native libraries (`abis`) when this step runs, with only the NDK required.
     native_step: ?*Build.Step = null,
-    /// The host package's options for both ABIs (`addGame`'s `GameOptions.host`). Only options the game set reach the host
+    /// The host package's options for the app's ABIs (`addGame`'s `GameOptions.host`). Only options the game set reach the host
     /// dependency, so the default gives the dependency a game gets today. A game that sets any of them must take its host from
     /// `modules.gk_host`, never from its own `b.dependency` inside `create_game`: that would be a second host instance, which
     /// `requireSingleHost` refuses. History options never apply (Android builds compile the rewind history out).
@@ -602,7 +602,7 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
     const unaligned = pack.addOutputFileArg("unaligned.apk");
     pack.addFileArg(base);
     pack.addFileArg(dex);
-    const stripped = stripLibs(b, ndk, options, libs);
+    const stripped = stripLibs(b, dep, sdk, ndk, options, libs);
     pack.addArg(b.fmt("{d}", .{stripped.libs.len}));
     for (stripped.libs) |lib| {
         pack.addArg(lib.abi.dir());
@@ -679,11 +679,23 @@ pub const Lib = struct { abi: Abi, path: Path };
 pub const Stripped = struct { libs: []const Lib, report: *Run };
 
 /// Installs the unstripped libraries as symbols, strips the APK copies and prints their build IDs.
-pub fn stripLibs(b: *Build, ndk: Android, options: Options, libs: []const Lib) Stripped {
+pub fn stripLibs(b: *Build, dep: *Build.Dependency, sdk: Sdk, ndk: Android, options: Options, libs: []const Lib) Stripped {
     const report = command(b, ndk.tool(b, "llvm-readelf"));
     report.addArg("--notes");
     report.has_side_effects = true;
     const out = b.allocator.alloc(Lib, libs.len) catch @panic("out of memory");
+    // An ABI this app does not build keeps no symbols from an earlier build: a stale `<symbols_dir>/<abi>` would be archived
+    // and uploaded as this build's.
+    for (std.enums.values(Abi)) |abi| {
+        const selected = for (libs) |lib| {
+            if (lib.abi == abi) break true;
+        } else false;
+        if (selected) continue;
+        const stale = apkTool(b, dep, sdk.java, "remove-tree");
+        stale.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = b.pathJoin(&.{ options.symbols_dir, abi.dir() }) } });
+        stale.has_side_effects = true;
+        report.step.dependOn(&stale.step);
+    }
     for (libs, out) |lib, *stripped_lib| {
         const abi = lib.abi.dir();
         const symbols = b.addInstallFile(lib.path, b.pathJoin(&.{ options.symbols_dir, abi, "libmain.so" }));

@@ -287,7 +287,7 @@ pub fn package(
     const maven = options.maven;
     const jarsigner = b.findProgram(.{ .names = &.{"jarsigner"} }) orelse
         return .{ .apk = apk.failed(b, "Android bundle signing requires jarsigner on PATH") };
-    const stripped = apk.stripLibs(b, ndk, options, libs);
+    const stripped = apk.stripLibs(b, dep, sdk, ndk, options, libs);
 
     // Gradle builds unsigned: AGP would store digests of the signing passwords in its execution history.
     const build = tool(b, dep, sdk, options, project(b, dep, sdl, sdk, options, stripped.libs, libs, true), stripped.report);

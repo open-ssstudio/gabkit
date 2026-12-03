@@ -2068,7 +2068,7 @@ pub const examples = struct {
 pub const AndroidSmokeOptions = android_apk.SmokeOptions;
 pub const addAndroidSmoke = android_apk.addSmoke;
 
-/// Packages both Android ABIs and installs their symbols under the build prefix.
+/// Packages the app's ABIs (`Options.abis`; by default arm64-v8a for `.dev`, both for `.release`) and installs their symbols under the build prefix.
 /// The returned APK can be installed or passed to another step. With `options.maven` set the build runs through
 /// Gradle; use `addAndroidApp` to get the bundle and the lock update step as well.
 pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: AndroidApkOptions) std.Build.LazyPath {

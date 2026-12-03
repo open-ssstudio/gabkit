@@ -4065,6 +4065,8 @@ b.step("apk-dev-ctl", "gk-ctl over adb").dependOn(&dev.gk_ctl.?.step);   // zig 
 
 What the dev profile changes, and only it:
 
+- The app builds arm64-v8a only unless `abis` says otherwise (GKIT-D139; "ABIs per profile" under "Android APK"): it does not
+  run on an x86_64 emulator without `.abis = &.{ .arm64_v8a, .x86_64 }`.
 - The host has agent control on (profiler and capture too unless `.host` sets them) and the app keeps the caller's
   `optimize`. The libraries stay unstripped in `<symbols_dir>` as for any app.
 - `MainActivity.getArguments()` returns `--gk-listen=<port> --gk-out <getFilesDir()>` and nothing else: the launcher is exported, so no
@@ -4820,6 +4822,9 @@ const smoke = host.addAndroidSmoke(b, dep, .{
 });
 b.step("android-smoke", "Exercise the APK in an emulator").dependOn(smoke);
 ```
+
+The emulator is x86_64, so the APK must include x86_64: a release app, or a dev app with `.abis` including `.x86_64` (the
+consumer's `apk-dev-emulator`). Otherwise the install fails with `INSTALL_FAILED_NO_MATCHING_ABIS`.
 
 The smoke step is a Python 3 development tool. It also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
 platform-tools (`adb`), the emulator, an installed API 34 Google APIs x86_64 system image,
