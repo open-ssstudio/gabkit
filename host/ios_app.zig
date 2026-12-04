@@ -138,9 +138,10 @@ const assemble_script =
     \\cp "$exe" "$out/$name"
     \\cp "$plist" "$out/Info.plist"
     \\[ -n "$assets" ] && cp -R "$assets"/. "$out"/
+    \\sign() { log=$(codesign --force "$@" 2>&1) || { echo "$log" >&2; exit 1; }; }
     \\case "$mode" in
-    \\  adhoc) codesign --force --sign - "$out" ;;
-    \\  identity) cp "$profile" "$out/embedded.mobileprovision"; codesign --force --sign "$identity" --entitlements "$ent" "$out" ;;
+    \\  adhoc) sign --sign - "$out" ;;
+    \\  identity) cp "$profile" "$out/embedded.mobileprovision"; sign --sign "$identity" --entitlements "$ent" "$out" ;;
     \\esac
     \\exit 0
 ;

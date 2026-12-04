@@ -59,8 +59,36 @@ pub fn addSdl(b: *std.Build, release: *std.Build.Dependency, target: std.Build.R
     mod.addCMacro("SDL_STATIC_LIB", "1");
     mod.addCSourceFiles(.{ .root = release.path("src"), .files = c_sources, .flags = &.{"-fno-strict-aliasing"} });
     mod.addCSourceFiles(.{ .root = release.path("src"), .files = objc_sources, .flags = &.{ "-fno-strict-aliasing", "-fobjc-arc" } });
+    addMetalDriver(b, mod, release, target.result.abi == .simulator);
     for (frameworks) |name| mod.linkFramework(name, .{});
     return b.addLibrary(.{ .name = "SDL3", .root_module = mod, .linkage = .static });
+}
+
+/// SHA-256 of SDL 3.4.20's `gpu/metal/SDL_gpu_metal.m`, the file the simulator edit below was written against.
+const metal_driver_sha256 = "c41934c720d813fec6c89c061ea8daafef1e1f9c36f65481563f8a7f36cb6ed8";
+const metal_family_check = "hasHardwareSupport = [device supportsFamily:MTLGPUFamilyApple3];";
+
+/// SDL_GPU's Metal driver. In the simulator the check for an Apple3 GPU family is dropped: the simulator's Metal device ("Apple
+/// iOS simulator GPU") reports no family at all, yet draws what the driver asks of it. A phone keeps the check. Like the Vulkan
+/// patch (`third_party/sdl-vulkan/patch.zig`), the pinned source stays untouched, its hash is checked, and the edit must match once.
+fn addMetalDriver(b: *std.Build, mod: *std.Build.Module, release: *std.Build.Dependency, simulator: bool) void {
+    const rel = "src/gpu/metal/SDL_gpu_metal.m";
+    const flags: []const []const u8 = &.{ "-fno-strict-aliasing", "-fobjc-arc" };
+    if (!simulator) return mod.addCSourceFile(.{ .file = release.path(rel), .flags = flags });
+    b.dependOnFileMetadata(release.path(rel));
+    const io = b.graph.io;
+    const dir = release.builder.root.openDir(io, ".", .{}) catch @panic("iOS SDL: cannot open the pinned SDL directory");
+    defer dir.close(io);
+    const text = dir.readFileAlloc(io, rel, b.allocator, .limited(4 << 20)) catch @panic("iOS SDL: cannot read SDL_gpu_metal.m");
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, &hex, metal_driver_sha256))
+        std.debug.panic("iOS SDL: SDL_gpu_metal.m changed (sha256 {s}); re-review the simulator edit in host/sdl_ios.zig", .{&hex});
+    if (std.mem.count(u8, text, metal_family_check) != 1) @panic("iOS SDL: the Apple3 family check is not in SDL_gpu_metal.m exactly once");
+    const patched = std.mem.replaceOwned(u8, b.allocator, text, metal_family_check, "hasHardwareSupport = true; // gabkit: simulator") catch @panic("out of memory");
+    mod.addCSourceFile(.{ .file = b.addWriteFiles().add("SDL_gpu_metal.m", patched), .flags = flags });
+    mod.addIncludePath(release.path("src/gpu/metal"));
 }
 
 const c_sources: []const []const u8 = &.{
@@ -225,7 +253,6 @@ const c_sources: []const []const u8 = &.{
 const objc_sources: []const []const u8 = &.{
     "audio/coreaudio/SDL_coreaudio.m",
     "filesystem/cocoa/SDL_sysfilesystem.m",
-    "gpu/metal/SDL_gpu_metal.m",
     "joystick/apple/SDL_mfijoystick.m",
     "locale/macos/SDL_syslocale.m",
     "main/ios/SDL_sysmain_callbacks.m",
