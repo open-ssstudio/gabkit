@@ -20,10 +20,6 @@ layout(set=3,binding=0,std140) uniform Params {
     vec4 view;           // the scene's whole viewport in target pixels (xy origin, zw size; box is its clipped part): the band's fractions are of it
 };
 
-float linearDepth(float z) {
-    return (clip_map.y - z * clip_map.w) / (z * clip_map.z - clip_map.x);
-}
-
 float noise2(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
@@ -33,8 +29,9 @@ float cocAt(ivec2 p, float z) {
     float m = mode.x;
     if (m < 0.5) {
         if (z <= 0.0) return mode.y;
-        float d = max(linearDepth(z), 1e-4);
-        return clamp(a.y * (1.0 / a.x - 1.0 / d), -mode.y, mode.y);
+        // 1 / depth straight from the clip map (the inverse of the view depth: clip z = a * d + b and clip w = c * d + e), with the depth kept at 1e-4 or more.
+        float inv_d = min((z * clip_map.z - clip_map.x) / (clip_map.y - z * clip_map.w), 1e4);
+        return clamp(a.y * (1.0 / a.x - inv_d), -mode.y, mode.y);
     }
     if (m < 1.5) {
         float y = (float(p.y) + 0.5 - view.y) / view.w;
