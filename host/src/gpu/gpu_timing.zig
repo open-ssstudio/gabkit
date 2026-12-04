@@ -53,7 +53,12 @@ pub const Label = enum(u16) {
     scene3d_blended,
     shadow,
     occlusion,
-    ao,
+    /// The ambient occlusion's passes: the depth prepass, the horizon search, the blur along x, the blur along y, the upsample.
+    ao_depth,
+    ao_horizon,
+    ao_blur_x,
+    ao_blur_y,
+    ao_up,
     fog_inject,
     fog_integrate,
     /// Environment effects drawn after a scene's main pass: ground fog, rain, water.
@@ -426,7 +431,7 @@ pub fn restore(cmd: *sdl.SDL_GPUCommandBuffer, previous: u32) void {
     _ = GK_GpuTimingLabel(cmd, previous);
 }
 
-/// `defer`-able label: `const t = gpu_timing.scope(cmd, .ao); defer t.end();`.
+/// `defer`-able label: `const t = gpu_timing.scope(cmd, .shadow); defer t.end();`.
 pub const Scope = struct {
     cmd: *sdl.SDL_GPUCommandBuffer,
     previous: u32,
@@ -588,7 +593,7 @@ test "median, p90 and the sorted list over a window" {
     const shadow = s.row(.shadow).?;
     try std.testing.expectEqual(@as(u32, 10), shadow.frames);
     try std.testing.expectEqual(@as(u32, 5_000_000), shadow.median_ns);
-    try std.testing.expect(s.row(.ao) == null);
+    try std.testing.expect(s.row(.ao_horizon) == null);
     var rows: [label_count]Row = undefined;
     const n = s.ranked(&rows);
     try std.testing.expectEqual(@as(usize, 3), n);

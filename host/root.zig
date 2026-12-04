@@ -157,6 +157,7 @@ pub const shaders = struct {
     pub const pbr_lit_fog_ao_mask = .{ @embedFile("shaders/pbr-lit-fog-ao-mask.frag.spv"), @embedFile("shaders/pbr-lit-fog-ao-mask.frag.msl") };
     pub const ao = .{ @embedFile("shaders/ao.frag.spv"), @embedFile("shaders/ao.frag.msl") };
     pub const ao_blur = .{ @embedFile("shaders/ao-blur.frag.spv"), @embedFile("shaders/ao-blur.frag.msl") };
+    pub const ao_up = .{ @embedFile("shaders/ao-up.frag.spv"), @embedFile("shaders/ao-up.frag.msl") };
     pub const dof = .{ @embedFile("shaders/dof.frag.spv"), @embedFile("shaders/dof.frag.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };

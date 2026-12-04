@@ -73,7 +73,7 @@ fn occlusionCase(rig: *Rig, cam: g3.Camera, contact: Vec3, open: Vec3, half: boo
     try shoot(rig, scene);
     try skipIfNoAo(rig);
     try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().ao_scenes);
-    try testing.expectEqual(@as(u32, 4), rig.drawer.scene3dStats().ao_passes);
+    try testing.expectEqual(@as(u32, 5), rig.drawer.scene3dStats().ao_passes);
     try testing.expect(rig.drawer.aoInfo().bytes > 0);
     // The contact, and the pillar's base seen from the camera, darken; the open ground does not move.
     try testing.expect(lumAt(rig, cam, contact) < off_contact * 0.95);
@@ -98,6 +98,17 @@ test "occlusion darkens a contact and leaves open ground alone: orthographic" {
     const rig = try Rig.init(a);
     defer rig.deinit(a);
     const cam = orthographic(Vec3.init(6, 6, 6), Vec3.zero);
+    for ([2]bool{ true, false }) |half|
+        try occlusionCase(rig, cam, Vec3.init(0.62, 0, 0.62), Vec3.init(-2, 0, 2), half);
+}
+
+test "occlusion works for an orthographic camera with a negative near plane, where view depths reach 0 and below" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // The eye sits next to the contact, so the contact, the pillar and part of the floor lie at view depths of 0 or below.
+    var cam = g3.Camera.ortho(8, 1.0, -50, 50, .metal);
+    cam.lookAt(Vec3.init(0.3, 0.3, 0.3), Vec3.zero, Vec3.unit_y);
     for ([2]bool{ true, false }) |half|
         try occlusionCase(rig, cam, Vec3.init(0.62, 0, 0.62), Vec3.init(-2, 0, 2), half);
 }
