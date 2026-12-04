@@ -4004,11 +4004,11 @@ pub const State = struct {
     /// horizon search into the R8 texture, then the bilateral blur along x and, along y, into the full-size texture the lit
     /// shaders read. Four passes before the scene's colour pass; `vp` and `box` are its viewport and clipped rectangle.
     fn encodeAo(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, vp: [4]f32, box: [4]i32, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
-        const timing = gpu_timing.scope(cmd, .ao);
-        defer timing.end();
         const a = scene.ao.?;
         const depth = scene.depth.?;
         {
+            const timing = gpu_timing.scope(cmd, .ao_depth);
+            defer timing.end();
             const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
                 .texture = depth,
                 .clear_depth = 0,
@@ -4048,12 +4048,18 @@ pub const State = struct {
         const blur_rel: f32 = if (scene.ortho) 0 else 0.02;
         const blur_tol = a.radius * 0.5;
         // The raw occlusion.
+        const horizon_timing = gpu_timing.scope(cmd, .ao_horizon);
         s.fullscreenPass(cmd, s.ao_tex[0].?, s.ao_gen.?, &.{.{ .texture = depth, .sampler = nearest }}, &uniform, @sizeOf(AoUniform));
         // The blur: along x at the occlusion's size, then along y into the full-size texture (at half resolution that is also
         // the upsample, the depth deciding the weights).
+        horizon_timing.end();
         const hx: AoBlurUniform = .{ .setup = .{ half, 0, blur_tol, blur_rel }, .clip_map = scene.clip_map };
+        const x_timing = gpu_timing.scope(cmd, .ao_blur_x);
         s.fullscreenPass(cmd, s.ao_tex[1].?, s.ao_blur.?, &.{ .{ .texture = s.ao_tex[0].?, .sampler = linear }, .{ .texture = depth, .sampler = nearest } }, &hx, @sizeOf(AoBlurUniform));
+        x_timing.end();
         const vy: AoBlurUniform = .{ .setup = .{ half, 1, blur_tol, blur_rel }, .clip_map = scene.clip_map };
+        const y_timing = gpu_timing.scope(cmd, .ao_blur_y);
+        defer y_timing.end();
         s.fullscreenPass(cmd, s.ao_tex[2].?, s.ao_blur.?, &.{ .{ .texture = s.ao_tex[1].?, .sampler = linear }, .{ .texture = depth, .sampler = nearest } }, &vy, @sizeOf(AoBlurUniform));
         s.stats.ao_passes += 4;
     }

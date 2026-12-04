@@ -1391,7 +1391,7 @@ SDL 3.4.20's GPU API has no timestamp queries, so the [SDL Vulkan patch](#sdl-vu
 `GPU~` is a fence time (submit to signal, queueing and presentation included), while this answers "what costs GPU time per frame",
 pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and verified on desktop Vulkan only; on a device it is unverified. `gk-ctl gpu`
 (`get gpu`) answers a list of the frame's GPU passes, slowest first, with a median and a p90 over the last 120 frames. A real reply of a desktop run
-(`crowd-demo --fog --ao --bench --gpu-passes`, RTX 3060, uncapped, the `pipeline_cache` member left out; `busy` 0.74 means the GPU was busy for that share of each frame interval):
+(`crowd-demo --fog --ao --bench --gpu-passes`, RTX 3060, uncapped, the `pipeline_cache` member left out; taken when the four AO passes shared one `ao` label, which now is `ao_depth`, `ao_horizon`, `ao_blur_x` and `ao_blur_y`; `busy` 0.74 means the GPU was busy for that share of each frame interval):
 
 ```json
 {"gpu_timing":{"enabled":true,"state":"on","reason":"","scene_split":false,"frames":120,"window":120,"lost":0,"dropped_passes":0,"period_ns":1.0000,"valid_bits":64,"frame_ms":{"median":1.194,"p90":1.283},"passes_ms":{"median":1.194,"p90":1.283},"gap_ms":{"median":0.000,"p90":0.001},"interval_ms":1.617,"busy":0.738},
@@ -1449,7 +1449,8 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   | `upload` | the frame's copy pass: vertices, paints, instances, atlas pages, deferred textures, 3D buffers |
   | `ui`, `offscreen`, `world`, `light2d` | the 2D passes: the primary target (UI and sprites), an offscreen target, the post chain's world target, the 2D light target |
   | `resolve`, `bloom`, `dof`, `post_fx`, `upscale`, `frame_fx` | the post composite (grade, tonemap), the built-in bloom and depth of field, game post effects, the scaling pass before the `final` effects, the frame stage |
-  | `scene3d`, `shadow`, `occlusion`, `ao` | a 3D scene's main pass; the shadow atlas; the top-down occlusion map; the occlusion's four passes |
+  | `scene3d`, `shadow`, `occlusion` | a 3D scene's main pass; the shadow atlas; the top-down occlusion map |
+  | `ao_depth`, `ao_horizon`, `ao_blur_x`, `ao_blur_y` | the ambient occlusion's depth prepass, horizon search, blur along x, and blur along y with the upsample (one label each, so a phone shows the split) |
   | `fog_inject`, `fog_integrate` | the volumetric fog's two compute passes |
   | `scene_fx` | environment effects drawn after a scene's main pass (ground fog, rain, water): one label for all of them |
   | `fog_shape` | the `MOTION` ground fog's bake (GKIT-102): its shape and lighting drawn once per frame into a world-space target, inside the span of `scene_fx` |
