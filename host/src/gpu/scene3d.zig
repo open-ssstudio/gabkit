@@ -684,7 +684,8 @@ pub const AoHint = struct {
     formats: u8 = 0,
 };
 
-/// Taps per pixel of the depth of field's gather: 12, 24 and 48.
+/// The depth of field's level (docs/3d.md "Depth of field"): `low` blurs a half-size copy with a Gaussian and mixes it in by the radius, `medium`
+/// and `high` gather 24 taps a pixel at full size. Changeable every frame once the pipelines are warm.
 pub const DofQuality = enum { low, medium, high };
 
 /// A thin lens (perspective cameras). The circle of confusion follows the physical formula for a lens of this focal length and
@@ -4159,16 +4160,13 @@ pub const State = struct {
         const sy = @as(f32, @floatFromInt(ph)) / @as(f32, @floatFromInt(target[1]));
         const vp: [4]f32 = .{ scene_vp[0] * sx, scene_vp[1] * sy, scene_vp[2] * sx, scene_vp[3] * sy };
         const box = scissorOf(vp, pw, ph) orelse return null;
-        const taps: f32 = switch (d.quality) {
-            .low => 12,
-            .medium => 24,
-            .high => 48,
-        };
+        const taps: f32 = 24;
         var u: DofUniform = std.mem.zeroes(DofUniform);
         u.clip_map = clip_map;
         u.box = .{ @floatFromInt(box[0]), @floatFromInt(box[1]), @floatFromInt(box[2]), @floatFromInt(box[3]) };
         u.view = vp;
         u.mode = .{ 0, d.max_radius, taps, if (d.near_spread) 1 else 0 };
+        const level: f32 = @floatFromInt(@intFromEnum(d.quality));
         switch (d.focus) {
             .lens => |l| {
                 // radius px = 0.5 * (sensor px per unit) * A * f * S / (S - f) * (1 / S - 1 / depth), with the aperture A = f / N.
@@ -4192,6 +4190,7 @@ pub const State = struct {
                 u.b = .{ p.half_width, p.falloff, 0, 0 };
             },
         }
+        u.a[3] = level;
         return u;
     }
 

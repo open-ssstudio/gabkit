@@ -159,6 +159,9 @@ pub const shaders = struct {
     pub const ao_blur = .{ @embedFile("shaders/ao-blur.frag.spv"), @embedFile("shaders/ao-blur.frag.msl") };
     pub const ao_up = .{ @embedFile("shaders/ao-up.frag.spv"), @embedFile("shaders/ao-up.frag.msl") };
     pub const dof = .{ @embedFile("shaders/dof.frag.spv"), @embedFile("shaders/dof.frag.msl") };
+    pub const dof_low = .{ @embedFile("shaders/dof-low.frag.spv"), @embedFile("shaders/dof-low.frag.msl") };
+    pub const dof_low_down = .{ @embedFile("shaders/dof-low-down.frag.spv"), @embedFile("shaders/dof-low-down.frag.msl") };
+    pub const dof_low_blur = .{ @embedFile("shaders/dof-low-blur.frag.spv"), @embedFile("shaders/dof-low-blur.frag.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };

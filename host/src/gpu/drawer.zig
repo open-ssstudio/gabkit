@@ -3421,6 +3421,7 @@ pub const Drawer = struct {
         if (!drawer.post.on() and !drawer.light.on() and drawer.post.world != null) {
             drawer.post.release(drawer.device);
             drawer.builtin.bloom.releaseLevels(drawer.device);
+            drawer.builtin.dof.releaseHalf(drawer.device);
             // Once, on this transition: the effects the frame lists are told to release (a size of 0). An effect that merely declines in `accept`
             // keeps its textures.
             drawer.releaseListedEffects();
@@ -6566,7 +6567,7 @@ pub const Drawer = struct {
     /// targets (the world target and the bloom levels). Textures of other owners (render targets, Effekseer) are not
     /// counted.
     pub fn residentBytes(drawer: *const Drawer) u64 {
-        var total = drawer.resident_bytes + drawer.post.bytes() + drawer.builtin.bloom.bytes() + drawer.light.bytes() + drawer.ffx.bytes();
+        var total = drawer.resident_bytes + drawer.post.bytes() + drawer.builtin.bloom.bytes() + drawer.builtin.dof.bytes() + drawer.light.bytes() + drawer.ffx.bytes();
         for (drawer.arrays) |array| {
             if (array.handle != null) total += dev.textureBytes(array.size.width, array.size.height, array.size.layers, 1, dev.coverage);
         }

@@ -1,0 +1,47 @@
+// GabKit source SHA-256: bfefd444cc489578b61b356ad0d653d7f15a64206d7a067cf74a80259ae8bd59
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 plane_num;
+    float4 plane_den;
+    float4 clip_map;
+    float4 box;
+    float4 mode;
+    float4 a;
+    float4 b;
+    float4 view;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+fragment main0_out main0(constant Params& _14 [[buffer(0)]], texture2d<float> t_src [[texture(0)]], sampler t_srcSmplr [[sampler(0)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int2 lo = int2(floor(_14.box.xy));
+    int2 hi = int2(ceil(_14.box.xy + _14.box.zw)) - int2(1);
+    int2 p = int2(gl_FragCoord.xy);
+    int2 hlo = lo >> int2(1);
+    int2 hhi = hi >> int2(1);
+    float2 size = float2(int2(t_src.get_width(), t_src.get_height()));
+    float sigma = fast::max(0.25 * _14.mode.y, 0.5);
+    float step_len = fast::max(1.0, 0.60000002384185791015625 * sigma);
+    float4 sum = float4(0.0);
+    float total = 0.0;
+    for (int i = -4; i <= 4; i++)
+    {
+        float o = float(i) * step_len;
+        float2 q = fast::clamp(float2(p) + (_14.b.zw * o), float2(hlo), float2(hhi));
+        float w = exp((((-0.5) * o) * o) / (sigma * sigma));
+        sum += (t_src.sample(t_srcSmplr, ((q + float2(0.5)) / size)) * w);
+        total += w;
+    }
+    out.out_color = sum / float4(total);
+    return out;
+}
