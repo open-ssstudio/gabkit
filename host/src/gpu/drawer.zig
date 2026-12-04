@@ -5050,8 +5050,8 @@ pub const Drawer = struct {
 
     /// Builds what a scene with `Scene3d.dof` needs, now: the built-in blur effect's pipelines (the formats the drawer has: call it again after
     /// the swapchain format or the HDR pipelines exist) and the depth texture the scene keeps for it for a world target of `hint.viewport`
-    /// (docs/3d.md "Depth of field"); the blur's second target is made with the post targets. Frame boundary only; idempotent; a no-op on a
-    /// headless drawer.
+    /// (docs/3d.md "Depth of field"), plus the half-size targets of `hint.quality` (none for `.high`); the blur's second target is made with the
+    /// post targets. Frame boundary only; idempotent; a no-op on a headless drawer.
     pub fn prepareDof(drawer: *Drawer, hint: DofHint3d) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
@@ -5061,6 +5061,7 @@ pub const Drawer = struct {
         drawer.prepareHdr();
         try drawer.scene.prepareDof(drawer.device, hint);
         try drawer.ensureDofEffect();
+        try drawer.builtin.dof.prepare(drawer.device, if (hint.viewport[0] == 0 or hint.viewport[1] == 0) .{ 1280, 720 } else hint.viewport, hint.quality);
         // The blur writes the chain's second world-format target: kept from now on, made now when the world target exists.
         drawer.post.fx_sticky = drawer.post.fx_sticky.merge(.{ .hdr = true });
         if (drawer.post.on()) try drawer.post.ensureFx(drawer.device);

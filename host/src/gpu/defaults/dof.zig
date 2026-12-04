@@ -127,11 +127,21 @@ pub const Dof = struct {
     pub fn resize(self: *Dof, p: *const hp.ResizeParams) hp.Error!void {
         const s: *const Settings = @ptrCast(@alignCast(p.settings));
         const needed = p.size[0] != 0 and p.size[1] != 0 and s.uniform != null and levelOf(s.uniform.?) < 2;
-        const wanted: [2]u32 = if (needed) halfSizeOf(p.size) else .{ 0, 0 };
+        try self.setHalf(p.device, if (needed) halfSizeOf(p.size) else .{ 0, 0 });
+    }
+
+    /// Makes the half-size targets for a world target of `size` physical pixels and the level `quality` now (`Drawer.prepareDof`), so the first
+    /// frame creates nothing; `.high` releases them.
+    pub fn prepare(self: *Dof, device: hp.Device, size: [2]u32, quality: host.gpu.DofQuality3d) hp.Error!void {
+        try self.setHalf(device, if (quality == .high or size[0] == 0 or size[1] == 0) .{ 0, 0 } else halfSizeOf(size));
+    }
+
+    fn setHalf(self: *Dof, device: hp.Device, wanted: [2]u32) hp.Error!void {
         if (std.mem.eql(u32, &wanted, &self.half_size)) return;
-        self.releaseHalf(p.device);
+        self.releaseHalf(device);
         if (wanted[0] == 0) return;
-        for (&self.half) |*t| t.* = try p.device.image(wanted[0], wanted[1], 1, half_format, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+        errdefer self.releaseHalf(device);
+        for (&self.half) |*t| t.* = try device.image(wanted[0], wanted[1], 1, half_format, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
         self.half_size = wanted;
     }
 

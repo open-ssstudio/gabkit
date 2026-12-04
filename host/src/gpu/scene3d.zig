@@ -741,6 +741,8 @@ pub const DofHint = struct {
     viewport: [2]u32 = .{ 0, 0 },
     /// The world target is RGBA16F (the HDR path) or the RGBA8 fallback; null: what the drawer's post setup uses (`Drawer.prepareDof`).
     hdr: ?bool = null,
+    /// The level the scene starts with: `.high` makes no half-size targets (they are made, and released, with the level).
+    quality: DofQuality = .medium,
 };
 
 /// What `Drawer.prepareSoftParticles` builds ahead of a frame with soft particles: the depth texture the scene keeps.
