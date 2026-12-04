@@ -68,7 +68,9 @@ module's import graph and panics if any module imports a `gk_host` that is not t
 profile (on in dev, off in release). `.profiler = true` keeps the frame profiler in the release binary. `agent_control` (the
 live-control server, `--gk-listen`, `gk-ctl`) and `capture` work the same way: the dev profile always has agent control on, and
 release has it only with `.agent_control = true`. To keep all three in a release binary:
-`.host = .{ .profiler = true, .capture = true, .agent_control = true }`.
+`.host = .{ .profiler = true, .capture = true, .agent_control = true }`. `.harden = true` is the opposite: a release binary with no
+unsaved World names, error names or debug log strings, stripped on install, refused together with the three above
+(docs/host.md "Hardened builds").
 `templates/minimal/build.zig` is a complete working caller: copy it (desktop through `addGame`, Android through `addMobileApp`).
 `game.dev_dependency` and `game.release_dependency` give `module("gk_devtools")` and the like. Add `.gk-dev*/` to the game's
 `.gitignore`. Android and iOS builds do not use `addGame` (it panics for them): they stay on `addMobileApp` and

@@ -412,6 +412,65 @@ Offer the share sheet for crash reports in dev and beta builds only (owner decis
 written in every build. With the Firebase glue, `host.firebase.offer_crash_share` is false on the `release` channel (null without the glue);
 release players' crashes reach Crashlytics instead.
 
+### Hardened builds
+
+A release build can be hardened so that its binary does not tell a reader how the game works. Set it on the release profile:
+`host.addGame(b, .{ ..., .host = .{ .harden = true } })`, or the same field of `addAndroidApp`'s `host`. It is off by default and
+for release only. Combining it with `agent_control`, `profiler` or `capture` is a configure error, because they carry World
+paths and command names. Debug and the dev profile are never hardened.
+
+What it removes from the binary:
+
+- World field names that a save does not keep. Saved field, variant and enum names stay: they are in the save format.
+  The World actions and tunables of live control are compiled out, because they are what link the field paths
+  (a game that calls `restore` itself brings names back).
+- Error names. An error prints as `E<code>`, a panic that unwraps an error says `attempt to unwrap error: E<code>`,
+  and a crash report's `message` is `E<code>`.
+- Host log text. Use `host.log.line(level, c_format, .{args})` instead of `SDL_Log`, and `host.log.scoped(.name)` instead of
+  `std.log.scoped(.name)`. A normal build writes the same text as before. A hardened build drops info and debug lines and prints a
+  warning or an error as `W 0x<call address> <arguments>` (or `E ...`). Pass an error as `host.log.errorText(err)`, never as
+  `@errorName(err)` or `{t}`: the name would stay in the binary. Your own `std.log` and `@panic` strings are yours to keep or to
+  move to `host.log`.
+- Symbols and line tables. On desktop Linux `zig build release` installs a stripped binary in `zig-out/bin` and the full one in
+  `zig-out/symbols/`. An Android APK already ships stripped libraries and archives the full ones in `symbols/<abi>/`.
+  A game must set `pub const panic = host.crash.panic;` to keep its crash reports. In a hardened build that handler replaces the std one, so a panic prints nothing on stderr.
+
+A hardened game's `main` must take `std.process.Init.Minimal` and return `void`. With `std.process.Init`, or with an error return,
+std's start code prints an error by its name, and that links the name of every error in the program:
+
+```zig
+pub const panic = @import("gk_host").crash.panic;
+pub fn main(init: std.process.Init.Minimal) void {
+    engine.main(Game, init) catch |err| {
+        host.log.line(.err, "start failed: %s", .{host.log.errorText(err).ptr});
+        std.process.exit(1);
+    };
+}
+```
+
+What it does not do: it does not stop a reader from disassembling the code, it does not hide strings of SDL, Zig's standard library
+or other C libraries, and it does not hide your own game's other strings (asset names, UI text, JSON keys). It also does not change
+the World image or the save format. A few host texts remain: the script runner's messages and flag hints (`--gk-script`), the
+`std.debug.print` lines for bad flags in `app.zig`, and the names of a few errors that `ui` reports as literals. World table and list
+capacity warnings are already off outside Debug unless `Opts.warn` is set, so a hardened build keeps none of them.
+
+On the test fixture (`zig build harden-counts`, Linux x86_64, ReleaseSafe): plain 56.3 MB, 310677 strings, 19739 symbols and 24 of the
+fixture's unsaved names; hardened 55.5 MB, 304969 strings, 19423 symbols; the installed stripped copy of the hardened build is
+11.4 MB with no symbol and none of those names (a plain build stripped the same way still holds 17).
+
+To decode a crash report, keep the unstripped binary of every build you ship (the build ID in the report names it) and run
+
+```
+zig build gk-crash -- report.txt zig-out/symbols/<game>
+```
+
+`gk-crash` checks the build ID and prints the report again with each stack address and each warning or error line resolved to a
+function, file and line, and each `E<code>` followed by its error name (`E12 (error.OutOfMemory)`). The error names come from the
+unstripped binary's debug information, so the same binary must decode the report. For an Android build use
+`symbols/<abi>/libmain.so`. `gk-strip` is the ELF stripper that `addGame` runs; `zig objcopy` does not work in Zig 0.17.
+`zig build test-harden` in the host package builds a hardened fixture and checks all of this: no unsaved field, error or log name
+in the stripped binary, the saved names still there, and two forced failures that decode to the right error and line.
+
 ## Pre-init
 
 Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` to configure SDL before
