@@ -31,6 +31,7 @@ const Frame = frame_mod.Frame;
 const gk_world = @import("gk_world");
 const live_mod = @import("live.zig");
 const history_mod = @import("history.zig");
+const render = @import("render.zig");
 
 /// What `Ctx.seed` is for a run that gives none. Only a build without agent control that nothing drives (no `--gk-seed`, no script, no
 /// `--gk-record`) takes a fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
@@ -366,11 +367,21 @@ pub fn Loop(comptime Game: type) type {
                 try app.check(.draw, "game", r);
             }
             if (comptime live_mod.enabled) try self.drawNotice(&f);
-            if (!f.skip_present) for (app.plugins()) |*entry| {
+            if (f.skip_present) self.holdText(&f) else for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
                 if (failedHere(app, .present, entry.id)) continue;
                 try app.checkAs(.present, entry.name, entry.id, hook(&f, entry.state));
-            };
+            }
+        }
+
+        /// A frame that skips its present still captured the text engine's glyph uploads in `draw`, and the engine hands
+        /// each out once: the drawer keeps them for the next frame that presents (`Drawer.holdText`). A game that replaced
+        /// the render plugin owns its drawer, and holds them itself.
+        fn holdText(self: *Self, f: *const Frame) void {
+            const text = f.text orelse return;
+            const state = self.core.context().get(render) orelse return;
+            const drawer = &(state.drawer orelse return);
+            drawer.holdText(text) catch |failure| sdl.SDL_Log("engine: a skipped frame's glyph uploads could not be kept: %s", @errorName(failure).ptr);
         }
 
         /// The plugin `frame` hooks, then the game's; skipped while a failure is held. Also the replay of a `frame` record.

@@ -1047,6 +1047,8 @@ separate thread-local pointer scoped to the call. No SDL calls or SDL allocator 
    and retries queued uploads in order if preparation or submission fails. Submit each snapshot
    once. If the drawer returns `error.UploadQueueAllocation`, retry the same snapshot before
    the next capture. An allocation failure after queuing leaves the snapshot with the drawer.
+   A snapshot whose frame is then not rendered (the engine's `Frame.skipPresent`) must still reach the drawer: pass it to
+   `Drawer.holdText`, which queues it for the next frame that renders. The engine's render plugin does this itself.
 3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
    `Drawer.present` to draw directly to the window's swapchain. Positive world sprite rotation is

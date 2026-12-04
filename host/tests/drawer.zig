@@ -5706,3 +5706,34 @@ test "cracks sit on the texel grid for a region of odd size" {
     };
     try std.testing.expect(inked > 3);
 }
+
+test "glyph uploads taken for a frame that skips the present reach the next frame that draws" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .bitmap = .{ .width = 8, .height = 8, .layers = 1 } });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, 8, 8);
+    defer target.deinit();
+    var font: Font = .{};
+    const glyph: ui.draw.Glyph = .{ .atlas = Font.atlas_id, .mode = .bitmap, .src = Font.glyph_size, .dst = Font.glyph_size, .tint = .white };
+    const commands = [_]ui.draw.Command{.{ .glyph = glyph }};
+    // The engine has staged the page's pixels; `capture` (what the ui plugin does in `draw`) takes them.
+    font.first = .{.{ .atlas = Font.atlas_id, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &font.coverage }};
+    font.pending = true;
+    const skipped: gpu.Text = .capture(font.engine());
+    try std.testing.expectEqual(1, skipped.uploads.len);
+    // The frame skipped its present: the engine will not hand the uploads out again, so the drawer keeps them.
+    try drawer.holdText(skipped);
+    // The next frame's capture is empty, and the glyph still draws.
+    const next: gpu.Text = .capture(font.engine());
+    try std.testing.expectEqual(0, next.uploads.len);
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .ui_commands = &commands, .text = next });
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for (0..64) |i| try std.testing.expect(pixels[i * 4] > 200);
+    // A held upload is applied once: the frame after it starts with nothing held.
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .ui_commands = &commands, .text = next });
+    try target.readRgba(&pixels);
+    for (0..64) |i| try std.testing.expect(pixels[i * 4] > 200);
+}

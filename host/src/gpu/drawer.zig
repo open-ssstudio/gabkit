@@ -4180,6 +4180,14 @@ pub const Drawer = struct {
         };
     }
 
+    /// Keeps the glyph uploads of a frame that is not drawn, for the next frame that is. `Text.capture` takes the uploads
+    /// from the text engine, which hands each out once, so a frame that is captured but then never rendered (the engine's
+    /// `Frame.skipPresent`) would lose them and its glyphs would never show. The drawer copies the pixels and applies them,
+    /// in order, before the next frame's own. Allocates only while the held uploads outgrow the queue the frames use anyway.
+    pub fn holdText(drawer: *Drawer, text: Text) !void {
+        try drawer.queueFrameText(text);
+    }
+
     fn queueUploads(drawer: *Drawer, text: Text) !void {
         if (text.uploads.len == 0) return;
         const queued_count = drawer.queued.items.len;
