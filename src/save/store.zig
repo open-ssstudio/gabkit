@@ -6,6 +6,10 @@
 //! backup is never overwritten. Load: take the primary; if it is corrupt, quarantine it and fall back to `.bak`. A
 //! file from a newer envelope format is `VersionMismatch` and is left alone by load.
 //!
+//! With a `signer` the store writes signed envelopes (v2, `sign.zig`) and reports a `Trust` on every load; without one
+//! it writes the caller's bytes as they are and the trust is `unchecked`. Trust never blocks or changes a load, and
+//! `Loaded.bytes` is plain v1 either way. `adopt` signs the slots saved before a key existed.
+//!
 //! One operation per slot at a time: a second sync or async operation on a slot that is in flight returns
 //! `error.Pending` (maps to `Status.pending`). The `Store` must stay at a fixed address and outlive its tickets.
 
@@ -17,17 +21,24 @@ const Runtime = io.Runtime;
 const Env = io.Env;
 const Ticket = io.Ticket;
 const Doc = @import("doc.zig");
+const sign = @import("sign.zig");
+
+pub const Trust = sign.Trust;
+pub const Signer = sign.Signer;
 
 pub const Error = files.Error;
 
 pub const Source = enum(u8) { primary, backup };
 
 pub const Loaded = struct {
-    /// Envelope bytes, owned by the runtime allocator.
+    /// Envelope bytes, owned by the runtime allocator. A signed file comes back as the plain v1 envelope it was
+    /// signed from, so callers and the C ABI never see the `mac` member.
     bytes: []u8,
     source: Source,
     /// Files quarantined during this load (corrupt primary and/or backup).
     quarantined: u32,
+    /// Whether the file read is one this install signed. See `Trust`.
+    trust: Trust = .unchecked,
 
     pub fn deinit(l: *Loaded, gpa: Allocator) void {
         gpa.free(l.bytes);
@@ -39,6 +50,7 @@ pub const LoadedDoc = struct {
     doc: Doc,
     source: Source,
     quarantined: u32,
+    trust: Trust = .unchecked,
 };
 
 pub const default_dir = "saves";
@@ -87,10 +99,31 @@ fn quarantine(env: Env, path: []const u8, comptime kind: []const u8) Error!u32 {
     return max_n;
 }
 
-fn saveImpl(env: Env, dir: []const u8, slot: []const u8, bytes: []const u8) Error!void {
+/// The signed form of the valid envelope `bytes`: the cheap byte edit when it is what `Doc.write` emits, otherwise
+/// (hand-formatted JSON) the parsed document written out again. Either way the MAC covers the bytes returned.
+fn signedBytes(gpa: Allocator, signer: *const Signer, slot: []const u8, bytes: []const u8) Error![]u8 {
+    return sign.sign(gpa, &signer.key, slot, bytes) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotCanonical => {
+            var d = Doc.parse(gpa, bytes) catch |de| return docError(de);
+            defer d.deinit();
+            const plain = try d.write(gpa);
+            defer gpa.free(plain);
+            return sign.sign(gpa, &signer.key, slot, plain) catch |e2| switch (e2) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.NotCanonical => unreachable, // `write` emits the canonical head
+            };
+        },
+    };
+}
+
+fn saveImpl(env: Env, dir: []const u8, slot: []const u8, input: []const u8, signer: ?*const Signer) Error!void {
     const primary = try primaryPath(env.gpa, dir, slot);
     defer env.gpa.free(primary);
-    Doc.validate(env.gpa, bytes) catch |e| return docError(e);
+    Doc.validate(env.gpa, input) catch |e| return docError(e);
+    const signed = if (signer) |sg| try signedBytes(env.gpa, sg, slot, input) else null;
+    defer if (signed) |b| env.gpa.free(b);
+    const bytes = signed orelse input;
     const backup = std.fmt.allocPrint(env.gpa, "{s}.bak", .{primary}) catch return error.OutOfMemory;
     defer env.gpa.free(backup);
 
@@ -109,7 +142,7 @@ fn saveImpl(env: Env, dir: []const u8, slot: []const u8, bytes: []const u8) Erro
     try files.writeAtomic(env.root, env.io, env.gpa, primary, bytes);
 }
 
-fn loadImpl(env: Env, dir: []const u8, slot: []const u8) Error!Loaded {
+fn loadImpl(env: Env, dir: []const u8, slot: []const u8, signer: ?*const Signer) Error!Loaded {
     const primary = try primaryPath(env.gpa, dir, slot);
     defer env.gpa.free(primary);
     const backup = std.fmt.allocPrint(env.gpa, "{s}.bak", .{primary}) catch return error.OutOfMemory;
@@ -124,7 +157,10 @@ fn loadImpl(env: Env, dir: []const u8, slot: []const u8) Error!Loaded {
             else => return e,
         };
         if (Doc.validate(env.gpa, bytes)) {
-            return .{ .bytes = bytes, .source = source, .quarantined = quarantined };
+            const trust = sign.trustOf(signer, slot, bytes);
+            if (!sign.isSigned(bytes)) return .{ .bytes = bytes, .source = source, .quarantined = quarantined, .trust = trust };
+            defer env.gpa.free(bytes);
+            return .{ .bytes = try sign.unsign(env.gpa, bytes), .source = source, .quarantined = quarantined, .trust = trust };
         } else |e| {
             env.gpa.free(bytes);
             switch (e) {
@@ -140,16 +176,23 @@ fn loadImpl(env: Env, dir: []const u8, slot: []const u8) Error!Loaded {
     return if (quarantined > 0) error.CorruptData else error.NotFound;
 }
 
+/// A job holds its own copy of the signer, so the caller may change `Store.signer` while it runs.
+fn wipe(signer: *?Signer) void {
+    if (signer.*) |*sg| std.crypto.secureZero(u8, &sg.key);
+}
+
 const SaveJob = struct {
     store: *Store,
     dir: []u8,
     slot: []u8,
     bytes: []u8,
+    signer: ?Signer,
     pub fn run(j: *SaveJob, env: Env) anyerror![]u8 {
-        try saveImpl(env, j.dir, j.slot, j.bytes);
+        try saveImpl(env, j.dir, j.slot, j.bytes, if (j.signer) |*sg| sg else null);
         return &.{};
     }
     pub fn deinit(j: *SaveJob, gpa: Allocator) void {
+        wipe(&j.signer);
         j.store.release(j.slot);
         gpa.free(j.dir);
         gpa.free(j.slot);
@@ -157,26 +200,47 @@ const SaveJob = struct {
     }
 };
 
-/// Result layout: `[source: u8][quarantined: u8 (saturating)]` then the envelope bytes.
+/// Result layout: `[source: u8 | trust << 4][quarantined: u8 (saturating)]` then the envelope bytes. The trust nibble is
+/// 0 without a signer, so a store with none frames its result as it always did (`gk_save_load_result` reads that).
 const LoadJob = struct {
     store: *Store,
     dir: []u8,
     slot: []u8,
+    signer: ?Signer,
     pub fn run(j: *LoadJob, env: Env) anyerror![]u8 {
-        var l = try loadImpl(env, j.dir, j.slot);
+        var l = try loadImpl(env, j.dir, j.slot, if (j.signer) |*sg| sg else null);
         defer l.deinit(env.gpa);
         const out = try env.gpa.alloc(u8, 2 + l.bytes.len);
-        out[0] = @backingInt(l.source);
+        out[0] = @backingInt(l.source) | packTrust(l.trust) << 4;
         out[1] = @intCast(@min(l.quarantined, 255));
         @memcpy(out[2..], l.bytes);
         return out;
     }
     pub fn deinit(j: *LoadJob, gpa: Allocator) void {
+        wipe(&j.signer);
         j.store.release(j.slot);
         gpa.free(j.dir);
         gpa.free(j.slot);
     }
 };
+
+fn packTrust(t: Trust) u8 {
+    return switch (t) {
+        .unchecked => 0,
+        .verified => 1,
+        .first_seen => 2,
+        .suspect => 3,
+    };
+}
+
+fn unpackTrust(n: u8) Trust {
+    return switch (n) {
+        1 => .verified,
+        2 => .first_seen,
+        3 => .suspect,
+        else => .unchecked,
+    };
+}
 
 const DeleteJob = struct {
     store: *Store,
@@ -201,6 +265,9 @@ dir: []const u8,
 /// Slots with an operation in flight. Jobs release their slot from worker threads, hence the lock.
 busy: std.ArrayList([]u8) = .empty,
 busy_lock: std.atomic.Mutex = .unlocked,
+/// The key to sign with; null (the default) writes v1 as before and reports `unchecked`. Set it before the first
+/// operation and keep it alive while any is in flight: a ticketed operation copies it when it begins.
+signer: ?*const Signer = null,
 
 pub fn init(rt: *Runtime, dir: []const u8) Store {
     return .{ .rt = rt, .dir = dir };
@@ -245,18 +312,19 @@ pub fn release(s: *Store, slot: []const u8) void {
 
 // ---- synchronous (tests, tools) ------------------------------------------------------------------------------
 
-/// `bytes` is a complete envelope (see `Doc.write`); it is validated before anything on disk changes.
+/// `bytes` is a complete envelope (see `Doc.write`); it is validated before anything on disk changes, and signed
+/// first when the store has a signer.
 pub fn save(s: *Store, slot: []const u8, bytes: []const u8) Error!void {
     try s.acquire(slot);
     defer s.release(slot);
-    return saveImpl(s.rt.ioEnv(), s.dir, slot, bytes);
+    return saveImpl(s.rt.ioEnv(), s.dir, slot, bytes, s.signer);
 }
 
 /// `NotFound` when the slot has never been saved; `CorruptData` when every file was corrupt (all quarantined).
 pub fn load(s: *Store, slot: []const u8) Error!Loaded {
     try s.acquire(slot);
     defer s.release(slot);
-    return loadImpl(s.rt.ioEnv(), s.dir, slot);
+    return loadImpl(s.rt.ioEnv(), s.dir, slot, s.signer);
 }
 
 pub fn saveDoc(s: *Store, slot: []const u8, doc: *Doc) Error!void {
@@ -269,7 +337,7 @@ pub fn loadDoc(s: *Store, slot: []const u8) Error!LoadedDoc {
     var l = try s.load(slot);
     defer l.deinit(s.rt.gpa);
     const doc = Doc.parse(s.rt.gpa, l.bytes) catch |e| return docError(e);
-    return .{ .doc = doc, .source = l.source, .quarantined = l.quarantined };
+    return .{ .doc = doc, .source = l.source, .quarantined = l.quarantined, .trust = l.trust };
 }
 
 fn deleteImpl(env: Env, dir: []const u8, slot: []const u8) Error!void {
@@ -295,6 +363,56 @@ pub fn delete(s: *Store, slot: []const u8) Error!void {
     return deleteImpl(s.rt.ioEnv(), s.dir, slot);
 }
 
+/// Signs every valid file in the store's directory that this signer's key did not sign: each slot's `.json` and its
+/// `.bak`, v1 or signed by another key. Call it when a key was just created (`Signer.fresh`), then keep the key.
+///
+/// Every file is rewritten from its own bytes, atomically, so a crash or a failed write at any point leaves each file
+/// either as it was or fully signed, and a good `.bak` is never replaced by anything but itself. Run it again and it
+/// finishes the rest, skipping what already verifies; do not store the key before it returns ok. Corrupt files and
+/// files of a newer format are left alone, as are the quarantined ones. A slot with an operation in flight is
+/// `Pending`. This blocks on the file system: save files are small, but a host may prefer a worker thread.
+/// `InvalidArgument` when the store has no signer.
+pub fn adopt(s: *Store) Error!void {
+    const signer = s.signer orelse return error.InvalidArgument;
+    const env = s.rt.ioEnv();
+    var listing = files.list(env.root, env.io, env.gpa, s.dir) catch |e| switch (e) {
+        error.NotFound => return,
+        else => return e,
+    };
+    defer listing.deinit();
+    for (listing.entries) |entry| {
+        if (entry.kind != .file) continue;
+        const stem = if (std.mem.endsWith(u8, entry.name, ".bak")) entry.name[0 .. entry.name.len - ".bak".len] else entry.name;
+        if (!std.mem.endsWith(u8, stem, ".json")) continue;
+        const slot = stem[0 .. stem.len - ".json".len];
+        checkSlot(slot) catch continue;
+        try s.acquire(slot);
+        defer s.release(slot);
+        const p = (if (s.dir.len == 0)
+            std.fmt.allocPrint(env.gpa, "{s}", .{entry.name})
+        else
+            std.fmt.allocPrint(env.gpa, "{s}/{s}", .{ s.dir, entry.name })) catch return error.OutOfMemory;
+        defer env.gpa.free(p);
+        try adoptFile(env, p, slot, signer);
+    }
+}
+
+fn adoptFile(env: Env, path: []const u8, slot: []const u8, signer: *const Signer) Error!void {
+    const bytes = files.readFile(env.root, env.io, env.gpa, path, env.read_limit) catch |e| switch (e) {
+        error.NotFound => return,
+        else => return e,
+    };
+    defer env.gpa.free(bytes);
+    Doc.validate(env.gpa, bytes) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.CorruptData, error.VersionMismatch => return,
+    };
+    if (sign.verify(&signer.key, slot, bytes)) return;
+    const signed = try signedBytes(env.gpa, signer, slot, bytes);
+    defer env.gpa.free(signed);
+    try files.writeAtomic(env.root, env.io, env.gpa, path, signed);
+}
+
 // ---- ticket-based (hosts) -------------------------------------------------------------------------------------
 
 /// Copies `bytes`. Poll with `rt.poll`, then `rt.take` (empty result) or `rt.release`. The slot stays busy until the
@@ -309,7 +427,7 @@ pub fn beginSave(s: *Store, slot: []const u8, bytes: []const u8) Error!Ticket {
     errdefer gpa.free(sl);
     const b = gpa.dupe(u8, bytes) catch return error.OutOfMemory;
     errdefer gpa.free(b);
-    return s.rt.begin(SaveJob, .{ .store = s, .dir = d, .slot = sl, .bytes = b });
+    return s.rt.begin(SaveJob, .{ .store = s, .dir = d, .slot = sl, .bytes = b, .signer = if (s.signer) |sg| sg.* else null });
 }
 
 pub fn beginLoad(s: *Store, slot: []const u8) Error!Ticket {
@@ -320,7 +438,7 @@ pub fn beginLoad(s: *Store, slot: []const u8) Error!Ticket {
     errdefer gpa.free(d);
     const sl = gpa.dupe(u8, slot) catch return error.OutOfMemory;
     errdefer gpa.free(sl);
-    return s.rt.begin(LoadJob, .{ .store = s, .dir = d, .slot = sl });
+    return s.rt.begin(LoadJob, .{ .store = s, .dir = d, .slot = sl, .signer = if (s.signer) |sg| sg.* else null });
 }
 
 /// Ticketed `delete`. Acquires the slot here, so a slot with an operation in flight is `Pending` synchronously; the
@@ -346,8 +464,9 @@ pub fn takeLoad(s: *Store, t: Ticket) Error!Loaded {
     defer s.rt.gpa.free(raw);
     return .{
         .bytes = s.rt.gpa.dupe(u8, raw[2..]) catch return error.OutOfMemory,
-        .source = @fromBackingInt(@intCast(raw[0])),
+        .source = @fromBackingInt(@intCast(raw[0] & 0x0f)),
         .quarantined = raw[1],
+        .trust = unpackTrust(raw[0] >> 4),
     };
 }
 
@@ -457,7 +576,7 @@ test "invalid input and newer-format files" {
     try std.testing.expectError(error.InvalidArgument, st.save("../s", "nope"));
     try std.testing.expectError(error.InvalidArgument, st.load(""));
 
-    try rt.writeFileAtomic("saves/s.json", "{\"schemaVersion\":2,\"modules\":{}}");
+    try rt.writeFileAtomic("saves/s.json", "{\"schemaVersion\":3,\"modules\":{}}");
     try std.testing.expectError(error.VersionMismatch, st.load("s"));
     try std.testing.expect(rt.fileExists("saves/s.json")); // not quarantined
 }
@@ -542,7 +661,7 @@ test "newer-format primary is quarantined under its own name and never displaces
     var st = init(rt, default_dir);
     defer st.deinit();
 
-    const newer = "{\"schemaVersion\":2,\"modules\":{\"x\":1}}";
+    const newer = "{\"schemaVersion\":3,\"modules\":{\"x\":1}}";
     const good = try docBytes(1);
     defer std.testing.allocator.free(good);
     try rt.writeFileAtomic("saves/s.json", newer);
@@ -638,4 +757,313 @@ test "ticketed delete takes the slot at begin and frees it when the job ends" {
     // Failure to start does not leak the slot.
     try std.testing.expectError(error.InvalidArgument, st.beginDelete("bad/slot"));
     try st.save("a", b);
+}
+
+// ---- signing tests -----------------------------------------------------------------------------------------------
+
+const key_a: Signer = .{ .key = @splat(0xa1) };
+const key_b: Signer = .{ .key = @splat(0xb2) };
+const key_fresh: Signer = .{ .key = @splat(0xc3), .fresh = true };
+
+/// The counter in the save file `path`, signed or not.
+fn counterAt(rt: *Runtime, path: []const u8) !u32 {
+    const raw = try rt.readFile(path);
+    defer rt.gpa.free(raw);
+    const plain = if (sign.isSigned(raw)) try sign.unsign(rt.gpa, raw) else try rt.gpa.dupe(u8, raw);
+    defer rt.gpa.free(plain);
+    var d = try Doc.parse(rt.gpa, plain);
+    defer d.deinit();
+    const p = (try d.get(Counter, rt.gpa)).?;
+    defer p.deinit();
+    return p.value.n;
+}
+
+fn trustOfLoad(st: *Store, slot: []const u8, expect_n: u32) !Trust {
+    var l = try st.load(slot);
+    defer l.deinit(st.rt.gpa);
+    try std.testing.expect(!sign.isSigned(l.bytes));
+    try std.testing.expectEqual(expect_n, try counterOf(&l));
+    return l.trust;
+}
+
+test "no signer: the caller's bytes are written as they are, and a signed file still loads, unchecked" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = try testRt(&tmp);
+    defer rt.destroy();
+    var st = init(rt, default_dir);
+    defer st.deinit();
+
+    const b = try docBytes(7);
+    defer std.testing.allocator.free(b);
+    try st.save("s", b);
+    const on_disk = try rt.readFile("saves/s.json");
+    defer rt.gpa.free(on_disk);
+    try std.testing.expectEqualStrings(b, on_disk);
+    try std.testing.expectEqual(Trust.unchecked, try trustOfLoad(&st, "s", 7));
+
+    st.signer = &key_a;
+    try st.save("s", b);
+    st.signer = null;
+    try std.testing.expectEqual(Trust.unchecked, try trustOfLoad(&st, "s", 7));
+    var ld = try st.loadDoc("s");
+    defer ld.doc.deinit();
+    try std.testing.expectEqual(Trust.unchecked, ld.trust);
+}
+
+test "signed save: v2 on disk, verified load, plain v1 bytes back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = try testRt(&tmp);
+    defer rt.destroy();
+    var st = init(rt, default_dir);
+    defer st.deinit();
+    st.signer = &key_a;
+
+    const b = try docBytes(5);
+    defer std.testing.allocator.free(b);
+    try st.save("s", b);
+    const on_disk = try rt.readFile("saves/s.json");
+    defer rt.gpa.free(on_disk);
+    try std.testing.expect(std.mem.startsWith(u8, on_disk, "{\"schemaVersion\":2,\"mac\":\""));
+    try std.testing.expect(sign.verify(&key_a.key, "s", on_disk));
+
+    var l = try st.load("s");
+    defer l.deinit(rt.gpa);
+    try std.testing.expectEqual(Trust.verified, l.trust);
+    try std.testing.expectEqualStrings(b, l.bytes);
+
+    // Hand-formatted JSON is signed too, from its parsed form.
+    try st.save("h", "{ \"schemaVersion\": 1, \"modules\": { \"counter\": { \"version\": 1, \"data\": { \"n\": 3 } } } }");
+    try std.testing.expectEqual(Trust.verified, try trustOfLoad(&st, "h", 3));
+
+    // A signed primary rotates to a .bak that is still verified.
+    const b2 = try docBytes(6);
+    defer std.testing.allocator.free(b2);
+    try st.save("s", b2);
+    try rt.writeFileAtomic("saves/s.json", "garbage");
+    var lb = try st.load("s");
+    defer lb.deinit(rt.gpa);
+    try std.testing.expectEqual(Source.backup, lb.source);
+    try std.testing.expectEqual(Trust.verified, lb.trust);
+    try std.testing.expectEqual(@as(u32, 5), try counterOf(&lb));
+}
+
+test "swapped slot, v1 downgrade, foreign key and edits are suspect and still load" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = try testRt(&tmp);
+    defer rt.destroy();
+    var st = init(rt, default_dir);
+    defer st.deinit();
+    st.signer = &key_a;
+    const b = try docBytes(4);
+    defer std.testing.allocator.free(b);
+    try st.save("a", b);
+
+    const signed = try rt.readFile("saves/a.json");
+    defer rt.gpa.free(signed);
+    try rt.writeFileAtomic("saves/b.json", signed);
+    try std.testing.expectEqual(Trust.suspect, try trustOfLoad(&st, "b", 4));
+
+    try rt.writeFileAtomic("saves/a.json", b);
+    try std.testing.expectEqual(Trust.suspect, try trustOfLoad(&st, "a", 4));
+
+    st.signer = &key_b;
+    try rt.writeFileAtomic("saves/a.json", signed);
+    try std.testing.expectEqual(Trust.suspect, try trustOfLoad(&st, "a", 4));
+
+    st.signer = &key_a;
+    const edited = try rt.gpa.dupe(u8, signed);
+    defer rt.gpa.free(edited);
+    const at = std.mem.indexOf(u8, edited, "\"n\":4").? + 4;
+    edited[at] = '9';
+    try rt.writeFileAtomic("saves/a.json", edited);
+    try std.testing.expectEqual(Trust.suspect, try trustOfLoad(&st, "a", 9));
+
+    // The key was created this launch: the same files are first_seen.
+    st.signer = &key_fresh;
+    try std.testing.expectEqual(Trust.first_seen, try trustOfLoad(&st, "a", 9));
+    try std.testing.expectEqual(Trust.first_seen, try trustOfLoad(&st, "b", 4));
+}
+
+test "flipping any byte of a signed save is never verified" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = try testRt(&tmp);
+    defer rt.destroy();
+    var st = init(rt, default_dir);
+    defer st.deinit();
+    st.signer = &key_a;
+    const b = try docBytes(1);
+    defer std.testing.allocator.free(b);
+    try st.save("s", b);
+    const good = try rt.readFile("saves/s.json");
+    defer rt.gpa.free(good);
+
+    const buf = try rt.gpa.dupe(u8, good);
+    defer rt.gpa.free(buf);
+    for (0..buf.len) |i| {
+        buf[i] ^= 0x01;
+        try rt.writeFileAtomic("saves/s.json", buf);
+        buf[i] ^= 0x01;
+        if (st.load("s")) |ok| {
+            var l = ok;
+            defer l.deinit(rt.gpa);
+            try std.testing.expect(l.trust != .verified);
+        } else |_| {}
+    }
+    try rt.writeFileAtomic("saves/s.json", good);
+    try std.testing.expectEqual(Trust.verified, try trustOfLoad(&st, "s", 1));
+}
+
+test "async save and load carry the trust; without a signer the load frame is unchanged" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = try testRt(&tmp);
+    defer rt.destroy();
+    var st = init(rt, default_dir);
+    defer st.deinit();
+    const b = try docBytes(2);
+    defer std.testing.allocator.free(b);
+
+    st.signer = &key_a;
+    const t = try st.beginSave("s", b);
+    try waitDone(rt, t);
+    rt.gpa.free(try rt.take(t));
+    const lt = try st.beginLoad("s");
+    try waitDone(rt, lt);
+    var l = try st.takeLoad(lt);
+    defer l.deinit(rt.gpa);
+    try std.testing.expectEqual(Trust.verified, l.trust);
+    try std.testing.expectEqual(Source.primary, l.source);
+    try std.testing.expectEqualStrings(b, l.bytes);
+
+    st.signer = null;
+    const lt2 = try st.beginLoad("s");
+    try waitDone(rt, lt2);
+    const raw = try rt.take(lt2);
+    defer rt.gpa.free(raw);
+    try std.testing.expectEqual(@as(u8, 0), raw[0]);
+    try std.testing.expectEqualStrings(b, raw[2..]);
+}
+
+const AdoptFixture = struct {
+    /// Slot a has a primary and a backup, b only a primary, c a corrupt primary over a good backup, d a newer format.
+    fn seed(rt: *Runtime) !void {
+        const a1 = try docBytes(11);
+        defer std.testing.allocator.free(a1);
+        const a2 = try docBytes(12);
+        defer std.testing.allocator.free(a2);
+        const b1 = try docBytes(21);
+        defer std.testing.allocator.free(b1);
+        const c1 = try docBytes(31);
+        defer std.testing.allocator.free(c1);
+        try rt.writeFileAtomic("saves/a.json.bak", a1);
+        try rt.writeFileAtomic("saves/a.json", a2);
+        try rt.writeFileAtomic("saves/b.json", b1);
+        try rt.writeFileAtomic("saves/c.json", "{ truncated"); // corrupt primary, good backup
+        try rt.writeFileAtomic("saves/c.json.bak", c1);
+        try rt.writeFileAtomic("saves/d.json", "{\"schemaVersion\":3,\"modules\":{}}");
+        try rt.writeFileAtomic("saves/a.json.9f9f9f9f9f9f9f9f.tmp", "orphan");
+    }
+    const paths = [_]struct { []const u8, []const u8, u32 }{
+        .{ "saves/a.json", "a", 12 },
+        .{ "saves/a.json.bak", "a", 11 },
+        .{ "saves/b.json", "b", 21 },
+        .{ "saves/c.json.bak", "c", 31 },
+    };
+    fn check(rt: *Runtime, key: *const Signer, signed: bool) !void {
+        for (paths) |p| {
+            try std.testing.expectEqual(p[2], try counterAt(rt, p[0]));
+            const raw = try rt.readFile(p[0]);
+            defer rt.gpa.free(raw);
+            try std.testing.expectEqual(signed, sign.verify(&key.key, p[1], raw));
+        }
+        const bad = try rt.readFile("saves/c.json");
+        defer rt.gpa.free(bad);
+        try std.testing.expectEqualStrings("{ truncated", bad);
+        const newer = try rt.readFile("saves/d.json");
+        defer rt.gpa.free(newer);
+        try std.testing.expectEqualStrings("{\"schemaVersion\":3,\"modules\":{}}", newer);
+    }
+};
+
+test "adopt signs every valid slot and backup, leaves the rest, and repeats as a no-op" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = try testRt(&tmp);
+    defer rt.destroy();
+    var st = init(rt, default_dir);
+    defer st.deinit();
+    try std.testing.expectError(error.InvalidArgument, st.adopt());
+    st.signer = &key_fresh;
+    try st.adopt(); // no directory yet
+    try AdoptFixture.seed(rt);
+
+    try std.testing.expectEqual(Trust.first_seen, try trustOfLoad(&st, "a", 12));
+    try std.testing.expectEqual(Trust.first_seen, try trustOfLoad(&st, "b", 21));
+    try st.adopt();
+    try AdoptFixture.check(rt, &key_fresh, true);
+    try std.testing.expect(rt.fileExists("saves/a.json.9f9f9f9f9f9f9f9f.tmp"));
+
+    const before = try rt.readFile("saves/a.json");
+    defer rt.gpa.free(before);
+    try st.adopt();
+    const after = try rt.readFile("saves/a.json");
+    defer rt.gpa.free(after);
+    try std.testing.expectEqualStrings(before, after);
+
+    // The next launch loads the same key, no longer fresh.
+    const next: Signer = .{ .key = key_fresh.key };
+    st.signer = &next;
+    try std.testing.expectEqual(Trust.verified, try trustOfLoad(&st, "a", 12));
+    try std.testing.expectEqual(Trust.verified, try trustOfLoad(&st, "b", 21));
+    var lc = try st.load("c"); // the corrupt primary is quarantined, the signed backup loads
+    defer lc.deinit(rt.gpa);
+    try std.testing.expectEqual(Trust.verified, lc.trust);
+    try std.testing.expectEqual(@as(u32, 31), try counterOf(&lc));
+}
+
+test "a crash between any two adopt writes loses nothing, and a repeat finishes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = try testRt(&tmp);
+    defer rt.destroy();
+    var st = init(rt, default_dir);
+    defer st.deinit();
+    try AdoptFixture.seed(rt);
+    const env = rt.ioEnv();
+
+    // Each file is the crash unit: after any prefix of the writes every file still loads with its own data.
+    for (AdoptFixture.paths) |p| {
+        try adoptFile(env, p[0], p[1], &key_fresh);
+        for (AdoptFixture.paths) |q| try std.testing.expectEqual(q[2], try counterAt(rt, q[0]));
+    }
+    try AdoptFixture.check(rt, &key_fresh, true);
+
+    // The key never reached the keystore: the next launch makes another and re-signs what the first signed.
+    st.signer = &key_b;
+    try std.testing.expectEqual(Trust.suspect, try trustOfLoad(&st, "a", 12));
+    const second: Signer = .{ .key = key_b.key, .fresh = true };
+    st.signer = &second;
+    try std.testing.expectEqual(Trust.first_seen, try trustOfLoad(&st, "a", 12));
+    try adoptFile(env, "saves/a.json", "a", &second); // and crashes again after one write
+    try st.adopt();
+    try AdoptFixture.check(rt, &second, true);
+}
+
+test "an unreadable key never changes a load: signed files load unchecked, data equal" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = try testRt(&tmp);
+    defer rt.destroy();
+    var st = init(rt, default_dir);
+    defer st.deinit();
+    try AdoptFixture.seed(rt);
+    st.signer = &key_fresh;
+    try st.adopt();
+    st.signer = null;
+    try std.testing.expectEqual(Trust.unchecked, try trustOfLoad(&st, "a", 12));
+    try std.testing.expectEqual(Trust.unchecked, try trustOfLoad(&st, "b", 21));
 }
