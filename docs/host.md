@@ -4778,12 +4778,38 @@ host to keep (`store_credential`/`load_credential`).
   stores again, so the player gets a new guest. Then the game offers Play Games or Game Center sign-in to restore a linked
   account (`signInWithIdentity` is `WrongState` while the load is pending, so this cannot come first). A blob is deleted only on proof it can never be
   read (a bad header, a GCM tag mismatch, an invalidated or missing key); on iOS only `errSecItemNotFound` is `none` and
-  the write is `SecItemUpdate` with a fallback to `SecItemAdd`.
+  the write is `SecItemUpdate` with a fallback to `SecItemAdd`. A `store_credential` that fails (a busy Keystore) is kept in memory
+  and retried by `pump` with the same backoff until it is stored, a newer one replaces it or `clear` (sign-out) drops it, so a
+  rotated refresh token is not lost; the copy is zeroed when it goes.
 - Credentials, Android: AES-256-GCM with a key in the Android Keystore (alias `gabkit.credential.v1`), the blob in
   `gabkit-credential.bin` in `getNoBackupFilesDir()` (format: version byte 1, 12 byte IV, ciphertext), written through a
   temporary file and a rename. A file that no longer decrypts (a lost key after a restore) is dropped, which signs the
   player out rather than crashing. iOS: Keychain, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. Desktop: memory
   only (`credentials.Memory`); a game that wants a file stores the blob itself.
+
+#### Save signing key
+
+The saves plugin signs saves with a 32-byte key kept in a second entry of the credentials backends (`Credentials.loadSaveKey`,
+`storeSaveKey`; [engine.md](engine.md) "Signed saves", [formats/save.md](formats/save.md)). It is separate from the session entry, so
+signing out (`clear`, `abandonStoredCredential`) does not delete it, and the session entry's alias and file are unchanged, so players
+stay signed in. A load answers `none` (no key, or one that can never be read: a lost key), `unavailable` (retry later; never make a
+new key over it) or the key.
+
+- Android: `GkCredentials.loadSaveKey` and `storeSaveKey`. The same AES-256-GCM scheme under its own Keystore alias
+  (`gabkit.savekey.v1`) and file (`gabkit-savekey.bin`), in `getNoBackupFilesDir()`, so a backup restore brings neither.
+- iOS: a second Keychain generic password (`dev.gabkit.savekey`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) plus a marker
+  file in Application Support that is excluded from backups. A key item without its marker (a restore over the same phone, a
+  reinstall) loads as `none`, so the game makes a new key. **unverified: iOS compile.**
+- Desktop: none (`nativeKeyBackend()` and `automaticKeyBackend()` are null): saves stay v1 and every load is `unchecked`. The same
+  holds on Android without `.maven.glue.credentials = true` (the Java class is missing, so the key reads as unavailable).
+- iOS is opt-in. `engine.saves` uses `automaticKeyBackend()`, which is Android only, so it never references `gk_savekey_load` or
+  `gk_savekey_store` and a game without the newer `GkCredentials.swift` links. A game that ships the file sets
+  `saves.key_backend = host.credentials.nativeKeyBackend()` (this call references the two symbols); until then iOS saves stay v1.
+- A missing Keystore key is proved before anything is deleted or replaced. `GkCredentials` reads with `getKey` (which throws on a
+  Keystore error), never `containsAlias` (which answers false on one). On Android 10 and 11, where a down service also answers
+  null, it needs a second null and a throwaway key that the Keystore can make and delete. This applies to the session entry too.
+
+The key is written only after `Store.adopt` finished, and never logged. Calls are synchronous on the game thread; their cost is not measured yet (the phone check records the key load and verify time).
 
 #### The demo and the consumer app
 
