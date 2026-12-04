@@ -44,11 +44,12 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`, `impostor`: the impostor manifest types); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` |
 | `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |
 | `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
+| `tools/impostor-bake` | Impostor baker (`zig build impostor-bake`, `gabkit.addImpostors`): a glTF model to colour and normal atlases, a `.zon` manifest and a typed Zig module; the runtime is the host's optional `gk_impostor` (`docs/impostors.md`) |
 | `tools/asset-bake` | Unified incremental asset baker (`zig build asset-bake`, `gabkit.addAssets`): textures, audio, fonts, sprites, configs, loc, particles, UI to `.gkpack` packs, typed ids and generated sources; runtime in `src/assets` (`gk_assets`) |
 | `tools/render-bench` | Device GPU benchmark (separate package) |
 | `tools/combat-bench` | Combat performance gate (separate package): a portrait battle and a 480-enemy siege through the real UI and host drawer; `zig build check` (headless: goldens, zero allocation, caps) and `zig build bench` (RTX 3060 timing against `baselines/`) |

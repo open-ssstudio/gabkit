@@ -802,6 +802,7 @@ pub const ImpostorSetOptions = struct {
     clips: []const []const u8 = &.{},
     /// Frames a clip gets when it names no count.
     frames: u32 = 8,
+    /// How many directions the model is captured from, turned evenly about the up axis.
     directions: u32 = 8,
     /// The game camera's angle down from the horizon, in degrees.
     pitch_degrees: f32 = 35,
@@ -812,7 +813,9 @@ pub const ImpostorSetOptions = struct {
     normals: bool = true,
     /// The coverage a texel needs to stay in the card, 0 to 0.5. 0.5 loses thin parts.
     alpha_cut: f32 = 0.25,
+    /// Samples per texel along each axis, for smooth edges.
     supersample: u32 = 4,
+    /// Width of each atlas texture in texels.
     atlas_width: u32 = 1024,
     /// The rate the model's animation is sampled at. Null: 30, or what the model's own `.import.zon` says.
     vat_fps: ?u32 = null,
@@ -826,9 +829,11 @@ pub const ImpostorSetOptions = struct {
 pub const BakedImpostorSet = struct {
     /// Everything the baker wrote: the PNGs, `name.zon` and `name.zig`.
     directory: std.Build.LazyPath,
+    /// The colour atlas, `name-color.png`.
     color: std.Build.LazyPath,
-    /// Null when `normals` is false.
+    /// The normal atlas, `name-normal.png`. Null when `normals` is false.
     normal: ?std.Build.LazyPath,
+    /// The manifest, `name.zon` (docs/formats/impostor.md).
     manifest: std.Build.LazyPath,
     /// `@import` of the typed clip ids (`Clip`) and the manifest (`layout`), a `gk_impostor_layout.Layout` constant.
     zig_module: *std.Build.Module,

@@ -30,6 +30,7 @@ these except `io` (the sim never does I/O; the client or meta layer does). Each 
 | `assets` | Baked asset packs (`Pack`, typed ids) | `assets.md` |
 | `loc` | Localization catalogs | `loc.md` |
 | `mesh`, `scene3d`, `gkan` | 3D mesh blobs, 3D maths and scene table, skeleton clips | `3d.md` |
+| `impostor_layout` | The manifest types of a baked impostor set (`Layout`, `Clip`, `validate`), shared by `impostor-bake` and `gk_impostor` | `impostors.md`, `formats/impostor.md` |
 | `store` | IAP order coordinator (no I/O) | `store.md` |
 | `auth` | Auth protocol core (no I/O) | `auth.md` |
 | `world` | World tables and lists, snapshot images and restore budgets, `world.save` (the saved view), paths and queries by text, world hash (XXH3), `memory.copy` / `copyWhole`, `diff`, `App.headless` | `world.md` |
@@ -56,8 +57,10 @@ Import `@import("gk_host")`. Only client code imports it, never rules.
 | `crash` | `crash.panic` for `pub const panic` | `host.md` |
 | `scene3d`, `mesh` | The same modules the core has, shared with the host | `3d.md` |
 
-Other modules of the host package: `gk_devtools` (`dep.module("gk_devtools")`: the dev tools API, `Dev`, `tune`) and
-`gk_env3d` (`dep.module("gk_env3d")`: optional 3D environment effects such as the interaction field, ground fog, rain).
+Other modules of the host package: `gk_devtools` (`dep.module("gk_devtools")`: the dev tools API, `Dev`, `tune`),
+`gk_env3d` (`dep.module("gk_env3d")`: optional 3D environment effects such as the interaction field, ground fog, rain) and
+`gk_impostor` (`dep.module("gk_impostor")`: optional crowds of far-away enemies drawn as pre-rendered cards; baked by
+`zig build impostor-bake` or `gabkit.addImpostors`, see `impostors.md`).
 
 ## UI package (`gabkit_ui`)
 

@@ -54,21 +54,38 @@ pub const Atlas = struct {
     images: []const Image,
 };
 
-/// What a scene asks for.
+/// What one scene asks for. Give `ImpostorEffect.effect` a pointer to it and list the result in `Scene3d.effects`. The pointer must stay valid
+/// until `Drawer.render` has returned.
 pub const Impostors3d = struct {
+    /// The enemies to draw this frame. The effect skips the ones outside the camera's view.
     instances: []const Impostor,
     /// Per pixel normal-map lighting (a second texture fetch and the lighting maths in the fragment) instead of one flat light per enemy.
     normal_map: bool = true,
     /// Scales the tint of the flat lighting, which lights a camera-facing card and so reads brighter than the shaded model; 0.65 matches the demo's day scene.
     flat_gain: f32 = 0.65,
+    /// Draws the soft blob on the ground under each enemy.
     shadow: bool = true,
+    /// How dark the blob is at its centre, 0 to 1.
     shadow_strength: f32 = 0.5,
+    /// The blob's radius in metres, at scale 1.
     shadow_radius: f32 = 0.5,
     /// Pushes the quad toward the camera, so the feet clear the ground (metres; an orthographic camera shows no difference).
     depth_bias: f32 = 0.3,
 };
 
-pub const Stats = struct { scenes: u32 = 0, submitted: u32 = 0, drawn: u32 = 0, draws: u32 = 0, bytes: u32 = 0 };
+/// What the effect did in the frame `ImpostorEffect.stats` is asked about.
+pub const Stats = struct {
+    /// Scenes that listed the effect.
+    scenes: u32 = 0,
+    /// Enemies the game gave, before the view test.
+    submitted: u32 = 0,
+    /// Enemies that were inside the view and went to the GPU.
+    drawn: u32 = 0,
+    /// Instanced draws recorded: one for the sprites and one for the shadows of each scene.
+    draws: u32 = 0,
+    /// Bytes of enemy records sent to the GPU.
+    bytes: u32 = 0,
+};
 
 const Frame = extern struct {
     view_proj: [16]f32,
@@ -133,6 +150,8 @@ const PipeSet = struct {
     }
 };
 
+/// Draws baked impostor sets as a scene effect. Make one with `init`, list `effect(&settings)` in `Scene3d.effects` each frame, and
+/// `deinit` it after `Drawer.wait`.
 pub const ImpostorEffect = struct {
     drawer: *gpu.Drawer,
     color: gpu.Texture,
@@ -182,6 +201,7 @@ pub const ImpostorEffect = struct {
         r.* = undefined;
     }
 
+    /// The entry for `Scene3d.effects`. `settings` is read when the frame is rendered, so it must stay valid until then.
     pub fn effect(r: *ImpostorEffect, settings: *const Impostors3d) gpu.SceneEffect3d {
         return .{ .owner = r, .settings = settings, .tag = hooks.typeTag(Impostors3d), .vtable = &vtable };
     }
@@ -191,6 +211,7 @@ pub const ImpostorEffect = struct {
         try r.drawer.prepareSceneEffect(r, ensure, .{ 0, 0 });
     }
 
+    /// The counts of the frame the drawer rendered last. They are all zero when the effect was not used in that frame.
     pub fn stats(r: *const ImpostorEffect, drawer: *const gpu.Drawer) Stats {
         return if (r.counted == drawer.scene3dStats().frame) r.counts else .{};
     }

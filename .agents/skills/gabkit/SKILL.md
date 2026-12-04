@@ -1,6 +1,6 @@
 ---
 name: gabkit
-description: Use before writing or changing game code that runs on GabKit - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), rewind and replay of a bug, screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites, particles, 3D and post effects, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
+description: Use before writing or changing game code that runs on GabKit - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), rewind and replay of a bug, screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites and the sharp pixel-art filter, particles, 3D and post effects, graphics presets (low, medium, high), impostor crowds, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
 ---
 
 # Using GabKit from a game
@@ -20,7 +20,7 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 3. The module's source (`src/<module>/`, `host/src/`, `ui/src/`) for the exact API. Never call or describe an API that
    is not there. A module the catalog has not built is "GabKit: to port" in the game's docs.
 4. Bumping GabKit across a breaking change: the file under `docs/migrations/` for every release between your pin and the
-   target (`0.1.2.md` today; `0.1.1.md` and `0.1.0.md` are history); each section has a `grep` for the call sites.
+   target (`0.1.3.md` today; `0.1.2.md`, `0.1.1.md` and `0.1.0.md` are history); each section has a `grep` for the call sites.
 
 ## Where to read
 
@@ -36,7 +36,7 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 | Agent loop: `zig build dev`, `gk-dev wait`, live restart, rewind and replay, gk-ctl, scripts, capture, dev UI windows, tunables, console, shots, live reload | [reference/workflow.md](reference/workflow.md) |
 | Copy-ready code (17 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs, run resume, rewind and replay | [reference/recipes.md](reference/recipes.md) |
 | GabKit UI: `.ui.zon`, bake, screens, text, controls, rect lists, windows, motion, tooltips | [reference/ui.md](reference/ui.md) |
-| Drawing: sprites, particles, Effekseer, materials, post effects and their hooks, lighting, 3D | [reference/rendering.md](reference/rendering.md) |
+| Drawing: sprites and the sharp pixel-art filter, particles, Effekseer, materials, post effects and their hooks, lighting, 3D, graphics presets, impostor crowds | [reference/rendering.md](reference/rendering.md) |
 | Localization, purchases, accounts, saves, audio, ads, analytics, Crashlytics, power, thermal, frame cap, haptics | [reference/services.md](reference/services.md) |
 
 Copy-ready recipes 13 to 16 in [reference/recipes.md](reference/recipes.md) cover text prewarm, the sprite column writer,

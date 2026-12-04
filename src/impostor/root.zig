@@ -33,6 +33,7 @@ pub const ViewLayout = enum(u8) {
     hemi_octahedral,
 };
 
+/// One animation of the model, as baked: a run of frames that follow each other in the frame numbering of the whole set.
 pub const Clip = struct {
     name: []const u8,
     /// The clip's first frame in the set's frame numbering.
@@ -43,12 +44,15 @@ pub const Clip = struct {
     loop: bool,
 };
 
+/// One image of the set.
 pub const Texture = struct {
     kind: TextureKind,
     /// Path of the image beside the manifest.
     file: []const u8,
 };
 
+/// Everything a reader needs to find a cell in the textures and to place the card in the world. `impostor-bake` writes it as `<name>.zon`, and
+/// the generated `<name>.zig` holds it as a constant.
 pub const Layout = struct {
     version: u32 = format_version,
     view: ViewLayout = .ring,
@@ -78,6 +82,7 @@ pub const Layout = struct {
     outline_points: u32 = 0,
     outline: []const [2]f32 = &.{},
 
+    /// The number of cells the clips fill: every frame from every direction.
     pub fn cellCount(l: Layout) u32 {
         var frames: u32 = 0;
         for (l.clips) |c| frames = @max(frames, c.first_frame + c.frames);
@@ -95,12 +100,14 @@ pub const Layout = struct {
         return null;
     }
 
+    /// The index of the clip called `name` in `clips`, which is also the number an `Impostor` uses to pick it.
     pub fn clipIndex(l: Layout, name: []const u8) ?u32 {
         for (l.clips, 0..) |c, i| if (std.mem.eql(u8, c.name, name)) return @intCast(i);
         return null;
     }
 };
 
+/// What `validate` reports: the manifest is of another version, or its numbers do not add up.
 pub const Error = error{ VersionMismatch, BadLayout };
 
 /// Checks what a reader relies on: the version, a non-empty grid that holds every cell, at most `max_clips` clips, a colour texture and a

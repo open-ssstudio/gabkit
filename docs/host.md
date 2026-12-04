@@ -1500,7 +1500,7 @@ sampled with the linear sampler, at layer 0 of an array texture (a mask must be 
 takes the old pipelines and bytes, so unmasked frames, shots and draw digests are unchanged. The frame digest includes mask data only for masked runs. **A host must forward `list.mask_table`** with `list.commands` (`UiLayer.mask_table`, or `Frame.ui_mask_table` in the flat form): the emitter always gives masked commands their references, and a missing table fails the frame with `error.BadMaskRef`. Hits are never alpha-tested.
 After editing `shaders/*.frag` (or `shaders/env3d/*`, the optional `gk_env3d` module's, with their own `shaders/env3d/SHA256SUMS`), run `zig build shaders -Dregenerate-shaders=true` and commit the spv, msl and `SHA256SUMS`.
 
-**Optional modules of the host package.** The host package also exports `gk_env3d` ([Environment module hooks](3d.md#environment-module-hooks)): the interaction field and the ground fog, built only for a game that imports it. The renderer reaches it through `gpu.hooks3d` (a scene's `effects`, `Drawer.prepareSceneEffect`) and never imports it; a game adds `exe.root_module.addImport("gk_env3d", dep.module("gk_env3d"))` beside `gk_host`.
+**Optional modules of the host package.** The host package also exports `gk_env3d` ([Environment module hooks](3d.md#environment-module-hooks)): the interaction field and the ground fog, and `gk_impostor` ([impostors.md](impostors.md)): far-away enemies as pre-rendered cards. Each is built only for a game that imports it. The renderer reaches it through `gpu.hooks3d` (a scene's `effects`, `Drawer.prepareSceneEffect`) and never imports it; a game adds `exe.root_module.addImport("gk_env3d", dep.module("gk_env3d"))` beside `gk_host`.
 
 ### Sharp sprites
 
@@ -1535,7 +1535,7 @@ comes from the screen-space derivatives of the texture position, so scaling, rot
 that moves by fractions of a pixel keeps its look. At 1x on whole pixels the result equals `point`.
 
 - **Below 1x.** When an art pixel covers less than a screen pixel there is nothing to keep flat, and `sharp` is plain
-  bilinear, the same as `linear`. A texture with mips picks its level the way `linear` does, so shrinking is not
+  bilinear, the same as `linear`. A texture with mips picks its level the way `linear` does, so shrinking is
   no noisier than with `linear`. The pixel tests compare `sharp` with `linear` at 0.37x, 0.5x, 0.8x and 1x.
 - **Atlases.** The sampling position stays between the centres of the first and last texel the sprite's source
   rectangle touches, so a sprite never shows the region next to it in the atlas, whatever the scale, rotation or flip.

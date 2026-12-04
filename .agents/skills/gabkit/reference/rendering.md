@@ -26,6 +26,11 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
   `resortByY`, cheaper on large tables whose order barely moves between frames; `keys` is `2 * n` `u64` of caller
   scratch; below `anim.keyed_min`, 4096 rows, it is `resortByY`). Reference: `cd host && zig build horde -- --check` (1,000 enemies, 0
   bytes allocated per frame).
+- Pixel art at a fractional scale: `try drawer.enableSharp()` at boot, then `.filter = .sharp` on a `Sprite`, a
+  `SpriteLayer` or a `UiLayer.filters` entry. Art pixels stay flat and even where `point` is uneven (2.5x) and `linear` is
+  blurry. Drawing `.sharp` without `enableSharp` fails the frame with `error.SharpNotEnabled`. A sprite with a material, a
+  UI command under a soft mask, particle layers, the replace and channel blends and `scene3d.Billboard` draw `point`
+  instead. Doc: `docs/host.md` "Sharp sprites"; look at it with `cd host && zig build sharp-demo`.
 - ASTC: `.astc` on `addSpriteSet`; pick with `drawer.supportsAstc(Set.astc_block)`, fall back to PNG.
 - Edit a PNG-folder set with `cd host && zig build anim-edit -- <folder>` (it owns the manifest's formatting).
 
@@ -73,6 +78,19 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
 - 2D lighting (`enableLighting`): ambient, point and sprite lights, normal-mapped materials at `high`; light
   contributors (`drawer.prepareLightContributor`) and point shadows (`gpu.shadow2d.Shadow2d`). Recipe:
   `host/tools/lighting-demo.zig` with `--shadows`.
+
+## Graphics presets (`docs/host.md`)
+
+- A low, medium or high level, with a player override, for post, 2D lights, shadows, AO, depth of field, fog, soft
+  particles, the particle budget and the pixel-art world height. Store a `gpu.GraphicsSetting` (`auto`, `low`, `medium`,
+  `high`) in the game's own settings, make `drawer.graphicsPreset(setting)` once and pass each value through it:
+  `preset.postConfig(...)`, `lightConfig`, `shadows`, `ao`, `dof`, `fog`, `softParticles`, `particleBudget`, and
+  `GroundFog3d.limited(preset)` for the ground fog (null at `low`: leave the effect out).
+- A preset only lowers what the game asked for and never turns an effect on, so `high` returns the game's own values and a
+  game that does not call it renders as before. `auto` guesses from the GPU name; a forced level works on any device.
+- Change the level on a menu, then call `prepareLights`, `prepareAo`, `prepareDof` and `prepareFog` with the new values.
+  A pixel-art game snaps its camera by `drawer.postPixelScale(...)`, not by its own constant: `low` caps the height.
+  Demo: `cd host && zig build crowd-demo -- --preset low|medium|high|auto`.
 
 ## 3D (`docs/3d.md`)
 
