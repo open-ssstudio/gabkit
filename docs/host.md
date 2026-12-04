@@ -2069,7 +2069,7 @@ tier query) and parses model numbers: software rasterizers (llvmpipe, lavapipe, 
 above 719, 8xx) gives `medium`, 6xx and older and the entry 7xx parts (700 to 719: 702, 710, ...) give `low`; PowerVR
 and VideoCore give `low`; NVIDIA, Radeon, Apple and Intel Arc give `high`; anything unknown gives `medium`. The parser
 is unit-tested on representative device strings (`post.zig`). The game calls it once at boot and may override it from
-its own settings. **Tiers never switch automatically during a run**: a mid-run switch is the game's `setPostConfig`,
+its own settings. A game that wants one setting for post, lights and 3D, with a player override, uses [Graphics presets](#graphics-presets). **Tiers never switch automatically during a run**: a mid-run switch is the game's `setPostConfig`,
 and it only costs the target recreation at the next frame boundary (a change of scale or mip count recreates them).
 
 **Targets and the frame boundary.** The target size is `drawable x scale` (rounded, at least 1; the tiers' scale is 1); the logical
@@ -2882,6 +2882,81 @@ its baseline field is optional like `siege_post`. The dedicated demo runs as
 `zig build lighting-demo -- --shadows` for five moving lights, `--shadows --shot FILE.png` for a fixed capture,
 and `--check` with or without `--shadows` for numeric pixel checks and, with shadows enabled, fenced A/B timings.
 Use `zig build test-lighting` for the focused host suite.
+
+## Graphics presets
+
+A game gets a low, medium or high level for the player's device, and the player can override it. The level is a set of
+**ceilings**: it lowers an effect's level, shrinks a budget or switches an effect off. It never turns on an effect the game
+does not use and never raises a value the game chose, so `high` hands the game's own settings back and a game that does not
+use the API renders exactly as before. The code is `host/src/gpu/preset.zig`: plain data and small functions, no GPU
+objects, no state, no allocation. The checks are `zig build test-preset`.
+
+```zig
+// At boot: the player's saved choice (`.auto` the first time) and this GPU.
+const preset = drawer.graphicsPreset(settings.graphics); // gpu.GraphicsSetting: auto, low, medium or high
+try drawer.enablePost(preset.postConfig(.{ .quality = .high, .hdr = true, .pixel_height = 620 }));
+
+// Every frame: the values the game wants, through the preset.
+.scene3d = .{
+    .shadows = preset.shadows(my_shadows),         // null at low
+    .ao = preset.ao(.{ .quality = .high }),        // null at low, at most .low at medium
+    .dof = preset.dof(my_dof),
+    .fog = preset.fog(my_fog),
+    .soft_particles = preset.softParticles(true),
+    .effects = if (my_ground_fog.limited(preset)) |*fog| &.{ground_fog.effect(fog)} else &.{},
+},
+
+// When the player picks another level in the menu: build the preset again.
+preset = drawer.graphicsPreset(new_choice);
+try drawer.setPostConfig(preset.postConfig(my_post));
+```
+
+**API** (`gpu.GraphicsLevel`, `GraphicsSetting`, `GraphicsPreset`):
+
+| | |
+|---|---|
+| `GraphicsLevel` | `low`, `medium`, `high` |
+| `GraphicsSetting` | What the player chose: `auto`, `low`, `medium` or `high`. **The game stores it in its own settings**; GabKit writes no file. `setting.level(gpu_name)` gives the level: `auto` is the device's guess, anything else is forced on any device, so a developer can profile at `high` on a phone |
+| `deviceLevel(gpu_name)` | The device's guess: [`post.pickQuality`](#render-targets-and-post-processing) with `off` read as `low`. There is no second GPU table, and nothing is timed at startup or changed during a run |
+| `GraphicsPreset.of(level)`, `.init(setting, gpu_name)`, `Drawer.graphicsPreset(setting)` | The ceilings of a level, as public fields (`post_quality`, `light_quality`, `shadow_limit`, `ao_limit`, `dof_limit`, `fog_quality`, `soft_particles`, `ground_fog_limit`, `particle_percent`, `pixel_height`). A game may read or adjust them |
+| `preset.postConfig(PostConfig)`, `lightConfig(LightConfig)` | The config with its tier no higher than the preset's (an `off` tier stays off). `postConfig` also caps `pixel_height` when the game is in pixel-art mode |
+| `preset.shadows(?Shadows)`, `ao(?Ao3d)`, `dof(?Dof3d)`, `fog(?Fog3d)` | The scene's value with its level, counts and sizes no higher than the preset's. A null goes in, a null comes out; the preset can also return null (shadows, AO and DOF at `low`) |
+| `preset.softParticles(bool)`, `preset.particleBudget(u32)` | Soft particles stay off when the preset has them off. A particle budget (`max_particles`, an emit count) is scaled by `particle_percent`, never below 1 for a budget above 0 |
+| `GroundFog3d.limited(preset)` (`gk_env3d`) | `?GroundFog3d`: null at `low`, so the game leaves the effect out of `Scene3d.effects`; otherwise the same fog with its grid and light marches capped |
+
+**What each level sets.** Provisional, like the post and light tiers: the reasons are cost data, and no device has priced
+every row yet. A Mali-G57 spends 31.0 ms of GPU time on depth of field at `high`, 10.9 at `medium` and 9.3 at `low`, in a
+33.3 ms frame at 30 fps, so `low` switches the effects that cost that much off instead of lowering them.
+
+| | `low` | `medium` | `high` | Why |
+|---|---|---|---|---|
+| Post tier | `low`: no bloom, no HDR | `medium`: 3 bloom levels | `high`: 5 | The tiers of [Render targets](#render-targets-and-post-processing) |
+| 2D lights tier | `low` | `medium` | `high` | The tiers of [2D lighting](#2d-lighting) |
+| World height (`pixel_height`, pixel-art games only) | at most 360 | the game's | the game's | Fragment work follows the pixel count, the largest lever on a tiler. A game that is not in pixel-art mode keeps `scale` |
+| Shadows | off | sun: at most 2 cascades of 1024; lights: 1 spot of 512, no point light (6 views each) | the game's (up to 4 cascades of 4096, 4 spots and 4 points of 2048) | Every shadow view draws the casters again, and a scene without shadows uses the slim lit shader ([3d.md](3d.md#slim-lit-variants-gkit-103)) |
+| Ambient occlusion | off | `low` level, half resolution | the game's (up to `ultra`) | `ao_horizon` took 13.1 ms on the phone before GKIT-100's second pass; the levels differ by tap count |
+| Depth of field | off | `low` level, no `near_spread` (it forces the full-size gather) | the game's | See the numbers above |
+| Volumetric fog | grid `low` (16 px, 32 slices) | `medium` | the game's | A compute grid that grows with the level; on at every level, since a game that asked for it built its look on it |
+| Soft particles | off | on | on | The kept scene depth costs a store and a read |
+| Ground fog | off | grid at most 128 quads a side, no light marches | the game's | About 97 ms of a 259 ms frame on a Mali-G57 ([GKIT-102](3d.md#ground-fog-on-a-tiler-gkit-102)), mostly fragment work |
+| Particle budget | 25 % | 50 % | 100 % | Fewer particles to simulate and draw |
+
+**Not in a preset.** Choices that change the game itself stay the game's: the pixel height of a game that is not in
+pixel-art mode, the interaction field, the rain occlusion map, effect counts that the simulation depends on. A game reads
+`preset.level` for those.
+
+**Changing the level while the game runs.** Every function is pure, so the game builds a new preset and passes its values
+through it from the next frame. What needs GPU objects follows by itself at a frame boundary, through the calls that exist:
+`setPostConfig` (the world and bloom targets), the AO textures when `half_resolution` changes, the DOF half-size targets
+with the level, the fog grid with its quality, the ground fog's grid lazily. The shadow atlas only grows, so a lower level reuses it and does not free its memory. The AO, DOF and fog levels are
+per-frame values and build nothing. To avoid a hitch at the first frame of a level change, warm the pipelines for the level
+that needs the most at boot: pass the `prepareAo`, `prepareDof`, `prepareFog` and `prepareLights` hints for the **game's**
+settings (the `high` case); a level that needs less reuses them. A game that is never above `medium` passes the limited values.
+
+**Profiling at high quality on any device** is `GraphicsSetting.high`: the player's choice is a plain value, so a
+`--graphics high` flag or a dev-tools entry sets it. The demo shows all three levels:
+`zig build crowd-demo -- --night --fog --ao --dof-plane --ao-quality high --dof-quality high --fog-quality high --preset low|medium|high|auto --shot FILE.png`
+(the demo asks for the most when `--preset` is given, so each level shows what it takes away; without the flag the scene is unchanged).
 
 ## 3D scenes
 
