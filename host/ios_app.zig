@@ -96,7 +96,6 @@ pub fn add(b: *std.Build, host: *std.Build.Module, game: *std.Build.Module, opti
     root.addIncludePath((host_build.lazyDependency("sdl_release", .{}) orelse unreachable).path("include"));
     root.addCSourceFile(.{ .file = host_build.path("src/main_callbacks.c") });
     const exe = b.addExecutable(.{ .name = options.name, .root_module = root });
-    exe.linkage = .dynamic;
     // Zig's libc++ and libc++abi are built for iOS here and need the SDK's libc headers.
     const sdk = sdl_ios.sdkPath(b, resolved);
     exe.setLibCFile(b.addWriteFiles().add("ios.libc", b.fmt(
