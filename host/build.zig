@@ -119,6 +119,8 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
+    const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
+    b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
     const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });

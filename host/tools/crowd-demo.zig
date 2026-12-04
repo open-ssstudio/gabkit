@@ -16,6 +16,9 @@
 //!   zig build crowd-demo -- --ground-fog --iso --fog-radius R --fog-res N --fog-view H [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--no-cull]   the fog's disc radius, grid resolution, the isometric camera's height (m) and
 //!                                                              the HDR world's height (px), and `--no-cull` to draw every tile; `--fog-radius 43 --fog-res 288 --fog-view 20.5 --fog-px 360` is resss04's phone tier
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
+//!   zig build crowd-demo -- --night --fog --ao --dof-plane --ao-quality high --dof-quality high --preset low|medium|high|auto ...
+//!                                                              the graphics preset (docs/host.md "Graphics presets") as a ceiling on the shadows, fog, AO, depth of field and post tier
+//!                                                              of the scene: `high` is the scene as asked, `auto` is this GPU's level. With the flag the scene asks for post tier `high`; also acts on `--ground-fog --iso`'s shadows and fog. Not with `--check`.
 //!   zig build crowd-demo -- --impostors [--night]             the crowd as impostors (GKIT-107, docs/impostors.md); `--imp-ab` alternates 3D and impostors every two seconds
 //!                                                              (the switch is only what the scene lists: `vat_instances` or the effect); `--imp-bake DIR` bakes the atlas, writes its PNGs and exits;
 //!                                                              `--spin` turns every unit, `--zoom H` the camera's height in metres, `--px N` the world's pixel height, `--model F.glb` the crowd's model
@@ -61,7 +64,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -511,6 +514,10 @@ const Demo = struct {
     ao: bool = false,
     ao_quality: gpu.AoQuality3d = .medium,
     ao_radius: f32 = 1.2,
+    /// `--fog-quality`: the volumetric fog's level (default `medium`).
+    fog_quality: gpu.FogQuality3d = .medium,
+    /// `--preset`: the graphics preset that caps the scene's effects (null: the scene as the flags describe it).
+    preset: ?gpu.GraphicsPreset = null,
     /// `--dof` (isometric tilt-shift band), `--dof-plane` (the same view with a focus plane through the scene, as the horde game sets it) or
     /// `--dof-persp` (a perspective camera with a thin lens).
     dof: Dof = .none,
@@ -796,10 +803,16 @@ const Demo = struct {
 
     fn aoSettings(d: *const Demo) ?gpu.Ao3d {
         if (!d.ao or !d.effectsOn()) return null;
-        return .{ .radius = d.ao_radius, .intensity = 1.6, .quality = d.ao_quality };
+        const settings: gpu.Ao3d = .{ .radius = d.ao_radius, .intensity = 1.6, .quality = d.ao_quality };
+        return if (d.preset) |p| p.ao(settings) else settings;
     }
 
     fn dofSettings(d: *const Demo) ?gpu.Dof3d {
+        const settings = d.dofAsked() orelse return null;
+        return if (d.preset) |p| p.dof(settings) else settings;
+    }
+
+    fn dofAsked(d: *const Demo) ?gpu.Dof3d {
         if (d.dof == .none or !d.effectsOn()) return null;
         return switch (d.dof) {
             .tilt => .{ .focus = .{ .band = .{ .center = 0.62, .half_width = 0.1, .falloff = 0.3 } }, .max_radius = 9, .quality = d.dof_quality },
@@ -1122,9 +1135,14 @@ const Demo = struct {
         return f;
     }
 
+    fn limitShadows(d: *const Demo, asked: gpu.Shadows3d) ?gpu.Shadows3d {
+        return if (d.preset) |p| p.shadows(asked) else asked;
+    }
+
     /// The frame's ground fog effect: the settings at time `t`, held by the demo until the frame has been rendered.
     fn groundFogEffects(d: *Demo, t: f32) []const gpu.SceneEffect3d {
         d.gf_settings = d.groundFogSettings(t);
+        if (d.preset) |p| d.gf_settings = d.gf_settings.limited(p) orelse return &.{};
         d.gf_effects[0] = d.gfx.effect(&d.gf_settings);
         return &d.gf_effects;
     }
@@ -1170,7 +1188,7 @@ const Demo = struct {
                     .ambient = .{ .hemisphere = .{ .sky = .{ 0.07, 0.075, 0.09 }, .ground = .{ 0.03, 0.03, 0.035 } } },
                 },
                 .instances = d.gf_list[0..d.gf_count],
-                .shadows = gfShadows(d.iso, d.gf_ref),
+                .shadows = d.limitShadows(gfShadows(d.iso, d.gf_ref)),
                 .ao = d.aoSettings(),
                 .distance_fog = if (ref and d.effectsOn()) .{ .color = .{ gf_ref_fog_color, gf_ref_fog_color, gf_ref_fog_color }, .start = 10, .end = 30, .distance = .depth } else null,
                 .effects = if (d.effectsOn()) d.groundFogEffects(t) else &.{},
@@ -1213,7 +1231,7 @@ const Demo = struct {
     fn fogSettings(d: *Demo, t: f32) ?gpu.Fog3d {
         if (!d.fog) return null;
         const lantern = d.lights[0].position;
-        return .{
+        const settings: gpu.Fog3d = .{
             // The showcase is a low, thick, evenly lit ground fog (about a metre deep): a view ray crosses a trail through all of its depth, so what a body carves out shows against the ground.
             .density = if (d.showcase) 0.8 else 0.04,
             .height = 0,
@@ -1229,10 +1247,11 @@ const Demo = struct {
                 .rect = .{ lantern[0] - fog_rect_half, lantern[2] - fog_rect_half, lantern[0] + fog_rect_half, lantern[2] + fog_rect_half },
                 .outside = 1,
             },
-            .quality = .medium,
+            .quality = d.fog_quality,
             .time = t,
             .history_reset = d.fog_reset,
         };
+        return if (d.preset) |p| p.fog(settings) else settings;
     }
 
     /// One field step for the frame at `t`: the window follows the lantern, which burns a disc; a burst goes off every 2.5 s;
@@ -1577,7 +1596,7 @@ const Demo = struct {
                 .camera = d.camera(),
                 .clear = .{ .color_depth = night_sky },
                 .lighting = lighting,
-                .shadows = thick.shadows(),
+                .shadows = d.limitShadows(thick.shadows()),
                 .dof = if (d.water != null and d.dof == .tilt) .{
                     .focus = .{ .band = .{ .center = 0.57, .half_width = 0.24, .falloff = 0.30 } },
                     .max_radius = 4,
@@ -1695,7 +1714,7 @@ const Demo = struct {
                 .ao = d.aoSettings(),
                 .dof = d.dofSettings(),
                 .lights = &d.lights,
-                .shadows = .{ .cascades = 3, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 1 },
+                .shadows = d.limitShadows(.{ .cascades = 3, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 1 }),
             } },
             .{ .post = .{ .bloom = .{ .threshold = 0.9, .intensity = 0.55 } } },
         };
@@ -1775,6 +1794,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var ao_radius: f32 = 1.2;
     var dof: Dof = .none;
     var dof_quality: gpu.DofQuality3d = .medium;
+    var fog_quality: gpu.FogQuality3d = .medium;
+    var preset_setting: ?gpu.GraphicsSetting = null;
     var pan = false;
     var classic = false;
     var forest = false;
@@ -1907,6 +1928,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--dof-quality") and has_value) {
             i += 1;
             dof_quality = std.meta.stringToEnum(gpu.DofQuality3d, args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--fog-quality") and has_value) {
+            i += 1;
+            fog_quality = std.meta.stringToEnum(gpu.FogQuality3d, args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--preset") and has_value) {
+            i += 1;
+            preset_setting = std.meta.stringToEnum(gpu.GraphicsSetting, args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--pan")) {
             pan = true;
         } else if (std.mem.eql(u8, arg, "--classic-fog")) {
@@ -2107,6 +2134,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("{s}", .{usage});
         return;
     };
+    // The checks assert the effects a preset may take away.
+    if (preset_setting != null and chosen == .check) return error.InvalidArguments;
     if (ground_dense and chosen == .check) {
         std.debug.print("The dense-bank checks run with zig build test-env3d.\n", .{});
         return error.InvalidArguments;
@@ -2147,7 +2176,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer target.deinit();
     const post_height_default: u32 = if (fog_px != null and ground and iso and !thick) fog_px.? else if (thick) pixel_height else if (look == .retro) retro_pixel_height else if (look != .none) 0 else if ((ground or rain) and !iso) 0 else if (horde_path != null) 360 else pixel_height;
     const post_height: u32 = post_px orelse post_height_default;
-    try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = post_height });
+    const preset: ?gpu.GraphicsPreset = if (preset_setting) |setting| drawer.graphicsPreset(setting) else null;
+    if (preset) |p| std.debug.print("graphics preset: {s} ({s})\n", .{ @tagName(p.level), @tagName(preset_setting.?) });
+    const post_asked: gpu.PostConfig = .{ .quality = .high, .hdr = true, .pixel_height = post_height };
+    try drawer.enablePost(if (preset) |p| p.postConfig(post_asked) else .{ .quality = .medium, .hdr = true, .pixel_height = post_height });
     if (showcase and chosen == .check) return error.InvalidArguments;
     const demo = try Demo.init(a, &drawer, loaded, if (thick) units else if (showcase) walker_count else if (rain and !units_set) 90 else if (small and !rain) 1200 else units, night, fog);
     demo.showcase = showcase;
@@ -2207,7 +2239,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         });
         demo.field_overlay = field_debug;
     }
-    demo.post_height = post_height;
+    demo.post_height = drawer.postConfig().pixel_height;
     try demo.setClassic(look, iso);
     demo.gf_ref = ground_ref;
     demo.gf_dense = ground_dense;
@@ -2224,6 +2256,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (ground and (!rain or thick)) try demo.setGroundFog(iso);
     demo.gf_rain = ground and rain;
     if (ground and ground_ref) ao = true; // the Godot scene has SSAO on
+    demo.preset = preset;
+    demo.fog_quality = fog_quality;
     demo.ao = ao;
     demo.ao_quality = ao_quality;
     demo.ao_radius = ao_radius;
@@ -2263,10 +2297,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const world_px = drawer.worldPixels(w, h);
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px, .quality = dof_quality });
-    if (thick) try drawer.prepareLights(.{ .shadows = demo.thick.?.shadows(), .skinned = true, .vat = true });
-    if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
+    if (thick) try drawer.prepareLights(.{ .shadows = demo.limitShadows(demo.thick.?.shadows()), .skinned = true, .vat = true });
+    if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = demo.limitShadows(gfShadows(iso, ground_ref)), .skinned = true });
     if (ground) {
-        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .motion = ground_dense, .shafts = shafts, .detail = ground_dense, .viewport = world_px });
+        try demo.gfx.prepare(&drawer, .{ .shadows = (!rain or thick) and (preset == null or preset.?.shadow_limit != null), .fx = thick and !thick_plain, .motion = ground_dense, .shafts = shafts, .detail = ground_dense, .viewport = world_px });
         try demo.gfx.listenFormats();
     }
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
