@@ -108,7 +108,8 @@ const DevtoolsState = struct {
     initialised: bool = false,
 };
 
-/// The dev tools (settings registry, overlay, console, overrides file). `start` makes the registry, so a game's
+/// The dev tools (settings registry, overlay, console, overrides file, and the red banner that shows a failed dev build's
+/// first error along the bottom until the next good build: `Dev.buildBanner`, docs/dev-loop.md). `start` makes the registry, so a game's
 /// `start` registers its settings (`host.tune.register(&ctx.get(engine.devtools).?.dev, ...)`) and `ready` attaches.
 /// `draw` puts the dev overlay on top of the frame (`Frame.top`, composed after the UI and `above`, so it is last
 /// whatever the plugin order); a game that still pushes `dev.frame(hc)` through `f.layer` is not drawn twice. Without
@@ -133,6 +134,13 @@ pub const devtools = if (host.devtools.enabled) struct {
     pub fn draw(s: *State, f: *Frame) !void {
         const hc = hostOf(f.ctx) orelse return;
         if (!s.initialised) return;
+        // Over the UI and under the dev panel. It is skipped, never failed, when the frame list has no room.
+        if (s.dev.buildBanner(f.size)) |b| {
+            if (f.above.buf.len - f.above.len >= b.bars.len + b.text.len) {
+                try f.above.pushAll(b.bars);
+                try f.above.pushAll(b.text);
+            }
+        }
         if (s.dev.frame(hc)) |layer| f.top = layer;
     }
 

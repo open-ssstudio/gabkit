@@ -20,7 +20,7 @@ const gk_world = @import("gk_world");
 pub const Capacity = struct {
     /// World commands under the UI.
     world: usize = 4096,
-    /// World commands over the UI (the profiler overlay uses up to 2048 of them, the failure line up to 1000).
+    /// World commands over the UI (the profiler overlay uses up to 2048 of them, the failure line up to 1000, the dev build banner up to 1000).
     overlay: usize = 4096,
     /// Explicit `gpu.Layer`s.
     layers: usize = 16,
