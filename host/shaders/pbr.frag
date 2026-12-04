@@ -14,6 +14,15 @@
 // The classic distance fog (docs/3d.md "Distance fog") is a uniform of every variant, not a variant: it mixes the shaded colour with one
 // flat colour by the distance, per pixel or from the vertex stage, after the volumetric fog.
 // AO multiplies the screen-space ambient occlusion into the ambient and indirect term, never the direct sun or point lights.
+// SLIM (the pbr-lit-slim* variants, with LIGHTS) is the lit shader for a scene with no shadow maps and no rain: it leaves out the sun's and
+// the lights' shadow lookups and the wet block, which such a scene never runs (the sun's shadow factor is 1, a light's shadow slice is -1,
+// `wet.x` is 0), so the image is the same and the compiler need not keep that code's registers. The Scene and Material blocks, the samplers and the
+// varyings stay declared as in the full variant, so one set of bindings serves both.
+#ifdef SLIM
+#define SLIM_WIDEN 0.0
+#else
+#define SLIM_WIDEN (wet2.y * puddle_w)
+#endif
 layout(location=0) in vec3 v_world;
 // Every varying but the world position and the UV is mediump (RelaxedPrecision): the vertex stage writes them as half floats, which cuts
 // the tile-based GPU's varying traffic by about 40% (104 to 62 bytes a vertex). The world position feeds the lighting distance, shadow and cluster lookups and stays highp; so does the
@@ -158,6 +167,7 @@ vec3 surfaceLight(vec3 l, float n_dot_l, vec3 light_color, vec3 n, vec3 v, mediu
 }
 
 #ifdef LIGHTS
+#ifndef SLIM
 // Rain (G3-5b, docs/3d.md "Rain (G3-5b)"): wetness, puddles and ripples. Everything below runs only when `wet.x > 0`, so a scene
 // without rain shades exactly as it did.
 uint wetHash(uint x) {
@@ -262,7 +272,9 @@ vec2 rippleSlope(vec2 p) {
     return g * wet.w;
 }
 
+#endif
 vec4 ld(uint i) { return uintBitsToFloat(lit[i]); }
+#ifndef SLIM
 
 // Compares `world` (already offset for the bias) with the depth of shadow slice `slice`; 1 lit, 0 in shadow, 1 outside the map.
 float shadowSlice(uint slice, vec3 world, bool wide) {
@@ -310,6 +322,7 @@ float sunShadow(vec3 world, vec3 n, vec3 l, float n_dot_l, float depth) {
     return mix(lit_amount, 1.0, fade);
 }
 
+#endif
 // Point and spot lights of the fragment's cluster, added to `sum` (the sun's light so far). `world` is the fragment, `n` the shading normal.
 // Mali (docs/3d.md "Mali: register pressure"): a light's record is read a component group at a time, as the light survives each early
 // exit, so the loop does not hold four vec4s of record; the colour is read last. Only `f0` and `diffuse_color` are mediump (the light sum is HDR and overflows half floats), and the
@@ -346,6 +359,7 @@ vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, medium
         vec3 l = to_light / max(dist, 1e-4);
         float n_dot_l = dot(n, l);
         if (n_dot_l <= 0.0) continue;
+#ifndef SLIM
         float shadow_at = uintBitsToFloat(lit[rec + 3u].y);   // the first shadow slice, or -1
         if (shadow_at >= 0.0) {
             uint slice_id = uint(shadow_at);
@@ -358,12 +372,15 @@ vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, medium
             }
             atten *= shadowSlice(slice_id, shadowReceiver(slice_id, world, n, l, n_dot_l, dist), false);
         }
+#endif
         // A mirror-like puddle: a light is a lantern of some size, not a point, so the lobe widens with the light's angular radius.
         float a2l = a2;
+#ifndef SLIM
         if (widen > 0.0) {
             float aw = min(rough_a + widen / (2.0 * max(dist, 0.3)), 1.0);
             a2l = aw * aw;
         }
+#endif
         sum += surfaceLight(l, min(n_dot_l, 1.0), ld(rec + 1u).rgb * atten, n, v, f0, diffuse_color, a2l, n_dot_v);
     }
     return sum;
@@ -410,6 +427,10 @@ void main() {
     metallic = clamp(metallic, 0.0, 1.0);
     roughness = clamp(roughness, 0.045, 1.0);
 #ifdef LIGHTS
+#ifdef SLIM
+    const float spec_boost = 1.0;
+    const float puddle_w = 0.0;
+#else
     float spec_boost = 1.0;
     float puddle_w = 0.0;
     if (wet.x > 0.0) {
@@ -445,6 +466,7 @@ void main() {
         }
     }
 #endif
+#endif
     mediump vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
     mediump vec3 diffuse_color = base.rgb * (1.0 - metallic);
     float a = roughness * roughness;
@@ -457,19 +479,24 @@ void main() {
     if (sun_dir.w > 0.5) {
 #ifdef LIGHTS
         float sun_n_dot_l = clamp(dot(n, sun_dir.xyz), 0.0, 1.0);
+#ifdef SLIM
+        const float sun_lit = 1.0;
+        float a2_sun = a2;
+#else
         float sun_lit = sunShadow(v_world, n, sun_dir.xyz, sun_n_dot_l, depth);
         float a2_sun = a2;
         if (puddle_w > 0.0) {
             float as = min(a + 0.02 * puddle_w, 1.0);
             a2_sun = as * as;
         }
+#endif
         color += surfaceLight(sun_dir.xyz, sun_n_dot_l, sun_color.rgb * sun_lit, n, v, f0, diffuse_color, a2_sun, n_dot_v);
 #else
         color += surfaceLight(sun_dir.xyz, clamp(dot(n, sun_dir.xyz), 0.0, 1.0), sun_color.rgb, n, v, f0, diffuse_color, a2, n_dot_v);
 #endif
     }
 #ifdef LIGHTS
-    color = clusterLights(color, v_world, n, v, f0, diffuse_color, a, a2, n_dot_v, depth, wet2.y * puddle_w);
+    color = clusterLights(color, v_world, n, v, f0, diffuse_color, a, a2, n_dot_v, depth, SLIM_WIDEN);
 #endif
     // The occlusion and the emissive are read after the lights: nothing of them is live across the light loop (docs/3d.md "Mali: register pressure").
     float ao = 1.0;

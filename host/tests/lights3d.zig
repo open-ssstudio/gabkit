@@ -328,6 +328,68 @@ test "shadow settings without a sun and without lights render exactly the unlit 
     try testing.expectEqualSlices(u8, &sun_plain, &rig.pixels);
 }
 
+// The slim lit shaders leave out the shadow and wet code, which a scene without shadows and rain never runs: same pixels, fewer registers.
+test "a lit scene without shadows or rain draws through the slim pipelines with the full shader's pixels" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const skinned_bytes = try fixture.skinnedBlob(a, false, strip_color);
+    defer a.free(skinned_bytes);
+    const skinned = try rig.drawer.loadMesh(skinned_bytes, null);
+    const identity = Mat4.identity.m;
+    const poses = [_]fixture.Pose{ fixture.pose(&.{ identity, fixture.bend(0, 0) }), fixture.pose(&.{ identity, fixture.bend(0.6, 0) }) };
+    const vat_bytes = try fixture.vatBlob(a, skinned_bytes, &.{.{ .name = "bend", .fps = 2, .loop = true, .poses = &poses }});
+    defer a.free(vat_bytes);
+    const vat = try rig.drawer.loadVat(skinned, vat_bytes);
+    const pal = try fixture.palette(a, false, 0.5, 0);
+    defer a.free(pal);
+    var instances = [_]gpu.Instance3d{
+        ground(rig),
+        boxAt(rig, 0, 1, 0, 2),
+        .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(-3, 0.5, 1), .scale = Vec3.splat(1) }), .flash = .{ 1, 0.14, 0.1, 0.45 }, .emissive = .{ 0.2, 0.1, 0 } },
+        .{ .mesh = skinned, .world = Mat4.translation(Vec3.init(2, 0, 2)), .skin = pal },
+    };
+    var crowd: [6]gpu.VatInstance3d = undefined;
+    for (&crowd, 0..) |*inst, i| inst.* = .{ .vat = vat, .world = Mat4.translation(Vec3.init(@as(f32, @floatFromInt(i)) * 0.5 - 2, 0, 3)), .time = @as(f32, @floatFromInt(i)) * 0.1 };
+    const lamps = [_]gpu.Light3d{
+        .{ .position = .{ 1.5, 2, 1 }, .range = 7, .color = .{ 1, 0.7, 0.4 }, .intensity = 4 },
+        .{ .kind = .spot, .position = .{ -3, 4, 3 }, .direction = .{ 0.5, -1, -0.5 }, .range = 12, .intensity = 20 },
+    };
+    var scene: gpu.Scene3d = .{
+        .camera = lookCamera(Vec3.init(0, 8, 7), Vec3.init(0, 0, 0.5)),
+        .clear = .{ .color_depth = grey },
+        .lighting = .{ .sun = .{ .direction = .{ 0.3, -1, -0.5 }, .intensity = 0.8 }, .ambient = .{ .hemisphere = .{ .sky = .{ 0.1, 0.12, 0.2 }, .ground = .{ 0.04, 0.03, 0.02 } } } },
+        .instances = &instances,
+        .vat_instances = &crowd,
+        .lights = &lamps,
+    };
+    const state = &rig.drawer.scene;
+    state.slim = false;
+    try shoot(rig, scene);
+    const full = rig.pixels;
+    try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().slim_draws);
+    try testing.expect(lumAt(rig, scene.camera, Vec3.init(1.5, 0, 1)) > 20);
+    // The slim pipelines are made a frame at a time: the frames in between draw with the full ones, and give the same pixels.
+    state.slim = true;
+    var frames: usize = 0;
+    while (frames < 24) : (frames += 1) {
+        try shoot(rig, scene);
+        try testing.expectEqualSlices(u8, &full, &rig.pixels);
+        const stats = rig.drawer.scene3dStats();
+        if (stats.slim_draws == stats.draws) break;
+    }
+    const slim = rig.drawer.scene3dStats();
+    try testing.expect(slim.draws >= 3 and slim.slim_draws == slim.draws);
+    // Shadows or rain bring the full shader back, with their own pixels.
+    scene.shadows = .{ .cascades = 2, .sun_resolution = 256, .light_resolution = 128 };
+    try shoot(rig, scene);
+    try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().slim_draws);
+    scene.shadows = null;
+    scene.wet = .{};
+    try shoot(rig, scene);
+    try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().slim_draws);
+}
+
 test "two lit scenes in one frame, the second with a lamp, each read their own chunk of the light buffer and their own shadows" {
     const a = testing.allocator;
     const rig = try Rig.init(a);

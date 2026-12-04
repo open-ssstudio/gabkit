@@ -116,6 +116,9 @@ pub const shaders = struct {
     pub const pbr_lit = .{ @embedFile("shaders/pbr-lit.frag.spv"), @embedFile("shaders/pbr-lit.frag.msl") };
     pub const pbr_lit_mask = .{ @embedFile("shaders/pbr-lit-mask.frag.spv"), @embedFile("shaders/pbr-lit-mask.frag.msl") };
     pub const pbr_lit_blend = .{ @embedFile("shaders/pbr-lit-blend.frag.spv"), @embedFile("shaders/pbr-lit-blend.frag.msl") };
+    pub const pbr_lit_slim = .{ @embedFile("shaders/pbr-lit-slim.frag.spv"), @embedFile("shaders/pbr-lit-slim.frag.msl") };
+    pub const pbr_lit_slim_mask = .{ @embedFile("shaders/pbr-lit-slim-mask.frag.spv"), @embedFile("shaders/pbr-lit-slim-mask.frag.msl") };
+    pub const pbr_lit_slim_blend = .{ @embedFile("shaders/pbr-lit-slim-blend.frag.spv"), @embedFile("shaders/pbr-lit-slim-blend.frag.msl") };
     pub const shadow = .{ @embedFile("shaders/shadow.frag.spv"), @embedFile("shaders/shadow.frag.msl") };
     pub const shadow_mask = .{ @embedFile("shaders/shadow-mask.frag.spv"), @embedFile("shaders/shadow-mask.frag.msl") };
     /// The skinned and the vertex-animation-texture variants of `pbr_vertex` (docs/3d.md "GPU skinning", "VAT crowds").
