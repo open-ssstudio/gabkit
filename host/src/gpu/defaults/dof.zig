@@ -10,15 +10,40 @@ const hp = @import("../hookpost.zig");
 
 /// Layout of the `Params` block in dof.frag.
 pub const Uniform = extern struct {
-    inv_view_proj: [16]f32,
+    plane_num: [4]f32,
+    plane_den: [4]f32,
     clip_map: [4]f32,
     box: [4]f32,
     mode: [4]f32,
     a: [4]f32,
-    plane: [4]f32,
     b: [4]f32,
     view: [4]f32,
 };
+
+/// The two rows of the plane mode: the signed distance of the world point under pixel (x, y) with stored depth z to the plane
+/// `normal . p + offset` is `dot(num, (x, y, z, 1)) / dot(den, (x, y, z, 1))`. They fold the pixel to clip mapping (the viewport `box` in
+/// target pixels) and the inverse view projection `inv` (column-major) into two vectors, so the shader needs no matrix per tap.
+pub fn planeRows(inv: [16]f32, normal: [3]f32, offset: f32, box: [4]f32) struct { num: [4]f32, den: [4]f32 } {
+    var num: [4]f64 = undefined;
+    var den: [4]f64 = undefined;
+    for (0..4) |j| {
+        const col = inv[j * 4 ..][0..4]; // the coefficients of clip x, y, z and 1 in the world x, y, z and w
+        den[j] = col[3];
+        num[j] = @as(f64, offset) * col[3];
+        for (0..3) |i| num[j] += @as(f64, normal[i]) * col[i];
+    }
+    // clip x = x * kx + cx and clip y = y * ky + cy for a pixel index (the shader's `p + 0.5` in the box, y flipped).
+    const kx = 2.0 / @as(f64, box[2]);
+    const ky = -2.0 / @as(f64, box[3]);
+    const cx = (0.5 - @as(f64, box[0])) * kx - 1.0;
+    const cy = 1.0 - (0.5 - @as(f64, box[1])) * 2.0 / @as(f64, box[3]);
+    const fold = struct {
+        fn f(v: [4]f64, kx_: f64, ky_: f64, cx_: f64, cy_: f64) [4]f32 {
+            return .{ @floatCast(v[0] * kx_), @floatCast(v[1] * ky_), @floatCast(v[2]), @floatCast(v[0] * cx_ + v[1] * cy_ + v[3]) };
+        }
+    }.f;
+    return .{ .num = fold(num, kx, ky, cx, cy), .den = fold(den, kx, ky, cx, cy) };
+}
 
 /// Where the scene sits: `target` is the size the `scene3d` layer draws in, in layer units (a post bracket's logical size: the drawable's, plus
 /// the overscan texel in pixel-art mode: `Drawer.worldLayerPixels`), `viewport` its `Scene3d.viewport` (null: the whole target).

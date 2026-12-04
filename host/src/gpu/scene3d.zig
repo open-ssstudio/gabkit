@@ -1138,7 +1138,8 @@ const AoUniform = extern struct { inv_proj: [16]f32, box: [4]f32, radius: [4]f32
 /// The denoise's (ao-blur.frag).
 const AoBlurUniform = extern struct { setup: [4]f32, clip_map: [4]f32 };
 /// The depth of field's (dof.frag).
-const DofUniform = @import("defaults/dof.zig").Uniform;
+const DofEffect = @import("defaults/dof.zig");
+const DofUniform = DofEffect.Uniform;
 
 /// A grow-only GPU buffer with its upload staging, one per slot (the slot's fence guards both).
 const Buf = struct {
@@ -4130,7 +4131,6 @@ pub const State = struct {
             .high => 48,
         };
         var u: DofUniform = std.mem.zeroes(DofUniform);
-        u.inv_view_proj = Mat4.identity.m;
         u.clip_map = clip_map;
         u.box = .{ @floatFromInt(box[0]), @floatFromInt(box[1]), @floatFromInt(box[2]), @floatFromInt(box[3]) };
         u.view = vp;
@@ -4150,8 +4150,11 @@ pub const State = struct {
             .plane => |p| {
                 u.mode[0] = 2;
                 const view_proj = cropped(scene_view_proj, vp, box);
-                u.inv_view_proj = ((Mat4{ .m = view_proj }).inverse() orelse Mat4.identity).m;
-                u.plane = .{ p.normal[0], p.normal[1], p.normal[2], -(p.normal[0] * p.point[0] + p.normal[1] * p.point[1] + p.normal[2] * p.point[2]) };
+                const inv = ((Mat4{ .m = view_proj }).inverse() orelse Mat4.identity).m;
+                const offset = -(p.normal[0] * p.point[0] + p.normal[1] * p.point[1] + p.normal[2] * p.point[2]);
+                const rows = DofEffect.planeRows(inv, p.normal, offset, u.box);
+                u.plane_num = rows.num;
+                u.plane_den = rows.den;
                 u.b = .{ p.half_width, p.falloff, 0, 0 };
             },
         }

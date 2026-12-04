@@ -10,12 +10,12 @@ layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_color;
 layout(set=2,binding=1) uniform sampler2D t_depth;
 layout(set=3,binding=0,std140) uniform Params {
-    mat4 inv_view_proj;  // world position from clip, for the viewport as drawn (plane mode)
+    vec4 plane_num;      // plane: the signed distance is dot(plane_num, v) / dot(plane_den, v) for v = (pixel x, pixel y, stored depth, 1)
+    vec4 plane_den;
     vec4 clip_map;       // a, b, c, e: clip z = a * d + b and clip w = c * d + e for a view depth d
     vec4 box;            // the viewport in target pixels: xy origin, zw size
     vec4 mode;           // x: 0 lens, 1 band, 2 plane; y: the largest radius in pixels; z: taps; w: 1 for near_spread
     vec4 a;              // lens: x focus distance, y radius pixels per unit of (1 / focus - 1 / depth); band: x focus, y half width, z falloff (fractions of the viewport height)
-    vec4 plane;          // plane: xyz unit normal, w offset (signed distance = dot(n, p) + w)
     vec4 b;              // plane: x half width, y falloff (world units)
     vec4 view;           // the scene's whole viewport in target pixels (xy origin, zw size; box is its clipped part): the band's fractions are of it
 };
@@ -42,10 +42,8 @@ float cocAt(ivec2 p, float z) {
         float r = mode.y * smoothstep(0.0, 1.0, s);
         return y > a.x ? -r : r;
     }
-    vec2 ndc = (vec2(p) + 0.5 - box.xy) / box.zw * 2.0 - 1.0;
-    ndc.y = -ndc.y;
-    vec4 h = inv_view_proj * vec4(ndc, z, 1.0);
-    float s = dot(plane.xyz, h.xyz / h.w) + plane.w;
+    vec4 v = vec4(vec2(p), z, 1.0);
+    float s = dot(plane_num, v) / dot(plane_den, v);
     float r = mode.y * smoothstep(0.0, 1.0, (abs(s) - b.x) / max(b.y, 1e-4));
     return s > 0.0 ? r : -r;
 }
@@ -66,23 +64,40 @@ void main() {
         out_color = c0;
         return;
     }
-    float d0 = z0 > 0.0 ? linearDepth(z0) : 1e30;
+    // Depth is reversed-Z (0 is the clear sky), so the pixel a tap reads is behind this one when its stored depth is smaller.
+    // The band's radius needs no depth: its taps fetch one only to compare with a larger radius than the pixel's.
+    bool band = mode.x > 0.5 && mode.x < 1.5;
     vec3 sum = c0.rgb;
     float total = 1.0;
     float taps = mode.z;
+    // The spiral's direction is rotated by the golden angle after each tap instead of taking a cosine and a sine of it.
     float turn = noise2(vec2(p)) * 6.2831853;
+    vec2 dir = vec2(cos(turn), sin(turn));
+    const vec2 golden = vec2(-0.7373688782616119, 0.675490294061441); // cos and sin of 2.39996323
+    float area = rs * rs / taps;
     for (float i = 0.0; i < taps; i += 1.0) {
-        float r = sqrt((i + 0.5) / taps) * rs;
-        float ang = i * 2.39996323 + turn;
-        vec2 o = vec2(cos(ang), sin(ang)) * r;
-        ivec2 q = clamp(p + ivec2(floor(o + 0.5)), lo, hi);
-        float zq = texelFetch(t_depth, q, 0).r;
-        float rq = abs(cocAt(q, zq));
-        float dq = zq > 0.0 ? linearDepth(zq) : 1e30;
-        float reach = dq > d0 ? min(rq, r0) : rq;
+        float r = sqrt((i + 0.5) * area);
+        ivec2 q = clamp(p + ivec2(floor(dir * r + 0.5)), lo, hi);
+        dir = vec2(dir.x * golden.x - dir.y * golden.y, dir.x * golden.y + dir.y * golden.x);
+        // A tap that lands on the pixel itself has everything already.
+        bool moved = q != p;
+        float zq = z0;
+        float rq = r0;
+        if (moved) {
+            if (band) {
+                rq = abs(cocAt(q, 0.0));
+                if (rq > r0) zq = texelFetch(t_depth, q, 0).r;
+            } else {
+                zq = texelFetch(t_depth, q, 0).r;
+                rq = abs(cocAt(q, zq));
+            }
+        }
+        float reach = zq < z0 ? min(rq, r0) : rq;
         float w = clamp(reach - r + 1.0, 0.0, 1.0) * step(0.5, reach);
-        sum += texelFetch(t_color, q, 0).rgb * w;
-        total += w;
+        if (w > 0.0) {
+            sum += (moved ? texelFetch(t_color, q, 0).rgb : c0.rgb) * w;
+            total += w;
+        }
     }
     out_color = vec4(sum / total, c0.a);
 }
