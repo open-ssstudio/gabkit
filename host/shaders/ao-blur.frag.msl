@@ -1,4 +1,4 @@
-// GabKit source SHA-256: f7cda182dda6d073686a85e973e2280b6e65c3750edeb39c8872a7a74b07d31c
+// GabKit source SHA-256: e1ab4366589f296e051ff0c759d13a575e1287879b491547cadd97843aea27fd
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -21,9 +21,9 @@ fragment main0_out main0(constant Params& _21 [[buffer(0)]], texture2d<float> t_
     int2 step_px = int2(_21.setup.xy);
     int2 last = int2(t_ao.get_width(), t_ao.get_height()) - int2(1);
     float2 centre = t_ao.read(uint2(frag), 0).xy;
-    if (centre.y <= 0.0)
+    if (centre.y < (-100000001504746621987668885504.0))
     {
-        out.out_ao = float4(1.0, 0.0, 0.0, 0.0);
+        out.out_ao = float4(1.0, -1000000015047466219876688855040.0, 0.0, 0.0);
         return out;
     }
     float sum = centre.x;
@@ -35,7 +35,7 @@ fragment main0_out main0(constant Params& _21 [[buffer(0)]], texture2d<float> t_
             continue;
         }
         float2 t = t_ao.read(uint2(clamp(frag + (step_px * int2(k)), int2(0), last)), 0).xy;
-        if (t.y <= 0.0)
+        if (t.y < (-100000001504746621987668885504.0))
         {
             continue;
         }

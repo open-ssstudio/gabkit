@@ -1,4 +1,4 @@
-// GabKit source SHA-256: a8642542b38e5986f649c26d292b4896825fc80995eb4c6e0dc9522dd7fd5510
+// GabKit source SHA-256: 0c2261fd998baaf655b545ecd8765a8e54946f8296a3e2780a13b7c362680596
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -75,7 +75,7 @@ fragment main0_out main0(constant Params& _15 [[buffer(0)]], texture2d<float> t_
                 continue;
             }
             float2 t = t_ao.read(uint2(min((t0 + int2(c, m)), last)), 0).xy;
-            if (t.y <= 0.0)
+            if (t.y < (-100000001504746621987668885504.0))
             {
                 continue;
             }
@@ -85,15 +85,15 @@ fragment main0_out main0(constant Params& _15 [[buffer(0)]], texture2d<float> t_
             weight += w;
         }
     }
-    float _224;
+    float _225;
     if (weight > 9.9999997473787516355514526367188e-05)
     {
-        _224 = sum / weight;
+        _225 = sum / weight;
     }
     else
     {
-        _224 = t_ao.read(uint2(min((t0 + int2(int(f.x >= 0.5), int(f.y >= 0.5))), last)), 0).x;
+        _225 = t_ao.read(uint2(min((t0 + int2(int(f.x >= 0.5), int(f.y >= 0.5))), last)), 0).x;
     }
-    out.out_ao = float4(_224);
+    out.out_ao = float4(_225);
     return out;
 }

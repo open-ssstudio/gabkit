@@ -102,6 +102,17 @@ test "occlusion darkens a contact and leaves open ground alone: orthographic" {
         try occlusionCase(rig, cam, Vec3.init(0.62, 0, 0.62), Vec3.init(-2, 0, 2), half);
 }
 
+test "occlusion works for an orthographic camera with a negative near plane, where view depths reach 0 and below" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // The eye sits next to the contact, so the contact, the pillar and part of the floor lie at view depths of 0 or below.
+    var cam = g3.Camera.ortho(8, 1.0, -50, 50, .metal);
+    cam.lookAt(Vec3.init(0.3, 0.3, 0.3), Vec3.zero, Vec3.unit_y);
+    for ([2]bool{ true, false }) |half|
+        try occlusionCase(rig, cam, Vec3.init(0.62, 0, 0.62), Vec3.init(-2, 0, 2), half);
+}
+
 /// The occlusion of a floor and a pillar with `extra` drawn as well (the luminance of the floor next to the pillar's base).
 fn contactLum(rig: *Rig, cam: g3.Camera, extra: []const gpu.Instance3d, ao: bool) !f32 {
     var list: [3]gpu.Instance3d = undefined;

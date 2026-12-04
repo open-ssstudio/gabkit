@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 1cf582e504c9ae9a81b852c19b1eba3498891b5a0dbabe04a9f9ab74ce6c7a3c
+// GabKit source SHA-256: f4c6cce604c272326ea66d1dbddbd4999bfe83d48b4d854ec4a78e7483993ede
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -91,13 +91,13 @@ fragment main0_out main0(constant Params& _46 [[buffer(0)]], texture2d<float> t_
     }
     if (_237)
     {
-        out.out_ao = float4(1.0, 0.0, 0.0, 0.0);
+        out.out_ao = float4(1.0, -1000000015047466219876688855040.0, 0.0, 0.0);
         return out;
     }
     float z = t_depth.read(uint2(px), 0).x;
     if (z <= 0.0)
     {
-        out.out_ao = float4(1.0, 0.0, 0.0, 0.0);
+        out.out_ao = float4(1.0, -1000000015047466219876688855040.0, 0.0, 0.0);
         return out;
     }
     bool ortho = _46.setup.x > 0.5;
@@ -105,108 +105,108 @@ fragment main0_out main0(constant Params& _46 [[buffer(0)]], texture2d<float> t_
     float param_1 = z;
     float3 p = viewOf(param, param_1, _46);
     float dist = fast::max(-p.z, 9.9999997473787516355514526367188e-05);
-    float _276;
+    float _277;
     if (ortho)
     {
-        _276 = _46.scale.x * _46.radius.x;
+        _277 = _46.scale.x * _46.radius.x;
     }
     else
     {
-        _276 = (_46.scale.x * _46.radius.x) / dist;
+        _277 = (_46.scale.x * _46.radius.x) / dist;
     }
-    float rpx = fast::min(_276, _46.scale.y);
+    float rpx = fast::min(_277, _46.scale.y);
     if (rpx < 1.5)
     {
         out.out_ao = float4(1.0, -p.z, 0.0, 0.0);
         return out;
     }
     int2 param_2 = px + int2(-1, 0);
-    float3 _314 = viewPos(param_2, _46, t_depth, t_depthSmplr);
-    float3 pl = _314;
+    float3 _315 = viewPos(param_2, _46, t_depth, t_depthSmplr);
+    float3 pl = _315;
     int2 param_3 = px + int2(1, 0);
-    float3 _320 = viewPos(param_3, _46, t_depth, t_depthSmplr);
-    float3 pr = _320;
+    float3 _321 = viewPos(param_3, _46, t_depth, t_depthSmplr);
+    float3 pr = _321;
     int2 param_4 = px + int2(0, -1);
-    float3 _326 = viewPos(param_4, _46, t_depth, t_depthSmplr);
-    float3 pu = _326;
+    float3 _327 = viewPos(param_4, _46, t_depth, t_depthSmplr);
+    float3 pu = _327;
     int2 param_5 = px + int2(0, 1);
-    float3 _332 = viewPos(param_5, _46, t_depth, t_depthSmplr);
-    float3 pd = _332;
+    float3 _333 = viewPos(param_5, _46, t_depth, t_depthSmplr);
+    float3 pd = _333;
     int2 lo = int2(floor(_46.box.xy));
     int2 hi = int2(ceil(_46.box.xy + _46.box.zw)) - int2(1);
-    bool _357 = px.x <= lo.x;
-    bool _382;
-    if (!_357)
+    bool _358 = px.x <= lo.x;
+    bool _383;
+    if (!_358)
     {
-        bool _365 = px.x < hi.x;
-        bool _381;
-        if (_365)
+        bool _366 = px.x < hi.x;
+        bool _382;
+        if (_366)
         {
-            _381 = abs(pr.z - p.z) < abs(pl.z - p.z);
+            _382 = abs(pr.z - p.z) < abs(pl.z - p.z);
         }
         else
         {
-            _381 = _365;
+            _382 = _366;
         }
-        _382 = _381;
+        _383 = _382;
     }
     else
     {
-        _382 = _357;
+        _383 = _358;
     }
-    bool right = _382;
-    bool _388 = px.y >= hi.y;
-    bool _413;
-    if (!_388)
+    bool right = _383;
+    bool _389 = px.y >= hi.y;
+    bool _414;
+    if (!_389)
     {
-        bool _396 = px.y > lo.y;
-        bool _412;
-        if (_396)
+        bool _397 = px.y > lo.y;
+        bool _413;
+        if (_397)
         {
-            _412 = abs(pu.z - p.z) < abs(pd.z - p.z);
+            _413 = abs(pu.z - p.z) < abs(pd.z - p.z);
         }
         else
         {
-            _412 = _396;
+            _413 = _397;
         }
-        _413 = _412;
+        _414 = _413;
     }
     else
     {
-        _413 = _388;
+        _414 = _389;
     }
-    bool up = _413;
-    float3 _416;
+    bool up = _414;
+    float3 _417;
     if (right)
     {
-        _416 = pr - p;
+        _417 = pr - p;
     }
     else
     {
-        _416 = p - pl;
+        _417 = p - pl;
     }
-    float3 ex = _416;
-    float3 _429;
+    float3 ex = _417;
+    float3 _430;
     if (up)
     {
-        _429 = pu - p;
+        _430 = pu - p;
     }
     else
     {
-        _429 = p - pd;
+        _430 = p - pd;
     }
-    float3 ey = _429;
+    float3 ey = _430;
     float3 n = fast::normalize(cross(ex, ey));
-    float3 _447;
+    float3 _448;
     if (ortho)
     {
-        _447 = float3(0.0, 0.0, 1.0);
+        _448 = float3(0.0, 0.0, 1.0);
     }
     else
     {
-        _447 = fast::normalize(-p);
+        _448 = fast::normalize(-p);
     }
-    float3 v = _447;
+    float3 v = _448;
     float slices = _46.setup.y;
     float steps = _46.setup.z;
     float2 param_6 = float2(px);
@@ -237,11 +237,11 @@ fragment main0_out main0(constant Params& _46 [[buffer(0)]], texture2d<float> t_
             float2 off = omega * fast::max(s * rpx, 1.0);
             int2 o = int2(floor(off + float2(0.5)));
             int2 param_8 = px + o;
-            float3 _600 = viewPos(param_8, _46, t_depth, t_depthSmplr);
-            float3 d0 = _600 - p;
+            float3 _601 = viewPos(param_8, _46, t_depth, t_depthSmplr);
+            float3 d0 = _601 - p;
             int2 param_9 = px - o;
-            float3 _608 = viewPos(param_9, _46, t_depth, t_depthSmplr);
-            float3 d1 = _608 - p;
+            float3 _609 = viewPos(param_9, _46, t_depth, t_depthSmplr);
+            float3 d1 = _609 - p;
             float q0 = fast::max(dot(d0, d0), 1.0000000133514319600180897396058e-10);
             float q1 = fast::max(dot(d1, d1), 1.0000000133514319600180897396058e-10);
             float r0 = rsqrt(q0);

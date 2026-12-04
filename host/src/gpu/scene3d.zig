@@ -1133,7 +1133,7 @@ const ao_lit_vat_mask: u32 = 0b1111 << (variant_count * 3);
 const AoMasks = struct { anim: u32 = 0, lit: u32 = 0, fog_anim: u32 = 0, fog_lit: u32 = 0 };
 /// The full-size texture the lit shaders sample.
 const ao_format = sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM;
-/// The occlusion's own size: x the visibility, y the view depth of the pixel the texel stands for (one fetch gives a tap both).
+/// The occlusion's own size: x the visibility, y the view depth of the pixel the texel stands for, -1e30 for none (one fetch gives a tap both).
 const ao_mid_format = sdl.SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT;
 
 /// The occlusion pass's uniform (ao.frag, std140).

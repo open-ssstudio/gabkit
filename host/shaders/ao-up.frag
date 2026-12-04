@@ -38,7 +38,7 @@ void main() {
             float wx = c == 0 ? 1.0 - f.x : f.x;
             if (wx <= 0.0) continue;
             vec2 t = texelFetch(t_ao, min(t0 + ivec2(c, m), last), 0).rg;
-            if (t.y <= 0.0) continue;
+            if (t.y < -1e29) continue;
             float dd = (t.y - dc) * inv_tol;
             float w = wx * wy * exp(-dd * dd);
             sum += t.x * w;

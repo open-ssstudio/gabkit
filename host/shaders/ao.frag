@@ -5,7 +5,7 @@
 // visibility integral of the arc between the two horizons, clamped to the normal's hemisphere, with the samples' influence
 // fading out over the last part of the radius. Written from the paper and that public description. The normal comes from the depth
 // (the neighbour closer in depth on each axis); the slice and step offsets rotate per pixel with an interleaved gradient noise, which
-// ao-blur.frag removes. No mip chain: every tap reads the full-resolution depth. Output: x the visibility (1 = open), y the pixel's view depth for the blur.
+// ao-blur.frag removes. No mip chain: every tap reads the full-resolution depth. Output: x the visibility (1 = open), y the pixel's view depth for the blur, -1e30 for no surface.
 // XeGTAO (https://github.com/GameTechDev/XeGTAO), SPDX-License-Identifier: MIT. Its authors are Filip Strugar and Steve Mccalla.
 // MIT License
 //
@@ -29,7 +29,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 layout(location=0) in vec2 uv;
-layout(location=0) out vec4 out_ao;     // x: the visibility, y: the view depth of the pixel (0 for none), read by ao-blur.frag
+layout(location=0) out vec4 out_ao;     // x: the visibility, y: the view depth of the pixel (-1e30 for none), read by ao-blur.frag
 layout(set=2,binding=0) uniform sampler2D t_depth;
 layout(set=3,binding=0,std140) uniform Params {
     vec4 zmap;      // view z = (x + y * depth) / (z + w * depth) for the projection as the scene pass draws it (the viewport crop included)
@@ -73,12 +73,12 @@ void main() {
     ivec2 px = ivec2(floor(gl_FragCoord.xy)) * int(setup.w + 0.5);
     vec2 centre = vec2(px) + 0.5;
     if (centre.x < box.x || centre.y < box.y || centre.x >= box.x + box.z || centre.y >= box.y + box.w) {
-        out_ao = vec4(1.0, 0.0, 0.0, 0.0);
+        out_ao = vec4(1.0, -1e30, 0.0, 0.0);
         return;
     }
     float z = texelFetch(t_depth, px, 0).r;
     if (z <= 0.0) {
-        out_ao = vec4(1.0, 0.0, 0.0, 0.0);
+        out_ao = vec4(1.0, -1e30, 0.0, 0.0);
         return;
     }
     bool ortho = setup.x > 0.5;
