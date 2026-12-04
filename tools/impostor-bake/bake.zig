@@ -473,7 +473,11 @@ fn dilate(s: Scratch, w: usize, h: usize) void {
 }
 
 pub fn bake(gpa: std.mem.Allocator, src: Source, opt: Options) Error!Baked {
-    if (opt.directions == 0 or opt.supersample == 0 or opt.pixels_per_metre <= 0 or opt.alpha_cut <= 0 or opt.alpha_cut > 0.5) return error.BadOptions;
+    // Sizes stay far below what a texture or the u32 products below can hold.
+    if (opt.directions == 0 or opt.directions > 256 or opt.supersample == 0 or opt.supersample > 16 or opt.default_frames == 0 or opt.default_frames > 1024 or opt.atlas_width == 0 or opt.atlas_width > 16384) return error.BadOptions;
+    if (!std.math.isFinite(opt.pixels_per_metre) or opt.pixels_per_metre <= 0 or opt.pixels_per_metre > 1024) return error.BadOptions;
+    if (!std.math.isFinite(opt.scale) or opt.scale <= 0 or !std.math.isFinite(opt.pitch) or opt.pitch < 0 or opt.pitch >= std.math.pi / 2.0) return error.BadOptions;
+    if (!std.math.isFinite(opt.alpha_cut) or opt.alpha_cut <= 0 or opt.alpha_cut > 0.5) return error.BadOptions;
     var baked: Baked = .{ .arena = std.heap.ArenaAllocator.init(gpa), .layout = undefined, .color = &.{}, .normal = &.{}, .coverage = &.{} };
     errdefer baked.arena.deinit();
     const arena = baked.arena.allocator();
@@ -549,10 +553,14 @@ pub fn bake(gpa: std.mem.Allocator, src: Source, opt: Options) Error!Baked {
     const bottom: u32 = @intFromFloat(@ceil(-min_y * ppm) + 1);
     const cw = half * 2;
     const ch = top + bottom;
+    if (cw > 16384 or ch > 16384) return error.BadOptions;
+    if (@as(u64, total_frames) * opt.directions > (1 << 20)) return error.BadOptions;
     const cells = total_frames * opt.directions;
     const columns = @max(opt.atlas_width / cw, 1);
     const rows = (cells + columns - 1) / columns;
     const width = columns * cw;
+    // A texture the GPU cannot hold is an error here, not at load.
+    if (@as(u64, rows) * ch > 16384 or @as(u64, width) * rows * ch * 4 > (1 << 31)) return error.BadOptions;
     const height = rows * ch;
     const color = try arena.alloc(u8, @as(usize, width) * height * 4);
     const normal = if (opt.normals) try arena.alloc(u8, color.len) else try arena.alloc(u8, 0);
@@ -606,7 +614,6 @@ pub fn bake(gpa: std.mem.Allocator, src: Source, opt: Options) Error!Baked {
                 for (0..model.tris.len) |ti| rasterize(ctx, ti, scratch);
                 resolve(scratch, cw, ch, ss);
                 dilate(scratch, cw, ch);
-                dilate(scratch, cw, ch);
                 const idx = (first + @as(u32, @intCast(fi))) * opt.directions + @as(u32, @intCast(k));
                 const ox = (idx % columns) * cw;
                 const oy = (idx / columns) * ch;
@@ -639,7 +646,7 @@ pub fn bake(gpa: std.mem.Allocator, src: Source, opt: Options) Error!Baked {
         .half_width = @as(f32, @floatFromInt(half)) * inv_ppm,
         .bottom = -@as(f32, @floatFromInt(bottom)) * inv_ppm / cam.c,
         .top = @as(f32, @floatFromInt(top)) * inv_ppm / cam.c,
-        .light_height = max_height * 0.5 / opt.scale,
+        .light_height = max_height * 0.5,
         .pixels_per_metre = ppm,
         .pitch = opt.pitch,
         .textures = textures,

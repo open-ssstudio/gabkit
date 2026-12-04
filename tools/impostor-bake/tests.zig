@@ -152,3 +152,28 @@ test "files: the manifest parses back and the frames come with a sprite manifest
     // Two clips of two frames, from four directions.
     try std.testing.expectEqual(@as(usize, 2 * 2 * 4), pngs);
 }
+
+test "the card and the lighting height both follow the bake scale, and bad options are refused" {
+    const io = std.testing.io;
+    var one_req = request(hero, scratch ++ "/scale-one");
+    var two_req = request(hero, scratch ++ "/scale-two");
+    one_req.frames = 1;
+    two_req.frames = 1;
+    two_req.scale = 2;
+    var one = try pipeline.bakeModel(std.testing.allocator, io, one_req);
+    defer one.deinit();
+    var two = try pipeline.bakeModel(std.testing.allocator, io, two_req);
+    defer two.deinit();
+    const ratio = two.layout.light_height / one.layout.light_height;
+    try std.testing.expect(ratio > 1.8 and ratio < 2.2);
+    const top_ratio = two.layout.top / one.layout.top;
+    try std.testing.expect(top_ratio > 1.8 and top_ratio < 2.2);
+
+    var bad = one_req;
+    bad.work = scratch ++ "/bad";
+    bad.scale = std.math.nan(f32);
+    try std.testing.expectError(error.BadOptions, pipeline.bakeModel(std.testing.allocator, io, bad));
+    bad.scale = 1;
+    bad.pitch_deg = 90;
+    try std.testing.expectError(error.BadOptions, pipeline.bakeModel(std.testing.allocator, io, bad));
+}

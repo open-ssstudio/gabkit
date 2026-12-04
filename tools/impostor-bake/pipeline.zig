@@ -44,7 +44,7 @@ fn inspectModel(a: std.mem.Allocator, bytes: []const u8) !ModelInfo {
     if (root != .object) return error.BadModel;
     var uris: std.ArrayList([]const u8) = .empty;
     inline for (.{ "images", "buffers" }) |key| if (root.object.get(key)) |list| if (list == .array) for (list.array.items) |item| {
-        if (item == .object) if (item.object.get("uri")) |u| if (u == .string and !std.mem.startsWith(u8, u.string, "data:")) try uris.append(a, u.string);
+        if (item == .object) if (item.object.get("uri")) |u| if (u == .string and !std.mem.startsWith(u8, u.string, "data:")) try uris.append(a, std.Uri.percentDecodeInPlace(try a.dupe(u8, u.string)));
     };
     const skinned = if (root.object.get("skins")) |s| s == .array and s.array.items.len > 0 else false;
     return .{ .skinned = skinned, .uris = uris.items };
@@ -82,7 +82,7 @@ pub fn bakeModel(gpa: std.mem.Allocator, io: Io, req: Request) !bake.Baked {
 
     const model_file = std.fs.path.basename(req.model);
     const stem = model_file[0 .. std.mem.lastIndexOfScalar(u8, model_file, '.') orelse model_file.len];
-    const src_dir = try std.fs.path.join(a, &.{ req.work, "src" });
+    const src_dir = try std.fs.path.join(a, &.{ req.work, ".impostor-src" });
     const out_dir = try std.fs.path.join(a, &.{ req.work, "out" });
     const cache_dir = try std.fs.path.join(a, &.{ req.work, "cache" });
 
@@ -149,12 +149,12 @@ pub fn bakeModel(gpa: std.mem.Allocator, io: Io, req: Request) !bake.Baked {
             try w.writer.print(".{{ .vat = true, .vat_fps = {d}", .{req.vat_fps});
             if (clip_names.items.len > 0) {
                 try w.writer.writeAll(", .vat_clips = .{");
-                for (clip_names.items, 0..) |n, k| try w.writer.print("{s}\"{s}\"", .{ if (k > 0) ", " else "", n });
+                for (clip_names.items, 0..) |n, k| try w.writer.print("{s}\"{f}\"", .{ if (k > 0) ", " else "", std.zig.fmtString(n) });
                 try w.writer.writeAll("}");
             }
             if (once_names.items.len > 0) {
                 try w.writer.writeAll(", .vat_once = .{");
-                for (once_names.items, 0..) |n, k| try w.writer.print("{s}\"{s}\"", .{ if (k > 0) ", " else "", n });
+                for (once_names.items, 0..) |n, k| try w.writer.print("{s}\"{f}\"", .{ if (k > 0) ", " else "", std.zig.fmtString(n) });
                 try w.writer.writeAll("}");
             }
             try w.writer.writeAll(" }\n");

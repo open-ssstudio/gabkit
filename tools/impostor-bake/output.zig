@@ -65,6 +65,15 @@ pub fn writeSet(a: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8,
     try writeFile(io, dir, a, zig_name, src.written());
 }
 
+/// A clip name as a file stem: anything outside letters, digits, `_` and `-` becomes `_`, so a name cannot leave the folder.
+fn stemOf(a: std.mem.Allocator, name: []const u8) ![]u8 {
+    const out = try a.dupe(u8, name);
+    for (out) |*c| if (!std.ascii.isAlphanumeric(c.*) and c.* != '_' and c.* != '-') {
+        c.* = '_';
+    };
+    return out;
+}
+
 /// The directions' light for sprite frames: from the upper left, in view space.
 const frame_light = [3]f32{ -0.4, 0.7, 0.6 };
 
@@ -90,7 +99,9 @@ pub fn writeFrames(a: std.mem.Allocator, io: Io, dir: []const u8, baked: bake.Ba
     for (l.clips) |clip| {
         for (0..l.directions) |k| {
             const degrees = k * 360 / l.directions;
-            const clip_name = try std.fmt.allocPrint(a, "{s}_d{d:0>3}", .{ clip.name, degrees });
+            const stem = try stemOf(a, clip.name);
+            defer a.free(stem);
+            const clip_name = try std.fmt.allocPrint(a, "{s}_d{d:0>3}", .{ stem, degrees });
             defer a.free(clip_name);
             for (0..clip.frames) |fi| {
                 const idx = l.cellIndex(clip.first_frame + @as(u32, @intCast(fi)), @intCast(k));

@@ -23,7 +23,7 @@ This writes `skel-color.png`, `skel-normal.png`, `skel.zon` (the manifest) and `
 the model is captured with `--frames` frames each. Clips named `attack`, `hit`, `death`, `die`, `dead`, `hurt` or `spawn` play once and hold
 their last pose; `--clip NAME:FRAMES:once|loop` says it explicitly.
 
-**2. Or bake in the build**, next to `addSpriteSet`. The result is cached and rebakes when the model or any file it names changes:
+**2. Or bake in the build**, next to `addSpriteSet` (the baker is built when the GabKit dependency has `.mesh = true`). The result is cached and rebakes when the model or any file it names changes:
 
 ```zig
 const skel = gabkit.addImpostors(b, gabkit_dep, .{
@@ -133,6 +133,7 @@ To see it: `zig build crowd-demo -- --impostors` from `host/` (also `--imp-ab`, 
 
 ## Limits
 
+- A scene that holds only impostors draws nothing: the renderer runs no pass for a scene with no draws of its own, so keep a mesh (the ground) in it.
 - No sun or lantern shadow is received, no AO and no depth of field input: the card writes depth like a mesh, at the card's depth.
 - The light is gathered once per enemy. A lantern close to one side shades the whole enemy by one direction; the normal map only adds
   detail inside it.
