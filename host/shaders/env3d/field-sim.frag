@@ -20,6 +20,10 @@ layout(set=3,binding=0,std140) uniform Params {
     // For a burst, [1].z is the signed tangential push as a fraction of the outward speed.
     // [2] x kind (0 capsule, 1 disc, 2 ring), y disc softness or ring width (uv), z ring pile 0..1 (0 = none), w ring push speed (uv/s).
     vec4 stamps[192];
+    // The stamps whose reach touches each column and each row of the tile grid (field3d.zig `tile_count`): bit i of (x low, y high)
+    // is stamp i. A texel visits only the stamps of its column and row masks, in order.
+    uvec4 tile_cols[16];
+    uvec4 tile_rows[16];
 };
 
 // smoothstep with its edges in order: equal edges (a zero radius, softness or wave speed) are 0/0 in smoothstep.
@@ -46,6 +50,8 @@ float rimNoise(vec2 world) {
     return mix(mix(rimHash(i), rimHash(i + vec2(1.0, 0.0)), w.x),
                mix(rimHash(i + vec2(0.0, 1.0)), rimHash(i + 1.0), w.x), w.y);
 }
+
+const int tile_count = 16;
 
 // Mirrored in field3d.zig for the pass count.
 const float rim_span = 0.24;
@@ -127,8 +133,18 @@ void main() {
     float carve_k = 1.0 - exp(-b.z * dt);
     float inject_k = 1.0 - exp(-b.w * dt);
     float burst_k = 1.0 - exp(-12.0 * dt);
-    int count = int(d.y);
-    for (int i = 0; i < count; i++) {
+    // This texel's stamps: those whose reach box touches its tile, in stamp order (the order the stamps were pushed in).
+    ivec2 tile = ivec2(clamp(floor(uv * float(tile_count)), vec2(0.0), vec2(float(tile_count - 1))));
+    uvec2 mask = tile_cols[tile.x].xy & tile_rows[tile.y].xy;
+    while ((mask.x | mask.y) != 0u) {
+        int i;
+        if (mask.x != 0u) {
+            i = findLSB(mask.x);
+            mask.x &= mask.x - 1u;
+        } else {
+            i = 32 + findLSB(mask.y);
+            mask.y &= mask.y - 1u;
+        }
         vec4 s0 = stamps[i * 3];
         vec4 s1 = stamps[i * 3 + 1];
         vec4 s2 = stamps[i * 3 + 2];
