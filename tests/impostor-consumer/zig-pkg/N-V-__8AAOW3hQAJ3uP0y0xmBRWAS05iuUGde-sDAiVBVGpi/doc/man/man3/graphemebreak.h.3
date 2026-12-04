@@ -1,0 +1,136 @@
+.TH "graphemebreak.h" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+graphemebreak.h \- Header file for the grapheme breaking algorithm\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include <stddef\&.h>\fP
+.br
+\fR#include 'unibreakbase\&.h'\fP
+.br
+
+.SS "Macros"
+
+.in +1c
+.ti -1c
+.RI "#define \fBGRAPHEMEBREAK_BREAK\fP   0"
+.br
+.RI "Between two graphemes\&. "
+.ti -1c
+.RI "#define \fBGRAPHEMEBREAK_NOBREAK\fP   1"
+.br
+.RI "Inside a grapheme\&. "
+.ti -1c
+.RI "#define \fBGRAPHEMEBREAK_INSIDEACHAR\fP   2"
+.br
+.RI "Inside a Unicode character\&. "
+.in -1c
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "void \fBinit_graphemebreak\fP (void)"
+.br
+.RI "Initializes the wordbreak internals\&. "
+.ti -1c
+.RI "void \fBset_graphemebreaks_utf8\fP (const \fButf8_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the grapheme breaking information for a UTF-8 input string\&. "
+.ti -1c
+.RI "void \fBset_graphemebreaks_utf16\fP (const \fButf16_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the grapheme breaking information for a UTF-16 input string\&. "
+.ti -1c
+.RI "void \fBset_graphemebreaks_utf32\fP (const \fButf32_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the grapheme breaking information for a UTF-32 input string\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Header file for the grapheme breaking algorithm\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Andreas Röver 
+.RE
+.PP
+
+.SH "Macro Definition Documentation"
+.PP 
+.SS "#define GRAPHEMEBREAK_BREAK   0"
+
+.PP
+Between two graphemes\&. 
+.SS "#define GRAPHEMEBREAK_INSIDEACHAR   2"
+
+.PP
+Inside a Unicode character\&. 
+.SS "#define GRAPHEMEBREAK_NOBREAK   1"
+
+.PP
+Inside a grapheme\&. 
+.SH "Function Documentation"
+.PP 
+.SS "void init_graphemebreak (void )"
+
+.PP
+Initializes the wordbreak internals\&. It currently does nothing, but it may in the future\&. 
+.SS "void set_graphemebreaks_utf16 (const \fButf16_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the grapheme breaking information for a UTF-16 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-16 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input (reserved for future use) 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBGRAPHEMEBREAK_BREAK\fP or \fBGRAPHEMEBREAK_NOBREAK\fP\&. First element in output array is for the break behind the first character the pointer must point to an array with at least as many elements as there are characters in the string 
+.RE
+.PP
+
+.SS "void set_graphemebreaks_utf32 (const \fButf32_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the grapheme breaking information for a UTF-32 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-32 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input (reserved for future use) 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBGRAPHEMEBREAK_BREAK\fP or \fBGRAPHEMEBREAK_NOBREAK\fP\&. First element in output array is for the break behind the first character the pointer must point to an array with at least as many elements as there are characters in the string 
+.RE
+.PP
+
+.SS "void set_graphemebreaks_utf8 (const \fButf8_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the grapheme breaking information for a UTF-8 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-8 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input (reserved for future use) 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBGRAPHEMEBREAK_BREAK\fP or \fBGRAPHEMEBREAK_NOBREAK\fP\&. First element in output array is for the break behind the first character the pointer must point to an array with at least as many elements as there are characters in the string 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

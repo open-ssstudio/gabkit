@@ -30,7 +30,22 @@ pub const Blend = enum {
     green_only,
     blue_only,
 };
-pub const Filter = enum { point, linear };
+/// How a sprite samples its texture when it is not drawn at its source size.
+pub const Filter = enum {
+    /// Nearest texel. Crisp at whole-number scales; at 2.5x the art pixels come out two and three screen pixels wide
+    /// in turn and shimmer when the sprite moves.
+    point,
+    /// Bilinear. Smooth, so pixel art looks blurry.
+    linear,
+    /// Pixel art that stays crisp at any scale: every art pixel is flat and even, and only about one screen pixel at
+    /// each pixel edge is smoothed. When an art pixel is smaller than a screen pixel it is `linear` (with mips when the
+    /// texture has them). It keeps the sample inside the sprite's source rectangle, so a sprite in an atlas never shows
+    /// its neighbour. Call `Drawer.enableSharp` first. Sprites, sprite layers and unmasked UI quads draw it with the
+    /// `straight_alpha`, `premultiplied_alpha`, `additive` and `additive_premultiplied` blends. A sprite with a material,
+    /// a UI quad under a soft mask, a particle layer, any other blend and a 3D billboard draw `point` instead, which can
+    /// shimmer when the art is drawn smaller than its size: use `linear` there (docs/host.md, "Sharp sprites").
+    sharp,
+};
 
 pub const Sprite = struct {
     texture: Texture,
@@ -79,7 +94,31 @@ pub const Vertex = extern struct {
     glyph: GlyphStyle,
 };
 
-pub const Sample = enum { sprite_point, sprite_linear, glyph_point, glyph_linear, sprite_mip_point, sprite_mip_linear };
+/// How a draw run samples its texture, the sprite and glyph filters with and without mips.
+pub const Sample = enum {
+    sprite_point,
+    sprite_linear,
+    glyph_point,
+    glyph_linear,
+    sprite_mip_point,
+    sprite_mip_linear,
+    sprite_sharp,
+    sprite_mip_sharp,
+
+    /// Whether this is one of the `Filter.sharp` samples.
+    pub fn isSharp(sample: Sample) bool {
+        return sample == .sprite_sharp or sample == .sprite_mip_sharp;
+    }
+
+    /// What a sharp sample draws where the sharp pipelines do not reach: the same texture and mips, nearest texel.
+    pub fn unsharp(sample: Sample) Sample {
+        return switch (sample) {
+            .sprite_sharp => .sprite_point,
+            .sprite_mip_sharp => .sprite_mip_point,
+            else => sample,
+        };
+    }
+};
 
 fn snapPixel(value: f32) f32 {
     return @floor(value + 0.5);
@@ -266,9 +305,11 @@ pub const Batch = struct {
         batch.depth -= 1;
     }
 
-    pub fn quad(batch: *Batch, sprite: Sprite, sample: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
+    pub fn quad(batch: *Batch, sprite: Sprite, requested: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
         var s = sprite;
         const pipeline = SpritePipeline.forBlend(s.blend);
+        // The sharp shaders cover the alpha-family blends without a material or a soft mask.
+        const sample = if (batch.material != 0 or pipeline != .alpha or !std.meta.eql(batch.mask, draw.no_masks)) requested.unsharp() else requested;
         std.debug.assert(!s.premultiplied_input or pipeline != .alpha);
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
@@ -276,7 +317,7 @@ pub const Batch = struct {
         var style = glyph;
         var straight = false;
         switch (sample) {
-            .sprite_point, .sprite_linear, .sprite_mip_point, .sprite_mip_linear => {
+            .sprite_point, .sprite_linear, .sprite_mip_point, .sprite_mip_linear, .sprite_sharp, .sprite_mip_sharp => {
                 straight = s.blend == .straight_alpha;
                 // Sprite shaders use the atlas-layer field for blend conversion or premultiplied input (4).
                 style.layer_and_slot = switch (s.blend) {
@@ -294,11 +335,11 @@ pub const Batch = struct {
                     @as(f32, @floatFromInt(s.flash.b)) / 255,
                     @as(f32, @floatFromInt(s.flash.a)) / 255,
                 };
-                if (batch.material != 0) {
-                    // A material shader clamps to the sprite's region (bounds in texels, in the shadow slot, which
-                    // only glyphs read) and may need room around it: grow src and dst by the padding.
+                if (batch.material != 0 or sample.isSharp()) {
+                    // A material or sharp shader clamps to the sprite's region (bounds in texels, in the shadow slot, which
+                    // only glyphs read) and a material may need room around it: grow src and dst by the padding.
                     style.shadow = .{ @min(s.src.x, s.src.x + s.src.w), @min(s.src.y, s.src.y + s.src.h), @max(s.src.x, s.src.x + s.src.w), @max(s.src.y, s.src.y + s.src.h) };
-                    if (batch.material_pad != 0) {
+                    if (batch.material != 0 and batch.material_pad != 0) {
                         const pad: f32 = @floatFromInt(batch.material_pad);
                         grow(&s.src.x, &s.src.w, &s.dst.x, &s.dst.w, pad);
                         grow(&s.src.y, &s.src.h, &s.dst.y, &s.dst.h, pad);
@@ -364,7 +405,7 @@ pub const Batch = struct {
             .texture = texture.handle,
             .owner = texture.owner,
             .array = true,
-            .sample = sample,
+            .sample = if (batch.material != 0) sample.unsharp() else sample,
             .sprite_pipeline = .alpha,
             .straight_only = straight,
             .clip = batch.clips[batch.depth],
@@ -379,9 +420,10 @@ pub const Batch = struct {
         batch.run_count += 1;
     }
 
-    /// Add a vertex-less run for a particle layer. The caller has checked that the clip is not empty.
+    /// Add a vertex-less run for a particle layer. The caller has checked that the clip is not empty. Particles have no
+    /// sharp shader, so a sharp sample draws nearest.
     pub fn particleRun(batch: *Batch, texture: Texture, sample: Sample, straight: bool, draw_index: u32) void {
-        batch.instancedRun(texture, sample, straight, draw_index);
+        batch.instancedRun(texture, sample.unsharp(), straight, draw_index);
         batch.runs[batch.run_count - 1].particles = true;
     }
 
@@ -519,4 +561,66 @@ test "affine nine-slice transforms every corner without rounding the slice edges
             vertex += 1;
         };
     };
+}
+
+test "sharp samples carry the source bounds and fall back to nearest where no sharp shader reaches" {
+    var batch = try Batch.init(std.testing.allocator, 16);
+    defer batch.deinit(std.testing.allocator);
+    const texture: Texture = .{ .handle = @ptrFromInt(1), .width = 64, .height = 32 };
+    const q: Sprite = .{
+        .texture = texture,
+        .src = .{ .x = 20, .y = 4, .w = -8, .h = 10 },
+        .dst = .{ .x = 1, .y = 2, .w = 16, .h = 16 },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+    };
+    batch.beginPass(100, 100);
+    batch.quad(q, .sprite_sharp, .{}, null);
+    try std.testing.expectEqual(Sample.sprite_sharp, batch.runs[0].sample);
+    // The bounds are the source rectangle in texels whichever way it is flipped.
+    try std.testing.expectEqual([4]f32{ 12, 4, 20, 14 }, batch.vertices[0].glyph.shadow);
+
+    batch.quad(q, .sprite_mip_sharp, .{}, null);
+    try std.testing.expectEqual(Sample.sprite_mip_sharp, batch.runs[1].sample);
+
+    var replace = q;
+    replace.blend = .replace;
+    batch.quad(replace, .sprite_sharp, .{}, null);
+    try std.testing.expectEqual(Sample.sprite_point, batch.runs[2].sample);
+    replace.blend = .red_only;
+    batch.quad(replace, .sprite_mip_sharp, .{}, null);
+    try std.testing.expectEqual(Sample.sprite_mip_point, batch.runs[3].sample);
+
+    batch.material = 1;
+    batch.quad(q, .sprite_sharp, .{}, null);
+    batch.material = 0;
+    try std.testing.expectEqual(Sample.sprite_point, batch.runs[4].sample);
+
+    batch.mask = draw.no_masks;
+    batch.mask[0] = 1;
+    batch.quad(q, .sprite_sharp, .{}, null);
+    batch.mask = draw.no_masks;
+    try std.testing.expectEqual(Sample.sprite_point, batch.runs[5].sample);
+
+    // The non-sharp samples are untouched, and a layer run keeps sharp unless it has a material or is a particle layer.
+    batch.quad(q, .sprite_linear, .{}, null);
+    try std.testing.expectEqual(Sample.sprite_linear, batch.runs[6].sample);
+    batch.instancedRun(texture, .sprite_sharp, false, 0);
+    try std.testing.expectEqual(Sample.sprite_sharp, batch.runs[7].sample);
+    batch.material = 1;
+    batch.instancedRun(texture, .sprite_sharp, false, 1);
+    batch.material = 0;
+    try std.testing.expectEqual(Sample.sprite_point, batch.runs[8].sample);
+    batch.particleRun(texture, .sprite_mip_sharp, false, 0);
+    try std.testing.expectEqual(Sample.sprite_mip_point, batch.runs[9].sample);
+
+    // The padding of an earlier material does not grow a later sharp sprite.
+    const before = batch.used;
+    batch.material = 1;
+    batch.material_pad = 3;
+    batch.quad(q, .sprite_point, .{}, null);
+    batch.material = 0;
+    batch.quad(q, .sprite_sharp, .{}, null);
+    try std.testing.expectEqual(@as(f32, 20.0 / 64.0), batch.vertices[before + 4].uv[0]);
+    try std.testing.expectEqual(@as(f32, 12.0 / 64.0), batch.vertices[before + 5].uv[0]);
+    try std.testing.expectEqual([4]f32{ 12, 4, 20, 14 }, batch.vertices[before + 4].glyph.shadow);
 }

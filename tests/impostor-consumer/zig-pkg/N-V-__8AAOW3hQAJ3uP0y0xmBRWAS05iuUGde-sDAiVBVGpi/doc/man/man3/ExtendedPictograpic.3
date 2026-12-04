@@ -1,0 +1,42 @@
+.TH "ExtendedPictograpic" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+ExtendedPictograpic \- Struct for entries of extended pictographic properties\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+.PP
+\fR#include <emojidef\&.h>\fP
+.SS "Data Fields"
+
+.in +1c
+.ti -1c
+.RI "\fButf32_t\fP \fBstart\fP"
+.br
+.RI "Start codepoint\&. "
+.ti -1c
+.RI "\fButf32_t\fP \fBend\fP"
+.br
+.RI "End codepoint, inclusive\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Struct for entries of extended pictographic properties\&. 
+
+The array of the entries \fImust\fP be sorted\&. All codepoints within this list have the property of being extended pictographic\&. 
+.SH "Field Documentation"
+.PP 
+.SS "\fButf32_t\fP ExtendedPictograpic::end"
+
+.PP
+End codepoint, inclusive\&. 
+.SS "\fButf32_t\fP ExtendedPictograpic::start"
+
+.PP
+Start codepoint\&. 
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

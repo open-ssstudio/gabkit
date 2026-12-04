@@ -1077,8 +1077,9 @@ UI quads and nine-slices use the raylib backend's triangle order. Rotated comman
 that applies to every vertex, including each nine-slice piece and the italic offsets on glyphs.
 Nine-slice destination borders round to pixels on the unrotated path, including axis-aligned
 reflections. Both paths use the accumulated minimum absolute paint scale for the border size.
-`Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI
-layer can supply one optional filter per draw command through `UiLayer.filters`. Nested clips
+`Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter` (`point`, `linear` or
+`sharp`, see [Sharp sprites](#sharp-sprites)), and a UI layer can supply one optional filter per draw command through
+`UiLayer.filters`. Nested clips
 intersect and restore the enclosing clip. Texture, sampler, clip and pipeline changes split
 batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs sample single-channel coverage with point filtering on unrotated nodes and bilinear filtering in rotated subtrees. SDF glyphs use bilinear
 sampling and the compositing math described in [the text contract](text.md). Outline and shadow
@@ -1499,7 +1500,77 @@ sampled with the linear sampler, at layer 0 of an array texture (a mask must be 
 takes the old pipelines and bytes, so unmasked frames, shots and draw digests are unchanged. The frame digest includes mask data only for masked runs. **A host must forward `list.mask_table`** with `list.commands` (`UiLayer.mask_table`, or `Frame.ui_mask_table` in the flat form): the emitter always gives masked commands their references, and a missing table fails the frame with `error.BadMaskRef`. Hits are never alpha-tested.
 After editing `shaders/*.frag` (or `shaders/env3d/*`, the optional `gk_env3d` module's, with their own `shaders/env3d/SHA256SUMS`), run `zig build shaders -Dregenerate-shaders=true` and commit the spv, msl and `SHA256SUMS`.
 
-**Optional modules of the host package.** The host package also exports `gk_env3d` ([Environment module hooks](3d.md#environment-module-hooks)): the interaction field and the ground fog, built only for a game that imports it. The renderer reaches it through `gpu.hooks3d` (a scene's `effects`, `Drawer.prepareSceneEffect`) and never imports it; a game adds `exe.root_module.addImport("gk_env3d", dep.module("gk_env3d"))` beside `gk_host`.
+**Optional modules of the host package.** The host package also exports `gk_env3d` ([Environment module hooks](3d.md#environment-module-hooks)): the interaction field and the ground fog, and `gk_impostor` ([impostors.md](impostors.md)): far-away enemies as pre-rendered cards. Each is built only for a game that imports it. The renderer reaches it through `gpu.hooks3d` (a scene's `effects`, `Drawer.prepareSceneEffect`) and never imports it; a game adds `exe.root_module.addImport("gk_env3d", dep.module("gk_env3d"))` beside `gk_host`.
+
+### Sharp sprites
+
+Pixel art drawn at its own resolution has two bad choices once it is scaled by a fraction. `point` gives each art pixel
+a whole number of screen pixels, so at 2.5x the columns come out two and three pixels wide in turn, and the art
+shimmers when it moves. `linear` blends every pixel into its neighbours and looks blurry. `Filter.sharp` keeps each art
+pixel flat and even and smooths only about one screen pixel at each pixel edge:
+
+```zig
+const hero: gpu.Sprite = .{
+    .texture = atlas,
+    .src = .{ .x = 0, .y = 0, .w = 16, .h = 16 },
+    .dst = .{ .x = x, .y = y, .w = 16 * 2.5, .h = 16 * 2.5 },
+    .tint = white,
+    .filter = .sharp,
+};
+```
+
+`SpriteLayer.filter` and `UiLayer.filters` take it too. The default stays `Options.linear`, so a game opts in per sprite,
+layer or UI command.
+
+Call `Drawer.enableSharp()` once at boot or on a loading screen, as with `enableMaterials`. It builds the pipelines
+(see Cost below) in every target format the drawer has and in every one it creates later. A game that never calls it
+pays nothing, and drawing a `.sharp` sprite, sprite layer or UI command then fails the frame with
+`error.SharpNotEnabled`. Calling it inside `Game.frame` fails with `error.SharpEnabledWhileComposing`. A texture's own filter in an asset pack is still only nearest or linear, and games choose `sharp`
+when they draw.
+
+How it works: the fragment shader moves the sampling position inside each art pixel so that most of the pixel reads
+its own centre, and a band one screen pixel wide around each pixel edge reads between two centres. The maths is the one
+of the pixel-art upscale (`post.zig`, `reference.sharpBilinear`), applied to each texture axis. The size of the band
+comes from the screen-space derivatives of the texture position, so scaling, rotation and flipping all work, and a sprite
+that moves by fractions of a pixel keeps its look. At 1x on whole pixels the result equals `point`.
+
+- **Below 1x.** When an art pixel covers less than a screen pixel there is nothing to keep flat, and `sharp` is plain
+  bilinear, the same as `linear`. A texture with mips picks its level the way `linear` does, so shrinking is
+  no noisier than with `linear`. The pixel tests compare `sharp` with `linear` at 0.37x, 0.5x, 0.8x and 1x.
+- **Atlases.** The sampling position stays between the centres of the first and last texel the sprite's source
+  rectangle touches, so a sprite never shows the region next to it in the atlas, whatever the scale, rotation or flip.
+  A source rectangle with fractional edges reads the texels it touches, and one smaller than a texel reads its one texel. A test draws each quarter of a
+  four-colour texture on its own, as a 2D texture and as an array page, and every pixel keeps its quarter's colour.
+  The outer edge of the sprite is not smoothed (the quad edge is a hard pixel edge, as with `point`). Texels outside
+  the sprite's rectangle are never read, so the art needs no padding for `sharp`. Mips still mix regions at their
+  coarser levels, as they do for `linear`.
+- **Edges and alpha.** Colour and coverage blend together like `linear`. Use premultiplied textures (or let the
+  colour of transparent texels match their neighbours) to avoid dark fringes.
+- **Cost.** `point` and `linear` keep their own shaders and pipelines, so they draw the same pixels at the same cost
+  as before. A `sharp` fragment adds the screen-space derivatives, a handful of arithmetic and the texture size query,
+  and reads the texture once with explicit gradients. It adds six pipelines per target format when `enableSharp` runs:
+  four for world sprites (a plain or an array texture, each in the premultiplied and in the straight blend) and two for
+  sprite layers. Nothing allocates per frame. On a Mali-G57, 500 sprites at 2.5x cost the same with all three filters (6.2 to 6.5 ms of GPU time).
+
+Where it applies. `sharp` needs a vertex stage that carries the sprite's bounds, so some paths draw `point` instead.
+This is a documented fallback, not an error, and it keeps the art crisp at whole-number scales. With a texture that has
+mips the fallback keeps the mips. `point` can shimmer when the art is drawn smaller than its size, so pick `.linear`
+for a path that falls back and is drawn below 1x.
+
+| Path | `.sharp` draws |
+|---|---|
+| World sprite, `straight_alpha`, `premultiplied_alpha`, `additive`, `additive_premultiplied`; plain or array texture; tint, flash, flip, rotation, `snap` | sharp |
+| `SpriteLayer` (instanced), the same blends | sharp |
+| UI quads and nine-slices through `UiLayer.filters` | sharp, when not under a soft mask |
+| A sprite or layer with a material (`Sprite.material`, `SpriteLayer.material`) | `point` |
+| A UI command under a soft mask | `point` |
+| `ParticleLayer` and UI particles | `point` |
+| `replace`, `reverse_subtract` and the channel blends | `point` |
+| `scene3d.Billboard.filter` (3D billboards) | `point` |
+
+`zig build sharp-demo` draws the same pixel art with `point`, `linear` and `sharp` side by side at 2.5x
+(`--scale S` for another, `--out DIR` for the folder, default `artifacts/sharp`), and `zig build test-sharp` runs the
+reference maths and the pixel tests against a CPU model of the shader at 1x, 2x, 2.5x and 3.3x.
 
 ### Instanced sprite layers
 
@@ -2069,7 +2140,7 @@ tier query) and parses model numbers: software rasterizers (llvmpipe, lavapipe, 
 above 719, 8xx) gives `medium`, 6xx and older and the entry 7xx parts (700 to 719: 702, 710, ...) give `low`; PowerVR
 and VideoCore give `low`; NVIDIA, Radeon, Apple and Intel Arc give `high`; anything unknown gives `medium`. The parser
 is unit-tested on representative device strings (`post.zig`). The game calls it once at boot and may override it from
-its own settings. **Tiers never switch automatically during a run**: a mid-run switch is the game's `setPostConfig`,
+its own settings. A game that wants one setting for post, lights and 3D, with a player override, uses [Graphics presets](#graphics-presets). **Tiers never switch automatically during a run**: a mid-run switch is the game's `setPostConfig`,
 and it only costs the target recreation at the next frame boundary (a change of scale or mip count recreates them).
 
 **Targets and the frame boundary.** The target size is `drawable x scale` (rounded, at least 1; the tiers' scale is 1); the logical
@@ -2882,6 +2953,120 @@ its baseline field is optional like `siege_post`. The dedicated demo runs as
 `zig build lighting-demo -- --shadows` for five moving lights, `--shadows --shot FILE.png` for a fixed capture,
 and `--check` with or without `--shadows` for numeric pixel checks and, with shadows enabled, fenced A/B timings.
 Use `zig build test-lighting` for the focused host suite.
+
+## Graphics presets
+
+A game gets a low, medium or high level for the player's device, and the player can override it. The level is a set of
+**ceilings**: it lowers an effect's level, shrinks a budget or switches an effect off. It never turns on an effect the game
+does not use and never raises a value the game chose, so `high` hands the game's own settings back and a game that does not
+use the API renders exactly as before. The code is `host/src/gpu/preset.zig`: plain data and small functions, no GPU
+objects, no state, no allocation. The checks are `zig build test-preset`.
+
+```zig
+// Game state: the preset, the game's fog and the effects array live here, not on the stack. The effect points at `fog`
+// until `Drawer.render` has returned.
+preset: gpu.GraphicsPreset,
+fog_asked: env3d.GroundFog3d,   // what the game wants
+fog: env3d.GroundFog3d,         // this frame's limited copy
+effects: [1]gpu.SceneEffect3d,
+ground_fog: env3d.GroundFogEffect,
+
+// At boot, and again whenever the player changes the level: the preset, the post chain, then the prepare calls with
+// the limited values (see "Changing the level while the game runs").
+preset = drawer.graphicsPreset(settings.graphics);   // gpu.GraphicsSetting: auto, low, medium or high
+try drawer.enablePost(preset.postConfig(.{ .quality = .high, .hdr = true, .pixel_height = 620 }));
+try drawer.prepareLights(.{ .shadows = preset.shadows(my_shadows), .skinned = true });
+
+// Every frame: the values the game wants, through the preset.
+var effects: []const gpu.SceneEffect3d = &.{};
+if (fog_asked.limited(preset)) |limited| {              // null at low: the effect is left out
+    fog = limited;
+    self.effects[0] = ground_fog.effect(&fog);
+    effects = &self.effects;
+}
+.scene3d = .{
+    .shadows = preset.shadows(my_shadows),           // null at low
+    .ao = preset.ao(.{ .quality = .high }),          // null at low, at most .low at medium
+    .dof = preset.dof(my_dof),
+    .fog = preset.fog(my_fog),
+    .soft_particles = preset.softParticles(true),
+    .effects = effects,
+},
+```
+
+The per-frame half is compiled by a test (`ground_fog.zig`, "the graphics preset example builds a scene that follows the level").
+
+**API** (`gpu.GraphicsLevel`, `GraphicsSetting`, `GraphicsPreset`):
+
+| | |
+|---|---|
+| `GraphicsLevel` | `low`, `medium`, `high` |
+| `GraphicsSetting` | What the player chose: `auto`, `low`, `medium` or `high`. **The game stores it in its own settings**; GabKit writes no file. `setting.level(gpu_name)` gives the level: `auto` is the device's guess (`post.pickQuality`, with `off` read as `low`; one GPU table, nothing timed at startup or changed during a run), anything else is forced on any device, so a developer can profile at `high` on a phone |
+| `GraphicsPreset.of(level)`, `.init(setting, gpu_name)`, `Drawer.graphicsPreset(setting)` | The ceilings of a level, as public fields (`post_quality`, `light_quality`, `shadow_limit`, `ao_limit`, `dof_limit`, `fog_quality`, `soft_particles`, `ground_fog_limit`, `particle_percent`, `pixel_height`). A game may read or adjust them |
+| `preset.postConfig(PostConfig)`, `lightConfig(LightConfig)` | The config with its tier no higher than the preset's (an `off` tier stays off) and each explicit override (`bloom_mips`, `effects`, `scale`; `scale`, `max_lights`, `normal_maps` for lights) no higher than the preset's tier gives; a null override stays null and `high` changes nothing. `postConfig` also caps `pixel_height` when the game is in pixel-art mode |
+| `preset.shadows(?Shadows)`, `ao(?Ao3d)`, `dof(?Dof3d)`, `fog(?Fog3d)` | The scene's value with its level, counts and sizes no higher than the preset's. A null goes in, a null comes out; the preset can also return null (shadows, AO and DOF at `low`) |
+| `preset.softParticles(bool)`, `preset.particleBudget(u32)` | Soft particles stay off when the preset has them off. A particle budget (`max_particles`, an emit count) is scaled by `particle_percent`, never below 1 for a budget above 0 |
+| `GroundFog3d.limited(preset)` (`gk_env3d`) | `?GroundFog3d`: null at `low`, so the game leaves the effect out of `Scene3d.effects`; otherwise the same fog with its grid and light marches capped |
+
+**Measured on a phone.** One run on a Mali-G57 (720x1600, 2026-12-04): a night crowd of 1,000 vertex-animated enemies with 26 lights,
+sun shadows, AO, depth of field and volumetric fog all asked for. `auto` picks `low` there.
+
+| Level | Frame p50 | GPU p50 | Most expensive passes |
+|---|---|---|---|
+| `low` | 16.8 ms | 10.8 ms | scene 4.2, fog 3.5 |
+| `medium` | 63.7 ms | 52.2 ms | scene 11.2, shadows 10.8, AO upsample 5.1, fog 4.5 |
+| `high` | 99.2 ms | 88.1 ms | shadows 21.5, fog 15.0, scene 11.9, depth of field 7.3 |
+
+`medium` and `high` are for faster GPUs; no such phone has been timed, and nothing has run on Metal.
+
+**What each level sets.** The reasons are cost data. A Mali-G57 spends 31.0 ms of GPU time on depth of field at `high`, 10.9 at `medium` and 9.3 at `low`, in a
+33.3 ms frame at 30 fps, so `low` switches the effects that cost that much off instead of lowering them.
+
+| | `low` | `medium` | `high` | Why |
+|---|---|---|---|---|
+| Post tier | `low`: no bloom, no HDR | `medium`: 3 bloom levels | `high`: 5 | The tiers of [Render targets](#render-targets-and-post-processing) |
+| 2D lights tier | `low` | `medium` | `high` | The tiers of [2D lighting](#2d-lighting) |
+| World height (`pixel_height`, pixel-art games only) | at most 360 | the game's | the game's | Fragment work follows the pixel count, the largest lever on a tiler. A game that is not in pixel-art mode keeps `scale` |
+| Shadows | off | sun: at most 2 cascades of 1024; lights: 1 spot of 512, no point light (6 views each) | the game's (up to 4 cascades of 4096, 4 spots and 4 points of 2048) | Every shadow view draws the casters again, and a scene without shadows uses the slim lit shader ([3d.md](3d.md#slim-lit-variants-gkit-103)) |
+| Ambient occlusion | off | `low` level, half resolution | the game's (up to `ultra`) | `ao_horizon` took 13.1 ms on the phone before GKIT-100's second pass; the levels differ by tap count |
+| Depth of field | off | `low` level, no `near_spread` (it forces the full-size gather) | the game's | See the numbers above |
+| Volumetric fog | grid `low` (16 px, 32 slices) | `medium` | the game's | A compute grid that grows with the level; on at every level, since a game that asked for it built its look on it |
+| Soft particles | off | on | on | The kept scene depth costs a store and a read |
+| Ground fog | off | grid at most 128 quads a side, no light marches | the game's | About 97 ms of a 259 ms frame on a Mali-G57 ([GKIT-102](3d.md#ground-fog-on-a-tiler-gkit-102)), mostly fragment work |
+| Particle budget | 25 % | 50 % | 100 % | Fewer particles to simulate and draw |
+
+**Not in a preset.** Choices that change the game itself stay the game's: the pixel height of a game that is not in
+pixel-art mode, the interaction field, the rain occlusion map, effect counts that the simulation depends on. A game reads
+`preset.level` for those.
+
+**Pixel-art games and the camera.** At `low` the preset caps `pixel_height` (360), and a game snaps its camera to a multiple of
+one low-res pixel. Read the snap from the drawer after applying the preset, never from the game's own constant:
+`drawer.postPixelScale(width, height)` (layer units per low-res pixel) or `drawer.postConfig().pixel_height`. A constant
+height that no longer matches the target makes the camera jitter.
+
+**Changing the level while the game runs.** Every function is pure, so the game builds a new preset and passes its values
+through it from the next frame. What each change creates, at the next frame boundary:
+
+| Change | What is created or released |
+|---|---|
+| Post tier, `pixel_height`, `scale`, `bloom_mips` (`setPostConfig`) | The world target and the bloom levels are recreated; going to `off` releases them |
+| Shadows | Shadow pipelines and the shadow atlas when the budgets exceed what was built (`prepareLights`). The atlas only grows, so a lower level reuses it and frees nothing. With no shadows (`hint.shadows == null`) `prepareLights` builds the slim lit pipelines instead, and a frame in play builds none after it |
+| AO | The occlusion textures when `half_resolution` changes (`prepareAo`); the AO level builds nothing. A scene with AO or DOF keeps its depth |
+| DOF | The two half-size targets come and go with the level (`prepareDof`); the level itself is a per-frame value |
+| Volumetric fog | The froxel volumes follow the quality (`prepareFog`) |
+| Ground fog | The grid and its index buffers follow `resolution`, built lazily |
+| Soft particles | The kept scene depth texture |
+
+Change the level on a menu or loading screen, then call `prepareLights` (with `shadows: preset.shadows(...)`), `prepareAo`,
+`prepareDof` and `prepareFog` with the new preset's values, as at boot: they only build what is missing and are frame-boundary
+calls. A change in the middle of play still works, but it creates those objects in the next frame and can hitch it.
+Warming with the game's own `high` values instead would build the shadow pipelines and the atlas a `low` level never uses,
+and would skip the slim lit pipelines it does.
+
+**Profiling at high quality on any device** is `GraphicsSetting.high`: the player's choice is a plain value, so a
+`--graphics high` flag or a dev-tools entry sets it. The demo shows all three levels:
+`zig build crowd-demo -- --night --fog --ao --dof-plane --ao-quality high --dof-quality high --fog-quality high --preset low|medium|high|auto --shot FILE.png`
+(with `--preset` the demo asks for post tier `high`, and these flags ask for the highest AO, DOF and fog levels, so each level shows what it takes away; without `--preset` the scene is unchanged. The ground-fog and thick scenes take the same flag, and the bench prints the capped pixel height).
 
 ## 3D scenes
 

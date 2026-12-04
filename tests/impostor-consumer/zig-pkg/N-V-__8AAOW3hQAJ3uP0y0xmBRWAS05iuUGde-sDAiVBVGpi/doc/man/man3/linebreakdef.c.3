@@ -1,0 +1,61 @@
+.TH "linebreakdef.c" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+linebreakdef.c \- Definition of language-specific data\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'linebreak\&.h'\fP
+.br
+\fR#include 'linebreakdef\&.h'\fP
+.br
+
+.SS "Variables"
+
+.in +1c
+.ti -1c
+.RI "const struct \fBLineBreakPropertiesLang\fP \fBlb_prop_lang_map\fP []"
+.br
+.RI "Association data of language-specific line breaking properties with language names\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Definition of language-specific data\&. 
+
+
+.PP
+\fBNote\fP
+.RS 4
+As of Unicode 15\&.1, all the LBP_OP overrides here are not considered east asian as per LB30, which is consistent with \fR\fBub_is_op_east_asian()\fP\fP result\&. This needs to be checked in future updates\&.
+.RE
+.PP
+\fBAuthor\fP
+.RS 4
+Wu Yongwei 
+.RE
+.PP
+
+.SH "Variable Documentation"
+.PP 
+.SS "const struct \fBLineBreakPropertiesLang\fP lb_prop_lang_map[]"
+\fBInitial value:\fP
+.nf
+                                    = {
+    { "en", 2, lb_prop_English },
+    { "de", 2, lb_prop_German },
+    { "es", 2, lb_prop_Spanish },
+    { "fr", 2, lb_prop_French },
+    { "ru", 2, lb_prop_Russian },
+    { "zh", 2, lb_prop_Chinese },
+    { NULL, 0, NULL }
+}
+.PP
+.fi
+
+.PP
+Association data of language-specific line breaking properties with language names\&. This is the definition for the static data in this file\&. If you want more flexibility, or do not need the data here, you may want to redefine \fIlb_prop_lang_map\fP in your C source file\&. 
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

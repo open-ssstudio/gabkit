@@ -1,0 +1,162 @@
+// GabKit source SHA-256: ddc9425a334b73a8aa9d7cd95ad99a0001d9c1ffdffa6e01eeece9ebf7b94089
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct ClassicFog
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct Enemy
+{
+    float3 pos;
+    float scale;
+    float heading;
+    float time;
+    uint clip;
+    float3 tint;
+    float4 flash;
+};
+
+struct Records
+{
+    uint4 rec[1];
+};
+
+struct ClassicFog_1
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct Frame
+{
+    float4x4 view_proj;
+    float4 back;
+    float4 eye;
+    float4 sun_dir;
+    float4 sun_color;
+    float4 sky;
+    float4 ground;
+    float4 quad;
+    float4 sprite;
+    float4 look;
+    float4 blob;
+    float4 box;
+    uint4 lit_info;
+    float4 grid;
+    float4 depth_map;
+    float4 view_z;
+    float4 screen;
+    float4 clips[16];
+    ClassicFog_1 cfog;
+};
+
+struct Lit
+{
+    uint4 lit[1];
+};
+
+struct main0_out
+{
+    float2 v_uv [[user(locn0)]];
+    float v_strength [[user(locn1)]];
+    float4 gl_Position [[position]];
+};
+
+static inline __attribute__((always_inline))
+Enemy enemyAt(thread const uint& id, const device Records& _131, constant Frame& _138)
+{
+    uint4 a = _131.rec[_138.lit_info.y + (id * 2u)];
+    uint4 b = _131.rec[(_138.lit_info.y + (id * 2u)) + 1u];
+    Enemy e;
+    e.pos = as_type<float3>(a.xyz);
+    e.scale = as_type<float>(a.w);
+    e.heading = as_type<float>(b.x);
+    e.time = as_type<float>(b.y);
+    e.clip = b.z & 255u;
+    e.flash = float4(float(b.w & 255u), float((b.w >> 8u) & 255u), float((b.w >> 16u) & 255u), float((b.w >> 24u) & 255u)) * 0.0039215688593685626983642578125;
+    e.tint = float3(float((b.z >> 8u) & 255u), float((b.z >> 16u) & 255u), float((b.z >> 24u) & 255u)) * 0.0039215688593685626983642578125;
+    return e;
+}
+
+static inline __attribute__((always_inline))
+float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
+{
+    float _38;
+    if (f.mode.x > 0.5)
+    {
+        _38 = distance(world, f.eye.xyz);
+    }
+    else
+    {
+        _38 = dot(f.view_z.xyz, world) + f.view_z.w;
+    }
+    float d = _38;
+    float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
+    if (t >= 1.0)
+    {
+        return f.color.w;
+    }
+    if (f.curve.z > 1.5)
+    {
+        float u = f.curve.w * t;
+        t = (1.0 - exp((-u) * u)) * f.mode.w;
+    }
+    else
+    {
+        if (f.curve.z > 0.5)
+        {
+            t = (1.0 - exp((-f.curve.w) * t)) * f.mode.w;
+        }
+    }
+    return fast::min(t, 1.0) * f.color.w;
+}
+
+static inline __attribute__((always_inline))
+float fogOf(thread const float3& centre, constant Frame& _138)
+{
+    float _235;
+    if (_138.cfog.color.w > 0.0)
+    {
+        ClassicFog param;
+        param.color = _138.cfog.color;
+        param.curve = _138.cfog.curve;
+        param.mode = _138.cfog.mode;
+        param.view_z = _138.cfog.view_z;
+        param.eye = _138.cfog.eye;
+        float3 param_1 = centre;
+        _235 = classicFogFactor(param, param_1);
+    }
+    else
+    {
+        _235 = 0.0;
+    }
+    return _235;
+}
+
+vertex main0_out main0(const device Records& _131 [[buffer(1)]], constant Frame& _138 [[buffer(0)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    uint corner = uint(int(gl_VertexIndex));
+    float2 c = float2(((corner & 1u) != 0u) ? 1.0 : (-1.0), ((corner & 2u) != 0u) ? 1.0 : (-1.0));
+    uint param = uint(int(gl_InstanceIndex));
+    Enemy e = enemyAt(param, _131, _138);
+    out.v_uv = c;
+    float3 param_1 = e.pos;
+    out.v_strength = _138.blob.y * (1.0 - fogOf(param_1, _138));
+    float3 world = (e.pos + (float3(c.x, 0.0, c.y) * (_138.blob.x * e.scale))) + float3(0.0, _138.blob.z, 0.0);
+    out.gl_Position = _138.view_proj * float4(world, 1.0);
+    return out;
+}

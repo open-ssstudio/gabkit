@@ -1,0 +1,104 @@
+.TH "eastasianwidthdef.h" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+eastasianwidthdef.h
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'unibreakdef\&.h'\fP
+.br
+
+.SS "Data Structures"
+
+.in +1c
+.ti -1c
+.RI "struct \fBEastAsianWidthProperties\fP"
+.br
+.RI "Struct for entries of East Asian Width properties\&. "
+.in -1c
+.SS "Enumerations"
+
+.in +1c
+.ti -1c
+.RI "enum \fBEastAsianWidthClass\fP { \fBEAW_A\fP, \fBEAW_F\fP, \fBEAW_H\fP, \fBEAW_Na\fP, \fBEAW_W\fP, \fBEAW_N\fP }"
+.br
+.RI "East Asian Width (ea) class\&. "
+.in -1c
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "enum \fBEastAsianWidthClass\fP \fBub_get_char_eaw_class\fP (\fButf32_t\fP ch)"
+.br
+.RI "Gets the East Asian Width class of a character\&. "
+.ti -1c
+.RI "bool \fBub_is_op_east_asian\fP (\fButf32_t\fP ch)"
+.br
+.RI "Returns whether an OP (Open Punctuation) is East Asian\&. "
+.in -1c
+.SH "Enumeration Type Documentation"
+.PP 
+.SS "enum \fBEastAsianWidthClass\fP"
+
+.PP
+East Asian Width (ea) class\&. This is defined in Unicode Standard Annex 11\&. 
+.PP
+\fBEnumerator\fP
+.in +1c
+.TP
+\f(BIEAW_A \fP
+Ambiguous\&. 
+.TP
+\f(BIEAW_F \fP
+Fullwidth\&. 
+.TP
+\f(BIEAW_H \fP
+Halfwidth\&. 
+.TP
+\f(BIEAW_Na \fP
+Narrow\&. 
+.TP
+\f(BIEAW_W \fP
+Wide\&. 
+.TP
+\f(BIEAW_N \fP
+Neutral\&. 
+.SH "Function Documentation"
+.PP 
+.SS "enum \fBEastAsianWidthClass\fP ub_get_char_eaw_class (\fButf32_t\fP ch)"
+
+.PP
+Gets the East Asian Width class of a character\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIch\fP character to check 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+the East Asian Width class if found; \fREAW_N\fP otherwise 
+.RE
+.PP
+
+.SS "bool ub_is_op_east_asian (\fButf32_t\fP ch)"
+
+.PP
+Returns whether an OP (Open Punctuation) is East Asian\&. For the purpose of supporting LB30, being "east asian" here means the char has East_Asian_Width Property F/W/H\&.
+
+.PP
+\fBParameters\fP
+.RS 4
+\fIch\fP Unicode codepoint (must be an OP) 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+it is east asian or not 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

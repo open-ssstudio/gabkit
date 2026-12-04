@@ -25,6 +25,7 @@ Zig on GabKit; a host only renders, plays audio, samples input and binds platfor
 | 3D scenes (`gpu.Scene3d`): PBR, lights, shadows, volumetric and ground fog, ambient occlusion, depth of field, costs on a tiler | `docs/3d.md` |
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
 | Frame-by-frame sprites: sprite-bake, scale, `anim` players, host sprite loading | `docs/anim.md` |
+| Impostors (`gk_impostor`, optional): far-away enemies as pre-rendered cards, `zig build impostor-bake`, `addImpostors`, the runtime effect, limits | `docs/impostors.md` |
 | Particle effects: `.zon` format, modules, `particles.System`, hot reload, `fx-preview`, particles vs Effekseer | `docs/particles.md` |
 | Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog`, generated key enums, `gk_ui.LocBridge`, pseudo-locale | `docs/loc.md` |
 | In-app purchase order coordinator (`gk_store`): wire contract, what the server must verify, fake store | `docs/store.md` |
@@ -43,11 +44,12 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`, `impostor`: the impostor manifest types); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` |
 | `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |
 | `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
+| `tools/impostor-bake` | Impostor baker (`zig build impostor-bake`, `gabkit.addImpostors`): a glTF model to colour and normal atlases, a `.zon` manifest and a typed Zig module; the runtime is the host's optional `gk_impostor` (`docs/impostors.md`) |
 | `tools/asset-bake` | Unified incremental asset baker (`zig build asset-bake`, `gabkit.addAssets`): textures, audio, fonts, sprites, configs, loc, particles, UI to `.gkpack` packs, typed ids and generated sources; runtime in `src/assets` (`gk_assets`) |
 | `tools/render-bench` | Device GPU benchmark (separate package) |
 | `tools/combat-bench` | Combat performance gate (separate package): a portrait battle and a 480-enemy siege through the real UI and host drawer; `zig build check` (headless: goldens, zero allocation, caps) and `zig build bench` (RTX 3060 timing against `baselines/`) |
@@ -184,7 +186,7 @@ git-tracked files; `test` (and `pack --allow-dirty`) warns instead. The template
 
 ## Git
 
-- Remote `origin` is `gabins123/gabkit`. Features merge into the current `release-<version>` branch; only a verified
+- Remote `origin` is `open-ssstudio/gabkit`. Features merge into the current `release-<version>` branch; only a verified
   release merges into `main` (stages above). The main checkout `~/ws/gabkit` stays on `main`. Commit or push only when asked.
 - **resss04 maintains the rain** (`host/src/env3d/rain.zig`, `host/src/gpu/wet3d.zig` and the wet-ground code in `pbr.frag`;
   `docs/3d.md` "Rain") through pull requests into the current `release-<version>` branch. GabKit reviews and merges them.

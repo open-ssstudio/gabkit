@@ -69,6 +69,11 @@ pub const shaders = struct {
     pub const sprite = .{ @embedFile("shaders/sprite.frag.spv"), @embedFile("shaders/sprite.frag.msl") };
     pub const sprite_array = .{ @embedFile("shaders/sprite-array.frag.spv"), @embedFile("shaders/sprite-array.frag.msl") };
     pub const sprite_straight_array = .{ @embedFile("shaders/sprite-straight-array.frag.spv"), @embedFile("shaders/sprite-straight-array.frag.msl") };
+    /// `Filter.sharp` variants of `sprite`, `sprite_array`, `sprite_straight` and `sprite_straight_array` (shaders/sprite-sharp.glsl).
+    pub const sprite_sharp = .{ @embedFile("shaders/sprite-sharp.frag.spv"), @embedFile("shaders/sprite-sharp.frag.msl") };
+    pub const sprite_sharp_array = .{ @embedFile("shaders/sprite-sharp-array.frag.spv"), @embedFile("shaders/sprite-sharp-array.frag.msl") };
+    pub const sprite_straight_sharp = .{ @embedFile("shaders/sprite-straight-sharp.frag.spv"), @embedFile("shaders/sprite-straight-sharp.frag.msl") };
+    pub const sprite_straight_sharp_array = .{ @embedFile("shaders/sprite-straight-sharp-array.frag.spv"), @embedFile("shaders/sprite-straight-sharp-array.frag.msl") };
     pub const vertex_material = .{ @embedFile("shaders/quad-material.vert.spv"), @embedFile("shaders/quad-material.vert.msl") };
     pub const sprite_instanced_material = .{ @embedFile("shaders/sprite-instanced-material.vert.spv"), @embedFile("shaders/sprite-instanced-material.vert.msl") };
     pub const sprite_instanced = .{ @embedFile("shaders/sprite-instanced.vert.spv"), @embedFile("shaders/sprite-instanced.vert.msl") };
@@ -235,6 +240,7 @@ test {
     _ = @import("src/gpu/uiparticles.zig");
     _ = @import("src/gpu/materials.zig");
     _ = @import("tests/drawer.zig");
+    _ = @import("tests/sharp.zig");
     _ = @import("tests/post.zig");
     _ = @import("tests/post_hooks.zig");
     _ = @import("tests/frame_transitions.zig");
@@ -259,6 +265,7 @@ test {
     _ = @import("src/gpu/wet3d.zig");
     _ = @import("src/gpu/post.zig");
     _ = @import("src/gpu/light.zig");
+    _ = @import("src/gpu/preset.zig");
     _ = @import("tests/assets.zig");
     _ = @import("tests/asset_pack.zig");
     if (@import("host_options").effekseer) {

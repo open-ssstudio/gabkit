@@ -1,6 +1,6 @@
 .{
     .name = .mesh_consumer,
-    .version = "0.1.2",
+    .version = "0.1.3",
     .fingerprint = 0xeb38f125afbd98a0,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{ .gabkit = .{ .path = "../.." }, .gabkit_ui = .{ .path = "../../ui" } },

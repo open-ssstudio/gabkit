@@ -1,0 +1,50 @@
+.TH "WordBreakProperties" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+WordBreakProperties \- Struct for entries of word break properties\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+.PP
+\fR#include <wordbreakdef\&.h>\fP
+.SS "Data Fields"
+
+.in +1c
+.ti -1c
+.RI "\fButf32_t\fP \fBstart\fP"
+.br
+.RI "Start codepoint\&. "
+.ti -1c
+.RI "\fButf32_t\fP \fBend\fP"
+.br
+.RI "End codepoint, inclusive\&. "
+.ti -1c
+.RI "enum \fBWordBreakClass\fP \fBprop\fP"
+.br
+.RI "The word breaking property\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Struct for entries of word break properties\&. 
+
+The array of the entries \fImust\fP be sorted\&. 
+.SH "Field Documentation"
+.PP 
+.SS "\fButf32_t\fP WordBreakProperties::end"
+
+.PP
+End codepoint, inclusive\&. 
+.SS "enum \fBWordBreakClass\fP WordBreakProperties::prop"
+
+.PP
+The word breaking property\&. 
+.SS "\fButf32_t\fP WordBreakProperties::start"
+
+.PP
+Start codepoint\&. 
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

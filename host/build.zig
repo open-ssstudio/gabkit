@@ -52,6 +52,8 @@ pub fn build(b: *std.Build) void {
     });
     // The optional environment module (ground fog, the interaction field): a game imports it beside gk_host; a game that does not compiles none of it.
     b.modules.put(b.allocator, "gk_env3d", addEnv3d(b, native)) catch @panic("out of memory");
+    // The optional impostor module (pre-rendered crowds, docs/impostors.md): the same contract.
+    b.modules.put(b.allocator, "gk_impostor", addImpostor(b, native)) catch @panic("out of memory");
     // The offline profiler CLI for the build machine, so `addGame`'s `gk-prof` step finds it as `dep.artifact("gk-prof")`. Built only
     // when a step that runs it is requested. Installed only as a dependency: in this package's own build the root-only `gk-prof`
     // step below owns zig-out/bin/gk-prof.
@@ -117,6 +119,12 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
+    const drawer_tests = b.addTest(.{ .name = "drawer-tests", .root_module = debug.host, .filters = &.{ "tests.drawer.test.", "gpu.batch.test." } });
+    b.step("test-drawer", "Run the drawer pixel tests (sprites, sprite layers, particles, materials, masks, UI cache) and the batch unit tests").dependOn(&b.addRunArtifact(drawer_tests).step);
+    const sharp_tests = b.addTest(.{ .name = "sharp-tests", .root_module = debug.host, .filters = &.{ "tests.sharp.test.", "sharp samples carry the source bounds" } });
+    b.step("test-sharp", "Run the sharp sprite filter tests: reference maths, shader model pixels, atlas edge and fallbacks").dependOn(&b.addRunArtifact(sharp_tests).step);
+    const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
+    b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
     const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });
@@ -154,6 +162,10 @@ pub fn build(b: *std.Build) void {
     const run_env3d_tests = b.addRunArtifact(env3d_tests);
     test_step.dependOn(&run_env3d_tests.step);
     b.step("test-env3d", "Run the optional environment module checks").dependOn(&run_env3d_tests.step);
+    // The impostor module's pixel tests: the cell of a clip, the flash, the distance fog and the record buffer (lavapipe in CI).
+    const run_impostor_tests = b.addRunArtifact(b.addTest(.{ .root_module = addImpostor(b, debug) }));
+    test_step.dependOn(&run_impostor_tests.step);
+    b.step("test-impostor", "Run the impostor module's pixel tests").dependOn(&run_impostor_tests.step);
 
     // Release guard: every committed compiled shader matches its sources. It reads the shader files at run time, which the
     // build cache cannot see, so the step always runs (std only; milliseconds).
@@ -777,6 +789,19 @@ pub fn build(b: *std.Build) void {
     mask_check.stdio = .inherit;
     mask_check.setCwd(b.path("."));
     test_step.dependOn(&mask_check.step);
+    // The sharp sprite filter demo (GKIT-108): point, linear and sharp side by side; `--check` asserts the looks differ.
+    const sharp_demo = addSharpDemo(b, native);
+    b.installArtifact(sharp_demo);
+    const sharp_run = b.addRunArtifact(sharp_demo);
+    sharp_run.addPassthruArgs();
+    sharp_run.stdio = .inherit;
+    sharp_run.setCwd(b.path("."));
+    b.step("sharp-demo", "Render the sharp sprite demo: sharp-demo -- [--out DIR] [--scale S] [--check]").dependOn(&sharp_run.step);
+    const sharp_check = b.addRunArtifact(addSharpDemo(b, debug));
+    sharp_check.addArg("--check");
+    sharp_check.stdio = .inherit;
+    sharp_check.setCwd(b.path("."));
+    test_step.dependOn(&sharp_check.step);
     // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
     const text_fx_demo = addTextFxDemo(b, native);
     b.installArtifact(text_fx_demo);
@@ -879,6 +904,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(crowd_demo);
     const crowd_run = b.addRunArtifact(crowd_demo);
     crowd_run.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    // The impostor baker, for `--impostors` (docs/impostors.md).
+    crowd_run.addArg("--imp-baker");
+    crowd_run.addFileArg(anim_gabkit.namedLazyPath("gk-impostor-bake"));
     crowd_run.addPassthruArgs();
     crowd_run.stdio = .inherit;
     crowd_run.setCwd(b.path("."));
@@ -2492,6 +2520,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_store", .module = gabkit.module("gk_store") },
             .{ .name = "gk_auth", .module = gabkit.module("gk_auth") },
             .{ .name = "gk_mesh", .module = gabkit.module("gk_mesh") },
+            // Not used by the host: an Android game builds `gk_impostor` over this module and takes the import from here.
+            .{ .name = "gk_impostor_layout", .module = gabkit.module("gk_impostor_layout") },
             .{ .name = "gk_scene3d", .module = gabkit.module("gk_scene3d") },
             .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
             .{ .name = "gk_world", .module = gabkit.module("gk_world") },
@@ -2884,6 +2914,10 @@ fn addMaskDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "mask-demo", "tools/mask-demo.zig");
 }
 
+fn addSharpDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "sharp-demo", "tools/sharp-demo.zig");
+}
+
 /// `gk_env3d` over host `m`: it reaches the renderer through the public hooks only (docs/3d.md "Environment module hooks"), so the host builds
 /// and tests without it.
 fn addEnv3d(b: *std.Build, m: Modules) *std.Build.Module {
@@ -2898,10 +2932,24 @@ fn addEnv3d(b: *std.Build, m: Modules) *std.Build.Module {
     });
 }
 
+/// `gk_impostor` over host `m`: like `gk_env3d` it reaches the renderer through the public hooks only.
+fn addImpostor(b: *std.Build, m: Modules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("impostor.zig"),
+        .target = m.host.resolved_target.?,
+        .optimize = m.host.optimize.?,
+        .imports = &.{
+            .{ .name = "gk_host", .module = m.host },
+            .{ .name = "gk_impostor_layout", .module = m.gabkit.module("gk_impostor_layout") },
+        },
+    });
+}
+
 /// The 3D renderer demo; its art is generated in code.
 fn addCrowdDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     const exe = executable(b, m, "crowd-demo", "tools/crowd-demo.zig");
     exe.root_module.addImport("gk_env3d", addEnv3d(b, m));
+    exe.root_module.addImport("gk_impostor", addImpostor(b, m));
     exe.root_module.addImport("gabkit_anim3d", m.gabkit.module("gk_anim3d"));
     exe.root_module.addImport("fixture_gltf", b.createModule(.{ .root_source_file = m.gabkit.path("tools/asset-bake/fixture_gltf.zig") }));
     exe.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);

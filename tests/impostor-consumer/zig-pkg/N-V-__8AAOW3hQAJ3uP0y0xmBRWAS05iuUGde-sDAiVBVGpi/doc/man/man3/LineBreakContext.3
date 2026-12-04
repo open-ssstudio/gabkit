@@ -1,0 +1,237 @@
+.TH "LineBreakContext" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+LineBreakContext \- Context representing internal state of the line breaking algorithm\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+.PP
+\fR#include <linebreakdef\&.h>\fP
+.SS "Data Fields"
+
+.in +1c
+.ti -1c
+.RI "const struct \fBLineBreakProperties\fP * \fBlbpLang\fP"
+.br
+.RI "Pointer to \fBLineBreakProperties\fP\&. "
+.ti -1c
+.RI "size_t \fBposLast\fP"
+.br
+.RI "Last position in input string\&. "
+.ti -1c
+.RI "enum \fBLineBreakClass\fP \fBlbcCur\fP"
+.br
+.RI "Breaking class of current codepoint\&. "
+.ti -1c
+.RI "enum \fBLineBreakClass\fP \fBlbcNew\fP"
+.br
+.RI "Breaking class of next codepoint\&. "
+.ti -1c
+.RI "enum \fBLineBreakClass\fP \fBlbcLast\fP"
+.br
+.RI "Breaking class of last codepoint\&. "
+.ti -1c
+.RI "enum \fBPendingRule\fP \fBePending\fP"
+.br
+.RI "Pending lookahead rule\&. "
+.ti -1c
+.RI "enum \fBLb25State\fP \fBeLb25\fP"
+.br
+.RI "LB25 state for numeric expression\&. "
+.ti -1c
+.RI "int \fBcLb30aRI\fP"
+.br
+.RI "Count of RI characters (LB30a)\&. "
+.ti -1c
+.RI "bool \fBfLb8aZwj\fP"
+.br
+.RI "Flag for ZWJ (LB8a)\&. "
+.ti -1c
+.RI "bool \fBfLb21aHebrew\fP"
+.br
+.RI "Flag for Hebrew letters (LB21a)\&. "
+.ti -1c
+.RI "bool \fBfLb20aWordInit\fP"
+.br
+.RI "Previous char is word-initial hyphen\&. "
+.ti -1c
+.RI "bool \fBfLb28aPrevAksara\fP"
+.br
+.RI "Previous char is aksara (LB28a)\&. "
+.ti -1c
+.RI "bool \fBfLb28aAkVi\fP"
+.br
+.RI "(AK|◌|AS) VI seen (LB28a) "
+.ti -1c
+.RI "bool \fBfLangCjk\fP"
+.br
+.RI "zh/ja/ko language "
+.ti -1c
+.RI "bool \fBfLangStrict\fP"
+.br
+.RI "-strict suffix "
+.ti -1c
+.RI "bool \fBfPrevPotentialEmoji\fP"
+.br
+.RI "Previous char is potential emoji\&. "
+.ti -1c
+.RI "bool \fBfQuPiInitial\fP"
+.br
+.RI "Previous Pi QU is in initial context\&. "
+.ti -1c
+.RI "bool \fBfPrevQuPi\fP"
+.br
+.RI "Previous char is QU of class Pi\&. "
+.ti -1c
+.RI "bool \fBfPrevQuPf\fP"
+.br
+.RI "Previous char is QU of class Pf\&. "
+.ti -1c
+.RI "bool \fBfPrevEA\fP"
+.br
+.RI "Previous char is East Asian\&. "
+.ti -1c
+.RI "bool \fBfQuPrevEA\fP"
+.br
+.RI "Char before previous QU is East Asian\&. "
+.ti -1c
+.RI "size_t \fBposPending\fP"
+.br
+.RI "Position of tentative break\&. "
+.ti -1c
+.RI "size_t \fBposLb25Fixup\fP"
+.br
+.RI "Position to fix for LB25\&. "
+.ti -1c
+.RI "bool \fBfLb25Mark\fP"
+.br
+.RI "Flag for pending fixup\&. "
+.ti -1c
+.RI "char \fBcPendingOrigBrk\fP"
+.br
+.RI "Break value to restore on revert\&. "
+.ti -1c
+.RI "bool \fBfPendingRevert\fP"
+.br
+.RI "Flag for pending revert\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Context representing internal state of the line breaking algorithm\&. 
+
+This is useful to callers if incremental analysis is wanted\&.
+
+.PP
+The fields are ordered so that the members accessed on every character sit first, while the rarely used lookahead-fixup state sits last\&. 
+.SH "Field Documentation"
+.PP 
+.SS "int LineBreakContext::cLb30aRI"
+
+.PP
+Count of RI characters (LB30a)\&. 
+.SS "char LineBreakContext::cPendingOrigBrk"
+
+.PP
+Break value to restore on revert\&. 
+.SS "enum \fBLb25State\fP LineBreakContext::eLb25"
+
+.PP
+LB25 state for numeric expression\&. 
+.SS "enum \fBPendingRule\fP LineBreakContext::ePending"
+
+.PP
+Pending lookahead rule\&. 
+.SS "bool LineBreakContext::fLangCjk"
+
+.PP
+zh/ja/ko language 
+.SS "bool LineBreakContext::fLangStrict"
+
+.PP
+-strict suffix 
+.SS "bool LineBreakContext::fLb20aWordInit"
+
+.PP
+Previous char is word-initial hyphen\&. 
+.SS "bool LineBreakContext::fLb21aHebrew"
+
+.PP
+Flag for Hebrew letters (LB21a)\&. 
+.SS "bool LineBreakContext::fLb25Mark"
+
+.PP
+Flag for pending fixup\&. 
+.SS "bool LineBreakContext::fLb28aAkVi"
+
+.PP
+(AK|◌|AS) VI seen (LB28a) 
+.SS "bool LineBreakContext::fLb28aPrevAksara"
+
+.PP
+Previous char is aksara (LB28a)\&. 
+.SS "bool LineBreakContext::fLb8aZwj"
+
+.PP
+Flag for ZWJ (LB8a)\&. 
+.SS "bool LineBreakContext::fPendingRevert"
+
+.PP
+Flag for pending revert\&. 
+.SS "bool LineBreakContext::fPrevEA"
+
+.PP
+Previous char is East Asian\&. 
+.SS "bool LineBreakContext::fPrevPotentialEmoji"
+
+.PP
+Previous char is potential emoji\&. 
+.SS "bool LineBreakContext::fPrevQuPf"
+
+.PP
+Previous char is QU of class Pf\&. 
+.SS "bool LineBreakContext::fPrevQuPi"
+
+.PP
+Previous char is QU of class Pi\&. 
+.SS "bool LineBreakContext::fQuPiInitial"
+
+.PP
+Previous Pi QU is in initial context\&. 
+.SS "bool LineBreakContext::fQuPrevEA"
+
+.PP
+Char before previous QU is East Asian\&. 
+.SS "enum \fBLineBreakClass\fP LineBreakContext::lbcCur"
+
+.PP
+Breaking class of current codepoint\&. 
+.SS "enum \fBLineBreakClass\fP LineBreakContext::lbcLast"
+
+.PP
+Breaking class of last codepoint\&. 
+.SS "enum \fBLineBreakClass\fP LineBreakContext::lbcNew"
+
+.PP
+Breaking class of next codepoint\&. 
+.SS "const struct \fBLineBreakProperties\fP* LineBreakContext::lbpLang"
+
+.PP
+Pointer to \fBLineBreakProperties\fP\&. 
+.SS "size_t LineBreakContext::posLast"
+
+.PP
+Last position in input string\&. 
+.SS "size_t LineBreakContext::posLb25Fixup"
+
+.PP
+Position to fix for LB25\&. 
+.SS "size_t LineBreakContext::posPending"
+
+.PP
+Position of tentative break\&. 
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

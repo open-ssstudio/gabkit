@@ -16,6 +16,12 @@
 //!   zig build crowd-demo -- --ground-fog --iso --fog-radius R --fog-res N --fog-view H [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--no-cull]   the fog's disc radius, grid resolution, the isometric camera's height (m) and
 //!                                                              the HDR world's height (px), and `--no-cull` to draw every tile; `--fog-radius 43 --fog-res 288 --fog-view 20.5 --fog-px 360` is resss04's phone tier
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
+//!   zig build crowd-demo -- --night --fog --ao --dof-plane --ao-quality high --dof-quality high --preset low|medium|high|auto ...
+//!                                                              the graphics preset (docs/host.md "Graphics presets") as a ceiling on the shadows, fog, AO, depth of field and post tier
+//!                                                              of the scene: `high` is the scene as asked, `auto` is this GPU's level. With the flag the scene asks for post tier `high`; also acts on `--ground-fog --iso`'s shadows and fog. Not with `--check`.
+//!   zig build crowd-demo -- --impostors [--night]             the crowd as impostors (GKIT-107, docs/impostors.md); `--imp-ab` alternates 3D and impostors every two seconds
+//!                                                              (the switch is only what the scene lists: `vat_instances` or the effect); `--imp-bake DIR` bakes the atlas, writes its PNGs and exits;
+//!                                                              `--spin` turns every unit, `--zoom H` the camera's height in metres, `--px N` the world's pixel height, `--model F.glb` the crowd's model
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
 //!   zig build crowd-demo -- --classic-fog [--forest | --retro | --iso] ...  classic distance fog (G3-4 phase 3), see below
 //!   zig build crowd-demo -- --field [--field-debug] ...        the fogged night over the interaction field (G3-5a), see below
@@ -35,6 +41,7 @@ const gk_mesh = @import("gk_mesh");
 const anim = @import("gabkit_anim3d");
 const gk_rng = @import("gk_rng");
 const env3d = @import("gk_env3d");
+const impostor = @import("gk_impostor");
 const demo_common = @import("demo-common.zig");
 const crowd_rain = @import("crowd-rain.zig");
 const crowd_water = @import("crowd-water.zig");
@@ -57,7 +64,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -117,22 +124,25 @@ const Assets = struct {
     horde: ?[horde_bakes.len]HordeBytes = null,
 
     /// The pack and the rig outlive the call (free them with `deinit`); everything else the baking needs is a scratch arena.
-    fn load(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, thick: bool, horde_path: ?[]const u8) !Assets {
+    fn load(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, thick: bool, model: ?[]const u8, horde_path: ?[]const u8) !Assets {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const t = scratch.allocator();
         const src = try std.fs.path.join(t, &.{ work, "src" });
         const out = try std.fs.path.join(t, &.{ work, "out" });
         const gltf = try fixture.humanoidGltf(t);
-        const soldier = if (thick) try fixture.humanoidGltfWithEyes(t) else try fixture.humanoidGltfWith(t, .hand);
+        const soldier = if (model) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, t, .limited(1 << 26)) else if (thick) try fixture.humanoidGltfWithEyes(t) else try fixture.humanoidGltfWith(t, .hand);
+        const soldier_name = if (model != null) "models/soldier.glb" else "models/soldier.gltf";
+        // The import settings of a real model sit beside it; the crowd's VAT needs them (clip list, one-shots, rate).
+        const soldier_import = if (model) |path| try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(t, "{s}.import.zon", .{path}), t, .limited(1 << 16)) else ".{ .vat = true, .vat_once = .{\"attack\"}, .vat_fps = 30 }\n";
         var dir = try std.Io.Dir.cwd().createDirPathOpen(io, src, .{});
         defer dir.close(io);
         try dir.createDirPath(io, "models");
         try dir.writeFile(io, .{ .sub_path = "models/hero.gltf", .data = gltf });
         // The attack plays once; the VAT samples at 30 frames per second.
-        try dir.writeFile(io, .{ .sub_path = "models/soldier.gltf", .data = soldier });
+        try dir.writeFile(io, .{ .sub_path = soldier_name, .data = soldier });
         try dir.writeFile(io, .{ .sub_path = "models/hero.gltf.import.zon", .data = ".{ .vat = true, .vat_once = .{\"attack\"}, .vat_fps = 30 }\n" });
-        try dir.writeFile(io, .{ .sub_path = "models/soldier.gltf.import.zon", .data = ".{ .vat = true, .vat_once = .{\"attack\"}, .vat_fps = 30 }\n" });
+        try dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(t, "{s}.import.zon", .{soldier_name}), .data = soldier_import });
         if (horde_path) |hp| {
             const glb = try std.Io.Dir.cwd().readFileAlloc(io, hp, t, .limited(1 << 26));
             for (horde_bakes) |hb| {
@@ -156,7 +166,7 @@ const Assets = struct {
         const mesh_asset = pack.findKind(id, .mesh) orelse return error.NoMesh;
         const vat_asset = pack.findKind(assets.vatId(id), .vat) orelse return error.NoVat;
         const anim_asset = pack.findKind(assets.anim3dId(id), .anim3d) orelse return error.NoAnimation;
-        const sid = assets.idOfPath("models/soldier.gltf");
+        const sid = assets.idOfPath(soldier_name);
         const soldier_mesh = pack.findKind(sid, .mesh) orelse return error.NoMesh;
         const soldier_vat = pack.findKind(assets.vatId(sid), .vat) orelse return error.NoVat;
         const m = try gk_mesh.Mesh.parse(mesh_asset.payload);
@@ -445,11 +455,6 @@ const Demo = struct {
     iso: bool = false,
     /// The classic check draws the ground and the heroes alone, so the horizon can be read without a unit standing on it.
     hide_crowd: bool = false,
-    /// The crowd units' scale: the soldier's, or the one that gives a `--horde` model its height.
-    crowd_scale: f32 = 0.8,
-    /// Ortho height (m) of the plain isometric view and the point it looks at, for close-ups (`--zoom`, `--focus`).
-    zoom: f32 = 30,
-    focus: [2]f32 = .{ -6, 0 },
     /// `--wade`: every unit opts into the wading clip and the day scene names a water level (docs/3d.md "Wading clip").
     wade: bool = false,
     /// `--cast near|none`: the shadow maps the marching crowd casts into (`VatInstance3d.cast`, GKIT-56); heroes and props keep `.all`.
@@ -509,6 +514,10 @@ const Demo = struct {
     ao: bool = false,
     ao_quality: gpu.AoQuality3d = .medium,
     ao_radius: f32 = 1.2,
+    /// `--fog-quality`: the volumetric fog's level (default `medium`).
+    fog_quality: gpu.FogQuality3d = .medium,
+    /// `--preset`: the graphics preset that caps the scene's effects (null: the scene as the flags describe it).
+    preset: ?gpu.GraphicsPreset = null,
     /// `--dof` (isometric tilt-shift band), `--dof-plane` (the same view with a focus plane through the scene, as the horde game sets it) or
     /// `--dof-persp` (a perspective camera with a thin lens).
     dof: Dof = .none,
@@ -521,6 +530,28 @@ const Demo = struct {
     alternate: bool = false,
     /// `--rain` (G3-5b): the wet street scene (`crowd-rain.zig`); heap-held with the demo, its layers keep the address.
     rain: ?crowd_rain.Rain = null,
+
+    /// `--impostors` (GKIT-107): the crowd as impostors. `imp_on` is the switch: the scene lists the effect and leaves the VAT crowd out
+    /// (`impActive`); `--imp-ab` flips it every two seconds. The baked atlas is kept for its report.
+    imp: ?impostor.ImpostorEffect = null,
+    imp_on: bool = false,
+    imp_ab: bool = false,
+    imp_settings: impostor.Impostors3d = .{ .instances = &.{} },
+    imp_sprites: []impostor.Impostor = &.{},
+    /// The baked clips a unit can show, by role (walk, attack, hit, death): the index in the set, or null when the set has none.
+    imp_clip: [4]?u8 = @splat(null),
+    imp_states: bool = false,
+    /// `--imp-haze`: the scene's classic distance fog, on the 3D crowd and the impostors alike.
+    imp_haze: ?gpu.DistanceFog3d = null,
+    imp_effects: [1]gpu.SceneEffect3d = undefined,
+    /// `--spin`: every unit turns (at its own rate and phase) instead of marching to -x. `--zoom H`: the camera's height in metres.
+    spin: bool = false,
+    zoom: ?f32 = null,
+    /// `--focus X,Z`: where the camera looks (the default scene's -6, 0); `--lantern-walk` carries the night's lantern on a loop around it.
+    focus: [2]f32 = .{ -6, 0 },
+    lantern_walk: bool = false,
+    /// The crowd units' scale: the soldier's, `--model-scale`, or the one that gives a `--horde` model its height.
+    unit_scale: f32 = 0.8,
 
     water: ?env3d.WaterEffect = null,
     water_enabled: bool = false,
@@ -619,6 +650,11 @@ const Demo = struct {
         d.a.free(d.gf_list);
         if (d.fog_texture) |t| d.drawer.releaseTexture(t);
         for (&d.heroes) |*h| h.inst.deinit(d.a);
+        if (d.imp) |*b| {
+            d.drawer.wait() catch {};
+            b.deinit();
+        }
+        d.a.free(d.imp_sprites);
         d.a.free(d.crowd);
         d.a.destroy(d);
     }
@@ -697,17 +733,67 @@ const Demo = struct {
         }
         // 35 degrees down, 45 degrees around: the horde game's fixed isometric view of a 30 m tall slice of ground.
         // Night: the eye is 120 m out and the ground slice spans about 52 m of view depth, so the planes hug it.
-        var cam = if (d.night) g3.Camera.ortho(d.zoom, d.aspect, 85, 155, .metal) else g3.Camera.ortho(d.zoom, d.aspect, 1, 400, .metal);
+        const view_h = d.zoom orelse 30;
+        var cam = if (d.night) g3.Camera.ortho(view_h, d.aspect, 85, 155, .metal) else g3.Camera.ortho(view_h, d.aspect, 1, 400, .metal);
         const pitch: f32 = 35.0 * std.math.pi / 180.0;
         const yaw: f32 = 45.0 * std.math.pi / 180.0;
         const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(120);
         const slide = d.panShift();
-        cam.lookAt(eye.add(Vec3.init(d.focus[0] + 6 + slide, 0, d.focus[1])), Vec3.init(d.focus[0] + slide, 0, d.focus[1]), Vec3.unit_y);
+        cam.lookAt(eye.add(Vec3.init(d.focus[0] + 6 + slide, 0, d.focus[1])), Vec3.init(d.focus[0] + slide, if (d.zoom != null) 0.7 else 0, d.focus[1]), Vec3.unit_y);
         return cam;
     }
 
     fn panShift(d: *const Demo) f32 {
         return if (d.pan) 0.6 * d.time else 0;
+    }
+
+    /// The impostors are what the scene draws for the crowd now.
+    fn impActive(d: *const Demo) bool {
+        if (d.imp == null) return false;
+        return if (d.imp_ab) @mod(@floor(d.time / 2), 2) == 1 else d.imp_on;
+    }
+
+    /// The yaw of unit `n` at `t`: marching to -x, or turning.
+    fn unitYaw(d: *const Demo, n: u32, t: f32) f32 {
+        if (!d.spin) return -std.math.pi / 2.0;
+        return -std.math.pi / 2.0 + t * (0.5 + 0.7 * unit01(n * 4 + 5)) + 6.28 * unit01(n * 4 + 6);
+    }
+
+    /// The crowd's units as impostors (the game states what a unit is: where, which way, which clip and when). With `--imp-states` some units
+    /// show the hit clip with a flash and some the death clip, to see every clip of a set.
+    fn fillImpostors(d: *Demo) void {
+        const walk = d.imp_clip[0] orelse 0;
+        for (d.crowd, d.imp_sprites, 0..) |*u, *sp, n| {
+            const m = u.world.m;
+            sp.* = .{
+                .position = .{ m[12], m[13], m[14] },
+                .heading = std.math.atan2(m[8], m[10]),
+                .time = u.time,
+                .clip = if (u.clip == d.assets.soldier_attack) (d.imp_clip[1] orelse walk) else walk,
+                .tint = .{ u.tint[0], u.tint[1], u.tint[2] },
+            };
+            if (!d.imp_states) continue;
+            const t = d.time + unit01(@intCast(n)) * 4;
+            if (n % 5 == 0) if (d.imp_clip[2]) |hit| {
+                const phase = @mod(t, 3.0);
+                if (phase < 0.6) {
+                    sp.clip = hit;
+                    sp.time = phase;
+                    sp.flash = .{ 1, 1, 1, 1 - phase / 0.6 };
+                }
+            };
+            if (n % 7 == 3) if (d.imp_clip[3]) |death| {
+                sp.clip = death;
+                sp.time = @mod(t, 4.0);
+            };
+        }
+        d.imp_settings.instances = d.imp_sprites;
+        d.imp_effects[0] = d.imp.?.effect(&d.imp_settings);
+    }
+
+    /// The effects the scene lists: the impostor crowd when it is on.
+    fn impEffects(d: *Demo) []const gpu.SceneEffect3d {
+        return if (d.impActive()) d.imp_effects[0..1] else &.{};
     }
 
     fn effectsOn(d: *const Demo) bool {
@@ -717,10 +803,16 @@ const Demo = struct {
 
     fn aoSettings(d: *const Demo) ?gpu.Ao3d {
         if (!d.ao or !d.effectsOn()) return null;
-        return .{ .radius = d.ao_radius, .intensity = 1.6, .quality = d.ao_quality };
+        const settings: gpu.Ao3d = .{ .radius = d.ao_radius, .intensity = 1.6, .quality = d.ao_quality };
+        return if (d.preset) |p| p.ao(settings) else settings;
     }
 
     fn dofSettings(d: *const Demo) ?gpu.Dof3d {
+        const settings = d.dofAsked() orelse return null;
+        return if (d.preset) |p| p.dof(settings) else settings;
+    }
+
+    fn dofAsked(d: *const Demo) ?gpu.Dof3d {
         if (d.dof == .none or !d.effectsOn()) return null;
         return switch (d.dof) {
             .tilt => .{ .focus = .{ .band = .{ .center = 0.62, .half_width = 0.1, .falloff = 0.3 } }, .max_radius = 9, .quality = d.dof_quality },
@@ -777,6 +869,7 @@ const Demo = struct {
     /// has to refill behind it; otherwise it hangs at the fourth hero's side.
     fn lanternXz(d: *const Demo, t: f32) [2]f32 {
         if (d.showcase) return .{ showcase_centre[0] + 6 * @sin(t * 0.23), showcase_centre[1] + 5 * @sin(t * 0.31 + 1) };
+        if (d.lantern_walk) return .{ d.focus[0] + 5 * @sin(t * 0.6), d.focus[1] + 3 * @sin(t * 0.9 + 1) };
         if (d.field != null) return .{ -23.5 + 2.5 * @sin(t * 0.37), 7.5 * @sin(t * 0.45) };
         const hero = &d.heroes[3];
         return .{ hero.home[0] + 0.7 + 0.1 * @sin(t * 3), hero.home[1] + 0.1 * @cos(t * 2.3) };
@@ -817,7 +910,9 @@ const Demo = struct {
             const phase = unit01(n * 4 + 2) * 4;
             const kind = hash(n * 4 + 3);
             const attacker = kind % 4 == 0;
-            const at = unitAt(n, t, false);
+            var at = unitAt(n, t, false);
+            // A close-up of a few units: a row at the focus, walking in place.
+            if (d.zoom != null and d.units <= 8) at = .{ .x = d.focus[0] + (@as(f32, @floatFromInt(n)) - @as(f32, @floatFromInt(d.units - 1)) / 2) * 1.5, .z = d.focus[1], .speed = 1.2 };
             const speed = at.speed;
             const x = at.x;
             const z0 = at.z;
@@ -825,7 +920,7 @@ const Demo = struct {
             const clip_time = if (attacker) @mod(t + phase, 1.6) else t * (speed / 1.2) + phase;
             u.* = .{
                 .vat = d.soldier_vat,
-                .world = trs(Vec3.init(x, 0, z0), -std.math.pi / 2.0, d.crowd_scale),
+                .world = trs(Vec3.init(x, 0, z0), d.unitYaw(n, t), d.unit_scale),
                 .tint = .{ 0.55 + 0.35 * unit01(n * 4 + 1), 0.4 + 0.3 * unit01(n * 4 + 2), 0.28, 1 },
                 .clip = clip,
                 .time = clip_time,
@@ -839,6 +934,7 @@ const Demo = struct {
                 u.blend = 0.5 + 0.5 * @sin(t * 2 + phase);
             }
         }
+        if (d.imp != null and !d.showcase) d.fillImpostors();
         for (&d.heroes, d.list[0..hero_count]) |*h, *inst| {
             const s = @sin(t * 0.9 + h.phase);
             // Idle to walk by a slow sine, with the attack crossfaded in on a faster one: two blends on the CPU rig, one skin
@@ -881,13 +977,15 @@ const Demo = struct {
             .post_world,
             .{ .scene3d = .{
                 .camera = d.camera(),
+                .distance_fog = d.imp_haze,
                 .clear = .{ .color_depth = sky },
                 .lighting = .{
                     .sun = .{ .direction = .{ -0.5, -1, -0.35 }, .intensity = 1.15 },
                     .ambient = .{ .hemisphere = .{ .sky = .{ 0.22, 0.26, 0.34 }, .ground = .{ 0.1, 0.09, 0.08 } } },
                 },
                 .instances = d.list[0 .. hero_count + 1],
-                .vat_instances = d.crowd,
+                .vat_instances = if (d.impActive()) &.{} else d.crowd,
+                .effects = d.impEffects(),
                 .ao = d.aoSettings(),
                 .dof = d.dofSettings(),
                 .clip_height = if (d.wade) wade_level else null,
@@ -1037,9 +1135,14 @@ const Demo = struct {
         return f;
     }
 
+    fn limitShadows(d: *const Demo, asked: gpu.Shadows3d) ?gpu.Shadows3d {
+        return if (d.preset) |p| p.shadows(asked) else asked;
+    }
+
     /// The frame's ground fog effect: the settings at time `t`, held by the demo until the frame has been rendered.
     fn groundFogEffects(d: *Demo, t: f32) []const gpu.SceneEffect3d {
         d.gf_settings = d.groundFogSettings(t);
+        if (d.preset) |p| d.gf_settings = d.gf_settings.limited(p) orelse return &.{};
         d.gf_effects[0] = d.gfx.effect(&d.gf_settings);
         return &d.gf_effects;
     }
@@ -1085,7 +1188,7 @@ const Demo = struct {
                     .ambient = .{ .hemisphere = .{ .sky = .{ 0.07, 0.075, 0.09 }, .ground = .{ 0.03, 0.03, 0.035 } } },
                 },
                 .instances = d.gf_list[0..d.gf_count],
-                .shadows = gfShadows(d.iso, d.gf_ref),
+                .shadows = d.limitShadows(gfShadows(d.iso, d.gf_ref)),
                 .ao = d.aoSettings(),
                 .distance_fog = if (ref and d.effectsOn()) .{ .color = .{ gf_ref_fog_color, gf_ref_fog_color, gf_ref_fog_color }, .start = 10, .end = 30, .distance = .depth } else null,
                 .effects = if (d.effectsOn()) d.groundFogEffects(t) else &.{},
@@ -1128,7 +1231,7 @@ const Demo = struct {
     fn fogSettings(d: *Demo, t: f32) ?gpu.Fog3d {
         if (!d.fog) return null;
         const lantern = d.lights[0].position;
-        return .{
+        const settings: gpu.Fog3d = .{
             // The showcase is a low, thick, evenly lit ground fog (about a metre deep): a view ray crosses a trail through all of its depth, so what a body carves out shows against the ground.
             .density = if (d.showcase) 0.8 else 0.04,
             .height = 0,
@@ -1144,10 +1247,11 @@ const Demo = struct {
                 .rect = .{ lantern[0] - fog_rect_half, lantern[2] - fog_rect_half, lantern[0] + fog_rect_half, lantern[2] + fog_rect_half },
                 .outside = 1,
             },
-            .quality = .medium,
+            .quality = d.fog_quality,
             .time = t,
             .history_reset = d.fog_reset,
         };
+        return if (d.preset) |p| p.fog(settings) else settings;
     }
 
     /// One field step for the frame at `t`: the window follows the lantern, which burns a disc; a burst goes off every 2.5 s;
@@ -1492,7 +1596,7 @@ const Demo = struct {
                 .camera = d.camera(),
                 .clear = .{ .color_depth = night_sky },
                 .lighting = lighting,
-                .shadows = thick.shadows(),
+                .shadows = d.limitShadows(thick.shadows()),
                 .dof = if (d.water != null and d.dof == .tilt) .{
                     .focus = .{ .band = .{ .center = 0.57, .half_width = 0.24, .falloff = 0.30 } },
                     .max_radius = 4,
@@ -1598,17 +1702,19 @@ const Demo = struct {
             .{ .scene3d = .{
                 .camera = d.camera(),
                 .fog = d.fogSettings(t),
+                .distance_fog = d.imp_haze,
                 .clear = .{ .color_depth = night_sky },
                 .lighting = .{
                     .sun = .{ .direction = .{ -0.5, -0.7, -0.35 }, .color = .{ 0.55, 0.65, 1 }, .intensity = 0.22 },
                     .ambient = .{ .hemisphere = if (d.ao) .{ .sky = .{ 0.16, 0.22, 0.45 }, .ground = .{ 0.06, 0.07, 0.1 } } else .{ .sky = .{ 0.016, 0.022, 0.045 }, .ground = .{ 0.01, 0.01, 0.014 } } },
                 },
                 .instances = &d.list,
-                .vat_instances = d.crowd,
+                .vat_instances = if (d.impActive()) &.{} else d.crowd,
+                .effects = d.impEffects(),
                 .ao = d.aoSettings(),
                 .dof = d.dofSettings(),
                 .lights = &d.lights,
-                .shadows = .{ .cascades = 3, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 1 },
+                .shadows = d.limitShadows(.{ .cascades = 3, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 1 }),
             } },
             .{ .post = .{ .bloom = .{ .threshold = 0.9, .intensity = 0.55 } } },
         };
@@ -1688,6 +1794,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var ao_radius: f32 = 1.2;
     var dof: Dof = .none;
     var dof_quality: gpu.DofQuality3d = .medium;
+    var fog_quality: gpu.FogQuality3d = .medium;
+    var preset_setting: ?gpu.GraphicsSetting = null;
     var pan = false;
     var classic = false;
     var forest = false;
@@ -1721,12 +1829,28 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var wade = false;
     var cast: gpu.CastMask3d = .all;
     var alternate = false;
+    var imp = false;
+    var imp_ab = false;
+    var imp_normal = true;
+    var imp_shadow = true;
+    var imp_ppm: ?f32 = null;
+    var imp_facings: ?u32 = null;
+    var imp_cut: ?f32 = null;
+    var imp_bake: ?[]const u8 = null;
+    var imp_baker: ?[]const u8 = null;
+    var imp_clips: ?[]const u8 = null;
+    var imp_states = false;
+    var imp_haze = false;
+    var spin = false;
+    var zoom: ?f32 = null;
+    var focus: [2]f32 = .{ -6, 0 };
+    var lantern_walk = false;
+    var model: ?[]const u8 = null;
+    var model_scale: f32 = 0.8;
     var horde_path: ?[]const u8 = null;
     var horde_flat = false;
     var horde_height: f32 = 2.0;
     var post_px: ?u32 = null;
-    var zoom: f32 = 30;
-    var focus: [2]f32 = .{ -6, 0 };
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -1804,6 +1928,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--dof-quality") and has_value) {
             i += 1;
             dof_quality = std.meta.stringToEnum(gpu.DofQuality3d, args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--fog-quality") and has_value) {
+            i += 1;
+            fog_quality = std.meta.stringToEnum(gpu.FogQuality3d, args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--preset") and has_value) {
+            i += 1;
+            preset_setting = std.meta.stringToEnum(gpu.GraphicsSetting, args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--pan")) {
             pan = true;
         } else if (std.mem.eql(u8, arg, "--classic-fog")) {
@@ -1888,6 +2018,56 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             i += 1;
             ground_seed = try std.fmt.parseInt(u32, args[i], 10);
             seed_given = true;
+        } else if (std.mem.eql(u8, arg, "--impostors")) {
+            imp = true;
+        } else if (std.mem.eql(u8, arg, "--imp-ab")) {
+            imp = true;
+            imp_ab = true;
+        } else if (std.mem.eql(u8, arg, "--imp-light") and has_value) {
+            i += 1;
+            imp_normal = std.mem.eql(u8, args[i], "normal");
+            if (!imp_normal and !std.mem.eql(u8, args[i], "vertex")) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--imp-no-shadow")) {
+            imp_shadow = false;
+        } else if (std.mem.eql(u8, arg, "--imp-ppm") and has_value) {
+            i += 1;
+            imp_ppm = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--imp-facings") and has_value) {
+            i += 1;
+            imp_facings = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--imp-cut") and has_value) {
+            i += 1;
+            imp_cut = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--imp-baker") and has_value) {
+            i += 1;
+            imp_baker = args[i];
+        } else if (std.mem.eql(u8, arg, "--imp-clips") and has_value) {
+            i += 1;
+            imp_clips = args[i];
+        } else if (std.mem.eql(u8, arg, "--imp-haze")) {
+            imp_haze = true;
+        } else if (std.mem.eql(u8, arg, "--imp-states")) {
+            imp_states = true;
+        } else if (std.mem.eql(u8, arg, "--imp-bake") and has_value) {
+            i += 1;
+            imp_bake = args[i];
+        } else if (std.mem.eql(u8, arg, "--spin")) {
+            spin = true;
+        } else if (std.mem.eql(u8, arg, "--zoom") and has_value) {
+            i += 1;
+            zoom = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--focus") and has_value) {
+            i += 1;
+            var parts = std.mem.splitScalar(u8, args[i], ',');
+            focus = .{ try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidArguments), try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidArguments) };
+        } else if (std.mem.eql(u8, arg, "--lantern-walk")) {
+            lantern_walk = true;
+        } else if (std.mem.eql(u8, arg, "--model") and has_value) {
+            i += 1;
+            model = args[i];
+        } else if (std.mem.eql(u8, arg, "--model-scale") and has_value) {
+            i += 1;
+            model_scale = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, arg, "--wade")) {
             wade = true;
         } else if (std.mem.eql(u8, arg, "--off")) {
@@ -1906,16 +2086,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--horde-height") and has_value) {
             i += 1;
             horde_height = try std.fmt.parseFloat(f32, args[i]);
-        } else if (std.mem.eql(u8, arg, "--post-px") and has_value) {
+        } else if ((std.mem.eql(u8, arg, "--post-px") or std.mem.eql(u8, arg, "--px")) and has_value) {
             i += 1;
             post_px = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--zoom") and has_value) {
-            i += 1;
-            zoom = try std.fmt.parseFloat(f32, args[i]);
-        } else if (std.mem.eql(u8, arg, "--focus") and has_value) {
-            i += 1;
-            var parts = std.mem.splitScalar(u8, args[i], ',');
-            focus = .{ try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidArguments), try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidArguments) };
         } else if (std.mem.eql(u8, arg, "--gpu-passes")) {
             bench_gpu_passes = true;
         } else if (std.mem.eql(u8, arg, "--bench")) {
@@ -1956,10 +2129,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("{s}", .{usage});
         return error.InvalidArguments;
     }
-    const chosen = mode orelse {
+    if ((imp or imp_bake != null) and (classic or ground or rain or thick or showcase or fog or field_on or wade)) return error.InvalidArguments;
+    const chosen = mode orelse if (imp_bake != null) Mode.check else {
         std.debug.print("{s}", .{usage});
         return;
     };
+    // The checks assert the effects a preset may take away.
+    if (preset_setting != null and chosen == .check) return error.InvalidArguments;
     if (ground_dense and chosen == .check) {
         std.debug.print("The dense-bank checks run with zig build test-env3d.\n", .{});
         return error.InvalidArguments;
@@ -1975,8 +2151,15 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         at = @round(at * 60) / 60;
     }
     const a = init.gpa;
-    const loaded = try Assets.load(a, init.io, baker, work, thick, horde_path);
+    const loaded = try Assets.load(a, init.io, baker, work, thick, model, horde_path);
     defer loaded.deinit(a);
+    var set: ?ImpostorSet = null;
+    defer if (set) |*x| x.deinit(a);
+    if (imp or imp_bake != null) {
+        const exe = imp_baker orelse return error.InvalidArguments;
+        set = try bakeImpostors(a, init.io, exe, work, model != null, .{ .dir = imp_bake, .ppm = imp_ppm, .directions = imp_facings, .cut = imp_cut, .clips = imp_clips, .scale = model_scale });
+        if (imp_bake != null) return;
+    }
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     // `--water` opts in too: units standing in the pool are cut at its level (the demo sets `wade` per unit by the water map).
@@ -1991,13 +2174,15 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const h: u32 = if (small) 360 else if (review_video) 540 else full_h;
     var target = try gpu.Offscreen.init(device, w, h);
     defer target.deinit();
-    const post_height: u32 = if (fog_px != null and ground and iso and !thick) fog_px.? else if (thick) pixel_height else if (look == .retro) retro_pixel_height else if (look != .none) 0 else if ((ground or rain) and !iso) 0 else post_px orelse if (horde_path != null) 360 else pixel_height;
-    try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = post_height });
+    const post_height_default: u32 = if (fog_px != null and ground and iso and !thick) fog_px.? else if (thick) pixel_height else if (look == .retro) retro_pixel_height else if (look != .none) 0 else if ((ground or rain) and !iso) 0 else if (horde_path != null) 360 else pixel_height;
+    const post_height: u32 = post_px orelse post_height_default;
+    const preset: ?gpu.GraphicsPreset = if (preset_setting) |setting| drawer.graphicsPreset(setting) else null;
+    if (preset) |p| std.debug.print("graphics preset: {s} ({s})\n", .{ @tagName(p.level), @tagName(preset_setting.?) });
+    const post_asked: gpu.PostConfig = .{ .quality = .high, .hdr = true, .pixel_height = post_height };
+    try drawer.enablePost(if (preset) |p| p.postConfig(post_asked) else .{ .quality = .medium, .hdr = true, .pixel_height = post_height });
     if (showcase and chosen == .check) return error.InvalidArguments;
     const demo = try Demo.init(a, &drawer, loaded, if (thick) units else if (showcase) walker_count else if (rain and !units_set) 90 else if (small and !rain) 1200 else units, night, fog);
     demo.showcase = showcase;
-    demo.zoom = zoom;
-    demo.focus = focus;
     if (loaded.horde) |bytes| {
         const pick = bytes[@intFromBool(horde_flat)];
         const m = try gk_mesh.Mesh.parse(pick.mesh);
@@ -2012,7 +2197,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         // The walk's height over the baked pose sets the scale: 2 m by default, as a crowd unit of the horde game.
         const walk = try gk_mesh.Vat.parse(pick.vat);
         const c = walk.clip(walk.findClip("walk") orelse return error.NoClip);
-        demo.crowd_scale = horde_height / @max(c.aabb_max[1] - c.aabb_min[1], 0.01);
+        demo.unit_scale = horde_height / @max(c.aabb_max[1] - c.aabb_min[1], 0.01);
         demo.assets.soldier_walk = walk.findClip("walk") orelse return error.NoClip;
         demo.assets.soldier_attack = walk.findClip("attack") orelse return error.NoClip;
         demo.assets.soldier_idle = walk.findClip("idle") orelse return error.NoClip;
@@ -2054,7 +2239,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         });
         demo.field_overlay = field_debug;
     }
-    demo.post_height = post_height;
+    demo.post_height = drawer.postConfig().pixel_height;
     try demo.setClassic(look, iso);
     demo.gf_ref = ground_ref;
     demo.gf_dense = ground_dense;
@@ -2071,6 +2256,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (ground and (!rain or thick)) try demo.setGroundFog(iso);
     demo.gf_rain = ground and rain;
     if (ground and ground_ref) ao = true; // the Godot scene has SSAO on
+    demo.preset = preset;
+    demo.fog_quality = fog_quality;
     demo.ao = ao;
     demo.ao_quality = ao_quality;
     demo.ao_radius = ao_radius;
@@ -2081,6 +2268,24 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.wade = wade;
     demo.cast = cast;
     demo.alternate = alternate;
+    demo.spin = spin;
+    demo.zoom = zoom;
+    demo.focus = focus;
+    demo.lantern_walk = lantern_walk;
+    if (loaded.horde == null) demo.unit_scale = model_scale;
+    if (imp_haze) demo.imp_haze = .{ .color = .{ 0.45, 0.55, 0.8 }, .start = 60, .end = 120, .curve = .linear, .distance = .depth, .max_opacity = 0.85 };
+    if (set) |*b| {
+        demo.imp = try impostor.ImpostorEffect.init(&drawer, .{ .layout = b.layout, .images = b.images[0..b.image_count] });
+        for (&demo.imp_clip, [_][]const u8{ "walk", "attack", "hit", "death" }) |*slot, role| {
+            if (b.layout.clipIndex(role)) |ci| slot.* = @intCast(ci);
+        }
+        demo.imp_states = imp_states;
+        try demo.imp.?.prepare();
+        demo.imp_on = true;
+        demo.imp_ab = imp_ab;
+        demo.imp_settings = .{ .instances = &.{}, .normal_map = imp_normal, .shadow = imp_shadow };
+        demo.imp_sprites = try a.alloc(impostor.Impostor, demo.crowd.len);
+    }
     if (rain) {
         demo.rain = try crowd_rain.Rain.init(a, &drawer, night, iso);
         demo.rain.?.look = rain_look;
@@ -2092,10 +2297,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const world_px = drawer.worldPixels(w, h);
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px, .quality = dof_quality });
-    if (thick) try drawer.prepareLights(.{ .shadows = demo.thick.?.shadows(), .skinned = true, .vat = true });
-    if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
+    if (thick) try drawer.prepareLights(.{ .shadows = demo.limitShadows(demo.thick.?.shadows()), .skinned = true, .vat = true });
+    if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = demo.limitShadows(gfShadows(iso, ground_ref)), .skinned = true });
     if (ground) {
-        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .motion = ground_dense, .shafts = shafts, .detail = ground_dense, .viewport = world_px });
+        try demo.gfx.prepare(&drawer, .{ .shadows = (!rain or thick) and (preset == null or preset.?.shadow_limit != null), .fx = thick and !thick_plain, .motion = ground_dense, .shafts = shafts, .detail = ground_dense, .viewport = world_px });
         try demo.gfx.listenFormats();
     }
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
@@ -2117,6 +2322,56 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         },
         .check => if (water) try crowd_water.check(a, &drawer, &target, demo.soldier_vat, loaded.soldier_idle) else if (shafts) try checkShafts(a, &drawer, &target, demo) else if (thick) try checkThick(a, &drawer, &target, demo) else if (rain) try checkRain(a, &drawer, &target, demo) else if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else if (wade) try checkWade(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
+}
+
+/// A baked impostor set as the baker wrote it: the manifest parsed from its ZON, and the textures' PNG files.
+const ImpostorSet = struct {
+    arena: std.heap.ArenaAllocator,
+    layout: impostor.Layout,
+    images: [2]impostor.Image,
+    image_count: usize,
+
+    fn deinit(set: *ImpostorSet, a: std.mem.Allocator) void {
+        _ = a;
+        set.arena.deinit();
+    }
+};
+
+const ImpostorBake = struct { dir: ?[]const u8, ppm: ?f32, directions: ?u32, cut: ?f32, clips: ?[]const u8, scale: f32 };
+
+/// Bakes the crowd's model into an impostor set with the `impostor-bake` tool at the demo's camera pitch, then reads its files back the way a
+/// game would. The demo's camera sits 120 m out at 35 degrees but looks at a point 6 m off the origin, so its true pitch is a little under 35.
+fn bakeImpostors(gpa: std.mem.Allocator, io: std.Io, exe: []const u8, work: []const u8, real_model: bool, o: ImpostorBake) !ImpostorSet {
+    var set: ImpostorSet = .{ .arena = std.heap.ArenaAllocator.init(gpa), .layout = undefined, .images = undefined, .image_count = 0 };
+    errdefer set.arena.deinit();
+    const a = set.arena.allocator();
+    const eye = Vec3.init(@cos(35.0 * std.math.pi / 180.0) * @sin(45.0 * std.math.pi / 180.0), @sin(35.0 * std.math.pi / 180.0), @cos(35.0 * std.math.pi / 180.0) * @cos(45.0 * std.math.pi / 180.0)).scale(120);
+    const view = Vec3.init(-6, 0, 0).sub(eye);
+    const pitch = std.math.asin(-view.y / view.length()) * 180.0 / std.math.pi;
+    const out = o.dir orelse try std.fs.path.join(a, &.{ work, "impostor" });
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ exe, try std.fs.path.join(a, &.{ work, "src", if (real_model) "models/soldier.glb" else "models/soldier.gltf" }), "--out", out, "--name", "crowd", "--work", try std.fs.path.join(a, &.{ work, "impostor-work" }) });
+    try argv.appendSlice(a, &.{ "--pitch", try std.fmt.allocPrint(a, "{d}", .{pitch}), "--scale", try std.fmt.allocPrint(a, "{d}", .{o.scale}) });
+    if (o.ppm) |v| try argv.appendSlice(a, &.{ "--ppm", try std.fmt.allocPrint(a, "{d}", .{v}) });
+    if (o.directions) |v| try argv.appendSlice(a, &.{ "--directions", try std.fmt.allocPrint(a, "{d}", .{v}) });
+    if (o.cut) |v| try argv.appendSlice(a, &.{ "--alpha-cut", try std.fmt.allocPrint(a, "{d}", .{v}) });
+    var it = std.mem.splitScalar(u8, o.clips orelse "walk:8,attack:6", ',');
+    while (it.next()) |c| try argv.appendSlice(a, &.{ "--clip", c });
+    const baked = try std.process.run(a, io, .{ .argv = argv.items });
+    if (!std.meta.eql(baked.term, std.process.Child.Term{ .exited = 0 })) {
+        std.debug.print("{s}\n{s}\n", .{ baked.stdout, baked.stderr });
+        return error.BakeFailed;
+    }
+    std.debug.print("{s}", .{baked.stdout});
+    const zon = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ out, "crowd.zon" }), a, .limited(1 << 20), .of(u8), 0);
+    var diag: std.zon.parse.Diagnostics = undefined;
+    set.layout = try std.zon.parse.fromSlice(impostor.Layout, .{ .gpa = gpa, .arena = a, .source = zon, .diagnostics = &diag });
+    for (set.layout.textures) |t| {
+        if (set.image_count == set.images.len) break;
+        set.images[set.image_count] = .{ .kind = t.kind, .data = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ out, t.file }), a, .limited(1 << 28)) };
+        set.image_count += 1;
+    }
+    return set;
 }
 
 fn video(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, path: []const u8, seconds: f32) !void {
@@ -2226,6 +2481,10 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     }
     const scene = drawer.scene3dStats();
     const staged = drawer.scene.staged;
+    if (demo.imp) |*b| {
+        const st = b.stats(drawer);
+        std.debug.print("  impostors: {s}, {s} lighting, {d} enemies submitted, {d} drawn, {d} draws, {d} bytes of records a frame\n", .{ if (demo.impActive()) "ON" else "off (3D)", if (demo.imp_settings.normal_map) "normal-map" else "vertex", st.submitted, st.drawn, st.draws, st.bytes });
+    }
     if (demo.night) std.debug.print(
         "  lights: {d} submitted, {d} visible, {d} cluster overflows; shadows: {d} views, {d} draws, casters per cascade {d}/{d}/{d}, {d} over budget; light buffer {d} bytes, caster pool {d} bytes, caster indices {d} bytes\n",
         .{ scene.lights_submitted, scene.lights_visible, scene.cluster_overflows, scene.shadow_views, scene.shadow_draws, scene.shadow_casters_cascade[0], scene.shadow_casters_cascade[1], scene.shadow_casters_cascade[2], scene.shadow_lights_over_budget, staged.lit, scene.shadow_record_bytes, staged.caster_indices },

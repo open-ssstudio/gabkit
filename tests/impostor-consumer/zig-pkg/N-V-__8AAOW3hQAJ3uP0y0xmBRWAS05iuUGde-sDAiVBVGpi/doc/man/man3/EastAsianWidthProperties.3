@@ -1,0 +1,50 @@
+.TH "EastAsianWidthProperties" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+EastAsianWidthProperties \- Struct for entries of East Asian Width properties\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+.PP
+\fR#include <eastasianwidthdef\&.h>\fP
+.SS "Data Fields"
+
+.in +1c
+.ti -1c
+.RI "\fButf32_t\fP \fBstart\fP"
+.br
+.RI "Start codepoint\&. "
+.ti -1c
+.RI "\fButf32_t\fP \fBend\fP"
+.br
+.RI "End codepoint, inclusive\&. "
+.ti -1c
+.RI "enum \fBEastAsianWidthClass\fP \fBprop\fP"
+.br
+.RI "The East Asian Width property\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Struct for entries of East Asian Width properties\&. 
+
+The array of the entries \fImust\fP be sorted\&. 
+.SH "Field Documentation"
+.PP 
+.SS "\fButf32_t\fP EastAsianWidthProperties::end"
+
+.PP
+End codepoint, inclusive\&. 
+.SS "enum \fBEastAsianWidthClass\fP EastAsianWidthProperties::prop"
+
+.PP
+The East Asian Width property\&. 
+.SS "\fButf32_t\fP EastAsianWidthProperties::start"
+
+.PP
+Start codepoint\&. 
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

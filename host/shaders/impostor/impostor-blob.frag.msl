@@ -1,0 +1,25 @@
+// GabKit source SHA-256: 1d0c0f4d14665c92b0c59515af30ef716482923a61579c7d9c4b4bfbd2144658
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 v_uv [[user(locn0)]];
+    float v_strength [[user(locn1), flat]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]])
+{
+    main0_out out = {};
+    float r = dot(in.v_uv, in.v_uv);
+    float a = (1.0 - smoothstep(0.100000001490116119384765625, 1.0, r)) * in.v_strength;
+    out.out_color = float4(0.0, 0.0, 0.0, a);
+    return out;
+}

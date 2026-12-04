@@ -229,6 +229,18 @@ pub const GroundFog3d = struct {
         const f = in.sanitized();
         return f.density > 0 and f.fog_height > 0;
     }
+
+    /// The fog a graphics preset allows (docs/host.md "Graphics presets"). It is null when the preset has no ground fog, so the game
+    /// leaves the effect out of `Scene3d.effects`. Otherwise it is the same settings with `resolution` and `light_shadows` no higher than
+    /// the preset's. Everything else, the look included, stays the game's. The result is a copy: keep it alive until `Drawer.render`
+    /// has returned, because the effect points at it.
+    pub fn limited(in: GroundFog3d, preset: gpu.GraphicsPreset) ?GroundFog3d {
+        const limit = preset.ground_fog_limit orelse return null;
+        var out = in;
+        out.resolution = @min(out.resolution, limit.resolution);
+        out.light_shadows = @min(out.light_shadows, limit.light_shadows);
+        return out;
+    }
 };
 
 /// Quads per side of a fog tile: the grid is drawn as the tiles that touch the camera's view, all from one index buffer of this size.
@@ -1777,4 +1789,63 @@ test "shaft selection ranks granted lights in reach and preserves a nominated fi
     const priority = selectShaftLights(&lights, &granted, settings);
     try std.testing.expectEqual(@as(usize, 2), priority.count);
     try std.testing.expectEqualSlices(i32, &.{ 3, 15 }, priority.block.slices[0..priority.count]);
+}
+
+test "a graphics preset limits the fog's grid and light marches, and low leaves it out" {
+    const asked: GroundFog3d = .{ .resolution = 400, .light_shadows = 3, .density = 5, .fog_height = 0.8 };
+    try std.testing.expectEqual(@as(?GroundFog3d, null), asked.limited(gpu.GraphicsPreset.of(.low)));
+    const medium = asked.limited(gpu.GraphicsPreset.of(.medium)).?;
+    try std.testing.expectEqual(@as(u16, 128), medium.resolution);
+    try std.testing.expectEqual(@as(u8, 0), medium.light_shadows);
+    try std.testing.expectEqual(@as(f32, 5), medium.density);
+    const high = asked.limited(gpu.GraphicsPreset.of(.high)).?;
+    try std.testing.expectEqual(asked.resolution, high.resolution);
+    try std.testing.expectEqual(asked.light_shadows, high.light_shadows);
+    const small: GroundFog3d = .{ .resolution = 64 };
+    try std.testing.expectEqual(@as(u16, 64), small.limited(gpu.GraphicsPreset.of(.medium)).?.resolution);
+}
+
+// The per-frame example of docs/host.md "Graphics presets", kept here so that it compiles. The game keeps the preset, the limited fog and
+// the effects array in its own state: the effect points at the fog until `Drawer.render` has returned.
+test "the graphics preset example builds a scene that follows the level" {
+    const Game = struct {
+        preset: gpu.GraphicsPreset,
+        fog_asked: GroundFog3d = .{},
+        fog: GroundFog3d = .{},
+        effects: [1]gpu.SceneEffect3d = undefined,
+        ground_fog: GroundFogEffect,
+
+        fn scene(game: *@This(), camera: @FieldType(gpu.Scene3d, "camera")) gpu.Scene3d {
+            const preset = game.preset;
+            var effects: []const gpu.SceneEffect3d = &.{};
+            if (game.fog_asked.limited(preset)) |limited| {
+                game.fog = limited;
+                game.effects[0] = game.ground_fog.effect(&game.fog);
+                effects = &game.effects;
+            }
+            return .{
+                .camera = camera,
+                .shadows = preset.shadows(.{ .cascades = 3 }),
+                .ao = preset.ao(.{ .quality = .high }),
+                .dof = preset.dof(.{ .focus = .{ .band = .{} }, .quality = .high }),
+                .fog = preset.fog(.{ .quality = .high }),
+                .soft_particles = preset.softParticles(true),
+                .effects = effects,
+            };
+        }
+    };
+    const camera = @FieldType(gpu.Scene3d, "camera").perspective(1, 1, 0.1, 100, .vulkan);
+    var game: Game = .{ .preset = gpu.GraphicsPreset.of(.low), .ground_fog = GroundFogEffect.init(std.testing.allocator) };
+    defer game.ground_fog.deinit();
+    const low = game.scene(camera);
+    try std.testing.expect(low.shadows == null and low.ao == null and low.dof == null and low.effects.len == 0 and !low.soft_particles);
+    try std.testing.expectEqual(gpu.FogQuality3d.low, low.fog.?.quality);
+    game.preset = gpu.GraphicsPreset.of(.medium);
+    const medium = game.scene(camera);
+    try std.testing.expectEqual(@as(u8, 2), medium.shadows.?.cascades);
+    try std.testing.expectEqual(@as(usize, 1), medium.effects.len);
+    game.preset = gpu.GraphicsPreset.of(.high);
+    const high = game.scene(camera);
+    try std.testing.expectEqual(@as(u8, 3), high.shadows.?.cascades);
+    try std.testing.expectEqual(gpu.AoQuality3d.high, high.ao.?.quality);
 }

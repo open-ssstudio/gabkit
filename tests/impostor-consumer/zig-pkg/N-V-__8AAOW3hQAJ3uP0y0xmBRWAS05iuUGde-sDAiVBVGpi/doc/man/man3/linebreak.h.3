@@ -1,0 +1,254 @@
+.TH "linebreak.h" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+linebreak.h \- Header file for the line breaking algorithm\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include <stddef\&.h>\fP
+.br
+\fR#include 'unibreakbase\&.h'\fP
+.br
+
+.SS "Macros"
+
+.in +1c
+.ti -1c
+.RI "#define \fBLINEBREAK_MUSTBREAK\fP   0"
+.br
+.RI "Break is mandatory\&. "
+.ti -1c
+.RI "#define \fBLINEBREAK_ALLOWBREAK\fP   1"
+.br
+.RI "Break is allowed\&. "
+.ti -1c
+.RI "#define \fBLINEBREAK_NOBREAK\fP   2"
+.br
+.RI "No break is possible\&. "
+.ti -1c
+.RI "#define \fBLINEBREAK_INSIDEACHAR\fP   3"
+.br
+.RI "A UTF-8/16 sequence is unfinished\&. "
+.ti -1c
+.RI "#define \fBLINEBREAK_INDETERMINATE\fP   4"
+.br
+.RI "End of input on a non-EOL char\&. "
+.in -1c
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "void \fBinit_linebreak\fP (void)"
+.br
+.RI "Does nothing\&. "
+.ti -1c
+.RI "void \fBset_linebreaks_utf8\fP (const \fButf8_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the line breaking information for a UTF-8 input string\&. "
+.ti -1c
+.RI "void \fBset_linebreaks_utf16\fP (const \fButf16_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the line breaking information for a UTF-16 input string\&. "
+.ti -1c
+.RI "void \fBset_linebreaks_utf32\fP (const \fButf32_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the line breaking information for a UTF-32 input string\&. "
+.ti -1c
+.RI "size_t \fBset_linebreaks_utf8_per_code_point\fP (const \fButf8_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the line breaking information for a UTF-8 input string\&. "
+.ti -1c
+.RI "size_t \fBset_linebreaks_utf16_per_code_point\fP (const \fButf16_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the line breaking information for a UTF-16 input string\&. "
+.ti -1c
+.RI "int \fBis_line_breakable\fP (\fButf32_t\fP char1, \fButf32_t\fP char2, const char *lang)"
+.br
+.RI "Tells whether a line break can occur between two Unicode characters\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Header file for the line breaking algorithm\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Wu Yongwei 
+.RE
+.PP
+
+.SH "Macro Definition Documentation"
+.PP 
+.SS "#define LINEBREAK_ALLOWBREAK   1"
+
+.PP
+Break is allowed\&. 
+.SS "#define LINEBREAK_INDETERMINATE   4"
+
+.PP
+End of input on a non-EOL char\&. 
+.SS "#define LINEBREAK_INSIDEACHAR   3"
+
+.PP
+A UTF-8/16 sequence is unfinished\&. 
+.SS "#define LINEBREAK_MUSTBREAK   0"
+
+.PP
+Break is mandatory\&. 
+.SS "#define LINEBREAK_NOBREAK   2"
+
+.PP
+No break is possible\&. 
+.SH "Function Documentation"
+.PP 
+.SS "void init_linebreak (void )"
+
+.PP
+Does nothing\&. This is kept for binary compatibility\&. 
+.SS "int is_line_breakable (\fButf32_t\fP char1, \fButf32_t\fP char2, const char * lang)"
+
+.PP
+Tells whether a line break can occur between two Unicode characters\&. This is a wrapper function to expose a simple interface\&. Generally speaking, it is better to use \fBset_linebreaks_utf32\fP instead, since complicated cases involving combining marks, spaces, etc\&. cannot be correctly processed\&.
+
+.PP
+\fBParameters\fP
+.RS 4
+\fIchar1\fP the first Unicode character 
+.br
+\fIchar2\fP the second Unicode character 
+.br
+\fIlang\fP language of the input 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+one of \fBLINEBREAK_MUSTBREAK\fP, \fBLINEBREAK_ALLOWBREAK\fP, \fBLINEBREAK_NOBREAK\fP, or \fBLINEBREAK_INSIDEACHAR\fP 
+.RE
+.PP
+
+.SS "void set_linebreaks_utf16 (const \fButf16_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the line breaking information for a UTF-16 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-16 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBLINEBREAK_MUSTBREAK\fP, \fBLINEBREAK_ALLOWBREAK\fP, \fBLINEBREAK_NOBREAK\fP, or \fBLINEBREAK_INSIDEACHAR\fP 
+.RE
+.PP
+\fBSee also\fP
+.RS 4
+\fBset_linebreaks\fP for a note about \fIlang\fP\&. 
+.RE
+.PP
+
+.SS "size_t set_linebreaks_utf16_per_code_point (const \fButf16_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the line breaking information for a UTF-16 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-16 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBLINEBREAK_MUSTBREAK\fP, \fBLINEBREAK_ALLOWBREAK\fP, \fBLINEBREAK_NOBREAK\fP 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+The number of entries in brks filled\&. This is equal to the number of code-points in the source string\&. 
+.RE
+.PP
+\fBSee also\fP
+.RS 4
+\fBset_linebreaks\fP for a note about \fIlang\fP\&. 
+.RE
+.PP
+
+.SS "void set_linebreaks_utf32 (const \fButf32_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the line breaking information for a UTF-32 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-32 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBLINEBREAK_MUSTBREAK\fP, \fBLINEBREAK_ALLOWBREAK\fP, \fBLINEBREAK_NOBREAK\fP, or \fBLINEBREAK_INSIDEACHAR\fP 
+.RE
+.PP
+\fBSee also\fP
+.RS 4
+\fBset_linebreaks\fP for a note about \fIlang\fP\&. 
+.RE
+.PP
+
+.SS "void set_linebreaks_utf8 (const \fButf8_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the line breaking information for a UTF-8 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-8 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBLINEBREAK_MUSTBREAK\fP, \fBLINEBREAK_ALLOWBREAK\fP, \fBLINEBREAK_NOBREAK\fP, or \fBLINEBREAK_INSIDEACHAR\fP 
+.RE
+.PP
+\fBSee also\fP
+.RS 4
+\fBset_linebreaks\fP for a note about \fIlang\fP\&. 
+.RE
+.PP
+
+.SS "size_t set_linebreaks_utf8_per_code_point (const \fButf8_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the line breaking information for a UTF-8 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-8 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBLINEBREAK_MUSTBREAK\fP, \fBLINEBREAK_ALLOWBREAK\fP, \fBLINEBREAK_NOBREAK\fP 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+The number of entries in brks filled\&. This is equal to the number of code-points in the source string\&. 
+.RE
+.PP
+\fBSee also\fP
+.RS 4
+\fBset_linebreaks\fP for a note about \fIlang\fP\&. 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

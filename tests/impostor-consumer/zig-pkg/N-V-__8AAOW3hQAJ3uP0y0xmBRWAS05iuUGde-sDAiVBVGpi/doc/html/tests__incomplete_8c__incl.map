@@ -1,0 +1,21 @@
+<map id="tests_incomplete.c" name="tests_incomplete.c">
+<area shape="rect" id="Node000001" title="Regression tests for incomplete UTF&#45;8/16 sequences." alt="" coords="155,5,286,31"/>
+<area shape="rect" id="Node000002" title=" " alt="" coords="5,79,66,105"/>
+<area shape="poly" id="edge1_Node000001_Node000002" title=" " alt="" coords="188,34,81,76,79,71,190,29"/>
+<area shape="rect" id="Node000003" title=" " alt="" coords="90,79,154,105"/>
+<area shape="poly" id="edge2_Node000001_Node000003" title=" " alt="" coords="202,33,152,72,149,68,206,30"/>
+<area shape="rect" id="Node000004" href="$linebreak_8h.html" title="Header file for the line breaking algorithm." alt="" coords="179,79,263,105"/>
+<area shape="poly" id="edge3_Node000001_Node000004" title=" " alt="" coords="222,29,223,64,218,62,219,33"/>
+<area shape="rect" id="Node000007" href="$wordbreak_8h.html" title="Header file for the word breaking (segmentation) algorithm." alt="" coords="287,79,379,105"/>
+<area shape="poly" id="edge6_Node000001_Node000007" title=" " alt="" coords="240,29,304,70,298,71,239,34"/>
+<area shape="rect" id="Node000008" href="$graphemebreak_8h.html" title="Header file for the grapheme breaking algorithm." alt="" coords="403,79,524,105"/>
+<area shape="poly" id="edge9_Node000001_Node000008" title=" " alt="" coords="262,29,410,73,405,75,262,34"/>
+<area shape="rect" id="Node000005" title=" " alt="" coords="243,153,311,178"/>
+<area shape="poly" id="edge4_Node000004_Node000005" title=" " alt="" coords="231,102,261,141,255,140,229,107"/>
+<area shape="rect" id="Node000006" href="$unibreakbase_8h.html" title="Header file for common definitions in the libunibreak library." alt="" coords="336,153,445,178"/>
+<area shape="poly" id="edge5_Node000004_Node000006" title=" " alt="" coords="250,103,350,146,345,146,249,108"/>
+<area shape="poly" id="edge7_Node000007_Node000005" title=" " alt="" coords="326,104,297,143,294,138,321,106"/>
+<area shape="poly" id="edge8_Node000007_Node000006" title=" " alt="" coords="343,102,373,141,368,140,341,107"/>
+<area shape="poly" id="edge10_Node000008_Node000005" title=" " alt="" coords="434,105,324,149,322,144,429,106"/>
+<area shape="poly" id="edge11_Node000008_Node000006" title=" " alt="" coords="454,104,415,144,412,139,449,106"/>
+</map>

@@ -1,0 +1,149 @@
+.TH "graphemebreak.c" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+graphemebreak.c \- Implementation of the grapheme breaking algorithm as described in Unicode Standard Annex 29\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include <string\&.h>\fP
+.br
+\fR#include 'graphemebreak\&.h'\fP
+.br
+\fR#include 'graphemebreakdata\&.c'\fP
+.br
+\fR#include 'indicconjunctbreakdata\&.c'\fP
+.br
+\fR#include 'indicconjunctbreakdef\&.h'\fP
+.br
+\fR#include 'emojidef\&.h'\fP
+.br
+\fR#include 'unibreakdef\&.h'\fP
+.br
+
+.SS "Macros"
+
+.in +1c
+.ti -1c
+.RI "#define \fBUNIBREAK_LAZY_INCB\fP   0"
+.br
+.in -1c
+.SS "Enumerations"
+
+.in +1c
+.ti -1c
+.RI "enum \fBRule9cStage\fP { \fBR9C_INACTIVE\fP, \fBR9C_STARTED\fP, \fBR9C_LINKER\fP, \fBR9C_END\fP }"
+.br
+.in -1c
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "void \fBinit_graphemebreak\fP (void)"
+.br
+.RI "Initializes the wordbreak internals\&. "
+.ti -1c
+.RI "void \fBset_graphemebreaks_utf8\fP (const \fButf8_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the grapheme breaking information for a UTF-8 input string\&. "
+.ti -1c
+.RI "void \fBset_graphemebreaks_utf16\fP (const \fButf16_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the grapheme breaking information for a UTF-16 input string\&. "
+.ti -1c
+.RI "void \fBset_graphemebreaks_utf32\fP (const \fButf32_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the grapheme breaking information for a UTF-32 input string\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Implementation of the grapheme breaking algorithm as described in Unicode Standard Annex 29\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Andreas Röver 
+.RE
+.PP
+
+.SH "Macro Definition Documentation"
+.PP 
+.SS "#define UNIBREAK_LAZY_INCB   0"
+
+.SH "Enumeration Type Documentation"
+.PP 
+.SS "enum \fBRule9cStage\fP"
+
+.PP
+\fBEnumerator\fP
+.in +1c
+.TP
+\f(BIR9C_INACTIVE \fP
+.TP
+\f(BIR9C_STARTED \fP
+.TP
+\f(BIR9C_LINKER \fP
+.TP
+\f(BIR9C_END \fP
+.SH "Function Documentation"
+.PP 
+.SS "void init_graphemebreak (void )"
+
+.PP
+Initializes the wordbreak internals\&. It currently does nothing, but it may in the future\&. 
+.SS "void set_graphemebreaks_utf16 (const \fButf16_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the grapheme breaking information for a UTF-16 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-16 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input (reserved for future use) 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBGRAPHEMEBREAK_BREAK\fP or \fBGRAPHEMEBREAK_NOBREAK\fP\&. First element in output array is for the break behind the first character the pointer must point to an array with at least as many elements as there are characters in the string 
+.RE
+.PP
+
+.SS "void set_graphemebreaks_utf32 (const \fButf32_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the grapheme breaking information for a UTF-32 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-32 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input (reserved for future use) 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBGRAPHEMEBREAK_BREAK\fP or \fBGRAPHEMEBREAK_NOBREAK\fP\&. First element in output array is for the break behind the first character the pointer must point to an array with at least as many elements as there are characters in the string 
+.RE
+.PP
+
+.SS "void set_graphemebreaks_utf8 (const \fButf8_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the grapheme breaking information for a UTF-8 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-8 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input (reserved for future use) 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBGRAPHEMEBREAK_BREAK\fP or \fBGRAPHEMEBREAK_NOBREAK\fP\&. First element in output array is for the break behind the first character the pointer must point to an array with at least as many elements as there are characters in the string 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

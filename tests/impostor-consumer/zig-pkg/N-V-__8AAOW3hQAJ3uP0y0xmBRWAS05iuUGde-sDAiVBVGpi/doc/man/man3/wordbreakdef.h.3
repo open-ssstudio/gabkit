@@ -1,0 +1,92 @@
+.TH "wordbreakdef.h" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+wordbreakdef.h \- Definitions of internal data structures, declarations of global variables, and function prototypes for the word breaking algorithm\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'unibreakdef\&.h'\fP
+.br
+
+.SS "Data Structures"
+
+.in +1c
+.ti -1c
+.RI "struct \fBWordBreakProperties\fP"
+.br
+.RI "Struct for entries of word break properties\&. "
+.in -1c
+.SS "Enumerations"
+
+.in +1c
+.ti -1c
+.RI "enum \fBWordBreakClass\fP { \fBWBP_Undefined\fP, \fBWBP_CR\fP, \fBWBP_LF\fP, \fBWBP_Newline\fP, \fBWBP_Extend\fP, \fBWBP_ZWJ\fP, \fBWBP_Regional_Indicator\fP, \fBWBP_Format\fP, \fBWBP_Katakana\fP, \fBWBP_Hebrew_Letter\fP, \fBWBP_ALetter\fP, \fBWBP_Single_Quote\fP, \fBWBP_Double_Quote\fP, \fBWBP_MidNumLet\fP, \fBWBP_MidLetter\fP, \fBWBP_MidNum\fP, \fBWBP_Numeric\fP, \fBWBP_ExtendNumLet\fP, \fBWBP_WSegSpace\fP, \fBWBP_Any\fP }"
+.br
+.RI "Word break classes\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Definitions of internal data structures, declarations of global variables, and function prototypes for the word breaking algorithm\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Tom Hacohen 
+.RE
+.PP
+
+.SH "Enumeration Type Documentation"
+.PP 
+.SS "enum \fBWordBreakClass\fP"
+
+.PP
+Word break classes\&. This is a direct mapping of Table 3 of Unicode Standard Annex 29, Revision 35\&. 
+.PP
+\fBEnumerator\fP
+.in +1c
+.TP
+\f(BIWBP_Undefined \fP
+.TP
+\f(BIWBP_CR \fP
+.TP
+\f(BIWBP_LF \fP
+.TP
+\f(BIWBP_Newline \fP
+.TP
+\f(BIWBP_Extend \fP
+.TP
+\f(BIWBP_ZWJ \fP
+.TP
+\f(BIWBP_Regional_Indicator \fP
+.TP
+\f(BIWBP_Format \fP
+.TP
+\f(BIWBP_Katakana \fP
+.TP
+\f(BIWBP_Hebrew_Letter \fP
+.TP
+\f(BIWBP_ALetter \fP
+.TP
+\f(BIWBP_Single_Quote \fP
+.TP
+\f(BIWBP_Double_Quote \fP
+.TP
+\f(BIWBP_MidNumLet \fP
+.TP
+\f(BIWBP_MidLetter \fP
+.TP
+\f(BIWBP_MidNum \fP
+.TP
+\f(BIWBP_Numeric \fP
+.TP
+\f(BIWBP_ExtendNumLet \fP
+.TP
+\f(BIWBP_WSegSpace \fP
+.TP
+\f(BIWBP_Any \fP
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.
