@@ -786,6 +786,92 @@ fn runSpriteBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modu
     };
 }
 
+pub const ImpostorSetOptions = struct {
+    /// Names the files and the generated module.
+    name: []const u8,
+    /// A directory with the glTF model and the files it names (buffers, textures). It is copied, so an edit of any of them rebakes.
+    source: std.Build.LazyPath,
+    /// The model's path inside `source`.
+    model: []const u8,
+    /// The clips to capture as `name[:frames[:once|loop]]`. Empty: every clip of the model.
+    clips: []const []const u8 = &.{},
+    /// Frames a clip gets when it names no count.
+    frames: u32 = 8,
+    directions: u32 = 8,
+    /// The game camera's angle down from the horizon, in degrees.
+    pitch_degrees: f32 = 35,
+    pixels_per_metre: f32 = 24,
+    /// The model's size as the game places it.
+    scale: f32 = 1,
+    /// Bake the normal texture too (per-pixel lighting). False: colour only.
+    normals: bool = true,
+    /// The coverage a texel needs to stay in the card, 0 to 0.5. 0.5 loses thin parts.
+    alpha_cut: f32 = 0.25,
+    supersample: u32 = 4,
+    atlas_width: u32 = 1024,
+    /// The rate the model's animation is sampled at.
+    vat_fps: u32 = 30,
+    /// Also write plain lit frames and a `sprites.anim.zon` (`frames`), the folder `addSpriteSet` takes.
+    sprite_frames: bool = false,
+};
+
+pub const BakedImpostorSet = struct {
+    /// Everything the baker wrote: the PNGs, `name.zon` and `name.zig`.
+    directory: std.Build.LazyPath,
+    color: std.Build.LazyPath,
+    /// Null when `normals` is false.
+    normal: ?std.Build.LazyPath,
+    manifest: std.Build.LazyPath,
+    /// `@import` of the typed clip ids (`Clip`) and the manifest (`layout`), a `gk_impostor_layout.Layout` constant.
+    zig_module: *std.Build.Module,
+    /// The folder of plain frames, when `sprite_frames` is set.
+    frames: ?std.Build.LazyPath,
+};
+
+/// Bakes a model into an impostor set with `impostor-bake` (docs/impostors.md). The PNGs and the manifest are for the game to load with
+/// `gk_impostor`; `zig_module` is the typed view of the manifest.
+pub fn addImpostors(b: *std.Build, dep: *std.Build.Dependency, options: ImpostorSetOptions) BakedImpostorSet {
+    const run = b.addRunFile(dep.namedLazyPath("gk-impostor-bake"));
+    const snapshot = b.addWriteFiles().addCopyDirectory(options.source, "sources", .{});
+    run.addArg(options.model);
+    run.addArg("--source");
+    run.addDirectoryArg2(snapshot, .{ .make_absolute = true });
+    run.addArgs(&.{ "--name", options.name });
+    run.addArg("--out");
+    const output = run.addOutputDirectoryArg2("impostor-set", .{});
+    run.addArg("--work");
+    _ = run.addOutputDirectoryArg2("impostor-work", .{});
+    for (options.clips) |clip| run.addArgs(&.{ "--clip", clip });
+    run.addArgs(&.{
+        "--frames",      b.fmt("{d}", .{options.frames}),
+        "--directions",  b.fmt("{d}", .{options.directions}),
+        "--pitch",       b.fmt("{d}", .{options.pitch_degrees}),
+        "--ppm",         b.fmt("{d}", .{options.pixels_per_metre}),
+        "--scale",       b.fmt("{d}", .{options.scale}),
+        "--alpha-cut",   b.fmt("{d}", .{options.alpha_cut}),
+        "--supersample", b.fmt("{d}", .{options.supersample}),
+        "--atlas-width", b.fmt("{d}", .{options.atlas_width}),
+        "--vat-fps",     b.fmt("{d}", .{options.vat_fps}),
+    });
+    if (!options.normals) run.addArg("--no-normals");
+    var frames: ?std.Build.LazyPath = null;
+    if (options.sprite_frames) {
+        run.addArg("--sprite-frames");
+        frames = run.addOutputDirectoryArg2("impostor-frames", .{});
+    }
+    return .{
+        .directory = output,
+        .color = output.path(b, b.fmt("{s}-color.png", .{options.name})),
+        .normal = if (options.normals) output.path(b, b.fmt("{s}-normal.png", .{options.name})) else null,
+        .manifest = output.path(b, b.fmt("{s}.zon", .{options.name})),
+        .zig_module = b.createModule(.{
+            .root_source_file = output.path(b, b.fmt("{s}.zig", .{options.name})),
+            .imports = &.{.{ .name = "gk_impostor_layout", .module = dep.module("gk_impostor_layout") }},
+        }),
+        .frames = frames,
+    };
+}
+
 pub const LocCatalogOptions = struct {
     /// Lokate's GabKit-mode output: languages.json, <Table>.csv, dynamic.json, styles.json, <Table>.links.json.
     source: std.Build.LazyPath,

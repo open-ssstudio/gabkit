@@ -32,6 +32,7 @@ const usage =
     \\  --vat-fps N         rate the model's animation is sampled at (30)
     \\  --sprite-frames DIR also write plain lit frames and a sprites.anim.zon for sprite-bake
     \\  --work DIR          scratch and cache directory (default OUT/.impostor-work)
+    \\  --source DIR        MODEL is relative to DIR (the build helper snapshots the model's folder there)
     \\
 ;
 
@@ -59,6 +60,8 @@ const Args = struct {
     vat_fps: u32 = 30,
     sprite_frames: ?[]const u8 = null,
     work: ?[]const u8 = null,
+    /// A directory the model path is relative to (the build helper passes a snapshot of the model's folder).
+    source: ?[]const u8 = null,
 };
 
 const ClipArg = pipeline.ClipArg;
@@ -78,7 +81,7 @@ fn parseArgs(a: std.mem.Allocator, io: Io, argv: []const [:0]const u8) !Args {
             if (i >= argv.len) fail(io, "{s} needs a value", .{arg});
             const v: []const u8 = argv[i];
             const opt = arg[2..];
-            if (std.mem.eql(u8, opt, "out")) r.out = v else if (std.mem.eql(u8, opt, "name")) r.name = v else if (std.mem.eql(u8, opt, "work")) r.work = v else if (std.mem.eql(u8, opt, "sprite-frames")) r.sprite_frames = v else if (std.mem.eql(u8, opt, "clip")) {
+            if (std.mem.eql(u8, opt, "out")) r.out = v else if (std.mem.eql(u8, opt, "name")) r.name = v else if (std.mem.eql(u8, opt, "work")) r.work = v else if (std.mem.eql(u8, opt, "source")) r.source = v else if (std.mem.eql(u8, opt, "sprite-frames")) r.sprite_frames = v else if (std.mem.eql(u8, opt, "clip")) {
                 var it = std.mem.splitScalar(u8, v, ':');
                 const name = it.next().?;
                 var c: ClipArg = .{ .name = name, .frames = null, .once = null };
@@ -109,11 +112,12 @@ pub fn main(init: std.process.Init) !void {
     const a = arena_state.allocator();
     const args = try parseArgs(a, io, try init.minimal.args.toSlice(a));
 
+    const model_path = if (args.source) |dir| try std.fs.path.join(a, &.{ dir, args.model }) else args.model;
     const model_file = std.fs.path.basename(args.model);
     const stem = model_file[0 .. std.mem.lastIndexOfScalar(u8, model_file, '.') orelse model_file.len];
     const name = args.name orelse stem;
     var baked = pipeline.bakeModel(gpa, io, .{
-        .model = args.model,
+        .model = model_path,
         .name = name,
         .clips = args.clips.items,
         .frames = args.frames,
