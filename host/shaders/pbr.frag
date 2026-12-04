@@ -102,7 +102,7 @@ layout(set=3,binding=1,std140) uniform Material {
     vec4 base_color;
     vec4 emissive;   // rgb factor, w: occlusion strength
     vec4 params;     // metallic, roughness, normal scale, alpha cutoff
-    uvec4 flags;     // x: bit 0 normal map, bit 1 base colour is sRGB, bit 2 emissive is sRGB, bit 3 metal-roughness map, bit 4 occlusion map, bit 5 emissive map
+    uvec4 flags;     // x: bit 0 normal map, bit 1 base colour is sRGB, bit 2 emissive is sRGB, bit 3 metal-roughness map, bit 4 occlusion map, bit 5 emissive map, bit 6 flat primitive (the facet normal replaces the vertex normal)
 #ifdef LIGHTS
     vec4 wet_params; // x: porosity (how much of the rain's darkening the material takes; 1 default)
 #endif
@@ -397,6 +397,10 @@ void main() {
     if ((flags.x & 2u) != 0u) base.rgb = srgbToLinear(base.rgb);
     base *= base_color * v_color;
     float alpha = base.a;
+    // A flat primitive's facet vector, taken before a cutout's discard: the derivatives of a pixel in a quad with a discarded
+    // neighbour are undefined (a uniform branch: every pixel of the draw takes it together).
+    vec3 facet = vec3(0.0);
+    if ((flags.x & 64u) != 0u) facet = cross(dFdx(v_world), dFdy(v_world));
 #if defined(ALPHA_MASK)
     if (alpha < params.w) discard;
     alpha = 1.0;
@@ -410,7 +414,7 @@ void main() {
     if ((flags.x & 64u) != 0u) {
         // A flat primitive (GKMS version 3, no split corners): the facet normal from the screen-space derivatives of the world position,
         // turned to face the viewer, so neither a back face nor a flipped screen axis needs another rule. It has no normal map.
-        n = normalize(cross(dFdx(v_world), dFdy(v_world)));
+        if (dot(facet, facet) > 0.0) n = normalize(facet); // a sliver without area keeps the vertex normal
         if (dot(n, camera.w > 0.5 ? camera.xyz : camera.xyz - v_world) < 0.0) n = -n;
     } else if ((flags.x & 1u) != 0u) {
         vec3 t = normalize(v_tangent.xyz);

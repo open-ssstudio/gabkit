@@ -153,7 +153,7 @@ pub const Mesh = struct {
     strings_off: u32,
     strings_len: u32,
     data_off: u32,
-    /// Version 2 only; zero in version 1.
+    /// Versions 2 and 3; zero in version 1.
     skin_count: u32 = 0,
     skins_off: u32 = 0,
     skin_joint_count: u32 = 0,

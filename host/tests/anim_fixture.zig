@@ -152,6 +152,15 @@ pub const Armature = struct {
 };
 
 pub fn armatureBlob(a: std.mem.Allocator, wide: bool, color: [4]f32, armature: Armature) ![]u8 {
+    return armatureBlobFlags(a, wide, color, armature, 0);
+}
+
+/// The strip marked flat (GKMS version 3): it lies in one plane, so its facet normal is its stored normal in the bind pose.
+pub fn flatSkinnedBlob(a: std.mem.Allocator, wide: bool, color: [4]f32) ![]u8 {
+    return armatureBlobFlags(a, wide, color, .{}, format.prim_flat_normals);
+}
+
+fn armatureBlobFlags(a: std.mem.Allocator, wide: bool, color: [4]f32, armature: Armature, extra_flags: u32) ![]u8 {
     const n = jointCount(wide);
     const nodes = try a.alloc(write.NodeIn, n + 2);
     defer a.free(nodes);
@@ -169,7 +178,7 @@ pub fn armatureBlob(a: std.mem.Allocator, wide: bool, color: [4]f32, armature: A
     return write.build(a, .{
         .nodes = nodes,
         .meshes = &.{.{ .first_primitive = 0, .primitive_count = 1 }},
-        .primitives = &.{.{ .material = 0, .flags = format.prim_has_uv, .vertices = v, .indices = .{ .u16 = &idx }, .skin = 0, .skin_vertices = sv }},
+        .primitives = &.{.{ .material = 0, .flags = format.prim_has_uv | extra_flags, .vertices = v, .indices = .{ .u16 = &idx }, .skin = 0, .skin_vertices = sv }},
         .materials = &.{material(color)},
         .skins = &.{.{ .joints = joints }},
     });

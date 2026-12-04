@@ -86,9 +86,6 @@ const burst_at = 100;
 const walker_count = 5;
 const showcase_centre = [2]f32{ -12, 0 };
 
-/// The baked humanoids: the hero (heroes are skinned live from its rig; its VAT is the reference of the check) and the soldier
-/// (the same body with a rigid sword on its right hand: the crowd's VAT, which bakes the sword with the hand). Mesh and VAT
-/// bytes are slices of the pack.
 /// `--horde`: a game model baked as it is and with `.flat = true` (GKMS version 3, GKIT-107.2); mesh and VAT bytes.
 const HordeBytes = struct { mesh: []const u8, vat: []const u8 };
 const horde_bakes = [_]struct { name: []const u8, extra: []const u8 }{
@@ -96,6 +93,9 @@ const horde_bakes = [_]struct { name: []const u8, extra: []const u8 }{
     .{ .name = "flat", .extra = ", .flat = true" },
 };
 
+/// The baked humanoids: the hero (heroes are skinned live from its rig; its VAT is the reference of the check) and the soldier
+/// (the same body with a rigid sword on its right hand: the crowd's VAT, which bakes the sword with the hand). Mesh and VAT
+/// bytes are slices of the pack.
 const Assets = struct {
     pack: []align(assets.alignment) u8,
     mesh_bytes: []const u8,

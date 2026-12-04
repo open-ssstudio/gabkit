@@ -883,6 +883,9 @@ const OccDraw = struct {
 };
 /// The VAT vertex shader's uniform (pbr-vat.vert): draw is first instance, 0, vertices per frame and the primitive's first
 /// vertex in a frame; then the quantisation box.
+/// Material flag bit 6 (`pbr.frag`): the primitive is flat.
+const flat_flag: u32 = 64;
+
 const VatUniform = extern struct { view_proj: [16]f32, draw: [4]u32, bound_min: [4]f32, bound_size: [4]f32, cfog: ClassicFogUniform = .{} };
 pub const SceneUniform = extern struct {
     sun_dir: [4]f32,
@@ -1026,8 +1029,6 @@ const PrimRec = struct {
     identity: bool,
     /// `alpha mode * 2 + double sided`.
     variant: u8,
-    /// A flat primitive (GKMS version 3): the pixel stage derives its facet normal; its stored normals are placeholders.
-    flat: bool = false,
     material: MaterialUniform,
     textures: [5]?Texture = @splat(null),
     samplers: [5]?*sdl.SDL_GPUSampler = @splat(null),
@@ -2224,10 +2225,9 @@ pub const State = struct {
                     static_max = static_max.max(rec.aabb.max);
                 }
                 try s.fillMaterial(device, &rec, mesh, prim.material, resolver);
-                if (prim.flatNormals()) {
-                    rec.flat = true;
-                    rec.material.flags[0] |= 64; // pbr.frag: the facet normal comes from the derivatives of the world position
-                }
+                // A flat primitive (GKMS version 3): pbr.frag takes the facet normal from the derivatives of the world position, and the
+                // VAT vertex stage skips the normal (the VAT draw passes the same bit on).
+                if (prim.flatNormals()) rec.material.flags[0] |= flat_flag;
                 bounds_min = bounds_min.min(rec.aabb.min);
                 bounds_max = bounds_max.max(rec.aabb.max);
                 try list.append(s.a, rec);
@@ -5786,7 +5786,7 @@ pub const State = struct {
                     const uniform: VatUniform = .{
                         .view_proj = view_proj,
                         .draw = .{ d.first, scene.clip_bits, vat.vertex_count, vat.bases[prim.gk_index] },
-                        .bound_min = .{ vat.bound_min[0], vat.bound_min[1], vat.bound_min[2], @floatFromInt(@intFromBool(prim.flat)) },
+                        .bound_min = .{ vat.bound_min[0], vat.bound_min[1], vat.bound_min[2], @floatFromInt(@intFromBool(prim.material.flags[0] & flat_flag != 0)) },
                         .bound_size = vat.bound_size,
                         .cfog = vertex_cfog,
                     };

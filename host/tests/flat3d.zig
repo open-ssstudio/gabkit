@@ -1,4 +1,4 @@
-//! Flat primitives (docs/3d.md "Flat primitives", docs/formats/mesh.md version 3) on the GPU (lavapipe in CI): a cube welded to its
+//! Flat primitives (docs/3d.md "Flat models (GKMS version 3)", docs/formats/mesh.md "Flat primitives") on the GPU (lavapipe in CI): a cube welded to its
 //! eight corners and marked flat shades like the cube with a split corner per face, in the lit, ambient-occluded, wet and
 //! double-sided paths, and the flag is what does it. It adds no pipeline: a flat and a split model draw through the same ones.
 const std = @import("std");
@@ -9,6 +9,7 @@ const gk_mesh = @import("gk_mesh");
 const Vec3 = g3.Vec3;
 const Mat4 = g3.Mat4;
 const base = @import("scene3d.zig");
+const fixture = @import("anim_fixture.zig");
 const Rig = base.Rig;
 const pipelineCount = @import("wade3d.zig").pipelineCount;
 
@@ -17,7 +18,7 @@ const stride = gk_mesh.format.vertex_stride;
 
 /// `source` (a mesh of one primitive) with the vertices at one position merged into the first, the stored normals and tangents
 /// replaced by the baker's placeholders, and, with `flag`, marked flat. The triangles are the source's, in order.
-fn welded(a: std.mem.Allocator, source: []const u8, flag: bool, double_sided: bool) ![]u8 {
+fn welded(a: std.mem.Allocator, source: []const u8, flag: bool, material: gk_mesh.write.MaterialIn) ![]u8 {
     const m = try gk_mesh.Mesh.parse(source);
     const p = m.primitive(0);
     const vx = m.vertexBytes(0);
@@ -52,19 +53,21 @@ fn welded(a: std.mem.Allocator, source: []const u8, flag: bool, double_sided: bo
             .vertices = verts.items,
             .indices = .{ .u16 = indices.items },
         }},
-        .materials = &.{.{ .metallic = 0, .roughness = 0.6, .double_sided = double_sided }},
+        .materials = &.{material},
         .images = &.{},
     });
 }
 
 const Meshes = struct { split: gpu.MeshId, flat: gpu.MeshId, unflagged: gpu.MeshId };
 
-fn load(a: std.mem.Allocator, rig: *Rig, double_sided: bool) !Meshes {
-    const source = try host.shapes.cube(a, 1, .{ .metallic = 0, .roughness = 0.6, .double_sided = double_sided }, &.{});
+const smooth: gk_mesh.write.MaterialIn = .{ .metallic = 0, .roughness = 0.6 };
+
+fn load(a: std.mem.Allocator, rig: *Rig, material: gk_mesh.write.MaterialIn) !Meshes {
+    const source = try host.shapes.cube(a, 1, material, &.{});
     defer a.free(source);
-    const flat = try welded(a, source, true, double_sided);
+    const flat = try welded(a, source, true, material);
     defer a.free(flat);
-    const unflagged = try welded(a, source, false, double_sided);
+    const unflagged = try welded(a, source, false, material);
     defer a.free(unflagged);
     try testing.expectEqual(@as(u16, 3), (try gk_mesh.Mesh.parse(flat)).version);
     return .{
@@ -110,7 +113,7 @@ test "a welded flat cube shades like the cube with split corners: sun, lights, o
     const a = testing.allocator;
     const rig = try Rig.init(a);
     defer rig.deinit(a);
-    const m = try load(a, rig, false);
+    const m = try load(a, rig, smooth);
     const turn = Mat4.fromTrs(.{ .translation = Vec3.zero, .rotation = g3.Quat.fromAxisAngle(Vec3.unit_y, 0.5), .scale = Vec3.splat(1.5) });
     var split = [_]gpu.Instance3d{.{ .mesh = m.split, .world = turn }};
     var flat = [_]gpu.Instance3d{.{ .mesh = m.flat, .world = turn }};
@@ -144,7 +147,7 @@ test "the flag, not the geometry, makes the welded cube flat; and a flat model a
     const a = testing.allocator;
     const rig = try Rig.init(a);
     defer rig.deinit(a);
-    const m = try load(a, rig, false);
+    const m = try load(a, rig, smooth);
     const turn = Mat4.fromTrs(.{ .translation = Vec3.zero, .scale = Vec3.splat(1.5) });
     var split = [_]gpu.Instance3d{.{ .mesh = m.split, .world = turn }};
     var unflagged = [_]gpu.Instance3d{.{ .mesh = m.unflagged, .world = turn }};
@@ -165,7 +168,7 @@ test "a double-sided flat cube seen from inside is lit on the face seen" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
     defer rig.deinit(a);
-    const m = try load(a, rig, true);
+    const m = try load(a, rig, .{ .metallic = 0, .roughness = 0.6, .double_sided = true });
     // The camera inside a large cube: only back faces are visible.
     var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
     cam.lookAt(Vec3.init(0.5, 0.2, 0.6), Vec3.init(-3, -1, -4), Vec3.unit_y);
@@ -180,4 +183,91 @@ test "a double-sided flat cube seen from inside is lit on the face seen" {
     try shoot(rig, s);
     const d = diff(&want, &rig.pixels);
     try testing.expect(d.over == 0);
+}
+
+test "an orthographic camera, as the horde game's: the facet is turned toward the direction of the view" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const m = try load(a, rig, smooth);
+    const turn = Mat4.fromTrs(.{ .translation = Vec3.zero, .rotation = g3.Quat.fromAxisAngle(Vec3.unit_y, 0.7), .scale = Vec3.splat(1.5) });
+    var split = [_]gpu.Instance3d{.{ .mesh = m.split, .world = turn }};
+    var flat = [_]gpu.Instance3d{.{ .mesh = m.flat, .world = turn }};
+    var lamp = [_]gpu.Light3d{.{ .position = .{ 1.5, 1.2, 2 }, .range = 8, .intensity = 5 }};
+    var cam = g3.Camera.ortho(5, 1.0, 1, 100, .metal);
+    cam.lookAt(Vec3.init(2.2, 2.4, 3.2).scale(5), Vec3.zero, Vec3.unit_y);
+    var s = sceneOf(&split, &lamp);
+    s.camera = cam;
+    try shoot(rig, s);
+    const want = rig.pixels;
+    s.instances = &flat;
+    try shoot(rig, s);
+    try testing.expect(diff(&want, &rig.pixels).over == 0);
+    try testing.expect(diff(&want, &rig.pixels).max <= 4);
+}
+
+test "the alpha-mask variants shade a flat primitive like the split one (the derivatives come before the discard)" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const m = try load(a, rig, .{ .metallic = 0, .roughness = 0.6, .alpha_mode = .mask, .alpha_cutoff = 0.5 });
+    const turn = Mat4.fromTrs(.{ .translation = Vec3.zero, .rotation = g3.Quat.fromAxisAngle(Vec3.unit_y, 0.5), .scale = Vec3.splat(1.5) });
+    var split = [_]gpu.Instance3d{.{ .mesh = m.split, .world = turn }};
+    var flat = [_]gpu.Instance3d{.{ .mesh = m.flat, .world = turn }};
+    var lamp = [_]gpu.Light3d{.{ .position = .{ 1.5, 1.2, 2 }, .range = 8, .intensity = 5 }};
+    for ([2][]const gpu.Light3d{ &.{}, &lamp }) |lights| {
+        var s = sceneOf(&split, lights);
+        try shoot(rig, s);
+        const want = rig.pixels;
+        s.instances = &flat;
+        try shoot(rig, s);
+        const d = diff(&want, &rig.pixels);
+        try testing.expect(d.over == 0 and d.max <= 4);
+        var lit: usize = 0;
+        var i: usize = 0;
+        while (i < want.len) : (i += 4) lit += @intFromBool(@as(u32, want[i]) + want[i + 1] + want[i + 2] > 30);
+        try testing.expect(lit > 500);
+    }
+}
+
+test "a flat VAT draws like a split VAT, in the sun, with a light, and in the shadow maps" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const color = [4]f32{ 0.9, 0.6, 0.3, 1 };
+    const identity = Mat4.identity.m;
+    const poses = [_]fixture.Pose{ fixture.pose(&.{ identity, fixture.bend(0, 0) }), fixture.pose(&.{ identity, fixture.bend(0, 0) }) };
+    const clips = [_]fixture.ClipPoses{.{ .name = "still", .fps = 2, .loop = true, .poses = &poses }};
+    var vats: [2]gpu.VatId = undefined;
+    for ([2]bool{ false, true }, &vats) |is_flat, *v| {
+        const bytes = if (is_flat) try fixture.flatSkinnedBlob(a, false, color) else try fixture.skinnedBlob(a, false, color);
+        defer a.free(bytes);
+        const vat_bytes = try fixture.vatBlob(a, bytes, &clips);
+        defer a.free(vat_bytes);
+        v.* = try rig.drawer.loadVat(try rig.drawer.loadMesh(bytes, null), vat_bytes);
+    }
+    const floor = Mat4.fromTrs(.{ .translation = Vec3.init(0, -1.6, 0), .scale = Vec3.init(20, 0.2, 20) });
+    var ground = [_]gpu.Instance3d{.{ .mesh = rig.cube, .world = floor }};
+    var lamp = [_]gpu.Light3d{.{ .position = .{ 1.5, 1.2, 2 }, .range = 8, .intensity = 5 }};
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(2, 0.5, 3), Vec3.init(0, -0.5, 0), Vec3.unit_y);
+    const world = Mat4.fromTrs(.{ .translation = Vec3.init(0, -1, 0), .rotation = g3.Quat.fromAxisAngle(Vec3.unit_y, 0.6) });
+    var split = [_]gpu.VatInstance3d{.{ .vat = vats[0], .world = world }};
+    var flat = [_]gpu.VatInstance3d{.{ .vat = vats[1], .world = world }};
+    for ([_]struct { lights: []const gpu.Light3d, shadows: bool }{ .{ .lights = &.{}, .shadows = false }, .{ .lights = &lamp, .shadows = false }, .{ .lights = &lamp, .shadows = true } }) |v| {
+        var s = sceneOf(&ground, v.lights);
+        s.camera = cam;
+        s.vat_instances = &split;
+        if (v.shadows) s.shadows = .{};
+        try shoot(rig, s);
+        const want = rig.pixels;
+        s.vat_instances = &flat;
+        try shoot(rig, s);
+        const d = diff(&want, &rig.pixels);
+        try testing.expect(d.max <= 4);
+        // The strip is in the picture: more than the floor's pixels differ from a frame without it.
+        s.vat_instances = &.{};
+        try shoot(rig, s);
+        try testing.expect(diff(&want, &rig.pixels).over > 200);
+    }
 }

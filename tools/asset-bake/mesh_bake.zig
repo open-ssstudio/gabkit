@@ -723,51 +723,53 @@ const Baker = struct {
         if (flat) flags |= fmt_.prim_flat_normals;
         if (uv_v != null) flags |= fmt_.prim_has_uv;
         if (col_v != null) flags |= fmt_.prim_has_color;
-        if (nrm_v) |nv| {
-            for (src_idx, 0..) |v, k| {
-                const x = nv[v * 3 ..][0..3].*;
-                cnrm[k * 3 ..][0..3].* = normalized3(x) orelse .{ 0, 1, 0 };
-            }
-        } else {
-            flags |= fmt_.prim_generated_normals;
-            var t: usize = 0;
-            while (t < n / 3) : (t += 1) {
-                const f = faceNormal(cpos[t * 9 ..][0..9]);
-                for (0..3) |k| cnrm[(t * 3 + k) * 3 ..][0..3].* = f;
-            }
-        }
         const ctan = try a.alloc(f32, n * 4);
         if (flat) {
             for (0..n) |k| {
                 ctan[k * 4 ..][0..4].* = .{ 1, 0, 0, 1 };
                 cnrm[k * 3 ..][0..3].* = .{ 0, 1, 0 };
             }
-        } else if (tan_v != null and nrm_v != null) {
-            const tv = tan_v.?;
-            for (src_idx, 0..) |v, k| {
-                const t3 = normalized3(tv[v * 4 ..][0..3].*) orelse tangentFromNormal(cnrm[k * 3 ..][0..3].*);
-                ctan[k * 4 ..][0..3].* = t3;
-                ctan[k * 4 + 3] = if (tv[v * 4 + 3] < 0) -1 else 1;
-            }
         } else {
-            flags |= fmt_.prim_generated_tangents;
-            if (uv_v != null) {
-                // MikkTSpace-compatible, as the glTF specification asks for missing tangents.
-                mo.meshopt_generateTangents(ctan.ptr, null, n, cpos.ptr, n, 12, cnrm.ptr, 12, cuv.ptr, 8, mo.meshopt_TangentCompatible);
-                // meshoptimizer takes the bitangent along +V; glTF's normal maps have green along -V (the image's top),
-                // and the sign is defined for B = cross(N, T) * w. Flip w, as three.js does for generated tangents.
-                for (0..n) |k| ctan[k * 4 + 3] = -ctan[k * 4 + 3];
+            if (nrm_v) |nv| {
+                for (src_idx, 0..) |v, k| {
+                    const x = nv[v * 3 ..][0..3].*;
+                    cnrm[k * 3 ..][0..3].* = normalized3(x) orelse .{ 0, 1, 0 };
+                }
             } else {
-                for (0..n) |k| {
-                    ctan[k * 4 ..][0..3].* = tangentFromNormal(cnrm[k * 3 ..][0..3].*);
-                    ctan[k * 4 + 3] = 1;
+                flags |= fmt_.prim_generated_normals;
+                var t: usize = 0;
+                while (t < n / 3) : (t += 1) {
+                    const f = faceNormal(cpos[t * 9 ..][0..9]);
+                    for (0..3) |k| cnrm[(t * 3 + k) * 3 ..][0..3].* = f;
                 }
             }
-            for (0..n) |k| {
-                const t3 = ctan[k * 4 ..][0..3].*;
-                const ok = std.math.isFinite(t3[0] + t3[1] + t3[2]) and (t3[0] != 0 or t3[1] != 0 or t3[2] != 0);
-                if (!ok) ctan[k * 4 ..][0..3].* = tangentFromNormal(cnrm[k * 3 ..][0..3].*);
-                ctan[k * 4 + 3] = if (ctan[k * 4 + 3] < 0) -1 else 1;
+                if (tan_v != null and nrm_v != null) {
+                const tv = tan_v.?;
+                for (src_idx, 0..) |v, k| {
+                    const t3 = normalized3(tv[v * 4 ..][0..3].*) orelse tangentFromNormal(cnrm[k * 3 ..][0..3].*);
+                    ctan[k * 4 ..][0..3].* = t3;
+                    ctan[k * 4 + 3] = if (tv[v * 4 + 3] < 0) -1 else 1;
+                }
+            } else {
+                flags |= fmt_.prim_generated_tangents;
+                if (uv_v != null) {
+                    // MikkTSpace-compatible, as the glTF specification asks for missing tangents.
+                    mo.meshopt_generateTangents(ctan.ptr, null, n, cpos.ptr, n, 12, cnrm.ptr, 12, cuv.ptr, 8, mo.meshopt_TangentCompatible);
+                    // meshoptimizer takes the bitangent along +V; glTF's normal maps have green along -V (the image's top),
+                    // and the sign is defined for B = cross(N, T) * w. Flip w, as three.js does for generated tangents.
+                    for (0..n) |k| ctan[k * 4 + 3] = -ctan[k * 4 + 3];
+                } else {
+                    for (0..n) |k| {
+                        ctan[k * 4 ..][0..3].* = tangentFromNormal(cnrm[k * 3 ..][0..3].*);
+                        ctan[k * 4 + 3] = 1;
+                    }
+                }
+                for (0..n) |k| {
+                    const t3 = ctan[k * 4 ..][0..3].*;
+                    const ok = std.math.isFinite(t3[0] + t3[1] + t3[2]) and (t3[0] != 0 or t3[1] != 0 or t3[2] != 0);
+                    if (!ok) ctan[k * 4 ..][0..3].* = tangentFromNormal(cnrm[k * 3 ..][0..3].*);
+                    ctan[k * 4 + 3] = if (ctan[k * 4 + 3] < 0) -1 else 1;
+                }
             }
         }
 
