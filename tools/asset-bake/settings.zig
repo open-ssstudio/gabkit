@@ -56,6 +56,10 @@ pub const Mesh = struct {
     /// Reorder triangles and vertices for the GPU: vertex cache, overdraw, vertex fetch (meshoptimizer). Off keeps the
     /// source order (vertices are still deduplicated).
     optimize: bool = true,
+    /// Flat-shade the file's primitives: the pixel stage derives the facet normal, so the baker merges corners by position, UV, colour and
+    /// skin alone (a faceted model needs about a fifth of the vertices) and marks the primitive `flat normals` (docs/formats/mesh.md,
+    /// GKMS version 3). A primitive whose material has a normal map stays as it is, with a warning. Off keeps the source normals.
+    flat: bool = false,
     /// Skeletal animation bake (docs/formats/anim3d.md), used when the glTF has skins. ozz's optimiser thins the keys: a
     /// joint's rotation, translation and scale may move by at most `anim_tolerance` meters measured at `anim_distance` meters
     /// from the joint (ozz's defaults: 1 mm at 10 cm). Off keeps every key.

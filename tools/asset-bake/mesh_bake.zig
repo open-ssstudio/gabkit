@@ -69,7 +69,7 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
         return c.fail("anim_tolerance and anim_distance must be positive finite numbers", .{});
     }
     if (s.vat) try vat_bake.checkSettings(c, s);
-    var b: Baker = .{ .c = c, .data = &parsed.*, .optimize = s.optimize, .notes = .init(c.a) };
+    var b: Baker = .{ .c = c, .data = &parsed.*, .optimize = s.optimize, .flat = s.flat, .notes = .init(c.a) };
     try b.checkExtensions();
     try b.loadBuffers();
     // cgltf reads accessors through typed pointers and its validation does not check alignment: check it first.
@@ -148,6 +148,8 @@ const Baker = struct {
     c: *Context,
     data: *gltf.cgltf_data,
     optimize: bool,
+    flat: bool,
+    warned_flat_normal_map: bool = false,
     notes: std.Io.Writer.Allocating,
     deps: std.ArrayList([]const u8) = .empty,
 
@@ -709,6 +711,16 @@ const Baker = struct {
             }
         }
         var flags: u32 = 0;
+        // Flat: no normal or tangent is read, so the corners merge on position, UV, colour and skin. A normal map needs the tangent frame.
+        var flat = b.flat;
+        if (flat and p.material != null and p.material.*.normal_texture.texture != null) {
+            flat = false;
+            if (!b.warned_flat_normal_map) {
+                b.warned_flat_normal_map = true;
+                try b.warn("flat is ignored on primitives whose material has a normal map", .{});
+            }
+        }
+        if (flat) flags |= fmt_.prim_flat_normals;
         if (uv_v != null) flags |= fmt_.prim_has_uv;
         if (col_v != null) flags |= fmt_.prim_has_color;
         if (nrm_v) |nv| {
@@ -725,7 +737,12 @@ const Baker = struct {
             }
         }
         const ctan = try a.alloc(f32, n * 4);
-        if (tan_v != null and nrm_v != null) {
+        if (flat) {
+            for (0..n) |k| {
+                ctan[k * 4 ..][0..4].* = .{ 1, 0, 0, 1 };
+                cnrm[k * 3 ..][0..3].* = .{ 0, 1, 0 };
+            }
+        } else if (tan_v != null and nrm_v != null) {
             const tv = tan_v.?;
             for (src_idx, 0..) |v, k| {
                 const t3 = normalized3(tv[v * 4 ..][0..3].*) orelse tangentFromNormal(cnrm[k * 3 ..][0..3].*);
