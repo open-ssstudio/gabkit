@@ -34,8 +34,9 @@ void main() {
     vec2 corner = (vec2(t0) + 1.0) / vec2(textureSize(t_ao, 0));
     vec4 gv = textureGather(t_ao, corner, 0);
     vec4 gd = textureGather(t_ao, corner, 1);
-    // A texel without a surface (-1e30) gets a weight of exactly 0: its squared distance overflows and exp gives 0.
-    vec4 dd = (gd - dc) * inv_tol;
+    // A texel without a surface (-1e30) gets a weight of 0: the distance is clamped to 16 tolerances, so exp(-256) is 0 in a 32-bit
+    // float, which is not left to fast math's exp(-inf).
+    vec4 dd = clamp((gd - dc) * inv_tol, -16.0, 16.0);
     vec4 w = vec4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y)) * exp(-dd * dd);
     float weight = w.x + w.y + w.z + w.w;
     // A pixel no tap agrees with (a thin sliver far from its neighbours in depth) keeps the nearest texel's own value.

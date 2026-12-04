@@ -116,6 +116,12 @@ pub const shaders = struct {
     pub const pbr_lit = .{ @embedFile("shaders/pbr-lit.frag.spv"), @embedFile("shaders/pbr-lit.frag.msl") };
     pub const pbr_lit_mask = .{ @embedFile("shaders/pbr-lit-mask.frag.spv"), @embedFile("shaders/pbr-lit-mask.frag.msl") };
     pub const pbr_lit_blend = .{ @embedFile("shaders/pbr-lit-blend.frag.spv"), @embedFile("shaders/pbr-lit-blend.frag.msl") };
+    pub const pbr_lit_slim = .{ @embedFile("shaders/pbr-lit-slim.frag.spv"), @embedFile("shaders/pbr-lit-slim.frag.msl") };
+    pub const pbr_lit_slim_mask = .{ @embedFile("shaders/pbr-lit-slim-mask.frag.spv"), @embedFile("shaders/pbr-lit-slim-mask.frag.msl") };
+    pub const pbr_lit_slim_blend = .{ @embedFile("shaders/pbr-lit-slim-blend.frag.spv"), @embedFile("shaders/pbr-lit-slim-blend.frag.msl") };
+    pub const pbr_lit_slim_wet = .{ @embedFile("shaders/pbr-lit-slim-wet.frag.spv"), @embedFile("shaders/pbr-lit-slim-wet.frag.msl") };
+    pub const pbr_lit_slim_wet_mask = .{ @embedFile("shaders/pbr-lit-slim-wet-mask.frag.spv"), @embedFile("shaders/pbr-lit-slim-wet-mask.frag.msl") };
+    pub const pbr_lit_slim_wet_blend = .{ @embedFile("shaders/pbr-lit-slim-wet-blend.frag.spv"), @embedFile("shaders/pbr-lit-slim-wet-blend.frag.msl") };
     pub const shadow = .{ @embedFile("shaders/shadow.frag.spv"), @embedFile("shaders/shadow.frag.msl") };
     pub const shadow_mask = .{ @embedFile("shaders/shadow-mask.frag.spv"), @embedFile("shaders/shadow-mask.frag.msl") };
     /// The skinned and the vertex-animation-texture variants of `pbr_vertex` (docs/3d.md "GPU skinning", "VAT crowds").
@@ -160,6 +166,12 @@ pub const shaders = struct {
     pub const ao_blur = .{ @embedFile("shaders/ao-blur.frag.spv"), @embedFile("shaders/ao-blur.frag.msl") };
     pub const ao_up = .{ @embedFile("shaders/ao-up.frag.spv"), @embedFile("shaders/ao-up.frag.msl") };
     pub const dof = .{ @embedFile("shaders/dof.frag.spv"), @embedFile("shaders/dof.frag.msl") };
+    pub const dof_low = .{ @embedFile("shaders/dof-low.frag.spv"), @embedFile("shaders/dof-low.frag.msl") };
+    pub const dof_low_down = .{ @embedFile("shaders/dof-low-down.frag.spv"), @embedFile("shaders/dof-low-down.frag.msl") };
+    pub const dof_low_blur = .{ @embedFile("shaders/dof-low-blur.frag.spv"), @embedFile("shaders/dof-low-blur.frag.msl") };
+    pub const dof_mid = .{ @embedFile("shaders/dof-mid.frag.spv"), @embedFile("shaders/dof-mid.frag.msl") };
+    pub const dof_mid_down = .{ @embedFile("shaders/dof-mid-down.frag.spv"), @embedFile("shaders/dof-mid-down.frag.msl") };
+    pub const dof_mid_gather = .{ @embedFile("shaders/dof-mid-gather.frag.spv"), @embedFile("shaders/dof-mid-gather.frag.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
@@ -239,6 +251,7 @@ test {
     _ = @import("src/gpu/gpu_timing.zig");
     _ = @import("tests/classic_fog3d.zig");
     _ = @import("tests/ao3d.zig");
+    _ = @import("tests/flat3d.zig");
     _ = @import("tests/wet3d.zig");
     _ = @import("tests/wade3d.zig");
     _ = @import("src/gpu/scene3d.zig");

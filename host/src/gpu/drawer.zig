@@ -3421,6 +3421,7 @@ pub const Drawer = struct {
         if (!drawer.post.on() and !drawer.light.on() and drawer.post.world != null) {
             drawer.post.release(drawer.device);
             drawer.builtin.bloom.releaseLevels(drawer.device);
+            drawer.builtin.dof.releaseHalf(drawer.device);
             // Once, on this transition: the effects the frame lists are told to release (a size of 0). An effect that merely declines in `accept`
             // keeps its textures.
             drawer.releaseListedEffects();
@@ -4980,7 +4981,8 @@ pub const Drawer = struct {
     pub fn prepare3d(drawer: *Drawer) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
-        try drawer.buildScene3d(if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.swapchain_format else null);
+        const window = if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.swapchain_format else drawer.device.window_format;
+        try drawer.buildScene3d(if (window != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) window else null);
     }
 
     /// Builds what scenes with lights and shadows need, now: the lit pipelines (static meshes, and skinned and VAT geometry when
@@ -4994,7 +4996,9 @@ pub const Drawer = struct {
         try drawer.prepare3d();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        try drawer.scene.prepareLights(drawer.device, hint);
+        var h = hint;
+        h.formats |= s3.State.pipeBit(drawer.sceneTargetFormat());
+        try drawer.scene.prepareLights(drawer.device, h);
     }
 
     /// Builds what scenes with `Scene3d.fog` need, now: the fog volumes for `hint.viewport` (physical pixels: `worldPixels`
@@ -5028,6 +5032,14 @@ pub const Drawer = struct {
         return postfx.logicalSize(drawer.post.effective(), width, height);
     }
 
+    /// The target a 3D scene's pass draws into: the world target with post on, else the drawable (the window's format before its first frame,
+    /// RGBA8 without a window).
+    fn sceneTargetFormat(drawer: *const Drawer) sdl.SDL_GPUTextureFormat {
+        if (drawer.post.enabled) return drawer.postWorldFormat();
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return drawer.swapchain_format;
+        return if (drawer.device.window_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.device.window_format else dev.rgba;
+    }
+
     /// Builds what a scene with `Scene3d.ao` needs, now: the occlusion textures for `hint.viewport`, the occlusion and blur
     /// pipelines, the occlusion variants of the pipelines of the shapes the hint names, the depth-only prepass pipelines and a
     /// readable depth texture, so the first frame with occlusion creates nothing (docs/3d.md "Ambient occlusion"). Call
@@ -5041,16 +5053,14 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         var h = hint;
-        // The target the occluded scene's pass will draw into: the world target with post on, else the drawable (RGBA8 without a window).
-        const format: sdl.SDL_GPUTextureFormat = if (drawer.post.enabled) drawer.postWorldFormat() else if (drawer.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) dev.rgba else drawer.swapchain_format;
-        h.formats |= s3.State.pipeBit(format);
+        h.formats |= s3.State.pipeBit(drawer.sceneTargetFormat());
         try drawer.scene.prepareAo(drawer.device, h);
     }
 
     /// Builds what a scene with `Scene3d.dof` needs, now: the built-in blur effect's pipelines (the formats the drawer has: call it again after
     /// the swapchain format or the HDR pipelines exist) and the depth texture the scene keeps for it for a world target of `hint.viewport`
-    /// (docs/3d.md "Depth of field"); the blur's second target is made with the post targets. Frame boundary only; idempotent; a no-op on a
-    /// headless drawer.
+    /// (docs/3d.md "Depth of field"), plus the half-size targets of `hint.quality` (none for `.high`); the blur's second target is made with the
+    /// post targets. Frame boundary only; idempotent; a no-op on a headless drawer.
     pub fn prepareDof(drawer: *Drawer, hint: DofHint3d) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
@@ -5060,6 +5070,7 @@ pub const Drawer = struct {
         drawer.prepareHdr();
         try drawer.scene.prepareDof(drawer.device, hint);
         try drawer.ensureDofEffect();
+        try drawer.builtin.dof.prepare(drawer.device, if (hint.viewport[0] == 0 or hint.viewport[1] == 0) .{ 1280, 720 } else hint.viewport, hint.quality);
         // The blur writes the chain's second world-format target: kept from now on, made now when the world target exists.
         drawer.post.fx_sticky = drawer.post.fx_sticky.merge(.{ .hdr = true });
         if (drawer.post.on()) try drawer.post.ensureFx(drawer.device);
@@ -6566,7 +6577,7 @@ pub const Drawer = struct {
     /// targets (the world target and the bloom levels). Textures of other owners (render targets, Effekseer) are not
     /// counted.
     pub fn residentBytes(drawer: *const Drawer) u64 {
-        var total = drawer.resident_bytes + drawer.post.bytes() + drawer.builtin.bloom.bytes() + drawer.light.bytes() + drawer.ffx.bytes();
+        var total = drawer.resident_bytes + drawer.post.bytes() + drawer.builtin.bloom.bytes() + drawer.builtin.dof.bytes() + drawer.light.bytes() + drawer.ffx.bytes();
         for (drawer.arrays) |array| {
             if (array.handle != null) total += dev.textureBytes(array.size.width, array.size.height, array.size.layers, 1, dev.coverage);
         }

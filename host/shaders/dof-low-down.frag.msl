@@ -1,0 +1,142 @@
+// GabKit source SHA-256: 0eaa07f9a84c6a69a6bf0e9ae51b6771da7a4fd1ad1b1300ca5b494264ab97d6
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 plane_num;
+    float4 plane_den;
+    float4 clip_map;
+    float4 box;
+    float4 mode;
+    float4 a;
+    float4 b;
+    float4 view;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+float cocAt(thread const int2& p, thread const float& z, constant Params& _34)
+{
+    float m = _34.mode.x;
+    if (m < 0.5)
+    {
+        if (z <= 0.0)
+        {
+            return _34.mode.y;
+        }
+        float n = (z * _34.clip_map.z) - _34.clip_map.x;
+        float inv_d = n / fast::max(_34.clip_map.y - (z * _34.clip_map.w), n * 9.9999997473787516355514526367188e-05);
+        return fast::clamp(_34.a.y * ((1.0 / _34.a.x) - inv_d), -_34.mode.y, _34.mode.y);
+    }
+    if (m < 1.5)
+    {
+        float y = ((float(p.y) + 0.5) - _34.view.y) / _34.view.w;
+        float s = (abs(y - _34.a.x) - _34.a.y) / fast::max(_34.a.z, 9.9999997473787516355514526367188e-05);
+        float r = _34.mode.y * smoothstep(0.0, 1.0, s);
+        float _139;
+        if (y > _34.a.x)
+        {
+            _139 = -r;
+        }
+        else
+        {
+            _139 = r;
+        }
+        return _139;
+    }
+    float4 v = float4(float2(p), z, 1.0);
+    float s_1 = dot(_34.plane_num, v) / dot(_34.plane_den, v);
+    float r_1 = _34.mode.y * smoothstep(0.0, 1.0, (abs(s_1) - _34.b.x) / fast::max(_34.b.y, 9.9999997473787516355514526367188e-05));
+    float _187;
+    if (s_1 > 0.0)
+    {
+        _187 = r_1;
+    }
+    else
+    {
+        _187 = -r_1;
+    }
+    return _187;
+}
+
+static inline __attribute__((always_inline))
+float amountAt(thread const int2& p, constant Params& _34, texture2d<float> t_depth, sampler t_depthSmplr)
+{
+    bool _245 = _34.mode.x > 0.5;
+    bool _251;
+    if (_245)
+    {
+        _251 = _34.mode.x < 1.5;
+    }
+    else
+    {
+        _251 = _245;
+    }
+    bool band = _251;
+    float _254;
+    if (band)
+    {
+        _254 = 0.0;
+    }
+    else
+    {
+        _254 = t_depth.read(uint2(p), 0).x;
+    }
+    int2 param = p;
+    float param_1 = _254;
+    float r = abs(cocAt(param, param_1, _34));
+    return fast::clamp((2.0 * (r - 0.5)) / fast::max(_34.mode.y - 0.5, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+}
+
+static inline __attribute__((always_inline))
+float scrub1(thread const float& x)
+{
+    uint u = as_type<uint>(x);
+    uint m = u & 2147483647u;
+    if (m > 2139095040u)
+    {
+        return 0.0;
+    }
+    if (m == 2139095040u)
+    {
+        return ((u >> uint(31)) != 0u) ? 0.0 : 65000.0;
+    }
+    return fast::clamp(x, 0.0, 65000.0);
+}
+
+static inline __attribute__((always_inline))
+float3 scrub(thread const float3& c)
+{
+    float param = c.x;
+    float param_1 = c.y;
+    float param_2 = c.z;
+    return float3(scrub1(param), scrub1(param_1), scrub1(param_2));
+}
+
+fragment main0_out main0(constant Params& _34 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int2 lo = int2(floor(_34.box.xy));
+    int2 hi = int2(ceil(_34.box.xy + _34.box.zw)) - int2(1);
+    int2 p = int2(gl_FragCoord.xy);
+    float4 sum = float4(0.0);
+    for (int k = 0; k < 4; k++)
+    {
+        int2 q = clamp((p * int2(2)) + int2(k & 1, k >> 1), lo, hi);
+        int2 param = q;
+        float w = amountAt(param, _34, t_depth, t_depthSmplr);
+        float3 param_1 = t_color.read(uint2(q), 0).xyz;
+        sum += float4(scrub(param_1) * w, w);
+    }
+    out.out_color = sum * 0.25;
+    return out;
+}

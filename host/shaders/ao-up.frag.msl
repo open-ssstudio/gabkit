@@ -1,4 +1,4 @@
-// GabKit source SHA-256: b43c9fa11e8c67530f9ac809526a67b1bfde5ef7e2a25e98db0cd1b87c6a52f0
+// GabKit source SHA-256: 29aed3dc6dce625ca6c693453a6ed8386b69745dc2769c1ffa5a84f25c7f9861
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -42,46 +42,46 @@ fragment main0_out main0(constant Params& _15 [[buffer(0)]], texture2d<float> t_
     float2 corner = (float2(t0) + float2(1.0)) / float2(int2(t_ao.get_width(), t_ao.get_height()));
     float4 gv = t_ao.gather(t_aoSmplr, corner, int2(0), component::x);
     float4 gd = t_ao.gather(t_aoSmplr, corner, int2(0), component::y);
-    float4 dd = (gd - float4(dc)) * inv_tol;
+    float4 dd = fast::clamp((gd - float4(dc)) * inv_tol, float4(-16.0), float4(16.0));
     float4 w = float4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y)) * exp((-dd) * dd);
     float weight = ((w.x + w.y) + w.z) + w.w;
-    float _186;
+    float _191;
     if (f.y >= 0.5)
     {
-        float _192;
+        float _197;
         if (f.x >= 0.5)
         {
-            _192 = gv.y;
+            _197 = gv.y;
         }
         else
         {
-            _192 = gv.x;
+            _197 = gv.x;
         }
-        _186 = _192;
+        _191 = _197;
     }
     else
     {
-        float _205;
+        float _210;
         if (f.x >= 0.5)
         {
-            _205 = gv.z;
+            _210 = gv.z;
         }
         else
         {
-            _205 = gv.w;
+            _210 = gv.w;
         }
-        _186 = _205;
+        _191 = _210;
     }
-    float nearest = _186;
-    float _218;
+    float nearest = _191;
+    float _223;
     if (weight > 9.9999997473787516355514526367188e-05)
     {
-        _218 = dot(gv, w) / weight;
+        _223 = dot(gv, w) / weight;
     }
     else
     {
-        _218 = nearest;
+        _223 = nearest;
     }
-    out.out_ao = float4(_218);
+    out.out_ao = float4(_223);
     return out;
 }

@@ -342,7 +342,7 @@ pub fn build(b: *std.Build) void {
             .application_id = sdk_app_id,
             .label = "GabKit Check",
             .version_code = check_version_code,
-            .version_name = "0.1.1-check",
+            .version_name = "0.1.2-check",
             .orientation = .portrait,
             .icons = icons,
             .vibrate = true,

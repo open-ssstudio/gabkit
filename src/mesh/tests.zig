@@ -143,7 +143,7 @@ test "bad headers and entries name their error" {
     defer a.free(blob);
     const m = try Mesh.parse(blob);
     try expectParseError(blob, 0, u32, 0, error.CorruptData);
-    try expectParseError(blob, 4, u16, 3, error.VersionMismatch);
+    try expectParseError(blob, 4, u16, 4, error.VersionMismatch);
     try expectParseError(blob, 4, u16, 0, error.VersionMismatch);
     try expectParseError(blob, 6, u16, 1, error.BadFlags);
     try expectParseError(blob, 8, u32, @intCast(blob.len + 16), error.BadSize);
@@ -429,4 +429,55 @@ test "format v2 layout is pinned" {
     const blob = try skinnedSample(std.testing.allocator, 3);
     defer std.testing.allocator.free(blob);
     try std.testing.expectEqual(@as(u64, 12171499951760166580), std.hash.XxHash3.hash(0, blob));
+}
+
+fn flatSample(a: std.mem.Allocator, skinned: bool) ![]u8 {
+    var quad: [4 * f.vertex_stride]u8 = @splat(0);
+    putVertex(&quad, 0, .{ -1, 0, 0 }, .{ 0, 0 });
+    putVertex(&quad, 1, .{ 1, 0, 0 }, .{ 1, 0 });
+    putVertex(&quad, 2, .{ 1, 1, 0 }, .{ 1, 1 });
+    putVertex(&quad, 3, .{ -1, 1, 0 }, .{ 0, 1 });
+    var sv: [4 * 8]u8 = @splat(0);
+    for (0..4) |v| sv[v * 8 + 4] = 255; // joint 0, full weight
+    const joints: [2]w.SkinJointIn = .{
+        .{ .node = 1, .name = "bone", .ibm = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } },
+        .{ .node = 2, .name = "bone", .ibm = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } },
+    };
+    return w.build(a, .{
+        .nodes = &.{ .{ .name = "n", .mesh = 0, .skin = if (skinned) 0 else null }, .{ .name = "b0" }, .{ .name = "b1", .parent = 1 } },
+        .meshes = &.{.{ .name = "flat", .first_primitive = 0, .primitive_count = 1 }},
+        .primitives = &.{.{ .flags = f.prim_flat_normals, .vertices = &quad, .indices = .{ .u16 = &.{ 0, 1, 2, 0, 2, 3 } }, .skin = if (skinned) 0 else null, .skin_vertices = if (skinned) &sv else &.{} }},
+        .skins = if (skinned) &.{.{ .name = "rig", .joints = &joints }} else &.{},
+    });
+}
+
+test "a flat primitive makes the mesh version 3 and round trips, static or skinned" {
+    const a = std.testing.allocator;
+    const static = try flatSample(a, false);
+    defer a.free(static);
+    const m = try Mesh.parse(static);
+    try std.testing.expectEqual(@as(u16, 3), m.version);
+    try std.testing.expectEqual(@as(u32, 0), m.skin_count);
+    try std.testing.expect(m.primitive(0).flatNormals());
+    try std.testing.expectEqual(@as(?u32, null), m.primitive(0).skin);
+    const skinned = try flatSample(a, true);
+    defer a.free(skinned);
+    const ms = try Mesh.parse(skinned);
+    try std.testing.expectEqual(@as(u16, 3), ms.version);
+    try std.testing.expect(ms.primitive(0).flatNormals() and ms.primitive(0).skin != null);
+    // A mesh without a flat primitive keeps its old version and its flag clear.
+    const old = try sample(a);
+    defer a.free(old);
+    try std.testing.expectEqual(@as(u16, 1), (try Mesh.parse(old)).version);
+    try std.testing.expect(!(try Mesh.parse(old)).primitive(0).flatNormals());
+}
+
+test "an older version does not know the flat flag" {
+    const a = std.testing.allocator;
+    const skinned = try flatSample(a, true);
+    defer a.free(skinned);
+    try expectParseError(skinned, 4, u16, 2, error.BadFlags);
+    const static = try flatSample(a, false);
+    defer a.free(static);
+    try expectParseError(static, 4, u16, 4, error.VersionMismatch);
 }

@@ -107,6 +107,9 @@ void main() {
     ivec2 texel_lo = (lo + (lattice - 1)) / lattice;
     ivec2 texel_hi = hi / lattice;
     float rtx = rpx / float(lattice);
+    // A radius of a few target pixels is smaller than the lattice's step (a tap a texel, 2 pixels, away would overshoot it and the
+    // occlusion would fade out): then the taps stand on the full-size pixels, as at full resolution, from this texel's pixel.
+    bool fine = lattice > 1 && rpx < 8.0;
     bool right = px.x <= lo.x || (px.x < hi.x && abs(pr.z - p.z) < abs(pl.z - p.z));
     bool up = px.y >= hi.y || (px.y > lo.y && abs(pu.z - p.z) < abs(pd.z - p.z));
     vec3 ex = right ? pr - p : p - pl;
@@ -137,18 +140,34 @@ void main() {
         for (float j = 0.0; j < steps; j += 1.0) {
             float s = (j + n1) / steps;
             s = s * s;
-            vec2 off = omega * max(s * rtx, 1.0);
+            vec2 off = omega * max(s * (fine ? rpx : rtx), 1.0);
             ivec2 o = ivec2(floor(off + 0.5));
-            ivec2 t0 = clamp(texel + o, texel_lo, texel_hi);
-            ivec2 t1 = clamp(texel - o, texel_lo, texel_hi);
-            vec3 d0 = viewOfZ(t0 * lattice, texelFetch(t_view, t0, 0).r) - p;
-            vec3 d1 = viewOfZ(t1 * lattice, texelFetch(t_view, t1, 0).r) - p;
+            // A tap clamped onto the centre itself (at the viewport's edge) says nothing about the horizon and is ignored.
+            vec3 d0;
+            vec3 d1;
+            bool own0;
+            bool own1;
+            if (fine) {
+                ivec2 u0 = clampPx(px + o);
+                ivec2 u1 = clampPx(px - o);
+                d0 = viewPos(u0) - p;
+                d1 = viewPos(u1) - p;
+                own0 = u0 == px;
+                own1 = u1 == px;
+            } else {
+                ivec2 t0 = clamp(texel + o, texel_lo, texel_hi);
+                ivec2 t1 = clamp(texel - o, texel_lo, texel_hi);
+                d0 = viewOfZ(t0 * lattice, texelFetch(t_view, t0, 0).r) - p;
+                d1 = viewOfZ(t1 * lattice, texelFetch(t_view, t1, 0).r) - p;
+                own0 = t0 == texel;
+                own1 = t1 == texel;
+            }
             float q0 = max(dot(d0, d0), 1e-10);
             float q1 = max(dot(d1, d1), 1e-10);
             float r0 = inversesqrt(q0);
             float r1 = inversesqrt(q1);
-            float c0 = mix(low0, dot(d0, v) * r0, clamp(q0 * r0 * radius.z + radius.w, 0.0, 1.0));
-            float c1 = mix(low1, dot(d1, v) * r1, clamp(q1 * r1 * radius.z + radius.w, 0.0, 1.0));
+            float c0 = own0 ? low0 : mix(low0, dot(d0, v) * r0, clamp(q0 * r0 * radius.z + radius.w, 0.0, 1.0));
+            float c1 = own1 ? low1 : mix(low1, dot(d1, v) * r1, clamp(q1 * r1 * radius.z + radius.w, 0.0, 1.0));
             h0 = max(h0, c0);
             h1 = max(h1, c1);
         }
