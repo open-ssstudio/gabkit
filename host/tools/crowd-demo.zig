@@ -58,7 +58,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--billboards | --bb-ab] [--bb-light vertex|normal] [--bb-no-shadow] [--bb-ppm N] [--bb-facings N] [--bb-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao] [--dof | --dof-plane | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--billboards | --bb-ab] [--bb-light vertex|normal] [--bb-no-shadow] [--bb-ppm N] [--bb-facings N] [--bb-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -479,6 +479,10 @@ const Demo = struct {
     /// `--dof` (isometric tilt-shift band), `--dof-plane` (the same view with a focus plane through the scene, as the horde game sets it) or
     /// `--dof-persp` (a perspective camera with a thin lens).
     dof: Dof = .none,
+    /// `--dof-quality`: the depth of field's level (default `medium`).
+    dof_quality: gpu.DofQuality3d = .medium,
+    /// `--pan`: the isometric and lens cameras (and the focus plane with them) slide 0.6 m/s along x, a slow camera move to judge the blur's crawl.
+    pan: bool = false,
     /// `--off`: the same scene with the effects off (the "before" shot). `--ab`: they alternate every two seconds.
     effects_off: bool = false,
     alternate: bool = false,
@@ -666,7 +670,8 @@ const Demo = struct {
         if (d.dof == .lens) {
             // A low three-quarter view from the heroes' side: they stand in the lens's focus, the crowd blurs behind them.
             var cam = g3.Camera.perspective(0.55, d.aspect, 1, 220, .metal);
-            cam.lookAt(Vec3.init(-41, 6.5, 14), Vec3.init(-22, 1.2, -1), Vec3.unit_y);
+            const slide = d.panShift();
+            cam.lookAt(Vec3.init(-41 + slide, 6.5, 14), Vec3.init(-22 + slide, 1.2, -1), Vec3.unit_y);
             return cam;
         }
         if (d.showcase) {
@@ -685,8 +690,13 @@ const Demo = struct {
         const pitch: f32 = 35.0 * std.math.pi / 180.0;
         const yaw: f32 = 45.0 * std.math.pi / 180.0;
         const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(120);
-        cam.lookAt(eye.add(Vec3.init(d.focus[0] + 6, 0, d.focus[1])), Vec3.init(d.focus[0], if (d.zoom != null) 0.7 else 0, d.focus[1]), Vec3.unit_y);
+        const slide = d.panShift();
+        cam.lookAt(eye.add(Vec3.init(d.focus[0] + 6 + slide, 0, d.focus[1])), Vec3.init(d.focus[0] + slide, if (d.zoom != null) 0.7 else 0, d.focus[1]), Vec3.unit_y);
         return cam;
+    }
+
+    fn panShift(d: *const Demo) f32 {
+        return if (d.pan) 0.6 * d.time else 0;
     }
 
     /// The billboards are what the scene draws for the crowd now.
@@ -735,15 +745,15 @@ const Demo = struct {
     fn dofSettings(d: *const Demo) ?gpu.Dof3d {
         if (d.dof == .none or !d.effectsOn()) return null;
         return switch (d.dof) {
-            .tilt => .{ .focus = .{ .band = .{ .center = 0.62, .half_width = 0.1, .falloff = 0.3 } }, .max_radius = 9, .quality = .medium },
-            .lens => .{ .focus = .{ .lens = .{ .focus_distance = 21, .focal_length = 0.135, .f_number = 1.4 } }, .max_radius = 9, .quality = .medium },
+            .tilt => .{ .focus = .{ .band = .{ .center = 0.62, .half_width = 0.1, .falloff = 0.3 } }, .max_radius = 9, .quality = d.dof_quality },
+            .lens => .{ .focus = .{ .lens = .{ .focus_distance = 21, .focal_length = 0.135, .f_number = 1.4 } }, .max_radius = 9, .quality = d.dof_quality },
             // A plane across the view direction through the scene's centre, with the horde game's widths: the same band of view depth.
             .plane => .{ .focus = .{ .plane = .{
-                .point = .{ -6, 0.5, 0 },
+                .point = .{ -6 + d.panShift(), 0.5, 0 },
                 .normal = .{ -@cos(35.0 * std.math.pi / 180.0) * @sin(45.0 * std.math.pi / 180.0), -@sin(35.0 * std.math.pi / 180.0), -@cos(35.0 * std.math.pi / 180.0) * @cos(45.0 * std.math.pi / 180.0) },
                 .half_width = 3.2,
                 .falloff = 11.5,
-            } }, .max_radius = 9, .quality = .medium },
+            } }, .max_radius = 9, .quality = d.dof_quality },
             .none => null,
         };
     }
@@ -1703,6 +1713,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var field_res: u32 = field_resolution;
     var ao = false;
     var dof: Dof = .none;
+    var dof_quality: gpu.DofQuality3d = .medium;
+    var pan = false;
     var classic = false;
     var forest = false;
     var retro = false;
@@ -1817,6 +1829,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             dof = .plane;
         } else if (std.mem.eql(u8, arg, "--dof-persp")) {
             dof = .lens;
+        } else if (std.mem.eql(u8, arg, "--dof-quality") and has_value) {
+            i += 1;
+            dof_quality = std.meta.stringToEnum(gpu.DofQuality3d, args[i]) orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--pan")) {
+            pan = true;
         } else if (std.mem.eql(u8, arg, "--classic-fog")) {
             classic = true;
         } else if (std.mem.eql(u8, arg, "--forest")) {
@@ -2099,6 +2116,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (ground and ground_ref) ao = true; // the Godot scene has SSAO on
     demo.ao = ao;
     demo.dof = dof;
+    demo.dof_quality = dof_quality;
+    demo.pan = pan;
     demo.effects_off = effects_off;
     demo.wade = wade;
     demo.cast = cast;
@@ -2126,7 +2145,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
     const world_px = drawer.worldPixels(w, h);
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
-    if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
+    if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px, .quality = dof_quality });
     if (thick) try drawer.prepareLights(.{ .shadows = demo.thick.?.shadows(), .skinned = true, .vat = true });
     if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
     if (ground) {

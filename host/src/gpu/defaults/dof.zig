@@ -15,6 +15,7 @@ pub const Uniform = extern struct {
     clip_map: [4]f32,
     box: [4]f32,
     mode: [4]f32,
+    /// `a.w` is the level (`gpu.DofQuality3d`: 0 `low`, 1 `medium`, 2 `high`).
     a: [4]f32,
     b: [4]f32,
     view: [4]f32,
@@ -61,8 +62,31 @@ pub fn uniformFor(camera: host.scene3d.Camera, settings: host.gpu.Dof3d, size: [
     return settings.uniform(camera, size, view.target, view.viewport);
 }
 
+/// The half-size targets of the `low` and `medium` levels: RGBA16F whatever the world's format (the passes mix colour with a weight or a radius
+/// that need a float's range).
+const half_format = hp.hdr_format;
+
+/// What a uniform draws: the level, with `near_spread` taking the full-size gather (the half-size levels do not spread a foreground).
+fn levelOf(u: Uniform) u32 {
+    if (u.mode[3] > 0.5) return 2;
+    return @intFromFloat(@max(u.a[3], 0));
+}
+
+/// The built-in blur: the pipelines of the three levels and, for `low` and `medium` only, the two half-size targets.
 pub const Dof = struct {
+    /// The full-size gather (`high`): dof.frag.
     pipes: hp.FullscreenPipes = .{},
+    /// `low`: the half-size Gaussian (dof-low.frag): its combine pass at the chain's target format, its two half-size passes in RGBA16F.
+    low: hp.FullscreenPipes = .{},
+    low_down: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    low_blur: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    /// `medium`: the half-size gather (dof-mid.frag), the same layout.
+    mid: hp.FullscreenPipes = .{},
+    mid_down: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    mid_gather: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    /// The two half-size targets (a pair the passes ping-pong), for the levels that need them and only then.
+    half: [2]?*sdl.SDL_GPUTexture = .{ null, null },
+    half_size: [2]u32 = .{ 0, 0 },
 
     pub const Settings = struct {
         /// The blur's numbers for the frame (`uniformFor`); null when the scene's viewport misses the target: the effect is listed and
@@ -80,35 +104,155 @@ pub const Dof = struct {
     pub fn accept(self: *Dof, s: *const Settings, p: *const hp.AcceptParams, out: hp.PayloadWriter) hp.AcceptError!bool {
         _ = self;
         if (p.size[0] == 0 or p.size[1] == 0) return false;
-        if (s.uniform) |u| try out.put(u);
+        if (s.uniform) |u| {
+            try out.put(u);
+            out.declarePasses(passesOf(u));
+        }
         return true;
     }
 
+    fn passesOf(u: Uniform) u32 {
+        return switch (levelOf(u)) {
+            0 => 4,
+            1 => 3,
+            else => 1,
+        };
+    }
+
+    fn halfSizeOf(size: [2]u32) [2]u32 {
+        return .{ (size[0] + 1) / 2, (size[1] + 1) / 2 };
+    }
+
+    /// Makes the half-size targets for the world target's size when the level needs them, and releases them for the full-size level (the level can
+    /// change every frame) and for a size of 0. A settings record with no uniform (the blur fades out, the viewport misses the target) keeps
+    /// what is held, so a fade does not free and make textures. **One level per owner per frame**: an owner listed in two post brackets with different
+    /// levels makes and frees the targets twice a frame.
+    pub fn resize(self: *Dof, p: *const hp.ResizeParams) hp.Error!void {
+        if (p.size[0] == 0 or p.size[1] == 0) return self.setHalf(p.device, .{ 0, 0 });
+        const s: *const Settings = @ptrCast(@alignCast(p.settings));
+        const u = s.uniform orelse return;
+        try self.setHalf(p.device, if (levelOf(u) < 2) halfSizeOf(p.size) else .{ 0, 0 });
+    }
+
+    /// Makes the half-size targets for a world target of `size` physical pixels and the level `quality` now (`Drawer.prepareDof`), so the first
+    /// frame creates nothing; `.high` releases them.
+    pub fn prepare(self: *Dof, device: hp.Device, size: [2]u32, quality: host.gpu.DofQuality3d) hp.Error!void {
+        try self.setHalf(device, if (quality == .high or size[0] == 0 or size[1] == 0) .{ 0, 0 } else halfSizeOf(size));
+    }
+
+    fn setHalf(self: *Dof, device: hp.Device, wanted: [2]u32) hp.Error!void {
+        if (std.mem.eql(u32, &wanted, &self.half_size)) return;
+        self.releaseHalf(device);
+        if (wanted[0] == 0) return;
+        errdefer self.releaseHalf(device);
+        for (&self.half) |*t| t.* = try device.image(wanted[0], wanted[1], 1, half_format, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+        self.half_size = wanted;
+    }
+
+    /// GPU memory of the half-size targets now.
+    pub fn bytes(self: *const Dof) u64 {
+        return if (self.half_size[0] == 0) 0 else 2 * hp.textureBytes(self.half_size[0], self.half_size[1], 1, 1, half_format);
+    }
+
+    pub fn releaseHalf(self: *Dof, device: hp.Device) void {
+        for (&self.half) |*t| {
+            if (t.*) |tex| sdl.SDL_ReleaseGPUTexture(device.handle, tex);
+            t.* = null;
+        }
+        self.half_size = .{ 0, 0 };
+    }
+
     pub fn ensure(self: *Dof, p: *const hp.EnsureParams) hp.Error!void {
+        // Every level's pipelines are built here, so a level can change while the game runs with nothing to compile.
         try self.pipes.ensure(p, host.shaders.dof, 2, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
+        try self.low.ensure(p, host.shaders.dof_low, 3, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
+        if (self.low_down == null) self.low_down = try halfPipeline(p, host.shaders.dof_low_down, 2);
+        if (self.low_blur == null) self.low_blur = try halfPipeline(p, host.shaders.dof_low_blur, 1);
+        try self.mid.ensure(p, host.shaders.dof_mid, 3, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
+        if (self.mid_down == null) self.mid_down = try halfPipeline(p, host.shaders.dof_mid_down, 2);
+        if (self.mid_gather == null) self.mid_gather = try halfPipeline(p, host.shaders.dof_mid_gather, 1);
+    }
+
+    fn halfPipeline(p: *const hp.EnsureParams, fragment: [2][]const u8, samplers: u32) !*sdl.SDL_GPUGraphicsPipeline {
+        const vs = try hp.fullscreenVertex(p.device);
+        defer sdl.SDL_ReleaseGPUShader(p.device.handle, vs);
+        const fs = try hp.shader(p.device, fragment, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(p.device.handle, fs);
+        return hp.fullscreenPipeline(p.device, vs, fs, half_format);
     }
 
     pub fn draw(self: *Dof, payload: []align(16) const u8, p: *const hp.PassParams) bool {
         if (payload.len < @sizeOf(Uniform)) return false;
         const depth = p.depth orelse return false;
-        const pipe = self.pipes.pipeline(p.format_slot) orelse return false;
         const uniform = hp.payloadAs(Uniform, payload);
-        const render = hp.begin(p) orelse return false;
+        return switch (levelOf(uniform.*)) {
+            0 => self.drawLow(uniform, p, depth),
+            1 => self.drawMid(uniform, p, depth),
+            else => self.drawFull(uniform, p, depth),
+        };
+    }
+
+    fn drawFull(self: *Dof, uniform: *const Uniform, p: *const hp.PassParams, depth: *sdl.SDL_GPUTexture) bool {
+        const pipe = self.pipes.pipeline(p.format_slot) orelse return false;
+        return pass(p, pipe, p.target, &.{ p.input, depth }, &.{}, uniform);
+    }
+
+    /// One fullscreen pass over `target` with `pipe`, reading `nearest` then `linear` textures (the sampler each is read with); `u` is the uniform it sees.
+    fn pass(p: *const hp.PassParams, pipe: *sdl.SDL_GPUGraphicsPipeline, target: *sdl.SDL_GPUTexture, nearest: []const *sdl.SDL_GPUTexture, linear: []const *sdl.SDL_GPUTexture, u: *const Uniform) bool {
+        const render = hp.beginOn(p, target, .dont_care) orelse return false;
         defer sdl.SDL_EndGPURenderPass(render);
         sdl.SDL_BindGPUGraphicsPipeline(render, pipe);
-        const bindings = [2]sdl.SDL_GPUTextureSamplerBinding{
-            .{ .texture = p.input, .sampler = p.nearest },
-            .{ .texture = depth, .sampler = p.nearest },
-        };
-        sdl.SDL_BindGPUFragmentSamplers(render, 0, &bindings, 2);
-        sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform, @sizeOf(Uniform));
+        bind(render, p, nearest, linear);
+        sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, u, @sizeOf(Uniform));
         sdl.SDL_DrawGPUPrimitives(render, 3, 1, 0, 0);
         return true;
     }
 
+    fn bind(render: *sdl.SDL_GPURenderPass, p: *const hp.PassParams, nearest: []const *sdl.SDL_GPUTexture, linear: []const *sdl.SDL_GPUTexture) void {
+        var bindings: [3]sdl.SDL_GPUTextureSamplerBinding = undefined;
+        for (nearest, 0..) |t, i| bindings[i] = .{ .texture = t, .sampler = p.nearest };
+        for (linear, nearest.len..) |t, i| bindings[i] = .{ .texture = t, .sampler = p.linear };
+        sdl.SDL_BindGPUFragmentSamplers(render, 0, &bindings, @intCast(nearest.len + linear.len));
+    }
+
+    /// The half-size gather: down (colour and radius), the gather over the half-size texels, then the radius-aware mix with the sharp picture.
+    fn drawMid(self: *Dof, uniform: *const Uniform, p: *const hp.PassParams, depth: *sdl.SDL_GPUTexture) bool {
+        const a = self.half[0] orelse return false;
+        const b = self.half[1] orelse return false;
+        const down = self.mid_down orelse return false;
+        const gather = self.mid_gather orelse return false;
+        const combine = self.mid.pipeline(p.format_slot) orelse return false;
+        if (!pass(p, down, a, &.{ p.input, depth }, &.{}, uniform)) return false;
+        if (!pass(p, gather, b, &.{a}, &.{}, uniform)) return false;
+        return pass(p, combine, p.target, &.{ p.input, depth, b }, &.{}, uniform);
+    }
+
+    /// The half-size Gaussian: down (weighted colour and weight), the blur along x and along y, then the mix with the sharp picture.
+    fn drawLow(self: *Dof, uniform: *const Uniform, p: *const hp.PassParams, depth: *sdl.SDL_GPUTexture) bool {
+        const a = self.half[0] orelse return false;
+        const b = self.half[1] orelse return false;
+        const down = self.low_down orelse return false;
+        const blur = self.low_blur orelse return false;
+        const combine = self.low.pipeline(p.format_slot) orelse return false;
+        var u = uniform.*;
+        if (!pass(p, down, a, &.{ p.input, depth }, &.{}, &u)) return false;
+        u.b[2] = 1;
+        u.b[3] = 0;
+        if (!pass(p, blur, b, &.{}, &.{a}, &u)) return false;
+        u.b[2] = 0;
+        u.b[3] = 1;
+        if (!pass(p, blur, a, &.{}, &.{b}, &u)) return false;
+        return pass(p, combine, p.target, &.{ p.input, depth }, &.{a}, uniform);
+    }
+
     /// Binds the pipelines of `slot` so SDL tracks them (`Drawer.warm`).
-    pub fn bindAll(self: *const Dof, pass: *sdl.SDL_GPURenderPass, slot: usize) void {
-        self.pipes.bindAll(pass, slot);
+    pub fn bindAll(self: *const Dof, render: *sdl.SDL_GPURenderPass, slot: usize) void {
+        self.pipes.bindAll(render, slot);
+        self.low.bindAll(render, slot);
+        self.mid.bindAll(render, slot);
+        if (slot == hp.slot_hdr) for ([_]?*sdl.SDL_GPUGraphicsPipeline{ self.low_down, self.low_blur, self.mid_down, self.mid_gather }) |pipe| {
+            if (pipe) |x| sdl.SDL_BindGPUGraphicsPipeline(render, x);
+        };
     }
 
     /// `VTable.warm`: `Drawer.warm` binds this effect's pipelines of the pass's format slot, so a game-owned `Dof` (prepared with
@@ -119,6 +263,16 @@ pub const Dof = struct {
     }
 
     pub fn deinit(self: *Dof, device: hp.Device) void {
+        self.releaseHalf(device);
+        for ([_]?*sdl.SDL_GPUGraphicsPipeline{ self.low_down, self.low_blur, self.mid_down, self.mid_gather }) |pipe| {
+            if (pipe) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+        }
+        self.low_down = null;
+        self.low_blur = null;
+        self.mid_down = null;
+        self.mid_gather = null;
+        self.low.deinit(device);
+        self.mid.deinit(device);
         self.pipes.deinit(device);
     }
 };

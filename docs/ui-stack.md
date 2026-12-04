@@ -1369,7 +1369,7 @@ step returns `Busy` for distinct requests.
 For interruptible navigation, compare `settledView` before and after navigation calls to deliver
 one exit and one enter per settled view change. Pass each animation's `animation_id` to
 `transitionDoneFor` at the endpoint. Hide and show share an ID. Retarget and reverse carry a new ID
-and supersede the previous completion. C and C# hosts can drain IDs using
+and supersede the previous completion. C hosts can drain IDs using
 `gk_view_nav_ops_with_ids`. If an animation reaches its endpoint while a replacement prepares,
 retain both track endpoints until setup succeeds or fails. The navigator defers history settlement
 in this case. Preload views and reserve history and operation buffers during warmup for

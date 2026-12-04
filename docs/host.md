@@ -1423,7 +1423,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   `GK_GpuTimingRead(device, slot, ...)` returns a submitted slot's durations in nanoseconds
   (`vkGetQueryPoolResults` with availability, no wait, converted with `timestampPeriod` and masked to the queue family's
   `timestampValidBits`). Only the command buffer the drawer submits for the frame is timed: uploads, the 3D mesh load and other
-  command buffers are not, and a blit (not a pass) lands in the gap. `Device.Options.gpu_timing` creates the pools, and `Drawer.Options.gpu_timing` makes one drawer follow its frames: the slots and the statistics are process-wide, so only the drawer that presents the game's frames sets it (the engine's does; a tool panel's drawer, an offscreen `render` and every other drawer leave it off, and a game on `host.app` callbacks sets it on its own).  at init the
+  command buffers are not, and a blit (not a pass) lands in the gap. `Device.Options.gpu_timing` creates the pools, and `Drawer.Options.gpu_timing` makes one drawer follow its frames: the slots and the statistics are process-wide, so only the drawer that presents the game's frames sets it (the engine's does; a tool panel's drawer, an offscreen `render` and every other drawer leave it off, and a game on `host.app` callbacks sets it on its own). At init the
   host checks the queue family's `timestampValidBits` (the real test: `timestampComputeAndGraphics` is not required) and the period, and on any failure logs one line
   (`gk gpu timing: off: <reason>`) and stays off (`get gpu` shows `state` `unsupported` and the `reason`).
 - **Reading results never stalls.** The drawer reads a slot only after that frame's fence has signalled (the non-blocking
@@ -2383,7 +2383,7 @@ and builds the vtable (`hookpost.effect(M, owner, settings, stage, order)` is th
   it is sent once, when the drawer releases the post targets, to the effects the frame lists. That is post going off (or the off tier) with no 2D lights on: while 2D lights stay on, the world target is kept, and so are the effects' textures. An effect that only declines in `accept`
   (an intensity that touches 0, a pulse, a fade) keeps its textures, so nothing is freed and made again at gameplay boundaries. An owner that stops listing its effect,
   or a game that drops its post layers when post goes off (so no effect is listed on the release frame), releases in its own `deinit`. Release must be idempotent (it can come twice when the effect is listed twice, and after a `deinit`). A game-owned `Bloom` releases on it. `ResizeParams.settings` is the effect's settings of the frame. A game effect whose
-  `resize` fails is logged once and skipped for the frame (counted in `Stats.post_effects_skipped`), never a failed `present`; the built-ins' failures stay errors.
+  `resize` fails is logged once and skipped for the frame (counted in `Stats.post_effects_skipped`), never a failed `present`; so is the built-in depth of field when its half-size textures cannot be made (it logs and skips the blur), and only the built-in bloom's failures stay errors.
 - Optional `pub const passthrough = true`: the effect keeps the chain's picture. Its `draw` writes targets of its own, `PassParams.target` is `input` (never write a
   texture you also read: `beginOn` asserts it), the chain does not advance, and no second target is made for it. The bloom is one. Only the `hdr_*` stages have a
   picture to keep: `preparePostEffect` refuses a passthrough effect at `ldr` or `final` (`error.PassthroughOffWorld`) and a frame drops it from the chain (the frame is the one without it) and counts it in `Stats.post_effects_skipped`.
@@ -2400,8 +2400,8 @@ recorded (a headless drawer's counts are predictions: it cannot see the bloom st
 
 **The built-in bloom and depth of field.** `PostParams.bloom` and `Scene3d.dof` are sugar: while composing the drawer appends the effects of `host/src/gpu/defaults/bloom.zig`
 (`gpu.bloom_effect.Bloom`, `hdr_scene`, `order` maxInt, `passthrough`: the prefilter and downsamples, the additive upsamples, then `publishBloom` of level 0; it
-declares `2 * levels - 1` passes, as the fixed chain had) and `defaults/dof.zig` (`gpu.dof_effect.Dof`, `hdr_scene`, `order` minInt: one pass over the world colour and the
-scene depth, writing the chain's partner target). They import only the public hook files (`hook.zig`, `hookpost.zig`; a test enforces it), draw the same shaders with the same
+declares `2 * levels - 1` passes, as the fixed chain had) and `defaults/dof.zig` (`gpu.dof_effect.Dof`, `hdr_scene`, `order` minInt: over the world colour and the
+scene depth, writing the chain's partner target: one pass at the `high` level, three at `medium` and four at `low`, with two half-size targets of its own for those two, docs/3d.md "Depth of field"). They import only the public hook files (`hook.zig`, `hookpost.zig`; a test enforces it), draw the same shaders with the same
 numbers and give the same picture byte for byte, and are not counted in `Stats.post_effects`, `post_effects_skipped` or the digest (their settings are in it already).
 Their pipelines and targets follow the same rules: the bloom's with `enablePost`, the depth of field's with `prepareDof` or its first frame; `resize` follows the
 drawable, `Config.scale`, `Config.pixel_height` and HDR at the boundary. The bloom's levels are sized from the tier (`Config.bloom_mips`) whenever post is on, so a bloom
@@ -2423,10 +2423,10 @@ in. It is the function the sugar uses, so the picture is the sugar's byte for by
 var dof: gpu.dof_effect.Dof = .{};                       // the game owns it: dof.deinit(device) at shutdown
 var settings: gpu.dof_effect.Dof.Settings = .{};          // stable address: the effect reads it when the frame composes
 const fx = [_]gpu.PostEffect{dof.effect(&settings)};
-try drawer.preparePostEffect(fx[0], .{ .drawable = .{ w, h } }); // once, at a frame boundary (again after a resize)
-
-// every frame, before composing: the uniform follows this frame's camera and drawable size
+// the uniform follows this frame's camera and drawable size: set it before preparing, so the half-size targets of `my_dof.quality` are made then,
+// and again every frame before composing. One level per owner per frame: do not list one `Dof` in two brackets with different levels.
 settings.uniform = gpu.dof_effect.uniformFor(camera, my_dof, drawer.worldPixels(w, h), .{ .target = drawer.worldLayerPixels(w, h) });
+try drawer.preparePostEffect(fx[0], .{ .drawable = .{ w, h } }); // once, at a frame boundary (again after a resize)
 // layers: .post_world, .{ .scene3d = .{ .camera = camera, ..., .keep_depth = true } }, .{ .post = .{ .effects = &fx } }
 ```
 

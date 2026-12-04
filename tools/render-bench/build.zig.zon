@@ -1,6 +1,6 @@
 .{
     .name = .render_bench,
-    .version = "0.1.1",
+    .version = "0.1.2",
     .fingerprint = 0xe258c6d2d96bb0b9,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
