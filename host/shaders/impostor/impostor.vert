@@ -4,7 +4,7 @@
 // (it turns about Y to face the camera), is pushed toward the camera by a depth bias so its feet clear the ground, and is lit once per enemy here:
 // by default for the camera-facing normal (BAKED: the flat `v_light` times the texel), or (NORMALMAP) as the sum of the lights and their mean
 // direction, which the fragment shader dots with the baked normal.
-#include "billboard-crowd.glsl"
+#include "impostor.glsl"
 layout(location=0) out vec2 v_uv;
 #ifdef NORMALMAP
 layout(location=1) flat out vec3 v_colour;

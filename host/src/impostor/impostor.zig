@@ -1,10 +1,10 @@
-//! Pre-rendered billboard crowds (GKIT-107, docs/3d.md "Billboard crowds"): a horde of far-away enemies drawn as one upright, alpha-tested
+//! Impostor crowds (GKIT-107, docs/impostors.md): a horde of far-away enemies drawn as one upright, alpha-tested
 //! quad each instead of a skinned or VAT mesh. The quad shows a cell of an atlas baked from the model at the game's camera pitch (8 or more
-//! facings, a few frames of each clip; `tools/billboard-bake.zig`), writes depth, is lit once per enemy in the vertex stage (the hemisphere
+//! facings, a few frames of each clip; `tools/impostor-bake.zig`), writes depth, is lit once per enemy in the vertex stage (the hemisphere
 //! ambient, the sun and the scene's clustered point lights) and, optionally, shaped per pixel by the baked normal map. A soft blob on the
 //! ground stands for the shadow.
 //!
-//! It is an environment effect (`gpu.hooks3d`): list `BillboardCrowdEffect.effect(&settings)` in `Scene3d.effects` and leave the enemies out of
+//! It is an environment effect (`gpu.hooks3d`): list `ImpostorEffect.effect(&settings)` in `Scene3d.effects` and leave the enemies out of
 //! `Scene3d.vat_instances` to switch it on, the other way round to switch it off; nothing else changes. Both draw inside the scene's main
 //! pass (`draw_in_pass_opaque`). The enemies travel as 32-byte records in vertex uniform chunks (no buffer, so no upload path inside the
 //! pass); a finished version would use the renderer's record buffer.
@@ -20,7 +20,7 @@ pub const chunk_size = 128;
 pub const max_clips = 8;
 
 /// One enemy as the game states it.
-pub const Sprite = struct {
+pub const Impostor = struct {
     /// The feet, in the world.
     position: [3]f32,
     /// The yaw of the unit's forward axis: forward is (sin heading, 0, cos heading), as `Quat.fromAxisAngle(unit_y, heading)` turns +z.
@@ -34,7 +34,7 @@ pub const Sprite = struct {
     tint: [3]f32 = .{ 1, 1, 1 },
 };
 
-/// The baked sprites: what `tools/billboard-bake.zig` makes and the effect uploads.
+/// The baked sprites: what `tools/impostor-bake.zig` makes and the effect uploads.
 pub const Atlas = struct {
     width: u32,
     height: u32,
@@ -56,8 +56,8 @@ pub const Atlas = struct {
 };
 
 /// What a scene asks for.
-pub const BillboardCrowd3d = struct {
-    sprites: []const Sprite,
+pub const Impostors3d = struct {
+    instances: []const Impostor,
     /// Per pixel normal-map lighting (a second texture fetch and the lighting maths in the fragment) instead of one flat light per enemy.
     normal_map: bool = true,
     /// Scales the tint of the flat lighting, which lights a camera-facing card and so reads brighter than the shaded model; 0.65 matches the demo's day scene.
@@ -113,7 +113,7 @@ const PipeSet = struct {
     }
 };
 
-pub const BillboardCrowdEffect = struct {
+pub const ImpostorEffect = struct {
     drawer: *gpu.Drawer,
     color: gpu.Texture,
     normal: gpu.Texture,
@@ -126,7 +126,7 @@ pub const BillboardCrowdEffect = struct {
     counts: Stats = .{},
 
     /// Uploads the atlas. `atlas`'s slices are copied by the upload and may be freed after.
-    pub fn init(drawer: *gpu.Drawer, atlas: Atlas) !BillboardCrowdEffect {
+    pub fn init(drawer: *gpu.Drawer, atlas: Atlas) !ImpostorEffect {
         const color = try drawer.loadRgba(atlas.color, atlas.width, atlas.height, atlas.width * 4);
         errdefer drawer.releaseTexture(color);
         const normal = try drawer.loadRgba(atlas.normal, atlas.width, atlas.height, atlas.width * 4);
@@ -134,7 +134,7 @@ pub const BillboardCrowdEffect = struct {
     }
 
     /// Wait for the drawer first (`Drawer.wait`): frames in flight may still use the objects.
-    pub fn deinit(r: *BillboardCrowdEffect) void {
+    pub fn deinit(r: *ImpostorEffect) void {
         r.drawer.releaseTexture(r.color);
         r.drawer.releaseTexture(r.normal);
         if (r.device) |d| {
@@ -145,26 +145,26 @@ pub const BillboardCrowdEffect = struct {
         r.* = undefined;
     }
 
-    pub fn effect(r: *BillboardCrowdEffect, settings: *const BillboardCrowd3d) gpu.SceneEffect3d {
-        return .{ .owner = r, .settings = settings, .tag = hooks.typeTag(BillboardCrowd3d), .vtable = &vtable };
+    pub fn effect(r: *ImpostorEffect, settings: *const Impostors3d) gpu.SceneEffect3d {
+        return .{ .owner = r, .settings = settings, .tag = hooks.typeTag(Impostors3d), .vtable = &vtable };
     }
 
     /// Builds the pipelines for the formats built so far, now, so no frame creates one. Frame boundary only.
-    pub fn prepare(r: *BillboardCrowdEffect) !void {
+    pub fn prepare(r: *ImpostorEffect) !void {
         try r.drawer.prepareSceneEffect(r, ensure, .{ 0, 0 });
     }
 
-    pub fn stats(r: *const BillboardCrowdEffect, drawer: *const gpu.Drawer) Stats {
+    pub fn stats(r: *const ImpostorEffect, drawer: *const gpu.Drawer) Stats {
         return if (r.counted == drawer.scene3dStats().frame) r.counts else .{};
     }
 
-    const vtable: hooks.VTable = .{ .tag = hooks.typeTag(BillboardCrowd3d), .accept = accept, .ensure = ensure, .draw = draw, .draw_in_pass_opaque = drawInPass };
+    const vtable: hooks.VTable = .{ .tag = hooks.typeTag(Impostors3d), .accept = accept, .ensure = ensure, .draw = draw, .draw_in_pass_opaque = drawInPass };
 
     fn accept(owner: *anyopaque, settings: *const anyopaque, p: *const hooks.SceneParams, out: hooks.PayloadWriter) gpu.hook.AcceptError!?hooks.Needs {
-        const r: *BillboardCrowdEffect = @ptrCast(@alignCast(owner));
-        const s: *const BillboardCrowd3d = @ptrCast(@alignCast(settings));
+        const r: *ImpostorEffect = @ptrCast(@alignCast(owner));
+        const s: *const Impostors3d = @ptrCast(@alignCast(settings));
         const a = &r.atlas;
-        if (s.sprites.len == 0) return null;
+        if (s.instances.len == 0) return null;
         var h: Header = std.mem.zeroes(Header);
         const f = &h.frame;
         const fwd = p.forward;
@@ -201,14 +201,14 @@ pub const BillboardCrowdEffect = struct {
         // Records are written after the header, culled against the frustum with a margin of the card's size.
         const list = out.list;
         const base = list.items.len;
-        const total = header_size + s.sprites.len * @sizeOf(Record);
+        const total = header_size + s.instances.len * @sizeOf(Record);
         try list.ensureUnusedCapacity(out.a, total);
         list.items.len = base + total;
-        const records: []Record = @alignCast(std.mem.bytesAsSlice(Record, list.items[base + header_size ..][0 .. s.sprites.len * @sizeOf(Record)]));
+        const records: []Record = @alignCast(std.mem.bytesAsSlice(Record, list.items[base + header_size ..][0 .. s.instances.len * @sizeOf(Record)]));
         const m = p.view_proj;
         const margin: f32 = 0.25;
         var n: usize = 0;
-        for (s.sprites) |sp| {
+        for (s.instances) |sp| {
             const x = sp.position[0];
             const y = sp.position[1] + a.light_height * sp.scale;
             const z = sp.position[2];
@@ -230,12 +230,12 @@ pub const BillboardCrowdEffect = struct {
         list.items.len = base + header_size + n * @sizeOf(Record);
         const c = r.count(p.frame);
         c.scenes += 1;
-        c.submitted += @intCast(s.sprites.len);
+        c.submitted += @intCast(s.instances.len);
         c.drawn += @intCast(n);
         return .{};
     }
 
-    fn count(r: *BillboardCrowdEffect, frame: u64) *Stats {
+    fn count(r: *ImpostorEffect, frame: u64) *Stats {
         if (r.counted != frame) {
             r.counted = frame;
             r.counts = .{};
@@ -244,7 +244,7 @@ pub const BillboardCrowdEffect = struct {
     }
 
     fn ensure(owner: *anyopaque, p: *const hooks.EnsureParams) gpu.hook.Error!void {
-        const r: *BillboardCrowdEffect = @ptrCast(@alignCast(owner));
+        const r: *ImpostorEffect = @ptrCast(@alignCast(owner));
         const device = p.device;
         if (r.device) |d| std.debug.assert(d.handle == device.handle);
         r.device = device;
@@ -273,8 +273,8 @@ pub const BillboardCrowdEffect = struct {
             set.* = .{ .format = format };
         }
         const names = [2]struct { vs: [2][]const u8, fs: [2][]const u8, samplers: u32, uniforms: u32 }{
-            .{ .vs = shaders.billboard_crowd_vertex, .fs = shaders.billboard_crowd, .samplers = 1, .uniforms = 0 },
-            .{ .vs = shaders.billboard_crowd_normal_vertex, .fs = shaders.billboard_crowd_normal, .samplers = 2, .uniforms = 1 },
+            .{ .vs = shaders.impostor_vertex, .fs = shaders.impostor, .samplers = 1, .uniforms = 0 },
+            .{ .vs = shaders.impostor_normal_vertex, .fs = shaders.impostor_normal, .samplers = 2, .uniforms = 1 },
         };
         for (names, 0..) |n, i| {
             if (set.sprite[i] != null) continue;
@@ -285,9 +285,9 @@ pub const BillboardCrowdEffect = struct {
             set.sprite[i] = try createPipeline(device, vs, fs, format, false);
         }
         if (set.blob == null) {
-            const vs = try hooks.shader(device, shaders.billboard_blob_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, 0);
+            const vs = try hooks.shader(device, shaders.impostor_blob_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-            const fs = try hooks.shader(device, shaders.billboard_blob, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+            const fs = try hooks.shader(device, shaders.impostor_blob, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             set.blob = try createPipeline(device, vs, fs, format, true);
         }
@@ -326,7 +326,7 @@ pub const BillboardCrowdEffect = struct {
     }
 
     fn drawInPass(owner: *anyopaque, payload: []align(16) const u8, p: *const hooks.PassParams, pass: *sdl.SDL_GPURenderPass) void {
-        const r: *BillboardCrowdEffect = @ptrCast(@alignCast(owner));
+        const r: *ImpostorEffect = @ptrCast(@alignCast(owner));
         if (payload.len < header_size) return;
         const h = hooks.payloadAs(Header, payload);
         if (h.count == 0) return;

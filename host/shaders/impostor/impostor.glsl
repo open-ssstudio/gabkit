@@ -1,4 +1,4 @@
-// Pre-rendered billboard crowd (docs/3d.md "Billboard crowds"): what the sprite and shadow vertex shaders share. An enemy is one 32-byte
+// Impostor crowd (docs/impostors.md): what the sprite and shadow vertex shaders share. An enemy is one 32-byte
 // record (two uvec4: position and scale, then heading, time, clip and tint) in a uniform chunk of up to 512; the quad is four
 // vertices of a strip with no vertex data. Facing and frame are picked here from the heading, the camera and the clock.
 layout(set=0,binding=0,std430) readonly buffer Lit { uvec4 lit[]; };

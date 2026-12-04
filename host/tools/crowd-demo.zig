@@ -16,8 +16,8 @@
 //!   zig build crowd-demo -- --ground-fog --iso --fog-radius R --fog-res N --fog-view H [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--no-cull]   the fog's disc radius, grid resolution, the isometric camera's height (m) and
 //!                                                              the HDR world's height (px), and `--no-cull` to draw every tile; `--fog-radius 43 --fog-res 288 --fog-view 20.5 --fog-px 360` is resss04's phone tier
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
-//!   zig build crowd-demo -- --billboards [--night]             the crowd as pre-rendered billboards (GKIT-107, docs/3d.md "Billboard crowds"); `--bb-ab` alternates 3D and billboards every two seconds
-//!                                                              (the switch is only what the scene lists: `vat_instances` or the effect); `--bb-bake DIR` bakes the atlas, writes its PNGs and exits;
+//!   zig build crowd-demo -- --impostors [--night]             the crowd as impostors (GKIT-107, docs/impostors.md); `--imp-ab` alternates 3D and impostors every two seconds
+//!                                                              (the switch is only what the scene lists: `vat_instances` or the effect); `--imp-bake DIR` bakes the atlas, writes its PNGs and exits;
 //!                                                              `--spin` turns every unit, `--zoom H` the camera's height in metres, `--px N` the world's pixel height, `--model F.glb` the crowd's model
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
 //!   zig build crowd-demo -- --classic-fog [--forest | --retro | --iso] ...  classic distance fog (G3-4 phase 3), see below
@@ -35,10 +35,11 @@ const gk_mesh = @import("gk_mesh");
 const anim = @import("gabkit_anim3d");
 const gk_rng = @import("gk_rng");
 const env3d = @import("gk_env3d");
+const impostor = @import("gk_impostor");
 const demo_common = @import("demo-common.zig");
 const crowd_rain = @import("crowd-rain.zig");
 const crowd_water = @import("crowd-water.zig");
-const bbake = @import("billboard-bake.zig");
+const ibake = @import("impostor-bake.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const g3 = host.scene3d;
@@ -58,7 +59,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--billboards | --bb-ab] [--bb-light vertex|normal] [--bb-no-shadow] [--bb-ppm N] [--bb-facings N] [--bb-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -489,14 +490,14 @@ const Demo = struct {
     /// `--rain` (G3-5b): the wet street scene (`crowd-rain.zig`); heap-held with the demo, its layers keep the address.
     rain: ?crowd_rain.Rain = null,
 
-    /// `--billboards` (GKIT-107): the crowd as pre-rendered billboards. `bb_on` is the switch: the scene lists the effect and leaves the VAT crowd out
-    /// (`bbActive`); `--bb-ab` flips it every two seconds. The baked atlas is kept for its report.
-    bb: ?env3d.BillboardCrowdEffect = null,
-    bb_on: bool = false,
-    bb_ab: bool = false,
-    bb_settings: env3d.BillboardCrowd3d = .{ .sprites = &.{} },
-    bb_sprites: []env3d.BillboardSprite = &.{},
-    bb_effects: [1]gpu.SceneEffect3d = undefined,
+    /// `--impostors` (GKIT-107): the crowd as impostors. `imp_on` is the switch: the scene lists the effect and leaves the VAT crowd out
+    /// (`impActive`); `--imp-ab` flips it every two seconds. The baked atlas is kept for its report.
+    imp: ?impostor.ImpostorEffect = null,
+    imp_on: bool = false,
+    imp_ab: bool = false,
+    imp_settings: impostor.Impostors3d = .{ .instances = &.{} },
+    imp_sprites: []impostor.Impostor = &.{},
+    imp_effects: [1]gpu.SceneEffect3d = undefined,
     /// `--spin`: every unit turns (at its own rate and phase) instead of marching to -x. `--zoom H`: the camera's height in metres.
     spin: bool = false,
     zoom: ?f32 = null,
@@ -602,11 +603,11 @@ const Demo = struct {
         d.a.free(d.gf_list);
         if (d.fog_texture) |t| d.drawer.releaseTexture(t);
         for (&d.heroes) |*h| h.inst.deinit(d.a);
-        if (d.bb) |*b| {
+        if (d.imp) |*b| {
             d.drawer.wait() catch {};
             b.deinit();
         }
-        d.a.free(d.bb_sprites);
+        d.a.free(d.imp_sprites);
         d.a.free(d.crowd);
         d.a.destroy(d);
     }
@@ -699,10 +700,10 @@ const Demo = struct {
         return if (d.pan) 0.6 * d.time else 0;
     }
 
-    /// The billboards are what the scene draws for the crowd now.
-    fn bbActive(d: *const Demo) bool {
-        if (d.bb == null) return false;
-        return if (d.bb_ab) @mod(@floor(d.time / 2), 2) == 1 else d.bb_on;
+    /// The impostors are what the scene draws for the crowd now.
+    fn impActive(d: *const Demo) bool {
+        if (d.imp == null) return false;
+        return if (d.imp_ab) @mod(@floor(d.time / 2), 2) == 1 else d.imp_on;
     }
 
     /// The yaw of unit `n` at `t`: marching to -x, or turning.
@@ -711,9 +712,9 @@ const Demo = struct {
         return -std.math.pi / 2.0 + t * (0.5 + 0.7 * unit01(n * 4 + 5)) + 6.28 * unit01(n * 4 + 6);
     }
 
-    /// The crowd's units as billboard sprites (the game states what a unit is: where, which way, which clip and when).
-    fn fillBillboards(d: *Demo) void {
-        for (d.crowd, d.bb_sprites) |*u, *sp| {
+    /// The crowd's units as impostors (the game states what a unit is: where, which way, which clip and when).
+    fn fillImpostors(d: *Demo) void {
+        for (d.crowd, d.imp_sprites) |*u, *sp| {
             const m = u.world.m;
             sp.* = .{
                 .position = .{ m[12], m[13], m[14] },
@@ -723,13 +724,13 @@ const Demo = struct {
                 .tint = .{ u.tint[0], u.tint[1], u.tint[2] },
             };
         }
-        d.bb_settings.sprites = d.bb_sprites;
-        d.bb_effects[0] = d.bb.?.effect(&d.bb_settings);
+        d.imp_settings.instances = d.imp_sprites;
+        d.imp_effects[0] = d.imp.?.effect(&d.imp_settings);
     }
 
-    /// The effects the scene lists: the billboard crowd when it is on.
-    fn bbEffects(d: *Demo) []const gpu.SceneEffect3d {
-        return if (d.bbActive()) d.bb_effects[0..1] else &.{};
+    /// The effects the scene lists: the impostor crowd when it is on.
+    fn impEffects(d: *Demo) []const gpu.SceneEffect3d {
+        return if (d.impActive()) d.imp_effects[0..1] else &.{};
     }
 
     fn effectsOn(d: *const Demo) bool {
@@ -864,7 +865,7 @@ const Demo = struct {
                 u.blend = 0.5 + 0.5 * @sin(t * 2 + phase);
             }
         }
-        if (d.bb != null and !d.showcase) d.fillBillboards();
+        if (d.imp != null and !d.showcase) d.fillImpostors();
         for (&d.heroes, d.list[0..hero_count]) |*h, *inst| {
             const s = @sin(t * 0.9 + h.phase);
             // Idle to walk by a slow sine, with the attack crossfaded in on a faster one: two blends on the CPU rig, one skin
@@ -913,8 +914,8 @@ const Demo = struct {
                     .ambient = .{ .hemisphere = .{ .sky = .{ 0.22, 0.26, 0.34 }, .ground = .{ 0.1, 0.09, 0.08 } } },
                 },
                 .instances = d.list[0 .. hero_count + 1],
-                .vat_instances = if (d.bbActive()) &.{} else d.crowd,
-                .effects = d.bbEffects(),
+                .vat_instances = if (d.impActive()) &.{} else d.crowd,
+                .effects = d.impEffects(),
                 .ao = d.aoSettings(),
                 .dof = d.dofSettings(),
                 .clip_height = if (d.wade) wade_level else null,
@@ -1631,8 +1632,8 @@ const Demo = struct {
                     .ambient = .{ .hemisphere = if (d.ao) .{ .sky = .{ 0.16, 0.22, 0.45 }, .ground = .{ 0.06, 0.07, 0.1 } } else .{ .sky = .{ 0.016, 0.022, 0.045 }, .ground = .{ 0.01, 0.01, 0.014 } } },
                 },
                 .instances = &d.list,
-                .vat_instances = if (d.bbActive()) &.{} else d.crowd,
-                .effects = d.bbEffects(),
+                .vat_instances = if (d.impActive()) &.{} else d.crowd,
+                .effects = d.impEffects(),
                 .ao = d.aoSettings(),
                 .dof = d.dofSettings(),
                 .lights = &d.lights,
@@ -1747,13 +1748,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var wade = false;
     var cast: gpu.CastMask3d = .all;
     var alternate = false;
-    var bb = false;
-    var bb_ab = false;
-    var bb_normal = true;
-    var bb_shadow = true;
-    var bb_ppm: f32 = 16;
-    var bb_facings: u32 = 8;
-    var bb_bake: ?[]const u8 = null;
+    var imp = false;
+    var imp_ab = false;
+    var imp_normal = true;
+    var imp_shadow = true;
+    var imp_ppm: f32 = 16;
+    var imp_facings: u32 = 8;
+    var imp_bake: ?[]const u8 = null;
     var spin = false;
     var zoom: ?f32 = null;
     var focus: [2]f32 = .{ -6, 0 };
@@ -1916,26 +1917,26 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             i += 1;
             ground_seed = try std.fmt.parseInt(u32, args[i], 10);
             seed_given = true;
-        } else if (std.mem.eql(u8, arg, "--billboards")) {
-            bb = true;
-        } else if (std.mem.eql(u8, arg, "--bb-ab")) {
-            bb = true;
-            bb_ab = true;
-        } else if (std.mem.eql(u8, arg, "--bb-light") and has_value) {
+        } else if (std.mem.eql(u8, arg, "--impostors")) {
+            imp = true;
+        } else if (std.mem.eql(u8, arg, "--imp-ab")) {
+            imp = true;
+            imp_ab = true;
+        } else if (std.mem.eql(u8, arg, "--imp-light") and has_value) {
             i += 1;
-            bb_normal = std.mem.eql(u8, args[i], "normal");
-            if (!bb_normal and !std.mem.eql(u8, args[i], "vertex")) return error.InvalidArguments;
-        } else if (std.mem.eql(u8, arg, "--bb-no-shadow")) {
-            bb_shadow = false;
-        } else if (std.mem.eql(u8, arg, "--bb-ppm") and has_value) {
+            imp_normal = std.mem.eql(u8, args[i], "normal");
+            if (!imp_normal and !std.mem.eql(u8, args[i], "vertex")) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--imp-no-shadow")) {
+            imp_shadow = false;
+        } else if (std.mem.eql(u8, arg, "--imp-ppm") and has_value) {
             i += 1;
-            bb_ppm = try std.fmt.parseFloat(f32, args[i]);
-        } else if (std.mem.eql(u8, arg, "--bb-facings") and has_value) {
+            imp_ppm = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--imp-facings") and has_value) {
             i += 1;
-            bb_facings = try std.fmt.parseInt(u32, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--bb-bake") and has_value) {
+            imp_facings = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--imp-bake") and has_value) {
             i += 1;
-            bb_bake = args[i];
+            imp_bake = args[i];
         } else if (std.mem.eql(u8, arg, "--spin")) {
             spin = true;
         } else if (std.mem.eql(u8, arg, "--zoom") and has_value) {
@@ -2006,8 +2007,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("{s}", .{usage});
         return error.InvalidArguments;
     }
-    if ((bb or bb_bake != null) and (classic or ground or rain or thick or showcase or fog or field_on or wade)) return error.InvalidArguments;
-    const chosen = mode orelse if (bb_bake != null) Mode.check else {
+    if ((imp or imp_bake != null) and (classic or ground or rain or thick or showcase or fog or field_on or wade)) return error.InvalidArguments;
+    const chosen = mode orelse if (imp_bake != null) Mode.check else {
         std.debug.print("{s}", .{usage});
         return;
     };
@@ -2028,16 +2029,16 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const a = init.gpa;
     const loaded = try Assets.load(a, init.io, baker, work, thick, model);
     defer loaded.deinit(a);
-    const baked: ?bbake.Baked = if (bb or bb_bake != null) try bakeBillboards(a, loaded, bb_ppm, bb_facings, model_scale) else null;
+    const baked: ?ibake.Baked = if (imp or imp_bake != null) try bakeImpostors(a, loaded, imp_ppm, imp_facings, model_scale) else null;
     defer if (baked) |b| b.deinit(a);
-    if (bb_bake) |dir| {
+    if (imp_bake) |dir| {
         try std.Io.Dir.cwd().createDirPath(init.io, dir);
         const color = try std.fmt.allocPrint(a, "{s}/atlas-color.png", .{dir});
         defer a.free(color);
         const normal = try std.fmt.allocPrint(a, "{s}/atlas-normal.png", .{dir});
         defer a.free(normal);
-        try bbake.writePng(a, init.io, color, baked.?.color, baked.?.atlas.width, baked.?.atlas.height);
-        try bbake.writePng(a, init.io, normal, baked.?.normal, baked.?.atlas.width, baked.?.atlas.height);
+        try ibake.writePng(a, init.io, color, baked.?.color, baked.?.atlas.width, baked.?.atlas.height);
+        try ibake.writePng(a, init.io, normal, baked.?.normal, baked.?.atlas.width, baked.?.atlas.height);
         return;
     }
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
@@ -2128,12 +2129,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.lantern_walk = lantern_walk;
     demo.unit_scale = model_scale;
     if (baked) |b| {
-        demo.bb = try env3d.BillboardCrowdEffect.init(&drawer, b.atlas);
-        try demo.bb.?.prepare();
-        demo.bb_on = true;
-        demo.bb_ab = bb_ab;
-        demo.bb_settings = .{ .sprites = &.{}, .normal_map = bb_normal, .shadow = bb_shadow };
-        demo.bb_sprites = try a.alloc(env3d.BillboardSprite, demo.crowd.len);
+        demo.imp = try impostor.ImpostorEffect.init(&drawer, b.atlas);
+        try demo.imp.?.prepare();
+        demo.imp_on = true;
+        demo.imp_ab = imp_ab;
+        demo.imp_settings = .{ .instances = &.{}, .normal_map = imp_normal, .shadow = imp_shadow };
+        demo.imp_sprites = try a.alloc(impostor.Impostor, demo.crowd.len);
     }
     if (rain) {
         demo.rain = try crowd_rain.Rain.init(a, &drawer, night, iso);
@@ -2173,24 +2174,24 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
 }
 
-/// The crowd's model baked into billboards at the demo's camera pitch (35 degrees): a walk of 8 frames and the attack in 6, in `facings` facings;
+/// The crowd's model baked into impostors at the demo's camera pitch (35 degrees): a walk of 8 frames and the attack in 6, in `facings` facings;
 /// prints the sizes the decision needs.
-fn bakeBillboards(a: std.mem.Allocator, loaded: Assets, ppm: f32, facings: u32, scale: f32) !bbake.Baked {
+fn bakeImpostors(a: std.mem.Allocator, loaded: Assets, ppm: f32, facings: u32, scale: f32) !ibake.Baked {
     const mesh = try gk_mesh.Mesh.parse(loaded.soldier_mesh_bytes);
     const vat = try gk_mesh.Vat.parse(loaded.soldier_vat_bytes);
-    const clips = [_]bbake.ClipSpec{ .{ .name = "walk", .frames = 8 }, .{ .name = "attack", .frames = 6 } };
+    const clips = [_]ibake.ClipSpec{ .{ .name = "walk", .frames = 8 }, .{ .name = "attack", .frames = 6 } };
     // The demo's camera sits 120 m out at 35 degrees but looks at a point 6 m off the origin, so its true pitch is a little under 35.
     const eye = Vec3.init(@cos(35.0 * std.math.pi / 180.0) * @sin(45.0 * std.math.pi / 180.0), @sin(35.0 * std.math.pi / 180.0), @cos(35.0 * std.math.pi / 180.0) * @cos(45.0 * std.math.pi / 180.0)).scale(120);
     const view = Vec3.init(-6, 0, 0).sub(eye);
     const pitch = std.math.asin(-view.y / view.length());
-    const baked = try bbake.bake(a, mesh, vat, .{ .pitch = pitch, .pixels_per_metre = ppm, .facings = facings, .scale = scale, .clips = &clips });
+    const baked = try ibake.bake(a, mesh, vat, .{ .pitch = pitch, .pixels_per_metre = ppm, .facings = facings, .scale = scale, .clips = &clips });
     var tris: usize = 0;
     var i: u32 = 0;
     while (i < vat.prim_count) : (i += 1) tris += mesh.primitive(vat.prim(i).mesh_primitive).index_count / 3;
     const at = baked.atlas;
     const mb = @as(f64, @floatFromInt(baked.bytes())) / 1048576.0;
     const texels = @as(f64, @floatFromInt(at.width * at.height));
-    std.debug.print("billboards: model {d} vertices, {d} triangles; {d} facings x {d} frames at {d:.0} px/m: cell {d} x {d}, atlas {d} x {d}; colour + normal {d:.3} MiB (ASTC 4x4 would be {d:.3}, 6x6 {d:.3})\n", .{
+    std.debug.print("impostors: model {d} vertices, {d} triangles; {d} facings x {d} frames at {d:.0} px/m: cell {d} x {d}, atlas {d} x {d}; colour + normal {d:.3} MiB (ASTC 4x4 would be {d:.3}, 6x6 {d:.3})\n", .{
         vat.vertex_count, tris,                                                   at.facings, clips[0].frames + clips[1].frames, ppm,
         at.cell[0],       at.cell[1],                                             at.width,   at.height,                         mb,
         texels * 2 / 1048576.0,                                                  texels * 2 * 16 / 36 / 1048576.0,
@@ -2305,9 +2306,9 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     }
     const scene = drawer.scene3dStats();
     const staged = drawer.scene.staged;
-    if (demo.bb) |*b| {
+    if (demo.imp) |*b| {
         const st = b.stats(drawer);
-        std.debug.print("  billboards: {s}, {s} lighting, {d} enemies submitted, {d} drawn, {d} uniform chunks, {d} bytes of records a frame\n", .{ if (demo.bbActive()) "ON" else "off (3D)", if (demo.bb_settings.normal_map) "normal-map" else "vertex", st.submitted, st.drawn, st.draws, st.bytes });
+        std.debug.print("  impostors: {s}, {s} lighting, {d} enemies submitted, {d} drawn, {d} uniform chunks, {d} bytes of records a frame\n", .{ if (demo.impActive()) "ON" else "off (3D)", if (demo.imp_settings.normal_map) "normal-map" else "vertex", st.submitted, st.drawn, st.draws, st.bytes });
     }
     if (demo.night) std.debug.print(
         "  lights: {d} submitted, {d} visible, {d} cluster overflows; shadows: {d} views, {d} draws, casters per cascade {d}/{d}/{d}, {d} over budget; light buffer {d} bytes, caster pool {d} bytes, caster indices {d} bytes\n",

@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// The enemy's shadow: a flat quad on the ground under it, shaded as a soft disc by billboard-blob.frag.
-#include "billboard-crowd.glsl"
+// The enemy's shadow: a flat quad on the ground under it, shaded as a soft disc by impostor-blob.frag.
+#include "impostor.glsl"
 layout(location=0) out vec2 v_uv;
 layout(location=1) flat out float v_strength;
 

@@ -35,11 +35,3 @@ pub const water_reflect = .{ @embedFile("../../shaders/env3d/water-reflect.frag.
 pub const water_wave = .{ @embedFile("../../shaders/env3d/water-wave.frag.spv"), @embedFile("../../shaders/env3d/water-wave.frag.msl") };
 pub const water_source_vertex = .{ @embedFile("../../shaders/env3d/water-source.vert.spv"), @embedFile("../../shaders/env3d/water-source.vert.msl") };
 pub const water_source = .{ @embedFile("../../shaders/env3d/water-source.frag.spv"), @embedFile("../../shaders/env3d/water-source.frag.msl") };
-
-/// The billboard crowd (docs/3d.md "Billboard crowds"): the sprite vertex and fragment shaders (flat-lit, and with the baked normal map) and the shadow blob.
-pub const billboard_crowd_vertex = .{ @embedFile("../../shaders/env3d/billboard-crowd.vert.spv"), @embedFile("../../shaders/env3d/billboard-crowd.vert.msl") };
-pub const billboard_crowd = .{ @embedFile("../../shaders/env3d/billboard-crowd.frag.spv"), @embedFile("../../shaders/env3d/billboard-crowd.frag.msl") };
-pub const billboard_crowd_normal_vertex = .{ @embedFile("../../shaders/env3d/billboard-crowd-normal.vert.spv"), @embedFile("../../shaders/env3d/billboard-crowd-normal.vert.msl") };
-pub const billboard_crowd_normal = .{ @embedFile("../../shaders/env3d/billboard-crowd-normal.frag.spv"), @embedFile("../../shaders/env3d/billboard-crowd-normal.frag.msl") };
-pub const billboard_blob_vertex = .{ @embedFile("../../shaders/env3d/billboard-blob.vert.spv"), @embedFile("../../shaders/env3d/billboard-blob.vert.msl") };
-pub const billboard_blob = .{ @embedFile("../../shaders/env3d/billboard-blob.frag.spv"), @embedFile("../../shaders/env3d/billboard-blob.frag.msl") };

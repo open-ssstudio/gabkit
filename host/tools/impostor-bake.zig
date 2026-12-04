@@ -1,12 +1,12 @@
-//! The billboard baker (GKIT-107, docs/3d.md "Billboard crowds"): renders an animated VAT model from the game's camera pitch, in a number
+//! The impostor baker (GKIT-107, docs/impostors.md): renders an animated VAT model from the game's camera pitch, in a number
 //! of facings and a few frames of each clip, into one atlas of albedo and coverage plus a view-space normal map. It is a small CPU
 //! rasteriser over the baked VAT frames and the mesh's triangles (so it draws exactly what a crowd unit draws, sword included), with
 //! `supersample` x `supersample` samples a texel for the anti-aliased coverage that the alpha test cuts at 0.5. All frames and facings share one
 //! cell, sized to the union of their extents, so the quad is as tight as the model allows. Output goes straight to
-//! `gk_env3d.BillboardAtlas`; `writePng` saves it for a look.
+//! `gk_impostor.Atlas`; `writePng` saves it for a look.
 const std = @import("std");
 const gk_mesh = @import("gk_mesh");
-const env3d = @import("gk_env3d");
+const impostor = @import("gk_impostor");
 
 pub const ClipSpec = struct { name: []const u8, frames: u32 };
 
@@ -24,7 +24,7 @@ pub const Options = struct {
 };
 
 pub const Baked = struct {
-    atlas: env3d.BillboardAtlas,
+    atlas: impostor.Atlas,
     color: []u8,
     normal: []u8,
 
@@ -118,7 +118,7 @@ const Camera = struct {
 };
 
 pub fn bake(a: std.mem.Allocator, mesh: gk_mesh.Mesh, vat: gk_mesh.Vat, opt: Options) !Baked {
-    std.debug.assert(opt.clips.len <= env3d.billboard_max_clips and opt.facings > 0);
+    std.debug.assert(opt.clips.len <= impostor.max_clips and opt.facings > 0);
     const model = try loadModel(a, mesh, vat);
     defer a.free(model.colors);
     defer a.free(model.tris);
@@ -127,8 +127,8 @@ pub fn bake(a: std.mem.Allocator, mesh: gk_mesh.Mesh, vat: gk_mesh.Vat, opt: Opt
     const ppm = opt.pixels_per_metre;
     const ss = opt.supersample;
 
-    var clips: [env3d.billboard_max_clips][4]f32 = @splat(.{ 0, 1, 1, 0 });
-    var vat_clips: [env3d.billboard_max_clips]gk_mesh.vat.Clip = undefined;
+    var clips: [impostor.max_clips][4]f32 = @splat(.{ 0, 1, 1, 0 });
+    var vat_clips: [impostor.max_clips]gk_mesh.vat.Clip = undefined;
     var total_frames: u32 = 0;
     for (opt.clips, 0..) |spec, j| {
         const ci = vat.findClip(spec.name) orelse return error.NoClip;
