@@ -1996,7 +1996,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
     const world_px = drawer.worldPixels(w, h);
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
-    if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px });
+    if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px, .quality = dof_quality });
     if (thick) try drawer.prepareLights(.{ .shadows = demo.thick.?.shadows(), .skinned = true, .vat = true });
     if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
     if (ground) {
