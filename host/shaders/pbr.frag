@@ -18,7 +18,9 @@
 // the lights' shadow lookups and the wet block, which such a scene never runs (the sun's shadow factor is 1, a light's shadow slice is -1,
 // `wet.x` is 0), so the image is the same and the compiler need not keep that code's registers. The Scene and Material blocks, the samplers and the
 // varyings stay declared as in the full variant, so one set of bindings serves both.
-#ifdef SLIM
+// WET (with SLIM) keeps the wet block: the slim shader for a scene with rain and no shadow maps. DRY is SLIM without it.
+#if defined(SLIM) && !defined(WET)
+#define DRY
 #define SLIM_WIDEN 0.0
 #else
 #define SLIM_WIDEN (wet2.y * puddle_w)
@@ -167,7 +169,7 @@ vec3 surfaceLight(vec3 l, float n_dot_l, vec3 light_color, vec3 n, vec3 v, mediu
 }
 
 #ifdef LIGHTS
-#ifndef SLIM
+#ifndef DRY
 // Rain (G3-5b, docs/3d.md "Rain (G3-5b)"): wetness, puddles and ripples. Everything below runs only when `wet.x > 0`, so a scene
 // without rain shades exactly as it did.
 uint wetHash(uint x) {
@@ -380,7 +382,7 @@ vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, medium
 #endif
         // A mirror-like puddle: a light is a lantern of some size, not a point, so the lobe widens with the light's angular radius.
         float a2l = a2;
-#ifndef SLIM
+#ifndef DRY
         if (widen > 0.0) {
             float aw = min(rough_a + widen / (2.0 * max(dist, 0.3)), 1.0);
             a2l = aw * aw;
@@ -432,7 +434,7 @@ void main() {
     metallic = clamp(metallic, 0.0, 1.0);
     roughness = clamp(roughness, 0.045, 1.0);
 #ifdef LIGHTS
-#ifdef SLIM
+#ifdef DRY
     const float spec_boost = 1.0;
 #else
     float spec_boost = 1.0;
@@ -485,10 +487,11 @@ void main() {
         float sun_n_dot_l = clamp(dot(n, sun_dir.xyz), 0.0, 1.0);
 #ifdef SLIM
         const float sun_lit = 1.0;
-        float a2_sun = a2;
 #else
         float sun_lit = sunShadow(v_world, n, sun_dir.xyz, sun_n_dot_l, depth);
+#endif
         float a2_sun = a2;
+#ifndef DRY
         if (puddle_w > 0.0) {
             float as = min(a + 0.02 * puddle_w, 1.0);
             a2_sun = as * as;
