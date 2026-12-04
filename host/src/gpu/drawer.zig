@@ -4683,11 +4683,17 @@ pub const Drawer = struct {
     /// Opts in to the built-in materials (`Material.flash`, `tint`, `outline`, `dissolve`, `palette`, `grayscale`):
     /// builds their pipelines now. Call it at boot, before the first frame, or between frames; a game that never
     /// calls it pays nothing. Safe to repeat.
-    /// Builds the pipelines of `Filter.sharp` (six per target format) in every pipeline set the drawer has, and in every set
-    /// it creates later. Opt in at boot or on a loading screen, like `enableMaterials`: a game that never draws a sharp
-    /// sprite pays nothing. Drawing a `.sharp` sprite, sprite layer or UI command without it is
-    /// `error.SharpNotEnabled`. Frame boundary only: inside the compose window it fails with
-    /// `error.SharpEnabledWhileComposing`. Idempotent; atomic.
+    pub fn enableMaterials(drawer: *Drawer) !void {
+        if (drawer.materials.builtin) return;
+        try drawer.addMaterialPipelines(0, null);
+        drawer.materials.builtin = true;
+    }
+
+    /// Opts in to `Filter.sharp`: builds its six pipelines in every target format the drawer has now, and in every one it
+    /// creates later. Call it at boot or on a loading screen, like `enableMaterials`. A game that never calls it pays nothing.
+    /// Drawing a `.sharp` sprite, sprite layer or UI command without it fails the frame with `error.SharpNotEnabled`.
+    /// Call it between frames: inside `Game.frame` it fails with `error.SharpEnabledWhileComposing`. Safe to repeat, and if
+    /// it fails nothing is left half built.
     pub fn enableSharp(drawer: *Drawer) !void {
         if (drawer.sharp_ready) return;
         if (dev.Guard.composing()) return error.SharpEnabledWhileComposing;
@@ -4702,12 +4708,6 @@ pub const Drawer = struct {
                 try drawer.swapchain_pipelines.initSharp(drawer.device, drawer.swapchain_format);
         }
         drawer.sharp_ready = true;
-    }
-
-    pub fn enableMaterials(drawer: *Drawer) !void {
-        if (drawer.materials.builtin) return;
-        try drawer.addMaterialPipelines(0, null);
-        drawer.materials.builtin = true;
     }
 
     /// Registers a custom material shader (docs/host.md, "Sprite materials") and returns the id to build

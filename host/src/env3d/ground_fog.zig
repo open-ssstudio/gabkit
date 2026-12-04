@@ -230,9 +230,10 @@ pub const GroundFog3d = struct {
         return f.density > 0 and f.fog_height > 0;
     }
 
-    /// The fog a graphics preset allows (docs/host.md "Graphics presets"): null when the preset has no ground fog, so the game leaves
-    /// the effect out of `Scene3d.effects`; otherwise the same settings with the grid and the light marches no larger than the
-    /// preset's. Everything else, the look included, is the game's.
+    /// The fog a graphics preset allows (docs/host.md "Graphics presets"). It is null when the preset has no ground fog, so the game
+    /// leaves the effect out of `Scene3d.effects`. Otherwise it is the same settings with `resolution` and `light_shadows` no higher than
+    /// the preset's. Everything else, the look included, stays the game's. The result is a copy: keep it alive until `Drawer.render`
+    /// has returned, because the effect points at it.
     pub fn limited(in: GroundFog3d, preset: gpu.GraphicsPreset) ?GroundFog3d {
         const limit = preset.ground_fog_limit orelse return null;
         var out = in;

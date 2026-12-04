@@ -10,12 +10,13 @@ const post = @import("post.zig");
 const light = @import("light.zig");
 const s3 = @import("scene3d.zig");
 
-/// The three graphics levels.
+/// The three graphics levels, from the cheapest to the most expensive. `Preset.of` gives the ceilings of each one.
 pub const Level = enum { low, medium, high };
 
 /// What the player chose: `auto` lets the device decide, the others force a level on any device. A game stores this
 /// value in its own settings; GabKit writes no file for it.
 pub const Setting = enum {
+    /// Use the level that suits this GPU (`Setting.level`).
     auto,
     low,
     medium,
@@ -33,8 +34,8 @@ pub const Setting = enum {
     }
 };
 
-/// The level `Setting.auto` gives a device. It reads the GPU name like `post.pickQuality`, so it is a static guess: nothing is
-/// timed and nothing changes during a run. An unknown GPU gets `medium`.
+/// The level `Setting.auto` gives a device. It reads the GPU name like `post.pickQuality`, so it is a guess made once from the
+/// name: nothing is timed and nothing changes during a run. An unknown GPU gets `medium`.
 fn deviceLevel(gpu_name: []const u8) Level {
     return switch (post.pickQuality(gpu_name)) {
         .off, .low => .low,
@@ -45,10 +46,15 @@ fn deviceLevel(gpu_name: []const u8) Level {
 
 /// The most the sun's and the lights' shadow maps may use (`Preset.shadows`).
 pub const ShadowLimit = struct {
+    /// Cascades of the sun's shadow map.
     cascades: u8,
+    /// Size in pixels of one sun cascade.
     sun_resolution: u32,
+    /// Size in pixels of the map of one light.
     light_resolution: u32,
+    /// Spot lights that cast shadows.
     spots: u8,
+    /// Point lights that cast shadows.
     points: u8,
 };
 
@@ -74,8 +80,8 @@ pub const GroundFogLimit = struct {
     light_shadows: u8,
 };
 
-/// The ceilings of one level. The fields are public so a game can read or adjust them, for example to keep the fog at
-/// `low` on a build that shows its menu over the 3D scene.
+/// The ceilings of one level. Get one with `of(level)` or `init(setting, gpu_name)`, or from `Drawer.graphicsPreset`. The fields are
+/// public so a game can read or adjust them, for example to keep the fog at `low` on a build that shows its menu over the 3D scene.
 pub const Preset = struct {
     level: Level,
     /// Post-processing tier (bloom depth, HDR and the cheap effects).

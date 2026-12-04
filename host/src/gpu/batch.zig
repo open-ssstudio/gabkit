@@ -94,6 +94,7 @@ pub const Vertex = extern struct {
     glyph: GlyphStyle,
 };
 
+/// How a draw run samples its texture, the sprite and glyph filters with and without mips.
 pub const Sample = enum {
     sprite_point,
     sprite_linear,
@@ -104,6 +105,7 @@ pub const Sample = enum {
     sprite_sharp,
     sprite_mip_sharp,
 
+    /// Whether this is one of the `Filter.sharp` samples.
     pub fn isSharp(sample: Sample) bool {
         return sample == .sprite_sharp or sample == .sprite_mip_sharp;
     }
