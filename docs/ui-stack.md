@@ -1325,6 +1325,46 @@ tells the drawer whether to look for view commands without scanning the list. Th
 `view3d` command, since a 3D view needs the SDL host drawer. A tree without `view3d` emits byte-identical commands.
 Wire format: [ui-bin.md](formats/ui-bin.md), v11.
 
+### Fill, filter, tile and paint pivot
+
+Four additions to a sprite or nine-slice node. All are opt-in: a tree that uses none emits the same commands as before.
+Wire format: [ui-bin.md](formats/ui-bin.md), v12 (the paint pivot is runtime only).
+
+**Fill** (`.fill = .{ .amount, .kind, .start_angle, .clockwise }`) draws part of the node, for a progress ring, a cooldown or a
+bar. `amount` is 0 to 1 and is clamped when drawn, so a spring may overshoot. `kind` is `.radial` (a sweep around the node
+centre, starting `start_angle` degrees counterclockwise from the top, clockwise by default), or a bar that grows
+`.from_start`, `.from_end`, `.from_top` or `.from_bottom`. The bars from start and end mirror in RTL, a radial fill does not.
+Write it at runtime with `node.set(.fill_amount, 0.4)`: state patches, exposures, transitions and motions
+(`.property = .fill_amount`) all go through the same number lane, and a write re-emits that one command without layout.
+The geometry is CPU only, no shader change (`ui/src/fill.zig`, shared by the raylib renderer and the SDL host). A radial fill
+splits the sweep into two wedges of at most 180 degrees and clips every cell to them: at most 4 quads per cell, so 4 for a
+sprite and 36 for a nine-slice, and a bar is 1 or 9. A command always draws its full quad count, padded with zero-area quads,
+because the host re-uploads a layer when a command's vertex count changes. At amount 1 the first quad of each cell is the
+normal quad, so the pixels equal an unfilled node. Limits: the radial edge is not antialiased, the hit area stays the full
+rectangle, and a soft mask ignores its own fill.
+
+**Filter** (`.filter = .point | .linear | .sharp`) picks how a sprite, nine-slice or inline text icon is sampled, never a
+glyph. It is authored only. A node without one takes its nearest ancestor's, then the host default (`Options.linear`).
+The command carries the resolved value in `filter`; the emitter walks the parents only when some node in the tree has a
+filter. `sharp` needs the host to have enabled the sharp filter; the raylib renderer draws it as point.
+
+**Tile** (`.tile = .{ .scale = 1, .offset = .{ 0, 0 } }`) repeats a whole sprite texture across the node. `scale` is canvas
+pixels per texel (it follows the canvas scaler's sprite unit, like `.texture` sizes), `offset` is in repeats, so `1` is one
+whole tile and a loop of 0 to 1 is seamless; it moves the sampling window, so the picture scrolls the opposite way.
+`node.set(.tile_offset, .{ x, y })` scrolls it and patches one command. The emitter writes one quad whose `src` runs past
+the texture, with `repeat = true` for a repeating sampler. It works with `fill`. It is for sprites only and for whole
+textures only: a `region`, or a runtime texture registered as an atlas region, is an error. A soft mask ignores its own tile.
+
+**Paint pivot.** `PaintTransform.pivot` (`?[2]f32`, 0 to 1 from the left and top, not mirrored in RTL) makes the runtime
+scale and turn happen about that point instead of `px` and `py`, which are then ignored. Scale comes first, then the turn,
+both about the pivot, then the `dx`/`dy` move. The authored `rotation` still turns about the authored pivot, outside this
+step. `null` (the default) keeps the old maths exactly. `Tree.setPaintChannels` takes the pivot with `PaintChannels.pivot`.
+Hit testing follows the transform.
+
+Check: `cd ui && zig build test` (the fill geometry, the v12 format, the emitter and twin tests, and a raylib render of
+rings at several amounts, bars, a nine-slice fill, tiles at three offsets and a node scaled and turned about its pivot,
+written to `ui/artifacts/fill-shot.png`).
+
 ### View navigation
 
 `ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a
