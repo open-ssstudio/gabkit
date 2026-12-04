@@ -3127,7 +3127,7 @@ fn checkEffects(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscree
     if (demo.ao) {
         try expect(drawer.aoInfo().state != .unsupported, "the device runs the occlusion");
         try expect(stats.ao_scenes == 1 and stats.ao_refused == 0 and stats.ao_unsupported == 0, "one occluded scene");
-        try expect(stats.ao_passes >= 4 and stats.ao_prepass_draws > 0 and stats.ao_bytes > 0, "prepass, occlusion and two blurs ran");
+        try expect(stats.ao_passes >= 5 and stats.ao_prepass_draws > 0 and stats.ao_bytes > 0, "prepass, occlusion, two blurs and the upsample ran");
     }
     if (demo.dof != .none) {
         try expect(stats.dof_scenes == 1 and stats.dof_refused == 0 and stats.dof_ignored == 0, "one depth-of-field scene");

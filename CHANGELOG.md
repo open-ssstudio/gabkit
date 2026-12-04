@@ -7,7 +7,7 @@
 - Per-pass GPU timing (GKIT-93): which passes cost GPU time per frame, in a time-ordered list like a CPU profile, and on a phone
   (Vulkan; written for Mali, verified on desktop Vulkan only). SDL has no timestamp queries, so the SDL Vulkan patch gains a third edit: a `VkQueryPool` per frame slot,
   a bottom-of-pipe timestamp pair around every render, compute and copy pass of the frame's command buffer, and a read-back that waits
-  for nothing (after the frame's fence). The drawer and the 3D renderer label their passes (`scene3d`, `shadow`, `fog_inject`, `ao`,
+  for nothing (after the frame's fence). The drawer and the 3D renderer label their passes (`scene3d`, `shadow`, `fog_inject`, `ao_depth`, `ao_horizon`, `ao_blur_x`, `ao_blur_y`, `ao_up`,
   `upload`, `ui`, `resolve`, `upscale`, ...); `gk-ctl gpu` (`get gpu`) answers `passes` slowest first with a median and p90 over 120 frames,
   the sum of the passes and the frame's GPU span, so gaps show; the profiler overlay lists the slowest four. On when the profiler is compiled
   in (`-Dprofiler`, on in Debug) and the video driver is not headless; `gk-ctl profile gpu-passes-off|on` switches it at run time, and

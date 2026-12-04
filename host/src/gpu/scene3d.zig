@@ -1131,12 +1131,17 @@ const ao_lit_skin_mask: u32 = ((1 << 8) - 1) << variant_count;
 const ao_lit_vat_mask: u32 = 0b1111 << (variant_count * 3);
 /// What the scenes with occlusion have asked for, like `anim_mask`, `lit_mask` and the fog's.
 const AoMasks = struct { anim: u32 = 0, lit: u32 = 0, fog_anim: u32 = 0, fog_lit: u32 = 0 };
+/// The full-size texture the lit shaders sample.
 const ao_format = sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+/// The occlusion's own size: x the visibility, y the view depth of the pixel the texel stands for (one fetch gives a tap both).
+const ao_mid_format = sdl.SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT;
 
 /// The occlusion pass's uniform (ao.frag, std140).
-const AoUniform = extern struct { inv_proj: [16]f32, box: [4]f32, radius: [4]f32, setup: [4]f32, scale: [4]f32 };
-/// The denoise's (ao-blur.frag).
-const AoBlurUniform = extern struct { setup: [4]f32, clip_map: [4]f32 };
+const AoUniform = extern struct { zmap: [4]f32, xmap: [4]f32, ymap: [4]f32, box: [4]f32, radius: [4]f32, setup: [4]f32, scale: [4]f32 };
+/// The denoise's (ao-blur.frag): the step between taps and the depth tolerance.
+const AoBlurUniform = extern struct { setup: [4]f32 };
+/// The upsample's (ao-up.frag).
+const AoUpUniform = extern struct { setup: [4]f32, clip_map: [4]f32 };
 /// The depth of field's (dof.frag).
 const DofUniform = @import("defaults/dof.zig").Uniform;
 
@@ -1748,15 +1753,16 @@ pub const State = struct {
     ao_frame: ?u32 = null,
     ao_need: [2]u32 = .{ 0, 0 },
     ao_need_half: bool = true,
-    /// The raw occlusion and its horizontal blur (the occlusion's size) and the final texture the lit shaders sample (the
-    /// target's size), all R8.
+    /// The raw occlusion and its horizontal blur (the occlusion's size, RG32F: visibility and view depth; the vertical blur
+    /// writes the first again) and the final texture the lit shaders sample (the target's size, R8).
     ao_tex: [3]?*sdl.SDL_GPUTexture = @splat(null),
     ao_size: [2]u32 = .{ 0, 0 },
     ao_half: bool = true,
     ao_bytes: u64 = 0,
-    /// The occlusion pass and the blur pass (both into R8).
+    /// The occlusion pass and the blur pass (RG32F), then the upsample (R8).
     ao_gen: ?*sdl.SDL_GPUGraphicsPipeline = null,
     ao_blur: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    ao_up: ?*sdl.SDL_GPUGraphicsPipeline = null,
     ao_masks: AoMasks = .{},
     ao_plain: bool = false,
     ao_fogged: bool = false,
@@ -1813,7 +1819,7 @@ pub const State = struct {
             s.fog_volumes.release(device);
             for (s.fog_compute) |h| if (h) |x| sdl.SDL_ReleaseGPUComputePipeline(device.handle, x);
             for (s.ao_tex) |t| if (t) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
-            for ([_]?*sdl.SDL_GPUGraphicsPipeline{ s.ao_gen, s.ao_blur }) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+            for ([_]?*sdl.SDL_GPUGraphicsPipeline{ s.ao_gen, s.ao_blur, s.ao_up }) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             if (s.kept_depth.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
             for (s.shadow_pipes) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             if (s.occ_tex) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
@@ -3625,7 +3631,8 @@ pub const State = struct {
 
     fn aoSupported(device: dev.Device) bool {
         return sdl.SDL_GPUTextureSupportsFormat(device.handle, depth_format, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER) and
-            sdl.SDL_GPUTextureSupportsFormat(device.handle, ao_format, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER);
+            sdl.SDL_GPUTextureSupportsFormat(device.handle, ao_format, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER) and
+            sdl.SDL_GPUTextureSupportsFormat(device.handle, ao_mid_format, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER);
     }
 
     fn sanitizeAo(in: Ao3d) Ao3d {
@@ -3789,7 +3796,7 @@ pub const State = struct {
     pub const AoInfo = struct { state: FogState, size: [2]u32, half: bool, bytes: u64, pipelines: u32 };
 
     pub fn aoInfo(s: *const State) AoInfo {
-        var n: u32 = @as(u32, @intFromBool(s.ao_gen != null)) + @intFromBool(s.ao_blur != null);
+        var n: u32 = @as(u32, @intFromBool(s.ao_gen != null)) + @intFromBool(s.ao_blur != null) + @intFromBool(s.ao_up != null);
         for (s.pipes) |set| for ([2]Pipes{ set.ao, set.ao_fog }) |p| {
             for (p.mesh) |h| n += @intFromBool(h != null);
             for (p.skin) |h| n += @intFromBool(h != null);
@@ -3890,26 +3897,29 @@ pub const State = struct {
             const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
             var made: [3]?*sdl.SDL_GPUTexture = @splat(null);
             errdefer for (made) |t| if (t) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
-            made[0] = try device.image(small[0], small[1], 1, ao_format, usage, false);
-            made[1] = try device.image(small[0], small[1], 1, ao_format, usage, false);
+            made[0] = try device.image(small[0], small[1], 1, ao_mid_format, usage, false);
+            made[1] = try device.image(small[0], small[1], 1, ao_mid_format, usage, false);
             made[2] = try device.image(need[0], need[1], 1, ao_format, usage, false);
             // Frames in flight may still read the old ones; SDL frees them when those finish.
             for (s.ao_tex) |t| if (t) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
             s.ao_tex = made;
             s.ao_size = need;
             s.ao_half = s.ao_need_half;
-            s.ao_bytes = 2 * dev.textureBytes(small[0], small[1], 1, 1, ao_format) + dev.textureBytes(need[0], need[1], 1, 1, ao_format);
+            s.ao_bytes = 2 * dev.textureBytes(small[0], small[1], 1, 1, ao_mid_format) + dev.textureBytes(need[0], need[1], 1, 1, ao_format);
         }
-        if (s.ao_gen == null) {
+        if (s.ao_up == null) {
             dev.Guard.pipelineCreation();
             const vs = try pipeline.shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
             const gen = try pipeline.shader(device, host.shaders.ao, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, gen);
-            const blur = try pipeline.shader(device, host.shaders.ao_blur, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+            const blur = try pipeline.shader(device, host.shaders.ao_blur, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, blur);
-            s.ao_gen = try createFullscreen(device, vs, gen, ao_format);
-            s.ao_blur = try createFullscreen(device, vs, blur, ao_format);
+            const up = try pipeline.shader(device, host.shaders.ao_up, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, up);
+            s.ao_gen = try createFullscreen(device, vs, gen, ao_mid_format);
+            s.ao_blur = try createFullscreen(device, vs, blur, ao_mid_format);
+            s.ao_up = try createFullscreen(device, vs, up, ao_format);
         }
         for (&s.pipes, 0..) |*set, k| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or s.ao_formats & (@as(u8, 1) << @intCast(k)) == 0) continue;
@@ -3986,7 +3996,7 @@ pub const State = struct {
 
     /// The occlusion of the scene this frame can be drawn: its textures and pipelines exist at the target's size.
     fn aoReady(s: *const State, scene: *const SceneDraw, pw: u32, ph: u32) bool {
-        return scene.ao != null and s.ao_state == .ready and s.ao_gen != null and s.ao_blur != null and s.ao_tex[2] != null and
+        return scene.ao != null and s.ao_state == .ready and s.ao_gen != null and s.ao_blur != null and s.ao_up != null and s.ao_tex[2] != null and
             s.ao_size[0] == pw and s.ao_size[1] == ph and s.ao_half == scene.ao.?.half_resolution and scene.depth != null;
     }
 
@@ -4001,8 +4011,8 @@ pub const State = struct {
     }
 
     /// The occlusion of the scene: a depth-only prepass of its opaque and alpha-tested draws into the scene's depth texture, the
-    /// horizon search into the R8 texture, then the bilateral blur along x and, along y, into the full-size texture the lit
-    /// shaders read. Four passes before the scene's colour pass; `vp` and `box` are its viewport and clipped rectangle.
+    /// horizon search, the bilateral blur along x and along y at the occlusion's size, then the upsample into the full-size
+    /// texture the lit shaders read. Five passes before the scene's colour pass; `vp` and `box` are its viewport and clipped rectangle.
     fn encodeAo(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, scene: *const SceneDraw, vp: [4]f32, box: [4]i32, solid: *sdl.SDL_GPUTexture, resolver: Resolver) void {
         const a = scene.ao.?;
         const depth = scene.depth.?;
@@ -4032,14 +4042,16 @@ pub const State = struct {
         }
         const half: f32 = if (s.ao_half) 2 else 1;
         const nearest = s.billboardSampler(sdl.SDL_GPU_FILTER_NEAREST);
-        const linear = s.billboardSampler(sdl.SDL_GPU_FILTER_LINEAR);
         const proj = cropped(scene.proj, vp, box);
-        const inv_proj = (Mat4{ .m = proj }).inverse() orelse Mat4.identity;
+        // The projection is a scale, a shear by the view z and a translation per axis (perspective or orthographic, see
+        // `Camera.projectionMatrix`; the crop only moves the shear and translation), so a view position is rebuilt from a few scalars.
         const range = a.falloff * a.radius;
         const samples = aoSamples(a.quality);
         const px_per_unit = @abs(scene.proj[5]) * 0.5 * vp[3];
         const uniform: AoUniform = .{
-            .inv_proj = inv_proj.m,
+            .zmap = .{ proj[14], -proj[15], -proj[10], proj[11] },
+            .xmap = .{ 1 / proj[0], proj[8] / proj[0], proj[12] / proj[0], proj[11] },
+            .ymap = .{ 1 / proj[5], proj[9] / proj[5], proj[13] / proj[5], proj[15] },
             .box = .{ @floatFromInt(box[0]), @floatFromInt(box[1]), @floatFromInt(box[2]), @floatFromInt(box[3]) },
             .radius = .{ a.radius, a.intensity, -1 / range, (a.radius - range) / range + 1 },
             .setup = .{ if (scene.ortho) 1 else 0, samples[0], samples[1], half },
@@ -4047,21 +4059,33 @@ pub const State = struct {
         };
         const blur_rel: f32 = if (scene.ortho) 0 else 0.02;
         const blur_tol = a.radius * 0.5;
-        // The raw occlusion.
-        const horizon_timing = gpu_timing.scope(cmd, .ao_horizon);
-        s.fullscreenPass(cmd, s.ao_tex[0].?, s.ao_gen.?, &.{.{ .texture = depth, .sampler = nearest }}, &uniform, @sizeOf(AoUniform));
-        // The blur: along x at the occlusion's size, then along y into the full-size texture (at half resolution that is also
-        // the upsample, the depth deciding the weights).
-        horizon_timing.end();
-        const hx: AoBlurUniform = .{ .setup = .{ half, 0, blur_tol, blur_rel }, .clip_map = scene.clip_map };
-        const x_timing = gpu_timing.scope(cmd, .ao_blur_x);
-        s.fullscreenPass(cmd, s.ao_tex[1].?, s.ao_blur.?, &.{ .{ .texture = s.ao_tex[0].?, .sampler = linear }, .{ .texture = depth, .sampler = nearest } }, &hx, @sizeOf(AoBlurUniform));
-        x_timing.end();
-        const vy: AoBlurUniform = .{ .setup = .{ half, 1, blur_tol, blur_rel }, .clip_map = scene.clip_map };
-        const y_timing = gpu_timing.scope(cmd, .ao_blur_y);
-        defer y_timing.end();
-        s.fullscreenPass(cmd, s.ao_tex[2].?, s.ao_blur.?, &.{ .{ .texture = s.ao_tex[1].?, .sampler = linear }, .{ .texture = depth, .sampler = nearest } }, &vy, @sizeOf(AoBlurUniform));
-        s.stats.ao_passes += 4;
+        // The raw occlusion and the pixel's view depth.
+        {
+            const timing = gpu_timing.scope(cmd, .ao_horizon);
+            defer timing.end();
+            s.fullscreenPass(cmd, s.ao_tex[0].?, s.ao_gen.?, &.{.{ .texture = depth, .sampler = nearest }}, &uniform, @sizeOf(AoUniform));
+        }
+        // The blur along x, then along y, at the occlusion's size (texelFetch only: the unfilterable format takes the nearest sampler).
+        {
+            const timing = gpu_timing.scope(cmd, .ao_blur_x);
+            defer timing.end();
+            const hx: AoBlurUniform = .{ .setup = .{ 1, 0, blur_tol, blur_rel } };
+            s.fullscreenPass(cmd, s.ao_tex[1].?, s.ao_blur.?, &.{.{ .texture = s.ao_tex[0].?, .sampler = nearest }}, &hx, @sizeOf(AoBlurUniform));
+        }
+        {
+            const timing = gpu_timing.scope(cmd, .ao_blur_y);
+            defer timing.end();
+            const vy: AoBlurUniform = .{ .setup = .{ 0, 1, blur_tol, blur_rel } };
+            s.fullscreenPass(cmd, s.ao_tex[0].?, s.ao_blur.?, &.{.{ .texture = s.ao_tex[1].?, .sampler = nearest }}, &vy, @sizeOf(AoBlurUniform));
+        }
+        // The full-size texture: a bilateral 2 x 2 upsample (a copy at full resolution), the full-resolution depth deciding the weights.
+        {
+            const timing = gpu_timing.scope(cmd, .ao_up);
+            defer timing.end();
+            const up: AoUpUniform = .{ .setup = .{ half, 0, blur_tol, blur_rel }, .clip_map = scene.clip_map };
+            s.fullscreenPass(cmd, s.ao_tex[2].?, s.ao_up.?, &.{ .{ .texture = s.ao_tex[0].?, .sampler = nearest }, .{ .texture = depth, .sampler = nearest } }, &up, @sizeOf(AoUpUniform));
+        }
+        s.stats.ao_passes += 5;
     }
 
     /// One fullscreen triangle into `target` (nothing loaded), reading `inputs` and the fragment uniform `data`.

@@ -53,11 +53,12 @@ pub const Label = enum(u16) {
     scene3d_blended,
     shadow,
     occlusion,
-    /// The ambient occlusion's passes: the depth prepass, the horizon search, the blur along x, the blur along y (and the upsample).
+    /// The ambient occlusion's passes: the depth prepass, the horizon search, the blur along x, the blur along y, the upsample.
     ao_depth,
     ao_horizon,
     ao_blur_x,
     ao_blur_y,
+    ao_up,
     fog_inject,
     fog_integrate,
     /// Environment effects drawn after a scene's main pass: ground fog, rain, water.
