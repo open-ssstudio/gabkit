@@ -1,6 +1,7 @@
 // Impostor crowd (docs/impostors.md): what the sprite and shadow vertex shaders share. An enemy is one 32-byte
 // record (two uvec4: position and scale, then heading, time, clip and tint, flash) in a uniform chunk of up to 512; the quad is four
 // vertices of a strip with no vertex data. Facing and frame are picked here from the heading, the camera and the clock.
+#include "classic-fog.glsl"
 layout(set=0,binding=0,std430) readonly buffer Lit { uvec4 lit[]; };
 layout(set=1,binding=0,std140) uniform Frame {
     mat4 view_proj;
@@ -21,6 +22,7 @@ layout(set=1,binding=0,std140) uniform Frame {
     vec4 view_z;     // the view depth of a world point is dot(view_z.xyz, p) + view_z.w
     vec4 screen;     // xy: the viewport origin in target pixels, zw: clusters per pixel
     vec4 clips[16];   // x: first frame, y: frame count, z: frames per second, w: 1 when it loops
+    ClassicFog cfog;  // the scene's distance fog (classic-fog.glsl); color.w == 0: off
 };
 layout(set=1,binding=1,std140) uniform Chunk { uvec4 inst[256]; };
 
@@ -71,6 +73,11 @@ uvec2 cellOf(Enemy e, vec3 b) {
 
 vec3 rightOf(vec3 b) {
     return normalize(vec3(b.z, 0.0, -b.x));
+}
+
+// The fog amount at the enemy's centre: one value per enemy, as the fog changes little across a card.
+float fogOf(vec3 centre) {
+    return cfog.color.w > 0.0 ? classicFogFactor(cfog, centre) : 0.0;
 }
 
 vec4 ld(uint i) { return uintBitsToFloat(lit[i]); }

@@ -10,7 +10,8 @@ void main() {
     vec2 c = vec2((corner & 1u) != 0u ? 1.0 : -1.0, (corner & 2u) != 0u ? 1.0 : -1.0);
     Enemy e = enemyAt(uint(gl_InstanceIndex));
     v_uv = c;
-    v_strength = blob.y;
+    // The shadow fades into the fog with the enemy.
+    v_strength = blob.y * (1.0 - fogOf(e.pos));
     vec3 world = e.pos + vec3(c.x, 0.0, c.y) * (blob.x * e.scale) + vec3(0.0, blob.z, 0.0);
     gl_Position = view_proj * vec4(world, 1.0);
 }

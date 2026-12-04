@@ -58,7 +58,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -499,6 +499,8 @@ const Demo = struct {
     /// The baked clips a unit can show, by role (walk, attack, hit, death): the index in the set, or null when the set has none.
     imp_clip: [4]?u8 = @splat(null),
     imp_states: bool = false,
+    /// `--imp-haze`: the scene's classic distance fog, on the 3D crowd and the impostors alike.
+    imp_haze: ?gpu.DistanceFog3d = null,
     imp_effects: [1]gpu.SceneEffect3d = undefined,
     /// `--spin`: every unit turns (at its own rate and phase) instead of marching to -x. `--zoom H`: the camera's height in metres.
     spin: bool = false,
@@ -926,6 +928,7 @@ const Demo = struct {
             .post_world,
             .{ .scene3d = .{
                 .camera = d.camera(),
+                .distance_fog = d.imp_haze,
                 .clear = .{ .color_depth = sky },
                 .lighting = .{
                     .sun = .{ .direction = .{ -0.5, -1, -0.35 }, .intensity = 1.15 },
@@ -1644,6 +1647,7 @@ const Demo = struct {
             .{ .scene3d = .{
                 .camera = d.camera(),
                 .fog = d.fogSettings(t),
+                .distance_fog = d.imp_haze,
                 .clear = .{ .color_depth = night_sky },
                 .lighting = .{
                     .sun = .{ .direction = .{ -0.5, -0.7, -0.35 }, .color = .{ 0.55, 0.65, 1 }, .intensity = 0.22 },
@@ -1777,6 +1781,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var imp_baker: ?[]const u8 = null;
     var imp_clips: ?[]const u8 = null;
     var imp_states = false;
+    var imp_haze = false;
     var spin = false;
     var zoom: ?f32 = null;
     var focus: [2]f32 = .{ -6, 0 };
@@ -1965,6 +1970,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--imp-clips") and has_value) {
             i += 1;
             imp_clips = args[i];
+        } else if (std.mem.eql(u8, arg, "--imp-haze")) {
+            imp_haze = true;
         } else if (std.mem.eql(u8, arg, "--imp-states")) {
             imp_states = true;
         } else if (std.mem.eql(u8, arg, "--imp-bake") and has_value) {
@@ -2156,6 +2163,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.focus = focus;
     demo.lantern_walk = lantern_walk;
     demo.unit_scale = model_scale;
+    if (imp_haze) demo.imp_haze = .{ .color = .{ 0.45, 0.55, 0.8 }, .start = 60, .end = 120, .curve = .linear, .distance = .depth, .max_opacity = 0.85 };
     if (set) |*b| {
         demo.imp = try impostor.ImpostorEffect.init(&drawer, .{ .layout = b.layout, .images = b.images[0..b.image_count] });
         for (&demo.imp_clip, [_][]const u8{ "walk", "attack", "hit", "death" }) |*slot, role| {

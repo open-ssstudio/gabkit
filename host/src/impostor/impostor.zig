@@ -89,6 +89,7 @@ const Frame = extern struct {
     view_z: [4]f32,
     screen: [4]f32,
     clips: [max_clips][4]f32,
+    cfog: hooks.ClassicFog,
 };
 
 const Shade = extern struct { right: [4]f32, up: [4]f32, back: [4]f32, sun_dir: [4]f32, sun_color: [4]f32, sky: [4]f32, ground: [4]f32, misc: [4]f32 };
@@ -362,6 +363,7 @@ pub const ImpostorEffect = struct {
         const normal = p.resolver.resolve(p.resolver.ctx, (r.normal orelse r.color).handle);
         var f = h.frame;
         f.view_proj = p.view_proj;
+        f.cfog = p.cfog;
         f.box = .{ @floatFromInt(p.box[0]), @floatFromInt(p.box[1]), @floatFromInt(p.box[2]), @floatFromInt(p.box[3]) };
         var storage = r.dummy orelse return;
         if (p.lit) |l| {

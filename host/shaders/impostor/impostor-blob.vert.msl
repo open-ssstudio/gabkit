@@ -1,10 +1,19 @@
-// GabKit source SHA-256: 155fac1c809352de36914b29e9942640b5fc0ec15d3bd43473e67681e28bc714
+// GabKit source SHA-256: fe2b5968703a0b7c8db106529267a7c6c5452351464325a36274a9f40481aef3
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
 #include <simd/simd.h>
 
 using namespace metal;
+
+struct ClassicFog
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
 
 struct Enemy
 {
@@ -20,6 +29,15 @@ struct Enemy
 struct Chunk
 {
     uint4 inst[256];
+};
+
+struct ClassicFog_1
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
 };
 
 struct Frame
@@ -42,6 +60,7 @@ struct Frame
     float4 view_z;
     float4 screen;
     float4 clips[16];
+    ClassicFog_1 cfog;
 };
 
 struct Lit
@@ -57,10 +76,10 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-Enemy enemyAt(thread const uint& id, constant Chunk& _23)
+Enemy enemyAt(thread const uint& id, constant Chunk& _132)
 {
-    uint4 a = _23.inst[id * 2u];
-    uint4 b = _23.inst[(id * 2u) + 1u];
+    uint4 a = _132.inst[id * 2u];
+    uint4 b = _132.inst[(id * 2u) + 1u];
     Enemy e;
     e.pos = as_type<float3>(a.xyz);
     e.scale = as_type<float>(a.w);
@@ -72,16 +91,72 @@ Enemy enemyAt(thread const uint& id, constant Chunk& _23)
     return e;
 }
 
-vertex main0_out main0(constant Frame& _156 [[buffer(0)]], constant Chunk& _23 [[buffer(1)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+static inline __attribute__((always_inline))
+float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
+{
+    float _38;
+    if (f.mode.x > 0.5)
+    {
+        _38 = distance(world, f.eye.xyz);
+    }
+    else
+    {
+        _38 = dot(f.view_z.xyz, world) + f.view_z.w;
+    }
+    float d = _38;
+    float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
+    if (t >= 1.0)
+    {
+        return f.color.w;
+    }
+    if (f.curve.z > 1.5)
+    {
+        float u = f.curve.w * t;
+        t = (1.0 - exp((-u) * u)) * f.mode.w;
+    }
+    else
+    {
+        if (f.curve.z > 0.5)
+        {
+            t = (1.0 - exp((-f.curve.w) * t)) * f.mode.w;
+        }
+    }
+    return fast::min(t, 1.0) * f.color.w;
+}
+
+static inline __attribute__((always_inline))
+float fogOf(thread const float3& centre, constant Frame& _222)
+{
+    float _228;
+    if (_222.cfog.color.w > 0.0)
+    {
+        ClassicFog param;
+        param.color = _222.cfog.color;
+        param.curve = _222.cfog.curve;
+        param.mode = _222.cfog.mode;
+        param.view_z = _222.cfog.view_z;
+        param.eye = _222.cfog.eye;
+        float3 param_1 = centre;
+        _228 = classicFogFactor(param, param_1);
+    }
+    else
+    {
+        _228 = 0.0;
+    }
+    return _228;
+}
+
+vertex main0_out main0(constant Frame& _222 [[buffer(0)]], constant Chunk& _132 [[buffer(1)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
     uint corner = uint(int(gl_VertexIndex));
     float2 c = float2(((corner & 1u) != 0u) ? 1.0 : (-1.0), ((corner & 2u) != 0u) ? 1.0 : (-1.0));
     uint param = uint(int(gl_InstanceIndex));
-    Enemy e = enemyAt(param, _23);
+    Enemy e = enemyAt(param, _132);
     out.v_uv = c;
-    out.v_strength = _156.blob.y;
-    float3 world = (e.pos + (float3(c.x, 0.0, c.y) * (_156.blob.x * e.scale))) + float3(0.0, _156.blob.z, 0.0);
-    out.gl_Position = _156.view_proj * float4(world, 1.0);
+    float3 param_1 = e.pos;
+    out.v_strength = _222.blob.y * (1.0 - fogOf(param_1, _222));
+    float3 world = (e.pos + (float3(c.x, 0.0, c.y) * (_222.blob.x * e.scale))) + float3(0.0, _222.blob.z, 0.0);
+    out.gl_Position = _222.view_proj * float4(world, 1.0);
     return out;
 }
