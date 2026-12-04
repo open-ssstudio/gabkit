@@ -2,11 +2,12 @@
 #extension GL_GOOGLE_include_directive : require
 #include "material.glsl"
 // The built-in materials, one shader switched by a kind (the MaterialId): 1 flash, 2 tint, 3 outline, 4 dissolve,
-// 5 palette, 6 grayscale, 7 glow. Outline takes 8 texel fetches per ring, up to 4 rings; glow takes 32 for the pixels the
+// 5 palette, 6 grayscale, 7 glow, 8 cracks. Outline takes 8 texel fetches per ring, up to 4 rings; glow takes 32 for the pixels the
 // sprite does not cover. Parameters (docs/host.md, "Sprite materials"):
-//   p0.x base amount, added to the instance weight ; p0.y, p0.z kind-specific (palette: row;
-//        glow: core and soft texels); p0.w kind
-//   p1   colour (flash rgb, tint rgba, outline rgba, dissolve edge rgba, glow rgba)
+//   p0.x base amount, added to the instance weight (cracks: the damage, no weight); p0.y, p0.z kind-specific (palette: row;
+//        glow: core and soft texels; cracks: pattern offset in texels); p0.w kind
+//   p1   colour (flash rgb, tint rgba, outline rgba, dissolve edge rgba, glow rgba, crack ink rgba)
+//   p2   cracks: the edge colour rgba
 layout(set=3,binding=0,std140) uniform Material { vec4 p0; vec4 p1; vec4 p2; vec4 p3; };
 
 // Integer hash: exact on the CPU, so a test reproduces the pattern bit for bit.
@@ -28,6 +29,14 @@ const vec2 glowPoints[32] = vec2[32](
     vec2(-0.5128175, -0.6145268), vec2(0.8123596, 0.1093018), vec2(-0.6883106, 0.4789086), vec2(0.1880861, -0.8360614),
     vec2(0.4350333, 0.7591911), vec2(-0.8504484, -0.2713162), vec2(0.8261024, -0.3816803), vec2(-0.3578882, 0.8551556),
     vec2(-0.3194073, -0.8880338), vec2(0.8499086, 0.4466882), vec2(-0.9440346, 0.2488445), vec2(0.5365958, -0.8345298));
+
+// Whether the crack pattern shows at a sprite-space texel position (in texels from the region's centre) at this damage.
+bool crackAt(vec2 local, float damage) {
+    ivec2 size = textureSize(auxTexture, 0);
+    ivec2 cell = ivec2(floor(local));
+    ivec2 wrapped = ((cell % size) + size) % size;
+    return texelFetch(auxTexture, wrapped, 0).r > 1.0 - damage;
+}
 
 void main() {
     int kind = int(p0.w + 0.5);
@@ -95,6 +104,18 @@ void main() {
             float glow = smoothstep(0.0, 1.0, share / edgeShare);
             float oa = p1.a * glow * t;
             c = c + vec4(p1.rgb * oa, oa) * (1.0 - c.a);
+        }
+    } else if (kind == 8) {
+        // Cracks from a tiling pattern in the aux texture, drawn only where the sprite is. The pattern is read in the
+        // sprite's own texels, its centre on the region's centre, moved by (p0.y, p0.z). A pattern value v shows once the
+        // damage p0.x is above 1 - v. The edge colour fills the pixel one texel right and down of a crack.
+        vec2 local = materialTexel() - (region.xy + region.zw) * 0.5 + vec2(textureSize(auxTexture, 0)) * 0.5 + p0.yz;
+        float damage = clamp(p0.x, 0.0, 1.0);
+        if (damage > 0.0 && c.a > 0.0) {
+            if (crackAt(local, damage))
+                c.rgb = mix(c.rgb, p1.rgb * c.a, p1.a);
+            else if (crackAt(local - vec2(1.0), damage))
+                c.rgb = mix(c.rgb, p2.rgb * c.a, p2.a);
         }
     }
     pixel = materialResult(c);

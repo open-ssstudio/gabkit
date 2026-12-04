@@ -20,7 +20,7 @@ fn parseAbi(text: []const u8) u32 {
     return std.fmt.parseInt(u32, text[at + key.len .. end], 10) catch @compileError("bad GABKIT_MATERIAL_ABI");
 }
 
-/// Ids 1 to 7 are the built-ins (one shared shader, switched by the id), 8 to 15 are free, and `first_custom` and up are
+/// Ids 1 to 8 are the built-ins (one shared shader, switched by the id), 9 to 15 are free, and `first_custom` and up are
 /// the ids that `Drawer.registerMaterial` hands out.
 pub const MaterialId = enum(u16) {
     default = 0,
@@ -31,6 +31,7 @@ pub const MaterialId = enum(u16) {
     palette = 5,
     grayscale = 6,
     glow = 7,
+    cracks = 8,
     _,
 };
 
@@ -49,7 +50,7 @@ pub fn shaderSlot(id: MaterialId) ?usize {
     const v = @intFromEnum(id);
     return switch (v) {
         0 => null,
-        1...7 => 0,
+        1...8 => 0,
         first_custom...first_custom + max_custom - 1 => v - first_custom + 1,
         else => null,
     };
@@ -120,6 +121,22 @@ pub const Material = struct {
         const outer = std.math.clamp(soft, 0, max_pad - inner);
         var m = builtin(.glow, amount, inner, outer, color(c));
         m.pad = @intFromFloat(@ceil(inner + outer));
+        return m;
+    }
+
+    /// Cracks drawn over the sprite, only where it is opaque. `pattern` is a tiling greyscale mask (read nearest, its red
+    /// channel): a texel of value v (0 to 1) shows once `damage` is above 1 - v, so 0 never shows and 1 shows at any damage
+    /// above 0. A mask of 255 for early cracks and 128 for heavy ones gives two stages: pass 0 for whole, anything from
+    /// above 0 up to 0.49 for the early cracks, and 0.5 or more for both. Pass `1 - health` for cracks that grow as it falls.
+    /// The pattern is read at the sprite's own texel size with its centre on the centre of the sprite's region, moved by
+    /// `offset` texels, so give each sprite its own offset to keep neighbours from cracking alike. Crack pixels take
+    /// `ink`; the pixel one texel right and down of a crack takes `edge`, a highlight. Both are blended by their alpha and
+    /// drawn over the sprite's own alpha, so the sprite's silhouette never changes. Unlike the other built-ins the damage
+    /// ignores the per-instance weight, because a hit flash must not draw cracks.
+    pub fn cracks(pattern: Texture, damage: f32, ink: draw.Color, edge: draw.Color, offset: [2]f32) Material {
+        var m = builtin(.cracks, damage, offset[0], offset[1], color(ink));
+        m.params[8..12].* = color(edge);
+        m.texture = pattern;
         return m;
     }
 
@@ -236,7 +253,8 @@ test "material equality and constructors" {
     try std.testing.expectEqual(@as(?usize, 0), shaderSlot(.dissolve));
     try std.testing.expectEqual(@as(?usize, 2), shaderSlot(@enumFromInt(first_custom + 1)));
     try std.testing.expectEqual(@as(?usize, 0), shaderSlot(.glow));
-    try std.testing.expectEqual(@as(?usize, null), shaderSlot(@enumFromInt(8)));
+    try std.testing.expectEqual(@as(?usize, 0), shaderSlot(.cracks));
+    try std.testing.expectEqual(@as(?usize, null), shaderSlot(@enumFromInt(9)));
     try std.testing.expectEqual(@as(u8, 9), Material.glow(white, 2, 7, 1).pad);
     try std.testing.expectEqual(@as(u8, max_pad), Material.glow(white, 2, 100, 1).pad);
     const C = extern struct { a: [4]f32, b: [4]f32 };

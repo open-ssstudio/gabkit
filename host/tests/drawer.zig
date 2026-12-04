@@ -3384,6 +3384,26 @@ fn lutPixels() [4 * 2 * 4]u8 {
     return pixels;
 }
 
+/// Cracks: 8 x 8, red channel 255 (early cracks), 128 (heavy) or 0.
+fn crackValue(x: usize, y: usize) u8 {
+    return switch ((x * 3 + y * 5) % 7) {
+        0 => 255,
+        1 => 128,
+        else => 0,
+    };
+}
+
+fn crackPixels() [8 * 8 * 4]u8 {
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    for (0..8) |y| for (0..8) |x| {
+        pixels[(y * 8 + x) * 4 ..][0..4].* = .{ crackValue(x, y), 0, 0, 255 };
+    };
+    return pixels;
+}
+
+const crack_ink: ui.draw.Color = .{ .r = 18, .g = 12, .b = 16, .a = 255 };
+const crack_edge: ui.draw.Color = .{ .r = 196, .g = 160, .b = 120, .a = 255 };
+
 const MaterialCase = union(enum) {
     flash: struct { color: ui.draw.Color, amount: f32 },
     tint: struct { color: ui.draw.Color, mode: gpu.TintMode },
@@ -3392,6 +3412,7 @@ const MaterialCase = union(enum) {
     palette: struct { row: u32 },
     grayscale: f32,
     glow: struct { color: ui.draw.Color, core: f32, soft: f32, amount: f32 },
+    cracks: struct { damage: f32, offset: [2]f32 },
 };
 
 const mat_clear: ui.draw.Color = .{ .r = 30, .g = 60, .b = 90, .a = 255 };
@@ -3432,6 +3453,12 @@ const glow_points = blk: {
     }
     break :blk out;
 };
+
+fn crackShows(local: [2]f32, damage: f32) bool {
+    const x: usize = @intCast(@mod(@as(i32, @intFromFloat(@floor(local[0]))), 8));
+    const y: usize = @intCast(@mod(@as(i32, @intFromFloat(@floor(local[1]))), 8));
+    return @as(f32, @floatFromInt(crackValue(x, y))) / 255 > 1 - damage;
+}
 
 /// CPU model of the built-in shader for one texel position, premultiplied.
 fn refMaterial(case: MaterialCase, weight: u8, px: f32, py: f32) [4]f32 {
@@ -3512,11 +3539,24 @@ fn refMaterial(case: MaterialCase, weight: u8, px: f32, py: f32) [4]f32 {
                 c[3] += oa * (1 - c[3]);
             }
         },
+        .cracks => |f| {
+            const damage = std.math.clamp(f.damage, 0, 1);
+            if (damage > 0 and c[3] > 0) {
+                const local = [2]f32{ px - 4 + 4 + f.offset[0], py - 4 + 4 + f.offset[1] };
+                const ink = byteColor(crack_ink);
+                const edge = byteColor(crack_edge);
+                if (crackShows(local, damage)) {
+                    for (0..3) |i| c[i] = mix(c[i], ink[i] * c[3], ink[3]);
+                } else if (crackShows(.{ local[0] - 1, local[1] - 1 }, damage)) {
+                    for (0..3) |i| c[i] = mix(c[i], edge[i] * c[3], edge[3]);
+                }
+            }
+        },
     }
     return c;
 }
 
-fn buildMaterial(case: MaterialCase, lut: gpu.Texture) gpu.Material {
+fn buildMaterial(case: MaterialCase, lut: gpu.Texture, pattern: gpu.Texture) gpu.Material {
     return switch (case) {
         .flash => |f| .flash(f.color, f.amount),
         .tint => |f| .tint(f.color, f.mode),
@@ -3525,6 +3565,7 @@ fn buildMaterial(case: MaterialCase, lut: gpu.Texture) gpu.Material {
         .palette => |f| .palette(lut, f.row),
         .grayscale => |a| .grayscale(a),
         .glow => |f| .glow(f.color, f.core, f.soft, f.amount),
+        .cracks => |f| .cracks(pattern, f.damage, crack_ink, crack_edge, f.offset),
     };
 }
 
@@ -3617,6 +3658,10 @@ const material_cases = [_]struct { name: []const u8, case: MaterialCase, weight:
     .{ .name = "glow 1.3 + 5.5 translucent", .case = .{ .glow = .{ .color = .{ .r = 79, .g = 214, .b = 154, .a = 200 }, .core = 1.3, .soft = 5.5, .amount = 1 } } },
     .{ .name = "glow 0 + 4 half amount", .case = .{ .glow = .{ .color = .{ .r = 255, .g = 255, .b = 255, .a = 255 }, .core = 0, .soft = 4, .amount = 0.5 } } },
     .{ .name = "glow 2 + 7 + weight 64", .case = .{ .glow = .{ .color = .{ .r = 176, .g = 108, .b = 255, .a = 255 }, .core = 2, .soft = 7, .amount = 0.25 } }, .weight = 64 },
+    .{ .name = "cracks early", .case = .{ .cracks = .{ .damage = 0.25, .offset = .{ 0, 0 } } } },
+    .{ .name = "cracks both", .case = .{ .cracks = .{ .damage = 0.75, .offset = .{ 0, 0 } } } },
+    .{ .name = "cracks both, offset", .case = .{ .cracks = .{ .damage = 0.75, .offset = .{ 3, -5 } } } },
+    .{ .name = "cracks none", .case = .{ .cracks = .{ .damage = 0, .offset = .{ 0, 0 } } } },
 };
 
 test "built-in materials match a CPU reference, and an outline never reads the neighbouring region" {
@@ -3632,11 +3677,14 @@ test "built-in materials match a CPU reference, and an outline never reads the n
     const lut_pixels = lutPixels();
     const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
     defer drawer.releaseTexture(lut);
+    const crack_pixels = crackPixels();
+    const crack = try drawer.loadRgba(&crack_pixels, 8, 8, 32);
+    defer drawer.releaseTexture(crack);
     var target = try gpu.Offscreen.init(device, mat_size, mat_size);
     defer target.deinit();
     var pixels: [mat_size * mat_size * 4]u8 = undefined;
     for (material_cases) |entry| {
-        const material = buildMaterial(entry.case, lut);
+        const material = buildMaterial(entry.case, lut, crack);
         _ = try drawMaterialSprite(&drawer, &target, tex, &material, entry.weight, .premultiplied_alpha, &pixels);
         try expectMaterialPixels(entry.name, entry.case, entry.weight, &pixels, material.pad);
     }
@@ -3674,7 +3722,7 @@ test "straight-alpha blend draws the same materials" {
     var pixels: [mat_size * mat_size * 4]u8 = undefined;
     for ([_]usize{ 1, 5, 9, 13 }) |i| {
         const entry = material_cases[i];
-        const material = buildMaterial(entry.case, tex);
+        const material = buildMaterial(entry.case, tex, tex);
         const stats = try drawMaterialSprite(&drawer, &target, tex, &material, entry.weight, .straight_alpha, &pixels);
         try std.testing.expectEqual(@as(usize, 1), stats.draws);
         try expectMaterialPixels(entry.name, entry.case, entry.weight, &pixels, material.pad);
@@ -3697,6 +3745,9 @@ test "instanced sprite layers draw materials like world sprites" {
     const lut_pixels = lutPixels();
     const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
     defer drawer.releaseTexture(lut);
+    const crack_pixels = crackPixels();
+    const crack = try drawer.loadRgba(&crack_pixels, 8, 8, 32);
+    defer drawer.releaseTexture(crack);
     const base: gpu.SpriteLayer = .{ .sheet = sheet, .instances = &sheet_instances, .filter = .point };
     const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
     const materials = [_]gpu.Material{
@@ -3707,6 +3758,7 @@ test "instanced sprite layers draw materials like world sprites" {
         .palette(lut, 1),
         .grayscale(0.7),
         .glow(.{ .r = 255, .g = 154, .b = 60, .a = 255 }, 2, 7, 1),
+        .cracks(crack, 0.75, crack_ink, crack_edge, .{ 1, 2 }),
     };
     for (materials, 0..) |m, i| {
         var label: [48]u8 = undefined;
@@ -4373,6 +4425,9 @@ test "every material draws without a GPU violation, including its first use insi
     defer drawer.releaseTexture(tex);
     const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
     defer drawer.releaseTexture(lut);
+    const crack_pixels = crackPixels();
+    const crack = try drawer.loadRgba(&crack_pixels, 8, 8, 32);
+    defer drawer.releaseTexture(crack);
     try drawer.warm(.{ .target = target });
 
     const before = counters.*;
@@ -4381,7 +4436,7 @@ test "every material draws without a GPU violation, including its first use insi
         defer gpu.Guard.compose_open = false;
         for ([_]gpu.Blend{ .premultiplied_alpha, .straight_alpha }) |blend| {
             for (material_cases) |entry| {
-                const material = buildMaterial(entry.case, lut);
+                const material = buildMaterial(entry.case, lut, crack);
                 try renderOnly(&drawer, target, tex, &material, entry.weight, blend);
             }
             const custom = gpu.Material.custom(id, CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 1, 0, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null);

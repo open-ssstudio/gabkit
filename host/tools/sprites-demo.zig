@@ -1,4 +1,4 @@
-//! 2D sprite features demo (GKIT-115): pivot, tiling and scrolling, the glow material.
+//! 2D sprite features demo (GKIT-115): pivot, tiling and scrolling, the glow and cracks materials.
 //!
 //!   zig build sprites-demo                        writes artifacts/sprites/NAME.png, each scene enlarged 3 times
 //!   zig build sprites-demo -- --out DIR           the pictures into DIR
@@ -60,6 +60,27 @@ fn blobPixels() [24 * 24 * 4]u8 {
     return out;
 }
 
+/// A 32 x 32 crack mask: value 255 for the early cracks and 128 for the heavy ones, 0 elsewhere.
+fn crackPixels() [32 * 32 * 4]u8 {
+    var out = std.mem.zeroes([32 * 32 * 4]u8);
+    for (0..32 * 32) |i| out[i * 4 + 3] = 255;
+    const early = [_][4]i32{ .{ 4, 2, 15, 15 }, .{ 15, 15, 29, 9 }, .{ 15, 15, 17, 24 }, .{ 17, 24, 12, 31 } };
+    const heavy = [_][4]i32{ .{ 15, 15, 3, 21 }, .{ 15, 15, 26, 27 }, .{ 22, 12, 26, 2 }, .{ 9, 18, 2, 30 }, .{ 24, 14, 31, 18 } };
+    for (heavy) |l| line(&out, l, 128);
+    for (early) |l| line(&out, l, 255);
+    return out;
+}
+
+fn line(out: *[32 * 32 * 4]u8, l: [4]i32, value: u8) void {
+    const steps: i32 = @intCast(@max(@abs(l[2] - l[0]), @abs(l[3] - l[1])));
+    var i: i32 = 0;
+    while (i <= steps) : (i += 1) {
+        const x: usize = @intCast(l[0] + @divTrunc((l[2] - l[0]) * i + @divTrunc(steps, 2), steps));
+        const y: usize = @intCast(l[1] + @divTrunc((l[3] - l[1]) * i + @divTrunc(steps, 2), steps));
+        out[(y * 32 + x) * 4] = value;
+    }
+}
+
 const Scene = struct {
     name: []const u8,
     width: u32,
@@ -74,6 +95,7 @@ const Rig = struct {
     flag: gpu.Texture,
     brick: gpu.Texture,
     blob: gpu.Texture,
+    crack: gpu.Texture,
     out_dir: []const u8,
     io: std.Io,
     check_only: bool,
@@ -234,6 +256,35 @@ const Rig = struct {
         if (!(mid[0] < near[0] and mid[0] > 28)) return error.CheckFailed;
     }
 
+    /// The same blob at three damages with a crack mask tiled over it: whole, early cracks, early and heavy cracks.
+    fn cracks(r: Rig) !void {
+        const scene: Scene = .{ .name = "cracks", .width = 264, .height = 96, .clear = .{ .r = 40, .g = 34, .b = 46, .a = 255 } };
+        const ink: Color = .{ .r = 0x12, .g = 0x0c, .b = 0x10, .a = 255 };
+        const edge: Color = .{ .r = 0xc4, .g = 0xa0, .b = 0x78, .a = 255 };
+        const stages = [_]gpu.Material{
+            .cracks(r.crack, 0, ink, edge, .{ 0, 0 }),
+            .cracks(r.crack, 0.3, ink, edge, .{ 0, 0 }),
+            .cracks(r.crack, 0.7, ink, edge, .{ 0, 0 }),
+        };
+        var world: [stages.len]gpu.World = undefined;
+        for (&stages, 0..) |*m, i| world[i] = .{ .sprite = r.blobSprite(8 + 86 * @as(f32, @floatFromInt(i)), 12, m) };
+        const pixels = try r.a.alloc(u8, scene.width * scene.height * 4);
+        defer r.a.free(pixels);
+        try r.finish(scene, &world, pixels);
+        if (!r.check_only) return;
+        // Count ink pixels per stage and make sure none lies outside the blob's silhouette (the corner box).
+        var ink_count: [3]usize = .{ 0, 0, 0 };
+        for (0..3) |i| {
+            const left = 8 + 86 * i;
+            for (0..72) |y| for (0..72) |x| {
+                const p = pixelAt(pixels, scene.width, left + x, 12 + y);
+                if (p[0] < 30 and p[1] < 24 and p[2] < 30) ink_count[i] += 1;
+            };
+            const corner = pixelAt(pixels, scene.width, left + 1, 12 + 70);
+            if (!std.mem.eql(u8, &corner, &.{ 40, 34, 46 })) return error.CheckFailed;
+        }
+        if (ink_count[0] != 0 or ink_count[1] < 100 or ink_count[2] < ink_count[1] + 100) return error.CheckFailed;
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -277,9 +328,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const blob_pixels = blobPixels();
     const blob = try drawer.loadRgba(&blob_pixels, 24, 24, 24 * 4);
     defer drawer.releaseTexture(blob);
-    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .flag = flag, .brick = brick, .blob = blob, .out_dir = out_dir, .io = init.io, .check_only = check_only };
+    const crack_pixels = crackPixels();
+    const crack = try drawer.loadRgba(&crack_pixels, 32, 32, 32 * 4);
+    defer drawer.releaseTexture(crack);
+    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .flag = flag, .brick = brick, .blob = blob, .crack = crack, .out_dir = out_dir, .io = init.io, .check_only = check_only };
     try rig.pivot();
     try rig.tile();
     try rig.glow();
+    try rig.cracks();
     if (check_only) std.debug.print("sprites-demo: all checks passed\n", .{});
 }

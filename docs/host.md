@@ -1606,7 +1606,8 @@ blend. The drawer has a repeating twin for each of its four sprite samplers. The
   Wrapping inside a region would need a shader that cannot blend across the region's edge with `linear`, and a second set
   of pipelines for every blend, so it is left out. Give a tile texture its own texture, or its own array page.
 - **No material.** A material's shader clamps to the region (see [Sprite materials](#sprite-materials)), so a tiled
-  sprite with one is `error.InvalidSpriteTile` as well. A material may repeat its own second texture in its shader.
+  sprite with one is `error.InvalidSpriteTile` as well. A material that repeats its own second texture is
+  `Material.cracks`.
 - **`sharp` draws `point`.** The sharp shader clamps to the region too. Use `linear` for a tile drawn below 1x.
 - **`linear` wraps.** At the tile's edge a linear filter blends in the texel on the opposite side, which is what a
   seamless tile needs.
@@ -1822,6 +1823,7 @@ world[i] = .{ .sprite = .{ .texture = t, .src = s, .dst = d, .material = &frozen
 | `palette(lut, row)` | looks the pixel's red channel up in row `row` of the LUT texture, coverage kept | the LUT is the material's second texture |
 | `grayscale(amount)` | mixes toward Rec. 709 luma | `amount + weight` |
 | `glow(color, core, soft, amount)` | a soft glow outside the sprite that follows its alpha | `core` texels at full strength, then `soft` texels of falloff, up to 16 in all; `amount + weight` scales it; the quad grows by `ceil(core + soft)` texels |
+| `cracks(pattern, damage, ink, edge, offset)` | tiling crack mask over the opaque pixels | a pattern texel of value v shows once `damage` is above `1 - v`; `ink` on the crack, `edge` one texel right and down; the weight is ignored |
 
 An outline and a dissolve read the atlas **clamped to the sprite's region** (texel fetches, exclusive of the region's
 upper edge), so a neighbour in the atlas never bleeds in, whatever the sprite's filter. The region comes from the instanced vertex shader (`sprite-instanced.vert` built with `GABKIT_MATERIAL`, output `region`) or, for a world
@@ -1847,8 +1849,18 @@ the grown quad. That is cheap beside a blur pass but not free on a fragment-boun
 that need it (the one selected, the one about to strike), keep `core + soft` as small as the art allows because the grown
 quad is more pixels to shade, and measure on the device. A large reach spreads the 32 points thin, so over 12 texels the
 falloff gets grainy. Texels are the sprite's own: at 3x the glow is 3 times as wide on screen. As with an outline, it
-never reads past the sprite's region in an atlas. `zig build sprites-demo` draws a blob in the game's glow colours
-(`artifacts/sprites/glow.png`).
+never reads past the sprite's region in an atlas.
+
+**`cracks`.** One greyscale pattern serves every sprite. It is read nearest, wraps, and is laid over the sprite in the
+sprite's own texels with its centre on the centre of the sprite's region, moved by `offset`: give each sprite its own
+offset (its board position, say) so neighbours do not crack alike. A pattern texel with value v (the red channel, 0 to 1)
+shows once `damage` is above `1 - v`, so a mask of 255 for early cracks and 128 for heavy ones makes two stages from one
+number. `0` shows nothing, `0.25` the early cracks, `0.75` both; to follow health pass `1 - health`, and for stages at two
+thirds and one third pass the stage's own value, not the health. Cracks are drawn only where the sprite is opaque, in
+proportion to its alpha, so the silhouette does not change. The cost is two texel fetches on a pixel the sprite covers
+and none elsewhere. A hit flash must not draw cracks, so unlike the other built-ins `cracks` ignores the weight in
+`flash.a`. `zig build sprites-demo` draws a blob with the glow colours and with three damages (`artifacts/sprites/glow.png`,
+`cracks.png`).
 
 A world sprite with a material must use a premultiplied-over or straight-over blend (`premultiplied_alpha`,
 `straight_alpha`, `additive`, `additive_premultiplied`); anything else fails the frame with
