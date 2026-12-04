@@ -33,9 +33,9 @@ pub const Setting = enum {
     }
 };
 
-/// The level a device gets on its own. It reads the GPU name like `post.pickQuality`, so it is a static guess: nothing is
+/// The level `Setting.auto` gives a device. It reads the GPU name like `post.pickQuality`, so it is a static guess: nothing is
 /// timed and nothing changes during a run. An unknown GPU gets `medium`.
-pub fn deviceLevel(gpu_name: []const u8) Level {
+fn deviceLevel(gpu_name: []const u8) Level {
     return switch (post.pickQuality(gpu_name)) {
         .off, .low => .low,
         .medium => .medium,
@@ -150,19 +150,34 @@ pub const Preset = struct {
     }
 
     /// The game's post config with its tier lowered to the preset's (an `.off` tier stays off) and, for a game in pixel-art mode,
-    /// its world height capped. Pass the result to `Drawer.enablePost` or `Drawer.setPostConfig`; both are safe to call again
-    /// when the level changes.
+    /// its world height capped. The explicit overrides (`bloom_mips`, `effects`, `scale`) are capped at what the preset's tier
+    /// gives, and a null override stays null. `high` returns the config as it is. Pass the result to `Drawer.enablePost` or
+    /// `Drawer.setPostConfig`; both are safe to call again when the level changes.
     pub fn postConfig(preset: Preset, game: post.Config) post.Config {
         var out = game;
         out.quality = lowerOf(post.Quality, game.quality, preset.post_quality);
         if (game.pixel_height != 0 and preset.pixel_height != 0) out.pixel_height = @min(game.pixel_height, preset.pixel_height);
+        if (preset.post_quality == .high) return out;
+        const tier = (post.Config{ .quality = preset.post_quality }).resolve();
+        if (out.bloom_mips) |mips| out.bloom_mips = @min(mips, tier.mips);
+        if (out.scale) |scale| out.scale = @min(scale, tier.scale);
+        if (out.effects) |effects| {
+            const Bits = @Int(.unsigned, @bitSizeOf(post.Effects));
+            out.effects = @bitCast(@as(Bits, @bitCast(effects)) & @as(Bits, @bitCast(tier.effects)));
+        }
         return out;
     }
 
-    /// The game's 2D lighting config with its tier lowered to the preset's.
+    /// The game's 2D lighting config with its tier lowered to the preset's. The explicit overrides (`scale`, `max_lights`,
+    /// `normal_maps`) are capped at what the preset's tier gives, and a null override stays null. `high` returns the config as it is.
     pub fn lightConfig(preset: Preset, game: light.Config) light.Config {
         var out = game;
         out.quality = lowerOf(light.Quality, game.quality, preset.light_quality);
+        if (preset.light_quality == .high) return out;
+        const tier = (light.Config{ .quality = preset.light_quality }).resolve();
+        if (out.scale) |scale| out.scale = @min(scale, tier.scale);
+        if (out.max_lights) |n| out.max_lights = @min(n, tier.max_lights);
+        if (out.normal_maps) |on| out.normal_maps = on and tier.normal_maps;
         return out;
     }
 
@@ -362,4 +377,30 @@ test "graphics preset: particle budgets scale and keep one" {
     try std.testing.expectEqual(@as(u32, 500), Preset.of(.medium).particleBudget(1000));
     try std.testing.expectEqual(@as(u32, 1), Preset.of(.low).particleBudget(2));
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), Preset.of(.high).particleBudget(std.math.maxInt(u32)));
+}
+
+test "graphics preset: explicit post and light overrides stay under the preset's tier" {
+    const bloomy: post.Config = .{ .quality = .high, .bloom_mips = 6, .scale = 0.5, .effects = .{ .bloom = true, .grade = true, .grain = true } };
+    const medium = Preset.of(.medium).postConfig(bloomy);
+    try std.testing.expectEqual(@as(?u8, 3), medium.bloom_mips);
+    try std.testing.expectEqual(@as(?f32, 0.5), medium.scale);
+    try std.testing.expect(medium.effects.?.bloom and medium.effects.?.grade and !medium.effects.?.vignette and medium.effects.?.grain);
+    const low = Preset.of(.low).postConfig(bloomy);
+    try std.testing.expectEqual(@as(?u8, 0), low.bloom_mips);
+    try std.testing.expect(!low.effects.?.bloom and low.effects.?.grade and !low.effects.?.grain);
+    try std.testing.expectEqual(@as(?u8, null), Preset.of(.low).postConfig(.{ .quality = .high }).bloom_mips);
+    try std.testing.expectEqual(bloomy, Preset.of(.high).postConfig(bloomy));
+    // Overrides below the tier are the game's own.
+    try std.testing.expectEqual(@as(?u8, 2), Preset.of(.medium).postConfig(.{ .bloom_mips = 2 }).bloom_mips);
+
+    const lit: light.Config = .{ .quality = .high, .scale = 1, .max_lights = 500, .normal_maps = true };
+    const lit_low = Preset.of(.low).lightConfig(lit);
+    try std.testing.expectEqual(@as(?f32, 0.25), lit_low.scale);
+    try std.testing.expectEqual(@as(?u16, 32), lit_low.max_lights);
+    try std.testing.expectEqual(@as(?bool, false), lit_low.normal_maps);
+    const lit_medium = Preset.of(.medium).lightConfig(lit);
+    try std.testing.expectEqual(@as(?f32, 0.5), lit_medium.scale);
+    try std.testing.expectEqual(@as(?u16, 64), lit_medium.max_lights);
+    try std.testing.expectEqual(lit, Preset.of(.high).lightConfig(lit));
+    try std.testing.expectEqual(@as(?f32, null), Preset.of(.low).lightConfig(.{}).scale);
 }

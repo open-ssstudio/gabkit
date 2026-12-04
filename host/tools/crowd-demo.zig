@@ -1135,11 +1135,11 @@ const Demo = struct {
         return f;
     }
 
-    /// The frame's ground fog effect: the settings at time `t`, held by the demo until the frame has been rendered.
     fn limitShadows(d: *const Demo, asked: gpu.Shadows3d) ?gpu.Shadows3d {
         return if (d.preset) |p| p.shadows(asked) else asked;
     }
 
+    /// The frame's ground fog effect: the settings at time `t`, held by the demo until the frame has been rendered.
     fn groundFogEffects(d: *Demo, t: f32) []const gpu.SceneEffect3d {
         d.gf_settings = d.groundFogSettings(t);
         if (d.preset) |p| d.gf_settings = d.gf_settings.limited(p) orelse return &.{};
@@ -1596,7 +1596,7 @@ const Demo = struct {
                 .camera = d.camera(),
                 .clear = .{ .color_depth = night_sky },
                 .lighting = lighting,
-                .shadows = thick.shadows(),
+                .shadows = d.limitShadows(thick.shadows()),
                 .dof = if (d.water != null and d.dof == .tilt) .{
                     .focus = .{ .band = .{ .center = 0.57, .half_width = 0.24, .falloff = 0.30 } },
                     .max_radius = 4,
@@ -2239,7 +2239,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         });
         demo.field_overlay = field_debug;
     }
-    demo.post_height = post_height;
+    demo.post_height = drawer.postConfig().pixel_height;
     try demo.setClassic(look, iso);
     demo.gf_ref = ground_ref;
     demo.gf_dense = ground_dense;
@@ -2297,10 +2297,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const world_px = drawer.worldPixels(w, h);
     if (ao) try drawer.prepareAo(.{ .viewport = world_px, .lit = true, .vat = true, .skinned = true, .fog = fog });
     if (dof != .none) try drawer.prepareDof(.{ .viewport = world_px, .quality = dof_quality });
-    if (thick) try drawer.prepareLights(.{ .shadows = demo.thick.?.shadows(), .skinned = true, .vat = true });
-    if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = gfShadows(iso, ground_ref), .skinned = true });
+    if (thick) try drawer.prepareLights(.{ .shadows = demo.limitShadows(demo.thick.?.shadows()), .skinned = true, .vat = true });
+    if (ground and !rain and !thick) try drawer.prepareLights(.{ .shadows = demo.limitShadows(gfShadows(iso, ground_ref)), .skinned = true });
     if (ground) {
-        try demo.gfx.prepare(&drawer, .{ .shadows = !rain or thick, .fx = thick and !thick_plain, .motion = ground_dense, .shafts = shafts, .detail = ground_dense, .viewport = world_px });
+        try demo.gfx.prepare(&drawer, .{ .shadows = (!rain or thick) and (preset == null or preset.?.shadow_limit != null), .fx = thick and !thick_plain, .motion = ground_dense, .shafts = shafts, .detail = ground_dense, .viewport = world_px });
         try demo.gfx.listenFormats();
     }
     if (fog) try drawer.prepareFog(.{ .quality = .medium, .viewport = drawer.worldPixels(w, h), .lit = true, .vat = true, .skinned = true });
