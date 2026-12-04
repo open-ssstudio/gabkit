@@ -1423,7 +1423,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   `GK_GpuTimingRead(device, slot, ...)` returns a submitted slot's durations in nanoseconds
   (`vkGetQueryPoolResults` with availability, no wait, converted with `timestampPeriod` and masked to the queue family's
   `timestampValidBits`). Only the command buffer the drawer submits for the frame is timed: uploads, the 3D mesh load and other
-  command buffers are not, and a blit (not a pass) lands in the gap. `Device.Options.gpu_timing` creates the pools, and `Drawer.Options.gpu_timing` makes one drawer follow its frames: the slots and the statistics are process-wide, so only the drawer that presents the game's frames sets it (the engine's does; a tool panel's drawer, an offscreen `render` and every other drawer leave it off, and a game on `host.app` callbacks sets it on its own).  at init the
+  command buffers are not, and a blit (not a pass) lands in the gap. `Device.Options.gpu_timing` creates the pools, and `Drawer.Options.gpu_timing` makes one drawer follow its frames: the slots and the statistics are process-wide, so only the drawer that presents the game's frames sets it (the engine's does; a tool panel's drawer, an offscreen `render` and every other drawer leave it off, and a game on `host.app` callbacks sets it on its own). At init the
   host checks the queue family's `timestampValidBits` (the real test: `timestampComputeAndGraphics` is not required) and the period, and on any failure logs one line
   (`gk gpu timing: off: <reason>`) and stays off (`get gpu` shows `state` `unsupported` and the `reason`).
 - **Reading results never stalls.** The drawer reads a slot only after that frame's fence has signalled (the non-blocking

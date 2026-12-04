@@ -72,6 +72,7 @@ fn levelOf(u: Uniform) u32 {
     return @intFromFloat(@max(u.a[3], 0));
 }
 
+/// The built-in blur: the pipelines of the three levels and, for `low` and `medium` only, the two half-size targets.
 pub const Dof = struct {
     /// The full-size gather (`high`): dof.frag.
     pipes: hp.FullscreenPipes = .{},

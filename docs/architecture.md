@@ -25,7 +25,7 @@ Toolchain: **Zig 0.17.1** (installed at `~/.local/bin/zig`). Every std API named
    │
  GabKit (Zig)         foundation, rng, numeric stores, config, save,    ← this repo, game-agnostic
    │                  flow, ui-policy, sprite presentation, boundary helpers
-   │  C ABI (generated header + bindings)
+   │  C ABI (generated header)
    ▼
  Host                 rendering, audio playback, input sampling,        ← SDL3/Zig
                       platform SDKs (IAP, ads, sign-in UI), packaged asset bytes
@@ -141,7 +141,6 @@ most generators become plain comptime functions:
 | StaticCleanup | Gone. There are no hidden statics; state lives in contexts with `init`/`deinit` |
 | Runestone generator | Comptime field collection over save structs; the lock-file check runs as a build step |
 | UiContract | Not portable (it pattern-matches C# method bodies); replaced by declarative screen and event tables if needed |
-
 
 ## 7. Compatibility with GabCore data
 

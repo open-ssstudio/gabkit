@@ -718,6 +718,7 @@ pub const Dof3d = struct {
     focus: DofFocus,
     /// The largest blur radius in pixels of the world target (0.5 to 32).
     max_radius: f32 = 6,
+    /// The level (`DofQuality`). Half-size levels cost less and have less grain; `.high` is the full-size gather.
     quality: DofQuality = .medium,
     /// A blurred foreground also spreads over the sharp pixels behind it (softens silhouettes). Only the full-size gather does it, so a scene with it
     /// draws that gather at any `quality`, at the price of `.high`.
