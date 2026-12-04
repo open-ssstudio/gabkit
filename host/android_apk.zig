@@ -140,6 +140,9 @@ pub const Glue = struct {
     identity: bool = false,
     /// Keystore-backed credential storage behind `gk_host.credentials` (no dependencies).
     credentials: bool = false,
+    /// Online and metered state of the default network behind `gk_host.connectivity` (no dependencies). Adds the
+    /// `ACCESS_NETWORK_STATE` permission; a game without the flag asks for none.
+    connectivity: bool = false,
     /// The Play Games project id from the Play Console (digits). From the game's build config, never a literal in
     /// source; written to the manifest as `com.google.android.gms.games.APP_ID` through a string resource.
     play_games_app_id: ?[]const u8 = null,
@@ -151,7 +154,7 @@ pub const Glue = struct {
     firebase: ?Firebase = null,
 
     pub fn any(g: Glue) bool {
-        return g.billing or g.ads or g.identity or g.credentials or g.firebase != null;
+        return g.billing or g.ads or g.identity or g.credentials or g.connectivity or g.firebase != null;
     }
 };
 
@@ -347,7 +350,7 @@ pub const Identity = struct {
     version_code: u32,
     version_name: []const u8,
     min_sdk: u32 = 29,
-    target_sdk: u32 = 35,
+    target_sdk: u32 = 36,
     /// The manifest's `screenOrientation`, and on Android the host's `SDL_HINT_ORIENTATIONS` (a game that sets the hint itself
     /// wins): SDL asks for an orientation again from its resizable window and would override the manifest otherwise.
     orientation: Orientation = .portrait,
@@ -1223,4 +1226,11 @@ test "the SDLActivity patch gives SDLThread an 8 MB stack" {
     // A moved or doubled target is an error, never a silent skip.
     try std.testing.expectError(error.SourceChanged, patchSdlActivity(std.testing.allocator, "no thread here"));
     try std.testing.expectError(error.SourceChanged, patchSdlActivity(std.testing.allocator, original ++ original));
+}
+
+test "target SDK defaults to 36 and the connectivity glue selects the Gradle path" {
+    try std.testing.expectEqual(@as(u32, 36), test_identity.target_sdk);
+    try std.testing.expect(!(Glue{}).any());
+    try std.testing.expect((Glue{ .connectivity = true }).any());
+    try std.testing.expect(!(Maven{ .glue = .{ .connectivity = true } }).isEmpty());
 }

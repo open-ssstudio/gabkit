@@ -4140,7 +4140,7 @@ For a separate dependency lookup inside the callback, pass its `target` and `opt
 per-ABI host and imports. Reserve the consumer-target `dep` argument for package paths.
 
 APK steps require Zig, the Android SDK and NDK, and JDK 17 or newer (`java`, `javac`, `jar`, and
-`keytool` for debug signing). For the default target SDK 35, install SDK platform `android-35` and build-tools
+`keytool` for debug signing). For the default target SDK 36, install SDK platform `android-36` and build-tools
 `36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
 other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
 The NDK still follows the native Android lookup above. The SDL glue uses Java 11 bytecode and
@@ -4158,7 +4158,7 @@ const apk = host.addAndroidApk(b, dep, .{
         .version_code = 1,
         .version_name = "1.0",
         .min_sdk = 29,
-        .target_sdk = 35,
+        .target_sdk = 36,
         .orientation = .portrait,
         .icons = &.{
             .{ .density = .mdpi, .path = "icons/mdpi.png" },
@@ -4190,6 +4190,29 @@ does not expose as a manifest `configChanges` flag. Android can recreate `MainAc
 case, and SDL 3.4.20 exits the process by default. The game relies on the save-on-`.background`
 contract to restore progress on the next launch. Re-entrant host initialization is a tracked
 follow-up because enabling SDL activity recreation can re-enter `main()`.
+
+**Targeting Android 16 (API 36, the default).** What an app that targets 36 gets, checked against the generated activity and
+manifest:
+
+- *Edge-to-edge cannot be opted out.* The window always draws behind the system bars. Nothing here used the opt-out
+  (`windowOptOutEdgeToEdgeEnforcement`): `.immersive` hides the bars and works from insets, `.visible` already ran under the
+  enforcement that started at target 35. No change.
+- *Predictive back is on by default.* The manifest keeps `android:enableOnBackInvokedCallback="false"` on the application, which
+  Android 16 still honours, so the back gesture and button still reach SDL as `AC_BACK` and the host as `Event.back`. Without
+  that attribute the key would no longer be delivered at target 36. The opt-out is a stopgap in Android's own plan: a
+  future Android version can remove it, and the move to `OnBackInvokedCallback` needs SDL support first.
+- *Orientation, resizability and aspect-ratio limits are ignored on displays of 600 dp and wider* (tablets, foldables, desktop
+  windowing). Android exempts apps that declare `android:appCategory="game"`, which the manifest does, so a portrait game stays
+  portrait there. If a device shows it resized anyway, the activity already declares `screenSize`, `smallestScreenSize`,
+  `screenLayout` and `orientation` in `configChanges`, so it is not recreated and the host gets `Event.resized`.
+- *Local network protection* (a runtime permission for LAN access) is opt-in on Android 16. The dev profile's live control listens on
+  loopback only, which is not covered.
+- Not affected: foreground services, job scheduling, exact alarms, media permissions and health permissions (GabKit uses none),
+  and the 16 KiB page size (already met).
+
+A phone run must confirm: the back button and gesture still raise `Event.back` on an Android 16 device; a portrait game on a tablet or
+the resizable emulator stays portrait and redraws after a window resize; and the system bars and cutout behave as before in both
+`system_bars` modes.
 
 **Android game thread.** SDL runs `main` on a thread it creates in a static method with no hook
 (`new Thread(new SDLMain(), "SDLThread")`), so ART's default stack of about 1 MB applied: a game with a 1.26 MB frame overflowed
@@ -4492,8 +4515,8 @@ once) and a keep rule. `apk-sdk` and `aab-sdk` also run `scripts/android-glue-ch
 method the Zig side looks up exists in the dex as `public static` with the exact descriptor. Check its APK with `aapt2 dump badging`, `aapt2 dump xmltree --file
 AndroidManifest.xml`, `apkanalyzer dex packages --defined-only` and `unzip -v`. It never installs it. `zig build test` in `host/` also runs the manifest merge checks (`test-android-gradle`).
 
-Play currently requires target API 36 for uploads. `Identity.target_sdk` defaults to 35 and sets it (a `target_sdk` of 36
-needs the `android-36` platform, which is installed next to `android-35`).
+Play requires target API 36 for uploads. `Identity.target_sdk` defaults to 36 and needs the `android-36` platform (see "Targeting
+Android 16" below for what the target changes).
 
 ### Store, ads and identity glue
 
@@ -4508,6 +4531,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
         .ads = true,                         // AppLovin SDK 13.7.0 + Google UMP 4.0.0 + GkAds
         .identity = true,                    // Play Games v2 22.1.0 + GkIdentity
         .credentials = true,                 // Android Keystore credential store, GkCredentials
+        .connectivity = true,                // online and metered state, GkConnectivity (adds ACCESS_NETWORK_STATE)
         .play_games_app_id = "123456789012", // required with .identity; from the build option, never a literal in the repo
         .admob_app_id = "ca-app-pub-...~...", // required with .ads: Google UMP shows this AdMob app's GDPR message
     },
@@ -4517,7 +4541,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
 
 The flags add Java source roots (`host/android/glue/common` plus one per flag), the Maven dependencies, R8 keep rules
 (`host/android/glue/rules/<flag>.pro`: the `public static` methods of the glue classes, which only native code reaches),
-manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; the Play Games
+manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; `ACCESS_NETWORK_STATE` for connectivity; the Play Games
 `com.google.android.gms.games.APP_ID` and the AdMob `com.google.android.gms.ads.APPLICATION_ID` meta-data) and their
 string resources. `.admob_app_id` is validated (`ca-app-pub-` + 16 digits + `~` + 10 digits). They go through the same
 `.maven` validation as the game's own entries, so a duplicate class or a mismatched manifest attribute fails the build.
@@ -5008,6 +5032,49 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
 - **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
 - **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
   "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.
+
+### Connectivity
+
+`host.connectivity` tells a game that needs a server whether the device is online and whether the network is metered. It is a hint:
+`online` is the system's own verdict (a validated internet connection), a request can still fail, and the game handles that failure.
+
+```zig
+var fake: host.connectivity.Fake = .{};                  // desktop and tests; unused on a device
+var net = host.connectivity.Connectivity.init(host.connectivity.nativeBackend(&fake));
+net.start();                                             // once; Android registers the callback
+// each frame, in frame or draw (never in tick):
+while (net.poll()) |change| {                            // each change once: .online, .metered, .known
+    if (!change.online) showOfflineBanner();
+}
+const now = net.state();                                 // the last state, any time after
+```
+
+- **Android.** Set `Glue.connectivity = true` in `.maven.glue` (the Java glue needs the Gradle path, like the other glue). `GkConnectivity`
+  registers `ConnectivityManager.registerDefaultNetworkCallback`. The callback thread only pushes a record (`state`, online, metered) onto
+  `GkQueue` when the state changed; the frame thread drains it in `poll` (the same hand-over as the store and identity glue, so
+  `Connectivity` needs no lock). Online is `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; metered is the absence of
+  `NET_CAPABILITY_NOT_METERED`. When the default network is lost the state goes to offline, not metered; a late loss of the previous
+  network after a switch (Wi-Fi to mobile data) is ignored. The first `poll` after `start` returns the current state.
+- **Permission.** The flag adds `ACCESS_NETWORK_STATE` through the glue's manifest fragment. A game without the flag has neither the
+  class nor the permission: `start` logs once ("connectivity glue not in the app") and the state stays at the constant below.
+- **Elsewhere** (desktop, iOS, an Android build without the glue) `state()` is `.{ .online = true, .metered = false, .known = false }` and
+  `poll` returns null. `known` is false until the platform has reported. On desktop a `Fake` scripts changes for tests and demos:
+  `fake.set(false, false)` makes the next `poll` return offline.
+- **Not an `app.Event`.** `Event` is switched over exhaustively by the host's own history codec and tools and by games; a new tag
+  would break all of them and put a device reading into the rewind log. The poll model keeps device state out of the World.
+
+### Audio focus
+
+Android games and the player's music can overlap. The host never asks for audio focus: SDL 3.4.20's AAudio backend does not call
+`AudioManager.requestAudioFocus` (nor does its Java side), and `audio.Mixer` sets no stream role, so SDL opens a media-usage
+stream (the system default; the `SDL_AUDIO_DEVICE_STREAM_ROLE` hint only changes the usage and never touches focus). A game
+therefore does not stop Spotify or another player: the two mix. No host change was needed for that.
+
+A game that wants its own music off while the player's is on can ask `host.music.isActive()` (`AudioManager.isMusicActive()`, a binder call,
+cached for 250 ms; always false off Android). The platform counts every app, the game included, so the read is only meaningful while the
+game's own stream is not running: SDL starts the AAudio stream when `Mixer.init` opens the device and keeps it running while paused, and
+pauses it only in the background. Read it once at startup before `Mixer.init`, and again after the app returns from the background
+(`Event.foreground`). It stays a hint of what the player is doing, so offer a setting for the game's music rather than muting it for good.
 
 ### Android text stress
 

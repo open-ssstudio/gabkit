@@ -15,6 +15,20 @@ pub const gestures = @import("src/gestures.zig");
 pub const power = @import("src/power.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
 pub const haptics = @import("src/haptics.zig");
+/// Online and metered state of the default network, as a hint (docs/host.md "Connectivity").
+pub const connectivity = @import("src/connectivity.zig");
+/// Whether the player's own music is playing (docs/host.md "Audio focus").
+pub const music = @import("src/music.zig");
+
+// Lazy analysis would skip the Android-only bodies in every build that does not call them; `zig build cross` must compile them.
+comptime {
+    if (@import("builtin").abi.isAndroid()) {
+        _ = &connectivity.Connectivity.start;
+        _ = &connectivity.Connectivity.stop;
+        _ = &connectivity.Connectivity.poll;
+        _ = &music.isActive;
+    }
+}
 pub const code_cache_android = @import("src/code_cache_android.zig");
 /// Phone presets of `--gk-device` (docs/host.md "Fake safe area and device presets").
 pub const device_presets = @import("src/device_presets.zig");
@@ -233,6 +247,8 @@ test {
     _ = power;
     _ = gestures;
     _ = haptics;
+    _ = connectivity;
+    _ = music;
     _ = device_presets;
     _ = @import("src/engine/thermal.zig");
     _ = image;
