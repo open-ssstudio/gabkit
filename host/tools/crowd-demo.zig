@@ -54,7 +54,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-plane | --dof-persp] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -191,7 +191,7 @@ fn wrap(x: f32, extent: f32) f32 {
     return @mod(x + extent / 2, extent) - extent / 2;
 }
 
-const Dof = enum { none, tilt, lens };
+const Dof = enum { none, tilt, lens, plane };
 
 /// `--classic-fog` looks: the open field, the forest (trees, a greenish haze), the retro pixel-art one.
 const Classic = enum { none, field, forest, retro };
@@ -469,7 +469,8 @@ const Demo = struct {
     aspect: f32 = 16.0 / 9.0,
     /// `--ao` (G3-4 phase 2): ambient occlusion on the scene; the night's ambient is raised so that it shows.
     ao: bool = false,
-    /// `--dof` (isometric tilt-shift band) or `--dof-persp` (a perspective camera with a thin lens).
+    /// `--dof` (isometric tilt-shift band), `--dof-plane` (the same view with a focus plane through the scene, as the horde game sets it) or
+    /// `--dof-persp` (a perspective camera with a thin lens).
     dof: Dof = .none,
     /// `--off`: the same scene with the effects off (the "before" shot). `--ab`: they alternate every two seconds.
     effects_off: bool = false,
@@ -674,6 +675,13 @@ const Demo = struct {
         return switch (d.dof) {
             .tilt => .{ .focus = .{ .band = .{ .center = 0.62, .half_width = 0.1, .falloff = 0.3 } }, .max_radius = 9, .quality = .medium },
             .lens => .{ .focus = .{ .lens = .{ .focus_distance = 21, .focal_length = 0.135, .f_number = 1.4 } }, .max_radius = 9, .quality = .medium },
+            // A plane across the view direction through the scene's centre, with the horde game's widths: the same band of view depth.
+            .plane => .{ .focus = .{ .plane = .{
+                .point = .{ -6, 0.5, 0 },
+                .normal = .{ -@cos(35.0 * std.math.pi / 180.0) * @sin(45.0 * std.math.pi / 180.0), -@sin(35.0 * std.math.pi / 180.0), -@cos(35.0 * std.math.pi / 180.0) * @cos(45.0 * std.math.pi / 180.0) },
+                .half_width = 3.2,
+                .falloff = 11.5,
+            } }, .max_radius = 9, .quality = .medium },
             .none => null,
         };
     }
@@ -1723,6 +1731,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             ao = true;
         } else if (std.mem.eql(u8, arg, "--dof")) {
             dof = .tilt;
+        } else if (std.mem.eql(u8, arg, "--dof-plane")) {
+            dof = .plane;
         } else if (std.mem.eql(u8, arg, "--dof-persp")) {
             dof = .lens;
         } else if (std.mem.eql(u8, arg, "--classic-fog")) {
