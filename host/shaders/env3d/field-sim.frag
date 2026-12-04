@@ -96,11 +96,19 @@ void main() {
 
     // Semi-Lagrangian advection plus a little blur: look back where the fog came from.
     vec2 src = base - vel * dt;
-    vec4 here = prevAt(src);
-    vec4 sr = prevAt(src + vec2(span.x, 0.0));
-    vec4 sl = prevAt(src - vec2(span.x, 0.0));
-    vec4 su = prevAt(src + vec2(0.0, span.y));
-    vec4 sd = prevAt(src - vec2(0.0, span.y));
+    vec4 here = previous;
+    vec4 sr = nr;
+    vec4 sl = nl;
+    vec4 su = nu;
+    vec4 sd = nd;
+    // Without flow src is base, and these are the taps above: only a moving texel fetches them again.
+    if (any(notEqual(src, base))) {
+        here = prevAt(src);
+        sr = prevAt(src + vec2(span.x, 0.0));
+        sl = prevAt(src - vec2(span.x, 0.0));
+        su = prevAt(src + vec2(0.0, span.y));
+        sd = prevAt(src - vec2(0.0, span.y));
+    }
     vec4 around = (sr + sl + su + sd) * 0.25;
     float blur = rim.z > 0.0 ? min(a.w * 60.0 * dt, 1.0) : a.w;
     vec4 s = mix(here, around, blur);
