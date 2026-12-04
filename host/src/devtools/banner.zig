@@ -3,8 +3,9 @@
 //! plain overlay quads like the profiler's, so it needs no dev panel, takes no input and allocates nothing: the quads
 //! live in a fixed buffer and are rebuilt only when the status or the window size changes.
 //!
-//! The text is the profiler overlay's 3 x 5 bitmap font, which has letters (one case), digits and `. : / + - ~ %`;
-//! any other character leaves a gap. It needs a build with the profiler (the default in the dev profile).
+//! The text is the profiler overlay's 3 x 5 bitmap font: letters (one case), digits and the ASCII punctuation a compiler
+//! error uses (`_ ' " ( ) [ ] { } < > = , . : ; / \ + - ~ % ? ! @ * & # | ^`). It needs a build with the profiler (the
+//! default in the dev profile).
 const std = @import("std");
 const host = @import("../../root.zig");
 const gpu = host.gpu;

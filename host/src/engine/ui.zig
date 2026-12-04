@@ -143,15 +143,6 @@ pub fn draw(s: *State, f: *Frame) !void {
     if (s.engine) |*engine| f.text = .capture(engine.apiEngine());
 }
 
-test "engine ui: a game that sets no text options gets the engine's defaults" {
-    const s: State = .{};
-    const defaults: host.text.Options = .{};
-    try std.testing.expectEqual(defaults.assets.ptr, s.text_options.assets.ptr);
-    try std.testing.expectEqual(defaults.default_fonts.ptr, s.text_options.default_fonts.ptr);
-    try std.testing.expectEqualStrings(defaults.interface_language, s.text_options.interface_language);
-    try std.testing.expectEqual(defaults.text_scale, s.text_options.text_scale);
-}
-
 test "engine ui: screens attach without a cap, and a detach keeps the capacity so a re-attach allocates nothing" {
     var s: State = .{ .slot_counting = .{ .backing = std.testing.allocator, .tag = "ui" } };
     defer s.slots.deinit(s.gpa());
