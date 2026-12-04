@@ -1,6 +1,7 @@
 package dev.gabkit.glue;
 
 import android.content.Context;
+import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
@@ -11,6 +12,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
+import java.security.Key;
 import java.security.KeyStore;
 
 import javax.crypto.AEADBadTagException;
@@ -29,13 +31,14 @@ import javax.crypto.spec.GCMParameterSpec;
  * own Keystore alias and file, so signing out, which deletes the session entry, never touches it. It is 32 random bytes
  * made by the game's native side, stored with the same scheme.
  *
- * Calls are synchronous on the game thread (a Keystore operation takes a few milliseconds): gk_auth wants the blob
+ * Calls are synchronous on the game thread (a Keystore operation is assumed to take a few milliseconds; not measured): gk_auth wants the blob
  * persisted before it acts on the session.
  */
 public final class GkCredentials {
     private static final String TAG = "GabKit";
     private static final String KEY_ALIAS = "gabkit.credential.v1";
     private static final String FILE = "gabkit-credential.bin";
+    private static final String PROBE_ALIAS = "gabkit.probe";
     private static final String SAVE_KEY_ALIAS = "gabkit.savekey.v1";
     private static final String SAVE_KEY_FILE = "gabkit-savekey.bin";
     private static final int SAVE_KEY_BYTES = 32;
@@ -50,18 +53,42 @@ public final class GkCredentials {
         return new File(GkContext.context().getNoBackupFilesDir(), name);
     }
 
+    private static KeyGenParameterSpec.Builder spec(String alias) {
+        return new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256);
+    }
+
+    /**
+     * The key for `alias`; null only when the Keystore confirmed it is missing (then `create` makes it). Any Keystore error
+     * throws, and the callers treat a throw as "cannot be read now". `containsAlias` is not used: it answers false on an
+     * error, so a busy Keystore looked like a lost key and the file was deleted.
+     */
     private static SecretKey key(String alias, boolean create) throws GeneralSecurityException, IOException {
         KeyStore store = KeyStore.getInstance(KEYSTORE);
         store.load(null);
-        if (store.containsAlias(alias)) return (SecretKey) store.getKey(alias, null);
+        Key found = store.getKey(alias, null);
+        if (found != null) return (SecretKey) found;
+        confirmMissing(store, alias);
         if (!create) return null;
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
-        generator.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build());
+        generator.init(spec(alias).build());
         return generator.generateKey();
+    }
+
+    /**
+     * Android 12 and later: a null key is a missing key, errors throw. Android 10 and 11 also answer null while the Keystore
+     * service is down, so a missing key must be proved: a second read still finds nothing, and the service can make and
+     * delete a throwaway key. Anything else throws, which reads as "unavailable": nothing is deleted or replaced.
+     */
+    private static void confirmMissing(KeyStore store, String alias) throws GeneralSecurityException, IOException {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return;
+        if (store.getKey(alias, null) != null) throw new IOException("keystore answers inconsistently");
+        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
+        generator.init(spec(PROBE_ALIAS).build());
+        generator.generateKey();
+        store.deleteEntry(PROBE_ALIAS);
     }
 
     private static final byte[] NONE = new byte[0];
@@ -180,7 +207,7 @@ public final class GkCredentials {
             try {
                 KeyStore store = KeyStore.getInstance(KEYSTORE);
                 store.load(null);
-                if (store.containsAlias(KEY_ALIAS)) store.deleteEntry(KEY_ALIAS);
+                store.deleteEntry(KEY_ALIAS);
             } catch (GeneralSecurityException | IOException failure) {
                 Log.w(TAG, "Could not delete the credential key: " + failure.getClass().getSimpleName());
             }

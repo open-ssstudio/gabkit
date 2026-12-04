@@ -84,7 +84,9 @@ public func gk_savekey_load(_ out: UnsafeMutablePointer<UInt8>, _ capacity: Int)
     let status = SecItemCopyMatching(keyBase([kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]) as CFDictionary, &item)
     if status == errSecItemNotFound { return -1 }
     guard status == errSecSuccess, let data = item as? Data else { return -2 }
-    if data.count != keyLength || capacity < keyLength {
+    if capacity < keyLength { return -2 }
+    if data.count != keyLength {
+        // We never store another length, so this item can never be our key: dead, not unavailable.
         SecItemDelete(keyBase() as CFDictionary)
         return -1
     }
@@ -94,10 +96,21 @@ public func gk_savekey_load(_ out: UnsafeMutablePointer<UInt8>, _ capacity: Int)
     return Int64(keyLength)
 }
 
-/// The marker goes first: a key without its marker reads as none, a marker without a key is harmless.
+/// The Keychain item goes first and the marker last: a crash in between leaves a key without its marker, which reads as none
+/// and makes a new key, never a marker that vouches for a key that was not written.
 @_cdecl("gk_savekey_store")
 public func gk_savekey_store(_ bytes: UnsafePointer<UInt8>, _ length: Int) -> Bool {
     guard length == keyLength, var marker = markerURL() else { return false }
+    let data = Data(bytes: bytes, count: length)
+    let update = SecItemUpdate(keyBase() as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+    if update != errSecSuccess {
+        if update != errSecItemNotFound { return false }
+        let add = keyBase([
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ])
+        if SecItemAdd(add as CFDictionary, nil) != errSecSuccess { return false }
+    }
     do {
         try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard FileManager.default.createFile(atPath: marker.path, contents: Data([1])) else { return false }
@@ -107,13 +120,5 @@ public func gk_savekey_store(_ bytes: UnsafePointer<UInt8>, _ length: Int) -> Bo
     } catch {
         return false
     }
-    let data = Data(bytes: bytes, count: length)
-    let update = SecItemUpdate(keyBase() as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-    if update == errSecSuccess { return true }
-    if update != errSecItemNotFound { return false }
-    let add = keyBase([
-        kSecValueData as String: data,
-        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    ])
-    return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    return true
 }

@@ -88,10 +88,11 @@ pub const Backend = union(enum) {
     ios: if (is_ios) struct {} else void,
 };
 
-/// The platform's secure storage for the save-signing key, or null where there is none (desktop).
+/// The platform's secure storage for the save-signing key, or null where there is none (desktop, or an iOS game without
+/// GkCredentials.swift). On Android the game needs `.maven.glue.credentials = true`; without it the load is `unavailable`.
 pub fn nativeKeyBackend() ?Backend {
     if (is_android) return .{ .android = .{} };
-    if (is_ios) return .{ .ios = .{} };
+    if (is_ios) return if (ios.savekey_load != null and ios.savekey_store != null) .{ .ios = .{} } else null;
     return null;
 }
 
@@ -105,8 +106,9 @@ const ios = struct {
     extern fn gk_credential_load(out: [*]u8, cap: usize) i64;
     extern fn gk_credential_store(data: [*]const u8, len: usize) bool;
     extern fn gk_credential_clear() void;
-    extern fn gk_savekey_load(out: [*]u8, cap: usize) i64;
-    extern fn gk_savekey_store(data: [*]const u8, len: usize) bool;
+    /// Weak, so a game that does not ship GkCredentials.swift (or ships an older one) still links; the key then has no storage.
+    const savekey_load = if (is_ios) @extern(?*const fn (out: [*]u8, cap: usize) callconv(.c) i64, .{ .name = "gk_savekey_load", .linkage = .weak }) else null;
+    const savekey_store = if (is_ios) @extern(?*const fn (data: [*]const u8, len: usize) callconv(.c) bool, .{ .name = "gk_savekey_store", .linkage = .weak }) else null;
 };
 
 pub const Credentials = struct {
@@ -203,7 +205,8 @@ pub const Credentials = struct {
             },
             .ios => if (comptime is_ios) {
                 // 32: the key. -1: none. -2: the Keychain cannot be read now.
-                const n = ios.gk_savekey_load(&self.scratch, self.scratch.len);
+                const load_fn = ios.savekey_load orelse return .unavailable;
+                const n = load_fn(&self.scratch, self.scratch.len);
                 if (n == -1) return .none;
                 if (n != save_key_len) return .unavailable;
                 return .{ .key = self.scratch[0..save_key_len].* };
@@ -224,7 +227,7 @@ pub const Credentials = struct {
                 break :blk true;
             },
             .android => if (comptime is_android) @import("jni.zig").callBool(@import("glue_methods.zig").credentials.store_save_key, .{@import("jni.zig").Bytes{ .data = key }}) catch false else false,
-            .ios => if (comptime is_ios) ios.gk_savekey_store(key, save_key_len) else false,
+            .ios => if (comptime is_ios) (if (ios.savekey_store) |store_fn| store_fn(key, save_key_len) else false) else false,
         };
         if (!ok) log.warn("save key not stored", .{});
         return ok;

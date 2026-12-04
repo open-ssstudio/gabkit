@@ -4716,9 +4716,14 @@ new key over it) or the key.
 - iOS: a second Keychain generic password (`dev.gabkit.savekey`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) plus a marker
   file in Application Support that is excluded from backups. A key item without its marker (a restore over the same phone, a
   reinstall) loads as `none`, so the game makes a new key. **unverified: iOS compile.**
-- Desktop: none (`credentials.nativeKeyBackend()` is null): saves stay v1 and every load is `unchecked`.
+- Desktop: none (`credentials.nativeKeyBackend()` is null): saves stay v1 and every load is `unchecked`. The same holds on Android
+  without `.maven.glue.credentials = true` (the Java class is missing, so the key reads as unavailable) and on iOS without
+  `GkCredentials.swift` (its two `gk_savekey_*` symbols are weak, so the game still links).
+- A missing Keystore key is proved before anything is deleted or replaced. `GkCredentials` reads with `getKey` (which throws on a
+  Keystore error), never `containsAlias` (which answers false on one). On Android 10 and 11, where a down service also answers
+  null, it needs a second null and a throwaway key that the Keystore can make and delete. This applies to the session entry too.
 
-The key is written only after `Store.adopt` finished, and never logged. Calls are synchronous on the game thread, a few milliseconds.
+The key is written only after `Store.adopt` finished, and never logged. Calls are synchronous on the game thread; their cost is not measured yet (the phone check records the key load and verify time).
 
 #### The demo and the consumer app
 
