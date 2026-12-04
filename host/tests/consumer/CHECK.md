@@ -1,7 +1,7 @@
-# GabKit 0.1.1 device check (GKIT-80.5)
+# GabKit device check
 
 A dev-profile Android app (`src/check_game.zig`) the orchestrator installs on the Xiaomi through Firebase App Distribution and
-drives with `gk-ctl --adb`. It checks the 0.1.1 host features on a real phone. Test infrastructure, not a game. Run everything
+drives with `gk-ctl --adb`. It checks the host features on a real phone. Test infrastructure, not a game. Run everything
 from `host/tests/consumer`.
 
 ## Build and distribute
@@ -9,13 +9,13 @@ from `host/tests/consumer`.
 ```sh
 KEY=/home/gabins/.config/gabkit/firebase/google-services.json    # by path; never print or copy it
 zig build apk-check -Dsdk-app-id=com.ssstudio.gabkit -Dfirebase-config=$KEY -Dcheck-version-code=N
-# -> zig-out/gabkit-check.apk (versionName 0.1.1-check; raise N for every upload)
+# -> zig-out/gabkit-check.apk (versionName 0.1.2-check; raise N for every upload)
 # Plan only. BOTH variables are needed: GABKIT_GRADLE_DRY_RUN makes the Gradle step list its Crashlytics uploads instead of running them
 # (GABKIT_FIREBASE_DRY_RUN alone still uploads the mapping and the native symbols), and a placeholder token stands in for credentials.
 FIREBASE_TOKEN=placeholder GABKIT_FIREBASE_DRY_RUN=1 GABKIT_GRADLE_DRY_RUN=1 \
   zig build check-distribute -Dsdk-app-id=com.ssstudio.gabkit -Dfirebase-config=$KEY -Dcheck-version-code=N
 # Real: uploads the mapping and symbols to Crashlytics, then the APK to the group `all`
-zig build check-distribute -Dsdk-app-id=com.ssstudio.gabkit -Dfirebase-config=$KEY -Dcheck-version-code=N -Dcheck-release-notes="0.1.1 check"
+zig build check-distribute -Dsdk-app-id=com.ssstudio.gabkit -Dfirebase-config=$KEY -Dcheck-version-code=N -Dcheck-release-notes="0.1.2 check"
 ```
 
 `check-distribute` needs `GOOGLE_APPLICATION_CREDENTIALS` and the Firebase CLI, and sends to the group `all`. The release notes default to
