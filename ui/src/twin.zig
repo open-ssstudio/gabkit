@@ -261,7 +261,7 @@ pub const Twin = struct {
                 };
                 const region = schema.property(n.p, .region).?.region;
                 const border = if (n.p.nine) |nine| nine.border else 0;
-                if (schema.textureIssue(width, height, region, border) == null) {
+                if (schema.textureIssue(width, height, region, border, n.p.tile != null) == null) {
                     try twin.write(id, .tex, name);
                     if (n.texture) |previous| {
                         if (previous >= textures.len and index >= textures.len and previous != index)

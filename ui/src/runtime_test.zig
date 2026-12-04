@@ -2541,8 +2541,10 @@ test "paint pivot keeps its point fixed under scale and turn, with and without a
                 ay - @sin(rad) * (qx - ax) + @cos(rad) * (qy - ay),
             };
             try t.setPaintTransform(1, .{ .sx = 2, .sy = 0.5, .rotation = 30, .pivot = .{ 0.75, 0.25 } });
+            _ = try layout.ensure(&t, v);
             const q = (try cache.get(&t)).list.commands[0].quad;
-            const got = q.affine.?.point(qx, qy);
+            // A rotated node's quad is in local coordinates, from the node's top-left.
+            const got = q.affine.?.point(qx - r.x, qy - r.y);
             try testing.expectApproxEqAbs(want[0], got[0], 0.001);
             try testing.expectApproxEqAbs(want[1], got[1], 0.001);
             // The scale part is still sx by sy turned by 30 degrees.
@@ -2568,10 +2570,12 @@ test "a null paint pivot keeps the px and py maths, and px is ignored once a piv
     defer cache.deinit();
     _ = try layout.ensure(&t, view);
     try t.setPaintTransform(1, .{ .sx = 2, .px = 0, .py = 0 });
+    _ = try layout.ensure(&t, view);
     const old = (try cache.get(&t)).list.commands[0].quad;
     try testing.expectEqual(@as(f32, 60), old.dst.x);
     try testing.expectEqual(@as(f32, 80), old.dst.w);
     try t.setPaintTransform(1, .{ .sx = 2, .px = 1, .py = 1, .pivot = .{ 0, 0 } });
+    _ = try layout.ensure(&t, view);
     const pivoted = (try cache.get(&t)).list.commands[0].quad;
     try testing.expectEqual(old.dst, pivoted.dst);
     try testing.expectError(error.InvalidValue, t.setPaintTransform(1, .{ .pivot = .{ std.math.nan(f32), 0 } }));
