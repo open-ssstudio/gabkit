@@ -2520,6 +2520,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_store", .module = gabkit.module("gk_store") },
             .{ .name = "gk_auth", .module = gabkit.module("gk_auth") },
             .{ .name = "gk_mesh", .module = gabkit.module("gk_mesh") },
+            // Not used by the host: an Android game builds `gk_impostor` over this module and takes the import from here.
+            .{ .name = "gk_impostor_layout", .module = gabkit.module("gk_impostor_layout") },
             .{ .name = "gk_scene3d", .module = gabkit.module("gk_scene3d") },
             .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
             .{ .name = "gk_world", .module = gabkit.module("gk_world") },

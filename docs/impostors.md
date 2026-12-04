@@ -40,6 +40,21 @@ exe.root_module.addAnonymousImport("skel-normal.png", .{ .root_source_file = ske
 exe.root_module.addImport("gk_impostor", host_dep.module("gk_impostor"));
 ```
 
+**On Android**, build the module over the host of each ABI, in `create_game`, and pass it as `.runtime` (and as the game's `gk_impostor`
+import) instead of `host_dep.module("gk_impostor")`, which is the desktop one:
+
+```zig
+const impostor = b.createModule(.{
+    .root_source_file = modules.gk_host.owner.path("impostor.zig"),
+    .target = target,
+    .optimize = optimize,
+    .imports = &.{
+        .{ .name = "gk_host", .module = modules.gk_host },
+        .{ .name = "gk_impostor_layout", .module = modules.gk_host.import_table.get("gk_impostor_layout").? },
+    },
+});
+```
+
 **3. Load it and add the effect.** The effect holds the textures; the scene lists it and leaves the enemies out of `vat_instances`:
 
 ```zig
