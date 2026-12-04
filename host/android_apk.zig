@@ -215,6 +215,10 @@ pub const HostOptions = struct {
     history_seconds: ?u16 = null,
     /// `history-mb`: the dev profile's memory cap for the history's ring of World images, in MiB (default 256).
     history_mb: ?u32 = null,
+    /// `harden`: a release build that links no unsaved World names, error names or debug log strings. Errors print as `E<code>` and
+    /// `gk-crash` decodes them with the unstripped binary (docs/host.md "Hardened builds"). Release profile only, and a configure
+    /// error together with `agent_control`, `profiler` or `capture`.
+    harden: bool = false,
 };
 
 /// What `validateProfile` checks, so the rules are testable without a build graph.
@@ -223,6 +227,8 @@ pub const ProfileCheck = struct {
     optimize: std.builtin.OptimizeMode,
     agent_control: ?bool = null,
     capture: ?bool = null,
+    profiler: ?bool = null,
+    harden: bool = false,
     dev_listen_port: u16 = 0,
     release_signing: bool = false,
     firebase_channel: ?Firebase.Channel = null,
@@ -234,6 +240,8 @@ pub fn profileCheck(options: Options) ProfileCheck {
         .optimize = options.optimize,
         .agent_control = options.host.agent_control,
         .capture = options.host.capture,
+        .profiler = options.host.profiler,
+        .harden = options.host.harden,
         .dev_listen_port = options.dev_listen_port,
         .release_signing = options.identity.signing == .release,
         .firebase_channel = if (options.maven.glue.firebase) |f| f.channel else null,
@@ -243,6 +251,12 @@ pub fn profileCheck(options: Options) ProfileCheck {
 /// The first reason an app's profile and its signing, channel and host options do not go together, or null. A release APK
 /// must stay non-debuggable and carry no live control; a dev APK must never be signed or labelled for users.
 pub fn validateProfile(check: ProfileCheck) ?[]const u8 {
+    if (check.harden) {
+        if (check.profile == .dev) return "HostOptions.harden needs profile = .release: a dev app carries live control and every name";
+        if (check.optimize == .debug) return "HostOptions.harden needs a release optimize mode (safe, fast or small), not Debug";
+        if (check.agent_control == true or check.profiler == true or check.capture == true)
+            return "HostOptions.harden must not be combined with agent_control, profiler or capture: they carry World paths and command names";
+    }
     switch (check.profile) {
         .dev => {
             if (check.release_signing) return "profile = .dev is debuggable and carries live control: it must not be signed with a release key (use the debug signing)";
@@ -275,6 +289,13 @@ test "profile rules keep a release APK free of live control and a dev APK off re
     try t.expect(validateProfile(.{ .profile = .release, .optimize = .debug, .firebase_channel = .beta }) != null);
     try t.expect(validateProfile(.{ .profile = .release, .optimize = .debug, .firebase_channel = .release }) != null);
     try t.expect(validateProfile(.{ .profile = .dev, .optimize = .safe }) == null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe, .harden = true }) == null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .fast, .harden = true, .agent_control = false, .profiler = false, .capture = false }) == null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe, .harden = true, .agent_control = true }) != null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe, .harden = true, .profiler = true }) != null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .safe, .harden = true, .capture = true }) != null);
+    try t.expect(validateProfile(.{ .profile = .release, .optimize = .debug, .harden = true }) != null);
+    try t.expect(validateProfile(.{ .profile = .dev, .optimize = .safe, .harden = true }) != null);
     try t.expect(validateProfile(.{ .profile = .dev, .optimize = .debug, .firebase_channel = .beta, .dev_listen_port = 4021 }) == null);
     try t.expect(validateProfile(.{ .profile = .dev, .optimize = .safe, .release_signing = true }) != null);
     try t.expect(validateProfile(.{ .profile = .dev, .optimize = .safe, .firebase_channel = .release }) != null);

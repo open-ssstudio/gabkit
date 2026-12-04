@@ -8,6 +8,8 @@ pub const gabkit_ui_build = @import("gabkit_ui");
 /// module's `host_options` by `addHost`.
 var history_seconds: u16 = 30;
 var history_mb: u32 = 256;
+/// `-Dharden`, read once in `build` and given to every host module's `host_options` by `addHost` (docs/host.md "Hardened builds").
+var harden: bool = false;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -42,6 +44,7 @@ pub fn build(b: *std.Build) void {
     history_seconds = b.option(u16, "history-seconds", "Rewind history depth in seconds for dev builds (D1, docs/dev-loop.md \"Rewind\"); `Config.history` and --gk-history override it. Default 30") orelse 30;
     history_mb = b.option(u32, "history-mb", "Rewind history memory cap in MiB for the ring of World images in dev builds; `Config.history` overrides it. Default 256") orelse 256;
     const capture = b.option(bool, "capture", "Compile --gk-capture, --gk-record, the live `record` command and the media_start / media_stop script steps (docs/host.md \"Capture video and audio\"); default on for debug builds only, off for safe, fast and small. Off, they are refused and none of their code is compiled");
+    harden = b.option(bool, "harden", "Release builds only: link no unsaved World names, error names or debug log strings; errors print as E<code> and `gk-crash` decodes them with the unstripped binary (docs/host.md \"Hardened builds\"). Refused with agent-control, profiler or capture") orelse false;
     const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     _ = b.addModule("gk_devtools", .{
@@ -64,6 +67,20 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "profile_capture", .module = profileCapture(b, b.graph.host, .safe) }},
     }) });
     if (!as_root) b.installArtifact(gk_prof_native);
+    // The crash report decoder, found by `addGame`'s `gk-crash` step as `dep.artifact("gk-crash")`.
+    const gk_crash_native = b.addExecutable(.{ .name = "gk-crash", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gk-crash.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    }) });
+    if (!as_root) b.installArtifact(gk_crash_native);
+    // `addGame`'s hardened release installs the binary stripped by this (`zig objcopy` is not implemented in Zig 0.17).
+    const gk_strip = b.addExecutable(.{ .name = "gk-strip", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gk-strip.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    }) });
+    if (!as_root) b.installArtifact(gk_strip);
     // The gate's image tool is part of the package so a consumer's `addShotGate` finds it as `dep.artifact("shot-diff")`.
     const shot_diff = addShotDiff(b, b.lazyDependency("stb", .{}) orelse return, test_step);
     if (!as_root) return;
@@ -419,6 +436,13 @@ pub fn build(b: *std.Build) void {
     const run_gk_dev_tests = b.addRunArtifact(gk_dev_tests);
     b.step("test-gk-dev", "Test the dev watcher: error parser, build counter, leftover kill").dependOn(&run_gk_dev_tests.step);
     test_step.dependOn(&run_gk_dev_tests.step);
+    const test_gk_crash = b.step("test-gk-crash", "Test the hardened-build tools: the crash report decoder and the ELF strip");
+    for ([_][]const u8{ "tools/gk-crash.zig", "tools/gk-strip.zig" }) |tool| {
+        const unit = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path(tool), .target = b.graph.host, .optimize = .debug }), .use_llvm = true, .use_lld = true });
+        const run_unit = b.addRunArtifact(unit);
+        test_gk_crash.dependOn(&run_unit.step);
+        test_step.dependOn(&run_unit.step);
+    }
 
     const gk_prof_capture = profileCapture(b, target, optimize);
     const gk_prof = b.addExecutable(.{
@@ -507,6 +531,64 @@ pub fn build(b: *std.Build) void {
         crashes.stdio = .inherit;
         b.step("test-crash", "Check crash reports from child processes").dependOn(&crashes.step);
         test_step.dependOn(&crashes.step);
+
+        // Hardened builds (docs/host.md "Hardened builds"): the fixture is a hardened engine game built in ReleaseSafe, stripped by
+        // `gk-strip`; the runner checks its names and decodes two failures with `gk-crash` and the unstripped binary.
+        harden = true;
+        const hardened = addHost(b, target, .safe, effekseer, null, null, null, null, null, null, false) orelse return;
+        harden = false;
+        const harden_fixture = executable(b, hardened, "harden-fixture", "tests/harden_fixture.zig");
+        harden_fixture.root_module.strip = false;
+        harden_fixture.root_module.omit_frame_pointer = false;
+        harden_fixture.build_id = .sha1;
+        harden_fixture.use_llvm = true;
+        harden_fixture.use_lld = true;
+        harden_fixture.pie = true;
+        const strip_run = b.addRunArtifact(gk_strip);
+        strip_run.addArtifactArg(harden_fixture);
+        const harden_stripped = strip_run.addOutputFileArg("harden-fixture-stripped");
+        const harden_runner = b.addExecutable(.{
+            .name = "harden-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/harden.zig"),
+                .target = debug.host.resolved_target.?,
+                .optimize = .debug,
+                .link_libc = true,
+            }),
+        });
+        const harden_run = b.addRunArtifact(harden_runner);
+        harden_run.addFileArg(harden_stripped);
+        harden_run.addArtifactArg(harden_fixture);
+        harden_run.addArtifactArg(gk_crash_native);
+        harden_run.addFileArg(b.path("tests/harden_fixture.zig"));
+        harden_run.addArg("artifacts/harden");
+        harden_run.setCwd(b.path("."));
+        harden_run.stdio = .inherit;
+        const test_harden = b.step("test-harden", "Check that a hardened build links no unsaved World, error or log name and that its crash reports decode with gk-crash");
+        test_harden.dependOn(&harden_run.step);
+        test_step.dependOn(&harden_run.step);
+        // The same fixture without `harden`, for the before and after counts (`zig build harden-counts`); not part of `test`.
+        const plain = addHost(b, target, .safe, effekseer, null, null, null, null, null, null, false) orelse return;
+        const plain_fixture = executable(b, plain, "harden-fixture-plain", "tests/harden_fixture.zig");
+        plain_fixture.root_module.strip = false;
+        plain_fixture.root_module.omit_frame_pointer = false;
+        plain_fixture.build_id = .sha1;
+        plain_fixture.use_llvm = true;
+        plain_fixture.use_lld = true;
+        plain_fixture.pie = true;
+        const counts_run = b.addRunArtifact(harden_runner);
+        counts_run.addFileArg(harden_stripped);
+        counts_run.addArtifactArg(harden_fixture);
+        counts_run.addArtifactArg(gk_crash_native);
+        counts_run.addFileArg(b.path("tests/harden_fixture.zig"));
+        counts_run.addArg("artifacts/harden-counts");
+        counts_run.addArtifactArg(plain_fixture);
+        const strip_plain = b.addRunArtifact(gk_strip);
+        strip_plain.addArtifactArg(plain_fixture);
+        counts_run.addFileArg(strip_plain.addOutputFileArg("harden-fixture-plain-stripped"));
+        counts_run.setCwd(b.path("."));
+        counts_run.stdio = .inherit;
+        b.step("harden-counts", "Print the strings and symbols counts of the fixture built plain and hardened").dependOn(&counts_run.step);
 
         const shell_exe = executable(b, debug, "shell-test", "tests/shell.zig");
         const shell = b.addRunArtifact(shell_exe);
@@ -1987,6 +2069,14 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
             .release => if (options.release_optimize == .fast) .fast else .safe,
         };
         const host = options.host;
+        if (host.harden) if (android_apk.validateProfile(.{
+            .profile = profile,
+            .optimize = optimize,
+            .agent_control = host.agent_control,
+            .capture = host.capture,
+            .profiler = host.profiler,
+            .harden = profile == .release,
+        })) |message| std.debug.panic("addGame: {s}", .{message});
         // Only options the game set are passed (null leaves an option out), so a game that sets none gets the same dependency
         // instance as its own `b.dependency(..., .{ .target, .optimize })`.
         const dep = b.dependency(options.dependency, .{
@@ -1996,6 +2086,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
             .effekseer = if (host.effekseer) true else @as(?bool, null),
             .profiler = host.profiler,
             .capture = host.capture,
+            .harden = if (profile == .release and host.harden) true else @as(?bool, null),
             .@"check-revision" = host.check_revision,
             .@"asset-hot-reload" = host.asset_hot_reload,
             .@"ui-hot-reload" = host.ui_hot_reload,
@@ -2006,6 +2097,8 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
         game.addImport("gk_host", dep.module("gk_host"));
         requireSingleHost(b, game, dep.module("gk_host"));
         game.omit_frame_pointer = false;
+        // A hardened release keeps its debug info here and is stripped when installed (below).
+        if (profile == .release and host.harden) game.strip = false;
         const exe = b.addExecutable(.{ .name = options.name, .root_module = game });
         if (target.result.os.tag == .linux) {
             exe.use_llvm = profile == .release or !own_backend;
@@ -2029,7 +2122,22 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     result.marker = addBuildMarker(b, dev_dep, built[0], &dev_install.step, state_name);
 
     const release_step = b.step(b.fmt("{s}release", .{options.step_prefix}), "Build and install the release profile (LLVM ReleaseSafe)");
-    release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
+    if (options.host.harden) {
+        // The installed binary has no symbols and no debug info; the full one goes to `symbols/` and is what `gk-crash` decodes a
+        // report with (it holds the error names and the line tables; the build ID ties a report to it). Only an ELF binary can be
+        // stripped here: elsewhere the debug info is already a separate file or the full binary is all there is.
+        const symbols: std.Build.InstallDir = .{ .custom = "symbols" };
+        release_step.dependOn(&b.addInstallArtifact(built[1], .{ .dest_dir = .{ .override = symbols } }).step);
+        if (target.result.ofmt == .elf) {
+            const strip = b.addRunArtifact(dev_dep.artifact("gk-strip"));
+            strip.addArtifactArg(built[1]);
+            release_step.dependOn(&b.addInstallBinFile(strip.addOutputFileArg(built[1].out_filename), built[1].out_filename).step);
+        } else {
+            release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
+        }
+    } else {
+        release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
+    }
     result.release_step = release_step;
 
     // A second Compile over the dev game's module that nothing asks for a binary of, so Zig runs it with `-fno-emit-bin`.
@@ -2087,6 +2195,14 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     b.step(b.fmt("{s}gk-prof", .{options.step_prefix}), "Run the offline profiler from the build root: zig build gk-prof -- summary artifacts/FILE.gkprof (also export, diff, --help)").dependOn(&prof_run.step);
 
     b.step(b.fmt("{s}gk-prof-bin", .{options.step_prefix}), "Install gk-prof into zig-out/bin: run it from the build root without a rebuild per call").dependOn(&b.addInstallArtifact(dev_dep.artifact("gk-prof"), .{}).step);
+
+    // Decodes a crash report of a hardened release (docs/host.md "Hardened builds"). The binary is the unstripped one in `zig-out/symbols/`.
+    const crash_run = b.addRunArtifact(dev_dep.artifact("gk-crash"));
+    crash_run.setCwd(b.path("."));
+    crash_run.addPassthruArgs();
+    crash_run.has_side_effects = true;
+    crash_run.stdio = .inherit;
+    b.step(b.fmt("{s}gk-crash", .{options.step_prefix}), "Decode a crash report: zig build gk-crash -- report.txt zig-out/symbols/<game> (the unstripped binary of the build that wrote it)").dependOn(&crash_run.step);
 
     return result;
 }
@@ -2192,6 +2308,7 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
             .effekseer = if (host_options.effekseer) true else @as(?bool, null),
             .profiler = if (dev) (host_options.profiler orelse true) else host_options.profiler,
             .capture = if (dev) (host_options.capture orelse true) else if (options.optimize == .debug) host_options.capture orelse false else host_options.capture,
+            .harden = if (host_options.harden) true else @as(?bool, null),
             .@"check-revision" = host_options.check_revision,
             .@"asset-hot-reload" = host_options.asset_hot_reload,
             .@"ui-hot-reload" = host_options.ui_hot_reload,
@@ -2577,6 +2694,12 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "capture", capture orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
+    if (harden) {
+        if (optimize == .debug) std.debug.panic("harden: a hardened build is a release build; Debug keeps every name for the developer (use -Doptimize=ReleaseSafe or ReleaseFast)", .{});
+        if (live_control or (profiler orelse false) or (capture orelse false))
+            std.debug.panic("harden: a hardened build must not compile agent control, the profiler or capture (they carry World paths and command names); drop agent-control, profiler and capture or harden", .{});
+    }
+    options.addOption(bool, "harden", harden);
     // Firebase (docs/host.md "Firebase"): set by `addAndroidApp` for an app with `Glue.firebase`. Off, `host.firebase` is
     // no-ops and nothing of it is compiled.
     const firebase = firebaseChannel(b);
