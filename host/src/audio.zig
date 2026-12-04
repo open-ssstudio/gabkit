@@ -7,6 +7,8 @@ const dev_enabled = @import("host_options").agent_control;
 const no_dev_gain: u32 = 0xffffffff;
 /// The bus-insert hook: `Insert`, `VTable`, `Info`, `Key`, `Shared`, `Bound`, `vtableOf` (docs/host.md "Bus inserts").
 pub const insert = @import("audio/insert.zig");
+/// Sound cues with variations, pitch and volume ranges and copy limits: `cues.Bank` (docs/host.md "Sound cues").
+pub const cues = @import("audio/cues.zig");
 /// The built-in inserts, written against `insert` only.
 pub const defaults = struct {
     pub const lowpass = @import("audio/defaults/lowpass.zig");
@@ -50,6 +52,8 @@ pub const Options = struct {
     /// Insert slots per insert bus (the longest chain). At most `max_inserts_limit` (the audio thread scans and sorts the
     /// slots of every insert bus at the start of each render); more is `error.InvalidCapacity`.
     max_inserts: usize = 4,
+    /// Voice groups `Mixer.voiceGroup` can hand out (8 bytes each). Every cue with several clips or a copy limit uses one.
+    groups: usize = 128,
 };
 /// Names an insert slot and the add that filled it; stale once the insert has been removed and its slot reclaimed.
 pub const InsertId = enum(u64) { _ };
@@ -59,10 +63,34 @@ pub const InsertOptions = struct {
     /// A bus (below `Options.insert_buses`) whose pre-insert signal the insert receives as `Info.key`.
     key_bus: ?usize = null,
 };
+/// What a play does when a copy limit is reached (`ClipOptions.max_voices`, `VoiceGroup.max_voices`).
+pub const LimitMode = enum {
+    /// The oldest copy fades out over 3 ms and the new one starts. The newest sound always plays.
+    steal_oldest,
+    /// The new play is skipped and the copies already playing run on. A skip is a normal outcome, not a lost command, so
+    /// `Mixer.droppedCommands` does not count it.
+    drop_new,
+};
 pub const ClipOptions = struct {
     bus: usize = 0,
+    /// The most copies of this clip that play at once.
     max_voices: usize = 4,
+    /// What a play does when `max_voices` copies are already playing.
+    at_limit: LimitMode = .steal_oldest,
 };
+/// A copy limit shared by every play that names it, whatever clip it plays: all the variations of a sound cue, or a
+/// class of sounds such as "boss sounds". Make one with `Mixer.voiceGroup`.
+pub const VoiceGroup = struct {
+    /// Zero means no group.
+    id: u32 = 0,
+    /// The most plays of the group that sound at once. For a play in the group this replaces its clip's own
+    /// `ClipOptions.max_voices` and `at_limit`; plays outside the group keep theirs. 0 sets no limit: the clip's own
+    /// limit applies and the group only records what started (`Mixer.groupProgress`).
+    max_voices: u16 = 0,
+    at_limit: LimitMode = .steal_oldest,
+};
+/// See `Mixer.groupProgress`.
+pub const GroupProgress = struct { clip: ?ClipId, handle: u32 };
 /// What `setVoice` changes. A null field keeps the voice's current value (for volume and pan, its target and any ramp
 /// in flight), so changing one setting leaves the others alone.
 pub const VoiceParams = struct {
@@ -94,6 +122,8 @@ pub const PlayOptions = struct {
     /// finite value outside the range is clamped, NaN or infinity is `error.InvalidVoice`, as for volume and pitch.
     /// `setVoice` changes it while the voice plays.
     pan: f32 = 0,
+    /// Counts this play against a shared copy limit, which replaces its clip's own (`Mixer.voiceGroup`).
+    group: VoiceGroup = .{},
 };
 
 /// Left and right gains for a pan in [-1, 1]: with theta = (pan + 1) pi / 4, L = sqrt(2) cos(theta) and R = sqrt(2)
@@ -203,6 +233,7 @@ const Voice = struct {
     fade_in: usize = 0,
     /// Pan position ramped like the gain. A voice whose pan is 0 and settled takes the unpanned mix path.
     pan: Gain = .{ .current = 0, .target = 0 },
+    group: VoiceGroup = .{},
 
     /// Whether the voice needs the panned mix path: a non-zero pan, or a ramp still running.
     fn panned(self: Voice) bool {
@@ -530,12 +561,23 @@ const RoutedBus = struct {
     key_peak: f32 = 0,
 };
 
+const no_clip: u32 = std.math.maxInt(u32);
+const no_handle: u32 = std.math.maxInt(u32);
+
+fn packProgress(clip: ?ClipId, handle: u32) u64 {
+    const high: u32 = if (clip) |c| @intCast(@backingInt(c)) else no_clip;
+    return @as(u64, high) << 32 | handle;
+}
+
 const Core = struct {
     voices: std.ArrayList(Voice),
     clips: []Clip,
     clip_count: std.atomic.Value(usize) = .init(0),
     /// Reload swaps applied per clip (audio thread writes, any thread reads).
     clip_generations: []std.atomic.Value(u32),
+    /// Per voice group (id - 1), written by the audio thread: the clip of the last play that started in the group (high
+    /// 32 bits, `no_clip` for none) and the handle (low 32 bits) of the last play of the group the thread has decided.
+    group_progress: []std.atomic.Value(u64),
     streams: []Stream,
     stream_scratch: [chunk_frames]Frame = undefined,
     profile: profiler.AudioRecorder = .{},
@@ -574,13 +616,16 @@ const Core = struct {
         const generations = try allocator.alloc(std.atomic.Value(u32), options.clips);
         errdefer allocator.free(generations);
         @memset(generations, .init(0));
+        const group_progress = try allocator.alloc(std.atomic.Value(u64), options.groups);
+        errdefer allocator.free(group_progress);
+        @memset(group_progress, .init(packProgress(null, no_handle)));
         const streams = try allocator.alloc(Stream, options.streams);
         errdefer allocator.free(streams);
         @memset(streams, .{});
         const buses = try allocator.alloc(SharedGain, options.buses);
         errdefer allocator.free(buses);
         @memset(buses, .{});
-        var core: Core = .{ .voices = voices, .clips = clips, .clip_generations = generations, .streams = streams, .buses = buses };
+        var core: Core = .{ .voices = voices, .clips = clips, .clip_generations = generations, .group_progress = group_progress, .streams = streams, .buses = buses };
         if (options.insert_buses != 0) {
             const max_index = std.math.maxInt(u16) - 1;
             if (options.insert_buses > options.buses or options.max_inserts == 0 or options.max_inserts > max_inserts_limit or options.insert_buses > max_index)
@@ -620,6 +665,7 @@ const Core = struct {
         allocator.free(self.streams);
         allocator.free(self.clips);
         allocator.free(self.clip_generations);
+        allocator.free(self.group_progress);
         allocator.free(self.buses);
         allocator.free(self.slots);
         allocator.free(self.chains);
@@ -911,21 +957,47 @@ const Core = struct {
         }
     }
 
+    const Placed = enum { started, skipped, lost };
+
+    /// Audio thread. Whether the play started, was skipped by a `drop_new` limit (a normal outcome), or was lost because
+    /// no voice could give way. Records the outcome for a grouped play. The caller counts only `false` as dropped.
     fn play(self: *Core, voice: Voice) bool {
+        const placed = self.place(voice);
+        const id = voice.group.id;
+        if (id != 0 and id <= self.group_progress.len) {
+            const slot = &self.group_progress[id - 1];
+            const clip: ?ClipId = if (placed == .started) voice.clip else blk: {
+                const old: u32 = @intCast(slot.load(.monotonic) >> 32);
+                break :blk if (old == no_clip) null else @fromBackingInt(@as(usize, old));
+            };
+            slot.store(packProgress(clip, @truncate(@backingInt(voice.handle))), .release);
+        }
+        return placed != .lost;
+    }
+
+    /// Applies the play's copy limit, then the pool limit. A grouped play with a group limit is counted against the group
+    /// only; any other play against its clip. At most one voice fades out.
+    fn place(self: *Core, voice: Voice) Placed {
+        const clip_options = self.clips[@backingInt(voice.clip)].options;
+        const limited = voice.group.id != 0 and voice.group.max_voices != 0;
+        const max_voices: usize = if (limited) voice.group.max_voices else clip_options.max_voices;
+        const at_limit = if (limited) voice.group.at_limit else clip_options.at_limit;
         const pool_full = self.voices.items.len == self.voices.capacity;
         var matches: usize = 0;
         var oldest_match: ?usize = null;
         var oldest_one_shot: ?usize = null;
         for (self.voices.items, 0..) |live, i| {
             if (!live.loop and oldest_one_shot == null) oldest_one_shot = i;
-            if (live.clip != voice.clip) continue;
+            if (if (limited) live.group.id != voice.group.id else live.clip != voice.clip) continue;
             matches += 1;
+            // A full pool never gives up a loop (music, beds) to a copy limit.
             if (oldest_match == null and (!pool_full or !live.loop)) oldest_match = i;
         }
-        const steal: ?usize = if (matches == self.clips[@backingInt(voice.clip)].options.max_voices)
-            oldest_match orelse return false
-        else if (pool_full)
-            oldest_one_shot orelse return false
+        const steal: ?usize = if (matches >= max_voices) blk: {
+            if (at_limit == .drop_new) return .skipped;
+            break :blk oldest_match orelse return .lost;
+        } else if (pool_full)
+            oldest_one_shot orelse return .lost
         else
             null;
 
@@ -936,7 +1008,7 @@ const Core = struct {
             self.fade(outgoing);
         }
         self.voices.appendAssumeCapacity(incoming);
-        return true;
+        return .started;
     }
 
     fn fade(self: *Core, original: Voice) void {
@@ -1213,6 +1285,7 @@ pub const Mixer = struct {
     /// Clip replacements the audio thread has not handed back yet (game thread only).
     swaps: std.ArrayList(*ClipSwap) = .empty,
     next_handle: u64 = 0,
+    next_group: u32 = 1,
     scratch: [chunk_frames]Frame = undefined,
     failed_writes: std.atomic.Value(usize) = .init(0),
     /// Offline mode (`enterOffline`): the device stays paused and the caller mixes with `renderOffline`. Game thread only.
@@ -1297,7 +1370,9 @@ pub const Mixer = struct {
         comptime std.debug.assert(@import("builtin").is_test);
         const limit = self.commands.write.load(.acquire);
         const clip_count = self.clipCount();
-        while (self.commands.pop(limit)) |command| _ = self.core.apply(command, clip_count);
+        while (self.commands.pop(limit)) |command| {
+            if (!self.core.apply(command, clip_count)) _ = self.commands.dropped.fetchAdd(1, .monotonic);
+        }
     }
 
     fn freeSwaps(self: *Mixer) void {
@@ -1608,8 +1683,31 @@ pub const Mixer = struct {
         return self.core.clip_count.load(.acquire);
     }
 
+    /// Makes a voice group: pass it as `PlayOptions.group`. At most `max_voices` plays that name it sound at once,
+    /// whatever clips they play, and `at_limit` says what a play past that does. The limit replaces the clip's own for
+    /// those plays. 0 means no group limit (see `VoiceGroup.max_voices`). `error.GroupCapacity` when `Options.groups`
+    /// are all in use.
+    pub fn voiceGroup(self: *Mixer, max_voices: u16, at_limit: LimitMode) error{GroupCapacity}!VoiceGroup {
+        if (self.next_group > self.core.group_progress.len) return error.GroupCapacity;
+        const id = self.next_group;
+        self.next_group += 1;
+        return .{ .id = id, .max_voices = max_voices, .at_limit = at_limit };
+    }
+
+    /// What the audio thread has done with the plays of a group, for choosing the next one: `clip` is the clip of the
+    /// last play that started (null if none has), and `handle` is the low 32 bits of the handle of the last play of the
+    /// group it has decided, started or skipped. Compare it with a `play` handle to learn whether the thread has caught
+    /// up. A group of this mixer only.
+    pub fn groupProgress(self: *const Mixer, group: VoiceGroup) GroupProgress {
+        if (group.id == 0 or group.id > self.core.group_progress.len) return .{ .clip = null, .handle = no_handle };
+        const packed_value = self.core.group_progress[group.id - 1].load(.acquire);
+        const clip: u32 = @intCast(packed_value >> 32);
+        return .{ .clip = if (clip == no_clip) null else @fromBackingInt(@as(usize, clip)), .handle = @truncate(packed_value) };
+    }
+
     /// Returns null if enqueueing would use a slot reserved for control commands.
-    /// The callback can also drop an enqueued play if no voice is eligible for replacement.
+    /// The callback can also drop an enqueued play if no voice is eligible for replacement (`droppedCommands` counts
+    /// those). A play skipped by a `drop_new` limit is not counted.
     pub fn play(self: *Mixer, clip: ClipId, options: PlayOptions) error{ UnknownClip, InvalidVoice }!?VoiceHandle {
         if (@backingInt(clip) >= self.clipCount()) return error.UnknownClip;
         const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch, .pan = options.pan }).validate();
@@ -1621,6 +1719,7 @@ pub const Mixer = struct {
             .gain = Gain.init(params.volume.?),
             .loop = options.loop,
             .pan = Gain.init(params.pan.?),
+            .group = options.group,
         } }))
             return null;
         self.next_handle +%= 1;
@@ -2453,9 +2552,9 @@ test "threaded callback drains commands while the producer publishes clips" {
     try std.testing.expect(stress.saw_final);
     try std.testing.expect(stress.chunks >= 2);
     try std.testing.expectEqual(@as(usize, clip_capacity), mixer.clipCount());
-    // The producer allocates one buffer per published clip after the four pool allocations (clips, their reload
-    // generations, streams, buses).
-    try std.testing.expectEqual(@as(usize, clip_capacity + 4), counting.allocations);
+    // The producer allocates one buffer per published clip after the five pool allocations (clips, their reload
+    // generations, voice groups, streams, buses).
+    try std.testing.expectEqual(@as(usize, clip_capacity + 5), counting.allocations);
 }
 
 test "threaded callback pans voices while the producer changes pan through setVoice" {
@@ -3879,6 +3978,7 @@ test {
     _ = defaults.lowpass;
     _ = defaults.duck;
     _ = @import("audio/insert_tests.zig");
+    _ = cues;
 }
 
 test "devtools builtins audio override preserves the mixer's requested gain" {

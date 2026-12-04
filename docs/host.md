@@ -3553,8 +3553,9 @@ and waits for its callback before releasing memory.
 `play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch), an optional `loop` flag and a
 `pan` (see [Voice pan](#voice-pan)). It returns a voice handle on enqueue, including while paused or before the
 first resume. `setVoice` changes volume, pitch and pan (every `VoiceParams` field is optional: a null one keeps the voice's current
-value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip. At the clip cap the mixer replaces the oldest voice
-of that clip. At the global cap only non-looping voices are eligible, and the mixer steals the oldest
+value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip (`ClipOptions.max_voices`). At the clip cap the mixer replaces the oldest voice
+of that clip, or with `ClipOptions.at_limit = .drop_new` skips the new play.
+A cap that spans several clips is a voice group, and replaces the clip cap for plays in it (see [Sound cues](#sound-cues)). At the global cap only non-looping voices are eligible, and the mixer steals the oldest
 eligible voice that respects the clip cap. If no voice is eligible, the callback drops the play and
 increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
 the voice's gain at the time of the command. A replacement voice fades in over the same interval.
@@ -3717,6 +3718,46 @@ loops a stream past its length, crossfades to a second one and asserts the playe
 adds, retunes, resets and removes [bus inserts](#bus-inserts), and one that changes [voice pan](#voice-pan) through `setVoice`, each while a consumer
 thread renders. The `--check` also pans a tone hard left, hard right and to the centre and asserts the L and R peaks.
 
+### Sound cues
+
+A cue is one named sound with several clips (variations), so a repeated sound does not repeat exactly. `host.audio.cues`
+holds `Bank`, which you make once with room for your cues and a seed, then fill with `add`:
+
+```zig
+var bank = try audio.cues.Bank.init(gpa, mixer, cue_count, seed);
+defer bank.deinit(gpa);
+const hit = try bank.add(&.{ hit_a, hit_b, hit_c }, .{
+    .pitch = .{ .min = 0.94, .max = 1.06 }, // rate ratio picked per play
+    .volume = .{ .min = 0.8, .max = 1.0 },  // multiplier picked per play
+    .max_voices = 6,                        // copies of the whole cue at once
+    .at_limit = .drop_new,                  // or .steal_oldest (the default)
+});
+_ = try bank.play(hit, .{ .pitch = 1.0 + 0.05 * combo }); // PlayOptions also has volume, pan, loop
+```
+
+With more than one clip, a play never uses the clip you last heard. The pick, the pitch and the
+volume come from the bank's own `Rng` stream, seeded by you: the same seed and the same plays give the same picks, and
+the game's simulation `Rng` is never touched. A cue holds up to `cues.max_variants` (16) distinct clips, and
+`PlayOptions.pitch` and `volume` multiply the cue's picks, so a rising pitch per hit is one argument. Pitch is picked
+uniformly between the two ratios, which is even in practice for small ranges. `play` allocates nothing.
+
+The copy limit is a `VoiceGroup`: `Mixer.voiceGroup(max, mode)` returns one and `PlayOptions.group` names it, so it works
+with plain clips too (for example one limit for all boss sounds). A cue with several clips or a `max_voices` makes its own
+group; `Options.groups` (default 128) sets how many a mixer can hand out. For a play in a group with a limit, the group's
+limit replaces its clip's own `max_voices` and `at_limit`; plays outside the group keep the clip's limit. The audio thread
+counts the live voices of the group at each play. At the limit, `.steal_oldest` fades out the group's oldest voice (3 ms)
+and starts the new one, `.drop_new` skips the new play. A skip is a normal outcome, so `droppedCommands()` does not count
+it, and `play` still returns a handle for it (the handle does nothing). As with the clip cap, a full voice pool never gives
+up a looping voice.
+
+The audio thread records, per group, which clip last started (`Mixer.groupProgress`). The bank uses it so that a skipped
+play does not count as heard: with clips A and B and a limit of 1, A sounds, B is skipped, and the next play after A
+ends picks B, not A. Plays of one cue that are still waiting for the audio thread (several inside one audio chunk, about
+21 ms) are judged by the bank's own last pick, so a skip among them can still be followed by a repeat.
+
+Tests build a bank on `Mixer.initHeadless` and run the audio thread with `drainForTests` and `renderOffline`
+(`audio/cues.zig`).
+
 ### Voice pan
 
 `PlayOptions.pan` and `VoiceParams.pan` place a voice between the speakers: -1 is hard left, 0 the centre and 1 hard
@@ -3742,7 +3783,7 @@ or one whose ramp is still running, takes the panned path. That path computes th
 the sine and cosine per sample only for the frames of a ramp still in flight (a 3 ms ramp, 144 frames), so a steadily
 panned voice costs two multiplies per frame. A fade tail (a stop, a steal or a clip reload) keeps the voice's pan, and a
 voice on a routed bus is panned before the bus's inserts and its sum into the submix, so inserts see the panned signal. A queued command is
-96 bytes (the pan adds one ramp to the `play` voice); the ring stays 256 entries.
+104 bytes (the pan adds one ramp to the `play` voice, a voice group 8 bytes); the ring stays 256 entries.
 
 ### Bus inserts
 
