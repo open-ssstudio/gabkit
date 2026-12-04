@@ -326,6 +326,16 @@ game on screen and now says why, with the first error in the toolbar and the con
 reader cannot make sense of logs one warning under `build` and
 leaves the slot alone until the next good file. A game run outside the watcher has no `GK_DEV_STATUS` and shows `no dev build`.
 
+**The failure banner.** The toolbar can be closed, so a failed build also draws a red bar along the bottom of the window,
+over the game and under the dev panel: `BUILD N FAILED - FIX AND SAVE` and the first error as `file:line: message`, wrapped
+to three lines (`Dev.buildBanner`, drawn by the `engine.devtools` plugin; `host/src/devtools/banner.zig`). It stays while the
+next build runs (`BUILD N FAILED - REBUILDING`) and goes with the next good build, which relaunches the game anyway. It is plain
+overlay quads: it takes no input and no hit test, builds its quads again only when the status or the window size changes, and
+allocates nothing. It is part of the dev tools, so a build without `-Dagent-control` (release) does not contain it. It uses the
+profiler overlay's bitmap font (letters in one case, digits and `. : / + - ~ %`; other characters leave a gap), so it needs the
+profiler, which the dev profile has by default. A game on `host.app.Callbacks` and not the engine App does not get it; it still
+has the toolbar slot and the console line.
+
 ## The build-start marker
 
 `zig build --watch` prints nothing when a rebuild begins (Zig 0.17.1: its progress pipe is not passed through, and `--watch`

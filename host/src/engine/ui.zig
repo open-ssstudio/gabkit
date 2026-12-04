@@ -31,6 +31,10 @@ pub const Options = struct {
 const Slot = struct { screen: *host.ui.Screen, options: Options };
 
 pub const State = struct {
+    /// How `start` builds the text engine: the fonts (`assets`, `default_fonts`, `font_root`), the atlas, the interface
+    /// language and the rest of `host.text.Options`. Set it in `plugins` after `add`, before the plugins start, and
+    /// keep what it points at (font assets and bytes) alive for the whole run. The default is the bundled fonts.
+    text_options: host.text.Options = .{},
     /// Add styles with `engine.addStyle`, and pass `engine.apiEngine()` to `Project.create`. Allocates through a
     /// counting view tagged "text".
     engine: ?host.text.Engine = null,
@@ -100,7 +104,7 @@ pub const State = struct {
 };
 
 pub fn start(s: *State, ctx: *Ctx) !void {
-    if (hostOf(ctx) != null) s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, .{});
+    if (hostOf(ctx) != null) s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, s.text_options);
     try s.slots.ensureTotalCapacity(s.gpa(), reserved_screens);
 }
 
@@ -137,6 +141,15 @@ pub fn draw(s: *State, f: *Frame) !void {
         });
     }
     if (s.engine) |*engine| f.text = .capture(engine.apiEngine());
+}
+
+test "engine ui: a game that sets no text options gets the engine's defaults" {
+    const s: State = .{};
+    const defaults: host.text.Options = .{};
+    try std.testing.expectEqual(defaults.assets.ptr, s.text_options.assets.ptr);
+    try std.testing.expectEqual(defaults.default_fonts.ptr, s.text_options.default_fonts.ptr);
+    try std.testing.expectEqualStrings(defaults.interface_language, s.text_options.interface_language);
+    try std.testing.expectEqual(defaults.text_scale, s.text_options.text_scale);
 }
 
 test "engine ui: screens attach without a cap, and a detach keeps the capacity so a re-attach allocates nothing" {

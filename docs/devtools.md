@@ -38,7 +38,7 @@ if (game.dev.frame(ctx)) |overlay| {
 }
 ```
 
-With the engine App none of this is needed: `engine.devtools` owns the `Dev`, attaches it and sets `Frame.top` to the overlay in its `draw` (docs/engine.md).
+With the engine App none of this is needed: `engine.devtools` owns the `Dev`, attaches it and sets `Frame.top` to the overlay in its `draw` (docs/engine.md). It also draws the failed-build banner there. A game that builds its own frame calls `dev.buildBanner(size)` (null while the last dev build is good) and pushes the returned `bars` and `text` quads over its UI (docs/dev-loop.md "What the game shows").
 
 Initialize the `Dev` field with `.{}` and call `dev.init(ctx.gpa, .{})` before registering game settings. A game
 that only uses the built-ins can call `attach` directly. SDL app teardown releases the attached dev tools. If
