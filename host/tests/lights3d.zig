@@ -443,10 +443,11 @@ test "a wet scene without shadows draws through the wet slim pipelines with the 
     const tested = try loadCube(a, rig, .{ .metallic = 0, .roughness = 0.6, .alpha_mode = .mask, .alpha_cutoff = 0.5, .base_color = .{ 0.8, 0.5, 0.2, 0.9 } });
     const glass = try loadCube(a, rig, .{ .metallic = 0, .roughness = 0.4, .alpha_mode = .blend, .base_color = .{ 0.3, 0.6, 0.9, 0.5 } });
     const state = &rig.drawer.scene;
-    // A rain game's load: both slim shaders for every lit pipeline of its scenes' format.
+    // A rain game's load: both slim shaders for every lit pipeline its loaded models need (3 static variants, and all skinned and VAT ones for the hints).
     try rig.drawer.prepareLights(.{ .skinned = true, .vat = true, .wet = true });
-    try testing.expectEqual(@as(usize, 48), countPipes(state, "slim"));
     const lit_before = countPipes(state, "lit");
+    try testing.expectEqual(@as(usize, 3 + 12 + 6), lit_before);
+    try testing.expectEqual(2 * lit_before, countPipes(state, "slim"));
     var instances = [_]gpu.Instance3d{
         ground(rig),
         boxAt(rig, 0, 1, 0, 2),
@@ -488,31 +489,35 @@ test "a wet scene without shadows draws through the wet slim pipelines with the 
         try testing.expectEqual(@as(u32, @intFromBool(occlusion != null)), wet.occlusion_scenes);
     }
     // Nothing was built in play.
-    try testing.expectEqual(@as(usize, 48), countPipes(state, "slim"));
+    try testing.expectEqual(2 * lit_before, countPipes(state, "slim"));
     try testing.expectEqual(lit_before, countPipes(state, "lit"));
 }
 
-test "after prepareLights a slim scene creates no pipeline: a blended decal draws through the warmed slim one, a later skinned model through the full one" {
+test "after prepareLights a slim scene creates no pipeline: the models built theirs, as they loaded" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
     defer rig.deinit(a);
     const decal = try loadCube(a, rig, .{ .metallic = 0, .roughness = 0.5, .alpha_mode = .blend, .base_color = .{ 0.4, 0.1, 0.1, 0.6 } });
+    const state = &rig.drawer.scene;
+    try rig.drawer.prepareLights(.{});
+    // The ground's cube and the decal: two static variants, no hints, in the one format the scenes draw to.
+    try testing.expectEqual(@as(usize, 2), countPipes(state, "slim"));
+    try testing.expectEqual(@as(usize, 2), countPipes(state, "lit"));
+    // A model loaded after the warm-up builds its own, full and slim, at its load.
     const skinned_bytes = try fixture.skinnedBlob(a, false, strip_color);
     defer a.free(skinned_bytes);
     const skinned = try rig.drawer.loadMesh(skinned_bytes, null);
     const pal = try fixture.palette(a, false, 0.5, 0);
     defer a.free(pal);
-    const state = &rig.drawer.scene;
-    try rig.drawer.prepareLights(.{});
-    // Static meshes only (six variants), in the one format the scenes draw to.
-    try testing.expectEqual(@as(usize, 6), countPipes(state, "slim"));
-    const lit_before = countPipes(state, "lit");
+    try testing.expectEqual(@as(usize, 3), countPipes(state, "slim"));
+    try testing.expectEqual(@as(usize, 3), countPipes(state, "lit"));
     const lamps = [_]gpu.Light3d{.{ .position = .{ 1, 2, 1 }, .range = 7, .intensity = 4 }};
     var instances = [_]gpu.Instance3d{
         ground(rig),
         .{ .mesh = decal, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 0.02, 0), .scale = Vec3.init(2, 0.02, 2) }) },
+        .{ .mesh = skinned, .world = Mat4.translation(Vec3.init(1, 0, 1)), .skin = pal },
     };
-    var scene: gpu.Scene3d = .{
+    const scene: gpu.Scene3d = .{
         .camera = lookCamera(Vec3.init(0, 8, 7), Vec3.init(0, 0, 0.5)),
         .clear = .{ .color_depth = grey },
         .lighting = .{ .sun = .{ .direction = .{ 0.3, -1, -0.5 }, .intensity = 0.8 }, .ambient = .{ .flat = .{ 0.1, 0.1, 0.1 } } },
@@ -521,17 +526,39 @@ test "after prepareLights a slim scene creates no pipeline: a blended decal draw
     };
     try shoot(rig, scene);
     const first = rig.drawer.scene3dStats();
-    try testing.expect(first.draws >= 2 and first.slim_draws == first.draws);
-    try testing.expectEqual(@as(usize, 6), countPipes(state, "slim"));
-    try testing.expectEqual(lit_before, countPipes(state, "lit"));
-    // A skinned model nobody hinted gets its full lit pipeline at the frame boundary (as before), and no slim one is made after the warm-up.
-    instances = .{ ground(rig), .{ .mesh = skinned, .world = Mat4.translation(Vec3.init(1, 0, 1)), .skin = pal } };
-    scene.instances = &instances;
+    try testing.expect(first.draws >= 3 and first.slim_draws == first.draws);
+    try testing.expectEqual(@as(usize, 3), countPipes(state, "slim"));
+    try testing.expectEqual(@as(usize, 3), countPipes(state, "lit"));
+}
+
+// A slim pipeline the driver refuses is logged once and the full shader draws the same picture.
+test "a slim pipeline that fails to build falls back to the full ones with the same pixels" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const state = &rig.drawer.scene;
+    var instances = [_]gpu.Instance3d{ ground(rig), boxAt(rig, 0, 1, 0, 2) };
+    const lamps = [_]gpu.Light3d{.{ .position = .{ 1.5, 2, 1 }, .range = 7, .color = .{ 1, 0.7, 0.4 }, .intensity = 4 }};
+    const scene: gpu.Scene3d = .{
+        .camera = lookCamera(Vec3.init(0, 8, 7), Vec3.init(0, 0, 0.5)),
+        .clear = .{ .color_depth = grey },
+        .lighting = .{ .sun = .{ .direction = .{ 0.3, -1, -0.5 }, .intensity = 0.8 }, .ambient = .{ .flat = .{ 0.1, 0.1, 0.1 } } },
+        .instances = &instances,
+        .lights = &lamps,
+    };
+    state.slim = false;
     try shoot(rig, scene);
+    const full = rig.pixels;
+    state.slim = true;
+    gpu.Health.quiet = true;
+    defer gpu.Health.quiet = false;
+    state.fail_slim_build = true;
     try shoot(rig, scene);
-    const mixed = rig.drawer.scene3dStats();
-    try testing.expectEqual(@as(usize, 6), countPipes(state, "slim"));
-    try testing.expect(mixed.slim_draws < mixed.draws);
+    try testing.expect(!state.slim);
+    try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().slim_draws);
+    try testing.expectEqualSlices(u8, &full, &rig.pixels);
+    try shoot(rig, scene);
+    try testing.expectEqualSlices(u8, &full, &rig.pixels);
 }
 
 test "two lit scenes in one frame, the second with a lamp, each read their own chunk of the light buffer and their own shadows" {
