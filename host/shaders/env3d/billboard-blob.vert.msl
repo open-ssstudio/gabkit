@@ -1,0 +1,85 @@
+// GabKit source SHA-256: be18118a6f87817e23dd3db5346f302861b8f26448c9b3d796e4771a4b8a2b02
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Enemy
+{
+    float3 pos;
+    float scale;
+    float heading;
+    float time;
+    uint clip;
+    float3 tint;
+};
+
+struct Chunk
+{
+    uint4 inst[256];
+};
+
+struct Frame
+{
+    float4x4 view_proj;
+    float4 back;
+    float4 eye;
+    float4 sun_dir;
+    float4 sun_color;
+    float4 sky;
+    float4 ground;
+    float4 quad;
+    float4 sprite;
+    float4 look;
+    float4 blob;
+    float4 box;
+    uint4 lit_info;
+    float4 grid;
+    float4 depth_map;
+    float4 view_z;
+    float4 screen;
+    float4 clips[8];
+};
+
+struct Lit
+{
+    uint4 lit[1];
+};
+
+struct main0_out
+{
+    float2 v_uv [[user(locn0)]];
+    float v_strength [[user(locn1)]];
+    float4 gl_Position [[position]];
+};
+
+static inline __attribute__((always_inline))
+Enemy enemyAt(thread const uint& id, constant Chunk& _22)
+{
+    uint4 a = _22.inst[id * 2u];
+    uint4 b = _22.inst[(id * 2u) + 1u];
+    Enemy e;
+    e.pos = as_type<float3>(a.xyz);
+    e.scale = as_type<float>(a.w);
+    e.heading = as_type<float>(b.x);
+    e.time = as_type<float>(b.y);
+    e.clip = b.z & 255u;
+    e.tint = float3(float((b.z >> 8u) & 255u), float((b.z >> 16u) & 255u), float((b.z >> 24u) & 255u)) * 0.0039215688593685626983642578125;
+    return e;
+}
+
+vertex main0_out main0(constant Frame& _132 [[buffer(0)]], constant Chunk& _22 [[buffer(1)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    uint corner = uint(int(gl_VertexIndex));
+    float2 c = float2(((corner & 1u) != 0u) ? 1.0 : (-1.0), ((corner & 2u) != 0u) ? 1.0 : (-1.0));
+    uint param = uint(int(gl_InstanceIndex));
+    Enemy e = enemyAt(param, _22);
+    out.v_uv = c;
+    out.v_strength = _132.blob.y;
+    float3 world = (e.pos + (float3(c.x, 0.0, c.y) * (_132.blob.x * e.scale))) + float3(0.0, _132.blob.z, 0.0);
+    out.gl_Position = _132.view_proj * float4(world, 1.0);
+    return out;
+}

@@ -1,0 +1,248 @@
+// GabKit source SHA-256: 566a0c1fcf78da987e296fd79520062cb5db0f2f05d6cf5a57b488b847a9dd72
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
+
+struct Enemy
+{
+    float3 pos;
+    float scale;
+    float heading;
+    float time;
+    uint clip;
+    float3 tint;
+};
+
+struct Chunk
+{
+    uint4 inst[256];
+};
+
+struct Frame
+{
+    float4x4 view_proj;
+    float4 back;
+    float4 eye;
+    float4 sun_dir;
+    float4 sun_color;
+    float4 sky;
+    float4 ground;
+    float4 quad;
+    float4 sprite;
+    float4 look;
+    float4 blob;
+    float4 box;
+    uint4 lit_info;
+    float4 grid;
+    float4 depth_map;
+    float4 view_z;
+    float4 screen;
+    float4 clips[8];
+};
+
+struct Lit
+{
+    uint4 lit[1];
+};
+
+struct main0_out
+{
+    float2 v_uv [[user(locn0)]];
+    float3 v_light [[user(locn1)]];
+    float4 gl_Position [[position]];
+};
+
+static inline __attribute__((always_inline))
+Enemy enemyAt(thread const uint& id, constant Chunk& _54)
+{
+    uint4 a = _54.inst[id * 2u];
+    uint4 b = _54.inst[(id * 2u) + 1u];
+    Enemy e;
+    e.pos = as_type<float3>(a.xyz);
+    e.scale = as_type<float>(a.w);
+    e.heading = as_type<float>(b.x);
+    e.time = as_type<float>(b.y);
+    e.clip = b.z & 255u;
+    e.tint = float3(float((b.z >> 8u) & 255u), float((b.z >> 16u) & 255u), float((b.z >> 24u) & 255u)) * 0.0039215688593685626983642578125;
+    return e;
+}
+
+static inline __attribute__((always_inline))
+float3 towardCamera(thread const float3& pos, constant Frame& _130)
+{
+    float3 _137;
+    if (_130.back.w > 0.5)
+    {
+        _137 = _130.back.xyz;
+    }
+    else
+    {
+        _137 = fast::normalize(_130.eye.xyz - pos);
+    }
+    return _137;
+}
+
+static inline __attribute__((always_inline))
+float3 rightOf(thread const float3& b)
+{
+    return fast::normalize(float3(b.z, 0.0, -b.x));
+}
+
+static inline __attribute__((always_inline))
+uint2 cellOf(thread const Enemy& e, thread const float3& b, constant Frame& _130)
+{
+    float n = _130.sprite.x;
+    float rel = e.heading - precise::atan2(b.x, b.z);
+    float k = mod(floor((rel * (n / 6.283185482025146484375)) + 0.5), n);
+    float4 c = _130.clips[e.clip & 7u];
+    float t = fast::max(e.time, 0.0) * c.z;
+    float _198;
+    if (c.w > 0.5)
+    {
+        _198 = mod(floor(t), c.y);
+    }
+    else
+    {
+        _198 = fast::min(floor(t), c.y - 1.0);
+    }
+    float f = _198;
+    uint idx = uint(((c.x + f) * n) + k);
+    uint cols = uint(_130.sprite.y);
+    return uint2(idx % cols, idx / cols);
+}
+
+static inline __attribute__((always_inline))
+float4 ld(thread const uint& i, const device Lit& _250)
+{
+    return as_type<float4>(_250.lit[i]);
+}
+
+static inline __attribute__((always_inline))
+void gatherLights(thread const float3& world, thread float3& colour, thread float3& dir, constant Frame& _130, const device Lit& _250)
+{
+    colour = float3(0.0);
+    dir = float3(0.0);
+    if (_130.look.w < 0.5)
+    {
+        return;
+    }
+    float4 clip = _130.view_proj * float4(world, 1.0);
+    float2 ndc = clip.xy / float2(clip.w);
+    float2 frag = _130.box.xy + (float2((ndc.x * 0.5) + 0.5, 0.5 - (ndc.y * 0.5)) * _130.box.zw);
+    float depth = dot(_130.view_z.xyz, world) + _130.view_z.w;
+    float _318;
+    if (_130.grid.w > 0.5)
+    {
+        _318 = (depth - _130.depth_map.x) * _130.depth_map.z;
+    }
+    else
+    {
+        _318 = log(fast::max(depth, _130.depth_map.x) / _130.depth_map.x) * _130.depth_map.z;
+    }
+    float slice = _318;
+    uint nx = uint(_130.grid.x);
+    uint ny = uint(_130.grid.y);
+    uint k = uint(fast::clamp(slice, 0.0, _130.grid.z - 1.0));
+    uint i = uint(fast::clamp((frag.x - _130.screen.x) * _130.screen.z, 0.0, _130.grid.x - 1.0));
+    uint j = uint(fast::clamp((frag.y - _130.screen.y) * _130.screen.w, 0.0, _130.grid.y - 1.0));
+    uint cell = min(((((k * ny) + j) * nx) + i), (uint((_130.grid.x * _130.grid.y) * _130.grid.z) - 1u));
+    uint entry = ((device uint*)&_250.lit[_130.lit_info.z + (cell >> 2u)])[cell & 3u];
+    uint last = (entry >> 8u) + min((entry & 255u), 48u);
+    float weight = 0.0;
+    uint _430 = entry >> 8u;
+    for (uint at = _430; at < last; at++)
+    {
+        uint li = ((device uint*)&_250.lit[_130.lit_info.w + (at >> 2u)])[at & 3u];
+        uint rec = _130.lit_info.x + (li * 4u);
+        uint param = rec;
+        float4 a = ld(param, _250);
+        float3 to_light = a.xyz - world;
+        float dist2 = dot(to_light, to_light);
+        float ratio = (dist2 * a.w) * a.w;
+        float window = fast::clamp(1.0 - (ratio * ratio), 0.0, 1.0);
+        if (window <= 0.0)
+        {
+            continue;
+        }
+        float atten = (window * window) / (dist2 + 0.0625);
+        if (as_type<float>(((device uint*)&_250.lit[rec + 1u])[3u]) > 0.5)
+        {
+            uint param_1 = rec + 2u;
+            float4 c = ld(param_1, _250);
+            float cone = fast::clamp(((dot(-to_light, c.xyz) * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09))) * c.w) + as_type<float>(((device uint*)&_250.lit[rec + 3u])[0u]), 0.0, 1.0);
+            atten *= (cone * cone);
+        }
+        uint param_2 = rec + 1u;
+        float3 e = ld(param_2, _250).xyz * atten;
+        float lum = dot(e, float3(0.300000011920928955078125, 0.5, 0.20000000298023223876953125));
+        colour += e;
+        dir += (to_light * (rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09)) * lum));
+        weight += lum;
+    }
+    float3 _568;
+    if (weight > 0.0)
+    {
+        _568 = dir / float3(weight);
+    }
+    else
+    {
+        _568 = float3(0.0);
+    }
+    dir = _568;
+}
+
+static inline __attribute__((always_inline))
+float3 irradiance(thread const float3& n, thread const float3& colour, thread const float3& dir, constant Frame& _130)
+{
+    float3 sum = mix(_130.ground.xyz, _130.sky.xyz, float3((n.y * 0.5) + 0.5));
+    if (_130.sun_dir.w > 0.5)
+    {
+        sum += (_130.sun_color.xyz * fast::clamp(dot(n, _130.sun_dir.xyz), 0.0, 1.0));
+    }
+    sum += (colour * fast::clamp(dot(n, dir) + (0.4000000059604644775390625 * (1.0 - length(dir))), 0.0, 1.0));
+    return sum;
+}
+
+vertex main0_out main0(constant Frame& _130 [[buffer(0)]], const device Lit& _250 [[buffer(2)]], constant Chunk& _54 [[buffer(1)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    uint corner = uint(int(gl_VertexIndex));
+    float cx = ((corner & 1u) != 0u) ? 1.0 : (-1.0);
+    float cy = float((corner & 2u) != 0u);
+    uint param = uint(int(gl_InstanceIndex));
+    Enemy e = enemyAt(param, _54);
+    float3 param_1 = e.pos;
+    float3 b = towardCamera(param_1, _130);
+    float3 param_2 = b;
+    float3 right = rightOf(param_2);
+    Enemy param_3 = e;
+    float3 param_4 = b;
+    uint2 cell = cellOf(param_3, param_4, _130);
+    out.v_uv = (float2(cell) + float2((cx * 0.5) + 0.5, 1.0 - cy)) * _130.sprite.zw;
+    float y = mix(_130.quad.y, _130.quad.z, cy);
+    float3 world = ((e.pos + (right * ((cx * _130.quad.x) * e.scale))) + float3(0.0, y * e.scale, 0.0)) + (b * _130.quad.w);
+    out.gl_Position = _130.view_proj * float4(world, 1.0);
+    float3 centre = e.pos + float3(0.0, _130.look.y * e.scale, 0.0);
+    float3 param_5 = centre;
+    float3 param_6;
+    float3 param_7;
+    gatherLights(param_5, param_6, param_7, _130, _250);
+    float3 colour = param_6;
+    float3 dir = param_7;
+    float3 n = fast::normalize(b + float3(0.0, 0.5, 0.0));
+    float3 param_8 = n;
+    float3 param_9 = colour;
+    float3 param_10 = dir;
+    out.v_light = powr(fast::max(irradiance(param_8, param_9, param_10, _130) * e.tint, float3(0.0)), float3(_130.look.z));
+    return out;
+}

@@ -295,7 +295,7 @@ done
 # includes the host's shared classic-fog.glsl through -I.
 (
   cd env3d
-  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag ground-fog-fx.vert ground-fog-fx.frag ground-fog-fx-lit.frag ground-fog-shafts.frag ground-fog-motion.vert ground-fog-baked.frag ground-fog-bake.vert ground-fog-bake.frag ground-fog-bake-lit.frag ground-fog-bake-shafts.frag field-sim.frag field-debug.frag field-crowd.vert field-crowd.frag rain.vert splash.vert rain.frag rain-fog.frag water-surface.vert water-surface.frag water-surface-fog.frag water-reflect.frag water-wave.frag water-source.vert water-source.frag; do
+  for artifact in ground-fog.vert ground-fog.frag ground-fog-lit.frag ground-fog-fx.vert ground-fog-fx.frag ground-fog-fx-lit.frag ground-fog-shafts.frag ground-fog-motion.vert ground-fog-baked.frag ground-fog-bake.vert ground-fog-bake.frag ground-fog-bake-lit.frag ground-fog-bake-shafts.frag field-sim.frag field-debug.frag field-crowd.vert field-crowd.frag rain.vert splash.vert rain.frag rain-fog.frag water-surface.vert water-surface.frag water-surface-fog.frag water-reflect.frag water-wave.frag water-source.vert water-source.frag billboard-crowd.vert billboard-crowd-normal.vert billboard-crowd.frag billboard-crowd-normal.frag billboard-blob.vert billboard-blob.frag; do
     source=$artifact
     set -- "-I$PWD" "-I$shaders"
     case "$artifact" in
@@ -306,6 +306,15 @@ done
       rain-fog.frag)
         source=rain.frag
         set -- "$@" -DFOG
+        ;;
+      # The billboard crowd (docs/3d.md "Billboard crowds"): the flat-lit sprite and the one with the baked normal map.
+      billboard-crowd-normal.vert)
+        source=billboard-crowd.vert
+        set -- "$@" -DNORMALMAP
+        ;;
+      billboard-crowd-normal.frag)
+        source=billboard-crowd.frag
+        set -- "$@" -DNORMALMAP
         ;;
       ground-fog-lit.frag)
         source=ground-fog.frag
@@ -355,6 +364,10 @@ done
     "$glslang_bin" --target-env vulkan1.0 -V "$@" "$source" -o "$artifact.spv"
     "$cross_bin" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$artifact.msl"
     case "$artifact" in
+      billboard-crowd.vert | billboard-crowd-normal.vert | billboard-blob.vert)
+        # Two uniform blocks (buffers 0 and 1), so the light buffer is the first storage buffer behind them.
+        sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(2)]]/' "$artifact.msl"
+        ;;
       ground-fog-lit.frag | ground-fog-fx-lit.frag | ground-fog-shafts.frag | ground-fog-bake-lit.frag | ground-fog-bake-shafts.frag)
         # One uniform block (buffer 0), so the light buffer is the first storage buffer behind it: SDL Metal puts storage after uniforms.
         sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\([45]\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
@@ -364,7 +377,7 @@ done
     sed -i '${/^$/d;}' "$artifact.msl"
     python3 ../../scripts/shader-source-hash.py "-I$shaders" "$source" "$artifact"
   done
-  sha256sum ground-fog.glsl ground-fog-ubo.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* ground-fog-fx.vert* ground-fog-fx.frag* ground-fog-fx-lit.frag* ground-fog-shafts.frag* ground-fog-motion.vert* ground-fog-baked.frag* ground-fog-bake.vert* ground-fog-bake.frag* ground-fog-bake-lit.frag* ground-fog-bake-shafts.frag* field-sim.frag* field-debug.frag* field-crowd.vert* field-crowd.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* water-shore.glsl water-surface.vert* water-surface.frag* water-surface-fog.frag* water-reflect.frag* water-wave.frag* water-source.vert* water-source.frag* > SHA256SUMS
+  sha256sum ground-fog.glsl ground-fog-ubo.glsl ground-fog.vert* ground-fog.frag* ground-fog-lit.frag* ground-fog-fx.vert* ground-fog-fx.frag* ground-fog-fx-lit.frag* ground-fog-shafts.frag* ground-fog-motion.vert* ground-fog-baked.frag* ground-fog-bake.vert* ground-fog-bake.frag* ground-fog-bake-lit.frag* ground-fog-bake-shafts.frag* field-sim.frag* field-debug.frag* field-crowd.vert* field-crowd.frag* rain.glsl rain.vert* splash.vert* rain.frag* rain-fog.frag* water-shore.glsl water-surface.vert* water-surface.frag* water-surface-fog.frag* water-reflect.frag* water-wave.frag* water-source.vert* water-source.frag* billboard-crowd.glsl billboard-crowd.vert* billboard-crowd-normal.vert* billboard-crowd.frag* billboard-crowd-normal.frag* billboard-blob.vert* billboard-blob.frag* > SHA256SUMS
 )
 # The scene editor's private line pipeline has its own SHA256SUMS.
 (
