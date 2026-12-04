@@ -1034,6 +1034,49 @@ pub fn build(b: *std.Build) void {
     crowd_run.stdio = .inherit;
     crowd_run.setCwd(b.path("."));
     b.step("crowd-demo", "Render the crowd demo: crowd-demo -- [--shot out.png [--t S] | --video out.mp4 --seconds S | --bench | --check]").dependOn(&crowd_run.step);
+    // The device run (docs/host.md "Device runs", phone-013 test branch): the fixed scene sequence of tools/devrun.zig. `devrun-smoke` runs it on this machine's
+    // GPU without a window; `devrun-apk` builds the phone's APK in tests/devrun, which bakes the same pack and impostor set at build time.
+    const devrun_gen = b.addExecutable(.{ .name = "devrun-gen", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/devrun-gen.zig"),
+        .target = native.host.resolved_target.?,
+        .optimize = .ReleaseSafe,
+        .imports = &.{.{ .name = "fixture_gltf", .module = b.createModule(.{ .root_source_file = anim_gabkit.path("tools/asset-bake/fixture_gltf.zig") }) }},
+    }) });
+    const devrun_sources = b.addRunArtifact(devrun_gen).addOutputDirectoryArg("devrun-sources");
+    const devrun_bake = b.addRunFile(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    devrun_bake.addDirectoryArg(devrun_sources);
+    const devrun_baked = devrun_bake.addOutputDirectoryArg("devrun-baked");
+    const devrun_impostor = addImpostor(b, crowd_native);
+    const devrun_imp_set = gabkit_build.addImpostors(b, anim_gabkit, .{
+        .name = "devrun",
+        .source = devrun_sources.path(b, "models"),
+        .model = "soldier.gltf",
+        .runtime = devrun_impostor,
+        .clips = &.{ "walk:8", "attack:6" },
+        .scale = 0.8,
+    });
+    const devrun_exe = executable(b, crowd_native, "devrun-smoke", "tools/devrun.zig");
+    devrun_exe.root_module.addImport("gk_assets", crowd_native.host.import_table.get("gk_assets").?);
+    devrun_exe.root_module.addImport("gk_mesh", crowd_native.host.import_table.get("gk_mesh").?);
+    devrun_exe.root_module.addImport("gk_impostor", devrun_impostor);
+    devrun_exe.root_module.addImport("devrun_imp", devrun_imp_set.zig_module);
+    devrun_exe.root_module.addAnonymousImport("devrun-imp-color.png", .{ .root_source_file = devrun_imp_set.color });
+    devrun_exe.root_module.addAnonymousImport("devrun-imp-normal.png", .{ .root_source_file = devrun_imp_set.normal.? });
+    const devrun_run = b.addRunArtifact(devrun_exe);
+    devrun_run.addArg("--assets");
+    devrun_run.addDirectoryArg2(devrun_baked, .{ .make_absolute = true });
+    devrun_run.addArgs(&.{ "--out", "artifacts/devrun-smoke" });
+    devrun_run.addPassthruArgs();
+    devrun_run.stdio = .inherit;
+    devrun_run.setCwd(b.path("."));
+    b.step("devrun-smoke", "Run the device-run sequence on this machine's GPU: devrun-smoke -- [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5]").dependOn(&devrun_run.step);
+    const devrun_build = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
+    devrun_build.setCwd(b.path("tests/devrun"));
+    devrun_build.has_side_effects = true;
+    devrun_build.addArg("--prefix");
+    const devrun_out = devrun_build.addOutputDirectoryArg("devrun");
+    const devrun_apk = b.step("devrun-apk", "Build the device run APK into zig-out/devrun: dev.gabkit.devrun.apk (timing: Fast, profiler on)");
+    devrun_apk.dependOn(&b.addInstallFile(devrun_out.path(b, "dev.gabkit.devrun.apk"), "devrun/dev.gabkit.devrun.apk").step);
     const crowd_bench = b.addRunArtifact(crowd_demo);
     crowd_bench.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
     crowd_bench.addArgs(&.{ "--bench", "--work", "artifacts/crowd-bench" });

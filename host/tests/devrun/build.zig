@@ -1,0 +1,97 @@
+//! The device run APK (GKIT-11, docs/host.md "Device runs"; the phone-013 test branch): `dev.gabkit.devrun`. `zig build devrun-apk` (from host/)
+//! installs `dev.gabkit.devrun.apk`, the timing build: Fast, frame profiler on (per-pass GPU timing), agent control off, arm64 only. The assets and
+//! the impostor set are baked here, at build time, from the generated humanoid glTF.
+const std = @import("std");
+const host = @import("gabkit_host");
+const app_id = "dev.gabkit.devrun";
+const Identity = @FieldType(host.AndroidApkOptions, "identity");
+const icons: @FieldType(Identity, "icons") = &.{
+    .{ .density = .mdpi, .path = "icons/mdpi.png" },
+    .{ .density = .hdpi, .path = "icons/hdpi.png" },
+    .{ .density = .xhdpi, .path = "icons/xhdpi.png" },
+    .{ .density = .xxhdpi, .path = "icons/xxhdpi.png" },
+    .{ .density = .xxxhdpi, .path = "icons/xxxhdpi.png" },
+};
+
+var impostor_sources: std.Build.LazyPath = undefined;
+var core_dep: *std.Build.Dependency = undefined;
+
+pub fn build(b: *std.Build) void {
+    const dep = b.dependency("gabkit_host", .{ .target = b.graph.host, .optimize = .fast });
+    // The pack: the generator writes the glTF and its import settings, the baker turns them into main.gkpack (a mesh and a vertex-animation texture).
+    core_dep = dep.builder.dependency("gabkit", .{ .target = b.graph.host, .optimize = .ReleaseSafe, .mesh = true, .anim3d = true });
+    const core = core_dep;
+    const gen = b.addExecutable(.{ .name = "devrun-gen", .root_module = b.createModule(.{
+        .root_source_file = dep.path("tools/devrun-gen.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .imports = &.{.{ .name = "fixture_gltf", .module = b.createModule(.{ .root_source_file = core.path("tools/asset-bake/fixture_gltf.zig") }) }},
+    }) });
+    const sources = b.addRunArtifact(gen).addOutputDirectoryArg("devrun-sources");
+    impostor_sources = sources.path(b, "models");
+    const bake = b.addRunFile(core.namedLazyPath("gk-asset-bake"));
+    bake.addDirectoryArg(sources);
+    const baked = bake.addOutputDirectoryArg("devrun-baked");
+    const staged = b.addWriteFiles();
+    _ = staged.addCopyFile(baked.path(b, "main.gkpack"), "devrun/main.gkpack");
+
+    // The timing build: Fast, the frame profiler on (per-pass GPU timing needs it), agent control off, arm64 only (the phone).
+    const apk = host.addAndroidApk(b, dep, .{
+        .optimize = .fast,
+        .host = .{ .profiler = true },
+        .abis = &.{.arm64_v8a},
+        .create_game = game,
+        .assets = staged.getDirectory(),
+        .symbols_dir = "devrun-symbols",
+        .identity = .{
+            .application_id = app_id,
+            .label = "GabKit Device Run",
+            .version_code = 1,
+            .version_name = "1.0",
+            .orientation = .portrait,
+            .icons = icons,
+        },
+    });
+    b.getInstallStep().dependOn(&b.addInstallFile(apk, app_id ++ ".apk").step);
+}
+
+fn game(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    modules: host.AndroidApkModules,
+) *std.Build.Module {
+    // gk_impostor for this ABI, over the host module of the same ABI; the baked set's typed module takes its manifest type from it.
+    const impostor = b.createModule(.{
+        .root_source_file = dep.path("impostor.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gk_host", .module = modules.gk_host },
+            .{ .name = "gk_impostor_layout", .module = modules.gk_host.import_table.get("gk_impostor_layout").? },
+        },
+    });
+    const set = host.gabkit_build.addImpostors(b, core_dep, .{
+        .name = "devrun",
+        .source = impostor_sources,
+        .model = "soldier.gltf",
+        .runtime = impostor,
+        .clips = &.{ "walk:8", "attack:6" },
+        .scale = 0.8,
+    });
+    const root = b.createModule(.{
+        .root_source_file = dep.path("tools/devrun.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gk_assets", .module = modules.gk_host.import_table.get("gk_assets").? },
+            .{ .name = "gk_mesh", .module = modules.gk_host.import_table.get("gk_mesh").? },
+            .{ .name = "gk_impostor", .module = impostor },
+            .{ .name = "devrun_imp", .module = set.zig_module },
+        },
+    });
+    root.addAnonymousImport("devrun-imp-color.png", .{ .root_source_file = set.color });
+    root.addAnonymousImport("devrun-imp-normal.png", .{ .root_source_file = set.normal.? });
+    return root;
+}

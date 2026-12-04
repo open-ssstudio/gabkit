@@ -7,9 +7,9 @@ const gpu = host.gpu;
 const common = @import("demo-common.zig");
 const Shadow2d = gpu.shadow2d.Shadow2d;
 
-const width = 640;
-const height = 384;
-const colors = [_]host.ui.draw.Color{
+pub const width = 640;
+pub const height = 384;
+pub const colors = [_]host.ui.draw.Color{
     rgb(255, 174, 92), rgb(93, 195, 255), rgb(255, 103, 111), rgb(117, 247, 192), rgb(211, 158, 255),
 };
 const origins: [colors.len][2]f32 = .{ .{ 119, 133 }, .{ 490, 98 }, .{ 515, 284 }, .{ 286, 303 }, .{ 316, 82 } };
@@ -34,7 +34,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32, tint: host.ui.draw.Color) gpu.World {
     return .{ .solid = .{ .dst = .{ .x = x, .y = y, .w = w, .h = h }, .tint = tint } };
 }
 
-const Scene = struct {
+pub const Scene = struct {
     floor: [256]gpu.World = undefined,
     floor_len: usize = 0,
     markers: [3 * colors.len]gpu.World = undefined,
@@ -43,7 +43,7 @@ const Scene = struct {
     settings: Shadow2d.Settings = .{ .occluders = &obstacles },
     contributor: [1]gpu.LightContributor = undefined,
 
-    fn init() Scene {
+    pub fn init() Scene {
         var scene: Scene = .{};
         scene.add(rect(0, 0, width, height, rgb(34, 45, 55)));
         scene.add(rect(16, 16, width - 32, height - 32, rgb(138, 153, 164)));
@@ -73,7 +73,7 @@ const Scene = struct {
         scene.floor_len += 1;
     }
 
-    fn frame(scene: *Scene, shadows: *Shadow2d, on: bool, t: f32, light_count: usize) gpu.Frame {
+    pub fn frame(scene: *Scene, shadows: *Shadow2d, on: bool, t: f32, light_count: usize) gpu.Frame {
         for (scene.points[0..light_count], 0..) |*light, i| {
             const k = i % colors.len;
             const phase = t * (0.7 + @as(f32, @floatFromInt(k)) * 0.13) + @as(f32, @floatFromInt(i)) * 2.17;
