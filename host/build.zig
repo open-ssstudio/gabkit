@@ -119,6 +119,8 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
+    const sharp_tests = b.addTest(.{ .name = "sharp-tests", .root_module = debug.host, .filters = &.{ "tests.sharp.test.", "sharp samples carry the source bounds" } });
+    b.step("test-sharp", "Run the sharp sprite filter tests: reference maths, shader model pixels, atlas edge and fallbacks").dependOn(&b.addRunArtifact(sharp_tests).step);
     const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });
@@ -783,6 +785,19 @@ pub fn build(b: *std.Build) void {
     mask_check.stdio = .inherit;
     mask_check.setCwd(b.path("."));
     test_step.dependOn(&mask_check.step);
+    // The sharp sprite filter demo (GKIT-108): point, linear and sharp side by side; `--check` asserts the looks differ.
+    const sharp_demo = addSharpDemo(b, native);
+    b.installArtifact(sharp_demo);
+    const sharp_run = b.addRunArtifact(sharp_demo);
+    sharp_run.addPassthruArgs();
+    sharp_run.stdio = .inherit;
+    sharp_run.setCwd(b.path("."));
+    b.step("sharp-demo", "Render the sharp sprite demo: sharp-demo -- [--out DIR] [--scale S] [--check]").dependOn(&sharp_run.step);
+    const sharp_check = b.addRunArtifact(addSharpDemo(b, debug));
+    sharp_check.addArg("--check");
+    sharp_check.stdio = .inherit;
+    sharp_check.setCwd(b.path("."));
+    test_step.dependOn(&sharp_check.step);
     // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
     const text_fx_demo = addTextFxDemo(b, native);
     b.installArtifact(text_fx_demo);
@@ -2891,6 +2906,10 @@ fn addTextFxDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
 /// The soft-mask demo; its art (`tools/mask/*.png`, drawn by `gen-art.py`) is embedded.
 fn addMaskDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "mask-demo", "tools/mask-demo.zig");
+}
+
+fn addSharpDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "sharp-demo", "tools/sharp-demo.zig");
 }
 
 /// `gk_env3d` over host `m`: it reaches the renderer through the public hooks only (docs/3d.md "Environment module hooks"), so the host builds
