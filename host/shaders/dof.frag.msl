@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 65021bb15145930559d0ee9a4986effa41992995f04016e7d42290f5a9c85f6f
+// GabKit source SHA-256: 9ac18b382fa6e1455606d651759633e036353e4656ba315bc42243b05c9730b7
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -8,12 +8,12 @@ using namespace metal;
 
 struct Params
 {
-    float4x4 inv_view_proj;
+    float4 plane_num;
+    float4 plane_den;
     float4 clip_map;
     float4 box;
     float4 mode;
     float4 a;
-    float4 plane;
     float4 b;
     float4 view;
 };
@@ -24,56 +24,48 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-float linearDepth(thread const float& z, constant Params& _30)
+float cocAt(thread const int2& p, thread const float& z, constant Params& _37)
 {
-    return (_30.clip_map.y - (z * _30.clip_map.w)) / ((z * _30.clip_map.z) - _30.clip_map.x);
-}
-
-static inline __attribute__((always_inline))
-float cocAt(thread const int2& p, thread const float& z, constant Params& _30)
-{
-    float m = _30.mode.x;
+    float m = _37.mode.x;
     if (m < 0.5)
     {
         if (z <= 0.0)
         {
-            return _30.mode.y;
+            return _37.mode.y;
         }
-        float param = z;
-        float d = fast::max(linearDepth(param, _30), 9.9999997473787516355514526367188e-05);
-        return fast::clamp(_30.a.y * ((1.0 / _30.a.x) - (1.0 / d)), -_30.mode.y, _30.mode.y);
+        float n = (z * _37.clip_map.z) - _37.clip_map.x;
+        float inv_d = n / fast::max(_37.clip_map.y - (z * _37.clip_map.w), n * 9.9999997473787516355514526367188e-05);
+        return fast::clamp(_37.a.y * ((1.0 / _37.a.x) - inv_d), -_37.mode.y, _37.mode.y);
     }
     if (m < 1.5)
     {
-        float y = ((float(p.y) + 0.5) - _30.view.y) / _30.view.w;
-        float s = (abs(y - _30.a.x) - _30.a.y) / fast::max(_30.a.z, 9.9999997473787516355514526367188e-05);
-        float r = _30.mode.y * smoothstep(0.0, 1.0, s);
-        float _149;
-        if (y > _30.a.x)
+        float y = ((float(p.y) + 0.5) - _37.view.y) / _37.view.w;
+        float s = (abs(y - _37.a.x) - _37.a.y) / fast::max(_37.a.z, 9.9999997473787516355514526367188e-05);
+        float r = _37.mode.y * smoothstep(0.0, 1.0, s);
+        float _142;
+        if (y > _37.a.x)
         {
-            _149 = -r;
+            _142 = -r;
         }
         else
         {
-            _149 = r;
+            _142 = r;
         }
-        return _149;
+        return _142;
     }
-    float2 ndc = ((((float2(p) + float2(0.5)) - _30.box.xy) / _30.box.zw) * 2.0) - float2(1.0);
-    ndc.y = -ndc.y;
-    float4 h = _30.inv_view_proj * float4(ndc, z, 1.0);
-    float s_1 = dot(_30.plane.xyz, h.xyz / float3(h.w)) + _30.plane.w;
-    float r_1 = _30.mode.y * smoothstep(0.0, 1.0, (abs(s_1) - _30.b.x) / fast::max(_30.b.y, 9.9999997473787516355514526367188e-05));
-    float _226;
+    float4 v = float4(float2(p), z, 1.0);
+    float s_1 = dot(_37.plane_num, v) / dot(_37.plane_den, v);
+    float r_1 = _37.mode.y * smoothstep(0.0, 1.0, (abs(s_1) - _37.b.x) / fast::max(_37.b.y, 9.9999997473787516355514526367188e-05));
+    float _189;
     if (s_1 > 0.0)
     {
-        _226 = r_1;
+        _189 = r_1;
     }
     else
     {
-        _226 = -r_1;
+        _189 = -r_1;
     }
-    return _226;
+    return _189;
 }
 
 static inline __attribute__((always_inline))
@@ -82,24 +74,24 @@ float _noise2(thread const float2& p)
     return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
 }
 
-fragment main0_out main0(constant Params& _30 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+fragment main0_out main0(constant Params& _37 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
-    int2 lo = int2(floor(_30.box.xy));
-    int2 hi = int2(ceil(_30.box.xy + _30.box.zw)) - int2(1);
+    int2 lo = int2(floor(_37.box.xy));
+    int2 hi = int2(ceil(_37.box.xy + _37.box.zw)) - int2(1);
     int2 p = int2(gl_FragCoord.xy);
     float4 c0 = t_color.read(uint2(p), 0);
-    bool _273 = any(p < lo);
-    bool _281;
-    if (!_273)
+    bool _237 = any(p < lo);
+    bool _245;
+    if (!_237)
     {
-        _281 = any(p > hi);
+        _245 = any(p > hi);
     }
     else
     {
-        _281 = _273;
+        _245 = _237;
     }
-    if (_281)
+    if (_245)
     {
         out.out_color = c0;
         return out;
@@ -107,72 +99,93 @@ fragment main0_out main0(constant Params& _30 [[buffer(0)]], texture2d<float> t_
     float z0 = t_depth.read(uint2(p), 0).x;
     int2 param = p;
     float param_1 = z0;
-    float r0 = abs(cocAt(param, param_1, _30));
-    float _306;
-    if (_30.mode.w > 0.5)
+    float r0 = abs(cocAt(param, param_1, _37));
+    float _270;
+    if (_37.mode.w > 0.5)
     {
-        _306 = fast::max(r0, _30.mode.y);
+        _270 = fast::max(r0, _37.mode.y);
     }
     else
     {
-        _306 = r0;
+        _270 = r0;
     }
-    float rs = _306;
+    float rs = _270;
     if (rs < 0.5)
     {
         out.out_color = c0;
         return out;
     }
-    float _325;
-    if (z0 > 0.0)
+    bool _290 = _37.mode.x > 0.5;
+    bool _296;
+    if (_290)
     {
-        float param_2 = z0;
-        _325 = linearDepth(param_2, _30);
+        _296 = _37.mode.x < 1.5;
     }
     else
     {
-        _325 = 1000000015047466219876688855040.0;
+        _296 = _290;
     }
-    float d0 = _325;
+    bool band = _296;
     float3 sum = c0.xyz;
     float total = 1.0;
-    float taps = _30.mode.z;
-    float2 param_3 = float2(p);
-    float turn = _noise2(param_3) * 6.283185482025146484375;
-    float _407;
-    float _419;
+    float taps = _37.mode.z;
+    float2 param_2 = float2(p);
+    float turn = _noise2(param_2) * 6.283185482025146484375;
+    float2 dir = float2(cos(turn), sin(turn));
+    float area = (rs * rs) / taps;
+    float _416;
+    float3 _439;
     for (float i = 0.0; i < taps; i += 1.0)
     {
-        float r = sqrt((i + 0.5) / taps) * rs;
-        float ang = (i * 2.3999631404876708984375) + turn;
-        float2 o = float2(cos(ang), sin(ang)) * r;
-        int2 q = clamp(p + int2(floor(o + float2(0.5))), lo, hi);
-        float zq = t_depth.read(uint2(q), 0).x;
-        int2 param_4 = q;
-        float param_5 = zq;
-        float rq = abs(cocAt(param_4, param_5, _30));
-        if (zq > 0.0)
+        float r = sqrt((i + 0.5) * area);
+        int2 q = clamp(p + int2(floor((dir * r) + float2(0.5))), lo, hi);
+        dir = float2((dir.x * (-0.737368881702423095703125)) - (dir.y * 0.675490319728851318359375), (dir.x * 0.675490319728851318359375) + (dir.y * (-0.737368881702423095703125)));
+        bool moved = any(q != p);
+        float zq = z0;
+        float rq = r0;
+        if (moved)
         {
-            float param_6 = zq;
-            _407 = linearDepth(param_6, _30);
+            if (band)
+            {
+                int2 param_3 = q;
+                float param_4 = 0.0;
+                rq = abs(cocAt(param_3, param_4, _37));
+                if (rq > r0)
+                {
+                    zq = t_depth.read(uint2(q), 0).x;
+                }
+            }
+            else
+            {
+                zq = t_depth.read(uint2(q), 0).x;
+                int2 param_5 = q;
+                float param_6 = zq;
+                rq = abs(cocAt(param_5, param_6, _37));
+            }
+        }
+        if (zq < z0)
+        {
+            _416 = fast::min(rq, r0);
         }
         else
         {
-            _407 = 1000000015047466219876688855040.0;
+            _416 = rq;
         }
-        float dq = _407;
-        if (dq > d0)
-        {
-            _419 = fast::min(rq, r0);
-        }
-        else
-        {
-            _419 = rq;
-        }
-        float reach = _419;
+        float reach = _416;
         float w = fast::clamp((reach - r) + 1.0, 0.0, 1.0) * step(0.5, reach);
-        sum += (t_color.read(uint2(q), 0).xyz * w);
-        total += w;
+        if (w > 0.0)
+        {
+            if (moved)
+            {
+                _439 = t_color.read(uint2(q), 0).xyz;
+            }
+            else
+            {
+                _439 = c0.xyz;
+            }
+            sum += (_439 * w);
+            total += w;
+        }
     }
     out.out_color = float4(sum / float3(total), c0.w);
     return out;

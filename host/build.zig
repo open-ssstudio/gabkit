@@ -948,8 +948,8 @@ pub fn build(b: *std.Build) void {
     field_check.setCwd(b.path("."));
     test_step.dependOn(&field_check.step);
     // Ambient occlusion and depth of field over the same crowd (G3-4 phase 2): the night with occlusion, the isometric tilt-shift
-    // band and the perspective thin lens.
-    for ([_][]const []const u8{ &.{ "--night", "--ao" }, &.{"--dof"}, &.{"--dof-persp"} }, 0..) |flags, n| {
+    // band, the same view with a focus plane and the perspective thin lens.
+    for ([_][]const []const u8{ &.{ "--night", "--ao" }, &.{"--dof"}, &.{"--dof-plane"}, &.{"--dof-persp"} }, 0..) |flags, n| {
         const effects_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
         effects_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
         effects_check.addArgs(flags);
