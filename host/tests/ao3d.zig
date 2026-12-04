@@ -93,6 +93,29 @@ test "occlusion darkens a contact and leaves open ground alone: perspective, hal
         try occlusionCase(rig, cam, Vec3.init(0, 0, 0.58), Vec3.init(1.2, 0, 3), half);
 }
 
+test "every occlusion level darkens a contact, and changing the level between frames keeps the textures" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cam = perspective(Vec3.init(0, 3, 6), Vec3.init(0, 0.3, 0));
+    const contact = Vec3.init(0, 0, 0.58);
+    var list: [2]gpu.Instance3d = undefined;
+    pillarScene(rig, &list);
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = ambient, .instances = &list };
+    try shoot(rig, scene);
+    const off_contact = lumAt(rig, cam, contact);
+    var bytes: u64 = 0;
+    for ([_]gpu.AoQuality3d{ .low, .medium, .high, .ultra, .low }) |q| {
+        scene.ao = .{ .radius = 0.6, .intensity = 2, .quality = q };
+        try shoot(rig, scene);
+        try skipIfNoAo(rig);
+        try testing.expect(lumAt(rig, cam, contact) < off_contact * 0.95);
+        const now = rig.drawer.aoInfo().bytes;
+        if (bytes != 0) try testing.expectEqual(bytes, now);
+        bytes = now;
+    }
+}
+
 test "occlusion darkens a contact and leaves open ground alone: orthographic" {
     const a = testing.allocator;
     const rig = try Rig.init(a);

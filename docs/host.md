@@ -1450,7 +1450,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   | `ui`, `offscreen`, `world`, `light2d` | the 2D passes: the primary target (UI and sprites), an offscreen target, the post chain's world target, the 2D light target |
   | `resolve`, `bloom`, `dof`, `post_fx`, `upscale`, `frame_fx` | the post composite (grade, tonemap), the built-in bloom and depth of field, game post effects, the scaling pass before the `final` effects, the frame stage |
   | `scene3d`, `shadow`, `occlusion` | a 3D scene's main pass; the shadow atlas; the top-down occlusion map |
-  | `ao_depth`, `ao_horizon`, `ao_blur_x`, `ao_blur_y`, `ao_up` | the ambient occlusion's depth prepass, horizon search, blur along x, blur along y and upsample (one label each, so a phone shows the split) |
+  | `ao_depth`, `ao_view`, `ao_horizon`, `ao_blur_x`, `ao_blur_y`, `ao_up` | the ambient occlusion's depth prepass, view depths, horizon search, blur along x, blur along y and upsample (one label each, so a phone shows the split) |
   | `fog_inject`, `fog_integrate` | the volumetric fog's two compute passes |
   | `scene_fx` | environment effects drawn after a scene's main pass (ground fog, rain, water): one label for all of them |
   | `fog_shape` | the `MOTION` ground fog's bake (GKIT-102): its shape and lighting drawn once per frame into a world-space target, inside the span of `scene_fx` |
