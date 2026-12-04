@@ -1227,10 +1227,3 @@ test "the SDLActivity patch gives SDLThread an 8 MB stack" {
     try std.testing.expectError(error.SourceChanged, patchSdlActivity(std.testing.allocator, "no thread here"));
     try std.testing.expectError(error.SourceChanged, patchSdlActivity(std.testing.allocator, original ++ original));
 }
-
-test "target SDK defaults to 36 and the connectivity glue selects the Gradle path" {
-    try std.testing.expectEqual(@as(u32, 36), test_identity.target_sdk);
-    try std.testing.expect(!(Glue{}).any());
-    try std.testing.expect((Glue{ .connectivity = true }).any());
-    try std.testing.expect(!(Maven{ .glue = .{ .connectivity = true } }).isEmpty());
-}

@@ -25,7 +25,7 @@ public final class GkConnectivity {
 
     private GkConnectivity() {}
 
-    /** Registers the callback (once). The first record follows at once with the current state. */
+    /** Registers the callback (once). The first record follows at once with the current state, offline included. */
     public static void start() {
         synchronized (LOCK) {
             if (callback != null) return;
@@ -37,6 +37,7 @@ public final class GkConnectivity {
                     @Override
                     public void onCapabilitiesChanged(Network n, NetworkCapabilities caps) {
                         synchronized (LOCK) {
+                            if (callback != this) return;
                             network = n;
                             publish(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                                 && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
@@ -47,6 +48,7 @@ public final class GkConnectivity {
                     @Override
                     public void onLost(Network n) {
                         synchronized (LOCK) {
+                            if (callback != this) return;
                             // The old network's loss can arrive after the new default's capabilities.
                             if (n.equals(network)) {
                                 network = null;
@@ -58,6 +60,8 @@ public final class GkConnectivity {
                 cm.registerDefaultNetworkCallback(cb);
                 manager = cm;
                 callback = cb;
+                // With no default network the callback never fires: a game launched offline must still hear it.
+                if (cm.getActiveNetwork() == null) publish(false, false);
             } catch (RuntimeException failure) {
                 // SecurityException without ACCESS_NETWORK_STATE, or a dead service: the game keeps its unknown state.
                 Log.w(TAG, "Connectivity callback not registered", failure);
@@ -78,6 +82,7 @@ public final class GkConnectivity {
             manager = null;
             network = null;
             last = -1;
+            while (QUEUE.poll() != null) { /* a stale record must not outlive the registration */ }
         }
     }
 

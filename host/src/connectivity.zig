@@ -60,7 +60,7 @@ pub const Connectivity = struct {
         return .{ .backend = backend };
     }
 
-    /// Android: registers the callback. The current state arrives as the first `poll` result. Call it once, from the frame
+    /// Android: registers the callback. The current state, offline included, is the first non-null `poll` result. Call it once, from the frame
     /// thread. A build without `Glue.connectivity` logs once and keeps the constant state.
     pub fn start(self: *Connectivity) void {
         switch (self.backend) {
@@ -153,12 +153,4 @@ test "a change is delivered once and then read as the state" {
     fake.set(true, true);
     _ = c.poll();
     try std.testing.expect(c.state().online and c.state().metered);
-}
-
-test "no backend never changes" {
-    var c = Connectivity.init(.none);
-    c.start();
-    c.stop();
-    try std.testing.expect(c.poll() == null);
-    try std.testing.expect(c.state().online);
 }

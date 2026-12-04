@@ -26,7 +26,7 @@ comptime {
         _ = &connectivity.Connectivity.start;
         _ = &connectivity.Connectivity.stop;
         _ = &connectivity.Connectivity.poll;
-        _ = &music.isActive;
+        _ = &music.noteWillEnterForeground;
     }
 }
 pub const code_cache_android = @import("src/code_cache_android.zig");

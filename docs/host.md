@@ -4516,7 +4516,7 @@ method the Zig side looks up exists in the dex as `public static` with the exact
 AndroidManifest.xml`, `apkanalyzer dex packages --defined-only` and `unzip -v`. It never installs it. `zig build test` in `host/` also runs the manifest merge checks (`test-android-gradle`).
 
 Play requires target API 36 for uploads. `Identity.target_sdk` defaults to 36 and needs the `android-36` platform (see "Targeting
-Android 16" below for what the target changes).
+Android 16" above for what the target changes).
 
 ### Store, ads and identity glue
 
@@ -5054,7 +5054,7 @@ const now = net.state();                                 // the last state, any 
   `GkQueue` when the state changed; the frame thread drains it in `poll` (the same hand-over as the store and identity glue, so
   `Connectivity` needs no lock). Online is `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; metered is the absence of
   `NET_CAPABILITY_NOT_METERED`. When the default network is lost the state goes to offline, not metered; a late loss of the previous
-  network after a switch (Wi-Fi to mobile data) is ignored. The first `poll` after `start` returns the current state.
+  network after a switch (Wi-Fi to mobile data) is ignored. The first non-null `poll` after `start` is the current state, offline included (a game launched with no network is told).
 - **Permission.** The flag adds `ACCESS_NETWORK_STATE` through the glue's manifest fragment. A game without the flag has neither the
   class nor the permission: `start` logs once ("connectivity glue not in the app") and the state stays at the constant below.
 - **Elsewhere** (desktop, iOS, an Android build without the glue) `state()` is `.{ .online = true, .metered = false, .known = false }` and
@@ -5070,11 +5070,14 @@ Android games and the player's music can overlap. The host never asks for audio 
 stream (the system default; the `SDL_AUDIO_DEVICE_STREAM_ROLE` hint only changes the usage and never touches focus). A game
 therefore does not stop Spotify or another player: the two mix. No host change was needed for that.
 
-A game that wants its own music off while the player's is on can ask `host.music.isActive()` (`AudioManager.isMusicActive()`, a binder call,
-cached for 250 ms; always false off Android). The platform counts every app, the game included, so the read is only meaningful while the
-game's own stream is not running: SDL starts the AAudio stream when `Mixer.init` opens the device and keeps it running while paused, and
-pauses it only in the background. Read it once at startup before `Mixer.init`, and again after the app returns from the background
-(`Event.foreground`). It stays a hint of what the player is doing, so offer a setting for the game's music rather than muting it for good.
+A game that wants its own music off while the player's is on can ask `host.music.isActive()` (`AudioManager.isMusicActive()`, a binder
+call, so never every frame; always false off Android). The platform counts every app, the game included, so the read is only meaningful
+while the game's own stream is not running: SDL starts the AAudio stream when `Mixer.init` opens the device and keeps it running while
+paused, and pauses it only in the background. Read it once at startup before `Mixer.init`. After a return from the background read
+`host.music.activeBeforeForeground()` instead: SDL sends `WILL_ENTER_FOREGROUND`, restarts the AAudio stream, then sends
+`DID_ENTER_FOREGROUND`, so a live read on `Event.foreground` would see the game's own restarted stream and always say yes. The host
+samples the value in its SDL event callback on `WILL_ENTER_FOREGROUND` (`music.noteWillEnterForeground`). It stays a hint of what the
+player is doing, so offer a setting for the game's music rather than muting it for good.
 
 ### Android text stress
 

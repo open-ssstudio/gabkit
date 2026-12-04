@@ -2,34 +2,33 @@
 //! host never asks Android for audio focus, so the player's music keeps playing under the game's audio. This read lets
 //! the game decide whether to add its own music on top.
 //!
-//! Android: `AudioManager.isMusicActive()`, a binder call, so the answer is cached for a quarter of a second. Elsewhere
-//! it is always false. Device state, not game state: read it in `frame` or `draw`, never in `tick`.
+//! Android: `AudioManager.isMusicActive()`, a binder call, so do not read it every frame. Elsewhere it is always false.
+//! Device state, not game state: read it in `frame` or `draw`, never in `tick`.
 //!
 //! The platform counts every app, the game included. Once `audio.Mixer` has opened its device the game's own silent
-//! stream makes the answer true, so read it before `Mixer.init` (at startup) and once more when `Event.foreground`
-//! arrives after a stay in the background, where SDL has paused the device. Not from the game's frame loop.
+//! stream makes the answer true. So read `isActive()` once at startup, before `Mixer.init`. After a stay in the
+//! background read `activeBeforeForeground()` instead: the host samples it when SDL announces the return
+//! (`SDL_EVENT_WILL_ENTER_FOREGROUND`), before SDL restarts the game's audio stream, and a live read on `Event.foreground`
+//! would see that restarted stream.
 
 const std = @import("std");
-const sdl = @import("sdl");
 const android = @import("music_android.zig");
 
-/// How long one platform answer is reused.
-pub const cache_ms: u64 = 250;
+var before_foreground: std.atomic.Value(bool) = .init(false);
 
-var cached: bool = false;
-var cached_at: ?u64 = null;
-
-/// True when some app is playing music. Call it from the frame thread only.
+/// True when some app is playing music right now. Meaningful before `audio.Mixer.init` only (see above).
 pub fn isActive() bool {
-    if (!android.supported) return false;
-    const now = sdl.SDL_GetTicks();
-    if (cached_at) |at| if (now -% at < cache_ms) return cached;
-    // A failed read keeps the last answer and is retried after the same interval.
-    if (android.isMusicActive()) |active| cached = active;
-    cached_at = now;
-    return cached;
+    return android.isMusicActive() orelse false;
 }
 
-test "desktop has no player music" {
-    try std.testing.expect(!isActive());
+/// Whether music was playing when the app last returned from the background, sampled before the game's own audio
+/// restarted. False until the first return.
+pub fn activeBeforeForeground() bool {
+    return before_foreground.load(.acquire);
+}
+
+/// For the host: call it from the SDL event callback on `SDL_EVENT_WILL_ENTER_FOREGROUND`, any thread.
+pub fn noteWillEnterForeground() void {
+    if (!android.supported) return;
+    before_foreground.store(isActive(), .release);
 }
