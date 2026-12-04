@@ -5,7 +5,7 @@
 //!   zig build field-bench -- [--stamps N] [--crowd N] [--dt S] [--frames N] [--rim X] [--res N]
 //!       time `field_sim` (median and p90 over the frames, a pass per substep) with N stamps a step (default 40) and N crowd points
 //!       (`--still`: standing points, which only carve, instead of moving ones)
-//!   zig build field-bench -- --script FILE [--every K]
+//!   zig build field-bench -- --script FILE [--every K]   (K defaults to 5)
 //!       run the scripted scenarios (every stamp kind, rim refill on and off, a scrolling window, hitch frames with several substeps)
 //!       and write one hash line per frame to FILE, plus the raw RGBA16F state of every Kth frame to FILE.states
 //!   zig build field-bench -- --diff A B
@@ -290,7 +290,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var frames: u32 = 120;
     var rim: f32 = 1.85;
     var resolution: u32 = 256;
-    var every: u32 = 7;
+    var every: u32 = 5;
     var script: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {

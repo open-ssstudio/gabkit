@@ -284,10 +284,6 @@ pub const Core = struct {
     force_reset: bool = true,
     stamps: [max_stamps]Stamp = undefined,
     count: u32 = 0,
-    /// The stamps whose reach touches each column and each row of the `tile_count` tiles across the window: bit `i` is stamp `i`. A texel
-    /// visits the stamps of `tile_cols[x] & tile_rows[y]`, in order, instead of all of them.
-    tile_cols: [tile_count]u64 = @splat(0),
-    tile_rows: [tile_count]u64 = @splat(0),
     dropped: u32 = 0,
     culled: u32 = 0,
     bursts: [max_bursts]Live = undefined,
@@ -356,8 +352,6 @@ pub const Core = struct {
         }
         c.step = step;
         c.count = 0;
-        c.tile_cols = @splat(0);
-        c.tile_rows = @splat(0);
         c.dropped = 0;
         c.culled = 0;
         c.stats.scroll = step.shift;
@@ -439,13 +433,19 @@ pub const Core = struct {
         return box[2] >= 0 and box[0] <= 1 and box[3] >= 0 and box[1] <= 1;
     }
 
-    /// Records stamp `index` in the tiles its reach box touches, widened by a texel so rounding on either side cannot lose it.
-    fn bin(c: *Core, index: u32, s: Stamp) void {
-        const box = c.reachBox(s);
+    /// The stamps whose reach touches each column and each row of the `tile_count` tiles across the window, bit `i` for stamp `i`, with the
+    /// reach box widened by a texel so rounding on either side cannot lose a stamp. A texel visits the stamps of `cols[x] & rows[y]`, in
+    /// order, instead of all of them. Built from the parameters the pass uses, so a change between `begin` and the render cannot split them.
+    fn tileMasks(c: *const Core, cols: *[tile_count]u64, rows: *[tile_count]u64) void {
         const px = 1 / @as(f32, @floatFromInt(c.config.resolution));
-        const bit = @as(u64, 1) << @intCast(index);
-        markTiles(&c.tile_cols, box[0] - px, box[2] + px, bit);
-        markTiles(&c.tile_rows, box[1] - px, box[3] + px, bit);
+        cols.* = @splat(0);
+        rows.* = @splat(0);
+        for (c.stamps[0..c.count], 0..) |s, i| {
+            const box = c.reachBox(s);
+            const bit = @as(u64, 1) << @intCast(i);
+            markTiles(cols, box[0] - px, box[2] + px, bit);
+            markTiles(rows, box[1] - px, box[3] + px, bit);
+        }
     }
 
     /// Sets `bit` in the tiles of one axis that the uv span `lo` to `hi` touches (clamped to the window).
@@ -469,7 +469,6 @@ pub const Core = struct {
             return;
         }
         c.stamps[c.count] = s;
-        c.bin(c.count, s);
         c.count += 1;
         c.refreshStats();
     }
@@ -721,8 +720,17 @@ comptime {
     std.debug.assert(@sizeOf(SimUniform) <= 4096);
     // The shader's array is three vec4 per stamp: it must be the stamp capacity times three.
     @setEvalBranchQuota(1_000_000);
-    const decl = std.fmt.comptimePrint("vec4 stamps[{d}];", .{max_stamps * 3});
-    if (std.mem.indexOf(u8, @embedFile("../../shaders/env3d/field-sim.frag"), decl) == null) @compileError("shaders/field-sim.frag must declare `" ++ decl ++ "` for max_stamps");
+    // The stamp masks are 64 bits (two words in the uniform).
+    std.debug.assert(max_stamps <= 64);
+    const source = @embedFile("../../shaders/env3d/field-sim.frag");
+    for ([_][]const u8{
+        std.fmt.comptimePrint("vec4 stamps[{d}];", .{max_stamps * 3}),
+        std.fmt.comptimePrint("uvec4 tile_cols[{d}];", .{tile_count}),
+        std.fmt.comptimePrint("uvec4 tile_rows[{d}];", .{tile_count}),
+        std.fmt.comptimePrint("const int tile_count = {d};", .{tile_count}),
+    }) |decl| {
+        if (std.mem.indexOf(u8, source, decl) == null) @compileError("shaders/field-sim.frag must declare `" ++ decl ++ "`");
+    }
 }
 
 const DebugUniform = extern struct { a: [4]f32 };
@@ -752,8 +760,11 @@ pub fn simUniform(core: *const Core, pass: u32) SimUniform {
         .tile_rows = undefined,
     };
     @memcpy(u.stamps[0..core.count], core.stamps[0..core.count]);
-    for (&u.tile_cols, core.tile_cols) |*out, mask| out.* = .{ @truncate(mask), @truncate(mask >> 32), 0, 0 };
-    for (&u.tile_rows, core.tile_rows) |*out, mask| out.* = .{ @truncate(mask), @truncate(mask >> 32), 0, 0 };
+    var cols: [tile_count]u64 = undefined;
+    var rows: [tile_count]u64 = undefined;
+    core.tileMasks(&cols, &rows);
+    for (&u.tile_cols, cols) |*out, mask| out.* = .{ @truncate(mask), @truncate(mask >> 32), 0, 0 };
+    for (&u.tile_rows, rows) |*out, mask| out.* = .{ @truncate(mask), @truncate(mask >> 32), 0, 0 };
     return u;
 }
 
@@ -1275,6 +1286,9 @@ test "a texel's tile masks hold every stamp that reaches it" {
             }
         }
         try std.testing.expect(c.count > 30);
+        const uniform = simUniform(&c, 0);
+        const col = uniform.tile_cols;
+        const row = uniform.tile_rows;
         const n: u32 = c.config.resolution;
         const px = 1 / @as(f32, @floatFromInt(n));
         const push = c.config.params.push_reach / c.config.size;
@@ -1282,7 +1296,8 @@ test "a texel's tile masks hold every stamp that reaches it" {
         for (0..n) |j| {
             for (0..n) |k| {
                 const u = [2]f32{ (@as(f32, @floatFromInt(k)) + 0.5) * px, (@as(f32, @floatFromInt(j)) + 0.5) * px };
-                const mask = c.tile_cols[@intFromFloat(u[0] * tile_count)] & c.tile_rows[@intFromFloat(u[1] * tile_count)];
+                const mask = (@as(u64, col[@intFromFloat(u[0] * tile_count)][1]) << 32 | col[@intFromFloat(u[0] * tile_count)][0]) &
+                    (@as(u64, row[@intFromFloat(u[1] * tile_count)][1]) << 32 | row[@intFromFloat(u[1] * tile_count)][0]);
                 for (c.stamps[0..c.count], 0..) |st, i| {
                     const d = [2]f32{ u[0] - st.from[0], u[1] - st.from[1] };
                     const hit = switch (@as(u32, @intFromFloat(st.kind))) {
