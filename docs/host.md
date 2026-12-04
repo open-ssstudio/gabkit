@@ -5147,31 +5147,38 @@ The pieces:
 - **The entry point.** The game exports `SDL_AppInit`, `SDL_AppIterate`, `SDL_AppEvent` and `SDL_AppQuit` with
   `host.app.Callbacks(Game).exportMobile()`, as on Android. `src/main_callbacks.c` supplies `main`, which starts
   `UIApplicationMain`. The executable root declares `_start` so Zig adds no entry point of its own.
-- **The bundle.** `addIosApp` writes `Info.plist`, copies the executable and an optional asset directory into the bundle
-  root, and signs it. `host.app.Config.asset_root` is relative to the bundle root (SDL's base path), so `"assets"` reads
-  `<App>.app/assets/`. The plist asks for the full screen (an empty `UILaunchScreen`), arm64 and Metal.
+- **The bundle.** `addIosApp` writes `Info.plist`, copies the executable and an optional asset directory (to `assets/`
+  in the bundle) and signs it. `host.app.Config.asset_root` is relative to the bundle root (SDL's base path), so a game with
+  `.assets` sets `asset_root = "assets"`. The plist asks for the full screen (an empty `UILaunchScreen`), arm64 and Metal.
+  Strings in the options are XML-escaped.
 
 ```zig
 const host = @import("gabkit_host");
 
 pub fn build(b: *std.Build) void {
-    const options: host.IosAppOptions = .{
+    const dep = b.dependency("gabkit_host", .{});
+    const app = host.addIosApp(b, dep, .{
         .name = "MyGame",
+        .display_name = "My Game",
         .bundle_id = "com.example.mygame",
         .destination = .simulator, // or .device
-        .assets = b.path("assets"), // optional: copied into the bundle root
-    };
-    const target = host.iosTarget(b, options);
-    const dep = b.dependency("gabkit_host", .{ .target = target, .optimize = .ReleaseSafe });
-    const game = b.createModule(.{ .root_source_file = b.path("src/game.zig"), .target = target, .optimize = .ReleaseSafe });
-    const app = host.addIosApp(b, dep.module("gk_host"), game, options);
+        .assets = b.path("assets"), // optional: copied to assets/ in the bundle
+        .create_game = createGame,
+    });
     b.step("ios", "Build the iOS app").dependOn(app.install); // zig-out/ios/MyGame.app
+}
+
+fn createGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, modules: host.IosModules) *std.Build.Module {
+    _ = .{ dep, modules }; // the host module is added to the game as `gk_host`
+    return b.createModule(.{ .root_source_file = b.path("src/game.zig"), .target = target, .optimize = optimize });
 }
 ```
 
-`IosApp.bundle` is the `.app` directory, `IosApp.exe` the linked executable. `IosSigning` is `.adhoc` (the default for the
-simulator), `.none` (the default for a device) or `.identity`, which signs with a keychain identity, embeds a provisioning
-profile and takes an entitlements file.
+`addIosApp` creates the host dependency for the iOS target itself and always returns. On Linux, or on a Mac without Xcode, the
+bundle and install step fail with a message when run, so a `build.zig` that wires an iOS app still configures everywhere.
+`IosApp.bundle` is the `.app` directory and `IosApp.exe` the linked executable (null where the app cannot be built).
+`IosSigning` is `.adhoc` (the default for the simulator), `.none` (the default for a device) or `.identity`, which signs with a
+keychain identity, embeds a provisioning profile and takes an entitlements file.
 
 The example (`example/mobile.zig`) has its own steps, on a Mac only:
 
@@ -5193,11 +5200,12 @@ comes from GabKit: Apple creates them for your account, in Xcode (automatic sign
 developer portal. Then pass them in `IosSigning.identity`. The phone must be unlocked, paired and in Developer Mode. An unsigned
 bundle is only useful to look at.
 
-**Not built yet.** The Swift glue in `host/ios/` (StoreKit, Keychain, Game Center) is type-checked but not linked into the app,
+**Not built yet.** There is no icon option: the bundle has no app icon (the store needs an asset catalog). The Swift glue in `host/ios/` (StoreKit, Keychain, Game Center) is type-checked but not linked into the app,
 so `host.store`, `host.credentials` and `host.identity` have no iOS backend in a bundle yet. Dev builds (agent control, the
 profiler) are untested on iOS: use `.ReleaseSafe`. The example's iOS apps are built with agent control off.
 
 **Compile check on Linux.** With `IOS_SDKROOT` set to an iPhoneOS SDK, `zig build cross` compiles the arm64 Zig callback archive
-and type-checks the Swift glue. Nothing else of iOS runs there.
+and type-checks the Swift glue. Nothing else of iOS runs there. Without the variable, `cross` skips iOS. On a Mac, `IOS_SDKROOT=$(xcrun
+--sdk iphoneos --show-sdk-path) zig build ios-lib` runs just that archive (it also links the iOS SDL, so it needs Xcode).
 
 The host has no UIKit share bridge yet.

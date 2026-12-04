@@ -21,10 +21,29 @@ const frameworks = [_][]const u8{
     "CoreHaptics", "CoreFoundation", "UniformTypeIdentifiers",
 };
 
-/// Apple's SDK for this target (iPhoneOS or iPhoneSimulator), found with `xcrun`. Zig finds it by itself only for macOS.
-pub fn sdkPath(b: *std.Build, target: std.Build.ResolvedTarget) []const u8 {
-    return std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result) orelse
-        @panic("No iOS SDK: install Xcode (xcrun --sdk iphoneos --show-sdk-path must work)");
+/// The SDK paths found so far, one per destination (`xcrun` runs once for each): iPhoneOS, then iPhoneSimulator.
+var sdk_cache: [2]?[]const u8 = .{ null, null };
+var sdk_probed: [2]bool = .{ false, false };
+
+/// Apple's SDK for this target (iPhoneOS or iPhoneSimulator), found with `xcrun`, or null without Xcode. Zig finds it by
+/// itself only for macOS.
+pub fn sdkPath(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
+    if (b.graph.host.result.os.tag != .macos) return null;
+    const slot: usize = if (target.result.abi == .simulator) 1 else 0;
+    if (!sdk_probed[slot]) {
+        sdk_probed[slot] = true;
+        sdk_cache[slot] = std.zig.system.darwin.getSdk(b.graph.arena, b.graph.io, &target.result);
+    }
+    return sdk_cache[slot];
+}
+
+/// A libc description for Zig's libc++ and for C and C++ sources of an iOS target: the SDK's headers.
+pub fn libcFile(b: *std.Build, sdk: []const u8) std.Build.LazyPath {
+    return b.addWriteFiles().add("ios.libc", b.fmt(
+        "include_dir={0s}/usr/include\nsys_include_dir={0s}/usr/include\ncrt_dir={0s}/usr/lib\n" ++
+            "msvc_lib_dir=\nkernel32_lib_dir=\ngcc_dir=\ndarwin_sdk_dir={0s}\n",
+        .{sdk},
+    ));
 }
 
 /// Makes the SDK's headers, frameworks and libraries (libobjc) visible to `module`.
@@ -55,7 +74,7 @@ pub fn addSdl(b: *std.Build, release: *std.Build.Dependency, target: std.Build.R
     mod.addIncludePath(config.getDirectory());
     mod.addIncludePath(release.path("include"));
     mod.addIncludePath(release.path("src"));
-    addSdkPaths(mod, sdkPath(b, target));
+    addSdkPaths(mod, sdkPath(b, target).?);
     mod.addCMacro("SDL_STATIC_LIB", "1");
     mod.addCSourceFiles(.{ .root = release.path("src"), .files = c_sources, .flags = &.{"-fno-strict-aliasing"} });
     mod.addCSourceFiles(.{ .root = release.path("src"), .files = objc_sources, .flags = &.{ "-fno-strict-aliasing", "-fobjc-arc" } });

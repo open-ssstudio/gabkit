@@ -1,5 +1,5 @@
-//! The iOS app bundle: `addIosApp` links a game and the host into an executable, writes its `Info.plist`, copies the assets
-//! and signs the result into a `.app` directory. It runs on a Mac, because Zig needs Apple's SDK to link UIKit and Metal.
+//! The iOS app bundle: `addIosApp` (in build.zig) builds a game and the host for iOS, writes its `Info.plist`, stages the
+//! assets and signs the result into a `.app` directory. It runs on a Mac, because Zig needs Apple's SDK to link UIKit and Metal.
 const std = @import("std");
 const sdl_ios = @import("sdl_ios.zig");
 
@@ -29,9 +29,17 @@ pub const Signing = union(enum) {
     },
 };
 
+/// The modules `Options.create_game` gets: the host built for the iOS target.
+pub const Modules = struct {
+    gk_host: *std.Build.Module,
+    gk_ui: *std.Build.Module,
+};
+
 pub const Options = struct {
-    /// Executable and bundle name, and the name under the icon. No spaces or slashes.
+    /// Executable and bundle name. No spaces or slashes.
     name: []const u8,
+    /// The name under the icon. Defaults to `name`.
+    display_name: ?[]const u8 = null,
     /// `CFBundleIdentifier`, for example `com.example.game`.
     bundle_id: []const u8,
     /// `CFBundleShortVersionString`.
@@ -41,21 +49,39 @@ pub const Options = struct {
     /// The lowest iOS the game runs on.
     minimum_os: std.SemanticVersion = .{ .major = 15, .minor = 0, .patch = 0 },
     destination: Destination = .simulator,
+    optimize: std.builtin.OptimizeMode = .ReleaseSafe,
     orientation: Orientation = .both,
-    /// A directory copied into the bundle root. `host.app.Config.asset_root` is relative to it.
+    /// A directory copied to `assets/` in the bundle, so `host.app.Config.asset_root` is `"assets"`.
     assets: ?std.Build.LazyPath = null,
     /// Defaults to `.adhoc` for the simulator and `.none` for a device.
     signing: ?Signing = null,
+    /// Builds the game's root module for the iOS target. `addIosApp` adds the `gk_host` import to it itself.
+    create_game: *const fn (b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, modules: Modules) *std.Build.Module,
 };
 
 pub const App = struct {
-    /// The linked executable.
-    exe: *std.Build.Step.Compile,
+    /// The linked executable. Null when the app cannot be built on this machine (`bundle` and `install` then fail).
+    exe: ?*std.Build.Step.Compile,
     /// The `.app` directory.
     bundle: std.Build.LazyPath,
     /// Copies the `.app` to `zig-out/ios/<name>.app`.
     install: *std.Build.Step,
 };
+
+/// Why an app cannot be built here, or null. A build.zig that wires an iOS app still configures on Linux or on a Mac without Xcode.
+pub fn unavailable(b: *std.Build, options: Options) ?[]const u8 {
+    if (b.graph.host.result.os.tag != .macos) return "iOS apps build only on a Mac: Zig needs Apple's SDK to link UIKit and Metal";
+    if (sdl_ios.sdkPath(b, target(b, options)) == null) return "No iOS SDK found: install Xcode (`xcrun --sdk iphoneos --show-sdk-path` must work)";
+    return null;
+}
+
+/// An app that cannot be built: its bundle and install step fail with `message` when a step that uses them runs.
+pub fn failed(b: *std.Build, message: []const u8) App {
+    const files = b.addWriteFiles();
+    const fail = b.addFail(message);
+    files.step.dependOn(&fail.step);
+    return .{ .exe = null, .bundle = files.add("unavailable.app", ""), .install = &fail.step };
+}
 
 /// The target an iOS app builds for: arm64 on a device or in the simulator.
 pub fn target(b: *std.Build, options: Options) std.Build.ResolvedTarget {
@@ -67,13 +93,14 @@ pub fn target(b: *std.Build, options: Options) std.Build.ResolvedTarget {
     });
 }
 
-/// `host` is `gk_host` of a dependency configured with `target(...)` and `game` a module that exports the SDL callbacks
+/// `host` is `gk_host` configured with `target(...)` and `game` a module that exports the SDL callbacks
 /// (`host.app.Callbacks(Game).exportMobile()`), as for `addMobileApp`.
-pub fn add(b: *std.Build, host: *std.Build.Module, game: *std.Build.Module, options: Options) App {
+pub fn link(b: *std.Build, host: *std.Build.Module, game: *std.Build.Module, options: Options) App {
     const resolved = host.resolved_target.?;
     std.debug.assert(resolved.result.os.tag == .ios);
     std.debug.assert((resolved.result.abi == .simulator) == (options.destination == .simulator));
     const host_build = host.owner;
+    const sdk = sdl_ios.sdkPath(b, resolved).?;
     const root = b.createModule(.{
         .target = resolved,
         .optimize = host.optimize,
@@ -90,19 +117,14 @@ pub fn add(b: *std.Build, host: *std.Build.Module, game: *std.Build.Module, opti
             \\comptime { _ = game; }
         ),
     });
-    sdl_ios.addSdkPaths(root, sdl_ios.sdkPath(b, resolved));
+    sdl_ios.addSdkPaths(root, sdk);
     game.addImport("gk_host", host);
     game.omit_frame_pointer = false;
     root.addIncludePath((host_build.lazyDependency("sdl_release", .{}) orelse unreachable).path("include"));
     root.addCSourceFile(.{ .file = host_build.path("src/main_callbacks.c") });
     const exe = b.addExecutable(.{ .name = options.name, .root_module = root });
     // Zig's libc++ and libc++abi are built for iOS here and need the SDK's libc headers.
-    const sdk = sdl_ios.sdkPath(b, resolved);
-    exe.setLibCFile(b.addWriteFiles().add("ios.libc", b.fmt(
-        "include_dir={0s}/usr/include\nsys_include_dir={0s}/usr/include\ncrt_dir={0s}/usr/lib\n" ++
-            "msvc_lib_dir=\nkernel32_lib_dir=\ngcc_dir=\ndarwin_sdk_dir={0s}\n",
-        .{sdk},
-    )));
+    exe.setLibCFile(sdl_ios.libcFile(b, sdk));
 
     const signing: Signing = options.signing orelse switch (options.destination) {
         .simulator => .adhoc,
@@ -115,7 +137,12 @@ pub fn add(b: *std.Build, host: *std.Build.Module, game: *std.Build.Module, opti
     const app_dir = b.fmt("{s}.app", .{options.name});
     const bundle = assemble.addOutputDirectoryArg(app_dir);
     assemble.addArg(options.name);
-    if (options.assets) |assets| assemble.addDirectoryArg(assets) else assemble.addArg("");
+    if (options.assets) |assets| {
+        // A Run directory argument hashes its path: stage the tree, so an edited asset changes the bundle.
+        const stage = b.addWriteFiles();
+        _ = stage.addCopyDirectory(assets, "assets", .{});
+        assemble.addDirectoryArg(stage.getDirectory());
+    } else assemble.addArg("");
     switch (signing) {
         .none => assemble.addArgs(&.{ "none", "", "", "" }),
         .adhoc => assemble.addArgs(&.{ "adhoc", "", "", "" }),
@@ -129,14 +156,14 @@ pub fn add(b: *std.Build, host: *std.Build.Module, game: *std.Build.Module, opti
     return .{ .exe = exe, .bundle = bundle, .install = &install.step };
 }
 
-/// Arguments: executable, Info.plist, output .app, name, assets dir or "", mode, identity, profile, entitlements.
+/// Arguments: executable, Info.plist, output .app, name, staged directory holding `assets` or "", mode, identity, profile, entitlements.
 const assemble_script =
     \\set -e
-    \\exe="$1" plist="$2" out="$3" name="$4" assets="$5" mode="$6" identity="$7" profile="$8" ent="$9"
+    \\exe="$1" plist="$2" out="$3" name="$4" staged="$5" mode="$6" identity="$7" profile="$8" ent="$9"
     \\rm -rf "$out"; mkdir -p "$out"
     \\cp "$exe" "$out/$name"
     \\cp "$plist" "$out/Info.plist"
-    \\[ -n "$assets" ] && cp -R "$assets"/. "$out"/
+    \\[ -z "$staged" ] || cp -R "$staged/assets" "$out/assets"
     \\sign() { log=$(codesign --force "$@" 2>&1) || { echo "$log" >&2; exit 1; }; }
     \\case "$mode" in
     \\  adhoc) sign --sign - "$out" ;;
@@ -144,6 +171,18 @@ const assemble_script =
     \\esac
     \\exit 0
 ;
+
+fn xml(b: *std.Build, text: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (text) |c| switch (c) {
+        '&' => out.appendSlice(b.allocator, "&amp;") catch @panic("out of memory"),
+        '<' => out.appendSlice(b.allocator, "&lt;") catch @panic("out of memory"),
+        '>' => out.appendSlice(b.allocator, "&gt;") catch @panic("out of memory"),
+        '"' => out.appendSlice(b.allocator, "&quot;") catch @panic("out of memory"),
+        else => out.append(b.allocator, c) catch @panic("out of memory"),
+    };
+    return out.items;
+}
 
 fn infoPlist(b: *std.Build, options: Options) []const u8 {
     const orientations = switch (options.orientation) {
@@ -162,7 +201,7 @@ fn infoPlist(b: *std.Build, options: Options) []const u8 {
         \\<key>CFBundleIdentifier</key><string>{[id]s}</string>
         \\<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
         \\<key>CFBundleName</key><string>{[name]s}</string>
-        \\<key>CFBundleDisplayName</key><string>{[name]s}</string>
+        \\<key>CFBundleDisplayName</key><string>{[display]s}</string>
         \\<key>CFBundlePackageType</key><string>APPL</string>
         \\<key>CFBundleShortVersionString</key><string>{[version]s}</string>
         \\<key>CFBundleVersion</key><string>{[build]s}</string>
@@ -180,10 +219,11 @@ fn infoPlist(b: *std.Build, options: Options) []const u8 {
         \\</plist>
         \\
     , .{
-        .name = options.name,
-        .id = options.bundle_id,
-        .version = options.version,
-        .build = options.build_number,
+        .name = xml(b, options.name),
+        .display = xml(b, options.display_name orelse options.name),
+        .id = xml(b, options.bundle_id),
+        .version = xml(b, options.version),
+        .build = xml(b, options.build_number),
         .platform = platform,
         .min = options.minimum_os.major,
         .min_minor = options.minimum_os.minor,
