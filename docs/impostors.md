@@ -158,8 +158,10 @@ To see it: `zig build crowd-demo -- --impostors` from `host/` (also `--imp-ab`, 
   detail inside it.
 - Facings are quantised to `directions`, and frames to the clip's frame count. An enemy turning slowly pops between cells.
 - The fog is one amount per enemy, from its centre.
-- The cluster cell lookup in the vertex shader assumes SDL's flipped Vulkan viewport. Verified on NVIDIA and lavapipe only. The Metal
-  shaders are generated and patched for the new bindings (`host/scripts/shaders.sh`) but have not run, and nothing has run on Mali.
+- The cluster cell lookup in the vertex shader assumes SDL's flipped Vulkan viewport. Verified on NVIDIA, lavapipe and a Mali-G57. The
+  Metal shaders are generated and patched for the new bindings (`host/scripts/shaders.sh`) but have not run.
+- On a Mali-G57 the gain is modest: 1,000 enemies with 26 lights and bloom at 720x1600 take 43.3 ms as cards (with their ground shadows)
+  and 50.7 ms as vertex-animated models (without), 37.7 and 43.1 ms of it on the GPU. Drawing the rest of the scene costs far more.
 - The atlas has the same size for one enemy or a thousand. A set of 5 clips of 8 frames from 8 directions at 24 texels per metre is
   1008 x 1311 texels, 5 MiB a texture in memory, 0.5 s to bake.
 

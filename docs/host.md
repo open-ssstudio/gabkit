@@ -1550,7 +1550,7 @@ that moves by fractions of a pixel keeps its look. At 1x on whole pixels the res
   as before. A `sharp` fragment adds the screen-space derivatives, a handful of arithmetic and the texture size query,
   and reads the texture once with explicit gradients. It adds six pipelines per target format when `enableSharp` runs:
   four for world sprites (a plain or an array texture, each in the premultiplied and in the straight blend) and two for
-  sprite layers. Nothing allocates per frame.
+  sprite layers. Nothing allocates per frame. On a Mali-G57, 500 sprites at 2.5x cost the same with all three filters (6.2 to 6.5 ms of GPU time).
 
 Where it applies. `sharp` needs a vertex stage that carries the sprite's bounds, so some paths draw `point` instead.
 This is a documented fallback, not an error, and it keeps the art crisp at whole-number scales. With a texture that has
@@ -3008,8 +3008,18 @@ The per-frame half is compiled by a test (`ground_fog.zig`, "the graphics preset
 | `preset.softParticles(bool)`, `preset.particleBudget(u32)` | Soft particles stay off when the preset has them off. A particle budget (`max_particles`, an emit count) is scaled by `particle_percent`, never below 1 for a budget above 0 |
 | `GroundFog3d.limited(preset)` (`gk_env3d`) | `?GroundFog3d`: null at `low`, so the game leaves the effect out of `Scene3d.effects`; otherwise the same fog with its grid and light marches capped |
 
-**What each level sets.** Provisional, like the post and light tiers: the reasons are cost data, and no device has priced
-every row yet. A Mali-G57 spends 31.0 ms of GPU time on depth of field at `high`, 10.9 at `medium` and 9.3 at `low`, in a
+**Measured on a phone.** One run on a Mali-G57 (720x1600, 2026-12-04): a night crowd of 1,000 vertex-animated enemies with 26 lights,
+sun shadows, AO, depth of field and volumetric fog all asked for. `auto` picks `low` there.
+
+| Level | Frame p50 | GPU p50 | Most expensive passes |
+|---|---|---|---|
+| `low` | 16.8 ms | 10.8 ms | scene 4.2, fog 3.5 |
+| `medium` | 63.7 ms | 52.2 ms | scene 11.2, shadows 10.8, AO upsample 5.1, fog 4.5 |
+| `high` | 99.2 ms | 88.1 ms | shadows 21.5, fog 15.0, scene 11.9, depth of field 7.3 |
+
+`medium` and `high` are for faster GPUs; no such phone has been timed, and nothing has run on Metal.
+
+**What each level sets.** The reasons are cost data. A Mali-G57 spends 31.0 ms of GPU time on depth of field at `high`, 10.9 at `medium` and 9.3 at `low`, in a
 33.3 ms frame at 30 fps, so `low` switches the effects that cost that much off instead of lowering them.
 
 | | `low` | `medium` | `high` | Why |
