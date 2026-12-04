@@ -13,10 +13,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wire = @import("glue_wire.zig");
+const hostlog = @import("log.zig");
 
 const is_android = builtin.abi.isAndroid();
 
-const log = std.log.scoped(.gk_connectivity);
+const log = hostlog.scoped(.gk_connectivity);
 
 pub const State = struct {
     online: bool = true,
@@ -123,12 +124,12 @@ pub const Connectivity = struct {
     fn unavailable(self: *Connectivity, e: anyerror) void {
         switch (e) {
             error.ClassNotFound, error.MethodNotFound => {
-                log.warn("connectivity glue not in the app (set Glue.connectivity): {s}", .{@errorName(e)});
+                log.warn("connectivity glue not in the app (set Glue.connectivity): {s}", .{hostlog.errorText(e)});
                 self.backend = .none;
             },
             else => {
                 self.dropped_records += 1;
-                log.warn("connectivity call failed: {s}", .{@errorName(e)});
+                log.warn("connectivity call failed: {s}", .{hostlog.errorText(e)});
             },
         }
     }

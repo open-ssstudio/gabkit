@@ -5,6 +5,7 @@ const host = @import("../../root.zig");
 const sdl = host.sdl;
 const c = @import("efk_c");
 const shaders = @import("shaders.zig");
+const hostlog = @import("../log.zig");
 
 const rgba = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 
@@ -219,7 +220,7 @@ pub const State = struct {
     /// the probe read and that the driver accepts the pipelines. Either failing turns GPU particles off.
     fn createCompute(st: *State) bool {
         if (st.drawer.device.max_compute_threads < 256) {
-            sdl.SDL_Log("Effekseer: GPU particles off: the device allows %u threads per compute workgroup, 256 are needed", st.drawer.device.max_compute_threads);
+            hostlog.line(.info, "Effekseer: GPU particles off: the device allows %u threads per compute workgroup, 256 are needed", .{st.drawer.device.max_compute_threads});
             return false;
         }
         const names = [c.GK_EFK_COMPUTE_SHADER_COUNT][]const u8{ "gpu_particles_clear_cs", "gpu_particles_spawn_cs", "gpu_particles_update_cs" };
@@ -227,7 +228,7 @@ pub const State = struct {
             const info = shaders.all[shaderIndex(name)].computeInfo(st.metal);
             out.* = sdl.SDL_CreateGPUComputePipeline(st.device, &info);
             if (out.* == null) {
-                sdl.SDL_Log("Effekseer: GPU particles off: compute pipeline %s failed: %s", name.ptr, sdl.SDL_GetError());
+                hostlog.fault("Effekseer: GPU particles off: compute pipeline %s failed: %s", .{ name.ptr, sdl.SDL_GetError() });
                 return false;
             }
         }
@@ -243,7 +244,7 @@ pub const State = struct {
     pub fn remember(st: *State, effects: []const *c.gk_efk_effect, given: usize, frames: u32) void {
         if (given > warm_memory and !st.logged_overflow) {
             st.logged_overflow = true;
-            sdl.SDL_Log("Effekseer: warm was given %d effects; the format listener re-warms the first %d only", @as(c_int, @intCast(given)), @as(c_int, warm_memory));
+            hostlog.line(.info, "Effekseer: warm was given %d effects; the format listener re-warms the first %d only", .{ @as(c_int, @intCast(given)), @as(c_int, warm_memory) });
         }
         st.warmed_len = @min(effects.len, warm_memory);
         @memcpy(st.warmed[0..st.warmed_len], effects[0..st.warmed_len]);

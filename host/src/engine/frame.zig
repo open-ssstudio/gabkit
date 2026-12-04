@@ -14,6 +14,7 @@ const Color = host.ui.draw.Color;
 const app_mod = @import("app.zig");
 const Ctx = app_mod.Ctx;
 const gk_world = @import("gk_world");
+const hostlog = @import("../log.zig");
 
 /// Capacities of one frame's lists. A game overrides them with `pub const frame_capacity: engine.FrameCapacity`.
 /// A list that fills past 80% logs one warning, and one that overflows fails the push with `error.CapacityExceeded`.
@@ -65,7 +66,7 @@ pub fn List(comptime T: type) type {
             if (note.warned or l.len * 5 < l.buf.len * 4) return;
             note.warned = true;
             if (builtin.is_test and @import("app.zig").quiet_in_tests) return;
-            sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "engine: frame list \"%s\" is at 80%% of its capacity (%d); raise `frame_capacity`", note.name.ptr, @as(c_int, @intCast(l.buf.len)));
+            hostlog.line(.warn, "engine: frame list \"%s\" is at 80%% of its capacity (%d); raise `frame_capacity`", .{ note.name.ptr, @as(c_int, @intCast(l.buf.len)) });
         }
     };
 }

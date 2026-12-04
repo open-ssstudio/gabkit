@@ -16,10 +16,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wire = @import("glue_wire.zig");
+const hostlog = @import("log.zig");
 
 const is_android = builtin.abi.isAndroid();
 
-const log = std.log.scoped(.gk_ads);
+const log = hostlog.scoped(.gk_ads);
 
 pub const Format = wire.AdFormat;
 pub const Geography = wire.Geography;
@@ -358,10 +359,10 @@ pub const Controller = struct {
             .none => self.fail("no ads backend"),
             .fake => |f| f.init(),
             .android => |*a| if (comptime is_android) {
-                validate(config) catch |e| return self.fail(@errorName(e));
+                validate(config) catch |e| return self.fail(hostlog.errorText(e));
                 var buf: [4096]u8 = undefined;
-                const cfg = configString(&buf, config) catch |e| return self.fail(@errorName(e));
-                a.init(cfg) catch |e| self.fail(@errorName(e));
+                const cfg = configString(&buf, config) catch |e| return self.fail(hostlog.errorText(e));
+                a.init(cfg) catch |e| self.fail(hostlog.errorText(e));
             },
         }
     }
@@ -402,7 +403,7 @@ pub const Controller = struct {
             .none => unreachable,
             .fake => |f| f.show(format),
             .android => |*a| if (comptime is_android) a.show(format, placement, custom_data) catch |e| {
-                log.warn("ad show failed: {s}", .{@errorName(e)});
+                log.warn("ad show failed: {s}", .{hostlog.errorText(e)});
                 self.showFailed(format, -1);
             },
         }
@@ -541,7 +542,7 @@ pub const Controller = struct {
             .fake => |f| return f.pop(),
             .android => |*a| if (comptime is_android) {
                 const rec = a.poll(&self.record) catch |e| {
-                    log.warn("ads record dropped: {s}", .{@errorName(e)});
+                    log.warn("ads record dropped: {s}", .{hostlog.errorText(e)});
                     self.dropped_records += 1;
                     return null;
                 } orelse return null;
@@ -562,7 +563,7 @@ pub const Controller = struct {
             .none => {},
             .fake => |f| f.load(format),
             .android => |*a| if (comptime is_android) a.load(format) catch |e| {
-                log.warn("ad load call failed: {s}", .{@errorName(e)});
+                log.warn("ad load call failed: {s}", .{hostlog.errorText(e)});
                 self.apply(.{ .load_failed = .{ .format = format, .code = -1, .message = "glue" } });
             },
         }

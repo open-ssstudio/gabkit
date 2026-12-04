@@ -9,6 +9,7 @@ const sdl = host.sdl;
 const c = @import("efk_c");
 /// The SDL GPU half; public for the tests.
 pub const render = @import("render.zig");
+const hostlog = @import("../log.zig");
 
 pub const RenderStats = render.Stats;
 /// The key of a draw's pipeline on a target format; exposed so tests can check that no two pipelines share one.
@@ -307,7 +308,7 @@ fn textureCreate(user: ?*anyopaque, data: ?*const anyopaque, size: usize, mipmap
     // resolves (`render.State.textureFor`), so Effekseer's handle is our record, never a raw SDL texture.
     const texture = state.drawer.loadImage(bytes, .{ .mips = mipmaps }) catch |err| {
         state.allocator.destroy(record);
-        sdl.SDL_Log("Effekseer: texture not loaded: %s", @errorName(err).ptr);
+        hostlog.fault("Effekseer: texture not loaded: %s", .{hostlog.errorText(err).ptr});
         return null;
     };
     record.* = .{ .texture = texture };
@@ -324,7 +325,7 @@ fn textureDestroy(user: ?*anyopaque, texture: ?*anyopaque) callconv(.c) void {
 }
 
 fn logMessage(_: ?*anyopaque, message: [*c]const u8) callconv(.c) void {
-    sdl.SDL_Log("%s", message);
+    hostlog.line(.info, "%s", .{message});
 }
 
 pub const Manager = struct {
@@ -413,9 +414,9 @@ pub const Manager = struct {
         const effect: Effect = .{ .ptr = out.?, .state = self.state };
         if (self.state) |s| s.effects += 1;
         if (options.magnification != 1 and effect.version() < 8)
-            sdl.SDL_Log("Effekseer: effect '%s' is format version %d, where the load magnification only scales some parameters; use Manager.setScale or re-export it", @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), effect.version());
+            hostlog.line(.info, "Effekseer: effect '%s' is format version %d, where the load magnification only scales some parameters; use Manager.setScale or re-export it", .{ @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), effect.version() });
         if (builtin.mode == .debug and effect.unsupported().any())
-            sdl.SDL_Log("Effekseer: effect '%s' uses features that are not drawn: %s", @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), unsupportedText(effect).ptr);
+            hostlog.line(.info, "Effekseer: effect '%s' uses features that are not drawn: %s", .{ @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), unsupportedText(effect).ptr });
         return effect;
     }
 

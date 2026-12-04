@@ -34,6 +34,7 @@ const io = @import("gk_io");
 const gk_world = @import("gk_world");
 const credentials = host.credentials;
 const app_mod = @import("app.zig");
+const hostlog = @import("../log.zig");
 const Ctx = app_mod.Ctx;
 const appOf = app_mod.appOf;
 const hostOf = app_mod.hostOf;
@@ -280,7 +281,7 @@ pub const State = struct {
         s.last_key = key;
         s.written += 1;
         s.last_ms = @as(f32, @floatFromInt(sdl.SDL_GetTicksNS() - started)) / std.time.ns_per_ms;
-        if (s.last_ms > slow_save_ms) sdl.SDL_Log("engine: the save took %.0f ms (slot %.*s)", @as(f64, s.last_ms), @as(c_int, @intCast(s.slot.len)), s.slot.ptr);
+        if (s.last_ms > slow_save_ms) hostlog.line(.info, "engine: the save took %.0f ms (slot %.*s)", .{ @as(f64, s.last_ms), @as(c_int, @intCast(s.slot.len)), s.slot.ptr });
     }
 
     /// A lifecycle save: skipped when nothing changed, and a failure is logged and kept in `last_error` rather than
@@ -289,7 +290,7 @@ pub const State = struct {
         if (!s.active(ctx)) return s.noteRefusal(ctx, why);
         s.write(ctx, true) catch |err| {
             s.last_error = err;
-            sdl.SDL_Log("engine: the %s save failed: %s", why.ptr, @errorName(err).ptr);
+            hostlog.fault("engine: the %s save failed: %s", .{ why.ptr, hostlog.errorText(err).ptr });
             return;
         };
         s.last_error = null;
@@ -303,11 +304,11 @@ pub const State = struct {
         if (app.aborted) {
             if (s.refusal_logged & 1 != 0) return;
             s.refusal_logged |= 1;
-            sdl.SDL_Log("engine: the %s save is skipped: a tick, frame or event hook failed, so the World may be half-mutated", why.ptr);
+            hostlog.fault("engine: the %s save is skipped: a tick, frame or event hook failed, so the World may be half-mutated", .{why.ptr});
         } else if (s.load_failed) |err| {
             if (s.refusal_logged & 2 != 0) return;
             s.refusal_logged |= 2;
-            sdl.SDL_Log("engine: the %s save is skipped: the save failed to load (%s); the game decides with clearLoadFailure", why.ptr, @errorName(err).ptr);
+            hostlog.fault("engine: the %s save is skipped: the save failed to load (%s); the game decides with clearLoadFailure", .{ why.ptr, hostlog.errorText(err).ptr });
         }
     }
 
@@ -339,7 +340,7 @@ const adopt_tries_file = save.store.default_dir ++ "/adopt-tries";
 fn finishAdopt(rt: *io.Runtime, creds: *credentials.Credentials, key: *const [credentials.save_key_len]u8, adopted: anyerror!void) void {
     if (adopted) |_| {} else |err| {
         const tries = failedAdopts(rt) +| 1;
-        sdl.SDL_Log("engine: signing the existing saves failed (%s), failed launch %u of %u", @errorName(err).ptr, @as(c_uint, tries), @as(c_uint, max_adopt_failures));
+        hostlog.fault("engine: signing the existing saves failed (%s), failed launch %u of %u", .{ hostlog.errorText(err).ptr, @as(c_uint, tries), @as(c_uint, max_adopt_failures) });
         if (tries < max_adopt_failures) {
             var buf: [12]u8 = undefined;
             const text = std.fmt.bufPrint(&buf, "{d}", .{tries}) catch return;

@@ -9,6 +9,7 @@ const hostOf = @import("app.zig").hostOf;
 const appOf = @import("app.zig").appOf;
 const sdl = host.sdl;
 const Frame = @import("frame.zig").Frame;
+const hostlog = @import("../log.zig");
 
 pub const name = "ui";
 pub const transient = true;
@@ -112,7 +113,7 @@ pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) void {
     if (ev != .low_memory or !s.trim_on_low_memory or appOf(ctx).past) return;
     const engine = &(s.engine orelse return);
     const freed = engine.trim();
-    if (freed != 0) sdl.SDL_Log("engine: low memory: the text engine released %d KiB", @as(c_int, @intCast(freed / 1024)));
+    if (freed != 0) hostlog.line(.info, "engine: low memory: the text engine released %d KiB", .{@as(c_int, @intCast(freed / 1024))});
 }
 
 pub fn deinit(s: *State, ctx: *Ctx) void {

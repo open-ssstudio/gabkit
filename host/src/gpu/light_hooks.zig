@@ -4,6 +4,7 @@ const sdl = @import("../../root.zig").sdl;
 const dev = @import("device.zig");
 const hook = @import("hooklight.zig");
 const pipeline = @import("pipeline.zig");
+const hostlog = @import("../log.zig");
 
 pub const capacity = 16;
 const payload_capacity = 256;
@@ -164,7 +165,7 @@ fn acceptOne(state: *State, device: dev.Device, headless: bool, formats: Formats
     for (state.frame.entries()) |ref| if (ref.item.owner == item.owner) return .skipped;
     if (!headless and !std.mem.eql(sdl.SDL_GPUTextureFormat, &entry.formats, &formats)) {
         state.ensure(device, formats, entry) catch |err| {
-            sdl.SDL_Log("GabKit light contributor not rebuilt for a new format: %s", @errorName(err).ptr);
+            hostlog.fault("GabKit light contributor not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
         };
     }
     if (!entry.ready) return .skipped;

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const sdl = @import("sdl");
 const linux = std.os.linux;
 const io = std.Io.Threaded.global_single_threaded.io();
+const hostlog = @import("log.zig");
 
 const log_count = 16;
 const line_bytes = 192;
@@ -38,7 +39,10 @@ var next_line: usize = 0;
 var previous_log: sdl.SDL_LogOutputFunction = null;
 var previous_log_data: ?*anyopaque = null;
 
-pub const panic = std.debug.FullPanic(onPanic);
+/// The game's panic handler. A hardened build (`HostOptions.harden`) has its own: the std handlers print error and union tag
+/// names and a symbolized stack trace, none of which a hardened binary may carry. The report has the failure and the raw stack;
+/// `gk-crash` decodes them (docs/host.md "Hardened builds").
+pub const panic = if (hostlog.harden) HardenedPanic else std.debug.FullPanic(onPanic);
 
 /// Returns null when there is no report, it cannot be read, or buf is too small.
 pub fn pending(buf: []u8) ?[]const u8 {
@@ -169,13 +173,138 @@ fn captureLog(_: ?*anyopaque, category: c_int, priority: sdl.SDL_LogPriority, me
 }
 
 pub noinline fn callbackFailure(failure: anyerror) void {
-    recordStack("callback", @errorName(failure), @returnAddress());
+    recordStack("callback", hostlog.errorText(failure), @returnAddress());
 }
 
 noinline fn onPanic(message: []const u8, first: ?usize) noreturn {
     recordStack("panic", message, first orelse @returnAddress());
     std.debug.defaultPanic(message, first);
 }
+
+noinline fn onHardenedPanic(message: []const u8, first: ?usize) noreturn {
+    recordStack("panic", message, first orelse @returnAddress());
+    std.process.abort();
+}
+
+/// `std.debug.FullPanic`'s functions with messages that carry no names: an error is its code, a union tag its number.
+const HardenedPanic = struct {
+    pub const call = onHardenedPanic;
+
+    fn fail(comptime fmt: []const u8, args: anytype, first: usize) noreturn {
+        @branchHint(.cold);
+        var buf: [96]u8 = undefined;
+        onHardenedPanic(std.fmt.bufPrint(&buf, fmt, args) catch fmt, first);
+    }
+
+    pub fn sentinelMismatch(_: anytype, _: anytype) noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("sentinel mismatch", @returnAddress());
+    }
+    pub fn unwrapError(err: anyerror) noreturn {
+        @branchHint(.cold);
+        fail("attempt to unwrap error: {s}", .{hostlog.errorText(err)}, @returnAddress());
+    }
+    pub fn outOfBounds(index: usize, len: usize) noreturn {
+        @branchHint(.cold);
+        fail("index out of bounds: index {d}, len {d}", .{ index, len }, @returnAddress());
+    }
+    pub fn startGreaterThanEnd(start: usize, end: usize) noreturn {
+        @branchHint(.cold);
+        fail("start index {d} is larger than end index {d}", .{ start, end }, @returnAddress());
+    }
+    pub fn inactiveUnionField(active: anytype, accessed: @TypeOf(active)) noreturn {
+        @branchHint(.cold);
+        fail("access of union field {d} while field {d} is active", .{ @backingInt(accessed), @backingInt(active) }, @returnAddress());
+    }
+    pub fn sliceCastLenRemainder(src_len: usize) noreturn {
+        @branchHint(.cold);
+        fail("slice length '{d}' does not divide exactly into destination elements", .{src_len}, @returnAddress());
+    }
+    pub fn unexpectedErrorCode(err: anyerror) noreturn {
+        @branchHint(.cold);
+        fail("unexpected error code, found {s}", .{hostlog.errorText(err)}, @returnAddress());
+    }
+    pub fn reachedUnreachable() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("reached unreachable code", @returnAddress());
+    }
+    pub fn unwrapNull() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("attempt to use null value", @returnAddress());
+    }
+    pub fn castToNull() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("cast causes pointer to be null", @returnAddress());
+    }
+    pub fn incorrectAlignment() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("incorrect alignment", @returnAddress());
+    }
+    pub fn invalidErrorCode() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("invalid error code", @returnAddress());
+    }
+    pub fn integerOutOfBounds() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("integer does not fit in destination type", @returnAddress());
+    }
+    pub fn integerOverflow() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("integer overflow", @returnAddress());
+    }
+    pub fn shlOverflow() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("left shift overflowed bits", @returnAddress());
+    }
+    pub fn shrOverflow() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("right shift overflowed bits", @returnAddress());
+    }
+    pub fn divideByZero() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("division by zero", @returnAddress());
+    }
+    pub fn exactDivisionRemainder() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("exact division produced remainder", @returnAddress());
+    }
+    pub fn integerPartOutOfBounds() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("integer part of floating point value out of bounds", @returnAddress());
+    }
+    pub fn corruptSwitch() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("switch on corrupt value", @returnAddress());
+    }
+    pub fn shiftRhsTooBig() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("shift amount is greater than the type size", @returnAddress());
+    }
+    pub fn invalidEnumValue() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("invalid enum value", @returnAddress());
+    }
+    pub fn forLenMismatch() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("for loop over objects with non-equal lengths", @returnAddress());
+    }
+    pub fn copyLenMismatch() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("source and destination arguments have non-equal lengths", @returnAddress());
+    }
+    pub fn memcpyAlias() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("@memcpy arguments alias", @returnAddress());
+    }
+    pub fn noreturnReturned() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("'noreturn' function returned", @returnAddress());
+    }
+    pub fn loadUninstantiableType() noreturn {
+        @branchHint(.cold);
+        onHardenedPanic("attempt to load uninstantiable type", @returnAddress());
+    }
+};
 
 noinline fn recordStack(kind: []const u8, message: []const u8, first: usize) void {
     if (!claim(if (elf_signals) linux.gettid() else 1)) return;

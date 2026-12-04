@@ -13,6 +13,7 @@ pub const render = @import("render.zig");
 pub const ui = @import("ui.zig");
 pub const thermal = @import("thermal.zig");
 pub const saves = @import("saves.zig");
+const hostlog = @import("../log.zig");
 
 /// Adds every default plugin. The order is the hook order; the Loop binds the frame's storage before any `draw`, so
 /// nothing depends on `render` coming first. A game swaps one with `app.replace(engine.render, Mine)` after this.
@@ -60,7 +61,7 @@ pub const audio = struct {
         switch (ev) {
             .foreground => if (s.paused_by_us) {
                 s.paused_by_us = false;
-                mixer.@"resume"() catch |err| sdl.SDL_Log("engine: the audio did not resume: %s", @errorName(err).ptr);
+                mixer.@"resume"() catch |err| hostlog.fault("engine: the audio did not resume: %s", .{hostlog.errorText(err).ptr});
             },
             .low_memory => if (s.reclaim_on_low_memory) {
                 _ = mixer.reclaimStreams();
@@ -75,7 +76,7 @@ pub const audio = struct {
         const mixer = s.mixer orelse return;
         if (!mixer.isRunning()) return;
         s.paused_by_us = true;
-        mixer.pause() catch |err| sdl.SDL_Log("engine: the audio did not pause: %s", @errorName(err).ptr);
+        mixer.pause() catch |err| hostlog.fault("engine: the audio did not pause: %s", .{hostlog.errorText(err).ptr});
     }
 
     pub fn deinit(s: *State, _: *Ctx) void {
@@ -180,7 +181,7 @@ pub const agent = struct {
         });
         if (app.failure) |failure| {
             const Json = host.agent.protocol.Json;
-            try w.print(",\"failure\":{{\"hook\":\"{s}\",\"plugin\":{f},\"error\":\"{s}\"}}", .{ @tagName(failure.hook), Json{ .s = failure.who }, @errorName(failure.err) });
+            try w.print(",\"failure\":{{\"hook\":\"{s}\",\"plugin\":{f},\"error\":\"{s}\"}}", .{ @tagName(failure.hook), Json{ .s = failure.who }, hostlog.errorText(failure.err) });
         }
         // The rewind history (D1): {on, from, head, cursor, in_history}.
         if (app.history_query) |q| {

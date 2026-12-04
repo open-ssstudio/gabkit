@@ -15,8 +15,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const host_options = @import("host_options");
+const hostlog = @import("log.zig");
 
-const log = std.log.scoped(.gk_gestures);
+const log = hostlog.scoped(.gk_gestures);
 
 /// Drawable pixels, the fields of `touch.layout.Rect`: `setExclusion` takes the slice `controlRegions` returns as it is.
 pub const Rect = struct { x: f32, y: f32, w: f32, h: f32 };

@@ -66,9 +66,15 @@ pub const thermal = defaults_mod.thermal;
 
 /// The program entry for a game: `pub fn main(init: std.process.Init) !void { return engine.main(Game, init); }`.
 /// Quits with the host's exit code, so a failed script still reaches the shell as code 2.
-pub fn main(comptime Game: type, init: std.process.Init) !void {
-    const arena = init.arena.allocator();
-    const argv_in = try init.minimal.args.toSlice(arena);
+///
+/// A hardened build (docs/host.md "Hardened builds") takes `std.process.Init.Minimal` and returns nothing:
+/// `pub fn main(init: std.process.Init.Minimal) void { engine.main(Game, init) catch std.process.exit(1); }`. With `Init`, std's own
+/// start code names the error that stopped it, and that links the name of every error in the program.
+pub fn main(comptime Game: type, init: anytype) !void {
+    const minimal: std.process.Init.Minimal = if (@TypeOf(init) == std.process.Init) init.minimal else init;
+    // The argument list lives as long as the process.
+    const arena = if (@TypeOf(init) == std.process.Init) init.arena.allocator() else std.heap.page_allocator;
+    const argv_in = try minimal.args.toSlice(arena);
     const argv = try arena.allocSentinel([*c]u8, argv_in.len, null);
     for (argv_in, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
     const result = hostroot.app.Callbacks(Loop(Game)).run(@intCast(argv.len), argv.ptr);

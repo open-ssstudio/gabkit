@@ -12,6 +12,7 @@ pub const max_frames = 4096;
 const pages = std.heap.page_allocator;
 const no_events: []data.Event = &.{};
 const unmapped = std.math.maxInt(u16);
+const hostlog = @import("log.zig");
 
 pub const Capture = struct {
     request: Request = .{ .frames = 0 },
@@ -179,7 +180,7 @@ pub const Capture = struct {
             if (published) .ready else .idle
         else |err| failed: {
             c.write_error = err;
-            std.log.warn("profiler capture: {s}", .{@errorName(err)});
+            hostlog.scoped(.default).warn("profiler capture: {s}", .{hostlog.errorText(err)});
             break :failed .failed;
         };
         pages.free(c.buffer);

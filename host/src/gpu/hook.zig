@@ -9,6 +9,7 @@ const std = @import("std");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const dev = @import("device.zig");
+const hostlog = @import("../log.zig");
 
 /// A tag for a settings type, for `VTable.tag` and the effect record's `tag`.
 pub fn typeTag(comptime T: type) usize {
@@ -71,7 +72,7 @@ fn logNarrowedOnce(comptime err: anyerror) bool {
         var logged: std.atomic.Value(bool) = .init(false);
     };
     if (Once.logged.swap(true, .monotonic)) return false;
-    sdl.SDL_Log("GabKit hook: error.%s reported as EffectFailed", Once.name.ptr);
+    hostlog.line(.info, "GabKit hook: error.%s reported as EffectFailed", .{Once.name.ptr});
     return true;
 }
 

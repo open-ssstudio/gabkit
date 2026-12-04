@@ -17,6 +17,7 @@ const pipeline = @import("pipeline.zig");
 const hooks = @import("hooks3d.zig");
 const hdr_format = @import("post.zig").hdr_format;
 const profiler = @import("../profiler.zig");
+const hostlog = @import("../log.zig");
 const gpu_timing = dev.gpu_timing;
 
 pub const Texture = batch.Texture;
@@ -2788,7 +2789,7 @@ pub const State = struct {
                     slot.* = (if (s.fail_slim_build) error.SlimBuildFailed else shaders.build(set.format, kind, k)) catch |err| {
                         dev.Health.failed("slim lit pipeline creation");
                         if (dev.Health.lost()) return error.DeviceLost;
-                        dev.Health.report("slim lit pipeline {d} could not be created ({s}); scenes draw with the full lit pipelines", .{ k, @errorName(err) });
+                        dev.Health.report("slim lit pipeline {d} could not be created ({s}); scenes draw with the full lit pipelines", .{ k, hostlog.errorText(err) });
                         s.slim = false;
                         return;
                     };
@@ -4075,7 +4076,7 @@ pub const State = struct {
         }
         s.makeAo(device) catch |err| switch (err) {
             error.TextureCreation, error.PipelineCreation, error.ShaderCreation => {
-                sdl.SDL_Log("GabKit ambient occlusion off: creating its resources failed: %s", sdl.SDL_GetError());
+                hostlog.fault("GabKit ambient occlusion off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 s.ao_state = .unsupported;
                 for (&s.ao_tex) |*t| {
                     if (t.*) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
@@ -4593,7 +4594,7 @@ pub const State = struct {
         if (s.fog_need[0] == 0 or s.fog_state == .unsupported) return;
         s.makeFog(device) catch |err| switch (err) {
             error.TextureCreation, error.PipelineCreation, error.ShaderCreation, error.SamplerCreation => {
-                sdl.SDL_Log("GabKit fog off: creating its resources failed: %s", sdl.SDL_GetError());
+                hostlog.fault("GabKit fog off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 s.fog_state = .unsupported;
                 // Nothing will draw with them: give the volumes back (frames in flight keep theirs until they finish).
                 s.fog_volumes.release(device);

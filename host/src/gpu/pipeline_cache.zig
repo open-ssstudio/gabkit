@@ -13,13 +13,14 @@ const hash = @import("gk_hash");
 const gk_io = @import("gk_io");
 
 const std_io = std.Io.Threaded.global_single_threaded.io();
+const hostlog = @import("../log.zig");
 
 /// One SDL log line (it reaches logcat on Android and the crash report's recent lines), tagged so it is easy to find.
 const log = struct {
     fn info(comptime fmt: []const u8, args: anytype) void {
         var buf: [320]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "gk pipeline cache: " ++ fmt, args) catch buf[0..];
-        sdl.SDL_Log("%.*s", @as(c_int, @intCast(text.len)), text.ptr);
+        hostlog.line(.info, "%.*s", .{ @as(c_int, @intCast(text.len)), text.ptr });
     }
 };
 
@@ -98,11 +99,11 @@ pub fn read(gpa: std.mem.Allocator, dir_path: []const u8, build: u64) ?Loaded {
     defer dir.close(std_io);
     // `.limited(n)` refuses a file of exactly n bytes, so ask for one more than the largest valid file.
     const file = gk_io.files.readFile(dir, std_io, gpa, file_name, .limited(envelope_bytes + max_bytes + 1)) catch |err| {
-        if (err != error.NotFound) log.info("ignored {s}: {s}", .{ file_name, @errorName(err) });
+        if (err != error.NotFound) log.info("ignored {s}: {s}", .{ file_name, hostlog.errorText(err) });
         return null;
     };
     const payload = decode(file, build) catch |err| {
-        log.info("ignored {s}: {s}", .{ file_name, @errorName(err) });
+        log.info("ignored {s}: {s}", .{ file_name, hostlog.errorText(err) });
         if (err == error.OtherBuild) gk_io.files.delete(dir, std_io, file_name) catch {};
         gpa.free(file);
         return null;
@@ -210,7 +211,7 @@ pub fn save(device: *sdl.SDL_GPUDevice) void {
     if (!GK_GetVulkanPipelineCacheData(device, buf[envelope_bytes..].ptr, &got, &driver_version)) return log.info("not saved: the driver returned no complete cache data (asked {d} bytes)", .{size});
     if (got <= driver_header_bytes or got > max_bytes) return log.info("not saved: the driver returned {d} bytes", .{got});
     writeEnvelope(buf, got, driver_version, build_id);
-    writeAtomic(gpa, dir_buf[0..dir_len], buf[0 .. envelope_bytes + got]) catch |err| return log.info("not saved: {s}", .{@errorName(err)});
+    writeAtomic(gpa, dir_buf[0..dir_len], buf[0 .. envelope_bytes + got]) catch |err| return log.info("not saved: {s}", .{hostlog.errorText(err)});
     known_bytes = got;
     stats.saved_bytes = got;
     stats.saves += 1;

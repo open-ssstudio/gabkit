@@ -9,6 +9,7 @@ const Lifecycle = @import("clock.zig").Lifecycle;
 const agent = @import("agent/agent.zig");
 const device_presets = @import("device_presets.zig");
 const sdl_android = @import("../sdl_android.zig");
+const hostlog = @import("log.zig");
 const devtools = host.devtools;
 
 pub const Config = struct {
@@ -285,11 +286,11 @@ fn windowIs(m: Metrics, size: [2]u16) bool {
 }
 
 fn warnWindowSize(m: Metrics, want: [2]u16) void {
-    sdl.SDL_Log("gk: the window is %gx%g points, not the %dx%d that was asked for (maximized or tiled window, or larger than the screen); the layout will not match the device", m.window[0], m.window[1], @as(c_int, want[0]), @as(c_int, want[1]));
+    hostlog.line(.info, "gk: the window is %gx%g points, not the %dx%d that was asked for (maximized or tiled window, or larger than the screen); the layout will not match the device", .{ m.window[0], m.window[1], @as(c_int, want[0]), @as(c_int, want[1]) });
 }
 
 fn logHint(command: [:0]const u8, text: []const u8) void {
-    sdl.SDL_Log("gk: %s: %.*s", command.ptr, @as(c_int, @intCast(text.len)), text.ptr);
+    hostlog.line(.info, "gk: %s: %.*s", .{ command.ptr, @as(c_int, @intCast(text.len)), text.ptr });
 }
 
 const is_mobile = builtin.abi.isAndroid() or builtin.os.tag == .ios;
@@ -856,7 +857,7 @@ pub fn Callbacks(comptime Game: type) type {
             control.init(parsed.flags, config.hz, config.fixed_step) catch std.process.exit(agent.exit_script_failed);
             const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
-                sdl.SDL_Log("GabKit crash setup: %s", @errorName(failure).ptr);
+                hostlog.fault("GabKit crash setup: %s", .{hostlog.errorText(failure).ptr});
             };
             if (host.firebase.enabled) host.firebase.start(config.app_version);
             try pre_init_result;
@@ -876,14 +877,14 @@ pub fn Callbacks(comptime Game: type) type {
                 var names: [128]u8 = undefined;
                 const dropped = initFlagNames(sdl_init.dropped, names[0 .. names.len - 1]);
                 names[dropped.len] = 0;
-                sdl.SDL_Log("gk: Android's SDL is built without those subsystems, so Config.init_flags lost: %s", @as([*:0]const u8, @ptrCast(&names)));
+                hostlog.line(.info, "gk: Android's SDL is built without those subsystems, so Config.init_flags lost: %s", .{@as([*:0]const u8, @ptrCast(&names))});
             }
             if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | sdl_init.flags)) return error.SdlInit;
             try host.profiler.init(config.profiler);
             errdefer host.profiler.deinit();
-            host.power.start(config.power) catch |failure| sdl.SDL_Log("GabKit power sampler off: %s", @errorName(failure).ptr);
+            host.power.start(config.power) catch |failure| hostlog.line(.info, "GabKit power sampler off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.power.stop();
-            host.haptics.start(config.haptics) catch |failure| sdl.SDL_Log("GabKit haptics off: %s", @errorName(failure).ptr);
+            host.haptics.start(config.haptics) catch |failure| hostlog.line(.info, "GabKit haptics off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.haptics.stop();
             try host.assets.init(config.asset_root);
             // A headless run on macOS uses a real (Cocoa) window: hide it, and keep one pixel per point so scripted
@@ -906,9 +907,9 @@ pub fn Callbacks(comptime Game: type) type {
             var height = config.height;
             const safe_override: ?SafeOverride = if (is_mobile) null else SafeOverride.init(parsed.flags.device, parsed.flags.safe_area);
             if (is_mobile) {
-                if (parsed.flags.window != null) sdl.SDL_Log("gk: --gk-window is ignored on this platform (the window is the screen)");
+                if (parsed.flags.window != null) hostlog.line(.info, "gk: --gk-window is ignored on this platform (the window is the screen)", .{});
                 if (parsed.flags.safe_area != null or parsed.flags.device != null)
-                    sdl.SDL_Log("gk: --gk-safe-area and --gk-device are ignored on this platform (the system reports the safe area)");
+                    hostlog.line(.info, "gk: --gk-safe-area and --gk-device are ignored on this platform (the system reports the safe area)", .{});
             } else {
                 if (parsed.flags.device) |d| {
                     const size = device_presets.resolve(d).window;
@@ -941,7 +942,7 @@ pub fn Callbacks(comptime Game: type) type {
             const pref = if (host.code_cache_android.supported) null else sdl.SDL_GetPrefPath(config.org.ptr, (config.app_name orelse config.title).ptr);
             defer if (pref) |dir| sdl.SDL_free(dir);
             const cache_dir: ?[]const u8 = if (host.gpu.Device.videoIsHeadless()) null else if (pref) |dir| std.mem.span(dir) else host.code_cache_android.path(&cache_dir_buf);
-            if (cache_dir == null and !host.gpu.Device.videoIsHeadless()) sdl.SDL_Log("gk pipeline cache: disabled, the cache directory is unavailable");
+            if (cache_dir == null and !host.gpu.Device.videoIsHeadless()) hostlog.line(.info, "gk pipeline cache: disabled, the cache directory is unavailable", .{});
             // The file is bound to this executable (its GNU build id, set by `crash.init` above) and the app version, so a rebuild that keeps
             // the default version still drops it.
             var build_buf: [256]u8 = undefined;
@@ -954,7 +955,7 @@ pub fn Callbacks(comptime Game: type) type {
                 // Timestamp queries cost a few dozen writes a frame and exist for the profiler's per-pass list (docs/host.md "GPU pass timing").
                 .gpu_timing = host.profiler.enabled and !host.gpu.Device.videoIsHeadless(),
             }) catch |failure| {
-                sdl.SDL_Log("GabKit GPU startup: %s", sdl.SDL_GetError());
+                hostlog.fault("GabKit GPU startup: %s", .{sdl.SDL_GetError()});
                 _ = sdl.SDL_ShowSimpleMessageBox(sdl.SDL_MESSAGEBOX_ERROR, "Graphics unavailable", sdl.SDL_GetError(), window);
                 return failure;
             };
@@ -1004,7 +1005,7 @@ pub fn Callbacks(comptime Game: type) type {
             try registerFakeInsets(state);
             if (safe_override) |o| {
                 var line: [160]u8 = undefined;
-                sdl.SDL_Log("%s", o.describe(&line).ptr);
+                hostlog.line(.info, "%s", .{o.describe(&line).ptr});
             }
             const backing = config.gpa orelse if (builtin.mode == .debug) state.debug_gpa.allocator() else a;
             errdefer if (builtin.mode == .debug and config.gpa == null) {
@@ -1036,7 +1037,7 @@ pub fn Callbacks(comptime Game: type) type {
             try state.game.init(&state.ctx, args);
             state.ctx.restore_image = null;
             if (parsed.flags.script == null and !parsed.flags.headless) host.watchdog.start(config.watchdog) catch |failure| {
-                sdl.SDL_Log("GabKit watchdog: %s", @errorName(failure).ptr);
+                hostlog.fault("GabKit watchdog: %s", .{hostlog.errorText(failure).ptr});
             };
             return state;
         }
@@ -1168,7 +1169,7 @@ pub fn Callbacks(comptime Game: type) type {
                     const dev_zone = host.profiler.zone("frame.devtools");
                     defer dev_zone.end();
                     d.boundary(ctx, dt) catch |err| {
-                        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit dev tools panel disabled: %s", @errorName(err).ptr);
+                        hostlog.line(.warn, "GabKit dev tools panel disabled: %s", .{hostlog.errorText(err).ptr});
                         d.disablePanel(ctx);
                     };
                 }
@@ -1231,7 +1232,7 @@ pub fn Callbacks(comptime Game: type) type {
             const ctx = &state.ctx;
             ctx.safe_override = override;
             if (window) |size| {
-                if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) sdl.SDL_Log("gk: the window did not resize: %s", sdl.SDL_GetError());
+                if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) hostlog.fault("gk: the window did not resize: %s", .{sdl.SDL_GetError()});
                 _ = sdl.SDL_SyncWindow(ctx.window);
             }
             ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
@@ -1436,7 +1437,7 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 .overflow => |overflow| {
                     if (overflow.missed)
-                        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_INPUT, "GabKit deferred SDL event queue or payload exceeded its capacity");
+                        hostlog.lineIn(sdl.SDL_LOG_CATEGORY_INPUT, .warn, "GabKit deferred SDL event queue or payload exceeded its capacity", .{});
                     if (overflow.background) state.life.pauseApp();
                     if (overflow.low_memory) state.life.lowMemory();
                     if (overflow.active == true) state.life.resumeApp();
@@ -1683,7 +1684,7 @@ pub fn Callbacks(comptime Game: type) type {
                 }
                 if (!ctx.fingers.full_warned) {
                     ctx.fingers.full_warned = true;
-                    sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit: more than %d contacts at once; the extra one is not delivered as a finger", @as(c_int, input.max_fingers));
+                    hostlog.line(.warn, "GabKit: more than %d contacts at once; the extra one is not delivered as a finger", .{@as(c_int, input.max_fingers)});
                 }
                 return pointerEvent(state, id, .down, pos, time);
             };
@@ -1776,7 +1777,7 @@ pub fn Callbacks(comptime Game: type) type {
                         dev.detach(ctx);
                         dev.deinit();
                     } else if (ctx.tune_file != null) {
-                        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit ignored --tune-file because the game never attached dev tools");
+                        hostlog.line(.warn, "GabKit ignored --tune-file because the game never attached dev tools", .{});
                     }
                 }
                 {
@@ -1849,7 +1850,7 @@ fn seconds(ns: u64) f32 {
 }
 
 fn report(failure: anyerror) sdl.SDL_AppResult {
-    sdl.SDL_Log("GabKit host: %s: %s", @errorName(failure).ptr, sdl.SDL_GetError());
+    hostlog.fault("GabKit host: %s: %s", .{ hostlog.errorText(failure).ptr, sdl.SDL_GetError() });
     host.crash.callbackFailure(failure);
     return sdl.SDL_APP_FAILURE;
 }

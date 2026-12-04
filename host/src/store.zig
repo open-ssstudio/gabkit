@@ -14,11 +14,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const gk_store = @import("gk_store");
 const wire = @import("glue_wire.zig");
+const hostlog = @import("log.zig");
 
 const is_android = builtin.abi.isAndroid();
 const is_ios = builtin.os.tag == .ios;
 
-const log = std.log.scoped(.gk_store_host);
+const log = hostlog.scoped(.gk_store_host);
 
 pub const Str = gk_store.Str;
 pub const FakeServer = gk_store.fake.FakeServer;
@@ -251,8 +252,8 @@ pub const Host = struct {
                 f.product_cursor = 0;
                 self.connected = true;
             },
-            .android => |*a| if (comptime is_android) a.start(products) catch |e| log.warn("billing start failed: {s}", .{@errorName(e)}),
-            .ios => |*a| if (comptime is_ios) a.start(products) catch |e| log.warn("storekit start failed: {s}", .{@errorName(e)}),
+            .android => |*a| if (comptime is_android) a.start(products) catch |e| log.warn("billing start failed: {s}", .{hostlog.errorText(e)}),
+            .ios => |*a| if (comptime is_ios) a.start(products) catch |e| log.warn("storekit start failed: {s}", .{hostlog.errorText(e)}),
         }
     }
 
@@ -283,7 +284,7 @@ pub const Host = struct {
         failed catch |e| {
             // The glue could not be reached: answer the coordinator so its orders move on instead of waiting for the
             // query timeout.
-            log.warn("store command failed: {s}", .{@errorName(e)});
+            log.warn("store command failed: {s}", .{hostlog.errorText(e)});
             switch (cmd) {
                 .launch_purchase => |p| coord.onStoreResult(.{
                     .kind = .failed,
@@ -303,7 +304,7 @@ pub const Host = struct {
             .fake => |f| return f.poll(&self.slot),
             .android => |*a| if (comptime is_android) {
                 const record = a.poll(&self.slot.record) catch |e| {
-                    log.warn("store record dropped: {s}", .{@errorName(e)});
+                    log.warn("store record dropped: {s}", .{hostlog.errorText(e)});
                     self.dropped_records += 1;
                     return null;
                 } orelse return null;
@@ -311,7 +312,7 @@ pub const Host = struct {
             },
             .ios => |*a| if (comptime is_ios) {
                 const record = a.poll(&self.slot.record) catch |e| {
-                    log.warn("store record dropped: {s}", .{@errorName(e)});
+                    log.warn("store record dropped: {s}", .{hostlog.errorText(e)});
                     self.dropped_records += 1;
                     return null;
                 } orelse return null;
@@ -347,7 +348,7 @@ pub const Host = struct {
                 moved = true;
                 switch (event) {
                     // A refused result was already handled by the coordinator (it freed the order and emitted `failed`).
-                    .result => |r| coord.onStoreResult(r, now) catch |e| log.warn("store result refused: {s}", .{@errorName(e)}),
+                    .result => |r| coord.onStoreResult(r, now) catch |e| log.warn("store result refused: {s}", .{hostlog.errorText(e)}),
                     .finish_done => |f| coord.onFinishResult(f.transaction_id, f.ok, now),
                     .unfinished_done => |ok| coord.onUnfinishedDone(ok, now),
                     .restore_done => |ok| coord.onRestoreDone(ok, now),

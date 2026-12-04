@@ -431,13 +431,16 @@ pub fn Loop(comptime Game: type) type {
             const planned: ?live_mod.Restore = if (comptime live_mod.enabled) planRestore(hc) else null;
             // `--gk-record` saves the seed it ran with.
             hc.agent.seed = seed;
-            if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
+            if (entropy) host.log.line(.info, "engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", .{ @as(c_ulonglong, seed), @as(c_ulonglong, seed) });
             try self.setup(hc.gpa, hc, args, .{ .seed = seed, .hz = hz, .entropy = entropy, .restore = planned });
             hc.agent.seed = self.core.seed; // a loaded save's seed
             // Once per process, after `start` and any restore (the restore keeps the World's address, so the tunables
             // registered by pointer stay valid).
-            try @import("world_agent.zig").register(Self, self, &hc.agent);
-            try @import("world_agent.zig").registerTunables(Self, self);
+            // A hardened build links no World path: the World actions and tunables carry every field name (docs/host.md "Hardened builds").
+            if (comptime !host.log.harden) {
+                try @import("world_agent.zig").register(Self, self, &hc.agent);
+                try @import("world_agent.zig").registerTunables(Self, self);
+            }
             if (comptime live_mod.enabled) {
                 if (self.live.restored) {
                     const r = planned.?;

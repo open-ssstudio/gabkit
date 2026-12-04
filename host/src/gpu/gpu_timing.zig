@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sdl = @import("../../root.zig").sdl;
+const hostlog = @import("../log.zig");
 
 const vulkan_possible = !(builtin.os.tag == .ios or builtin.os.tag == .macos);
 
@@ -275,7 +276,7 @@ extern fn GK_GpuTimingRead(device: *sdl.SDL_GPUDevice, slot: u32, out: [*]Pass, 
 fn log(comptime fmt: []const u8, args: anytype) void {
     var buf: [320]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "gk gpu timing: " ++ fmt, args) catch buf[0..];
-    sdl.SDL_Log("%.*s", @as(c_int, @intCast(text.len)), text.ptr);
+    hostlog.line(.info, "%.*s", .{ @as(c_int, @intCast(text.len)), text.ptr });
 }
 
 var device_handle: ?*sdl.SDL_GPUDevice = null;

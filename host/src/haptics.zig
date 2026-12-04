@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const host = @import("../root.zig");
 const sdl = host.sdl;
 const android = @import("haptics_android.zig");
+const hostlog = @import("log.zig");
 
 /// The ids `play` knows without `define`: the platform's predefined effects (`VibrationEffect.EFFECT_*`).
 pub const Effect = enum(u8) {
@@ -380,9 +381,9 @@ fn run() void {
 fn logResult(result: Result) void {
     switch (result) {
         .ok => {},
-        .no_vibrator => sdl.SDL_Log("GabKit haptics: this device has no vibrator"),
-        .denied => sdl.SDL_Log("GabKit haptics: VIBRATE is not granted, so haptics do nothing (set Identity.vibrate = true in the APK options)"),
-        .failed => sdl.SDL_Log("GabKit haptics: a vibration call failed"),
+        .no_vibrator => hostlog.line(.info, "GabKit haptics: this device has no vibrator", .{}),
+        .denied => hostlog.line(.info, "GabKit haptics: VIBRATE is not granted, so haptics do nothing (set Identity.vibrate = true in the APK options)", .{}),
+        .failed => hostlog.line(.info, "GabKit haptics: a vibration call failed", .{}),
     }
 }
 
@@ -394,7 +395,7 @@ pub fn start(config: Config) !void {
     if (!supported) {
         core = .init(config);
         core.device.store(@backingInt(Device.unsupported), .monotonic);
-        sdl.SDL_Log("GabKit haptics: no vibration on this platform");
+        hostlog.line(.info, "GabKit haptics: no vibration on this platform", .{});
         return;
     }
     try startWith(config, .{ .perform = android.perform });
@@ -434,7 +435,7 @@ pub fn stop() void {
 pub fn play(id: u32) void {
     const outcome = if (supported or thread != null) core.play(id, nowMs()) else unsupportedCall(id != 0);
     if (outcome == .queued and core.takeSignal()) signal();
-    if (outcome == .unknown_id_first) sdl.SDL_Log("GabKit haptics: unknown haptic id %u dropped (1..4 standard, 16..255 from define)", id);
+    if (outcome == .unknown_id_first) hostlog.line(.info, "GabKit haptics: unknown haptic id %u dropped (1..4 standard, 16..255 from define)", .{id});
 }
 
 /// A vibration of `ms` milliseconds (cut to `Config.max_ms`); `amplitude` 1..255 where the device can, null for its default.
