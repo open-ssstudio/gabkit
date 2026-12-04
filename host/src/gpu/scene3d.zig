@@ -1259,8 +1259,11 @@ pub const SceneDraw = struct {
     proj: [16]f32 = Mat4.identity.m,
     clip_map: [4]f32 = @splat(0),
     ortho: bool = false,
-    /// The scene's depth texture is sampled (by the occlusion, the depth of field or a soft particle layer) and so stored.
+    /// The scene's depth texture is sampled (by the occlusion, the depth of field or a soft particle layer), so it is a readable one.
     depth_sampled: bool = false,
+    /// The colour pass's depth is read after it (by the depth of field, a soft layer, a kept depth or a scene effect), so the pass stores it.
+    /// The occlusion reads the prepass's depth, which that pass stores: the colour pass redraws the depth and a tiler need not write it out.
+    depth_kept: bool = false,
     /// The scene's wet settings, and its occlusion map (asked for by them or by an effect).
     wet: ?WetDraw = null,
     occ: ?OccDraw = null,
@@ -3317,6 +3320,7 @@ pub const State = struct {
             .soft = soft_set,
             .keep = keep_set,
             .depth_sampled = ao_set != null or dof_set != null or soft_set or keep_set or effects.depth,
+            .depth_kept = dof_set != null or soft_set or keep_set or effects.depth,
             .wet = wet_set,
             .occ = occ_set,
             .clip_bits = if (clip_height) |level| @bitCast(level) else 0,
@@ -5470,7 +5474,7 @@ pub const State = struct {
             .texture = scene.depth,
             .clear_depth = 0,
             .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
-            .store_op = if (scene.depth_sampled or split_pass) sdl.SDL_GPU_STOREOP_STORE else sdl.SDL_GPU_STOREOP_DONT_CARE,
+            .store_op = if (scene.depth_kept or split_pass) sdl.SDL_GPU_STOREOP_STORE else sdl.SDL_GPU_STOREOP_DONT_CARE,
             .stencil_load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
             .stencil_store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
         };
@@ -5567,7 +5571,7 @@ pub const State = struct {
                 const resume_depth: sdl.SDL_GPUDepthStencilTargetInfo = .{
                     .texture = scene.depth,
                     .load_op = sdl.SDL_GPU_LOADOP_LOAD,
-                    .store_op = if (scene.depth_sampled) sdl.SDL_GPU_STOREOP_STORE else sdl.SDL_GPU_STOREOP_DONT_CARE,
+                    .store_op = if (scene.depth_kept) sdl.SDL_GPU_STOREOP_STORE else sdl.SDL_GPU_STOREOP_DONT_CARE,
                     .stencil_load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
                     .stencil_store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
                 };
