@@ -685,7 +685,7 @@ pub const AoHint = struct {
 };
 
 /// The depth of field's level (docs/3d.md "Depth of field"): `low` blurs a half-size copy with a Gaussian and mixes it in by the radius, `medium`
-/// and `high` gather 24 taps a pixel at full size. Changeable every frame once the pipelines are warm.
+/// and `high` gather 24 taps a pixel, `medium` at half size and `high` at full size. Changeable every frame once the pipelines are warm.
 pub const DofQuality = enum { low, medium, high };
 
 /// A thin lens (perspective cameras). The circle of confusion follows the physical formula for a lens of this focal length and

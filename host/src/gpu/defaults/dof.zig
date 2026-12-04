@@ -79,6 +79,10 @@ pub const Dof = struct {
     low: hp.FullscreenPipes = .{},
     low_down: ?*sdl.SDL_GPUGraphicsPipeline = null,
     low_blur: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    /// `medium`: the half-size gather (dof-mid.frag), the same layout.
+    mid: hp.FullscreenPipes = .{},
+    mid_down: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    mid_gather: ?*sdl.SDL_GPUGraphicsPipeline = null,
     /// The two half-size targets (a pair the passes ping-pong), for the levels that need them and only then.
     half: [2]?*sdl.SDL_GPUTexture = .{ null, null },
     half_size: [2]u32 = .{ 0, 0 },
@@ -109,6 +113,7 @@ pub const Dof = struct {
     fn passesOf(u: Uniform) u32 {
         return switch (levelOf(u)) {
             0 => 4,
+            1 => 3,
             else => 1,
         };
     }
@@ -149,6 +154,9 @@ pub const Dof = struct {
         try self.low.ensure(p, host.shaders.dof_low, 3, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
         if (self.low_down == null) self.low_down = try halfPipeline(p, host.shaders.dof_low_down, 2);
         if (self.low_blur == null) self.low_blur = try halfPipeline(p, host.shaders.dof_low_blur, 1);
+        try self.mid.ensure(p, host.shaders.dof_mid, 3, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
+        if (self.mid_down == null) self.mid_down = try halfPipeline(p, host.shaders.dof_mid_down, 2);
+        if (self.mid_gather == null) self.mid_gather = try halfPipeline(p, host.shaders.dof_mid_gather, 1);
     }
 
     fn halfPipeline(p: *const hp.EnsureParams, fragment: [2][]const u8, samplers: u32) !*sdl.SDL_GPUGraphicsPipeline {
@@ -165,6 +173,7 @@ pub const Dof = struct {
         const uniform = hp.payloadAs(Uniform, payload);
         return switch (levelOf(uniform.*)) {
             0 => self.drawLow(uniform, p, depth),
+            1 => self.drawMid(uniform, p, depth),
             else => self.drawFull(uniform, p, depth),
         };
     }
@@ -198,6 +207,24 @@ pub const Dof = struct {
         sdl.SDL_BindGPUFragmentSamplers(render, 0, &bindings, @intCast(nearest.len + linear.len));
     }
 
+    /// The half-size gather: down (colour and radius), the gather over the half-size texels, then the radius-aware mix with the sharp picture.
+    fn drawMid(self: *Dof, uniform: *const Uniform, p: *const hp.PassParams, depth: *sdl.SDL_GPUTexture) bool {
+        const a = self.half[0] orelse return false;
+        const b = self.half[1] orelse return false;
+        const down = self.mid_down orelse return false;
+        const gather = self.mid_gather orelse return false;
+        const combine = self.mid.pipeline(p.format_slot) orelse return false;
+        if (!pass(p, down, a, &.{ p.input, depth }, &.{}, uniform)) return false;
+        if (!pass(p, gather, b, &.{a}, &.{}, uniform)) return false;
+        const render = hp.begin(p) orelse return false;
+        defer sdl.SDL_EndGPURenderPass(render);
+        sdl.SDL_BindGPUGraphicsPipeline(render, combine);
+        bind(render, p, &.{ p.input, depth, b }, &.{});
+        sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform, @sizeOf(Uniform));
+        sdl.SDL_DrawGPUPrimitives(render, 3, 1, 0, 0);
+        return true;
+    }
+
     /// The half-size Gaussian: down (weighted colour and weight), the blur along x and along y, then the mix with the sharp picture.
     fn drawLow(self: *Dof, uniform: *const Uniform, p: *const hp.PassParams, depth: *sdl.SDL_GPUTexture) bool {
         const a = self.half[0] orelse return false;
@@ -226,7 +253,8 @@ pub const Dof = struct {
     pub fn bindAll(self: *const Dof, render: *sdl.SDL_GPURenderPass, slot: usize) void {
         self.pipes.bindAll(render, slot);
         self.low.bindAll(render, slot);
-        if (slot == hp.slot_hdr) for ([_]?*sdl.SDL_GPUGraphicsPipeline{ self.low_down, self.low_blur }) |pipe| {
+        self.mid.bindAll(render, slot);
+        if (slot == hp.slot_hdr) for ([_]?*sdl.SDL_GPUGraphicsPipeline{ self.low_down, self.low_blur, self.mid_down, self.mid_gather }) |pipe| {
             if (pipe) |x| sdl.SDL_BindGPUGraphicsPipeline(render, x);
         };
     }
@@ -240,12 +268,15 @@ pub const Dof = struct {
 
     pub fn deinit(self: *Dof, device: hp.Device) void {
         self.releaseHalf(device);
-        for ([_]?*sdl.SDL_GPUGraphicsPipeline{ self.low_down, self.low_blur }) |pipe| {
+        for ([_]?*sdl.SDL_GPUGraphicsPipeline{ self.low_down, self.low_blur, self.mid_down, self.mid_gather }) |pipe| {
             if (pipe) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
         }
         self.low_down = null;
         self.low_blur = null;
+        self.mid_down = null;
+        self.mid_gather = null;
         self.low.deinit(device);
+        self.mid.deinit(device);
         self.pipes.deinit(device);
     }
 };

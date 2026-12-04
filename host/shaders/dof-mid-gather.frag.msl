@@ -1,0 +1,94 @@
+// GabKit source SHA-256: f69df2addc9be386fc8265ed4b462a9f5665a7751e068c058b7386cc226934ae
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 plane_num;
+    float4 plane_den;
+    float4 clip_map;
+    float4 box;
+    float4 mode;
+    float4 a;
+    float4 b;
+    float4 view;
+};
+
+struct main0_out
+{
+    float4 out_color [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+float _noise2(thread const float2& p)
+{
+    return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+}
+
+fragment main0_out main0(constant Params& _31 [[buffer(0)]], texture2d<float> t_half [[texture(0)]], sampler t_halfSmplr [[sampler(0)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int2 lo = int2(floor(_31.box.xy));
+    int2 hi = int2(ceil(_31.box.xy + _31.box.zw)) - int2(1);
+    int2 p = int2(gl_FragCoord.xy);
+    int2 hlo = lo >> int2(1);
+    int2 hhi = hi >> int2(1);
+    float4 t0 = t_half.read(uint2(p), 0);
+    float r0 = t0.w;
+    bool _86 = r0 < 0.5;
+    bool _95;
+    if (!_86)
+    {
+        _95 = any(p < hlo);
+    }
+    else
+    {
+        _95 = _86;
+    }
+    bool _103;
+    if (!_95)
+    {
+        _103 = any(p > hhi);
+    }
+    else
+    {
+        _103 = _95;
+    }
+    if (_103)
+    {
+        out.out_color = t0;
+        return out;
+    }
+    float3 sum = t0.xyz;
+    float total = 1.0;
+    float taps = _31.mode.z;
+    float2 param = float2(p);
+    float turn = _noise2(param) * 6.283185482025146484375;
+    float2 dir = float2(cos(turn), sin(turn));
+    float area = (r0 * r0) / taps;
+    float4 _195;
+    for (float i = 0.0; i < taps; i += 1.0)
+    {
+        float r = sqrt((i + 0.5) * area);
+        int2 q = clamp(p + int2(floor((dir * r) + float2(0.5))), hlo, hhi);
+        dir = float2((dir.x * (-0.737368881702423095703125)) - (dir.y * 0.675490319728851318359375), (dir.x * 0.675490319728851318359375) + (dir.y * (-0.737368881702423095703125)));
+        if (all(q == p))
+        {
+            _195 = t0;
+        }
+        else
+        {
+            _195 = t_half.read(uint2(q), 0);
+        }
+        float4 t = _195;
+        float w = fast::clamp((t.w - r) + 1.0, 0.0, 1.0) * step(0.5, t.w);
+        sum += (t.xyz * w);
+        total += w;
+    }
+    out.out_color = float4(sum / float3(total), r0);
+    return out;
+}
