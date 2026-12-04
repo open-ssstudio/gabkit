@@ -1,6 +1,6 @@
-# Save format v1
+# Save format v1 and v2
 
-Implemented by `src/save/` (`gk_save`). GabKit's own format; no byte compatibility with GabCore Runestone.
+Implemented by `src/save/` (`gk_save`). GabKit's own format; no byte compatibility with GabCore Runestone. v2 is v1 plus a MAC (see [Signed saves](#signed-saves-v2)).
 
 ## Envelope
 
@@ -20,13 +20,57 @@ UTF-8 JSON, one document per slot file:
 
 | Field | Meaning |
 |---|---|
-| `schemaVersion` | Envelope format version (this document: 1). A larger value is `VersionMismatch`; the file is left untouched. |
+| `schemaVersion` | Envelope format version: 1, or 2 for a signed save. A larger value is `VersionMismatch`; the file is left untouched. |
+| `mac` | v2 only: 64 lowercase hex digits. Read by the store, ignored by `Doc.parse`. |
 | `build` | Free-form build id of the writer. Optional on read. |
 | `writtenAt` | Unix milliseconds **provided by the host**; the core never reads a clock. Optional on read. |
 | `modules` | Object keyed by module id. Each entry needs an integer `version >= 1` and a `data` value. |
 
 Writers emit modules sorted by id, minified, so equal documents give equal bytes. Modules a build does not know are
 preserved verbatim when the document is rewritten. A malformed envelope is `CorruptData`.
+
+## Signed saves (v2)
+
+Implemented by `src/save/sign.zig` and `Store`. Signing detects edits. It never rejects a save: a lost key, a new phone and a
+forged file look the same on the device, so every parseable save loads, with the same data, whatever its trust.
+
+```json
+{"schemaVersion":2,"mac":"<64 lowercase hex>","build":"1.4.2+77","writtenAt":1700000000123,"modules":{}}
+```
+
+The head up to and including the opening quote of the digits is fixed: `{"schemaVersion":2,"mac":"`. The MAC is HMAC-SHA256 with a
+32-byte key over
+
+```
+"gk-save-2\n" ++ slot ++ "\n" ++ every byte after the 64 digits (from the closing quote of mac to the last byte of the file)
+```
+
+The slot is in the MAC, so a save copied into another slot does not verify. The check runs over the bytes read from disk and
+re-serialises nothing, and the digits are compared in constant time. Anything but that exact shape is not verified: `mac` in
+another place or twice, upper case digits, spaces, a changed or appended byte, or a v1 file.
+
+`Doc.write` and `Loaded.bytes` stay plain v1, so the C ABI is unchanged. The store signs on save (from `Doc.write` output by
+writing the parsed document out again, so a `mac` member in the input is never doubled) and turns a v2 file back into the
+v1 bytes it was signed from on load (a v2 file in another shape comes back as the written-out document), so `Loaded.bytes` is always v1. A build that only reads v1 answers `VersionMismatch` to a v2 file and leaves it in place,
+so a game turns signing on one release after it ships a build that reads v2. Restoring an older genuine save is not detected.
+Cloud saves are `Doc.write` output, unsigned; the receiving device signs when it saves.
+
+`Store.signer` (a `Signer`: the 32-byte key and `fresh`, true when this launch created the key) turns signing on. With
+`signer = null` the store writes the caller's bytes unchanged and every load reports `unchecked`. A load reports one `Trust`:
+
+| `Trust` | Meaning |
+|---|---|
+| `verified` | The signer's key signed the file. |
+| `first_seen` | The key was created this launch (an update, a new phone or a lost key): every load is `first_seen`, whatever its MAC. |
+| `suspect` | Not verified, and the key already existed: the file is unsigned, edited, from another slot or signed by another key. Honest players can be `suspect` (a session that could not read the keystore saves plain v1), so no game should punish on `suspect` alone. |
+| `unchecked` | No signer, or the host could not read its key now. A temporary failure never creates a new key. |
+
+`Store.adopt()` signs the slots written before a key existed: each `<slot>.json` and `<slot>.json.bak` that is valid and does
+not verify is parsed, written out again and signed, atomically. It does nothing unless `Signer.fresh` is set, so calling it on
+every launch cannot bless an edited file. One failing file does not stop the others; the first error is returned at the end. Corrupt files, newer-format files and quarantined files are left
+alone, and `.bak` is only ever rewritten from itself. Create the key in memory, call `adopt`, store the key last: a crash or
+write failure at any point leaves every file as it was or fully signed, and a repeat finishes the rest. Where the key lives on
+a device is the host's job.
 
 ## Modules and migrations
 
@@ -124,9 +168,13 @@ Files in the runtime root, under a directory the host chooses (`saves` by defaul
     is never displaced and the newer data stays available to a newer build.
 
   The new file is then written atomically (below).
+- **sign** (with a `signer`): the validated bytes are signed before anything on disk changes. A valid current file is rotated
+  to `.bak` as it is, signed or not.
 - **load**: read the primary; if it is corrupt, rename it to `.corrupt-<n>` and read `.bak`; if that is corrupt too it
   is quarantined as well and the result is `CorruptData`. Nothing on disk is `NotFound`. A newer-format primary is
-  `VersionMismatch`; load leaves it in place and does not fall back.
+  `VersionMismatch`; load leaves it in place and does not fall back. A signed file loads like any other; the result carries
+  its `Trust` and the v1 bytes. A ticketed load frames its result as `[source | trust << 4][quarantined]` and the bytes; the trust
+  nibble is 0 without a signer, which is the frame `gk_save_load_result` reads.
 - **atomic write**: the bytes go to `<path>.<16 random hex digits>.tmp` (unique per write, so concurrent writers never
   share a tmp file), are synced, renamed over the target, and the parent directory is synced where the platform
   allows it. A crash can leave an orphan `*.tmp`; loading never reads it and directory listings skip names ending in
