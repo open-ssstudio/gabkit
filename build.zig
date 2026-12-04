@@ -32,6 +32,8 @@ const mods = [_]Mod{
     .{ .name = "gk_assets", .path = "src/assets/root.zig", .deps = &.{"gk_hash"} },
     .{ .name = "gk_mesh", .path = "src/mesh/root.zig", .deps = &.{} },
     .{ .name = "gk_scene3d", .path = "src/scene3d/root.zig", .deps = &.{"gk_mesh"} },
+    // The impostor manifest types (docs/formats/impostor.md), shared by `impostor-bake`, its generated module and `gk_impostor`.
+    .{ .name = "gk_impostor_layout", .path = "src/impostor/root.zig", .deps = &.{} },
     // The GKAN 3D skeleton and animation container (pure Zig). The ozz-backed runtime is `gk_anim3d`, built only with -Danim3d.
     .{ .name = "gk_gkan", .path = "src/anim3d/gkan.zig", .deps = &.{} },
     .{ .name = "gk_auth", .path = "src/auth/root.zig", .deps = &.{} },
