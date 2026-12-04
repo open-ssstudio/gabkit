@@ -50,8 +50,8 @@ re-serialises nothing, and the digits are compared in constant time. Anything bu
 another place or twice, upper case digits, spaces, a changed or appended byte, or a v1 file.
 
 `Doc.write` and `Loaded.bytes` stay plain v1, so the C ABI is unchanged. The store signs on save (from `Doc.write` output by
-inserting the member, from other valid JSON by writing the parsed document out again) and turns a v2 file back into the
-v1 bytes it was signed from on load. A build that only reads v1 answers `VersionMismatch` to a v2 file and leaves it in place,
+writing the parsed document out again, so a `mac` member in the input is never doubled) and turns a v2 file back into the
+v1 bytes it was signed from on load (a v2 file in another shape comes back as the written-out document), so `Loaded.bytes` is always v1. A build that only reads v1 answers `VersionMismatch` to a v2 file and leaves it in place,
 so a game turns signing on one release after it ships a build that reads v2. Restoring an older genuine save is not detected.
 Cloud saves are `Doc.write` output, unsigned; the receiving device signs when it saves.
 
@@ -61,12 +61,13 @@ Cloud saves are `Doc.write` output, unsigned; the receiving device signs when it
 | `Trust` | Meaning |
 |---|---|
 | `verified` | The signer's key signed the file. |
-| `first_seen` | Not verified, and the key was created this launch (an update, a new phone or a lost key). |
-| `suspect` | Not verified, and the key already existed: the file is unsigned, edited, from another slot or signed by another key. |
+| `first_seen` | The key was created this launch (an update, a new phone or a lost key): every load is `first_seen`, whatever its MAC. |
+| `suspect` | Not verified, and the key already existed: the file is unsigned, edited, from another slot or signed by another key. Honest players can be `suspect` (a session that could not read the keystore saves plain v1), so no game should punish on `suspect` alone. |
 | `unchecked` | No signer, or the host could not read its key now. A temporary failure never creates a new key. |
 
 `Store.adopt()` signs the slots written before a key existed: each `<slot>.json` and `<slot>.json.bak` that is valid and does
-not verify gets its own bytes re-signed, written atomically. Corrupt files, newer-format files and quarantined files are left
+not verify is parsed, written out again and signed, atomically. It does nothing unless `Signer.fresh` is set, so calling it on
+every launch cannot bless an edited file. One failing file does not stop the others; the first error is returned at the end. Corrupt files, newer-format files and quarantined files are left
 alone, and `.bak` is only ever rewritten from itself. Create the key in memory, call `adopt`, store the key last: a crash or
 write failure at any point leaves every file as it was or fully signed, and a repeat finishes the rest. Where the key lives on
 a device is the host's job.

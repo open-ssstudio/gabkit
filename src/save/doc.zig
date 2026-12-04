@@ -31,6 +31,8 @@ pub const Doc = @This();
 
 arena: std.heap.ArenaAllocator,
 build: []const u8 = "",
+/// The `schemaVersion` the document was parsed from (1 for one built in memory).
+source_version: u32 = 1,
 /// Host-provided unix milliseconds of the last write.
 written_at: i64 = 0,
 entries: std.ArrayList(Entry) = .empty,
@@ -115,6 +117,7 @@ pub fn parse(gpa: Allocator, bytes: []const u8) Error!Doc {
     const sv = intOf(root.object.get("schemaVersion") orelse return error.CorruptData) orelse return error.CorruptData;
     if (sv < 1) return error.CorruptData;
     if (sv > signed_schema_version) return error.VersionMismatch;
+    d.source_version = @intCast(sv);
 
     if (root.object.get("build")) |b| {
         if (b != .string) return error.CorruptData;
