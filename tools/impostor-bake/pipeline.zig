@@ -93,10 +93,16 @@ pub fn bakeModel(gpa: std.mem.Allocator, io: Io, req: Request) !bake.Baked {
     // the root as it needs, so every name stays inside the root.
     var depth: usize = 0;
     for (info.uris) |uri| {
+        // Only plain relative names: they are copied into the work directory, so nothing may point out of it.
+        if (uri.len == 0 or uri[0] == '/' or std.mem.indexOfScalar(u8, uri, '\\') != null or std.mem.indexOfScalar(u8, uri, ':') != null) return error.BadModel;
         var ups: usize = 0;
+        var leading = true;
         var parts = std.mem.splitScalar(u8, uri, '/');
         while (parts.next()) |part| {
-            if (std.mem.eql(u8, part, "..")) ups += 1 else break;
+            if (std.mem.eql(u8, part, "..")) {
+                if (!leading) return error.BadModel;
+                ups += 1;
+            } else leading = false;
         }
         depth = @max(depth, ups);
     }
