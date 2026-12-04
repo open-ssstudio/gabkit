@@ -57,7 +57,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -507,6 +507,8 @@ const Demo = struct {
     aspect: f32 = 16.0 / 9.0,
     /// `--ao` (G3-4 phase 2): ambient occlusion on the scene; the night's ambient is raised so that it shows.
     ao: bool = false,
+    ao_quality: gpu.AoQuality3d = .medium,
+    ao_radius: f32 = 1.2,
     /// `--dof` (isometric tilt-shift band), `--dof-plane` (the same view with a focus plane through the scene, as the horde game sets it) or
     /// `--dof-persp` (a perspective camera with a thin lens).
     dof: Dof = .none,
@@ -715,7 +717,7 @@ const Demo = struct {
 
     fn aoSettings(d: *const Demo) ?gpu.Ao3d {
         if (!d.ao or !d.effectsOn()) return null;
-        return .{ .radius = 1.2, .intensity = 1.6, .quality = .medium };
+        return .{ .radius = d.ao_radius, .intensity = 1.6, .quality = d.ao_quality };
     }
 
     fn dofSettings(d: *const Demo) ?gpu.Dof3d {
@@ -1682,6 +1684,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var showcase = false;
     var field_res: u32 = field_resolution;
     var ao = false;
+    var ao_quality: gpu.AoQuality3d = .medium;
+    var ao_radius: f32 = 1.2;
     var dof: Dof = .none;
     var dof_quality: gpu.DofQuality3d = .medium;
     var pan = false;
@@ -1785,6 +1789,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             field_debug = true;
         } else if (std.mem.eql(u8, arg, "--ao")) {
             ao = true;
+        } else if (std.mem.eql(u8, arg, "--ao-quality") and has_value) {
+            i += 1;
+            ao_quality = std.meta.stringToEnum(gpu.AoQuality3d, args[i]) orelse return error.BadAoQuality;
+        } else if (std.mem.eql(u8, arg, "--ao-radius") and has_value) {
+            i += 1;
+            ao_radius = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, arg, "--dof")) {
             dof = .tilt;
         } else if (std.mem.eql(u8, arg, "--dof-plane")) {
@@ -2062,6 +2072,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.gf_rain = ground and rain;
     if (ground and ground_ref) ao = true; // the Godot scene has SSAO on
     demo.ao = ao;
+    demo.ao_quality = ao_quality;
+    demo.ao_radius = ao_radius;
     demo.dof = dof;
     demo.dof_quality = dof_quality;
     demo.pan = pan;

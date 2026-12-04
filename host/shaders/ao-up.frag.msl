@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 0c2261fd998baaf655b545ecd8765a8e54946f8296a3e2780a13b7c362680596
+// GabKit source SHA-256: 29aed3dc6dce625ca6c693453a6ed8386b69745dc2769c1ffa5a84f25c7f9861
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -38,62 +38,50 @@ fragment main0_out main0(constant Params& _15 [[buffer(0)]], texture2d<float> t_
     float dc = linearDepth(param, _15);
     float inv_tol = 1.0 / (_15.setup.z + (_15.setup.w * dc));
     int2 t0 = frag / int2(scale);
-    int2 last = int2(t_ao.get_width(), t_ao.get_height()) - int2(1);
     float2 f = (float2(frag) - float2(t0 * int2(scale))) / float2(float(scale));
-    float sum = 0.0;
-    float weight = 0.0;
-    float _132;
-    float _158;
-    for (int m = 0; m < 2; m++)
+    float2 corner = (float2(t0) + float2(1.0)) / float2(int2(t_ao.get_width(), t_ao.get_height()));
+    float4 gv = t_ao.gather(t_aoSmplr, corner, int2(0), component::x);
+    float4 gd = t_ao.gather(t_aoSmplr, corner, int2(0), component::y);
+    float4 dd = fast::clamp((gd - float4(dc)) * inv_tol, float4(-16.0), float4(16.0));
+    float4 w = float4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y)) * exp((-dd) * dd);
+    float weight = ((w.x + w.y) + w.z) + w.w;
+    float _191;
+    if (f.y >= 0.5)
     {
-        if (m == 0)
+        float _197;
+        if (f.x >= 0.5)
         {
-            _132 = 1.0 - f.y;
+            _197 = gv.y;
         }
         else
         {
-            _132 = f.y;
+            _197 = gv.x;
         }
-        float wy = _132;
-        if (wy <= 0.0)
-        {
-            continue;
-        }
-        for (int c = 0; c < 2; c++)
-        {
-            if (c == 0)
-            {
-                _158 = 1.0 - f.x;
-            }
-            else
-            {
-                _158 = f.x;
-            }
-            float wx = _158;
-            if (wx <= 0.0)
-            {
-                continue;
-            }
-            float2 t = t_ao.read(uint2(min((t0 + int2(c, m)), last)), 0).xy;
-            if (t.y < (-100000001504746621987668885504.0))
-            {
-                continue;
-            }
-            float dd = (t.y - dc) * inv_tol;
-            float w = (wx * wy) * exp((-dd) * dd);
-            sum += (t.x * w);
-            weight += w;
-        }
-    }
-    float _225;
-    if (weight > 9.9999997473787516355514526367188e-05)
-    {
-        _225 = sum / weight;
+        _191 = _197;
     }
     else
     {
-        _225 = t_ao.read(uint2(min((t0 + int2(int(f.x >= 0.5), int(f.y >= 0.5))), last)), 0).x;
+        float _210;
+        if (f.x >= 0.5)
+        {
+            _210 = gv.z;
+        }
+        else
+        {
+            _210 = gv.w;
+        }
+        _191 = _210;
     }
-    out.out_ao = float4(_225);
+    float nearest = _191;
+    float _223;
+    if (weight > 9.9999997473787516355514526367188e-05)
+    {
+        _223 = dot(gv, w) / weight;
+    }
+    else
+    {
+        _223 = nearest;
+    }
+    out.out_ao = float4(_223);
     return out;
 }

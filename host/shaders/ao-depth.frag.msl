@@ -1,0 +1,24 @@
+// GabKit source SHA-256: f44059f19ab5461e35ab5da4ae4651993fa5f354b341c05ab0d44f902b150299
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 zmap;
+    float4 setup;
+};
+
+struct main0_out
+{
+    float4 out_z [[color(0)]];
+};
+
+fragment main0_out main0(constant Params& _25 [[buffer(0)]], texture2d<float> t_depth [[texture(0)]], sampler t_depthSmplr [[sampler(0)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float z = t_depth.read(uint2((int2(gl_FragCoord.xy) * int2(int(_25.setup.x + 0.5)))), 0).x;
+    out.out_z = float4((_25.zmap.x + (_25.zmap.y * z)) / (_25.zmap.z + (_25.zmap.w * z)), 0.0, 0.0, 0.0);
+    return out;
+}

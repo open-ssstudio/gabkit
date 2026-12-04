@@ -53,8 +53,9 @@ pub const Label = enum(u16) {
     scene3d_blended,
     shadow,
     occlusion,
-    /// The ambient occlusion's passes: the depth prepass, the horizon search, the blur along x, the blur along y, the upsample.
+    /// The ambient occlusion's passes: the depth prepass, the view depths, the horizon search, the blur along x, the blur along y, the upsample.
     ao_depth,
+    ao_view,
     ao_horizon,
     ao_blur_x,
     ao_blur_y,
