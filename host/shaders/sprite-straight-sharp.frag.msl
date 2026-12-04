@@ -1,0 +1,60 @@
+// GabKit source SHA-256: b996b628cec2acf842b53d329a464fd7e96346088d3edb4a550bd1e8e56bd19d
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 flash [[user(locn3), flat]];
+    float4 region [[user(locn4), flat]];
+};
+
+static inline __attribute__((always_inline))
+float2 sharpUv(thread const float2& uv, thread const float2& size, thread float4& region)
+{
+    float2 texel = uv * size;
+    float2 footprint = fast::clamp(fwidth(texel), float2(0.0009765625), float2(1.0));
+    float2 base = floor(texel);
+    float2 d = (texel - base) - float2(0.5);
+    float2 range = float2(0.5) - (footprint * 0.5);
+    float2 at = (base + float2(0.5)) + ((d - fast::clamp(d, -range, range)) / footprint);
+    return fast::clamp(at, region.xy + float2(0.5), region.zw - float2(0.5)) / size;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float2 param = in.texcoord;
+    float2 param_1 = float2(int2(imageTexture.get_width(), imageTexture.get_height()));
+    out.pixel = imageTexture.sample(imageTextureSmplr, sharpUv(param, param_1, in.region), gradient2d(dfdx(in.texcoord), dfdy(in.texcoord))) * in.color;
+    if (in.flash.w > 0.0)
+    {
+        float3 _120;
+        if (in.mode.x == 4.0)
+        {
+            _120 = in.flash.xyz * out.pixel.w;
+        }
+        else
+        {
+            _120 = in.flash.xyz;
+        }
+        float3 target = _120;
+        float4 _133 = out.pixel;
+        float3 _139 = mix(_133.xyz, target, float3(in.flash.w));
+        out.pixel.x = _139.x;
+        out.pixel.y = _139.y;
+        out.pixel.z = _139.z;
+    }
+    return out;
+}
