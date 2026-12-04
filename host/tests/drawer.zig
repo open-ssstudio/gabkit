@@ -5387,3 +5387,142 @@ test "fuzz: patched rect lists match a rebuild vertex for vertex" {
     try std.testing.expect(swap_patches > 20);
     try std.testing.expectEqual(@as(?usize, 0), warm_allocs);
 }
+
+const tile_w = 4;
+const tile_h = 2;
+
+fn tileTexel(x: usize, y: usize) [4]u8 {
+    return .{ @intCast(40 + x * 50), @intCast(30 + y * 120), @intCast(200 - x * 40 - y * 20), 255 };
+}
+
+fn tileAtlas() [tile_w * tile_h * 4]u8 {
+    var pixels: [tile_w * tile_h * 4]u8 = undefined;
+    for (0..tile_h) |y| for (0..tile_w) |x| {
+        pixels[(y * tile_w + x) * 4 ..][0..4].* = tileTexel(x, y);
+    };
+    return pixels;
+}
+
+const tile_out = 16;
+
+/// A 16 x 16 target drawn with one tiled sprite filling it, 4 x 2 texels repeated twice across and four times down, so each
+/// texel is two pixels wide and one pixel tall.
+fn drawTiled(drawer: *gpu.Drawer, target: *gpu.Offscreen, tex: gpu.Texture, tile: gpu.Tile, filter: gpu.Filter, pixels: *[tile_out * tile_out * 4]u8) !void {
+    const sprite: gpu.Sprite = .{
+        .texture = tex,
+        .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h },
+        .dst = .{ .x = 0, .y = 0, .w = tile_out, .h = tile_out },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .blend = .replace,
+        .filter = filter,
+        .tile = tile,
+    };
+    _ = try drawer.render(target.*, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+    try target.readRgba(pixels);
+}
+
+fn expectTiled(pixels: *const [tile_out * tile_out * 4]u8, shift: [2]usize) !void {
+    for (0..tile_out) |y| for (0..tile_out) |x| {
+        // 2 pixels per texel across (8 per tile), 1 pixel down (2 per tile); the pattern moved right and down by the shift.
+        const tx = (x / 2 + tile_w * 4 - shift[0]) % tile_w;
+        const ty = (y + tile_h * 8 - shift[1]) % tile_h;
+        try std.testing.expectEqualSlices(u8, &tileTexel(tx, ty), pixels[(y * tile_out + x) * 4 ..][0..4]);
+    };
+}
+
+test "a tiled sprite repeats its texture, scrolls by whole and fractional tiles, and wraps" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, tile_out, tile_out);
+    defer target.deinit();
+    var pixels: [tile_out * tile_out * 4]u8 = undefined;
+
+    const repeat: [2]f32 = .{ 2, 8 };
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat }, .point, &pixels);
+    try expectTiled(&pixels, .{ 0, 0 });
+    // A quarter tile is one texel across and half a tile (one texel) down: the pattern moves right and down.
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat, .scroll = .{ 0.25, 0.5 } }, .point, &pixels);
+    try expectTiled(&pixels, .{ 1, 1 });
+    // Whole tiles do nothing, and a negative scroll wraps: -0.75 is +0.25.
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat, .scroll = .{ 3.25, 2.5 } }, .point, &pixels);
+    try expectTiled(&pixels, .{ 1, 1 });
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat, .scroll = .{ -0.75, -0.5 } }, .point, &pixels);
+    try expectTiled(&pixels, .{ 1, 1 });
+    // Sharp has no shader that wraps, so it draws nearest.
+    try drawer.enableSharp();
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat, .scroll = .{ 0.5, 0 } }, .sharp, &pixels);
+    try expectTiled(&pixels, .{ 2, 0 });
+
+    // No tile is the plain sprite: one stretch of the texture.
+    try drawTiled(&drawer, &target, tex, .{}, .point, &pixels);
+    for (0..tile_out) |y| for (0..tile_out) |x| {
+        try std.testing.expectEqualSlices(u8, &tileTexel(x * tile_w / tile_out, y * tile_h / tile_out), pixels[(y * tile_out + x) * 4 ..][0..4]);
+    };
+    // A mirrored repeat count mirrors the pattern.
+    try drawTiled(&drawer, &target, tex, .{ .repeat = .{ -2, 8 } }, .point, &pixels);
+    for (0..tile_out) |y| for (0..tile_out) |x| {
+        try std.testing.expectEqualSlices(u8, &tileTexel(tile_w - 1 - (x / 2) % tile_w, y % tile_h), pixels[(y * tile_out + x) * 4 ..][0..4]);
+    };
+}
+
+test "a sprite that is not tiled still clamps at the texture edge with a linear filter" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, tile_out, tile_out);
+    defer target.deinit();
+    var pixels: [tile_out * tile_out * 4]u8 = undefined;
+    try drawTiled(&drawer, &target, tex, .{}, .linear, &pixels);
+    // The corners hold their own texel: a repeating sampler would blend in the opposite edge there.
+    try std.testing.expectEqualSlices(u8, &tileTexel(0, 0), pixels[0..4]);
+    try std.testing.expectEqualSlices(u8, &tileTexel(tile_w - 1, tile_h - 1), pixels[((tile_out - 1) * tile_out + tile_out - 1) * 4 ..][0..4]);
+}
+
+test "a tile needs a whole texture, no material and finite counts" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, tile_out, tile_out);
+    defer target.deinit();
+    const base: gpu.Sprite = .{
+        .texture = tex,
+        .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h },
+        .dst = .{ .x = 0, .y = 0, .w = tile_out, .h = tile_out },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .tile = .{ .repeat = .{ 2, 2 } },
+    };
+    var region = base;
+    region.src.w = 2;
+    var zero = base;
+    zero.tile.repeat = .{ 0, 2 };
+    var nan = base;
+    nan.tile.scroll = .{ std.math.nan(f32), 0 };
+    const flash = gpu.Material.flash(.{ .r = 255, .g = 255, .b = 255, .a = 255 }, 0.5);
+    var material = base;
+    material.material = &flash;
+    for ([_]gpu.Sprite{ region, zero, nan, material }) |bad|
+        try std.testing.expectError(error.InvalidSpriteTile, drawer.render(target, .{ .layers = &.{.{ .world = &.{.{ .sprite = bad }} }} }));
+    // The default material is no material, and a mirrored whole source is whole.
+    const plain: gpu.Material = .default;
+    var fine = base;
+    fine.material = &plain;
+    fine.src = .{ .x = tile_w, .y = tile_h, .w = -tile_w, .h = -tile_h };
+    _ = try drawer.render(target, .{ .layers = &.{.{ .world = &.{.{ .sprite = fine }} }} });
+}

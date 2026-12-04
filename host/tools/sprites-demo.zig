@@ -31,6 +31,20 @@ fn flagPixels() [16 * 16 * 4]u8 {
     return out;
 }
 
+/// A 16 x 16 brick tile whose edges are mortar, so it repeats with no seam and a scroll is easy to read.
+fn brickPixels() [16 * 16 * 4]u8 {
+    var out: [16 * 16 * 4]u8 = undefined;
+    for (0..16) |y| for (0..16) |x| {
+        const row = y / 8;
+        const bx = (x + row * 8) % 16;
+        const mortar = y % 8 == 0 or bx == 0;
+        const shade: u8 = @intCast(150 + ((x * 7 + y * 13) % 5) * 8);
+        const px: [4]u8 = if (mortar) .{ 70, 62, 58, 255 } else .{ shade, @intCast(shade / 3 + 20), @intCast(shade / 4 + 16), 255 };
+        out[(y * 16 + x) * 4 ..][0..4].* = px;
+    };
+    return out;
+}
+
 const Scene = struct {
     name: []const u8,
     width: u32,
@@ -43,6 +57,7 @@ const Rig = struct {
     device: gpu.Device,
     drawer: *gpu.Drawer,
     flag: gpu.Texture,
+    brick: gpu.Texture,
     out_dir: []const u8,
     io: std.Io,
     check_only: bool,
@@ -134,6 +149,37 @@ const Rig = struct {
         if (!solid.isRed(pixelAt(pixels, scene.width, corner_x - 12, 36 + 12))) return error.CheckFailed;
         if (solid.isRed(pixelAt(pixels, scene.width, corner_x + 20, 36 + 12))) return error.CheckFailed;
     }
+
+    /// One brick texture drawn three ways: repeated 4 x 4, the same scrolled by a quarter and a half tile, and repeated 2 x 2
+    /// with a linear filter and the repeat count of one axis negative, which mirrors it.
+    fn tile(r: Rig) !void {
+        const scene: Scene = .{ .name = "tile", .width = 232, .height = 80, .clear = .{ .r = 24, .g = 28, .b = 40, .a = 255 } };
+        const cases = [_]struct { tile: gpu.Tile, filter: gpu.Filter }{
+            .{ .tile = .{ .repeat = .{ 4, 4 } }, .filter = .point },
+            .{ .tile = .{ .repeat = .{ 4, 4 }, .scroll = .{ 0.25, 0.5 } }, .filter = .point },
+            .{ .tile = .{ .repeat = .{ -2.5, 2 }, .scroll = .{ 0, 0.25 } }, .filter = .linear },
+        };
+        var world: [cases.len]gpu.World = undefined;
+        for (cases, 0..) |c, i| world[i] = .{ .sprite = .{
+            .texture = r.brick,
+            .src = .{ .x = 0, .y = 0, .w = 16, .h = 16 },
+            .dst = .{ .x = 8 + 74 * @as(f32, @floatFromInt(i)), .y = 8, .w = 64, .h = 64 },
+            .tint = white,
+            .filter = c.filter,
+            .tile = c.tile,
+        } };
+        const pixels = try r.a.alloc(u8, scene.width * scene.height * 4);
+        defer r.a.free(pixels);
+        try r.finish(scene, &world, pixels);
+        if (!r.check_only) return;
+        // Panel 1 is the tile 4 times across: pixel (x, y) and (x + 16, y + 16) are the same brick. Panel 2 has the pattern
+        // moved 4 pixels right and 8 down, so its pixel (x + 4, y + 8) is panel 1's (x, y).
+        for ([_][2]usize{ .{ 3, 5 }, .{ 20, 11 }, .{ 40, 30 } }) |at| {
+            const base = pixelAt(pixels, scene.width, 8 + at[0], 8 + at[1]);
+            if (!std.mem.eql(u8, &base, &pixelAt(pixels, scene.width, 8 + at[0] + 16, 8 + at[1] + 16))) return error.CheckFailed;
+            if (!std.mem.eql(u8, &base, &pixelAt(pixels, scene.width, 8 + 74 + at[0] + 4, 8 + at[1] + 8))) return error.CheckFailed;
+        }
+    }
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -171,7 +217,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const flag_pixels = flagPixels();
     const flag = try drawer.loadRgba(&flag_pixels, 16, 16, 16 * 4);
     defer drawer.releaseTexture(flag);
-    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .flag = flag, .out_dir = out_dir, .io = init.io, .check_only = check_only };
+    const brick_pixels = brickPixels();
+    const brick = try drawer.loadRgba(&brick_pixels, 16, 16, 16 * 4);
+    defer drawer.releaseTexture(brick);
+    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .flag = flag, .brick = brick, .out_dir = out_dir, .io = init.io, .check_only = check_only };
     try rig.pivot();
+    try rig.tile();
     if (check_only) std.debug.print("sprites-demo: all checks passed\n", .{});
 }

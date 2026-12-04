@@ -1566,6 +1566,7 @@ for a path that falls back and is drawn below 1x.
 | `SpriteLayer` (instanced), the same blends | sharp |
 | UI quads and nine-slices through `UiLayer.filters` | sharp, when not under a soft mask |
 | A sprite or layer with a material (`Sprite.material`, `SpriteLayer.material`) | `point` |
+| A tiled sprite (`Sprite.tile`, [below](#tiled-sprites)) | `point` |
 | A UI command under a soft mask | `point` |
 | `ParticleLayer` and UI particles | `point` |
 | `replace`, `reverse_subtract` and the channel blends | `point` |
@@ -1574,6 +1575,46 @@ for a path that falls back and is drawn below 1x.
 `zig build sharp-demo` draws the same pixel art with `point`, `linear` and `sharp` side by side at 2.5x
 (`--scale S` for another, `--out DIR` for the folder, default `artifacts/sharp`), and `zig build test-sharp` runs the
 reference maths and the pixel tests against a CPU model of the shader at 1x, 2x, 2.5x and 3.3x.
+
+### Tiled sprites
+
+A world `Sprite` can repeat its texture over its `dst` and scroll it, so a game ships one small tile instead of a
+pre-tiled picture. Set `Sprite.tile`:
+
+```zig
+const floor: gpu.Sprite = .{
+    .texture = stone,                                   // its own texture, drawn whole
+    .src = .{ .x = 0, .y = 0, .w = 32, .h = 32 },       // the whole texture
+    .dst = .{ .x = 0, .y = 0, .w = 480, .h = 320 },
+    .tint = white,
+    .tile = .{ .repeat = .{ 480.0 / 64.0, 320.0 / 64.0 }, .scroll = .{ time * 0.1, 0 } },   // 64 pixel tiles, moving right
+};
+```
+
+`repeat` is how many times `src` appears across `dst` on each axis. It is a count and not a tile size, so the game picks
+the pixel size of one tile with `dst.w / repeat[0]`, which stays whole when the art is scaled by a whole number.
+`scroll` is a number of tiles. The pattern moves right and down as it grows, it wraps, and only its fraction is used, so a
+counter that runs for hours does not lose precision. `Tile{}` (repeat 1, scroll 0) is no tiling at all: the sprite
+draws exactly as before, with the same samplers and pipelines.
+
+Tiling is done by the texture sampler, which repeats instead of clamping, so it costs nothing in the fragment shader and
+works with `point`, `linear`, mips, flips (a negative `src.w` or repeat count), tint, flash, rotation, shear and every
+blend. The drawer has a repeating twin for each of its four sprite samplers. The trade-off is what the sampler can wrap:
+
+- **A whole texture only.** The sampler wraps at the edge of the texture, not at the edge of a region, so `src` must be
+  the whole texture (a mirrored source is fine). A tile inside an atlas fails the frame with `error.InvalidSpriteTile`.
+  Wrapping inside a region would need a shader that cannot blend across the region's edge with `linear`, and a second set
+  of pipelines for every blend, so it is left out. Give a tile texture its own texture, or its own array page.
+- **No material.** A material's shader clamps to the region (see [Sprite materials](#sprite-materials)), so a tiled
+  sprite with one is `error.InvalidSpriteTile` as well. A material that repeats its own second texture is
+  `Material.cracks`.
+- **`sharp` draws `point`.** The sharp shader clamps to the region too. Use `linear` for a tile drawn below 1x.
+- **`linear` wraps.** At the tile's edge a linear filter blends in the texel on the opposite side, which is what a
+  seamless tile needs.
+
+`error.InvalidSpriteTile` is also returned for a repeat count that is zero, infinite or not a number, and for a scroll
+that is infinite or not a number. `zig build sprites-demo` draws a floor tile, repeated and scrolled
+(`artifacts/sprites/tile.png`).
 
 ### Instanced sprite layers
 

@@ -47,6 +47,26 @@ pub const Filter = enum {
     sharp,
 };
 
+/// Repeats a sprite's source over its destination, and scrolls it (`Sprite.tile`).
+pub const Tile = struct {
+    /// How many times the source appears across `dst` on each axis. 1 (the default) stretches it once, as a plain sprite.
+    /// A negative count mirrors the pattern. Zero is an error.
+    repeat: [2]f32 = .{ 1, 1 },
+    /// Scroll, in whole tiles. The pattern moves right and down as it grows, and it wraps, so any value is fine; the
+    /// drawer keeps only the fraction so a long scroll stays precise.
+    scroll: [2]f32 = .{ 0, 0 },
+
+    /// Whether the sprite is drawn tiled at all.
+    pub fn active(t: Tile) bool {
+        return t.repeat[0] != 1 or t.repeat[1] != 1 or t.scroll[0] != 0 or t.scroll[1] != 0;
+    }
+
+    /// Fraction of a tile, kept in 0 to 1.
+    fn wrapped(scroll: f32) f32 {
+        return scroll - @floor(scroll);
+    }
+};
+
 pub const Sprite = struct {
     texture: Texture,
     layer: u16 = 0,
@@ -69,6 +89,10 @@ pub const Sprite = struct {
     /// outside 0 to 1 pivot about a point beside the sprite. That point stays fixed on screen while the sprite turns and
     /// stretches around it. `shear` is not affected.
     pivot: [2]f32 = .{ 0.5, 0.5 },
+    /// Repeats `src` across `dst` and scrolls it (docs/host.md, "Tiled sprites"). `src` must be a whole texture, because
+    /// the texture's own wrap does the repeating; a region of an atlas fails the frame with `error.InvalidSpriteTile`, as
+    /// does a material. A tiled sprite draws `sharp` as `point`.
+    tile: Tile = .{},
     /// Round the scaled min corner in target pixels, with ties toward positive infinity.
     /// With rotation or shear, round the destination origin before transforming instead.
     snap: bool = false,
@@ -201,6 +225,8 @@ pub const Run = struct {
     sample: Sample,
     sprite_pipeline: SpritePipeline,
     straight_only: bool,
+    /// Samples with the repeating samplers (`Sprite.tile`).
+    wrap: bool = false,
     clip: Clip,
     moving_clip: u32,
     paint_slot: u16,
@@ -316,7 +342,8 @@ pub const Batch = struct {
         var s = sprite;
         const pipeline = SpritePipeline.forBlend(s.blend);
         // The sharp shaders cover the alpha-family blends without a material or a soft mask.
-        const sample = if (batch.material != 0 or pipeline != .alpha or !std.meta.eql(batch.mask, draw.no_masks)) requested.unsharp() else requested;
+        const tiled = s.tile.active();
+        const sample = if (tiled or batch.material != 0 or pipeline != .alpha or !std.meta.eql(batch.mask, draw.no_masks)) requested.unsharp() else requested;
         std.debug.assert(!s.premultiplied_input or pipeline != .alpha);
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
@@ -356,7 +383,7 @@ pub const Batch = struct {
             .glyph_point, .glyph_linear => {},
         }
         style.layer_and_slot |= @as(u32, batch.paint_slot) << 16;
-        const run = batch.nextRun(s.texture, sample, pipeline, straight, clip, batch.moving_stack[batch.depth]);
+        const run = batch.nextRun(s.texture, sample, pipeline, straight, tiled, clip, batch.moving_stack[batch.depth]);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
         const snap_edges = s.snap and s.rotation == 0 and s.shear[0] == 0 and s.shear[1] == 0;
@@ -365,8 +392,18 @@ pub const Batch = struct {
         const top = if (snap_origin) snapPixel(s.dst.y) else s.dst.y;
         const x = if (snap_edges) snapScaledEdges(left, s.dst.w, s.scale[0], s.pivot[0]) else [2]f32{ left, left + s.dst.w };
         const y = if (snap_edges) snapScaledEdges(top, s.dst.h, s.scale[1], s.pivot[1]) else [2]f32{ top, top + s.dst.h };
-        const u = [2]f32{ s.src.x * iw, (s.src.x + s.src.w) * iw };
-        const v = [2]f32{ s.src.y * ih, (s.src.y + s.src.h) * ih };
+        var u = [2]f32{ s.src.x * iw, (s.src.x + s.src.w) * iw };
+        var v = [2]f32{ s.src.y * ih, (s.src.y + s.src.h) * ih };
+        if (tiled) {
+            // The whole texture, so uv 0 to 1 is one tile and the repeating sampler does the rest. Scrolling moves the
+            // pattern the way the sign says, so the sampled position moves the other way.
+            const du = s.src.w * iw;
+            const dv = s.src.h * ih;
+            u[0] -= Tile.wrapped(s.tile.scroll[0]) * du;
+            u[1] = u[0] + du * s.tile.repeat[0];
+            v[0] -= Tile.wrapped(s.tile.scroll[1]) * dv;
+            v[1] = v[0] + dv * s.tile.repeat[1];
+        }
         const cx = left + s.dst.w * s.pivot[0];
         const cy = top + s.dst.h * s.pivot[1];
         const transformed = !snap_edges and (s.rotation != 0 or s.scale[0] != 1 or s.scale[1] != 1);
@@ -460,7 +497,7 @@ pub const Batch = struct {
         std.debug.assert(batch.used < batch.vertices.len);
         batch.light = true;
         defer batch.light = false;
-        const run = batch.nextRun(solid, .sprite_linear, .alpha, false, clip, 0);
+        const run = batch.nextRun(solid, .sprite_linear, .alpha, false, false, clip, 0);
         const style: GlyphStyle = .{ .mode = .{ intensity, falloff, 0 } };
         for (0..2) |iy| for (0..2) |ix| {
             const x: f32 = @floatFromInt(ix);
@@ -476,12 +513,12 @@ pub const Batch = struct {
         run.count += 6;
     }
 
-    fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip, moving_clip: u32) *Run {
+    fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, wrap: bool, clip: Clip, moving_clip: u32) *Run {
         const local = batch.used % batch.chunk_vertices;
         const array = texture.layers != 0;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.material == batch.material and std.meta.eql(last.mask, batch.mask) and last.light == batch.light and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
+            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.wrap == wrap and last.material == batch.material and std.meta.eql(last.mask, batch.mask) and last.light == batch.light and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
                 // A mixed run keeps its draw boundary and uses shader premultiplication.
                 if (last.paint_slot != batch.paint_slot) last.paint_slot = 0;
                 last.straight_only = last.straight_only and straight;
@@ -490,7 +527,7 @@ pub const Batch = struct {
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .material = batch.material, .mask = batch.mask, .light = batch.light, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .wrap = wrap, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .material = batch.material, .mask = batch.mask, .light = batch.light, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 
@@ -689,4 +726,38 @@ test "a pivot moves the point a sprite turns and scales about, and the centre pi
     batch.quad(snapped, .sprite_point, .{}, null);
     try std.testing.expectEqual([2]f32{ 2, 16 }, batch.vertices[at].xy);
     try std.testing.expectEqual([2]f32{ 18, 24 }, batch.vertices[at + 3].xy);
+}
+
+test "a tile stretches the uv over its repeats, scrolls by the fraction and keeps tiled runs apart" {
+    var batch = try Batch.init(std.testing.allocator, 16);
+    defer batch.deinit(std.testing.allocator);
+    const base: Sprite = .{
+        .texture = .{ .handle = @ptrFromInt(1), .width = 8, .height = 4 },
+        .src = .{ .x = 0, .y = 0, .w = 8, .h = 4 },
+        .dst = .{ .x = 0, .y = 0, .w = 32, .h = 16 },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+    };
+    batch.beginPass(100, 100);
+    batch.quad(base, .sprite_point, .{}, null);
+    try std.testing.expect(!batch.runs[0].wrap);
+    try std.testing.expectEqual([2]f32{ 0, 0 }, batch.vertices[0].uv);
+    try std.testing.expectEqual([2]f32{ 1, 1 }, batch.vertices[3].uv);
+
+    var tiled = base;
+    tiled.tile = .{ .repeat = .{ 3, 2 }, .scroll = .{ 1.25, -0.5 } };
+    batch.quad(tiled, .sprite_sharp, .{}, null);
+    // A tile is its own run on the repeating sampler, and sharp falls back to nearest.
+    try std.testing.expectEqual(@as(usize, 2), batch.run_count);
+    try std.testing.expect(batch.runs[1].wrap);
+    try std.testing.expectEqual(Sample.sprite_point, batch.runs[1].sample);
+    // The pattern moves right and down with the scroll, so the left edge samples a quarter tile earlier: 1.25 wraps to 0.25
+    // and -0.5 to 0.5.
+    try std.testing.expectApproxEqAbs(@as(f32, -0.25), batch.vertices[4].uv[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.75), batch.vertices[7].uv[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.5), batch.vertices[4].uv[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), batch.vertices[7].uv[1], 1e-6);
+
+    batch.quad(tiled, .sprite_point, .{}, null);
+    try std.testing.expectEqual(@as(usize, 2), batch.run_count);
+    try std.testing.expectEqual(@as(u32, 12), batch.runs[1].count);
 }
