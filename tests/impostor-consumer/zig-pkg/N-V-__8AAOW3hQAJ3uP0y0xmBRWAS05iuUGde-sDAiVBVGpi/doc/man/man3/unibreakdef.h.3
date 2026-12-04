@@ -1,0 +1,155 @@
+.TH "unibreakdef.h" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+unibreakdef.h \- Header file for private definitions in the libunibreak library\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include <stdbool\&.h>\fP
+.br
+\fR#include <stddef\&.h>\fP
+.br
+\fR#include 'unibreakbase\&.h'\fP
+.br
+
+.SS "Macros"
+
+.in +1c
+.ti -1c
+.RI "#define \fBARRAY_LEN\fP(x)"
+.br
+.ti -1c
+.RI "#define \fBEOS\fP   0xFFFFFFFF"
+.br
+.RI "Constant value to mark the end of string\&. "
+.in -1c
+.SS "Typedefs"
+
+.in +1c
+.ti -1c
+.RI "typedef \fButf32_t\fP(*) \fBget_next_char_t\fP(const void *, size_t, size_t *)"
+.br
+.RI "Abstract function interface for \fBub_get_next_char_utf8\fP, \fBub_get_next_char_utf16\fP, and \fBub_get_next_char_utf32\fP\&. "
+.in -1c
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "\fButf32_t\fP \fBub_get_next_char_utf8\fP (const void *sv, size_t len, size_t *ip)"
+.br
+.RI "Gets the next Unicode character in a UTF-8 sequence\&. "
+.ti -1c
+.RI "\fButf32_t\fP \fBub_get_next_char_utf16\fP (const void *sv, size_t len, size_t *ip)"
+.br
+.RI "Gets the next Unicode character in a UTF-16 sequence\&. "
+.ti -1c
+.RI "\fButf32_t\fP \fBub_get_next_char_utf32\fP (const void *sv, size_t len, size_t *ip)"
+.br
+.RI "Gets the next Unicode character in a UTF-32 sequence\&. "
+.ti -1c
+.RI "const void * \fBub_bsearch\fP (\fButf32_t\fP ch, const void *ptr, size_t count, size_t size)"
+.br
+.in -1c
+.SH "Detailed Description"
+.PP 
+Header file for private definitions in the libunibreak library\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Wu Yongwei 
+.RE
+.PP
+
+.SH "Macro Definition Documentation"
+.PP 
+.SS "#define ARRAY_LEN( x)"
+\fBValue:\fP
+.nf
+(sizeof(x) / sizeof(x[0]))
+.PP
+.fi
+
+.SS "#define EOS   0xFFFFFFFF"
+
+.PP
+Constant value to mark the end of string\&. It is not a valid Unicode character\&. 
+.SH "Typedef Documentation"
+.PP 
+.SS "typedef \fButf32_t\fP(*) get_next_char_t(const void *, size_t, size_t *)"
+
+.PP
+Abstract function interface for \fBub_get_next_char_utf8\fP, \fBub_get_next_char_utf16\fP, and \fBub_get_next_char_utf32\fP\&. 
+.SH "Function Documentation"
+.PP 
+.SS "const void * ub_bsearch (\fButf32_t\fP ch, const void * ptr, size_t count, size_t size)\fR [inline]\fP"
+
+.SS "\fButf32_t\fP ub_get_next_char_utf16 (const void * sv, size_t len, size_t * ip)"
+
+.PP
+Gets the next Unicode character in a UTF-16 sequence\&. The index will be advanced to the next complete character, unless the end of string is reached in the middle of a UTF-16 surrogate pair\&.
+
+.PP
+\fBParameters\fP
+.RS 4
+\fIsv\fP input UTF-16 string 
+.br
+\fIlen\fP length of the string in words 
+.br
+\fIip\fP pointer to the index 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+the Unicode character beginning at the index; or \fBEOS\fP if end of input is encountered 
+.RE
+.PP
+
+.SS "\fButf32_t\fP ub_get_next_char_utf32 (const void * sv, size_t len, size_t * ip)"
+
+.PP
+Gets the next Unicode character in a UTF-32 sequence\&. The index will be advanced to the next character\&.
+
+.PP
+\fBParameters\fP
+.RS 4
+\fIsv\fP input UTF-32 string 
+.br
+\fIlen\fP length of the string in dwords 
+.br
+\fIip\fP pointer to the index 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+the Unicode character beginning at the index; or \fBEOS\fP if end of input is encountered 
+.RE
+.PP
+
+.SS "\fButf32_t\fP ub_get_next_char_utf8 (const void * sv, size_t len, size_t * ip)"
+
+.PP
+Gets the next Unicode character in a UTF-8 sequence\&. The index will be advanced to the next complete character, unless the end of string is reached in the middle of a UTF-8 sequence\&.
+
+.PP
+\fBParameters\fP
+.RS 4
+\fIsv\fP input UTF-8 string 
+.br
+\fIlen\fP length of the string in bytes 
+.br
+\fIip\fP pointer to the index 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+the Unicode character beginning at the index; or \fBEOS\fP if end of input is encountered 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

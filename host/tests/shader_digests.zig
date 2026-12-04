@@ -33,6 +33,7 @@ const groups = [_]Group{
     .{ .artifacts = "shaders", .sources = "shaders", .sums = "shaders" },
     .{ .artifacts = "shaders/custom", .sources = "shaders/custom", .sums = "shaders", .prefix = "custom/" },
     .{ .artifacts = "shaders/env3d", .sources = "shaders/env3d", .sums = "shaders/env3d" },
+    .{ .artifacts = "shaders/impostor", .sources = "shaders/impostor", .sums = "shaders/impostor" },
     .{ .artifacts = "shaders/effekseer", .sources = "shaders/effekseer", .sums = "shaders", .prefix = "effekseer/" },
     .{ .artifacts = "tests/consumer/materials/compiled", .sources = "tests/consumer/materials", .sums = "tests/consumer/materials/compiled" },
     .{ .artifacts = "tools/scene-edit/shaders", .sources = "tools/scene-edit/shaders", .sums = "tools/scene-edit/shaders", .stamped = false },

@@ -52,6 +52,8 @@ pub fn build(b: *std.Build) void {
     });
     // The optional environment module (ground fog, the interaction field): a game imports it beside gk_host; a game that does not compiles none of it.
     b.modules.put(b.allocator, "gk_env3d", addEnv3d(b, native)) catch @panic("out of memory");
+    // The optional impostor module (pre-rendered crowds, docs/impostors.md): the same contract.
+    b.modules.put(b.allocator, "gk_impostor", addImpostor(b, native)) catch @panic("out of memory");
     // The offline profiler CLI for the build machine, so `addGame`'s `gk-prof` step finds it as `dep.artifact("gk-prof")`. Built only
     // when a step that runs it is requested. Installed only as a dependency: in this package's own build the root-only `gk-prof`
     // step below owns zig-out/bin/gk-prof.
@@ -154,6 +156,10 @@ pub fn build(b: *std.Build) void {
     const run_env3d_tests = b.addRunArtifact(env3d_tests);
     test_step.dependOn(&run_env3d_tests.step);
     b.step("test-env3d", "Run the optional environment module checks").dependOn(&run_env3d_tests.step);
+    // The impostor module's pixel tests: the cell of a clip, the flash, the distance fog and the record buffer (lavapipe in CI).
+    const run_impostor_tests = b.addRunArtifact(b.addTest(.{ .root_module = addImpostor(b, debug) }));
+    test_step.dependOn(&run_impostor_tests.step);
+    b.step("test-impostor", "Run the impostor module's pixel tests").dependOn(&run_impostor_tests.step);
 
     // Release guard: every committed compiled shader matches its sources. It reads the shader files at run time, which the
     // build cache cannot see, so the step always runs (std only; milliseconds).
@@ -879,6 +885,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(crowd_demo);
     const crowd_run = b.addRunArtifact(crowd_demo);
     crowd_run.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    // The impostor baker, for `--impostors` (docs/impostors.md).
+    crowd_run.addArg("--imp-baker");
+    crowd_run.addFileArg(anim_gabkit.namedLazyPath("gk-impostor-bake"));
     crowd_run.addPassthruArgs();
     crowd_run.stdio = .inherit;
     crowd_run.setCwd(b.path("."));
@@ -2898,10 +2907,24 @@ fn addEnv3d(b: *std.Build, m: Modules) *std.Build.Module {
     });
 }
 
+/// `gk_impostor` over host `m`: like `gk_env3d` it reaches the renderer through the public hooks only.
+fn addImpostor(b: *std.Build, m: Modules) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("impostor.zig"),
+        .target = m.host.resolved_target.?,
+        .optimize = m.host.optimize.?,
+        .imports = &.{
+            .{ .name = "gk_host", .module = m.host },
+            .{ .name = "gk_impostor_layout", .module = m.gabkit.module("gk_impostor_layout") },
+        },
+    });
+}
+
 /// The 3D renderer demo; its art is generated in code.
 fn addCrowdDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     const exe = executable(b, m, "crowd-demo", "tools/crowd-demo.zig");
     exe.root_module.addImport("gk_env3d", addEnv3d(b, m));
+    exe.root_module.addImport("gk_impostor", addImpostor(b, m));
     exe.root_module.addImport("gabkit_anim3d", m.gabkit.module("gk_anim3d"));
     exe.root_module.addImport("fixture_gltf", b.createModule(.{ .root_source_file = m.gabkit.path("tools/asset-bake/fixture_gltf.zig") }));
     exe.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);

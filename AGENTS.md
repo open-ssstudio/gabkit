@@ -25,6 +25,7 @@ Zig on GabKit; a host only renders, plays audio, samples input and binds platfor
 | 3D scenes (`gpu.Scene3d`): PBR, lights, shadows, volumetric and ground fog, ambient occlusion, depth of field, costs on a tiler | `docs/3d.md` |
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
 | Frame-by-frame sprites: sprite-bake, scale, `anim` players, host sprite loading | `docs/anim.md` |
+| Impostors (`gk_impostor`, optional): far-away enemies as pre-rendered cards, `zig build impostor-bake`, `addImpostors`, the runtime effect, limits | `docs/impostors.md` |
 | Particle effects: `.zon` format, modules, `particles.System`, hot reload, `fx-preview`, particles vs Effekseer | `docs/particles.md` |
 | Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog`, generated key enums, `gk_ui.LocBridge`, pseudo-locale | `docs/loc.md` |
 | In-app purchase order coordinator (`gk_store`): wire contract, what the server must verify, fake store | `docs/store.md` |

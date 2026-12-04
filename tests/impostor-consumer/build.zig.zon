@@ -1,0 +1,8 @@
+.{
+    .name = .impostor_consumer,
+    .version = "0.1.2",
+    .fingerprint = 0x9ed2f7b0e28796dd,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{ .gabkit = .{ .path = "../.." }, .gabkit_host = .{ .path = "../../host" } },
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig", "assets" },
+}

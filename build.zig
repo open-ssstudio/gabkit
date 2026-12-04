@@ -32,6 +32,8 @@ const mods = [_]Mod{
     .{ .name = "gk_assets", .path = "src/assets/root.zig", .deps = &.{"gk_hash"} },
     .{ .name = "gk_mesh", .path = "src/mesh/root.zig", .deps = &.{} },
     .{ .name = "gk_scene3d", .path = "src/scene3d/root.zig", .deps = &.{"gk_mesh"} },
+    // The impostor manifest types (docs/formats/impostor.md), shared by `impostor-bake`, its generated module and `gk_impostor`.
+    .{ .name = "gk_impostor_layout", .path = "src/impostor/root.zig", .deps = &.{} },
     // The GKAN 3D skeleton and animation container (pure Zig). The ozz-backed runtime is `gk_anim3d`, built only with -Danim3d.
     .{ .name = "gk_gkan", .path = "src/anim3d/gkan.zig", .deps = &.{} },
     .{ .name = "gk_auth", .path = "src/auth/root.zig", .deps = &.{} },
@@ -388,6 +390,11 @@ pub fn build(b: *std.Build) void {
         mesh_consumer.setCwd(b.path("tests/mesh-consumer"));
         mesh_consumer.has_side_effects = true;
         b.step("test-mesh-consumer", "Build a consumer of gabkit and gabkit_ui that bakes a glTF (one GabKit instance)").dependOn(&mesh_consumer.step);
+        // A game that bakes an impostor set and draws it with the host's `gk_impostor` holds two GabKit instances; the manifest type must be one.
+        const impostor_consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test", "--summary", "all" });
+        impostor_consumer.setCwd(b.path("tests/impostor-consumer"));
+        impostor_consumer.has_side_effects = true;
+        b.step("test-impostor-consumer", "Build a game that bakes impostors with addImpostors and imports gk_impostor (one manifest type)").dependOn(&impostor_consumer.step);
         if (as_root) {
             const loc_run = b.addRunFile(loc_baker);
             loc_run.addPassthruArgs();
@@ -781,6 +788,95 @@ fn runSpriteBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modu
             .imports = &.{.{ .name = "gk_anim", .module = anim }},
         }),
         .directory = output,
+    };
+}
+
+pub const ImpostorSetOptions = struct {
+    /// Names the files and the generated module.
+    name: []const u8,
+    /// A directory with the glTF model and the files it names (buffers, textures). It is copied, so an edit of any of them rebakes.
+    source: std.Build.LazyPath,
+    /// The model's path inside `source`.
+    model: []const u8,
+    /// The clips to capture as `name[:frames[:once|loop]]`. Empty: every clip of the model.
+    clips: []const []const u8 = &.{},
+    /// Frames a clip gets when it names no count.
+    frames: u32 = 8,
+    directions: u32 = 8,
+    /// The game camera's angle down from the horizon, in degrees.
+    pitch_degrees: f32 = 35,
+    pixels_per_metre: f32 = 24,
+    /// The model's size as the game places it.
+    scale: f32 = 1,
+    /// Bake the normal texture too (per-pixel lighting). False: colour only.
+    normals: bool = true,
+    /// The coverage a texel needs to stay in the card, 0 to 0.5. 0.5 loses thin parts.
+    alpha_cut: f32 = 0.25,
+    supersample: u32 = 4,
+    atlas_width: u32 = 1024,
+    /// The rate the model's animation is sampled at. Null: 30, or what the model's own `.import.zon` says.
+    vat_fps: ?u32 = null,
+    /// The game's `gk_impostor` module (`host_dep.module("gk_impostor")`): the generated module takes its `Layout` type from it, so the game never holds
+    /// two copies of the manifest types, whichever GabKit instances its dependencies resolve to.
+    runtime: *std.Build.Module,
+    /// Also write plain lit frames and a `sprites.anim.zon` (`frames`), the folder `addSpriteSet` takes.
+    sprite_frames: bool = false,
+};
+
+pub const BakedImpostorSet = struct {
+    /// Everything the baker wrote: the PNGs, `name.zon` and `name.zig`.
+    directory: std.Build.LazyPath,
+    color: std.Build.LazyPath,
+    /// Null when `normals` is false.
+    normal: ?std.Build.LazyPath,
+    manifest: std.Build.LazyPath,
+    /// `@import` of the typed clip ids (`Clip`) and the manifest (`layout`), a `gk_impostor_layout.Layout` constant.
+    zig_module: *std.Build.Module,
+    /// The folder of plain frames, when `sprite_frames` is set.
+    frames: ?std.Build.LazyPath,
+};
+
+/// Bakes a model into an impostor set with `impostor-bake` (docs/impostors.md). The PNGs and the manifest are for the game to load with
+/// `gk_impostor`; `zig_module` is the typed view of the manifest, written against `options.runtime`.
+pub fn addImpostors(b: *std.Build, dep: *std.Build.Dependency, options: ImpostorSetOptions) BakedImpostorSet {
+    const run = b.addRunFile(dep.namedLazyPath("gk-impostor-bake"));
+    const snapshot = b.addWriteFiles().addCopyDirectory(options.source, "sources", .{});
+    run.addArg(options.model);
+    run.addArg("--source");
+    run.addDirectoryArg2(snapshot, .{ .make_absolute = true });
+    run.addArgs(&.{ "--name", options.name });
+    run.addArg("--out");
+    const output = run.addOutputDirectoryArg2("impostor-set", .{});
+    run.addArg("--work");
+    _ = run.addOutputDirectoryArg2("impostor-work", .{});
+    for (options.clips) |clip| run.addArgs(&.{ "--clip", clip });
+    run.addArgs(&.{
+        "--frames",      b.fmt("{d}", .{options.frames}),
+        "--directions",  b.fmt("{d}", .{options.directions}),
+        "--pitch",       b.fmt("{d}", .{options.pitch_degrees}),
+        "--ppm",         b.fmt("{d}", .{options.pixels_per_metre}),
+        "--scale",       b.fmt("{d}", .{options.scale}),
+        "--alpha-cut",   b.fmt("{d}", .{options.alpha_cut}),
+        "--supersample", b.fmt("{d}", .{options.supersample}),
+        "--atlas-width", b.fmt("{d}", .{options.atlas_width}),
+    });
+    if (options.vat_fps) |fps| run.addArgs(&.{ "--vat-fps", b.fmt("{d}", .{fps}) });
+    if (!options.normals) run.addArg("--no-normals");
+    var frames: ?std.Build.LazyPath = null;
+    if (options.sprite_frames) {
+        run.addArg("--sprite-frames");
+        frames = run.addOutputDirectoryArg2("impostor-frames", .{});
+    }
+    return .{
+        .directory = output,
+        .color = output.path(b, b.fmt("{s}-color.png", .{options.name})),
+        .normal = if (options.normals) output.path(b, b.fmt("{s}-normal.png", .{options.name})) else null,
+        .manifest = output.path(b, b.fmt("{s}.zon", .{options.name})),
+        .zig_module = b.createModule(.{
+            .root_source_file = output.path(b, b.fmt("{s}.zig", .{options.name})),
+            .imports = &.{.{ .name = "gk_impostor", .module = options.runtime }},
+        }),
+        .frames = frames,
     };
 }
 
@@ -1422,12 +1518,59 @@ fn addAssetBake(
         }),
     });
     b.addNamedLazyPath("gk-asset-bake-e2e", e2e.getEmittedBin());
+    // The impostor baker (docs/impostors.md): the asset baker in process, then a CPU rasteriser. Needs the mesh baker's libraries.
+    const impostor_baker: ?*std.Build.Step.Compile = if (mesh_enabled) blk: {
+        const impostor_module = b.createModule(.{
+            .root_source_file = b.path("tools/impostor-bake/main.zig"),
+            .target = host,
+            .optimize = tool_optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "gk_asset_bake", .module = lib_module },
+                .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
+                .{ .name = "gk_mesh", .module = host_gabkit.import_table.get("gk_mesh").? },
+                .{ .name = "gk_impostor_layout", .module = host_gabkit.import_table.get("gk_impostor_layout").? },
+            },
+        });
+        impostor_module.addIncludePath(stb.path("."));
+        impostor_module.addCSourceFile(.{ .file = b.path("tools/impostor-bake/stbi.c"), .flags = &.{} });
+        const exe = b.addExecutable(.{ .name = "gk-impostor-bake", .root_module = impostor_module });
+        b.addNamedLazyPath("gk-impostor-bake", exe.getEmittedBin());
+        if (as_root) {
+            const test_module = b.createModule(.{
+                .root_source_file = b.path("tools/impostor-bake/tests.zig"),
+                .target = host,
+                .optimize = .Debug,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "gk_asset_bake", .module = lib_module },
+                    .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
+                    .{ .name = "gk_mesh", .module = host_gabkit.import_table.get("gk_mesh").? },
+                    .{ .name = "gk_impostor_layout", .module = host_gabkit.import_table.get("gk_impostor_layout").? },
+                },
+            });
+            test_module.addIncludePath(stb.path("."));
+            test_module.addCSourceFile(.{ .file = b.path("tools/impostor-bake/stbi.c"), .flags = &.{} });
+            const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_module }));
+            run_tests.setCwd(b.path("."));
+            const step = b.step("test-impostor-bake", "Run the impostor baker's tests (bakes small fixtures)");
+            step.dependOn(&run_tests.step);
+            test_all.dependOn(step);
+        }
+        break :blk exe;
+    } else null;
     if (!as_root) return;
 
     const run = b.addRunFile(baker);
     run.addPassthruArgs();
     run.has_side_effects = true;
     b.step("asset-bake", "Run the asset baker: asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]").dependOn(&run.step);
+    if (impostor_baker) |exe| {
+        const impostor_run = b.addRunArtifact(exe);
+        impostor_run.addPassthruArgs();
+        impostor_run.has_side_effects = true;
+        b.step("impostor-bake", "Bake a model into impostor atlases: impostor-bake -- MODEL.glb [--out DIR] [--clip NAME:FRAMES] [--directions N] [--pitch DEG] [--ppm N] [--no-normals] [--sprite-frames DIR] (docs/impostors.md)").dependOn(&impostor_run.step);
+    }
 
     const unit = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/asset-bake/root.zig"),

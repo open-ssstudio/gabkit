@@ -1,0 +1,41 @@
+.TH "eastasianwidthdata.c" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+eastasianwidthdata.c
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'eastasianwidthdef\&.h'\fP
+.br
+
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "bool \fBub_is_op_east_asian\fP (\fButf32_t\fP ch)"
+.br
+.RI "Returns whether an OP (Open Punctuation) is East Asian\&. "
+.in -1c
+.SH "Function Documentation"
+.PP 
+.SS "bool ub_is_op_east_asian (\fButf32_t\fP ch)"
+
+.PP
+Returns whether an OP (Open Punctuation) is East Asian\&. For the purpose of supporting LB30, being "east asian" here means the char has East_Asian_Width Property F/W/H\&.
+
+.PP
+\fBParameters\fP
+.RS 4
+\fIch\fP Unicode codepoint (must be an OP) 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+it is east asian or not 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

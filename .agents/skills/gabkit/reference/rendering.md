@@ -102,5 +102,9 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
 - Instance and billboard lists are fixed capacity: check capacity before adding, like any per-frame list.
 - Environment effects (interaction field, ground fog, rain streaks) are the optional module `gk_env3d`
   (`dep.module("gk_env3d")`); the renderer keeps only hooks.
+- A horde of far-away enemies as pre-rendered cards is the optional module `gk_impostor`
+  (`dep.module("gk_impostor")`): bake a model with `zig build impostor-bake -- MODEL.glb` or `gabkit.addImpostors`,
+  load the set with `ImpostorEffect.init`, list `effect(&settings)` in `Scene3d.effects` and leave those enemies out of
+  `vat_instances`. Doc: `docs/impostors.md`, including a model-to-game example and the limits.
 - Use one source per module: `host.scene3d` and `host.mesh` in client code. Do not import a second `gk_scene3d` from
   another dependency instance.

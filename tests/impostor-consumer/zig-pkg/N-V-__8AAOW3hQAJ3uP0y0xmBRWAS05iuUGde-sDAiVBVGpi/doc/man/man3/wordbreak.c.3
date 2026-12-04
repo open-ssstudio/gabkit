@@ -1,0 +1,132 @@
+.TH "wordbreak.c" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+wordbreak.c \- Implementation of the word breaking algorithm as described in Unicode Standard Annex 29\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include <assert\&.h>\fP
+.br
+\fR#include <stddef\&.h>\fP
+.br
+\fR#include <string\&.h>\fP
+.br
+\fR#include 'unibreakdef\&.h'\fP
+.br
+\fR#include 'wordbreak\&.h'\fP
+.br
+\fR#include 'wordbreakdata\&.c'\fP
+.br
+\fR#include 'emojidef\&.h'\fP
+.br
+
+.SS "Macros"
+
+.in +1c
+.ti -1c
+.RI "#define \fBIS_WB3ab\fP(cls)"
+.br
+.in -1c
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "void \fBinit_wordbreak\fP (void)"
+.br
+.RI "Initializes the wordbreak internals\&. "
+.ti -1c
+.RI "void \fBset_wordbreaks_utf8\fP (const \fButf8_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the word breaking information for a UTF-8 input string\&. "
+.ti -1c
+.RI "void \fBset_wordbreaks_utf16\fP (const \fButf16_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the word breaking information for a UTF-16 input string\&. "
+.ti -1c
+.RI "void \fBset_wordbreaks_utf32\fP (const \fButf32_t\fP *s, size_t len, const char *lang, char *brks)"
+.br
+.RI "Sets the word breaking information for a UTF-32 input string\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Implementation of the word breaking algorithm as described in Unicode Standard Annex 29\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Tom Hacohen 
+.RE
+.PP
+
+.SH "Macro Definition Documentation"
+.PP 
+.SS "#define IS_WB3ab( cls)"
+\fBValue:\fP
+.nf
+((cls == WBP_Newline) || (cls == WBP_CR) || (cls == WBP_LF))
+.PP
+.fi
+
+.SH "Function Documentation"
+.PP 
+.SS "void init_wordbreak (void )"
+
+.PP
+Initializes the wordbreak internals\&. It currently does nothing, but it may in the future\&. 
+.SS "void set_wordbreaks_utf16 (const \fButf16_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the word breaking information for a UTF-16 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-16 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input (reserved for future use) 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBWORDBREAK_BREAK\fP, \fBWORDBREAK_NOBREAK\fP, or \fBWORDBREAK_INSIDEACHAR\fP 
+.RE
+.PP
+
+.SS "void set_wordbreaks_utf32 (const \fButf32_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the word breaking information for a UTF-32 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-32 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input (reserved for future use) 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBWORDBREAK_BREAK\fP, \fBWORDBREAK_NOBREAK\fP, or \fBWORDBREAK_INSIDEACHAR\fP 
+.RE
+.PP
+
+.SS "void set_wordbreaks_utf8 (const \fButf8_t\fP * s, size_t len, const char * lang, char * brks)"
+
+.PP
+Sets the word breaking information for a UTF-8 input string\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIs\fP input UTF-8 string 
+.br
+\fIlen\fP length of the input 
+.br
+\fIlang\fP language of the input (reserved for future use) 
+.br
+\fIbrks\fP pointer to the output breaking data, containing \fBWORDBREAK_BREAK\fP, \fBWORDBREAK_NOBREAK\fP, or \fBWORDBREAK_INSIDEACHAR\fP 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

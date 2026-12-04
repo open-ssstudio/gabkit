@@ -1,0 +1,9 @@
+<map id="linebreak.h" name="linebreak.h">
+<area shape="rect" id="Node000001" title="Header file for the line breaking algorithm." alt="" coords="123,5,207,31"/>
+<area shape="rect" id="Node000002" href="$linebreak_8c.html" title="Implementation of the line breaking algorithm as described in Unicode Standard Annex 14." alt="" coords="5,79,90,105"/>
+<area shape="poly" id="edge1_Node000001_Node000002" title=" " alt="" coords="134,41,69,81,66,76,130,38"/>
+<area shape="rect" id="Node000003" href="$linebreakdef_8c.html" title="Definition of language&#45;specific data." alt="" coords="114,79,216,105"/>
+<area shape="poly" id="edge2_Node000001_Node000003" title=" " alt="" coords="167,45,167,80,163,77,163,48"/>
+<area shape="rect" id="Node000004" href="$tests__incomplete_8c.html" title="Regression tests for incomplete UTF&#45;8/16 sequences." alt="" coords="240,79,372,105"/>
+<area shape="poly" id="edge3_Node000001_Node000004" title=" " alt="" coords="203,36,285,78,279,79,202,41"/>
+</map>

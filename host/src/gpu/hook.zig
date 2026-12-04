@@ -155,6 +155,9 @@ pub const PayloadWriter = struct {
     a: std.mem.Allocator,
     /// Where `declarePasses` writes (the renderer sets it; null: ignored).
     passes: ?*u32 = null,
+    /// A scene effect's storage for the frame: bytes appended here are uploaded to one GPU storage buffer the effect reads in its draw
+    /// (`PassParams.effect_storage`), at the offset it appended them at. Keep every append a multiple of 16 bytes. Null where a hook has none.
+    storage: ?*std.ArrayListAligned(u8, .@"16") = null,
 
     /// An effect that records more than one render pass in `draw` says how many (the default is 1), so the frame's pass counts add up.
     pub fn declarePasses(w: PayloadWriter, n: u32) void {
