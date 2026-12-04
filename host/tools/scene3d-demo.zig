@@ -8,7 +8,7 @@
 //!   * a UI panel with a second small scene (a rotating hero) in a rounded U8 soft-masked panel: a UI 3D view,
 //!   * a perspective camera orbiting the scene, or an orthographic isometric one (`--ortho`; the video switches halfway).
 //!
-//!   zig build scene3d-demo -- --shot FILE.png [--ortho] [--t SECONDS]   one frame, 960 x 540
+//!   zig build scene3d-demo -- --shot FILE.png [--ortho] [--lit] [--t SECONDS]   one frame, 960 x 540
 //!   zig build scene3d-demo -- --video FILE.mp4 --seconds S               60 fps, perspective then isometric
 //!   zig build scene3d-demo -- --bench                                    CPU ms per frame to build and cull 5,000 instances
 //!   zig build scene3d-demo -- --check                                    asserts and pixel probes (part of `zig build test`)
@@ -442,6 +442,7 @@ const Demo = struct {
 
     fn mainScene(d: *Demo) gpu.Scene3d {
         return .{
+            .lights = if (lit_lights) &demo_lights else &.{},
             .camera = camera(d.time, d.ortho),
             .clear = .{ .color_depth = sky },
             .lighting = sun(d.time),
@@ -502,6 +503,13 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
+/// `--lit`: a point light and a spot light over the main scene, without shadows, so it draws through the lit pipelines.
+var lit_lights = false;
+const demo_lights = [_]gpu.Light3d{
+    .{ .position = .{ 1, 1.5, 0 }, .range = 6, .color = .{ 1, 0.7, 0.4 }, .intensity = 6 },
+    .{ .kind = .spot, .position = .{ 0, 4, 2 }, .direction = .{ 0, -1, -0.3 }, .range = 9, .intensity = 12 },
+};
+
 const Mode = union(enum) { shot: [:0]const u8, video: []const u8, bench, check };
 
 fn run(init: std.process.Init, args: []const [:0]const u8) !void {
@@ -514,7 +522,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--shot") and i + 1 < args.len) {
+        if (std.mem.eql(u8, arg, "--lit")) {
+            lit_lights = true;
+        } else if (std.mem.eql(u8, arg, "--shot") and i + 1 < args.len) {
             i += 1;
             mode = .{ .shot = args[i] };
         } else if (std.mem.eql(u8, arg, "--video") and i + 1 < args.len) {
