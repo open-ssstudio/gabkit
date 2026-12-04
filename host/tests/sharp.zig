@@ -105,6 +105,12 @@ const Art = struct {
     }
 };
 
+/// The first and last texel centre the shader keeps the sample between, for a source span from `lo` to `hi` texels.
+fn centres(lo: f32, hi: f32) [2]f32 {
+    const first = @floor(lo + 1.0 / 64.0) + 0.5;
+    return .{ first, @max(first, @ceil(hi - 1.0 / 64.0) - 0.5) };
+}
+
 /// What a sprite draws in the one pixel centred at (cx, cy), or null where it does not cover it: a CPU model of the
 /// sharp shader and the straight-alpha pipeline over an opaque clear. `margin` leaves out pixels whose centre is that
 /// close to the quad's edge, where coverage is a rasteriser's call.
@@ -128,12 +134,8 @@ fn model(art: Art, s: gpu.Sprite, cx: f32, cy: f32, margin: f32) ?[4]f32 {
     const texel_y = s.src.y + uy / s.dst.h * sh;
     const foot_x = @abs(sw / s.dst.w) * (@abs(cos) + @abs(sin));
     const foot_y = @abs(sh / s.dst.h) * (@abs(cos) + @abs(sin));
-    const lo_x = @min(s.src.x, s.src.x + sw);
-    const hi_x = @max(s.src.x, s.src.x + sw);
-    const lo_y = @min(s.src.y, s.src.y + sh);
-    const hi_y = @max(s.src.y, s.src.y + sh);
-    const at_x = std.math.clamp(shaderTexel(texel_x, foot_x), lo_x + 0.5, hi_x - 0.5);
-    const at_y = std.math.clamp(shaderTexel(texel_y, foot_y), lo_y + 0.5, hi_y - 0.5);
+    const at_x = std.math.clamp(shaderTexel(texel_x, foot_x), centres(@min(s.src.x, s.src.x + sw), @max(s.src.x, s.src.x + sw))[0], centres(@min(s.src.x, s.src.x + sw), @max(s.src.x, s.src.x + sw))[1]);
+    const at_y = std.math.clamp(shaderTexel(texel_y, foot_y), centres(@min(s.src.y, s.src.y + sh), @max(s.src.y, s.src.y + sh))[0], centres(@min(s.src.y, s.src.y + sh), @max(s.src.y, s.src.y + sh))[1]);
     var c = art.bilinear(at_x, at_y);
     const tint = [3]f32{ @floatFromInt(s.tint.r), @floatFromInt(s.tint.g), @floatFromInt(s.tint.b) };
     const flash: f32 = @as(f32, @floatFromInt(s.flash.a)) / 255;
@@ -159,6 +161,7 @@ const Fixture = struct {
         }
         fixture.drawer = try gpu.Drawer.init(std.testing.allocator, fixture.device, options);
         errdefer fixture.drawer.deinit();
+        try fixture.drawer.enableSharp();
         fixture.target = try gpu.Offscreen.init(fixture.device, size, size);
     }
 
@@ -450,6 +453,7 @@ test "a sharp sprite layer matches sharp world sprites, on every blend and with 
     defer device.deinit();
     var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 4 });
     defer drawer.deinit();
+    try drawer.enableSharp();
     const fixture: drawer_tests.SheetFixture = .{};
     const sheet = try drawer.loadSpriteSheet(fixture, &drawer_tests.SheetFixture.pngs, .{});
     defer drawer.releaseSpriteSheet(sheet);
@@ -541,4 +545,89 @@ test "a UI quad and a nine-slice take the filter per command, and a sharp quad d
     };
     try std.testing.expect(checked > 1200);
     try std.testing.expect(worst <= 1);
+}
+
+test "a source rectangle with fractional edges, under a texel, or with no width reads only the texels it touches" {
+    var f: Fixture = undefined;
+    try f.init(.{ .max_quads = 16 });
+    defer f.deinit();
+    const pixels = artPixels(8, 8, 7);
+    const tex = try f.drawer.loadRgba(&pixels, 8, 8, 32);
+    defer f.drawer.releaseTexture(tex);
+    const art: Art = .{ .pixels = &pixels, .w = 8, .h = 8 };
+    const cases = [_]struct { src: ui.draw.Rect, name: []const u8 }{
+        .{ .src = .{ .x = 1.3, .y = 2.2, .w = 3.4, .h = 3.7 }, .name = "fractional" },
+        .{ .src = .{ .x = 2.2, .y = 3.1, .w = 0.5, .h = 0.6 }, .name = "under one texel" },
+        .{ .src = .{ .x = 4, .y = 1.9, .w = 0, .h = 3 }, .name = "no width" },
+        .{ .src = .{ .x = 6.6, .y = 0.4, .w = -2.3, .h = 2.1 }, .name = "flipped and fractional" },
+    };
+    for (cases) |case| for ([_]f32{ 1, 2.5, 3.3 }) |scale| {
+        var s = quad(tex, 9.25, 11.5, scale, 8, 8);
+        s.src = case.src;
+        s.dst.w = @max(6, @abs(case.src.w) * 4 * scale);
+        s.dst.h = @max(6, @abs(case.src.h) * 4 * scale);
+        var label: [64]u8 = undefined;
+        try f.expectModel(art, s, try std.fmt.bufPrint(&label, "{s} at {d}", .{ case.name, scale }), 3);
+    };
+}
+
+test "a sharp sprite is not padded by the material that drew before it" {
+    var f: Fixture = undefined;
+    try f.init(.{ .max_quads = 16 });
+    defer f.deinit();
+    try f.drawer.enableMaterials();
+    const pixels = artPixels(8, 8, 8);
+    const tex = try f.drawer.loadRgba(&pixels, 8, 8, 32);
+    defer f.drawer.releaseTexture(tex);
+    // A padded outline material first, then a plain sharp sprite and a sharp UI quad in the same frame.
+    const outline = gpu.Material.outline(.{ .r = 0, .g = 255, .b = 0, .a = 255 }, 3);
+    var padded = quad(tex, 4, 4, 2, 8, 8);
+    padded.filter = .point;
+    padded.material = &outline;
+    const plain = quad(tex, 30.25, 12.5, 2.5, 8, 8);
+    var alone: Image = undefined;
+    try f.render(&.{plain}, &alone);
+    var got: Image = undefined;
+    try f.render(&.{ padded, plain }, &got);
+    // The plain sprite's rows and columns are the same with or without the material before it.
+    for (12..36) |y| for (30..52) |x| for (0..3) |c|
+        try std.testing.expect(delta(got[(y * size + x) * 4 + c], alone[(y * size + x) * 4 + c]) <= 1);
+
+    var textures = [_]?gpu.Texture{tex};
+    var filters = [_]?gpu.Filter{.sharp};
+    const commands = [_]ui.draw.Command{.{ .quad = .{
+        .texture = 0,
+        .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
+        .dst = .{ .x = 30.25, .y = 12.5, .w = 20, .h = 20 },
+        .tint = white,
+    } }};
+    const frame_layers = [_]gpu.Layer{
+        .{ .world = &.{.{ .sprite = padded }} },
+        .{ .ui = .{ .commands = &commands, .textures = &textures, .filters = &filters } },
+    };
+    _ = try f.drawer.render(f.target, .{ .clear = clear, .layers = &frame_layers });
+    try f.target.readRgba(&got);
+    for (12..36) |y| for (30..52) |x| for (0..3) |c|
+        try std.testing.expect(delta(got[(y * size + x) * 4 + c], alone[(y * size + x) * 4 + c]) <= 1);
+}
+
+test "drawing sharp before enableSharp is an error, and enabling it later works" {
+    var device = try drawer_tests.materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 4 });
+    defer drawer.deinit();
+    const pixels = artPixels(8, 8, 9);
+    const tex = try drawer.loadRgba(&pixels, 8, 8, 32);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const s = quad(tex, 5, 5, 2.5, 8, 8);
+    try std.testing.expectError(error.SharpNotEnabled, drawer.render(target, .{ .layers = &.{.{ .world = &.{.{ .sprite = s }} }} }));
+    var point = s;
+    point.filter = .point;
+    _ = try drawer.render(target, .{ .layers = &.{.{ .world = &.{.{ .sprite = point }} }} });
+    try drawer.enableSharp();
+    try drawer.enableSharp();
+    _ = try drawer.render(target, .{ .layers = &.{.{ .world = &.{.{ .sprite = s }} }} });
 }

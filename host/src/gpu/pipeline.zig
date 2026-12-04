@@ -57,7 +57,7 @@ pub const Set = struct {
     materials: [materials.shader_slots]MaterialPipes = @splat(.{}),
     sprites: [2][sprite_blends.len + 1]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
     /// `Filter.sharp` sprites by `[array][straight]` (premultiplied and additive share the first), and the vertex-less
-    /// sprite layers by `[straight]`. The other blends, materials, masks and particles draw nearest instead.
+    /// sprite layers by `[straight]`. Built by `initSharp` for a game that enabled the filter; null otherwise.
     sharp: [2][2]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
     sharp_instanced: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     /// Vertex-less sprite layers: premultiplied-over, then straight-over.
@@ -110,7 +110,6 @@ pub const Set = struct {
             }
         }
         set.glyph = try create(device, vs, glyph, format, straight, true);
-        try set.initSharp(device, format);
         if (registry.builtin) try set.addMaterial(device, format, 0, builtinFor(registry));
         for (registry.custom, 1..) |desc, slot| {
             if (desc) |d| try set.addMaterial(device, format, slot, d);
@@ -118,9 +117,13 @@ pub const Set = struct {
         return set;
     }
 
-    /// Builds the `Filter.sharp` sprite pipelines: the material vertex stages, which carry the sprite's source bounds, with
-    /// the sharp fragment shaders. Six pipelines per set.
-    fn initSharp(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+    /// Builds the `Filter.sharp` sprite pipelines (`Drawer.enableSharp`): the material vertex stages, which carry the sprite's
+    /// source bounds, with the sharp fragment shaders. Six pipelines per set. Once; atomic. Creating pipelines mid-frame
+    /// breaks the compose rule.
+    pub fn initSharp(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        device_api.Guard.pipelineCreation();
+        if (set.sharp[0][0] != null) return;
+        errdefer set.releaseSharp(device);
         const vs = try shader(device, host.shaders.vertex_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
         const instanced_vs = try shader(device, host.shaders.sprite_instanced_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
@@ -142,6 +145,17 @@ pub const Set = struct {
                 set.sharp_instanced[0] = try create(device, instanced_vs, fs, format, blendState(.alpha), false);
                 set.sharp_instanced[1] = try create(device, instanced_vs, raw, format, straight, false);
             }
+        }
+    }
+
+    pub fn releaseSharp(set: *Set, device: device_api.Device) void {
+        for (&set.sharp) |*row| for (row) |*p| {
+            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            p.* = null;
+        };
+        for (&set.sharp_instanced) |*p| {
+            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            p.* = null;
         }
     }
 

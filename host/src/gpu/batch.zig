@@ -38,11 +38,12 @@ pub const Filter = enum {
     /// Bilinear. Smooth, so pixel art looks blurry.
     linear,
     /// Pixel art that stays crisp at any scale: every art pixel is flat and even, and only about one screen pixel at
-    /// each pixel edge is smoothed. Below one screen pixel per art pixel it is `linear` (with mips when the texture has
-    /// them). It also keeps the sample half a texel inside the sprite's source rectangle, so a sprite in an atlas never
-    /// shows its neighbour. Plain sprites, sprite layers and UI quads with the alpha-family blends draw it; a sprite
-    /// with a material, a masked UI quad, a particle layer, a replace, subtract or channel blend, and a 3D billboard
-    /// draw `point` instead (docs/host.md, "Sharp sprites").
+    /// each pixel edge is smoothed. When an art pixel is smaller than a screen pixel it is `linear` (with mips when the
+    /// texture has them). It keeps the sample inside the sprite's source rectangle, so a sprite in an atlas never shows
+    /// its neighbour. Call `Drawer.enableSharp` first. Sprites, sprite layers and unmasked UI quads draw it with the
+    /// `straight_alpha`, `premultiplied_alpha`, `additive` and `additive_premultiplied` blends. A sprite with a material,
+    /// a UI quad under a soft mask, a particle layer, any other blend and a 3D billboard draw `point` instead, which can
+    /// shimmer when the art is drawn smaller than its size: use `linear` there (docs/host.md, "Sharp sprites").
     sharp,
 };
 
@@ -336,7 +337,7 @@ pub const Batch = struct {
                     // A material or sharp shader clamps to the sprite's region (bounds in texels, in the shadow slot, which
                     // only glyphs read) and a material may need room around it: grow src and dst by the padding.
                     style.shadow = .{ @min(s.src.x, s.src.x + s.src.w), @min(s.src.y, s.src.y + s.src.h), @max(s.src.x, s.src.x + s.src.w), @max(s.src.y, s.src.y + s.src.h) };
-                    if (batch.material_pad != 0) {
+                    if (batch.material != 0 and batch.material_pad != 0) {
                         const pad: f32 = @floatFromInt(batch.material_pad);
                         grow(&s.src.x, &s.src.w, &s.dst.x, &s.dst.w, pad);
                         grow(&s.src.y, &s.src.h, &s.dst.y, &s.dst.h, pad);
@@ -609,4 +610,15 @@ test "sharp samples carry the source bounds and fall back to nearest where no sh
     try std.testing.expectEqual(Sample.sprite_point, batch.runs[8].sample);
     batch.particleRun(texture, .sprite_mip_sharp, false, 0);
     try std.testing.expectEqual(Sample.sprite_mip_point, batch.runs[9].sample);
+
+    // The padding of an earlier material does not grow a later sharp sprite.
+    const before = batch.used;
+    batch.material = 1;
+    batch.material_pad = 3;
+    batch.quad(q, .sprite_point, .{}, null);
+    batch.material = 0;
+    batch.quad(q, .sprite_sharp, .{}, null);
+    try std.testing.expectEqual(@as(f32, 20.0 / 64.0), batch.vertices[before + 4].uv[0]);
+    try std.testing.expectEqual(@as(f32, 12.0 / 64.0), batch.vertices[before + 5].uv[0]);
+    try std.testing.expectEqual([4]f32{ 12, 4, 20, 14 }, batch.vertices[before + 4].glyph.shadow);
 }

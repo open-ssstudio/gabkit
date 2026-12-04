@@ -1,4 +1,4 @@
-// GabKit source SHA-256: b996b628cec2acf842b53d329a464fd7e96346088d3edb4a550bd1e8e56bd19d
+// GabKit source SHA-256: 389f1a49e9dad252cb64fe174e7c1c50b84699b43cb2ee867d397a3939e3dc61
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -29,7 +29,9 @@ float2 sharpUv(thread const float2& uv, thread const float2& size, thread float4
     float2 d = (texel - base) - float2(0.5);
     float2 range = float2(0.5) - (footprint * 0.5);
     float2 at = (base + float2(0.5)) + ((d - fast::clamp(d, -range, range)) / footprint);
-    return fast::clamp(at, region.xy + float2(0.5), region.zw - float2(0.5)) / size;
+    float2 lo = floor(region.xy + float2(0.015625)) + float2(0.5);
+    float2 hi = fast::max(lo, ceil(region.zw - float2(0.015625)) - float2(0.5));
+    return fast::clamp(at, lo, hi) / size;
 }
 
 fragment main0_out main0(main0_in in [[stage_in]], texture2d_array<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
@@ -37,25 +39,25 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d_array<float> imageT
     main0_out out = {};
     float2 param = in.texcoord;
     float2 param_1 = float2(int3(imageTexture.get_width(), imageTexture.get_height(), imageTexture.get_array_size()).xy);
-    float3 _103 = float3(sharpUv(param, param_1, in.region), in.mode.w);
-    out.pixel = imageTexture.sample(imageTextureSmplr, _103.xy, uint(rint(_103.z)), gradient2d(dfdx(in.texcoord), dfdy(in.texcoord))) * in.color;
+    float3 _116 = float3(sharpUv(param, param_1, in.region), in.mode.w);
+    out.pixel = imageTexture.sample(imageTextureSmplr, _116.xy, uint(rint(_116.z)), gradient2d(dfdx(in.texcoord), dfdy(in.texcoord))) * in.color;
     if (in.flash.w > 0.0)
     {
-        float3 _127;
+        float3 _140;
         if (in.mode.x == 4.0)
         {
-            _127 = in.flash.xyz * out.pixel.w;
+            _140 = in.flash.xyz * out.pixel.w;
         }
         else
         {
-            _127 = in.flash.xyz;
+            _140 = in.flash.xyz;
         }
-        float3 target = _127;
-        float4 _140 = out.pixel;
-        float3 _146 = mix(_140.xyz, target, float3(in.flash.w));
-        out.pixel.x = _146.x;
-        out.pixel.y = _146.y;
-        out.pixel.z = _146.z;
+        float3 target = _140;
+        float4 _153 = out.pixel;
+        float3 _159 = mix(_153.xyz, target, float3(in.flash.w));
+        out.pixel.x = _159.x;
+        out.pixel.y = _159.y;
+        out.pixel.z = _159.z;
     }
     return out;
 }

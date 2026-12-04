@@ -1520,7 +1520,12 @@ const hero: gpu.Sprite = .{
 ```
 
 `SpriteLayer.filter` and `UiLayer.filters` take it too. The default stays `Options.linear`, so a game opts in per sprite,
-layer or UI command. A texture's own filter in an asset pack is still only nearest or linear, and games choose `sharp`
+layer or UI command.
+
+Call `Drawer.enableSharp()` once at boot or on a loading screen, as with `enableMaterials`. It builds the pipelines
+(see Cost below) in every target format the drawer has and in every one it creates later. A game that never calls it
+pays nothing, and drawing a `.sharp` sprite, sprite layer or UI command then fails the frame with
+`error.SharpNotEnabled`. Calling it inside `Game.frame` fails with `error.SharpEnabledWhileComposing`. A texture's own filter in an asset pack is still only nearest or linear, and games choose `sharp`
 when they draw.
 
 How it works: the fragment shader moves the sampling position inside each art pixel so that most of the pixel reads
@@ -1532,8 +1537,9 @@ that moves by fractions of a pixel keeps its look. At 1x on whole pixels the res
 - **Below 1x.** When an art pixel covers less than a screen pixel there is nothing to keep flat, and `sharp` is plain
   bilinear, the same as `linear`. A texture with mips picks its level the way `linear` does, so shrinking is not
   no noisier than with `linear`. The pixel tests compare `sharp` with `linear` at 0.37x, 0.5x, 0.8x and 1x.
-- **Atlases.** The sampling position stays half a texel inside the sprite's source rectangle, so a sprite never
-  shows the region next to it in the atlas, whatever the scale, rotation or flip. A test draws each quarter of a
+- **Atlases.** The sampling position stays between the centres of the first and last texel the sprite's source
+  rectangle touches, so a sprite never shows the region next to it in the atlas, whatever the scale, rotation or flip.
+  A source rectangle with fractional edges reads the texels it touches, and one smaller than a texel reads its one texel. A test draws each quarter of a
   four-colour texture on its own, as a 2D texture and as an array page, and every pixel keeps its quarter's colour.
   The outer edge of the sprite is not smoothed (the quad edge is a hard pixel edge, as with `point`). Texels outside
   the sprite's rectangle are never read, so the art needs no padding for `sharp`. Mips still mix regions at their
@@ -1542,13 +1548,14 @@ that moves by fractions of a pixel keeps its look. At 1x on whole pixels the res
   colour of transparent texels match their neighbours) to avoid dark fringes.
 - **Cost.** `point` and `linear` keep their own shaders and pipelines, so they draw the same pixels at the same cost
   as before. A `sharp` fragment adds the screen-space derivatives, a handful of arithmetic and the texture size query,
-  and reads the texture once with explicit gradients. It adds six pipelines per target format when the drawer starts:
+  and reads the texture once with explicit gradients. It adds six pipelines per target format when `enableSharp` runs:
   four for world sprites (a plain or an array texture, each in the premultiplied and in the straight blend) and two for
   sprite layers. Nothing allocates per frame.
 
 Where it applies. `sharp` needs a vertex stage that carries the sprite's bounds, so some paths draw `point` instead.
-This is a documented fallback, not an error, and it keeps the art crisp. With a texture that has mips the fallback keeps
-the mips.
+This is a documented fallback, not an error, and it keeps the art crisp at whole-number scales. With a texture that has
+mips the fallback keeps the mips. `point` can shimmer when the art is drawn smaller than its size, so pick `.linear`
+for a path that falls back and is drawn below 1x.
 
 | Path | `.sharp` draws |
 |---|---|

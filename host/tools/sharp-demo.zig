@@ -147,6 +147,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer device.deinit();
     var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 256 });
     defer drawer.deinit();
+    try drawer.enableSharp();
     const pixels = atlas();
     const texture = try drawer.loadRgba(&pixels, 32, 16, 32 * 4);
     defer drawer.releaseTexture(texture);
