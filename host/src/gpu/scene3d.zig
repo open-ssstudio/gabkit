@@ -210,6 +210,7 @@ pub const Billboard = struct {
     flip_x: bool = false,
     tint: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
     blend: bool = false,
+    /// `.sharp` draws `.point` here: the billboard shaders have no sharp variant.
     filter: Filter = .point,
     /// `.card` only: the lean in radians (positive tilts the top away from the eye) in place of the camera's pitch. Null, or a
     /// non-finite value: the camera's.
@@ -5919,7 +5920,7 @@ pub const State = struct {
                     }
                     const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ 0, 0, 0, 0 }, .cfog = vertex_cfog };
                     sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
-                    const filter: sdl.SDL_GPUFilter = if (d.filter == .point) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
+                    const filter: sdl.SDL_GPUFilter = if (d.filter == .linear) sdl.SDL_GPU_FILTER_LINEAR else sdl.SDL_GPU_FILTER_NEAREST;
                     const smp = s.billboardSampler(filter);
                     const sprite_binding: sdl.SDL_GPUTextureSamplerBinding = .{ .texture = resolver.resolve(resolver.ctx, d.texture.?), .sampler = smp };
                     if (fog_texture) |volume| {

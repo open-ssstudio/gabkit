@@ -7246,9 +7246,9 @@ pub const Drawer = struct {
                 }
                 const sampler: usize = switch (run.sample) {
                     .sprite_point, .glyph_point => 0,
-                    .sprite_linear, .glyph_linear => 1,
+                    .sprite_linear, .glyph_linear, .sprite_sharp => 1,
                     .sprite_mip_point => 2,
-                    .sprite_mip_linear => 3,
+                    .sprite_mip_linear, .sprite_mip_sharp => 3,
                 };
                 if (masked != null) {
                     drawer.bindMasked(cmd, pass.?, run, sampler, target);
@@ -7642,12 +7642,18 @@ fn spriteSample(filter: ?Filter, default: batch.Sample) batch.Sample {
     return switch (filter orelse return default) {
         .point => .sprite_point,
         .linear => .sprite_linear,
+        .sharp => .sprite_sharp,
     };
 }
 
 fn spriteSampleFor(texture: Texture, filter: ?Filter, default: batch.Sample) batch.Sample {
     const base = spriteSample(filter, default);
-    return if (!texture.mips) base else if (base == .sprite_linear) .sprite_mip_linear else .sprite_mip_point;
+    if (!texture.mips) return base;
+    return switch (base) {
+        .sprite_linear => .sprite_mip_linear,
+        .sprite_sharp => .sprite_mip_sharp,
+        else => .sprite_mip_point,
+    };
 }
 
 fn lookup(textures: []const ?Texture, id: draw.TextureId) !Texture {
