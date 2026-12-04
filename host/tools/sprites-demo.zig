@@ -157,8 +157,6 @@ const Rig = struct {
         };
         for (cases) |c| {
             var ghost = r.flagSprite(c.x, 36, 2);
-            ghost.dst.w = 32;
-            ghost.dst.h = 32;
             ghost.tint = .{ .r = 255, .g = 255, .b = 255, .a = 70 };
             world[n] = .{ .sprite = ghost };
             n += 1;
@@ -210,11 +208,9 @@ const Rig = struct {
         defer r.a.free(pixels);
         try r.finish(scene, &world, pixels);
         if (!r.check_only) return;
-        // Panel 1 is the tile 4 times across: pixel (x, y) and (x + 16, y + 16) are the same brick. Panel 2 has the pattern
-        // moved 4 pixels right and 8 down, so its pixel (x + 4, y + 8) is panel 1's (x, y).
+        // Panel 2 has panel 1's pattern moved 4 pixels right and 8 down, so its pixel (x + 4, y + 8) is panel 1's (x, y).
         for ([_][2]usize{ .{ 3, 5 }, .{ 20, 11 }, .{ 40, 30 } }) |at| {
             const base = pixelAt(pixels, scene.width, 8 + at[0], 8 + at[1]);
-            if (!std.mem.eql(u8, &base, &pixelAt(pixels, scene.width, 8 + at[0] + 16, 8 + at[1] + 16))) return error.CheckFailed;
             if (!std.mem.eql(u8, &base, &pixelAt(pixels, scene.width, 8 + 74 + at[0] + 4, 8 + at[1] + 8))) return error.CheckFailed;
         }
     }

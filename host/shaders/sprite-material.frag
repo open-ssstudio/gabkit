@@ -2,8 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "material.glsl"
 // The built-in materials, one shader switched by a kind (the MaterialId): 1 flash, 2 tint, 3 outline, 4 dissolve,
-// 5 palette, 6 grayscale, 7 glow, 8 cracks. Outline takes 8 texel fetches per ring, up to 4 rings; glow takes 32 for the pixels the
-// sprite does not cover. Parameters (docs/host.md, "Sprite materials"):
+// 5 palette, 6 grayscale, 7 glow, 8 cracks. Outline takes 8 texel fetches per ring, up to 4 rings; glow takes 32 bilinear gathers for the
+// pixels the sprite does not cover. Parameters (docs/host.md, "Sprite materials"):
 //   p0.x base amount, added to the instance weight (cracks: the damage, no weight); p0.y, p0.z kind-specific (palette: row;
 //        glow: core and soft texels; cracks: pattern offset in texels); p0.w kind
 //   p1   colour (flash rgb, tint rgba, outline rgba, dissolve edge rgba, glow rgba, crack ink rgba)
@@ -18,24 +18,35 @@ float noiseAt(ivec2 cell) {
     return float(h & 255u) / 256.0;
 }
 
-// 32 points of the unit disk, evenly spread by area (a golden-angle spiral: point i is at radius sqrt((i + 0.5) / 32), angle
-// i * 2.39996). The glow reads the sprite's alpha at these points scaled by its reach; mirrored in tests/drawer.zig.
-const vec2 glowPoints[32] = vec2[32](
-    vec2(0.1250000, 0.0000000), vec2(-0.1596450, 0.1462479), vec2(0.0244362, -0.2784383), vec2(0.2012222, 0.2624588),
-    vec2(-0.3692676, -0.0653182), vec2(0.3498025, -0.2225157), vec2(-0.1170021, 0.4352419), vec2(-0.2231357, -0.4296341),
-    vec2(0.4841151, 0.1767981), vec2(-0.5036411, 0.2078957), vec2(0.2427883, -0.5188245), vec2(0.1794144, 0.5720013),
-    vec2(-0.5407570, -0.3133797), vec2(0.6343695, -0.1394644), vec2(-0.3871458, 0.5506751), vec2(-0.0894397, -0.6901996),
-    vec2(0.5490718, 0.4627583), vec2(-0.7388785, 0.0305549), vec2(0.5389551, -0.5363323), vec2(-0.0360582, 0.7797915),
-    vec2(-0.5128175, -0.6145268), vec2(0.8123596, 0.1093018), vec2(-0.6883106, 0.4789086), vec2(0.1880861, -0.8360614),
-    vec2(0.4350333, 0.7591911), vec2(-0.8504484, -0.2713162), vec2(0.8261024, -0.3816803), vec2(-0.3578882, 0.8551556),
-    vec2(-0.3194073, -0.8880338), vec2(0.8499086, 0.4466882), vec2(-0.9440346, 0.2488445), vec2(0.5365958, -0.8345298));
-
 // Whether the crack pattern shows at a sprite-space texel position (in texels from the region's centre) at this damage.
 bool crackAt(vec2 local, float damage) {
     ivec2 size = textureSize(auxTexture, 0);
     ivec2 cell = ivec2(floor(local));
-    ivec2 wrapped = ((cell % size) + size) % size;
+    // A floored remainder: `%` of a negative cell is not defined.
+    ivec2 wrapped = cell - size * ivec2(floor((vec2(cell) + 0.5) / vec2(size)));
     return texelFetch(auxTexture, wrapped, 0).r > 1.0 - damage;
+}
+
+// The sprite's alpha before the tint, filtered bilinearly, at a texel position; zero outside the region. One gather reads the
+// 2 x 2 texels the filter blends, and a texel outside the region counts as empty, so a neighbour in the atlas never bleeds in.
+float glowAlphaAt(vec2 texel) {
+    vec2 p = texel - 0.5;
+    vec2 base = floor(p);
+    vec2 f = p - base;
+    vec2 uv = (base + 1.0) / materialTextureSize();
+#ifdef SPRITE_ARRAY
+    vec4 g = textureGather(imageTexture, vec3(uv, mode.w), 3);
+#else
+    vec4 g = textureGather(imageTexture, uv, 3);
+#endif
+    vec2 c0 = base + 0.5;
+    vec2 c1 = base + 1.5;
+    float x0 = (c0.x >= region.x && c0.x < region.z) ? 1.0 - f.x : 0.0;
+    float x1 = (c1.x >= region.x && c1.x < region.z) ? f.x : 0.0;
+    float y0 = (c0.y >= region.y && c0.y < region.w) ? 1.0 - f.y : 0.0;
+    float y1 = (c1.y >= region.y && c1.y < region.w) ? f.y : 0.0;
+    // Gather order: (x0, y1), (x1, y1), (x1, y0), (x0, y0).
+    return g.w * x0 * y0 + g.z * x1 * y0 + g.y * x1 * y1 + g.x * x0 * y1;
 }
 
 void main() {
@@ -89,27 +100,33 @@ void main() {
         // The sprite's own alpha, blurred: the share of the disk of radius `reach` around the pixel that the sprite covers.
         // A straight edge at distance d outside the sprite leaves a known share, so dividing by the share at d = core gives
         // full strength out to `core` texels and then a soft falloff reaching nothing at `reach`; corners, holes and thin
-        // parts take the share they really have, so the glow follows the shape and is never a round halo. A covered pixel
-        // needs no glow and reads nothing.
+        // parts take the share they really have, so the glow follows the shape and is never a round halo. The 32 points are
+        // spread by area (point i is at radius sqrt((i + 0.5) / 32), turned by the golden angle from the one before) and
+        // each reads the alpha with bilinear filtering, so the glow changes smoothly as the sprite moves. Coverage ignores
+        // the tint, which only fades the result. A covered pixel needs no glow, and a glow of no strength reads nothing.
         float core = max(p0.y, 0.0);
         float reach = core + max(p0.z, 0.0);
-        if (c.a < 1.0 && reach > 0.0) {
+        float strength = p1.a * t * color.a;
+        float own = c.a / max(color.a, 0.0001);
+        if (own < 1.0 && reach > 0.0 && strength > 0.0) {
             vec2 at = materialTexel();
+            vec2 dir = vec2(1.0, 0.0);
             float share = 0.0;
-            for (int i = 0; i < 32; i++)
-                share += materialAlphaAt(at + glowPoints[i] * reach);
+            for (int i = 0; i < 32; i++) {
+                share += glowAlphaAt(at + dir * (sqrt((float(i) + 0.5) / 32.0) * reach));
+                dir = vec2(dir.x * -0.7373689 - dir.y * 0.6754903, dir.x * 0.6754903 + dir.y * -0.7373689);
+            }
             share /= 32.0;
             float x = min(core / reach, 0.999);
             float edgeShare = max((acos(x) - x * sqrt(1.0 - x * x)) / 3.14159265, 0.02);
-            float glow = smoothstep(0.0, 1.0, share / edgeShare);
-            float oa = p1.a * glow * t;
+            float oa = strength * smoothstep(0.0, 1.0, share / edgeShare);
             c = c + vec4(p1.rgb * oa, oa) * (1.0 - c.a);
         }
     } else if (kind == 8) {
         // Cracks from a tiling pattern in the aux texture, drawn only where the sprite is. The pattern is read in the
-        // sprite's own texels, its centre on the region's centre, moved by (p0.y, p0.z). A pattern value v shows once the
+        // sprite's own texels, its centre on the region's centre (both rounded down to a texel), moved by (p0.y, p0.z). A pattern value v shows once the
         // damage p0.x is above 1 - v. The edge colour fills the pixel one texel right and down of a crack.
-        vec2 local = materialTexel() - (region.xy + region.zw) * 0.5 + vec2(textureSize(auxTexture, 0)) * 0.5 + p0.yz;
+        vec2 local = materialTexel() - floor((region.xy + region.zw) * 0.5) + floor(vec2(textureSize(auxTexture, 0)) * 0.5) + p0.yz;
         float damage = clamp(p0.x, 0.0, 1.0);
         if (damage > 0.0 && c.a > 0.0) {
             if (crackAt(local, damage))

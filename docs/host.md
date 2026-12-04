@@ -1593,7 +1593,7 @@ const floor: gpu.Sprite = .{
 
 `repeat` is how many times `src` appears across `dst` on each axis. It is a count and not a tile size, so the game picks
 the pixel size of one tile with `dst.w / repeat[0]`, which stays whole when the art is scaled by a whole number.
-`scroll` is a number of tiles. The pattern moves right and down as it grows, it wraps, and only its fraction is used, so a
+`scroll` is a number of tiles. The pattern moves right and down as it grows (also with a negative repeat count), it wraps, and only its fraction is used, so a
 counter that runs for hours does not lose precision. `Tile{}` (repeat 1, scroll 0) is no tiling at all: the sprite
 draws exactly as before, with the same samplers and pipelines.
 
@@ -1612,8 +1612,8 @@ blend. The drawer has a repeating twin for each of its four sprite samplers. The
 - **`linear` wraps.** At the tile's edge a linear filter blends in the texel on the opposite side, which is what a
   seamless tile needs.
 
-`error.InvalidSpriteTile` is also returned for a repeat count that is zero, infinite or not a number, and for a scroll
-that is infinite or not a number. `zig build sprites-demo` draws a floor tile, repeated and scrolled
+`error.InvalidSpriteTile` is also returned for a repeat count or a scroll that is infinite or not a number. A repeat count
+of zero is allowed: it shows one texel stretched, so a bar can grow from nothing. `zig build sprites-demo` draws a floor tile, repeated and scrolled
 (`artifacts/sprites/tile.png`).
 
 ### Instanced sprite layers
@@ -1839,20 +1839,24 @@ shade: a transparent pixel in the grown border costs the material's full taps, s
 more than `max_pad` through `Material.custom` and the frame fails with `error.InvalidMaterial`.
 
 **`glow` cost.** The glow measures how much of a disk of radius `core + soft` around each pixel the sprite covers. It reads
-the sprite's alpha at 32 fixed points of that disk (a golden-angle spiral, so the points spread evenly by area and none
-line up), one texel fetch each. For a straight edge that share is known for every distance, so dividing by the share at
-`core` gives full strength out to `core` texels and a smooth fall to nothing at the reach. Corners, holes and thin parts
-take the share they really have, so the glow follows the shape and is never a round halo: it rounds off a little at a
-convex corner and a thin horn glows less than a body, as with any blur. **32 fetches for each pixel the sprite does not
-cover, whatever the reach**, and none for a pixel it covers fully, so a card-sized sprite pays only along its border and in
-the grown quad. That is cheap beside a blur pass but not free on a fragment-bound phone: draw the glow on the few sprites
-that need it (the one selected, the one about to strike), keep `core + soft` as small as the art allows because the grown
-quad is more pixels to shade, and measure on the device. A large reach spreads the 32 points thin, so over 12 texels the
-falloff gets grainy. Texels are the sprite's own: at 3x the glow is 3 times as wide on screen. As with an outline, it
-never reads past the sprite's region in an atlas.
+the sprite's alpha at 32 points of that disk, spread evenly by area (each turned by the golden angle from the one before,
+so none line up). Each read is one `textureGather`, which fetches the 2 x 2 texels around the point and filters them
+bilinearly in the shader, so the glow changes smoothly as the sprite moves instead of flickering as taps cross texel edges. For a
+straight edge the covered share is known for every distance, so dividing by the share at `core` gives full strength out to
+`core` texels and a smooth fall to nothing at the reach. Corners, holes and thin parts take the share they really have, so
+the glow follows the shape and is never a round halo: it rounds off a little at a convex corner and a thin horn glows less than a
+body, as with any blur. **32 gathers for each pixel the sprite does not cover, whatever the reach**, and none for a pixel it covers
+fully, or when the glow has no strength, so a card-sized sprite pays only along its border and in the grown quad. That is cheap
+beside a blur pass but not free on a fragment-bound phone: draw the glow on the few sprites that need it (the one selected, the one
+about to strike), keep `core + soft` as small as the art allows because the grown quad is more pixels to shade, and measure on
+the device. A large reach spreads the 32 points thin, so over 12 texels the falloff gets grainy. The tint only fades the
+glow: a sprite that fades out takes its glow with it, and the glow never shows behind the sprite's body. Texels are the sprite's own:
+at 3x the glow is 3 times as wide on screen. As with an outline, it never reads past the sprite's region in an atlas. The gather is
+unverified on Metal (the MSL is generated). `zig build sprites-demo` draws a blob in the game's glow colours
+(`artifacts/sprites/glow.png`).
 
 **`cracks`.** One greyscale pattern serves every sprite. It is read nearest, wraps, and is laid over the sprite in the
-sprite's own texels with its centre on the centre of the sprite's region, moved by `offset`: give each sprite its own
+sprite's own texels with its centre on the centre of the sprite's region (the centres of region and pattern both rounded down to a texel), moved by `offset`: give each sprite its own
 offset (its board position, say) so neighbours do not crack alike. A pattern texel with value v (the red channel, 0 to 1)
 shows once `damage` is above `1 - v`, so a mask of 255 for early cracks and 128 for heavy ones makes two stages from one
 number. `0` shows nothing, `0.25` the early cracks, `0.75` both; to follow health pass `1 - health`, and for stages at two

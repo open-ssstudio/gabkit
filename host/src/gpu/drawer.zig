@@ -7686,11 +7686,10 @@ fn generateMips(device: Device, cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SD
     }
 }
 
-/// Whether a tiled sprite can draw: finite non-zero repeats and scroll, the source covers the whole texture (the sampler
+/// Whether a tiled sprite can draw: finite repeats and scroll, the source covers the whole texture (the sampler
 /// wraps at the texture's edge, not a region's) and there is no material (its shader clamps to the region).
 fn tileFits(s: Sprite) bool {
     for (s.tile.repeat ++ s.tile.scroll) |v| if (!std.math.isFinite(v)) return false;
-    if (s.tile.repeat[0] == 0 or s.tile.repeat[1] == 0) return false;
     if (if (s.material) |m| m.id != .default else false) return false;
     const whole_x = @min(s.src.x, s.src.x + s.src.w) == 0 and @abs(s.src.w) == @as(f32, @floatFromInt(s.texture.width));
     const whole_y = @min(s.src.y, s.src.y + s.src.h) == 0 and @abs(s.src.h) == @as(f32, @floatFromInt(s.texture.height));

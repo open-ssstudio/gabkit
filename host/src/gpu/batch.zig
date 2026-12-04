@@ -50,7 +50,7 @@ pub const Filter = enum {
 /// Repeats a sprite's source over its destination, and scrolls it (`Sprite.tile`).
 pub const Tile = struct {
     /// How many times the source appears across `dst` on each axis. 1 (the default) stretches it once, as a plain sprite.
-    /// A negative count mirrors the pattern. Zero is an error.
+    /// A negative count mirrors the pattern. Zero shows one texel stretched, so a bar can grow from nothing.
     repeat: [2]f32 = .{ 1, 1 },
     /// Scroll, in whole tiles. The pattern moves right and down as it grows, and it wraps, so any value is fine; the
     /// drawer keeps only the fraction so a long scroll stays precise.
@@ -375,8 +375,12 @@ pub const Batch = struct {
                     style.shadow = .{ @min(s.src.x, s.src.x + s.src.w), @min(s.src.y, s.src.y + s.src.h), @max(s.src.x, s.src.x + s.src.w), @max(s.src.y, s.src.y + s.src.h) };
                     if (batch.material != 0 and batch.material_pad != 0) {
                         const pad: f32 = @floatFromInt(batch.material_pad);
+                        const old_dst = s.dst;
                         grow(&s.src.x, &s.src.w, &s.dst.x, &s.dst.w, pad);
                         grow(&s.src.y, &s.src.h, &s.dst.y, &s.dst.h, pad);
+                        // The pivot is a fraction of dst: keep it on the same point of the sprite as dst grows about its centre.
+                        if (s.dst.w != 0) s.pivot[0] = 0.5 + (s.pivot[0] - 0.5) * old_dst.w / s.dst.w;
+                        if (s.dst.h != 0) s.pivot[1] = 0.5 + (s.pivot[1] - 0.5) * old_dst.h / s.dst.h;
                     }
                 }
             },
@@ -399,9 +403,10 @@ pub const Batch = struct {
             // pattern the way the sign says, so the sampled position moves the other way.
             const du = s.src.w * iw;
             const dv = s.src.h * ih;
-            u[0] -= Tile.wrapped(s.tile.scroll[0]) * du;
+            // A mirrored axis (negative repeat) samples backwards, so its scroll flips to keep the pattern moving right and down.
+            u[0] -= Tile.wrapped(s.tile.scroll[0]) * du * std.math.sign(s.tile.repeat[0]);
             u[1] = u[0] + du * s.tile.repeat[0];
-            v[0] -= Tile.wrapped(s.tile.scroll[1]) * dv;
+            v[0] -= Tile.wrapped(s.tile.scroll[1]) * dv * std.math.sign(s.tile.repeat[1]);
             v[1] = v[0] + dv * s.tile.repeat[1];
         }
         const cx = left + s.dst.w * s.pivot[0];
@@ -760,4 +765,65 @@ test "a tile stretches the uv over its repeats, scrolls by the fraction and keep
     batch.quad(tiled, .sprite_point, .{}, null);
     try std.testing.expectEqual(@as(usize, 2), batch.run_count);
     try std.testing.expectEqual(@as(u32, 12), batch.runs[1].count);
+}
+
+test "a padded material keeps an off-centre pivot on the same point of the sprite" {
+    var batch = try Batch.init(std.testing.allocator, 16);
+    defer batch.deinit(std.testing.allocator);
+    const base: Sprite = .{
+        .texture = .{ .handle = @ptrFromInt(1), .width = 16, .height = 16 },
+        .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
+        .dst = .{ .x = 10, .y = 20, .w = 8, .h = 8 },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .rotation = std.math.pi / 2.0,
+        .pivot = .{ 0, 1 },
+    };
+    batch.beginPass(100, 100);
+    batch.material = 1;
+    batch.material_pad = 4;
+    defer batch.material = 0;
+    // A quarter turn about the sprite's bottom left corner (10, 28) sends (x, y) to (38 - y, x + 18). The padded quad is the
+    // sprite grown by 4 on each side, (6, 16) to (22, 32), so its corners land at (22, 24) and (6, 40).
+    for ([_]bool{ false, true }) |snap| {
+        var turned = base;
+        turned.snap = snap;
+        const at = batch.used;
+        batch.quad(turned, .sprite_point, .{}, null);
+        try std.testing.expectApproxEqAbs(@as(f32, 22), batch.vertices[at].xy[0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 24), batch.vertices[at].xy[1], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 6), batch.vertices[at + 3].xy[0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 40), batch.vertices[at + 3].xy[1], 1e-4);
+    }
+    // Unrotated, snapped and scaled about the corner, the pad grows the quad about the same pivot: scale 2 about (10, 28)
+    // puts the grown quad's edges at 10 + (6 - 10) * 2 = 2 and 10 + (22 - 10) * 2 = 34 across.
+    var scaled = base;
+    scaled.rotation = 0;
+    scaled.scale = .{ 2, 2 };
+    scaled.snap = true;
+    const at = batch.used;
+    batch.quad(scaled, .sprite_point, .{}, null);
+    try std.testing.expectEqual([2]f32{ 2, 28 + (16 - 28) * 2 }, batch.vertices[at].xy);
+    try std.testing.expectEqual([2]f32{ 34, 28 + (32 - 28) * 2 }, batch.vertices[at + 3].xy);
+}
+
+test "a mirrored tile scrolls the same way as an unmirrored one" {
+    var batch = try Batch.init(std.testing.allocator, 16);
+    defer batch.deinit(std.testing.allocator);
+    const base: Sprite = .{
+        .texture = .{ .handle = @ptrFromInt(1), .width = 8, .height = 4 },
+        .src = .{ .x = 0, .y = 0, .w = 8, .h = 4 },
+        .dst = .{ .x = 0, .y = 0, .w = 32, .h = 16 },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .tile = .{ .repeat = .{ 4, 1 }, .scroll = .{ 0.25, 0 } },
+    };
+    batch.beginPass(100, 100);
+    batch.quad(base, .sprite_point, .{}, null);
+    var mirrored = base;
+    mirrored.tile.repeat[0] = -4;
+    batch.quad(mirrored, .sprite_point, .{}, null);
+    // Both patterns move a quarter of a tile to the right: u = 4 * (x / 32 - 1 / 16) plain, and its mirror image.
+    try std.testing.expectApproxEqAbs(@as(f32, -0.25), batch.vertices[0].uv[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.75), batch.vertices[3].uv[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), batch.vertices[4].uv[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -3.75), batch.vertices[7].uv[0], 1e-6);
 }

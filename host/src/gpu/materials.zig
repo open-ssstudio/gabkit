@@ -114,8 +114,8 @@ pub const Material = struct {
     /// A soft glow that follows the sprite's own alpha, never a round halo: `color` at full strength for `core` texels
     /// beyond the sprite's edge, then fading out smoothly over the next `soft` texels. `core + soft` is the reach, up to
     /// `max_pad` (16); the quad grows by ceil(reach) texels so the glow has room, and `amount` plus the instance's weight
-    /// scales it. Cost: every pixel the sprite does not cover reads 32 texels, whatever the reach, and a covered pixel
-    /// reads none. Texels are the sprite's own, so a sprite drawn at 3x grows a glow of 3x the width on screen.
+    /// scales it. Cost: every pixel the sprite does not cover does 32 gathers (2 x 2 texels each), whatever the reach, and a
+    /// covered pixel does none. The tint's alpha fades the glow with the sprite. Texels are the sprite's own, so a sprite drawn at 3x grows a glow of 3x the width on screen.
     pub fn glow(c: draw.Color, core: f32, soft: f32, amount: f32) Material {
         const inner = std.math.clamp(core, 0, max_pad);
         const outer = std.math.clamp(soft, 0, max_pad - inner);
@@ -128,7 +128,8 @@ pub const Material = struct {
     /// channel): a texel of value v (0 to 1) shows once `damage` is above 1 - v, so 0 never shows and 1 shows at any damage
     /// above 0. A mask of 255 for early cracks and 128 for heavy ones gives two stages: pass 0 for whole, anything from
     /// above 0 up to 0.49 for the early cracks, and 0.5 or more for both. Pass `1 - health` for cracks that grow as it falls.
-    /// The pattern is read at the sprite's own texel size with its centre on the centre of the sprite's region, moved by
+    /// The pattern is read at the sprite's own texel size with its centre on the centre of the sprite's region (both centres rounded
+    /// down to a texel), moved by
     /// `offset` texels, so give each sprite its own offset to keep neighbours from cracking alike. Crack pixels take
     /// `ink`; the pixel one texel right and down of a crack takes `edge`, a highlight. Both are blended by their alpha and
     /// drawn over the sprite's own alpha, so the sprite's silhouette never changes. Unlike the other built-ins the damage
