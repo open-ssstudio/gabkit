@@ -86,7 +86,7 @@ pub const Bank = struct {
     count: usize = 0,
 
     /// Room for `capacity` cues. `seed` starts the bank's own random stream: the same seed and the same plays give the
-    /// same picks. Free with `deinit`.
+    /// same picks, unless a copy limit skips a play (then the pick can depend on audio timing). Free with `deinit`.
     pub fn init(allocator: Allocator, mixer: *audio.Mixer, capacity: usize, seed: u64) Allocator.Error!Bank {
         return .{ .mixer = mixer, .rng = .init(seed), .cues = try allocator.alloc(Cue, capacity) };
     }
