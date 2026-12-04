@@ -430,8 +430,9 @@ pub const LightsHint = struct {
     sun: bool = true,
     skinned: bool = false,
     vat: bool = false,
-    /// The pipeline sets the scenes draw into, as bits of `State.pipeBit`, for the slim lit pipelines of a game without shadows; `Drawer.prepareLights`
-    /// adds the world target's (post on) or the drawable's, so set it only for a scene drawn into another target.
+    /// The pipeline sets the scenes draw into, for the slim lit pipelines of a game without shadows, as bits of `State.pipeBit`: 1 the RGBA8 targets
+    /// (offscreen targets and views), 2 the window's swapchain format, 4 the HDR world's RGBA16F. `Drawer.prepareLights` adds the world target's
+    /// (post on) or the window's, so set it only for a scene drawn into another target.
     formats: u8 = 0,
     /// The game has rain (`Scene3d.wet`) in scenes without shadows: also warm the slim shader that keeps the wet code, so rain that starts in
     /// play draws with it and creates no pipeline. Games without rain leave it off and pay nothing.
@@ -1374,7 +1375,7 @@ fn depthBits(d: f32) u64 {
 
 pub const Stats = struct {
     instances: u32 = 0,
-    /// Draws that used a slim lit pipeline (no shadow and no wet code; `PipeSet.slim`).
+    /// Draws that used a slim lit pipeline, dry or wet (`PipeSet.slim`).
     slim_draws: u32 = 0,
     culled: u32 = 0,
     draws: u32 = 0,
@@ -1701,6 +1702,12 @@ pub const State = struct {
     /// `ensureSlim` builds their slim twins. The full ones in `lit_mask` stay built, so a scene that gains shadows or rain, or whose slim
     /// pipeline is not ready, draws without a stall.
     slim_mask: [2]u32 = .{ 0, 0 },
+    /// The slim sets (dry, wet) `prepareLights` was asked to warm: a model loaded later adds its bits to their masks.
+    slim_warm: [2]bool = .{ false, false },
+    /// The lit pipelines (`litMeshBit` and friends) of every model loaded so far (`loadMesh`, `loadVat`).
+    model_bits: u32 = 0,
+    /// Test only: the next slim pipeline build fails as if the driver refused it.
+    fail_slim_build: bool = false,
     /// The pipeline sets (`pipeIndex`) that slim scenes draw into or `prepareLights` was told of: only those get slim pipelines.
     slim_formats: u8 = 0,
     /// `prepareLights` ran: the lit pipelines are warm, so `stage` builds no slim pipeline (a scene whose slim twin is missing draws with the full one).
@@ -2060,6 +2067,12 @@ pub const State = struct {
     /// Parses `bytes` (a GKMS blob) and uploads its vertex and index buffers. `solid` stands in for a missing texture.
     /// Needs a frame boundary: creates buffers and submits a copy.
     pub fn loadMesh(s: *State, device: dev.Device, bytes: []const u8, resolver: ?TextureResolver) !MeshId {
+        const id = try s.parseMesh(device, bytes, resolver);
+        s.noteModel(device, meshLitBits(s.meshRec(id).?));
+        return id;
+    }
+
+    fn parseMesh(s: *State, device: dev.Device, bytes: []const u8, resolver: ?TextureResolver) !MeshId {
         const mesh = try gk_mesh.Mesh.parse(bytes);
         if (mesh.mesh_count == 0) return error.EmptyMesh;
         var list: std.ArrayList(PrimRec) = .empty;
@@ -2421,6 +2434,17 @@ pub const State = struct {
     /// also when a primitive's vertex count differs); an atlas over 128 MiB is `error.VatTooLarge` (the Vulkan guaranteed
     /// storage buffer range; the reader itself refuses a side over 16384 texels). A dead mesh is `error.DeadMesh`.
     pub fn loadVat(s: *State, device: dev.Device, mesh: MeshId, bytes: []const u8) !VatId {
+        const id = try s.parseVat(device, mesh, bytes);
+        var bits: u32 = 0;
+        const vat = s.vatRec(id).?;
+        for (s.meshRec(mesh).?.prims) |p| {
+            if (vat.bases[p.gk_index] != no_vat_base) bits |= litVatBit(p.variant);
+        }
+        s.noteModel(device, bits);
+        return id;
+    }
+
+    fn parseVat(s: *State, device: dev.Device, mesh: MeshId, bytes: []const u8) !VatId {
         const vat = try gk_mesh.Vat.parse(bytes);
         const rec = s.meshRec(mesh) orelse return error.DeadMesh;
         if (vat.mesh_hash != rec.hash) return error.VatMismatch;
@@ -2593,7 +2617,9 @@ pub const State = struct {
     /// Builds the lit and shadow pipelines and the shadow atlas that scenes with these settings will need, now, at a frame
     /// boundary (`Drawer.prepareLights`). The masks only grow, so it is idempotent and a later frame that needs more builds the rest.
     pub fn prepareLights(s: *State, device: dev.Device, hint: LightsHint) !void {
-        var bits: u32 = (1 << 6) - 1;
+        // The loaded models name the lit pipelines their scenes draw through; `hint.skinned` and `hint.vat` add every variant of those, for a game
+        // that prepares before it loads (a model loaded later builds its own, below).
+        var bits: u32 = s.model_bits;
         s.shadow_mask |= 0b11;
         if (hint.skinned) {
             bits |= ((@as(u32, 1) << (variant_count * 2)) - 1) << variant_count;
@@ -2607,9 +2633,12 @@ pub const State = struct {
         // A game that declares no shadows draws its lit scenes through the slim pipelines: warm them with the full ones, blended ones included.
         // A game that declares shadows gets none, and its lit scenes draw with the full ones.
         if (hint.shadows == null) {
-            s.slim_mask[0] |= bits;
-            if (hint.wet) s.slim_mask[1] |= bits;
+            s.slim_warm[0] = true;
+            s.slim_warm[1] = s.slim_warm[1] or hint.wet;
             s.slim_formats |= hint.formats;
+            for (s.slim_warm, &s.slim_mask) |warm, *mask| if (warm) {
+                mask.* |= bits;
+            };
         }
         s.lit_prepared = true;
         const settings = hint.shadows orelse Shadows{};
@@ -2624,47 +2653,108 @@ pub const State = struct {
             s.lit_frame = false;
             s.atlas_need = .{ 0, 0 };
         }
-        try s.ensureLit(device);
-        try s.ensureSlim(device, std.math.maxInt(u32));
+        try s.ensureLitSets(device, std.math.maxInt(u32));
         try s.ensureShadow(device);
         try s.ensureAtlas(device);
     }
 
+    /// The lit pipelines a model needs (`litMeshBit` and friends), by what `loadMesh` made of its primitives.
+    fn meshLitBits(rec: *const MeshRec) u32 {
+        var bits: u32 = 0;
+        for (rec.prims) |p| bits |= if (p.skin_vertices != null) litSkinBit(p.variant, p.skin_wide) else litMeshBit(p.variant);
+        return bits;
+    }
+
+    /// Notes the lit pipelines a loaded model needs. Once `prepareLights` has run the model builds them now, at its own frame boundary, so
+    /// that no scene creates one in play; before it, `prepareLights` builds them for every model loaded by then.
+    fn noteModel(s: *State, device: dev.Device, bits: u32) void {
+        s.model_bits |= bits;
+        if (s.headless or !s.lit_prepared) return;
+        s.lit_mask |= bits;
+        for (s.slim_warm, &s.slim_mask) |warm, *mask| if (warm) {
+            mask.* |= bits;
+        };
+        // A failure leaves the pipeline to the frame boundary's own try, which reports it and fails the frame as it did before.
+        s.ensureLitSets(device, std.math.maxInt(u32)) catch {};
+    }
+
+    /// The full lit shader, or the dry or wet slim one, for lit pipelines of one set.
+    const LitSet = enum { full, dry, wet };
+
+    /// The shaders one round of lit pipeline building needs, made on first use and shared by the full, dry and wet pipelines and every format.
+    const LitShaders = struct {
+        device: dev.Device,
+        vertex: [3]?*sdl.SDL_GPUShader = @splat(null),
+        fragment: [3][3]?*sdl.SDL_GPUShader = @splat(@splat(null)),
+
+        fn deinit(l: *LitShaders) void {
+            for (l.vertex) |h| if (h) |x| sdl.SDL_ReleaseGPUShader(l.device.handle, x);
+            for (l.fragment) |row| for (row) |h| if (h) |x| sdl.SDL_ReleaseGPUShader(l.device.handle, x);
+        }
+
+        fn vertexShader(l: *LitShaders, kind: usize) !*sdl.SDL_GPUShader {
+            if (l.vertex[kind]) |h| return h;
+            const d = l.device;
+            const h = switch (kind) {
+                0 => try pipeline.shader(d, State.meshVertex(d), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1),
+                1 => try pipeline.shader(d, State.skinVertex(d), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2),
+                else => try pipeline.shader(d, State.vatVertex(d), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2),
+            };
+            l.vertex[kind] = h;
+            return h;
+        }
+
+        fn fragmentShader(l: *LitShaders, set: LitSet, mode: usize) !*sdl.SDL_GPUShader {
+            if (l.fragment[@intFromEnum(set)][mode]) |h| return h;
+            const files = switch (set) {
+                .full => [3][2][]const u8{ host.shaders.pbr_lit, host.shaders.pbr_lit_mask, host.shaders.pbr_lit_blend },
+                .dry => [3][2][]const u8{ host.shaders.pbr_lit_slim, host.shaders.pbr_lit_slim_mask, host.shaders.pbr_lit_slim_blend },
+                .wet => [3][2][]const u8{ host.shaders.pbr_lit_slim_wet, host.shaders.pbr_lit_slim_wet_mask, host.shaders.pbr_lit_slim_wet_blend },
+            }[mode];
+            // Seven samplers (the material's five, the shadow atlas and the occlusion map) and the light buffer (a shader leaves some unused).
+            const h = try pipeline.shader(l.device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7, 2, 1);
+            l.fragment[@intFromEnum(set)][mode] = h;
+            return h;
+        }
+
+        /// Lit pipeline `k` of `set` (the layout of `Pipes.lit`: static by variant, skinned by variant * 2 + wide, VAT by variant).
+        fn build(l: *LitShaders, format: sdl.SDL_GPUTextureFormat, set: LitSet, k: usize) !*sdl.SDL_GPUGraphicsPipeline {
+            const kind: usize = if (k < variant_count) 0 else if (k < variant_count * 3) 1 else 2;
+            const variant: u8 = @intCast(switch (kind) {
+                0 => k,
+                1 => (k - variant_count) / 2,
+                else => k - variant_count * 3,
+            });
+            const wide = kind == 1 and (k - variant_count) % 2 == 1;
+            const vs = try l.vertexShader(kind);
+            const fs = try l.fragmentShader(set, variant / 2);
+            const blend = variant / 2 == 2;
+            const dbl = variant % 2 == 1;
+            return switch (kind) {
+                0 => createMesh(l.device, vs, fs, format, blend, dbl),
+                1 => createSkin(l.device, vs, fs, format, blend, dbl, wide),
+                else => createMeshStream(l.device, vs, fs, format, blend, dbl, null),
+            };
+        }
+    };
+
+    /// `ensureLit` and `ensureSlim` with one set of shaders. Frame boundary only.
+    fn ensureLitSets(s: *State, device: dev.Device, slim_budget: u32) !void {
+        if (s.lit_mask == 0 and (s.slim_mask[0] | s.slim_mask[1]) == 0) return;
+        var shaders: LitShaders = .{ .device = device };
+        defer shaders.deinit();
+        try s.ensureLit(&shaders);
+        try s.ensureSlim(&shaders, slim_budget);
+    }
+
     /// Builds the lit pipelines a frame has asked for (`lit_mask`) and a target format lacks. Frame boundary only.
-    fn ensureLit(s: *State, device: dev.Device) !void {
-        if (s.lit_mask == 0) return;
+    fn ensureLit(s: *State, shaders: *LitShaders) !void {
         for (&s.pipes) |*set| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
-            var missing = false;
-            for (set.pipes.lit, 0..) |p, k| missing = missing or (p == null and s.lit_mask & (@as(u32, 1) << @intCast(k)) != 0);
-            if (!missing) continue;
-            dev.Guard.pipelineCreation();
-            const fragments = [3][2][]const u8{ host.shaders.pbr_lit, host.shaders.pbr_lit_mask, host.shaders.pbr_lit_blend };
-            const mvs = try pipeline.shader(device, State.meshVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
-            const svs = try pipeline.shader(device, State.skinVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
-            const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
-            for (fragments, 0..) |files, mode| {
-                // Seven samplers (the material's five, the shadow atlas and the occlusion map) and the light buffer.
-                const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7, 2, 1);
-                defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-                for (0..2) |double| {
-                    const variant: u8 = @intCast(mode * 2 + double);
-                    const blend = mode == 2;
-                    const dbl = double == 1;
-                    if (set.pipes.lit[@ctz(litMeshBit(variant))] == null and s.lit_mask & litMeshBit(variant) != 0)
-                        set.pipes.lit[@ctz(litMeshBit(variant))] = try createMesh(device, mvs, fs, set.format, blend, dbl);
-                    for (0..2) |wide| {
-                        const bit = litSkinBit(variant, wide == 1);
-                        if (set.pipes.lit[@ctz(bit)] == null and s.lit_mask & bit != 0)
-                            set.pipes.lit[@ctz(bit)] = try createSkin(device, svs, fs, set.format, blend, dbl, wide == 1);
-                    }
-                    const vbit = litVatBit(variant);
-                    if (set.pipes.lit[@ctz(vbit)] == null and s.lit_mask & vbit != 0)
-                        set.pipes.lit[@ctz(vbit)] = try createMeshStream(device, vvs, fs, set.format, blend, dbl, null);
-                }
+            for (&set.pipes.lit, 0..) |*slot, k| {
+                if (slot.* != null or s.lit_mask & (@as(u32, 1) << @intCast(k)) == 0) continue;
+                dev.Guard.pipelineCreation();
+                slot.* = try shaders.build(set.format, .full, k);
             }
         }
     }
@@ -2672,17 +2762,18 @@ pub const State = struct {
     /// Builds up to `budget` of the slim lit pipelines that scenes have asked for (`slim_mask`) in the target formats slim scenes draw to
     /// (`slim_formats`). Frame boundary only. A full lit pipeline of the same bit already exists (`ensureLit` ran first), so a scene draws through
     /// it until the slim one is made. A slim pipeline that cannot be made turns the slim path off (the full pipelines draw the same pixels).
-    fn ensureSlim(s: *State, device: dev.Device, budget: u32) !void {
+    fn ensureSlim(s: *State, shaders: *LitShaders, budget: u32) !void {
         if ((s.slim_mask[0] | s.slim_mask[1]) == 0 or !s.slim) return;
         var left = budget;
         for (&s.pipes, 0..) |*set, f| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or s.slim_formats & (@as(u8, 1) << @intCast(f)) == 0) continue;
-            for (&set.slim, s.slim_mask, 0..) |*list, mask, wet| {
+            for (&set.slim, s.slim_mask, [2]LitSet{ .dry, .wet }) |*list, mask, kind| {
                 for (list, 0..) |*slot, k| {
                     if (left == 0) return;
                     if (slot.* != null or mask & (@as(u32, 1) << @intCast(k)) == 0) continue;
                     dev.Guard.pipelineCreation();
-                    slot.* = makeSlim(device, set.format, k, wet == 1) catch |err| {
+                    slot.* = (if (s.fail_slim_build) error.SlimBuildFailed else shaders.build(set.format, kind, k)) catch |err| {
+                        dev.Health.failed("slim lit pipeline creation");
                         if (dev.Health.lost()) return error.DeviceLost;
                         dev.Health.report("slim lit pipeline {d} could not be created ({s}); scenes draw with the full lit pipelines", .{ k, @errorName(err) });
                         s.slim = false;
@@ -2692,38 +2783,6 @@ pub const State = struct {
                 }
             }
         }
-    }
-
-    /// The slim twin of lit pipeline `k` (the layout of `Pipes.lit`: static by variant, skinned by variant * 2 + wide, VAT by variant).
-    fn makeSlim(device: dev.Device, format: sdl.SDL_GPUTextureFormat, k: usize, wet: bool) !*sdl.SDL_GPUGraphicsPipeline {
-        const fragments = if (wet)
-            [3][2][]const u8{ host.shaders.pbr_lit_slim_wet, host.shaders.pbr_lit_slim_wet_mask, host.shaders.pbr_lit_slim_wet_blend }
-        else
-            [3][2][]const u8{ host.shaders.pbr_lit_slim, host.shaders.pbr_lit_slim_mask, host.shaders.pbr_lit_slim_blend };
-        const kind: u32 = if (k < variant_count) 0 else if (k < variant_count * 3) 1 else 2;
-        const variant: u8 = @intCast(switch (kind) {
-            0 => k,
-            1 => (k - variant_count) / 2,
-            else => k - variant_count * 3,
-        });
-        const wide = kind == 1 and (k - variant_count) % 2 == 1;
-        const vertex = switch (kind) {
-            0 => State.meshVertex(device),
-            1 => State.skinVertex(device),
-            else => State.vatVertex(device),
-        };
-        const vs = try pipeline.shader(device, vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, if (kind == 0) 1 else 2);
-        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        // The samplers and buffers of the full lit variants: seven samplers and the light buffer (the shader leaves some unused).
-        const fs = try pipeline.shader(device, fragments[variant / 2], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7, 2, 1);
-        defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-        const blend = variant / 2 == 2;
-        const dbl = variant % 2 == 1;
-        return switch (kind) {
-            0 => createMesh(device, vs, fs, format, blend, dbl),
-            1 => createSkin(device, vs, fs, format, blend, dbl, wide),
-            else => createMeshStream(device, vs, fs, format, blend, dbl, null),
-        };
     }
 
     /// Shadow caster pipelines by `kind * 2 + mask`: kind 0 static, 1 skinned narrow, 2 skinned wide, 3 VAT.
@@ -5470,8 +5529,8 @@ pub const State = struct {
         s.sizeFog();
         try s.ensureFog(device);
         try s.ensureAnim(device);
-        try s.ensureLit(device);
-        if (!s.lit_prepared) try s.ensureSlim(device, slim_per_frame);
+        // After `prepareLights` nothing slim is built in play: the full pipelines draw until a slim one exists.
+        try s.ensureLitSets(device, if (s.lit_prepared) 0 else slim_per_frame);
         try s.ensureShadow(device);
         try s.ensureAtlas(device);
         try s.ensureEffects(device);
