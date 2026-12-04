@@ -72,6 +72,10 @@ pub const Primitive = struct {
     pub fn index32(p: Primitive) bool {
         return p.flags & f.prim_index32 != 0;
     }
+    /// Version 3: shaded with the facet normal derived per pixel (`format.prim_flat_normals`).
+    pub fn flatNormals(p: Primitive) bool {
+        return p.flags & f.prim_flat_normals != 0;
+    }
     pub fn hasColor(p: Primitive) bool {
         return p.flags & f.prim_has_color != 0;
     }
@@ -134,7 +138,7 @@ pub const Image = struct {
 
 pub const Mesh = struct {
     bytes: []const u8,
-    /// Format version, 1 or 2.
+    /// Format version, 1 to 3.
     version: u16,
     node_count: u32,
     mesh_count: u32,
@@ -164,7 +168,7 @@ pub const Mesh = struct {
         const version = std.mem.readInt(u16, bytes[4..6], .little);
         const header_len: u32 = switch (version) {
             f.format_version => f.header_size,
-            f.format_version_skin => f.header_size_v2,
+            f.format_version_skin, f.format_version_flat => f.header_size_v2,
             else => return error.VersionMismatch,
         };
         if (bytes.len < header_len) return error.CorruptData;
@@ -187,13 +191,13 @@ pub const Mesh = struct {
             .strings_len = u32At(bytes, 56),
             .data_off = u32At(bytes, 60),
         };
-        if (version == f.format_version_skin) {
+        if (version != f.format_version) {
             m.skin_count = u32At(bytes, 64);
             m.skins_off = u32At(bytes, 68);
             m.skin_joint_count = u32At(bytes, 72);
             m.skin_joints_off = u32At(bytes, 76);
             // A version 2 blob exists to carry skins; an empty one is a version 1 blob.
-            if (m.skin_count == 0 or m.skin_joint_count < m.skin_count) return error.BadSkin;
+            if ((version == f.format_version_skin and m.skin_count == 0) or m.skin_joint_count < m.skin_count) return error.BadSkin;
         }
         // The sections follow each other with no gaps (every entry size is a multiple of 16).
         const size: u64 = bytes.len;
@@ -222,7 +226,7 @@ pub const Mesh = struct {
         try m.validateNodes();
         try m.validateMeshes();
         // The skins first: a primitive's skin vertices are checked against its skin.
-        if (version == f.format_version_skin) try m.validateSkins();
+        if (version != f.format_version) try m.validateSkins();
         try m.validatePrimitives();
         try m.validateMaterials();
         try m.validateImages();
@@ -296,7 +300,11 @@ pub const Mesh = struct {
             const index_off = u32At(e, 12);
             const material_ref = u32At(e, 16);
             const flags = u32At(e, 20);
-            const known = if (m.version == f.format_version) f.prim_known_flags else f.prim_known_flags_v2;
+            const known = switch (m.version) {
+                f.format_version => f.prim_known_flags,
+                f.format_version_skin => f.prim_known_flags_v2,
+                else => f.prim_known_flags_v3,
+            };
             if (flags & ~known != 0) return error.BadFlags;
             if (vertex_count == 0 or index_count == 0 or index_count % 3 != 0) return error.BadPrimitive;
             const wide = flags & f.prim_index32 != 0;
@@ -450,7 +458,7 @@ pub const Mesh = struct {
         return .{
             .parent = if (parent == f.none) null else parent,
             .mesh = if (mesh_ref == f.none) null else mesh_ref,
-            .skin = if (m.version == f.format_version_skin and u32At(e, 56) != f.none) u32At(e, 56) else null,
+            .skin = if (m.version != f.format_version and u32At(e, 56) != f.none) u32At(e, 56) else null,
             .name = m.str(u32At(e, 8), u32At(e, 12)),
             .translation = vec3At(e, 16),
             .rotation = vec4At(e, 28),
@@ -480,7 +488,7 @@ pub const Mesh = struct {
             .flags = u32At(e, 20),
             .aabb_min = vec3At(e, 24),
             .aabb_max = vec3At(e, 36),
-            .skin = if (m.version == f.format_version_skin and u32At(e, 52) != f.none) u32At(e, 52) else null,
+            .skin = if (m.version != f.format_version and u32At(e, 52) != f.none) u32At(e, 52) else null,
         };
     }
 
