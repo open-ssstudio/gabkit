@@ -1,0 +1,316 @@
+.TH "linebreakdef.h" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+linebreakdef.h \- Definitions of internal data structures, declarations of global variables, and function prototypes for the line breaking algorithm\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'unibreakdef\&.h'\fP
+.br
+
+.SS "Data Structures"
+
+.in +1c
+.ti -1c
+.RI "struct \fBLineBreakProperties\fP"
+.br
+.RI "Struct for entries of line break properties\&. "
+.ti -1c
+.RI "struct \fBLineBreakAuxRange\fP"
+.br
+.RI "Struct for entries of auxiliary line breaking properties derived from the General_Category property\&. "
+.ti -1c
+.RI "struct \fBLineBreakPropertiesLang\fP"
+.br
+.RI "Struct for association of language-specific line breaking properties with language names\&. "
+.ti -1c
+.RI "struct \fBLineBreakContext\fP"
+.br
+.RI "Context representing internal state of the line breaking algorithm\&. "
+.in -1c
+.SS "Enumerations"
+
+.in +1c
+.ti -1c
+.RI "enum \fBLineBreakClass\fP { \fBLBP_Undefined\fP, \fBLBP_OP\fP, \fBLBP_CL\fP, \fBLBP_CP\fP, \fBLBP_QU\fP, \fBLBP_GL\fP, \fBLBP_NS\fP, \fBLBP_EX\fP, \fBLBP_SY\fP, \fBLBP_IS\fP, \fBLBP_PR\fP, \fBLBP_PO\fP, \fBLBP_NU\fP, \fBLBP_AL\fP, \fBLBP_HL\fP, \fBLBP_ID\fP, \fBLBP_IN\fP, \fBLBP_HY\fP, \fBLBP_BA\fP, \fBLBP_BB\fP, \fBLBP_B2\fP, \fBLBP_ZW\fP, \fBLBP_CM\fP, \fBLBP_WJ\fP, \fBLBP_H2\fP, \fBLBP_H3\fP, \fBLBP_JL\fP, \fBLBP_JV\fP, \fBLBP_JT\fP, \fBLBP_RI\fP, \fBLBP_EB\fP, \fBLBP_EM\fP, \fBLBP_ZWJ\fP, \fBLBP_AK\fP, \fBLBP_AP\fP, \fBLBP_AS\fP, \fBLBP_VF\fP, \fBLBP_VI\fP, \fBLBP_HH\fP, \fBLBP_CB\fP, \fBLBP_AI\fP, \fBLBP_BK\fP, \fBLBP_CJ\fP, \fBLBP_CR\fP, \fBLBP_LF\fP, \fBLBP_NL\fP, \fBLBP_SA\fP, \fBLBP_SG\fP, \fBLBP_SP\fP, \fBLBP_XX\fP }"
+.br
+.RI "Line break classes\&. "
+.ti -1c
+.RI "enum \fBLb25State\fP { \fBLB25_NONE\fP, \fBLB25_PREFIX\fP, \fBLB25_PREFIXOP\fP, \fBLB25_NUM\fP, \fBLB25_NUMCLOSE\fP }"
+.br
+.RI "LB25 state for numeric expression context tracking\&. "
+.ti -1c
+.RI "enum \fBPendingRule\fP { \fBPENDING_NONE\fP, \fBPENDING_LB15B\fP, \fBPENDING_LB15C\fP, \fBPENDING_LB19A\fP, \fBPENDING_LB28A4\fP }"
+.br
+.RI "Identifies which lookahead rule currently has a tentative break pending resolution by the next character\&. "
+.ti -1c
+.RI "enum \fBBreakOutputType\fP { \fBLBOT_PER_CODE_UNIT\fP, \fBLBOT_PER_CODE_POINT\fP }"
+.br
+.in -1c
+.SS "Variables"
+
+.in +1c
+.ti -1c
+.RI "const struct \fBLineBreakProperties\fP \fBlb_prop_supplementary\fP []"
+.br
+.RI "Line breaking properties for supplementary planes\&. "
+.ti -1c
+.RI "const unsigned int \fBlb_prop_supplementary_len\fP"
+.br
+.ti -1c
+.RI "const char \fBlb_prop_bmp\fP []"
+.br
+.RI "Line breaking properties for BMP\&. "
+.ti -1c
+.RI "const struct \fBLineBreakPropertiesLang\fP \fBlb_prop_lang_map\fP []"
+.br
+.RI "Association data of language-specific line breaking properties with language names\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Definitions of internal data structures, declarations of global variables, and function prototypes for the line breaking algorithm\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Wu Yongwei 
+
+.PP
+Petr Filipsky 
+.RE
+.PP
+
+.SH "Enumeration Type Documentation"
+.PP 
+.SS "enum \fBBreakOutputType\fP"
+
+.PP
+\fBEnumerator\fP
+.in +1c
+.TP
+\f(BILBOT_PER_CODE_UNIT \fP
+.TP
+\f(BILBOT_PER_CODE_POINT \fP
+.SS "enum \fBLb25State\fP"
+
+.PP
+LB25 state for numeric expression context tracking\&. Used for Example 7 regex-based tailoring from UAX #14-49\&. 
+.PP
+\fBEnumerator\fP
+.in +1c
+.TP
+\f(BILB25_NONE \fP
+Not in numeric expression\&. 
+.TP
+\f(BILB25_PREFIX \fP
+Seen PR or PO (prefix)\&. 
+.TP
+\f(BILB25_PREFIXOP \fP
+Saw (PR|PO) then OP or HY\&. 
+.TP
+\f(BILB25_NUM \fP
+Inside NU (NU|SY|IS)*\&. 
+.TP
+\f(BILB25_NUMCLOSE \fP
+Saw NU (NU|SY|IS)* (CL|CP)\&. 
+.SS "enum \fBLineBreakClass\fP"
+
+.PP
+Line break classes\&. This is a mapping of Table 1 of Unicode Standard Annex 14\&. 
+.PP
+\fBEnumerator\fP
+.in +1c
+.TP
+\f(BILBP_Undefined \fP
+Undefined\&. 
+.TP
+\f(BILBP_OP \fP
+Opening punctuation\&. 
+.TP
+\f(BILBP_CL \fP
+Closing punctuation\&. 
+.TP
+\f(BILBP_CP \fP
+Closing parenthesis\&. 
+.TP
+\f(BILBP_QU \fP
+Ambiguous quotation\&. 
+.TP
+\f(BILBP_GL \fP
+Glue\&. 
+.TP
+\f(BILBP_NS \fP
+Non-starters\&. 
+.TP
+\f(BILBP_EX \fP
+Exclamation/Interrogation\&. 
+.TP
+\f(BILBP_SY \fP
+Symbols allowing break after\&. 
+.TP
+\f(BILBP_IS \fP
+Infix separator\&. 
+.TP
+\f(BILBP_PR \fP
+Prefix\&. 
+.TP
+\f(BILBP_PO \fP
+Postfix\&. 
+.TP
+\f(BILBP_NU \fP
+Numeric\&. 
+.TP
+\f(BILBP_AL \fP
+Alphabetic\&. 
+.TP
+\f(BILBP_HL \fP
+Hebrew letter\&. 
+.TP
+\f(BILBP_ID \fP
+Ideographic\&. 
+.TP
+\f(BILBP_IN \fP
+Inseparable characters\&. 
+.TP
+\f(BILBP_HY \fP
+Hyphen\&. 
+.TP
+\f(BILBP_BA \fP
+Break after\&. 
+.TP
+\f(BILBP_BB \fP
+Break before\&. 
+.TP
+\f(BILBP_B2 \fP
+Break on either side (but not pair)\&. 
+.TP
+\f(BILBP_ZW \fP
+Zero-width space\&. 
+.TP
+\f(BILBP_CM \fP
+Combining marks\&. 
+.TP
+\f(BILBP_WJ \fP
+Word joiner\&. 
+.TP
+\f(BILBP_H2 \fP
+Hangul LV\&. 
+.TP
+\f(BILBP_H3 \fP
+Hangul LVT\&. 
+.TP
+\f(BILBP_JL \fP
+Hangul L Jamo\&. 
+.TP
+\f(BILBP_JV \fP
+Hangul V Jamo\&. 
+.TP
+\f(BILBP_JT \fP
+Hangul T Jamo\&. 
+.TP
+\f(BILBP_RI \fP
+Regional indicator\&. 
+.TP
+\f(BILBP_EB \fP
+Emoji base\&. 
+.TP
+\f(BILBP_EM \fP
+Emoji modifier\&. 
+.TP
+\f(BILBP_ZWJ \fP
+Zero width joiner\&. 
+.TP
+\f(BILBP_AK \fP
+Aksara\&. 
+.TP
+\f(BILBP_AP \fP
+Aksara Pre-Base\&. 
+.TP
+\f(BILBP_AS \fP
+Aksara Start\&. 
+.TP
+\f(BILBP_VF \fP
+Virama Final\&. 
+.TP
+\f(BILBP_VI \fP
+Virama\&. 
+.TP
+\f(BILBP_HH \fP
+Unambiguous Hyphen\&. 
+.TP
+\f(BILBP_CB \fP
+Contingent break\&. 
+.TP
+\f(BILBP_AI \fP
+Ambiguous (alphabetic or ideograph)\&. 
+.TP
+\f(BILBP_BK \fP
+Break (mandatory)\&. 
+.TP
+\f(BILBP_CJ \fP
+Conditional Japanese starter\&. 
+.TP
+\f(BILBP_CR \fP
+Carriage return\&. 
+.TP
+\f(BILBP_LF \fP
+Line feed\&. 
+.TP
+\f(BILBP_NL \fP
+Next line\&. 
+.TP
+\f(BILBP_SA \fP
+South-East Asian\&. 
+.TP
+\f(BILBP_SG \fP
+Surrogates\&. 
+.TP
+\f(BILBP_SP \fP
+Space\&. 
+.TP
+\f(BILBP_XX \fP
+Unknown\&. 
+.SS "enum \fBPendingRule\fP"
+
+.PP
+Identifies which lookahead rule currently has a tentative break pending resolution by the next character\&. 
+.PP
+\fBEnumerator\fP
+.in +1c
+.TP
+\f(BIPENDING_NONE \fP
+No pending tentative break\&. 
+.TP
+\f(BIPENDING_LB15B \fP
+LB15b: tentative break before a Pf&QU\&. 
+.TP
+\f(BIPENDING_LB15C \fP
+LB15c: tentative break before IS after SP\&. 
+.TP
+\f(BIPENDING_LB19A \fP
+LB19a: tentative break before a Pi&QU\&. 
+.TP
+\f(BIPENDING_LB28A4 \fP
+LB28a sub-rule 4: tentative break after aksara\&. 
+.SH "Variable Documentation"
+.PP 
+.SS "const char lb_prop_bmp[]\fR [extern]\fP"
+
+.PP
+Line breaking properties for BMP\&. 
+.SS "const struct \fBLineBreakPropertiesLang\fP lb_prop_lang_map[]\fR [extern]\fP"
+
+.PP
+Association data of language-specific line breaking properties with language names\&. This is the definition for the static data in this file\&. If you want more flexibility, or do not need the data here, you may want to redefine \fIlb_prop_lang_map\fP in your C source file\&. 
+.SS "const struct \fBLineBreakProperties\fP lb_prop_supplementary[]\fR [extern]\fP"
+
+.PP
+Line breaking properties for supplementary planes\&. 
+.SS "const unsigned int lb_prop_supplementary_len\fR [extern]\fP"
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

@@ -1,0 +1,47 @@
+.TH "linebreakdata.c" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+linebreakdata.c
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'linebreakdef\&.h'\fP
+.br
+
+.SS "Variables"
+
+.in +1c
+.ti -1c
+.RI "const struct \fBLineBreakProperties\fP \fBlb_prop_supplementary\fP []"
+.br
+.RI "Line breaking properties for supplementary planes\&. "
+.ti -1c
+.RI "const unsigned int \fBlb_prop_supplementary_len\fP"
+.br
+.ti -1c
+.RI "const char \fBlb_prop_bmp\fP []"
+.br
+.RI "Line breaking properties for BMP\&. "
+.in -1c
+.SH "Variable Documentation"
+.PP 
+.SS "const char lb_prop_bmp[]"
+
+.PP
+Line breaking properties for BMP\&. 
+.SS "const struct \fBLineBreakProperties\fP lb_prop_supplementary[]"
+
+.PP
+Line breaking properties for supplementary planes\&. 
+.SS "const unsigned int lb_prop_supplementary_len"
+\fBInitial value:\fP
+.nf
+                                         =
+sizeof(lb_prop_supplementary) / sizeof(lb_prop_supplementary[0])
+.PP
+.fi
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

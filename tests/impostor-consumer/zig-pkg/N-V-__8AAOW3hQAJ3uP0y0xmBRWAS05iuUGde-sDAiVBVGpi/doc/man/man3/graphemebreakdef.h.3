@@ -1,0 +1,86 @@
+.TH "graphemebreakdef.h" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+graphemebreakdef.h \- Definitions of internal data structures, declarations of global variables, and function prototypes for the grapheme breaking algorithm\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'unibreakdef\&.h'\fP
+.br
+
+.SS "Data Structures"
+
+.in +1c
+.ti -1c
+.RI "struct \fBGraphemeBreakProperties\fP"
+.br
+.RI "Struct for entries of grapheme break properties\&. "
+.in -1c
+.SS "Enumerations"
+
+.in +1c
+.ti -1c
+.RI "enum \fBGraphemeBreakClass\fP { \fBGBP_CR\fP, \fBGBP_LF\fP, \fBGBP_Control\fP, \fBGBP_Virama\fP, \fBGBP_LinkingConsonant\fP, \fBGBP_Extend\fP, \fBGBP_ZWJ\fP, \fBGBP_Regional_Indicator\fP, \fBGBP_Prepend\fP, \fBGBP_SpacingMark\fP, \fBGBP_L\fP, \fBGBP_V\fP, \fBGBP_T\fP, \fBGBP_LV\fP, \fBGBP_LVT\fP, \fBGBP_Other\fP, \fBGBP_Undefined\fP }"
+.br
+.RI "Word break classes\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Definitions of internal data structures, declarations of global variables, and function prototypes for the grapheme breaking algorithm\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Andreas Röver 
+.RE
+.PP
+
+.SH "Enumeration Type Documentation"
+.PP 
+.SS "enum \fBGraphemeBreakClass\fP"
+
+.PP
+Word break classes\&. This is a direct mapping of Table 2 of Unicode Standard Annex 29\&. 
+.PP
+\fBEnumerator\fP
+.in +1c
+.TP
+\f(BIGBP_CR \fP
+.TP
+\f(BIGBP_LF \fP
+.TP
+\f(BIGBP_Control \fP
+.TP
+\f(BIGBP_Virama \fP
+.TP
+\f(BIGBP_LinkingConsonant \fP
+.TP
+\f(BIGBP_Extend \fP
+.TP
+\f(BIGBP_ZWJ \fP
+.TP
+\f(BIGBP_Regional_Indicator \fP
+.TP
+\f(BIGBP_Prepend \fP
+.TP
+\f(BIGBP_SpacingMark \fP
+.TP
+\f(BIGBP_L \fP
+.TP
+\f(BIGBP_V \fP
+.TP
+\f(BIGBP_T \fP
+.TP
+\f(BIGBP_LV \fP
+.TP
+\f(BIGBP_LVT \fP
+.TP
+\f(BIGBP_Other \fP
+.TP
+\f(BIGBP_Undefined \fP
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

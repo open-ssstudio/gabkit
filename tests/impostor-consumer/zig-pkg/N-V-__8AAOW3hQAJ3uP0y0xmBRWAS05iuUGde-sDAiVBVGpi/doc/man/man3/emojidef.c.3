@@ -1,0 +1,57 @@
+.TH "emojidef.c" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+emojidef.c \- Emoji-related routine and data that are used internally\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'emojidef\&.h'\fP
+.br
+\fR#include 'emojidata\&.c'\fP
+.br
+\fR#include 'unibreakdef\&.h'\fP
+.br
+
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "bool \fBub_is_extended_pictographic\fP (\fButf32_t\fP ch)"
+.br
+.RI "Finds out if a codepoint is extended pictographic\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Emoji-related routine and data that are used internally\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Andreas Röver 
+.RE
+.PP
+
+.SH "Function Documentation"
+.PP 
+.SS "bool ub_is_extended_pictographic (\fButf32_t\fP ch)"
+
+.PP
+Finds out if a codepoint is extended pictographic\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIch\fP character to check 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+\fRtrue\fP if the codepoint is extended pictographic; \fRfalse\fP otherwise 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

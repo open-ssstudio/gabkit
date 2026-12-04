@@ -1,0 +1,61 @@
+.TH "emojidef.h" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+emojidef.h \- Definitions of internal data structure and function for extended pictographs\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'unibreakdef\&.h'\fP
+.br
+
+.SS "Data Structures"
+
+.in +1c
+.ti -1c
+.RI "struct \fBExtendedPictograpic\fP"
+.br
+.RI "Struct for entries of extended pictographic properties\&. "
+.in -1c
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "bool \fBub_is_extended_pictographic\fP (\fButf32_t\fP ch)"
+.br
+.RI "Finds out if a codepoint is extended pictographic\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Definitions of internal data structure and function for extended pictographs\&. 
+
+
+.PP
+\fBAuthor\fP
+.RS 4
+Andreas Röver 
+.RE
+.PP
+
+.SH "Function Documentation"
+.PP 
+.SS "bool ub_is_extended_pictographic (\fButf32_t\fP ch)"
+
+.PP
+Finds out if a codepoint is extended pictographic\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIch\fP character to check 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+\fRtrue\fP if the codepoint is extended pictographic; \fRfalse\fP otherwise 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

@@ -19,7 +19,7 @@ zig build impostor-bake -- skel.glb --out art/skel --scale 0.8 \
     --clip walk:8 --clip attack:8 --clip hit:4 --clip death:8
 ```
 
-This writes `skel-color.png`, `skel-normal.png`, `skel.zon` (the manifest) and `skel.zig` (typed clip ids). Without `--clip` every clip of
+This writes `skel-color.png`, `skel-normal.png`, `skel.zon` (the manifest) and `skel.zig` (typed clip ids; it imports `gk_impostor` for the `Layout` type, so a module that uses it has that import). Without `--clip` every clip of
 the model is captured with `--frames` frames each. Clips named `attack`, `hit`, `death`, `die`, `dead`, `hurt` or `spawn` play once and hold
 their last pose; `--clip NAME:FRAMES:once|loop` says it explicitly.
 
@@ -30,6 +30,7 @@ const skel = gabkit.addImpostors(b, gabkit_dep, .{
     .name = "skel",
     .source = b.path("art/skel"), // the folder with skel.glb, its .bin and its textures
     .model = "skel.glb",
+    .runtime = host_dep.module("gk_impostor"), // the generated module takes its Layout type from the game's own module
     .scale = 0.8,
     .clips = &.{ "walk:8", "attack:8", "hit:4", "death:8" },
 });

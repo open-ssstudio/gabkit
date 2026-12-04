@@ -390,6 +390,11 @@ pub fn build(b: *std.Build) void {
         mesh_consumer.setCwd(b.path("tests/mesh-consumer"));
         mesh_consumer.has_side_effects = true;
         b.step("test-mesh-consumer", "Build a consumer of gabkit and gabkit_ui that bakes a glTF (one GabKit instance)").dependOn(&mesh_consumer.step);
+        // A game that bakes an impostor set and draws it with the host's `gk_impostor` holds two GabKit instances; the manifest type must be one.
+        const impostor_consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test", "--summary", "all" });
+        impostor_consumer.setCwd(b.path("tests/impostor-consumer"));
+        impostor_consumer.has_side_effects = true;
+        b.step("test-impostor-consumer", "Build a game that bakes impostors with addImpostors and imports gk_impostor (one manifest type)").dependOn(&impostor_consumer.step);
         if (as_root) {
             const loc_run = b.addRunFile(loc_baker);
             loc_run.addPassthruArgs();
@@ -811,6 +816,9 @@ pub const ImpostorSetOptions = struct {
     atlas_width: u32 = 1024,
     /// The rate the model's animation is sampled at. Null: 30, or what the model's own `.import.zon` says.
     vat_fps: ?u32 = null,
+    /// The game's `gk_impostor` module (`host_dep.module("gk_impostor")`): the generated module takes its `Layout` type from it, so the game never holds
+    /// two copies of the manifest types, whichever GabKit instances its dependencies resolve to.
+    runtime: *std.Build.Module,
     /// Also write plain lit frames and a `sprites.anim.zon` (`frames`), the folder `addSpriteSet` takes.
     sprite_frames: bool = false,
 };
@@ -829,7 +837,7 @@ pub const BakedImpostorSet = struct {
 };
 
 /// Bakes a model into an impostor set with `impostor-bake` (docs/impostors.md). The PNGs and the manifest are for the game to load with
-/// `gk_impostor`; `zig_module` is the typed view of the manifest.
+/// `gk_impostor`; `zig_module` is the typed view of the manifest, written against `options.runtime`.
 pub fn addImpostors(b: *std.Build, dep: *std.Build.Dependency, options: ImpostorSetOptions) BakedImpostorSet {
     const run = b.addRunFile(dep.namedLazyPath("gk-impostor-bake"));
     const snapshot = b.addWriteFiles().addCopyDirectory(options.source, "sources", .{});
@@ -866,7 +874,7 @@ pub fn addImpostors(b: *std.Build, dep: *std.Build.Dependency, options: Impostor
         .manifest = output.path(b, b.fmt("{s}.zon", .{options.name})),
         .zig_module = b.createModule(.{
             .root_source_file = output.path(b, b.fmt("{s}.zig", .{options.name})),
-            .imports = &.{.{ .name = "gk_impostor_layout", .module = dep.module("gk_impostor_layout") }},
+            .imports = &.{.{ .name = "gk_impostor", .module = options.runtime }},
         }),
         .frames = frames,
     };

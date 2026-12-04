@@ -1,0 +1,44 @@
+.TH "eastasianwidthdef.c" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+eastasianwidthdef.c
+.SH SYNOPSIS
+.br
+.PP
+\fR#include 'eastasianwidthdef\&.h'\fP
+.br
+\fR#include 'eastasianwidthdata\&.c'\fP
+.br
+\fR#include 'unibreakdef\&.h'\fP
+.br
+
+.SS "Functions"
+
+.in +1c
+.ti -1c
+.RI "enum \fBEastAsianWidthClass\fP \fBub_get_char_eaw_class\fP (\fButf32_t\fP ch)"
+.br
+.RI "Gets the East Asian Width class of a character\&. "
+.in -1c
+.SH "Function Documentation"
+.PP 
+.SS "enum \fBEastAsianWidthClass\fP ub_get_char_eaw_class (\fButf32_t\fP ch)"
+
+.PP
+Gets the East Asian Width class of a character\&. 
+.PP
+\fBParameters\fP
+.RS 4
+\fIch\fP character to check 
+.RE
+.PP
+\fBReturns\fP
+.RS 4
+the East Asian Width class if found; \fREAW_N\fP otherwise 
+.RE
+.PP
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

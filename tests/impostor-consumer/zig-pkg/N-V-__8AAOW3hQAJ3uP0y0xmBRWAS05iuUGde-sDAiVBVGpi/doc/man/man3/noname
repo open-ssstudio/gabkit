@@ -1,0 +1,7 @@
+.TH "" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+src eastasianwidthdata\&.c eastasianwidthdef\&.c eastasianwidthdef\&.h emojidata\&.c emojidef\&.c emojidef\&.h graphemebreak\&.c graphemebreak\&.h graphemebreakdata\&.c graphemebreakdef\&.h indicconjunctbreakdata\&.c indicconjunctbreakdef\&.h linebreak\&.c linebreak\&.h linebreakauxdata\&.c linebreakdata\&.c linebreakdef\&.c linebreakdef\&.h test_skips\&.h unibreakbase\&.c unibreakbase\&.h unibreakdef\&.c unibreakdef\&.h wordbreak\&.c wordbreak\&.h wordbreakdata\&.c wordbreakdef\&.h 
+.PP
+

@@ -1,0 +1,48 @@
+.TH "LineBreakPropertiesLang" 3 "Version 8.0" "libunibreak" \" -*- nroff -*-
+.ad l
+.nh
+.SH NAME
+LineBreakPropertiesLang \- Struct for association of language-specific line breaking properties with language names\&.  
+
+.SH SYNOPSIS
+.br
+.PP
+.PP
+\fR#include <linebreakdef\&.h>\fP
+.SS "Data Fields"
+
+.in +1c
+.ti -1c
+.RI "const char * \fBlang\fP"
+.br
+.RI "Language name\&. "
+.ti -1c
+.RI "size_t \fBnamelen\fP"
+.br
+.RI "Length of name to match\&. "
+.ti -1c
+.RI "const struct \fBLineBreakProperties\fP * \fBlbp\fP"
+.br
+.RI "Pointer to associated data\&. "
+.in -1c
+.SH "Detailed Description"
+.PP 
+Struct for association of language-specific line breaking properties with language names\&. 
+.SH "Field Documentation"
+.PP 
+.SS "const char* LineBreakPropertiesLang::lang"
+
+.PP
+Language name\&. 
+.SS "const struct \fBLineBreakProperties\fP* LineBreakPropertiesLang::lbp"
+
+.PP
+Pointer to associated data\&. 
+.SS "size_t LineBreakPropertiesLang::namelen"
+
+.PP
+Length of name to match\&. 
+
+.SH "Author"
+.PP 
+Generated automatically by Doxygen for libunibreak from the source code\&.

@@ -10,7 +10,7 @@ seen from one direction.
 ## The manifest
 
 `<name>.zon` is a ZON value of `Layout`. The baker also writes `<name>.zig`, which imports it with `@import("<name>.zon")` as a
-`Layout` constant and adds a `Clip` enum with one name per clip, in the order of `layout.clips`.
+`Layout` constant (the type is `gk_impostor.Layout`, taken from the importing game's own `gk_impostor` module) and adds a `Clip` enum with one name per clip, in the order of `layout.clips`.
 
 | Field | Meaning |
 |---|---|
