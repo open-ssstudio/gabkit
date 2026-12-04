@@ -1,4 +1,4 @@
-// GabKit source SHA-256: d36c62abc350d354c370b0b8682071e492d36bae2049265ba03330ae4837e044
+// GabKit source SHA-256: 7c19d012c46c88efc9f3ef357d23d88e262c3dbe3860e6fcdb30c71ac5a3cd26
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -513,7 +513,7 @@ float3 clusterLights(thread float3& sum, thread const float3& world, thread cons
         bool spot = as_type<float>(((device uint*)&_1164.lit[rec + 1u])[3u]) > 0.5;
         if (spot)
         {
-            float cone = fast::clamp((((-dot(to_light, as_type<float3>(_1164.lit[rec + 2u].xyz))) * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09))) * as_type<float>(((device uint*)&_1164.lit[rec + 2u])[3u])) + as_type<float>(((device uint*)&_1164.lit[rec + 3u])[0u]), 0.0, 1.0);
+            float cone = fast::clamp(((dot(-to_light, as_type<float3>(_1164.lit[rec + 2u].xyz)) * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09))) * as_type<float>(((device uint*)&_1164.lit[rec + 2u])[3u])) + as_type<float>(((device uint*)&_1164.lit[rec + 3u])[0u]), 0.0, 1.0);
             atten *= (cone * cone);
         }
         if (atten <= 0.0)
