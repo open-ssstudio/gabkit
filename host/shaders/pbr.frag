@@ -120,8 +120,6 @@ vec4 fogAt() {
 }
 #endif
 
-const float PI = 3.14159265359;
-
 vec3 srgbToLinear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
 }
@@ -142,6 +140,21 @@ vec3 envBrdf(vec3 f0, float roughness, float n_dot_v) {
     float a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
     vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
     return f0 * ab.x + ab.y;
+}
+
+// One light's diffuse and specular on the surface: `l` points to the light, `n_dot_l` is clamp(dot(n, l), 0, 1), `light_color` is its radiance scale
+// (the sun's intensity, or a point light's intensity times its falloff and shadow); 1 lights a white diffuse surface facing it to 1.
+// The glTF BRDF times pi: Lambert's 1/pi and the GGX distribution's 1/pi cancel against the light's pi, so neither is written.
+vec3 surfaceLight(vec3 l, float n_dot_l, vec3 light_color, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float a2, float n_dot_v) {
+    vec3 h = normalize(l + v);
+    float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
+    float m = 1.0 - clamp(dot(v, h), 0.0, 1.0);
+    float m2 = m * m;
+    vec3 fresnel = f0 + (1.0 - f0) * (m2 * m2 * m);
+    float d_denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    float visibility = 0.5 / max(n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2) + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2), 1e-5);
+    // diffuse * (1 - fresnel) + specular * fresnel
+    return mix(diffuse_color, vec3(a2 * visibility / (d_denom * d_denom)), fresnel) * light_color * n_dot_l;
 }
 
 #ifdef LIGHTS
@@ -249,22 +262,6 @@ vec2 rippleSlope(vec2 p) {
     return g * wet.w;
 }
 
-// One light's diffuse and specular on the surface: `l` points to the light, `light_color` is its radiance scale (the sun's
-// intensity, or a point light's intensity times its falloff and shadow); 1 lights a white diffuse surface facing it to 1.
-vec3 surfaceLight(vec3 l, vec3 light_color, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float a2, float n_dot_v) {
-    vec3 h = normalize(l + v);
-    float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
-    float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
-    float v_dot_h = clamp(dot(v, h), 0.0, 1.0);
-    vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - v_dot_h, 5.0);
-    float d_denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    float distribution = a2 / (PI * d_denom * d_denom);
-    float visibility = 0.5 / max(n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2) + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2), 1e-5);
-    vec3 specular = fresnel * distribution * visibility;
-    vec3 diffuse = (1.0 - fresnel) * diffuse_color / PI;
-    return (diffuse + specular) * light_color * PI * n_dot_l;
-}
-
 vec4 ld(uint i) { return uintBitsToFloat(lit[i]); }
 
 // Compares `world` (already offset for the bias) with the depth of shadow slice `slice`; 1 lit, 0 in shadow, 1 outside the map.
@@ -367,7 +364,7 @@ vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, medium
             float aw = min(rough_a + widen / (2.0 * max(dist, 0.3)), 1.0);
             a2l = aw * aw;
         }
-        sum += surfaceLight(l, ld(rec + 1u).rgb * atten, n, v, f0, diffuse_color, a2l, n_dot_v);
+        sum += surfaceLight(l, min(n_dot_l, 1.0), ld(rec + 1u).rgb * atten, n, v, f0, diffuse_color, a2l, n_dot_v);
     }
     return sum;
 }
@@ -466,20 +463,9 @@ void main() {
             float as = min(a + 0.02 * puddle_w, 1.0);
             a2_sun = as * as;
         }
-        color += surfaceLight(sun_dir.xyz, sun_color.rgb * sun_lit, n, v, f0, diffuse_color, a2_sun, n_dot_v);
+        color += surfaceLight(sun_dir.xyz, sun_n_dot_l, sun_color.rgb * sun_lit, n, v, f0, diffuse_color, a2_sun, n_dot_v);
 #else
-        vec3 l = sun_dir.xyz;
-        vec3 h = normalize(l + v);
-        float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
-        float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
-        float v_dot_h = clamp(dot(v, h), 0.0, 1.0);
-        vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - v_dot_h, 5.0);
-        float d_denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-        float distribution = a2 / (PI * d_denom * d_denom);
-        float visibility = 0.5 / max(n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2) + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2), 1e-5);
-        vec3 specular = fresnel * distribution * visibility;
-        vec3 diffuse = (1.0 - fresnel) * diffuse_color / PI;
-        color += (diffuse + specular) * sun_color.rgb * PI * n_dot_l;
+        color += surfaceLight(sun_dir.xyz, clamp(dot(n, sun_dir.xyz), 0.0, 1.0), sun_color.rgb, n, v, f0, diffuse_color, a2, n_dot_v);
 #endif
     }
 #ifdef LIGHTS
