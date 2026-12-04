@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import shlex
 import signal
 import socket
@@ -397,7 +398,11 @@ def main(options):
     env.pop("ADB_VENDOR_KEYS", None)
     with (root / "smoke.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if not (avd_home / f"{AVD}.avd" / "config.ini").is_file():
+        avd, ini = avd_home / f"{AVD}.avd", avd_home / f"{AVD}.ini"
+        # A cache copied from another worktree holds an .ini that points at that worktree's device.
+        if not (avd / "config.ini").is_file() or not ini.is_file() or f"path={avd}" not in ini.read_text().splitlines():
+            shutil.rmtree(avd, ignore_errors=True)
+            ini.unlink(missing_ok=True)
             args = [manager, "create", "avd", "--name", AVD, "--package", IMAGE, "--device", "pixel_2"]
             print(describe(args), flush=True)
             run(args, env, input="no\n", text=True)
