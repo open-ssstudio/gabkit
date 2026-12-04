@@ -1,0 +1,88 @@
+// GabKit source SHA-256: 82674c9a9cb40cb118e21f30d250f6ac7bf39f29013856d68e965f97d5f36830
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 flash [[user(locn3), flat]];
+    float4 region [[user(locn4), flat]];
+};
+
+static inline __attribute__((always_inline))
+float2 sharpUv(thread const float2& uv, thread const float2& size, thread float4& region)
+{
+    float2 texel = uv * size;
+    float2 footprint = fast::clamp(fwidth(texel), float2(0.0009765625), float2(1.0));
+    float2 base = floor(texel);
+    float2 d = (texel - base) - float2(0.5);
+    float2 range = float2(0.5) - (footprint * 0.5);
+    float2 at = (base + float2(0.5)) + ((d - fast::clamp(d, -range, range)) / footprint);
+    float2 lo = floor(region.xy + float2(0.015625)) + float2(0.5);
+    float2 hi = fast::max(lo, ceil(region.zw - float2(0.015625)) - float2(0.5));
+    return fast::clamp(at, lo, hi) / size;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], texture2d_array<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float2 param = in.texcoord;
+    float2 param_1 = float2(int3(imageTexture.get_width(), imageTexture.get_height(), imageTexture.get_array_size()).xy);
+    float3 _116 = float3(sharpUv(param, param_1, in.region), in.mode.w);
+    float4 c = imageTexture.sample(imageTextureSmplr, _116.xy, uint(rint(_116.z)), gradient2d(dfdx(in.texcoord), dfdy(in.texcoord))) * in.color;
+    bool _129 = in.mode.x == 1.0;
+    bool _137;
+    if (!_129)
+    {
+        _137 = in.mode.x == 2.0;
+    }
+    else
+    {
+        _137 = _129;
+    }
+    if (_137)
+    {
+        float _142 = c.w;
+        float4 _143 = c;
+        float3 _145 = _143.xyz * _142;
+        c.x = _145.x;
+        c.y = _145.y;
+        c.z = _145.z;
+    }
+    if (in.flash.w > 0.0)
+    {
+        float4 _161 = c;
+        float _166 = c.w;
+        float3 _171 = mix(_161.xyz, in.flash.xyz * _166, float3(in.flash.w));
+        c.x = _171.x;
+        c.y = _171.y;
+        c.z = _171.z;
+    }
+    bool _180 = in.mode.x == 2.0;
+    bool _188;
+    if (!_180)
+    {
+        _188 = in.mode.x == 3.0;
+    }
+    else
+    {
+        _188 = _180;
+    }
+    if (_188)
+    {
+        c.w = 0.0;
+    }
+    out.pixel = c;
+    return out;
+}

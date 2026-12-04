@@ -56,6 +56,10 @@ pub const Set = struct {
     /// One group per material shader (`materials.shaderSlot`), built only for the registered ones.
     materials: [materials.shader_slots]MaterialPipes = @splat(.{}),
     sprites: [2][sprite_blends.len + 1]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
+    /// `Filter.sharp` sprites by `[array][straight]` (premultiplied and additive share the first), and the vertex-less
+    /// sprite layers by `[straight]`. Built by `initSharp` for a game that enabled the filter; null otherwise.
+    sharp: [2][2]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
+    sharp_instanced: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     /// Vertex-less sprite layers: premultiplied-over, then straight-over.
     instanced: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     /// Vertex-less particle layers, in the same order.
@@ -111,6 +115,48 @@ pub const Set = struct {
             if (desc) |d| try set.addMaterial(device, format, slot, d);
         }
         return set;
+    }
+
+    /// Builds the `Filter.sharp` sprite pipelines (`Drawer.enableSharp`): the material vertex stages, which carry the sprite's
+    /// source bounds, with the sharp fragment shaders. Six pipelines per set. Once; atomic. Creating pipelines mid-frame
+    /// breaks the compose rule.
+    pub fn initSharp(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        device_api.Guard.pipelineCreation();
+        if (set.sharp[0][0] != null) return;
+        errdefer set.releaseSharp(device);
+        const vs = try shader(device, host.shaders.vertex_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        const instanced_vs = try shader(device, host.shaders.sprite_instanced_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, instanced_vs);
+        const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
+        for (
+            &set.sharp,
+            [_][2][]const u8{ host.shaders.sprite_sharp, host.shaders.sprite_sharp_array },
+            [_][2][]const u8{ host.shaders.sprite_straight_sharp, host.shaders.sprite_straight_sharp_array },
+            [_]bool{ false, true },
+        ) |*pipes, shared_files, straight_files, array| {
+            const fs = try shader(device, shared_files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            const raw = try shader(device, straight_files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, raw);
+            pipes[0] = try create(device, vs, fs, format, blendState(.alpha), true);
+            pipes[1] = try create(device, vs, raw, format, straight, true);
+            if (array) {
+                set.sharp_instanced[0] = try create(device, instanced_vs, fs, format, blendState(.alpha), false);
+                set.sharp_instanced[1] = try create(device, instanced_vs, raw, format, straight, false);
+            }
+        }
+    }
+
+    pub fn releaseSharp(set: *Set, device: device_api.Device) void {
+        for (&set.sharp) |*row| for (row) |*p| {
+            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            p.* = null;
+        };
+        for (&set.sharp_instanced) |*p| {
+            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            p.* = null;
+        }
     }
 
     /// Builds the soft-mask pipelines (`maskedFor`), once: the sprite texture, then a 2D and an array sampler per mask
@@ -341,6 +387,10 @@ pub const Set = struct {
         for (set.sprites) |sprites| {
             for (sprites) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         }
+        for (set.sharp) |sharp| {
+            for (sharp) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        }
+        for (set.sharp_instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         for (set.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         for (set.particles) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         if (set.glyph) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
@@ -358,6 +408,10 @@ pub const Set = struct {
         for (set.sprites) |sprites| {
             for (sprites) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         }
+        for (set.sharp) |sharp| {
+            for (sharp) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+        }
+        for (set.sharp_instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         for (set.instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         for (set.particles) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         if (set.glyph) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
@@ -380,6 +434,8 @@ pub const Set = struct {
         if (run.instanced) return null;
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.masked[2],
+            // `Batch.quad` draws a masked run nearest, never sharp.
+            .sprite_sharp, .sprite_mip_sharp => unreachable,
             // The premultiplied pipeline (a UI 3D view's texture); the other blends have no mask shader.
             .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => if (run.straight_only)
                 set.masked[@intFromBool(run.array)]
@@ -393,9 +449,11 @@ pub const Set = struct {
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
         if (run.light) return set.light.point.?;
         if (run.particles) return set.particles[@intFromBool(run.straight_only)].?;
-        if (run.instanced) return set.instanced[@intFromBool(run.straight_only)].?;
+        if (run.instanced) return (if (run.sample.isSharp()) set.sharp_instanced else set.instanced)[@intFromBool(run.straight_only)].?;
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.glyph.?,
+            // `Batch.quad` leaves only the alpha family sharp, so the pipeline is the straight or the shared one.
+            .sprite_sharp, .sprite_mip_sharp => set.sharp[@intFromBool(run.array)][@intFromBool(run.straight_only)].?,
             .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => set.sprites[@intFromBool(run.array)][if (run.straight_only) straight_slot else @backingInt(run.sprite_pipeline)].?,
         };
     }

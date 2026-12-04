@@ -1559,6 +1559,8 @@ pub const Drawer = struct {
     swapchain_pipelines: pipeline.Set = .{},
     /// Materials with pipelines (`enableMaterials`, `registerMaterial`); every pipeline set is built from it.
     materials: materials.Registry = .{},
+    /// The `Filter.sharp` pipelines exist (`enableSharp`) in every pipeline set; later sets get them at creation.
+    sharp_ready: bool = false,
     /// The materials of the frame being prepared; `Run.material` indexes it. Entry 0 is the default material.
     frame_materials: std.ArrayList(Material) = .empty,
     last_material: ?*const Material = null,
@@ -3550,6 +3552,7 @@ pub const Drawer = struct {
         if (drawer.fail_hdr_build) return error.HdrBuildFailed;
         var set = try pipeline.Set.init(drawer.device, postfx.hdr_format, &drawer.materials);
         errdefer set.deinit(drawer.device);
+        if (drawer.sharp_ready) try set.initSharp(drawer.device, postfx.hdr_format);
         // The built-in bloom's RGBA16F pipelines (the set's `hdr_ready` is not true yet, so the formats are named here).
         try drawer.builtin.bloom.ensure(&.{ .device = drawer.device, .formats = .{ dev.rgba, drawer.swapchain_format, postfx.hdr_format } });
         if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
@@ -3758,6 +3761,7 @@ pub const Drawer = struct {
 
     fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
         const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
+        if (sample.isSharp() and !drawer.sharp_ready) return error.SharpNotEnabled;
         const slot = switch (cmd.*) {
             inline .quad, .solid, .glyph, .nine_slice, .view3d, .rects => |q| q.paint_slot,
             .paint_scissor_push => |clip| clip.slot,
@@ -3938,6 +3942,7 @@ pub const Drawer = struct {
         for (commands) |cmd| switch (cmd) {
             .sprite => |s| {
                 if (s.layer >= @max(1, s.texture.layers)) return error.InvalidTextureLayer;
+                if (s.filter == .sharp and !drawer.sharp_ready) return error.SharpNotEnabled;
                 if (s.material) |m| {
                     if (m.id != .default) {
                         try drawer.useMaterial(m, s.blend, s.texture.layers != 0);
@@ -4009,6 +4014,7 @@ pub const Drawer = struct {
     }
 
     fn spriteLayer(drawer: *Drawer, layer: SpriteLayer, sample: batch.Sample) !void {
+        if (layer.filter == .sharp and !drawer.sharp_ready) return error.SharpNotEnabled;
         const base = try drawer.reserveInstances(layer, &drawer.instance_count) orelse return;
         if (layer.material.id != .default) {
             try drawer.useMaterial(&layer.material, layer.blend, true);
@@ -4677,6 +4683,27 @@ pub const Drawer = struct {
     /// Opts in to the built-in materials (`Material.flash`, `tint`, `outline`, `dissolve`, `palette`, `grayscale`):
     /// builds their pipelines now. Call it at boot, before the first frame, or between frames; a game that never
     /// calls it pays nothing. Safe to repeat.
+    /// Builds the pipelines of `Filter.sharp` (six per target format) in every pipeline set the drawer has, and in every set
+    /// it creates later. Opt in at boot or on a loading screen, like `enableMaterials`: a game that never draws a sharp
+    /// sprite pays nothing. Drawing a `.sharp` sprite, sprite layer or UI command without it is
+    /// `error.SharpNotEnabled`. Frame boundary only: inside the compose window it fails with
+    /// `error.SharpEnabledWhileComposing`. Idempotent; atomic.
+    pub fn enableSharp(drawer: *Drawer) !void {
+        if (drawer.sharp_ready) return;
+        if (dev.Guard.composing()) return error.SharpEnabledWhileComposing;
+        if (!drawer.headless) {
+            const boundary = dev.Boundary.enter();
+            defer boundary.leave();
+            try drawer.pipelines.initSharp(drawer.device, dev.rgba);
+            errdefer drawer.pipelines.releaseSharp(drawer.device);
+            if (drawer.hdr_ready) try drawer.hdr_pipelines.initSharp(drawer.device, postfx.hdr_format);
+            errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseSharp(drawer.device);
+            if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+                try drawer.swapchain_pipelines.initSharp(drawer.device, drawer.swapchain_format);
+        }
+        drawer.sharp_ready = true;
+    }
+
     pub fn enableMaterials(drawer: *Drawer) !void {
         if (drawer.materials.builtin) return;
         try drawer.addMaterialPipelines(0, null);
@@ -5835,6 +5862,7 @@ pub const Drawer = struct {
         if (format != drawer.swapchain_format) {
             var next = try pipeline.Set.init(drawer.device, format, &drawer.materials);
             errdefer next.deinit(drawer.device);
+            if (drawer.sharp_ready) try next.initSharp(drawer.device, format);
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format);
             if (drawer.masks_ready) try next.initMasked(drawer.device, format);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
@@ -7256,9 +7284,9 @@ pub const Drawer = struct {
                 }
                 const sampler: usize = switch (run.sample) {
                     .sprite_point, .glyph_point => 0,
-                    .sprite_linear, .glyph_linear => 1,
+                    .sprite_linear, .glyph_linear, .sprite_sharp => 1,
                     .sprite_mip_point => 2,
-                    .sprite_mip_linear => 3,
+                    .sprite_mip_linear, .sprite_mip_sharp => 3,
                 };
                 if (masked != null) {
                     drawer.bindMasked(cmd, pass.?, run, sampler, target);
@@ -7403,6 +7431,11 @@ pub const HeadlessDrawer = struct {
     /// `Drawer.enableMaterials` without the pipelines: materials batch and digest like on the GPU path.
     pub fn enableMaterials(h: *HeadlessDrawer) !void {
         try h.inner.enableMaterials();
+    }
+
+    /// `Drawer.enableSharp` without the pipelines.
+    pub fn enableSharp(h: *HeadlessDrawer) !void {
+        try h.inner.enableSharp();
     }
 
     pub fn registerMaterial(h: *HeadlessDrawer, desc: MaterialDesc) !MaterialId {
@@ -7652,12 +7685,18 @@ fn spriteSample(filter: ?Filter, default: batch.Sample) batch.Sample {
     return switch (filter orelse return default) {
         .point => .sprite_point,
         .linear => .sprite_linear,
+        .sharp => .sprite_sharp,
     };
 }
 
 fn spriteSampleFor(texture: Texture, filter: ?Filter, default: batch.Sample) batch.Sample {
     const base = spriteSample(filter, default);
-    return if (!texture.mips) base else if (base == .sprite_linear) .sprite_mip_linear else .sprite_mip_point;
+    if (!texture.mips) return base;
+    return switch (base) {
+        .sprite_linear => .sprite_mip_linear,
+        .sprite_sharp => .sprite_mip_sharp,
+        else => .sprite_mip_point,
+    };
 }
 
 fn lookup(textures: []const ?Texture, id: draw.TextureId) !Texture {

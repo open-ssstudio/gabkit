@@ -1945,12 +1945,12 @@ const sheet_regions = [_]SheetRegion{
     .{ .page = 0, .x = 0, .y = 0, .w = 48, .h = 64, .trim_x = 0, .trim_y = 0, .source_w = 48, .source_h = 64, .pivot_x = 24, .pivot_y = 64 },
 };
 
-const SheetFixture = struct {
+pub const SheetFixture = struct {
     const Page = struct { width: u32, height: u32 };
     pages: [3]Page = .{ .{ .width = 48, .height = 64 }, .{ .width = 7, .height = 5 }, .{ .width = 9, .height = 9 } },
     regions: []const SheetRegion = &sheet_regions,
 
-    const pngs = [3][]const u8{
+    pub const pngs = [3][]const u8{
         @embedFile("../src/gpu/testdata/image.png"),
         @embedFile("../src/gpu/testdata/trailing-zlib.png"),
         @embedFile("../src/gpu/testdata/extra-inflated.png"),
@@ -1986,7 +1986,7 @@ fn sheetWorldSprite(sheet: gpu.SpriteSheet, layer: gpu.SpriteLayer, inst: gpu.Sp
     } };
 }
 
-const sheet_instances = [_]gpu.SpriteInstance{
+pub const sheet_instances = [_]gpu.SpriteInstance{
     .{ .x = 20, .y = 40, .scale = 1, .region = 0 },
     .{ .x = 36, .y = 44.5, .scale = 1.5, .region = 1, .flags = 1, .flash = 128 },
     .{ .x = 60.25, .y = 30, .scale = 2, .region = 2 },
@@ -1997,12 +1997,12 @@ const sheet_instances = [_]gpu.SpriteInstance{
     .{ .x = 14, .y = 20, .scale = 2, .region = 3 },
 };
 
-fn expectSheetPixels(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteLayer, label: []const u8) !void {
+pub fn expectSheetPixels(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteLayer, label: []const u8) !void {
     return expectSheetPixelsCovering(drawer, device, layer, label, 1000);
 }
 
 /// `min_covered`: how many pixels must differ from the clear colour, so a blank scene cannot pass.
-fn expectSheetPixelsCovering(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteLayer, label: []const u8, min_covered: usize) !void {
+pub fn expectSheetPixelsCovering(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteLayer, label: []const u8, min_covered: usize) !void {
     var world: [sheet_instances.len]gpu.World = undefined;
     for (&world, layer.instances) |*command, inst| command.* = sheetWorldSprite(layer.sheet, layer, inst);
     if (layer.material.id != .default) for (&world) |*command| {
@@ -3550,7 +3550,7 @@ fn expectMaterialPixels(label: []const u8, case: MaterialCase, weight: u8, pixel
     }
 }
 
-fn materialDevice() !gpu.Device {
+pub fn materialDevice() !gpu.Device {
     sdl.SDL_SetMainReady();
     try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
