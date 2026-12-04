@@ -121,9 +121,16 @@ pub const Material = struct {
     }
 
     /// A registered material (`Drawer.registerMaterial`) with its parameter block: any extern struct of at most 64
-    /// bytes laid out as the shader's std140 block (use vec4 members). `pad` is the texels of room it needs.
+    /// bytes laid out as the shader's std140 block (use vec4 members). `pad` is the texels of room it needs. Pass a named
+    /// extern struct: an anonymous literal of constants has `comptime` fields, which hold no bytes, and is a compile error.
     pub fn custom(id: MaterialId, params: anytype, pad: u8, aux: ?Texture) Material {
         const P = @TypeOf(params);
+        comptime if (@typeInfo(P) == .@"struct") {
+            const info = @typeInfo(P).@"struct";
+            for (info.field_names, info.field_attrs) |name, attrs| {
+                if (attrs.@"comptime") @compileError("Material.custom: field '" ++ name ++ "' is a comptime field, which has no bytes in the parameter block. Pass a named extern struct (const Params = extern struct { ... }) instead of an anonymous literal of constants.");
+            }
+        };
         comptime std.debug.assert(@sizeOf(P) <= 64 and @sizeOf(P) % 4 == 0);
         std.debug.assert(@intFromEnum(id) >= first_custom);
         var m: Material = .{ .id = id, .pad = pad, .texture = aux };

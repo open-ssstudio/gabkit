@@ -1875,6 +1875,8 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    const id = try drawer.registerMaterial(stripes.desc(gpu.MaterialDesc));
    const m = gpu.Material.custom(id, StripeParams{ .tint = .{ 1, 0, 0, 1 } }, 0, null);   // params: extern struct, <= 64 bytes
    ```
+   Pass `params` as a named `extern struct`. An anonymous literal of constants, such as `.{ .box = [4]f32{ 56, 64, 6, 0 } }`,
+   has `comptime` fields that hold no bytes, so `custom` refuses it at compile time instead of sending zeros.
    `registerMaterial` **copies** the shader bytes, so the slices need not outlive the call. It fails with
    `error.MaterialAbiMismatch` when `desc.abi` is not `gpu.material_abi` (a shader compiled before an ABI change: re-run step
    2), `error.InvalidMaterial` (`samplers` not 1 or 2), `error.TooManyMaterials` (more than 15 per drawer),
