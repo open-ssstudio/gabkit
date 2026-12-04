@@ -241,6 +241,7 @@ test {
     _ = @import("src/gpu/gpu_timing.zig");
     _ = @import("tests/classic_fog3d.zig");
     _ = @import("tests/ao3d.zig");
+    _ = @import("tests/flat3d.zig");
     _ = @import("tests/wet3d.zig");
     _ = @import("tests/wade3d.zig");
     _ = @import("src/gpu/scene3d.zig");

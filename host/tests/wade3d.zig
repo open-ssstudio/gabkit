@@ -433,7 +433,7 @@ fn countPipes(p: anytype) usize {
 }
 
 /// Every 3D pipeline the renderer holds.
-fn pipelineCount(rig: *const Rig) usize {
+pub fn pipelineCount(rig: *const Rig) usize {
     const state = &rig.drawer.scene;
     var n: usize = 0;
     for (state.pipes) |set| n += countPipes(set.pipes) + countPipes(set.fog) + countPipes(set.ao) + countPipes(set.ao_fog);
