@@ -1545,15 +1545,13 @@ const Game = struct {
         }
     }
 
-    pub fn tick(_: *Game, _: *host.app.Context, _: f32) !void {}
-
-    pub fn frame(g: *Game, ctx: *host.app.Context, _: f32) !void {
-        if (!g.ready) {
-            ctx.stop = true;
-            return;
-        }
-        if (g.runner.step()) ctx.stop = true;
+    /// The jobs create drawers and pipelines, which the host refuses inside `frame` (the compose window), so they run here.
+    pub fn tick(g: *Game, ctx: *host.app.Context, _: f32) !void {
+        if (ctx.stop) return;
+        if (!g.ready or g.runner.step()) ctx.stop = true;
     }
+
+    pub fn frame(_: *Game, _: *host.app.Context, _: f32) !void {}
 
     pub fn quit(g: *Game, _: *host.app.Context) void {
         if (!g.ready) return;
