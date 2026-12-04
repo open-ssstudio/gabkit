@@ -105,6 +105,22 @@ fn byte(v: f32) u32 {
     return @intFromFloat(std.math.clamp(v, 0, 1) * 255 + 0.5);
 }
 
+/// Whether a sphere touches the view frustum of `m` (column-major view-projection): its four side planes, and for a perspective camera the plane
+/// through the eye. Near and far are not tested: the card is a flat picture that the depth test handles.
+pub fn sphereVisible(m: [16]f32, c: [3]f32, radius: f32) bool {
+    const w = [4]f32{ m[3], m[7], m[11], m[15] };
+    inline for (.{ .{ 0, 1.0 }, .{ 0, -1.0 }, .{ 1, 1.0 }, .{ 1, -1.0 }, .{ 3, 0.0 } }) |side| {
+        const row = [4]f32{ m[side[0]], m[4 + side[0]], m[8 + side[0]], m[12 + side[0]] };
+        const k: f32 = side[1];
+        // The plane is w + k * row; the eye plane (k = 0) is w alone.
+        const pl = [4]f32{ w[0] + k * row[0], w[1] + k * row[1], w[2] + k * row[2], w[3] + k * row[3] };
+        const len = @sqrt(pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2]);
+        // An orthographic camera's w is the constant 1: that plane has no direction and cuts nothing.
+        if (len > 1e-9 and (pl[0] * c[0] + pl[1] * c[1] + pl[2] * c[2] + pl[3]) / len < -radius) return false;
+    }
+    return true;
+}
+
 const PipeSet = struct {
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     sprite: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
@@ -227,18 +243,12 @@ pub const ImpostorEffect = struct {
         store.items.len = base + s.instances.len * @sizeOf(Record);
         const records: []Record = @alignCast(std.mem.bytesAsSlice(Record, store.items[base..]));
         const m = p.view_proj;
-        const margin: f32 = 0.25;
+        // The card's bounding sphere at scale 1: its centre height and radius, with the shadow disc inside it (a shadow reaches `shadow_radius` around the feet).
+        const mid = (a.bottom + a.top) * 0.5;
+        const reach = @max(@sqrt(a.half_width * a.half_width + (a.top - a.bottom) * (a.top - a.bottom) * 0.25), s.shadow_radius + @abs(mid));
         var n: usize = 0;
         for (s.instances) |sp| {
-            const x = sp.position[0];
-            const y = sp.position[1] + a.light_height * sp.scale;
-            const z = sp.position[2];
-            const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
-            if (cw <= 0) continue;
-            const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
-            const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
-            const lim = cw * (1 + margin);
-            if (@abs(cx) > lim or @abs(cy) > lim) continue;
+            if (!sphereVisible(m, .{ sp.position[0], sp.position[1] + mid * sp.scale, sp.position[2] }, reach * sp.scale)) continue;
             const g: f32 = if (h.normal_map != 0) 1 else s.flat_gain;
             const t = [3]f32{ sp.tint[0] * g, sp.tint[1] * g, sp.tint[2] * g };
             const pack = (byte(t[2]) << 24) | (byte(t[1]) << 16) | (byte(t[0]) << 8) | @min(sp.clip, max_clips - 1);
@@ -395,3 +405,18 @@ pub const ImpostorEffect = struct {
         c.bytes += h.count * @sizeOf(Record);
     }
 };
+
+test "the card's size decides whether it is culled" {
+    // A perspective camera at the origin looking down -z, 90 degrees across, and an orthographic box of half size 2.
+    const persp = [16]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, -1, 0, 0, -1, 0 };
+    const ortho = [16]f32{ 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, -0.1, 0, 0, 0, 0, 1 };
+    try std.testing.expect(sphereVisible(persp, .{ 0, 0, -10 }, 0.1));
+    // Beyond the right edge (x = 10 at depth 10 is the edge) by 5: gone for a small card, kept for a card that reaches back in.
+    try std.testing.expect(!sphereVisible(persp, .{ 15, 0, -10 }, 1));
+    try std.testing.expect(sphereVisible(persp, .{ 15, 0, -10 }, 6));
+    // Behind the eye.
+    try std.testing.expect(!sphereVisible(persp, .{ 0, 0, 10 }, 1));
+    try std.testing.expect(sphereVisible(ortho, .{ 1.5, 0, 0 }, 0.1));
+    try std.testing.expect(!sphereVisible(ortho, .{ 3, 0, 0 }, 0.5));
+    try std.testing.expect(sphereVisible(ortho, .{ 3, 0, 0 }, 1.5));
+}

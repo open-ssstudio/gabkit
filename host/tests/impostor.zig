@@ -157,3 +157,17 @@ test "a crowd is two draws however many enemies it holds" {
     try testing.expectEqual(@as(u32, 300), st.drawn);
     try testing.expectEqual(@as(u32, 2), st.draws);
 }
+
+test "a large card whose centre is off screen is drawn, a small one that far away is not" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    // The camera sees about 2 m either side of the middle at the card's distance. The big card is 20 m wide and its middle is 6 m to the side:
+    // the old fixed margin dropped it, but it still covers the middle of the screen.
+    const big = [_]impostor.Impostor{.{ .position = .{ 6, 0, 0 }, .heading = 0, .time = 0, .clip = 0, .scale = 10 }};
+    const red = try rig.shoot(&big, flat, null);
+    try testing.expect(rig.fx.stats(&rig.drawer).drawn == 1);
+    try testing.expect(red[0] > 150 and red[1] < 40);
+    const far = [_]impostor.Impostor{.{ .position = .{ 60, 0, 0 }, .heading = 0, .time = 0, .clip = 0 }};
+    _ = try rig.shoot(&far, flat, null);
+    try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).drawn);
+}

@@ -25,7 +25,8 @@ pub const Request = struct {
     alpha_cut: f32 = 0.25,
     supersample: u32 = 4,
     atlas_width: u32 = 1024,
-    vat_fps: u32 = 30,
+    /// The rate the animation is sampled at: null is 30, or the model's own `.import.zon`.
+    vat_fps: ?u32 = null,
     /// Scratch and cache directory.
     work: []const u8,
 };
@@ -71,6 +72,83 @@ fn readPack(a: std.mem.Allocator, io: Io, path: []const u8) ![]align(assets.alig
     const bytes = try a.alignedAlloc(u8, .fromByteUnits(assets.alignment), file.len);
     @memcpy(bytes, file);
     return bytes;
+}
+
+const UserVat = struct {
+    vat: ?bool = null,
+    vat_fps: ?u32 = null,
+    vat_clips: ?[]const []const u8 = null,
+    vat_once: ?[]const []const u8 = null,
+};
+
+fn listHas(list: []const []const u8, name: []const u8) bool {
+    for (list) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+fn writeList(w: *Io.Writer, names: []const []const u8) !void {
+    try w.writeAll(".{");
+    for (names, 0..) |n, k| try w.print("{s}\"{f}\"", .{ if (k > 0) ", " else "", std.zig.fmtString(n) });
+    try w.writeAll("}");
+}
+
+/// The sidecar the asset baker reads. Without the model's own `.import.zon` it is generated from the request. With one, the model's settings
+/// stay and the request only adds what they leave out; a setting the request names that the file sets differently is an error, never ignored.
+/// `once` is the clips to hold: the request's explicit modes and, for a clip without one, the names that usually play once.
+fn sidecarFor(a: std.mem.Allocator, user: ?[]const u8, skinned: bool, req: Request, once: []const []const u8) ![]const u8 {
+    var w: Io.Writer.Allocating = .init(a);
+    const out = &w.writer;
+    const text = user orelse {
+        if (!skinned) return ".{}\n";
+        try out.print(".{{ .vat = true, .vat_fps = {d}", .{req.vat_fps orelse 30});
+        if (req.clips.len > 0) {
+            try out.writeAll(", .vat_clips = ");
+            var names: std.ArrayList([]const u8) = .empty;
+            for (req.clips) |c| try names.append(a, c.name);
+            try writeList(out, names.items);
+        }
+        if (once.len > 0) {
+            try out.writeAll(", .vat_once = ");
+            try writeList(out, once);
+        }
+        try out.writeAll(" }\n");
+        return w.written();
+    };
+    if (!skinned) return text;
+    var diag: std.zon.parse.Diagnostics = undefined;
+    const u = std.zon.parse.fromSlice(UserVat, .{ .gpa = a, .arena = a, .source = try a.dupeSentinel(u8, text, 0), .diagnostics = &diag, .ignore_unknown_fields = true }) catch return error.BadSidecar;
+    if (u.vat != null and !u.vat.?) return error.SidecarVatOff;
+    if (u.vat_fps != null and req.vat_fps != null and u.vat_fps.? != req.vat_fps.?) return error.SidecarRateConflict;
+    if (u.vat_clips) |list| for (req.clips) |c| if (!listHas(list, c.name)) return error.SidecarClipConflict;
+    if (u.vat_once) |list| for (req.clips) |c| if (c.once) |want| if (want != listHas(list, c.name)) return error.SidecarModeConflict;
+
+    // Insert the missing fields before the closing brace.
+    const close = std.mem.lastIndexOfScalar(u8, text, '}') orelse return error.BadSidecar;
+    const head = std.mem.trimEnd(u8, text[0..close], " \t\r\n");
+    try out.writeAll(head);
+    var comma = head.len > 0 and head[head.len - 1] != ',' and head[head.len - 1] != '{';
+    if (u.vat == null) {
+        try out.writeAll(if (comma) ", .vat = true" else " .vat = true");
+        comma = true;
+    }
+    if (u.vat_fps == null and req.vat_fps != null) {
+        try out.print("{s} .vat_fps = {d}", .{ if (comma) "," else "", req.vat_fps.? });
+        comma = true;
+    }
+    if (u.vat_clips == null and req.clips.len > 0) {
+        try out.writeAll(if (comma) ", .vat_clips = " else " .vat_clips = ");
+        var names: std.ArrayList([]const u8) = .empty;
+        for (req.clips) |c| try names.append(a, c.name);
+        try writeList(out, names.items);
+        comma = true;
+    }
+    if (u.vat_once == null and once.len > 0) {
+        try out.writeAll(if (comma) ", .vat_once = " else " .vat_once = ");
+        try writeList(out, once);
+    }
+    try out.writeAll(" }");
+    try out.writeAll(text[close + 1 ..]);
+    return w.written();
 }
 
 /// Bakes `req.model`. The result is owned by `gpa` (`Baked.deinit`); every scratch allocation goes to a private arena.
@@ -131,35 +209,16 @@ pub fn bakeModel(gpa: std.mem.Allocator, io: Io, req: Request) !bake.Baked {
     const user_sidecar = cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}.import.zon", .{req.model}), a, .limited(1 << 16)) catch null;
 
     var once_names: std.ArrayList([]const u8) = .empty;
-    var clip_names: std.ArrayList([]const u8) = .empty;
-    for (req.clips) |c| {
-        try clip_names.append(a, c.name);
-        if (c.once orelse playsOnce(c.name)) try once_names.append(a, c.name);
-    }
+    for (req.clips) |c| if (c.once orelse playsOnce(c.name)) try once_names.append(a, c.name);
     // Without clip names the model's own are only known after a first bake: the ones that should play once get their settings in a second.
-    const stage_two = info.skinned and user_sidecar == null and req.clips.len == 0;
+    const stage_two = info.skinned and req.clips.len == 0;
 
     const asset_id = assets.idOfPath(asset_path);
     var log: Io.Writer.Allocating = .init(a);
     var pack_bytes: []align(assets.alignment) u8 = undefined;
     var attempt: u32 = 0;
     while (true) : (attempt += 1) {
-        const sidecar = if (user_sidecar) |s| s else if (!info.skinned) ".{}\n" else blk: {
-            var w: Io.Writer.Allocating = .init(a);
-            try w.writer.print(".{{ .vat = true, .vat_fps = {d}", .{req.vat_fps});
-            if (clip_names.items.len > 0) {
-                try w.writer.writeAll(", .vat_clips = .{");
-                for (clip_names.items, 0..) |n, k| try w.writer.print("{s}\"{f}\"", .{ if (k > 0) ", " else "", std.zig.fmtString(n) });
-                try w.writer.writeAll("}");
-            }
-            if (once_names.items.len > 0) {
-                try w.writer.writeAll(", .vat_once = .{");
-                for (once_names.items, 0..) |n, k| try w.writer.print("{s}\"{f}\"", .{ if (k > 0) ", " else "", std.zig.fmtString(n) });
-                try w.writer.writeAll("}");
-            }
-            try w.writer.writeAll(" }\n");
-            break :blk w.written();
-        };
+        const sidecar = try sidecarFor(a, user_sidecar, info.skinned, req, once_names.items);
         try cwd.writeFile(io, .{ .sub_path = sidecar_path, .data = sidecar });
         try runAssetBake(gpa, io, src_dir, out_dir, cache_dir, &log.writer);
         pack_bytes = try readPack(a, io, try std.fs.path.join(a, &.{ out_dir, "main.gkpack" }));

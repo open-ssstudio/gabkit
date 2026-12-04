@@ -29,7 +29,7 @@ const usage =
     \\  --alpha-cut C       coverage a texel needs to stay in the card, 0 to 0.5 (0.25); 0.5 is a plain cut that loses thin parts
     \\  --supersample N     samples a texel side (4)
     \\  --atlas-width N     atlas width in texels (1024)
-    \\  --vat-fps N         rate the model's animation is sampled at (30)
+    \\  --vat-fps N         rate the model's animation is sampled at (30, or the model's own .import.zon)
     \\  --sprite-frames DIR also write plain lit frames and a sprites.anim.zon for sprite-bake
     \\  --work DIR          scratch and cache directory (default OUT/.impostor-work)
     \\  --source DIR        MODEL is relative to DIR (the build helper snapshots the model's folder there)
@@ -57,7 +57,7 @@ const Args = struct {
     alpha_cut: f32 = 0.25,
     supersample: u32 = 4,
     atlas_width: u32 = 1024,
-    vat_fps: u32 = 30,
+    vat_fps: ?u32 = null,
     sprite_frames: ?[]const u8 = null,
     work: ?[]const u8 = null,
     /// A directory the model path is relative to (the build helper passes a snapshot of the model's folder).
@@ -137,6 +137,11 @@ pub fn main(init: std.process.Init) !void {
         error.AssetBakeFailed => fail(io, "the asset bake of the model failed", .{}),
         error.NoVat => fail(io, "the model has a skin but the bake produced no vertex animation", .{}),
         error.NoClip => fail(io, "a --clip names a clip the model does not have", .{}),
+        error.BadSidecar => fail(io, "the model's .import.zon cannot be read as settings", .{}),
+        error.SidecarVatOff => fail(io, "the model's .import.zon sets .vat = false, but a skinned model needs a vertex animation", .{}),
+        error.SidecarRateConflict => fail(io, "--vat-fps differs from .vat_fps in the model's .import.zon: drop one of them", .{}),
+        error.SidecarClipConflict => fail(io, "a --clip is not in .vat_clips of the model's .import.zon", .{}),
+        error.SidecarModeConflict => fail(io, "a --clip once|loop disagrees with .vat_once in the model's .import.zon", .{}),
         error.TooManyClips => fail(io, "the set holds at most 16 clips", .{}),
         error.BadOptions => fail(io, "bad options: directions, supersample and ppm must be positive and --alpha-cut within 0 and 0.5", .{}),
         else => |x| return x,

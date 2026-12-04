@@ -809,8 +809,8 @@ pub const ImpostorSetOptions = struct {
     alpha_cut: f32 = 0.25,
     supersample: u32 = 4,
     atlas_width: u32 = 1024,
-    /// The rate the model's animation is sampled at.
-    vat_fps: u32 = 30,
+    /// The rate the model's animation is sampled at. Null: 30, or what the model's own `.import.zon` says.
+    vat_fps: ?u32 = null,
     /// Also write plain lit frames and a `sprites.anim.zon` (`frames`), the folder `addSpriteSet` takes.
     sprite_frames: bool = false,
 };
@@ -851,8 +851,8 @@ pub fn addImpostors(b: *std.Build, dep: *std.Build.Dependency, options: Impostor
         "--alpha-cut",   b.fmt("{d}", .{options.alpha_cut}),
         "--supersample", b.fmt("{d}", .{options.supersample}),
         "--atlas-width", b.fmt("{d}", .{options.atlas_width}),
-        "--vat-fps",     b.fmt("{d}", .{options.vat_fps}),
     });
+    if (options.vat_fps) |fps| run.addArgs(&.{ "--vat-fps", b.fmt("{d}", .{fps}) });
     if (!options.normals) run.addArg("--no-normals");
     var frames: ?std.Build.LazyPath = null;
     if (options.sprite_frames) {

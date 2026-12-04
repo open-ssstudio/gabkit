@@ -177,3 +177,54 @@ test "the card and the lighting height both follow the bake scale, and bad optio
     bad.pitch_deg = 90;
     try std.testing.expectError(error.BadOptions, pipeline.bakeModel(std.testing.allocator, io, bad));
 }
+
+/// A copy of the hero in its own folder with `settings` as its `.import.zon`.
+fn heroWith(settings: []const u8, dir: []const u8) ![]const u8 {
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const bytes = try cwd.readFileAlloc(io, hero, std.testing.allocator, .limited(1 << 20));
+    defer std.testing.allocator.free(bytes);
+    const model = try std.fs.path.join(std.testing.allocator, &.{ dir, "hero.gltf" });
+    try cwd.writeFile(io, .{ .sub_path = model, .data = bytes });
+    const side = try std.fmt.allocPrint(std.testing.allocator, "{s}.import.zon", .{model});
+    defer std.testing.allocator.free(side);
+    try cwd.writeFile(io, .{ .sub_path = side, .data = settings });
+    return model;
+}
+
+test "the model's own import settings stay, the request adds to them, and a clash is an error" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    // The file's settings alone: its clips and modes.
+    const own = try heroWith(".{ .vat = true, .vat_fps = 24, .vat_clips = .{ \"walk\", \"attack\" }, .vat_once = .{\"attack\"} }", scratch ++ "/own");
+    defer a.free(own);
+    var baked = try pipeline.bakeModel(a, io, request(own, scratch ++ "/own-work"));
+    defer baked.deinit();
+    try std.testing.expectEqual(@as(usize, 2), baked.layout.clips.len);
+    try std.testing.expect(baked.layout.clips[0].loop and !baked.layout.clips[1].loop);
+
+    // A file that leaves things out gets them from the request.
+    const bare = try heroWith(".{ .vat = true }", scratch ++ "/bare");
+    defer a.free(bare);
+    var clips = [_]pipeline.ClipArg{ .{ .name = "walk", .frames = 2 }, .{ .name = "attack", .frames = 2, .once = true } };
+    var req = request(bare, scratch ++ "/bare-work");
+    req.clips = &clips;
+    req.vat_fps = 12;
+    var merged = try pipeline.bakeModel(a, io, req);
+    defer merged.deinit();
+    try std.testing.expectEqual(@as(usize, 2), merged.layout.clips.len);
+    try std.testing.expect(!merged.layout.clips[1].loop);
+
+    // Clashes with the file are errors.
+    req = request(own, scratch ++ "/clash-work");
+    req.vat_fps = 30;
+    try std.testing.expectError(error.SidecarRateConflict, pipeline.bakeModel(a, io, req));
+    var other = [_]pipeline.ClipArg{.{ .name = "idle" }};
+    req = request(own, scratch ++ "/clash-work");
+    req.clips = &other;
+    try std.testing.expectError(error.SidecarClipConflict, pipeline.bakeModel(a, io, req));
+    var loop = [_]pipeline.ClipArg{.{ .name = "attack", .once = false }};
+    req.clips = &loop;
+    try std.testing.expectError(error.SidecarModeConflict, pipeline.bakeModel(a, io, req));
+}

@@ -100,10 +100,13 @@ albedo, so a baked enemy matches the 3D look.
 | `--alpha-cut C` | 0.25 | Coverage a texel needs to stay in the card, 0 to 0.5 |
 | `--supersample N` | 4 | Samples per texel side |
 | `--atlas-width N` | 1024 | Atlas width in texels |
-| `--vat-fps N` | 30 | The rate the animation is sampled at |
+| `--vat-fps N` | 30 | The rate the animation is sampled at (or the model's own `.import.zon`) |
 | `--sprite-frames DIR` | off | Also write plain lit frames and a `sprites.anim.zon` for `sprite-bake` ([anim.md](anim.md)) |
 
 The same input gives the same bytes. The set has at most 16 clips.
+
+**The model's own `MODEL.import.zon`** is kept: its `vat_clips`, `vat_once`, `vat_fps` and any other setting stay. The options only add what the file leaves out. A
+`--vat-fps`, `--clip` or `once|loop` that the file sets differently stops the bake with a message naming the setting, so nothing is ignored silently.
 
 **Thin parts.** A sword or an antenna is thinner than a texel at 16 texels per metre, and a plain alpha test at 0.5 drops it. The baker
 keeps the true coverage of each texel (the share of its samples the model covers) and rescales it so that the runtime's test at 0.5
@@ -117,7 +120,7 @@ main pass, in two instanced draws however many enemies there are: the ground sha
 
 - **Records.** Each enemy is a 32-byte record (position, scale, heading, clock, clip, tint, flash). The effect appends them to the
   frame's effect storage (`PayloadWriter.storage`), which the renderer uploads with the rest of the frame and hands back as
-  `PassParams.effect_storage`. Enemies outside the frustum, with a margin of the card's size, are dropped on the CPU.
+  `PassParams.effect_storage`. Enemies whose card (a sphere around it, with the shadow inside) is outside the view frustum are dropped on the CPU, so a large card or a zoomed-in camera does not pop at the edge.
 - **Facing and frame.** The vertex shader picks the direction nearest to the heading relative to the camera, and the frame from the clip's
   clock. The card is upright, turns about Y toward the camera and is pushed toward it by `depth_bias` so the feet clear the ground.
 - **Light.** Once per enemy in the vertex stage: the hemisphere ambient, the sun (no shadow) and the clustered point and spot lights, as a
