@@ -1,4 +1,4 @@
-// GabKit source SHA-256: bfefd444cc489578b61b356ad0d653d7f15a64206d7a067cf74a80259ae8bd59
+// GabKit source SHA-256: e423bb755d373d4951c527acfe993bac495fc12477fdf26a350c4640c5ce8d1b
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -94,7 +94,7 @@ float amountAt(thread const int2& p, constant Params& _24, texture2d<float> t_de
     int2 param = p;
     float param_1 = _200;
     float r = abs(cocAt(param, param_1, _24));
-    return fast::clamp((r - 0.5) / fast::max(_24.mode.y - 0.5, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+    return fast::clamp((2.0 * (r - 0.5)) / fast::max(_24.mode.y - 0.5, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
 }
 
 fragment main0_out main0(constant Params& _24 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], texture2d<float> t_half [[texture(2)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], sampler t_halfSmplr [[sampler(2)]], float4 gl_FragCoord [[position]])
@@ -104,17 +104,17 @@ fragment main0_out main0(constant Params& _24 [[buffer(0)]], texture2d<float> t_
     int2 hi = int2(ceil(_24.box.xy + _24.box.zw)) - int2(1);
     int2 p = int2(gl_FragCoord.xy);
     float4 c0 = t_color.read(uint2(p), 0);
-    bool _264 = any(p < lo);
-    bool _272;
-    if (!_264)
+    bool _266 = any(p < lo);
+    bool _274;
+    if (!_266)
     {
-        _272 = any(p > hi);
+        _274 = any(p > hi);
     }
     else
     {
-        _272 = _264;
+        _274 = _266;
     }
-    if (_272)
+    if (_274)
     {
         out.out_color = c0;
         return out;
@@ -122,16 +122,16 @@ fragment main0_out main0(constant Params& _24 [[buffer(0)]], texture2d<float> t_
     int2 param = p;
     float w = amountAt(param, _24, t_depth, t_depthSmplr);
     float4 t = t_half.sample(t_halfSmplr, ((float2(p) + float2(0.5)) / (float2(int2(t_half.get_width(), t_half.get_height())) * 2.0)));
-    float3 _305;
+    float3 _306;
     if (t.w > 9.9999997473787516355514526367188e-06)
     {
-        _305 = t.xyz / float3(t.w);
+        _306 = t.xyz / float3(t.w);
     }
     else
     {
-        _305 = c0.xyz;
+        _306 = c0.xyz;
     }
-    float3 blurred = _305;
+    float3 blurred = _306;
     out.out_color = float4(mix(c0.xyz, blurred, float3(w)), c0.w);
     return out;
 }

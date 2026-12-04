@@ -1,7 +1,7 @@
 #version 450
 // Depth of field as a basic image effect (docs/3d.md "Depth of field"), the Gaussian mode of Unity URP: one blurred copy of the picture at half size,
 // mixed with the sharp picture by each pixel's circle of confusion. No gather. Four passes of this one source, picked by a define:
-//   DOF_DOWN    (half size) 2 x 2 pixels to one texel, each pixel weighted by how much it blurs (its radius over the largest radius), the colour
+//   DOF_DOWN    (half size) 2 x 2 pixels to one texel, each pixel weighted by how much it blurs (`amountAt`), the colour
 //               premultiplied by that weight and the weight kept in alpha, so a sharp pixel adds nothing to the blur around it;
 //   DOF_BLUR    (half size) a 9 tap Gaussian along `b.zw` (the horizontal pass, then the vertical one), sigma half the largest radius, on the
 //               premultiplied colour and the weight alike;
@@ -51,11 +51,12 @@ float cocAt(ivec2 p, float z) {
 }
 
 #if !defined(DOF_BLUR)
-// How much pixel `p` is blurred: 0 under half a pixel of radius, 1 at the largest radius.
+// How much pixel `p` is blurred: 0 under half a pixel of radius, 1 from half the largest radius on (the one blurred copy has the full radius, and a
+// slower ramp would show the sharp picture through the blur of a pixel at a middle radius).
 float amountAt(ivec2 p) {
     bool band = mode.x > 0.5 && mode.x < 1.5;
     float r = abs(cocAt(p, band ? 0.0 : texelFetch(t_depth, p, 0).r));
-    return clamp((r - 0.5) / max(mode.y - 0.5, 1e-4), 0.0, 1.0);
+    return clamp(2.0 * (r - 0.5) / max(mode.y - 0.5, 1e-4), 0.0, 1.0);
 }
 #endif
 
