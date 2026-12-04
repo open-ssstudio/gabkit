@@ -3384,6 +3384,26 @@ fn lutPixels() [4 * 2 * 4]u8 {
     return pixels;
 }
 
+/// Cracks: 8 x 8, red channel 255 (early cracks), 128 (heavy) or 0.
+fn crackValue(x: usize, y: usize) u8 {
+    return switch ((x * 3 + y * 5) % 7) {
+        0 => 255,
+        1 => 128,
+        else => 0,
+    };
+}
+
+fn crackPixels() [8 * 8 * 4]u8 {
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    for (0..8) |y| for (0..8) |x| {
+        pixels[(y * 8 + x) * 4 ..][0..4].* = .{ crackValue(x, y), 0, 0, 255 };
+    };
+    return pixels;
+}
+
+const crack_ink: ui.draw.Color = .{ .r = 18, .g = 12, .b = 16, .a = 255 };
+const crack_edge: ui.draw.Color = .{ .r = 196, .g = 160, .b = 120, .a = 255 };
+
 const MaterialCase = union(enum) {
     flash: struct { color: ui.draw.Color, amount: f32 },
     tint: struct { color: ui.draw.Color, mode: gpu.TintMode },
@@ -3391,6 +3411,8 @@ const MaterialCase = union(enum) {
     dissolve: struct { threshold: f32, edge: ui.draw.Color, edge_width: f32, cell: f32 },
     palette: struct { row: u32 },
     grayscale: f32,
+    glow: struct { color: ui.draw.Color, core: f32, soft: f32, amount: f32 },
+    cracks: struct { damage: f32, offset: [2]f32 },
 };
 
 const mat_clear: ui.draw.Color = .{ .r = 30, .g = 60, .b = 90, .a = 255 };
@@ -3418,6 +3440,25 @@ fn refNoise(cx: i32, cy: i32) f32 {
 
 fn mix(a: f32, b: f32, t: f32) f32 {
     return a * (1 - t) + b * t;
+}
+
+/// The sprite's alpha filtered bilinearly at a continuous texel position, as the glow's gathers do.
+fn refAlphaBilinear(px: f32, py: f32) f32 {
+    const bx = @floor(px - 0.5);
+    const by = @floor(py - 0.5);
+    const fx = px - 0.5 - bx;
+    const fy = py - 0.5 - by;
+    const a00 = refSource(bx + 0.5, by + 0.5)[3];
+    const a10 = refSource(bx + 1.5, by + 0.5)[3];
+    const a01 = refSource(bx + 0.5, by + 1.5)[3];
+    const a11 = refSource(bx + 1.5, by + 1.5)[3];
+    return mix(mix(a00, a10, fx), mix(a01, a11, fx), fy);
+}
+
+fn crackShows(local: [2]f32, damage: f32) bool {
+    const x: usize = @intCast(@mod(@as(i32, @intFromFloat(@floor(local[0]))), 8));
+    const y: usize = @intCast(@mod(@as(i32, @intFromFloat(@floor(local[1]))), 8));
+    return @as(f32, @floatFromInt(crackValue(x, y))) / 255 > 1 - damage;
 }
 
 /// CPU model of the built-in shader for one texel position, premultiplied.
@@ -3481,11 +3522,45 @@ fn refMaterial(case: MaterialCase, weight: u8, px: f32, py: f32) [4]f32 {
             const luma = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
             for (0..3) |i| c[i] = mix(c[i], luma, t);
         },
+        .glow => |f| {
+            const t = std.math.clamp(f.amount + w, 0, 1);
+            const core = @max(f.core, 0);
+            const reach = core + @max(f.soft, 0);
+            const k = byteColor(f.color);
+            if (c[3] < 1 and reach > 0 and k[3] * t > 0) {
+                var share: f32 = 0;
+                for (0..32) |i| {
+                    const radius = @sqrt((@as(f32, @floatFromInt(i)) + 0.5) / 32) * reach;
+                    const angle = @as(f32, @floatFromInt(i)) * 2.399963229728653;
+                    share += refAlphaBilinear(px + @cos(angle) * radius, py + @sin(angle) * radius);
+                }
+                share /= 32;
+                const x = @min(core / reach, 0.999);
+                const edge_share = @max((std.math.acos(x) - x * @sqrt(1 - x * x)) / std.math.pi, 0.02);
+                const u = std.math.clamp(share / edge_share, 0, 1);
+                const oa = k[3] * t * (u * u * (3 - 2 * u));
+                for (0..3) |i| c[i] += k[i] * oa * (1 - c[3]);
+                c[3] += oa * (1 - c[3]);
+            }
+        },
+        .cracks => |f| {
+            const damage = std.math.clamp(f.damage, 0, 1);
+            if (damage > 0 and c[3] > 0) {
+                const local = [2]f32{ px - 4 + 4 + f.offset[0], py - 4 + 4 + f.offset[1] };
+                const ink = byteColor(crack_ink);
+                const edge = byteColor(crack_edge);
+                if (crackShows(local, damage)) {
+                    for (0..3) |i| c[i] = mix(c[i], ink[i] * c[3], ink[3]);
+                } else if (crackShows(.{ local[0] - 1, local[1] - 1 }, damage)) {
+                    for (0..3) |i| c[i] = mix(c[i], edge[i] * c[3], edge[3]);
+                }
+            }
+        },
     }
     return c;
 }
 
-fn buildMaterial(case: MaterialCase, lut: gpu.Texture) gpu.Material {
+fn buildMaterial(case: MaterialCase, lut: gpu.Texture, pattern: gpu.Texture) gpu.Material {
     return switch (case) {
         .flash => |f| .flash(f.color, f.amount),
         .tint => |f| .tint(f.color, f.mode),
@@ -3493,6 +3568,8 @@ fn buildMaterial(case: MaterialCase, lut: gpu.Texture) gpu.Material {
         .dissolve => |f| .dissolve(f.threshold, f.edge, f.edge_width, f.cell),
         .palette => |f| .palette(lut, f.row),
         .grayscale => |a| .grayscale(a),
+        .glow => |f| .glow(f.color, f.core, f.soft, f.amount),
+        .cracks => |f| .cracks(pattern, f.damage, crack_ink, crack_edge, f.offset),
     };
 }
 
@@ -3581,6 +3658,14 @@ const material_cases = [_]struct { name: []const u8, case: MaterialCase, weight:
     .{ .name = "grayscale 1", .case = .{ .grayscale = 1 } },
     .{ .name = "grayscale 0.5", .case = .{ .grayscale = 0.5 } },
     .{ .name = "grayscale 0 + weight 255", .case = .{ .grayscale = 0 }, .weight = 255 },
+    .{ .name = "glow 2 + 3", .case = .{ .glow = .{ .color = .{ .r = 255, .g = 154, .b = 60, .a = 255 }, .core = 2, .soft = 3, .amount = 1 } } },
+    .{ .name = "glow 1.3 + 5.5 translucent", .case = .{ .glow = .{ .color = .{ .r = 79, .g = 214, .b = 154, .a = 200 }, .core = 1.3, .soft = 5.5, .amount = 1 } } },
+    .{ .name = "glow 0 + 4 half amount", .case = .{ .glow = .{ .color = .{ .r = 255, .g = 255, .b = 255, .a = 255 }, .core = 0, .soft = 4, .amount = 0.5 } } },
+    .{ .name = "glow 2 + 7 + weight 64", .case = .{ .glow = .{ .color = .{ .r = 176, .g = 108, .b = 255, .a = 255 }, .core = 2, .soft = 7, .amount = 0.25 } }, .weight = 64 },
+    .{ .name = "cracks early", .case = .{ .cracks = .{ .damage = 0.25, .offset = .{ 0, 0 } } } },
+    .{ .name = "cracks both", .case = .{ .cracks = .{ .damage = 0.75, .offset = .{ 0, 0 } } } },
+    .{ .name = "cracks both, offset", .case = .{ .cracks = .{ .damage = 0.75, .offset = .{ 3, -5 } } } },
+    .{ .name = "cracks none", .case = .{ .cracks = .{ .damage = 0, .offset = .{ 0, 0 } } } },
 };
 
 test "built-in materials match a CPU reference, and an outline never reads the neighbouring region" {
@@ -3596,11 +3681,14 @@ test "built-in materials match a CPU reference, and an outline never reads the n
     const lut_pixels = lutPixels();
     const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
     defer drawer.releaseTexture(lut);
+    const crack_pixels = crackPixels();
+    const crack = try drawer.loadRgba(&crack_pixels, 8, 8, 32);
+    defer drawer.releaseTexture(crack);
     var target = try gpu.Offscreen.init(device, mat_size, mat_size);
     defer target.deinit();
     var pixels: [mat_size * mat_size * 4]u8 = undefined;
     for (material_cases) |entry| {
-        const material = buildMaterial(entry.case, lut);
+        const material = buildMaterial(entry.case, lut, crack);
         _ = try drawMaterialSprite(&drawer, &target, tex, &material, entry.weight, .premultiplied_alpha, &pixels);
         try expectMaterialPixels(entry.name, entry.case, entry.weight, &pixels, material.pad);
     }
@@ -3638,7 +3726,7 @@ test "straight-alpha blend draws the same materials" {
     var pixels: [mat_size * mat_size * 4]u8 = undefined;
     for ([_]usize{ 1, 5, 9, 13 }) |i| {
         const entry = material_cases[i];
-        const material = buildMaterial(entry.case, tex);
+        const material = buildMaterial(entry.case, tex, tex);
         const stats = try drawMaterialSprite(&drawer, &target, tex, &material, entry.weight, .straight_alpha, &pixels);
         try std.testing.expectEqual(@as(usize, 1), stats.draws);
         try expectMaterialPixels(entry.name, entry.case, entry.weight, &pixels, material.pad);
@@ -3661,6 +3749,9 @@ test "instanced sprite layers draw materials like world sprites" {
     const lut_pixels = lutPixels();
     const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
     defer drawer.releaseTexture(lut);
+    const crack_pixels = crackPixels();
+    const crack = try drawer.loadRgba(&crack_pixels, 8, 8, 32);
+    defer drawer.releaseTexture(crack);
     const base: gpu.SpriteLayer = .{ .sheet = sheet, .instances = &sheet_instances, .filter = .point };
     const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
     const materials = [_]gpu.Material{
@@ -3670,6 +3761,8 @@ test "instanced sprite layers draw materials like world sprites" {
         .dissolve(0.3, .{ .r = 255, .g = 255, .b = 0, .a = 255 }, 0.2, 2),
         .palette(lut, 1),
         .grayscale(0.7),
+        .glow(.{ .r = 255, .g = 154, .b = 60, .a = 255 }, 2, 7, 1),
+        .cracks(crack, 0.75, crack_ink, crack_edge, .{ 1, 2 }),
     };
     for (materials, 0..) |m, i| {
         var label: [48]u8 = undefined;
@@ -4336,6 +4429,9 @@ test "every material draws without a GPU violation, including its first use insi
     defer drawer.releaseTexture(tex);
     const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
     defer drawer.releaseTexture(lut);
+    const crack_pixels = crackPixels();
+    const crack = try drawer.loadRgba(&crack_pixels, 8, 8, 32);
+    defer drawer.releaseTexture(crack);
     try drawer.warm(.{ .target = target });
 
     const before = counters.*;
@@ -4344,7 +4440,7 @@ test "every material draws without a GPU violation, including its first use insi
         defer gpu.Guard.compose_open = false;
         for ([_]gpu.Blend{ .premultiplied_alpha, .straight_alpha }) |blend| {
             for (material_cases) |entry| {
-                const material = buildMaterial(entry.case, lut);
+                const material = buildMaterial(entry.case, lut, crack);
                 try renderOnly(&drawer, target, tex, &material, entry.weight, blend);
             }
             const custom = gpu.Material.custom(id, CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 1, 0, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null);
@@ -5386,4 +5482,227 @@ test "fuzz: patched rect lists match a rebuild vertex for vertex" {
     try std.testing.expect(patched_frames > 300);
     try std.testing.expect(swap_patches > 20);
     try std.testing.expectEqual(@as(?usize, 0), warm_allocs);
+}
+
+const tile_w = 4;
+const tile_h = 2;
+
+fn tileTexel(x: usize, y: usize) [4]u8 {
+    return .{ @intCast(40 + x * 50), @intCast(30 + y * 120), @intCast(200 - x * 40 - y * 20), 255 };
+}
+
+fn tileAtlas() [tile_w * tile_h * 4]u8 {
+    var pixels: [tile_w * tile_h * 4]u8 = undefined;
+    for (0..tile_h) |y| for (0..tile_w) |x| {
+        pixels[(y * tile_w + x) * 4 ..][0..4].* = tileTexel(x, y);
+    };
+    return pixels;
+}
+
+const tile_out = 16;
+
+/// A 16 x 16 target drawn with one tiled sprite filling it, 4 x 2 texels repeated twice across and four times down, so each
+/// texel is two pixels wide and one pixel tall.
+fn drawTiled(drawer: *gpu.Drawer, target: *gpu.Offscreen, tex: gpu.Texture, tile: gpu.Tile, filter: gpu.Filter, pixels: *[tile_out * tile_out * 4]u8) !void {
+    const sprite: gpu.Sprite = .{
+        .texture = tex,
+        .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h },
+        .dst = .{ .x = 0, .y = 0, .w = tile_out, .h = tile_out },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .blend = .replace,
+        .filter = filter,
+        .tile = tile,
+    };
+    _ = try drawer.render(target.*, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+    try target.readRgba(pixels);
+}
+
+fn expectTiled(pixels: *const [tile_out * tile_out * 4]u8, shift: [2]usize) !void {
+    for (0..tile_out) |y| for (0..tile_out) |x| {
+        // 2 pixels per texel across (8 per tile), 1 pixel down (2 per tile); the pattern moved right and down by the shift.
+        const tx = (x / 2 + tile_w * 4 - shift[0]) % tile_w;
+        const ty = (y + tile_h * 8 - shift[1]) % tile_h;
+        try std.testing.expectEqualSlices(u8, &tileTexel(tx, ty), pixels[(y * tile_out + x) * 4 ..][0..4]);
+    };
+}
+
+test "a tiled sprite repeats its texture, scrolls by whole and fractional tiles, and wraps" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, tile_out, tile_out);
+    defer target.deinit();
+    var pixels: [tile_out * tile_out * 4]u8 = undefined;
+
+    const repeat: [2]f32 = .{ 2, 8 };
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat }, .point, &pixels);
+    try expectTiled(&pixels, .{ 0, 0 });
+    // A quarter tile is one texel across and half a tile (one texel) down: the pattern moves right and down.
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat, .scroll = .{ 0.25, 0.5 } }, .point, &pixels);
+    try expectTiled(&pixels, .{ 1, 1 });
+    // Whole tiles do nothing, and a negative scroll wraps: -0.75 is +0.25.
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat, .scroll = .{ 3.25, 2.5 } }, .point, &pixels);
+    try expectTiled(&pixels, .{ 1, 1 });
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat, .scroll = .{ -0.75, -0.5 } }, .point, &pixels);
+    try expectTiled(&pixels, .{ 1, 1 });
+    // Sharp has no shader that wraps, so it draws nearest.
+    try drawer.enableSharp();
+    try drawTiled(&drawer, &target, tex, .{ .repeat = repeat, .scroll = .{ 0.5, 0 } }, .sharp, &pixels);
+    try expectTiled(&pixels, .{ 2, 0 });
+
+    // No tile is the plain sprite: one stretch of the texture.
+    try drawTiled(&drawer, &target, tex, .{}, .point, &pixels);
+    for (0..tile_out) |y| for (0..tile_out) |x| {
+        try std.testing.expectEqualSlices(u8, &tileTexel(x * tile_w / tile_out, y * tile_h / tile_out), pixels[(y * tile_out + x) * 4 ..][0..4]);
+    };
+    // A mirrored repeat count mirrors the pattern.
+    try drawTiled(&drawer, &target, tex, .{ .repeat = .{ -2, 8 } }, .point, &pixels);
+    for (0..tile_out) |y| for (0..tile_out) |x| {
+        try std.testing.expectEqualSlices(u8, &tileTexel(tile_w - 1 - (x / 2) % tile_w, y % tile_h), pixels[(y * tile_out + x) * 4 ..][0..4]);
+    };
+}
+
+test "a sprite that is not tiled still clamps at the texture edge with a linear filter" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, tile_out, tile_out);
+    defer target.deinit();
+    var pixels: [tile_out * tile_out * 4]u8 = undefined;
+    try drawTiled(&drawer, &target, tex, .{}, .linear, &pixels);
+    // The corners hold their own texel: a repeating sampler would blend in the opposite edge there.
+    try std.testing.expectEqualSlices(u8, &tileTexel(0, 0), pixels[0..4]);
+    try std.testing.expectEqualSlices(u8, &tileTexel(tile_w - 1, tile_h - 1), pixels[((tile_out - 1) * tile_out + tile_out - 1) * 4 ..][0..4]);
+}
+
+test "a tile needs a whole texture, no material and finite numbers" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, tile_out, tile_out);
+    defer target.deinit();
+    const base: gpu.Sprite = .{
+        .texture = tex,
+        .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h },
+        .dst = .{ .x = 0, .y = 0, .w = tile_out, .h = tile_out },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .tile = .{ .repeat = .{ 2, 2 } },
+    };
+    var region = base;
+    region.src.w = 2;
+    var nan = base;
+    nan.tile.scroll = .{ std.math.nan(f32), 0 };
+    const flash = gpu.Material.flash(.{ .r = 255, .g = 255, .b = 255, .a = 255 }, 0.5);
+    var material = base;
+    material.material = &flash;
+    for ([_]gpu.Sprite{ region, nan, material }) |bad|
+        try std.testing.expectError(error.InvalidSpriteTile, drawer.render(target, .{ .layers = &.{.{ .world = &.{.{ .sprite = bad }} }} }));
+    // The default material is no material, and a mirrored whole source is whole.
+    const plain: gpu.Material = .default;
+    var fine = base;
+    fine.material = &plain;
+    fine.src = .{ .x = tile_w, .y = tile_h, .w = -tile_w, .h = -tile_h };
+    _ = try drawer.render(target, .{ .layers = &.{.{ .world = &.{.{ .sprite = fine }} }} });
+}
+
+fn drawTinted(drawer: *gpu.Drawer, target: *gpu.Offscreen, tex: gpu.Texture, m: *const gpu.Material, src: ui.draw.Rect, tint_alpha: u8, pixels: *[mat_size * mat_size * 4]u8) !void {
+    const sprite: gpu.Sprite = .{
+        .texture = tex,
+        .src = src,
+        .dst = .{ .x = mat_origin, .y = mat_origin, .w = src.w, .h = src.h },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = tint_alpha },
+        .blend = .straight_alpha,
+        .filter = .point,
+        .material = m,
+    };
+    _ = try drawer.render(target.*, .{ .clear = mat_clear, .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+    try target.readRgba(pixels);
+}
+
+test "a glow fades with a translucent tint, body included" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const atlas = materialAtlas();
+    const tex = try drawer.loadRgba(&atlas, 16, 8, 64);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, mat_size, mat_size);
+    defer target.deinit();
+    const glow = gpu.Material.glow(.{ .r = 255, .g = 154, .b = 60, .a = 255 }, 2, 5, 1);
+    var full: [mat_size * mat_size * 4]u8 = undefined;
+    var half: [mat_size * mat_size * 4]u8 = undefined;
+    const src: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    try drawTinted(&drawer, &target, tex, &glow, src, 255, &full);
+    try drawTinted(&drawer, &target, tex, &glow, src, 128, &half);
+    const bg = [3]f32{ mat_clear.r, mat_clear.g, mat_clear.b };
+    var glowing: usize = 0;
+    for (0..mat_size * mat_size) |i| {
+        for (0..3) |k| {
+            // Straight-over blending is linear in coverage: half the alpha is half the distance from the background.
+            const want = bg[k] + (@as(f32, @floatFromInt(full[i * 4 + k])) - bg[k]) * (128.0 / 255.0);
+            try std.testing.expectApproxEqAbs(want, @as(f32, @floatFromInt(half[i * 4 + k])), 3);
+        }
+        // Glow, not body: the sprite's opaque patch is 5 x 4 texels, so most changed pixels are glow.
+        if (@abs(@as(i32, full[i * 4 + 1]) - mat_clear.g) > 20) glowing += 1;
+    }
+    try std.testing.expect(glowing > 60);
+}
+
+test "cracks sit on the texel grid for a region of odd size" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const atlas = materialAtlas();
+    const tex = try drawer.loadRgba(&atlas, 16, 8, 64);
+    defer drawer.releaseTexture(tex);
+    const crack_pixels = crackPixels();
+    const crack = try drawer.loadRgba(&crack_pixels, 8, 8, 32);
+    defer drawer.releaseTexture(crack);
+    var target = try gpu.Offscreen.init(device, mat_size, mat_size);
+    defer target.deinit();
+    var pixels: [mat_size * mat_size * 4]u8 = undefined;
+    // The 7 x 7 region has its centre at 3.5, and the 8 x 8 pattern at 4: both round down, so texel (x, y) reads the pattern at (x + 1, y + 1).
+    const m = gpu.Material.cracks(crack, 0.75, crack_ink, crack_edge, .{ 0, 0 });
+    try drawTinted(&drawer, &target, tex, &m, .{ .x = 0, .y = 0, .w = 7, .h = 7 }, 255, &pixels);
+    const ink = byteColor(crack_ink);
+    const edge = byteColor(crack_edge);
+    var inked: usize = 0;
+    for (0..7) |y| for (0..7) |x| {
+        const c = refSource(@as(f32, @floatFromInt(x)) + 0.5, @as(f32, @floatFromInt(y)) + 0.5);
+        if (c[3] == 0) continue;
+        const local = [2]f32{ @as(f32, @floatFromInt(x)) + 1.5, @as(f32, @floatFromInt(y)) + 1.5 };
+        var want = c;
+        if (crackShows(local, 0.75)) {
+            for (0..3) |i| want[i] = mix(c[i], ink[i] * c[3], ink[3]);
+            inked += 1;
+        } else if (crackShows(.{ local[0] - 1, local[1] - 1 }, 0.75)) {
+            for (0..3) |i| want[i] = mix(c[i], edge[i] * c[3], edge[3]);
+        }
+        const expected = overClear(want);
+        const got = pixels[((mat_origin + y) * mat_size + mat_origin + x) * 4 ..][0..3];
+        for (expected, got) |e, g| try std.testing.expect(@abs(@as(i32, e) - g) <= 2);
+    };
+    try std.testing.expect(inked > 3);
 }

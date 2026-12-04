@@ -145,7 +145,7 @@ pub export fn gk_save_load_result(rt: ?*gk_runtime, ticket: u64, buf: ?[*]u8, bu
         .bytes => |raw| {
             // The load job always frames its result as [source][quarantined] + envelope.
             if (raw.len < 2) return core.fail(rt, .internal, "malformed save load result", .{});
-            const source = std.enums.fromInt(gk_save_source, raw[0]) orelse return core.fail(rt, .internal, "malformed save load result", .{});
+            const source = std.enums.fromInt(gk_save_source, raw[0] & 0x0f) orelse return core.fail(rt, .internal, "malformed save load result", .{});
             const envelope = raw[2..];
             core.copyOut(envelope, buf, buf_len);
             info.* = .{ .source = source, .quarantined = raw[1], .size = envelope.len };

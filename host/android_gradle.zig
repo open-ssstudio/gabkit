@@ -104,6 +104,7 @@ pub fn withGlue(b: *Build, dep: *Build.Dependency, maven: apk.Maven) apk.Maven {
         .{ "ads", &[_][]const u8{ applovin_dependency, ump_dependency }, true },
         .{ "identity", &[_][]const u8{play_games_dependency}, false },
         .{ "credentials", &[_][]const u8{}, false },
+        .{ "connectivity", &[_][]const u8{}, true },
     }) |entry| {
         if (@field(glue, entry[0])) {
             sources.append(b.allocator, dep.path("android/glue/" ++ entry[0])) catch @panic("out of memory");

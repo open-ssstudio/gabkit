@@ -219,10 +219,11 @@ final class GradleBuild {
     }
 
     /**
-     * Test hook (scripts/android-gradle-check.py): the upload step's Gradle plans its tasks with --dry-run, offline, and
-     * runs none. A build ignores it: Zig would cache a dry build's missing outputs as that build's result.
+     * The upload step's Gradle plans its tasks with --dry-run, offline, and runs none. Set by GABKIT_GRADLE_DRY_RUN (the
+     * test hook of scripts/android-gradle-check.py) or by GABKIT_FIREBASE_DRY_RUN, so a distribution dry run covers the
+     * Crashlytics uploads too. A build ignores both: Zig would cache a dry build's missing outputs as that build's result.
      */
-    private static final boolean DRY_RUN = System.getenv("GABKIT_GRADLE_DRY_RUN") != null;
+    private static final boolean DRY_RUN = System.getenv("GABKIT_GRADLE_DRY_RUN") != null || System.getenv("GABKIT_FIREBASE_DRY_RUN") != null;
 
     record Outputs(Path apk, Path aab, Path mapping, Path mappingId) {}
 

@@ -1051,9 +1051,12 @@ separate thread-local pointer scoped to the call. No SDL calls or SDL allocator 
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
    `Drawer.present` to draw directly to the window's swapchain. Positive world sprite rotation is
    clockwise on screen, in radians around the destination center after applying per-axis scale.
-   A negative `Sprite.scale` component mirrors the sprite about that center on the corresponding
-   axis. Both triangle windings are drawn. Set `Sprite.snap = true` to round the scaled minimum
-   corner to the nearest target pixel, with ties toward positive infinity. The scaled size is
+   `Sprite.pivot` moves that point: it is a fraction of `dst`, `.{ 0.5, 0.5 }` (the centre) by default, so
+   `.{ 0.5, 1 }` turns and scales the sprite about the middle of its bottom edge, and `.{ 0, 0 }` about its top left
+   corner. The pivot point stays where it is on screen. A game that places a sprite by its feet or a hinge sets the
+   pivot instead of moving `dst` by hand. A negative `Sprite.scale` component mirrors the sprite about the pivot on the
+   corresponding axis. Both triangle windings are drawn. Set `Sprite.snap = true` to round the scaled minimum
+   corner to the nearest target pixel, with ties toward positive infinity (the scaling is about the pivot). The scaled size is
    preserved. With rotation or shear, snapping rounds the destination origin before transforming.
    UI commands carry the affine computed from [UI paint transforms](ui-stack.md#6-states-controls-animation),
    whose rotation is counterclockwise in degrees. Solid quads use a reusable white texture.
@@ -1563,6 +1566,7 @@ for a path that falls back and is drawn below 1x.
 | `SpriteLayer` (instanced), the same blends | sharp |
 | UI quads and nine-slices through `UiLayer.filters` | sharp, when not under a soft mask |
 | A sprite or layer with a material (`Sprite.material`, `SpriteLayer.material`) | `point` |
+| A tiled sprite (`Sprite.tile`, [below](#tiled-sprites)) | `point` |
 | A UI command under a soft mask | `point` |
 | `ParticleLayer` and UI particles | `point` |
 | `replace`, `reverse_subtract` and the channel blends | `point` |
@@ -1571,6 +1575,46 @@ for a path that falls back and is drawn below 1x.
 `zig build sharp-demo` draws the same pixel art with `point`, `linear` and `sharp` side by side at 2.5x
 (`--scale S` for another, `--out DIR` for the folder, default `artifacts/sharp`), and `zig build test-sharp` runs the
 reference maths and the pixel tests against a CPU model of the shader at 1x, 2x, 2.5x and 3.3x.
+
+### Tiled sprites
+
+A world `Sprite` can repeat its texture over its `dst` and scroll it, so a game ships one small tile instead of a
+pre-tiled picture. Set `Sprite.tile`:
+
+```zig
+const floor: gpu.Sprite = .{
+    .texture = stone,                                   // its own texture, drawn whole
+    .src = .{ .x = 0, .y = 0, .w = 32, .h = 32 },       // the whole texture
+    .dst = .{ .x = 0, .y = 0, .w = 480, .h = 320 },
+    .tint = white,
+    .tile = .{ .repeat = .{ 480.0 / 64.0, 320.0 / 64.0 }, .scroll = .{ time * 0.1, 0 } },   // 64 pixel tiles, moving right
+};
+```
+
+`repeat` is how many times `src` appears across `dst` on each axis. It is a count and not a tile size, so the game picks
+the pixel size of one tile with `dst.w / repeat[0]`, which stays whole when the art is scaled by a whole number.
+`scroll` is a number of tiles. The pattern moves right and down as it grows (also with a negative repeat count), it wraps, and only its fraction is used, so a
+counter that runs for hours does not lose precision. `Tile{}` (repeat 1, scroll 0) is no tiling at all: the sprite
+draws exactly as before, with the same samplers and pipelines.
+
+Tiling is done by the texture sampler, which repeats instead of clamping, so it costs nothing in the fragment shader and
+works with `point`, `linear`, mips, flips (a negative `src.w` or repeat count), tint, flash, rotation, shear and every
+blend. The drawer has a repeating twin for each of its four sprite samplers. The trade-off is what the sampler can wrap:
+
+- **A whole texture only.** The sampler wraps at the edge of the texture, not at the edge of a region, so `src` must be
+  the whole texture (a mirrored source is fine). A tile inside an atlas fails the frame with `error.InvalidSpriteTile`.
+  Wrapping inside a region would need a shader that cannot blend across the region's edge with `linear`, and a second set
+  of pipelines for every blend, so it is left out. Give a tile texture its own texture, or its own array page.
+- **No material.** A material's shader clamps to the region (see [Sprite materials](#sprite-materials)), so a tiled
+  sprite with one is `error.InvalidSpriteTile` as well. A material that repeats its own second texture is
+  `Material.cracks`.
+- **`sharp` draws `point`.** The sharp shader clamps to the region too. Use `linear` for a tile drawn below 1x.
+- **`linear` wraps.** At the tile's edge a linear filter blends in the texel on the opposite side, which is what a
+  seamless tile needs.
+
+`error.InvalidSpriteTile` is also returned for a repeat count or a scroll that is infinite or not a number. A repeat count
+of zero is allowed: it shows one texel stretched, so a bar can grow from nothing. `zig build sprites-demo` draws a floor tile, repeated and scrolled
+(`artifacts/sprites/tile.png`).
 
 ### Instanced sprite layers
 
@@ -1774,10 +1818,12 @@ world[i] = .{ .sprite = .{ .texture = t, .src = s, .dst = d, .material = &frozen
 |---|---|---|
 | `flash(color, amount)` | mixes toward `color.rgb`, coverage kept | `amount + weight`, clamped; the classic hit flash |
 | `tint(color, .multiply \| .add)` | multiplies by `color` (rgb and alpha), or adds `color.rgb * color.a` clamped to coverage | fully applied at 1; `weight` mixes it in on top of that |
-| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring); the quad grows by `ceil(width)` texels |
+| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring, `max_outline`); the quad grows by `ceil(width)` texels |
 | `dissolve(threshold, edge, edge_width, cell)` | hides pixels whose noise is below the threshold; those within `edge_width` above it take `edge` | `threshold + weight`, clamped: 0 shows all, 1 none; noise is a blocky integer hash of `cell` texels (same on every GPU) |
 | `palette(lut, row)` | looks the pixel's red channel up in row `row` of the LUT texture, coverage kept | the LUT is the material's second texture |
 | `grayscale(amount)` | mixes toward Rec. 709 luma | `amount + weight` |
+| `glow(color, core, soft, amount)` | a soft glow outside the sprite that follows its alpha | `core` texels at full strength, then `soft` texels of falloff, up to 16 in all; `amount + weight` scales it; the quad grows by `ceil(core + soft)` texels |
+| `cracks(pattern, damage, ink, edge, offset)` | tiling crack mask over the opaque pixels | a pattern texel of value v shows once `damage` is above `1 - v`; `ink` on the crack, `edge` one texel right and down; the weight is ignored |
 
 An outline and a dissolve read the atlas **clamped to the sprite's region** (texel fetches, exclusive of the region's
 upper edge), so a neighbour in the atlas never bleeds in, whatever the sprite's filter. The region comes from the instanced vertex shader (`sprite-instanced.vert` built with `GABKIT_MATERIAL`, output `region`) or, for a world
@@ -1785,6 +1831,40 @@ sprite, from `quad.vert`'s `shadowColor` slot, which `Batch.quad` fills for a ma
 non-zero `Material.pad` grows the sprite's quad (and source rectangle) by that many texels on all sides, so pack the
 atlas with at least that much padding around the frames. The growth is applied before the pixel snap, so toggling the
 pad can move a snapped, non-integer-scaled sprite by one pixel; keep the pad constant for a sprite. A sprite outside its own region draws as transparent.
+
+**Room for a glow.** `Material.pad` is how many texels the quad grows by. It was limited to 4, the widest outline, and a
+glow needs about 9, so `max_pad` is now 16 (an outline still stops at 4, `max_outline`). A larger pad is more pixels to
+shade: a transparent pixel in the grown border costs the material's full taps, so pad only as far as the glow reaches
+(`glow` sets it from `core + soft`). The pad works on world sprites, sprite layers and particle layers alike. Ask for
+more than `max_pad` through `Material.custom` and the frame fails with `error.InvalidMaterial`.
+
+**`glow` cost.** The glow measures how much of a disk of radius `core + soft` around each pixel the sprite covers. It reads
+the sprite's alpha at 32 points of that disk, spread evenly by area (each turned by the golden angle from the one before,
+so none line up). Each read is one `textureGather`, which fetches the 2 x 2 texels around the point and filters them
+bilinearly in the shader, so the glow changes smoothly as the sprite moves instead of flickering as taps cross texel edges. For a
+straight edge the covered share is known for every distance, so dividing by the share at `core` gives full strength out to
+`core` texels and a smooth fall to nothing at the reach. Corners, holes and thin parts take the share they really have, so
+the glow follows the shape and is never a round halo: it rounds off a little at a convex corner and a thin horn glows less than a
+body, as with any blur. **32 gathers for each pixel the sprite does not cover, whatever the reach**, and none for a pixel it covers
+fully, or when the glow has no strength, so a card-sized sprite pays only along its border and in the grown quad. That is cheap
+beside a blur pass but not free on a fragment-bound phone: draw the glow on the few sprites that need it (the one selected, the one
+about to strike), keep `core + soft` as small as the art allows because the grown quad is more pixels to shade, and measure on
+the device. A large reach spreads the 32 points thin, so over 12 texels the falloff gets grainy. The tint only fades the
+glow: a sprite that fades out takes its glow with it, and the glow never shows behind the sprite's body. Texels are the sprite's own:
+at 3x the glow is 3 times as wide on screen. As with an outline, it never reads past the sprite's region in an atlas. The gather is
+unverified on Metal (the MSL is generated). `zig build sprites-demo` draws a blob in the game's glow colours
+(`artifacts/sprites/glow.png`).
+
+**`cracks`.** One greyscale pattern serves every sprite. It is read nearest, wraps, and is laid over the sprite in the
+sprite's own texels with its centre on the centre of the sprite's region (the centres of region and pattern both rounded down to a texel), moved by `offset`: give each sprite its own
+offset (its board position, say) so neighbours do not crack alike. A pattern texel with value v (the red channel, 0 to 1)
+shows once `damage` is above `1 - v`, so a mask of 255 for early cracks and 128 for heavy ones makes two stages from one
+number. `0` shows nothing, `0.25` the early cracks, `0.75` both; to follow health pass `1 - health`, and for stages at two
+thirds and one third pass the stage's own value, not the health. Cracks are drawn only where the sprite is opaque, in
+proportion to its alpha, so the silhouette does not change. The cost is two texel fetches on a pixel the sprite covers
+and none elsewhere. A hit flash must not draw cracks, so unlike the other built-ins `cracks` ignores the weight in
+`flash.a`. `zig build sprites-demo` draws a blob with the glow colours and with three damages (`artifacts/sprites/glow.png`,
+`cracks.png`).
 
 A world sprite with a material must use a premultiplied-over or straight-over blend (`premultiplied_alpha`,
 `straight_alpha`, `additive`, `additive_premultiplied`); anything else fails the frame with
@@ -1831,6 +1911,8 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    const id = try drawer.registerMaterial(stripes.desc(gpu.MaterialDesc));
    const m = gpu.Material.custom(id, StripeParams{ .tint = .{ 1, 0, 0, 1 } }, 0, null);   // params: extern struct, <= 64 bytes
    ```
+   Pass `params` as a named `extern struct`. An anonymous literal of constants, such as `.{ .box = [4]f32{ 56, 64, 6, 0 } }`,
+   has `comptime` fields that hold no bytes, so `custom` refuses it at compile time instead of sending zeros.
    `registerMaterial` **copies** the shader bytes, so the slices need not outlive the call. It fails with
    `error.MaterialAbiMismatch` when `desc.abi` is not `gpu.material_abi` (a shader compiled before an ABI change: re-run step
    2), `error.InvalidMaterial` (`samplers` not 1 or 2), `error.TooManyMaterials` (more than 15 per drawer),
@@ -3553,8 +3635,9 @@ and waits for its callback before releasing memory.
 `play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch), an optional `loop` flag and a
 `pan` (see [Voice pan](#voice-pan)). It returns a voice handle on enqueue, including while paused or before the
 first resume. `setVoice` changes volume, pitch and pan (every `VoiceParams` field is optional: a null one keeps the voice's current
-value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip. At the clip cap the mixer replaces the oldest voice
-of that clip. At the global cap only non-looping voices are eligible, and the mixer steals the oldest
+value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip (`ClipOptions.max_voices`). At the clip cap the mixer replaces the oldest voice
+of that clip, or with `ClipOptions.at_limit = .drop_new` skips the new play.
+A cap that spans several clips is a voice group, and replaces the clip cap for plays in it (see [Sound cues](#sound-cues)). At the global cap only non-looping voices are eligible, and the mixer steals the oldest
 eligible voice that respects the clip cap. If no voice is eligible, the callback drops the play and
 increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
 the voice's gain at the time of the command. A replacement voice fades in over the same interval.
@@ -3717,6 +3800,46 @@ loops a stream past its length, crossfades to a second one and asserts the playe
 adds, retunes, resets and removes [bus inserts](#bus-inserts), and one that changes [voice pan](#voice-pan) through `setVoice`, each while a consumer
 thread renders. The `--check` also pans a tone hard left, hard right and to the centre and asserts the L and R peaks.
 
+### Sound cues
+
+A cue is one named sound with several clips (variations), so a repeated sound does not repeat exactly. `host.audio.cues`
+holds `Bank`, which you make once with room for your cues and a seed, then fill with `add`:
+
+```zig
+var bank = try audio.cues.Bank.init(gpa, mixer, cue_count, seed);
+defer bank.deinit(gpa);
+const hit = try bank.add(&.{ hit_a, hit_b, hit_c }, .{
+    .pitch = .{ .min = 0.94, .max = 1.06 }, // rate ratio picked per play
+    .volume = .{ .min = 0.8, .max = 1.0 },  // multiplier picked per play
+    .max_voices = 6,                        // copies of the whole cue at once
+    .at_limit = .drop_new,                  // or .steal_oldest (the default)
+});
+_ = try bank.play(hit, .{ .pitch = 1.0 + 0.05 * combo }); // PlayOptions also has volume, pan, loop
+```
+
+With more than one clip, a play never uses the clip you last heard. The pick, the pitch and the
+volume come from the bank's own `Rng` stream, seeded by you: the same seed and the same plays give the same picks, and
+the game's simulation `Rng` is never touched. A cue holds up to `cues.max_variants` (16) distinct clips, and
+`PlayOptions.pitch` and `volume` multiply the cue's picks, so a rising pitch per hit is one argument. Pitch is picked
+uniformly between the two ratios, which is even in practice for small ranges. `play` allocates nothing.
+
+The copy limit is a `VoiceGroup`: `Mixer.voiceGroup(max, mode)` returns one and `PlayOptions.group` names it, so it works
+with plain clips too (for example one limit for all boss sounds). A cue with several clips or a `max_voices` makes its own
+group; `Options.groups` (default 128) sets how many a mixer can hand out. For a play in a group with a limit, the group's
+limit replaces its clip's own `max_voices` and `at_limit`; plays outside the group keep the clip's limit. The audio thread
+counts the live voices of the group at each play. At the limit, `.steal_oldest` fades out the group's oldest voice (3 ms)
+and starts the new one, `.drop_new` skips the new play. A skip is a normal outcome, so `droppedCommands()` does not count
+it, and `play` still returns a handle for it (the handle does nothing). As with the clip cap, a full voice pool never gives
+up a looping voice.
+
+The audio thread records, per group, which clip last started (`Mixer.groupProgress`). The bank uses it so that a skipped
+play does not count as heard: with clips A and B and a limit of 1, A sounds, B is skipped, and the next play after A
+ends picks B, not A. Plays of one cue that are still waiting for the audio thread (several inside one audio chunk, about
+21 ms) are judged by the bank's own last pick, so a skip among them can still be followed by a repeat.
+
+Tests build a bank on `Mixer.initHeadless` and run the audio thread with `drainForTests` and `renderOffline`
+(`audio/cues.zig`).
+
 ### Voice pan
 
 `PlayOptions.pan` and `VoiceParams.pan` place a voice between the speakers: -1 is hard left, 0 the centre and 1 hard
@@ -3742,7 +3865,7 @@ or one whose ramp is still running, takes the panned path. That path computes th
 the sine and cosine per sample only for the frames of a ramp still in flight (a 3 ms ramp, 144 frames), so a steadily
 panned voice costs two multiplies per frame. A fade tail (a stop, a steal or a clip reload) keeps the voice's pan, and a
 voice on a routed bus is panned before the bus's inserts and its sum into the submix, so inserts see the panned signal. A queued command is
-96 bytes (the pan adds one ramp to the `play` voice); the ring stays 256 entries.
+104 bytes (the pan adds one ramp to the `play` voice, a voice group 8 bytes); the ring stays 256 entries.
 
 ### Bus inserts
 
@@ -4140,7 +4263,7 @@ For a separate dependency lookup inside the callback, pass its `target` and `opt
 per-ABI host and imports. Reserve the consumer-target `dep` argument for package paths.
 
 APK steps require Zig, the Android SDK and NDK, and JDK 17 or newer (`java`, `javac`, `jar`, and
-`keytool` for debug signing). For the default target SDK 35, install SDK platform `android-35` and build-tools
+`keytool` for debug signing). For the default target SDK 36, install SDK platform `android-36` and build-tools
 `36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
 other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
 The NDK still follows the native Android lookup above. The SDL glue uses Java 11 bytecode and
@@ -4158,7 +4281,7 @@ const apk = host.addAndroidApk(b, dep, .{
         .version_code = 1,
         .version_name = "1.0",
         .min_sdk = 29,
-        .target_sdk = 35,
+        .target_sdk = 36,
         .orientation = .portrait,
         .icons = &.{
             .{ .density = .mdpi, .path = "icons/mdpi.png" },
@@ -4190,6 +4313,29 @@ does not expose as a manifest `configChanges` flag. Android can recreate `MainAc
 case, and SDL 3.4.20 exits the process by default. The game relies on the save-on-`.background`
 contract to restore progress on the next launch. Re-entrant host initialization is a tracked
 follow-up because enabling SDL activity recreation can re-enter `main()`.
+
+**Targeting Android 16 (API 36, the default).** What an app that targets 36 gets, checked against the generated activity and
+manifest:
+
+- *Edge-to-edge cannot be opted out.* The window always draws behind the system bars. Nothing here used the opt-out
+  (`windowOptOutEdgeToEdgeEnforcement`): `.immersive` hides the bars and works from insets, `.visible` already ran under the
+  enforcement that started at target 35. No change.
+- *Predictive back is on by default.* The manifest keeps `android:enableOnBackInvokedCallback="false"` on the application, which
+  Android 16 still honours, so the back gesture and button still reach SDL as `AC_BACK` and the host as `Event.back`. Without
+  that attribute the key would no longer be delivered at target 36. The opt-out is a stopgap in Android's own plan: a
+  future Android version can remove it, and the move to `OnBackInvokedCallback` needs SDL support first.
+- *Orientation, resizability and aspect-ratio limits are ignored on displays of 600 dp and wider* (tablets, foldables, desktop
+  windowing). Android exempts apps that declare `android:appCategory="game"`, which the manifest does, so a portrait game stays
+  portrait there. If a device shows it resized anyway, the activity already declares `screenSize`, `smallestScreenSize`,
+  `screenLayout` and `orientation` in `configChanges`, so it is not recreated and the host gets `Event.resized`.
+- *Local network protection* (a runtime permission for LAN access) is opt-in on Android 16. The dev profile's live control listens on
+  loopback only, which is not covered.
+- Not affected: foreground services, job scheduling, exact alarms, media permissions and health permissions (GabKit uses none),
+  and the 16 KiB page size (already met).
+
+A phone run must confirm: the back button and gesture still raise `Event.back` on an Android 16 device; a portrait game on a tablet or
+the resizable emulator stays portrait and redraws after a window resize; and the system bars and cutout behave as before in both
+`system_bars` modes.
 
 **Android game thread.** SDL runs `main` on a thread it creates in a static method with no hook
 (`new Thread(new SDLMain(), "SDLThread")`), so ART's default stack of about 1 MB applied: a game with a 1.26 MB frame overflowed
@@ -4492,8 +4638,8 @@ once) and a keep rule. `apk-sdk` and `aab-sdk` also run `scripts/android-glue-ch
 method the Zig side looks up exists in the dex as `public static` with the exact descriptor. Check its APK with `aapt2 dump badging`, `aapt2 dump xmltree --file
 AndroidManifest.xml`, `apkanalyzer dex packages --defined-only` and `unzip -v`. It never installs it. `zig build test` in `host/` also runs the manifest merge checks (`test-android-gradle`).
 
-Play currently requires target API 36 for uploads. `Identity.target_sdk` defaults to 35 and sets it (a `target_sdk` of 36
-needs the `android-36` platform, which is installed next to `android-35`).
+Play requires target API 36 for uploads. `Identity.target_sdk` defaults to 36 and needs the `android-36` platform (see "Targeting
+Android 16" above for what the target changes).
 
 ### Store, ads and identity glue
 
@@ -4508,6 +4654,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
         .ads = true,                         // AppLovin SDK 13.7.0 + Google UMP 4.0.0 + GkAds
         .identity = true,                    // Play Games v2 22.1.0 + GkIdentity
         .credentials = true,                 // Android Keystore credential store, GkCredentials
+        .connectivity = true,                // online and metered state, GkConnectivity (adds ACCESS_NETWORK_STATE)
         .play_games_app_id = "123456789012", // required with .identity; from the build option, never a literal in the repo
         .admob_app_id = "ca-app-pub-...~...", // required with .ads: Google UMP shows this AdMob app's GDPR message
     },
@@ -4517,7 +4664,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
 
 The flags add Java source roots (`host/android/glue/common` plus one per flag), the Maven dependencies, R8 keep rules
 (`host/android/glue/rules/<flag>.pro`: the `public static` methods of the glue classes, which only native code reaches),
-manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; the Play Games
+manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; `ACCESS_NETWORK_STATE` for connectivity; the Play Games
 `com.google.android.gms.games.APP_ID` and the AdMob `com.google.android.gms.ads.APPLICATION_ID` meta-data) and their
 string resources. `.admob_app_id` is validated (`ca-app-pub-` + 16 digits + `~` + 10 digits). They go through the same
 `.maven` validation as the game's own entries, so a duplicate class or a mismatched manifest attribute fails the build.
@@ -4844,7 +4991,7 @@ to the archived one and the build ran no upload task; that the upload step's Gra
 and neither the inject task nor R8; that a Firebase build without ads (`apk-firebase-noads`) asks for none of the ad id
 permissions; that `app/symbols/<abi>/libmain.so` has the APK's build ID; the manifest defaults; and that a JSON
 without the app id fails with the plugin's message. The packaging tool's `GABKIT_GRADLE_DRY_RUN` (read at run time,
-checks only) makes the upload step's Gradle plan offline and run nothing; a build ignores it, so a stale build that
+checks only; `GABKIT_FIREBASE_DRY_RUN` sets it too) makes the upload step's Gradle plan offline and run nothing; a build ignores it, so a stale build that
 runs under it still makes its outputs. `zig build test`
 runs `GkFirebase`'s record handling on the JVM with stubs (`tests/firebase-java`) and the manifest merge of a fragment's
 `tools:` attributes.
@@ -4881,7 +5028,7 @@ comes from `firebase_app_id` or, when null, from that file by package name (only
   `crashlytics:mappingfile:upload --app=ID --resource-file=<symbols_dir>/com_google_firebase_crashlytics_mappingfileid.xml
   <symbols_dir>/mapping.txt`, `crashlytics:symbols:upload --app=ID <symbols_dir>` and `appdistribution:distribute APK --app ID
   --release-notes-file FILE [--groups ...] [--testers ...]`.
-- `GABKIT_FIREBASE_DRY_RUN=1` prints the commands (`plan: ...`) and runs none; the credentials are still required, the CLI is not.
+- `GABKIT_FIREBASE_DRY_RUN=1` prints the commands (`plan: ...`) and runs none, and makes the app route's Gradle upload step only list its Crashlytics tasks; the credentials are still required, the CLI is not.
   `zig build test` runs the wrapper against a fake `firebase` on PATH (`android-gradle-check.py wrapper`: credentials only in the
   environment, refusal, route order, id check, app id lookup, release notes, dry run), and `test-android-gradle` runs the consumer's
   `sdk-distribute` step as a dry run (the Gradle upload plan has the mapping before the symbols, the APK carries the archived id,
@@ -5008,6 +5155,52 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
 - **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
 - **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
   "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.
+
+### Connectivity
+
+`host.connectivity` tells a game that needs a server whether the device is online and whether the network is metered. It is a hint:
+`online` is the system's own verdict (a validated internet connection), a request can still fail, and the game handles that failure.
+
+```zig
+var fake: host.connectivity.Fake = .{};                  // desktop and tests; unused on a device
+var net = host.connectivity.Connectivity.init(host.connectivity.nativeBackend(&fake));
+net.start();                                             // once; Android registers the callback
+// each frame, in frame or draw (never in tick):
+while (net.poll()) |change| {                            // each change once: .online, .metered, .known
+    if (!change.online) showOfflineBanner();
+}
+const now = net.state();                                 // the last state, any time after
+```
+
+- **Android.** Set `Glue.connectivity = true` in `.maven.glue` (the Java glue needs the Gradle path, like the other glue). `GkConnectivity`
+  registers `ConnectivityManager.registerDefaultNetworkCallback`. The callback thread only pushes a record (`state`, online, metered) onto
+  `GkQueue` when the state changed; the frame thread drains it in `poll` (the same hand-over as the store and identity glue, so
+  `Connectivity` needs no lock). Online is `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; metered is the absence of
+  `NET_CAPABILITY_NOT_METERED`. When the default network is lost the state goes to offline, not metered; a late loss of the previous
+  network after a switch (Wi-Fi to mobile data) is ignored. The first non-null `poll` after `start` is the current state, offline included (a game launched with no network is told).
+- **Permission.** The flag adds `ACCESS_NETWORK_STATE` through the glue's manifest fragment. A game without the flag has neither the
+  class nor the permission: `start` logs once ("connectivity glue not in the app") and the state stays at the constant below.
+- **Elsewhere** (desktop, iOS, an Android build without the glue) `state()` is `.{ .online = true, .metered = false, .known = false }` and
+  `poll` returns null. `known` is false until the platform has reported. On desktop a `Fake` scripts changes for tests and demos:
+  `fake.set(false, false)` makes the next `poll` return offline.
+- **Not an `app.Event`.** `Event` is switched over exhaustively by the host's own history codec and tools and by games; a new tag
+  would break all of them and put a device reading into the rewind log. The poll model keeps device state out of the World.
+
+### Audio focus
+
+Android games and the player's music can overlap. The host never asks for audio focus: SDL 3.4.20's AAudio backend does not call
+`AudioManager.requestAudioFocus` (nor does its Java side), and `audio.Mixer` sets no stream role, so SDL opens a media-usage
+stream (the system default; the `SDL_AUDIO_DEVICE_STREAM_ROLE` hint only changes the usage and never touches focus). A game
+therefore does not stop Spotify or another player: the two mix. No host change was needed for that.
+
+A game that wants its own music off while the player's is on can ask `host.music.isActive()` (`AudioManager.isMusicActive()`, a binder
+call, so never every frame; always false off Android). The platform counts every app, the game included, so the read is only meaningful
+while the game's own stream is not running: SDL starts the AAudio stream when `Mixer.init` opens the device and keeps it running while
+paused, and pauses it only in the background. Read it once at startup before `Mixer.init`. After a return from the background read
+`host.music.activeBeforeForeground()` instead: SDL sends `WILL_ENTER_FOREGROUND`, restarts the AAudio stream, then sends
+`DID_ENTER_FOREGROUND`, so a live read on `Event.foreground` would see the game's own restarted stream and always say yes. The host
+samples the value in its SDL event callback on `WILL_ENTER_FOREGROUND` (`music.noteWillEnterForeground`). It stays a hint of what the
+player is doing, so offer a setting for the game's music rather than muting it for good.
 
 ### Android text stress
 

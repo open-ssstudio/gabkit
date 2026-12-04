@@ -1903,3 +1903,87 @@ test "engine saves: the quit save runs before the game's quit, while every plugi
     try testing.expectEqual(@as(u32, 1), fill_alive);
     try testing.expectEqual(@as(u32, 0), fill_dead);
 }
+
+/// A game whose `start` allocates World storage and then fails, beside plugins with `ready` and `deinit` hooks.
+const FailStart = struct {
+    pub const config = Probe.config;
+    pub const World = struct {
+        rows: engine.world.TableOf(struct { v: u32 = 0 }, .runtime, .{ .warn = false }) = .{},
+    };
+    var fail_game_start = false;
+    var fail_ready = false;
+    var deinits: u32 = 0;
+
+    const Late = struct {
+        pub const name = "late";
+        pub fn ready(_: *engine.Ctx) !void {
+            if (fail_ready) return error.NotReady;
+        }
+        pub fn deinit(_: *engine.Ctx) void {
+            deinits += 1;
+        }
+    };
+
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+        try app.add(Late);
+    }
+    pub fn start(world: *World, ctx: *engine.Ctx) !void {
+        try world.rows.start(engine.appOf(ctx).gpa, 8);
+        if (fail_game_start) return error.NoStart;
+    }
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+};
+
+fn resetFailStart() void {
+    FailStart.fail_game_start = false;
+    FailStart.fail_ready = false;
+    FailStart.deinits = 0;
+}
+
+test "engine headless: a game start or a ready hook that fails leaves nothing behind" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    defer resetFailStart();
+    resetFailStart();
+    FailStart.fail_game_start = true;
+    try testing.expectError(error.NoStart, engine.headless(FailStart, testing.allocator, .{}));
+    try testing.expectEqual(@as(u32, 1), FailStart.deinits);
+    resetFailStart();
+    FailStart.fail_ready = true;
+    try testing.expectError(error.NotReady, engine.headless(FailStart, testing.allocator, .{}));
+    try testing.expectEqual(@as(u32, 1), FailStart.deinits);
+}
+
+/// A plugin whose `deinit` reads the World, as a game's own plugin does at shutdown.
+const WorldReader = struct {
+    pub const config = Probe.config;
+    pub const World = struct { value: u32 = 0 };
+    var seen_world: bool = false;
+    var fail_start = false;
+
+    const Reads = struct {
+        pub const name = "reads";
+        pub fn deinit(ctx: *engine.Ctx) void {
+            seen_world = ctx.world_ptr != null and ctx.world(World).value == 7;
+        }
+    };
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(Reads);
+    }
+    pub fn start(world: *World, _: *engine.Ctx) !void {
+        world.value = 7;
+        if (fail_start) return error.NoStart;
+    }
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+};
+
+test "engine headless: a plugin deinit after a failed launch still sees the World" {
+    app_mod.quiet_in_tests = true;
+    defer app_mod.quiet_in_tests = false;
+    defer WorldReader.fail_start = false;
+    WorldReader.seen_world = false;
+    WorldReader.fail_start = true;
+    try testing.expectError(error.NoStart, engine.headless(WorldReader, testing.allocator, .{}));
+    try testing.expect(WorldReader.seen_world);
+}

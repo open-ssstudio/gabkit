@@ -13,6 +13,7 @@ pub const logs = @import("log.zig");
 pub const windows = @import("windows.zig");
 pub const tune = @import("tune.zig");
 const build_status = @import("build_status.zig");
+const Banner = @import("banner.zig").Banner;
 const overrides = @import("overrides.zig");
 
 pub const enabled = @import("host_options").agent_control;
@@ -109,6 +110,13 @@ pub const Dev = if (enabled) struct {
     build_revision: u32 = 0,
     /// Reads the watcher's `.gk-dev/status.zon` (`GK_DEV_STATUS`) into the build slot; idle when the game runs without it.
     build_poll: build_status.Poller = .{},
+    /// The last failed build's first error, held from the failure until the next good build (a rebuild in flight keeps it).
+    /// The overlay banner draws it (`buildBanner`).
+    fail_text: [build_status.text_bytes]u8 = undefined,
+    fail_len: u8 = 0,
+    fail_build: u32 = 0,
+    failed: bool = false,
+    banner: Banner = .{},
 
     /// Call before the first game registration. An attach without game rows initializes the default capacity.
     pub fn init(dev: *Dev, allocator: std.mem.Allocator, options: Options) !void {
@@ -176,6 +184,16 @@ pub const Dev = if (enabled) struct {
                 };
                 const changed = dev.build_number != u.number or dev.build_state != state;
                 dev.setBuildStatus(u.number, state, u.text);
+                switch (state) {
+                    .failed => {
+                        dev.failed = true;
+                        dev.fail_build = u.number;
+                        dev.fail_len = @intCast(u.text.len);
+                        @memcpy(dev.fail_text[0..u.text.len], u.text);
+                    },
+                    .ok => dev.failed = false,
+                    .building, .none => {},
+                }
                 if (!changed or state == .building) return;
                 var line: [build_status.text_bytes + 32]u8 = undefined;
                 if (state == .ok) {
@@ -415,6 +433,14 @@ pub const Dev = if (enabled) struct {
         if (clamped == dev.quality_tier) return;
         dev.quality_tier = clamped;
         if (dev.quality_run) |notify| notify(dev.quality_context, clamped);
+    }
+
+    /// The red bar for a failed dev build, as overlay quads for a window of `size` pixels, or null while the last build
+    /// is good or unknown. It stays through the next build and goes with the next good one. Valid until the next call;
+    /// nothing allocates. The engine's `devtools` plugin draws it over the game; it never takes input.
+    pub fn buildBanner(dev: *Dev, size: [2]f32) ?Banner.Draw {
+        if (!dev.failed) return null;
+        return dev.banner.build(dev.fail_build, dev.fail_text[0..dev.fail_len], dev.build_state == .building, dev.build_revision, size);
     }
 
     pub fn visible(dev: *const Dev) bool {
@@ -699,6 +725,8 @@ test "devtools app build slot follows the watcher's status file and logs a failu
     try std.testing.expectEqual(BuildState.failed, dev.build_state);
     try std.testing.expectEqualStrings("src/a.zig:7: boom", dev.build_detail[0..dev.build_detail_len]);
     try std.testing.expectEqual(@as(usize, 1), dev.commands.ring.len());
+    try std.testing.expect(dev.failed);
+    try std.testing.expectEqualStrings("src/a.zig:7: boom", dev.fail_text[0..dev.fail_len]);
     const entry = dev.commands.ring.newest(0).?;
     try std.testing.expectEqual(logs.Severity.@"error", entry.severity);
     try std.testing.expectEqual(logs.Category.build, entry.category);
@@ -711,6 +739,7 @@ test "devtools app build slot follows the watcher's status file and logs a failu
     try std.testing.expectEqual(@as(u32, 5), dev.build_number);
     try std.testing.expectEqual(BuildState.building, dev.build_state);
     try std.testing.expectEqual(@as(usize, 1), dev.commands.ring.len());
+    try std.testing.expect(dev.failed); // the banner stays until a good build
 
     // A malformed file leaves the slot as it was and warns once.
     now += step;
@@ -729,6 +758,8 @@ test "devtools app build slot follows the watcher's status file and logs a failu
     try tmp.dir.writeFile(tio, .{ .sub_path = "status.zon", .data = ".{ .build = 5, .ok = true, .errors = .{}, .building = false }\n" });
     dev.pollBuildStatus(now);
     try std.testing.expectEqual(BuildState.ok, dev.build_state);
+    try std.testing.expect(!dev.failed);
+    try std.testing.expect(dev.buildBanner(.{ 800, 600 }) == null);
     try std.testing.expectEqualStrings("build 5 ok", dev.commands.ring.newest(0).?.text());
     now += step;
     try tmp.dir.deleteFile(tio, "status.zon");

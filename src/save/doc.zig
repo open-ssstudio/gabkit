@@ -6,7 +6,12 @@ const json = std.json;
 const Allocator = std.mem.Allocator;
 const migrate = @import("migrate.zig");
 
+/// The envelope version `write` emits.
 pub const schema_version: u32 = 1;
+
+/// The newest envelope version `parse` reads: v2 adds a `mac` member (see `sign.zig`). `parse` does not check it; the
+/// `Store` does, over the exact bytes it read.
+pub const signed_schema_version: u32 = 2;
 
 pub const Error = error{ CorruptData, VersionMismatch, OutOfMemory };
 
@@ -26,6 +31,8 @@ pub const Doc = @This();
 
 arena: std.heap.ArenaAllocator,
 build: []const u8 = "",
+/// The `schemaVersion` the document was parsed from (1 for one built in memory).
+source_version: u32 = 1,
 /// Host-provided unix milliseconds of the last write.
 written_at: i64 = 0,
 entries: std.ArrayList(Entry) = .empty,
@@ -98,6 +105,7 @@ fn intOf(v: json.Value) ?i64 {
 }
 
 /// `CorruptData` for malformed JSON or a wrong shape; `VersionMismatch` when the envelope is from a newer format.
+/// Reads v1 and v2 alike, and ignores `mac`.
 pub fn parse(gpa: Allocator, bytes: []const u8) Error!Doc {
     var d = init(gpa);
     errdefer d.deinit();
@@ -108,7 +116,8 @@ pub fn parse(gpa: Allocator, bytes: []const u8) Error!Doc {
 
     const sv = intOf(root.object.get("schemaVersion") orelse return error.CorruptData) orelse return error.CorruptData;
     if (sv < 1) return error.CorruptData;
-    if (sv > schema_version) return error.VersionMismatch;
+    if (sv > signed_schema_version) return error.VersionMismatch;
+    d.source_version = @intCast(sv);
 
     if (root.object.get("build")) |b| {
         if (b != .string) return error.CorruptData;
@@ -322,9 +331,22 @@ test "version mismatch and corrupt data" {
     try std.testing.expectError(error.VersionMismatch, d.get(Profile, gpa));
     try std.testing.expectError(error.CorruptData, d.get(Settings, gpa));
 
-    try std.testing.expectError(error.VersionMismatch, parse(gpa, "{\"schemaVersion\":2,\"modules\":{}}"));
+    try std.testing.expectError(error.VersionMismatch, parse(gpa, "{\"schemaVersion\":3,\"modules\":{}}"));
     try std.testing.expectError(error.CorruptData, parse(gpa, "{\"schemaVersion\":1}"));
     try std.testing.expectError(error.CorruptData, parse(gpa, "not json"));
     try std.testing.expectError(error.CorruptData, parse(gpa, "{\"schemaVersion\":1,\"modules\":{\"m\":{\"version\":0,\"data\":1}}}"));
     try std.testing.expectError(error.CorruptData, validate(gpa, "{\"schemaVersion\":1,\"modules\":{\"m\":"));
+}
+
+test "a v2 envelope reads like v1 and writes back as v1" {
+    const gpa = std.testing.allocator;
+    var d = try parse(gpa, "{\"schemaVersion\":2,\"mac\":\"zz\",\"build\":\"b\",\"writtenAt\":5,\"modules\":{" ++
+        "\"settings\":{\"version\":1,\"data\":{\"volume\":0.25}}}}");
+    defer d.deinit();
+    const s = (try d.get(Settings, gpa)).?;
+    defer s.deinit();
+    try std.testing.expectEqual(@as(f32, 0.25), s.value.volume);
+    const text = try d.write(gpa);
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "{\"schemaVersion\":1,\"build\":\"b\""));
 }
