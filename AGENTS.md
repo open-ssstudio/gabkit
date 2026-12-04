@@ -63,7 +63,7 @@ behind a build option. HarfBuzz, FreeType, libunibreak and zstd appear only in `
 
 Zig **0.17.1**. Build settings live in the build files: never vary `-D` options, `-O` modes or env per command, apart
 from the release steps listed below, which every agent runs identically. Every build goes through `~/ws/bin/gk-build-gate`
-(two machine-wide slots, 7.5G each; `--wide` takes both at 11G for a cold `suite` run or an Android APK); a single warm step such as one `test-<module>` may use its fast lane `gk-build-gate --small`
+(two machine-wide slots, 7.5G each; `--wide` takes both at 14G for a cold `suite` run or an Android APK); a single warm step such as one `test-<module>` may use its fast lane `gk-build-gate --small`
 (own slot, 4G cap).
 
 ### Stages (owner GKIT-D141)
@@ -91,7 +91,7 @@ cd suite && zig build cross -j10 --summary all      # compile checks (Debug) for
 zig build test-package --summary all             # the packed release tarball, from the repo root (until CI runs it, GKIT-98)
 ```
 
-Run both through `gk-build-gate --wide`. `-j10` keeps a cold cache (a fresh `suite/.zig-cache`) under the wide lane's 11G cap: the default 20 jobs was killed twice at start.
+Run both through `gk-build-gate --wide`. `-j10` keeps a cold cache (a fresh `suite/.zig-cache`) under 11G (measured when that was the wide lane's cap): the default 20 jobs was killed twice at start.
 `test-all` builds the bakers' own Zig code (`gk-sprite-bake`, `gk-loc-bake`, `gk-asset-bake`) in Debug, because it only runs
 them on small fixtures (`tool_optimize` in the root `build.zig`; a game's build still gets ReleaseSafe). The C and C++
 libraries they link, the text engine and the determinism and world-hash tests stay optimised. `cross` is Debug for the same
@@ -100,7 +100,7 @@ package's own `zig build cross` for libraries to ship.
 
 `-j` caps only the suite's own graph. The nested `zig build` children (the consumer builds in the host `cross`, `ui/tests/consumer`,
 the Android Gradle checks) use default jobs in their own caches; the cold `cross -j10` (6m41, 182 steps) and cold
-`test-all -j10` (12m32, 612 steps) both stayed under the wide lane's 11G cap with that, as measured on this machine.
+`test-all -j10` (12m32, 612 steps) both stayed under 11G with that, as measured on this machine.
 
 Release-mode compile coverage in stage 3 is `test-android-gradle` inside `test-all`: it builds the Android host with LLVM
 ReleaseSafe from a path checkout. The bakers' ReleaseSafe compile (what a game's build uses) is first exercised by a game build
