@@ -430,6 +430,12 @@ pub const LightsHint = struct {
     sun: bool = true,
     skinned: bool = false,
     vat: bool = false,
+    /// The pipeline sets the scenes draw into, as bits of `State.pipeBit`, for the slim lit pipelines of a game without shadows; `Drawer.prepareLights`
+    /// adds the world target's (post on) or the drawable's, so set it only for a scene drawn into another target.
+    formats: u8 = 0,
+    /// The game has rain (`Scene3d.wet`) in scenes without shadows: also warm the slim shader that keeps the wet code, so rain that starts in
+    /// play draws with it and creates no pipeline. Games without rain leave it off and pay nothing.
+    wet: bool = false,
 };
 
 /// The resolution of the fog grid (`Fog3d.quality`): the froxel footprint in physical viewport pixels (the pixels of the target the scene draws into) and the slice count. The
@@ -885,6 +891,9 @@ const OccDraw = struct {
 };
 /// The VAT vertex shader's uniform (pbr-vat.vert): draw is first instance, 0, vertices per frame and the primitive's first
 /// vertex in a frame; then the quantisation box.
+/// Material flag bit 6 (`pbr.frag`): the primitive is flat.
+const flat_flag: u32 = 64;
+
 const VatUniform = extern struct { view_proj: [16]f32, draw: [4]u32, bound_min: [4]f32, bound_size: [4]f32, cfog: ClassicFogUniform = .{} };
 pub const SceneUniform = extern struct {
     sun_dir: [4]f32,
@@ -1082,6 +1091,8 @@ const variant_count = 6;
 /// Lit pipelines: static by variant, skinned by variant * 2 + wide, VAT by variant.
 const lit_count = variant_count * 4;
 const blend_variants = [2]u8{ 4, 5 };
+/// Slim lit pipelines built at one frame boundary (`State.ensureSlim`): the first frames of a scene draw through the full ones meanwhile.
+const slim_per_frame = 1;
 /// A blended item's `b` with this bit names a VAT instance's primitive; skinned ones are told by their primitive.
 const vat_marker: u32 = 0x4000_0000;
 /// Set in a blended item's `b` when it draws through the palette (a skinned primitive of an instance with a usable palette).
@@ -1117,6 +1128,13 @@ const EffectRef = struct { owner: *anyopaque, vtable: *const hooks.VTable, at: u
 const effect_reserve = 8;
 const effect_payload_reserve = 16 << 10;
 
+/// The slim lit variants of one pipe set: the layout of `Pipes.lit`, built only for the bits a scene without shadows has drawn or
+/// `prepareLights` warmed (`State.ensureSlim`), so the full lit pipeline draws until its slim twin exists.
+const SlimPipes = [lit_count]?*sdl.SDL_GPUGraphicsPipeline;
+
+/// Which slim lit shader a scene can use: `dry` (pbr-lit-slim*) has no shadow and no wet code, `wet` (pbr-lit-slim-wet*) keeps the wet code.
+const SlimKind = enum { none, dry, wet };
+
 /// `fog` holds the fog variants (pbr-fog*, pbr-lit-fog*, billboard-fog*) of the same pipelines, built by `ensureFog`.
 /// `ao` and `ao_fog` hold the occlusion variants (pbr-*-ao*) of the opaque and alpha-tested pipelines, plain and fogged, built by `ensureAo`.
 const PipeSet = struct {
@@ -1125,6 +1143,8 @@ const PipeSet = struct {
     fog: Pipes = .{},
     ao: Pipes = .{},
     ao_fog: Pipes = .{},
+    /// Indexed by `SlimKind` less one: dry, wet.
+    slim: [2]SlimPipes = .{ @splat(null), @splat(null) },
 };
 
 /// The pipeline slots the occlusion variants fill, by the layout of `anim_mask` and `lit_mask`: variants 0 to 3 (opaque and
@@ -1236,6 +1256,8 @@ pub const SceneDraw = struct {
     /// The scene is lit: the lit pipelines draw it and `lit_extra` feeds them. Its shadow maps are the views
     /// `shadow_begin..shadow_end` of the state's `shadow_views`.
     lit: bool = false,
+    /// The lit scene has no shadow maps, no fog and no occlusion, so the slim lit pipelines can draw it: the dry ones without `wet`, the wet ones with.
+    slim: SlimKind = .none,
     lit_extra: LitExtra = std.mem.zeroes(LitExtra),
     shadow_begin: u32 = 0,
     shadow_end: u32 = 0,
@@ -1352,6 +1374,8 @@ fn depthBits(d: f32) u64 {
 
 pub const Stats = struct {
     instances: u32 = 0,
+    /// Draws that used a slim lit pipeline (no shadow and no wet code; `PipeSet.slim`).
+    slim_draws: u32 = 0,
     culled: u32 = 0,
     draws: u32 = 0,
     billboards: u32 = 0,
@@ -1673,6 +1697,17 @@ pub const State = struct {
     effect_bytes: std.ArrayListAligned(u8, .@"16") = .empty,
     /// The lit and shadow pipelines some frame has needed (`ensureLit`, `ensureShadow` build them at the frame boundary).
     lit_mask: u32 = 0,
+    /// By `SlimKind` less one, the lit pipelines (the layout of `lit_mask`) that scenes without shadows have drawn, or `prepareLights` warmed for a game without shadows:
+    /// `ensureSlim` builds their slim twins. The full ones in `lit_mask` stay built, so a scene that gains shadows or rain, or whose slim
+    /// pipeline is not ready, draws without a stall.
+    slim_mask: [2]u32 = .{ 0, 0 },
+    /// The pipeline sets (`pipeIndex`) that slim scenes draw into or `prepareLights` was told of: only those get slim pipelines.
+    slim_formats: u8 = 0,
+    /// `prepareLights` ran: the lit pipelines are warm, so `stage` builds no slim pipeline (a scene whose slim twin is missing draws with the full one).
+    /// Without it (a game that never prepares) the slim pipelines are built `slim_per_frame` a frame, like its lit ones.
+    lit_prepared: bool = false,
+    /// A test turns the slim pipelines off to compare their pixels with the full shader's.
+    slim: bool = true,
     shadow_mask: u32 = 0,
     shadow_pipes: [8]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     /// The occlusion's depth-only prepass pipelines, by `aoDepthBit`: they cull like the colour pass's variants (the shadow casters do not).
@@ -1824,6 +1859,7 @@ pub const State = struct {
                 set.fog.deinit(device);
                 set.ao.deinit(device);
                 set.ao_fog.deinit(device);
+                for (set.slim) |list| for (list) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
             }
             s.fog_volumes.release(device);
             for (s.fog_compute) |h| if (h) |x| sdl.SDL_ReleaseGPUComputePipeline(device.handle, x);
@@ -2201,6 +2237,9 @@ pub const State = struct {
                     static_max = static_max.max(rec.aabb.max);
                 }
                 try s.fillMaterial(device, &rec, mesh, prim.material, resolver);
+                // A flat primitive (GKMS version 3): pbr.frag takes the facet normal from the derivatives of the world position, and the
+                // VAT vertex stage skips the normal (the VAT draw passes the same bit on).
+                if (prim.flatNormals()) rec.material.flags[0] |= flat_flag;
                 bounds_min = bounds_min.min(rec.aabb.min);
                 bounds_max = bounds_max.max(rec.aabb.max);
                 try list.append(s.a, rec);
@@ -2492,6 +2531,7 @@ pub const State = struct {
         s.pipes[index].fog.deinit(device);
         s.pipes[index].ao.deinit(device);
         s.pipes[index].ao_fog.deinit(device);
+        for (s.pipes[index].slim) |list| for (list) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
         s.pipes[index] = .{ .format = format, .pipes = made };
         s.ready = true;
         if (s.fog_state == .unknown) s.fog_state = if (fogSupported(device)) .ready else .unsupported;
@@ -2553,16 +2593,25 @@ pub const State = struct {
     /// Builds the lit and shadow pipelines and the shadow atlas that scenes with these settings will need, now, at a frame
     /// boundary (`Drawer.prepareLights`). The masks only grow, so it is idempotent and a later frame that needs more builds the rest.
     pub fn prepareLights(s: *State, device: dev.Device, hint: LightsHint) !void {
-        s.lit_mask |= (1 << 6) - 1;
+        var bits: u32 = (1 << 6) - 1;
         s.shadow_mask |= 0b11;
         if (hint.skinned) {
-            s.lit_mask |= ((@as(u32, 1) << (variant_count * 2)) - 1) << variant_count;
+            bits |= ((@as(u32, 1) << (variant_count * 2)) - 1) << variant_count;
             s.shadow_mask |= 0b111100;
         }
         if (hint.vat) {
-            s.lit_mask |= ((@as(u32, 1) << variant_count) - 1) << (variant_count * 3);
+            bits |= ((@as(u32, 1) << variant_count) - 1) << (variant_count * 3);
             s.shadow_mask |= 0b11000000;
         }
+        s.lit_mask |= bits;
+        // A game that declares no shadows draws its lit scenes through the slim pipelines: warm them with the full ones, blended ones included.
+        // A game that declares shadows gets none, and its lit scenes draw with the full ones.
+        if (hint.shadows == null) {
+            s.slim_mask[0] |= bits;
+            if (hint.wet) s.slim_mask[1] |= bits;
+            s.slim_formats |= hint.formats;
+        }
+        s.lit_prepared = true;
         const settings = hint.shadows orelse Shadows{};
         const cascades: u32 = if (hint.shadows != null and hint.sun) std.math.clamp(@as(u32, settings.cascades), 1, lights3d.max_cascades) else 0;
         const spots: u32 = if (hint.shadows != null) @min(settings.spots, lights3d.max_shadow_spots) else 0;
@@ -2576,6 +2625,7 @@ pub const State = struct {
             s.atlas_need = .{ 0, 0 };
         }
         try s.ensureLit(device);
+        try s.ensureSlim(device, std.math.maxInt(u32));
         try s.ensureShadow(device);
         try s.ensureAtlas(device);
     }
@@ -2617,6 +2667,63 @@ pub const State = struct {
                 }
             }
         }
+    }
+
+    /// Builds up to `budget` of the slim lit pipelines that scenes have asked for (`slim_mask`) in the target formats slim scenes draw to
+    /// (`slim_formats`). Frame boundary only. A full lit pipeline of the same bit already exists (`ensureLit` ran first), so a scene draws through
+    /// it until the slim one is made. A slim pipeline that cannot be made turns the slim path off (the full pipelines draw the same pixels).
+    fn ensureSlim(s: *State, device: dev.Device, budget: u32) !void {
+        if ((s.slim_mask[0] | s.slim_mask[1]) == 0 or !s.slim) return;
+        var left = budget;
+        for (&s.pipes, 0..) |*set, f| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or s.slim_formats & (@as(u8, 1) << @intCast(f)) == 0) continue;
+            for (&set.slim, s.slim_mask, 0..) |*list, mask, wet| {
+                for (list, 0..) |*slot, k| {
+                    if (left == 0) return;
+                    if (slot.* != null or mask & (@as(u32, 1) << @intCast(k)) == 0) continue;
+                    dev.Guard.pipelineCreation();
+                    slot.* = makeSlim(device, set.format, k, wet == 1) catch |err| {
+                        if (dev.Health.lost()) return error.DeviceLost;
+                        dev.Health.report("slim lit pipeline {d} could not be created ({s}); scenes draw with the full lit pipelines", .{ k, @errorName(err) });
+                        s.slim = false;
+                        return;
+                    };
+                    left -= 1;
+                }
+            }
+        }
+    }
+
+    /// The slim twin of lit pipeline `k` (the layout of `Pipes.lit`: static by variant, skinned by variant * 2 + wide, VAT by variant).
+    fn makeSlim(device: dev.Device, format: sdl.SDL_GPUTextureFormat, k: usize, wet: bool) !*sdl.SDL_GPUGraphicsPipeline {
+        const fragments = if (wet)
+            [3][2][]const u8{ host.shaders.pbr_lit_slim_wet, host.shaders.pbr_lit_slim_wet_mask, host.shaders.pbr_lit_slim_wet_blend }
+        else
+            [3][2][]const u8{ host.shaders.pbr_lit_slim, host.shaders.pbr_lit_slim_mask, host.shaders.pbr_lit_slim_blend };
+        const kind: u32 = if (k < variant_count) 0 else if (k < variant_count * 3) 1 else 2;
+        const variant: u8 = @intCast(switch (kind) {
+            0 => k,
+            1 => (k - variant_count) / 2,
+            else => k - variant_count * 3,
+        });
+        const wide = kind == 1 and (k - variant_count) % 2 == 1;
+        const vertex = switch (kind) {
+            0 => State.meshVertex(device),
+            1 => State.skinVertex(device),
+            else => State.vatVertex(device),
+        };
+        const vs = try pipeline.shader(device, vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, if (kind == 0) 1 else 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        // The samplers and buffers of the full lit variants: seven samplers and the light buffer (the shader leaves some unused).
+        const fs = try pipeline.shader(device, fragments[variant / 2], sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7, 2, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+        const blend = variant / 2 == 2;
+        const dbl = variant % 2 == 1;
+        return switch (kind) {
+            0 => createMesh(device, vs, fs, format, blend, dbl),
+            1 => createSkin(device, vs, fs, format, blend, dbl, wide),
+            else => createMeshStream(device, vs, fs, format, blend, dbl, null),
+        };
     }
 
     /// Shadow caster pipelines by `kind * 2 + mask`: kind 0 static, 1 skinned narrow, 2 skinned wide, 3 VAT.
@@ -3200,16 +3307,26 @@ pub const State = struct {
         // The fog needs the light chunk the lit path builds; a camera it cannot invert has none.
         if (fog_on) fog_on = lit != null and s.buildFog(scene.fog.?, cam, view, vproj, vp, @intCast(s.scenes.items.len));
         const lit_surface = lit != null and lit.?.surface;
+        // The shadow and wet code of the lit shader does nothing without shadow maps and without rain: the sun's shadow factor is 1, a light's
+        // shadow slice is -1 and the wetness is 0. Fog and occlusion have their own variants, which the slim ones do not cover.
+        const slim_kind: SlimKind = if (lit_surface and !fog_on and scene.ao == null and lit.?.shadow_end == lit.?.shadow_begin and lit.?.extra.sun_shadow[0] == 0)
+            (if (scene.wet == null) .dry else .wet)
+        else
+            .none;
         if (lit_surface) {
             // A lit scene draws its skinned and VAT geometry through the lit pipelines: the unlit ones are not needed for it.
             s.anim_mask = anim_before;
             const mask = if (fog_on) &s.fog_lit_mask else &s.lit_mask;
-            for (s.draws.items[draws_begin..draws_end]) |*d| switch (d.kind) {
-                .mesh => mask.* |= litMeshBit(d.variant),
-                .skin => mask.* |= litSkinBit(d.variant, s.meshes.items[d.mesh].rec.?.prims[d.prim].skin_wide),
-                .vat => mask.* |= litVatBit(d.variant),
-                .billboard => {},
-            };
+            for (s.draws.items[draws_begin..draws_end]) |*d| {
+                const bit: u32 = switch (d.kind) {
+                    .mesh => litMeshBit(d.variant),
+                    .skin => litSkinBit(d.variant, s.meshes.items[d.mesh].rec.?.prims[d.prim].skin_wide),
+                    .vat => litVatBit(d.variant),
+                    .billboard => 0,
+                };
+                mask.* |= bit;
+                if (slim_kind != .none) s.slim_mask[@intFromEnum(slim_kind) - 1] |= bit;
+            }
         } else if (fog_on) {
             // An unlit fogged scene draws them through the fog pipelines. The masks of the draws themselves: `anim_mask` only
             // holds what was new to it, and a crowd drawn unfogged before needs its fog pipelines all the same.
@@ -3306,6 +3423,7 @@ pub const State = struct {
             .draws_blended = draws_blended,
             .draws_end = draws_end,
             .lit = lit_surface,
+            .slim = slim_kind,
             .lit_extra = if (lit) |l| l.extra else std.mem.zeroes(LitExtra),
             .shadow_begin = if (lit) |l| l.shadow_begin else 0,
             .shadow_end = if (lit) |l| l.shadow_end else 0,
@@ -5127,6 +5245,7 @@ pub const State = struct {
         scene.depth = if (scene.dof != null or scene.soft or scene.keep) try s.keptDepth(device, pw, ph) else try s.depthFor(device, pw, ph, scene.depth_sampled);
         scene.depth_size = .{ pw, ph };
         if (scene.ao != null) s.ao_formats |= pipeBit(format);
+        if (scene.slim != .none) s.slim_formats |= pipeBit(format);
     }
 
     /// The colour target of UI view `id` for a view of `w` x `h` pixels, created on demand. The texture is the size
@@ -5352,6 +5471,7 @@ pub const State = struct {
         try s.ensureFog(device);
         try s.ensureAnim(device);
         try s.ensureLit(device);
+        if (!s.lit_prepared) try s.ensureSlim(device, slim_per_frame);
         try s.ensureShadow(device);
         try s.ensureAtlas(device);
         try s.ensureEffects(device);
@@ -5539,6 +5659,11 @@ pub const State = struct {
         }
         const bufs = s.bufs[slot];
         const pipe_set = pipes.?;
+        // A scene with no shadow maps draws its lit geometry through the slim twin of each full pipeline once that exists.
+        const slim_set: ?*const SlimPipes = if (s.slim and scene.slim != .none and lit) blk: {
+            const set = &s.pipes[pipeIndex(format)];
+            break :blk if (set.format == format) &set.slim[@intFromEnum(scene.slim) - 1] else null;
+        } else null;
         var draws: usize = 0;
         var active: ?*sdl.SDL_GPUGraphicsPipeline = null;
         const effects = s.effects.items[scene.effects_begin..scene.effects_end];
@@ -5599,7 +5724,11 @@ pub const State = struct {
                     const rec = s.meshes.items[d.mesh].rec.?;
                     const prim = rec.prims[d.prim];
                     const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
-                    const p = if (lit) ps.lit[@ctz(litMeshBit(d.variant))] orelse continue else ps.mesh[d.variant] orelse continue;
+                    var p = if (lit) ps.lit[@ctz(litMeshBit(d.variant))] orelse continue else ps.mesh[d.variant] orelse continue;
+                    if (slim_set) |sl| if (sl[@ctz(litMeshBit(d.variant))]) |q| {
+                        p = q;
+                        s.stats.slim_draws += 1;
+                    };
                     if (active != p) {
                         sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                         active = p;
@@ -5623,7 +5752,11 @@ pub const State = struct {
                     const rec = &s.meshes.items[d.mesh].rec.?;
                     const prim = &rec.prims[d.prim];
                     const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
-                    const p = (if (lit) ps.lit[@ctz(litSkinBit(d.variant, prim.skin_wide))] else ps.skin[@as(usize, d.variant) * 2 + @intFromBool(prim.skin_wide)]) orelse continue;
+                    var p = (if (lit) ps.lit[@ctz(litSkinBit(d.variant, prim.skin_wide))] else ps.skin[@as(usize, d.variant) * 2 + @intFromBool(prim.skin_wide)]) orelse continue;
+                    if (slim_set) |sl| if (sl[@ctz(litSkinBit(d.variant, prim.skin_wide))]) |q| {
+                        p = q;
+                        s.stats.slim_draws += 1;
+                    };
                     if (active != p) {
                         sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                         active = p;
@@ -5650,7 +5783,11 @@ pub const State = struct {
                     const prim = &rec.prims[d.prim];
                     const vat = &s.vats.items[d.aux].rec.?;
                     const ps = if (ao_pipes != null and d.variant < 4) ao_pipes.? else pipe_set;
-                    const p = (if (lit) ps.lit[@ctz(litVatBit(d.variant))] else ps.vat[d.variant]) orelse continue;
+                    var p = (if (lit) ps.lit[@ctz(litVatBit(d.variant))] else ps.vat[d.variant]) orelse continue;
+                    if (slim_set) |sl| if (sl[@ctz(litVatBit(d.variant))]) |q| {
+                        p = q;
+                        s.stats.slim_draws += 1;
+                    };
                     if (active != p) {
                         sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                         active = p;
@@ -5666,7 +5803,7 @@ pub const State = struct {
                     const uniform: VatUniform = .{
                         .view_proj = view_proj,
                         .draw = .{ d.first, scene.clip_bits, vat.vertex_count, vat.bases[prim.gk_index] },
-                        .bound_min = vat.bound_min,
+                        .bound_min = .{ vat.bound_min[0], vat.bound_min[1], vat.bound_min[2], @floatFromInt(@intFromBool(prim.material.flags[0] & flat_flag != 0)) },
                         .bound_size = vat.bound_size,
                         .cfog = vertex_cfog,
                     };
@@ -5846,7 +5983,7 @@ pub const State = struct {
         }
         if (d.kind == .vat) {
             const vat = &s.vats.items[d.aux].rec.?;
-            const uniform: VatUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, clip_bits, vat.vertex_count, vat.bases[prim.gk_index] }, .bound_min = vat.bound_min, .bound_size = vat.bound_size };
+            const uniform: VatUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, clip_bits, vat.vertex_count, vat.bases[prim.gk_index] }, .bound_min = .{ vat.bound_min[0], vat.bound_min[1], vat.bound_min[2], 1 }, .bound_size = vat.bound_size };
             sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
         } else {
             const uniform: VertexUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, clip_bits, 0, 0 } };

@@ -9,6 +9,9 @@ pub const format_version: u16 = 1;
 /// Version 2 adds skins (docs/formats/mesh.md "Skins"): a longer header, the skin and skin-joint tables, a skin reference
 /// on nodes and a skin vertex stream on primitives. The reader takes both.
 pub const format_version_skin: u16 = 2;
+/// Version 3 adds the primitive flag `prim_flat_normals` (docs/formats/mesh.md "Flat primitives"). It has the version 2 layout, with the
+/// skin tables allowed to be empty. A mesh with no flat primitive is still written as version 1 or 2, byte-identical to before.
+pub const format_version_flat: u16 = 3;
 pub const alignment = 16;
 
 pub const header_size = 64;
@@ -53,8 +56,12 @@ pub const prim_generated_tangents: u32 = 1 << 3;
 pub const prim_has_uv: u32 = 1 << 4;
 /// Version 2: the primitive has a skin vertex stream (`skin_vertex_off`) and names its skin.
 pub const prim_skinned: u32 = 1 << 5;
+/// Version 3: the primitive is shaded with the facet normal the pixel stage derives from the world position, so its stored normals
+/// and tangents are placeholders and its corners are shared between faces.
+pub const prim_flat_normals: u32 = 1 << 6;
 pub const prim_known_flags: u32 = prim_index32 | prim_has_color | prim_generated_normals | prim_generated_tangents | prim_has_uv;
 pub const prim_known_flags_v2: u32 = prim_known_flags | prim_skinned;
+pub const prim_known_flags_v3: u32 = prim_known_flags_v2 | prim_flat_normals;
 
 pub const AlphaMode = enum(u2) { @"opaque" = 0, mask = 1, blend = 2 };
 pub const material_double_sided: u32 = 1 << 2;

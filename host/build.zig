@@ -117,7 +117,7 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
-    const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.scene3d.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
+    const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });
     b.step("test-pipeline-cache", "Run the Vulkan pipeline cache tests: blob check, atomic write, save and load on a real device").dependOn(&b.addRunArtifact(pipeline_cache_tests).step);
@@ -859,7 +859,7 @@ pub fn build(b: *std.Build) void {
     scene3d_run.addPassthruArgs();
     scene3d_run.stdio = .inherit;
     scene3d_run.setCwd(b.path("."));
-    b.step("scene3d-demo", "Render the 3D demo: scene3d-demo -- [--shot out.png [--ortho] | --video out.mp4 --seconds S | --bench | --check | --cards [--shot out.png [--t S] | --video out.mp4 --seconds S | --check]]").dependOn(&scene3d_run.step);
+    b.step("scene3d-demo", "Render the 3D demo: scene3d-demo -- [--shot out.png [--ortho] [--lit] | --video out.mp4 --seconds S | --bench | --check | --cards [--shot out.png [--t S] | --video out.mp4 --seconds S | --check]]").dependOn(&scene3d_run.step);
     const scene3d_check = b.addRunArtifact(addScene3dDemo(b, debug));
     scene3d_check.addArg("--check");
     scene3d_check.stdio = .inherit;
