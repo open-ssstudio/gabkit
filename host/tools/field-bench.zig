@@ -4,6 +4,7 @@
 //!
 //!   zig build field-bench -- [--stamps N] [--crowd N] [--dt S] [--frames N] [--rim X] [--res N]
 //!       time `field_sim` (median and p90 over the frames, a pass per substep) with N stamps a step (default 40) and N crowd points
+//!       (`--still`: standing points, which only carve, instead of moving ones)
 //!   zig build field-bench -- --script FILE [--every K]
 //!       run the scripted scenarios (every stamp kind, rim refill on and off, a scrolling window, hitch frames with several substeps)
 //!       and write one hash line per frame to FILE, plus the raw RGBA16F state of every Kth frame to FILE.states
@@ -217,7 +218,7 @@ fn diffStates(a: std.mem.Allocator, io: std.Io, pa: []const u8, pb: []const u8) 
     if (differ != 0) return error.Mismatch;
 }
 
-fn runBench(r: *Runner, resolution: u32, stamps: u32, crowd: u32, dt: f32, frames: u32, rim: f32) !void {
+fn runBench(r: *Runner, resolution: u32, stamps: u32, crowd: u32, still: bool, dt: f32, frames: u32, rim: f32) !void {
     const a = r.a;
     const s: Scenario = .{ .name = "bench", .rim_refill = rim, .walk = true, .dts = &.{dt}, .stamps = stamps, .crowd = crowd };
     var f = try makeField(r, resolution, rim, crowd);
@@ -240,7 +241,7 @@ fn runBench(r: *Runner, resolution: u32, stamps: u32, crowd: u32, dt: f32, frame
         f.begin(here, dt);
         frameStamps(&f, s, i, here, previous);
         crowdPoints(i, here, now, before);
-        if (now.len > 0) f.crowdMoving(now, before, 0.33, 0.42);
+        if (now.len > 0 and still) f.crowd(now, 0.33, 0.42) else if (now.len > 0) f.crowdMoving(now, before, 0.33, 0.42);
         previous = here;
         try r.step(&f);
         try r.drawer.wait();
@@ -284,6 +285,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const a = init.gpa;
     var stamps: u32 = 40;
     var crowd: u32 = 0;
+    var still = false;
     var dt: f32 = 1.0 / 30.0;
     var frames: u32 = 120;
     var rim: f32 = 1.85;
@@ -296,6 +298,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         if (std.mem.eql(u8, arg, "--diff")) {
             if (i + 2 >= args.len) return error.InvalidArguments;
             return diffStates(a, init.io, args[i + 1], args[i + 2]);
+        }
+        if (std.mem.eql(u8, arg, "--still")) {
+            still = true;
+            continue;
         }
         if (i + 1 >= args.len) return error.InvalidArguments;
         i += 1;
@@ -313,5 +319,5 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer target.deinit();
     var runner: Runner = .{ .a = a, .device = device, .drawer = &drawer, .target = target };
     if (script) |path| return runScript(&runner, init.io, path, every, resolution);
-    try runBench(&runner, resolution, stamps, crowd, dt, frames, rim);
+    try runBench(&runner, resolution, stamps, crowd, still, dt, frames, rim);
 }
