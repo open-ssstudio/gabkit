@@ -1084,7 +1084,7 @@ Nine-slice destination borders round to pixels on the unrotated path, including 
 reflections. Both paths use the accumulated minimum absolute paint scale for the border size.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter` (`point`, `linear` or
 `sharp`, see [Sharp sprites](#sharp-sprites)), and a UI layer can supply one optional filter per draw command through
-`UiLayer.filters`. Nested clips
+`UiLayer.filters`; a UI node's own `filter` sits below it ([UI node fill, filter and tile](#ui-node-fill-filter-and-tile)). Nested clips
 intersect and restore the enclosing clip. Texture, sampler, clip and pipeline changes split
 batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs sample single-channel coverage with point filtering on unrotated nodes and bilinear filtering in rotated subtrees. SDF glyphs use bilinear
 sampling and the compositing math described in [the text contract](text.md). Outline and shadow
@@ -1566,7 +1566,9 @@ for a path that falls back and is drawn below 1x.
 |---|---|
 | World sprite, `straight_alpha`, `premultiplied_alpha`, `additive`, `additive_premultiplied`; plain or array texture; tint, flash, flip, rotation, `snap` | sharp |
 | `SpriteLayer` (instanced), the same blends | sharp |
-| UI quads and nine-slices through `UiLayer.filters` | sharp, when not under a soft mask |
+| UI quads and nine-slices through `UiLayer.filters`, or a node's `filter` | sharp, when not under a soft mask |
+| A UI node's `filter = .sharp` before `Drawer.enableSharp` | `point`, logged once ([UI node fill, filter and tile](#ui-node-fill-filter-and-tile)) |
+| A UI tile (`Node.tile`) | `point` |
 | A sprite or layer with a material (`Sprite.material`, `SpriteLayer.material`) | `point` |
 | A tiled sprite (`Sprite.tile`, [below](#tiled-sprites)) | `point` |
 | A UI command under a soft mask | `point` |
@@ -1617,6 +1619,34 @@ blend. The drawer has a repeating twin for each of its four sprite samplers. The
 `error.InvalidSpriteTile` is also returned for a repeat count or a scroll that is infinite or not a number. A repeat count
 of zero is allowed: it shows one texel stretched, so a bar can grow from nothing. `zig build sprites-demo` draws a floor tile, repeated and scrolled
 (`artifacts/sprites/tile.png`).
+
+### UI node fill, filter and tile
+
+A UI node can carry a `fill`, a `filter` and a `tile` (`docs/ui-stack.md`, "Fill, tile and filter"), and the drawer
+draws them from the fields of the `Quad` and `NineSlice` commands. It adds no second mechanism: a tile is a `Sprite.tile`
+([above](#tiled-sprites)) and a filter is a `Sprite.filter`.
+
+- **Filter.** `gpu.Filter` is `ui.schema.Filter`, so a node can name one. A command draws with the entry of
+  `UiLayer.filters` when that is not null, else with the node's own `filter` (a node takes its nearest ancestor's when it
+  has none), else with `Options.linear`. A change of filter splits the run, like a change of texture. `sharp` needs
+  `Drawer.enableSharp`: a node that asks for it before that draws `point` and the drawer logs it once, so a bundle
+  authored for sharp art still shows; an entry of `UiLayer.filters` that asks for it still fails the frame with
+  `error.SharpNotEnabled`. `enableSharp` drops the cached UI geometry, so the nodes already drawn as `point` are drawn
+  `sharp` from the next frame.
+- **Tile.** The command's `src` is a window onto the whole texture that runs past it: its size is the repeat count and
+  its origin the wrapped scroll. The drawer turns it into a `Sprite.tile` over the whole texture, so it needs the same
+  things: the repeating samplers, a texture the node uses whole, and no soft-mask shape. `point` and `linear` repeat, with
+  the blend at the seam that `linear` gives a tiled sprite, and `sharp` draws `point`. A window with a value that is not
+  finite fails the frame with `error.InvalidSpriteTile`.
+- **Fill.** A filled command draws as `ui.fill.pieceCount` quads (`Batch.piece`): four per sprite and 36 per nine-slice
+  for a radial fill, one and nine for a bar. The count does not depend on the amount, because the cached geometry
+  patches a command in place only while its vertex count stays, so a moving amount is a patch and not a rebuild. The
+  quads that a given amount does not need have no area. A radial piece is not a rectangle: it has its own corners and
+  texels, cut from the cell, so an amount of 1 draws the cell exactly and a sweep samples the same texels as the
+  unfilled sprite. A fill on a tile keeps the repeating sampler.
+
+The checks are `zig build test-drawer` (the four tests named for UI fill, tile and filter) and the picture it writes,
+`artifacts/ui-nodes.png`.
 
 ### Instanced sprite layers
 

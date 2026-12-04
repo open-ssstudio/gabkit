@@ -5707,6 +5707,309 @@ test "cracks sit on the texel grid for a region of odd size" {
     try std.testing.expect(inked > 3);
 }
 
+// UI nodes: fill, filter and tile on a command (docs/ui-stack.md, "Fill, tile and filter").
+
+const node_out = 16;
+const NodePixels = [node_out * node_out * 4]u8;
+
+fn nodeQuad() ui.draw.Quad {
+    return .{
+        .texture = 0,
+        .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h },
+        .dst = .{ .x = 0, .y = 0, .w = node_out, .h = node_out },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+    };
+}
+
+fn renderNode(drawer: *gpu.Drawer, target: *gpu.Offscreen, tex: gpu.Texture, command: ui.draw.Command, filters: []const ?gpu.Filter, pixels: *NodePixels) !void {
+    const textures = [_]?gpu.Texture{tex};
+    const commands = [_]ui.draw.Command{command};
+    _ = try drawer.render(target.*, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .filters = filters } }} });
+    try target.readRgba(pixels);
+}
+
+fn litPixels(pixels: *const NodePixels, x0: usize, y0: usize, x1: usize, y1: usize) usize {
+    var n: usize = 0;
+    for (y0..y1) |y| for (x0..x1) |x| {
+        n += @intFromBool(pixels[(y * node_out + x) * 4] != 0 or pixels[(y * node_out + x) * 4 + 1] != 0 or pixels[(y * node_out + x) * 4 + 2] != 0);
+    };
+    return n;
+}
+
+test "a UI fill of 1 draws the unfilled sprite, and a smaller amount cuts a bar or a sweep" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+
+    var plain: NodePixels = undefined;
+    try renderNode(&drawer, &target, tex, .{ .quad = nodeQuad() }, &.{}, &plain);
+    try std.testing.expectEqual(node_out * node_out, litPixels(&plain, 0, 0, node_out, node_out));
+    var q = nodeQuad();
+    var got: NodePixels = undefined;
+    for ([_]ui.schema.Fill.Mode{ .radial, .from_start, .from_end, .from_top, .from_bottom }) |kind| {
+        q.fill = .{ .amount = 1, .kind = kind };
+        try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+        try std.testing.expectEqualSlices(u8, &plain, &got);
+        q.fill = .{ .amount = 0, .kind = kind };
+        try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+        try std.testing.expectEqual(0, litPixels(&got, 0, 0, node_out, node_out));
+    }
+    // A bar from the start keeps the left 6 columns, with the texels the plain sprite has there.
+    q.fill = .{ .amount = 0.375, .kind = .from_start };
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqual(6 * node_out, litPixels(&got, 0, 0, node_out, node_out));
+    for (0..node_out) |y| for (0..6) |x|
+        try std.testing.expectEqualSlices(u8, plain[(y * node_out + x) * 4 ..][0..4], got[(y * node_out + x) * 4 ..][0..4]);
+    // A clockwise sweep of a quarter from the top covers the top right quadrant and nothing of the left half.
+    q.fill = .{ .amount = 0.25, .kind = .radial };
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqual(0, litPixels(&got, 0, 0, 7, node_out));
+    try std.testing.expectEqual(0, litPixels(&got, 0, 9, node_out, node_out));
+    try std.testing.expect(litPixels(&got, 9, 0, node_out, 7) > 40);
+    // A nine-slice fills the same way, and its full amount is the unfilled nine-slice.
+    var nine: ui.draw.NineSlice = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h }, .dst = .{ .x = 0, .y = 0, .w = node_out, .h = node_out }, .border = 0.5, .dst_border = 4, .tint = q.tint };
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{}, &plain);
+    nine.fill = .{ .amount = 1 };
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &plain, &got);
+    nine.fill = .{ .amount = 0.5, .kind = .from_start };
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{}, &got);
+    try std.testing.expectEqual(8 * node_out, litPixels(&got, 0, 0, node_out, node_out));
+}
+
+test "a patched UI fill keeps its quad count and matches a fresh build, and a new fill rebuilds" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var cached = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer cached.deinit();
+    var fresh = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer fresh.deinit();
+    const atlas = tileAtlas();
+    const tex = try cached.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer cached.releaseTexture(tex);
+    const textures = [_]?gpu.Texture{tex};
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+    var q = nodeQuad();
+    q.fill = .{ .amount = 0.2, .kind = .radial };
+    var commands = [_]ui.draw.Command{.{ .quad = q }};
+    var revision: u64 = 1;
+    var got: NodePixels = undefined;
+    var want: NodePixels = undefined;
+    const clear: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    for (0..6) |i| {
+        commands[0].quad.fill.?.amount = 0.2 + 0.15 * @as(f32, @floatFromInt(i));
+        const stats = try cached.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = revision, .patched = if (i == 0) null else .{ .begin = 0, .end = 1 } } }} });
+        try std.testing.expectEqual(4, stats.quads);
+        try target.readRgba(&got);
+        _ = try fresh.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures } }} });
+        try target.readRgba(&want);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+        revision += 1;
+    }
+    try std.testing.expectEqual(1, cached.prefix_builds);
+    try std.testing.expectEqual(5, cached.prefix_patches);
+    // The same command without a fill has one quad instead of four: the patch gives up and the layer is rebuilt.
+    commands[0].quad.fill = null;
+    _ = try cached.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = revision, .patched = .{ .begin = 0, .end = 1 } } }} });
+    try std.testing.expectEqual(2, cached.prefix_builds);
+}
+
+test "a UI tile repeats through the repeating sampler, seams included, and sharp draws it nearest" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableSharp();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+    var q = nodeQuad();
+    q.repeat = true;
+    // A window of 2 x 8 tiles over the 16 pixel node: each texel is 2 pixels wide and 1 tall.
+    q.src = .{ .x = 0, .y = 0, .w = tile_w * 2, .h = tile_h * 8 };
+    var got: NodePixels = undefined;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try expectTiled(&got, .{ 0, 0 });
+    // The window moved by a quarter tile across and half a tile down: the pattern moves left and up.
+    q.src.x = 1;
+    q.src.y = 1;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try expectTiled(&got, .{ 3, 1 });
+    // The same tile through the world sprite's own tile is the same pixels.
+    var world: NodePixels = undefined;
+    const sprite: gpu.Sprite = .{ .texture = tex, .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h }, .dst = .{ .x = 0, .y = 0, .w = node_out, .h = node_out }, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 }, .filter = .point, .tile = .{ .repeat = .{ 2, 8 }, .scroll = .{ 0.75, 0.5 } } };
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+    try target.readRgba(&world);
+    try std.testing.expectEqualSlices(u8, &world, &got);
+    // Linear blends across the seam: the first column reads a quarter of the last texel of the row, not a clamped edge.
+    q.src.x = 0;
+    q.src.y = 0;
+    q.filter = .linear;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    const first = tileTexel(0, 0);
+    const last = tileTexel(tile_w - 1, 0);
+    for (0..3) |c| {
+        const want = 0.75 * @as(f32, @floatFromInt(first[c])) + 0.25 * @as(f32, @floatFromInt(last[c]));
+        try std.testing.expect(@abs(@as(f32, @floatFromInt(got[c])) - want) <= 2);
+    }
+    // Point and sharp draw the same pixels, because no sharp shader repeats.
+    var point: NodePixels = undefined;
+    q.filter = .point;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &point);
+    q.filter = .sharp;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    // A tile window that is not finite fails the frame.
+    q.src.w = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidSpriteTile, renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got));
+}
+
+test "a node filter beats the default, the layer's entry beats the node, and a node's sharp before enableSharp draws point" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+    // 4 x 2 texels over 10 x 5 pixels: 2.5 pixels a texel, so point and linear and sharp all differ.
+    var q = nodeQuad();
+    q.dst = .{ .x = 0, .y = 0, .w = 10, .h = 5 };
+    var point: NodePixels = undefined;
+    var linear: NodePixels = undefined;
+    var got: NodePixels = undefined;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{.point}, &point);
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{.linear}, &linear);
+    try std.testing.expect(!std.mem.eql(u8, &point, &linear));
+    // The default is point (`Options.linear` is off); the node's own filter changes it.
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    q.filter = .linear;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &linear, &got);
+    // An entry of the layer's filter list wins over the node's.
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{.point}, &got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    // A null entry leaves the node's own.
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{null}, &got);
+    try std.testing.expectEqualSlices(u8, &linear, &got);
+    // The node asks for sharp before `enableSharp`: it draws point, while the layer's explicit entry is an error.
+    q.filter = .sharp;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    try std.testing.expectError(error.SharpNotEnabled, renderNode(&drawer, &target, tex, .{ .quad = q }, &.{.sharp}, &got));
+    // After `enableSharp` the same node draws sharp, even through a cached prefix built before it.
+    const textures = [_]?gpu.Texture{tex};
+    const commands = [_]ui.draw.Command{.{ .quad = q }};
+    const layer: gpu.UiLayer = .{ .commands = &commands, .textures = &textures, .revision = 1 };
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .ui = layer }} });
+    try target.readRgba(&got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    try drawer.enableSharp();
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .ui = layer }} });
+    try target.readRgba(&got);
+    try std.testing.expect(!std.mem.eql(u8, &point, &got));
+    // The filter of a node never reaches a glyph or a solid: a nine-slice takes it like a quad.
+    var nine: ui.draw.NineSlice = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h }, .dst = .{ .x = 0, .y = 0, .w = 10, .h = 5 }, .border = 0.5, .dst_border = 2, .tint = q.tint, .filter = .linear };
+    var nine_linear: NodePixels = undefined;
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{}, &nine_linear);
+    nine.filter = null;
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{.linear}, &got);
+    try std.testing.expectEqualSlices(u8, &nine_linear, &got);
+}
+
+fn nodeArt() [8 * 8 * 4]u8 {
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    for (0..8) |y| for (0..8) |x| {
+        const edge = x == 0 or y == 0 or x == 7 or y == 7;
+        const stripe = (x + y) % 4 < 2;
+        pixels[(y * 8 + x) * 4 ..][0..4].* = if (edge) .{ 250, 220, 90, 255 } else if (stripe) .{ @intCast(60 + x * 20), 150, @intCast(255 - y * 25), 255 } else .{ 30, @intCast(70 + y * 15), 140, 255 };
+    };
+    return pixels;
+}
+
+test "render the UI node features to artifacts/ui-nodes.png" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 512 });
+    defer drawer.deinit();
+    const art = nodeArt();
+    const tex = try drawer.loadRgba(&art, 8, 8, 32);
+    defer drawer.releaseTexture(tex);
+    const textures = [_]?gpu.Texture{tex};
+    const w = 5 * 96 + 8;
+    const h = 4 * 96 + 8;
+    var target = try gpu.Offscreen.init(device, w, h);
+    defer target.deinit();
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    var commands: [40]ui.draw.Command = undefined;
+    var n: usize = 0;
+    const Cell = struct {
+        fn at(col: usize, row: usize) ui.draw.Rect {
+            return .{ .x = 8 + @as(f32, @floatFromInt(col)) * 96, .y = 8 + @as(f32, @floatFromInt(row)) * 96, .w = 80, .h = 80 };
+        }
+    };
+    const whole: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    // Row 0: a sweep at four amounts, then from 90 degrees counterclockwise.
+    const rings = [_]ui.schema.Fill{
+        .{ .amount = 0.25 },
+        .{ .amount = 0.5 },
+        .{ .amount = 0.8 },
+        .{ .amount = 1 },
+        .{ .amount = 0.4, .clockwise = false, .start_angle = 90 },
+    };
+    for (rings, 0..) |f, i| {
+        commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = Cell.at(i, 0), .tint = white, .fill = f } };
+        n += 1;
+    }
+    // Row 1: bars from each edge, then a nine-slice bar and a nine-slice sweep.
+    const bars = [_]ui.schema.Fill.Mode{ .from_start, .from_end, .from_top, .from_bottom };
+    for (bars, 0..) |kind, i| {
+        commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = Cell.at(i, 1), .tint = white, .fill = .{ .amount = 0.6, .kind = kind } } };
+        n += 1;
+    }
+    commands[n] = .{ .nine_slice = .{ .texture = 0, .src = whole, .dst = Cell.at(4, 1), .border = 2, .dst_border = 16, .tint = white, .fill = .{ .amount = 0.55, .kind = .radial } } };
+    n += 1;
+    // Row 2: a nine-slice bar, then the tile at offsets 0 and 0.25 (point), linear and sharp.
+    commands[n] = .{ .nine_slice = .{ .texture = 0, .src = whole, .dst = Cell.at(0, 2), .border = 2, .dst_border = 16, .tint = white, .fill = .{ .amount = 0.6, .kind = .from_start } } };
+    n += 1;
+    const tiles = [_]struct { x: f32, filter: ?gpu.Filter }{ .{ .x = 0, .filter = null }, .{ .x = 2, .filter = null }, .{ .x = 0, .filter = .linear }, .{ .x = 2, .filter = .sharp } };
+    for (tiles, 1..) |t, i| {
+        commands[n] = .{ .quad = .{ .texture = 0, .src = .{ .x = t.x, .y = 0, .w = 20, .h = 20 }, .dst = Cell.at(i, 2), .tint = white, .repeat = true, .filter = t.filter } };
+        n += 1;
+    }
+    // Row 3: one sprite at 2.5x with the three filters, then a filled tile.
+    for ([_]gpu.Filter{ .point, .linear, .sharp }, 0..) |f, i| {
+        var dst = Cell.at(i, 3);
+        dst.w = 20;
+        dst.h = 20;
+        commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = dst, .tint = white, .filter = f } };
+        n += 1;
+    }
+    commands[n] = .{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 20, .h = 20 }, .dst = Cell.at(3, 3), .tint = white, .repeat = true, .fill = .{ .amount = 0.6 } } };
+    n += 1;
+    try drawer.enableSharp();
+    _ = try drawer.render(target, .{ .clear = .{ .r = 20, .g = 24, .b = 36, .a = 255 }, .layers = &.{.{ .ui = .{ .commands = commands[0..n], .textures = &textures } }} });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, "artifacts");
+    try target.writePng(std.testing.allocator, "artifacts/ui-nodes.png");
+}
+
 test "glyph uploads taken for a frame that skips the present reach the next frame that draws" {
     var device = try materialDevice();
     defer sdl.SDL_Quit();

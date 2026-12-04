@@ -1548,6 +1548,8 @@ pub const Drawer = struct {
     queued: std.ArrayList(QueuedUpload) = .empty,
     upload_pixels: std.ArrayList(u8) = .empty,
     logged_growth: bool = false,
+    /// A UI node asked for `Filter.sharp` before `enableSharp` (logged once).
+    logged_sharp_node: bool = false,
     logged_pass_growth: bool = false,
     logged_atlas_growth: bool = false,
     logged_upload_growth: bool = false,
@@ -3763,9 +3765,31 @@ pub const Drawer = struct {
         }
     }
 
-    fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
-        const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
-        if (sample.isSharp() and !drawer.sharp_ready) return error.SharpNotEnabled;
+    /// The sample of a UI command: the layer's per-command filter, else the command's own (a node's `filter`), else `default`.
+    /// An explicit layer filter of `sharp` fails the frame before `enableSharp`; a node's draws `point` and says so once,
+    /// because a bundle authored for sharp art should still show.
+    fn uiSample(drawer: *Drawer, display: UiLayer, own: ?Filter, i: usize, default: batch.Sample) !batch.Sample {
+        if (display.filters.len != 0) if (display.filters[i]) |explicit| {
+            if (explicit == .sharp and !drawer.sharp_ready) return error.SharpNotEnabled;
+            return spriteSample(explicit, default);
+        };
+        if (own == .sharp and !drawer.sharp_ready) {
+            if (!drawer.logged_sharp_node) {
+                drawer.logged_sharp_node = true;
+                sdl.SDL_Log("GabKit UI: a node asks for the sharp filter but Drawer.enableSharp was not called; it draws point");
+            }
+            return .sprite_point;
+        }
+        return spriteSample(own, default);
+    }
+
+    fn prepareUiCommand(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
+        const own: ?Filter = switch (cmd.*) {
+            .quad => |q| q.filter,
+            .nine_slice => |q| q.filter,
+            else => null,
+        };
+        const sample = try drawer.uiSample(display, own, i, default);
         const slot = switch (cmd.*) {
             inline .quad, .solid, .glyph, .nine_slice, .view3d, .rects => |q| q.paint_slot,
             .paint_scissor_push => |clip| clip.slot,
@@ -3781,12 +3805,7 @@ pub const Drawer = struct {
         geometry.mask = try frameMasks(display, refs, mask_base);
         defer geometry.mask = draw.no_masks;
         switch (cmd.*) {
-            .quad => |q| geometry.quad(.{
-                .texture = try lookup(display.textures, q.texture),
-                .src = q.src,
-                .dst = q.dst,
-                .tint = q.tint,
-            }, sample, .{}, q.affine),
+            .quad => |q| try uiQuad(geometry, q, try lookup(display.textures, q.texture), sample),
             .solid => |q| geometry.quad(.{
                 .texture = drawer.solid.?,
                 .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
@@ -3820,6 +3839,25 @@ pub const Drawer = struct {
         }
     }
 
+    /// A UI quad. A tile (`q.repeat`) is a sprite tiled through `Sprite.tile`: its source is a window onto the whole
+    /// texture, which runs past it, so the window's size is the repeat count and its origin the scroll. With a fill the
+    /// pieces carry the window's texels themselves, drawn with the same repeating samplers.
+    fn uiQuad(geometry: *batch.Batch, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
+        const w: f32 = @floatFromInt(texture.width);
+        const h: f32 = @floatFromInt(texture.height);
+        var s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
+        if (q.repeat) {
+            for ([_]f32{ q.src.x, q.src.y, q.src.w, q.src.h }) |v| if (!std.math.isFinite(v)) return error.InvalidSpriteTile;
+            if (q.fill) |f| return geometry.filled(s, sample, q.affine, f, q.dst, true);
+            s.src = .{ .x = 0, .y = 0, .w = w, .h = h };
+            const rx = q.src.w / w;
+            const ry = q.src.h / h;
+            // `Batch.quad` samples from minus the scroll, along the sign of the repeat.
+            s.tile = .{ .repeat = .{ rx, ry }, .scroll = .{ -q.src.x / w * std.math.sign(rx), -q.src.y / h * std.math.sign(ry) } };
+        } else if (q.fill) |f| return geometry.filled(s, sample, q.affine, f, q.dst, false);
+        geometry.quad(s, sample, .{}, q.affine);
+    }
+
     fn patchPrefix(drawer: *Drawer, display: UiLayer) !bool {
         const span = display.patched orelse return false;
         if (span.begin >= span.end or span.end > display.commands.len) return false;
@@ -3839,8 +3877,9 @@ pub const Drawer = struct {
             const mid = left + (right - left) / 2;
             if (runEnd(runs[mid]) <= range.begin) left = mid + 1 else right = mid;
         }
-        // A single UI command emits at most the nine quads of a nine-slice; a rect list is patched one rect at a time.
-        var vertices: [9 * 4]batch.Vertex = undefined;
+        // A single UI command emits at most the nine cells of a nine-slice, each in up to `fill.max_pieces` pieces; a rect
+        // list is patched one rect at a time.
+        var vertices: [9 * ui.fill.max_pieces * 4]batch.Vertex = undefined;
         var one_run: [1]batch.Run = undefined;
         var patch: UiPatch = .{
             .runs = runs,
@@ -3916,7 +3955,7 @@ pub const Drawer = struct {
         const prefix = &drawer.prefix.?;
         while (true) {
             const run = &patch.runs[patch.run_index];
-            if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or
+            if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or run.wrap != next.wrap or
                 !std.meta.eql(run.mask, next.mask) or
                 run.sprite_pipeline != next.sprite_pipeline or run.straight_only != next.straight_only) return false;
             // Retain a conservative bound for runs that also cover unpatched vertices.
@@ -4245,8 +4284,9 @@ pub const Drawer = struct {
     fn uiQuadCapacity(display: UiLayer) !usize {
         var quads: usize = 0;
         for (display.commands) |*cmd| quads = try std.math.add(usize, quads, switch (cmd.*) {
-            .quad, .glyph, .solid, .view3d => 1,
-            .nine_slice => 9,
+            .quad => |q| if (q.fill) |f| ui.fill.pieceCount(f, false) else 1,
+            .glyph, .solid, .view3d => 1,
+            .nine_slice => |q| if (q.fill) |f| ui.fill.pieceCount(f, true) else 9,
             .rects => |r| r.items.len,
             .scissor_push, .paint_scissor_push, .scissor_pop => 0,
             // Its runs: one per listed batch, added below.
@@ -4721,6 +4761,8 @@ pub const Drawer = struct {
                 try drawer.swapchain_pipelines.initSharp(drawer.device, drawer.swapchain_format);
         }
         drawer.sharp_ready = true;
+        // A cached UI prefix drew the nodes that asked for sharp as point.
+        drawer.prefix = null;
     }
 
     /// Registers a custom material shader (docs/host.md, "Sprite materials") and returns the id to build
@@ -6153,6 +6195,8 @@ pub const Drawer = struct {
             digest.add(if (run.external) 0 else textures.of(run.texture));
             digest.value(.{ run.array, run.sample, run.sprite_pipeline, run.straight_only, run.paint_slot }, 1);
             digest.value(.{ run.first, run.base_vertex, run.count, run.instanced, run.external, run.particles }, 1);
+            // Only a repeating run adds to the digest, so every frame without a tile keeps its golden.
+            if (run.wrap) digest.add(0x77726170);
             // Lighting adds to the digest only for the runs it owns, so every other frame keeps its golden.
             if (run.light or run.light_apply) digest.value(.{ run.light, run.light_apply }, 1);
             // Only a non-default material adds to the digest, so every frame without one keeps its golden.

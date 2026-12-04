@@ -490,8 +490,23 @@ pub const Node = struct {
     tile: ?Tile = null,
 };
 
-/// Sampling filter of a sprite, nine-slice or inline text icon. Never applies to glyphs.
-pub const Filter = enum { point, linear, sharp };
+/// How a sprite, nine-slice or inline text icon samples its texture when it is not drawn at its source size. Never
+/// applies to glyphs.
+pub const Filter = enum {
+    /// Nearest texel. Crisp at whole-number scales; at 2.5x the art pixels come out two and three screen pixels wide
+    /// in turn and shimmer when the sprite moves.
+    point,
+    /// Bilinear. Smooth, so pixel art looks blurry.
+    linear,
+    /// Pixel art that stays crisp at any scale: every art pixel is flat and even, and only about one screen pixel at
+    /// each pixel edge is smoothed. When an art pixel is smaller than a screen pixel it is `linear` (with mips when the
+    /// texture has them). It keeps the sample inside the sprite's source rectangle, so a sprite in an atlas never shows
+    /// its neighbour. Call `Drawer.enableSharp` first. Sprites, sprite layers and unmasked UI quads draw it with the
+    /// `straight_alpha`, `premultiplied_alpha`, `additive` and `additive_premultiplied` blends. A sprite with a material,
+    /// a UI quad under a soft mask, a particle layer, any other blend and a 3D billboard draw `point` instead, which can
+    /// shimmer when the art is drawn smaller than its size: use `linear` there (docs/host.md, "Sharp sprites").
+    sharp,
+};
 
 /// Draws only a part of a sprite or nine-slice, like a progress ring or bar.
 pub const Fill = struct {
