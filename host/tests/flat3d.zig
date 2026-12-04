@@ -271,3 +271,39 @@ test "a flat VAT draws like a split VAT, in the sun, with a light, and in the sh
         try testing.expect(diff(&want, &rig.pixels).over > 200);
     }
 }
+
+test "rain puddles form on a flat ground by its facet normal, in the slim wet and the full lit shaders" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const m = try load(a, rig, smooth);
+    const slab = Mat4.fromTrs(.{ .translation = Vec3.init(0, -0.1, 0), .scale = Vec3.init(30, 0.2, 30) });
+    var split = [_]gpu.Instance3d{.{ .mesh = m.split, .world = slab }};
+    var flat = [_]gpu.Instance3d{.{ .mesh = m.flat, .world = slab }};
+    var lamp = [_]gpu.Light3d{.{ .position = .{ 1, 2, 2 }, .range = 12, .intensity = 6 }};
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 3, 6), Vec3.init(0, 0, 0), Vec3.unit_y);
+    for ([2]bool{ false, true }) |shadows| {
+        var s = sceneOf(&split, &lamp);
+        s.camera = cam;
+        if (shadows) s.shadows = .{};
+        s.wet = .{ .intensity = 1, .wetness = 1, .floor = 0, .puddles = .{ .cover = 1 } };
+        try shoot(rig, s);
+        const want = rig.pixels;
+        s.instances = &flat;
+        try shoot(rig, s);
+        // Without shadow maps the scene draws through the slim wet variants once they are built (one a frame).
+        if (!shadows) {
+            try shoot(rig, s);
+            try shoot(rig, s);
+            try testing.expect(rig.drawer.scene3dStats().slim_draws > 0);
+        }
+        const d = diff(&want, &rig.pixels);
+        try testing.expect(d.max <= 4);
+        // Puddles are in the picture: without them the ground looks different.
+        s.instances = &split;
+        s.wet = .{ .intensity = 1, .wetness = 1, .floor = 0, .puddles = .{ .cover = 0 } };
+        try shoot(rig, s);
+        try testing.expect(diff(&want, &rig.pixels).over > 300);
+    }
+}

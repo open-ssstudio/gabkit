@@ -2054,7 +2054,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         demo.rain = try crowd_rain.Rain.init(a, &drawer, night, iso);
         demo.rain.?.look = rain_look;
         // The lit pipelines the rain's scene draws through, and the occlusion map and the streak pipelines, before the first frame.
-        try drawer.prepareLights(.{ .sun = true, .skinned = true, .vat = true });
+        try drawer.prepareLights(.{ .sun = true, .skinned = true, .vat = true, .wet = true });
         try demo.rain.?.fx.prepare(&drawer, .{ .resolution = 1024, .fog = fog });
         try demo.rain.?.fx.listenFormats();
     }
