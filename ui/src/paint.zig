@@ -30,13 +30,12 @@ pub const Paint = struct {
         const runtime = if (p.rotation == 0) 0 else @rem(@as(f64, p.rotation), 360);
         const combined = authored + runtime;
         const angle = if (@abs(combined) == 360) 0 else combined;
-        if (angle == 0 and p.sx == 1 and p.sy == 1 and dx == 0 and dy == 0) return parent;
-        if (parent.rotated or angle != 0) {
-            const radians = angle * (std.math.pi / 180.0);
-            // Gum's positive angles turn the local X axis toward screen up.
-            const cardinal = @rem(angle, 90) == 0;
-            const sin = if (cardinal) @round(@sin(radians)) else @sin(radians);
-            const cos = if (cardinal) @round(@cos(radians)) else @cos(radians);
+        const pivoted = p.pivot != null and authored != 0;
+        if (angle == 0 and p.sx == 1 and p.sy == 1 and dx == 0 and dy == 0 and !pivoted) return parent;
+        if (parent.rotated or angle != 0 or pivoted) {
+            const sc = sinCos(angle);
+            const sin = sc[0];
+            const cos = sc[1];
             const xx = cos * p.sx;
             const xy = sin * p.sy;
             const yx = -sin * p.sx;
@@ -44,11 +43,24 @@ pub const Paint = struct {
             const pivot_x: f64 = n.p.pivot[0];
             const x = @as(f64, n.rect.x) + (if (rtl) 1 - pivot_x else pivot_x) * n.rect.w;
             const y = @as(f64, n.rect.y) + @as(f64, n.p.pivot[1]) * n.rect.h;
-            // Scale about its existing independent pivot, then rotate about the node origin.
-            const scale_dx = (@as(f64, n.rect.x) + @as(f64, p.px) * n.rect.w) * (1 - @as(f64, p.sx));
-            const scale_dy = (@as(f64, n.rect.y) + @as(f64, p.py) * n.rect.h) * (1 - @as(f64, p.sy));
-            const tx = x * (1 - cos) - y * sin + cos * scale_dx + sin * scale_dy + dx;
-            const ty = y * (1 - cos) + x * sin - sin * scale_dx + cos * scale_dy + dy;
+            var tx: f64 = undefined;
+            var ty: f64 = undefined;
+            if (p.pivot) |pv| {
+                // The authored turn moves the paint pivot about the authored one, then the whole map turns about it.
+                const qx = @as(f64, n.rect.x) + @as(f64, pv[0]) * n.rect.w;
+                const qy = @as(f64, n.rect.y) + @as(f64, pv[1]) * n.rect.h;
+                const a = sinCos(authored);
+                const rx = a[1] * (qx - x) + a[0] * (qy - y);
+                const ry = -a[0] * (qx - x) + a[1] * (qy - y);
+                tx = x + rx - (xx * qx + xy * qy) + dx;
+                ty = y + ry - (yx * qx + yy * qy) + dy;
+            } else {
+                // Scale about its existing independent pivot, then rotate about the node origin.
+                const scale_dx = (@as(f64, n.rect.x) + @as(f64, p.px) * n.rect.w) * (1 - @as(f64, p.sx));
+                const scale_dy = (@as(f64, n.rect.y) + @as(f64, p.py) * n.rect.h) * (1 - @as(f64, p.sy));
+                tx = x * (1 - cos) - y * sin + cos * scale_dx + sin * scale_dy + dx;
+                ty = y * (1 - cos) + x * sin - sin * scale_dx + cos * scale_dy + dy;
+            }
             return .{
                 .sx = parent.sx * xx + parent.xy * yx,
                 .sy = parent.yx * xy + parent.sy * yy,
@@ -61,8 +73,10 @@ pub const Paint = struct {
                 .tint = parent.tint,
             };
         }
-        const pivot_x = @as(f64, n.rect.x) + @as(f64, p.px) * n.rect.w;
-        const pivot_y = @as(f64, n.rect.y) + @as(f64, p.py) * n.rect.h;
+        const fx: f64 = if (p.pivot) |pv| pv[0] else p.px;
+        const fy: f64 = if (p.pivot) |pv| pv[1] else p.py;
+        const pivot_x = @as(f64, n.rect.x) + fx * n.rect.w;
+        const pivot_y = @as(f64, n.rect.y) + fy * n.rect.h;
         return .{
             .sx = parent.sx * p.sx,
             .sy = parent.sy * p.sy,
@@ -71,6 +85,13 @@ pub const Paint = struct {
             .border = parent.border * @min(@as(f64, @abs(p.sx)), @abs(p.sy)),
             .tint = parent.tint,
         };
+    }
+
+    /// Sine and cosine of an angle in degrees. Gum's positive angles turn the local X axis toward screen up.
+    fn sinCos(angle: f64) [2]f64 {
+        const radians = angle * (std.math.pi / 180.0);
+        const cardinal = @rem(angle, 90) == 0;
+        return if (cardinal) .{ @round(@sin(radians)), @round(@cos(radians)) } else .{ @sin(radians), @cos(radians) };
     }
 
     pub fn inverse(map: Paint, t: *const Tree, x: f32, y: f32) [2]f64 {

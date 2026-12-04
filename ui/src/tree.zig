@@ -29,6 +29,9 @@ pub const PaintTransform = struct {
     dy: f32 = 0,
     px: f32 = 0.5,
     py: f32 = 0.5,
+    /// When set, scale and turn happen about this point instead of `px` and `py`: 0..1 from the left and top of the node,
+    /// not mirrored in RTL. The authored `rotation` still turns about the authored pivot.
+    pivot: ?[2]f32 = null,
     /// Degrees counterclockwise around the node pivot, added to its authored rotation.
     rotation: f32 = 0,
     /// Multiply the subtree color, including coverage alpha.
@@ -1882,6 +1885,9 @@ pub const Tree = struct {
         inline for (@typeInfo(PaintTransform).@"struct".field_names) |field| {
             if (@FieldType(PaintTransform, field) == f32 and !std.math.isFinite(@field(transform, field))) return error.InvalidValue;
         }
+        if (transform.pivot) |pv| {
+            if (!std.math.isFinite(pv[0]) or !std.math.isFinite(pv[1])) return error.InvalidValue;
+        }
     }
 
     /// A direct write: it also cancels the motions bound to this node's paint targets.
@@ -1892,8 +1898,8 @@ pub const Tree = struct {
         t.storePaint(id, transform);
     }
 
-    /// The paint channels a write takes: the scale (both axes), the translation, the rotation, the tint.
-    pub const PaintChannels = struct { scale: bool = false, offset: bool = false, rotation: bool = false, tint: bool = false };
+    /// The paint channels a write takes: the scale (both axes), the translation, the rotation, the tint, the paint pivot.
+    pub const PaintChannels = struct { scale: bool = false, offset: bool = false, rotation: bool = false, tint: bool = false, pivot: bool = false };
 
     /// A direct write of only the `channels` of the node's paint transform: the other fields keep their values and the
     /// motions bound to them keep running; the motions bound to the written channels are cancelled. Allocation-free.
@@ -1910,6 +1916,7 @@ pub const Tree = struct {
         }
         if (channels.rotation) p.rotation = transform.rotation;
         if (channels.tint) p.tint = transform.tint;
+        if (channels.pivot) p.pivot = transform.pivot;
         try validatePaint(p);
         var keep: usize = 0;
         for (0..t.bind_len) |i| {

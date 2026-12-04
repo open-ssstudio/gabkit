@@ -2503,3 +2503,76 @@ test "twin: splices match a full rebuild over random rect lists and labels under
     }
     try testing.expect(total_splices > 1000);
 }
+
+test "paint pivot keeps its point fixed under scale and turn, with and without authored rotation and in RTL" {
+    for ([_]f32{ 0, 15 }) |authored| {
+        for ([_]bool{ false, true }) |rtl| {
+            const model: uib.Model = .{
+                .documents = &.{doc("Screen", .screen, 0)},
+                .textures = textures,
+                .nodes = &.{
+                    .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+                    .{ .end = 2, .component = null, .local = .{
+                        .name = "Badge",
+                        .size = px(40, 20),
+                        .offset = .{ 60, 60 },
+                        .pivot = .{ 0, 0 },
+                        .rotation = authored,
+                        .sprite = .{ .tex = "art.png" },
+                    } },
+                },
+            };
+            var t = try tree.Tree.init(a, model, "Screen", null);
+            defer t.deinit();
+            var cache = emit.Cache.init(a);
+            defer cache.deinit();
+            var v = view;
+            v.rtl = rtl;
+            _ = try layout.ensure(&t, v);
+            const r = t.nodes[1].rect;
+            // The authored turn is about the placement pivot, mirrored in RTL; the paint pivot is not.
+            const ax = r.x + if (rtl) r.w else 0;
+            const ay = r.y;
+            const qx = r.x + r.w * 0.75;
+            const qy = r.y + r.h * 0.25;
+            const rad = authored * std.math.pi / 180.0;
+            const want: [2]f32 = .{
+                ax + @cos(rad) * (qx - ax) + @sin(rad) * (qy - ay),
+                ay - @sin(rad) * (qx - ax) + @cos(rad) * (qy - ay),
+            };
+            try t.setPaintTransform(1, .{ .sx = 2, .sy = 0.5, .rotation = 30, .pivot = .{ 0.75, 0.25 } });
+            const q = (try cache.get(&t)).list.commands[0].quad;
+            const got = q.affine.?.point(qx, qy);
+            try testing.expectApproxEqAbs(want[0], got[0], 0.001);
+            try testing.expectApproxEqAbs(want[1], got[1], 0.001);
+            // The scale part is still sx by sy turned by 30 degrees.
+            try testing.expectApproxEqAbs(2 * @cos(@as(f32, (authored + 30) * std.math.pi / 180.0)), q.affine.?.xx, 0.0001);
+            // Hit test follows the image of the pivot point.
+            try testing.expectEqual(@as(?tree.Id, 1), hit.hitTest(&t, want[0], want[1], null));
+        }
+    }
+}
+
+test "a null paint pivot keeps the px and py maths, and px is ignored once a pivot is set" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Badge", .size = px(40, 20), .offset = .{ 60, 60 }, .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    try t.setPaintTransform(1, .{ .sx = 2, .px = 0, .py = 0 });
+    const old = (try cache.get(&t)).list.commands[0].quad;
+    try testing.expectEqual(@as(f32, 60), old.dst.x);
+    try testing.expectEqual(@as(f32, 80), old.dst.w);
+    try t.setPaintTransform(1, .{ .sx = 2, .px = 1, .py = 1, .pivot = .{ 0, 0 } });
+    const pivoted = (try cache.get(&t)).list.commands[0].quad;
+    try testing.expectEqual(old.dst, pivoted.dst);
+    try testing.expectError(error.InvalidValue, t.setPaintTransform(1, .{ .pivot = .{ std.math.nan(f32), 0 } }));
+}
