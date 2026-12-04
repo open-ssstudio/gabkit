@@ -4162,13 +4162,11 @@ pub const State = struct {
         const sy = @as(f32, @floatFromInt(ph)) / @as(f32, @floatFromInt(target[1]));
         const vp: [4]f32 = .{ scene_vp[0] * sx, scene_vp[1] * sy, scene_vp[2] * sx, scene_vp[3] * sy };
         const box = scissorOf(vp, pw, ph) orelse return null;
-        const taps: f32 = 24;
         var u: DofUniform = std.mem.zeroes(DofUniform);
         u.clip_map = clip_map;
         u.box = .{ @floatFromInt(box[0]), @floatFromInt(box[1]), @floatFromInt(box[2]), @floatFromInt(box[3]) };
         u.view = vp;
-        u.mode = .{ 0, d.max_radius, taps, if (d.near_spread) 1 else 0 };
-        const level: f32 = @floatFromInt(@intFromEnum(d.quality));
+        u.mode = .{ 0, d.max_radius, 24, if (d.near_spread) 1 else 0 };
         switch (d.focus) {
             .lens => |l| {
                 // radius px = 0.5 * (sensor px per unit) * A * f * S / (S - f) * (1 / S - 1 / depth), with the aperture A = f / N.
@@ -4192,7 +4190,7 @@ pub const State = struct {
                 u.b = .{ p.half_width, p.falloff, 0, 0 };
             },
         }
-        u.a[3] = level;
+        u.a[3] = @floatFromInt(@intFromEnum(d.quality));
         return u;
     }
 

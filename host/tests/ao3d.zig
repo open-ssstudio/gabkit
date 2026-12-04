@@ -357,6 +357,17 @@ test "depth of field: a world focus plane is sharp at the plane and blurred away
 test "depth of field: every level keeps the focus exact and blurs the far, and the half-size targets follow the level" {
     const rig = try postRig();
     defer rig.deinit(testing.allocator);
+    try checkLevels(rig);
+}
+
+test "depth of field: the levels also run on an RGBA8 world target" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = false });
+    try checkLevels(rig);
+}
+
+fn checkLevels(rig: *Rig) !void {
     const list = [_]gpu.Instance3d{ box(rig.cube, Vec3.init(-0.9, 0, 0), Vec3.init(0.3, 6, 0.1)), box(rig.cube, Vec3.init(2.4, 0, -10), Vec3.init(0.15, 12, 0.1)) };
     const cam = perspective(Vec3.init(0, 0, 6), Vec3.zero);
     var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = ambient, .instances = &list };
