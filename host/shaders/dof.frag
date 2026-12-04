@@ -29,8 +29,10 @@ float cocAt(ivec2 p, float z) {
     float m = mode.x;
     if (m < 0.5) {
         if (z <= 0.0) return mode.y;
-        // 1 / depth straight from the clip map (the inverse of the view depth: clip z = a * d + b and clip w = c * d + e), with the depth kept at 1e-4 or more.
-        float inv_d = min((z * clip_map.z - clip_map.x) / (clip_map.y - z * clip_map.w), 1e4);
+        // 1 / depth straight from the clip map (the inverse of the view depth: clip z = a * d + b and clip w = c * d + e), with the depth kept
+        // at 1e-4 or more as before. With reversed-Z, n is positive, so the clamp on the denominator is the clamp on the depth.
+        float n = z * clip_map.z - clip_map.x;
+        float inv_d = n / max(clip_map.y - z * clip_map.w, n * 1e-4);
         return clamp(a.y * (1.0 / a.x - inv_d), -mode.y, mode.y);
     }
     if (m < 1.5) {

@@ -1845,7 +1845,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (fog_motion_close and fog_motion == .none) return error.InvalidArguments;
     if (field_on and fog_motion == .idle) return error.InvalidArguments;
     if (water) {
-        if (dof == .lens) return error.InvalidArguments;
+        if (dof == .lens or dof == .plane) return error.InvalidArguments;
         if (mode) |m| {
             if (no_water and m == .bench) return error.InvalidArguments;
             if (m == .video) rain = true;
