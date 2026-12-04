@@ -4994,7 +4994,9 @@ pub const Drawer = struct {
         try drawer.prepare3d();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        try drawer.scene.prepareLights(drawer.device, hint);
+        var h = hint;
+        h.formats |= s3.State.pipeBit(drawer.sceneTargetFormat());
+        try drawer.scene.prepareLights(drawer.device, h);
     }
 
     /// Builds what scenes with `Scene3d.fog` need, now: the fog volumes for `hint.viewport` (physical pixels: `worldPixels`
@@ -5034,6 +5036,11 @@ pub const Drawer = struct {
     /// `prepareLights` and `prepareFog` for the lights and the fog of the same scene. Frame boundary only
     /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer and on a device that cannot run it
     /// (`aoInfo`).
+    /// The target a 3D scene's pass draws into: the world target with post on, else the drawable (RGBA8 without a window).
+    fn sceneTargetFormat(drawer: *const Drawer) sdl.SDL_GPUTextureFormat {
+        return if (drawer.post.enabled) drawer.postWorldFormat() else if (drawer.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) dev.rgba else drawer.swapchain_format;
+    }
+
     pub fn prepareAo(drawer: *Drawer, hint: AoHint3d) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
@@ -5041,9 +5048,7 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         var h = hint;
-        // The target the occluded scene's pass will draw into: the world target with post on, else the drawable (RGBA8 without a window).
-        const format: sdl.SDL_GPUTextureFormat = if (drawer.post.enabled) drawer.postWorldFormat() else if (drawer.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) dev.rgba else drawer.swapchain_format;
-        h.formats |= s3.State.pipeBit(format);
+        h.formats |= s3.State.pipeBit(drawer.sceneTargetFormat());
         try drawer.scene.prepareAo(drawer.device, h);
     }
 
