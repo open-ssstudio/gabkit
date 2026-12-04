@@ -122,3 +122,30 @@ pub const Dof = struct {
         self.pipes.deinit(device);
     }
 };
+
+test "planeRows equals the signed distance through the inverse view projection" {
+    // A perspective-like inverse (the last row varies with x, y and z), a box that does not start at the origin and an oblique plane.
+    const inv: [16]f32 = .{ 0.9, 0.1, 0.0, 0.02, -0.2, 1.1, 0.0, -0.03, 0.0, 0.0, 0.0, -1.5, 0.3, -0.4, 5.0, 2.0 };
+    const normal: [3]f32 = .{ 0.3, 0.9, -0.3 };
+    const offset: f32 = -2.5;
+    const box: [4]f32 = .{ 17, 9, 600, 340 };
+    const rows = planeRows(inv, normal, offset, box);
+    for ([_][3]f32{ .{ 17, 9, 0.2 }, .{ 300, 120, 0.05 }, .{ 616, 348, 0.9 } }) |px| {
+        const ndc_x = (px[0] + 0.5 - box[0]) / box[2] * 2 - 1;
+        const ndc_y = -((px[1] + 0.5 - box[1]) / box[3] * 2 - 1);
+        const v = [4]f32{ ndc_x, ndc_y, px[2], 1 };
+        var h: [4]f32 = @splat(0);
+        for (0..4) |i| for (0..4) |j| {
+            h[i] += inv[j * 4 + i] * v[j];
+        };
+        const expected = (normal[0] * h[0] + normal[1] * h[1] + normal[2] * h[2]) / h[3] + offset;
+        const w = [4]f32{ px[0], px[1], px[2], 1 };
+        var num: f32 = 0;
+        var den: f32 = 0;
+        for (0..4) |j| {
+            num += rows.num[j] * w[j];
+            den += rows.den[j] * w[j];
+        }
+        try std.testing.expectApproxEqRel(expected, num / den, 1e-4);
+    }
+}
