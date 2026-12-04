@@ -27,24 +27,18 @@ void main() {
     float dc = linearDepth(zc);
     float inv_tol = 1.0 / (setup.z + setup.w * dc);
     ivec2 t0 = frag / scale;
-    ivec2 last = textureSize(t_ao, 0) - 1;
     vec2 f = (vec2(frag) - vec2(t0 * scale)) / float(scale);
-    float sum = 0.0;
-    float weight = 0.0;
-    for (int m = 0; m < 2; ++m) {
-        float wy = m == 0 ? 1.0 - f.y : f.y;
-        if (wy <= 0.0) continue;
-        for (int c = 0; c < 2; ++c) {
-            float wx = c == 0 ? 1.0 - f.x : f.x;
-            if (wx <= 0.0) continue;
-            vec2 t = texelFetch(t_ao, min(t0 + ivec2(c, m), last), 0).rg;
-            if (t.y < -1e29) continue;
-            float dd = (t.y - dc) * inv_tol;
-            float w = wx * wy * exp(-dd * dd);
-            sum += t.x * w;
-            weight += w;
-        }
-    }
+    // The 2 x 2 texels in two gathers (visibility, view depth), with no branch on the pixel's position in the texel: a group of
+    // neighbouring pixels holds all four positions, so a branch would run every case anyway. The sampler clamps to the edge. The
+    // components are (t0, t0 + y), (t0 + x, t0 + y), (t0 + x, t0), (t0).
+    vec2 corner = (vec2(t0) + 1.0) / vec2(textureSize(t_ao, 0));
+    vec4 gv = textureGather(t_ao, corner, 0);
+    vec4 gd = textureGather(t_ao, corner, 1);
+    // A texel without a surface (-1e30) gets a weight of exactly 0: its squared distance overflows and exp gives 0.
+    vec4 dd = (gd - dc) * inv_tol;
+    vec4 w = vec4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y)) * exp(-dd * dd);
+    float weight = w.x + w.y + w.z + w.w;
     // A pixel no tap agrees with (a thin sliver far from its neighbours in depth) keeps the nearest texel's own value.
-    out_ao = vec4(weight > 1e-4 ? sum / weight : texelFetch(t_ao, min(t0 + ivec2(f.x >= 0.5 ? 1 : 0, f.y >= 0.5 ? 1 : 0), last), 0).r);
+    float nearest = f.y >= 0.5 ? (f.x >= 0.5 ? gv.y : gv.x) : (f.x >= 0.5 ? gv.z : gv.w);
+    out_ao = vec4(weight > 1e-4 ? dot(gv, w) / weight : nearest);
 }

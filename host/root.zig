@@ -156,6 +156,7 @@ pub const shaders = struct {
     pub const pbr_lit_fog_ao = .{ @embedFile("shaders/pbr-lit-fog-ao.frag.spv"), @embedFile("shaders/pbr-lit-fog-ao.frag.msl") };
     pub const pbr_lit_fog_ao_mask = .{ @embedFile("shaders/pbr-lit-fog-ao-mask.frag.spv"), @embedFile("shaders/pbr-lit-fog-ao-mask.frag.msl") };
     pub const ao = .{ @embedFile("shaders/ao.frag.spv"), @embedFile("shaders/ao.frag.msl") };
+    pub const ao_depth = .{ @embedFile("shaders/ao-depth.frag.spv"), @embedFile("shaders/ao-depth.frag.msl") };
     pub const ao_blur = .{ @embedFile("shaders/ao-blur.frag.spv"), @embedFile("shaders/ao-blur.frag.msl") };
     pub const ao_up = .{ @embedFile("shaders/ao-up.frag.spv"), @embedFile("shaders/ao-up.frag.msl") };
     pub const dof = .{ @embedFile("shaders/dof.frag.spv"), @embedFile("shaders/dof.frag.msl") };

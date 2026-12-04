@@ -73,7 +73,7 @@ fn occlusionCase(rig: *Rig, cam: g3.Camera, contact: Vec3, open: Vec3, half: boo
     try shoot(rig, scene);
     try skipIfNoAo(rig);
     try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().ao_scenes);
-    try testing.expectEqual(@as(u32, 5), rig.drawer.scene3dStats().ao_passes);
+    try testing.expectEqual(@as(u32, 6), rig.drawer.scene3dStats().ao_passes);
     try testing.expect(rig.drawer.aoInfo().bytes > 0);
     // The contact, and the pillar's base seen from the camera, darken; the open ground does not move.
     try testing.expect(lumAt(rig, cam, contact) < off_contact * 0.95);
