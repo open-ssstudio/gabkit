@@ -842,6 +842,14 @@ pub fn build(b: *std.Build) void {
     anim3d_check.stdio = .inherit;
     anim3d_check.setCwd(b.path("."));
     test_step.dependOn(&anim3d_check.step);
+    // The interaction field's GPU time and a scripted run to compare bit for bit (GKIT-102.1).
+    const field_bench = addFieldBench(b, native);
+    b.installArtifact(field_bench);
+    const field_bench_run = b.addRunArtifact(field_bench);
+    field_bench_run.addPassthruArgs();
+    field_bench_run.stdio = .inherit;
+    field_bench_run.setCwd(b.path("."));
+    b.step("field-bench", "Time the interaction field's step, or write a scripted run to compare: field-bench -- [--stamps N] [--crowd N] [--dt S] | --script FILE | --diff A B").dependOn(&field_bench_run.step);
     // The 3D renderer demo (G3-1): `--shot`, `--video`, `--bench`, and `--check` for pixel probes and asserts.
     const scene3d_demo = addScene3dDemo(b, native);
     b.installArtifact(scene3d_demo);
@@ -2897,6 +2905,12 @@ fn addCrowdDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     exe.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);
     exe.root_module.addImport("gk_mesh", m.host.import_table.get("gk_mesh").?);
     exe.root_module.addImport("gk_rng", m.rng);
+    return exe;
+}
+
+fn addFieldBench(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    const exe = executable(b, m, "field-bench", "tools/field-bench.zig");
+    exe.root_module.addImport("gk_env3d", addEnv3d(b, m));
     return exe;
 }
 
