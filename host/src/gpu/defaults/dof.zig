@@ -122,12 +122,15 @@ pub const Dof = struct {
         return .{ (size[0] + 1) / 2, (size[1] + 1) / 2 };
     }
 
-    /// Makes the half-size targets for the world target's size when the level needs them, and releases them when it does not (the level can
-    /// change every frame) or for a size of 0.
+    /// Makes the half-size targets for the world target's size when the level needs them, and releases them for the full-size level (the level can
+    /// change every frame) and for a size of 0. A settings record with no uniform (the blur fades out, the viewport misses the target) keeps
+    /// what is held, so a fade does not free and make textures. **One level per owner per frame**: an owner listed in two post brackets with different
+    /// levels makes and frees the targets twice a frame.
     pub fn resize(self: *Dof, p: *const hp.ResizeParams) hp.Error!void {
+        if (p.size[0] == 0 or p.size[1] == 0) return self.setHalf(p.device, .{ 0, 0 });
         const s: *const Settings = @ptrCast(@alignCast(p.settings));
-        const needed = p.size[0] != 0 and p.size[1] != 0 and s.uniform != null and levelOf(s.uniform.?) < 2;
-        try self.setHalf(p.device, if (needed) halfSizeOf(p.size) else .{ 0, 0 });
+        const u = s.uniform orelse return;
+        try self.setHalf(p.device, if (levelOf(u) < 2) halfSizeOf(p.size) else .{ 0, 0 });
     }
 
     /// Makes the half-size targets for a world target of `size` physical pixels and the level `quality` now (`Drawer.prepareDof`), so the first
@@ -190,13 +193,7 @@ pub const Dof = struct {
 
     fn drawFull(self: *Dof, uniform: *const Uniform, p: *const hp.PassParams, depth: *sdl.SDL_GPUTexture) bool {
         const pipe = self.pipes.pipeline(p.format_slot) orelse return false;
-        const render = hp.begin(p) orelse return false;
-        defer sdl.SDL_EndGPURenderPass(render);
-        sdl.SDL_BindGPUGraphicsPipeline(render, pipe);
-        bind(render, p, &.{ p.input, depth }, &.{});
-        sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform, @sizeOf(Uniform));
-        sdl.SDL_DrawGPUPrimitives(render, 3, 1, 0, 0);
-        return true;
+        return pass(p, pipe, p.target, &.{ p.input, depth }, &.{}, uniform);
     }
 
     /// One fullscreen pass over `target` with `pipe`, reading `nearest` then `linear` textures (the sampler each is read with); `u` is the uniform it sees.
@@ -226,13 +223,7 @@ pub const Dof = struct {
         const combine = self.mid.pipeline(p.format_slot) orelse return false;
         if (!pass(p, down, a, &.{ p.input, depth }, &.{}, uniform)) return false;
         if (!pass(p, gather, b, &.{a}, &.{}, uniform)) return false;
-        const render = hp.begin(p) orelse return false;
-        defer sdl.SDL_EndGPURenderPass(render);
-        sdl.SDL_BindGPUGraphicsPipeline(render, combine);
-        bind(render, p, &.{ p.input, depth, b }, &.{});
-        sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform, @sizeOf(Uniform));
-        sdl.SDL_DrawGPUPrimitives(render, 3, 1, 0, 0);
-        return true;
+        return pass(p, combine, p.target, &.{ p.input, depth, b }, &.{}, uniform);
     }
 
     /// The half-size Gaussian: down (weighted colour and weight), the blur along x and along y, then the mix with the sharp picture.
@@ -250,13 +241,7 @@ pub const Dof = struct {
         u.b[2] = 0;
         u.b[3] = 1;
         if (!pass(p, blur, a, &.{}, &.{b}, &u)) return false;
-        const render = hp.begin(p) orelse return false;
-        defer sdl.SDL_EndGPURenderPass(render);
-        sdl.SDL_BindGPUGraphicsPipeline(render, combine);
-        bind(render, p, &.{ p.input, depth }, &.{a});
-        sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform, @sizeOf(Uniform));
-        sdl.SDL_DrawGPUPrimitives(render, 3, 1, 0, 0);
-        return true;
+        return pass(p, combine, p.target, &.{ p.input, depth }, &.{a}, uniform);
     }
 
     /// Binds the pipelines of `slot` so SDL tracks them (`Drawer.warm`).
