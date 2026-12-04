@@ -1,8 +1,9 @@
 // Impostor crowd (docs/impostors.md): what the sprite and shadow vertex shaders share. An enemy is one 32-byte
-// record (two uvec4: position and scale, then heading, time, clip and tint, flash) in a uniform chunk of up to 512; the quad is four
+// record (two uvec4: position and scale, then heading, time, clip and tint, flash) in the renderer's effect storage buffer; the quad is four
 // vertices of a strip with no vertex data. Facing and frame are picked here from the heading, the camera and the clock.
 #include "classic-fog.glsl"
-layout(set=0,binding=0,std430) readonly buffer Lit { uvec4 lit[]; };
+layout(set=0,binding=0,std430) readonly buffer Records { uvec4 rec[]; };
+layout(set=0,binding=1,std430) readonly buffer Lit { uvec4 lit[]; };
 layout(set=1,binding=0,std140) uniform Frame {
     mat4 view_proj;
     vec4 back;       // xyz: the unit vector towards the camera (orthographic), w: 1 when orthographic
@@ -16,7 +17,7 @@ layout(set=1,binding=0,std140) uniform Frame {
     vec4 look;       // x: 1 / atlas rows (unused), y: the lighting height (m), z: output exponent (1 / 2.2 or 1), w: 1 when the scene has a light buffer
     vec4 blob;       // x: the shadow's radius (m), y: its strength, z: its height above the ground (m)
     vec4 box;        // xy: the scene's drawn rectangle in target pixels, zw: its size
-    uvec4 lit_info;  // absolute vec4 offsets into lit[]: x: the lights, z: cluster cells, w: cluster indices
+    uvec4 lit_info;  // absolute vec4 offsets into lit[]: x: the lights, z: cluster cells, w: cluster indices; y: where the enemies start in rec[] (vec4s)
     vec4 grid;       // x, y, z: cluster counts, w: 1 when the projection is orthographic
     vec4 depth_map;  // x: near, y: far, z: slice scale
     vec4 view_z;     // the view depth of a world point is dot(view_z.xyz, p) + view_z.w
@@ -24,7 +25,6 @@ layout(set=1,binding=0,std140) uniform Frame {
     vec4 clips[16];   // x: first frame, y: frame count, z: frames per second, w: 1 when it loops
     ClassicFog cfog;  // the scene's distance fog (classic-fog.glsl); color.w == 0: off
 };
-layout(set=1,binding=1,std140) uniform Chunk { uvec4 inst[256]; };
 
 const float TAU = 6.28318530718;
 
@@ -39,8 +39,8 @@ struct Enemy {
 };
 
 Enemy enemyAt(uint id) {
-    uvec4 a = inst[id * 2u];
-    uvec4 b = inst[id * 2u + 1u];
+    uvec4 a = rec[lit_info.y + id * 2u];
+    uvec4 b = rec[lit_info.y + id * 2u + 1u];
     Enemy e;
     e.pos = uintBitsToFloat(a.xyz);
     e.scale = uintBitsToFloat(a.w);

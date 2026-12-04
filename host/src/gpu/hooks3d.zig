@@ -182,6 +182,9 @@ pub const PassParams = struct {
     cfog: ClassicFog,
     lit: ?LitPass,
     fog: ?FogPass,
+    /// The frame's effect storage (`PayloadWriter.storage`): every byte the frame's accepted effects appended, as a storage buffer for the
+    /// vertex stage (`GRAPHICS_STORAGE_READ`). Null when none appended anything.
+    effect_storage: ?*sdl.SDL_GPUBuffer,
     /// A 1 x 1 white texture and a nearest, clamped sampler: bind them where a shader's slot has nothing (a vertex-stage texture of an effect
     /// that has no map this frame) and for sampling `depth` unfiltered.
     solid: *sdl.SDL_GPUTexture,

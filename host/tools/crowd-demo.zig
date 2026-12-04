@@ -2373,7 +2373,7 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
     const staged = drawer.scene.staged;
     if (demo.imp) |*b| {
         const st = b.stats(drawer);
-        std.debug.print("  impostors: {s}, {s} lighting, {d} enemies submitted, {d} drawn, {d} uniform chunks, {d} bytes of records a frame\n", .{ if (demo.impActive()) "ON" else "off (3D)", if (demo.imp_settings.normal_map) "normal-map" else "vertex", st.submitted, st.drawn, st.draws, st.bytes });
+        std.debug.print("  impostors: {s}, {s} lighting, {d} enemies submitted, {d} drawn, {d} draws, {d} bytes of records a frame\n", .{ if (demo.impActive()) "ON" else "off (3D)", if (demo.imp_settings.normal_map) "normal-map" else "vertex", st.submitted, st.drawn, st.draws, st.bytes });
     }
     if (demo.night) std.debug.print(
         "  lights: {d} submitted, {d} visible, {d} cluster overflows; shadows: {d} views, {d} draws, casters per cascade {d}/{d}/{d}, {d} over budget; light buffer {d} bytes, caster pool {d} bytes, caster indices {d} bytes\n",

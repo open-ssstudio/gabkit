@@ -1,4 +1,4 @@
-// GabKit source SHA-256: fe2b5968703a0b7c8db106529267a7c6c5452351464325a36274a9f40481aef3
+// GabKit source SHA-256: ddc9425a334b73a8aa9d7cd95ad99a0001d9c1ffdffa6e01eeece9ebf7b94089
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -26,9 +26,9 @@ struct Enemy
     float4 flash;
 };
 
-struct Chunk
+struct Records
 {
-    uint4 inst[256];
+    uint4 rec[1];
 };
 
 struct ClassicFog_1
@@ -76,10 +76,10 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-Enemy enemyAt(thread const uint& id, constant Chunk& _132)
+Enemy enemyAt(thread const uint& id, const device Records& _131, constant Frame& _138)
 {
-    uint4 a = _132.inst[id * 2u];
-    uint4 b = _132.inst[(id * 2u) + 1u];
+    uint4 a = _131.rec[_138.lit_info.y + (id * 2u)];
+    uint4 b = _131.rec[(_138.lit_info.y + (id * 2u)) + 1u];
     Enemy e;
     e.pos = as_type<float3>(a.xyz);
     e.scale = as_type<float>(a.w);
@@ -125,38 +125,38 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 }
 
 static inline __attribute__((always_inline))
-float fogOf(thread const float3& centre, constant Frame& _222)
+float fogOf(thread const float3& centre, constant Frame& _138)
 {
-    float _228;
-    if (_222.cfog.color.w > 0.0)
+    float _235;
+    if (_138.cfog.color.w > 0.0)
     {
         ClassicFog param;
-        param.color = _222.cfog.color;
-        param.curve = _222.cfog.curve;
-        param.mode = _222.cfog.mode;
-        param.view_z = _222.cfog.view_z;
-        param.eye = _222.cfog.eye;
+        param.color = _138.cfog.color;
+        param.curve = _138.cfog.curve;
+        param.mode = _138.cfog.mode;
+        param.view_z = _138.cfog.view_z;
+        param.eye = _138.cfog.eye;
         float3 param_1 = centre;
-        _228 = classicFogFactor(param, param_1);
+        _235 = classicFogFactor(param, param_1);
     }
     else
     {
-        _228 = 0.0;
+        _235 = 0.0;
     }
-    return _228;
+    return _235;
 }
 
-vertex main0_out main0(constant Frame& _222 [[buffer(0)]], constant Chunk& _132 [[buffer(1)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+vertex main0_out main0(const device Records& _131 [[buffer(1)]], constant Frame& _138 [[buffer(0)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
     uint corner = uint(int(gl_VertexIndex));
     float2 c = float2(((corner & 1u) != 0u) ? 1.0 : (-1.0), ((corner & 2u) != 0u) ? 1.0 : (-1.0));
     uint param = uint(int(gl_InstanceIndex));
-    Enemy e = enemyAt(param, _132);
+    Enemy e = enemyAt(param, _131, _138);
     out.v_uv = c;
     float3 param_1 = e.pos;
-    out.v_strength = _222.blob.y * (1.0 - fogOf(param_1, _222));
-    float3 world = (e.pos + (float3(c.x, 0.0, c.y) * (_222.blob.x * e.scale))) + float3(0.0, _222.blob.z, 0.0);
-    out.gl_Position = _222.view_proj * float4(world, 1.0);
+    out.v_strength = _138.blob.y * (1.0 - fogOf(param_1, _138));
+    float3 world = (e.pos + (float3(c.x, 0.0, c.y) * (_138.blob.x * e.scale))) + float3(0.0, _138.blob.z, 0.0);
+    out.gl_Position = _138.view_proj * float4(world, 1.0);
     return out;
 }

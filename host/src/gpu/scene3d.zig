@@ -1181,7 +1181,7 @@ const Buf = struct {
     }
 };
 
-const SlotBuffers = struct { records: Buf = .{}, vertices: Buf = .{}, palette: Buf = .{}, lit: Buf = .{}, caster_indices: Buf = .{} };
+const SlotBuffers = struct { records: Buf = .{}, vertices: Buf = .{}, palette: Buf = .{}, lit: Buf = .{}, caster_indices: Buf = .{}, effect_storage: Buf = .{} };
 
 /// `readable`: the texture can be sampled (a scene with occlusion renders into it); such a texture is never shared with a scene that cannot.
 const DepthTarget = struct { w: u32 = 0, h: u32 = 0, texture: ?*sdl.SDL_GPUTexture = null, used: u64 = 0, readable: bool = false };
@@ -1284,9 +1284,10 @@ pub const Staged = struct {
     palette: usize = 0,
     lit: usize = 0,
     caster_indices: usize = 0,
+    effect_storage: usize = 0,
 
     pub fn any(s: Staged) bool {
-        return s.records != 0 or s.vertices != 0 or s.palette != 0 or s.lit != 0 or s.caster_indices != 0;
+        return s.records != 0 or s.vertices != 0 or s.palette != 0 or s.lit != 0 or s.caster_indices != 0 or s.effect_storage != 0;
     }
 };
 
@@ -1671,6 +1672,8 @@ pub const State = struct {
     /// Both are cleared by `reset`, so a frame encoded more than once (`Drawer.warm`) reads the same records each time.
     effects: std.ArrayList(EffectRef) = .empty,
     effect_bytes: std.ArrayListAligned(u8, .@"16") = .empty,
+    /// What the effects appended through `PayloadWriter.storage`, uploaded as one storage buffer (`PassParams.effect_storage`).
+    effect_storage: std.ArrayListAligned(u8, .@"16") = .empty,
     /// The lit and shadow pipelines some frame has needed (`ensureLit`, `ensureShadow` build them at the frame boundary).
     lit_mask: u32 = 0,
     shadow_mask: u32 = 0,
@@ -1845,6 +1848,7 @@ pub const State = struct {
                 b.palette.release(device);
                 b.lit.release(device);
                 b.caster_indices.release(device);
+                b.effect_storage.release(device);
             }
         }
         for (s.meshes.items) |m| if (m.rec) |rec| s.releaseMesh(rec);
@@ -1858,6 +1862,7 @@ pub const State = struct {
         s.scenes.deinit(s.a);
         s.effects.deinit(s.a);
         s.effect_bytes.deinit(s.a);
+        s.effect_storage.deinit(s.a);
         s.draws.deinit(s.a);
         s.records.deinit(s.a);
         s.vertices.deinit(s.a);
@@ -1920,6 +1925,7 @@ pub const State = struct {
         s.scenes.clearRetainingCapacity();
         s.effects.clearRetainingCapacity();
         s.effect_bytes.clearRetainingCapacity();
+        s.effect_storage.clearRetainingCapacity();
         s.draws.clearRetainingCapacity();
         s.records.clearRetainingCapacity();
         s.vertices.clearRetainingCapacity();
@@ -3338,17 +3344,21 @@ pub const State = struct {
     fn acceptEffects(s: *State, list: []const hooks.SceneEffect, params: *const hooks.SceneParams) !EffectRange {
         const begin: u32 = @intCast(s.effects.items.len);
         const bytes_begin = s.effect_bytes.items.len;
+        const storage_begin = s.effect_storage.items.len;
         errdefer {
             s.effects.shrinkRetainingCapacity(begin);
             s.effect_bytes.shrinkRetainingCapacity(bytes_begin);
+            s.effect_storage.shrinkRetainingCapacity(storage_begin);
         }
         var depth = false;
         var occlusion: ?wet3d.Request = null;
         for (list) |*e| {
             if (std.debug.runtime_safety) std.debug.assert(e.vtable.tag == e.tag);
             const at = s.effect_bytes.items.len;
-            const needs = (try e.vtable.accept(e.owner, e.settings, params, .{ .list = &s.effect_bytes, .a = s.a })) orelse {
+            const storage_at = s.effect_storage.items.len;
+            const needs = (try e.vtable.accept(e.owner, e.settings, params, .{ .list = &s.effect_bytes, .a = s.a, .storage = &s.effect_storage })) orelse {
                 s.effect_bytes.shrinkRetainingCapacity(at);
+                s.effect_storage.shrinkRetainingCapacity(storage_at);
                 continue;
             };
             depth = depth or needs.depth;
@@ -5364,7 +5374,12 @@ pub const State = struct {
         const vertices = std.mem.sliceAsBytes(s.vertices.items);
         const palette = std.mem.sliceAsBytes(s.palette.items);
         const caster_indices = std.mem.sliceAsBytes(s.caster_indices.items);
+        const effect_storage = s.effect_storage.items;
         const bufs = &s.bufs[slot];
+        if (effect_storage.len != 0) {
+            try bufs.effect_storage.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, effect_storage.len);
+            try bufs.effect_storage.write(device, effect_storage);
+        }
         if (palette.len != 0) {
             try bufs.palette.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, palette.len);
             try bufs.palette.write(device, palette);
@@ -5386,7 +5401,7 @@ pub const State = struct {
             try bufs.caster_indices.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_VERTEX, caster_indices.len);
             try bufs.caster_indices.write(device, caster_indices);
         }
-        s.staged = .{ .records = records.len, .vertices = vertices.len, .palette = palette.len, .lit = lit.len, .caster_indices = caster_indices.len };
+        s.staged = .{ .records = records.len, .vertices = vertices.len, .palette = palette.len, .lit = lit.len, .caster_indices = caster_indices.len, .effect_storage = effect_storage.len };
     }
 
     pub fn upload(s: *State, copy: ?*sdl.SDL_GPUCopyPass, slot: usize) void {
@@ -5397,6 +5412,7 @@ pub const State = struct {
         if (bytes.palette != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.palette.staging }, &.{ .buffer = bufs.palette.buffer, .size = @intCast(bytes.palette) }, false);
         if (bytes.lit != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.lit.staging }, &.{ .buffer = bufs.lit.buffer, .size = @intCast(bytes.lit) }, false);
         if (bytes.caster_indices != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.caster_indices.staging }, &.{ .buffer = bufs.caster_indices.buffer, .size = @intCast(bytes.caster_indices) }, false);
+        if (bytes.effect_storage != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.effect_storage.staging }, &.{ .buffer = bufs.effect_storage.buffer, .size = @intCast(bytes.effect_storage) }, false);
     }
 
     /// Records one scene pass into `cmd`: the target is loaded (or cleared to `clear`), depth cleared to 0, and the draw
@@ -5743,6 +5759,7 @@ pub const State = struct {
             .cfog = cfog,
             .lit = null,
             .fog = fog,
+            .effect_storage = if (s.staged.effect_storage != 0) s.bufs[slot].effect_storage.buffer else null,
             .solid = solid,
             .nearest = s.billboardSampler(sdl.SDL_GPU_FILTER_NEAREST),
             .resolver = resolver,

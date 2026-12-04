@@ -1,13 +1,13 @@
 //! Impostor crowds (GKIT-107, docs/impostors.md): a horde of far-away enemies drawn as one upright, alpha-tested
 //! quad each instead of a skinned or VAT mesh. The quad shows a cell of an atlas baked from the model at the game's camera pitch (8 or more
-//! facings, a few frames of each clip; `tools/impostor-bake.zig`), writes depth, is lit once per enemy in the vertex stage (the hemisphere
+//! facings, a few frames of each clip; `zig build impostor-bake`), writes depth, is lit once per enemy in the vertex stage (the hemisphere
 //! ambient, the sun and the scene's clustered point lights) and, optionally, shaped per pixel by the baked normal map. A soft blob on the
 //! ground stands for the shadow.
 //!
 //! It is an environment effect (`gpu.hooks3d`): list `ImpostorEffect.effect(&settings)` in `Scene3d.effects` and leave the enemies out of
 //! `Scene3d.vat_instances` to switch it on, the other way round to switch it off; nothing else changes. Both draw inside the scene's main
-//! pass (`draw_in_pass_opaque`). The enemies travel as 32-byte records in vertex uniform chunks (no buffer, so no upload path inside the
-//! pass); a finished version would use the renderer's record buffer.
+//! pass (`draw_in_pass_opaque`). The enemies travel as 32-byte records in the renderer's effect storage buffer (`PayloadWriter.storage`), which
+//! the renderer uploads before the pass; one instanced draw shows the shadows and one the sprites.
 const std = @import("std");
 const host = @import("gk_host");
 const shaders = @import("shaders.zig");
@@ -16,8 +16,6 @@ const gpu = host.gpu;
 const hooks = gpu.hooks3d;
 const layout = @import("gk_impostor_layout");
 
-/// Enemies in one uniform chunk: SDL binds a uniform block with a 4 KiB range (`MAX_UBO_SECTION_SIZE`), so 4096 / 32 records.
-pub const chunk_size = 128;
 
 /// One enemy as the game states it.
 pub const Impostor = struct {
@@ -97,10 +95,9 @@ const Shade = extern struct { right: [4]f32, up: [4]f32, back: [4]f32, sun_dir: 
 /// `clip_tint`: the clip in the low byte, then the tint as three bytes. `flash`: the flash colour as three bytes, then its amount.
 const Record = extern struct { pos: [3]f32, scale: f32, heading: f32, time: f32, clip_tint: u32, flash: u32 };
 
-/// The scene's record in the payload: the frame block (view projection, box and light grid are filled at draw), the shading block, then `count` records.
-const Header = extern struct { frame: Frame, shade: Shade, count: u32, normal_map: u32, shadow: u32, pad: u32 };
-
-const header_size = std.mem.alignForward(usize, @sizeOf(Header), 16);
+/// The scene's record in the payload: the frame block (view projection, box and light grid are filled at draw) and the shading block. The `count`
+/// records sit in the frame's effect storage (`PayloadWriter.storage`) from `first` on, counted in 16-byte units.
+const Header = extern struct { frame: Frame, shade: Shade, count: u32, normal_map: u32, shadow: u32, first: u32 };
 
 fn byte(v: f32) u32 {
     return @intFromFloat(std.math.clamp(v, 0, 1) * 255 + 0.5);
@@ -220,13 +217,13 @@ pub const ImpostorEffect = struct {
         };
         h.normal_map = @intFromBool(s.normal_map and r.normal != null);
         h.shadow = @intFromBool(s.shadow);
-        // Records are written after the header, culled against the frustum with a margin of the card's size.
-        const list = out.list;
-        const base = list.items.len;
-        const total = header_size + s.instances.len * @sizeOf(Record);
-        try list.ensureUnusedCapacity(out.a, total);
-        list.items.len = base + total;
-        const records: []Record = @alignCast(std.mem.bytesAsSlice(Record, list.items[base + header_size ..][0 .. s.instances.len * @sizeOf(Record)]));
+        // The records go to the frame's effect storage, culled against the frustum with a margin of the card's size.
+        const store = out.storage.?;
+        const base = store.items.len;
+        h.first = @intCast(base / 16);
+        try store.ensureUnusedCapacity(out.a, s.instances.len * @sizeOf(Record));
+        store.items.len = base + s.instances.len * @sizeOf(Record);
+        const records: []Record = @alignCast(std.mem.bytesAsSlice(Record, store.items[base..]));
         const m = p.view_proj;
         const margin: f32 = 0.25;
         var n: usize = 0;
@@ -248,9 +245,8 @@ pub const ImpostorEffect = struct {
             n += 1;
         }
         h.count = @intCast(n);
-        @memcpy(list.items[base..][0..@sizeOf(Header)], std.mem.asBytes(&h));
-        @memset(list.items[base + @sizeOf(Header) ..][0 .. header_size - @sizeOf(Header)], 0);
-        list.items.len = base + header_size + n * @sizeOf(Record);
+        store.items.len = base + n * @sizeOf(Record);
+        try out.put(h);
         const c = r.count(p.frame);
         c.scenes += 1;
         c.submitted += @intCast(s.instances.len);
@@ -301,14 +297,14 @@ pub const ImpostorEffect = struct {
         };
         for (names, 0..) |n, i| {
             if (set.sprite[i] != null) continue;
-            const vs = try hooks.shader(device, n.vs, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, 1);
+            const vs = try hooks.shader(device, n.vs, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
             defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
             const fs = try hooks.shader(device, n.fs, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, n.samplers, n.uniforms, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             set.sprite[i] = try createPipeline(device, vs, fs, format, false);
         }
         if (set.blob == null) {
-            const vs = try hooks.shader(device, shaders.impostor_blob_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, 0);
+            const vs = try hooks.shader(device, shaders.impostor_blob_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
             defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
             const fs = try hooks.shader(device, shaders.impostor_blob, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
@@ -350,56 +346,50 @@ pub const ImpostorEffect = struct {
 
     fn drawInPass(owner: *anyopaque, payload: []align(16) const u8, p: *const hooks.PassParams, pass: *sdl.SDL_GPURenderPass) void {
         const r: *ImpostorEffect = @ptrCast(@alignCast(owner));
-        if (payload.len < header_size) return;
+        if (payload.len < @sizeOf(Header)) return;
         const h = hooks.payloadAs(Header, payload);
         if (h.count == 0) return;
         const set = &r.sets[p.format_slot];
         if (set.format != p.format) return;
         const sampler = r.sampler orelse return;
+        const records_buffer = p.effect_storage orelse return;
         const normal_map = h.normal_map != 0;
         const sprite_pipe = set.sprite[@intFromBool(normal_map)] orelse return;
         const blob_pipe = set.blob orelse return;
         const color = p.resolver.resolve(p.resolver.ctx, r.color.handle);
         const normal = p.resolver.resolve(p.resolver.ctx, (r.normal orelse r.color).handle);
         var f = h.frame;
+        f.lit_info[1] = h.first;
         f.view_proj = p.view_proj;
         f.cfog = p.cfog;
         f.box = .{ @floatFromInt(p.box[0]), @floatFromInt(p.box[1]), @floatFromInt(p.box[2]), @floatFromInt(p.box[3]) };
         var storage = r.dummy orelse return;
         if (p.lit) |l| {
             f.look[3] = 1;
-            f.lit_info = l.info;
+            f.lit_info = .{ l.info[0], h.first, l.info[2], l.info[3] };
             f.grid = l.grid;
             f.depth_map = l.depth_map;
             f.screen = .{ p.viewport[0], p.viewport[1], l.grid[0] / p.viewport[2], l.grid[1] / p.viewport[3] };
             storage = l.lights;
         }
-        const records = std.mem.bytesAsSlice(Record, payload[header_size..][0 .. @as(usize, h.count) * @sizeOf(Record)]);
         const c = r.count(p.frame);
         // The shadows first (blended on the ground), then the sprites over them.
         const kinds = [2]bool{ true, false };
         for (kinds) |is_blob| {
             if (is_blob and h.shadow == 0) continue;
             sdl.SDL_BindGPUGraphicsPipeline(pass, if (is_blob) blob_pipe else sprite_pipe);
-            if (!is_blob) sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &storage, 1);
+            // The enemies are the first storage buffer; the sprite shader reads the light buffer after them.
+            const buffers = [2]?*sdl.SDL_GPUBuffer{ records_buffer, storage };
+            sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &buffers, if (is_blob) 1 else 2);
             sdl.SDL_PushGPUVertexUniformData(p.cmd, 0, &f, @sizeOf(Frame));
             if (!is_blob) {
                 const bindings = [2]sdl.SDL_GPUTextureSamplerBinding{ .{ .texture = color, .sampler = sampler }, .{ .texture = normal, .sampler = sampler } };
                 sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (normal_map) 2 else 1);
                 if (normal_map) sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &h.shade, @sizeOf(Shade));
             }
-            var at: usize = 0;
-            while (at < records.len) : (at += chunk_size) {
-                const n = @min(chunk_size, records.len - at);
-                // Always the whole block: the uniform range is 4 KiB, and a shorter push shows only some of its records (observed on NVIDIA/Vulkan).
-                var block: [chunk_size]Record align(16) = undefined;
-                @memcpy(block[0..n], records[at..][0..n]);
-                @memset(block[n..], std.mem.zeroes(Record));
-                sdl.SDL_PushGPUVertexUniformData(p.cmd, 1, &block, @sizeOf(@TypeOf(block)));
-                sdl.SDL_DrawGPUPrimitives(pass, 4, @intCast(n), 0, 0);
-                c.draws += 1;
-            }
+            sdl.SDL_DrawGPUPrimitives(pass, 4, h.count, 0, 0);
+            c.draws += 1;
         }
-        c.bytes += @intCast(records.len * @sizeOf(Record));
+        c.bytes += h.count * @sizeOf(Record);
     }
 };

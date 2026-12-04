@@ -404,8 +404,8 @@ done
     "$cross_bin" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$artifact.msl"
     case "$artifact" in
       *.vert)
-        # Two uniform blocks (buffers 0 and 1), so the light buffer is the first storage buffer behind them.
-        sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(2)]]/' "$artifact.msl"
+        # One uniform block (buffer 0), so the storage buffers follow it: the enemies (binding 0) at 1, the light buffer (binding 1) at 2.
+        sed -i -E 's/(const device Lit\& [[:alnum:]_]+) \[\[buffer\(1\)\]\]/\1 [[buffer(2)]]/; s/(const device Records\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
         ;;
     esac
     sed -i '${/^$/d;}' "$artifact.msl"
