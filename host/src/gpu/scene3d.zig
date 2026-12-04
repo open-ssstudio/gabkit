@@ -1023,6 +1023,8 @@ const PrimRec = struct {
     identity: bool,
     /// `alpha mode * 2 + double sided`.
     variant: u8,
+    /// A flat primitive (GKMS version 3): the pixel stage derives its facet normal; its stored normals are placeholders.
+    flat: bool = false,
     material: MaterialUniform,
     textures: [5]?Texture = @splat(null),
     samplers: [5]?*sdl.SDL_GPUSampler = @splat(null),
@@ -2214,6 +2216,10 @@ pub const State = struct {
                     static_max = static_max.max(rec.aabb.max);
                 }
                 try s.fillMaterial(device, &rec, mesh, prim.material, resolver);
+                if (prim.flatNormals()) {
+                    rec.flat = true;
+                    rec.material.flags[0] |= 64; // pbr.frag: the facet normal comes from the derivatives of the world position
+                }
                 bounds_min = bounds_min.min(rec.aabb.min);
                 bounds_max = bounds_max.max(rec.aabb.max);
                 try list.append(s.a, rec);
@@ -5759,7 +5765,7 @@ pub const State = struct {
                     const uniform: VatUniform = .{
                         .view_proj = view_proj,
                         .draw = .{ d.first, scene.clip_bits, vat.vertex_count, vat.bases[prim.gk_index] },
-                        .bound_min = vat.bound_min,
+                        .bound_min = .{ vat.bound_min[0], vat.bound_min[1], vat.bound_min[2], @floatFromInt(@intFromBool(prim.flat)) },
                         .bound_size = vat.bound_size,
                         .cfog = vertex_cfog,
                     };
@@ -5939,7 +5945,7 @@ pub const State = struct {
         }
         if (d.kind == .vat) {
             const vat = &s.vats.items[d.aux].rec.?;
-            const uniform: VatUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, clip_bits, vat.vertex_count, vat.bases[prim.gk_index] }, .bound_min = vat.bound_min, .bound_size = vat.bound_size };
+            const uniform: VatUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, clip_bits, vat.vertex_count, vat.bases[prim.gk_index] }, .bound_min = .{ vat.bound_min[0], vat.bound_min[1], vat.bound_min[2], 1 }, .bound_size = vat.bound_size };
             sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VatUniform));
         } else {
             const uniform: VertexUniform = .{ .view_proj = matrix.*, .draw = .{ d.first, clip_bits, 0, 0 } };

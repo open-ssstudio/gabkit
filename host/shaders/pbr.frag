@@ -401,7 +401,12 @@ void main() {
     // The shading frame of the face seen: a back face of a double-sided material flips the normal, the tangent and the
     // bitangent together (glTF's rule), so a normal map's bumps keep their handedness on the inside.
     vec3 n = normalize(v_normal);
-    if ((flags.x & 1u) != 0u) {
+    if ((flags.x & 64u) != 0u) {
+        // A flat primitive (GKMS version 3, no split corners): the facet normal from the screen-space derivatives of the world position,
+        // turned to face the viewer, so neither a back face nor a flipped screen axis needs another rule. It has no normal map.
+        n = normalize(cross(dFdx(v_world), dFdy(v_world)));
+        if (dot(n, camera.w > 0.5 ? camera.xyz : camera.xyz - v_world) < 0.0) n = -n;
+    } else if ((flags.x & 1u) != 0u) {
         vec3 t = normalize(v_tangent.xyz);
         t = normalize(t - n * dot(n, t));
         vec3 b = cross(n, t) * v_tangent.w;
@@ -434,8 +439,11 @@ void main() {
     float puddle_w = 0.0;
     if (wet.x > 0.0) {
         // The geometric normal of the face seen decides what rain does to the surface; the normal map does not.
-        vec3 ng = normalize(v_normal);
-        if (!gl_FrontFacing) ng = -ng;
+        vec3 ng = n;
+        if ((flags.x & 64u) == 0u) {
+            ng = normalize(v_normal);
+            if (!gl_FrontFacing) ng = -ng;
+        }
         float expo = rainExposure(v_world, ng);
         float w = wet.x * expo * mix(0.5, 1.0, clamp(ng.y, 0.0, 1.0));
         // Wet: darker albedo (by the material's porosity), a glossier surface and a stronger specular.

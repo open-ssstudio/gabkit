@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 8caa73ce4e97ca763b518457acbe67c3f86c0843d15739eade32cc89f231ce5f
+// GabKit source SHA-256: af2d051113be515ffaa4c053737c1966516ef2c01fb75f72ddf4468755c8a0e3
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -90,8 +90,17 @@ void fetch(thread const uint& frame, thread const uint& vertex0, thread float3& 
     uint2 t = _246.texel[i];
     uint3 q = uint3(t.x & 65535u, t.x >> 16u, t.y & 65535u);
     pos = _233.bound_min.xyz + ((float3(q) * 1.525902189314365386962890625e-05) * _233.bound_size.xyz);
-    uint param = t.y >> 16u;
-    nrm = oct_decode(param);
+    float3 _283;
+    if (_233.bound_min.w > 0.5)
+    {
+        _283 = float3(0.0, 1.0, 0.0);
+    }
+    else
+    {
+        uint param = t.y >> 16u;
+        _283 = oct_decode(param);
+    }
+    nrm = _283;
 }
 
 static inline __attribute__((always_inline))
@@ -157,16 +166,16 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
     return fast::min(t, 1.0) * f.color.w;
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _233 [[buffer(0)]], const device Instances& _331 [[buffer(1)]], const device Atlas& _246 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _233 [[buffer(0)]], const device Instances& _341 [[buffer(1)]], const device Atlas& _246 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
 {
     main0_out out = {};
     uint at = (_233.draw.x + uint(int(gl_InstanceIndex))) * 6u;
-    uint4 w0 = _331.inst[at];
-    uint4 w1 = _331.inst[at + 1u];
-    uint4 w2 = _331.inst[at + 2u];
-    uint4 w3 = _331.inst[at + 3u];
-    uint4 w4 = _331.inst[at + 4u];
-    uint4 w5 = _331.inst[at + 5u];
+    uint4 w0 = _341.inst[at];
+    uint4 w1 = _341.inst[at + 1u];
+    uint4 w2 = _341.inst[at + 2u];
+    uint4 w3 = _341.inst[at + 3u];
+    uint4 w4 = _341.inst[at + 4u];
+    uint4 w5 = _341.inst[at + 5u];
     float3 c0 = as_type<float3>(w0.xyz);
     float3 c1 = as_type<float3>(uint3(w0.w, w1.xy));
     float3 c2 = as_type<float3>(uint3(w1.zw, w2.x));
@@ -199,22 +208,30 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _233 [[buffer(0
         pos = mix(pos, pos2, float3(blend));
         nrm = mix(nrm, nrm2, float3(blend));
     }
-    nrm = fast::normalize(nrm);
-    float3 a = in.a_normal.xyz;
-    float c = dot(a, nrm);
-    float3 axis = cross(a, nrm);
-    float3 tg = ((in.a_tangent.xyz * c) + cross(axis, in.a_tangent.xyz)) + (axis * (dot(axis, in.a_tangent.xyz) / (1.0 + c)));
-    if (c < (-0.999000012874603271484375))
-    {
-        tg = -in.a_tangent.xyz;
-    }
     float3 world = (float3x3(float3(c0), float3(c1), float3(c2)) * pos) + t;
-    float3 n0 = cross(c1, c2);
-    float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
-    float3x3 normal_matrix = float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip;
     out.v_world = world;
-    out.v_normal = fast::normalize(normal_matrix * nrm);
-    out.v_tangent = float4(fast::normalize(float3x3(float3(c0), float3(c1), float3(c2)) * tg), in.a_tangent.w);
+    if (_233.bound_min.w > 0.5)
+    {
+        out.v_normal = float3(0.0, 1.0, 0.0);
+        out.v_tangent = float4(1.0, 0.0, 0.0, 1.0);
+    }
+    else
+    {
+        nrm = fast::normalize(nrm);
+        float3 a = in.a_normal.xyz;
+        float c = dot(a, nrm);
+        float3 axis = cross(a, nrm);
+        float3 tg = ((in.a_tangent.xyz * c) + cross(axis, in.a_tangent.xyz)) + (axis * (dot(axis, in.a_tangent.xyz) / (1.0 + c)));
+        if (c < (-0.999000012874603271484375))
+        {
+            tg = -in.a_tangent.xyz;
+        }
+        float3 n0 = cross(c1, c2);
+        float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
+        float3x3 normal_matrix = float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip;
+        out.v_normal = fast::normalize(normal_matrix * nrm);
+        out.v_tangent = float4(fast::normalize(float3x3(float3(c0), float3(c1), float3(c2)) * tg), in.a_tangent.w);
+    }
     out.v_uv = in.a_uv;
     out.v_color = in.a_color * tint;
     out.v_override = float2(-1.0);
@@ -222,10 +239,10 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _233 [[buffer(0
     uint flash_ba = w5.w;
     float param_12 = float(((frame0 >> 20u) << 12u) | (frame1 >> 20u));
     float param_13 = as_type<float>(flash_ba & 2147483647u);
-    float4 _634 = instanceFlash(param_12, param_13);
-    out.v_flash = _634;
+    float4 _651 = instanceFlash(param_12, param_13);
+    out.v_flash = _651;
     bool wade = (flash_ba & 2147483648u) != 0u;
-    float _647;
+    float _663;
     if (_233.cfog.mode.y > 0.5)
     {
         ClassicFog param_14;
@@ -235,23 +252,23 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _233 [[buffer(0
         param_14.view_z = _233.cfog.view_z;
         param_14.eye = _233.cfog.eye;
         float3 param_15 = world;
-        _647 = classicFogFactor(param_14, param_15);
+        _663 = classicFogFactor(param_14, param_15);
     }
     else
     {
-        _647 = 0.0;
+        _663 = 0.0;
     }
-    out.v_cfog = _647;
+    out.v_cfog = _663;
     out.gl_Position = _233.view_proj * float4(world, 1.0);
-    float _684;
+    float _700;
     if (wade)
     {
-        _684 = world.y - as_type<float>(_233.draw.y);
+        _700 = world.y - as_type<float>(_233.draw.y);
     }
     else
     {
-        _684 = 1.0;
+        _700 = 1.0;
     }
-    out.gl_ClipDistance[0] = _684;
+    out.gl_ClipDistance[0] = _700;
     return out;
 }
