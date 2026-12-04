@@ -719,7 +719,8 @@ pub const Dof3d = struct {
     /// The largest blur radius in pixels of the world target (0.5 to 32).
     max_radius: f32 = 6,
     quality: DofQuality = .medium,
-    /// A blurred foreground also spreads over the sharp pixels behind it (costs nothing, but softens silhouettes).
+    /// A blurred foreground also spreads over the sharp pixels behind it (softens silhouettes). Only the full-size gather does it, so a scene with it
+    /// draws that gather at any `quality`, at the price of `.high`.
     near_spread: bool = false,
 
     /// What `dof_effect.uniformFor` returns (it calls this): the blur's numbers for a scene drawn with `camera` in a target of `target` logical
