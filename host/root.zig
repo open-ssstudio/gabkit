@@ -265,6 +265,7 @@ test {
     _ = @import("src/gpu/wet3d.zig");
     _ = @import("src/gpu/post.zig");
     _ = @import("src/gpu/light.zig");
+    _ = @import("src/gpu/preset.zig");
     _ = @import("tests/assets.zig");
     _ = @import("tests/asset_pack.zig");
     if (@import("host_options").effekseer) {
