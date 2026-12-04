@@ -962,6 +962,7 @@ pub fn Callbacks(comptime Game: type) type {
             host.crash.refreshModules();
             if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, window)) return error.SwapchainInit;
             errdefer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
+            device.window_format = sdl.SDL_GetGPUSwapchainTextureFormat(device.handle, window);
             host.power.setWindow(window);
             const frame_cap = host.power.resolveFrameCap(config.frame_cap_hz);
             if (frame_cap != 0) host.power.setFrameCap(frame_cap);

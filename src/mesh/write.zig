@@ -80,7 +80,7 @@ pub const Description = struct {
     primitives: []const PrimitiveIn = &.{},
     materials: []const MaterialIn = &.{},
     images: []const ImageIn = &.{},
-    /// Any skin makes the blob version 2; none keeps version 1.
+    /// Any skin makes the blob version 2; none keeps version 1. A primitive with `format.prim_flat_normals` makes it version 3.
     skins: []const SkinIn = &.{},
 };
 
@@ -160,7 +160,10 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
         strings_len += sk.name.len;
         for (sk.joints) |j| strings_len += j.name.len;
     }
-    const v2 = d.skins.len != 0;
+    var flat = false;
+    for (d.primitives) |p| flat = flat or p.flags & f.prim_flat_normals != 0;
+    const v2 = d.skins.len != 0 or flat;
+    const version: u16 = if (flat) f.format_version_flat else if (v2) f.format_version_skin else f.format_version;
     try checkSkins(d);
 
     var at: u64 = if (v2) f.header_size_v2 else f.header_size;
@@ -212,7 +215,7 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
     const o: Out = .{ .buf = buf };
 
     @memcpy(buf[0..4], &f.magic);
-    std.mem.writeInt(u16, buf[4..6], if (v2) f.format_version_skin else f.format_version, .little);
+    std.mem.writeInt(u16, buf[4..6], version, .little);
     o.u32w(8, @intCast(total));
     o.u32w(12, @intCast(d.nodes.len));
     o.u32w(16, @intCast(d.meshes.len));

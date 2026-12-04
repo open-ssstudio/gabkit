@@ -1450,7 +1450,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   | `ui`, `offscreen`, `world`, `light2d` | the 2D passes: the primary target (UI and sprites), an offscreen target, the post chain's world target, the 2D light target |
   | `resolve`, `bloom`, `dof`, `post_fx`, `upscale`, `frame_fx` | the post composite (grade, tonemap), the built-in bloom and depth of field, game post effects, the scaling pass before the `final` effects, the frame stage |
   | `scene3d`, `shadow`, `occlusion` | a 3D scene's main pass; the shadow atlas; the top-down occlusion map |
-  | `ao_depth`, `ao_horizon`, `ao_blur_x`, `ao_blur_y`, `ao_up` | the ambient occlusion's depth prepass, horizon search, blur along x, blur along y and upsample (one label each, so a phone shows the split) |
+  | `ao_depth`, `ao_view`, `ao_horizon`, `ao_blur_x`, `ao_blur_y`, `ao_up` | the ambient occlusion's depth prepass, view depths, horizon search, blur along x, blur along y and upsample (one label each, so a phone shows the split) |
   | `fog_inject`, `fog_integrate` | the volumetric fog's two compute passes |
   | `scene_fx` | environment effects drawn after a scene's main pass (ground fog, rain, water): one label for all of them |
   | `fog_shape` | the `MOTION` ground fog's bake (GKIT-102): its shape and lighting drawn once per frame into a world-space target, inside the span of `scene_fx` |
@@ -2898,7 +2898,7 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   frame boundary whose frame has a `scene3d` layer, or at `Drawer.prepare3d()` on a loading screen. A frame with no
   `scene3d` layer builds none of it and its output, draw digest and stats are unchanged. `buildHdr` builds the RGBA16F set
   when the 3D pipelines already exist, `buildScene3d` when HDR already exists: never mid-frame.
-- Shaders: `pbr.vert`, `pbr-skin.vert` (GPU skinning), `pbr-vat.vert` (VAT crowds), `pbr.frag` (variants `pbr`, `pbr-mask`, `pbr-blend`, and the lit variants `pbr-lit`, `pbr-lit-mask`, `pbr-lit-blend`
+- Shaders: `pbr.vert`, `pbr-skin.vert` (GPU skinning), `pbr-vat.vert` (VAT crowds), `pbr.frag` (variants `pbr`, `pbr-mask`, `pbr-blend`, and the lit variants `pbr-lit`, `pbr-lit-mask`, `pbr-lit-blend` (and, for scenes without shadow maps, `pbr-lit-slim`, `pbr-lit-slim-mask`, `pbr-lit-slim-blend` and, with rain, `pbr-lit-slim-wet`, `pbr-lit-slim-wet-mask`, `pbr-lit-slim-wet-blend`: [3d.md](3d.md#slim-lit-variants-gkit-103))
   built with `-DLIGHTS`: clustered point and spot lights and shadow lookups, [Lights and shadows](3d.md#lights-and-shadows-g3-3)), `shadow.frag` and `shadow-mask.frag` (the depth-only caster
   fragment stages, which reuse the three vertex shaders), `billboard.vert`, `billboard.frag` and
   `billboard-blend`, in `shaders/`, with the usual spv and msl pair. The lit fragment adds a shadow sampler (set 2 binding 5) and one fragment storage buffer (binding 6; `[[buffer(2)]]` in MSL, a fixup in `scripts/shaders.sh`). Binding layout: set 0 vertex storage (the instance records),

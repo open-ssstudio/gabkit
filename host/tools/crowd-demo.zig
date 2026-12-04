@@ -27,6 +27,9 @@
 //!   zig build crowd-demo -- --rain [--iso] [--night] ...      rain, wet ground, puddles, ripples and lightning (G3-5b), see below
 //!   zig build crowd-bench                                      the bench at 1,200 units (add `-- --units N` to change it)
 //!   zig build crowd-demo -- --cast all|near|none ...           the marching crowd casts into the nearest cascade only, or nowhere (GKIT-56)
+//!   zig build crowd-demo -- --horde MODEL.glb [--horde-flat] [--post-px N] [--zoom M] [--focus X,Z] ...
+//!                                                              the crowd is a game model (a skinned glTF with clips walk, attack, hit, death, idle), baked as it is, or with
+//!                                                              `.flat = true` (GKMS version 3) with --horde-flat: the pixel comparison of the flat setting (GKIT-107.2). Implies --post-px 360.
 const std = @import("std");
 const host = @import("gk_host");
 const fixture = @import("fixture_gltf");
@@ -58,7 +61,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -87,6 +90,13 @@ const burst_at = 100;
 const walker_count = 5;
 const showcase_centre = [2]f32{ -12, 0 };
 
+/// `--horde`: a game model baked as it is and with `.flat = true` (GKMS version 3, GKIT-107.2); mesh and VAT bytes.
+const HordeBytes = struct { mesh: []const u8, vat: []const u8 };
+const horde_bakes = [_]struct { name: []const u8, extra: []const u8 }{
+    .{ .name = "orig", .extra = "" },
+    .{ .name = "flat", .extra = ", .flat = true" },
+};
+
 /// The baked humanoids: the hero (heroes are skinned live from its rig; its VAT is the reference of the check) and the soldier
 /// (the same body with a rigid sword on its right hand: the crowd's VAT, which bakes the sword with the hand). Mesh and VAT
 /// bytes are slices of the pack.
@@ -107,9 +117,11 @@ const Assets = struct {
     soldier_idle: u32,
     soldier_walk: u32,
     soldier_attack: u32,
+    /// `--horde`: the baked variants (`horde_bakes`).
+    horde: ?[horde_bakes.len]HordeBytes = null,
 
     /// The pack and the rig outlive the call (free them with `deinit`); everything else the baking needs is a scratch arena.
-    fn load(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, thick: bool, model: ?[]const u8) !Assets {
+    fn load(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, thick: bool, model: ?[]const u8, horde_path: ?[]const u8) !Assets {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const t = scratch.allocator();
@@ -128,6 +140,14 @@ const Assets = struct {
         try dir.writeFile(io, .{ .sub_path = soldier_name, .data = soldier });
         try dir.writeFile(io, .{ .sub_path = "models/hero.gltf.import.zon", .data = ".{ .vat = true, .vat_once = .{\"attack\"}, .vat_fps = 30 }\n" });
         try dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(t, "{s}.import.zon", .{soldier_name}), .data = soldier_import });
+        if (horde_path) |hp| {
+            const glb = try std.Io.Dir.cwd().readFileAlloc(io, hp, t, .limited(1 << 26));
+            for (horde_bakes) |hb| {
+                try dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(t, "models/horde_{s}.glb", .{hb.name}), .data = glb });
+                const zon = try std.fmt.allocPrint(t, ".{{ .vat = true, .vat_fps = 24, .vat_clips = .{{\"walk\", \"attack\", \"hit\", \"death\", \"idle\"}}, .vat_once = .{{\"attack\", \"hit\", \"death\"}}{s} }}\n", .{hb.extra});
+                try dir.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(t, "models/horde_{s}.glb.import.zon", .{hb.name}), .data = zon });
+            }
+        }
         const baked = try std.process.run(t, io, .{ .argv = &.{ baker, src, out, "--cache", try std.fs.path.join(t, &.{ work, "cache" }) } });
         if (!std.meta.eql(baked.term, std.process.Child.Term{ .exited = 0 })) {
             std.debug.print("{s}\n{s}\n", .{ baked.stdout, baked.stderr });
@@ -153,7 +173,20 @@ const Assets = struct {
         errdefer a.destroy(rig);
         rig.* = try anim.Rig.load(a, anim_asset.payload);
         errdefer rig.deinit(a);
+        var horde: ?[horde_bakes.len]HordeBytes = null;
+        if (horde_path != null) {
+            var made: [horde_bakes.len]HordeBytes = undefined;
+            for (horde_bakes, &made) |hb, *hm| {
+                const hid = assets.idOfPath(try std.fmt.allocPrint(t, "models/horde_{s}.glb", .{hb.name}));
+                hm.* = .{
+                    .mesh = (pack.findKind(hid, .mesh) orelse return error.NoMesh).payload,
+                    .vat = (pack.findKind(assets.vatId(hid), .vat) orelse return error.NoVat).payload,
+                };
+            }
+            horde = made;
+        }
         return .{
+            .horde = horde,
             .pack = bytes,
             .mesh_bytes = mesh_asset.payload,
             .vat_bytes = vat_asset.payload,
@@ -476,6 +509,8 @@ const Demo = struct {
     aspect: f32 = 16.0 / 9.0,
     /// `--ao` (G3-4 phase 2): ambient occlusion on the scene; the night's ambient is raised so that it shows.
     ao: bool = false,
+    ao_quality: gpu.AoQuality3d = .medium,
+    ao_radius: f32 = 1.2,
     /// `--dof` (isometric tilt-shift band), `--dof-plane` (the same view with a focus plane through the scene, as the horde game sets it) or
     /// `--dof-persp` (a perspective camera with a thin lens).
     dof: Dof = .none,
@@ -508,6 +543,7 @@ const Demo = struct {
     /// `--focus X,Z`: where the camera looks (the default scene's -6, 0); `--lantern-walk` carries the night's lantern on a loop around it.
     focus: [2]f32 = .{ -6, 0 },
     lantern_walk: bool = false,
+    /// The crowd units' scale: the soldier's, `--model-scale`, or the one that gives a `--horde` model its height.
     unit_scale: f32 = 0.8,
 
     water: ?env3d.WaterEffect = null,
@@ -760,7 +796,7 @@ const Demo = struct {
 
     fn aoSettings(d: *const Demo) ?gpu.Ao3d {
         if (!d.ao or !d.effectsOn()) return null;
-        return .{ .radius = 1.2, .intensity = 1.6, .quality = .medium };
+        return .{ .radius = d.ao_radius, .intensity = 1.6, .quality = d.ao_quality };
     }
 
     fn dofSettings(d: *const Demo) ?gpu.Dof3d {
@@ -1735,6 +1771,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var showcase = false;
     var field_res: u32 = field_resolution;
     var ao = false;
+    var ao_quality: gpu.AoQuality3d = .medium;
+    var ao_radius: f32 = 1.2;
     var dof: Dof = .none;
     var dof_quality: gpu.DofQuality3d = .medium;
     var pan = false;
@@ -1786,9 +1824,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var zoom: ?f32 = null;
     var focus: [2]f32 = .{ -6, 0 };
     var lantern_walk = false;
-    var px: ?u32 = null;
     var model: ?[]const u8 = null;
     var model_scale: f32 = 0.8;
+    var horde_path: ?[]const u8 = null;
+    var horde_flat = false;
+    var horde_height: f32 = 2.0;
+    var post_px: ?u32 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -1851,6 +1892,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             field_debug = true;
         } else if (std.mem.eql(u8, arg, "--ao")) {
             ao = true;
+        } else if (std.mem.eql(u8, arg, "--ao-quality") and has_value) {
+            i += 1;
+            ao_quality = std.meta.stringToEnum(gpu.AoQuality3d, args[i]) orelse return error.BadAoQuality;
+        } else if (std.mem.eql(u8, arg, "--ao-radius") and has_value) {
+            i += 1;
+            ao_radius = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, arg, "--dof")) {
             dof = .tilt;
         } else if (std.mem.eql(u8, arg, "--dof-plane")) {
@@ -1988,9 +2035,6 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             focus = .{ try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidArguments), try std.fmt.parseFloat(f32, parts.next() orelse return error.InvalidArguments) };
         } else if (std.mem.eql(u8, arg, "--lantern-walk")) {
             lantern_walk = true;
-        } else if (std.mem.eql(u8, arg, "--px") and has_value) {
-            i += 1;
-            px = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--model") and has_value) {
             i += 1;
             model = args[i];
@@ -2007,6 +2051,17 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             fog_pair = true;
         } else if (std.mem.eql(u8, arg, "--no-hw")) {
             bench_no_hw = true;
+        } else if (std.mem.eql(u8, arg, "--horde") and has_value) {
+            i += 1;
+            horde_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--horde-flat")) {
+            horde_flat = true;
+        } else if (std.mem.eql(u8, arg, "--horde-height") and has_value) {
+            i += 1;
+            horde_height = try std.fmt.parseFloat(f32, args[i]);
+        } else if ((std.mem.eql(u8, arg, "--post-px") or std.mem.eql(u8, arg, "--px")) and has_value) {
+            i += 1;
+            post_px = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--gpu-passes")) {
             bench_gpu_passes = true;
         } else if (std.mem.eql(u8, arg, "--bench")) {
@@ -2067,7 +2122,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         at = @round(at * 60) / 60;
     }
     const a = init.gpa;
-    const loaded = try Assets.load(a, init.io, baker, work, thick, model);
+    const loaded = try Assets.load(a, init.io, baker, work, thick, model, horde_path);
     defer loaded.deinit(a);
     var set: ?ImpostorSet = null;
     defer if (set) |*x| x.deinit(a);
@@ -2090,12 +2145,31 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const h: u32 = if (small) 360 else if (review_video) 540 else full_h;
     var target = try gpu.Offscreen.init(device, w, h);
     defer target.deinit();
-    const post_height_default: u32 = if (fog_px != null and ground and iso and !thick) fog_px.? else if (thick) pixel_height else if (look == .retro) retro_pixel_height else if (look != .none) 0 else if ((ground or rain) and !iso) 0 else pixel_height;
-    const post_height: u32 = px orelse post_height_default;
+    const post_height_default: u32 = if (fog_px != null and ground and iso and !thick) fog_px.? else if (thick) pixel_height else if (look == .retro) retro_pixel_height else if (look != .none) 0 else if ((ground or rain) and !iso) 0 else if (horde_path != null) 360 else pixel_height;
+    const post_height: u32 = post_px orelse post_height_default;
     try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = post_height });
     if (showcase and chosen == .check) return error.InvalidArguments;
     const demo = try Demo.init(a, &drawer, loaded, if (thick) units else if (showcase) walker_count else if (rain and !units_set) 90 else if (small and !rain) 1200 else units, night, fog);
     demo.showcase = showcase;
+    if (loaded.horde) |bytes| {
+        const pick = bytes[@intFromBool(horde_flat)];
+        const m = try gk_mesh.Mesh.parse(pick.mesh);
+        var verts: u32 = 0;
+        var idx: u32 = 0;
+        for (0..m.primitive_count) |k| {
+            verts += m.primitive(@intCast(k)).vertex_count;
+            idx += m.primitive(@intCast(k)).index_count;
+        }
+        std.debug.print("horde {s}: GKMS version {d}, {d} vertices, {d} triangles\n", .{ horde_bakes[@intFromBool(horde_flat)].name, m.version, verts, idx / 3 });
+        demo.soldier_vat = try drawer.loadVat(try drawer.loadMesh(pick.mesh, null), pick.vat);
+        // The walk's height over the baked pose sets the scale: 2 m by default, as a crowd unit of the horde game.
+        const walk = try gk_mesh.Vat.parse(pick.vat);
+        const c = walk.clip(walk.findClip("walk") orelse return error.NoClip);
+        demo.unit_scale = horde_height / @max(c.aabb_max[1] - c.aabb_min[1], 0.01);
+        demo.assets.soldier_walk = walk.findClip("walk") orelse return error.NoClip;
+        demo.assets.soldier_attack = walk.findClip("attack") orelse return error.NoClip;
+        demo.assets.soldier_idle = walk.findClip("idle") orelse return error.NoClip;
+    }
     if (thick) {
         demo.thick = .{
             .options = if (thick_plain) Thick.Options.plain else .{ .light_shadows = if (shafts) shaft_lights orelse 2 else 0 },
@@ -2151,6 +2225,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.gf_rain = ground and rain;
     if (ground and ground_ref) ao = true; // the Godot scene has SSAO on
     demo.ao = ao;
+    demo.ao_quality = ao_quality;
+    demo.ao_radius = ao_radius;
     demo.dof = dof;
     demo.dof_quality = dof_quality;
     demo.pan = pan;
@@ -2162,7 +2238,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.zoom = zoom;
     demo.focus = focus;
     demo.lantern_walk = lantern_walk;
-    demo.unit_scale = model_scale;
+    if (loaded.horde == null) demo.unit_scale = model_scale;
     if (imp_haze) demo.imp_haze = .{ .color = .{ 0.45, 0.55, 0.8 }, .start = 60, .end = 120, .curve = .linear, .distance = .depth, .max_opacity = 0.85 };
     if (set) |*b| {
         demo.imp = try impostor.ImpostorEffect.init(&drawer, .{ .layout = b.layout, .images = b.images[0..b.image_count] });
@@ -2180,7 +2256,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         demo.rain = try crowd_rain.Rain.init(a, &drawer, night, iso);
         demo.rain.?.look = rain_look;
         // The lit pipelines the rain's scene draws through, and the occlusion map and the streak pipelines, before the first frame.
-        try drawer.prepareLights(.{ .sun = true, .skinned = true, .vat = true });
+        try drawer.prepareLights(.{ .sun = true, .skinned = true, .vat = true, .wet = true });
         try demo.rain.?.fx.prepare(&drawer, .{ .resolution = 1024, .fog = fog });
         try demo.rain.?.fx.listenFormats();
     }
