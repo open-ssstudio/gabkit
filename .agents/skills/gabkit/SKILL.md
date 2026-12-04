@@ -1,6 +1,6 @@
 ---
 name: gabkit
-description: Use before writing or changing game code that runs on GabKit - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), rewind and replay of a bug, screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites and the sharp pixel-art filter, particles, 3D and post effects, graphics presets (low, medium, high), impostor crowds, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
+description: Use before writing or changing game code that runs on GabKit - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), rewind and replay of a bug, screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites and the sharp pixel-art filter, hit flash, particles, tweens and motion, tooltips, 3D and post effects, graphics presets (low, medium, high), impostor crowds, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
 ---
 
 # Using GabKit from a game
@@ -41,6 +41,19 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 
 Copy-ready recipes 13 to 16 in [reference/recipes.md](reference/recipes.md) cover text prewarm, the sprite column writer,
 baked glyph atlases and run resume (World saves).
+
+## Before you write your own
+
+Games have re-implemented these. Check the table, and `docs/port-catalog.md`, before you write a pool, a tween, an easing
+function, a flash timer or a tooltip box. A game that needs more than the system does asks GabKit for the feature
+(rule 7); it does not fork the system.
+
+| You want | GabKit has | Read |
+|---|---|---|
+| Hit sparks, bursts, dust, auras, coin fountains, shock rings, a stream behind an emitter you move with `setPosition` | `gabkit.particles`: an `Effect` in `.zon`, `System.play`, `step`, `emit`, drawn by `host.particles`; inside a UI screen a node with `.particles` (`gk_ui_fx`). Presentation only, never rewound. Particles do not face their velocity, collide or draw ribbons | `docs/particles.md` (recipes, "Limits"), [reference/rendering.md](reference/rendering.md) |
+| A sprite flashing on a hit | `flash` (colour plus a 0..255 weight) on `gpu.Sprite`; `SpriteInstance.flash` in a `Layer.sprites` crowd; `gpu.Material.flash` when the sprite has a material | `docs/host.md` "Drawing and uploads" (`Sprite.flash`), "Sprite materials" |
+| A tween, punch, shake or sequence; an easing curve | `gabkit.motion.Motions` (`Spec.tween`, `punch`, `shake`); `gabkit.motion.evaluate(ease, t)` for a curve you read yourself; springs and screen shake in `gabkit.ui_policy.spring` and `shake` | `docs/motion.md`, [reference/ui.md](reference/ui.md) |
+| A tooltip, with nested cards, hover, focus, touch and long-press | The Global tooltip: `controls.setTooltipCards`, `setTooltipSource`. GabKit owns triggers, placement and nesting | `docs/ui-stack.md` "Global tooltip (U12)", `host/tools/tooltip-demo.zig` |
 
 ## The rules that matter most
 
