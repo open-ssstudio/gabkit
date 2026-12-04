@@ -74,9 +74,9 @@ Plugin and host access goes through the Ctx's `ext`, which the engine fills (the
   a `*Ctx`, and under `engine.headless` and a plain `gabkit.world.App.headless` too. In `draw` and `present` the World is
   read-only: the Ctx behind `f.ctx` has the pointer cleared (`f.ctx.world(W)` panics there), and the const view is
   `f.readWorld(W)`, a `*const W`, so a `draw` or `present` hook cannot write the simulation. (`Frame.world` is taken: it
-  pushes a draw command under the UI.) The one place without a World is a plugin `deinit` after a failed launch (the core
-  App never came up): `ctx.world_ptr` is null there and `ctx.world(W)` panics, so a `deinit` that wants the World checks
-  `ctx.world_ptr != null` first.
+  pushes a draw command under the UI.) A plugin `deinit` after a failed launch
+  also sees the World (a failed `start` or `ready` tears the plugins that started down before the World is freed), so
+  `ctx.world(W)` works in every `deinit`. The World is whatever the failed `start` left in it.
 - `ctx.get(Plugin)` is `?*Plugin.State` (null for a stateless plugin, one that was not added, and in a plain gk_world
   headless run, which has no plugins). `Frame.get(Plugin)` is the same but panics when the plugin was not added.
 - `engine.host(ctx)` is `?*host.app.Context` (window, device, input, agent), null when stepping without a window. It is

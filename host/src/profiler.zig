@@ -1653,19 +1653,23 @@ test "the present wait is reported apart from work" {
     if (!enabled) return error.SkipZigTest;
     deinit();
     defer deinit();
+    const outer_start = nowNs();
     global.beginFrame();
     const parent = zone("test.submit");
     const wait_zone = zone(present_wait_zone);
     const started = nowNs();
     while (nowNs() - started < 3 * std.time.ns_per_ms) {}
     wait_zone.end();
-    dev.bump(&dev.counters.present_wait_ns, nowNs() - started);
+    const waited = nowNs() - started;
+    dev.bump(&dev.counters.present_wait_ns, waited);
     parent.end();
     global.endFrame();
+    const outer = nowNs() - outer_start;
     const f = global.recent(0).?;
     try std.testing.expect(f.present_wait_ns >= 3 * std.time.ns_per_ms);
-    // Work is the callback span without the wait: a spin of only waiting leaves almost nothing.
-    try std.testing.expect(f.cpu_ns < std.time.ns_per_ms);
+    // Work is the callback span without the wait, so work and wait fit inside what the test measured around the frame.
+    // No absolute limit on the work: a loaded machine can stall the test thread anywhere outside the spin.
+    try std.testing.expect(f.cpu_ns + waited <= outer);
     try std.testing.expect(metricValue(f, "present_wait_ms").? >= 3);
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -1688,7 +1692,8 @@ test "the present wait is reported apart from work" {
     try std.testing.expect(rows[wait_at.?].wait);
     try std.testing.expect(!rows[parent_at.?].wait);
     try std.testing.expect(rows[parent_at.?].total_ms >= 3);
-    try std.testing.expect(rows[parent_at.?].work_ms < 0.5);
+    // The parent's work is its time without the wait zone inside it, whatever the machine's load.
+    try std.testing.expectApproxEqAbs(rows[parent_at.?].total_ms - rows[wait_at.?].total_ms, rows[parent_at.?].work_ms, 1e-6);
 }
 
 test "laneless audio counts one dropped zone per callback" {

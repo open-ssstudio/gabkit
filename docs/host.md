@@ -4844,7 +4844,7 @@ to the archived one and the build ran no upload task; that the upload step's Gra
 and neither the inject task nor R8; that a Firebase build without ads (`apk-firebase-noads`) asks for none of the ad id
 permissions; that `app/symbols/<abi>/libmain.so` has the APK's build ID; the manifest defaults; and that a JSON
 without the app id fails with the plugin's message. The packaging tool's `GABKIT_GRADLE_DRY_RUN` (read at run time,
-checks only) makes the upload step's Gradle plan offline and run nothing; a build ignores it, so a stale build that
+checks only; `GABKIT_FIREBASE_DRY_RUN` sets it too) makes the upload step's Gradle plan offline and run nothing; a build ignores it, so a stale build that
 runs under it still makes its outputs. `zig build test`
 runs `GkFirebase`'s record handling on the JVM with stubs (`tests/firebase-java`) and the manifest merge of a fragment's
 `tools:` attributes.
@@ -4881,7 +4881,7 @@ comes from `firebase_app_id` or, when null, from that file by package name (only
   `crashlytics:mappingfile:upload --app=ID --resource-file=<symbols_dir>/com_google_firebase_crashlytics_mappingfileid.xml
   <symbols_dir>/mapping.txt`, `crashlytics:symbols:upload --app=ID <symbols_dir>` and `appdistribution:distribute APK --app ID
   --release-notes-file FILE [--groups ...] [--testers ...]`.
-- `GABKIT_FIREBASE_DRY_RUN=1` prints the commands (`plan: ...`) and runs none; the credentials are still required, the CLI is not.
+- `GABKIT_FIREBASE_DRY_RUN=1` prints the commands (`plan: ...`) and runs none, and makes the app route's Gradle upload step only list its Crashlytics tasks; the credentials are still required, the CLI is not.
   `zig build test` runs the wrapper against a fake `firebase` on PATH (`android-gradle-check.py wrapper`: credentials only in the
   environment, refusal, route order, id check, app id lookup, release notes, dry run), and `test-android-gradle` runs the consumer's
   `sdk-distribute` step as a dry run (the Gradle upload plan has the mapping before the symbols, the APK carries the archived id,
