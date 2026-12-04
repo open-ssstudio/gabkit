@@ -20,8 +20,8 @@ fn parseAbi(text: []const u8) u32 {
     return std.fmt.parseInt(u32, text[at + key.len .. end], 10) catch @compileError("bad GABKIT_MATERIAL_ABI");
 }
 
-/// Ids 1 to 6 are the built-ins (one shared shader, switched by the id), `first_custom` and up are the ids that
-/// `Drawer.registerMaterial` hands out.
+/// Ids 1 to 8 are the built-ins (one shared shader, switched by the id), 9 to 15 are free, and `first_custom` and up are
+/// the ids that `Drawer.registerMaterial` hands out.
 pub const MaterialId = enum(u16) {
     default = 0,
     flash = 1,
@@ -30,6 +30,8 @@ pub const MaterialId = enum(u16) {
     dissolve = 4,
     palette = 5,
     grayscale = 6,
+    glow = 7,
+    cracks = 8,
     _,
 };
 
@@ -39,14 +41,16 @@ pub const max_custom = 15;
 pub const shader_slots = 1 + max_custom;
 /// Distinct materials one frame can draw (the table `Run.material` indexes, default included).
 pub const max_frame_materials = 256;
-/// Largest outline width and padding in texels.
-pub const max_pad = 4;
+/// Largest padding in texels: the room a material may ask for around each sprite (`Material.pad`, the reach of a glow).
+pub const max_pad = 16;
+/// Largest outline width in texels.
+pub const max_outline = 4;
 
 pub fn shaderSlot(id: MaterialId) ?usize {
     const v = @intFromEnum(id);
     return switch (v) {
         0 => null,
-        1...6 => 0,
+        1...8 => 0,
         first_custom...first_custom + max_custom - 1 => v - first_custom + 1,
         else => null,
     };
@@ -90,10 +94,10 @@ pub const Material = struct {
         return builtin(.tint, 1, @floatFromInt(@intFromEnum(mode)), 0, color(c));
     }
 
-    /// A ring of `color` around the sprite, `width` texels wide (up to `max_pad`, at 8 taps per ring), clamped to
+    /// A ring of `color` around the sprite, `width` texels wide (up to `max_outline`, at 8 taps per ring), clamped to
     /// the region. Grows the quad by ceil(width) texels, so the outline can sit outside the sprite's own bounds.
     pub fn outline(c: draw.Color, width: f32) Material {
-        const w = std.math.clamp(width, 0, max_pad);
+        const w = std.math.clamp(width, 0, max_outline);
         var m = builtin(.outline, 1, w, 0, color(c));
         m.pad = @intFromFloat(@ceil(w));
         return m;
@@ -105,6 +109,36 @@ pub const Material = struct {
     /// Pixels within `edge_width` (noise units, 0 to 1) above the threshold take the `edge` colour.
     pub fn dissolve(threshold: f32, edge: draw.Color, edge_width: f32, cell: f32) Material {
         return builtin(.dissolve, threshold, edge_width, cell, color(edge));
+    }
+
+    /// A soft glow that follows the sprite's own alpha, never a round halo: `color` at full strength for `core` texels
+    /// beyond the sprite's edge, then fading out smoothly over the next `soft` texels. `core + soft` is the reach, up to
+    /// `max_pad` (16); the quad grows by ceil(reach) texels so the glow has room, and `amount` plus the instance's weight
+    /// scales it. Cost: every pixel the sprite does not cover does 32 gathers (2 x 2 texels each), whatever the reach, and a
+    /// covered pixel does none. The tint's alpha fades the glow with the sprite. Texels are the sprite's own, so a sprite drawn at 3x grows a glow of 3x the width on screen.
+    pub fn glow(c: draw.Color, core: f32, soft: f32, amount: f32) Material {
+        const inner = std.math.clamp(core, 0, max_pad);
+        const outer = std.math.clamp(soft, 0, max_pad - inner);
+        var m = builtin(.glow, amount, inner, outer, color(c));
+        m.pad = @intFromFloat(@ceil(inner + outer));
+        return m;
+    }
+
+    /// Cracks drawn over the sprite, only where it is opaque. `pattern` is a tiling greyscale mask (read nearest, its red
+    /// channel): a texel of value v (0 to 1) shows once `damage` is above 1 - v, so 0 never shows and 1 shows at any damage
+    /// above 0. A mask of 255 for early cracks and 128 for heavy ones gives two stages: pass 0 for whole, anything from
+    /// above 0 up to 0.49 for the early cracks, and 0.5 or more for both. Pass `1 - health` for cracks that grow as it falls.
+    /// The pattern is read at the sprite's own texel size with its centre on the centre of the sprite's region (both centres rounded
+    /// down to a texel), moved by
+    /// `offset` texels, so give each sprite its own offset to keep neighbours from cracking alike. Crack pixels take
+    /// `ink`; the pixel one texel right and down of a crack takes `edge`, a highlight. Both are blended by their alpha and
+    /// drawn over the sprite's own alpha, so the sprite's silhouette never changes. Unlike the other built-ins the damage
+    /// ignores the per-instance weight, because a hit flash must not draw cracks.
+    pub fn cracks(pattern: Texture, damage: f32, ink: draw.Color, edge: draw.Color, offset: [2]f32) Material {
+        var m = builtin(.cracks, damage, offset[0], offset[1], color(ink));
+        m.params[8..12].* = color(edge);
+        m.texture = pattern;
+        return m;
     }
 
     /// Looks up each sprite pixel's red channel (0 to 1 across the LUT's width) in row `row` of `lut` (rows count
@@ -121,9 +155,16 @@ pub const Material = struct {
     }
 
     /// A registered material (`Drawer.registerMaterial`) with its parameter block: any extern struct of at most 64
-    /// bytes laid out as the shader's std140 block (use vec4 members). `pad` is the texels of room it needs.
+    /// bytes laid out as the shader's std140 block (use vec4 members). `pad` is the texels of room it needs. Pass a named
+    /// extern struct: an anonymous literal of constants has `comptime` fields, which hold no bytes, and is a compile error.
     pub fn custom(id: MaterialId, params: anytype, pad: u8, aux: ?Texture) Material {
         const P = @TypeOf(params);
+        comptime if (@typeInfo(P) == .@"struct") {
+            const info = @typeInfo(P).@"struct";
+            for (info.field_names, info.field_attrs) |name, attrs| {
+                if (attrs.@"comptime") @compileError("Material.custom: field '" ++ name ++ "' is a comptime field, which has no bytes in the parameter block. Pass a named extern struct (const Params = extern struct { ... }) instead of an anonymous literal of constants.");
+            }
+        };
         comptime std.debug.assert(@sizeOf(P) <= 64 and @sizeOf(P) % 4 == 0);
         std.debug.assert(@intFromEnum(id) >= first_custom);
         var m: Material = .{ .id = id, .pad = pad, .texture = aux };
@@ -212,7 +253,11 @@ test "material equality and constructors" {
     try std.testing.expectEqual(@as(u8, 3), Material.outline(white, 2.5).pad);
     try std.testing.expectEqual(@as(?usize, 0), shaderSlot(.dissolve));
     try std.testing.expectEqual(@as(?usize, 2), shaderSlot(@enumFromInt(first_custom + 1)));
-    try std.testing.expectEqual(@as(?usize, null), shaderSlot(@enumFromInt(7)));
+    try std.testing.expectEqual(@as(?usize, 0), shaderSlot(.glow));
+    try std.testing.expectEqual(@as(?usize, 0), shaderSlot(.cracks));
+    try std.testing.expectEqual(@as(?usize, null), shaderSlot(@enumFromInt(9)));
+    try std.testing.expectEqual(@as(u8, 9), Material.glow(white, 2, 7, 1).pad);
+    try std.testing.expectEqual(@as(u8, max_pad), Material.glow(white, 2, 100, 1).pad);
     const C = extern struct { a: [4]f32, b: [4]f32 };
     const m = Material.custom(@enumFromInt(first_custom), C{ .a = .{ 1, 2, 3, 4 }, .b = .{ 5, 6, 7, 8 } }, 1, null);
     try std.testing.expectEqual(@as(f32, 6), m.params[5]);
