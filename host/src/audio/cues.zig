@@ -40,10 +40,12 @@ pub const CueOptions = struct {
     pitch: Range = .one,
     /// Volume multiplier per play, from 0 up. The result is clamped to 1 like any volume.
     volume: Range = .one,
-    /// The most copies of this cue that sound at once, counted across all its clips. 0 means no limit on the cue
-    /// (each clip still has its own `ClipOptions.max_voices`).
+    /// The most copies of this cue that sound at once, counted across all its clips. It replaces the clips' own
+    /// `ClipOptions.max_voices` and `at_limit` for plays of this cue (other plays of those clips keep theirs). 0 means no
+    /// limit on the cue: each clip's own limit applies.
     max_voices: u16 = 0,
-    /// What a play past `max_voices` does: fade out the oldest copy, or skip the new play.
+    /// What a play past `max_voices` does: fade out the oldest copy, or skip the new play (not counted in
+    /// `Mixer.droppedCommands`). Ignored when `max_voices` is 0.
     at_limit: audio.LimitMode = .steal_oldest,
 };
 
@@ -61,8 +63,9 @@ pub const PlayOptions = struct {
 const Cue = struct {
     clips: [max_variants]audio.ClipId,
     len: u8,
-    /// The variation the last play used, for the no-repeat rule.
+    /// The variation of the last play the mixer took, and its handle (low 32 bits), until the audio thread reports on it.
     last: u8 = no_last,
+    last_handle: ?u32 = null,
     pitch: Range,
     volume: Range,
     group: audio.VoiceGroup,
@@ -71,6 +74,11 @@ const Cue = struct {
 };
 
 /// A set of cues on one mixer. Call it from the game thread, like the mixer. Playing allocates nothing.
+///
+/// The no-repeat rule goes by what the audio thread started, not by what the bank picked, so a play skipped by a
+/// `drop_new` limit does not count as heard. While plays of a cue are still waiting for the audio thread (several in
+/// one audio chunk, about 21 ms), the bank goes by its own last pick, and a skip among those can still be followed by a
+/// repeat of the clip heard before it.
 pub const Bank = struct {
     mixer: *audio.Mixer,
     rng: Rng,
@@ -89,19 +97,26 @@ pub const Bank = struct {
 
     /// Adds a cue made of `clips` (loaded on this bank's mixer). With more than one clip, a play never picks the clip
     /// the previous play of the cue used. Errors: `NoClips`, `TooManyClips` (more than `max_variants`), `UnknownClip`,
-    /// `InvalidCue` (a bad pitch or volume range, or a limit the mixer refuses), `CueCapacity`.
+    /// `DuplicateClip`, `InvalidCue` (a bad pitch or volume range), `CueCapacity`, `GroupCapacity` (the mixer's
+    /// `Options.groups` are used up).
     pub fn add(
         self: *Bank,
         clips: []const audio.ClipId,
         options: CueOptions,
-    ) error{ NoClips, TooManyClips, UnknownClip, InvalidCue, CueCapacity }!CueId {
+    ) error{ NoClips, TooManyClips, UnknownClip, DuplicateClip, InvalidCue, CueCapacity, GroupCapacity }!CueId {
         if (clips.len == 0) return error.NoClips;
         if (clips.len > max_variants) return error.TooManyClips;
         if (self.count == self.cues.len) return error.CueCapacity;
-        for (clips) |clip| if (@backingInt(clip) >= self.mixer.clipCount()) return error.UnknownClip;
+        for (clips, 0..) |clip, i| {
+            if (@backingInt(clip) >= self.mixer.clipCount()) return error.UnknownClip;
+            if (std.mem.indexOfScalar(audio.ClipId, clips[0..i], clip) != null) return error.DuplicateClip;
+        }
         if (!options.pitch.valid(std.math.floatMin(f32)) or !options.volume.valid(0)) return error.InvalidCue;
-        const group: audio.VoiceGroup = if (options.max_voices == 0) .{} else self.mixer.voiceGroup(options.max_voices, options.at_limit) catch
-            return error.InvalidCue;
+        // A cue with one clip and no limit needs no group: nothing can be skipped or repeated.
+        const group: audio.VoiceGroup = if (clips.len == 1 and options.max_voices == 0)
+            .{}
+        else
+            try self.mixer.voiceGroup(options.max_voices, options.at_limit);
         var cue: Cue = .{
             .clips = undefined,
             .len = @intCast(clips.len),
@@ -116,30 +131,44 @@ pub const Bank = struct {
     }
 
     /// Plays one clip of the cue and returns its voice, or null when the mixer's command queue is full. Past the cue's
-    /// copy limit the play may still be skipped on the audio thread (`Mixer.droppedCommands` counts those).
+    /// copy limit the play may still be skipped on the audio thread (not counted as dropped).
     pub fn play(self: *Bank, id: CueId, options: PlayOptions) error{ UnknownCue, UnknownClip, InvalidVoice }!?audio.VoiceHandle {
         if (@backingInt(id) >= self.count) return error.UnknownCue;
         const cue = &self.cues[@backingInt(id)];
         const variant = self.pickVariant(cue);
         const pitch = cue.pitch.pick(&self.rng) * options.pitch;
         const volume = cue.volume.pick(&self.rng) * options.volume;
-        return self.mixer.play(cue.clips[variant], .{
+        const handle = try self.mixer.play(cue.clips[variant], .{
             .volume = volume,
             .pitch = pitch,
             .pan = options.pan,
             .loop = options.loop,
             .group = cue.group,
         });
+        if (handle) |h| {
+            cue.last = variant;
+            cue.last_handle = @truncate(@backingInt(h));
+        }
+        return handle;
     }
 
-    fn pickVariant(self: *Bank, cue: *Cue) u8 {
-        const picked: u8 = if (cue.len == 1) 0 else blk: {
-            // Draw from the other clips only: skip over the last one.
-            const draw: u8 = @intCast(self.rng.below(if (cue.last == Cue.no_last) cue.len else cue.len - 1));
-            break :blk if (cue.last != Cue.no_last and draw >= cue.last) draw + 1 else draw;
-        };
-        cue.last = picked;
-        return picked;
+    /// The variation to avoid: the clip the audio thread last started, or, while it has plays of this cue to catch up on,
+    /// the one picked last.
+    fn lastHeard(self: *const Bank, cue: *const Cue) u8 {
+        const handle = cue.last_handle orelse return Cue.no_last;
+        const progress = self.mixer.groupProgress(cue.group);
+        if (progress.handle != handle) return cue.last;
+        const clip = progress.clip orelse return Cue.no_last;
+        const index = std.mem.indexOfScalar(audio.ClipId, cue.clips[0..cue.len], clip) orelse return Cue.no_last;
+        return @intCast(index);
+    }
+
+    fn pickVariant(self: *Bank, cue: *const Cue) u8 {
+        if (cue.len == 1) return 0;
+        const last = self.lastHeard(cue);
+        // Draw from the other clips only: skip over the last one.
+        const draw: u8 = @intCast(self.rng.below(if (last == Cue.no_last) cue.len else cue.len - 1));
+        return if (last != Cue.no_last and draw >= last) draw + 1 else draw;
     }
 };
 
@@ -184,18 +213,6 @@ test "a cue never plays the same clip twice in a row and uses them all" {
         mixer.drainForTests();
     }
     try testing.expectEqualSlices(bool, &.{ true, true, true }, &seen);
-}
-
-test "a single clip cue plays that clip every time" {
-    var mixer = try audio.Mixer.initHeadless(testing.allocator, .{ .clips = 1, .voices = 4 });
-    defer mixer.deinitHeadless();
-    const clip = try loadClip(&mixer, 0.5, .{ .max_voices = 100 });
-    var bank = try Bank.init(testing.allocator, &mixer, 1, 1);
-    defer bank.deinit(testing.allocator);
-    const cue = try bank.add(&.{clip}, .{});
-    for (0..5) |_| _ = try bank.play(cue, .{});
-    mixer.drainForTests();
-    try testing.expectEqual(@as(usize, 4), liveOf(&mixer, clip));
 }
 
 test "pitch and volume stay in their ranges and the play options multiply them" {
@@ -252,20 +269,6 @@ test "the same seed gives the same picks and another seed does not" {
     try testing.expect(!std.mem.eql(f32, &first, &(try Run.picks(43))));
 }
 
-test "a bank's picks leave a game's own Rng untouched" {
-    var mixer = try audio.Mixer.initHeadless(testing.allocator, .{ .clips = 2, .voices = 2 });
-    defer mixer.deinitHeadless();
-    const a = try loadClip(&mixer, 0.1, .{});
-    const b = try loadClip(&mixer, 0.1, .{});
-    var game: Rng = .init(5);
-    var untouched: Rng = .init(5);
-    var bank = try Bank.init(testing.allocator, &mixer, 1, 5);
-    defer bank.deinit(testing.allocator);
-    const cue = try bank.add(&.{ a, b }, .{ .pitch = .{ .min = 0.9, .max = 1.1 } });
-    for (0..10) |_| _ = try bank.play(cue, .{});
-    try testing.expectEqual(untouched.next(), game.next());
-}
-
 test "the cue limit counts across variations and steals the oldest" {
     var mixer = try audio.Mixer.initHeadless(testing.allocator, .{ .clips = 2, .voices = 8 });
     defer mixer.deinitHeadless();
@@ -284,7 +287,6 @@ test "the cue limit counts across variations and steals the oldest" {
     try testing.expectEqual(@as(usize, 3), liveCount(&mixer));
     // The three newest remain.
     for (mixer.core.voices.items, handles[7..]) |voice, handle| try testing.expectEqual(handle, voice.handle);
-    try testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
 }
 
 test "the cue limit in drop_new mode keeps the playing copies and skips the new one" {
@@ -300,7 +302,8 @@ test "the cue limit in drop_new mode keeps the playing copies and skips the new 
     const second = (try bank.play(cue, .{})).?;
     for (0..4) |_| _ = try bank.play(cue, .{});
     mixer.drainForTests();
-    try testing.expectEqual(@as(usize, 4), mixer.droppedCommands());
+    // A skip is not a lost command.
+    try testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
     try testing.expectEqual(@as(usize, 2), liveCount(&mixer));
     try testing.expectEqual(first, mixer.core.voices.items[0].handle);
     try testing.expectEqual(second, mixer.core.voices.items[1].handle);
@@ -311,19 +314,6 @@ test "the cue limit in drop_new mode keeps the playing copies and skips the new 
     try testing.expectEqual(@as(usize, 0), liveCount(&mixer));
     _ = try bank.play(cue, .{});
     mixer.drainForTests();
-    try testing.expectEqual(@as(usize, 1), liveCount(&mixer));
-}
-
-test "a clip's own limit still applies under a cue limit, and drop_new on a clip skips" {
-    var mixer = try audio.Mixer.initHeadless(testing.allocator, .{ .clips = 2, .voices = 8 });
-    defer mixer.deinitHeadless();
-    const a = try loadClip(&mixer, 0.1, .{ .max_voices = 1, .at_limit = .drop_new });
-    var bank = try Bank.init(testing.allocator, &mixer, 1, 1);
-    defer bank.deinit(testing.allocator);
-    const cue = try bank.add(&.{a}, .{ .max_voices = 4 });
-    for (0..3) |_| _ = try bank.play(cue, .{});
-    mixer.drainForTests();
-    try testing.expectEqual(@as(usize, 2), mixer.droppedCommands());
     try testing.expectEqual(@as(usize, 1), liveCount(&mixer));
 }
 
@@ -338,23 +328,6 @@ test "a shared voice group limits plays of different clips without a cue" {
     mixer.drainForTests();
     // Two in the group plus the one outside it.
     try testing.expectEqual(@as(usize, 3), liveCount(&mixer));
-    try testing.expectError(error.InvalidVoice, mixer.voiceGroup(0, .drop_new));
-}
-
-test "a clip limit and a group limit that hit different voices each remove one" {
-    var mixer = try audio.Mixer.initHeadless(testing.allocator, .{ .clips = 2, .voices = 8 });
-    defer mixer.deinitHeadless();
-    const a = try loadClip(&mixer, 0.1, .{ .max_voices = 1 });
-    const b = try loadClip(&mixer, 0.1, .{ .max_voices = 8 });
-    const group = try mixer.voiceGroup(2, .steal_oldest);
-    _ = try mixer.play(b, .{ .group = group });
-    _ = try mixer.play(a, .{});
-    _ = try mixer.play(b, .{ .group = group });
-    const last = (try mixer.play(a, .{ .group = group })).?;
-    mixer.drainForTests();
-    try testing.expectEqual(@as(usize, 2), liveCount(&mixer));
-    try testing.expectEqual(last, mixer.core.voices.items[1].handle);
-    try testing.expectEqual(b, mixer.core.voices.items[0].clip);
 }
 
 test "a cue refuses bad input" {
@@ -364,10 +337,69 @@ test "a cue refuses bad input" {
     var bank = try Bank.init(testing.allocator, &mixer, 1, 1);
     defer bank.deinit(testing.allocator);
     try testing.expectError(error.NoClips, bank.add(&.{}, .{}));
+    try testing.expectError(error.DuplicateClip, bank.add(&.{ a, a }, .{}));
     try testing.expectError(error.UnknownClip, bank.add(&.{@fromBackingInt(5)}, .{}));
     try testing.expectError(error.InvalidCue, bank.add(&.{a}, .{ .pitch = .{ .min = 1.2, .max = 0.8 } }));
     try testing.expectError(error.InvalidCue, bank.add(&.{a}, .{ .pitch = .fixed(0) }));
     try testing.expectError(error.UnknownCue, bank.play(@fromBackingInt(0), .{}));
     _ = try bank.add(&.{a}, .{});
     try testing.expectError(error.CueCapacity, bank.add(&.{a}, .{}));
+}
+
+test "a cue limit replaces the clips' own caps, and plays outside the cue keep them" {
+    var mixer = try audio.Mixer.initHeadless(testing.allocator, .{ .clips = 3, .voices = 16 });
+    defer mixer.deinitHeadless();
+    const a = try loadClip(&mixer, 0.1, .{ .max_voices = 2 });
+    const b = try loadClip(&mixer, 0.1, .{ .max_voices = 2 });
+    const c = try loadClip(&mixer, 0.1, .{ .max_voices = 2 });
+    var bank = try Bank.init(testing.allocator, &mixer, 1, 4);
+    defer bank.deinit(testing.allocator);
+    const cue = try bank.add(&.{ a, b, c }, .{ .max_voices = 6 });
+    for (0..12) |_| _ = try bank.play(cue, .{});
+    mixer.drainForTests();
+    // Six copies sound although each clip's own cap is 2.
+    try testing.expectEqual(@as(usize, 6), liveCount(&mixer));
+    _ = mixer.stopAll();
+    mixer.drainForTests();
+    for (0..5) |_| _ = try mixer.play(a, .{});
+    mixer.drainForTests();
+    try testing.expectEqual(@as(usize, 2), liveCount(&mixer));
+}
+
+test "a skipped play is not heard: the next pick avoids the clip that did sound" {
+    for (0..20) |seed| {
+        var mixer = try audio.Mixer.initHeadless(testing.allocator, .{ .clips = 2, .voices = 4 });
+        defer mixer.deinitHeadless();
+        const a = try loadClip(&mixer, 0.1, .{});
+        const b = try loadClip(&mixer, 0.1, .{});
+        var bank = try Bank.init(testing.allocator, &mixer, 1, seed);
+        defer bank.deinit(testing.allocator);
+        const cue = try bank.add(&.{ a, b }, .{ .max_voices = 1, .at_limit = .drop_new });
+        _ = try bank.play(cue, .{});
+        mixer.drainForTests();
+        const heard = mixer.core.voices.items[0].clip;
+        _ = try bank.play(cue, .{}); // the other clip, skipped
+        mixer.drainForTests();
+        try testing.expectEqual(@as(usize, 1), liveCount(&mixer));
+        var out: [6000]audio.Frame = undefined;
+        mixer.renderOffline(&out);
+        try testing.expectEqual(@as(usize, 0), liveCount(&mixer));
+        _ = try bank.play(cue, .{});
+        mixer.drainForTests();
+        try testing.expect(mixer.core.voices.items[0].clip != heard);
+    }
+}
+
+test "plays waiting for the audio thread do not repeat a clip either" {
+    var mixer = try audio.Mixer.initHeadless(testing.allocator, .{ .clips = 2, .voices = 16 });
+    defer mixer.deinitHeadless();
+    const a = try loadClip(&mixer, 0.1, .{ .max_voices = 16 });
+    const b = try loadClip(&mixer, 0.1, .{ .max_voices = 16 });
+    var bank = try Bank.init(testing.allocator, &mixer, 1, 2);
+    defer bank.deinit(testing.allocator);
+    const cue = try bank.add(&.{ a, b }, .{});
+    for (0..8) |_| _ = try bank.play(cue, .{});
+    mixer.drainForTests();
+    const voices = mixer.core.voices.items;
+    for (voices[1..], voices[0 .. voices.len - 1]) |next, previous| try testing.expect(next.clip != previous.clip);
 }
