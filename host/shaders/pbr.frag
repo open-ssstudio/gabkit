@@ -144,17 +144,26 @@ vec3 envBrdf(vec3 f0, float roughness, float n_dot_v) {
 
 // One light's diffuse and specular on the surface: `l` points to the light, `n_dot_l` is clamp(dot(n, l), 0, 1), `light_color` is its radiance scale
 // (the sun's intensity, or a point light's intensity times its falloff and shadow); 1 lights a white diffuse surface facing it to 1.
-// The glTF BRDF times pi: Lambert's 1/pi and the GGX distribution's 1/pi cancel against the light's pi, so neither is written.
-vec3 surfaceLight(vec3 l, float n_dot_l, vec3 light_color, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float a2, float n_dot_v) {
+// The glTF BRDF times pi: Lambert's 1/pi and the GGX 1/pi cancel against the light's pi, so neither is written.
+// Precision (docs/3d.md "Arithmetic after the spill"): what is bounded and well away from half-float's limits is mediump: Fresnel, the diffuse
+// term (both 0 to 1) and the square roots of the visibility. The distribution is highp: at roughness 0.045 a2 is 4e-6 (half-float's smallest normal
+// number is 6.1e-5) and its peak is 1 / a2 = 2.4e5, past half-float's 65504, so the specular is highp from the visibility's division on. The HDR
+// light radiance multiplies it in highp, so the light sum never sees half floats.
+vec3 surfaceLight(vec3 l, float n_dot_l, vec3 light_color, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float a2, mediump float n_dot_v) {
     vec3 h = normalize(l + v);
     float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
-    float m = 1.0 - clamp(dot(v, h), 0.0, 1.0);
-    float m2 = m * m;
-    vec3 fresnel = f0 + (1.0 - f0) * (m2 * m2 * m);
+    mediump float m = 1.0 - clamp(dot(v, h), 0.0, 1.0);
+    mediump float m2 = m * m;
+    mediump vec3 fresnel = f0 + (1.0 - f0) * (m2 * m2 * m);
+    mediump float nl = n_dot_l;
+    mediump vec3 diffuse = diffuse_color * (1.0 - fresnel) * nl;
+    mediump float a2h = a2;
+    mediump float k = 1.0 - a2h;
+    mediump float denom = nl * sqrt(n_dot_v * n_dot_v * k + a2h) + n_dot_v * sqrt(nl * nl * k + a2h);
+    float denom_hp = denom;                      // a highp variable: the guard and the division stay highp (a flushed half denormal must not divide by zero)
+    float visibility = 0.5 / max(denom_hp, 1e-5);
     float d_denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    float visibility = 0.5 / max(n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2) + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2), 1e-5);
-    // diffuse * (1 - fresnel) + specular * fresnel
-    return mix(diffuse_color, vec3(a2 * visibility / (d_denom * d_denom)), fresnel) * light_color * n_dot_l;
+    return (diffuse + fresnel * (a2 * visibility * n_dot_l / (d_denom * d_denom))) * light_color;
 }
 
 #ifdef LIGHTS
@@ -312,9 +321,9 @@ float sunShadow(vec3 world, vec3 n, vec3 l, float n_dot_l, float depth) {
 
 // Point and spot lights of the fragment's cluster, added to `sum` (the sun's light so far). `world` is the fragment, `n` the shading normal.
 // Mali (docs/3d.md "Mali: register pressure"): a light's record is read a component group at a time, as the light survives each early
-// exit, so the loop does not hold four vec4s of record; the colour is read last. Only `f0` and `diffuse_color` are mediump (the light sum is HDR and overflows half floats), and the
+// exit, so the loop does not hold four vec4s of record; the colour is read last. Only `f0`, `diffuse_color` and `n_dot_v` are mediump (the light sum is HDR and overflows half floats), and the
 // caller adds the ambient, the occlusion and the emissive after the loop so none of them is live across it.
-vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float rough_a, float a2, float n_dot_v, float depth, float widen) {
+vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float rough_a, float a2, mediump float n_dot_v, float depth, float widen) {
     uint nx = uint(grid.x);
     uint ny = uint(grid.y);
     float slice = grid.w > 0.5 ? (depth - depth_map.x) * depth_map.z : log(max(depth, depth_map.x) / depth_map.x) * depth_map.z;
