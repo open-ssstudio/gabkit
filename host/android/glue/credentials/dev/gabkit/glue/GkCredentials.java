@@ -88,6 +88,7 @@ public final class GkCredentials {
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
         generator.init(spec(PROBE_ALIAS).build());
         generator.generateKey();
+        // Deleting on this same `store` object is the step that proves the service answers: its call is the one that must succeed.
         store.deleteEntry(PROBE_ALIAS);
     }
 

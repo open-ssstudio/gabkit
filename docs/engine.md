@@ -220,15 +220,16 @@ the game's own `event` or `quit` code (the older recipe) keeps working; delete i
 "Signed saves") and report how far the save it loaded can be trusted: `ctx.get(engine.saves).?.trust` is `verified`, `first_seen`,
 `suspect` or `unchecked`. It detects edits and never changes or blocks a load: every parseable save loads with the same data. Turn it
 on one release after the release that ships a build that reads v2, because an older build answers `VersionMismatch` to a signed file.
-The key lives in the platform's secure storage (Android Keystore, iOS Keychain; [host.md](host.md) "Save signing key"). On Android the
-game needs `.maven.glue.credentials = true`; without it, and on desktop, there is no key storage: saves stay v1 and `trust` stays
-`unchecked`.
+The key lives in the platform's secure storage ([host.md](host.md) "Save signing key"). Android is automatic, and the game needs
+`.maven.glue.credentials = true`. On iOS the plugin uses no key storage until the game ships `GkCredentials.swift` and sets
+`saves.key_backend = host.credentials.nativeKeyBackend()` in `plugins` (the plugin never references the iOS symbols otherwise, so a
+game without that file still links). Without a key store, and on desktop, saves stay v1 and `trust` stays `unchecked`.
 
 The order is fixed. `load` (or `prepareSigning(ctx)`) runs first, in `start`, before the game's own saves: on a device with no key it
 makes one in memory, signs every save already on disk (`Store.adopt`) and stores the key last, so a crash in between just repeats the
 work. Every load of that launch is `first_seen`. A save never makes a key: it uses the key that exists and writes plain v1 without
 one. So a game that never calls `load` (it starts a new run each launch, or it uses `setWriter`) must call `prepareSigning(ctx)` in
-`start`, or its saves stay unsigned. If the storage cannot be read right now, the plugin never makes a new key: that launch saves
+`start`, or its saves stay unsigned. No other save may be in flight then: `adopt` rewrites files in place. If the storage cannot be read right now, the plugin never makes a new key: that launch saves
 plain v1 and `trust` is `unchecked`, so an honest player can be `suspect` later. Do not punish on `suspect` alone. A file `adopt`
 cannot read or write is retried on one more launch, then the key is stored anyway and that file loads as `suspect`. The key is not part
 of any snapshot and never logged; its Zig copy is zeroed in `deinit` (Java and the OS may hold copies until they are collected).

@@ -21,7 +21,8 @@
 //! `prepareSigning(ctx)` in `start`. With no key on the device `load` makes one in memory, signs every save on disk and stores
 //! the key last, so a crash in between repeats the work. A key that cannot be read right now never becomes a new key: that
 //! launch saves plain v1 and loads report `unchecked`. Desktop has no key storage, so nothing changes there. On Android the
-//! game needs `.maven.glue.credentials = true` (docs/host.md), or there is no key storage either. The key is kept in the
+//! game needs `.maven.glue.credentials = true` (docs/host.md), or there is no key storage either. On iOS the plugin uses no key
+//! storage until the game sets `key_backend = host.credentials.nativeKeyBackend()` (it needs GkCredentials.swift). The key is kept in the
 //! `signer` field only: not logged, not in a snapshot, and its Zig copy is zeroed in `deinit` (Java and the OS may still
 //! hold copies until they are collected).
 
@@ -64,13 +65,14 @@ pub const State = struct {
     /// release after the release that can read v2. Set it in the game's `plugins`. It only detects edits and never
     /// blocks a load. Honest players can be `suspect` (a session that could not read its key saves plain v1), so do not
     /// punish on `suspect` alone. The key is made in `load` or `prepareSigning`, never in a save. On Android the game
-    /// needs `.maven.glue.credentials = true`; without it (and on desktop) there is no key and saves stay v1.
+    /// needs `.maven.glue.credentials = true`; on iOS set `key_backend` (below). Without a key store, saves stay v1.
     sign: bool = false,
     /// How far the save the last `load` read can be trusted: `unchecked` when `sign` is off, there is no key store (desktop) or
     /// the key could not be read, `first_seen` while this launch made the key, otherwise `verified` or `suspect`.
     trust: save.Trust = .unchecked,
-    /// Where the signing key lives. Null is the platform's (Android Keystore, iOS Keychain; none on desktop). Tests
-    /// pass `.{ .memory = &credentials.Memory }`.
+    /// Where the signing key lives. Null is automatic: the Android Keystore on Android, none on desktop and none on iOS. An iOS
+    /// game that ships GkCredentials.swift sets `host.credentials.nativeKeyBackend()` here (the plugin never references the
+    /// iOS symbols otherwise, so a game without that file still links). Tests pass `.{ .memory = &credentials.Memory }`.
     key_backend: ?credentials.Backend = null,
     /// This launch's signing key, resolved on the first load or save. Never part of a snapshot (the plugin is transient).
     signer: ?save.Signer = null,
@@ -160,7 +162,8 @@ pub const State = struct {
     /// is (all or nothing) and sets `load_failed`, which stops the automatic saves: catch the error, start fresh, tell
     /// the player or copy the file aside, then call `clearLoadFailure`. Do not `try` it in `start`: the game would
     /// fail to launch on every run.
-    /// With `sign` on it also makes the signing key and signs the saves on disk first (`prepareSigning`).
+    /// With `sign` on it also makes the signing key and signs the saves on disk first (`prepareSigning`), so no other save
+    /// may be in flight: call it in `start`, before anything saves.
     pub fn load(s: *State, ctx: *Ctx) !bool {
         const apply = s.apply orelse return false;
         if (!s.enabled) return false;
@@ -194,6 +197,7 @@ pub const State = struct {
     /// signed from the first one. `load` does this itself; call it in `start` in a game that does not load (a new run
     /// every launch, or `setWriter`). It does nothing when `sign` is off, in the runs that do not save (driven, live,
     /// no window and no `root`) or without key storage. A key that cannot be read right now is retried by the next call.
+    /// It signs files in place, so no other save may be in flight: call it in `start`, before anything saves.
     pub fn prepareSigning(s: *State, ctx: *Ctx) void {
         if (!s.sign or !s.enabled) return;
         const app = appOf(ctx);
@@ -210,7 +214,7 @@ pub const State = struct {
     fn signerFor(s: *State, rt: *io.Runtime, create: bool) ?*const save.Signer {
         if (!s.sign) return null;
         if (s.signer) |*sg| return sg;
-        const backend = s.key_backend orelse credentials.nativeKeyBackend() orelse return null;
+        const backend = s.key_backend orelse credentials.automaticKeyBackend() orelse return null;
         var creds = credentials.Credentials.init(backend);
         var found = creds.loadSaveKey();
         defer std.crypto.secureZero(u8, std.mem.asBytes(&found));

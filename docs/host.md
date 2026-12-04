@@ -4696,7 +4696,9 @@ host to keep (`store_credential`/`load_credential`).
   stores again, so the player gets a new guest. Then the game offers Play Games or Game Center sign-in to restore a linked
   account (`signInWithIdentity` is `WrongState` while the load is pending, so this cannot come first). A blob is deleted only on proof it can never be
   read (a bad header, a GCM tag mismatch, an invalidated or missing key); on iOS only `errSecItemNotFound` is `none` and
-  the write is `SecItemUpdate` with a fallback to `SecItemAdd`.
+  the write is `SecItemUpdate` with a fallback to `SecItemAdd`. A `store_credential` that fails (a busy Keystore) is kept in memory
+  and retried by `pump` with the same backoff until it is stored, a newer one replaces it or `clear` (sign-out) drops it, so a
+  rotated refresh token is not lost; the copy is zeroed when it goes.
 - Credentials, Android: AES-256-GCM with a key in the Android Keystore (alias `gabkit.credential.v1`), the blob in
   `gabkit-credential.bin` in `getNoBackupFilesDir()` (format: version byte 1, 12 byte IV, ciphertext), written through a
   temporary file and a rename. A file that no longer decrypts (a lost key after a restore) is dropped, which signs the
@@ -4716,9 +4718,11 @@ new key over it) or the key.
 - iOS: a second Keychain generic password (`dev.gabkit.savekey`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) plus a marker
   file in Application Support that is excluded from backups. A key item without its marker (a restore over the same phone, a
   reinstall) loads as `none`, so the game makes a new key. **unverified: iOS compile.**
-- Desktop: none (`credentials.nativeKeyBackend()` is null): saves stay v1 and every load is `unchecked`. The same holds on Android
-  without `.maven.glue.credentials = true` (the Java class is missing, so the key reads as unavailable) and on iOS without
-  `GkCredentials.swift` (its two `gk_savekey_*` symbols are weak, so the game still links).
+- Desktop: none (`nativeKeyBackend()` and `automaticKeyBackend()` are null): saves stay v1 and every load is `unchecked`. The same
+  holds on Android without `.maven.glue.credentials = true` (the Java class is missing, so the key reads as unavailable).
+- iOS is opt-in. `engine.saves` uses `automaticKeyBackend()`, which is Android only, so it never references `gk_savekey_load` or
+  `gk_savekey_store` and a game without the newer `GkCredentials.swift` links. A game that ships the file sets
+  `saves.key_backend = host.credentials.nativeKeyBackend()` (this call references the two symbols); until then iOS saves stay v1.
 - A missing Keystore key is proved before anything is deleted or replaced. `GkCredentials` reads with `getKey` (which throws on a
   Keystore error), never `containsAlias` (which answers false on one). On Android 10 and 11, where a down service also answers
   null, it needs a second null and a throwaway key that the Keystore can make and delete. This applies to the session entry too.

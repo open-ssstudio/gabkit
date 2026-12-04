@@ -21,12 +21,15 @@
 //!
 //! The same backends hold a second, separate entry: the 32-byte key that signs saves (`loadSaveKey`, `storeSaveKey`; the
 //! engine's saves plugin uses it, docs/engine.md "Saves"). Signing out (`clear`) leaves it alone. It answers like a
-//! credential load (`none`, `unavailable`, the key), and an `unavailable` key is never replaced by a new one. Desktop has
-//! no native backend for it (`nativeKeyBackend` is null): saves stay v1 there. The key is never logged.
+//! credential load (`none`, `unavailable`, the key), and an `unavailable` key is never replaced by a new one. Android is
+//! the only automatic key backend (`automaticKeyBackend`): iOS links `gk_savekey_*` only when the game asks for it with
+//! `saves.key_backend = host.credentials.nativeKeyBackend()` (it needs GkCredentials.swift), and desktop has none, so
+//! saves stay v1 there. The key is never logged.
 //!
 //! The blob is opaque to the host and never logged. Storing is synchronous: the session wants the blob persisted before
-//! it acts on it, so a failed store is logged and the game continues with the session in memory (the player signs in
-//! again next launch).
+//! it acts on it. A store that fails (a busy Keystore) is kept in memory and retried by `pump` with the load backoff, until
+//! it is stored, a newer store replaces it or `clear` drops it; with rotating refresh tokens a lost store would leave the
+//! old token on disk and sign the player out.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -85,14 +88,28 @@ pub const Loaded = union(enum) {
 pub const Backend = union(enum) {
     memory: *Memory,
     android: if (is_android) struct {} else void,
-    ios: if (is_ios) struct {} else void,
+    ios: if (is_ios) struct {
+        /// The save-key entry's functions, set only by `nativeKeyBackend`, so that code which never asks for them does not
+        /// reference the `gk_savekey_*` symbols (a game without the newer GkCredentials.swift must still link).
+        key_load: ?*const fn (out: [*]u8, cap: usize) callconv(.c) i64 = null,
+        key_store: ?*const fn (data: [*]const u8, len: usize) callconv(.c) bool = null,
+    } else void,
 };
 
-/// The platform's secure storage for the save-signing key, or null where there is none (desktop, or an iOS game without
-/// GkCredentials.swift). On Android the game needs `.maven.glue.credentials = true`; without it the load is `unavailable`.
-pub fn nativeKeyBackend() ?Backend {
+/// The Android Keystore backend for the save-signing key, or null. This is what `engine.saves` uses without being told,
+/// so it never touches the iOS symbols. On Android the game needs `.maven.glue.credentials = true`; without it the load is
+/// `unavailable` and saves stay v1.
+pub fn automaticKeyBackend() ?Backend {
     if (is_android) return .{ .android = .{} };
-    if (is_ios) return if (ios.savekey_load != null and ios.savekey_store != null) .{ .ios = .{} } else null;
+    return null;
+}
+
+/// The platform's secure storage for the save-signing key: the Android Keystore, or on iOS the Keychain through
+/// `gk_savekey_load` and `gk_savekey_store` (GkCredentials.swift, which the game must ship: calling this references them).
+/// Null on desktop. An iOS game that ships the file sets `saves.key_backend = host.credentials.nativeKeyBackend()`.
+pub fn nativeKeyBackend() ?Backend {
+    if (is_android) return automaticKeyBackend();
+    if (is_ios) return .{ .ios = .{ .key_load = &ios.gk_savekey_load, .key_store = &ios.gk_savekey_store } };
     return null;
 }
 
@@ -106,9 +123,8 @@ const ios = struct {
     extern fn gk_credential_load(out: [*]u8, cap: usize) i64;
     extern fn gk_credential_store(data: [*]const u8, len: usize) bool;
     extern fn gk_credential_clear() void;
-    /// Weak, so a game that does not ship GkCredentials.swift (or ships an older one) still links; the key then has no storage.
-    const savekey_load = if (is_ios) @extern(?*const fn (out: [*]u8, cap: usize) callconv(.c) i64, .{ .name = "gk_savekey_load", .linkage = .weak }) else null;
-    const savekey_store = if (is_ios) @extern(?*const fn (data: [*]const u8, len: usize) callconv(.c) bool, .{ .name = "gk_savekey_store", .linkage = .weak }) else null;
+    extern fn gk_savekey_load(out: [*]u8, cap: usize) i64;
+    extern fn gk_savekey_store(data: [*]const u8, len: usize) bool;
 };
 
 pub const Credentials = struct {
@@ -124,6 +140,12 @@ pub const Credentials = struct {
     unavailable_after: u8 = 5,
     unavailable_reported: bool = false,
     event_owed: bool = false,
+    /// A session blob whose store failed, kept until stored, replaced by a newer one or dropped by `clear`; 0 length: none.
+    /// Zeroed when it goes.
+    unsaved: [max_blob]u8 = undefined,
+    unsaved_len: usize = 0,
+    unsaved_attempt: u8 = 0,
+    unsaved_retry_at: u64 = 0,
 
     pub fn init(backend: Backend) Credentials {
         return .{ .backend = backend };
@@ -164,6 +186,7 @@ pub const Credentials = struct {
     }
 
     pub fn clear(self: *Credentials) void {
+        self.dropUnsaved();
         switch (self.backend) {
             .memory => |m| m.len = null,
             .android => if (comptime is_android) @import("jni.zig").callVoid(@import("glue_methods.zig").credentials.clear, .{}) catch |e| log.warn("credential clear failed: {s}", .{@errorName(e)}),
@@ -203,9 +226,9 @@ pub const Credentials = struct {
                 if (bytes.len != save_key_len) return .unavailable;
                 return .{ .key = bytes[0..save_key_len].* };
             },
-            .ios => if (comptime is_ios) {
+            .ios => |b| if (comptime is_ios) {
                 // 32: the key. -1: none. -2: the Keychain cannot be read now.
-                const load_fn = ios.savekey_load orelse return .unavailable;
+                const load_fn = b.key_load orelse return .unavailable;
                 const n = load_fn(&self.scratch, self.scratch.len);
                 if (n == -1) return .none;
                 if (n != save_key_len) return .unavailable;
@@ -227,10 +250,35 @@ pub const Credentials = struct {
                 break :blk true;
             },
             .android => if (comptime is_android) @import("jni.zig").callBool(@import("glue_methods.zig").credentials.store_save_key, .{@import("jni.zig").Bytes{ .data = key }}) catch false else false,
-            .ios => if (comptime is_ios) (if (ios.savekey_store) |store_fn| store_fn(key, save_key_len) else false) else false,
+            .ios => |b| if (comptime is_ios) (if (b.key_store) |store_fn| store_fn(key, save_key_len) else false) else false,
         };
         if (!ok) log.warn("save key not stored", .{});
         return ok;
+    }
+
+    fn dropUnsaved(self: *Credentials) void {
+        if (self.unsaved_len == 0) return;
+        std.crypto.secureZero(u8, self.unsaved[0..self.unsaved_len]);
+        self.unsaved_len = 0;
+        self.unsaved_attempt = 0;
+    }
+
+    /// Stores a session blob from `store_credential`. On failure the blob is kept for `retryUnsaved`. Any older unsaved
+    /// blob goes first: it must never overwrite this one later.
+    fn storeSession(self: *Credentials, blob: []const u8, now: u64) void {
+        self.dropUnsaved();
+        if (self.store(blob)) return;
+        if (blob.len == 0 or blob.len > max_blob) return;
+        @memcpy(self.unsaved[0..blob.len], blob);
+        self.unsaved_len = blob.len;
+        self.unsaved_retry_at = now + loadRetryMs(0);
+    }
+
+    fn retryUnsaved(self: *Credentials, now: u64) void {
+        if (self.unsaved_len == 0 or self.load_pending or now < self.unsaved_retry_at) return;
+        if (self.store(self.unsaved[0..self.unsaved_len])) return self.dropUnsaved();
+        self.unsaved_attempt +|= 1;
+        self.unsaved_retry_at = now + loadRetryMs(self.unsaved_attempt);
     }
 
     pub const Event = union(enum) {
@@ -298,7 +346,7 @@ pub const Credentials = struct {
                     self.unavailable_reported = false;
                 },
                 .store_credential => |s| {
-                    if (self.load_pending) log.warn("credential not stored: the stored one is still unreadable", .{}) else _ = self.store(s.reveal());
+                    if (self.load_pending) log.warn("credential not stored: the stored one is still unreadable", .{}) else self.storeSession(s.reveal(), now);
                 },
                 .clear_credential => {
                     self.clear();
@@ -311,6 +359,7 @@ pub const Credentials = struct {
                 .open_browser => |url| if (self.open_browser) |open| open(url.slice()) else log.warn("open_browser: no handler set", .{}),
             }
         }
+        self.retryUnsaved(now);
         // Defensive: a session that is no longer waiting (it signed in on its own) must not get a late answer.
         if (self.load_pending and !session.credentialPending()) self.finishLoad();
         if (self.load_pending and now >= self.load_retry_at) {
@@ -369,4 +418,90 @@ test "the save key is its own entry: clear leaves it, unavailable is not none" {
     m.fail_key_stores = 1;
     try std.testing.expect(!c.storeSaveKey(&key));
     try std.testing.expectEqual(@as(u8, 0), c.scratch[0]);
+}
+
+const FakeSession = struct {
+    const Blob = struct {
+        bytes: []const u8,
+        fn reveal(b: Blob) []const u8 {
+            return b.bytes;
+        }
+        fn slice(b: Blob) []const u8 {
+            return b.bytes;
+        }
+    };
+    const Cmd = union(enum) { load_credential, store_credential: Blob, clear_credential, open_browser: Blob };
+    queue: []const Cmd = &.{},
+    next: usize = 0,
+
+    fn nextCommand(self: *FakeSession) ?Cmd {
+        if (self.next >= self.queue.len) return null;
+        defer self.next += 1;
+        return self.queue[self.next];
+    }
+    fn credentialPending(_: *FakeSession) bool {
+        return false;
+    }
+    fn onCredential(_: *FakeSession, _: ?[]const u8, _: u64) void {}
+    fn feed(self: *FakeSession, cmd: Cmd) void {
+        self.queue = &.{cmd};
+        self.next = 0;
+    }
+};
+
+test "a failed session store is kept and retried with backoff until it is stored" {
+    var m: Memory = .{};
+    var c = Credentials.init(.{ .memory = &m });
+    var session: FakeSession = .{};
+    m.fail_stores = 2;
+    session.feed(.{ .store_credential = .{ .bytes = "token-1" } });
+    c.pump(&session, 0); // fails
+    try std.testing.expect(m.len == null);
+    c.pump(&session, 500); // too early
+    try std.testing.expectEqual(@as(u8, 1), m.fail_stores);
+    c.pump(&session, 1000); // fails again, next try 2 s later
+    try std.testing.expect(m.len == null);
+    c.pump(&session, 2999);
+    try std.testing.expect(m.len == null);
+    c.pump(&session, 3000); // stored
+    try std.testing.expectEqualStrings("token-1", c.load().blob);
+    try std.testing.expectEqual(@as(usize, 0), c.unsaved_len);
+    try std.testing.expect(std.mem.allEqual(u8, c.unsaved[0.."token-1".len], 0));
+}
+
+test "a newer session store replaces the pending one, and a newer success drops it" {
+    var m: Memory = .{};
+    var c = Credentials.init(.{ .memory = &m });
+    var session: FakeSession = .{};
+    m.fail_stores = 1;
+    session.feed(.{ .store_credential = .{ .bytes = "old" } });
+    c.pump(&session, 0);
+    m.fail_stores = 1;
+    session.feed(.{ .store_credential = .{ .bytes = "newer" } });
+    c.pump(&session, 10);
+    c.pump(&session, 1500);
+    try std.testing.expectEqualStrings("newer", c.load().blob);
+
+    m.fail_stores = 1;
+    session.feed(.{ .store_credential = .{ .bytes = "pending" } });
+    c.pump(&session, 2000);
+    session.feed(.{ .store_credential = .{ .bytes = "latest" } }); // stores at once
+    c.pump(&session, 2010);
+    c.pump(&session, 9000);
+    try std.testing.expectEqualStrings("latest", c.load().blob);
+    try std.testing.expectEqual(@as(usize, 0), c.unsaved_len);
+}
+
+test "sign-out cancels a pending session store" {
+    var m: Memory = .{};
+    var c = Credentials.init(.{ .memory = &m });
+    var session: FakeSession = .{};
+    m.fail_stores = 1;
+    session.feed(.{ .store_credential = .{ .bytes = "token" } });
+    c.pump(&session, 0);
+    session.feed(.clear_credential);
+    c.pump(&session, 5);
+    c.pump(&session, 5000);
+    try std.testing.expect(c.load() == .none);
+    try std.testing.expectEqual(@as(usize, 0), c.unsaved_len);
 }
