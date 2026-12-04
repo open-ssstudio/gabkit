@@ -19,6 +19,11 @@
 //! game asks the player what to do. `abandonStoredCredential` is the escape hatch: it deletes the stored blob and
 //! answers the session with "nothing stored", after which sign-in and stores work again (the player gets a new guest).
 //!
+//! The same backends hold a second, separate entry: the 32-byte key that signs saves (`loadSaveKey`, `storeSaveKey`; the
+//! engine's saves plugin uses it, docs/engine.md "Saves"). Signing out (`clear`) leaves it alone. It answers like a
+//! credential load (`none`, `unavailable`, the key), and an `unavailable` key is never replaced by a new one. Desktop has
+//! no native backend for it (`nativeKeyBackend` is null): saves stay v1 there. The key is never logged.
+//!
 //! The blob is opaque to the host and never logged. Storing is synchronous: the session wants the blob persisted before
 //! it acts on it, so a failed store is logged and the game continues with the session in memory (the player signs in
 //! again next launch).
@@ -32,6 +37,8 @@ const is_ios = builtin.os.tag == .ios;
 const log = std.log.scoped(.gk_credentials);
 
 pub const max_blob = 8 * 1024;
+/// The save-signing key's size.
+pub const save_key_len = 32;
 
 pub const Memory = struct {
     data: [max_blob]u8 = undefined,
@@ -40,6 +47,10 @@ pub const Memory = struct {
     fail_stores: u8 = 0,
     /// The next N loads are unavailable (keystore locked before the first unlock).
     fail_loads: u8 = 0,
+    /// The save-signing key entry (`Credentials.loadSaveKey`) and its failures.
+    key: ?[save_key_len]u8 = null,
+    fail_key_stores: u8 = 0,
+    fail_key_loads: u8 = 0,
 
     fn store(self: *Memory, blob: []const u8) bool {
         if (self.fail_stores > 0) {
@@ -77,6 +88,13 @@ pub const Backend = union(enum) {
     ios: if (is_ios) struct {} else void,
 };
 
+/// The platform's secure storage for the save-signing key, or null where there is none (desktop).
+pub fn nativeKeyBackend() ?Backend {
+    if (is_android) return .{ .android = .{} };
+    if (is_ios) return .{ .ios = .{} };
+    return null;
+}
+
 pub fn nativeBackend(memory: *Memory) Backend {
     if (is_android) return .{ .android = .{} };
     if (is_ios) return .{ .ios = .{} };
@@ -87,6 +105,8 @@ const ios = struct {
     extern fn gk_credential_load(out: [*]u8, cap: usize) i64;
     extern fn gk_credential_store(data: [*]const u8, len: usize) bool;
     extern fn gk_credential_clear() void;
+    extern fn gk_savekey_load(out: [*]u8, cap: usize) i64;
+    extern fn gk_savekey_store(data: [*]const u8, len: usize) bool;
 };
 
 pub const Credentials = struct {
@@ -147,6 +167,67 @@ pub const Credentials = struct {
             .android => if (comptime is_android) @import("jni.zig").callVoid(@import("glue_methods.zig").credentials.clear, .{}) catch |e| log.warn("credential clear failed: {s}", .{@errorName(e)}),
             .ios => if (comptime is_ios) ios.gk_credential_clear(),
         }
+    }
+
+    /// What the save-signing key entry holds.
+    pub const SaveKey = union(enum) {
+        /// No key, or one that can never be read again (a lost key): the caller may make a new one.
+        none,
+        /// The storage cannot be read now. Never make a new key over this.
+        unavailable,
+        key: [save_key_len]u8,
+    };
+
+    /// Reads the save-signing key. Zero the result when done.
+    pub fn loadSaveKey(self: *Credentials) SaveKey {
+        defer std.crypto.secureZero(u8, &self.scratch);
+        switch (self.backend) {
+            .memory => |m| {
+                if (m.fail_key_loads > 0) {
+                    m.fail_key_loads -= 1;
+                    return .unavailable;
+                }
+                return if (m.key) |k| .{ .key = k } else .none;
+            },
+            .android => if (comptime is_android) {
+                const jni = @import("jni.zig");
+                // Java: byte[0] is "none", null is "unavailable".
+                const got = jni.callBytes(@import("glue_methods.zig").credentials.load_save_key, .{}, &self.scratch) catch |e| {
+                    log.warn("save key unavailable: {s}", .{@errorName(e)});
+                    return .unavailable;
+                };
+                const bytes = got orelse return .unavailable;
+                if (bytes.len == 0) return .none;
+                if (bytes.len != save_key_len) return .unavailable;
+                return .{ .key = bytes[0..save_key_len].* };
+            },
+            .ios => if (comptime is_ios) {
+                // 32: the key. -1: none. -2: the Keychain cannot be read now.
+                const n = ios.gk_savekey_load(&self.scratch, self.scratch.len);
+                if (n == -1) return .none;
+                if (n != save_key_len) return .unavailable;
+                return .{ .key = self.scratch[0..save_key_len].* };
+            },
+        }
+        return .none;
+    }
+
+    /// Stores the save-signing key. Call it only after the saves were signed with it.
+    pub fn storeSaveKey(self: *Credentials, key: *const [save_key_len]u8) bool {
+        const ok = switch (self.backend) {
+            .memory => |m| blk: {
+                if (m.fail_key_stores > 0) {
+                    m.fail_key_stores -= 1;
+                    break :blk false;
+                }
+                m.key = key.*;
+                break :blk true;
+            },
+            .android => if (comptime is_android) @import("jni.zig").callBool(@import("glue_methods.zig").credentials.store_save_key, .{@import("jni.zig").Bytes{ .data = key }}) catch false else false,
+            .ios => if (comptime is_ios) ios.gk_savekey_store(key, save_key_len) else false,
+        };
+        if (!ok) log.warn("save key not stored", .{});
+        return ok;
     }
 
     pub const Event = union(enum) {
@@ -268,4 +349,21 @@ test "memory credentials round-trip and clear" {
     try std.testing.expect(c.load() == .unavailable);
     c.clear();
     try std.testing.expect(c.load() == .none);
+}
+
+test "the save key is its own entry: clear leaves it, unavailable is not none" {
+    var m: Memory = .{};
+    var c = Credentials.init(.{ .memory = &m });
+    try std.testing.expect(c.loadSaveKey() == .none);
+    const key: [save_key_len]u8 = @splat(7);
+    try std.testing.expect(c.storeSaveKey(&key));
+    try std.testing.expect(c.store("session"));
+    c.clear();
+    try std.testing.expect(c.load() == .none);
+    try std.testing.expectEqualSlices(u8, &key, &c.loadSaveKey().key);
+    m.fail_key_loads = 1;
+    try std.testing.expect(c.loadSaveKey() == .unavailable);
+    m.fail_key_stores = 1;
+    try std.testing.expect(!c.storeSaveKey(&key));
+    try std.testing.expectEqual(@as(u8, 0), c.scratch[0]);
 }

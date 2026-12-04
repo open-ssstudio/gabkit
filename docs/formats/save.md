@@ -45,7 +45,7 @@ The head up to and including the opening quote of the digits is fixed: `{"schema
 "gk-save-2\n" ++ slot ++ "\n" ++ every byte after the 64 digits (from the closing quote of mac to the last byte of the file)
 ```
 
-The slot is in the MAC, so a save copied into another slot does not verify. The check runs over the bytes read from disk and
+Signing writes the parsed document out again, so JSON members the format does not define (an unknown top-level key, a stray `mac`) are dropped. The slot is in the MAC, so a save copied into another slot does not verify. The check runs over the bytes read from disk and
 re-serialises nothing, and the digits are compared in constant time. Anything but that exact shape is not verified: `mac` in
 another place or twice, upper case digits, spaces, a changed or appended byte, or a v1 file.
 
@@ -70,7 +70,7 @@ not verify is parsed, written out again and signed, atomically. It does nothing 
 every launch cannot bless an edited file. One failing file does not stop the others; the first error is returned at the end. Corrupt files, newer-format files and quarantined files are left
 alone, and `.bak` is only ever rewritten from itself. Create the key in memory, call `adopt`, store the key last: a crash or
 write failure at any point leaves every file as it was or fully signed, and a repeat finishes the rest. Where the key lives on
-a device is the host's job.
+a device is the host's job ([host.md](../host.md) "Save signing key").
 
 ## Modules and migrations
 

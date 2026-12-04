@@ -216,6 +216,19 @@ envelope, and `useWorld(Module, .{ .slot = .. })` picks the module in `plugins`.
 `on_terminating` or `on_quit` in `plugins` after `add`, or by leaving the plugin out (`engine.defaults` includes it). A save written in
 the game's own `event` or `quit` code (the older recipe) keeps working; delete it when moving to the plugin, or the quit saves twice.
 
+**Signed saves.** `saves.sign = true` in `plugins` (off by default) makes the plugin write signed saves ([formats/save.md](formats/save.md)
+"Signed saves") and report how far the save it loaded can be trusted: `ctx.get(engine.saves).?.trust` is `verified`, `first_seen`,
+`suspect` or `unchecked`. It detects edits and never changes or blocks a load: every parseable save loads with the same data. Turn it
+on one release after the release that ships a build that reads v2, because an older build answers `VersionMismatch` to a signed file.
+The key lives in the platform's secure storage (Android Keystore, iOS Keychain; [host.md](host.md) "Save signing key") and is read
+on the first load or save of the launch. On a device with no key the plugin makes one in memory, signs every save already on disk
+(`Store.adopt`) and stores the key last, so a crash in between just repeats the work, and every load of that launch is `first_seen`.
+If the storage cannot be read right now, the plugin never makes a new key: that launch saves plain v1 and `trust` is `unchecked`, so an
+honest player can be `suspect` later. Do not punish on `suspect` alone. Desktop has no key storage: saves stay v1 and `trust` stays
+`unchecked`. A save that fails to sign (a file `adopt` cannot read or write) is retried on one more launch, then the key is stored
+anyway and that file loads as `suspect`. The key is not part of any snapshot, never logged, and zeroed in `deinit`. Rolling back to an
+older genuine save is not detected.
+
 **Zero allocation, with exceptions.** The per-tick and per-frame rule (docs/architecture.md) holds once warm, except: the background,
 terminating and quit saves and `saveNow` (the document, its bytes and the store are made for the write and freed; a save is rare and
 the app is about to stop or the game chose the moment), the

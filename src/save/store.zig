@@ -100,16 +100,13 @@ fn quarantine(env: Env, path: []const u8, comptime kind: []const u8) Error!u32 {
 }
 
 /// The signed form of the valid envelope `bytes`: the parsed document written out again (so a `mac` member of the
-/// input can never be doubled) and signed. The result is parsed once more, so a file is only ever replaced by one that loads.
+/// input can never be doubled) and signed.
 fn signedBytes(gpa: Allocator, signer: *const Signer, slot: []const u8, bytes: []const u8) Error![]u8 {
     var d = Doc.parse(gpa, bytes) catch |e| return docError(e);
     defer d.deinit();
     const plain = try d.write(gpa);
     defer gpa.free(plain);
-    const out = try sign.sign(gpa, &signer.key, slot, plain);
-    errdefer gpa.free(out);
-    Doc.validate(gpa, out) catch |e| return docError(e);
-    return out;
+    return sign.sign(gpa, &signer.key, slot, plain);
 }
 
 fn saveImpl(env: Env, dir: []const u8, slot: []const u8, input: []const u8, signer: ?*const Signer) Error!void {
@@ -396,6 +393,8 @@ fn adoptFile(env: Env, path: []const u8, slot: []const u8, signer: *const Signer
     if (sign.verify(&signer.key, slot, bytes)) return;
     const signed = try signedBytes(env.gpa, signer, slot, bytes);
     defer env.gpa.free(signed);
+    // A file is replaced in place here, so only by bytes that parse.
+    Doc.validate(env.gpa, signed) catch |e| return docError(e);
     try files.writeAtomic(env.root, env.io, env.gpa, path, signed);
 }
 

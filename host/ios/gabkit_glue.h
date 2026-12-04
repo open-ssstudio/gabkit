@@ -24,6 +24,10 @@ int64_t gk_store_poll(uint8_t *out, size_t cap);
 int64_t gk_credential_load(uint8_t *out, size_t cap);
 bool gk_credential_store(const uint8_t *data, size_t len);
 void gk_credential_clear(void);
+/* Save-signing key (GkCredentials.swift), a second Keychain item. load returns 32 (the key, written to out), -1 when there is
+ * none, -2 when the Keychain cannot be read now. store takes exactly 32 bytes. */
+int64_t gk_savekey_load(uint8_t *out, size_t cap);
+bool gk_savekey_store(const uint8_t *data, size_t len);
 
 /* Game Center identity verification (GkIdentity.swift). */
 void gk_identity_request_game_center(void);

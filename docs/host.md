@@ -4703,6 +4703,23 @@ host to keep (`store_credential`/`load_credential`).
   player out rather than crashing. iOS: Keychain, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. Desktop: memory
   only (`credentials.Memory`); a game that wants a file stores the blob itself.
 
+#### Save signing key
+
+The saves plugin signs saves with a 32-byte key kept in a second entry of the credentials backends (`Credentials.loadSaveKey`,
+`storeSaveKey`; [engine.md](engine.md) "Signed saves", [formats/save.md](formats/save.md)). It is separate from the session entry, so
+signing out (`clear`, `abandonStoredCredential`) does not delete it, and the session entry's alias and file are unchanged, so players
+stay signed in. A load answers `none` (no key, or one that can never be read: a lost key), `unavailable` (retry later; never make a
+new key over it) or the key.
+
+- Android: `GkCredentials.loadSaveKey` and `storeSaveKey`. The same AES-256-GCM scheme under its own Keystore alias
+  (`gabkit.savekey.v1`) and file (`gabkit-savekey.bin`), in `getNoBackupFilesDir()`, so a backup restore brings neither.
+- iOS: a second Keychain generic password (`dev.gabkit.savekey`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) plus a marker
+  file in Application Support that is excluded from backups. A key item without its marker (a restore over the same phone, a
+  reinstall) loads as `none`, so the game makes a new key. **unverified: iOS compile.**
+- Desktop: none (`credentials.nativeKeyBackend()` is null): saves stay v1 and every load is `unchecked`.
+
+The key is written only after `Store.adopt` finished, and never logged. Calls are synchronous on the game thread, a few milliseconds.
+
 #### The demo and the consumer app
 
 `zig build store-demo` in `host/` opens the demo on the desktop with the fakes; `zig build store-demo-smoke` runs the

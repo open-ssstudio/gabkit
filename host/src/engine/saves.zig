@@ -12,12 +12,21 @@
 //! save that failed to load (`load_failed`, until the game decides) and a document identical to the one last written
 //! (World and clock, by hash). The quit save runs from `Loop.teardown`, before the game's `quit` and before any plugin
 //! is torn down. Opt out with the `State` fields, set in the game's `plugins` after `add`, or leave the plugin out.
+//!
+//! Signing (`State.sign`, off by default) makes the store write signed envelopes and report a `Trust` on every load
+//! (`State.trust`). The key lives in the platform's secure storage (`host.credentials`, a separate entry from the
+//! session's) and is read once per launch. With no key on the device, one is made in memory, every save already on disk
+//! is signed (`Store.adopt`), and the key is stored last, so a crash in between repeats the work. A key that cannot be
+//! read right now never becomes a new key: that launch saves plain v1 and loads report `unchecked`. Desktop has no key
+//! storage, so nothing changes there. The key never leaves the `signer` field: it is not logged, not in a snapshot and
+//! zeroed in `deinit`.
 const std = @import("std");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const save = @import("gk_save");
 const io = @import("gk_io");
 const gk_world = @import("gk_world");
+const credentials = host.credentials;
 const app_mod = @import("app.zig");
 const Ctx = app_mod.Ctx;
 const appOf = app_mod.appOf;
@@ -45,6 +54,20 @@ pub const State = struct {
     /// At shutdown, before the game's `quit` (`Loop.teardown`).
     on_quit: bool = true,
     slot: []const u8 = "run",
+    /// Sign saves (envelope v2, docs/formats/save.md "Signed saves") and report `trust` on a load. Off by default: a
+    /// build that only reads v1 answers `VersionMismatch` to a signed file and leaves it alone, so turn this on one
+    /// release after the release that can read v2. Set it in the game's `plugins`. It only detects edits and never
+    /// blocks a load. Honest players can be `suspect` (a session that could not read its key saves plain v1), so do not
+    /// punish on `suspect` alone.
+    sign: bool = false,
+    /// How far the save the last `load` read can be trusted: `unchecked` when `sign` is off, there is no key store (desktop) or
+    /// the key could not be read, `first_seen` while this launch made the key, otherwise `verified` or `suspect`.
+    trust: save.Trust = .unchecked,
+    /// Where the signing key lives. Null is the platform's (Android Keystore, iOS Keychain; none on desktop). Tests
+    /// pass `.{ .memory = &credentials.Memory }`.
+    key_backend: ?credentials.Backend = null,
+    /// This launch's signing key, resolved on the first load or save. Never part of a snapshot (the plugin is transient).
+    signer: ?save.Signer = null,
     /// The directory holding `saves/`; null is the per-user data directory (`SDL_GetPrefPath(org, app name)`). Tests
     /// and games with their own location set it; a set root also lets a run without a window save.
     root: ?[]const u8 = null,
@@ -148,13 +171,48 @@ pub const State = struct {
         defer rt.destroy();
         var store = save.Store.init(rt, save.store.default_dir);
         defer store.deinit();
+        s.trust = .unchecked;
+        store.signer = s.signerFor(rt);
         var loaded = store.loadDoc(s.slot) catch |err| switch (err) {
             error.NotFound, error.CorruptData => return false,
             else => return err,
         };
         defer loaded.doc.deinit();
+        s.trust = loaded.trust;
         var report: gk_world.RestoreReport = .{};
         return apply(ctx, &loaded.doc, &report);
+    }
+
+    /// The signing key for this launch, or null (signing is off, no key storage, the key cannot be read now, or there is no
+    /// entropy). Resolved once; a key that was unavailable is asked again on the next call.
+    fn signerFor(s: *State, rt: *io.Runtime) ?*const save.Signer {
+        if (!s.sign) return null;
+        if (s.signer) |*sg| return sg;
+        const backend = s.key_backend orelse credentials.nativeKeyBackend() orelse return null;
+        var creds = credentials.Credentials.init(backend);
+        var found = creds.loadSaveKey();
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&found));
+        switch (found) {
+            .unavailable => return null,
+            .key => |k| s.signer = .{ .key = k },
+            .none => {
+                var key: [credentials.save_key_len]u8 = undefined;
+                defer std.crypto.secureZero(u8, &key);
+                std.Io.randomSecure(std.Io.Threaded.global_single_threaded.io(), &key) catch return null;
+                s.signer = .{ .key = key, .fresh = true };
+                var store = save.Store.init(rt, save.store.default_dir);
+                defer store.deinit();
+                store.signer = &s.signer.?;
+                finishAdopt(rt, &creds, &key, store.adopt());
+            },
+        }
+        return &s.signer.?;
+    }
+
+    /// Zeroes the key. `deinit` calls it.
+    pub fn wipeKey(s: *State) void {
+        if (s.signer) |*sg| std.crypto.secureZero(u8, &sg.key);
+        s.signer = null;
     }
 
     fn openRuntime(s: *const State, app: *app_mod.App) !*io.Runtime {
@@ -190,6 +248,7 @@ pub const State = struct {
         defer rt.destroy();
         var store = save.Store.init(rt, save.store.default_dir);
         defer store.deinit();
+        store.signer = s.signerFor(rt);
         try store.save(s.slot, bytes);
         s.last_key = key;
         s.written += 1;
@@ -242,10 +301,190 @@ fn WorldWire(comptime Module: type) type {
     };
 }
 
+/// Failed `adopt` runs after which the key is stored anyway. A file `adopt` can never read or write would otherwise stop the
+/// key from ever being stored. The files it could not sign load as `suspect`, which blocks nothing.
+const max_adopt_failures = 2;
+const adopt_tries_file = save.store.default_dir ++ "/adopt-tries";
+
+/// The key is stored only after `adopt` finished. When it failed, the count of failed launches is kept in a marker file in
+/// the saves directory (a decimal number: not a save, and `adopt` never looks at it); the key is stored with the
+/// `max_adopt_failures`th failure. A failed key store is not retried: the next launch repeats it all.
+fn finishAdopt(rt: *io.Runtime, creds: *credentials.Credentials, key: *const [credentials.save_key_len]u8, adopted: anyerror!void) void {
+    if (adopted) |_| {} else |err| {
+        const tries = (failedAdopts(rt)) + 1;
+        sdl.SDL_Log("engine: signing the existing saves failed (%s), failed launch %u of %u", @errorName(err).ptr, @as(c_uint, tries), @as(c_uint, max_adopt_failures));
+        if (tries < max_adopt_failures) {
+            var buf: [12]u8 = undefined;
+            const text = std.fmt.bufPrint(&buf, "{d}", .{tries}) catch return;
+            rt.writeFileAtomic(adopt_tries_file, text) catch {};
+            return;
+        }
+    }
+    if (creds.storeSaveKey(key)) rt.deleteFile(adopt_tries_file) catch {};
+}
+
+fn failedAdopts(rt: *io.Runtime) u8 {
+    const raw = rt.readFile(adopt_tries_file) catch return 0;
+    defer rt.gpa.free(raw);
+    return std.fmt.parseInt(u8, std.mem.trim(u8, raw, " \n"), 10) catch 0;
+}
+
+pub fn deinit(s: *State, _: *Ctx) void {
+    s.wipeKey();
+}
+
 pub fn after_event(s: *State, ctx: *Ctx, ev: host.app.Event) !void {
     switch (ev) {
         .background => if (s.on_background) s.auto(ctx, "background"),
         .terminating => if (s.on_terminating) s.auto(ctx, "terminating"),
         else => {},
     }
+}
+
+// ---- signing tests ---------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+const SignFixture = struct {
+    tmp: testing.TmpDir,
+    rt: *io.Runtime,
+    mem: credentials.Memory = .{},
+
+    fn init(f: *SignFixture) !void {
+        f.* = .{ .tmp = testing.tmpDir(.{}), .rt = undefined };
+        var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const n = try f.tmp.dir.realPath(testing.io, &buf);
+        f.rt = try io.Runtime.create(testing.allocator, buf[0..n], .{});
+    }
+
+    fn deinit(f: *SignFixture) void {
+        f.rt.destroy();
+        f.tmp.cleanup();
+    }
+
+    fn state(f: *SignFixture) State {
+        return .{ .sign = true, .key_backend = .{ .memory = &f.mem } };
+    }
+
+    /// A v1 save of slot `run` holding `n`, as a build without signing wrote it.
+    fn writePlain(f: *SignFixture, n: u32) !void {
+        var doc = save.Doc.init(testing.allocator);
+        defer doc.deinit();
+        var text: [32]u8 = undefined;
+        try doc.putText("counter", 1, try std.fmt.bufPrint(&text, "{{\"n\":{d}}}", .{n}));
+        var store = save.Store.init(f.rt, save.store.default_dir);
+        defer store.deinit();
+        try store.saveDoc("run", &doc);
+    }
+
+    fn trust(f: *SignFixture, s: *State) !save.Trust {
+        var store = save.Store.init(f.rt, save.store.default_dir);
+        defer store.deinit();
+        store.signer = s.signerFor(f.rt);
+        var l = try store.loadDoc("run");
+        defer l.doc.deinit();
+        return l.trust;
+    }
+
+    fn fileIsSigned(f: *SignFixture) !bool {
+        const raw = try f.rt.readFile("saves/run.json");
+        defer f.rt.gpa.free(raw);
+        return save.sign.isSigned(raw);
+    }
+};
+
+test "engine saves signing: the first launch makes a key, signs the saves already there, stores the key last" {
+    var f: SignFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.writePlain(4);
+
+    var s1 = f.state();
+    defer s1.wipeKey();
+    try testing.expectEqual(save.Trust.first_seen, try f.trust(&s1));
+    try testing.expect(s1.signer.?.fresh);
+    try testing.expect(f.mem.key != null);
+    try testing.expect(try f.fileIsSigned());
+    try testing.expect(!f.rt.fileExists("saves/adopt-tries"));
+
+    var s2 = f.state(); // the next launch
+    defer s2.wipeKey();
+    try testing.expectEqual(save.Trust.verified, try f.trust(&s2));
+    try testing.expect(!s2.signer.?.fresh);
+
+    try f.writePlain(5); // a v1 file after a key exists is an edit
+    try testing.expectEqual(save.Trust.suspect, try f.trust(&s2));
+}
+
+test "engine saves signing: off by default, and never a key while the store cannot be read" {
+    var f: SignFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.writePlain(1);
+
+    var off: State = .{ .key_backend = .{ .memory = &f.mem } };
+    try testing.expectEqual(save.Trust.unchecked, try f.trust(&off));
+    try testing.expect(f.mem.key == null);
+
+    var s = f.state();
+    defer s.wipeKey();
+    f.mem.fail_key_loads = 1;
+    try testing.expectEqual(save.Trust.unchecked, try f.trust(&s));
+    try testing.expect(f.mem.key == null);
+    try testing.expect(s.signer == null);
+    try testing.expect(!try f.fileIsSigned());
+}
+
+test "engine saves signing: a key that could not be stored costs nothing, the next launch signs again" {
+    var f: SignFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.writePlain(8);
+
+    var s1 = f.state();
+    defer s1.wipeKey();
+    f.mem.fail_key_stores = 1;
+    try testing.expectEqual(save.Trust.first_seen, try f.trust(&s1));
+    try testing.expect(f.mem.key == null);
+
+    var s2 = f.state();
+    defer s2.wipeKey();
+    try testing.expectEqual(save.Trust.first_seen, try f.trust(&s2));
+    try testing.expect(f.mem.key != null);
+    var s3 = f.state();
+    defer s3.wipeKey();
+    try testing.expectEqual(save.Trust.verified, try f.trust(&s3));
+}
+
+test "engine saves signing: after two launches that could not sign every file the key is stored anyway" {
+    var f: SignFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var creds = credentials.Credentials.init(.{ .memory = &f.mem });
+    const key: [credentials.save_key_len]u8 = @splat(9);
+
+    finishAdopt(f.rt, &creds, &key, error.IoError);
+    try testing.expect(f.mem.key == null);
+    try testing.expectEqual(@as(u8, 1), failedAdopts(f.rt));
+
+    finishAdopt(f.rt, &creds, &key, error.IoError);
+    try testing.expectEqualSlices(u8, &key, &f.mem.key.?);
+    try testing.expect(!f.rt.fileExists(adopt_tries_file));
+
+    f.mem.key = null;
+    finishAdopt(f.rt, &creds, &key, {});
+    try testing.expect(f.mem.key != null);
+}
+
+test "engine saves signing: wipeKey destroys the key and drops the signer" {
+    var f: SignFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var s = f.state();
+    _ = s.signerFor(f.rt).?;
+    const original = s.signer.?.key;
+    const at: *const [credentials.save_key_len]u8 = &s.signer.?.key;
+    s.wipeKey();
+    try testing.expect(s.signer == null);
+    try testing.expect(!std.mem.eql(u8, at, &original));
 }

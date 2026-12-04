@@ -37,6 +37,8 @@ pub const credentials = struct {
     pub const load: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "load", .sig = "()[B" };
     pub const store: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "store", .sig = "([B)Z" };
     pub const clear: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "clear", .sig = "()V" };
+    pub const load_save_key: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "loadSaveKey", .sig = "()[B" };
+    pub const store_save_key: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "storeSaveKey", .sig = "([B)Z" };
 };
 
 pub const firebase = struct {

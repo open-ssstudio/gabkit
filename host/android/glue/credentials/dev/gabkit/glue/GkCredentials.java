@@ -25,6 +25,10 @@ import javax.crypto.spec.GCMParameterSpec;
  * no-backup directory, so a restored backup cannot carry a blob whose key is gone. File format: version byte 1, 12-byte
  * IV, ciphertext with the GCM tag. EncryptedSharedPreferences is deprecated, hence this.
  *
+ * The save-signing key (docs/formats/save.md "Signed saves", docs/engine.md "Saves") is a second, separate entry: its
+ * own Keystore alias and file, so signing out, which deletes the session entry, never touches it. It is 32 random bytes
+ * made by the game's native side, stored with the same scheme.
+ *
  * Calls are synchronous on the game thread (a Keystore operation takes a few milliseconds): gk_auth wants the blob
  * persisted before it acts on the session.
  */
@@ -32,6 +36,9 @@ public final class GkCredentials {
     private static final String TAG = "GabKit";
     private static final String KEY_ALIAS = "gabkit.credential.v1";
     private static final String FILE = "gabkit-credential.bin";
+    private static final String SAVE_KEY_ALIAS = "gabkit.savekey.v1";
+    private static final String SAVE_KEY_FILE = "gabkit-savekey.bin";
+    private static final int SAVE_KEY_BYTES = 32;
     private static final String KEYSTORE = "AndroidKeyStore";
     private static final int VERSION = 1;
     private static final int IV_BYTES = 12;
@@ -39,17 +46,17 @@ public final class GkCredentials {
 
     private GkCredentials() {}
 
-    private static File file() {
-        return new File(GkContext.context().getNoBackupFilesDir(), FILE);
+    private static File file(String name) {
+        return new File(GkContext.context().getNoBackupFilesDir(), name);
     }
 
-    private static SecretKey key(boolean create) throws GeneralSecurityException, IOException {
+    private static SecretKey key(String alias, boolean create) throws GeneralSecurityException, IOException {
         KeyStore store = KeyStore.getInstance(KEYSTORE);
         store.load(null);
-        if (store.containsAlias(KEY_ALIAS)) return (SecretKey) store.getKey(KEY_ALIAS, null);
+        if (store.containsAlias(alias)) return (SecretKey) store.getKey(alias, null);
         if (!create) return null;
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
-        generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+        generator.init(new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
@@ -67,37 +74,41 @@ public final class GkCredentials {
      */
     public static byte[] load() {
         synchronized (LOCK) {
-            File file = file();
-            if (!file.isFile()) return NONE;
-            byte[] data;
-            try {
-                data = new byte[(int) file.length()];
-                try (FileInputStream in = new FileInputStream(file)) {
-                    int read = 0;
-                    while (read < data.length) {
-                        int n = in.read(data, read, data.length - read);
-                        if (n < 0) break;
-                        read += n;
-                    }
-                    if (read != data.length) return unavailable("short read");
+            return load(KEY_ALIAS, FILE);
+        }
+    }
+
+    private static byte[] load(String alias, String name) {
+        File file = file(name);
+        if (!file.isFile()) return NONE;
+        byte[] data;
+        try {
+            data = new byte[(int) file.length()];
+            try (FileInputStream in = new FileInputStream(file)) {
+                int read = 0;
+                while (read < data.length) {
+                    int n = in.read(data, read, data.length - read);
+                    if (n < 0) break;
+                    read += n;
                 }
-            } catch (IOException | RuntimeException failure) {
-                return unavailable(failure.getClass().getSimpleName());
+                if (read != data.length) return unavailable("short read");
             }
-            if (data.length < 1 + IV_BYTES + 16 || data[0] != VERSION) return dead(file, "bad header");
-            try {
-                SecretKey key = key(false);
-                if (key == null) return dead(file, "key missing");
-                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, data, 1, IV_BYTES));
-                return cipher.doFinal(data, 1 + IV_BYTES, data.length - 1 - IV_BYTES);
-            } catch (KeyPermanentlyInvalidatedException failure) {
-                return dead(file, "key invalidated");
-            } catch (AEADBadTagException failure) {
-                return dead(file, "authentication failed");
-            } catch (GeneralSecurityException | IOException | RuntimeException failure) {
-                return unavailable(failure.getClass().getSimpleName());
-            }
+        } catch (IOException | RuntimeException failure) {
+            return unavailable(failure.getClass().getSimpleName());
+        }
+        if (data.length < 1 + IV_BYTES + 16 || data[0] != VERSION) return dead(file, "bad header");
+        try {
+            SecretKey key = key(alias, false);
+            if (key == null) return dead(file, "key missing");
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, data, 1, IV_BYTES));
+            return cipher.doFinal(data, 1 + IV_BYTES, data.length - 1 - IV_BYTES);
+        } catch (KeyPermanentlyInvalidatedException failure) {
+            return dead(file, "key invalidated");
+        } catch (AEADBadTagException failure) {
+            return dead(file, "authentication failed");
+        } catch (GeneralSecurityException | IOException | RuntimeException failure) {
+            return unavailable(failure.getClass().getSimpleName());
         }
     }
 
@@ -115,33 +126,57 @@ public final class GkCredentials {
     /** Replaces the stored blob atomically. False when it could not be written. */
     public static boolean store(byte[] blob) {
         synchronized (LOCK) {
-            File file = file();
-            File temp = new File(file.getPath() + ".tmp");
-            try {
-                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                cipher.init(Cipher.ENCRYPT_MODE, key(true)); // the Keystore picks a fresh IV for every encryption
-                byte[] iv = cipher.getIV();
-                byte[] encrypted = cipher.doFinal(blob);
-                try (FileOutputStream out = new FileOutputStream(temp)) {
-                    out.write(VERSION);
-                    out.write(iv);
-                    out.write(encrypted);
-                    out.getFD().sync();
-                }
-                if (!temp.renameTo(file)) throw new IOException("rename failed");
-                return true;
-            } catch (GeneralSecurityException | IOException | RuntimeException failure) {
-                Log.w(TAG, "Could not store the credential: " + failure.getClass().getSimpleName());
-                temp.delete();
-                return false;
-            }
+            return store(KEY_ALIAS, FILE, blob);
         }
     }
 
-    /** Deletes the stored blob and its key. */
+    private static boolean store(String alias, String name, byte[] blob) {
+        File file = file(name);
+        File temp = new File(file.getPath() + ".tmp");
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key(alias, true)); // the Keystore picks a fresh IV for every encryption
+            byte[] iv = cipher.getIV();
+            byte[] encrypted = cipher.doFinal(blob);
+            try (FileOutputStream out = new FileOutputStream(temp)) {
+                out.write(VERSION);
+                out.write(iv);
+                out.write(encrypted);
+                out.getFD().sync();
+            }
+            if (!temp.renameTo(file)) throw new IOException("rename failed");
+            return true;
+        } catch (GeneralSecurityException | IOException | RuntimeException failure) {
+            Log.w(TAG, "Could not store the credential: " + failure.getClass().getSimpleName());
+            temp.delete();
+            return false;
+        }
+    }
+
+    /**
+     * The save-signing key: 32 bytes, an empty array when there is none (or it can never be read again, which drops the
+     * entry: a lost key), null when the Keystore cannot be read right now. The game never makes a new key on null.
+     */
+    public static byte[] loadSaveKey() {
+        synchronized (LOCK) {
+            byte[] key = load(SAVE_KEY_ALIAS, SAVE_KEY_FILE);
+            if (key == null || key.length == 0) return key;
+            if (key.length == SAVE_KEY_BYTES) return key;
+            return dead(file(SAVE_KEY_FILE), "save key has the wrong length");
+        }
+    }
+
+    /** Replaces the save-signing key. False when it could not be written. */
+    public static boolean storeSaveKey(byte[] key) {
+        synchronized (LOCK) {
+            return key != null && key.length == SAVE_KEY_BYTES && store(SAVE_KEY_ALIAS, SAVE_KEY_FILE, key);
+        }
+    }
+
+    /** Deletes the stored blob and its key. The save-signing key is a separate entry and stays. */
     public static void clear() {
         synchronized (LOCK) {
-            file().delete();
+            file(FILE).delete();
             try {
                 KeyStore store = KeyStore.getInstance(KEYSTORE);
                 store.load(null);
