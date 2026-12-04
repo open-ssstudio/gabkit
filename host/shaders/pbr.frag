@@ -350,7 +350,13 @@ vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, medium
         float atten = window * window / (dist2 + 0.0625);
         bool spot = uintBitsToFloat(lit[rec + 1u].w) > 0.5;
         if (spot) {                                         // axis and scale, offset
+#ifdef SLIM
+            // Read as components, not through a vec4: the vec4 stays live beside the light vector and sets the slim loop's register peak.
             float cone = clamp(dot(-to_light, uintBitsToFloat(lit[rec + 2u].xyz)) * inversesqrt(max(dist2, 1e-8)) * uintBitsToFloat(lit[rec + 2u].w) + uintBitsToFloat(lit[rec + 3u].x), 0.0, 1.0);
+#else
+            vec4 c = ld(rec + 2u);
+            float cone = clamp(dot(-to_light, c.xyz) * inversesqrt(max(dist2, 1e-8)) * c.w + uintBitsToFloat(lit[rec + 3u].x), 0.0, 1.0);
+#endif
             atten *= cone * cone;
         }
         if (atten <= 0.0) continue;
@@ -428,7 +434,6 @@ void main() {
 #ifdef LIGHTS
 #ifdef SLIM
     const float spec_boost = 1.0;
-    const float puddle_w = 0.0;
 #else
     float spec_boost = 1.0;
     float puddle_w = 0.0;

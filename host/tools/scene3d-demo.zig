@@ -574,11 +574,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         .shot => |path| {
             demo.time = at;
             demo.ortho = ortho;
-            // The lit pipelines without shadows or rain are made a frame at a time (the full ones draw meanwhile): the shot is the 25th frame.
-            for (0..24) |_| _ = try drawer.render(target, try demo.frame());
+            if (lit_lights) try drawer.prepareLights(.{});
             _ = try drawer.render(target, try demo.frame());
-            const stats = drawer.scene3dStats();
-            if (@hasField(@TypeOf(stats), "slim_draws")) std.debug.print("slim draws {d} of {d}\n", .{ stats.slim_draws, stats.draws });
             try demo_common.ensureParent(init.io, path);
             try target.writePng(a, path);
         },

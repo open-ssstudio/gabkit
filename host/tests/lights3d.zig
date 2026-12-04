@@ -343,16 +343,21 @@ test "a lit scene without shadows or rain draws through the slim pipelines with 
     const vat = try rig.drawer.loadVat(skinned, vat_bytes);
     const pal = try fixture.palette(a, false, 0.5, 0);
     defer a.free(pal);
+    const tested = try loadCube(a, rig, .{ .metallic = 0, .roughness = 0.6, .alpha_mode = .mask, .alpha_cutoff = 0.5, .base_color = .{ 0.8, 0.5, 0.2, 0.9 } });
+    const glass = try loadCube(a, rig, .{ .metallic = 0, .roughness = 0.4, .alpha_mode = .blend, .base_color = .{ 0.3, 0.6, 0.9, 0.5 } });
     var instances = [_]gpu.Instance3d{
         ground(rig),
         boxAt(rig, 0, 1, 0, 2),
+        .{ .mesh = tested, .world = Mat4.fromTrs(.{ .translation = Vec3.init(3, 0.5, -1), .scale = Vec3.splat(1) }) },
+        .{ .mesh = glass, .world = Mat4.fromTrs(.{ .translation = Vec3.init(-1, 0.5, 0), .scale = Vec3.splat(1) }) },
         .{ .mesh = rig.cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(-3, 0.5, 1), .scale = Vec3.splat(1) }), .flash = .{ 1, 0.14, 0.1, 0.45 }, .emissive = .{ 0.2, 0.1, 0 } },
         .{ .mesh = skinned, .world = Mat4.translation(Vec3.init(2, 0, 2)), .skin = pal },
     };
     var crowd: [6]gpu.VatInstance3d = undefined;
     for (&crowd, 0..) |*inst, i| inst.* = .{ .vat = vat, .world = Mat4.translation(Vec3.init(@as(f32, @floatFromInt(i)) * 0.5 - 2, 0, 3)), .time = @as(f32, @floatFromInt(i)) * 0.1 };
+    // The first lamp asks for a shadow, which a scene without shadow maps cannot give: it is still a slim scene.
     const lamps = [_]gpu.Light3d{
-        .{ .position = .{ 1.5, 2, 1 }, .range = 7, .color = .{ 1, 0.7, 0.4 }, .intensity = 4 },
+        .{ .position = .{ 1.5, 2, 1 }, .range = 7, .color = .{ 1, 0.7, 0.4 }, .intensity = 4, .shadow = true },
         .{ .kind = .spot, .position = .{ -3, 4, 3 }, .direction = .{ 0.5, -1, -0.5 }, .range = 12, .intensity = 20 },
     };
     var scene: gpu.Scene3d = .{
@@ -379,7 +384,7 @@ test "a lit scene without shadows or rain draws through the slim pipelines with 
         if (stats.slim_draws == stats.draws) break;
     }
     const slim = rig.drawer.scene3dStats();
-    try testing.expect(slim.draws >= 3 and slim.slim_draws == slim.draws);
+    try testing.expect(slim.draws >= 5 and slim.slim_draws == slim.draws);
     // Shadows or rain bring the full shader back, with their own pixels.
     scene.shadows = .{ .cascades = 2, .sun_resolution = 256, .light_resolution = 128 };
     try shoot(rig, scene);
@@ -388,6 +393,63 @@ test "a lit scene without shadows or rain draws through the slim pipelines with 
     scene.wet = .{};
     try shoot(rig, scene);
     try testing.expectEqual(@as(u32, 0), rig.drawer.scene3dStats().slim_draws);
+}
+
+fn loadCube(a: std.mem.Allocator, rig: *Rig, material: host.shapes.MaterialIn) !gpu.MeshId {
+    const bytes = try host.shapes.cube(a, 1, material, &.{});
+    defer a.free(bytes);
+    return rig.drawer.loadMesh(bytes, null);
+}
+
+fn countPipes(state: anytype, comptime field: []const u8) usize {
+    var n: usize = 0;
+    for (state.pipes) |set| {
+        const list = if (comptime std.mem.eql(u8, field, "slim")) set.slim else set.pipes.lit;
+        for (list) |h| n += @intFromBool(h != null);
+    }
+    return n;
+}
+
+test "after prepareLights a slim scene creates no pipeline: a blended decal draws through the warmed slim one, a later skinned model through the full one" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const decal = try loadCube(a, rig, .{ .metallic = 0, .roughness = 0.5, .alpha_mode = .blend, .base_color = .{ 0.4, 0.1, 0.1, 0.6 } });
+    const skinned_bytes = try fixture.skinnedBlob(a, false, strip_color);
+    defer a.free(skinned_bytes);
+    const skinned = try rig.drawer.loadMesh(skinned_bytes, null);
+    const pal = try fixture.palette(a, false, 0.5, 0);
+    defer a.free(pal);
+    const state = &rig.drawer.scene;
+    try rig.drawer.prepareLights(.{});
+    // Static meshes only (six variants), in the one format the scenes draw to.
+    try testing.expectEqual(@as(usize, 6), countPipes(state, "slim"));
+    const lit_before = countPipes(state, "lit");
+    const lamps = [_]gpu.Light3d{.{ .position = .{ 1, 2, 1 }, .range = 7, .intensity = 4 }};
+    var instances = [_]gpu.Instance3d{
+        ground(rig),
+        .{ .mesh = decal, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 0.02, 0), .scale = Vec3.init(2, 0.02, 2) }) },
+    };
+    var scene: gpu.Scene3d = .{
+        .camera = lookCamera(Vec3.init(0, 8, 7), Vec3.init(0, 0, 0.5)),
+        .clear = .{ .color_depth = grey },
+        .lighting = .{ .sun = .{ .direction = .{ 0.3, -1, -0.5 }, .intensity = 0.8 }, .ambient = .{ .flat = .{ 0.1, 0.1, 0.1 } } },
+        .instances = &instances,
+        .lights = &lamps,
+    };
+    try shoot(rig, scene);
+    const first = rig.drawer.scene3dStats();
+    try testing.expect(first.draws >= 2 and first.slim_draws == first.draws);
+    try testing.expectEqual(@as(usize, 6), countPipes(state, "slim"));
+    try testing.expectEqual(lit_before, countPipes(state, "lit"));
+    // A skinned model nobody hinted gets its full lit pipeline at the frame boundary (as before), and no slim one is made after the warm-up.
+    instances = .{ ground(rig), .{ .mesh = skinned, .world = Mat4.translation(Vec3.init(1, 0, 1)), .skin = pal } };
+    scene.instances = &instances;
+    try shoot(rig, scene);
+    try shoot(rig, scene);
+    const mixed = rig.drawer.scene3dStats();
+    try testing.expectEqual(@as(usize, 6), countPipes(state, "slim"));
+    try testing.expect(mixed.slim_draws < mixed.draws);
 }
 
 test "two lit scenes in one frame, the second with a lamp, each read their own chunk of the light buffer and their own shadows" {
