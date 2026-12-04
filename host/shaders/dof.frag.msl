@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 9ac18b382fa6e1455606d651759633e036353e4656ba315bc42243b05c9730b7
+// GabKit source SHA-256: c4ac303d44eca3e746000b23f08be88506202ee1f25e6d05e08a49684e0ba7ca
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -24,48 +24,48 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-float cocAt(thread const int2& p, thread const float& z, constant Params& _37)
+float cocAt(thread const int2& p, thread const float& z, constant Params& _26)
 {
-    float m = _37.mode.x;
+    float m = _26.mode.x;
     if (m < 0.5)
     {
         if (z <= 0.0)
         {
-            return _37.mode.y;
+            return _26.mode.y;
         }
-        float n = (z * _37.clip_map.z) - _37.clip_map.x;
-        float inv_d = n / fast::max(_37.clip_map.y - (z * _37.clip_map.w), n * 9.9999997473787516355514526367188e-05);
-        return fast::clamp(_37.a.y * ((1.0 / _37.a.x) - inv_d), -_37.mode.y, _37.mode.y);
+        float n = (z * _26.clip_map.z) - _26.clip_map.x;
+        float inv_d = n / fast::max(_26.clip_map.y - (z * _26.clip_map.w), n * 9.9999997473787516355514526367188e-05);
+        return fast::clamp(_26.a.y * ((1.0 / _26.a.x) - inv_d), -_26.mode.y, _26.mode.y);
     }
     if (m < 1.5)
     {
-        float y = ((float(p.y) + 0.5) - _37.view.y) / _37.view.w;
-        float s = (abs(y - _37.a.x) - _37.a.y) / fast::max(_37.a.z, 9.9999997473787516355514526367188e-05);
-        float r = _37.mode.y * smoothstep(0.0, 1.0, s);
-        float _142;
-        if (y > _37.a.x)
+        float y = ((float(p.y) + 0.5) - _26.view.y) / _26.view.w;
+        float s = (abs(y - _26.a.x) - _26.a.y) / fast::max(_26.a.z, 9.9999997473787516355514526367188e-05);
+        float r = _26.mode.y * smoothstep(0.0, 1.0, s);
+        float _131;
+        if (y > _26.a.x)
         {
-            _142 = -r;
+            _131 = -r;
         }
         else
         {
-            _142 = r;
+            _131 = r;
         }
-        return _142;
+        return _131;
     }
     float4 v = float4(float2(p), z, 1.0);
-    float s_1 = dot(_37.plane_num, v) / dot(_37.plane_den, v);
-    float r_1 = _37.mode.y * smoothstep(0.0, 1.0, (abs(s_1) - _37.b.x) / fast::max(_37.b.y, 9.9999997473787516355514526367188e-05));
-    float _189;
+    float s_1 = dot(_26.plane_num, v) / dot(_26.plane_den, v);
+    float r_1 = _26.mode.y * smoothstep(0.0, 1.0, (abs(s_1) - _26.b.x) / fast::max(_26.b.y, 9.9999997473787516355514526367188e-05));
+    float _178;
     if (s_1 > 0.0)
     {
-        _189 = r_1;
+        _178 = r_1;
     }
     else
     {
-        _189 = -r_1;
+        _178 = -r_1;
     }
-    return _189;
+    return _178;
 }
 
 static inline __attribute__((always_inline))
@@ -74,11 +74,11 @@ float _noise2(thread const float2& p)
     return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
 }
 
-fragment main0_out main0(constant Params& _37 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+fragment main0_out main0(constant Params& _26 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
-    int2 lo = int2(floor(_37.box.xy));
-    int2 hi = int2(ceil(_37.box.xy + _37.box.zw)) - int2(1);
+    int2 lo = int2(floor(_26.box.xy));
+    int2 hi = int2(ceil(_26.box.xy + _26.box.zw)) - int2(1);
     int2 p = int2(gl_FragCoord.xy);
     float4 c0 = t_color.read(uint2(p), 0);
     bool _237 = any(p < lo);
@@ -99,11 +99,11 @@ fragment main0_out main0(constant Params& _37 [[buffer(0)]], texture2d<float> t_
     float z0 = t_depth.read(uint2(p), 0).x;
     int2 param = p;
     float param_1 = z0;
-    float r0 = abs(cocAt(param, param_1, _37));
+    float r0 = abs(cocAt(param, param_1, _26));
     float _270;
-    if (_37.mode.w > 0.5)
+    if (_26.mode.w > 0.5)
     {
-        _270 = fast::max(r0, _37.mode.y);
+        _270 = fast::max(r0, _26.mode.y);
     }
     else
     {
@@ -115,11 +115,11 @@ fragment main0_out main0(constant Params& _37 [[buffer(0)]], texture2d<float> t_
         out.out_color = c0;
         return out;
     }
-    bool _290 = _37.mode.x > 0.5;
+    bool _290 = _26.mode.x > 0.5;
     bool _296;
     if (_290)
     {
-        _296 = _37.mode.x < 1.5;
+        _296 = _26.mode.x < 1.5;
     }
     else
     {
@@ -128,7 +128,7 @@ fragment main0_out main0(constant Params& _37 [[buffer(0)]], texture2d<float> t_
     bool band = _296;
     float3 sum = c0.xyz;
     float total = 1.0;
-    float taps = _37.mode.z;
+    float taps = _26.mode.z;
     float2 param_2 = float2(p);
     float turn = _noise2(param_2) * 6.283185482025146484375;
     float2 dir = float2(cos(turn), sin(turn));
@@ -149,7 +149,7 @@ fragment main0_out main0(constant Params& _37 [[buffer(0)]], texture2d<float> t_
             {
                 int2 param_3 = q;
                 float param_4 = 0.0;
-                rq = abs(cocAt(param_3, param_4, _37));
+                rq = abs(cocAt(param_3, param_4, _26));
                 if (rq > r0)
                 {
                     zq = t_depth.read(uint2(q), 0).x;
@@ -160,7 +160,7 @@ fragment main0_out main0(constant Params& _37 [[buffer(0)]], texture2d<float> t_
                 zq = t_depth.read(uint2(q), 0).x;
                 int2 param_5 = q;
                 float param_6 = zq;
-                rq = abs(cocAt(param_5, param_6, _37));
+                rq = abs(cocAt(param_5, param_6, _26));
             }
         }
         if (zq < z0)

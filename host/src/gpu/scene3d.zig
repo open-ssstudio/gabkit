@@ -684,7 +684,8 @@ pub const AoHint = struct {
     formats: u8 = 0,
 };
 
-/// Taps per pixel of the depth of field's gather: 12, 24 and 48.
+/// The depth of field's level (docs/3d.md "Depth of field"): `low` blurs a half-size copy with a Gaussian and mixes it in by the radius, `medium`
+/// and `high` gather 24 taps a pixel, `medium` at half size and `high` at full size. Changeable every frame once the pipelines are warm.
 pub const DofQuality = enum { low, medium, high };
 
 /// A thin lens (perspective cameras). The circle of confusion follows the physical formula for a lens of this focal length and
@@ -718,7 +719,8 @@ pub const Dof3d = struct {
     /// The largest blur radius in pixels of the world target (0.5 to 32).
     max_radius: f32 = 6,
     quality: DofQuality = .medium,
-    /// A blurred foreground also spreads over the sharp pixels behind it (costs nothing, but softens silhouettes).
+    /// A blurred foreground also spreads over the sharp pixels behind it (softens silhouettes). Only the full-size gather does it, so a scene with it
+    /// draws that gather at any `quality`, at the price of `.high`.
     near_spread: bool = false,
 
     /// What `dof_effect.uniformFor` returns (it calls this): the blur's numbers for a scene drawn with `camera` in a target of `target` logical
@@ -740,6 +742,8 @@ pub const DofHint = struct {
     viewport: [2]u32 = .{ 0, 0 },
     /// The world target is RGBA16F (the HDR path) or the RGBA8 fallback; null: what the drawer's post setup uses (`Drawer.prepareDof`).
     hdr: ?bool = null,
+    /// The level the scene starts with: `.high` makes no half-size targets (they are made, and released, with the level).
+    quality: DofQuality = .medium,
 };
 
 /// What `Drawer.prepareSoftParticles` builds ahead of a frame with soft particles: the depth texture the scene keeps.
@@ -4159,16 +4163,11 @@ pub const State = struct {
         const sy = @as(f32, @floatFromInt(ph)) / @as(f32, @floatFromInt(target[1]));
         const vp: [4]f32 = .{ scene_vp[0] * sx, scene_vp[1] * sy, scene_vp[2] * sx, scene_vp[3] * sy };
         const box = scissorOf(vp, pw, ph) orelse return null;
-        const taps: f32 = switch (d.quality) {
-            .low => 12,
-            .medium => 24,
-            .high => 48,
-        };
         var u: DofUniform = std.mem.zeroes(DofUniform);
         u.clip_map = clip_map;
         u.box = .{ @floatFromInt(box[0]), @floatFromInt(box[1]), @floatFromInt(box[2]), @floatFromInt(box[3]) };
         u.view = vp;
-        u.mode = .{ 0, d.max_radius, taps, if (d.near_spread) 1 else 0 };
+        u.mode = .{ 0, d.max_radius, 24, if (d.near_spread) 1 else 0 };
         switch (d.focus) {
             .lens => |l| {
                 // radius px = 0.5 * (sensor px per unit) * A * f * S / (S - f) * (1 / S - 1 / depth), with the aperture A = f / N.
@@ -4192,6 +4191,7 @@ pub const State = struct {
                 u.b = .{ p.half_width, p.falloff, 0, 0 };
             },
         }
+        u.a[3] = @floatFromInt(@intFromEnum(d.quality));
         return u;
     }
 
