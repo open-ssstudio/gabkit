@@ -14,10 +14,10 @@ const shaders = @import("shaders.zig");
 const sdl = host.sdl;
 const gpu = host.gpu;
 const hooks = gpu.hooks3d;
+const layout = @import("gk_impostor_layout");
 
 /// Enemies in one uniform chunk: SDL binds a uniform block with a 4 KiB range (`MAX_UBO_SECTION_SIZE`), so 4096 / 32 records.
 pub const chunk_size = 128;
-pub const max_clips = 8;
 
 /// One enemy as the game states it.
 pub const Impostor = struct {
@@ -30,29 +30,28 @@ pub const Impostor = struct {
     clip: u8,
     /// Relative to the size the atlas was baked at.
     scale: f32 = 1,
-    /// Multiplies the albedo, 0 to 1.
+    /// Multiplies the albedo, 0 to 1: a status that lasts (frozen, poisoned).
     tint: [3]f32 = .{ 1, 1, 1 },
+    /// The colour flash of a hit: the lit enemy is mixed toward `flash[0..3]` (linear colour) by `flash[3]`, 0 to 1. Zero amount is no flash.
+    flash: [4]f32 = .{ 1, 1, 1, 0 },
 };
 
-/// The baked sprites: what `tools/impostor-bake.zig` makes and the effect uploads.
+/// The manifest types (docs/formats/impostor.md), shared with the baker and the generated module.
+pub const Layout = layout.Layout;
+pub const TextureKind = layout.TextureKind;
+pub const max_clips = layout.max_clips;
+
+/// One texture of the set as the game holds it: a PNG file as the baker wrote it, or raw RGBA8 of the layout's size.
+pub const Image = struct {
+    kind: TextureKind,
+    data: []const u8,
+    encoded: bool = true,
+};
+
+/// A baked set: its manifest and the textures the manifest lists. Kinds this version does not draw (emission, depth) may be passed and are ignored.
 pub const Atlas = struct {
-    width: u32,
-    height: u32,
-    /// RGBA8: display-encoded (gamma 2.2) albedo and coverage; and the normal in view space (x right, y up, z towards the camera) as `n * 0.5 + 0.5`.
-    color: []const u8,
-    normal: []const u8,
-    facings: u32,
-    /// Cells of the atlas by column; a cell's index is `(first + frame) * facings + facing`, column first.
-    columns: u32,
-    cell: [2]u32,
-    /// The quad in metres at scale 1: half width, bottom (negative: below the feet), top, and the height lighting is taken at.
-    half_width: f32,
-    bottom: f32,
-    top: f32,
-    light_height: f32,
-    clip_count: u32,
-    /// By clip: the first frame, the frame count, frames a second and 1 when it loops.
-    clips: [max_clips][4]f32,
+    layout: Layout,
+    images: []const Image,
 };
 
 /// What a scene asks for.
@@ -94,12 +93,17 @@ const Frame = extern struct {
 
 const Shade = extern struct { right: [4]f32, up: [4]f32, back: [4]f32, sun_dir: [4]f32, sun_color: [4]f32, sky: [4]f32, ground: [4]f32, misc: [4]f32 };
 
-const Record = extern struct { pos: [3]f32, scale: f32, heading: f32, time: f32, clip_tint: u32, pad: u32 };
+/// `clip_tint`: the clip in the low byte, then the tint as three bytes. `flash`: the flash colour as three bytes, then its amount.
+const Record = extern struct { pos: [3]f32, scale: f32, heading: f32, time: f32, clip_tint: u32, flash: u32 };
 
 /// The scene's record in the payload: the frame block (view projection, box and light grid are filled at draw), the shading block, then `count` records.
 const Header = extern struct { frame: Frame, shade: Shade, count: u32, normal_map: u32, shadow: u32, pad: u32 };
 
 const header_size = std.mem.alignForward(usize, @sizeOf(Header), 16);
+
+fn byte(v: f32) u32 {
+    return @intFromFloat(std.math.clamp(v, 0, 1) * 255 + 0.5);
+}
 
 const PipeSet = struct {
     format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
@@ -116,8 +120,10 @@ const PipeSet = struct {
 pub const ImpostorEffect = struct {
     drawer: *gpu.Drawer,
     color: gpu.Texture,
-    normal: gpu.Texture,
-    atlas: Atlas,
+    /// Absent for a set baked without normals: it is then lit once per enemy.
+    normal: ?gpu.Texture,
+    layout: Layout,
+    clips: [max_clips][4]f32,
     device: ?hooks.Device = null,
     sampler: ?*sdl.SDL_GPUSampler = null,
     dummy: ?*sdl.SDL_GPUBuffer = null,
@@ -125,18 +131,33 @@ pub const ImpostorEffect = struct {
     counted: u64 = 0,
     counts: Stats = .{},
 
-    /// Uploads the atlas. `atlas`'s slices are copied by the upload and may be freed after.
+    /// Uploads the textures. `atlas`'s slices are copied by the upload and may be freed after; its manifest is kept by value, so the clip and
+    /// texture lists it points to (a generated module's constants) must outlive the effect.
     pub fn init(drawer: *gpu.Drawer, atlas: Atlas) !ImpostorEffect {
-        const color = try drawer.loadRgba(atlas.color, atlas.width, atlas.height, atlas.width * 4);
-        errdefer drawer.releaseTexture(color);
-        const normal = try drawer.loadRgba(atlas.normal, atlas.width, atlas.height, atlas.width * 4);
-        return .{ .drawer = drawer, .color = color, .normal = normal, .atlas = atlas };
+        const l = atlas.layout;
+        layout.validate(l) catch return error.BadImpostorLayout;
+        var clips: [max_clips][4]f32 = @splat(.{ 0, 1, 1, 0 });
+        for (l.clips, 0..) |c, i| clips[i] = .{ @floatFromInt(c.first_frame), @floatFromInt(c.frames), c.fps, if (c.loop) 1 else 0 };
+        var color: ?gpu.Texture = null;
+        errdefer if (color) |t| drawer.releaseTexture(t);
+        var normal: ?gpu.Texture = null;
+        errdefer if (normal) |t| drawer.releaseTexture(t);
+        for (atlas.images) |img| {
+            const slot: *?gpu.Texture = switch (img.kind) {
+                .color => &color,
+                .normal => &normal,
+                else => continue,
+            };
+            if (slot.* != null) continue;
+            slot.* = if (img.encoded) try drawer.loadImage(img.data, .{}) else try drawer.loadRgba(img.data, l.width, l.height, l.width * 4);
+        }
+        return .{ .drawer = drawer, .color = color orelse return error.MissingColorTexture, .normal = normal, .layout = l, .clips = clips };
     }
 
     /// Wait for the drawer first (`Drawer.wait`): frames in flight may still use the objects.
     pub fn deinit(r: *ImpostorEffect) void {
         r.drawer.releaseTexture(r.color);
-        r.drawer.releaseTexture(r.normal);
+        if (r.normal) |t| r.drawer.releaseTexture(t);
         if (r.device) |d| {
             for (&r.sets) |*set| set.release(d);
             if (r.sampler) |s| sdl.SDL_ReleaseGPUSampler(d.handle, s);
@@ -163,7 +184,7 @@ pub const ImpostorEffect = struct {
     fn accept(owner: *anyopaque, settings: *const anyopaque, p: *const hooks.SceneParams, out: hooks.PayloadWriter) gpu.hook.AcceptError!?hooks.Needs {
         const r: *ImpostorEffect = @ptrCast(@alignCast(owner));
         const s: *const Impostors3d = @ptrCast(@alignCast(settings));
-        const a = &r.atlas;
+        const a = &r.layout;
         if (s.instances.len == 0) return null;
         var h: Header = std.mem.zeroes(Header);
         const f = &h.frame;
@@ -175,11 +196,11 @@ pub const ImpostorEffect = struct {
         f.sky = p.scene.sky;
         f.ground = p.scene.ground;
         f.quad = .{ a.half_width, a.bottom, a.top, s.depth_bias };
-        f.sprite = .{ @floatFromInt(a.facings), @floatFromInt(a.columns), @as(f32, @floatFromInt(a.cell[0])) / @as(f32, @floatFromInt(a.width)), @as(f32, @floatFromInt(a.cell[1])) / @as(f32, @floatFromInt(a.height)) };
+        f.sprite = .{ @floatFromInt(a.directions), @floatFromInt(a.columns), @as(f32, @floatFromInt(a.cell[0])) / @as(f32, @floatFromInt(a.width)), @as(f32, @floatFromInt(a.cell[1])) / @as(f32, @floatFromInt(a.height)) };
         f.look = .{ 0, a.light_height, if (p.scene.misc[0] > 0.5) 1.0 / 2.2 else 1.0, 0 };
         f.blob = .{ s.shadow_radius, s.shadow_strength, 0.02, 0 };
         f.view_z = p.view_z;
-        f.clips = a.clips;
+        f.clips = r.clips;
         // The camera's axes in the world: right is horizontal, view up completes them.
         const rx = -fwd[2];
         const rz = fwd[0];
@@ -196,7 +217,7 @@ pub const ImpostorEffect = struct {
             .ground = p.scene.ground,
             .misc = .{ p.scene.misc[0], 0, 0, 0 },
         };
-        h.normal_map = @intFromBool(s.normal_map);
+        h.normal_map = @intFromBool(s.normal_map and r.normal != null);
         h.shadow = @intFromBool(s.shadow);
         // Records are written after the header, culled against the frustum with a margin of the card's size.
         const list = out.list;
@@ -218,10 +239,11 @@ pub const ImpostorEffect = struct {
             const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
             const lim = cw * (1 + margin);
             if (@abs(cx) > lim or @abs(cy) > lim) continue;
-            const g: f32 = if (s.normal_map) 1 else s.flat_gain;
+            const g: f32 = if (h.normal_map != 0) 1 else s.flat_gain;
             const t = [3]f32{ sp.tint[0] * g, sp.tint[1] * g, sp.tint[2] * g };
-            const pack = (@as(u32, @intFromFloat(std.math.clamp(t[2], 0, 1) * 255 + 0.5)) << 24) | (@as(u32, @intFromFloat(std.math.clamp(t[1], 0, 1) * 255 + 0.5)) << 16) | (@as(u32, @intFromFloat(std.math.clamp(t[0], 0, 1) * 255 + 0.5)) << 8) | @min(sp.clip, max_clips - 1);
-            records[n] = .{ .pos = sp.position, .scale = sp.scale, .heading = sp.heading, .time = sp.time, .clip_tint = pack, .pad = 0 };
+            const pack = (byte(t[2]) << 24) | (byte(t[1]) << 16) | (byte(t[0]) << 8) | @min(sp.clip, max_clips - 1);
+            const flash = if (sp.flash[3] > 0) (byte(sp.flash[3]) << 24) | (byte(sp.flash[2]) << 16) | (byte(sp.flash[1]) << 8) | byte(sp.flash[0]) else 0;
+            records[n] = .{ .pos = sp.position, .scale = sp.scale, .heading = sp.heading, .time = sp.time, .clip_tint = pack, .flash = flash };
             n += 1;
         }
         h.count = @intCast(n);
@@ -337,7 +359,7 @@ pub const ImpostorEffect = struct {
         const sprite_pipe = set.sprite[@intFromBool(normal_map)] orelse return;
         const blob_pipe = set.blob orelse return;
         const color = p.resolver.resolve(p.resolver.ctx, r.color.handle);
-        const normal = p.resolver.resolve(p.resolver.ctx, r.normal.handle);
+        const normal = p.resolver.resolve(p.resolver.ctx, (r.normal orelse r.color).handle);
         var f = h.frame;
         f.view_proj = p.view_proj;
         f.box = .{ @floatFromInt(p.box[0]), @floatFromInt(p.box[1]), @floatFromInt(p.box[2]), @floatFromInt(p.box[3]) };

@@ -1,5 +1,5 @@
 // Impostor crowd (docs/impostors.md): what the sprite and shadow vertex shaders share. An enemy is one 32-byte
-// record (two uvec4: position and scale, then heading, time, clip and tint) in a uniform chunk of up to 512; the quad is four
+// record (two uvec4: position and scale, then heading, time, clip and tint, flash) in a uniform chunk of up to 512; the quad is four
 // vertices of a strip with no vertex data. Facing and frame are picked here from the heading, the camera and the clock.
 layout(set=0,binding=0,std430) readonly buffer Lit { uvec4 lit[]; };
 layout(set=1,binding=0,std140) uniform Frame {
@@ -20,7 +20,7 @@ layout(set=1,binding=0,std140) uniform Frame {
     vec4 depth_map;  // x: near, y: far, z: slice scale
     vec4 view_z;     // the view depth of a world point is dot(view_z.xyz, p) + view_z.w
     vec4 screen;     // xy: the viewport origin in target pixels, zw: clusters per pixel
-    vec4 clips[8];   // x: first frame, y: frame count, z: frames per second, w: 1 when it loops
+    vec4 clips[16];   // x: first frame, y: frame count, z: frames per second, w: 1 when it loops
 };
 layout(set=1,binding=1,std140) uniform Chunk { uvec4 inst[256]; };
 
@@ -33,6 +33,7 @@ struct Enemy {
     float time;
     uint clip;
     vec3 tint;
+    vec4 flash;      // rgb: the flash colour (linear), a: how far the enemy is mixed toward it
 };
 
 Enemy enemyAt(uint id) {
@@ -44,6 +45,7 @@ Enemy enemyAt(uint id) {
     e.heading = uintBitsToFloat(b.x);
     e.time = uintBitsToFloat(b.y);
     e.clip = b.z & 255u;
+    e.flash = vec4(float(b.w & 255u), float((b.w >> 8u) & 255u), float((b.w >> 16u) & 255u), float((b.w >> 24u) & 255u)) * (1.0 / 255.0);
     e.tint = vec3(float((b.z >> 8u) & 255u), float((b.z >> 16u) & 255u), float((b.z >> 24u) & 255u)) * (1.0 / 255.0);
     return e;
 }
@@ -59,7 +61,7 @@ uvec2 cellOf(Enemy e, vec3 b) {
     float n = sprite.x;
     float rel = e.heading - atan(b.x, b.z);
     float k = mod(floor(rel * (n / TAU) + 0.5), n);
-    vec4 c = clips[e.clip & 7u];
+    vec4 c = clips[e.clip & 15u];
     float t = max(e.time, 0.0) * c.z;
     float f = c.w > 0.5 ? mod(floor(t), c.y) : min(floor(t), c.y - 1.0);
     uint idx = uint((c.x + f) * n + k);

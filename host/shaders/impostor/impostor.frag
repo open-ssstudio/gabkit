@@ -7,8 +7,10 @@ layout(location=0) in vec2 v_uv;
 layout(location=1) flat in vec3 v_colour;
 layout(location=2) flat in vec3 v_dir;
 layout(location=3) flat in vec3 v_tint;
+layout(location=4) flat in vec4 v_flash;
 #else
 layout(location=1) flat in vec3 v_light;
+layout(location=2) flat in vec4 v_flash;
 #endif
 layout(location=0) out vec4 out_color;
 layout(set=2,binding=0) uniform sampler2D t_color;
@@ -36,8 +38,11 @@ void main() {
     if (sun_dir.w > 0.5) sum += sun_color.rgb * clamp(dot(n, sun_dir.xyz), 0.0, 1.0);
     sum += v_colour * clamp(dot(n, v_dir) + 0.4 * (1.0 - length(v_dir)), 0.0, 1.0);
     vec3 lin = pow(c.rgb, vec3(2.2)) * v_tint * sum;
+    // The colour flash (Impostor.flash): mixed toward the flash colour after the lighting, as the mesh shaders do. Zero skips it.
+    if (v_flash.a > 0.0) lin = mix(lin, v_flash.rgb, v_flash.a);
     out_color = vec4(misc.x > 0.5 ? pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2)) : lin, 1.0);
 #else
     out_color = vec4(c.rgb * v_light, 1.0);
+    if (v_flash.a > 0.0) out_color.rgb = mix(out_color.rgb, v_flash.rgb, v_flash.a);
 #endif
 }

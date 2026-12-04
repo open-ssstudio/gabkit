@@ -1424,12 +1424,59 @@ fn addAssetBake(
         }),
     });
     b.addNamedLazyPath("gk-asset-bake-e2e", e2e.getEmittedBin());
+    // The impostor baker (docs/impostors.md): the asset baker in process, then a CPU rasteriser. Needs the mesh baker's libraries.
+    const impostor_baker: ?*std.Build.Step.Compile = if (mesh_enabled) blk: {
+        const impostor_module = b.createModule(.{
+            .root_source_file = b.path("tools/impostor-bake/main.zig"),
+            .target = host,
+            .optimize = tool_optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "gk_asset_bake", .module = lib_module },
+                .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
+                .{ .name = "gk_mesh", .module = host_gabkit.import_table.get("gk_mesh").? },
+                .{ .name = "gk_impostor_layout", .module = host_gabkit.import_table.get("gk_impostor_layout").? },
+            },
+        });
+        impostor_module.addIncludePath(stb.path("."));
+        impostor_module.addCSourceFile(.{ .file = b.path("tools/impostor-bake/stbi.c"), .flags = &.{} });
+        const exe = b.addExecutable(.{ .name = "gk-impostor-bake", .root_module = impostor_module });
+        b.addNamedLazyPath("gk-impostor-bake", exe.getEmittedBin());
+        if (as_root) {
+            const test_module = b.createModule(.{
+                .root_source_file = b.path("tools/impostor-bake/tests.zig"),
+                .target = host,
+                .optimize = .Debug,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "gk_asset_bake", .module = lib_module },
+                    .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
+                    .{ .name = "gk_mesh", .module = host_gabkit.import_table.get("gk_mesh").? },
+                    .{ .name = "gk_impostor_layout", .module = host_gabkit.import_table.get("gk_impostor_layout").? },
+                },
+            });
+            test_module.addIncludePath(stb.path("."));
+            test_module.addCSourceFile(.{ .file = b.path("tools/impostor-bake/stbi.c"), .flags = &.{} });
+            const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_module }));
+            run_tests.setCwd(b.path("."));
+            const step = b.step("test-impostor-bake", "Run the impostor baker's tests (bakes small fixtures)");
+            step.dependOn(&run_tests.step);
+            test_all.dependOn(step);
+        }
+        break :blk exe;
+    } else null;
     if (!as_root) return;
 
     const run = b.addRunFile(baker);
     run.addPassthruArgs();
     run.has_side_effects = true;
     b.step("asset-bake", "Run the asset baker: asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]").dependOn(&run.step);
+    if (impostor_baker) |exe| {
+        const impostor_run = b.addRunArtifact(exe);
+        impostor_run.addPassthruArgs();
+        impostor_run.has_side_effects = true;
+        b.step("impostor-bake", "Bake a model into impostor atlases: impostor-bake -- MODEL.glb [--out DIR] [--clip NAME:FRAMES] [--directions N] [--pitch DEG] [--ppm N] [--no-normals] [--sprite-frames DIR] (docs/impostors.md)").dependOn(&impostor_run.step);
+    }
 
     const unit = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/asset-bake/root.zig"),

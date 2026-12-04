@@ -10,8 +10,10 @@ layout(location=0) out vec2 v_uv;
 layout(location=1) flat out vec3 v_colour;
 layout(location=2) flat out vec3 v_dir;
 layout(location=3) flat out vec3 v_tint;
+layout(location=4) flat out vec4 v_flash;
 #else
 layout(location=1) flat out vec3 v_light;
+layout(location=2) flat out vec4 v_flash;
 #endif
 
 void main() {
@@ -34,9 +36,12 @@ void main() {
     v_colour = colour;
     v_dir = dir;
     v_tint = e.tint;
+    v_flash = e.flash;
 #else
     // The camera-facing normal, leaning up: what a camera-facing card of a person stands for on average.
     vec3 n = normalize(b + vec3(0.0, 0.5, 0.0));
     v_light = pow(max(irradiance(n, colour, dir) * e.tint, vec3(0.0)), vec3(look.z));
+    // The flash colour is mixed in after the encoding here, so it takes the same exponent.
+    v_flash = vec4(pow(e.flash.rgb, vec3(look.z)), e.flash.a);
 #endif
 }

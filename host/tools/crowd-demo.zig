@@ -39,7 +39,6 @@ const impostor = @import("gk_impostor");
 const demo_common = @import("demo-common.zig");
 const crowd_rain = @import("crowd-rain.zig");
 const crowd_water = @import("crowd-water.zig");
-const ibake = @import("impostor-bake.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const g3 = host.scene3d;
@@ -497,6 +496,9 @@ const Demo = struct {
     imp_ab: bool = false,
     imp_settings: impostor.Impostors3d = .{ .instances = &.{} },
     imp_sprites: []impostor.Impostor = &.{},
+    /// The baked clips a unit can show, by role (walk, attack, hit, death): the index in the set, or null when the set has none.
+    imp_clip: [4]?u8 = @splat(null),
+    imp_states: bool = false,
     imp_effects: [1]gpu.SceneEffect3d = undefined,
     /// `--spin`: every unit turns (at its own rate and phase) instead of marching to -x. `--zoom H`: the camera's height in metres.
     spin: bool = false,
@@ -712,16 +714,32 @@ const Demo = struct {
         return -std.math.pi / 2.0 + t * (0.5 + 0.7 * unit01(n * 4 + 5)) + 6.28 * unit01(n * 4 + 6);
     }
 
-    /// The crowd's units as impostors (the game states what a unit is: where, which way, which clip and when).
+    /// The crowd's units as impostors (the game states what a unit is: where, which way, which clip and when). With `--imp-states` some units
+    /// show the hit clip with a flash and some the death clip, to see every clip of a set.
     fn fillImpostors(d: *Demo) void {
-        for (d.crowd, d.imp_sprites) |*u, *sp| {
+        const walk = d.imp_clip[0] orelse 0;
+        for (d.crowd, d.imp_sprites, 0..) |*u, *sp, n| {
             const m = u.world.m;
             sp.* = .{
                 .position = .{ m[12], m[13], m[14] },
                 .heading = std.math.atan2(m[8], m[10]),
                 .time = u.time,
-                .clip = if (u.clip == d.assets.soldier_attack) 1 else 0,
+                .clip = if (u.clip == d.assets.soldier_attack) (d.imp_clip[1] orelse walk) else walk,
                 .tint = .{ u.tint[0], u.tint[1], u.tint[2] },
+            };
+            if (!d.imp_states) continue;
+            const t = d.time + unit01(@intCast(n)) * 4;
+            if (n % 5 == 0) if (d.imp_clip[2]) |hit| {
+                const phase = @mod(t, 3.0);
+                if (phase < 0.6) {
+                    sp.clip = hit;
+                    sp.time = phase;
+                    sp.flash = .{ 1, 1, 1, 1 - phase / 0.6 };
+                }
+            };
+            if (n % 7 == 3) if (d.imp_clip[3]) |death| {
+                sp.clip = death;
+                sp.time = @mod(t, 4.0);
             };
         }
         d.imp_settings.instances = d.imp_sprites;
@@ -1752,9 +1770,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var imp_ab = false;
     var imp_normal = true;
     var imp_shadow = true;
-    var imp_ppm: f32 = 16;
-    var imp_facings: u32 = 8;
+    var imp_ppm: ?f32 = null;
+    var imp_facings: ?u32 = null;
+    var imp_cut: ?f32 = null;
     var imp_bake: ?[]const u8 = null;
+    var imp_baker: ?[]const u8 = null;
+    var imp_clips: ?[]const u8 = null;
+    var imp_states = false;
     var spin = false;
     var zoom: ?f32 = null;
     var focus: [2]f32 = .{ -6, 0 };
@@ -1934,6 +1956,17 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--imp-facings") and has_value) {
             i += 1;
             imp_facings = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--imp-cut") and has_value) {
+            i += 1;
+            imp_cut = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--imp-baker") and has_value) {
+            i += 1;
+            imp_baker = args[i];
+        } else if (std.mem.eql(u8, arg, "--imp-clips") and has_value) {
+            i += 1;
+            imp_clips = args[i];
+        } else if (std.mem.eql(u8, arg, "--imp-states")) {
+            imp_states = true;
         } else if (std.mem.eql(u8, arg, "--imp-bake") and has_value) {
             i += 1;
             imp_bake = args[i];
@@ -2029,17 +2062,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const a = init.gpa;
     const loaded = try Assets.load(a, init.io, baker, work, thick, model);
     defer loaded.deinit(a);
-    const baked: ?ibake.Baked = if (imp or imp_bake != null) try bakeImpostors(a, loaded, imp_ppm, imp_facings, model_scale) else null;
-    defer if (baked) |b| b.deinit(a);
-    if (imp_bake) |dir| {
-        try std.Io.Dir.cwd().createDirPath(init.io, dir);
-        const color = try std.fmt.allocPrint(a, "{s}/atlas-color.png", .{dir});
-        defer a.free(color);
-        const normal = try std.fmt.allocPrint(a, "{s}/atlas-normal.png", .{dir});
-        defer a.free(normal);
-        try ibake.writePng(a, init.io, color, baked.?.color, baked.?.atlas.width, baked.?.atlas.height);
-        try ibake.writePng(a, init.io, normal, baked.?.normal, baked.?.atlas.width, baked.?.atlas.height);
-        return;
+    var set: ?ImpostorSet = null;
+    defer if (set) |*x| x.deinit(a);
+    if (imp or imp_bake != null) {
+        const exe = imp_baker orelse return error.InvalidArguments;
+        set = try bakeImpostors(a, init.io, exe, work, model != null, .{ .dir = imp_bake, .ppm = imp_ppm, .directions = imp_facings, .cut = imp_cut, .clips = imp_clips, .scale = model_scale });
+        if (imp_bake != null) return;
     }
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
@@ -2128,8 +2156,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.focus = focus;
     demo.lantern_walk = lantern_walk;
     demo.unit_scale = model_scale;
-    if (baked) |b| {
-        demo.imp = try impostor.ImpostorEffect.init(&drawer, b.atlas);
+    if (set) |*b| {
+        demo.imp = try impostor.ImpostorEffect.init(&drawer, .{ .layout = b.layout, .images = b.images[0..b.image_count] });
+        for (&demo.imp_clip, [_][]const u8{ "walk", "attack", "hit", "death" }) |*slot, role| {
+            if (b.layout.clipIndex(role)) |ci| slot.* = @intCast(ci);
+        }
+        demo.imp_states = imp_states;
         try demo.imp.?.prepare();
         demo.imp_on = true;
         demo.imp_ab = imp_ab;
@@ -2174,29 +2206,54 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
 }
 
-/// The crowd's model baked into impostors at the demo's camera pitch (35 degrees): a walk of 8 frames and the attack in 6, in `facings` facings;
-/// prints the sizes the decision needs.
-fn bakeImpostors(a: std.mem.Allocator, loaded: Assets, ppm: f32, facings: u32, scale: f32) !ibake.Baked {
-    const mesh = try gk_mesh.Mesh.parse(loaded.soldier_mesh_bytes);
-    const vat = try gk_mesh.Vat.parse(loaded.soldier_vat_bytes);
-    const clips = [_]ibake.ClipSpec{ .{ .name = "walk", .frames = 8 }, .{ .name = "attack", .frames = 6 } };
-    // The demo's camera sits 120 m out at 35 degrees but looks at a point 6 m off the origin, so its true pitch is a little under 35.
+/// A baked impostor set as the baker wrote it: the manifest parsed from its ZON, and the textures' PNG files.
+const ImpostorSet = struct {
+    arena: std.heap.ArenaAllocator,
+    layout: impostor.Layout,
+    images: [2]impostor.Image,
+    image_count: usize,
+
+    fn deinit(set: *ImpostorSet, a: std.mem.Allocator) void {
+        _ = a;
+        set.arena.deinit();
+    }
+};
+
+const ImpostorBake = struct { dir: ?[]const u8, ppm: ?f32, directions: ?u32, cut: ?f32, clips: ?[]const u8, scale: f32 };
+
+/// Bakes the crowd's model into an impostor set with the `impostor-bake` tool at the demo's camera pitch, then reads its files back the way a
+/// game would. The demo's camera sits 120 m out at 35 degrees but looks at a point 6 m off the origin, so its true pitch is a little under 35.
+fn bakeImpostors(gpa: std.mem.Allocator, io: std.Io, exe: []const u8, work: []const u8, real_model: bool, o: ImpostorBake) !ImpostorSet {
+    var set: ImpostorSet = .{ .arena = std.heap.ArenaAllocator.init(gpa), .layout = undefined, .images = undefined, .image_count = 0 };
+    errdefer set.arena.deinit();
+    const a = set.arena.allocator();
     const eye = Vec3.init(@cos(35.0 * std.math.pi / 180.0) * @sin(45.0 * std.math.pi / 180.0), @sin(35.0 * std.math.pi / 180.0), @cos(35.0 * std.math.pi / 180.0) * @cos(45.0 * std.math.pi / 180.0)).scale(120);
     const view = Vec3.init(-6, 0, 0).sub(eye);
-    const pitch = std.math.asin(-view.y / view.length());
-    const baked = try ibake.bake(a, mesh, vat, .{ .pitch = pitch, .pixels_per_metre = ppm, .facings = facings, .scale = scale, .clips = &clips });
-    var tris: usize = 0;
-    var i: u32 = 0;
-    while (i < vat.prim_count) : (i += 1) tris += mesh.primitive(vat.prim(i).mesh_primitive).index_count / 3;
-    const at = baked.atlas;
-    const mb = @as(f64, @floatFromInt(baked.bytes())) / 1048576.0;
-    const texels = @as(f64, @floatFromInt(at.width * at.height));
-    std.debug.print("impostors: model {d} vertices, {d} triangles; {d} facings x {d} frames at {d:.0} px/m: cell {d} x {d}, atlas {d} x {d}; colour + normal {d:.3} MiB (ASTC 4x4 would be {d:.3}, 6x6 {d:.3})\n", .{
-        vat.vertex_count, tris,                                                   at.facings, clips[0].frames + clips[1].frames, ppm,
-        at.cell[0],       at.cell[1],                                             at.width,   at.height,                         mb,
-        texels * 2 / 1048576.0,                                                  texels * 2 * 16 / 36 / 1048576.0,
-    });
-    return baked;
+    const pitch = std.math.asin(-view.y / view.length()) * 180.0 / std.math.pi;
+    const out = o.dir orelse try std.fs.path.join(a, &.{ work, "impostor" });
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ exe, try std.fs.path.join(a, &.{ work, "src", if (real_model) "models/soldier.glb" else "models/soldier.gltf" }), "--out", out, "--name", "crowd", "--work", try std.fs.path.join(a, &.{ work, "impostor-work" }) });
+    try argv.appendSlice(a, &.{ "--pitch", try std.fmt.allocPrint(a, "{d}", .{pitch}), "--scale", try std.fmt.allocPrint(a, "{d}", .{o.scale}) });
+    if (o.ppm) |v| try argv.appendSlice(a, &.{ "--ppm", try std.fmt.allocPrint(a, "{d}", .{v}) });
+    if (o.directions) |v| try argv.appendSlice(a, &.{ "--directions", try std.fmt.allocPrint(a, "{d}", .{v}) });
+    if (o.cut) |v| try argv.appendSlice(a, &.{ "--alpha-cut", try std.fmt.allocPrint(a, "{d}", .{v}) });
+    var it = std.mem.splitScalar(u8, o.clips orelse "walk:8,attack:6", ',');
+    while (it.next()) |c| try argv.appendSlice(a, &.{ "--clip", c });
+    const baked = try std.process.run(a, io, .{ .argv = argv.items });
+    if (!std.meta.eql(baked.term, std.process.Child.Term{ .exited = 0 })) {
+        std.debug.print("{s}\n{s}\n", .{ baked.stdout, baked.stderr });
+        return error.BakeFailed;
+    }
+    std.debug.print("{s}", .{baked.stdout});
+    const zon = try std.Io.Dir.cwd().readFileAllocOptions(io, try std.fs.path.join(a, &.{ out, "crowd.zon" }), a, .limited(1 << 20), .of(u8), 0);
+    var diag: std.zon.parse.Diagnostics = undefined;
+    set.layout = try std.zon.parse.fromSlice(impostor.Layout, .{ .gpa = gpa, .arena = a, .source = zon, .diagnostics = &diag });
+    for (set.layout.textures) |t| {
+        if (set.image_count == set.images.len) break;
+        set.images[set.image_count] = .{ .kind = t.kind, .data = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ out, t.file }), a, .limited(1 << 28)) };
+        set.image_count += 1;
+    }
+    return set;
 }
 
 fn video(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, path: []const u8, seconds: f32) !void {

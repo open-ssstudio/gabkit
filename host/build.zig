@@ -881,6 +881,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(crowd_demo);
     const crowd_run = b.addRunArtifact(crowd_demo);
     crowd_run.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    // The impostor baker, for `--impostors` (docs/impostors.md).
+    crowd_run.addArg("--imp-baker");
+    crowd_run.addFileArg(anim_gabkit.namedLazyPath("gk-impostor-bake"));
     crowd_run.addPassthruArgs();
     crowd_run.stdio = .inherit;
     crowd_run.setCwd(b.path("."));
@@ -2906,7 +2909,10 @@ fn addImpostor(b: *std.Build, m: Modules) *std.Build.Module {
         .root_source_file = b.path("impostor.zig"),
         .target = m.host.resolved_target.?,
         .optimize = m.host.optimize.?,
-        .imports = &.{.{ .name = "gk_host", .module = m.host }},
+        .imports = &.{
+            .{ .name = "gk_host", .module = m.host },
+            .{ .name = "gk_impostor_layout", .module = m.gabkit.module("gk_impostor_layout") },
+        },
     });
 }
 
