@@ -12,5 +12,9 @@ pub const ImpostorEffect = impostor.ImpostorEffect;
 pub const Impostors3d = impostor.Impostors3d;
 pub const Impostor = impostor.Impostor;
 pub const Atlas = impostor.Atlas;
+pub const Image = impostor.Image;
+/// The manifest `impostor-bake` writes (docs/formats/impostor.md), re-exported from `gk_impostor_layout`.
+pub const Layout = impostor.Layout;
+pub const TextureKind = impostor.TextureKind;
 pub const Stats = impostor.Stats;
 pub const max_clips = impostor.max_clips;

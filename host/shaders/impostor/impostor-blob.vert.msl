@@ -1,4 +1,4 @@
-// GabKit source SHA-256: bc6af3f168577a42e9eeea29df1cbc0310e264cf67d94863b7a07da7649eb11f
+// GabKit source SHA-256: 155fac1c809352de36914b29e9942640b5fc0ec15d3bd43473e67681e28bc714
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -14,6 +14,7 @@ struct Enemy
     float time;
     uint clip;
     float3 tint;
+    float4 flash;
 };
 
 struct Chunk
@@ -40,7 +41,7 @@ struct Frame
     float4 depth_map;
     float4 view_z;
     float4 screen;
-    float4 clips[8];
+    float4 clips[16];
 };
 
 struct Lit
@@ -56,30 +57,31 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-Enemy enemyAt(thread const uint& id, constant Chunk& _22)
+Enemy enemyAt(thread const uint& id, constant Chunk& _23)
 {
-    uint4 a = _22.inst[id * 2u];
-    uint4 b = _22.inst[(id * 2u) + 1u];
+    uint4 a = _23.inst[id * 2u];
+    uint4 b = _23.inst[(id * 2u) + 1u];
     Enemy e;
     e.pos = as_type<float3>(a.xyz);
     e.scale = as_type<float>(a.w);
     e.heading = as_type<float>(b.x);
     e.time = as_type<float>(b.y);
     e.clip = b.z & 255u;
+    e.flash = float4(float(b.w & 255u), float((b.w >> 8u) & 255u), float((b.w >> 16u) & 255u), float((b.w >> 24u) & 255u)) * 0.0039215688593685626983642578125;
     e.tint = float3(float((b.z >> 8u) & 255u), float((b.z >> 16u) & 255u), float((b.z >> 24u) & 255u)) * 0.0039215688593685626983642578125;
     return e;
 }
 
-vertex main0_out main0(constant Frame& _132 [[buffer(0)]], constant Chunk& _22 [[buffer(1)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+vertex main0_out main0(constant Frame& _156 [[buffer(0)]], constant Chunk& _23 [[buffer(1)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
     uint corner = uint(int(gl_VertexIndex));
     float2 c = float2(((corner & 1u) != 0u) ? 1.0 : (-1.0), ((corner & 2u) != 0u) ? 1.0 : (-1.0));
     uint param = uint(int(gl_InstanceIndex));
-    Enemy e = enemyAt(param, _22);
+    Enemy e = enemyAt(param, _23);
     out.v_uv = c;
-    out.v_strength = _132.blob.y;
-    float3 world = (e.pos + (float3(c.x, 0.0, c.y) * (_132.blob.x * e.scale))) + float3(0.0, _132.blob.z, 0.0);
-    out.gl_Position = _132.view_proj * float4(world, 1.0);
+    out.v_strength = _156.blob.y;
+    float3 world = (e.pos + (float3(c.x, 0.0, c.y) * (_156.blob.x * e.scale))) + float3(0.0, _156.blob.z, 0.0);
+    out.gl_Position = _156.view_proj * float4(world, 1.0);
     return out;
 }

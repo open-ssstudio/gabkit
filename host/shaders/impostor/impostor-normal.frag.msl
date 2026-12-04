@@ -1,4 +1,4 @@
-// GabKit source SHA-256: a424c8889281953f627bb366daa1b91e87c87a97d9c61f121ac62b62fb48bda8
+// GabKit source SHA-256: e4638370a6d63922bec14d3a2073d38317ac7d739d3db82498ab0b05606b6837
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -27,6 +27,7 @@ struct main0_in
     float3 v_colour [[user(locn1), flat]];
     float3 v_dir [[user(locn2), flat]];
     float3 v_tint [[user(locn3), flat]];
+    float4 v_flash [[user(locn4), flat]];
 };
 
 fragment main0_out main0(main0_in in [[stage_in]], constant Shade& _47 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_normal [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_normalSmplr [[sampler(1)]])
@@ -46,15 +47,19 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Shade& _47 [[buffer(
     }
     sum += (in.v_colour * fast::clamp(dot(n, in.v_dir) + (0.4000000059604644775390625 * (1.0 - length(in.v_dir))), 0.0, 1.0));
     float3 lin = (powr(c.xyz, float3(2.2000000476837158203125)) * in.v_tint) * sum;
-    float3 _147;
+    if (in.v_flash.w > 0.0)
+    {
+        lin = mix(lin, in.v_flash.xyz, float3(in.v_flash.w));
+    }
+    float3 _162;
     if (_47.misc.x > 0.5)
     {
-        _147 = powr(fast::max(lin, float3(0.0)), float3(0.4545454680919647216796875));
+        _162 = powr(fast::max(lin, float3(0.0)), float3(0.4545454680919647216796875));
     }
     else
     {
-        _147 = lin;
+        _162 = lin;
     }
-    out.out_color = float4(_147, 1.0);
+    out.out_color = float4(_162, 1.0);
     return out;
 }
