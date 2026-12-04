@@ -16,5 +16,11 @@ pub const Image = impostor.Image;
 /// The manifest `impostor-bake` writes (docs/formats/impostor.md), re-exported from `gk_impostor_layout`.
 pub const Layout = impostor.Layout;
 pub const TextureKind = impostor.TextureKind;
+pub const Clip = impostor.Clip;
+pub const Texture = impostor.Texture;
 pub const Stats = impostor.Stats;
 pub const max_clips = impostor.max_clips;
+
+test {
+    _ = @import("tests/impostor.zig");
+}

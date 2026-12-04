@@ -156,6 +156,10 @@ pub fn build(b: *std.Build) void {
     const run_env3d_tests = b.addRunArtifact(env3d_tests);
     test_step.dependOn(&run_env3d_tests.step);
     b.step("test-env3d", "Run the optional environment module checks").dependOn(&run_env3d_tests.step);
+    // The impostor module's pixel tests: the cell of a clip, the flash, the distance fog and the record buffer (lavapipe in CI).
+    const run_impostor_tests = b.addRunArtifact(b.addTest(.{ .root_module = addImpostor(b, debug) }));
+    test_step.dependOn(&run_impostor_tests.step);
+    b.step("test-impostor", "Run the impostor module's pixel tests").dependOn(&run_impostor_tests.step);
 
     // Release guard: every committed compiled shader matches its sources. It reads the shader files at run time, which the
     // build cache cannot see, so the step always runs (std only; milliseconds).

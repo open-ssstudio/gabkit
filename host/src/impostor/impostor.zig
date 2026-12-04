@@ -37,6 +37,8 @@ pub const Impostor = struct {
 /// The manifest types (docs/formats/impostor.md), shared with the baker and the generated module.
 pub const Layout = layout.Layout;
 pub const TextureKind = layout.TextureKind;
+pub const Clip = layout.Clip;
+pub const Texture = layout.Texture;
 pub const max_clips = layout.max_clips;
 
 /// One texture of the set as the game holds it: a PNG file as the baker wrote it, or raw RGBA8 of the layout's size.
