@@ -229,6 +229,17 @@ pub const GroundFog3d = struct {
         const f = in.sanitized();
         return f.density > 0 and f.fog_height > 0;
     }
+
+    /// The fog a graphics preset allows (docs/host.md "Graphics presets"): null when the preset has no ground fog, so the game leaves
+    /// the effect out of `Scene3d.effects`; otherwise the same settings with the grid and the light marches no larger than the
+    /// preset's. Everything else, the look included, is the game's.
+    pub fn limited(in: GroundFog3d, preset: gpu.GraphicsPreset) ?GroundFog3d {
+        const limit = preset.ground_fog_limit orelse return null;
+        var out = in;
+        out.resolution = @min(out.resolution, limit.resolution);
+        out.light_shadows = @min(out.light_shadows, limit.light_shadows);
+        return out;
+    }
 };
 
 /// Quads per side of a fog tile: the grid is drawn as the tiles that touch the camera's view, all from one index buffer of this size.
@@ -1777,4 +1788,18 @@ test "shaft selection ranks granted lights in reach and preserves a nominated fi
     const priority = selectShaftLights(&lights, &granted, settings);
     try std.testing.expectEqual(@as(usize, 2), priority.count);
     try std.testing.expectEqualSlices(i32, &.{ 3, 15 }, priority.block.slices[0..priority.count]);
+}
+
+test "a graphics preset limits the fog's grid and light marches, and low leaves it out" {
+    const asked: GroundFog3d = .{ .resolution = 400, .light_shadows = 3, .density = 5, .fog_height = 0.8 };
+    try std.testing.expectEqual(@as(?GroundFog3d, null), asked.limited(gpu.GraphicsPreset.of(.low)));
+    const medium = asked.limited(gpu.GraphicsPreset.of(.medium)).?;
+    try std.testing.expectEqual(@as(u16, 128), medium.resolution);
+    try std.testing.expectEqual(@as(u8, 0), medium.light_shadows);
+    try std.testing.expectEqual(@as(f32, 5), medium.density);
+    const high = asked.limited(gpu.GraphicsPreset.of(.high)).?;
+    try std.testing.expectEqual(asked.resolution, high.resolution);
+    try std.testing.expectEqual(asked.light_shadows, high.light_shadows);
+    const small: GroundFog3d = .{ .resolution = 64 };
+    try std.testing.expectEqual(@as(u16, 64), small.limited(gpu.GraphicsPreset.of(.medium)).?.resolution);
 }

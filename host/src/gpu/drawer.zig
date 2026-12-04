@@ -16,6 +16,7 @@ const uiparticles = @import("uiparticles.zig");
 const postfx = @import("post.zig");
 const framefx = @import("framefx.zig");
 const lighting = @import("light.zig");
+const preset = @import("preset.zig");
 const materials = @import("materials.zig");
 const s3 = @import("scene3d.zig");
 const dev = @import("device.zig");
@@ -42,6 +43,10 @@ pub const PostGrain = postfx.Grain;
 pub const PostWorldFormat = postfx.WorldFormat;
 pub const PostFormatSupport = postfx.FormatSupport;
 pub const post_max_mips = postfx.max_mips;
+/// Graphics presets (docs/host.md "Graphics presets").
+pub const GraphicsLevel = preset.Level;
+pub const GraphicsSetting = preset.Setting;
+pub const GraphicsPreset = preset.Preset;
 /// 2D lighting (docs/host.md "2D lighting").
 pub const LightQuality = lighting.Quality;
 pub const LightConfig = lighting.Config;
@@ -4589,6 +4594,11 @@ pub const Drawer = struct {
     /// The tier a game gets by default on this GPU (`post.pickQuality`): a heuristic on the device name.
     pub fn defaultPostQuality(drawer: *const Drawer) PostQuality {
         return postfx.pickQuality(std.mem.span(drawer.device.name()));
+    }
+
+    /// The preset a player's choice gives on this GPU (docs/host.md "Graphics presets"): `.auto` is the device's level by its name.
+    pub fn graphicsPreset(drawer: *const Drawer, setting: GraphicsSetting) GraphicsPreset {
+        return GraphicsPreset.init(setting, std.mem.span(drawer.device.name()));
     }
 
     /// Opts in to 2D lighting (docs/host.md "2D lighting"): builds the light pipelines now (RGBA8, the world target's format) and the post composite (in every format the drawer
