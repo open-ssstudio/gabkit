@@ -16,10 +16,9 @@ const config = @import("config.zig");
 const format = @import("format.zig");
 const ui = @import("ui.zig");
 const ui_nav = @import("ui_nav.zig");
-const gum = @import("gum.zig");
 
 /// Files whose `pub export fn`s and types belong to the ABI in addition to this one's declarations.
-pub const namespaces = .{ io, save, config, format, ui, ui_nav, gum };
+pub const namespaces = .{ io, save, config, format, ui, ui_nav };
 
 /// A library must not print a stack trace through std's default handler: it keeps a threadlocal, and a TLS segment
 /// in a shared object does not load on Android below API 29. Print the message and trap instead.
@@ -117,7 +116,6 @@ const out_only_enums = .{
     ui.gk_button_event,
     ui_nav.gk_nav_op_kind,
     ui_nav.gk_nav_layer,
-    gum.gk_gum_cmd_kind,
 };
 
 fn isOutOnly(comptime T: type) bool {
@@ -149,7 +147,7 @@ fn badEnums(comptime T: type, comptime ctx: []const u8) []const u8 {
 /// Every pointer parameter of an export is optional, so a null is checked (status-returning exports answer
 /// `invalid_argument`) instead of dereferenced. The two exceptions are the hot-path value functions that mutate or
 /// read the host's own state in place (`gk_rng_next/below/range/float01`, `gk_button_hold_advance/repeat_advance`):
-/// bindgen documents their pointers as "Must be non-null" in the header and the C# docs.
+/// bindgen documents their pointers as "Must be non-null" in the header.
 const non_null_value_fns = .{ "gk_rng_next", "gk_rng_below", "gk_rng_range", "gk_rng_float01", "gk_button_hold_advance", "gk_button_repeat_advance" };
 
 fn checkNullable(comptime name: []const u8, comptime info: std.builtin.Type.Fn) void {

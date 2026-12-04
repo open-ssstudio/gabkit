@@ -46,7 +46,7 @@ layout(set=0,binding=1,std430) readonly buffer Atlas { uvec2 texel[]; };
 layout(set=1,binding=0,std140) uniform Scene {
     mat4 view_proj;
     uvec4 draw;      // x: first instance, z: vertices per frame, w: this primitive's first vertex in a frame
-    vec4 bound_min;  // xyz: the quantisation box
+    vec4 bound_min;  // xyz: the quantisation box, w: 1 skips the normal and the tangent (a flat primitive, a shadow draw)
     vec4 bound_size;
     ClassicFog cfog; // zero but in a per-vertex distance fog's scene (docs/3d.md "Distance fog")
 };
@@ -63,7 +63,7 @@ void fetch(uint frame, uint vertex, out vec3 pos, out vec3 nrm) {
     uvec2 t = texel[i]; // x: r | g << 16, y: b | a << 16 (the little-endian RGBA16 texel)
     uvec3 q = uvec3(t.x & 65535u, t.x >> 16u, t.y & 65535u);
     pos = bound_min.xyz + vec3(q) * (1.0 / 65535.0) * bound_size.xyz;
-    nrm = oct_decode(t.y >> 16u);
+    nrm = bound_min.w > 0.5 ? vec3(0.0, 1.0, 0.0) : oct_decode(t.y >> 16u);
 }
 
 // Two frames of one clip, blended by the fraction.
@@ -105,21 +105,28 @@ void main() {
         pos = mix(pos, pos2, blend);
         nrm = mix(nrm, nrm2, blend);
     }
-    nrm = normalize(nrm);
-    // The tangent follows the normal by the shortest rotation from the bind normal to it (twist about the normal is not
-    // baked, so a normal-mapped crowd is approximate).
-    vec3 a = a_normal.xyz;
-    float c = dot(a, nrm);
-    vec3 axis = cross(a, nrm);
-    vec3 tg = a_tangent.xyz * c + cross(axis, a_tangent.xyz) + axis * (dot(axis, a_tangent.xyz) / (1.0 + c));
-    if (c < -0.999) tg = -a_tangent.xyz;
     vec3 world = mat3(c0, c1, c2) * pos + t;
-    vec3 n0 = cross(c1, c2);
-    float flip = dot(c0, n0) < 0.0 ? -1.0 : 1.0;
-    mat3 normal_matrix = mat3(n0, cross(c2, c0), cross(c0, c1)) * flip;
     v_world = world;
-    v_normal = normalize(normal_matrix * nrm); // unit: the instance scale squared would overflow a half float
-    v_tangent = vec4(normalize(mat3(c0, c1, c2) * tg), a_tangent.w);
+    if (bound_min.w > 0.5) {
+        // A flat primitive (GKMS version 3) and every shadow draw: no normal is read or turned. The pixel stage derives the facet
+        // normal, or the shadow shader needs none.
+        v_normal = vec3(0.0, 1.0, 0.0);
+        v_tangent = vec4(1.0, 0.0, 0.0, 1.0);
+    } else {
+        nrm = normalize(nrm);
+        // The tangent follows the normal by the shortest rotation from the bind normal to it (twist about the normal is not
+        // baked, so a normal-mapped crowd is approximate).
+        vec3 a = a_normal.xyz;
+        float c = dot(a, nrm);
+        vec3 axis = cross(a, nrm);
+        vec3 tg = a_tangent.xyz * c + cross(axis, a_tangent.xyz) + axis * (dot(axis, a_tangent.xyz) / (1.0 + c));
+        if (c < -0.999) tg = -a_tangent.xyz;
+        vec3 n0 = cross(c1, c2);
+        float flip = dot(c0, n0) < 0.0 ? -1.0 : 1.0;
+        mat3 normal_matrix = mat3(n0, cross(c2, c0), cross(c0, c1)) * flip;
+        v_normal = normalize(normal_matrix * nrm); // unit: the instance scale squared would overflow a half float
+        v_tangent = vec4(normalize(mat3(c0, c1, c2) * tg), a_tangent.w);
+    }
     v_uv = a_uv;
     v_color = a_color * tint;
     v_override = vec2(-1.0);

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 96b825ebddc16012a45af6960466e223f437e8d97e5277effa1d98da59c2ed80
+// GabKit source SHA-256: 7689b401154549f281d7faf877d63fd1df0ae8a0ab550c2a25bc7a60a475f328
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -107,6 +107,13 @@ struct Fog
     float4 ribbon;
     float4 finish;
     float4 pixel;
+    float4 bake_rect;
+    float4 bake_map;
+};
+
+struct Tiles
+{
+    uint4 tile_list[256];
 };
 
 struct main0_out
@@ -228,25 +235,16 @@ bool pixelCarve(constant Fog& _55)
     return _283;
 }
 
-vertex main0_out main0(constant Fog& _55 [[buffer(0)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], uint gl_VertexIndex [[vertex_id]])
+vertex main0_out main0(constant Fog& _55 [[buffer(0)]], constant Tiles& _306 [[buffer(1)]], texture2d<float> t_noise [[texture(0)]], texture2d<float> t_disturb [[texture(1)]], sampler t_noiseSmplr [[sampler(0)]], sampler t_disturbSmplr [[sampler(1)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
 {
     main0_out out = {};
     uint res = uint(_55.grid.w);
+    uint tile = uint(_55.fwd.w);
+    uint instance = uint(int(gl_InstanceIndex));
+    uint packed_tile = _306.tile_list[instance >> 2u][instance & 3u];
     uint id = uint(int(gl_VertexIndex));
-    float2 cell;
-    if (_55.fwd.w > 0.5)
-    {
-        uint side = res + 1u;
-        cell = float2(float(id % side), float(id / side));
-    }
-    else
-    {
-        uint quad = id / 6u;
-        uint corner = id % 6u;
-        uint cx = uint(((corner == 2u) || (corner == 3u)) || (corner == 5u));
-        uint cz = uint(((corner == 1u) || (corner == 4u)) || (corner == 5u));
-        cell = float2(float((quad % res) + cx), float((quad / res) + cz));
-    }
+    uint side = tile + 1u;
+    float2 cell = float2(float(min((((packed_tile & 65535u) * tile) + (id % side)), res)), float(min((((packed_tile >> 16u) * tile) + (id / side)), res)));
     float2 xz = _55.grid.xy + (((cell / float2(_55.grid.w)) - float2(0.5)) * _55.grid.z);
     float2 param = xz;
     float3 world = float3(xz.x, (_55.look.y + 0.0199999995529651641845703125) + fogDepth(param, t_noise, t_noiseSmplr, _55, t_disturb, t_disturbSmplr), xz.y);
@@ -254,38 +252,38 @@ vertex main0_out main0(constant Fog& _55 [[buffer(0)]], texture2d<float> t_noise
     float2 param_1 = xz + float2(e, 0.0);
     float2 param_2;
     float param_3;
-    float _405 = fogDepth(param_1, param_2, param_3, t_noise, t_noiseSmplr, _55, t_disturb, t_disturbSmplr);
+    float _394 = fogDepth(param_1, param_2, param_3, t_noise, t_noiseSmplr, _55, t_disturb, t_disturbSmplr);
     float2 b0 = param_2;
     float u0 = param_3;
-    float d0 = _405;
+    float d0 = _394;
     float2 param_4 = xz - float2(e, 0.0);
     float2 param_5;
     float param_6;
-    float _418 = fogDepth(param_4, param_5, param_6, t_noise, t_noiseSmplr, _55, t_disturb, t_disturbSmplr);
+    float _407 = fogDepth(param_4, param_5, param_6, t_noise, t_noiseSmplr, _55, t_disturb, t_disturbSmplr);
     float2 b1 = param_5;
     float u1 = param_6;
-    float d1 = _418;
+    float d1 = _407;
     float2 param_7 = xz + float2(0.0, e);
     float2 param_8;
     float param_9;
-    float _431 = fogDepth(param_7, param_8, param_9, t_noise, t_noiseSmplr, _55, t_disturb, t_disturbSmplr);
+    float _420 = fogDepth(param_7, param_8, param_9, t_noise, t_noiseSmplr, _55, t_disturb, t_disturbSmplr);
     float2 b2 = param_8;
     float u2 = param_9;
-    float d2 = _431;
+    float d2 = _420;
     float2 param_10 = xz - float2(0.0, e);
     float2 param_11;
     float param_12;
-    float _444 = fogDepth(param_10, param_11, param_12, t_noise, t_noiseSmplr, _55, t_disturb, t_disturbSmplr);
+    float _433 = fogDepth(param_10, param_11, param_12, t_noise, t_noiseSmplr, _55, t_disturb, t_disturbSmplr);
     float2 b3 = param_11;
     float u3 = param_12;
-    float d3 = _444;
+    float d3 = _433;
     float2 bank = (((b0 + b1) + b2) + b3) * 0.25;
     float layer = (((d0 + d1) + d2) + d3) * 0.25;
     if (pixelCarve(_55))
     {
         layer = (((u0 + u1) + u2) + u3) * 0.25;
-        float _552 = ((((1.0 - smoothstep(_55.disc.z - fast::max(_55.disc.w, 0.001000000047497451305389404296875), _55.disc.z, distance(xz + float2(e, 0.0), _55.disc.xy))) + (1.0 - smoothstep(_55.disc.z - fast::max(_55.disc.w, 0.001000000047497451305389404296875), _55.disc.z, distance(xz - float2(e, 0.0), _55.disc.xy)))) + (1.0 - smoothstep(_55.disc.z - fast::max(_55.disc.w, 0.001000000047497451305389404296875), _55.disc.z, distance(xz + float2(0.0, e), _55.disc.xy)))) + (1.0 - smoothstep(_55.disc.z - fast::max(_55.disc.w, 0.001000000047497451305389404296875), _55.disc.z, distance(xz - float2(0.0, e), _55.disc.xy)))) * 0.25;
-        bank.x = _552;
+        float _541 = ((((1.0 - smoothstep(_55.disc.z - fast::max(_55.disc.w, 0.001000000047497451305389404296875), _55.disc.z, distance(xz + float2(e, 0.0), _55.disc.xy))) + (1.0 - smoothstep(_55.disc.z - fast::max(_55.disc.w, 0.001000000047497451305389404296875), _55.disc.z, distance(xz - float2(e, 0.0), _55.disc.xy)))) + (1.0 - smoothstep(_55.disc.z - fast::max(_55.disc.w, 0.001000000047497451305389404296875), _55.disc.z, distance(xz + float2(0.0, e), _55.disc.xy)))) + (1.0 - smoothstep(_55.disc.z - fast::max(_55.disc.w, 0.001000000047497451305389404296875), _55.disc.z, distance(xz - float2(0.0, e), _55.disc.xy)))) * 0.25;
+        bank.x = _541;
     }
     out.v_shape = float4(layer, fast::clamp(d0 - d1, (-4.0) * e, 4.0 * e), fast::clamp(d2 - d3, (-4.0) * e, 4.0 * e), bank.x);
     out.v_carved = bank.y;

@@ -5,8 +5,8 @@ description: Use before writing or changing game code that runs on GabKit - addi
 
 # Using GabKit from a game
 
-GabKit is a Zig 0.17.1 engine, consumed as a Zig package. A Zig game calls it directly. The C ABI exists for hosts in
-other languages (GabKit.Mono is legacy). Paths below such as `docs/` and `templates/` are relative to a GabKit checkout
+GabKit is a Zig 0.17.1 engine, consumed as a Zig package. A Zig game calls it directly. The C ABI (`gabkit.h`) exists for hosts in
+other languages. Paths below such as `docs/` and `templates/` are relative to a GabKit checkout
 (`<gabkit checkout>`); the release tarball also ships them under `gabkit/`. Changing GabKit itself follows its
 `AGENTS.md`, not this skill.
 
@@ -20,7 +20,7 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 3. The module's source (`src/<module>/`, `host/src/`, `ui/src/`) for the exact API. Never call or describe an API that
    is not there. A module the catalog has not built is "GabKit: to port" in the game's docs.
 4. Bumping GabKit across a breaking change: the file under `docs/migrations/` for every release between your pin and the
-   target (`0.1.1.md` today; `0.1.0.md` is history); each section has a `grep` for the call sites.
+   target (`0.1.2.md` today; `0.1.1.md` and `0.1.0.md` are history); each section has a `grep` for the call sites.
 
 ## Where to read
 
@@ -85,6 +85,7 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
 | A running dev build | `zig build dev -- -- --gk-listen`, then `zig-out/bin/gk-ctl wait-ready`, `tree`, `tap PATH`, `shot FILE` (install it with `zig build gk-ctl-bin`) | exit 0; 2 a failed step or expect, 3 no game |
 | The look | read the PNG; `zig build check-shots` when the game has a gate | no `FAIL` line, exit 0 |
 | Frame cost | `gk-ctl profile capture 120 --out f.gkprof` (written to `<--gk-out dir>/f.gkprof`, default `artifacts/`), then `zig build gk-prof -- summary artifacts/f.gkprof` ([performance.md](reference/performance.md)) | zones within budget, no allocations (`allocs:TAG` names which tag) |
+| Where the GPU time goes, per pass | `gk-ctl gpu` (build with `-Dprofiler=true`; on a phone `gk-ctl --adb PACKAGE gpu`), or `host.gpu.gpu_timing.stats()`: passes slowest first with median and p90 over 120 frames, and the passes' total against the frame's GPU span | `passes` rows (`label`, `median_ms`, `p90_ms`); a tiler times whole passes only (`docs/host.md` "GPU pass timing") |
 | A CPU change, before and after | The same script or bench on both builds with the profiler on; compare `instructions` per item with `gk-prof diff` (`delta_p50`) ([performance.md](reference/performance.md)) | fewer instructions per item; wall time only under a bench lock |
 | A bug, replayed on fixed code | `gk-ctl history verify` once, `gk-ctl rewind -300`, edit, save, `gk-ctl replay-to head` (recipe 17) | `deterministic: true`; `diverged` names the first interval that changed |
 | A deterministic capture | `game --gk-script flow.zon --gk-headless --gk-capture DIR`, or `media_start` / `media_stop` steps | same seed, same PNG frames and `audio.wav` bytes |

@@ -1,4 +1,4 @@
-# Mesh (`GKMS`, versions 1 and 2)
+# Mesh (`GKMS`, versions 1 to 3)
 
 One little-endian blob per glTF file, written by `gk-asset-bake` (kind `mesh`, pack kind 14, see
 [asset-pack.md](asset-pack.md) and [`docs/assets.md`](../assets.md)). The reader is `gk_mesh` ([`src/mesh/read.zig`](../../src/mesh/read.zig),
@@ -31,7 +31,7 @@ little-endian. A reference of `0xFFFFFFFF` means none.
 | Offset | Type | Field |
 |---|---|---|
 | 0 | `[4]u8` | magic `GKMS` |
-| 4 | u16 | version (1; 2 when the mesh has skins, see [Skins](#skins-version-2)) |
+| 4 | u16 | version (1; 2 when the mesh has skins, see [Skins](#skins-version-2); 3 when a primitive is flat, see [Flat primitives](#flat-primitives-version-3)) |
 | 6 | u16 | flags (0) |
 | 8 | u32 | file size |
 | 12, 16, 20, 24, 28 | u32 | node, mesh, primitive, material, image counts |
@@ -76,7 +76,7 @@ node uses are written, in first-use order, and meshes used by several nodes are 
 | 0, 4 | u32 | vertex count, index count (a multiple of 3, triangle list) |
 | 8, 12 | u32 | byte offsets of the vertex and index arrays (16-byte aligned, inside the data section) |
 | 16 | u32 | material index, or none |
-| 20 | u32 | flags: bit 0 32-bit indices (else 16-bit; only when more than 65535 vertices), bit 1 has vertex colour, bit 2 normals were generated (flat), bit 3 tangents were generated, bit 4 has UV0 |
+| 20 | u32 | flags: bit 0 32-bit indices (else 16-bit; only when more than 65535 vertices), bit 1 has vertex colour, bit 2 normals were generated (flat), bit 3 tangents were generated, bit 4 has UV0, bit 5 skinned (version 2), bit 6 flat normals (version 3) |
 | 24, 36 | f32 x3 | local AABB min, max |
 | 48 | 16 bytes | zero |
 
@@ -175,8 +175,18 @@ every joint index to be inside the skin and refuses a primitive of a skinned mes
 A mesh used both with and without a skin by different nodes is an error. The vertex dedup, the optimiser passes and
 the index order treat the skin vertex as part of the vertex.
 
+## Flat primitives (version 3)
+
+Primitive flag bit 6, `flat normals`, marks a primitive that is shaded with the facet normal, which the pixel stage derives from the
+screen-space derivatives of the world position (turned to face the viewer). Its stored normals and tangents are placeholders (+Y and +X,
+sign +1) and are never read, so the baker merges its corners by position, UV, colour and skin alone: a faceted model that needed
+a vertex per corner (4,409 for 1,560 triangles) needs one per distinct point (874). A flat primitive ignores its material's normal
+map, so the baker leaves a primitive whose material has one unflattened. The flag is per primitive and is set by the mesh setting
+`flat` ([assets.md](../assets.md)). A version 3 blob has the version 2 layout (header of 80 bytes) and its skin tables may be empty,
+so a static flat mesh is a version 3 blob with no skins.
+
 ## Versioning
 
-Versions 1 and 2. A reader rejects any other version, nonzero reserved bits and flag bits its version does not know
-(version 2 adds primitive flag bit 5 and skin flag bit 0). Additive changes bump the version; a mesh that does not use
+Versions 1 to 3. A reader rejects any other version, nonzero reserved bits and flag bits its version does not know
+(version 2 adds primitive flag bit 5 and skin flag bit 0, version 3 adds primitive flag bit 6). Additive changes bump the version; a mesh that does not use
 a newer feature is still written in the oldest version that can hold it.

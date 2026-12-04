@@ -14,6 +14,10 @@ never a per-command flag: every agent and the reviewer share one build cache, an
 | **dev** | Debug | Zig's own x86_64 backend and linker on Linux x86_64; LLVM Debug elsewhere | on (`-Dagent-control` is passed as true to the host package; the profiler and the hot reloads follow Debug unless `GameOptions.host` sets them) |
 | **release** | ReleaseSafe (`.release_optimize = .fast` for ReleaseFast) | LLVM and LLD, with a SHA-1 build id on Linux | off (the host's defaults for a release mode, except what `GameOptions.host` sets) |
 
+An Android app has the same two profiles (`host.addAndroidApp`, `profile = .dev | .release`). Its native ABIs follow the profile:
+the **dev** APK builds `arm64-v8a` only and the **release** APK and AAB build `arm64-v8a` and `x86_64`
+(`Options.abis` overrides either; `docs/host.md` "Android APK"). A dev APK does not run on an x86_64 emulator unless the game opts in.
+
 C dependencies (SDL, FreeType, HarfBuzz) still compile through `zig cc` and are cached: only Zig code uses the own backend.
 
 ```zig
@@ -91,7 +95,7 @@ relaunch. A release app refuses agent control and capture at configure time.
 `tool-check`, `tool-release`, `tool-gk-ctl`, `tool-gk-ctl-bin`, `tool-gk-prof`, `tool-gk-prof-bin`), so a second `addGame` in the same `build.zig` does not collide on step names. A prefixed game's watcher
 keeps its state in `.gk-dev-tool` instead of `.gk-dev`.
 
-CI, the reviewer's full suite and every release build stay clean one-shot LLVM builds.
+The stage-3 suite (`suite/`: `test-all`, `cross`) and every release build run one-shot, not under the watcher; `zig build release` is the clean LLVM build.
 
 ## `zig build dev`
 

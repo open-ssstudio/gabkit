@@ -1,0 +1,87 @@
+// GabKit source SHA-256: 29aed3dc6dce625ca6c693453a6ed8386b69745dc2769c1ffa5a84f25c7f9861
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 setup;
+    float4 clip_map;
+};
+
+struct main0_out
+{
+    float4 out_ao [[color(0)]];
+};
+
+static inline __attribute__((always_inline))
+float linearDepth(thread const float& z, constant Params& _15)
+{
+    return (_15.clip_map.y - (z * _15.clip_map.w)) / ((z * _15.clip_map.z) - _15.clip_map.x);
+}
+
+fragment main0_out main0(constant Params& _15 [[buffer(0)]], texture2d<float> t_ao [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_aoSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int scale = int(_15.setup.x + 0.5);
+    int2 frag = int2(gl_FragCoord.xy);
+    float zc = t_depth.read(uint2(frag), 0).x;
+    if (zc <= 0.0)
+    {
+        out.out_ao = float4(1.0);
+        return out;
+    }
+    float param = zc;
+    float dc = linearDepth(param, _15);
+    float inv_tol = 1.0 / (_15.setup.z + (_15.setup.w * dc));
+    int2 t0 = frag / int2(scale);
+    float2 f = (float2(frag) - float2(t0 * int2(scale))) / float2(float(scale));
+    float2 corner = (float2(t0) + float2(1.0)) / float2(int2(t_ao.get_width(), t_ao.get_height()));
+    float4 gv = t_ao.gather(t_aoSmplr, corner, int2(0), component::x);
+    float4 gd = t_ao.gather(t_aoSmplr, corner, int2(0), component::y);
+    float4 dd = fast::clamp((gd - float4(dc)) * inv_tol, float4(-16.0), float4(16.0));
+    float4 w = float4((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y)) * exp((-dd) * dd);
+    float weight = ((w.x + w.y) + w.z) + w.w;
+    float _191;
+    if (f.y >= 0.5)
+    {
+        float _197;
+        if (f.x >= 0.5)
+        {
+            _197 = gv.y;
+        }
+        else
+        {
+            _197 = gv.x;
+        }
+        _191 = _197;
+    }
+    else
+    {
+        float _210;
+        if (f.x >= 0.5)
+        {
+            _210 = gv.z;
+        }
+        else
+        {
+            _210 = gv.w;
+        }
+        _191 = _210;
+    }
+    float nearest = _191;
+    float _223;
+    if (weight > 9.9999997473787516355514526367188e-05)
+    {
+        _223 = dot(gv, w) / weight;
+    }
+    else
+    {
+        _223 = nearest;
+    }
+    out.out_ao = float4(_223);
+    return out;
+}

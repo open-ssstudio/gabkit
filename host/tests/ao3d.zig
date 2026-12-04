@@ -73,7 +73,7 @@ fn occlusionCase(rig: *Rig, cam: g3.Camera, contact: Vec3, open: Vec3, half: boo
     try shoot(rig, scene);
     try skipIfNoAo(rig);
     try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().ao_scenes);
-    try testing.expectEqual(@as(u32, 4), rig.drawer.scene3dStats().ao_passes);
+    try testing.expectEqual(@as(u32, 6), rig.drawer.scene3dStats().ao_passes);
     try testing.expect(rig.drawer.aoInfo().bytes > 0);
     // The contact, and the pillar's base seen from the camera, darken; the open ground does not move.
     try testing.expect(lumAt(rig, cam, contact) < off_contact * 0.95);
@@ -93,11 +93,89 @@ test "occlusion darkens a contact and leaves open ground alone: perspective, hal
         try occlusionCase(rig, cam, Vec3.init(0, 0, 0.58), Vec3.init(1.2, 0, 3), half);
 }
 
+/// The summed luminance of the picture the rig just drew.
+fn totalLum(rig: *const Rig) f64 {
+    var sum: f64 = 0;
+    for (0..size) |y| for (0..size) |x| {
+        sum += lum(rig.px(x, y));
+    };
+    return sum;
+}
+
+/// How much the occlusion darkens the whole picture (0 to 1) with `radius` at one resolution: the random slice rotation differs
+/// between the two resolutions, so a sum over the picture is compared, not one pixel.
+fn darkening(rig: *Rig, cam: g3.Camera, radius: f32, half: bool) !f64 {
+    var list: [2]gpu.Instance3d = undefined;
+    pillarScene(rig, &list);
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = ambient, .instances = &list };
+    try shoot(rig, scene);
+    const off = totalLum(rig);
+    scene.ao = .{ .radius = radius, .intensity = 2, .half_resolution = half };
+    try shoot(rig, scene);
+    try skipIfNoAo(rig);
+    return 1 - totalLum(rig) / off;
+}
+
+test "a radius of a few pixels darkens as much at half resolution as at full" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // 8 world units over 128 pixels: 16 pixels a unit, so these radii are 2.4 to 6.4 pixels, less than the 2 pixel step of the
+    // half-resolution lattice's taps would allow.
+    const cam = orthographic(Vec3.init(6, 6, 6), Vec3.zero);
+    for ([_]f32{ 0.15, 0.2, 0.3, 0.4 }) |radius| {
+        const full = try darkening(rig, cam, radius, false);
+        const half = try darkening(rig, cam, radius, true);
+        try testing.expect(full > 0.002);
+        try testing.expect(half > full * 0.8);
+    }
+}
+
+test "every occlusion level darkens a contact, and changing the level between frames keeps the textures" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cam = perspective(Vec3.init(0, 3, 6), Vec3.init(0, 0.3, 0));
+    const contact = Vec3.init(0, 0, 0.58);
+    var list: [2]gpu.Instance3d = undefined;
+    pillarScene(rig, &list);
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = ambient, .instances = &list };
+    try shoot(rig, scene);
+    const off_contact = lumAt(rig, cam, contact);
+    var textures: [4]?*sdl.SDL_GPUTexture = undefined;
+    var created: u64 = 0;
+    for ([_]gpu.AoQuality3d{ .low, .medium, .high, .ultra, .low }, 0..) |q, k| {
+        scene.ao = .{ .radius = 0.6, .intensity = 2, .quality = q };
+        try shoot(rig, scene);
+        try skipIfNoAo(rig);
+        try testing.expect(lumAt(rig, cam, contact) < off_contact * 0.95);
+        // The same four textures every frame, and none created after the first occlusion frame.
+        if (k == 0) {
+            textures = rig.drawer.scene.ao_tex;
+            created = gpu.gpu_counters.textures_created;
+        } else {
+            try testing.expectEqualSlices(?*sdl.SDL_GPUTexture, &textures, &rig.drawer.scene.ao_tex);
+            try testing.expectEqual(created, gpu.gpu_counters.textures_created);
+        }
+    }
+}
+
 test "occlusion darkens a contact and leaves open ground alone: orthographic" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
     defer rig.deinit(a);
     const cam = orthographic(Vec3.init(6, 6, 6), Vec3.zero);
+    for ([2]bool{ true, false }) |half|
+        try occlusionCase(rig, cam, Vec3.init(0.62, 0, 0.62), Vec3.init(-2, 0, 2), half);
+}
+
+test "occlusion works for an orthographic camera with a negative near plane, where view depths reach 0 and below" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // The eye sits next to the contact, so the contact, the pillar and part of the floor lie at view depths of 0 or below.
+    var cam = g3.Camera.ortho(8, 1.0, -50, 50, .metal);
+    cam.lookAt(Vec3.init(0.3, 0.3, 0.3), Vec3.zero, Vec3.unit_y);
     for ([2]bool{ true, false }) |half|
         try occlusionCase(rig, cam, Vec3.init(0.62, 0, 0.62), Vec3.init(-2, 0, 2), half);
 }
@@ -341,6 +419,50 @@ test "depth of field: a world focus plane is sharp at the plane and blurred away
     try shootPost(rig, scene);
     try testing.expectEqualSlices(u8, &near_off, &rig.px(nx, 64));
     try testing.expect(peak(rig, fx, 60, 68) < far_off * 0.8);
+}
+
+test "depth of field: every level keeps the focus exact and blurs the far, and the half-size targets follow the level" {
+    const rig = try postRig();
+    defer rig.deinit(testing.allocator);
+    try checkLevels(rig);
+}
+
+test "depth of field: the levels also run on an RGBA8 world target" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = false });
+    try checkLevels(rig);
+}
+
+fn checkLevels(rig: *Rig) !void {
+    const list = [_]gpu.Instance3d{ box(rig.cube, Vec3.init(-0.9, 0, 0), Vec3.init(0.3, 6, 0.1)), box(rig.cube, Vec3.init(2.4, 0, -10), Vec3.init(0.15, 12, 0.1)) };
+    const cam = perspective(Vec3.init(0, 0, 6), Vec3.zero);
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = black }, .lighting = ambient, .instances = &list };
+    try shootPost(rig, scene);
+    const near = cam.project(Vec3.init(-0.9, 0, 0), .{ .width = size, .height = size }).?;
+    const far = cam.project(Vec3.init(2.4, 0, -10), .{ .width = size, .height = size }).?;
+    const nx: usize = @intFromFloat(near.x);
+    const fx: usize = @intFromFloat(far.x);
+    const near_off = rig.px(nx, 64);
+    const far_off = peak(rig, fx, 60, 68);
+    const focus: gpu.DofFocus3d = .{ .plane = .{ .point = .{ 0, 0, 0 }, .normal = .{ 0, 0, 1 }, .half_width = 0.5, .falloff = 3 } };
+    var created_by_switch: u64 = 1;
+    // Each level in turn: the half-size targets exist for `low` and `medium` only, and the change between them creates nothing.
+    for ([_]gpu.DofQuality3d{ .low, .medium, .high, .low }, 0..) |level, i| {
+        scene.dof = .{ .focus = focus, .max_radius = 8, .quality = level };
+        const before = gpu.gpu_counters.textures_created;
+        try shootPost(rig, scene);
+        try rig.drawer.wait();
+        try testing.expectEqualSlices(u8, &near_off, &rig.px(nx, 64));
+        try testing.expect(peak(rig, fx, 60, 68) < far_off * 0.8);
+        try testing.expectEqual(level != .high, rig.drawer.builtin.dof.bytes() > 0);
+        if (i == 1) created_by_switch = gpu.gpu_counters.textures_created - before;
+    }
+    try testing.expectEqual(@as(u64, 0), created_by_switch);
+    // `near_spread` takes the full-size gather whatever the level.
+    scene.dof = .{ .focus = focus, .max_radius = 8, .quality = .low, .near_spread = true };
+    try shootPost(rig, scene);
+    try testing.expectEqual(@as(u64, 0), rig.drawer.builtin.dof.bytes());
 }
 
 test "depth of field with no radius, and refused twice, changes nothing" {

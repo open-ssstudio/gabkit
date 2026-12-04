@@ -1,10 +1,8 @@
 # UI font family map v1
 
-`ui-import --fonts map.zon` checks the family names used in the imported project. Missing mappings are
-reported once per family. Import retains the Gum family and size in each style name, together with weight,
-posture, outline and smoothing flags. For custom BMFont styles the lookup key is the authored font file
-and the map supplies the replacement size. `--summary` prints diagnostic counts and lines that need action.
-The full report remains in the output directory.
+Style names that start with `gum:` (written by the removed Gum importer, still present in games that imported once)
+carry the Gum family, size, weight, posture, outline and smoothing flags, and resolve through the map like any
+other name (`ui/src/gum_style.zig`).
 
 `ui-bake --fonts map.zon` resolves baked styles, including styles used by overrides and states, and
 writes a catalog beside the UI blob as `<output>.uib.fonts.zon` when the output is named `<output>.uib`.
@@ -34,15 +32,15 @@ chosen by the host. The host reads and supplies the bytes.
 }
 ```
 
-- The case-sensitive name is a Gum font name, the Gum font path, or a native `.ui.zon` style name.
+- The case-sensitive name is a `gum:` style name, a Gum font path, or a native `.ui.zon` style name.
 - `file` identifies the primary face and each fallback path identifies one further face. The family
   fallbacks run before the map-wide fallbacks. Duplicate paths across the chain are removed.
-- `weight` specifies the face weight. Its default is the weight in the imported style, or 400 for a native
+- `weight` specifies the face weight. Its default is the weight in a `gum:` style name, or 400 for a native
   style. Set `static_face = true` when the file already contains the selected weight. It suppresses synthetic
   bold even for static files that report a regular face in their flags.
-- `size` is in canvas pixels. It defaults to the size encoded in the imported style. Supply it for native
+- `size` is in canvas pixels. It defaults to the size encoded in a `gum:` style name. Supply it for native
   styles and custom `.fnt` replacements. If present it overrides the encoded size.
-- `mode` defaults to `.sdf`. Imported styles with smoothing disabled use bitmap coverage. The raylib
+- `mode` defaults to `.sdf`. `gum:` styles with smoothing disabled use bitmap coverage. The raylib
   screenshot tool can override the mode for comparisons with `--mode sdf|bitmap`.
 
 The version 2 sidecar contains `binding_hash`, the same hash of the whole `.uib` used by generated Zig

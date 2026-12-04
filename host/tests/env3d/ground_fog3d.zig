@@ -852,7 +852,7 @@ test "the grid's indices are two counter-clockwise triangles a quad over (res + 
 }
 
 /// Two scenes of different resolutions in one frame and the pixels of each: their lift over the bare frame.
-fn twoResolutions(rig: *Rig, left_res: u16, right_res: u16) !struct { fogged: Shot, off: Shot, unindexed: u32 } {
+fn twoResolutions(rig: *Rig, left_res: u16, right_res: u16) !struct { fogged: Shot, off: Shot, tiles: u32 } {
     const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
     var left = floorScene(topDown(), &list, solidFog());
     left.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
@@ -864,65 +864,147 @@ fn twoResolutions(rig: *Rig, left_res: u16, right_res: u16) !struct { fogged: Sh
     const both = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
     try rig.render(.{ .layers = &both });
     const fogged = rig.pixels;
-    const unindexed = rig.fx.stats(&rig.drawer).unindexed;
+    const tiles = rig.fx.stats(&rig.drawer).tiles_drawn;
     left.effects = &.{};
     right.effects = &.{};
     const bare = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
     try rig.render(.{ .layers = &bare });
-    return .{ .fogged = fogged, .off = rig.pixels, .unindexed = unindexed };
+    return .{ .fogged = fogged, .off = rig.pixels, .tiles = tiles };
 }
 
-test "scenes of one frame draw each their own grid resolution, indexed when warmed or built lazily and non-indexed when the cache is full, to the same pixels" {
+test "scenes of one frame draw each their own grid resolution, whatever the hint names" {
     const a = testing.allocator;
-    var warm_shot: Shot = undefined;
-    {
-        const rig = try Rig.init(a);
-        defer rig.deinit(a);
-        try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 160 } });
-        const shots = try twoResolutions(rig, 160, 64);
-        try testing.expectEqual(@as(u32, 0), shots.unindexed);
-        warm_shot = shots.fogged;
-        try testing.expect(lift(&shots.fogged, &shots.off, 0, 0, 64, 64) > 0);
-        try testing.expect(lift(&shots.fogged, &shots.off, 64, 64, 128, 128) > 0);
-        // (The counter is of the last render, which was the bare frame; the fogged frame's is read below.)
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{64} });
+    const shots = try twoResolutions(rig, 160, 50); // 50 is no multiple of the tile: its last tiles hang over the grid and collapse
+    try testing.expect(shots.tiles >= 2);
+    try testing.expect(lift(&shots.fogged, &shots.off, 0, 0, 64, 64) > 0);
+    try testing.expect(lift(&shots.fogged, &shots.off, 64, 64, 128, 128) > 0);
+}
+
+/// The tile cull's picture and the full grid's of one scene: the pixels must be the same, and the cull must have dropped tiles.
+fn expectCullInvisible(rig: *Rig, scene: gpu.Scene3d, max_kept_percent: u32) !void {
+    return expectCullWithin(rig, scene, max_kept_percent, 0);
+}
+
+/// `expectCullInvisible` that lets up to `slack` pixels differ by one level: the baked MOTION fog samples a texture whose origin follows the cull, so
+/// a few pixels round differently.
+fn expectCullWithin(rig: *Rig, scene: gpu.Scene3d, max_kept_percent: u32, slack: usize) !void {
+    rig.fx.no_cull = false;
+    const culled = try shoot(rig, scene);
+    const kept = rig.fx.stats(&rig.drawer);
+    rig.fx.no_cull = true;
+    defer rig.fx.no_cull = false;
+    const full = try shoot(rig, scene);
+    const all = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(kept.tiles_total, all.tiles_total);
+    try testing.expectEqual(all.tiles_total, all.tiles_drawn);
+    try testing.expect(kept.tiles_drawn > 0);
+    try testing.expectEqual(kept.tiles_drawn * env.fog_tile_quads * env.fog_tile_quads, kept.quads_drawn);
+    try testing.expect(kept.tiles_drawn * 100 <= all.tiles_drawn * max_kept_percent);
+    try testing.expect(total(&culled) > 0);
+    var off: usize = 0;
+    for (culled, full) |a, b| {
+        try testing.expect(@abs(@as(i32, a) - b) <= @intFromBool(slack > 0));
+        off += @intFromBool(a != b);
     }
-    {
-        // The cache is full of other resolutions: the 160 scene is drawn from vertex ids alone, counted, and looks the same.
-        const rig = try Rig.init(a);
-        defer rig.deinit(a);
-        try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 32, 48, 96 } });
-        const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
-        var left = floorScene(topDown(), &list, solidFog());
-        left.viewport = .{ .x = 0, .y = 0, .width = 64, .height = 64 };
-        fogOf(&left).resolution = 160;
-        var right = ownFog(left);
-        right.viewport = .{ .x = 64, .y = 64, .width = 64, .height = 64 };
-        right.clear = .depth;
-        fogOf(&right).resolution = 64;
-        const both = [_]gpu.Layer{ .{ .scene3d = left }, .{ .scene3d = right } };
-        try rig.render(.{ .layers = &both });
-        try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).unindexed);
-        try testing.expectEqual(@as(u32, 2), rig.fx.stats(&rig.drawer).scenes);
-        try testing.expect(sameShot(&rig.pixels, &warm_shot));
+    try testing.expect(off <= slack);
+}
+
+test "the tile cull leaves the picture of the full grid, for an overhead, an orthographic and a grazing camera and for the disc's edge" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    try expectCullInvisible(rig, floorScene(topDown(), &list, solidFog()), 50);
+    try expectCullInvisible(rig, floorScene(fogV2Camera(0, 0), &list, solidFog()), 50);
+    try expectCullInvisible(rig, floorScene(fogV2Camera(7.3, -5.1), &list, solidFog()), 50);
+    try expectCullInvisible(rig, floorScene(grazing(), &list, solidFog()), 100);
+    // A disc smaller than the view: its edge is inside the picture and the tiles beyond it are dropped.
+    var small = solidFog();
+    small.radius = 3;
+    small.center = .{ 0.4, -0.3 };
+    try expectCullInvisible(rig, floorScene(fogV2Camera(0, 0), &list, small), 90);
+    // A carver changes the surface's height: the bound holds.
+    var carved = solidFog();
+    carved.carvers[0] = .{ .x = 1, .z = 0.5, .radius = 1.5, .strength = 0.9 };
+    carved.carver_count = 1;
+    try expectCullInvisible(rig, floorScene(topDown(), &list, carved), 50);
+}
+
+test "the tile cull leaves the picture with a piled field, for the plain, FX and MOTION vertex shaders" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .fx = true, .detail = true, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var field = try sim_field.Field.init(a, &rig.drawer, .{ .size = 12, .resolution = 96, .params = .denseBank() });
+    defer {
+        rig.drawer.wait() catch {};
+        field.deinit();
     }
-    {
-        // Nothing warmed but the default: every scene still draws, and the cache takes the other resolutions at the frame boundary.
-        const rig = try Rig.init(a);
-        defer rig.deinit(a);
-        const shots = try twoResolutions(rig, 160, 64);
-        // The grids are built at the frame boundary before the scenes' first frame: even that frame draws indexed.
-        try testing.expectEqual(@as(u32, 0), shots.unindexed);
-        try testing.expect(lift(&shots.fogged, &shots.off, 0, 0, 64, 64) > 0);
-        try testing.expect(lift(&shots.fogged, &shots.off, 64, 64, 128, 128) > 0);
-        try testing.expect(sameShot(&shots.fogged, &warm_shot));
+    // A burst raises a lip of fog (R below 0) round its hole; the surface there reaches past the fog's own height.
+    for (0..24) |i| {
+        field.begin(.{ 0, 0 }, 1.0 / 60.0);
+        if (i == 0) field.burst(.{ .radius = 0.6, .reach = 0.9, .life = 0.3, .width = 0.35, .spin = 0.95, .pile = 0.9, .center = .{ 0, 0 } });
+        _ = try rig.drawer.render(rig.target, .{ .layers = &.{field.layer()} });
     }
+    const on_field: env.GroundFogField = .{ .texture = field.texture(), .rect = field.rect() };
+    var plain = solidFog();
+    plain.field = on_field;
+    var flowing = plain;
+    flowing.flow = 1;
+    var motion: Fog = .denseBank();
+    motion.time = 0.6;
+    motion.field = on_field;
+    for ([_]Fog{ plain, flowing, motion }, [_]usize{ 0, 0, 32 }) |fog, slack| {
+        try expectCullWithin(rig, floorScene(topDown(), &list, fog), 50, slack);
+        try expectCullWithin(rig, floorScene(grazing(), &list, fog), 100, slack);
+        try expectCullWithin(rig, floorScene(fogV2Camera(2.5, -1.5), &list, fog), 50, slack);
+    }
+}
+
+test "a MOTION fog with no tile in view bakes nothing, one in view bakes its texels" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .fx = true, .detail = true, .motion = true, .viewport = .{ size, size } });
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    var away: Fog = .denseBank();
+    away.center = .{ 500, 500 };
+    away.radius = 3;
+    _ = try shoot(rig, floorScene(topDown(), &list, away));
+    const none = rig.fx.stats(&rig.drawer);
+    try testing.expectEqual(@as(u32, 0), none.tiles_drawn);
+    try testing.expectEqual(@as(u32, 0), none.bake_texels);
+    _ = try shoot(rig, floorScene(topDown(), &list, .denseBank()));
+    const some = rig.fx.stats(&rig.drawer);
+    try testing.expect(some.tiles_drawn > 0);
+    try testing.expect(some.bake_texels > 0);
+    try testing.expectEqual(@as(u32, 0), some.fx_fallbacks);
+}
+
+test "a MOTION fog whose bake and FX pipelines fail falls back to the plain fog and counts a fallback" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // The FX pipeline, the MOTION mesh fragment and the bake build in that order: the first three fail.
+    rig.fx.inject_fx_failures = 3;
+    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .fx = true, .detail = true, .motion = true, .viewport = .{ size, size } });
+    try testing.expectEqual(@as(u32, 3), rig.fx.stats(&rig.drawer).fx_prepare_failures);
+    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
+    const shot = try shoot(rig, floorScene(topDown(), &list, .denseBank()));
+    const st = rig.fx.stats(&rig.drawer);
+    try testing.expect(total(&shot) > 0);
+    try testing.expectEqual(@as(u32, 1), st.fx_fallbacks);
+    try testing.expectEqual(@as(u32, 0), st.bake_texels);
 }
 
 test "alternating the resolutions frame to frame never leaves a scene without fog" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
     defer rig.deinit(a);
-    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 160 } });
     const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
     var first: ?Shot = null;
     for (0..4) |frame| {
@@ -930,7 +1012,7 @@ test "alternating the resolutions frame to frame never leaves a scene without fo
         fogOf(&scene).resolution = if (frame % 2 == 0) 64 else 160;
         const shot = try shoot(rig, scene);
         try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).scenes);
-        try testing.expectEqual(@as(u32, 0), rig.fx.stats(&rig.drawer).unindexed);
+        try testing.expect(rig.fx.stats(&rig.drawer).tiles_drawn > 0);
         try testing.expect(total(&shot) > 0);
         if (frame % 2 == 0) {
             if (first) |f| try testing.expect(sameShot(&f, &shot)) else first = shot;
@@ -2327,38 +2409,3 @@ test "shafts draw only with selected local shadows or sun cascades" {
     try testing.expectEqual(@as(u32, 0), sun_stats.shadow_lights_selected);
 }
 
-fn unindexedOf(rig: *Rig, res: u16) !u32 {
-    const list = [_]gpu.Instance3d{.{ .mesh = try floorMesh(rig) }};
-    var scene = floorScene(topDown(), &list, solidFog());
-    fogOf(&scene).resolution = res;
-    _ = try shoot(rig, scene);
-    return rig.fx.stats(&rig.drawer).unindexed;
-}
-
-test "a failed lazy grid build is counted, not retried, and prepare clears it" {
-    const a = testing.allocator;
-    const rig = try Rig.init(a);
-    defer rig.deinit(a);
-    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{64} });
-    rig.fx.inject_grid_failures = 1;
-    try testing.expectEqual(@as(u32, 1), try unindexedOf(rig, 160));
-    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).grid_build_failures);
-    try testing.expectEqual(@as(u32, 1), try unindexedOf(rig, 160)); // not retried: still non-indexed, no second failure
-    try testing.expectEqual(@as(u32, 1), rig.fx.stats(&rig.drawer).grid_build_failures);
-    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 64, 160 } });
-    try testing.expectEqual(@as(u32, 0), try unindexedOf(rig, 160));
-}
-
-test "prepare evicts the grids scenes built, and fails when no slot is free for a resolution it was given" {
-    const a = testing.allocator;
-    const rig = try Rig.init(a);
-    defer rig.deinit(a);
-    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 32, 48, 64 } });
-    try testing.expectEqual(@as(u32, 0), try unindexedOf(rig, 160)); // takes the fourth slot, lazily
-    try testing.expectEqual(@as(u32, 1), try unindexedOf(rig, 96)); // the cache is full
-    // The scene-built 160 gives way to a resolution prepare is given.
-    try rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{ 32, 48, 64, 96 } });
-    try testing.expectEqual(@as(u32, 0), try unindexedOf(rig, 96));
-    // The cache now holds four resolutions prepare asked for: a fifth finds nothing to evict.
-    try testing.expectError(error.GridCacheFull, rig.fx.prepare(&rig.drawer, .{ .shadows = false, .resolutions = &.{128} }));
-}

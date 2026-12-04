@@ -1,6 +1,6 @@
 .{
     .name = .gabkit,
-    .version = "0.1.1",
+    .version = "0.1.2",
     .fingerprint = 0x369bbe3eab337b79,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
@@ -13,7 +13,7 @@
         .ozz_animation = .{ .lazy = true, .url = "https://github.com/guillaumeblanc/ozz-animation/archive/refs/tags/0.17.0.tar.gz", .hash = "N-V-__8AANxHtQesN2gRnIwiaqXbT6QakHUubU9mnk-vG-cW" },
     },
     .paths = .{
-        "build.zig",           "build.zig.zon",        "src",                   "gum/src",              "tools",                        "README.md",                 "docs",                        "templates",
+        "build.zig",           "build.zig.zon",        "src",                   "tools",                        "README.md",                 "docs",                        "templates",
         // The std-only rich-text validation core that gk-loc-bake checks translations with; the rest of ui/ is a separate package.
         "ui/src/text_api.zig", "ui/src/gum_style.zig", "ui/src/text/caret.zig", "ui/src/text/rich.zig", "ui/src/text/rich_compare.zig", "ui/src/text/rich_wire.zig",
         // Fixtures the ui package's test-assets step bakes.

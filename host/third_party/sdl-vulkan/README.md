@@ -1,7 +1,7 @@
 # SDL Vulkan patch
 
-Two independent edits to SDL 3.4.20's `SDL_gpu_vulkan.c`: deferred texture transitions (below) and the persistent pipeline cache
-(last section).
+Three independent edits to SDL 3.4.20's `SDL_gpu_vulkan.c`: deferred texture transitions (below), the persistent pipeline cache
+and per-pass GPU timestamp queries (the last two sections).
 
 ## Texture creation
 
@@ -84,3 +84,33 @@ Limits: the seed is a process global read on the thread that creates the device 
 shared between devices; Mali behaviour is untested here (desktop lavapipe covers load, save and rejection). Re-check on an SDL
 upgrade: the SHA-256 guard in `patch.zig` stops the build, then confirm the `TODO` call sites still pass the cache and that
 SDL has not added its own cache API (a newer SDL may make this patch unnecessary).
+
+## GPU pass timing (GKIT-93)
+
+SDL 3.4.20's GPU API has no timestamp queries. This edit gives the Vulkan backend per-pass ones, for the host's profiler (docs/host.md
+"GPU pass timing"). About 330 added lines; nothing SDL already does changes except that its six pass functions are wrapped.
+
+- `VulkanRenderer` gets `gkTimingSlots` (up to 8, each a `VkQueryPool` of 130 timestamp queries, its pass labels and kinds, and an atomic
+  state: idle, recording, finished, submitted), the timestamp period and valid-bit mask, and five entry points loaded with
+  `vkGetDeviceProcAddr` (`vkCreateQueryPool`, `vkDestroyQueryPool`, `vkCmdResetQueryPool`, `vkCmdWriteTimestamp`, `vkGetQueryPoolResults`; SDL's own
+  function list is not touched). `VulkanCommandBuffer` gets `gkTimingSlot` (-1 when the buffer is untimed, set at acquire), the pass counter,
+  the current label and the open pair.
+- `VULKAN_BeginRenderPass`, `VULKAN_EndRenderPass`, `VULKAN_BeginComputePass` and `VULKAN_EndComputePass` keep their bodies under the new names
+  `VULKAN_INTERNAL_*`; the old names are thin wrappers that write a bottom-of-pipe timestamp before the begin (so before SDL's layout barriers)
+  and after the end (after its transitions). SDL's copy pass begin and end are empty; they now write the pair. `VULKAN_Submit`
+  writes the frame's last timestamp (before the present transition and `vkEndCommandBuffer`) and, after a successful `vkQueueSubmit`, marks the
+  slot readable. `VULKAN_AcquireCommandBuffer` marks the buffer untimed; `VULKAN_Cancel` frees the slot of a cancelled frame (first thing in it, above `vkResetCommandBuffer`, so a failing reset cannot wedge it); `VULKAN_DestroyDevice` destroys the pools.
+- Exports: `GK_GpuTimingInit(device, slots, &period_ns, &valid_bits)` (checks `timestampValidBits` of the queue family,
+  and the period, and returns a reason code instead of enabling on a GPU that cannot; `timestampComputeAndGraphics` is not checked), `GK_GpuTimingBegin(cmd, slot)`
+  (`vkCmdResetQueryPool` in the buffer, outside any pass, then the first timestamp; false while another buffer is recording into or about to submit that slot, so two drawers never share one), `GK_GpuTimingLabel(cmd, id)` (names the passes begun from
+  then on, returns the previous id), `GK_GpuTimingAbandon(device, slot)` (idle again: the host's submit failed after `GK_GpuTimingBegin`; a repeated `GK_GpuTimingInit` clears every slot too) and `GK_GpuTimingRead(device, slot, out, capacity, &count, &dropped, &frame_ns, &start_ticks)` (`vkGetQueryPoolResults` with
+  availability and no wait; `start_ticks` is the first timestamp, masked, for the interval between frames; 1 results, 0 not there, -1 Vulkan error). They return a failure for a non-Vulkan device. No policy lives in SDL:
+  labels are opaque ids and the statistics are the host's (`host/src/gpu/gpu_timing.zig`).
+- Placement: only outside render passes, because a tiling GPU runs a pass's draws together per tile and a timestamp inside one means nothing.
+  A frame has `GK_TIMING_PAIRS` (64) timestamp pairs: 63 passes, then every further pass of the frame shares the last pair, which the host
+  labels "other" (`dropped` counts them).
+
+Limits: untested on a Mali device here (desktop Vulkan covers it); only the one command buffer the host attached is timed; the timestamps are
+bottom-of-pipe, so on a GPU that overlaps the vertex work of a pass with the fragment work of the one before, that overlap is charged to
+whichever pair sees it. Re-check on an SDL upgrade: the SHA-256 guard stops the build, then confirm the six pass functions, `VULKAN_Submit`, `VULKAN_Cancel` and `VULKAN_AcquireCommandBuffer` still look as
+the edits assume.

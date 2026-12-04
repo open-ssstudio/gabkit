@@ -574,3 +574,84 @@ test "the skinning rule: blended matrix, upper 3 x 3 for the normal, bind normal
     const deg = vat_bake.skinVertex(&.{ id, flip }, .{ .p = .{ 0, 0, 0 }, .n = .{ 0, 0, 1 }, .joints = .{ 0, 1, 0, 0 }, .w = .{ 0.5, 0.5, 0, 0 } });
     try std.testing.expectEqual([3]f32{ 0, 0, 1 }, deg.n);
 }
+
+const Tri = [9]u32;
+
+/// Every triangle of primitive 0 as its three corner positions (the f32 bits), the corners sorted and the triangles sorted: the
+/// geometry without the vertex and triangle order the optimiser picked.
+fn triangleSet(a: std.mem.Allocator, m: mesh.Mesh) ![]Tri {
+    const p = m.primitive(0);
+    const ix = m.indexBytes(0);
+    const vx = m.vertexBytes(0);
+    const out = try a.alloc(Tri, p.index_count / 3);
+    for (out, 0..) |*t, k| {
+        var corners: [3][3]u32 = undefined;
+        for (0..3) |c| {
+            const i: usize = if (p.index32()) std.mem.readInt(u32, ix[(k * 3 + c) * 4 ..][0..4], .little) else std.mem.readInt(u16, ix[(k * 3 + c) * 2 ..][0..2], .little);
+            for (0..3) |q| corners[c][q] = std.mem.readInt(u32, vx[i * mesh.format.vertex_stride + q * 4 ..][0..4], .little);
+        }
+        std.mem.sort([3]u32, &corners, {}, struct {
+            fn less(_: void, x: [3]u32, y: [3]u32) bool {
+                return std.mem.order(u32, &x, &y) == .lt;
+            }
+        }.less);
+        t.* = @bitCast(corners);
+    }
+    std.mem.sort(Tri, out, {}, struct {
+        fn less(_: void, x: Tri, y: Tri) bool {
+            return std.mem.order(u32, &x, &y) == .lt;
+        }
+    }.less);
+    return out;
+}
+
+test "flat merges the corners of a faceted model, marks its primitives and keeps the geometry and the VAT" {
+    const a = std.testing.allocator;
+    const e = try Env.init();
+    defer e.deinit();
+    const split = try parseHero(try bakeHero(e, on));
+    const flat = try parseHero(try bakeHero(e, ".{ .vat = true, .vat_once = .{\"attack\"}, .flat = true }"));
+    try std.testing.expectEqual(@as(u16, 2), split.m.version);
+    try std.testing.expectEqual(@as(u16, 3), flat.m.version);
+    const ps = split.m.primitive(0);
+    const pf = flat.m.primitive(0);
+    try std.testing.expect(!ps.flatNormals() and pf.flatNormals());
+    try std.testing.expectEqual(ps.index_count, pf.index_count);
+    try std.testing.expect(pf.vertex_count < ps.vertex_count);
+    // Skin and colour are part of the merge key: the skin stream stays per vertex.
+    try std.testing.expectEqual(@as(usize, pf.vertex_count) * 8, flat.m.skinVertexBytes(0).len);
+    const ts = try triangleSet(a, split.m);
+    defer a.free(ts);
+    const tf = try triangleSet(a, flat.m);
+    defer a.free(tf);
+    try std.testing.expectEqualSlices(Tri, ts, tf);
+    // The placeholders: +Y normal, +X tangent with sign +1, in every vertex.
+    const v = flat.m.vertexBytes(0);
+    for (0..pf.vertex_count) |i| {
+        const o = i * mesh.format.vertex_stride;
+        try std.testing.expectEqual(@as(i16, 32767), std.mem.readInt(i16, v[o + 14 ..][0..2], .little));
+        try std.testing.expectEqual(@as(i16, 32767), std.mem.readInt(i16, v[o + 20 ..][0..2], .little));
+        try std.testing.expectEqual(@as(i16, 32767), std.mem.readInt(i16, v[o + 26 ..][0..2], .little));
+    }
+    // The VAT is baked from the merged mesh: one texel per merged vertex per frame, bound to it by hash.
+    try std.testing.expectEqual(pf.vertex_count, flat.v.vertex_count);
+    try std.testing.expectEqual(split.v.frame_count, flat.v.frame_count);
+    try std.testing.expectEqual(std.hash.XxHash3.hash(0, flat.m.bytes), flat.v.mesh_hash);
+}
+
+test "flat off bakes exactly as before, and flat bakes twice to the same bytes" {
+    const a = std.testing.allocator;
+    const e = try Env.init();
+    defer e.deinit();
+    const id = assets.idOfPath(path);
+    const plain = try bakeHero(e, "");
+    const plain_mesh = try a.dupe(u8, (try assets.Pack.parse(plain.pack_bytes)).findKind(id, .mesh).?.payload);
+    defer a.free(plain_mesh);
+    const off = try bakeHero(e, ".{ .flat = false }");
+    try std.testing.expectEqualSlices(u8, plain_mesh, (try assets.Pack.parse(off.pack_bytes)).findKind(id, .mesh).?.payload);
+    const one = try a.dupe(u8, (try assets.Pack.parse((try bakeHero(e, ".{ .flat = true }")).pack_bytes)).findKind(id, .mesh).?.payload);
+    defer a.free(one);
+    const two = (try assets.Pack.parse((try bakeHero(e, ".{ .flat = true }")).pack_bytes)).findKind(id, .mesh).?.payload;
+    try std.testing.expectEqualSlices(u8, one, two);
+    try std.testing.expect(!std.mem.eql(u8, plain_mesh, one));
+}

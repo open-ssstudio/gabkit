@@ -421,3 +421,38 @@ test "a static glTF still bakes as version 1 and gets no animation entry" {
     // The old warning still names what was dropped: animations without a skin.
     try std.testing.expect(has(r.err, "animations are ignored (2 in the file)"));
 }
+
+test "flat is ignored, with one warning, on a primitive whose material has a normal map" {
+    const e = try Env.init();
+    defer e.deinit();
+    const id = assets.idOfPath("models/tube.gltf");
+    try e.write("src/models/tube.gltf.import.zon", ".{ .flat = true }");
+
+    // A normal map needs the tangent frame: the primitive stays smooth, in a version 2 mesh with no flat flag.
+    const mapped = try fx.tubeGltf(std.testing.allocator, .{ .embedded_image = true, .normal_map = true });
+    defer std.testing.allocator.free(mapped);
+    try e.write("src/models/tube.gltf", mapped);
+    const r = try e.bakeWith(true, true);
+    try std.testing.expectEqual(lib.Status.ok, r.status);
+    try std.testing.expect(has(r.err, "flat is ignored on primitives whose material has a normal map"));
+    const pack = try assets.Pack.parse(r.pack_bytes);
+    const kept = try mesh.Mesh.parse(pack.findKind(id, .mesh).?.payload);
+    try std.testing.expectEqual(@as(u16, 2), kept.version);
+    try std.testing.expect(!kept.primitive(0).flatNormals());
+    // Its bytes are those of the same file baked without the setting.
+    try e.write("src/models/tube.gltf.import.zon", ".{}");
+    const plain = try e.bakeWith(true, true);
+    try std.testing.expectEqualSlices(u8, pack.findKind(id, .mesh).?.payload, (try assets.Pack.parse(plain.pack_bytes)).findKind(id, .mesh).?.payload);
+
+    // The same material without the normal map is flat: no warning, version 3.
+    const unmapped = try fx.tubeGltf(std.testing.allocator, .{ .embedded_image = true });
+    defer std.testing.allocator.free(unmapped);
+    try e.write("src/models/tube.gltf", unmapped);
+    try e.write("src/models/tube.gltf.import.zon", ".{ .flat = true }");
+    const flat = try e.bakeWith(true, true);
+    try std.testing.expectEqual(lib.Status.ok, flat.status);
+    try std.testing.expect(!has(flat.err, "flat is ignored"));
+    const m = try mesh.Mesh.parse((try assets.Pack.parse(flat.pack_bytes)).findKind(id, .mesh).?.payload);
+    try std.testing.expectEqual(@as(u16, 3), m.version);
+    try std.testing.expect(m.primitive(0).flatNormals());
+}

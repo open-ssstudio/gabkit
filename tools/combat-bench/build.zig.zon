@@ -1,6 +1,6 @@
 .{
     .name = .gabkit_combat_bench,
-    .version = "0.1.1",
+    .version = "0.1.2",
     .fingerprint = 0x4d3d4b2fb0fd135e,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

@@ -3,6 +3,7 @@
 const std = @import("std");
 const sdl = @import("sdl");
 const dev = @import("gpu/device.zig");
+const gpu_timing = dev.gpu_timing;
 const batch = @import("gpu/batch.zig");
 const draw = @import("gk_ui").draw;
 const timeline = @import("profile_timeline.zig");
@@ -1077,7 +1078,10 @@ pub const Overlay = struct {
         const scope_lines: usize = if (p.recent(0)) |f| @min(f.scope_count, 4) else 0;
         const region_lines: usize = @min(regions.len, 3);
         const hw_lines: usize = if (hwc.status() == .open) 2 else 1;
-        const height = pad * 2 + graph_h + line * @as(f32, @floatFromInt(5 + scope_lines + hw_lines + region_lines)) + scale;
+        // The slowest GPU passes (docs/host.md "GPU pass timing"), when the device timed any.
+        var pass_rows: [gpu_timing.label_count]gpu_timing.Row = undefined;
+        const pass_lines: usize = @min(if (gpu_timing.status() == .on) gpu_timing.stats().ranked(&pass_rows) else 0, 4);
+        const height = pad * 2 + graph_h + line * @as(f32, @floatFromInt(5 + scope_lines + hw_lines + region_lines + pass_lines)) + scale;
         o.rect(x, y, width, height, .{ .r = 8, .g = 12, .b = 18, .a = 200 });
         // Graph, oldest left.
         const gx = x + pad;
@@ -1130,6 +1134,7 @@ pub const Overlay = struct {
             o.printLine(&ty, x + pad, scale, dim, std.fmt.bufPrint(&buf, "{s} {s} {s}", .{ region.name, size(&sz, region.bytes), cache.fitLabel(topo, region.bytes, &lv) }) catch "");
         }
         for (last.scopes[0..scope_lines]) |s| o.printLine(&ty, x + pad, scale, dim, std.fmt.bufPrint(&buf, "{s} {d:.2} MS", .{ s.name, ms(s.ns) }) catch "");
+        for (pass_rows[0..pass_lines]) |r| o.printLine(&ty, x + pad, scale, white, std.fmt.bufPrint(&buf, "GPU {s} {d:.2} MS", .{ @tagName(r.label), @as(f64, @floatFromInt(r.median_ns)) / 1e6 }) catch "");
         return o.quads[0..o.len];
     }
 

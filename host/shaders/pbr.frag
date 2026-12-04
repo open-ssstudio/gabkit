@@ -14,6 +14,17 @@
 // The classic distance fog (docs/3d.md "Distance fog") is a uniform of every variant, not a variant: it mixes the shaded colour with one
 // flat colour by the distance, per pixel or from the vertex stage, after the volumetric fog.
 // AO multiplies the screen-space ambient occlusion into the ambient and indirect term, never the direct sun or point lights.
+// SLIM (the pbr-lit-slim* variants, with LIGHTS) is the lit shader for a scene with no shadow maps and no rain: it leaves out the sun's and
+// the lights' shadow lookups and the wet block, which such a scene never runs (the sun's shadow factor is 1, a light's shadow slice is -1,
+// `wet.x` is 0), so the image is the same and the compiler need not keep that code's registers. The Scene and Material blocks, the samplers and the
+// varyings stay declared as in the full variant, so one set of bindings serves both.
+// WET (with SLIM) keeps the wet block: the slim shader for a scene with rain and no shadow maps. DRY is SLIM without it.
+#if defined(SLIM) && !defined(WET)
+#define DRY
+#define SLIM_WIDEN 0.0
+#else
+#define SLIM_WIDEN (wet2.y * puddle_w)
+#endif
 layout(location=0) in vec3 v_world;
 // Every varying but the world position and the UV is mediump (RelaxedPrecision): the vertex stage writes them as half floats, which cuts
 // the tile-based GPU's varying traffic by about 40% (104 to 62 bytes a vertex). The world position feeds the lighting distance, shadow and cluster lookups and stays highp; so does the
@@ -93,7 +104,7 @@ layout(set=3,binding=1,std140) uniform Material {
     vec4 base_color;
     vec4 emissive;   // rgb factor, w: occlusion strength
     vec4 params;     // metallic, roughness, normal scale, alpha cutoff
-    uvec4 flags;     // x: bit 0 normal map, bit 1 base colour is sRGB, bit 2 emissive is sRGB, bit 3 metal-roughness map, bit 4 occlusion map, bit 5 emissive map
+    uvec4 flags;     // x: bit 0 normal map, bit 1 base colour is sRGB, bit 2 emissive is sRGB, bit 3 metal-roughness map, bit 4 occlusion map, bit 5 emissive map, bit 6 flat primitive (the facet normal replaces the vertex normal)
 #ifdef LIGHTS
     vec4 wet_params; // x: porosity (how much of the rain's darkening the material takes; 1 default)
 #endif
@@ -120,8 +131,6 @@ vec4 fogAt() {
 }
 #endif
 
-const float PI = 3.14159265359;
-
 vec3 srgbToLinear(vec3 c) {
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
 }
@@ -144,7 +153,23 @@ vec3 envBrdf(vec3 f0, float roughness, float n_dot_v) {
     return f0 * ab.x + ab.y;
 }
 
+// One light's diffuse and specular on the surface: `l` points to the light, `n_dot_l` is clamp(dot(n, l), 0, 1), `light_color` is its radiance scale
+// (the sun's intensity, or a point light's intensity times its falloff and shadow); 1 lights a white diffuse surface facing it to 1.
+// The glTF BRDF times pi: Lambert's 1/pi and the GGX distribution's 1/pi cancel against the light's pi, so neither is written.
+vec3 surfaceLight(vec3 l, float n_dot_l, vec3 light_color, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float a2, float n_dot_v) {
+    vec3 h = normalize(l + v);
+    float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
+    float m = 1.0 - clamp(dot(v, h), 0.0, 1.0);
+    float m2 = m * m;
+    vec3 fresnel = f0 + (1.0 - f0) * (m2 * m2 * m);
+    float d_denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    float visibility = 0.5 / max(n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2) + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2), 1e-5);
+    // diffuse * (1 - fresnel) + specular * fresnel
+    return mix(diffuse_color, vec3(a2 * visibility / (d_denom * d_denom)), fresnel) * light_color * n_dot_l;
+}
+
 #ifdef LIGHTS
+#ifndef DRY
 // Rain (G3-5b, docs/3d.md "Rain (G3-5b)"): wetness, puddles and ripples. Everything below runs only when `wet.x > 0`, so a scene
 // without rain shades exactly as it did.
 uint wetHash(uint x) {
@@ -249,23 +274,9 @@ vec2 rippleSlope(vec2 p) {
     return g * wet.w;
 }
 
-// One light's diffuse and specular on the surface: `l` points to the light, `light_color` is its radiance scale (the sun's
-// intensity, or a point light's intensity times its falloff and shadow); 1 lights a white diffuse surface facing it to 1.
-vec3 surfaceLight(vec3 l, vec3 light_color, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, float a2, float n_dot_v) {
-    vec3 h = normalize(l + v);
-    float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
-    float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
-    float v_dot_h = clamp(dot(v, h), 0.0, 1.0);
-    vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - v_dot_h, 5.0);
-    float d_denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    float distribution = a2 / (PI * d_denom * d_denom);
-    float visibility = 0.5 / max(n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2) + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2), 1e-5);
-    vec3 specular = fresnel * distribution * visibility;
-    vec3 diffuse = (1.0 - fresnel) * diffuse_color / PI;
-    return (diffuse + specular) * light_color * PI * n_dot_l;
-}
-
+#endif
 vec4 ld(uint i) { return uintBitsToFloat(lit[i]); }
+#ifndef SLIM
 
 // Compares `world` (already offset for the bias) with the depth of shadow slice `slice`; 1 lit, 0 in shadow, 1 outside the map.
 float shadowSlice(uint slice, vec3 world, bool wide) {
@@ -274,11 +285,12 @@ float shadowSlice(uint slice, vec3 world, bool wide) {
     vec3 ndc = clip.xyz / clip.w;
     vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) return 1.0;
-    vec4 rect = ld(at + 4u);
+    // The tile's size now and its origin when the tap position is known, so the rect is never live as a whole.
+    vec2 size = ld(at + 4u).zw;
     // Keep the taps inside the slice's tile: the neighbouring tile is another light's map.
-    vec2 inset = 2.0 / rect.zw;
+    vec2 inset = 2.0 / size;
     uv = clamp(uv, inset, 1.0 - inset);
-    vec2 base = (rect.xy + uv * rect.zw) * shadow_bias.zw;
+    vec2 base = (ld(at + 4u).xy + uv * size) * shadow_bias.zw;
     float lit_sum = 0.0;
     if (wide) {
         for (int y = -1; y <= 1; ++y)
@@ -312,9 +324,12 @@ float sunShadow(vec3 world, vec3 n, vec3 l, float n_dot_l, float depth) {
     return mix(lit_amount, 1.0, fade);
 }
 
-// Point and spot lights of the fragment's cluster. `world` is the fragment, `n` the shading normal.
-vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, float rough_a, float a2, float n_dot_v, float depth, float widen) {
-    vec3 sum = vec3(0.0);
+#endif
+// Point and spot lights of the fragment's cluster, added to `sum` (the sun's light so far). `world` is the fragment, `n` the shading normal.
+// Mali (docs/3d.md "Mali: register pressure"): a light's record is read a component group at a time, as the light survives each early
+// exit, so the loop does not hold four vec4s of record; the colour is read last. Only `f0` and `diffuse_color` are mediump (the light sum is HDR and overflows half floats), and the
+// caller adds the ambient, the occlusion and the emissive after the loop so none of them is live across it.
+vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, mediump vec3 diffuse_color, float rough_a, float a2, float n_dot_v, float depth, float widen) {
     uint nx = uint(grid.x);
     uint ny = uint(grid.y);
     float slice = grid.w > 0.5 ? (depth - depth_map.x) * depth_map.z : log(max(depth, depth_map.x) / depth_map.x) * depth_map.z;
@@ -324,23 +339,26 @@ vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, floa
     // A NaN depth or position must not index past the cell table (a cell is a 32-bit word of the light buffer).
     uint cell = min((k * ny + j) * nx + i, uint(grid.x * grid.y * grid.z) - 1u);
     uint entry = lit[lit_info.z + (cell >> 2u)][cell & 3u];
-    uint count = min(entry & 255u, 48u);
-    uint first = entry >> 8u;
-    for (uint e = 0u; e < count; ++e) {
-        uint at = first + e;
+    uint last = (entry >> 8u) + min(entry & 255u, 48u);
+    for (uint at = entry >> 8u; at < last; ++at) {
         uint li = lit[lit_info.w + (at >> 2u)][at & 3u];
         uint rec = lit_info.x + li * 4u;
         vec4 a = ld(rec);        // xyz: position, w: 1 / range
-        vec4 b = ld(rec + 1u);   // rgb: colour * intensity, w: 1 for a spot
-        vec4 c = ld(rec + 2u);   // xyz: spot axis, w: spot scale
-        vec4 d = ld(rec + 3u);   // x: spot offset, y: first shadow slice or -1
         vec3 to_light = a.xyz - world;
         float dist2 = dot(to_light, to_light);
         float ratio = dist2 * a.w * a.w;
         float window = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+        if (window <= 0.0) continue;
         float atten = window * window / (dist2 + 0.0625);
-        if (b.w > 0.5) {
-            float cone = clamp(dot(-to_light, c.xyz) * inversesqrt(max(dist2, 1e-8)) * c.w + d.x, 0.0, 1.0);
+        bool spot = uintBitsToFloat(lit[rec + 1u].w) > 0.5;
+        if (spot) {                                         // axis and scale, offset
+#ifdef SLIM
+            // Read as components, not through a vec4: the vec4 stays live beside the light vector and sets the slim loop's register peak.
+            float cone = clamp(dot(-to_light, uintBitsToFloat(lit[rec + 2u].xyz)) * inversesqrt(max(dist2, 1e-8)) * uintBitsToFloat(lit[rec + 2u].w) + uintBitsToFloat(lit[rec + 3u].x), 0.0, 1.0);
+#else
+            vec4 c = ld(rec + 2u);
+            float cone = clamp(dot(-to_light, c.xyz) * inversesqrt(max(dist2, 1e-8)) * c.w + uintBitsToFloat(lit[rec + 3u].x), 0.0, 1.0);
+#endif
             atten *= cone * cone;
         }
         if (atten <= 0.0) continue;
@@ -348,9 +366,11 @@ vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, floa
         vec3 l = to_light / max(dist, 1e-4);
         float n_dot_l = dot(n, l);
         if (n_dot_l <= 0.0) continue;
-        if (d.y >= 0.0) {
-            uint slice_id = uint(d.y);
-            if (b.w < 0.5) {
+#ifndef SLIM
+        float shadow_at = uintBitsToFloat(lit[rec + 3u].y);   // the first shadow slice, or -1
+        if (shadow_at >= 0.0) {
+            uint slice_id = uint(shadow_at);
+            if (!spot) {
                 // A point light: the cube face is the one of the dominant axis of the light-to-fragment direction.
                 vec3 m = -to_light;
                 vec3 am = abs(m);
@@ -359,13 +379,16 @@ vec3 clusterLights(vec3 world, vec3 n, vec3 v, vec3 f0, vec3 diffuse_color, floa
             }
             atten *= shadowSlice(slice_id, shadowReceiver(slice_id, world, n, l, n_dot_l, dist), false);
         }
+#endif
         // A mirror-like puddle: a light is a lantern of some size, not a point, so the lobe widens with the light's angular radius.
         float a2l = a2;
+#ifndef DRY
         if (widen > 0.0) {
             float aw = min(rough_a + widen / (2.0 * max(dist, 0.3)), 1.0);
             a2l = aw * aw;
         }
-        sum += surfaceLight(l, b.rgb * atten, n, v, f0, diffuse_color, a2l, n_dot_v);
+#endif
+        sum += surfaceLight(l, min(n_dot_l, 1.0), ld(rec + 1u).rgb * atten, n, v, f0, diffuse_color, a2l, n_dot_v);
     }
     return sum;
 }
@@ -376,6 +399,10 @@ void main() {
     if ((flags.x & 2u) != 0u) base.rgb = srgbToLinear(base.rgb);
     base *= base_color * v_color;
     float alpha = base.a;
+    // A flat primitive's facet vector, taken before a cutout's discard: the derivatives of a pixel in a quad with a discarded
+    // neighbour are undefined (a uniform branch: every pixel of the draw takes it together).
+    vec3 facet = vec3(0.0);
+    if ((flags.x & 64u) != 0u) facet = cross(dFdx(v_world), dFdy(v_world));
 #if defined(ALPHA_MASK)
     if (alpha < params.w) discard;
     alpha = 1.0;
@@ -386,7 +413,12 @@ void main() {
     // The shading frame of the face seen: a back face of a double-sided material flips the normal, the tangent and the
     // bitangent together (glTF's rule), so a normal map's bumps keep their handedness on the inside.
     vec3 n = normalize(v_normal);
-    if ((flags.x & 1u) != 0u) {
+    if ((flags.x & 64u) != 0u) {
+        // A flat primitive (GKMS version 3, no split corners): the facet normal from the screen-space derivatives of the world position,
+        // turned to face the viewer, so neither a back face nor a flipped screen axis needs another rule. It has no normal map.
+        if (dot(facet, facet) > 0.0) n = normalize(facet); // a sliver without area keeps the vertex normal
+        if (dot(n, camera.w > 0.5 ? camera.xyz : camera.xyz - v_world) < 0.0) n = -n;
+    } else if ((flags.x & 1u) != 0u) {
         vec3 t = normalize(v_tangent.xyz);
         t = normalize(t - n * dot(n, t));
         vec3 b = cross(n, t) * v_tangent.w;
@@ -411,12 +443,18 @@ void main() {
     metallic = clamp(metallic, 0.0, 1.0);
     roughness = clamp(roughness, 0.045, 1.0);
 #ifdef LIGHTS
+#ifdef DRY
+    const float spec_boost = 1.0;
+#else
     float spec_boost = 1.0;
     float puddle_w = 0.0;
     if (wet.x > 0.0) {
         // The geometric normal of the face seen decides what rain does to the surface; the normal map does not.
-        vec3 ng = normalize(v_normal);
-        if (!gl_FrontFacing) ng = -ng;
+        vec3 ng = n;
+        if ((flags.x & 64u) == 0u) {
+            ng = normalize(v_normal);
+            if (!gl_FrontFacing) ng = -ng;
+        }
         float expo = rainExposure(v_world, ng);
         float w = wet.x * expo * mix(0.5, 1.0, clamp(ng.y, 0.0, 1.0));
         // Wet: darker albedo (by the material's porosity), a glossier surface and a stronger specular.
@@ -446,6 +484,40 @@ void main() {
         }
     }
 #endif
+#endif
+    mediump vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
+    mediump vec3 diffuse_color = base.rgb * (1.0 - metallic);
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float n_dot_v = max(dot(n, v), 1e-4);
+    vec3 color = vec3(0.0);
+#ifdef LIGHTS
+    float depth = dot(view_z.xyz, v_world) + view_z.w;
+#endif
+    if (sun_dir.w > 0.5) {
+#ifdef LIGHTS
+        float sun_n_dot_l = clamp(dot(n, sun_dir.xyz), 0.0, 1.0);
+#ifdef SLIM
+        const float sun_lit = 1.0;
+#else
+        float sun_lit = sunShadow(v_world, n, sun_dir.xyz, sun_n_dot_l, depth);
+#endif
+        float a2_sun = a2;
+#ifndef DRY
+        if (puddle_w > 0.0) {
+            float as = min(a + 0.02 * puddle_w, 1.0);
+            a2_sun = as * as;
+        }
+#endif
+        color += surfaceLight(sun_dir.xyz, sun_n_dot_l, sun_color.rgb * sun_lit, n, v, f0, diffuse_color, a2_sun, n_dot_v);
+#else
+        color += surfaceLight(sun_dir.xyz, clamp(dot(n, sun_dir.xyz), 0.0, 1.0), sun_color.rgb, n, v, f0, diffuse_color, a2, n_dot_v);
+#endif
+    }
+#ifdef LIGHTS
+    color = clusterLights(color, v_world, n, v, f0, diffuse_color, a, a2, n_dot_v, depth, SLIM_WIDEN);
+#endif
+    // The occlusion and the emissive are read after the lights: nothing of them is live across the light loop (docs/3d.md "Mali: register pressure").
     float ao = 1.0;
     if ((flags.x & 16u) != 0u) ao += emissive.w * (texture(t_occlusion, v_uv).r - 1.0);
 #ifdef AO
@@ -458,44 +530,6 @@ void main() {
         if ((flags.x & 4u) != 0u) glow = srgbToLinear(glow);
     }
     glow = glow * emissive.rgb + v_emissive;
-
-    vec3 f0 = mix(vec3(0.04), base.rgb, metallic);
-    vec3 diffuse_color = base.rgb * (1.0 - metallic);
-    float a = roughness * roughness;
-    float a2 = a * a;
-    float n_dot_v = max(dot(n, v), 1e-4);
-    vec3 color = vec3(0.0);
-#ifdef LIGHTS
-    float depth = dot(view_z.xyz, v_world) + view_z.w;
-#endif
-    if (sun_dir.w > 0.5) {
-#ifdef LIGHTS
-        float sun_n_dot_l = clamp(dot(n, sun_dir.xyz), 0.0, 1.0);
-        float sun_lit = sunShadow(v_world, n, sun_dir.xyz, sun_n_dot_l, depth);
-        float a2_sun = a2;
-        if (puddle_w > 0.0) {
-            float as = min(a + 0.02 * puddle_w, 1.0);
-            a2_sun = as * as;
-        }
-        color += surfaceLight(sun_dir.xyz, sun_color.rgb * sun_lit, n, v, f0, diffuse_color, a2_sun, n_dot_v);
-#else
-        vec3 l = sun_dir.xyz;
-        vec3 h = normalize(l + v);
-        float n_dot_l = clamp(dot(n, l), 0.0, 1.0);
-        float n_dot_h = clamp(dot(n, h), 0.0, 1.0);
-        float v_dot_h = clamp(dot(v, h), 0.0, 1.0);
-        vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - v_dot_h, 5.0);
-        float d_denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-        float distribution = a2 / (PI * d_denom * d_denom);
-        float visibility = 0.5 / max(n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2) + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2), 1e-5);
-        vec3 specular = fresnel * distribution * visibility;
-        vec3 diffuse = (1.0 - fresnel) * diffuse_color / PI;
-        color += (diffuse + specular) * sun_color.rgb * PI * n_dot_l;
-#endif
-    }
-#ifdef LIGHTS
-    color += clusterLights(v_world, n, v, f0, diffuse_color, a, a2, n_dot_v, depth, wet2.y * puddle_w);
-#endif
     vec3 r = reflect(-v, n);
     vec3 env = ambientAt(normalize(mix(r, n, a)));
 #ifdef LIGHTS

@@ -22,6 +22,7 @@ const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
 
 pub const Device = dev.Device;
+pub const gpu_timing = dev.gpu_timing;
 /// The compose-window guard and the GPU counters (docs/host.md "No GPU work mid-frame").
 pub const Guard = dev.Guard;
 /// Failed GPU calls and device loss (docs/host.md "GPU failures and device loss").
@@ -304,6 +305,9 @@ pub const Options = struct {
     max_atlas_layers: u16 = 64,
     /// Default sprite and UI quad filter when no command override is supplied.
     linear: bool = false,
+    /// Time this drawer's frames' GPU passes (docs/host.md "GPU pass timing"). Set it on the one drawer that presents the game's frames:
+    /// the timing slots and statistics are process-wide, so a second drawer (a tool panel, an offscreen render) must leave it off.
+    gpu_timing: bool = false,
     sdf_spread: f32 = 6,
     /// Override the device pixels per SDF texel carried by the glyph command.
     sdf_scale_override: ?f32 = null,
@@ -607,6 +611,7 @@ const VertexRange = struct {
 const slot_count = 3;
 comptime {
     std.debug.assert(s3.slots == slot_count);
+    std.debug.assert(gpu_timing.slots == slot_count);
 }
 // Vulkan: a readback or atlas copy can acquire before SDL's next submit recycles the frame buffers.
 // Metal's fence wait does not recycle, so a GPU-bound ring can hold all slots plus the new buffer;
@@ -869,6 +874,8 @@ const Slot = struct {
     /// Profiler: when the fence was armed and whether its signal was already counted (`host.profiler`).
     submitted_ns: u64 = 0,
     observed: bool = true,
+    /// Per-pass GPU timing: the timing slot this slot's last frame recorded into, until its results are read (`gpu_timing.collect`).
+    timing: ?u8 = null,
 
     /// Stores the fence of a submit; the profiler times the GPU from here.
     fn arm(slot: *Slot, fence: *sdl.SDL_GPUFence) void {
@@ -887,6 +894,18 @@ const Slot = struct {
         slot.record(profiler.nowNs());
     }
 
+    /// Reads the frame's per-pass timestamps once its fence is seen signalled, without blocking.
+    fn observeTiming(slot: *Slot, device: Device) void {
+        const index = slot.timing orelse return;
+        const fence = slot.fence orelse {
+            slot.timing = null;
+            return;
+        };
+        if (!sdl.SDL_QueryGPUFence(device.handle, fence)) return;
+        gpu_timing.collect(index);
+        slot.timing = null;
+    }
+
     fn record(slot: *Slot, now: u64) void {
         slot.observed = true;
         dev.bump(&dev.counters.gpu_latency_ns, now -| slot.submitted_ns);
@@ -898,6 +917,10 @@ const Slot = struct {
             slot.observe(device);
             const blocked_from = if (profiler.enabled) profiler.nowNs() else 0;
             if (!device.waitFence(fence)) return error.GpuWait;
+            if (slot.timing) |index| {
+                gpu_timing.collect(index);
+                slot.timing = null;
+            }
             if (profiler.enabled) {
                 const now = profiler.nowNs();
                 dev.bump(&dev.counters.fence_wait_ns, now -| blocked_from);
@@ -2640,6 +2663,8 @@ pub const Drawer = struct {
 
     /// Step 3: records the uploads and mip generation into the frame's own command buffer, ahead of its render passes.
     fn encodeLazy(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer) void {
+        const timing = gpu_timing.scope(cmd, .upload);
+        defer timing.end();
         const staging = drawer.lazy_staging orelse return;
         const copy = sdl.SDL_BeginGPUCopyPass(cmd);
         for (drawer.lazy_work.items) |entry| {
@@ -3396,6 +3421,7 @@ pub const Drawer = struct {
         if (!drawer.post.on() and !drawer.light.on() and drawer.post.world != null) {
             drawer.post.release(drawer.device);
             drawer.builtin.bloom.releaseLevels(drawer.device);
+            drawer.builtin.dof.releaseHalf(drawer.device);
             // Once, on this transition: the effects the frame lists are told to release (a size of 0). An effect that merely declines in `accept`
             // keeps its textures.
             drawer.releaseListedEffects();
@@ -4412,6 +4438,8 @@ pub const Drawer = struct {
     }
 
     fn encodeUploads(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, uploads: StagedAtlas) void {
+        const timing = gpu_timing.scope(cmd, .upload);
+        defer timing.end();
         const copy = sdl.SDL_BeginGPUCopyPass(cmd);
         defer sdl.SDL_EndGPUCopyPass(copy);
         for (uploads.regions) |region| {
@@ -4953,7 +4981,8 @@ pub const Drawer = struct {
     pub fn prepare3d(drawer: *Drawer) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
-        try drawer.buildScene3d(if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.swapchain_format else null);
+        const window = if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.swapchain_format else drawer.device.window_format;
+        try drawer.buildScene3d(if (window != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) window else null);
     }
 
     /// Builds what scenes with lights and shadows need, now: the lit pipelines (static meshes, and skinned and VAT geometry when
@@ -4967,7 +4996,9 @@ pub const Drawer = struct {
         try drawer.prepare3d();
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
-        try drawer.scene.prepareLights(drawer.device, hint);
+        var h = hint;
+        h.formats |= s3.State.pipeBit(drawer.sceneTargetFormat());
+        try drawer.scene.prepareLights(drawer.device, h);
     }
 
     /// Builds what scenes with `Scene3d.fog` need, now: the fog volumes for `hint.viewport` (physical pixels: `worldPixels`
@@ -5001,6 +5032,14 @@ pub const Drawer = struct {
         return postfx.logicalSize(drawer.post.effective(), width, height);
     }
 
+    /// The target a 3D scene's pass draws into: the world target with post on, else the drawable (the window's format before its first frame,
+    /// RGBA8 without a window).
+    fn sceneTargetFormat(drawer: *const Drawer) sdl.SDL_GPUTextureFormat {
+        if (drawer.post.enabled) return drawer.postWorldFormat();
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return drawer.swapchain_format;
+        return if (drawer.device.window_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.device.window_format else dev.rgba;
+    }
+
     /// Builds what a scene with `Scene3d.ao` needs, now: the occlusion textures for `hint.viewport`, the occlusion and blur
     /// pipelines, the occlusion variants of the pipelines of the shapes the hint names, the depth-only prepass pipelines and a
     /// readable depth texture, so the first frame with occlusion creates nothing (docs/3d.md "Ambient occlusion"). Call
@@ -5014,16 +5053,14 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         var h = hint;
-        // The target the occluded scene's pass will draw into: the world target with post on, else the drawable (RGBA8 without a window).
-        const format: sdl.SDL_GPUTextureFormat = if (drawer.post.enabled) drawer.postWorldFormat() else if (drawer.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) dev.rgba else drawer.swapchain_format;
-        h.formats |= s3.State.pipeBit(format);
+        h.formats |= s3.State.pipeBit(drawer.sceneTargetFormat());
         try drawer.scene.prepareAo(drawer.device, h);
     }
 
     /// Builds what a scene with `Scene3d.dof` needs, now: the built-in blur effect's pipelines (the formats the drawer has: call it again after
     /// the swapchain format or the HDR pipelines exist) and the depth texture the scene keeps for it for a world target of `hint.viewport`
-    /// (docs/3d.md "Depth of field"); the blur's second target is made with the post targets. Frame boundary only; idempotent; a no-op on a
-    /// headless drawer.
+    /// (docs/3d.md "Depth of field"), plus the half-size targets of `hint.quality` (none for `.high`); the blur's second target is made with the
+    /// post targets. Frame boundary only; idempotent; a no-op on a headless drawer.
     pub fn prepareDof(drawer: *Drawer, hint: DofHint3d) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
@@ -5033,6 +5070,7 @@ pub const Drawer = struct {
         drawer.prepareHdr();
         try drawer.scene.prepareDof(drawer.device, hint);
         try drawer.ensureDofEffect();
+        try drawer.builtin.dof.prepare(drawer.device, if (hint.viewport[0] == 0 or hint.viewport[1] == 0) .{ 1280, 720 } else hint.viewport, hint.quality);
         // The blur writes the chain's second world-format target: kept from now on, made now when the world target exists.
         drawer.post.fx_sticky = drawer.post.fx_sticky.merge(.{ .hdr = true });
         if (drawer.post.on()) try drawer.post.ensureFx(drawer.device);
@@ -6256,6 +6294,11 @@ pub const Drawer = struct {
         drawer.frame_uploads = 0;
         drawer.frame_upload_bytes = 0;
         if (profiler.enabled) for (&drawer.slots) |*other| other.observe(device);
+        if (drawer.options.gpu_timing) {
+            gpu_timing.frameStart();
+            // Oldest frame first, so the statistics see the frames in the order they were rendered.
+            for (0..drawer.slots.len) |i| drawer.slots[(drawer.next_slot + i) % drawer.slots.len].observeTiming(device);
+        }
         // Textures the game requested while composing are created now, before this frame's command buffer exists.
         if (drawer.lazy_dirty) try drawer.createLazy();
         var cpu: CpuFrame = undefined;
@@ -6314,6 +6357,8 @@ pub const Drawer = struct {
         const split_sync = profiler.enabled and profiler.global.gpu_sync and profiler.global.gpu_split;
         var cmd: *sdl.SDL_GPUCommandBuffer = undefined;
         var output = target;
+        var timed = false;
+        defer if (timed) gpu_timing.release(cmd);
         var frame_recording = false;
         defer {
             if (frame_recording) dev.Guard.frame_recording = false;
@@ -6391,6 +6436,8 @@ pub const Drawer = struct {
                     _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
                 }
             }
+            // Only a frame that has its target and reaches the fenced submit is timed.
+            timed = drawer.options.gpu_timing and gpu_timing.begin(cmd, drawer.slotIndex(slot));
             // Deferred textures are uploaded before the external layers prepare, which may sample them (compute steps do).
             if (!split_sync and drawer.lazy_dirty) drawer.encodeLazy(cmd);
             // After the acquire: a window frame cannot cancel its command buffer any more, so a failure here submits it.
@@ -6438,8 +6485,10 @@ pub const Drawer = struct {
                 // SDL may have submitted the copy before the swapchain presentation failed.
                 drawer.unfenced_submit = true;
                 drawer.finishExternal(false);
+                if (timed) gpu_timing.abandon(drawer.slotIndex(slot));
                 return error.GpuSubmit;
             });
+            if (timed) slot.timing = @intCast(drawer.slotIndex(slot));
             if (split_sync) slot.wait(device) catch {};
         }
         drawer.finishExternal(true);
@@ -6528,7 +6577,7 @@ pub const Drawer = struct {
     /// targets (the world target and the bloom levels). Textures of other owners (render targets, Effekseer) are not
     /// counted.
     pub fn residentBytes(drawer: *const Drawer) u64 {
-        var total = drawer.resident_bytes + drawer.post.bytes() + drawer.builtin.bloom.bytes() + drawer.light.bytes() + drawer.ffx.bytes();
+        var total = drawer.resident_bytes + drawer.post.bytes() + drawer.builtin.bloom.bytes() + drawer.builtin.dof.bytes() + drawer.light.bytes() + drawer.ffx.bytes();
         for (drawer.arrays) |array| {
             if (array.handle != null) total += dev.textureBytes(array.size.width, array.size.height, array.size.layers, 1, dev.coverage);
         }
@@ -6627,6 +6676,8 @@ pub const Drawer = struct {
         if (uploads) |staged| drawer.encodeUploads(cmd, staged);
         const scene_bytes = drawer.scene.staged.any();
         if (ranges.len != 0 or paint_bytes != 0 or instance_bytes != 0 or particle_bytes != 0 or scene_bytes) {
+            const timing = gpu_timing.scope(cmd, .upload);
+            defer timing.end();
             const copy = sdl.SDL_BeginGPUCopyPass(cmd);
             if (scene_bytes) drawer.scene.upload(copy, drawer.slotIndex(slot));
             if (paint_bytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.paint.staging }, &.{
@@ -6704,6 +6755,12 @@ pub const Drawer = struct {
             const pass_pipelines = if (offscreen != null) drawer.pipelines else if (pass.post == .world or pass.post == .light) drawer.worldPipelines() else pipelines;
             const runs = drawer.batch.runs[pass.first_run..pass.end_run];
             const prefix = if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0;
+            const timing = gpu_timing.scope(cmd, if (offscreen != null) .offscreen else switch (pass.post) {
+                .world => .world,
+                .light => .light2d,
+                else => .ui,
+            });
+            defer timing.end();
             const light_zone: profiler.Scoped = if (pass.post == .light) profiler.zone("host.drawer.light") else .{};
             defer light_zone.end();
             // warm records several command buffers at once. Contributors with scratch
@@ -6719,6 +6776,8 @@ pub const Drawer = struct {
         if (drawer.ffx_use) {
             const zone = profiler.zone("host.drawer.post.frame_effects");
             defer zone.end();
+            const timing = gpu_timing.scope(cmd, .frame_fx);
+            defer timing.end();
             _ = drawer.encodeFrameStage(cmd, drawer.slotIndex(slot), output);
         }
         return draws;
@@ -6814,6 +6873,12 @@ pub const Drawer = struct {
             // Frame effects are not in `fx_list` (`encodeFrameStage` runs them), and `acceptPostEffects` refuses the stage.
             .frame => unreachable,
         };
+        const timing = gpu_timing.scope(cmd, switch (ref.builtin) {
+            .user => .post_fx,
+            .bloom => .bloom,
+            .dof => .dof,
+        });
+        defer timing.end();
         const user = ref.builtin == .user;
         if (!found) {
             if (user) drawer.fx_skipped += 1;
@@ -6865,6 +6930,8 @@ pub const Drawer = struct {
         const look = drawer.post.look orelse return 0;
         const target = drawer.post.fx.final[0] orelse return 0;
         const up = drawer.pipelines.post.upscale orelse return 0;
+        const timing = gpu_timing.scope(cmd, .upscale);
+        defer timing.end();
         const input = d.cur orelse look;
         const sub: [2]f32 = if (d.pixel_art) d.params.subpixel else .{ 0, 0 };
         const uniform = postfx.upscaleUniform(drawer.post.width, drawer.post.height, drawer.post.out_w, drawer.post.out_h, drawer.postLogical(), sub);
@@ -7004,6 +7071,8 @@ pub const Drawer = struct {
         var bindings: [3]sdl.SDL_GPUTextureSamplerBinding = undefined;
         const d = drawer.post_draws.items[pass.post_draw];
         const uniform = drawer.compositeInputs(d, &bindings);
+        const timing = gpu_timing.scope(cmd, .resolve);
+        defer timing.end();
         const resolve_pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = look,
             .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,

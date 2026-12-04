@@ -64,7 +64,7 @@ code)`, a UI bundle's font catalog `subId(ui, "fonts")`, its glyph atlas of one 
 | 11 | `ui` | A `.uib` bundle ([ui-bin.md](ui-bin.md)) | none |
 | 12 | `ui_fonts` | The bundle's font catalog ([ui-fonts.md](ui-fonts.md)) | none |
 | 13 | `raw` | The file as is | none |
-| 14 | `mesh` | A `GKMS` mesh blob, version 1 static or version 2 skinned ([mesh.md](mesh.md)) | none |
+| 14 | `mesh` | A `GKMS` mesh blob, version 1 static, version 2 skinned or version 3 flat ([mesh.md](mesh.md)) | none |
 | 15 | `anim3d` | A `GKAN` skeleton and animation container ([anim3d.md](anim3d.md)); its id is `anim3dId(mesh id)`, written only next to a skinned mesh | none |
 | 16 | `vat` | A `GKVT` vertex-animation texture ([vat.md](vat.md)); its id is `vatId(mesh id)`, written only next to a skinned mesh whose `vat` setting is on | none |
 | 17 | `glyph_atlas` | A `GKGA` baked glyph atlas of one locale ([glyph-atlas.md](glyph-atlas.md)); its id is `glyphAtlasId(ui id, code)`, written only when the bundle sets `.glyphs`, in that locale's own pack (`glyphs-<code>`) | bit 0: compressed pages, reserved and always 0 (D91) |

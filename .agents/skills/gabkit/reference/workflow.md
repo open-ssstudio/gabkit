@@ -105,7 +105,7 @@ Android has the same two profiles as two apps in `build.zig`: `host.addAndroidAp
 next to the release app (its own application id and `symbols_dir`). The dev APK is debuggable with live control on; drive it with
 `gk-ctl --adb PACKAGE COMMAND` (or `zig build <step> -- COMMAND` on a step wired to `app.gk_ctl`): `wait-ready`, `shot FILE`, `profile 60`.
 It needs `adb` and a debuggable build (`run-as` reads the discovery file); `ANDROID_SERIAL` picks the device. A release app refuses
-agent control and capture. There is no watcher: rebuild, reinstall and relaunch. `docs/host.md` "Android dev loop".
+agent control and capture. A dev app builds arm64-v8a only (a phone; add `.abis = &.{ .arm64_v8a, .x86_64 }` to run it on an emulator), a release app both. There is no watcher: rebuild, reinstall and relaunch. `docs/host.md` "Android dev loop".
 
 ## Drive the game with a script
 

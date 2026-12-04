@@ -17,6 +17,10 @@ pub fn build(b: *std.Build) void {
     const check_revision = b.option(bool, "check-revision", "Make the drawer verify that a UI or sprite layer's revision advanced whenever its contents changed (fingerprints every layer each frame); default on for debug builds only, off for safe, fast and small. The combat bench's check enables it");
     const asset_hot_reload = b.option(bool, "asset-hot-reload", "Compile host.asset_reload, the asset watcher and live `push` (docs/assets.md \"Hot reload (A3)\"); default on for debug builds only");
     const ui_hot_reload = b.option(bool, "ui-hot-reload", "Compile host.ui_reload, the .ui.zon hot reload helper; default on for debug builds only (see docs/host.md)");
+    // `suite/build.zig` passes `.suite = true` so the root-only steps (tests, tools, demos) exist although this package is a
+    // dependency there: the whole suite then runs as one build graph with one cache.
+    const suite = b.option(bool, "suite", "Define this package's root-only steps when it is a dependency (set by suite/build.zig)") orelse false;
+    const as_root = b.isRoot() or suite;
     const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
     const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
     const cross = b.step("cross", "Build Android libraries and compile-check the iOS host, plus the Android and iOS Debug host with agent control (compile only)");
@@ -57,10 +61,10 @@ pub fn build(b: *std.Build) void {
         .optimize = .safe,
         .imports = &.{.{ .name = "profile_capture", .module = profileCapture(b, b.graph.host, .safe) }},
     }) });
-    if (!b.isRoot()) b.installArtifact(gk_prof_native);
+    if (!as_root) b.installArtifact(gk_prof_native);
     // The gate's image tool is part of the package so a consumer's `addShotGate` finds it as `dep.artifact("shot-diff")`.
     const shot_diff = addShotDiff(b, b.lazyDependency("stb", .{}) orelse return, test_step);
-    if (!b.isRoot()) return;
+    if (!as_root) return;
 
     const gk_prof_tests = b.addTest(.{ .root_module = profileCapture(b, b.graph.host, .debug) });
     const run_gk_prof_tests = b.addRunArtifact(gk_prof_tests);
@@ -83,7 +87,10 @@ pub fn build(b: *std.Build) void {
 
     const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    const run_tests = b.addRunArtifact(tests);
+    // Tests open fixtures by path relative to the package, also when `suite/` builds this package as a dependency.
+    run_tests.setCwd(b.path("."));
+    test_step.dependOn(&run_tests.step);
     // The capture-off side: the same host with `capture` off runs only the tests that name that case (the others check the on side).
     const capture_off = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false, false) orelse return;
     const capture_off_tests = b.addTest(.{ .name = "capture-off-tests", .root_module = capture_off.host, .filters = &.{"capture is not compiled"} });
@@ -110,8 +117,12 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
+    const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
+    b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });
     b.step("test-pipeline-cache", "Run the Vulkan pipeline cache tests: blob check, atomic write, save and load on a real device").dependOn(&b.addRunArtifact(pipeline_cache_tests).step);
+    const gpu_timing_tests = b.addTest(.{ .name = "gpu-timing-tests", .root_module = debug.host, .filters = &.{ "gpu_timing.test.", "GPU pass timing", "live control answers over a real socket" } });
+    b.step("test-gpu-timing", "Run the per-pass GPU timing tests: the rolling store, timestamps on a real Vulkan device, and the live-control test (its gpu_passes actions)").dependOn(&b.addRunArtifact(gpu_timing_tests).step);
     const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "hw_counters.test", "cache_topology.test", "allocations in an event handler", "profiler budget fails", "window present records", "power.test", "thermal.test", "haptics.test" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
     const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, capture orelse false, false) orelse return;
@@ -157,10 +168,15 @@ pub fn build(b: *std.Build) void {
 
     // Pure checks of the build-time glue helpers (android_gradle.zig).
     const gradle_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_gradle.zig"), .target = b.graph.host }) });
-    test_step.dependOn(&b.addRunArtifact(gradle_tests).step);
-    // The profile rules (validateProfile) and the Android option types.
+    const run_gradle_tests = b.addRunArtifact(gradle_tests);
+    test_step.dependOn(&run_gradle_tests.step);
+    // The profile rules (validateProfile), the ABI defaults and the Android option types.
     const apk_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_apk.zig"), .target = b.graph.host }) });
-    test_step.dependOn(&b.addRunArtifact(apk_tests).step);
+    const run_apk_tests = b.addRunArtifact(apk_tests);
+    test_step.dependOn(&run_apk_tests.step);
+    const android_build_tests = b.step("test-android-build", "Unit tests of the Android packaging helpers (android_apk.zig, android_gradle.zig)");
+    android_build_tests.dependOn(&run_gradle_tests.step);
+    android_build_tests.dependOn(&run_apk_tests.step);
 
     // The Android Gradle packaging tool's manifest merge needs only a JDK. The signing check runs Gradle, so it is
     // the separate `android-gradle-signing` step.
@@ -828,6 +844,14 @@ pub fn build(b: *std.Build) void {
     anim3d_check.stdio = .inherit;
     anim3d_check.setCwd(b.path("."));
     test_step.dependOn(&anim3d_check.step);
+    // The interaction field's GPU time and a scripted run to compare bit for bit (GKIT-102.1).
+    const field_bench = addFieldBench(b, native);
+    b.installArtifact(field_bench);
+    const field_bench_run = b.addRunArtifact(field_bench);
+    field_bench_run.addPassthruArgs();
+    field_bench_run.stdio = .inherit;
+    field_bench_run.setCwd(b.path("."));
+    b.step("field-bench", "Time the interaction field's step, or write a scripted run to compare: field-bench -- [--stamps N] [--crowd N] [--dt S] | --script FILE | --diff A B").dependOn(&field_bench_run.step);
     // The 3D renderer demo (G3-1): `--shot`, `--video`, `--bench`, and `--check` for pixel probes and asserts.
     const scene3d_demo = addScene3dDemo(b, native);
     b.installArtifact(scene3d_demo);
@@ -835,7 +859,7 @@ pub fn build(b: *std.Build) void {
     scene3d_run.addPassthruArgs();
     scene3d_run.stdio = .inherit;
     scene3d_run.setCwd(b.path("."));
-    b.step("scene3d-demo", "Render the 3D demo: scene3d-demo -- [--shot out.png [--ortho] | --video out.mp4 --seconds S | --bench | --check | --cards [--shot out.png [--t S] | --video out.mp4 --seconds S | --check]]").dependOn(&scene3d_run.step);
+    b.step("scene3d-demo", "Render the 3D demo: scene3d-demo -- [--shot out.png [--ortho] [--lit] | --video out.mp4 --seconds S | --bench | --check | --cards [--shot out.png [--t S] | --video out.mp4 --seconds S | --check]]").dependOn(&scene3d_run.step);
     const scene3d_check = b.addRunArtifact(addScene3dDemo(b, debug));
     scene3d_check.addArg("--check");
     scene3d_check.stdio = .inherit;
@@ -932,8 +956,8 @@ pub fn build(b: *std.Build) void {
     field_check.setCwd(b.path("."));
     test_step.dependOn(&field_check.step);
     // Ambient occlusion and depth of field over the same crowd (G3-4 phase 2): the night with occlusion, the isometric tilt-shift
-    // band and the perspective thin lens.
-    for ([_][]const []const u8{ &.{ "--night", "--ao" }, &.{"--dof"}, &.{"--dof-persp"} }, 0..) |flags, n| {
+    // band, the same view with a focus plane and the perspective thin lens.
+    for ([_][]const []const u8{ &.{ "--night", "--ao" }, &.{"--dof"}, &.{"--dof-plane"}, &.{"--dof-persp"} }, 0..) |flags, n| {
         const effects_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
         effects_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
         effects_check.addArgs(flags);
@@ -1413,7 +1437,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&anim_edit_check.step);
     edit_test.dependOn(&anim_edit_check.step);
 
-    const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
+    const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization (default Debug: `cross` is a compile check)") orelse .debug;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
     const consumer = b.step("consumer", "Build the host consumer natively and for both Android ABIs");
     const desktop_consumer = consumerBuild(b, &.{ "install", "apk-modules" });
@@ -2028,6 +2052,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
 
 pub const AndroidApkOptions = android_apk.Options;
 pub const AndroidApkModules = android_apk.Modules;
+pub const AndroidAbi = android_apk.Abi;
 pub const AndroidMaven = android_apk.Maven;
 pub const AndroidGlue = android_apk.Glue;
 pub const AndroidApp = android_gradle.App;
@@ -2062,7 +2087,7 @@ pub const examples = struct {
 pub const AndroidSmokeOptions = android_apk.SmokeOptions;
 pub const addAndroidSmoke = android_apk.addSmoke;
 
-/// Packages both Android ABIs and installs their symbols under the build prefix.
+/// Packages the app's ABIs (`Options.abis`; by default arm64-v8a for `.dev`, both for `.release`) and installs their symbols under the build prefix.
 /// The returned APK can be installed or passed to another step. With `options.maven` set the build runs through
 /// Gradle; use `addAndroidApp` to get the bundle and the lock update step as well.
 pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: AndroidApkOptions) std.Build.LazyPath {
@@ -2088,7 +2113,7 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
     // Present whether or not the APK can be built, so a build.zig that wires it works on a machine without the Android SDK.
     const ctl: ?*std.Build.Step.Run = if (requested.profile == .dev) addAdbCtl(b, dep, requested.identity.application_id) else null;
     if (android_apk.validate(b, requested.identity) orelse android_gradle.validate(b, requested.maven) orelse
-        android_apk.validateProfile(android_apk.profileCheck(requested))) |message|
+        android_apk.validateAbis(requested.abis) orelse android_apk.validateProfile(android_apk.profileCheck(requested))) |message|
     {
         const app = failedApp(b, message, requested, ctl);
         if (requested.native_step) |step| app.apk.addStepDependencies(step);
@@ -2109,9 +2134,10 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
         return failedApp(b, "missing pinned SDL release", requested, ctl);
     const host_options = options.host;
     const dev = options.profile == .dev;
-    var libs: [2]std.Build.LazyPath = undefined;
-    for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
-        const target = androidTarget(b, arch);
+    const abis = android_apk.abisOf(options);
+    const libs = b.allocator.alloc(android_apk.Lib, abis.len) catch @panic("out of memory");
+    for (abis, libs) |abi, *lib| {
+        const target = androidTarget(b, abi.arch());
         // Only options the game set are passed (null leaves an option out), so a game that sets none gets the dependency it
         // got before options existed. The dev profile has live control on and, unless the game says otherwise, the profiler and
         // capture; history is never passed (Android compiles it out).
@@ -2140,7 +2166,7 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
         const compile = addMobileApp(b, mobile, game);
         compile.root_module.strip = false;
         if (options.native_step) |step| step.dependOn(&compile.step);
-        lib.* = compile.getEmittedBin();
+        lib.* = .{ .abi = abi, .path = compile.getEmittedBin() };
     }
     if (sdk == .missing) return failedApp(b, sdk.missing, requested, ctl);
     const ndk = Android.init(b, androidTarget(b, .aarch64));
@@ -2881,6 +2907,12 @@ fn addCrowdDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     exe.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);
     exe.root_module.addImport("gk_mesh", m.host.import_table.get("gk_mesh").?);
     exe.root_module.addImport("gk_rng", m.rng);
+    return exe;
+}
+
+fn addFieldBench(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    const exe = executable(b, m, "field-bench", "tools/field-bench.zig");
+    exe.root_module.addImport("gk_env3d", addEnv3d(b, m));
     return exe;
 }
 

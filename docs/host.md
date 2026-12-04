@@ -904,8 +904,8 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `expect visible\|not-visible\|exists PATH`, `expect text PATH EQUALS`, `expect world WORLD_PATH [OP VALUE]`, `expect query NAME [ARG]` | assertions |
 | `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
-| `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches |
-| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gpu` is the Vulkan pipeline cache's loaded and saved bytes ([Pipeline cache](#pipeline-cache)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
+| `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches; `profile gpu-passes-on\|gpu-passes-off\|gpu-passes-split-on\|gpu-passes-split-off` the per-pass GPU timing and its debug split ([GPU pass timing](#gpu-pass-timing)) |
+| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gpu` (also `gk-ctl gpu`) is the Vulkan pipeline cache's loaded and saved bytes ([Pipeline cache](#pipeline-cache)) and the per-pass GPU time list ([GPU pass timing](#gpu-pass-timing)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
 | `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line. The host registers `safe_area L,T,R,B` and `device NAME[:landscape]` on desktop ([Fake safe area](#fake-safe-area-and-device-presets)) |
 | `step N`, `speed X` | time (below) |
 | `shot [FILE]` | the PNG, decoded into `FILE` on your side; no `FILE` prints the base64 reply. `--remote PATH` has the game write `PATH` instead |
@@ -1322,9 +1322,9 @@ builds leave SDL's handler alone.
 ### SDL Vulkan patch
 
 `host/third_party/sdl-vulkan/patch.zig` patches SDL's Vulkan backend at build time (desktop in `build.zig`, Android in
-`sdl_android.zig`) with two independent edits to `SDL_gpu_vulkan.c`: the texture-creation change below and the
+`sdl_android.zig`) with three independent edits to `SDL_gpu_vulkan.c`: the texture-creation change below, the
 [pipeline cache](#pipeline-cache) (about 90 added lines; SDL passes `VK_NULL_HANDLE` for the pipeline cache, a `TODO` in
-the pinned source). The texture edit makes `SDL_CreateGPUTexture` stop acquiring and submitting a command buffer: the initial layout
+the pinned source) and the per-pass timestamp queries of [GPU pass timing](#gpu-pass-timing). The texture edit makes `SDL_CreateGPUTexture` stop acquiring and submitting a command buffer: the initial layout
 transition is queued, and `VULKAN_Submit` records every queued transition into a small preamble command buffer that goes
 into the same `vkQueueSubmit`, ahead of the submitted buffer. Queue order then initialises a texture before any buffer
 that uses it, whichever thread created or used it and in whichever order buffers were acquired; a cancelled buffer takes
@@ -1384,6 +1384,105 @@ the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
   bytes. Files that are torn, flipped or from another build are rejected before any device exists and are covered by the unit
   tests. An offscreen process stops seeing the hardware GPU after about a dozen Vulkan instances, so the device test keeps to
   five devices and checks the hit second. `zig build test-pipeline-cache` runs them.
+
+### GPU pass timing
+
+SDL 3.4.20's GPU API has no timestamp queries, so the [SDL Vulkan patch](#sdl-vulkan-patch) adds them (GKIT-93): the profiler's
+`GPU~` is a fence time (submit to signal, queueing and presentation included), while this answers "what costs GPU time per frame",
+pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and verified on desktop Vulkan only; on a device it is unverified. `gk-ctl gpu`
+(`get gpu`) answers a list of the frame's GPU passes, slowest first, with a median and a p90 over the last 120 frames. A real reply of a desktop run
+(`crowd-demo --fog --ao --bench --gpu-passes`, RTX 3060, uncapped, the `pipeline_cache` member left out; taken when the four AO passes shared one `ao` label, which now are `ao_depth`, `ao_horizon`, `ao_blur_x`, `ao_blur_y` and `ao_up`; `busy` 0.74 means the GPU was busy for that share of each frame interval):
+
+```json
+{"gpu_timing":{"enabled":true,"state":"on","reason":"","scene_split":false,"frames":120,"window":120,"lost":0,"dropped_passes":0,"period_ns":1.0000,"valid_bits":64,"frame_ms":{"median":1.194,"p90":1.283},"passes_ms":{"median":1.194,"p90":1.283},"gap_ms":{"median":0.000,"p90":0.001},"interval_ms":1.617,"busy":0.738},
+"passes":[
+  {"label":"scene3d","median_ms":0.461,"p90_ms":0.499,"count":1.00,"frames":120},
+  {"label":"ao","median_ms":0.268,"p90_ms":0.291,"count":4.00,"frames":120},
+  {"label":"shadow","median_ms":0.207,"p90_ms":0.223,"count":1.00,"frames":120},
+  {"label":"fog_inject","median_ms":0.100,"p90_ms":0.103,"count":1.00,"frames":120},
+  {"label":"bloom","median_ms":0.038,"p90_ms":0.041,"count":5.00,"frames":120},
+  {"label":"ui","median_ms":0.035,"p90_ms":0.038,"count":1.00,"frames":120},
+  {"label":"upload","median_ms":0.030,"p90_ms":0.032,"count":1.00,"frames":120},
+  {"label":"resolve","median_ms":0.030,"p90_ms":0.032,"count":1.00,"frames":120},
+  {"label":"fog_integrate","median_ms":0.025,"p90_ms":0.025,"count":1.00,"frames":120}]
+}
+```
+
+
+- **Mechanism.** The patch keeps one `VkQueryPool` of timestamp queries per host frame slot (`gpu_timing.slots` = 3, the drawer's frame slots, 130 queries
+  each). `GK_GpuTimingBegin(cmd, slot)` attaches a slot to the frame's command buffer right after it is acquired: it resets the
+  slot's queries with `vkCmdResetQueryPool` (core Vulkan 1.0, recorded in the buffer outside any pass, so a Mali on 1.1 needs no host
+  reset) and writes the first timestamp; it refuses (false) while another command buffer is recording into or submitting that slot, and a cancelled
+  frame frees its slot (`VULKAN_Cancel`, before anything there can fail). `GK_GpuTimingAbandon(device, slot)` frees the slot of a frame whose fenced submit failed (the
+  drawer calls it); `GK_GpuTimingInit` again also clears every slot. What stays: after a device loss the timing is `failed` and off until the next device,
+  and a submit that fails inside SDL without the drawer seeing it (a frame without a swapchain image is never timed, so it does not count) can refuse its slot until a re-attach. From then on SDL's own `BeginRenderPass`, `BeginComputePass` and `BeginCopyPass` write a
+  bottom-of-pipe timestamp before the pass (ahead of SDL's layout barriers) and its `End` counterpart writes one after it (after the
+  transitions), so every pass of that buffer is bracketed without the drawer listing them; `VULKAN_Submit` writes the last one. Nothing is
+  written inside a render pass. `GK_GpuTimingLabel(cmd, id)` names the passes begun from then on (the drawer and the 3D renderer
+  call `gpu_timing.scope(cmd, .shadow)` around theirs; an unlabelled pass is named by its kind, `render`, `compute` or `copy`).
+  `GK_GpuTimingRead(device, slot, ...)` returns a submitted slot's durations in nanoseconds
+  (`vkGetQueryPoolResults` with availability, no wait, converted with `timestampPeriod` and masked to the queue family's
+  `timestampValidBits`). Only the command buffer the drawer submits for the frame is timed: uploads, the 3D mesh load and other
+  command buffers are not, and a blit (not a pass) lands in the gap. `Device.Options.gpu_timing` creates the pools, and `Drawer.Options.gpu_timing` makes one drawer follow its frames: the slots and the statistics are process-wide, so only the drawer that presents the game's frames sets it (the engine's does; a tool panel's drawer, an offscreen `render` and every other drawer leave it off, and a game on `host.app` callbacks sets it on its own). At init the
+  host checks the queue family's `timestampValidBits` (the real test: `timestampComputeAndGraphics` is not required) and the period, and on any failure logs one line
+  (`gk gpu timing: off: <reason>`) and stays off (`get gpu` shows `state` `unsupported` and the `reason`).
+- **Reading results never stalls.** The drawer reads a slot only after that frame's fence has signalled (the non-blocking
+  `SDL_QueryGPUFence` at the start of each present, or the slot-reuse wait it already does), so the results are there; a slot whose
+  results are missing after its fence signalled is skipped and counted in `lost` (a frame that was cancelled or failed before it was submitted is never read, so it is not counted). A Vulkan error reading them (device loss)
+  turns the timing off (`state` `failed`) until the next device.
+- **Fixed capacity.** A frame has 63 passes plus one shared pair labelled `other`: `other` is a span, not a sum: it runs from the start of the first pass past the cap to the end of the frame, so it also holds any work between those passes; the
+  frame still totals correctly, `dropped_passes` counts them and the host logs a warning once. The rolling statistics
+  (`gpu_timing.Store`) hold 120 frames per label in fixed arrays: no allocation in the frame or in a read.
+- **How to read the list.** Each row is one label: `median_ms` and `p90_ms` are over the frames that had it, of that label's summed
+  time in the frame; `count` is how many passes of it the frame has (a bloom chain is several); `frames` is in how many of the window's frames it
+  ran (a shadow pass that refreshes every few frames shows fewer). `gpu_timing.frame_ms` is the span from the frame buffer's first to its last
+  timestamp; `passes_ms` is the sum of the passes in it; `gap_ms` is the difference: work outside any pass (a blit) and any time the queue sat idle between passes (SDL's own barriers sit inside a pass's pair). Because every timestamp waits for the earlier work (bottom of pipe), the first
+  one also absorbs the previous frame when the GPU is behind. On a presenting frame the first colour pass and `frame_ms` also include the swapchain acquire
+  wait (the pass waits at the colour-attachment-output stage for the image), so quote offscreen or vsync-off numbers for a pass's cost. `interval_ms` is the
+  median start-to-start time of consecutive timed frames (every frame the drawer renders has a sequence number, and an interval is taken only between two
+  consecutive ones: a frame that was not collected, was read late or fell in a switch off and on never stretches it) and `busy` is `frame_ms` over it: with a frame cap or vsync, a `busy` well under about 0.5 means the GPU
+  sat idle most of the time and may have downclocked, so every row is inflated (an RTX measured at 210 MHz under a 60 Hz cap read about 8.5 times high): quote
+  uncapped runs. The labels:
+
+  | Label | Pass |
+  |---|---|
+  | `upload` | the frame's copy pass: vertices, paints, instances, atlas pages, deferred textures, 3D buffers |
+  | `ui`, `offscreen`, `world`, `light2d` | the 2D passes: the primary target (UI and sprites), an offscreen target, the post chain's world target, the 2D light target |
+  | `resolve`, `bloom`, `dof`, `post_fx`, `upscale`, `frame_fx` | the post composite (grade, tonemap), the built-in bloom and depth of field, game post effects, the scaling pass before the `final` effects, the frame stage |
+  | `scene3d`, `shadow`, `occlusion` | a 3D scene's main pass; the shadow atlas; the top-down occlusion map |
+  | `ao_depth`, `ao_view`, `ao_horizon`, `ao_blur_x`, `ao_blur_y`, `ao_up` | the ambient occlusion's depth prepass, view depths, horizon search, blur along x, blur along y and upsample (one label each, so a phone shows the split) |
+  | `fog_inject`, `fog_integrate` | the volumetric fog's two compute passes |
+  | `scene_fx` | environment effects drawn after a scene's main pass (ground fog, rain, water): one label for all of them |
+  | `fog_shape` | the `MOTION` ground fog's bake (GKIT-102): its shape and lighting drawn once per frame into a world-space target, inside the span of `scene_fx` |
+  | `field_upload`, `field_sim` | the interaction field's step (`Field3d`, read by the ground fog): the crowd's copy pass, and one simulation pass per substep (1 to 4, more when frames are slow) with the crowd's discs drawn inside it. Before GKIT-102 these showed as `render` and `copy` |
+  | `render`, `compute`, `copy`, `other` | a pass nobody labelled, by kind; passes past the per-frame cap |
+
+- **Tilers: pass granularity only.** A tile-based GPU (Mali, Adreno, Apple) runs all draws of a render pass together per tile, vertex
+  work of the whole pass first and fragment work after, so a timestamp between two draws inside one pass measures nothing useful, and
+  the patch writes none. The unit is the whole render, compute or copy pass. On a tiler an overlapping pass pair (the vertex work of one
+  pass running under the fragment work of the one before) is charged to whichever timestamp sees it, so read the list as a ranking and the
+  total as exact, not each row to the microsecond.
+- **Split mode (approximate).** `gk-ctl profile gpu-passes-split-on` makes a 3D scene's main pass end and restart between its opaque draws and its
+  blended draws (billboards sort with the blended ones), so they get the labels `scene3d_opaque` and `scene3d_blended` instead of
+  `scene3d`. The ground fog and other scene effects are already passes of their own (`scene_fx`). The split stores the colour and depth
+  targets after the first pass and loads them in the second, which on a tiler is real bandwidth and a restart: the frame is slower and the two
+  numbers are approximate. It exists to find which half of a scene is the cost; switch it off for any number you quote.
+- **When it is on.** The timestamp pools exist when the profiler is compiled in (`-Dprofiler`, on in Debug) and the video driver is
+  not headless: the same gate as the other GPU measurements, because the list belongs to the profiler (its overlay shows the slowest
+  four, `GPU scene3d 8.60 MS`). It costs 130 query resets and about two timestamp writes per pass per frame. A release build for a
+  phone measures with `-Dprofiler=true`. At run time `gk-ctl profile gpu-passes-off` and `gpu-passes-on` (`gpu_timing.enabled`)
+  stop and resume recording; `profile` shows `gpu_passes` and `gpu_passes_split`. Off for good: Metal (iOS, macOS: the patch is not linked and the code
+  is dead at compile time), a headless video driver (`offscreen`, `dummy`; tests that want it pass `.gpu_timing = true`) and a GPU
+  that cannot take timestamps.
+- **`gk-ctl gpu` / `get gpu`.** `{"pipeline_cache":{...},"gpu_timing":{"enabled","state","reason","scene_split","frames","window","lost","dropped_passes","period_ns","valid_bits","frame_ms":{"median","p90"},"passes_ms":{...},"gap_ms":{...},"interval_ms","busy"},"passes":[{"label","median_ms","p90_ms","count","frames"},...]}`,
+  `passes` slowest first. For a phone, `gk-ctl --adb PACKAGE gpu`; in a game `host.gpu.gpu_timing.stats()` gives the same numbers (`row`,
+  `ranked`, `frameSummary`).
+- **Desktop sample.** `zig build crowd-demo -- --fog --ao --bench --gpu-passes` (or `--ground-fog`) renders the scene headless with timing on and prints the `get gpu` reply.
+- **Tests.** `src/gpu/gpu_timing.zig` (the rolling median and p90, label table, window, saturation, JSON) and
+  `tests/gpu_timing.zig` on a real Vulkan device (`zig build test-gpu-timing`): a lit, shadowed, fogged 3D scene under 2D quads is rendered
+  for 46 frames, and every labelled pass is present and positive, the passes of every frame add up to no more than its span, nothing allocates once warm,
+  the switch stops recording (and leaves no command buffer marked), the split mode renames the two halves and changes no pixel, a second drawer on the
+  device leaves the slots and the statistics alone, and a 90-pass frame folds into `other`. The step also runs the live-control test, which drives the `gpu_passes_*` actions.
 
 ### Soft masks
 
@@ -2284,7 +2383,7 @@ and builds the vtable (`hookpost.effect(M, owner, settings, stage, order)` is th
   it is sent once, when the drawer releases the post targets, to the effects the frame lists. That is post going off (or the off tier) with no 2D lights on: while 2D lights stay on, the world target is kept, and so are the effects' textures. An effect that only declines in `accept`
   (an intensity that touches 0, a pulse, a fade) keeps its textures, so nothing is freed and made again at gameplay boundaries. An owner that stops listing its effect,
   or a game that drops its post layers when post goes off (so no effect is listed on the release frame), releases in its own `deinit`. Release must be idempotent (it can come twice when the effect is listed twice, and after a `deinit`). A game-owned `Bloom` releases on it. `ResizeParams.settings` is the effect's settings of the frame. A game effect whose
-  `resize` fails is logged once and skipped for the frame (counted in `Stats.post_effects_skipped`), never a failed `present`; the built-ins' failures stay errors.
+  `resize` fails is logged once and skipped for the frame (counted in `Stats.post_effects_skipped`), never a failed `present`; so is the built-in depth of field when its half-size textures cannot be made (it logs and skips the blur), and only the built-in bloom's failures stay errors.
 - Optional `pub const passthrough = true`: the effect keeps the chain's picture. Its `draw` writes targets of its own, `PassParams.target` is `input` (never write a
   texture you also read: `beginOn` asserts it), the chain does not advance, and no second target is made for it. The bloom is one. Only the `hdr_*` stages have a
   picture to keep: `preparePostEffect` refuses a passthrough effect at `ldr` or `final` (`error.PassthroughOffWorld`) and a frame drops it from the chain (the frame is the one without it) and counts it in `Stats.post_effects_skipped`.
@@ -2301,8 +2400,8 @@ recorded (a headless drawer's counts are predictions: it cannot see the bloom st
 
 **The built-in bloom and depth of field.** `PostParams.bloom` and `Scene3d.dof` are sugar: while composing the drawer appends the effects of `host/src/gpu/defaults/bloom.zig`
 (`gpu.bloom_effect.Bloom`, `hdr_scene`, `order` maxInt, `passthrough`: the prefilter and downsamples, the additive upsamples, then `publishBloom` of level 0; it
-declares `2 * levels - 1` passes, as the fixed chain had) and `defaults/dof.zig` (`gpu.dof_effect.Dof`, `hdr_scene`, `order` minInt: one pass over the world colour and the
-scene depth, writing the chain's partner target). They import only the public hook files (`hook.zig`, `hookpost.zig`; a test enforces it), draw the same shaders with the same
+declares `2 * levels - 1` passes, as the fixed chain had) and `defaults/dof.zig` (`gpu.dof_effect.Dof`, `hdr_scene`, `order` minInt: over the world colour and the
+scene depth, writing the chain's partner target: one pass at the `high` level, three at `medium` and four at `low`, with two half-size targets of its own for those two, docs/3d.md "Depth of field"). They import only the public hook files (`hook.zig`, `hookpost.zig`; a test enforces it), draw the same shaders with the same
 numbers and give the same picture byte for byte, and are not counted in `Stats.post_effects`, `post_effects_skipped` or the digest (their settings are in it already).
 Their pipelines and targets follow the same rules: the bloom's with `enablePost`, the depth of field's with `prepareDof` or its first frame; `resize` follows the
 drawable, `Config.scale`, `Config.pixel_height` and HDR at the boundary. The bloom's levels are sized from the tier (`Config.bloom_mips`) whenever post is on, so a bloom
@@ -2324,10 +2423,10 @@ in. It is the function the sugar uses, so the picture is the sugar's byte for by
 var dof: gpu.dof_effect.Dof = .{};                       // the game owns it: dof.deinit(device) at shutdown
 var settings: gpu.dof_effect.Dof.Settings = .{};          // stable address: the effect reads it when the frame composes
 const fx = [_]gpu.PostEffect{dof.effect(&settings)};
-try drawer.preparePostEffect(fx[0], .{ .drawable = .{ w, h } }); // once, at a frame boundary (again after a resize)
-
-// every frame, before composing: the uniform follows this frame's camera and drawable size
+// the uniform follows this frame's camera and drawable size: set it before preparing, so the half-size targets of `my_dof.quality` are made then,
+// and again every frame before composing. One level per owner per frame: do not list one `Dof` in two brackets with different levels.
 settings.uniform = gpu.dof_effect.uniformFor(camera, my_dof, drawer.worldPixels(w, h), .{ .target = drawer.worldLayerPixels(w, h) });
+try drawer.preparePostEffect(fx[0], .{ .drawable = .{ w, h } }); // once, at a frame boundary (again after a resize)
 // layers: .post_world, .{ .scene3d = .{ .camera = camera, ..., .keep_depth = true } }, .{ .post = .{ .effects = &fx } }
 ```
 
@@ -2799,7 +2898,7 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   frame boundary whose frame has a `scene3d` layer, or at `Drawer.prepare3d()` on a loading screen. A frame with no
   `scene3d` layer builds none of it and its output, draw digest and stats are unchanged. `buildHdr` builds the RGBA16F set
   when the 3D pipelines already exist, `buildScene3d` when HDR already exists: never mid-frame.
-- Shaders: `pbr.vert`, `pbr-skin.vert` (GPU skinning), `pbr-vat.vert` (VAT crowds), `pbr.frag` (variants `pbr`, `pbr-mask`, `pbr-blend`, and the lit variants `pbr-lit`, `pbr-lit-mask`, `pbr-lit-blend`
+- Shaders: `pbr.vert`, `pbr-skin.vert` (GPU skinning), `pbr-vat.vert` (VAT crowds), `pbr.frag` (variants `pbr`, `pbr-mask`, `pbr-blend`, and the lit variants `pbr-lit`, `pbr-lit-mask`, `pbr-lit-blend` (and, for scenes without shadow maps, `pbr-lit-slim`, `pbr-lit-slim-mask`, `pbr-lit-slim-blend` and, with rain, `pbr-lit-slim-wet`, `pbr-lit-slim-wet-mask`, `pbr-lit-slim-wet-blend`: [3d.md](3d.md#slim-lit-variants-gkit-103))
   built with `-DLIGHTS`: clustered point and spot lights and shadow lookups, [Lights and shadows](3d.md#lights-and-shadows-g3-3)), `shadow.frag` and `shadow-mask.frag` (the depth-only caster
   fragment stages, which reuse the three vertex shaders), `billboard.vert`, `billboard.frag` and
   `billboard-blend`, in `shaders/`, with the usual spv and msl pair. The lit fragment adds a shadow sampler (set 2 binding 5) and one fragment storage buffer (binding 6; `[[buffer(2)]]` in MSL, a fixup in `scripts/shaders.sh`). Binding layout: set 0 vertex storage (the instance records),
@@ -2895,9 +2994,10 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
 - Ground fog ([Ground fog](3d.md#ground-fog-g3-4d); in the optional module `gk_env3d`: `shaders/env3d/`, embedded by `src/env3d/shaders.zig`, listed in `shaders/env3d/SHA256SUMS`): `ground-fog.vert` and `ground-fog.frag` (and `ground-fog-lit.frag`, the same source with
   `-DSHADOW`) with the include `ground-fog.glsl`, which declares the `Fog` block (the view-projection, the grid, the noise offsets, the disc,
   colour, camera, the sun, the disturbance's world rectangle and eight carvers, the scene's classic distance fog, plus the lit scene's shadow
-  fields) and `fogDepth`, the fog's height field. The vertex shader has no vertex input: a vertex's position comes from `gl_VertexIndex`, over an
-  index buffer of (`resolution` + 1)^2 unique vertices (a cache of up to 4 resolutions, built by `GroundFogEffect.prepare` from `GroundFogHint.resolutions`;
-  `fwd.w` = 1) or, for a resolution that found no free slot or whose build failed (a scene's resolution not in it is built at the frame boundary before its first frame), `6 * resolution^2` non-indexed vertices (`fwd.w` = 0, counted in `GroundFogEffect.stats(&drawer).unindexed`);
+  fields) and `fogDepth`, the fog's height field. The vertex shader has no vertex input: an instance is a tile of 16 x 16 quads of the grid (its column and row packed, four to a `uvec4`, in the
+  second vertex uniform block `Tiles`, set 1 binding 1, at most 256 `uvec4`) and `gl_VertexIndex` a vertex of the one 17 x 17 tile index buffer, so a vertex's cell is
+  the tile's origin times 16 plus its own, clamped to the grid's `resolution` (`fwd.w` is the tile's quads a side). The CPU culls the tiles to the
+  camera and the disc (`cullTiles`, docs/3d.md "How it draws") and draws them in one `SDL_DrawGPUIndexedPrimitives` with the visible count as instances;
   each scene draws its own resolution. The vertex shader also writes the smooth shape (layer depth, slope and bank at four taps one texel apart: locations 1 and 2) that
   the fragment reads, so a non-`MOTION` fragment makes no height-field noise tap (with a disturbance texture or carvers it applies the carve per pixel; cost model: [3d.md](3d.md#ground-fog-cost-model)). Samplers are the noise
   (repeat, one level), the disturbance (clamp) and, in the fragment, the scene's depth and the optional detail atlas, then the shadow atlas and the light buffer for the lit
@@ -2908,10 +3008,10 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   (`[[buffer(1)]]`, rewritten by `scripts/shaders.sh` with a `grep -q` guard like the `pbr-lit` shaders). `scripts/shaders.sh` and the digest test in
   `env3d.zig` hash the include and `classic-fog.glsl` (which `ground-fog.glsl` includes) with the shaders that use them.
 - Ambient occlusion and depth of field shaders ([Ambient occlusion](3d.md#ambient-occlusion-g3-4-phase-2), [Depth of field](3d.md#depth-of-field-g3-4-phase-2)):
-  `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (mode 0: the 7-tap
-  bilateral blur along x at the occlusion's size; mode 1: the y pass, a bilateral upsample that `texelFetch`es the nearest
-  occlusion texels and weights each by the full-resolution depth at its source pixel; set 2 the occlusion and the depth, set 3 the
-  `Params` block with the scale, the mode and the depth tolerance), `dof.frag` (the
+  `ao.frag` (the horizon search; set 2 binding 0 the scene depth, set 3 the `Params` block), `ao-blur.frag` (the 7-tap
+  bilateral blur along the axis its `Params` step names, at the occlusion's size, over the `R32G32_FLOAT` texels that hold the visibility and the view depth;
+  set 2 the occlusion, set 3 the step and the depth tolerance), `ao-up.frag` (the bilateral 2 x 2 upsample into the full-size R8 texture, weighting
+  each texel by the full-resolution depth at its pixel; set 2 the occlusion and the depth, set 3 the scale, the tolerance and the clip map), `dof.frag` (the
   gather blur; set 2 the world colour and the depth, set 3 the `Params` block) and the eight `-DAO` variants of `pbr.frag`
   (`pbr-ao`, `pbr-ao-mask`, `pbr-lit-ao`, `pbr-lit-ao-mask`, `pbr-fog-ao`, `pbr-fog-ao-mask`, `pbr-lit-fog-ao`, `pbr-lit-fog-ao-mask`),
   each of which adds the full-size R8 occlusion as the last fragment sampler and multiplies it into the ambient term only. They use
@@ -3014,8 +3114,7 @@ measures submit-to-fence time while the CPU waits. The experimental `gk-ctl prof
 the final uploads and the render chain into two fenced submits. Atlas batches that already submitted earlier are
 outside these samples. Zones named `gpu.split.uploads` and
 `gpu.split.render` show submit-and-wait measurements for those groups. The extra wait and submit perturb timing.
-SDL GPU currently exposes no per-pass queries. A native timestamp backend could attach samples to the same
-pass-group names and capture stream.
+Per-pass GPU time comes from timestamp queries instead: see [GPU pass timing](#gpu-pass-timing).
 
 **CPU scopes.**
 
@@ -3820,8 +3919,9 @@ sources with the NDK sysroot. Set `ANDROID_NDK_HOME` to override the checkout at
 includes Android video, events, touch and IME, Vulkan GPU, AAudio and OpenSL ES, and the core filesystem,
 JNI, threading and timing support. SDL_Renderer backends, GL/GLES, sensors, camera, joystick, haptics
 and HIDAPI are disabled. SDL's no-op HID JNI registrations keep the Java glue compatible. Android
-outputs are linked with 16 KiB ELF load alignment. The cross build defaults to ReleaseSafe and strips the
-libraries. Root `-Dcross-optimize` and `-Dcross-strip` also configure the host cross build.
+outputs are linked with 16 KiB ELF load alignment. The cross build defaults to Debug (a compile check: nothing consumes
+its output) and strips the libraries; pass `-Dcross-optimize=safe` for libraries to ship. Root `-Dcross-optimize` and
+`-Dcross-strip` also configure the host cross build. `cd suite && zig build cross` runs the core, ui and host cross builds in one graph.
 
 A consumer declares a path or package dependency on `gabkit_host`, passes its own `target` and
 `optimize` to `b.dependency`, and uses the resulting `gk_host` module. The target-configured shaped
@@ -3833,11 +3933,19 @@ for both Android ABIs. The host cross step runs the same fixture.
 ### Android APK
 
 Use `host.addAndroidApk(b, dep, options)` for an installable APK. Its game callback runs once per
-ABI and returns the game module for the supplied target and optimization mode. The helper
+selected ABI (see "ABIs per profile" below) and returns the game module for the supplied target and optimization mode. The helper
 adds the `gk_host` import and uses `addMobileApp` to statically link SDL into each `libmain.so`.
 The generated `<application_id>.MainActivity` subclasses the pinned SDL Java activity and loads
-`main`. The APK bundles DEX and both native libraries. The libraries are stored with 16 KiB
+`main`. The APK bundles DEX and the native libraries of the selected ABIs. The libraries are stored with 16 KiB
 alignment and Android loads them directly from the APK.
+
+**ABIs per profile (GKIT-D139).** `Options.abis` (`host.AndroidApkOptions`, a slice of `host.AndroidAbi`: `.arm64_v8a`,
+`.x86_64`) picks the native ABIs an app builds. Null takes the profile's default: a `profile = .dev` app builds `arm64-v8a`
+only (a phone; the x86_64 compile is the long half of a dev build), a `profile = .release` app builds both. A dev APK
+therefore does not run on an x86_64 emulator or Chromebook: add `.abis = &.{ .arm64_v8a, .x86_64 }` to the dev app for that,
+or `.abis = &.{.arm64_v8a}` to a release app to ship arm64 only. An ABI left out is not compiled, stripped, archived under
+`symbols_dir`, packed into the APK or AAB, listed in the Gradle `abiFilters`, or uploaded to Crashlytics. An empty or repeated
+list is a configure-time error. `zig build cross` still compile-checks both ABIs.
 
 To migrate, change `create_game(b, dep, target, optimize)` to
 `create_game(b, dep, target, optimize, modules: host.AndroidApkModules)`. Use `modules.gk_host`,
@@ -4046,6 +4154,7 @@ const dev = host.addAndroidApp(b, dep, .{
     .host = .{ .effekseer = true },          // host.efk in the APK (docs/effects.md)
     .dev_listen_port = 0,                    // 0: a free port, read back from the discovery file
     .symbols_dir = "dev-symbols",            // apart from the release app's
+    // .abis = &.{ .arm64_v8a, .x86_64 },    // dev builds arm64-v8a only unless the game opts x86_64 in (an emulator)
     .identity = .{ .application_id = "dev.example.game.dev", ... },   // its own id: it installs beside the release app
     ...                                      // assets, create_game, maven as for the release app
 });
@@ -4055,6 +4164,8 @@ b.step("apk-dev-ctl", "gk-ctl over adb").dependOn(&dev.gk_ctl.?.step);   // zig 
 
 What the dev profile changes, and only it:
 
+- The app builds arm64-v8a only unless `abis` says otherwise (GKIT-D139; "ABIs per profile" under "Android APK"): it does not
+  run on an x86_64 emulator without `.abis = &.{ .arm64_v8a, .x86_64 }`.
 - The host has agent control on (profiler and capture too unless `.host` sets them) and the app keeps the caller's
   `optimize`. The libraries stay unstripped in `<symbols_dir>` as for any app.
 - `MainActivity.getArguments()` returns `--gk-listen=<port> --gk-out <getFilesDir()>` and nothing else: the launcher is exported, so no
@@ -4148,7 +4259,7 @@ builds of one id. Gradle runs on the JDK that runs the tool (`JAVA_HOME` is set 
 `<application_id>.aab`. The APK matches the Gradle-free one in identity (id, version, SDK levels, orientation, label,
 icons, permissions, the activity attributes), 16 KiB alignment and APK signing (apksigner, schemes v2 and v3), plus a jarsigner-signed AAB. The one deliberate difference is the
 activity's `launchMode`: `Identity.launch_mode` defaults to `singleTask` here and `singleInstance` on the Gradle-free path, because
-`singleInstance` would put an SDK's ad or billing activity in a separate task that the game icon cannot return to. Only arm64-v8a and x86_64 are packaged (`abiFilters`), so an SDK's armeabi-v7a or x86 libraries are dropped.
+`singleInstance` would put an SDK's ad or billing activity in a separate task that the game icon cannot return to. Only the app's ABIs (`Options.abis`; arm64-v8a and x86_64 at most) are packaged (`abiFilters`), so an SDK's armeabi-v7a or x86 libraries are dropped.
 
 **Pinned versions** (update these three together):
 
@@ -4716,7 +4827,7 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
 ### Android text stress
 
 Run `zig build text-stress-apk` from `host/tests/consumer` to build the debug-signed ReleaseFast
-`zig-out/dev.gabkit.textstress.apk` for arm64-v8a and x86_64. The portrait app uses the desktop stress
+`zig-out/dev.gabkit.textstress.apk` for arm64-v8a and x86_64 (a release-profile app). The portrait app uses the desktop stress
 scene on a 1080 × 2160 reference canvas and loads four Liberation Mono 2.1.5 faces from APK assets.
 It runs all phases for standard and dense SDF, then standard and dense bitmap, and repeats.
 Each phase runs for eight active seconds after warm-up, with tap advancing and Back quitting.
@@ -4810,6 +4921,9 @@ const smoke = host.addAndroidSmoke(b, dep, .{
 });
 b.step("android-smoke", "Exercise the APK in an emulator").dependOn(smoke);
 ```
+
+The emulator is x86_64, so the APK must include x86_64: a release app, or a dev app with `.abis` including `.x86_64` (the
+consumer's `apk-dev-emulator`). Otherwise the install fails with `INSTALL_FAILED_NO_MATCHING_ABIS`.
 
 The smoke step is a Python 3 development tool. It also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
 platform-tools (`adb`), the emulator, an installed API 34 Google APIs x86_64 system image,
