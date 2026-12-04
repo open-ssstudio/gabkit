@@ -115,6 +115,14 @@ pub fn Loop(comptime Game: type) type {
             /// hooks: `ready` sees the final World, fresh or restored.
             pub fn start(world: *Game.World, ctx: *Ctx) !void {
                 const app = appOf(ctx);
+                // A failed launch tears the started plugins down here, while the World still stands: their `deinit` sees
+                // it as it does at shutdown, and `ctx.world(W)` works in any `deinit`.
+                errdefer {
+                    var undo = ctx.*;
+                    undo.starting = false;
+                    const self: *Self = @alignCast(@fieldParentPtr("app", app));
+                    self.teardownPlugins(&undo);
+                }
                 for (app.plugins()) |*entry| {
                     if (entry.hooks.start) |hook| try app.require(.start, entry.name, hook(ctx, entry.state));
                     // Every plugin whose start passed (or that has none) gets its `deinit`.
@@ -208,10 +216,6 @@ pub fn Loop(comptime Game: type) type {
             if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
             // A game that declares `Save` gets the saves plugin writing it (docs/engine.md "Saves").
             if (comptime @hasDecl(Game, "Save")) if (self.app.get(saves)) |s| s.autoWorld(Game.Save);
-            errdefer {
-                var ctx: Ctx = .{ .seed = options.seed, .ext = &self.app.ext };
-                self.teardownPlugins(&ctx);
-            }
             self.core = try Core.init(gpa, .{ .seed = options.seed, .hz = options.hz, .ext = &self.app.ext });
             // A game `start` that loaded a save took its clock (`Ctx.setClock`, GKIT-D106).
             self.app.ticks = self.core.tick_count;
