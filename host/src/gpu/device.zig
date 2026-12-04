@@ -217,6 +217,9 @@ pub const Device = struct {
     /// `initWith` then enables). Off, the wade flag is ignored and the pipelines use the vertex shaders GabKit shipped before: no extra
     /// vertex output, no SPIR-V capability the device may lack, and the Vulkan feature is not requested.
     clip_distance: bool = false,
+    /// The swapchain format of the window claimed for this device, set by the host app right after the claim (invalid without a window). A
+    /// drawer built before its first frame builds its 3D pipelines for it (`Drawer.prepareLights`), so a loading screen warms the right ones.
+    window_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
 
     pub const Options = struct {
         /// Opt in to the wading clip (docs/3d.md "Wading clip"). Costs one clip float per vertex on every 3D draw, and a varying on Metal.

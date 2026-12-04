@@ -4980,7 +4980,8 @@ pub const Drawer = struct {
     pub fn prepare3d(drawer: *Drawer) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
-        try drawer.buildScene3d(if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.swapchain_format else null);
+        const window = if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.swapchain_format else drawer.device.window_format;
+        try drawer.buildScene3d(if (window != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) window else null);
     }
 
     /// Builds what scenes with lights and shadows need, now: the lit pipelines (static meshes, and skinned and VAT geometry when
@@ -5030,17 +5031,20 @@ pub const Drawer = struct {
         return postfx.logicalSize(drawer.post.effective(), width, height);
     }
 
+    /// The target a 3D scene's pass draws into: the world target with post on, else the drawable (the window's format before its first frame,
+    /// RGBA8 without a window).
+    fn sceneTargetFormat(drawer: *const Drawer) sdl.SDL_GPUTextureFormat {
+        if (drawer.post.enabled) return drawer.postWorldFormat();
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return drawer.swapchain_format;
+        return if (drawer.device.window_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.device.window_format else dev.rgba;
+    }
+
     /// Builds what a scene with `Scene3d.ao` needs, now: the occlusion textures for `hint.viewport`, the occlusion and blur
     /// pipelines, the occlusion variants of the pipelines of the shapes the hint names, the depth-only prepass pipelines and a
     /// readable depth texture, so the first frame with occlusion creates nothing (docs/3d.md "Ambient occlusion"). Call
     /// `prepareLights` and `prepareFog` for the lights and the fog of the same scene. Frame boundary only
     /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer and on a device that cannot run it
     /// (`aoInfo`).
-    /// The target a 3D scene's pass draws into: the world target with post on, else the drawable (RGBA8 without a window).
-    fn sceneTargetFormat(drawer: *const Drawer) sdl.SDL_GPUTextureFormat {
-        return if (drawer.post.enabled) drawer.postWorldFormat() else if (drawer.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) dev.rgba else drawer.swapchain_format;
-    }
-
     pub fn prepareAo(drawer: *Drawer, hint: AoHint3d) !void {
         if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
         if (drawer.headless) return;
