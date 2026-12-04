@@ -6,6 +6,7 @@ const field3d = @import("src/env3d/field3d.zig");
 const ground_fog = @import("src/env3d/ground_fog.zig");
 const rain = @import("src/env3d/rain.zig");
 const water = @import("src/env3d/water.zig");
+const billboard_crowd = @import("src/env3d/billboard_crowd.zig");
 
 pub const shaders = @import("src/env3d/shaders.zig");
 
@@ -76,3 +77,12 @@ test {
     _ = @import("tests/env3d/field3d.zig");
     _ = @import("tests/env3d/water3d.zig");
 }
+
+/// Pre-rendered billboard crowds (GKIT-107, docs/3d.md "Billboard crowds"): `BillboardCrowdEffect.init(&drawer, atlas)` uploads a baked atlas and
+/// `effect(&settings)` goes in `Scene3d.effects`; `tools/billboard-bake.zig` bakes the atlas.
+pub const BillboardCrowdEffect = billboard_crowd.BillboardCrowdEffect;
+pub const BillboardCrowd3d = billboard_crowd.BillboardCrowd3d;
+pub const BillboardSprite = billboard_crowd.Sprite;
+pub const BillboardAtlas = billboard_crowd.Atlas;
+pub const BillboardCrowdStats = billboard_crowd.Stats;
+pub const billboard_max_clips = billboard_crowd.max_clips;

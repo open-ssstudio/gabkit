@@ -110,6 +110,9 @@ pub const LocalLightShadow = struct {
 pub const LitPass = struct {
     /// Where the scene's chunk of the light buffer is (the first words the lit shaders read).
     info: [4]u32,
+    /// The cluster grid (x, y, z counts, w: 1 when orthographic) and the depth mapping (x: near, y: far, z: slice scale) a vertex stage needs to find a cluster cell.
+    grid: [4]f32,
+    depth_map: [4]f32,
     /// The sun's cascade matrices' mapping, the cascade splits and the bias (`z`, `w` hold the atlas' texel size).
     sun_shadow: [4]f32,
     splits: [4]f32,
