@@ -1,4 +1,4 @@
-// GabKit source SHA-256: f69df2addc9be386fc8265ed4b462a9f5665a7751e068c058b7386cc226934ae
+// GabKit source SHA-256: 4864e43b49049fb73f0228e3d863178d9210d7958bd75b012b9c5adaaedc7e85
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -24,83 +24,108 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-float cocAt(thread const int2& p, thread const float& z, constant Params& _24)
+float cocAt(thread const int2& p, thread const float& z, constant Params& _34)
 {
-    float m = _24.mode.x;
+    float m = _34.mode.x;
     if (m < 0.5)
     {
         if (z <= 0.0)
         {
-            return _24.mode.y;
+            return _34.mode.y;
         }
-        float n = (z * _24.clip_map.z) - _24.clip_map.x;
-        float inv_d = n / fast::max(_24.clip_map.y - (z * _24.clip_map.w), n * 9.9999997473787516355514526367188e-05);
-        return fast::clamp(_24.a.y * ((1.0 / _24.a.x) - inv_d), -_24.mode.y, _24.mode.y);
+        float n = (z * _34.clip_map.z) - _34.clip_map.x;
+        float inv_d = n / fast::max(_34.clip_map.y - (z * _34.clip_map.w), n * 9.9999997473787516355514526367188e-05);
+        return fast::clamp(_34.a.y * ((1.0 / _34.a.x) - inv_d), -_34.mode.y, _34.mode.y);
     }
     if (m < 1.5)
     {
-        float y = ((float(p.y) + 0.5) - _24.view.y) / _24.view.w;
-        float s = (abs(y - _24.a.x) - _24.a.y) / fast::max(_24.a.z, 9.9999997473787516355514526367188e-05);
-        float r = _24.mode.y * smoothstep(0.0, 1.0, s);
-        float _129;
-        if (y > _24.a.x)
+        float y = ((float(p.y) + 0.5) - _34.view.y) / _34.view.w;
+        float s = (abs(y - _34.a.x) - _34.a.y) / fast::max(_34.a.z, 9.9999997473787516355514526367188e-05);
+        float r = _34.mode.y * smoothstep(0.0, 1.0, s);
+        float _139;
+        if (y > _34.a.x)
         {
-            _129 = -r;
+            _139 = -r;
         }
         else
         {
-            _129 = r;
+            _139 = r;
         }
-        return _129;
+        return _139;
     }
     float4 v = float4(float2(p), z, 1.0);
-    float s_1 = dot(_24.plane_num, v) / dot(_24.plane_den, v);
-    float r_1 = _24.mode.y * smoothstep(0.0, 1.0, (abs(s_1) - _24.b.x) / fast::max(_24.b.y, 9.9999997473787516355514526367188e-05));
-    float _177;
+    float s_1 = dot(_34.plane_num, v) / dot(_34.plane_den, v);
+    float r_1 = _34.mode.y * smoothstep(0.0, 1.0, (abs(s_1) - _34.b.x) / fast::max(_34.b.y, 9.9999997473787516355514526367188e-05));
+    float _187;
     if (s_1 > 0.0)
     {
-        _177 = r_1;
+        _187 = r_1;
     }
     else
     {
-        _177 = -r_1;
+        _187 = -r_1;
     }
-    return _177;
+    return _187;
 }
 
 static inline __attribute__((always_inline))
-float radiusAt(thread const int2& p, constant Params& _24, texture2d<float> t_depth, sampler t_depthSmplr)
+float radiusAt(thread const int2& p, constant Params& _34, texture2d<float> t_depth, sampler t_depthSmplr)
 {
-    bool _191 = _24.mode.x > 0.5;
-    bool _197;
-    if (_191)
+    bool _245 = _34.mode.x > 0.5;
+    bool _251;
+    if (_245)
     {
-        _197 = _24.mode.x < 1.5;
+        _251 = _34.mode.x < 1.5;
     }
     else
     {
-        _197 = _191;
+        _251 = _245;
     }
-    bool band = _197;
-    float _199;
+    bool band = _251;
+    float _253;
     if (band)
     {
-        _199 = 0.0;
+        _253 = 0.0;
     }
     else
     {
-        _199 = t_depth.read(uint2(p), 0).x;
+        _253 = t_depth.read(uint2(p), 0).x;
     }
     int2 param = p;
-    float param_1 = _199;
-    return abs(cocAt(param, param_1, _24));
+    float param_1 = _253;
+    return abs(cocAt(param, param_1, _34));
 }
 
-fragment main0_out main0(constant Params& _24 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+static inline __attribute__((always_inline))
+float scrub1(thread const float& x)
+{
+    uint u = as_type<uint>(x);
+    uint m = u & 2147483647u;
+    if (m > 2139095040u)
+    {
+        return 0.0;
+    }
+    if (m == 2139095040u)
+    {
+        return ((u >> uint(31)) != 0u) ? 0.0 : 65000.0;
+    }
+    return fast::clamp(x, 0.0, 65000.0);
+}
+
+static inline __attribute__((always_inline))
+float3 scrub(thread const float3& c)
+{
+    float param = c.x;
+    float param_1 = c.y;
+    float param_2 = c.z;
+    return float3(scrub1(param), scrub1(param_1), scrub1(param_2));
+}
+
+fragment main0_out main0(constant Params& _34 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_depth [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_depthSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
-    int2 lo = int2(floor(_24.box.xy));
-    int2 hi = int2(ceil(_24.box.xy + _24.box.zw)) - int2(1);
+    int2 lo = int2(floor(_34.box.xy));
+    int2 hi = int2(ceil(_34.box.xy + _34.box.zw)) - int2(1);
     int2 p = int2(gl_FragCoord.xy);
     float3 sum = float3(0.0);
     float rsum = 0.0;
@@ -109,9 +134,10 @@ fragment main0_out main0(constant Params& _24 [[buffer(0)]], texture2d<float> t_
     {
         int2 q = clamp((p * int2(2)) + int2(k & 1, k >> 1), lo, hi);
         int2 param = q;
-        float r = radiusAt(param, _24, t_depth, t_depthSmplr);
+        float r = radiusAt(param, _34, t_depth, t_depthSmplr);
         float w = r + 0.25;
-        sum += (t_color.read(uint2(q), 0).xyz * w);
+        float3 param_1 = t_color.read(uint2(q), 0).xyz;
+        sum += (scrub(param_1) * w);
         rsum += (r * w);
         total += w;
     }

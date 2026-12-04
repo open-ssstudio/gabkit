@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // Depth of field as a basic image effect (docs/3d.md "Depth of field"), the Gaussian mode of Unity URP: one blurred copy of the picture at half size,
 // mixed with the sharp picture by each pixel's circle of confusion. No gather. Four passes of this one source, picked by a define:
 //   DOF_DOWN    (half size) 2 x 2 pixels to one texel, each pixel weighted by how much it blurs (`amountAt`), the colour
@@ -18,37 +19,7 @@ layout(set=2,binding=1) uniform sampler2D t_depth;
 layout(set=2,binding=2) uniform sampler2D t_half;
 #endif
 #endif
-layout(set=3,binding=0,std140) uniform Params {
-    vec4 plane_num;      // plane: the signed distance is dot(plane_num, v) / dot(plane_den, v) for v = (pixel x, pixel y, stored depth, 1)
-    vec4 plane_den;
-    vec4 clip_map;       // a, b, c, e: clip z = a * d + b and clip w = c * d + e for a view depth d
-    vec4 box;            // the viewport in target pixels: xy origin, zw size
-    vec4 mode;           // x: 0 lens, 1 band, 2 plane; y: the largest radius in pixels; z, w: unused
-    vec4 a;              // lens: x focus distance, y radius pixels per unit of (1 / focus - 1 / depth); band: x focus, y half width, z falloff (fractions of the viewport height)
-    vec4 b;              // plane: x half width, y falloff (world units); zw: the blur direction in texels
-    vec4 view;           // the scene's whole viewport in target pixels (xy origin, zw size; box is its clipped part): the band's fractions are of it
-};
-
-// The signed radius in pixels of the circle of confusion of pixel `p` with stored depth `z`.
-float cocAt(ivec2 p, float z) {
-    float m = mode.x;
-    if (m < 0.5) {
-        if (z <= 0.0) return mode.y;
-        float n = z * clip_map.z - clip_map.x;
-        float inv_d = n / max(clip_map.y - z * clip_map.w, n * 1e-4);
-        return clamp(a.y * (1.0 / a.x - inv_d), -mode.y, mode.y);
-    }
-    if (m < 1.5) {
-        float y = (float(p.y) + 0.5 - view.y) / view.w;
-        float s = (abs(y - a.x) - a.y) / max(a.z, 1e-4);
-        float r = mode.y * smoothstep(0.0, 1.0, s);
-        return y > a.x ? -r : r;
-    }
-    vec4 v = vec4(vec2(p), z, 1.0);
-    float s = dot(plane_num, v) / dot(plane_den, v);
-    float r = mode.y * smoothstep(0.0, 1.0, (abs(s) - b.x) / max(b.y, 1e-4));
-    return s > 0.0 ? r : -r;
-}
+#include "dof-common.glsl"
 
 #if !defined(DOF_BLUR)
 // How much pixel `p` is blurred: 0 under half a pixel of radius, 1 from half the largest radius on (the one blurred copy has the full radius, and a
@@ -69,7 +40,7 @@ void main() {
     for (int k = 0; k < 4; k++) {
         ivec2 q = clamp(p * 2 + ivec2(k & 1, k >> 1), lo, hi);
         float w = amountAt(q);
-        sum += vec4(texelFetch(t_color, q, 0).rgb * w, w);
+        sum += vec4(scrub(texelFetch(t_color, q, 0).rgb) * w, w);
     }
     out_color = sum * 0.25;
 #elif defined(DOF_BLUR)
