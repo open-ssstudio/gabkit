@@ -1,10 +1,49 @@
-// GabKit source SHA-256: 403f2fe44fe84cae59d8311d03909a78eb5fc0edebe6a7039761636bf84023ce
+// GabKit source SHA-256: 868f32e0a1b4e8aff10820e0b800472674a37409e74030f2e053d325fd9a1492
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
 
 #include <metal_stdlib>
 #include <simd/simd.h>
 
 using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
 
 struct Material
 {
@@ -13,6 +52,8 @@ struct Material
     float4 p2;
     float4 p3;
 };
+
+constant spvUnsafeArray<float2, 32> _739 = spvUnsafeArray<float2, 32>({ float2(0.125, 0.0), float2(-0.15964500606060028076171875, 0.1462478935718536376953125), float2(0.02443620003759860992431640625, -0.2784382998943328857421875), float2(0.20122219622135162353515625, 0.26245880126953125), float2(-0.3692676126956939697265625, -0.0653181970119476318359375), float2(0.349802494049072265625, -0.22251570224761962890625), float2(-0.1170020997524261474609375, 0.4352419078350067138671875), float2(-0.22313569486141204833984375, -0.42963409423828125), float2(0.4841150939464569091796875, 0.1767981052398681640625), float2(-0.5036411285400390625, 0.207895696163177490234375), float2(0.24278829991817474365234375, -0.518824517726898193359375), float2(0.17941440641880035400390625, 0.572001278400421142578125), float2(-0.540757000446319580078125, -0.313379704952239990234375), float2(0.63436949253082275390625, -0.13946439325809478759765625), float2(-0.3871457874774932861328125, 0.550675094127655029296875), float2(-0.089439697563648223876953125, -0.6901996135711669921875), float2(0.549071788787841796875, 0.4627583026885986328125), float2(-0.7388784885406494140625, 0.03055489994585514068603515625), float2(0.53895509243011474609375, -0.536332309246063232421875), float2(-0.0360581986606121063232421875, 0.77979147434234619140625), float2(-0.51281750202178955078125, -0.614526808261871337890625), float2(0.8123595714569091796875, 0.109301798045635223388671875), float2(-0.6883106231689453125, 0.478908598423004150390625), float2(0.18808610737323760986328125, -0.836061418056488037109375), float2(0.4350332915782928466796875, 0.759191095829010009765625), float2(-0.850448429584503173828125, -0.2713162004947662353515625), float2(0.82610237598419189453125, -0.381680309772491455078125), float2(-0.3578881919384002685546875, 0.85515558719635009765625), float2(-0.3194073140621185302734375, -0.888033807277679443359375), float2(0.8499085903167724609375, 0.4466882050037384033203125), float2(-0.944034576416015625, 0.24884450435638427734375), float2(0.536595821380615234375, -0.834529817104339599609375) });
 
 struct main0_out
 {
@@ -277,13 +318,37 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Material& _250 [[buf
                             c.y = _598.y;
                             c.z = _598.z;
                         }
+                        else
+                        {
+                            if (kind == 7)
+                            {
+                                float core = fast::max(_250.p0.y, 0.0);
+                                float reach_1 = core + fast::max(_250.p0.z, 0.0);
+                                if ((c.w < 1.0) && (reach_1 > 0.0))
+                                {
+                                    float2 at_1 = materialTexel(imageTexture, imageTextureSmplr, in.texcoord);
+                                    float share = 0.0;
+                                    for (int i = 0; i < 32; i++)
+                                    {
+                                        float2 param_2 = at_1 + (_739[i] * reach_1);
+                                        share += materialAlphaAt(param_2, imageTexture, imageTextureSmplr, in.region, in.color);
+                                    }
+                                    share /= 32.0;
+                                    float x = fast::min(core / reach_1, 0.999000012874603271484375);
+                                    float edgeShare = fast::max((acos(x) - (x * sqrt(1.0 - (x * x)))) / 3.1415927410125732421875, 0.0199999995529651641845703125);
+                                    float glow = smoothstep(0.0, 1.0, share / edgeShare);
+                                    float oa_1 = (_250.p1.w * glow) * t;
+                                    c += (float4(_250.p1.xyz * oa_1, oa_1) * (1.0 - c.w));
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    float4 param_2 = c;
-    float4 _609 = materialResult(param_2);
-    out.pixel = _609;
+    float4 param_3 = c;
+    float4 _810 = materialResult(param_3);
+    out.pixel = _810;
     return out;
 }

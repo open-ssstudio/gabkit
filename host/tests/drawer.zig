@@ -3391,6 +3391,7 @@ const MaterialCase = union(enum) {
     dissolve: struct { threshold: f32, edge: ui.draw.Color, edge_width: f32, cell: f32 },
     palette: struct { row: u32 },
     grayscale: f32,
+    glow: struct { color: ui.draw.Color, core: f32, soft: f32, amount: f32 },
 };
 
 const mat_clear: ui.draw.Color = .{ .r = 30, .g = 60, .b = 90, .a = 255 };
@@ -3419,6 +3420,18 @@ fn refNoise(cx: i32, cy: i32) f32 {
 fn mix(a: f32, b: f32, t: f32) f32 {
     return a * (1 - t) + b * t;
 }
+
+/// The glow's 32 sample points: the unit disk by area, a golden-angle spiral (shaders/sprite-material.frag).
+const glow_points = blk: {
+    @setEvalBranchQuota(10_000);
+    var out: [32][2]f32 = undefined;
+    for (&out, 0..) |*point, i| {
+        const r = @sqrt((@as(f64, @floatFromInt(i)) + 0.5) / 32);
+        const angle = @as(f64, @floatFromInt(i)) * 2.399963229728653;
+        point.* = .{ @floatCast(r * @cos(angle)), @floatCast(r * @sin(angle)) };
+    }
+    break :blk out;
+};
 
 /// CPU model of the built-in shader for one texel position, premultiplied.
 fn refMaterial(case: MaterialCase, weight: u8, px: f32, py: f32) [4]f32 {
@@ -3481,6 +3494,24 @@ fn refMaterial(case: MaterialCase, weight: u8, px: f32, py: f32) [4]f32 {
             const luma = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
             for (0..3) |i| c[i] = mix(c[i], luma, t);
         },
+        .glow => |f| {
+            const t = std.math.clamp(f.amount + w, 0, 1);
+            const core = @max(f.core, 0);
+            const reach = core + @max(f.soft, 0);
+            if (c[3] < 1 and reach > 0) {
+                var share: f32 = 0;
+                for (glow_points) |d| share += refSource(px + d[0] * reach, py + d[1] * reach)[3];
+                share /= glow_points.len;
+                const x = @min(core / reach, 0.999);
+                const edge_share = @max((std.math.acos(x) - x * @sqrt(1 - x * x)) / std.math.pi, 0.02);
+                const u = std.math.clamp(share / edge_share, 0, 1);
+                const glow = u * u * (3 - 2 * u);
+                const k = byteColor(f.color);
+                const oa = k[3] * glow * t;
+                for (0..3) |i| c[i] += k[i] * oa * (1 - c[3]);
+                c[3] += oa * (1 - c[3]);
+            }
+        },
     }
     return c;
 }
@@ -3493,6 +3524,7 @@ fn buildMaterial(case: MaterialCase, lut: gpu.Texture) gpu.Material {
         .dissolve => |f| .dissolve(f.threshold, f.edge, f.edge_width, f.cell),
         .palette => |f| .palette(lut, f.row),
         .grayscale => |a| .grayscale(a),
+        .glow => |f| .glow(f.color, f.core, f.soft, f.amount),
     };
 }
 
@@ -3581,6 +3613,10 @@ const material_cases = [_]struct { name: []const u8, case: MaterialCase, weight:
     .{ .name = "grayscale 1", .case = .{ .grayscale = 1 } },
     .{ .name = "grayscale 0.5", .case = .{ .grayscale = 0.5 } },
     .{ .name = "grayscale 0 + weight 255", .case = .{ .grayscale = 0 }, .weight = 255 },
+    .{ .name = "glow 2 + 3", .case = .{ .glow = .{ .color = .{ .r = 255, .g = 154, .b = 60, .a = 255 }, .core = 2, .soft = 3, .amount = 1 } } },
+    .{ .name = "glow 1.3 + 5.5 translucent", .case = .{ .glow = .{ .color = .{ .r = 79, .g = 214, .b = 154, .a = 200 }, .core = 1.3, .soft = 5.5, .amount = 1 } } },
+    .{ .name = "glow 0 + 4 half amount", .case = .{ .glow = .{ .color = .{ .r = 255, .g = 255, .b = 255, .a = 255 }, .core = 0, .soft = 4, .amount = 0.5 } } },
+    .{ .name = "glow 2 + 7 + weight 64", .case = .{ .glow = .{ .color = .{ .r = 176, .g = 108, .b = 255, .a = 255 }, .core = 2, .soft = 7, .amount = 0.25 } }, .weight = 64 },
 };
 
 test "built-in materials match a CPU reference, and an outline never reads the neighbouring region" {
@@ -3670,6 +3706,7 @@ test "instanced sprite layers draw materials like world sprites" {
         .dissolve(0.3, .{ .r = 255, .g = 255, .b = 0, .a = 255 }, 0.2, 2),
         .palette(lut, 1),
         .grayscale(0.7),
+        .glow(.{ .r = 255, .g = 154, .b = 60, .a = 255 }, 2, 7, 1),
     };
     for (materials, 0..) |m, i| {
         var label: [48]u8 = undefined;

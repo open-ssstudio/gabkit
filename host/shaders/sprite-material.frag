@@ -2,9 +2,11 @@
 #extension GL_GOOGLE_include_directive : require
 #include "material.glsl"
 // The built-in materials, one shader switched by a kind (the MaterialId): 1 flash, 2 tint, 3 outline, 4 dissolve,
-// 5 palette, 6 grayscale. Outline is the heaviest kind: 8 texel fetches per ring, up to 4 rings. Parameters (docs/host.md, "Sprite materials"):
-//   p0.x base amount, added to the instance weight; p0.y, p0.z kind-specific (palette: row); p0.w kind
-//   p1   colour (flash rgb, tint rgba, outline rgba, dissolve edge rgba)
+// 5 palette, 6 grayscale, 7 glow. Outline takes 8 texel fetches per ring, up to 4 rings; glow takes 32 for the pixels the
+// sprite does not cover. Parameters (docs/host.md, "Sprite materials"):
+//   p0.x base amount, added to the instance weight ; p0.y, p0.z kind-specific (palette: row;
+//        glow: core and soft texels); p0.w kind
+//   p1   colour (flash rgb, tint rgba, outline rgba, dissolve edge rgba, glow rgba)
 layout(set=3,binding=0,std140) uniform Material { vec4 p0; vec4 p1; vec4 p2; vec4 p3; };
 
 // Integer hash: exact on the CPU, so a test reproduces the pattern bit for bit.
@@ -14,6 +16,18 @@ float noiseAt(ivec2 cell) {
     h ^= h >> 16;
     return float(h & 255u) / 256.0;
 }
+
+// 32 points of the unit disk, evenly spread by area (a golden-angle spiral: point i is at radius sqrt((i + 0.5) / 32), angle
+// i * 2.39996). The glow reads the sprite's alpha at these points scaled by its reach; mirrored in tests/drawer.zig.
+const vec2 glowPoints[32] = vec2[32](
+    vec2(0.1250000, 0.0000000), vec2(-0.1596450, 0.1462479), vec2(0.0244362, -0.2784383), vec2(0.2012222, 0.2624588),
+    vec2(-0.3692676, -0.0653182), vec2(0.3498025, -0.2225157), vec2(-0.1170021, 0.4352419), vec2(-0.2231357, -0.4296341),
+    vec2(0.4841151, 0.1767981), vec2(-0.5036411, 0.2078957), vec2(0.2427883, -0.5188245), vec2(0.1794144, 0.5720013),
+    vec2(-0.5407570, -0.3133797), vec2(0.6343695, -0.1394644), vec2(-0.3871458, 0.5506751), vec2(-0.0894397, -0.6901996),
+    vec2(0.5490718, 0.4627583), vec2(-0.7388785, 0.0305549), vec2(0.5389551, -0.5363323), vec2(-0.0360582, 0.7797915),
+    vec2(-0.5128175, -0.6145268), vec2(0.8123596, 0.1093018), vec2(-0.6883106, 0.4789086), vec2(0.1880861, -0.8360614),
+    vec2(0.4350333, 0.7591911), vec2(-0.8504484, -0.2713162), vec2(0.8261024, -0.3816803), vec2(-0.3578882, 0.8551556),
+    vec2(-0.3194073, -0.8880338), vec2(0.8499086, 0.4466882), vec2(-0.9440346, 0.2488445), vec2(0.5365958, -0.8345298));
 
 void main() {
     int kind = int(p0.w + 0.5);
@@ -62,6 +76,26 @@ void main() {
     } else if (kind == 6) {
         float luma = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
         c.rgb = mix(c.rgb, vec3(luma), t);
+    } else if (kind == 7) {
+        // The sprite's own alpha, blurred: the share of the disk of radius `reach` around the pixel that the sprite covers.
+        // A straight edge at distance d outside the sprite leaves a known share, so dividing by the share at d = core gives
+        // full strength out to `core` texels and then a soft falloff reaching nothing at `reach`; corners, holes and thin
+        // parts take the share they really have, so the glow follows the shape and is never a round halo. A covered pixel
+        // needs no glow and reads nothing.
+        float core = max(p0.y, 0.0);
+        float reach = core + max(p0.z, 0.0);
+        if (c.a < 1.0 && reach > 0.0) {
+            vec2 at = materialTexel();
+            float share = 0.0;
+            for (int i = 0; i < 32; i++)
+                share += materialAlphaAt(at + glowPoints[i] * reach);
+            share /= 32.0;
+            float x = min(core / reach, 0.999);
+            float edgeShare = max((acos(x) - x * sqrt(1.0 - x * x)) / 3.14159265, 0.02);
+            float glow = smoothstep(0.0, 1.0, share / edgeShare);
+            float oa = p1.a * glow * t;
+            c = c + vec4(p1.rgb * oa, oa) * (1.0 - c.a);
+        }
     }
     pixel = materialResult(c);
 }

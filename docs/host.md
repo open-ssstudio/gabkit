@@ -1606,8 +1606,7 @@ blend. The drawer has a repeating twin for each of its four sprite samplers. The
   Wrapping inside a region would need a shader that cannot blend across the region's edge with `linear`, and a second set
   of pipelines for every blend, so it is left out. Give a tile texture its own texture, or its own array page.
 - **No material.** A material's shader clamps to the region (see [Sprite materials](#sprite-materials)), so a tiled
-  sprite with one is `error.InvalidSpriteTile` as well. A material that repeats its own second texture is
-  `Material.cracks`.
+  sprite with one is `error.InvalidSpriteTile` as well. A material may repeat its own second texture in its shader.
 - **`sharp` draws `point`.** The sharp shader clamps to the region too. Use `linear` for a tile drawn below 1x.
 - **`linear` wraps.** At the tile's edge a linear filter blends in the texel on the opposite side, which is what a
   seamless tile needs.
@@ -1818,10 +1817,11 @@ world[i] = .{ .sprite = .{ .texture = t, .src = s, .dst = d, .material = &frozen
 |---|---|---|
 | `flash(color, amount)` | mixes toward `color.rgb`, coverage kept | `amount + weight`, clamped; the classic hit flash |
 | `tint(color, .multiply \| .add)` | multiplies by `color` (rgb and alpha), or adds `color.rgb * color.a` clamped to coverage | fully applied at 1; `weight` mixes it in on top of that |
-| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring); the quad grows by `ceil(width)` texels |
+| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring, `max_outline`); the quad grows by `ceil(width)` texels |
 | `dissolve(threshold, edge, edge_width, cell)` | hides pixels whose noise is below the threshold; those within `edge_width` above it take `edge` | `threshold + weight`, clamped: 0 shows all, 1 none; noise is a blocky integer hash of `cell` texels (same on every GPU) |
 | `palette(lut, row)` | looks the pixel's red channel up in row `row` of the LUT texture, coverage kept | the LUT is the material's second texture |
 | `grayscale(amount)` | mixes toward Rec. 709 luma | `amount + weight` |
+| `glow(color, core, soft, amount)` | a soft glow outside the sprite that follows its alpha | `core` texels at full strength, then `soft` texels of falloff, up to 16 in all; `amount + weight` scales it; the quad grows by `ceil(core + soft)` texels |
 
 An outline and a dissolve read the atlas **clamped to the sprite's region** (texel fetches, exclusive of the region's
 upper edge), so a neighbour in the atlas never bleeds in, whatever the sprite's filter. The region comes from the instanced vertex shader (`sprite-instanced.vert` built with `GABKIT_MATERIAL`, output `region`) or, for a world
@@ -1829,6 +1829,26 @@ sprite, from `quad.vert`'s `shadowColor` slot, which `Batch.quad` fills for a ma
 non-zero `Material.pad` grows the sprite's quad (and source rectangle) by that many texels on all sides, so pack the
 atlas with at least that much padding around the frames. The growth is applied before the pixel snap, so toggling the
 pad can move a snapped, non-integer-scaled sprite by one pixel; keep the pad constant for a sprite. A sprite outside its own region draws as transparent.
+
+**Room for a glow.** `Material.pad` is how many texels the quad grows by. It was limited to 4, the widest outline, and a
+glow needs about 9, so `max_pad` is now 16 (an outline still stops at 4, `max_outline`). A larger pad is more pixels to
+shade: a transparent pixel in the grown border costs the material's full taps, so pad only as far as the glow reaches
+(`glow` sets it from `core + soft`). The pad works on world sprites, sprite layers and particle layers alike. Ask for
+more than `max_pad` through `Material.custom` and the frame fails with `error.InvalidMaterial`.
+
+**`glow` cost.** The glow measures how much of a disk of radius `core + soft` around each pixel the sprite covers. It reads
+the sprite's alpha at 32 fixed points of that disk (a golden-angle spiral, so the points spread evenly by area and none
+line up), one texel fetch each. For a straight edge that share is known for every distance, so dividing by the share at
+`core` gives full strength out to `core` texels and a smooth fall to nothing at the reach. Corners, holes and thin parts
+take the share they really have, so the glow follows the shape and is never a round halo: it rounds off a little at a
+convex corner and a thin horn glows less than a body, as with any blur. **32 fetches for each pixel the sprite does not
+cover, whatever the reach**, and none for a pixel it covers fully, so a card-sized sprite pays only along its border and in
+the grown quad. That is cheap beside a blur pass but not free on a fragment-bound phone: draw the glow on the few sprites
+that need it (the one selected, the one about to strike), keep `core + soft` as small as the art allows because the grown
+quad is more pixels to shade, and measure on the device. A large reach spreads the 32 points thin, so over 12 texels the
+falloff gets grainy. Texels are the sprite's own: at 3x the glow is 3 times as wide on screen. As with an outline, it
+never reads past the sprite's region in an atlas. `zig build sprites-demo` draws a blob in the game's glow colours
+(`artifacts/sprites/glow.png`).
 
 A world sprite with a material must use a premultiplied-over or straight-over blend (`premultiplied_alpha`,
 `straight_alpha`, `additive`, `additive_premultiplied`); anything else fails the frame with

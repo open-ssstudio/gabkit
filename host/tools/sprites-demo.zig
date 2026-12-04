@@ -1,4 +1,4 @@
-//! 2D sprite features demo (GKIT-115): pivot, tiling and scrolling, the glow and cracks materials.
+//! 2D sprite features demo (GKIT-115): pivot, tiling and scrolling, the glow material.
 //!
 //!   zig build sprites-demo                        writes artifacts/sprites/NAME.png, each scene enlarged 3 times
 //!   zig build sprites-demo -- --out DIR           the pictures into DIR
@@ -45,6 +45,21 @@ fn brickPixels() [16 * 16 * 4]u8 {
     return out;
 }
 
+/// A 24 x 24 blob with a darker belly and two eyes: a silhouette that is not round, so a glow has something to follow.
+fn blobPixels() [24 * 24 * 4]u8 {
+    var out = std.mem.zeroes([24 * 24 * 4]u8);
+    for (0..24) |y| for (0..24) |x| {
+        const dx = (@as(f32, @floatFromInt(x)) + 0.5 - 12) / 11;
+        const dy = (@as(f32, @floatFromInt(y)) + 0.5 - 14) / 9;
+        const horn = (x == 6 or x == 17) and y >= 1 and y < 5;
+        if (dx * dx + dy * dy > 1 and !horn) continue;
+        const eye = (x == 8 or x == 9 or x == 14 or x == 15) and (y == 11 or y == 12);
+        const px: [4]u8 = if (eye) .{ 250, 244, 232, 255 } else if (y > 18) .{ 70, 140, 80, 255 } else .{ 96, 188, 104, 255 };
+        out[(y * 24 + x) * 4 ..][0..4].* = px;
+    };
+    return out;
+}
+
 const Scene = struct {
     name: []const u8,
     width: u32,
@@ -58,6 +73,7 @@ const Rig = struct {
     drawer: *gpu.Drawer,
     flag: gpu.Texture,
     brick: gpu.Texture,
+    blob: gpu.Texture,
     out_dir: []const u8,
     io: std.Io,
     check_only: bool,
@@ -180,6 +196,44 @@ const Rig = struct {
             if (!std.mem.eql(u8, &base, &pixelAt(pixels, scene.width, 8 + 74 + at[0] + 4, 8 + at[1] + 8))) return error.CheckFailed;
         }
     }
+
+    fn blobSprite(r: Rig, x: f32, y: f32, material: ?*const gpu.Material) gpu.Sprite {
+        return .{
+            .texture = r.blob,
+            .src = .{ .x = 0, .y = 0, .w = 24, .h = 24 },
+            .dst = .{ .x = x, .y = y, .w = 72, .h = 72 },
+            .tint = white,
+            .filter = .point,
+            .material = material,
+        };
+    }
+
+    /// Four glows round the same blob: the game's orange and rare purple at 2 + 7 texels, the danger red at 0 + 4, and a
+    /// faint green one. The blob is drawn at 3x, so its texels are three pixels wide and a glow of 9 texels is 27 pixels.
+    fn glow(r: Rig) !void {
+        const scene: Scene = .{ .name = "glow", .width = 440, .height = 130, .clear = .{ .r = 28, .g = 24, .b = 34, .a = 255 } };
+        const lines = [_]gpu.Material{
+            .glow(.{ .r = 255, .g = 154, .b = 60, .a = 255 }, 2, 7, 1),
+            .glow(.{ .r = 176, .g = 108, .b = 255, .a = 255 }, 2, 7, 1),
+            .glow(.{ .r = 232, .g = 72, .b = 44, .a = 255 }, 0, 4, 1),
+            .glow(.{ .r = 79, .g = 214, .b = 154, .a = 255 }, 2, 7, 0.4),
+        };
+        var world: [lines.len]gpu.World = undefined;
+        for (&lines, 0..) |*m, i| world[i] = .{ .sprite = r.blobSprite(27 + 110 * @as(f32, @floatFromInt(i)), 29, m) };
+        const pixels = try r.a.alloc(u8, scene.width * scene.height * 4);
+        defer r.a.free(pixels);
+        try r.finish(scene, &world, pixels);
+        if (!r.check_only) return;
+        // The first blob's leftmost opaque column is texel 1, three pixels in. Two pixels beside it, inside the 2 texel core,
+        // the glow is the full orange; beyond its 9 texels (27 pixels) it is the background.
+        const near = pixelAt(pixels, scene.width, 27 + 1, 29 + 42);
+        if (!(near[0] > 230 and near[1] > 130 and near[1] < 180 and near[2] < 100)) return error.CheckFailed;
+        if (!std.mem.eql(u8, &pixelAt(pixels, scene.width, 1, 29 + 42), &.{ 28, 24, 34 })) return error.CheckFailed;
+        // Inside the sprite the glow is not drawn at all, and the glow fades: halfway out it is dimmer than the core.
+        const mid = pixelAt(pixels, scene.width, 27 + 3 - 17, 29 + 42);
+        if (!(mid[0] < near[0] and mid[0] > 28)) return error.CheckFailed;
+    }
+
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -220,8 +274,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const brick_pixels = brickPixels();
     const brick = try drawer.loadRgba(&brick_pixels, 16, 16, 16 * 4);
     defer drawer.releaseTexture(brick);
-    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .flag = flag, .brick = brick, .out_dir = out_dir, .io = init.io, .check_only = check_only };
+    const blob_pixels = blobPixels();
+    const blob = try drawer.loadRgba(&blob_pixels, 24, 24, 24 * 4);
+    defer drawer.releaseTexture(blob);
+    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .flag = flag, .brick = brick, .blob = blob, .out_dir = out_dir, .io = init.io, .check_only = check_only };
     try rig.pivot();
     try rig.tile();
+    try rig.glow();
     if (check_only) std.debug.print("sprites-demo: all checks passed\n", .{});
 }
