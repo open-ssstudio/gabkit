@@ -64,6 +64,11 @@ pub const Sprite = struct {
     shear: [2]f32 = .{ 0, 0 },
     rotation: f32 = 0,
     scale: [2]f32 = .{ 1, 1 },
+    /// The point `rotation` and `scale` turn and stretch the sprite about, as a fraction of `dst`: `.{ 0, 0 }` is its
+    /// top left corner, `.{ 0.5, 0.5 }` its centre (the default) and `.{ 0.5, 1 }` the middle of its bottom edge. Values
+    /// outside 0 to 1 pivot about a point beside the sprite. That point stays fixed on screen while the sprite turns and
+    /// stretches around it. `shear` is not affected.
+    pivot: [2]f32 = .{ 0.5, 0.5 },
     /// Round the scaled min corner in target pixels, with ties toward positive infinity.
     /// With rotation or shear, round the destination origin before transforming instead.
     snap: bool = false,
@@ -124,10 +129,12 @@ fn snapPixel(value: f32) f32 {
     return @floor(value + 0.5);
 }
 
-fn snapScaledEdges(origin: f32, size: f32, scale: f32) [2]f32 {
+/// The two edges of a span scaled about the point `pivot` (a fraction of the span) and rounded to whole pixels at the min edge.
+fn snapScaledEdges(origin: f32, size: f32, scale: f32, pivot: f32) [2]f32 {
     const scaled_size = size * scale;
     const extent = @abs(scaled_size);
-    const min = snapPixel(origin + (size - extent) * 0.5);
+    const at = if (scaled_size < 0) size * pivot - extent * (1 - pivot) else (size - extent) * pivot;
+    const min = snapPixel(origin + at);
     return if (scaled_size < 0) .{ min + extent, min } else .{ min, min + extent };
 }
 
@@ -356,12 +363,12 @@ pub const Batch = struct {
         const snap_origin = s.snap and !snap_edges;
         const left = if (snap_origin) snapPixel(s.dst.x) else s.dst.x;
         const top = if (snap_origin) snapPixel(s.dst.y) else s.dst.y;
-        const x = if (snap_edges) snapScaledEdges(left, s.dst.w, s.scale[0]) else [2]f32{ left, left + s.dst.w };
-        const y = if (snap_edges) snapScaledEdges(top, s.dst.h, s.scale[1]) else [2]f32{ top, top + s.dst.h };
+        const x = if (snap_edges) snapScaledEdges(left, s.dst.w, s.scale[0], s.pivot[0]) else [2]f32{ left, left + s.dst.w };
+        const y = if (snap_edges) snapScaledEdges(top, s.dst.h, s.scale[1], s.pivot[1]) else [2]f32{ top, top + s.dst.h };
         const u = [2]f32{ s.src.x * iw, (s.src.x + s.src.w) * iw };
         const v = [2]f32{ s.src.y * ih, (s.src.y + s.src.h) * ih };
-        const cx = left + s.dst.w * 0.5;
-        const cy = top + s.dst.h * 0.5;
+        const cx = left + s.dst.w * s.pivot[0];
+        const cy = top + s.dst.h * s.pivot[1];
         const transformed = !snap_edges and (s.rotation != 0 or s.scale[0] != 1 or s.scale[1] != 1);
         const sin = if (transformed) @sin(s.rotation) else 0;
         const cos = if (transformed) @cos(s.rotation) else 1;
@@ -623,4 +630,63 @@ test "sharp samples carry the source bounds and fall back to nearest where no sh
     try std.testing.expectEqual(@as(f32, 20.0 / 64.0), batch.vertices[before + 4].uv[0]);
     try std.testing.expectEqual(@as(f32, 12.0 / 64.0), batch.vertices[before + 5].uv[0]);
     try std.testing.expectEqual([4]f32{ 12, 4, 20, 14 }, batch.vertices[before + 4].glyph.shadow);
+}
+
+test "a pivot moves the point a sprite turns and scales about, and the centre pivot is today's quad" {
+    var batch = try Batch.init(std.testing.allocator, 16);
+    defer batch.deinit(std.testing.allocator);
+    const base: Sprite = .{
+        .texture = .{ .handle = @ptrFromInt(1), .width = 16, .height = 16 },
+        .src = .{ .x = 0, .y = 0, .w = 16, .h = 16 },
+        .dst = .{ .x = 10, .y = 20, .w = 8, .h = 4 },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+    };
+    batch.beginPass(100, 100);
+    // Vertices run top left, top right, bottom left, bottom right.
+    var turned = base;
+    turned.rotation = std.math.pi / 2.0;
+    turned.pivot = .{ 0, 0 };
+    batch.quad(turned, .sprite_point, .{}, null);
+    // A quarter turn about the top left corner: (x, y) -> (10 - (y - 20), 20 + (x - 10)).
+    const want = [4][2]f32{ .{ 10, 20 }, .{ 10, 28 }, .{ 6, 20 }, .{ 6, 28 } };
+    for (want, batch.vertices[0..4]) |w, v| {
+        try std.testing.expectApproxEqAbs(w[0], v.xy[0], 1e-4);
+        try std.testing.expectApproxEqAbs(w[1], v.xy[1], 1e-4);
+    }
+
+    // The pivot point itself never moves, whatever the scale or turn.
+    var bottom = base;
+    bottom.rotation = 0.7;
+    bottom.scale = .{ 2, 3 };
+    bottom.pivot = .{ 0.5, 1 };
+    batch.quad(bottom, .sprite_point, .{}, null);
+    const bl = batch.vertices[4 + 2].xy;
+    const br = batch.vertices[4 + 3].xy;
+    const mid = [2]f32{ (bl[0] + br[0]) / 2, (bl[1] + br[1]) / 2 };
+    try std.testing.expectApproxEqAbs(@as(f32, 14), mid[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 24), mid[1], 1e-4);
+
+    // The default pivot is the old centre, bit for bit, with and without snapping.
+    for ([_]bool{ false, true }) |snap| {
+        var a = base;
+        a.rotation = 0.3;
+        a.scale = .{ -1.5, 2 };
+        a.snap = snap;
+        var b = a;
+        b.pivot = .{ 0.5, 0.5 };
+        const first = batch.used;
+        batch.quad(a, .sprite_point, .{}, null);
+        batch.quad(b, .sprite_point, .{}, null);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(batch.vertices[first .. first + 4]), std.mem.sliceAsBytes(batch.vertices[first + 4 .. first + 8]));
+    }
+
+    // Snapped edges scale about the pivot: scale 2 about the bottom right corner grows the quad up and to the left.
+    var snapped = base;
+    snapped.scale = .{ 2, 2 };
+    snapped.pivot = .{ 1, 1 };
+    snapped.snap = true;
+    const at = batch.used;
+    batch.quad(snapped, .sprite_point, .{}, null);
+    try std.testing.expectEqual([2]f32{ 2, 16 }, batch.vertices[at].xy);
+    try std.testing.expectEqual([2]f32{ 18, 24 }, batch.vertices[at + 3].xy);
 }

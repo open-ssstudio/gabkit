@@ -1051,9 +1051,12 @@ separate thread-local pointer scoped to the call. No SDL calls or SDL allocator 
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
    `Drawer.present` to draw directly to the window's swapchain. Positive world sprite rotation is
    clockwise on screen, in radians around the destination center after applying per-axis scale.
-   A negative `Sprite.scale` component mirrors the sprite about that center on the corresponding
-   axis. Both triangle windings are drawn. Set `Sprite.snap = true` to round the scaled minimum
-   corner to the nearest target pixel, with ties toward positive infinity. The scaled size is
+   `Sprite.pivot` moves that point: it is a fraction of `dst`, `.{ 0.5, 0.5 }` (the centre) by default, so
+   `.{ 0.5, 1 }` turns and scales the sprite about the middle of its bottom edge, and `.{ 0, 0 }` about its top left
+   corner. The pivot point stays where it is on screen. A game that places a sprite by its feet or a hinge sets the
+   pivot instead of moving `dst` by hand. A negative `Sprite.scale` component mirrors the sprite about the pivot on the
+   corresponding axis. Both triangle windings are drawn. Set `Sprite.snap = true` to round the scaled minimum
+   corner to the nearest target pixel, with ties toward positive infinity (the scaling is about the pivot). The scaled size is
    preserved. With rotation or shear, snapping rounds the destination origin before transforming.
    UI commands carry the affine computed from [UI paint transforms](ui-stack.md#6-states-controls-animation),
    whose rotation is counterclockwise in degrees. Solid quads use a reusable white texture.
