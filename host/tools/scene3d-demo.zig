@@ -494,10 +494,10 @@ fn px(w: f32, h: f32) ui.schema.Size {
 // ---------------------------------------------------------------------------------------------------------------------
 // Modes
 
-pub fn main(init: demo_common.Env) !void {
+pub fn main(init: std.process.Init) !void {
     defer sdl.SDL_Quit();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    run(init, args[1..]) catch |failure| {
+    run(.from(init), args[1..]) catch |failure| {
         std.debug.print("scene3d-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
         return failure;
     };
