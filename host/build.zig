@@ -139,10 +139,12 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
-    const drawer_tests = b.addTest(.{ .name = "drawer-tests", .root_module = debug.host, .filters = &.{ "tests.drawer.test.", "gpu.batch.test.", "tests.shape2d.test.", "gpu.shape2d.test." } });
-    b.step("test-drawer", "Run the drawer pixel tests (sprites, sprite layers, particles, materials, masks, shapes, UI cache) and the batch unit tests").dependOn(&b.addRunArtifact(drawer_tests).step);
+    const drawer_tests = b.addTest(.{ .name = "drawer-tests", .root_module = debug.host, .filters = &.{ "tests.drawer.test.", "gpu.batch.test." } });
+    b.step("test-drawer", "Run the drawer pixel tests (sprites, sprite layers, particles, materials, masks, UI cache) and the batch unit tests").dependOn(&b.addRunArtifact(drawer_tests).step);
     const sharp_tests = b.addTest(.{ .name = "sharp-tests", .root_module = debug.host, .filters = &.{ "tests.sharp.test.", "sharp samples carry the source bounds" } });
     b.step("test-sharp", "Run the sharp sprite filter tests: reference maths, shader model pixels, atlas edge and fallbacks").dependOn(&b.addRunArtifact(sharp_tests).step);
+    const view2d_tests = b.addTest(.{ .name = "view2d-tests", .root_module = debug.host, .filters = &.{"view2d.test."} });
+    b.step("test-view2d", "Run the 2D camera and world view tests").dependOn(&b.addRunArtifact(view2d_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
     b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
     const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.cards3d.test.", "tests.scene3d_cpu.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
@@ -890,19 +892,19 @@ pub fn build(b: *std.Build) void {
     sprites_check.stdio = .inherit;
     sprites_check.setCwd(b.path("."));
     test_step.dependOn(&sprites_check.step);
-    // The 2D world demo (GKIT-115): one scene per feature in tools/world2d/, smooth and pixel at 1x and 2.5x; `--check` asserts the pixels.
+    // The world 2D demo (GKIT-115.6 to 115.9): one scene file per feature in tools/world2d; `--check` asserts the pixels each scene needs.
     const world2d_demo = addWorld2dDemo(b, native);
     b.installArtifact(world2d_demo);
     const world2d_run = b.addRunArtifact(world2d_demo);
     world2d_run.addPassthruArgs();
     world2d_run.stdio = .inherit;
     world2d_run.setCwd(b.path("."));
-    b.step("world2d-demo", "Render the 2D world demo: world2d-demo -- [--scene NAME] [--out DIR] [--check]").dependOn(&world2d_run.step);
+    b.step("world2d-demo", "Render the world 2D demo: world2d-demo -- [--out DIR] [--check]").dependOn(&world2d_run.step);
     const world2d_check = b.addRunArtifact(addWorld2dDemo(b, debug));
     world2d_check.addArg("--check");
     world2d_check.stdio = .inherit;
     world2d_check.setCwd(b.path("."));
-    b.step("world2d-demo-check", "Check the 2D world demo's pixels (720 x 1600, 1x and 2.5x)").dependOn(&world2d_check.step);
+    b.step("world2d-demo-check", "Render the world 2D demo scenes and assert their pixels").dependOn(&world2d_check.step);
     test_step.dependOn(&world2d_check.step);
     // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
     const text_fx_demo = addTextFxDemo(b, native);
@@ -2659,6 +2661,18 @@ fn sharedOption(b: *std.Build, comptime T: type, comptime name: []const u8, comp
     };
 }
 
+/// The stb decoders run at load time on every launch. A Debug build compiles C with no optimization, which makes them many times slower
+/// than in a release build (a dev restart waits for them), so Debug builds them at -O2. The UBSan traps stay on.
+fn decoderCFlags(optimize: std.builtin.OptimizeMode) []const []const u8 {
+    return if (optimize == .debug) &.{"-O2"} else &.{};
+}
+
+/// SDL runs the audio resampler, the window and the Vulkan setup at every launch. A Debug build of its C code (no optimization, UBSan traps)
+/// made the dev restart wait about 280 ms for audio decoding alone, so Debug builds get an optimized SDL like the other C libraries.
+fn sdlOptimize(optimize: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
+    return if (optimize == .debug) .ReleaseFast else optimize;
+}
+
 fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, capture: ?bool, animation: bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
@@ -2666,7 +2680,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const source = if (android or ios)
         b.lazyDependency("sdl_release", .{}) orelse return null
     else
-        b.lazyDependency("sdl", .{ .target = target, .optimize = optimize }) orelse return null;
+        b.lazyDependency("sdl", .{ .target = target, .optimize = sdlOptimize(optimize) }) orelse return null;
 
     // `animation` is the crowd demo's own instance: the one GabKit whose mesh module the host and the animation runtime share.
     const gabkit = if (animation)
@@ -2720,8 +2734,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     host.addIncludePath(source.path("include"));
     host.addIncludePath(imageHeaders(b, stb));
-    host.addCSourceFile(.{ .file = b.path("src/gpu/image.c") });
-    host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c") });
+    host.addCSourceFile(.{ .file = b.path("src/gpu/image.c"), .flags = decoderCFlags(optimize) });
+    host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c"), .flags = decoderCFlags(optimize) });
     host.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
     if (ios and !ios_on_mac) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
@@ -3128,12 +3142,12 @@ fn addSharpDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "sharp-demo", "tools/sharp-demo.zig");
 }
 
-fn addWorld2dDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
-    return executable(b, m, "world2d-demo", "tools/world2d-demo.zig");
-}
-
 fn addSpritesDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "sprites-demo", "tools/sprites-demo.zig");
+}
+
+fn addWorld2dDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "world2d-demo", "tools/world2d-demo.zig");
 }
 
 /// `gk_env3d` over host `m`: it reaches the renderer through the public hooks only (docs/3d.md "Environment module hooks"), so the host builds

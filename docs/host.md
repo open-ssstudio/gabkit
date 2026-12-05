@@ -1945,6 +1945,46 @@ Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites acros
 distributions. It reports draw count and CPU time for preparation, encoding and submission.
 Fence waits run outside the measured interval.
 
+### 2D camera and world view
+
+`host.View2d` and `host.Camera2d` (`host/src/gpu/view2d.zig`) map the canvas your game draws in, or a world seen through a camera,
+to window pixels. They are presentation only: no allocation, no clock, and the simulation never reads them. A tap goes the other
+way. Map it with `toWorld` and give the world point to the simulation as a command.
+
+```zig
+const screen: host.View2d = .fit(hc.metrics.pixels, .{ 480, 800 }, .{}); // or .cover; options: anchor, insets
+var cam: host.Camera2d = .init(.{ 480, 800 }, seed); // once, in the game's state
+cam.bounds = .{ .x = 0, .y = 0, .w = 960, .h = 1600 };
+cam.move(.{ -drag[0], -drag[1] }); // stays inside the bounds
+cam.shake(6, 0.2); // canvas units, seconds
+cam.punch(0.05); // grows the picture 5 percent, then springs back
+cam.step(f.dt); // once per frame
+const v = cam.view(screen);
+const tap = v.toWorld(.{ p.x, p.y }); // v.inside(p) is false on the bars
+try f.world(v.sprite(hero)); // hero.dst is in world units
+const bars = screen.bars();
+for (bars.slice()) |r| try f.solid(r.x, r.y, r.w, r.h, black);
+```
+
+- `fit` shows the whole canvas and leaves bars. `cover` fills the window and crops the canvas. `anchor` (0 to 1 on each axis)
+  places the canvas in the free space, and `insets` (left, top, right, bottom, in pixels) keep space for a safe area or a dock.
+  `area` is the rectangle that shows the world. `bars()` is everything else, including the insets.
+- `Camera2d.init(canvas, seed)` looks at the middle of the canvas. At zoom 1 with no shake the view equals `screen`. Pass the same
+  canvas to `fit` and to `init`, and only canvas units to `v.*`.
+- `bounds` is a world rectangle that the part of the world the window shows may not leave. With `fit` that is the canvas. With `cover`
+  it is less than the canvas, and the camera reaches the edges of the bounds. Call `view` once a frame (it learns how much the window
+  shows) and `move` and `lookAt` clamp with it. Where the bounds are smaller than the view, the camera centres on them. Shake and
+  `offset` may leave the bounds. `move` and `lookAt` ignore a value that is not a number, and the punch total stays within 10.
+- `fit` puts the canvas origin on a whole pixel, so `area` and `bars()` meet on pixel edges. The scale stays exact.
+- `offset` is a shake your game computed, in canvas units. `comfort` (0 to 1) scales `offset`, shake and punch together, so 0 is a
+  calm camera for a reduced-motion setting.
+- Shake uses `ui_policy.shake.Shake` at 30 Hz and the camera's own `Rng`, so the same seed shakes the same way. The punch is a
+  spring (`ui_policy.spring.advance`, stiffness 300, damping 18). There is no smooth follow: call `move` or `lookAt`.
+- For pixel art set the sprite's `snap`, or use `Filter.sharp`. Both work on the mapped sprite.
+
+`zig build world2d-demo` renders the camera scene at 720x1600, 1080x1920 and 1600x900 to `host/artifacts/world2d/`. `zig build
+world2d-demo-check` asserts its pixels. Other features add a scene file under `host/tools/world2d/`.
+
 ### Sprite materials
 
 A **material** is a fragment shader plus a 64-byte parameter block. It applies to a `Sprite` (`Sprite.material`, a

@@ -21,6 +21,11 @@ pub const haptics = @import("src/haptics.zig");
 pub const connectivity = @import("src/connectivity.zig");
 /// Whether the player's own music is playing (docs/host.md "Audio focus").
 pub const music = @import("src/music.zig");
+/// The 2D camera and world view: `View2d` maps a canvas or a world to window pixels, `Camera2d` pans, zooms, shakes and punches it
+/// (docs/host.md "2D camera and world view").
+pub const view2d = @import("src/gpu/view2d.zig");
+pub const View2d = view2d.View2d;
+pub const Camera2d = view2d.Camera2d;
 
 // Lazy analysis would skip the Android-only bodies in every build that does not call them; `zig build cross` must compile them.
 comptime {
@@ -254,6 +259,7 @@ test {
     _ = haptics;
     _ = connectivity;
     _ = music;
+    _ = view2d;
     _ = device_presets;
     _ = @import("src/engine/thermal.zig");
     _ = image;

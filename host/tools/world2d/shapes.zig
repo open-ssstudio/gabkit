@@ -9,14 +9,84 @@
 const std = @import("std");
 const host = @import("gk_host");
 const gpu = host.gpu;
-const scene = @import("scene.zig");
-const Canvas = scene.Canvas;
-const Look = scene.Look;
-const Image = scene.Image;
-const Color = scene.Color;
-const Rect = scene.Rect;
+const Rig = @import("rig.zig").Rig;
+const Color = @import("rig.zig").Color;
+const Rect = host.ui.draw.Rect;
 
-pub const shapes_scene: scene.Scene = .{ .name = "shapes", .enable = enable, .draw = drawScene, .check = check };
+pub const name = "shapes";
+
+const sizes = [_][2]u32{ .{ 720, 1600 }, .{ 1080, 1920 } };
+const units = [_]f32{ 1, 2.5 };
+const clear: Color = .{ .r = 12, .g = 14, .b = 20, .a = 255 };
+
+/// The world commands of a picture, filled by `drawScene`.
+const Canvas = struct {
+    worlds: []gpu.World,
+    len: usize = 0,
+
+    fn add(c: *Canvas, command: gpu.World) void {
+        std.debug.assert(c.len < c.worlds.len);
+        c.worlds[c.len] = command;
+        c.len += 1;
+    }
+
+    fn shape(c: *Canvas, s: gpu.Shape) void {
+        c.add(.{ .shape = s });
+    }
+
+    fn solid(c: *Canvas, dst: Rect, tint: Color) void {
+        c.add(.{ .solid = .{ .dst = dst, .tint = tint } });
+    }
+};
+
+/// One panel of the picture: where it is and how big one art pixel is. Each picture has a smooth and a pixel panel.
+const Look = struct {
+    area: Rect,
+    /// Target pixels per art pixel (1 or 2.5). Everything is sized in multiples of it.
+    unit: f32,
+    /// The pixel look: shapes get `pixel = unit`. Smooth otherwise.
+    pixel: bool,
+};
+
+const Image = struct {
+    rgba: []const u8,
+    width: usize,
+
+    fn at(image: Image, x: usize, y: usize) [4]u8 {
+        return image.rgba[(y * image.width + x) * 4 ..][0..4].*;
+    }
+};
+
+pub fn run(rig: *const Rig) !void {
+    try rig.drawer.enableShapes();
+    const worlds = try rig.a.alloc(gpu.World, 2048);
+    defer rig.a.free(worlds);
+    for (sizes, 0..) |size, size_index| for (units) |unit| {
+        // Checking renders the smaller phone only; the pictures cover both.
+        if (rig.check_only and size_index != 0) continue;
+        try one(rig, worlds, size, unit);
+    };
+}
+
+fn one(rig: *const Rig, worlds: []gpu.World, size: [2]u32, unit: f32) !void {
+    var canvas: Canvas = .{ .worlds = worlds };
+    const width: f32 = @floatFromInt(size[0]);
+    const height: f32 = @floatFromInt(size[1]);
+    const looks = [2]Look{
+        .{ .area = .{ .x = 0, .y = 0, .w = width / 2, .h = height }, .unit = unit, .pixel = false },
+        .{ .area = .{ .x = width / 2, .y = 0, .w = width / 2, .h = height }, .unit = unit, .pixel = true },
+    };
+    for (looks) |look| drawScene(&canvas, look);
+    const pixels = try rig.a.alloc(u8, @as(usize, size[0]) * size[1] * 4);
+    defer rig.a.free(pixels);
+    const picture = try std.fmt.allocPrint(rig.a, "shapes-{d}x{d}-{d}x", .{ size[0], size[1], unit });
+    defer rig.a.free(picture);
+    try rig.render(picture, size, clear, canvas.worlds[0..canvas.len], pixels);
+    if (rig.check_only) for (looks) |look| check(.{ .rgba = pixels, .width = size[0] }, look) catch |failure| {
+        std.debug.print("world2d-demo: {s}: shapes check failed\n", .{picture});
+        return failure;
+    };
+}
 
 const dark: Color = .{ .r = 24, .g = 28, .b = 40, .a = 255 };
 const light: Color = .{ .r = 214, .g = 218, .b = 228, .a = 255 };
@@ -30,10 +100,6 @@ const flat = [count]bool{
     true,  false, false, false, true, true,
     false, false,
 };
-
-fn enable(drawer: *gpu.Drawer) !void {
-    try drawer.enableShapes();
-}
 
 fn cellSize(look: Look) f32 {
     return 44 * look.unit;
