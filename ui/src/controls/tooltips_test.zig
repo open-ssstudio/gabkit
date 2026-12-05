@@ -889,3 +889,197 @@ test "forgetting a subtree with a card node in it deactivates the tooltips: step
     try setupHooks(&rig, .{ .fill = fillCard, .links = linksOf }, .{});
     try t.expect(try c.openTooltip(rig.id("Info1")));
 }
+
+// ── links inside text (GKIT-115.14) ──────────────────────────────────────────────────────────
+// The `TooltipLinks` screen: Words is a text with two keyword links and one link that is no keyword; LBtn is a button
+// whose text has a keyword link; Card0..2 are cards with a Label and a Body text that carries links of its own.
+
+fn kw(id: u32) Subject {
+    return .{ .kind = 7, .id = id };
+}
+
+fn kwOf(_: ?*anyopaque, name: []const u8) ?Subject {
+    if (std.mem.eql(u8, name, "kw:burn")) return kw(20);
+    if (std.mem.eql(u8, name, "kw:poison")) return kw(21);
+    return null;
+}
+
+fn kwBody(id: u32) []const u8 {
+    return switch (id) {
+        20 => "<link=kw:poison>Poison</link> <link=kw:burn>Burn</link>", // the second is the card itself
+        21 => "<link=kw:burn>Burn</link>", // an ancestor of the card
+        else => "-",
+    };
+}
+
+fn fillKw(_: ?*anyopaque, c: *kit.Controls, f: *tips.Fill) kit.controls.Error!void {
+    const rt = &c.screen.runtime;
+    var buf: [24]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{d}:{d}", .{ f.subject.kind, f.subject.id }) catch unreachable;
+    try c.screen.node(rt.findFrom(f.card, "Label").?).set(.text, .{ .literal = s });
+    const markup = kwBody(f.subject.id);
+    var mem: [4096]u8 align(8) = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&mem);
+    const args: ui.rich.Arguments = @splat(null);
+    var diag: ui.rich.Diagnostic = undefined;
+    const attrs = ui.rich.parse(markup, .{}, args, (ui.rich.Capacity.markup(markup, args) catch unreachable).alloc(fba.allocator()) catch unreachable, &diag) catch return error.InvalidValue;
+    const body = rt.findFrom(f.card, "Body").?;
+    try c.screen.node(body).setRich(attrs);
+    f.text = body;
+}
+
+fn linkRig(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config) !void {
+    try rig.initScreen(a, cfg, .{ 240, 600 }, "TooltipLinks");
+    errdefer rig.deinit();
+    const c = &rig.c;
+    for ([_][]const u8{ "Card0/Label", "Card1/Label", "Card2/Label" }) |path| try c.screen.node(rig.id(path)).reserveText(32, null);
+    try c.screen.reserveRichText(256, .{ .text = 64, .runs = 8, .styles = 8, .objects = 0, .links = 4, .slots = 0, .depth = 8 });
+    try c.setTooltipCards(&.{ rig.id("Card0"), rig.id("Card1"), rig.id("Card2") }, .{ .fill = fillKw, .link = kwOf }, .{});
+    try c.setTooltipSource(rig.id("Words"), .{ .text_links = true, .strategy = .above });
+    try c.setTooltipSource(rig.id("LBtn/T"), .{ .text_links = true, .strategy = .above });
+}
+
+fn centerOf(r: ui.draw.Rect) [2]f32 {
+    return .{ r.x + r.w / 2, r.y + r.h / 2 };
+}
+
+fn linkAt(rig: *Rig, path: []const u8, link: u16) ![2]f32 {
+    return centerOf((try rig.screen.linkRect(rig.id(path), link)).?);
+}
+
+test "text links: each link is its own source; moving between two swaps the card in place without flicker" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const burn = (try rig.screen.linkRect(rig.id("Words"), 1)).?;
+    const poison = (try rig.screen.linkRect(rig.id("Words"), 2)).?;
+    try t.expect(burn.x + burn.w <= poison.x);
+    const a = centerOf(burn);
+    try c.hover(a[0], a[1]);
+    try c.step(0.3);
+    try t.expect(!shown(&rig, "Card0"));
+    try c.step(0.3);
+    try t.expect(shown(&rig, "Card0"));
+    try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
+    // Anchored on the link, not on the whole text node.
+    const card = try rect(&rig, "Card0");
+    try t.expectApproxEqAbs(burn.y - 6, card.y + card.h, 0.01);
+    try t.expect(card.x < 20);
+    const b = centerOf(poison);
+    try c.hover(b[0], b[1]);
+    var k: usize = 0;
+    while (k < 10) : (k += 1) {
+        try c.step(0.02);
+        try t.expect(shown(&rig, "Card0")); // never hidden on the way
+    }
+    try t.expectEqualStrings("7:21", label(&rig, "Card0/Label"));
+    try t.expectEqual(@as(u8, 1), c.tooltipDepth());
+    // The link that is no keyword, and the plain text, open nothing and let the card go.
+    const h = try linkAt(&rig, "Words", 3);
+    try c.hover(h[0], h[1]);
+    try c.step(0.3);
+    try t.expect(!shown(&rig, "Card0"));
+    try c.step(1);
+    try t.expect(!shown(&rig, "Card0"));
+    try c.hover(burn.x - 4, a[1]);
+    try c.step(1);
+    try t.expect(!shown(&rig, "Card0"));
+}
+
+test "text links: the links in a card's body drill into nested cards, the resolver's rules apply" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const a = try linkAt(&rig, "Words", 1);
+    try c.hover(a[0], a[1]);
+    try c.step(0.6);
+    try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
+    // The body names poison and the card itself: only poison is a link.
+    try t.expectEqual(@as(u8, 1), c.gt.s.cards[0].link_len);
+    const p = try linkAt(&rig, "Card0/Body", 1);
+    try c.hover(p[0], p[1]);
+    try c.step(0.1);
+    try t.expect(!shown(&rig, "Card1"));
+    try c.step(0.15);
+    try t.expect(shown(&rig, "Card1"));
+    try t.expectEqualStrings("7:21", label(&rig, "Card1/Label"));
+    try t.expectEqual(@as(u8, 2), c.tooltipDepth());
+    // The body of poison names burn, an ancestor: no link, no third card.
+    try t.expectEqual(@as(u8, 0), c.gt.s.cards[1].link_len);
+    const q = try linkAt(&rig, "Card1/Body", 1);
+    try c.hover(q[0], q[1]);
+    try c.step(1);
+    try t.expectEqual(@as(u8, 2), c.tooltipDepth());
+    try t.expect(!shown(&rig, "Card2"));
+}
+
+test "text links: touch taps swap in place; a link in a button's text clicks on a tap and opens on a long-press" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .touch });
+    defer rig.deinit();
+    const c = &rig.c;
+    var buf: [16]EventKind = undefined;
+    const a = try linkAt(&rig, "Words", 1);
+    const b = try linkAt(&rig, "Words", 2);
+    try tap(c, a[0], a[1]);
+    try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
+    try tap(c, b[0], b[1]);
+    try t.expect(shown(&rig, "Card0"));
+    try t.expectEqualStrings("7:21", label(&rig, "Card0/Label"));
+    try tap(c, a[0], a[1]); // the same text, the other link: swapped again
+    try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
+    try c.closeTooltips();
+    _ = kinds(&rig, &buf);
+    // Inside the button the tap is the button's click.
+    const l = try linkAt(&rig, "LBtn/T", 1);
+    try tap(c, l[0], l[1]);
+    try t.expectEqualSlices(EventKind, &.{ .pressed, .clicked }, kinds(&rig, &buf));
+    try t.expect(!shown(&rig, "Card0"));
+    // A long-press opens the card and the click is cancelled.
+    try c.pointerDown(1, l[0], l[1]);
+    _ = kinds(&rig, &buf);
+    try c.step(0.6);
+    try t.expect(shown(&rig, "Card0"));
+    try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
+    try t.expectEqualSlices(EventKind, &.{.canceled}, kinds(&rig, &buf));
+    try c.pointerUp(1, l[0], l[1]);
+    try t.expectEqual(@as(usize, 0), kinds(&rig, &buf).len);
+    try t.expect(shown(&rig, "Card0"));
+    // The rest of the button is no source.
+    try c.closeTooltips();
+    try tap(c, 30, 322);
+    try t.expectEqualSlices(EventKind, &.{ .pressed, .clicked }, kinds(&rig, &buf));
+    try t.expect(!shown(&rig, "Card0"));
+}
+
+fn linkChurn(rig: *Rig) !void {
+    const c = &rig.c;
+    const a = try linkAt(rig, "Words", 1);
+    const b = try linkAt(rig, "Words", 2);
+    try c.hover(a[0], a[1]);
+    try c.step(0.6);
+    try c.hover(b[0], b[1]);
+    try c.step(0.3);
+    try c.hover(a[0], a[1]);
+    try c.step(0.3);
+    const p = try linkAt(rig, "Card0/Body", 1);
+    try c.hover(p[0], p[1]);
+    try c.step(0.5);
+    try c.hover(5, 5);
+    try c.step(1);
+    try t.expect(!shown(rig, "Card0"));
+}
+
+test "no allocation for links in text once warm" {
+    var counter = std.testing.FailingAllocator.init(t.allocator, .{});
+    var rig: Rig = undefined;
+    try linkRig(&rig, counter.allocator(), .{ .device = .mouse });
+    defer rig.deinit();
+    try linkChurn(&rig);
+    try linkChurn(&rig);
+    const before = counter.alloc_index;
+    try linkChurn(&rig);
+    try t.expectEqual(before, counter.alloc_index);
+}

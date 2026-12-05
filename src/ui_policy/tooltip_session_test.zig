@@ -939,3 +939,56 @@ test "placement: the hysteresis slack applies on the candidate's main axis only"
     const p = ts.place(.{ .anchor = parent, .w = 100, .h = 70, .bounds = b, .strategy = .right, .@"align" = .start, .align_to = row, .keep_clear = row, .avoid = &avoid, .parent_side = .right, .last_tier = 1, .hysteresis = 12 });
     try t.expectEqual(@as(u8, 0), p.tier);
 }
+
+// ── links of one text node (GKIT-115.14) ─────────────────────────────────────────────────────
+
+const link1: Source = .{ .ref = 9, .link = 1, .subject = item(1), .rect = .{ .x = 10, .y = 300, .w = 40, .h = 24 }, .strategy = .above };
+const link2: Source = .{ .ref = 9, .link = 2, .subject = item(2), .rect = .{ .x = 60, .y = 300, .w = 50, .h = 24 }, .strategy = .above };
+
+test "two links of one node are two sources: the card swaps in place, a press blocks only its own link" {
+    var sim: Sim = .{};
+    sim.init();
+    _ = sim.hover(20, 310, link1);
+    try expectOpen(sim.step(0.6), 0, false);
+    // The other link of the same node swaps after the swap dwell, in place.
+    _ = sim.hover(70, 310, link2);
+    try t.expectEqual(@as(usize, 0), sim.step(0.1).len);
+    try expectOpen(sim.step(0.05), 0, true);
+    try t.expect(sim.s.cards[0].subject.eql(item(2)));
+    try t.expect(sim.s.cards[0].source.same(link2) and !sim.s.cards[0].source.same(link1));
+    // Pressing link 2 blocks link 2 only.
+    sim.s.pressDown(.mouse, 1, 70, 310, link2);
+    _ = sim.pump();
+    _ = sim.s.pressUp(1, 70, 310, false);
+    _ = sim.hover(70, 310, link2);
+    try t.expectEqual(@as(usize, 0), sim.step(1).len);
+    _ = sim.hover(20, 310, link1);
+    try expectOpen(sim.step(0.6), 0, false);
+    // A dropped node ends every link of it.
+    sim.s.closeAll();
+    _ = sim.pump();
+    _ = sim.hover(70, 310, link2);
+    sim.s.dropSource(9);
+    try t.expectEqual(@as(usize, 0), sim.step(2).len);
+}
+
+test "addLink: the resolver's rules for a link written in a card's own text" {
+    var sim: Sim = .{};
+    sim.init();
+    sim.s.open(A, .mouse); // item 1 with the listed links 10 and 11
+    _ = sim.pump();
+    try t.expectEqual(@as(?u8, 0), sim.s.addLink(0, item(10))); // listed already: its index
+    try t.expectEqual(@as(?u8, 2), sim.s.addLink(0, item(12)));
+    try t.expectEqual(@as(?u8, 2), sim.s.addLink(0, item(12))); // not twice
+    try t.expectEqual(@as(?u8, null), sim.s.addLink(0, item(1))); // the card itself
+    try t.expectEqual(@as(?u8, null), sim.s.addLink(1, item(12))); // no such card
+    try t.expectEqual(@as(usize, 3), sim.s.cards[0].linkSlice().len);
+    // The session depth limit: a first card with a max depth of 1 has no links.
+    sim.s.cfg.max_depth = 1;
+    try t.expectEqual(@as(?u8, null), sim.s.addLink(0, item(13)));
+    sim.s.cfg.max_depth = 3;
+    // The card holds at most `max_links`.
+    var id: u32 = 100;
+    while (sim.s.addLink(0, item(id)) != null) id += 1;
+    try t.expectEqual(@as(u8, ts.max_links), sim.s.cards[0].link_len);
+}

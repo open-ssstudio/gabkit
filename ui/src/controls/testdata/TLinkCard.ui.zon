@@ -1,0 +1,22 @@
+.{
+    .kind = .component,
+    .name = "TLinkCard",
+    .root = .{
+        .name = "TLinkCard",
+        .size = .{ .w = 150, .h = 80 },
+        .children = .{
+            .{
+                .name = "Label",
+                .offset = .{ 5, 2 },
+                .size = .{ .w = 140, .h = 20 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+            .{
+                .name = "Body",
+                .offset = .{ 5, 30 },
+                .size = .{ .w = 140, .h = 40 },
+                .text = .{ .str = .{ .rich = "-" }, .style = "body", .wrap = .none },
+            },
+        },
+    },
+}

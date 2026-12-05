@@ -310,6 +310,31 @@ pub const Screen = struct {
         return s.runtime.linkName(target.node, target.link);
     }
 
+    /// Where link `link` (one-based, as `LinkHit.link`) of the text in node `id` is, in canvas pixels: the box around
+    /// all its advance cells, over the full line height. Null when the node has no laid-out text or no such link.
+    /// A link that wraps over several lines gives the box around every line of it.
+    pub fn linkRect(s: *Screen, id: Id, link: u16) layout.Error!?draw.Rect {
+        _ = try layout.ensure(&s.runtime, s.view);
+        const index = s.runtime.slot(id) orelse return null;
+        const n = &s.runtime.nodes[index];
+        const block = n.text_block orelse return null;
+        const engine = s.runtime.engine orelse return null;
+        var lines = block.cursor(engine);
+        var box: ?struct { l: f32, t: f32, r: f32, b: f32 } = null;
+        for (engine.linkCells(block.id), 0..) |cell, i| {
+            const x = block.x + lines.offset(i, .link_end);
+            if (cell.link != link) continue;
+            const l = x + cell.left;
+            const t = block.y + cell.top;
+            const r = x + cell.right;
+            const b = block.y + cell.bottom;
+            box = if (box) |u| .{ .l = @min(u.l, l), .t = @min(u.t, t), .r = @max(u.r, r), .b = @max(u.b, b) } else .{ .l = l, .t = t, .r = r, .b = b };
+        }
+        const u = box orelse return null;
+        const local: draw.Rect = .{ .x = u.l, .y = u.t, .w = u.r - u.l, .h = u.b - u.t };
+        return emit.paintGeometry(&s.runtime, index).map.canvasRect(local);
+    }
+
     pub const Info = struct {
         rect: draw.Rect,
         measured: [2]f32,

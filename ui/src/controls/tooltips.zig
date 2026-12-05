@@ -41,6 +41,11 @@ pub const Fill = struct {
     /// Parallel to `links`: set `rows[i]` to a node inside the card that shows link `i` (a press or hover on it drills
     /// into that link). Left 0, the link is listed but has no row; a game can still open it with `tooltipDrill`.
     rows: []Id,
+    /// A text node inside the card (its body) whose links drill like link rows do. Each `<link=...>` in it that
+    /// `Hooks.link` maps to a subject is added to `links` (the resolver's rules apply: no duplicates, no card of the
+    /// chain, the depth limits, at most `max_links`), and the hover, tap or press on it drills into that subject's card.
+    /// A subject already in `links` keeps its `rows` entry. Left 0, the card has no text links.
+    text: Id = 0,
 };
 
 pub const Hooks = struct {
@@ -49,6 +54,10 @@ pub const Hooks = struct {
     fill: *const fn (ctx: ?*anyopaque, c: *Controls, fill: *Fill) Error!void,
     /// Lists the links of a subject; null: no links.
     links: ?*const fn (ctx: ?*anyopaque, subject: Subject, out: *LinkList) void = null,
+    /// Maps the name of a `<link=name>` in a text to the subject its card shows; null: the link is no tooltip. It
+    /// serves `SourceInfo.text_links` and `Fill.text`, runs when a pointer event lands on such text (never every
+    /// frame), and `name` is only valid during the call.
+    link: ?*const fn (ctx: ?*anyopaque, name: []const u8) ?Subject = null,
     /// Depth limits by kind (borrowed, must outlive the controls).
     limits: []const KindLimit = &.{},
 };
@@ -65,7 +74,14 @@ pub const Options = struct {
 };
 
 pub const SourceInfo = struct {
-    subject: Subject,
+    /// What the card shows. Ignored with `text_links`: each link of the text names its own subject.
+    subject: Subject = .{ .kind = 0, .id = 0 },
+    /// The node is a text node and each `<link=...>` in it is its own source, anchored on the link's own rect: `Hooks.link`
+    /// maps the link name to a subject, and a link it maps to null opens nothing. Moving between two links swaps the card
+    /// in place. The rest of the node is no source (a source further up the tree still is). `strategy`, `close`,
+    /// `action` and `long_press` apply to every link; a text inside a button has an action, so a long-press opens the card.
+    /// Links open from the pointer only: `openAt` and the focus trigger leave them alone.
+    text_links: bool = false,
     strategy: Strategy = .above,
     close: CloseRule = .timed,
     /// A tap on the source does something. Null derives it from the control that takes the press: a bound button,
@@ -86,6 +102,8 @@ pub const State = struct {
     sources: std.AutoHashMapUnmanaged(Id, SourceInfo) = .empty,
     /// The link row nodes the game named for each open card.
     rows: [max_cards][max_links]Id = @splat(@splat(0)),
+    /// Parallel to `rows`: non-zero when the row is a link (its number) in the text node `rows` names, not a node.
+    text_rows: [max_cards][max_links]u16 = @splat(@splat(0)),
     shown: [max_cards]bool = @splat(false),
     /// Where each card was put last, to write the tree only when it moves.
     placed: [max_cards][2]f32 = @splat(.{ std.math.nan(f32), 0 }),
@@ -193,7 +211,7 @@ pub const State = struct {
         const changed = old != null and !old.?.subject.eql(info.subject);
         if (changed and st.reentrant()) return error.InvalidState;
         try st.sources.put(c.gpa, node, info);
-        if (!changed or !st.active()) return;
+        if (!changed or !st.active() or info.text_links) return;
         const r = (try c.screen.read(node)).rect;
         st.s.retarget(try sourceOf(c, node, info, c.controlOf(node), .{ .x = r.x + r.w / 2, .y = r.y + r.h }));
         try st.pump(c);
@@ -240,7 +258,7 @@ pub const State = struct {
 
     /// The registered source that `node` is, or is inside. `at` is the pointer; null puts it at the source's bottom
     /// centre (focus, `openAt`). `ci` is the control a press goes to.
-    fn sourceAt(st: *State, c: *Controls, node: ?Id, at: ?sess.Vec2, ci: ?u32) Error!?sess.Source {
+    fn sourceAt(st: *State, c: *Controls, node: ?Id, at: ?sess.Vec2, ci: ?u32, device: ?[2]f32) Error!?sess.Source {
         if (st.sources.count() == 0) return null;
         const rt = &c.screen.runtime;
         var cur: ?ui.tree.Index = rt.slot(node orelse return null);
@@ -248,6 +266,10 @@ pub const State = struct {
             const id = rt.publicId(index);
             if (st.isCard(id)) return null;
             if (st.sources.get(id)) |info| {
+                if (info.text_links) {
+                    if (device) |d| if (try st.linkSourceAt(c, id, info, d, at.?, ci)) |src| return src;
+                    continue;
+                }
                 var p: sess.Vec2 = undefined;
                 if (at) |a| p = a else {
                     const r = (try c.screen.read(id)).rect;
@@ -257,6 +279,25 @@ pub const State = struct {
             }
         }
         return null;
+    }
+
+    /// The link of the text node `node` under the pointer (`d`, drawable pixels; `p`, canvas) as a source: its own subject and
+    /// rect. Null when no link is there or `Hooks.link` maps it to nothing.
+    fn linkSourceAt(st: *State, c: *Controls, node: Id, info: SourceInfo, d: [2]f32, p: sess.Vec2, ci: ?u32) Error!?sess.Source {
+        const hooks = st.hooks orelse return null;
+        const link_fn = hooks.link orelse return null;
+        const hit = (try c.screen.linkAtWithPolicy(d[0], d[1], c.cfg.hit_policy)) orelse return null;
+        if (hit.node != node) return null;
+        const name = c.screen.linkName(hit) orelse return null;
+        st.busy = true;
+        defer st.busy = false;
+        const subject = link_fn(hooks.ctx, name) orelse return null;
+        const r = (try c.screen.linkRect(node, hit.link)) orelse return null;
+        var src = try sourceOf(c, node, info, ci, p);
+        src.link = hit.link;
+        src.subject = subject;
+        src.rect = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+        return src;
     }
 
     fn canvas(c: *const Controls, x: f32, y: f32) [2]f32 {
@@ -275,7 +316,7 @@ pub const State = struct {
     pub fn hover(st: *State, c: *Controls, x: f32, y: f32, handler: ?Id) void {
         if (!st.active()) return;
         const p = canvas(c, x, y);
-        const src = st.sourceAt(c, handler, .{ .x = p[0], .y = p[1] }, if (handler) |h| c.controlOf(h) else null) catch |err| {
+        const src = st.sourceAt(c, handler, .{ .x = p[0], .y = p[1] }, if (handler) |h| c.controlOf(h) else null, .{ x, y }) catch |err| {
             st.keep(err);
             return;
         };
@@ -293,7 +334,7 @@ pub const State = struct {
         if (!st.active()) return;
         const p = canvas(c, x, y);
         const ci = if (handler) |h| c.findPress(h) else null;
-        const src = st.sourceAt(c, handler, .{ .x = p[0], .y = p[1] }, ci) catch |err| {
+        const src = st.sourceAt(c, handler, .{ .x = p[0], .y = p[1] }, ci, .{ x, y }) catch |err| {
             st.keep(err);
             return;
         };
@@ -325,7 +366,7 @@ pub const State = struct {
     pub fn focusChanged(st: *State, c: *Controls) Error!void {
         if (!st.active()) return;
         var src: ?sess.Source = null;
-        if (c.focused()) |node| src = try st.sourceAt(c, node, null, c.controlOf(node));
+        if (c.focused()) |node| src = try st.sourceAt(c, node, null, c.controlOf(node), null);
         st.s.focus(src);
         try st.pump(c);
     }
@@ -360,6 +401,8 @@ pub const State = struct {
     fn sourceAlive(st: *const State, c: *Controls) Error!bool {
         const ref = st.s.cards[0].source.ref;
         if (c.screen.runtime.slot(ref) == null or !c.visible(ref)) return false;
+        const link = st.s.cards[0].source.link;
+        if (link != 0 and try c.screen.linkRect(ref, link) == null) return false;
         return !try clippedOut(c, ref);
     }
 
@@ -393,7 +436,7 @@ pub const State = struct {
         if (!st.active()) return false;
         if (st.reentrant()) return error.InvalidState;
         const info = st.sources.get(node) orelse return false;
-        if (c.screen.runtime.slot(node) == null) return false;
+        if (info.text_links or c.screen.runtime.slot(node) == null) return false;
         if (st.s.lockDepth() >= 0) return false;
         const r = (try c.screen.read(node)).rect;
         // The live device of the controls; a session in focus mode (the keyboard moved the focus) stays in it.
@@ -425,6 +468,7 @@ pub const State = struct {
         st.card_n = 0;
         st.shown = @splat(false);
         st.rows = @splat(@splat(0));
+        st.text_rows = @splat(@splat(0));
         st.sources.clearRetainingCapacity();
     }
 
@@ -480,6 +524,7 @@ pub const State = struct {
 
     fn hide(st: *State, c: *Controls, card: u8) Error!void {
         st.rows[card] = @splat(0);
+        st.text_rows[card] = @splat(0);
         if (!st.shown[card]) return;
         st.shown[card] = false;
         const node = st.cards[card];
@@ -491,6 +536,7 @@ pub const State = struct {
         const cs = &st.s.cards[card];
         const node = st.cards[card];
         st.rows[card] = @splat(0);
+        st.text_rows[card] = @splat(0);
         // A source that went away (cleared, removed, scrolled out) while its open was queued: nothing to show.
         if (card == 0 and !try st.sourceAlive(c)) {
             st.s.closeAll();
@@ -507,8 +553,38 @@ pub const State = struct {
         };
         try c.screen.node(node).set(.visible, true);
         st.shown[card] = true;
+        if (fill.text != 0) st.addTextLinks(c, hooks, card, fill.text) catch |err| {
+            st.failed(c);
+            return err;
+        };
         st.placed[card] = .{ std.math.nan(f32), 0 };
         try st.measure(c, card);
+    }
+
+    /// The links written in a card's body text join the card's links; the text names where each one is.
+    fn addTextLinks(st: *State, c: *Controls, hooks: Hooks, card: u8, text: Id) Error!void {
+        const link_fn = hooks.link orelse return;
+        if (c.screen.runtime.slot(text) == null) return error.UnknownNode;
+        _ = try c.screen.read(text);
+        var k: u16 = 1;
+        while (c.screen.runtime.linkName(text, k)) |name| : (k += 1) {
+            const subject = link_fn(hooks.ctx, name) orelse continue;
+            const i = st.s.addLink(card, subject) orelse continue;
+            if (st.rows[card][i] != 0) continue;
+            st.rows[card][i] = text;
+            st.text_rows[card][i] = k;
+        }
+    }
+
+    /// Where link `i` of card `card` is: its row node, or the link inside its body text.
+    fn rowRect(st: *State, c: *Controls, card: u8, i: usize) Error!?sess.Rect {
+        const node = st.rows[card][i];
+        if (node == 0 or c.screen.runtime.slot(node) == null) return null;
+        const r = if (st.text_rows[card][i] != 0)
+            (try c.screen.linkRect(node, st.text_rows[card][i])) orelse return null
+        else
+            (try c.screen.read(node)).rect;
+        return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
     }
 
     /// A fill failed: everything closes. The hide events are handled here (errors writing the tree are dropped; the
@@ -534,8 +610,13 @@ pub const State = struct {
         var avoid_buf: [max_cards]sess.Rect = undefined;
         var in: sess.PlaceIn = .{ .anchor = cs.source.rect, .w = size.w, .h = size.h, .bounds = bounds, .strategy = cs.source.strategy, .gap = st.opts.gap, .hysteresis = st.opts.hysteresis, .last = cs.side };
         if (card == 0) {
-            const r = (try c.screen.read(cs.source.ref)).rect;
-            const rect: sess.Rect = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+            // A link that left its text keeps the last rect; `sourceAlive` closes the card.
+            var rect = cs.source.rect;
+            const found = if (cs.source.link != 0)
+                try c.screen.linkRect(cs.source.ref, cs.source.link)
+            else
+                (try c.screen.read(cs.source.ref)).rect;
+            if (found) |r| rect = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
             st.s.setSourceRect(0, rect);
             in.anchor = rect;
             if (in.strategy == .pointer) {
@@ -546,11 +627,7 @@ pub const State = struct {
             const parent = &st.s.cards[card - 1];
             var row = cs.source.rect;
             for (parent.linkSlice(), 0..) |l, i| if (l.eql(cs.subject)) {
-                const node_id = st.rows[card - 1][i];
-                if (node_id != 0 and rt.slot(node_id) != null) {
-                    const r = (try c.screen.read(node_id)).rect;
-                    row = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
-                }
+                if (try st.rowRect(c, card - 1, i)) |r| row = r;
                 break;
             };
             st.s.setSourceRect(card, row);
@@ -578,15 +655,7 @@ pub const State = struct {
             }
         }
         // The link rows are read after the card moved, so their rects are this frame's.
-        for (0..cs.link_len) |i| {
-            const row = st.rows[card][i];
-            if (row == 0 or rt.slot(row) == null) {
-                st.s.setLinkRect(card, @intCast(i), null);
-                continue;
-            }
-            const r = (try c.screen.read(row)).rect;
-            st.s.setLinkRect(card, @intCast(i), .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
-        }
+        for (0..cs.link_len) |i| st.s.setLinkRect(card, @intCast(i), try st.rowRect(c, card, i));
     }
 
     /// A long-press fired under `pointer`: its press on a control ends here, without a click.

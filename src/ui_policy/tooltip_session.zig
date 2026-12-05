@@ -464,8 +464,11 @@ pub const Device = enum(u8) { mouse, touch, focus };
 pub const CloseRule = enum(u8) { timed, tap_away, release };
 
 pub const Source = struct {
-    /// The caller's identity of the source (a node id); two sources with the same `ref` are the same source.
+    /// The caller's identity of the source (a node id); two sources with the same `ref` and `link` are the same source.
     ref: u64,
+    /// Which link of the text in `ref` this source is (one-based, as the text engine numbers them); 0 for the node
+    /// itself. Two links of one text are two sources that swap the card in place.
+    link: u16 = 0,
     subject: Subject,
     rect: Rect,
     strategy: Strategy = .above,
@@ -477,6 +480,10 @@ pub const Source = struct {
     long_press: bool = true,
     /// The pointer, for `Strategy.pointer`.
     pointer: Vec2 = .{},
+
+    pub fn same(a: Source, b: Source) bool {
+        return a.ref == b.ref and a.link == b.link;
+    }
 };
 
 pub const Config = struct {
@@ -571,7 +578,7 @@ pub const Session = struct {
     grace_t: ?f32 = null,
     press: ?Press = null,
     /// The source a mouse press closed the card of: it does not reopen until the mouse leaves it.
-    blocked: ?u64 = null,
+    blocked: ?Source = null,
     events: [event_capacity]Event = undefined,
     head: u8 = 0,
     count: u8 = 0,
@@ -723,7 +730,7 @@ pub const Session = struct {
             p.src = null;
             p.armed = false;
         };
-        if (s.blocked) |b| if (b == ref) {
+        if (s.blocked) |b| if (b.ref == ref) {
             s.blocked = null;
         };
     }
@@ -731,13 +738,13 @@ pub const Session = struct {
     /// The open root card's source was registered again with another subject (a recycled row): the card swaps to it in
     /// place, deeper cards and locks go. A waiting dwell on the old subject is retargeted. No-op otherwise.
     pub fn retarget(s: *Session, src: Source) void {
-        if (s.pending) |*p| if (p.depth == 0 and p.src.ref == src.ref) {
+        if (s.pending) |*p| if (p.depth == 0 and p.src.same(src)) {
             p.src = src;
         };
-        if (s.press) |*p| if (p.src) |ps| if (ps.ref == src.ref) {
+        if (s.press) |*p| if (p.src) |ps| if (ps.same(src)) {
             p.src = src;
         };
-        if (s.len == 0 or s.cards[0].source.ref != src.ref or s.cards[0].subject.eql(src.subject)) return;
+        if (s.len == 0 or !s.cards[0].source.same(src) or s.cards[0].subject.eql(src.subject)) return;
         s.openCard(0, src, s.cards[0].opened_by);
     }
 
@@ -763,6 +770,24 @@ pub const Session = struct {
             .close = c.source.close,
         }, s.device);
         return true;
+    }
+
+    /// Adds `subject` to the links of the open card `card`, as one written in the card's own text. The resolver's rules
+    /// apply: a subject already listed is not added twice, and the card itself, a card above it, a kind or session
+    /// at its depth limit and a full card add nothing. Returns the link index, the listed one when there was one, or
+    /// null when the subject is left out.
+    pub fn addLink(s: *Session, card: u8, subject: Subject) ?u8 {
+        if (card >= s.len) return null;
+        const c = &s.cards[card];
+        for (c.linkSlice(), 0..) |l, i| if (l.eql(subject)) return @intCast(i);
+        for (s.cards[0 .. card + 1]) |a| if (a.subject.eql(subject)) return null;
+        const depth = @as(usize, card) + 1;
+        if (depth >= @min(s.cfg.max_depth, max_cards)) return null;
+        if (depth + 1 > s.resolver.limitOf(subject.kind, @min(s.cfg.max_depth, max_cards))) return null;
+        if (c.link_len == max_links) return null;
+        c.links[c.link_len] = subject;
+        c.link_len += 1;
+        return c.link_len - 1;
     }
 
     /// The `ref` of the source of a nested card: its parent's source and the link.
@@ -824,7 +849,7 @@ pub const Session = struct {
     }
 
     fn setPending(s: *Session, src: Source, depth: u8, need: f32) void {
-        if (s.pending) |p| if (p.depth == depth and p.src.ref == src.ref and p.src.subject.eql(src.subject)) {
+        if (s.pending) |p| if (p.depth == depth and p.src.same(src) and p.src.subject.eql(src.subject)) {
             s.pending.?.src = src;
             return;
         };
@@ -836,13 +861,13 @@ pub const Session = struct {
     /// A mouse with no button down is at (`x`, `y`); `src` is the source under it, if any and not covered by a card.
     pub fn hover(s: *Session, x: f32, y: f32, src: ?Source) void {
         s.setDevice(.mouse);
-        if (s.blocked) |b| if (src == null or src.?.ref != b) {
+        if (s.blocked) |b| if (src == null or !src.?.same(b)) {
             s.blocked = null;
         };
         s.touch = s.touchAt(x, y);
         // The caller's hit test is authoritative (hit padding can put the pointer outside the source's rect): the open
         // card's own source under the pointer keeps it.
-        if (src) |sc| if (s.len > 0 and s.cards[0].source.ref == sc.ref and s.cards[0].subject.eql(sc.subject)) {
+        if (src) |sc| if (s.len > 0 and s.cards[0].source.same(sc) and s.cards[0].subject.eql(sc.subject)) {
             s.touch = @max(s.touch, 0);
         };
         if (s.cardAt(x, y)) |k| {
@@ -855,8 +880,9 @@ pub const Session = struct {
                 } else s.setPending(s.linkSource(k, l), k + 1, s.cfg.drill_dwell);
             } else s.pending = null;
         } else if (src) |sc| {
-            const same = s.len > 0 and s.cards[0].source.ref == sc.ref and s.cards[0].subject.eql(sc.subject);
-            if (same or sc.ref == (s.blocked orelse std.math.maxInt(u64)) or !s.allowed(0)) {
+            const same = s.len > 0 and s.cards[0].source.same(sc) and s.cards[0].subject.eql(sc.subject);
+            const is_blocked = if (s.blocked) |b| b.same(sc) else false;
+            if (same or is_blocked or !s.allowed(0)) {
                 s.pending = null;
             } else s.setPending(sc, 0, if (s.len > 0) s.cfg.swap_dwell else s.cfg.dwell);
         } else s.pending = null;
@@ -888,7 +914,7 @@ pub const Session = struct {
     pub fn focus(s: *Session, src: ?Source) void {
         s.setDevice(.focus);
         s.pending = null;
-        const same = src != null and s.len > 0 and s.cards[0].source.ref == src.?.ref and s.cards[0].subject.eql(src.?.subject);
+        const same = src != null and s.len > 0 and s.cards[0].source.same(src.?) and s.cards[0].subject.eql(src.?.subject);
         if (same) {
             // The focus stays where it was: a drilled chain stays too.
             s.touch = @max(s.touch, 0);
@@ -923,7 +949,7 @@ pub const Session = struct {
                 // Pressing a control, or any source with a mouse, is no wish for its tooltip: it goes, and a mouse
                 // does not bring it back until it leaves the source.
                 s.closeAll();
-                if (dev == .mouse) s.blocked = sc.ref;
+                if (dev == .mouse) s.blocked = sc;
             }
             p.armed = long;
         } else {
@@ -973,7 +999,7 @@ pub const Session = struct {
             return false;
         };
         if (p.device == .touch) if (p.src) |sc| if (!sc.action) {
-            const same = s.len > 0 and s.cards[0].source.ref == sc.ref and s.cards[0].subject.eql(sc.subject);
+            const same = s.len > 0 and s.cards[0].source.same(sc) and s.cards[0].subject.eql(sc.subject);
             if (same) s.closeAll() else s.openCard(0, sc, .touch);
         };
         return false;
