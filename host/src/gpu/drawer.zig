@@ -3777,7 +3777,7 @@ pub const Drawer = struct {
         if (own == .sharp and !drawer.sharp_ready) {
             if (!drawer.logged_sharp_node) {
                 drawer.logged_sharp_node = true;
-                sdl.SDL_Log("GabKit UI: a node asks for the sharp filter but Drawer.enableSharp was not called; it draws point");
+                hostlog.line(.warn, "GabKit UI: a node asks for the sharp filter but Drawer.enableSharp was not called; it draws point", .{});
             }
             return .sprite_point;
         }

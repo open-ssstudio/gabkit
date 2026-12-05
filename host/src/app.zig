@@ -809,10 +809,8 @@ const DeferredEvents = struct {
     }
 };
 
-/// Game supplies config and the init, event, tick, frame and quit methods.
-/// Event payloads are borrowed for the duration of the callback.
 /// What a hardened build needs of the game's root file (docs/host.md "Hardened builds"): its own panic handler, a `main` that
-/// returns nothing and takes no `std.process.Init`, and no std segfault handler. Each of the std ones links names or the stack
+/// returns `void`, `u8` or `noreturn` and takes no `std.process.Init`, and no std segfault handler. Each of the std ones links names or the stack
 /// printer, and none of this is visible from a normal build.
 fn requireHardenedRoot() void {
     const root = @import("root");
@@ -821,11 +819,14 @@ fn requireHardenedRoot() void {
         @compileError("a hardened build needs `pub const std_options: std.Options = .{ .enable_segfault_handler = false };` in the root file: std's segfault handler links the stack printer");
     if (@hasDecl(root, "main")) {
         const info = @typeInfo(@TypeOf(root.main)).@"fn";
-        if (info.return_type.? != void or (info.param_types.len != 0 and info.param_types[0].? == std.process.Init))
+        const returns = info.return_type.?;
+        if ((returns != void and returns != u8 and returns != noreturn) or (info.param_types.len != 0 and info.param_types[0].? == std.process.Init))
             @compileError("a hardened build needs `pub fn main(init: std.process.Init.Minimal) void`: with `std.process.Init` or an error return, std's start code prints the error by name and links every error name");
     }
 }
 
+/// Game supplies config and the init, event, tick, frame and quit methods.
+/// Event payloads are borrowed for the duration of the callback.
 pub fn Callbacks(comptime Game: type) type {
     comptime if (hostlog.harden) requireHardenedRoot();
     return struct {
@@ -1457,7 +1458,8 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 .overflow => |overflow| {
                     if (overflow.missed)
-                        hostlog.line(.warn, "GabKit deferred SDL event queue or payload exceeded its capacity", .{});
+                        // SDL hides its input category by default, which is why this one is not `hostlog.line`.
+                        if (comptime hostlog.harden) hostlog.line(.warn, "GabKit deferred SDL event queue or payload exceeded its capacity", .{}) else sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_INPUT, "GabKit deferred SDL event queue or payload exceeded its capacity");
                     if (overflow.background) state.life.pauseApp();
                     if (overflow.low_memory) state.life.lowMemory();
                     if (overflow.active == true) state.life.resumeApp();

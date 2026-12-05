@@ -388,10 +388,10 @@ pub fn Loop(comptime Game: type) type {
             const drawer = &(state.drawer orelse return);
             drawer.holdText(text) catch |failure| switch (failure) {
                 error.AtlasCapacity => {
-                    sdl.SDL_Log("%s", sdl.SDL_GetError());
+                    host.log.line(.warn, "%s", .{sdl.SDL_GetError()});
                     app_mod.quit(f.ctx);
                 },
-                else => sdl.SDL_Log("engine: a skipped frame's glyph uploads could not be kept: %s", @errorName(failure).ptr),
+                else => host.log.line(.warn, "engine: a skipped frame's glyph uploads could not be kept: %s", .{host.log.errorText(failure).ptr}),
             };
         }
 

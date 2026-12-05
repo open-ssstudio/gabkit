@@ -247,7 +247,7 @@ pub const App = struct {
         var line: [note_capacity + 16]u8 = undefined;
         const text = std.fmt.bufPrint(&line, "engine: {s}", .{failureLine(&inner, hook, who, err)}) catch "engine: hook failed";
         host.crash.log(text);
-        hostlog.line(.warn, "%.*s", .{@as(c_int, @intCast(text.len)), text.ptr});
+        hostlog.line(.warn, "%.*s", .{ @as(c_int, @intCast(text.len)), text.ptr });
     }
 
     /// Whether a failure now is held rather than ending the run: somebody is there to look and resume, which is live

@@ -184,7 +184,7 @@ noinline fn onPanic(message: []const u8, first: ?usize) noreturn {
 noinline fn onHardenedPanic(message: []const u8, first: ?usize) noreturn {
     const address = first orelse @returnAddress();
     recordStack("panic", message, address);
-    // The report exists only after `init`; without it the message and the address are all a developer gets, and `gk-crash` takes both.
+    // The report exists only after `init`; without it the message and the raw address are all a developer gets.
     std.debug.print("panic: {s} at 0x{x}\n", .{ message, address });
     std.process.abort();
 }

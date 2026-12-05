@@ -568,7 +568,7 @@ pub fn build(b: *std.Build) void {
         harden_run.setCwd(b.path("."));
         harden_run.stdio = .inherit;
         // `engine.main` in the stripped binary: the game runs under a script in a hidden window and quits. It needs a GPU window, so
-        // it is a step of its own that `test` runs (a software driver may crash on its swapchain), and `test-harden` does not.
+        // it is a step of its own: `test` runs it, `test-harden` does not (a machine whose driver crashes on a window runs that).
         const window_run = std.Build.Step.Run.create(b, "run the stripped harden fixture");
         window_run.addFileArg(harden_stripped);
         window_run.addArg("--gk-script");
@@ -2881,7 +2881,7 @@ pub fn addMobileApp(b: *std.Build, host: *std.Build.Module, game: *std.Build.Mod
             \\const host = @import("gk_host");
             \\const std = @import("std");
             \\// A hardened build (docs/host.md "Hardened builds") takes both from the game: its own panic handler and no std segfault handler.
-            \\pub const panic = if (@hasDecl(game, "panic")) game.panic else std.debug.FullPanic(std.debug.defaultPanic);
+            \\pub const panic = if (@hasDecl(game, "panic")) game.panic else if (host.log.harden) @compileError("a hardened build needs `pub const panic = host.crash.panic;` in the game's root file") else std.debug.FullPanic(std.debug.defaultPanic);
             \\pub const std_options: std.Options = if (host.log.harden and @hasDecl(game, "std_options")) game.std_options else .{};
             \\comptime { _ = game; }
         ),

@@ -17,16 +17,22 @@ const hostlog = @import("../log.zig");
 
 /// One SDL log line (it reaches logcat on Android and the crash report's recent lines), tagged so it is easy to find.
 const log = struct {
-    fn info(comptime fmt: []const u8, args: anytype) void {
-        var buf: [320]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "gk pipeline cache: " ++ fmt, args) catch buf[0..];
-        hostlog.line(.info, "%.*s", .{ @as(c_int, @intCast(text.len)), text.ptr });
+    inline fn info(comptime fmt: []const u8, args: anytype) void {
+        emit(.info, fmt, args);
     }
     /// A cache that is ignored or not saved: the game still runs, but every shader is compiled again.
-    fn warn(comptime fmt: []const u8, args: anytype) void {
+    inline fn warn(comptime fmt: []const u8, args: anytype) void {
+        emit(.warn, fmt, args);
+    }
+    /// `inline` all the way down: a hardened build must not format the text first, because the format would stay in the binary.
+    inline fn emit(comptime level: hostlog.Level, comptime fmt: []const u8, args: anytype) void {
+        if (comptime hostlog.harden) {
+            if (comptime level == .warn) hostlog.scoped(.gk_pipeline_cache).warn(fmt, args);
+            return;
+        }
         var buf: [320]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "gk pipeline cache: " ++ fmt, args) catch buf[0..];
-        hostlog.line(.warn, "%.*s", .{ @as(c_int, @intCast(text.len)), text.ptr });
+        hostlog.line(level, "%.*s", .{ @as(c_int, @intCast(text.len)), text.ptr });
     }
 };
 

@@ -452,7 +452,8 @@ pub fn main(init: std.process.Init.Minimal) void {
 }
 ```
 
-A panic prints `panic: <message> at 0x<address>` on standard error, and `gk-crash` takes the address too.
+A panic also prints `panic: <message> at 0x<address>` on standard error. The address is raw: decode the crash report with
+`gk-crash`, not this line.
 
 What it does not do: it does not stop a reader from disassembling the code, it does not hide strings of SDL, Zig's standard library
 or other C libraries, and it does not hide your own game's other strings (asset names, UI text, JSON keys). It also does not change
@@ -476,7 +477,8 @@ zig build gk-crash -- report.txt zig-out/symbols/<game>
 function, file and line, and each `E<code>` followed by its error name (`E12 (error.OutOfMemory)`). A call that was inlined shows
 as a chain, innermost first: `log.line (log.zig:61) <- run (game.zig:91)`. The error names come from the unstripped binary's
 debug information, so the same binary must decode the report. For an Android build use `symbols/<abi>/libmain.so`. `gk-strip` is
-the ELF stripper that `addGame` runs; `zig objcopy` does not work in Zig 0.17.
+the ELF stripper that `addGame` runs; `zig objcopy` does not work in Zig 0.17. It drops the section headers, so a tool that rewrites
+binaries (`patchelf`, for one) may refuse the stripped file; patch the unstripped one before it is stripped.
 `zig build test-harden` in the host package builds a hardened fixture and checks all of this: no unsaved field, error or log name
 in the stripped binary, the saved names still there, and a forced panic, SIGSEGV and callback failure that decode to the right
 error and line (also for a log line in tail position and one through a wrapper), and a report of another build refused.

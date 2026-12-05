@@ -74,6 +74,23 @@ noinline fn wrappedLog() void {
     wrapper("harden fixture unique wrapped %d", .{@as(c_int, 5)}); // harden_fixture_wrapped_line
 }
 
+/// Two messages of one function with the same argument types: the compiler must keep a call, and an address, for each.
+noinline fn switchLog(which: u8) void {
+    switch (which) {
+        0 => host.log.line(.warn, "harden fixture unique switch a %d", .{@as(c_int, 6)}), // harden_fixture_switch_a_line
+        1 => host.log.line(.warn, "harden fixture unique switch b %d", .{@as(c_int, 6)}), // harden_fixture_switch_b_line
+        else => {},
+    }
+}
+
+noinline fn ifLog(first: bool) void {
+    if (first) {
+        host.log.line(.warn, "harden fixture unique if a %d", .{@as(c_int, 7)}); // harden_fixture_if_a_line
+    } else {
+        host.log.line(.warn, "harden fixture unique if b %d", .{@as(c_int, 7)}); // harden_fixture_if_b_line
+    }
+}
+
 /// A hardened game's `main` takes `std.process.Init.Minimal` and returns no error: with `std.process.Init`, or with an error
 /// return, std prints an error's name itself, and that links the name of every error in the program.
 pub fn main(init: std.process.Init.Minimal) void {
@@ -104,6 +121,11 @@ fn run(init: std.process.Init.Minimal) !void {
     }
     tailLog();
     wrappedLog();
+    // `args.len` is 2 here, but the compiler does not know it.
+    switchLog(@intCast(args.len - 2));
+    switchLog(@intCast(args.len - 1));
+    ifLog(args.len == 2);
+    ifLog(args.len != 2);
     host.log.line(.warn, "harden fixture unique crash log %d", .{@as(c_int, 3)});
     if (std.mem.eql(u8, mode, "panic")) {
         // The line below is the one the test looks for.

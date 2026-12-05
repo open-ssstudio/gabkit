@@ -61,15 +61,22 @@ pub fn main(init: std.process.Init) !void {
     const source = try dir.readFileAlloc(io, source_path, a, .limited(1 << 20));
     const panic_line = try markerLine(a, source, "panic");
     const segv_line = try markerLine(a, source, "segv");
-    const tail_line = try markerLine(a, source, "tail");
-    const wrapped_line = try markerLine(a, source, "wrapped");
+    // The log lines of the fixture's functions, all in the reports of a panic and of a SIGSEGV.
+    const logged = [_]usize{
+        try markerLine(a, source, "tail"),
+        try markerLine(a, source, "wrapped"),
+        try markerLine(a, source, "switch_a"),
+        try markerLine(a, source, "switch_b"),
+        try markerLine(a, source, "if_a"),
+        try markerLine(a, source, "if_b"),
+    };
 
-    const Case = struct { mode: []const u8, error_name: ?[]const u8, lines: []const usize };
+    const Case = struct { mode: []const u8, error_name: ?[]const u8, line: ?usize };
     const cases = [_]Case{
-        .{ .mode = "panic", .error_name = "(error.HardenFixtureUniqueError)", .lines = &.{ panic_line, tail_line, wrapped_line } },
-        .{ .mode = "segv", .error_name = null, .lines = &.{ segv_line, tail_line, wrapped_line } },
+        .{ .mode = "panic", .error_name = "(error.HardenFixtureUniqueError)", .line = panic_line },
+        .{ .mode = "segv", .error_name = null, .line = segv_line },
         // The host's own check of the fixture's invalid config fails it.
-        .{ .mode = "callback", .error_name = "(error.InvalidAppConfig)", .lines = &.{} },
+        .{ .mode = "callback", .error_name = "(error.InvalidAppConfig)", .line = null },
     };
     for (cases) |case| {
         const mode = case.mode;
@@ -99,7 +106,12 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("harden: {s}: the decoded report does not name {s}\n{s}", .{ mode, name, decoded.stdout });
             failed = true;
         };
-        for (case.lines) |line| {
+        var expected_lines: std.ArrayList(usize) = .empty;
+        if (case.line) |line| {
+            try expected_lines.append(a, line);
+            try expected_lines.appendSlice(a, &logged);
+        }
+        for (expected_lines.items) |line| {
             const expected = try std.fmt.allocPrint(a, "harden_fixture.zig:{d})", .{line});
             if (std.mem.indexOf(u8, decoded.stdout, expected) == null) {
                 std.debug.print("harden: {s}: the decoded report has nothing at {s}\n{s}", .{ mode, expected, decoded.stdout });

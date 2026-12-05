@@ -1,6 +1,6 @@
 //! The host's log lines. A normal build writes them as it always did. A hardened build (`HostOptions.harden`, docs/host.md
 //! "Hardened builds") links none of their text: info and debug lines are gone, a warning or an error is one short line with the
-//! address of its call and its arguments, and an error prints as `E<code>`. `gk-crash` decodes the addresses and the codes
+//! address of its call, a hash of its format and its arguments, and an error prints as `E<code>`. `gk-crash` decodes the addresses and the codes
 //! with the build's unstripped binary.
 const std = @import("std");
 const sdl = @import("sdl");
@@ -31,7 +31,7 @@ pub inline fn line(comptime level: Level, comptime fmt: [:0]const u8, args: anyt
         return;
     }
     if (comptime level == .info or level == .debug) return;
-    @call(.never_tail, emitAtCaller, .{ level, args });
+    @call(.never_tail, emitAtCaller, .{ level, fmt, args });
 }
 
 /// A `std.log.scoped(scope)` in a normal build, with its `err`, `warn`, `info` and `debug`. In a hardened build info and debug do
@@ -39,20 +39,27 @@ pub inline fn line(comptime level: Level, comptime fmt: [:0]const u8, args: anyt
 /// `errorText`, never as `@errorName(err)` or `{t}`.
 pub fn scoped(comptime scope: @EnumLiteral()) type {
     return if (harden) struct {
-        pub inline fn err(comptime _: []const u8, args: anytype) void {
-            @call(.never_tail, emitAtCaller, .{ .err, args });
+        pub inline fn err(comptime fmt: []const u8, args: anytype) void {
+            @call(.never_tail, emitAtCaller, .{ .err, fmt, args });
         }
-        pub inline fn warn(comptime _: []const u8, args: anytype) void {
-            @call(.never_tail, emitAtCaller, .{ .warn, args });
+        pub inline fn warn(comptime fmt: []const u8, args: anytype) void {
+            @call(.never_tail, emitAtCaller, .{ .warn, fmt, args });
         }
         pub inline fn info(comptime _: []const u8, _: anytype) void {}
         pub inline fn debug(comptime _: []const u8, _: anytype) void {}
     } else std.log.scoped(scope);
 }
 
-// `noinline`: its return address is the instruction after the call, inside the function the line was written in.
-noinline fn emitAtCaller(comptime level: Level, args: anytype) void {
-    emit(level, @returnAddress(), args);
+// `noinline`: its return address is the instruction after the call, inside the function the line was written in. The format is a
+// comptime parameter only for its hash, which the line prints: each message is then a function of its own, and the compiler
+// cannot merge two messages of one function (a switch, an if and an else) into one call with one address. The text is not kept.
+noinline fn emitAtCaller(comptime level: Level, comptime fmt: []const u8, args: anytype) void {
+    emit(level, @returnAddress(), comptime hashOf(fmt), args);
+}
+
+fn hashOf(comptime fmt: []const u8) u32 {
+    @setEvalBranchQuota(fmt.len * 20 + 1000);
+    return std.hash.Fnv1a_32.hash(fmt);
 }
 
 /// An error's name, or `E<code>` in a hardened build. The text lives in a per-thread buffer until the next call on that thread.
@@ -67,10 +74,10 @@ fn codeText(code: u16) [:0]const u8 {
     return std.fmt.bufPrintSentinel(&code_buffer, "E{d}", .{code}, 0) catch unreachable;
 }
 
-/// `<E or W> 0x<address> <argument>...` through SDL, so the crash report's log ring keeps it.
-fn emit(comptime level: Level, address: usize, args: anytype) void {
+/// `<E or W> 0x<address> <hash of the format> <argument>...` through SDL, so the crash report's log ring keeps it.
+fn emit(comptime level: Level, address: usize, hash: u32, args: anytype) void {
     var buf: [192]u8 = undefined;
-    const written = lineText(&buf, level == .err, address, args);
+    const written = lineText(&buf, level == .err, address, hash, args);
     const n: c_int = @intCast(written.len);
     switch (level) {
         .err => sdl.SDL_LogError(sdl.SDL_LOG_CATEGORY_APPLICATION, "%.*s", n, written.ptr),
@@ -80,9 +87,9 @@ fn emit(comptime level: Level, address: usize, args: anytype) void {
 
 /// The text of a hardened line. Integers, floats, booleans and C or Zig strings print as themselves, and so does the text of a
 /// `%.*s` (its `c_int` length, then a `[*]const u8`); any other argument is skipped.
-fn lineText(buf: []u8, is_error: bool, address: usize, args: anytype) []const u8 {
+fn lineText(buf: []u8, is_error: bool, address: usize, hash: u32, args: anytype) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
-    w.print("{s} 0x{x}", .{ if (is_error) "E" else "W", address }) catch {};
+    w.print("{s} 0x{x} {x}", .{ if (is_error) "E" else "W", address, hash }) catch {};
     const fields = @typeInfo(@TypeOf(args)).@"struct".field_names;
     var length: ?usize = null;
     inline for (fields, 0..) |field, i| {
@@ -127,10 +134,10 @@ test "a normal build names an error and a hardened one gives its code" {
 test "a hardened line is the address and the arguments, never a format" {
     var buf: [64]u8 = undefined;
     const code_text: [*:0]const u8 = "E7";
-    try std.testing.expectEqualStrings("W 0x1f40 3 E7 2.5 true", lineText(&buf, false, 0x1f40, .{ @as(c_int, 3), code_text, @as(f32, 2.5), true }));
-    try std.testing.expectEqualStrings("E 0xa", lineText(&buf, true, 0xa, .{}));
-    try std.testing.expectEqualStrings("W 0x1 name", lineText(&buf, false, 1, .{@as([]const u8, "name")}));
+    try std.testing.expectEqualStrings("W 0x1f40 abc 3 E7 2.5 true", lineText(&buf, false, 0x1f40, 0xabc, .{ @as(c_int, 3), code_text, @as(f32, 2.5), true }));
+    try std.testing.expectEqualStrings("E 0xa 1", lineText(&buf, true, 0xa, 1, .{}));
+    try std.testing.expectEqualStrings("W 0x1 2 name", lineText(&buf, false, 1, 2, .{@as([]const u8, "name")}));
     const message: []const u8 = "no cache";
-    try std.testing.expectEqualStrings("W 0x2 no cache 5", lineText(&buf, false, 2, .{ @as(c_int, @intCast(message.len)), message.ptr, @as(c_int, 5) }));
-    try std.testing.expectEqualStrings("W 0x3 literal", lineText(&buf, false, 3, .{"literal"}));
+    try std.testing.expectEqualStrings("W 0x2 2 no cache 5", lineText(&buf, false, 2, 2, .{ @as(c_int, @intCast(message.len)), message.ptr, @as(c_int, 5) }));
+    try std.testing.expectEqualStrings("W 0x3 2 literal", lineText(&buf, false, 3, 2, .{"literal"}));
 }
