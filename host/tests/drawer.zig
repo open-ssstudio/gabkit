@@ -3443,6 +3443,10 @@ fn mix(a: f32, b: f32, t: f32) f32 {
 }
 
 /// The sprite's alpha filtered bilinearly at a continuous texel position, as the glow's gathers do.
+fn fract(v: f32) f32 {
+    return v - @floor(v);
+}
+
 fn refAlphaBilinear(px: f32, py: f32) f32 {
     const bx = @floor(px - 0.5);
     const by = @floor(py - 0.5);
@@ -3529,14 +3533,21 @@ fn refMaterial(case: MaterialCase, weight: u8, px: f32, py: f32) [4]f32 {
             const k = byteColor(f.color);
             if (c[3] < 1 and reach > 0 and k[3] * t > 0) {
                 var share: f32 = 0;
+                // The spiral starts at an angle that depends on the pixel (interleaved gradient noise on the fragment position,
+                // which is the texel position plus the sprite's origin in these tests), so thin parts do not cause streaks.
+                const frag_x = px + mat_origin;
+                const frag_y = py + mat_origin;
+                const spin = 6.2831853 * fract(52.9829189 * fract(frag_x * 0.06711056 + frag_y * 0.00583715));
                 for (0..32) |i| {
-                    const radius = @sqrt((@as(f32, @floatFromInt(i)) + 0.5) / 32) * reach;
-                    const angle = @as(f32, @floatFromInt(i)) * 2.399963229728653;
-                    share += refAlphaBilinear(px + @cos(angle) * radius, py + @sin(angle) * radius);
+                    const r2 = (@as(f32, @floatFromInt(i)) + 0.5) / 32;
+                    const radius = @sqrt(r2) * reach;
+                    const angle = spin + @as(f32, @floatFromInt(i)) * 2.399963229728653;
+                    share += refAlphaBilinear(px + @cos(angle) * radius, py + @sin(angle) * radius) * (1 - r2);
                 }
-                share /= 32;
+                share /= 16;
                 const x = @min(core / reach, 0.999);
-                const edge_share = @max((std.math.acos(x) - x * @sqrt(1 - x * x)) / std.math.pi, 0.02);
+                const s = @sqrt(1 - x * x);
+                const edge_share = @max((std.math.acos(x) - x * (1 + (2.0 / 3.0) * (1 - x * x)) * s) / std.math.pi, 0.02);
                 const u = std.math.clamp(share / edge_share, 0, 1);
                 const oa = k[3] * t * (u * u * (3 - 2 * u));
                 for (0..3) |i| c[i] += k[i] * oa * (1 - c[3]);

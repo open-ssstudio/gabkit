@@ -1872,7 +1872,10 @@ more than `max_pad` through `Material.custom` and the frame fails with `error.In
 
 **`glow` cost.** The glow measures how much of a disk of radius `core + soft` around each pixel the sprite covers. It reads
 the sprite's alpha at 32 points of that disk, spread evenly by area (each turned by the golden angle from the one before,
-so none line up). Each read is one `textureGather`, which fetches the 2 x 2 texels around the point and filters them
+so none line up), and a point counts for less the nearer the rim: it weighs 1 - r * r, with r its share of the reach, so a thin part
+entering at the rim does not make the glow pop. The spiral starts at an angle that depends on the pixel (hashed from the screen
+position, so it does not crawl when the sprite moves). That turns the streaks a fixed pattern gives on thin parts, such as a horn,
+into fine grain. Each read is one `textureGather`, which fetches the 2 x 2 texels around the point and filters them
 bilinearly in the shader, so the glow changes smoothly as the sprite moves instead of flickering as taps cross texel edges. For a
 straight edge the covered share is known for every distance, so dividing by the share at `core` gives full strength out to
 `core` texels and a smooth fall to nothing at the reach. Corners, holes and thin parts take the share they really have, so
@@ -1881,7 +1884,7 @@ body, as with any blur. **32 gathers for each pixel the sprite does not cover, w
 fully, or when the glow has no strength, so a card-sized sprite pays only along its border and in the grown quad. That is cheap
 beside a blur pass but not free on a fragment-bound phone: draw the glow on the few sprites that need it (the one selected, the one
 about to strike), keep `core + soft` as small as the art allows because the grown quad is more pixels to shade, and measure on
-the device. A large reach spreads the 32 points thin, so over 12 texels the falloff gets grainy. The tint only fades the
+the device. A large reach spreads the 32 points thin, so over 12 texels the grain gets coarser. The tint only fades the
 glow: a sprite that fades out takes its glow with it, and the glow never shows behind the sprite's body. Texels are the sprite's own:
 at 3x the glow is 3 times as wide on screen. As with an outline, it never reads past the sprite's region in an atlas. The gather is
 unverified on Metal (the MSL is generated). `zig build sprites-demo` draws a blob in the game's glow colours
@@ -4810,12 +4813,38 @@ host to keep (`store_credential`/`load_credential`).
   stores again, so the player gets a new guest. Then the game offers Play Games or Game Center sign-in to restore a linked
   account (`signInWithIdentity` is `WrongState` while the load is pending, so this cannot come first). A blob is deleted only on proof it can never be
   read (a bad header, a GCM tag mismatch, an invalidated or missing key); on iOS only `errSecItemNotFound` is `none` and
-  the write is `SecItemUpdate` with a fallback to `SecItemAdd`.
+  the write is `SecItemUpdate` with a fallback to `SecItemAdd`. A `store_credential` that fails (a busy Keystore) is kept in memory
+  and retried by `pump` with the same backoff until it is stored, a newer one replaces it or `clear` (sign-out) drops it, so a
+  rotated refresh token is not lost; the copy is zeroed when it goes.
 - Credentials, Android: AES-256-GCM with a key in the Android Keystore (alias `gabkit.credential.v1`), the blob in
   `gabkit-credential.bin` in `getNoBackupFilesDir()` (format: version byte 1, 12 byte IV, ciphertext), written through a
   temporary file and a rename. A file that no longer decrypts (a lost key after a restore) is dropped, which signs the
   player out rather than crashing. iOS: Keychain, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. Desktop: memory
   only (`credentials.Memory`); a game that wants a file stores the blob itself.
+
+#### Save signing key
+
+The saves plugin signs saves with a 32-byte key kept in a second entry of the credentials backends (`Credentials.loadSaveKey`,
+`storeSaveKey`; [engine.md](engine.md) "Signed saves", [formats/save.md](formats/save.md)). It is separate from the session entry, so
+signing out (`clear`, `abandonStoredCredential`) does not delete it, and the session entry's alias and file are unchanged, so players
+stay signed in. A load answers `none` (no key, or one that can never be read: a lost key), `unavailable` (retry later; never make a
+new key over it) or the key.
+
+- Android: `GkCredentials.loadSaveKey` and `storeSaveKey`. The same AES-256-GCM scheme under its own Keystore alias
+  (`gabkit.savekey.v1`) and file (`gabkit-savekey.bin`), in `getNoBackupFilesDir()`, so a backup restore brings neither.
+- iOS: a second Keychain generic password (`dev.gabkit.savekey`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) plus a marker
+  file in Application Support that is excluded from backups. A key item without its marker (a restore over the same phone, a
+  reinstall) loads as `none`, so the game makes a new key. **unverified: iOS compile.**
+- Desktop: none (`nativeKeyBackend()` and `automaticKeyBackend()` are null): saves stay v1 and every load is `unchecked`. The same
+  holds on Android without `.maven.glue.credentials = true` (the Java class is missing, so the key reads as unavailable).
+- iOS is opt-in. `engine.saves` uses `automaticKeyBackend()`, which is Android only, so it never references `gk_savekey_load` or
+  `gk_savekey_store` and a game without the newer `GkCredentials.swift` links. A game that ships the file sets
+  `saves.key_backend = host.credentials.nativeKeyBackend()` (this call references the two symbols); until then iOS saves stay v1.
+- A missing Keystore key is proved before anything is deleted or replaced. `GkCredentials` reads with `getKey` (which throws on a
+  Keystore error), never `containsAlias` (which answers false on one). On Android 10 and 11, where a down service also answers
+  null, it needs a second null and a throwaway key that the Keystore can make and delete. This applies to the session entry too.
+
+The key is written only after `Store.adopt` finished, and never logged. Calls are synchronous on the game thread; their cost is not measured yet (the phone check records the key load and verify time).
 
 #### The demo and the consumer app
 

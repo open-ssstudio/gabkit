@@ -244,6 +244,10 @@ Dropped from GabCore (no password or email flows): `EmailAlreadyTaken`, `Usernam
   opaque identifier the server issued for the stores, not a credential.
 - Header values marked `secret` and response bodies carry tokens: the network layer must not log them. Response scratch is
   zeroed after parsing; the caller's own response buffer is the caller's to clear.
+- **The save-signing key is not a credential.** It is a separate entry in the same platform storage (`Credentials.loadSaveKey`,
+  [host.md](host.md) "Save signing key"): `store_credential`, `clear_credential` and sign-out never read, write or delete it, and
+  the session entry's alias and file are unchanged. It only detects edits to local saves ([formats/save.md](formats/save.md)); it is
+  not an account secret and the server never sees it. Cloud saves are uploaded unsigned and the server validates them.
 - **Constant-time compare** (`auth.constantTimeEql`) for the OAuth `state`.
 
 ## What the server must verify
