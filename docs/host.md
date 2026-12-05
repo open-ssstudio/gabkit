@@ -5649,6 +5649,15 @@ zig build ios-app -Dios-identity=NAME -Dios-profile=P.mobileprovision -Dios-enti
 zig build ios-device-run -Dios-device=UDID -Dios-identity=... -Dios-profile=... -Dios-entitlements=...   # install and start
 ```
 
+The `ios-*` steps and their `-Dios-*` options exist only when the build runs on a Mac. `ios-device-run` fails with a message
+unless it gets all four options.
+
+**Device binary.** Zig's Mach-O linker ends `__TEXT` at its last byte instead of the next 16 KiB page, and an iPhone refuses to
+start such a binary (the app installs, then the launch fails with "Launchd job spawn failed", error 85). The simulator does not
+mind. The bundle step runs `tools/macho-pad-text.zig` on the linked executable before signing: it rounds the size of `__TEXT`
+up, and fails if the padding would reach the next segment. A game that builds its own bundle with `addIosApp` gets this
+automatically.
+
 **Simulator.** The simulator's Metal device ("Apple iOS simulator GPU") reports no GPU family. SDL_GPU's Metal driver refuses a
 device without family Apple3 (`SDL_gpu_metal.m`, "Device does not meet the hardware requirements"), so the unchanged driver
 stops at startup there. For simulator builds only, `sdl_ios.zig` replaces that one check, after verifying the file's hash,
