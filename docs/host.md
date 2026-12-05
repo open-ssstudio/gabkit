@@ -5427,6 +5427,33 @@ Needs a Firebase project and a device; nothing here is checked by the repository
    "Freeze 30 s": the system or the vendor may kill the app; relaunch it and look for `GkExit` (with
    `during_freeze=true`) beside the `GkFreeze`.
 
+### Surface scale
+
+`Config.android.surface_scale` (0.5 to 1, default 1 = off) makes the Android window's buffers smaller than the screen, and the display
+hardware scales them up for free. At 0.8 every full-screen pass (the upscale, the 3D resolve, a plain copy, the UI) covers 64 % of the
+pixels. Text and thin lines get softer. Nothing else changes for the game: it is not frame-rate-driven resizing and not FSR.
+
+```zig
+const config: host.app.Config = .{ .android = .{ .surface_scale = 0.8 } };
+host.app.setSurfaceScale(0.8);   // at run time, for example from a graphics preset; main thread
+```
+
+- **How.** `host.surface` (`src/surface.zig`) calls `ANativeWindow_setBuffersGeometry` (loaded with `dlsym` from `libandroid.so`, like the
+  frame rate in `power.zig`) with the scale times the window's pixel size. The host calls it before `SDL_ClaimWindowForGPUDevice`, after
+  a resume (the surface is new), when the window's pixel size changes and from `setSurfaceScale`. Desktop and iOS ignore the setting.
+- **Two sizes.** The window's pixel size stays the layout size: touch, the safe area, `Metrics` and `gk_touch` do not change. The drawer
+  takes the size of the render target from the swapchain texture (`Target.pw`, `ph`, the same split the scaled world target uses): the
+  layout is drawn into the smaller texture, scissors are scaled, and the post, depth and frame-effect targets follow the texture. Before the
+  acquire, when those targets are sized, the drawer plans for the size the last acquire gave (or the size the scale asks for on the first
+  frame). A wrong plan costs that frame's post and 3D passes, as a missed resize does, and never a crash.
+- **What the driver gave.** Some Vulkan drivers ignore the buffer size. `surface.apply` logs what it asked for, and the drawer logs
+  "the swapchain is WxH for a WxH window" whenever the acquired size changes. If both are the window's size, the scale did nothing.
+- **Cost.** An estimated 1.5 to 2 ms at 0.8 on a 720x1600 phone, to be measured on the device. Rendering below the art's pixel grid is
+  not this: use `PostConfig.pixel_height` for pixel art.
+- **Check on a device.** Run with `surface_scale = 0.8` and read the log: the "swapchain is 576x1280 for a 720x1600 window" line, touch at the
+  screen corners and the safe area unchanged, text soft but laid out as before, after a home press and return the line again, and the
+  frame time against scale 1.
+
 ### Device power and thermal
 
 `host.power` reports battery and thermal state and owns the frame cap. A `gk-power` thread samples once a second

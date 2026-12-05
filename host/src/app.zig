@@ -14,6 +14,18 @@ const sdl_ios = @import("../sdl_ios.zig");
 const hostlog = @import("log.zig");
 const devtools = host.devtools;
 
+/// Settings that only Android reads. Other platforms ignore them.
+pub const AndroidConfig = struct {
+    /// Window buffers at this fraction of the screen's pixels (0.5 to 1), scaled up by the display hardware. 1, the default, is
+    /// off. Layout units, touch and the safe area do not change; text and thin lines get softer. docs/host.md "Surface scale".
+    surface_scale: f32 = 1,
+};
+
+/// Changes `Config.android.surface_scale` while the game runs, for example from a graphics preset. Main thread. A no-op off Android.
+pub fn setSurfaceScale(scale: f32) void {
+    host.surface.setScale(scale);
+}
+
 pub const Config = struct {
     title: [:0]const u8,
     org: [:0]const u8 = "GabKit",
@@ -55,6 +67,7 @@ pub const Config = struct {
     power: host.power.Config = .{},
     /// Vibration (`host.haptics.play`, `gk-ctl get haptics`); docs/host.md "Haptics". Android needs `Identity.vibrate`.
     haptics: host.haptics.Config = .{},
+    android: AndroidConfig = .{},
     /// Frame cap in Hz (`host.power.setFrameCap`); 0 is the display rate. Null: 60 on Android and iOS, the display rate
     /// on desktop. A mobile game that wants the old uncapped behaviour sets 0.
     frame_cap_hz: ?u16 = null,
@@ -984,6 +997,9 @@ pub fn Callbacks(comptime Game: type) type {
             };
             errdefer device.deinit();
             host.crash.refreshModules();
+            // Before the swapchain: its size comes from the window's buffers.
+            host.surface.setWindow(window);
+            host.surface.setScale(config.android.surface_scale);
             if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, window)) return error.SwapchainInit;
             errdefer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
             device.window_format = sdl.SDL_GetGPUSwapchainTextureFormat(device.handle, window);
@@ -1099,6 +1115,7 @@ pub fn Callbacks(comptime Game: type) type {
             }
             if (life.low_memory) try deliverGame(state, .low_memory);
             if (life.resumed) {
+                host.surface.apply(ctx.window);
                 host.power.reapplyFrameCap();
                 host.watchdog.foreground();
                 host.haptics.resumed();
@@ -1527,6 +1544,8 @@ pub fn Callbacks(comptime Game: type) type {
             host.haptics.noteInput(e);
             switch (e.type) {
                 sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, sdl.SDL_EVENT_WINDOW_SAFE_AREA_CHANGED => {
+                    // A rotation or a new surface forgets the buffer size.
+                    if (e.type == sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED and host.surface.active()) host.surface.apply(ctx.window);
                     ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
                     ctx.syncGestures();
                     try deliver(state, .{ .resized = ctx.metrics });

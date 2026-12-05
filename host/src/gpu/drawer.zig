@@ -1032,6 +1032,45 @@ const Target = struct {
     }
 };
 
+/// Android surface scale (`host.surface`): the layout size of a window frame stays the window's pixel size, and the swapchain
+/// texture may be smaller. This is the texture size to plan for before the acquire, which is when the post targets and depth
+/// textures are sized: the size the last acquire gave while it still has the window's shape (a rotation makes it stale), else
+/// the size the scale asks for. Zeros mean the same as the layout. A wrong guess costs the frame's post and 3D passes, never a crash.
+fn predictTexture(layout: DrawableSize.Pixels, last_w: u32, last_h: u32, split: bool, scale: f32) struct { w: u32, h: u32 } {
+    if (!split) return .{ .w = 0, .h = 0 };
+    var w = last_w;
+    var h = last_h;
+    const lw: u64 = layout.width;
+    const lh: u64 = layout.height;
+    const cross = @max(lw * h, @as(u64, w) * lh) - @min(lw * h, @as(u64, w) * lh);
+    // The same aspect, within the rounding of one pixel on each side.
+    if (w == 0 or h == 0 or cross > lw + lh) {
+        const asked = host.surface.bufferSize(layout.width, layout.height, scale);
+        w = asked[0];
+        h = asked[1];
+    }
+    if (w == layout.width and h == layout.height) return .{ .w = 0, .h = 0 };
+    return .{ .w = w, .h = h };
+}
+
+/// What `output` becomes once the swapchain texture of `w` x `h` is acquired. Without the scale, a size that differs from the
+/// window's is a resize the events had not reported: the texture size becomes the layout size and `missed_event` asks the caller
+/// to correct the cached drawable size. With it, the layout stays and the texture size is the swapchain's.
+fn adoptTexture(target: Target, w: u32, h: u32, split: bool) struct { output: Target, missed_event: bool } {
+    var output = target;
+    output.pw = 0;
+    output.ph = 0;
+    if (w == target.width and h == target.height) return .{ .output = output, .missed_event = false };
+    if (split) {
+        output.pw = w;
+        output.ph = h;
+        return .{ .output = output, .missed_event = false };
+    }
+    output.width = w;
+    output.height = h;
+    return .{ .output = output, .missed_event = true };
+}
+
 const RenderPass = struct {
     offscreen: ?Offscreen = null,
     clear: ?draw.Color,
@@ -1362,6 +1401,45 @@ const SwapchainTracker = struct {
         tracker.seen_len += 1;
     }
 };
+
+test "surface scale keeps the layout size and takes the texture size from the swapchain" {
+    const layout: DrawableSize.Pixels = .{ .width = 720, .height = 1600 };
+    const target: Target = .{ .width = 720, .height = 1600, .window = null };
+    // Off: a texture of another size is a missed resize and replaces the layout, as before.
+    const missed = adoptTexture(target, 1600, 720, false);
+    try std.testing.expect(missed.missed_event);
+    try std.testing.expectEqual(@as(u32, 1600), missed.output.width);
+    try std.testing.expectEqual(@as(u32, 0), missed.output.pw);
+    const same = adoptTexture(target, 720, 1600, false);
+    try std.testing.expect(!same.missed_event);
+    try std.testing.expectEqual(@as(u32, 720), same.output.physW());
+    // On: the layout stays the window's size and the texture is the swapchain's (a fake 576 x 1280 swapchain).
+    const scaled = adoptTexture(target, 576, 1280, true);
+    try std.testing.expect(!scaled.missed_event);
+    try std.testing.expectEqual(@as(u32, 720), scaled.output.width);
+    try std.testing.expectEqual(@as(u32, 1600), scaled.output.height);
+    try std.testing.expectEqual(@as(u32, 576), scaled.output.physW());
+    try std.testing.expectEqual(@as(u32, 1280), scaled.output.physH());
+    // A scissor in layout pixels lands in texture pixels, rounded outwards.
+    const clip = scaled.output.scissor(.{ .left = 0, .top = 0, .right = 720, .bottom = 1600 });
+    try std.testing.expectEqual(@as(i32, 576), clip.right);
+    try std.testing.expectEqual(@as(i32, 1280), clip.bottom);
+    // A driver that ignored the request gives the window's size: no split.
+    const ignored = adoptTexture(target, 720, 1600, true);
+    try std.testing.expectEqual(@as(u32, 0), ignored.output.pw);
+    try std.testing.expect(!ignored.missed_event);
+
+    // The size planned before the acquire.
+    try std.testing.expectEqual(@as(u32, 0), predictTexture(layout, 576, 1280, false, 0.8).w);
+    try std.testing.expectEqual(@as(u32, 576), predictTexture(layout, 576, 1280, true, 0.8).w);
+    // Nothing acquired yet, or a stale size from before a rotation: the size the scale asks for.
+    try std.testing.expectEqual(@as(u32, 576), predictTexture(layout, 0, 0, true, 0.8).w);
+    const rotated = predictTexture(layout, 1280, 576, true, 0.8);
+    try std.testing.expectEqual(@as(u32, 576), rotated.w);
+    try std.testing.expectEqual(@as(u32, 1280), rotated.h);
+    // The last size was the window's own (the request was ignored): the same as the layout.
+    try std.testing.expectEqual(@as(u32, 0), predictTexture(layout, 720, 1600, true, 0.8).w);
+}
 
 test "swapchain tracker counts images and steps on extent changes and failures" {
     var tracker: SwapchainTracker = .{};
@@ -4798,7 +4876,8 @@ pub const Drawer = struct {
             const pixels = try drawer.drawableSize(window);
             break :blk .{ .pipelines = pipelines, .pixels = pixels, .ready = Profile.mark(prof, .setup, .prepare, start) };
         };
-        return drawer.renderTarget(.{ .window = window, .width = setup.pixels.width, .height = setup.pixels.height, .format = try drawer.windowFormat(window) }, frame, prof, setup.pipelines, setup.ready);
+        const texture = predictTexture(setup.pixels, drawer.swapchain.width, drawer.swapchain.height, host.surface.active(), host.surface.scale());
+        return drawer.renderTarget(.{ .window = window, .width = setup.pixels.width, .height = setup.pixels.height, .format = try drawer.windowFormat(window), .pw = texture.w, .ph = texture.h }, frame, prof, setup.pipelines, setup.ready);
     }
 
     fn windowFormat(drawer: *const Drawer, window: *sdl.SDL_Window) !sdl.SDL_GPUTextureFormat {
@@ -5677,7 +5756,7 @@ pub const Drawer = struct {
         }
         try drawer.ffx_order.resize(drawer.allocator, list.len);
         hook.sortedIndices(list, drawer.ffx_order.items);
-        const drawable: [2]u32 = .{ target.width, target.height };
+        const drawable: [2]u32 = .{ target.physW(), target.physH() };
         const params: hookpost.AcceptParams = .{
             .stage = .frame,
             .size = drawable,
@@ -5726,7 +5805,7 @@ pub const Drawer = struct {
         var capturing = false;
         for (&drawer.ffx.snaps) |*snap| {
             if (!snap.pending) continue;
-            if (!sized or snap.texture == null or snap.width != target.width or snap.height != target.height) {
+            if (!sized or snap.texture == null or snap.width != target.physW() or snap.height != target.physH()) {
                 snap.pending = false;
                 drawer.ffx_captures_skipped += 1;
             } else capturing = true;
@@ -5752,13 +5831,13 @@ pub const Drawer = struct {
             return;
         }
         try drawer.ffx.ensureCopy(drawer.device, drawer.frameFormats());
-        try drawer.ffx.ensure(drawer.device, target.width, target.height, target.format, effects >= 2);
+        try drawer.ffx.ensure(drawer.device, target.physW(), target.physH(), target.format, effects >= 2);
         drawer.ffx.last_used[kind] = drawer.frame_serial;
         drawer.ffx_use = true;
         // The effects size what they own for this frame, at the boundary (never while recording); one whose `resize` fails is skipped and counted.
         for (drawer.ffx_list.items) |*ref| {
             const resize = ref.vtable.resize orelse continue;
-            resize(ref.owner, &frameResizeParams(drawer.device, ref.settings, .{ target.width, target.height }, target.format)) catch |err| {
+            resize(ref.owner, &frameResizeParams(drawer.device, ref.settings, .{ target.physW(), target.physH() }, target.format)) catch |err| {
                 ref.skip = true;
                 if (!drawer.logged_ffx_resize) {
                     drawer.logged_ffx_resize = true;
@@ -5786,7 +5865,7 @@ pub const Drawer = struct {
         };
         // A window frame whose acquired size is not the size it was composed at (a resize the events had not reported) cannot chain: the effects
         // are skipped and counted, and the picture is copied as it is.
-        const fits = output.width == st.width and output.height == st.height;
+        const fits = output.physW() == st.width and output.physH() == st.height;
         const nearest = drawer.samplers[0].?;
         var passes: usize = 0;
         for (&st.snaps) |*snap| {
@@ -6692,8 +6771,8 @@ pub const Drawer = struct {
             if (drawer.lazy_dirty) try drawer.stageLazyRecovering();
             break :blk Profile.mark(profile, .staging, .acquire, prepared);
         };
-        // The post targets are made or resized here too, never while the command buffer records.
-        try drawer.ensurePost(target.width, target.height);
+        // The post targets are made or resized here too, never while the command buffer records. They follow the texture's size.
+        try drawer.ensurePost(target.physW(), target.physH());
         try drawer.ensureFrameStage(target);
         defer drawer.ffx_use = false;
         try drawer.stageScenes(target, slot);
@@ -6777,8 +6856,16 @@ pub const Drawer = struct {
                     drawer.submitWithoutFrame(cmd);
                     return error.SwapchainUnavailable;
                 }
+                const split = host.surface.active();
+                const seen_before = drawer.swapchain.width == output.width and drawer.swapchain.height == output.height;
                 drawer.swapchain.acquired(@intFromPtr(output.texture), output.width, output.height);
-                if (output.width != target.width or output.height != target.height) {
+                if (split and !seen_before)
+                    hostlog.line(.info, "GabKit surface scale: the swapchain is %ux%u for a %ux%u window", .{ output.width, output.height, target.width, target.height });
+                const adopted = adoptTexture(target, output.width, output.height, split);
+                const acquired_texture = output.texture;
+                output = adopted.output;
+                output.texture = acquired_texture;
+                if (adopted.missed_event) {
                     // Recover from a missed event without overwriting a newer size from the watch.
                     const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
                     const actual: DrawableSize.Pixels = .{ .width = output.width, .height = output.height };
