@@ -537,7 +537,8 @@ test "Int to f64 and f64 to Int agree with the direct conversions and saturate a
     // maxInt(i129) is 2^128 - 1: it rounds to 2^128 in f64. minInt(i129) is -2^128, whose magnitude does not fit a u128.
     try t.expectEqual(two128, intToFloat(std.math.maxInt(Int)));
     try t.expectEqual(-two128, intToFloat(std.math.minInt(Int)));
-    for ([_]Int{ 7, -7, 1 << 53, -(1 << 53), (1 << 100) + 12345, -((1 << 100) + 12345) }) |v|
+    // `inline` keeps the reference conversion at compile time: a run-time i129 `@floatFromInt` aborts LLVM on aarch64 (Android and macOS).
+    inline for ([_]Int{ 7, -7, 1 << 53, -(1 << 53), (1 << 100) + 12345, -((1 << 100) + 12345) }) |v|
         try t.expectEqual(@as(f64, @floatFromInt(v)), intToFloat(v));
 
     try t.expectEqual(@as(Int, 0), saturatedInt(0));

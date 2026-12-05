@@ -454,7 +454,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_gk_dev_tests.step);
     const test_gk_crash = b.step("test-gk-crash", "Test the hardened-build tools: the crash report decoder and the ELF strip");
     for ([_][]const u8{ "tools/gk-crash.zig", "tools/gk-strip.zig" }) |tool| {
-        const unit = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path(tool), .target = b.graph.host, .optimize = .debug }), .use_llvm = true, .use_lld = true });
+        const unit = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path(tool), .target = b.graph.host, .optimize = .debug }), .use_llvm = true, .use_lld = b.graph.host.result.os.tag != .macos });
         const run_unit = b.addRunArtifact(unit);
         test_gk_crash.dependOn(&run_unit.step);
         test_step.dependOn(&run_unit.step);
