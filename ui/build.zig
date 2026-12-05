@@ -894,5 +894,7 @@ fn addRenderer(b: *std.Build, ui: *std.Build.Module) ?*std.Build.Module {
         render.addCSourceFile(.{ .file = b.path("render/offscreen_context.c") });
         render.linkSystemLibrary("dl", .{});
     }
+    // renderer.zig reads GL state with glGetIntegerv; macOS has no libGL, and raylib itself loads GL at run time.
+    if (ui.resolved_target.?.result.os.tag == .macos) render.linkFramework("OpenGL", .{});
     return render;
 }
