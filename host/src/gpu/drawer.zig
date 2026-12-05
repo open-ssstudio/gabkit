@@ -84,6 +84,9 @@ pub const materials_first_custom = materials.first_custom;
 pub const Blend = batch.Blend;
 pub const Filter = batch.Filter;
 pub const World = batch.World;
+/// 2D shapes: `World.shape`, drawn after `Drawer.enableShapes` (docs/host.md, "2D shapes").
+pub const shape2d = @import("shape2d.zig");
+pub const Shape = shape2d.Shape;
 /// 3D scenes (docs/3d.md "Renderer"): `Layer.scene3d`, `Drawer.loadMesh`, billboards and UI 3D views.
 pub const Scene3d = s3.Scene3d;
 pub const MeshId = s3.MeshId;
@@ -1567,6 +1570,8 @@ pub const Drawer = struct {
     materials: materials.Registry = .{},
     /// The `Filter.sharp` pipelines exist (`enableSharp`) in every pipeline set; later sets get them at creation.
     sharp_ready: bool = false,
+    /// The 2D shape pipeline exists (`enableShapes`) in every pipeline set; later sets get it at creation.
+    shapes_ready: bool = false,
     /// The materials of the frame being prepared; `Run.material` indexes it. Entry 0 is the default material.
     frame_materials: std.ArrayList(Material) = .empty,
     last_material: ?*const Material = null,
@@ -3571,6 +3576,7 @@ pub const Drawer = struct {
         var set = try pipeline.Set.init(drawer.device, postfx.hdr_format, &drawer.materials);
         errdefer set.deinit(drawer.device);
         if (drawer.sharp_ready) try set.initSharp(drawer.device, postfx.hdr_format);
+        if (drawer.shapes_ready) try set.initShape(drawer.device, postfx.hdr_format);
         // The built-in bloom's RGBA16F pipelines (the set's `hdr_ready` is not true yet, so the formats are named here).
         try drawer.builtin.bloom.ensure(&.{ .device = drawer.device, .formats = .{ dev.rgba, drawer.swapchain_format, postfx.hdr_format } });
         if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
@@ -4004,6 +4010,10 @@ pub const Drawer = struct {
                 drawer.batch.quad(s, spriteSampleFor(s.texture, s.filter, sample), .{}, null);
             },
             .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint, .blend = q.blend }, sample, .{}, null),
+            .shape => |s| {
+                if (!drawer.shapes_ready) return error.ShapesNotEnabled;
+                drawer.batch.shapeQuad(drawer.solid.?, s);
+            },
         };
     }
 
@@ -4876,6 +4886,27 @@ pub const Drawer = struct {
         drawer.sharp_ready = true;
         // The cached UI prefix has the nodes that asked for sharp drawn as point.
         drawer.prefix = null;
+    }
+
+    /// Opts in to 2D shapes (`World.shape`): builds the shape pipeline in every target format the drawer has now, and in every
+    /// one it creates later. Call it at boot or on a loading screen, like `enableSharp`. A game that never calls it pays
+    /// nothing, and drawing a shape without it fails the frame with `error.ShapesNotEnabled`.
+    /// Call it between frames: inside `Game.frame` it fails with `error.ShapesEnabledWhileComposing`. Safe to repeat, and if
+    /// it fails nothing is left half built.
+    pub fn enableShapes(drawer: *Drawer) !void {
+        if (drawer.shapes_ready) return;
+        if (dev.Guard.composing()) return error.ShapesEnabledWhileComposing;
+        if (!drawer.headless) {
+            const boundary = dev.Boundary.enter();
+            defer boundary.leave();
+            try drawer.pipelines.initShape(drawer.device, dev.rgba);
+            errdefer drawer.pipelines.releaseShape(drawer.device);
+            if (drawer.hdr_ready) try drawer.hdr_pipelines.initShape(drawer.device, postfx.hdr_format);
+            errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseShape(drawer.device);
+            if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+                try drawer.swapchain_pipelines.initShape(drawer.device, drawer.swapchain_format);
+        }
+        drawer.shapes_ready = true;
     }
 
     /// Registers a custom material shader (docs/host.md, "Sprite materials") and returns the id to build
@@ -6031,6 +6062,7 @@ pub const Drawer = struct {
             var next = try pipeline.Set.init(drawer.device, format, &drawer.materials);
             errdefer next.deinit(drawer.device);
             if (drawer.sharp_ready) try next.initSharp(drawer.device, format);
+            if (drawer.shapes_ready) try next.initShape(drawer.device, format);
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format);
             if (drawer.masks_ready) try next.initMasked(drawer.device, format);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
@@ -6312,6 +6344,8 @@ pub const Drawer = struct {
             if (run.wrap) digest.add(0x77726170);
             // Lighting adds to the digest only for the runs it owns, so every other frame keeps its golden.
             if (run.light or run.light_apply) digest.value(.{ run.light, run.light_apply }, 1);
+            // Only a shape run adds to the digest, so every frame without shapes keeps its golden.
+            if (run.shape) digest.add(0x73686170);
             // Only a non-default material adds to the digest, so every frame without one keeps its golden.
             if (run.material != 0) digest.material(&textures, drawer.frame_materials.items[run.material]);
             // Only a masked run adds to the digest, so every frame without a mask keeps its golden.
@@ -7462,7 +7496,7 @@ pub const Drawer = struct {
                     drawer.bindMasked(cmd, pass.?, run, sampler, target);
                     // The next unmasked run binds its one sampler again.
                     active_texture = null;
-                } else if (!run.light and (active_texture != run.texture or active_sampler != sampler)) {
+                } else if (!run.light and !run.shape and (active_texture != run.texture or active_sampler != sampler)) {
                     sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = drawer.resolve(run.texture), .sampler = drawer.samplers[sampler] }, 1);
                     active_texture = run.texture;
                     active_sampler = sampler;
@@ -7606,6 +7640,11 @@ pub const HeadlessDrawer = struct {
     /// `Drawer.enableSharp` without the pipelines.
     pub fn enableSharp(h: *HeadlessDrawer) !void {
         try h.inner.enableSharp();
+    }
+
+    /// `Drawer.enableShapes` without the pipeline.
+    pub fn enableShapes(h: *HeadlessDrawer) !void {
+        try h.inner.enableShapes();
     }
 
     pub fn registerMaterial(h: *HeadlessDrawer, desc: MaterialDesc) !MaterialId {

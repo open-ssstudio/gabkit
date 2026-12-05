@@ -134,6 +134,8 @@ pub const shaders = struct {
     pub const light_point = .{ @embedFile("shaders/light-point.frag.spv"), @embedFile("shaders/light-point.frag.msl") };
     pub const light_point_occluded = .{ @embedFile("shaders/light-point-occluded.frag.spv"), @embedFile("shaders/light-point-occluded.frag.msl") };
     pub const light_apply = .{ @embedFile("shaders/light-apply.frag.spv"), @embedFile("shaders/light-apply.frag.msl") };
+    /// 2D shapes (docs/host.md "2D shapes"): the distance-field fragment shader behind the sprite vertex stage.
+    pub const shape = .{ @embedFile("shaders/shape.frag.spv"), @embedFile("shaders/shape.frag.msl") };
     /// The 3D renderer (docs/3d.md "Renderer"): the metal-rough PBR mesh pass in its three alpha modes and the billboard pass.
     pub const pbr_vertex = .{ @embedFile("shaders/pbr.vert.spv"), @embedFile("shaders/pbr.vert.msl") };
     pub const pbr = .{ @embedFile("shaders/pbr.frag.spv"), @embedFile("shaders/pbr.frag.msl") };
@@ -265,10 +267,12 @@ test {
     _ = @import("src/engine/thermal.zig");
     _ = image;
     _ = @import("src/gpu/batch.zig");
+    _ = @import("src/gpu/shape2d.zig");
     _ = @import("src/gpu/uiparticles.zig");
     _ = @import("src/gpu/materials.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/sharp.zig");
+    _ = @import("tests/shape2d.zig");
     _ = @import("tests/post.zig");
     _ = @import("tests/post_hooks.zig");
     _ = @import("tests/frame_transitions.zig");

@@ -1,0 +1,168 @@
+// GabKit source SHA-256: 3e198e0e376b226e8f223e1f0b7c35d6f5d5c2e2532d40a38dff5f5ab5bb6850
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 outlineColor [[user(locn3), flat]];
+    float4 shadowColor [[user(locn4), flat]];
+    float3 offsetAndBold [[user(locn5), flat]];
+};
+
+static inline __attribute__((always_inline))
+float roundedBox(thread const float2& p, thread const float2& h, thread const float& c)
+{
+    float2 q = (abs(p) - h) + float2(c);
+    return (length(fast::max(q, float2(0.0))) + fast::min(fast::max(q.x, q.y), 0.0)) - c;
+}
+
+static inline __attribute__((always_inline))
+float dashOffset(thread const float& s, thread const float& on, thread const float& period)
+{
+    return mod(s + (0.5 * (period - on)), period) - (0.5 * period);
+}
+
+fragment main0_out main0(main0_in in [[stage_in]])
+{
+    main0_out out = {};
+    uint flags = uint(in.mode.x + 0.5);
+    float art = in.mode.w;
+    float w = length(float2(dfdx(in.texcoord.x), dfdy(in.texcoord.x)));
+    float2 e = float2(((flags & 256u) != 0u) ? 0.0 : 0.5, ((flags & 512u) != 0u) ? 0.0 : 0.5);
+    float2 _104;
+    if (art > 0.0)
+    {
+        _104 = (floor(((in.texcoord / float2(art)) + e) + float2(0.001000000047497451305389404296875)) + (float2(0.5) - e)) * art;
+    }
+    else
+    {
+        _104 = in.texcoord;
+    }
+    float2 uv = _104;
+    float2 p = float2((in.mode.y * uv.x) + (in.mode.z * uv.y), ((-in.mode.z) * uv.x) + (in.mode.y * uv.y));
+    float2 h = in.shadowColor.xy;
+    float corner = in.shadowColor.z;
+    float stroke = in.shadowColor.w;
+    float d;
+    if ((flags & 8u) != 0u)
+    {
+        float k0 = length(p / h);
+        float k1 = length(p / (h * h));
+        float _184;
+        if (k1 > 9.9999999747524270787835121154785e-07)
+        {
+            _184 = (k0 * (k0 - 1.0)) / k1;
+        }
+        else
+        {
+            _184 = -fast::min(h.x, h.y);
+        }
+        d = _184;
+    }
+    else
+    {
+        float2 param = p;
+        float2 param_1 = h;
+        float param_2 = corner;
+        d = roundedBox(param, param_1, param_2);
+    }
+    if (stroke > 0.0)
+    {
+        d = fast::max(d, (-d) - stroke);
+    }
+    if ((flags & 2u) != 0u)
+    {
+        float on = in.offsetAndBold.x;
+        float period = in.offsetAndBold.y;
+        if ((flags & 32u) != 0u)
+        {
+            float mid = h.x - (0.5 * stroke);
+            float s = (precise::atan2(p.y, p.x + 9.9999996826552253889678874634872e-21) * mid) + in.offsetAndBold.z;
+            float param_3 = s;
+            float param_4 = on;
+            float param_5 = period;
+            d = fast::max(d, abs(dashOffset(param_3, param_4, param_5)) - (0.5 * on));
+        }
+        else
+        {
+            float param_6 = p.x + in.offsetAndBold.z;
+            float param_7 = on;
+            float param_8 = period;
+            float2 q = float2(dashOffset(param_6, param_7, param_8), p.y);
+            float2 param_9 = q;
+            float2 param_10 = float2((0.5 * on) + corner, h.y);
+            float param_11 = corner;
+            d = fast::max(d, roundedBox(param_9, param_10, param_11));
+        }
+    }
+    if ((flags & 1u) != 0u)
+    {
+        float2 q_1 = float2(abs(p.x), -p.y);
+        float2 side = float2(in.offsetAndBold.y, in.offsetAndBold.x);
+        float cut = length(q_1 - (side * fast::max(dot(q_1, side), 0.0))) * sign(dot(q_1, float2(in.offsetAndBold.x, -in.offsetAndBold.y)));
+        d = fast::max(d, cut);
+        if ((flags & 16u) != 0u)
+        {
+            float mid_1 = h.x - (0.5 * stroke);
+            float2 end = float2(mid_1 * in.offsetAndBold.y, mid_1 * in.offsetAndBold.x);
+            d = fast::min(d, length(q_1 - end) - (0.5 * stroke));
+        }
+    }
+    float4 col = in.color;
+    uint g = (flags >> uint(6)) & 3u;
+    if (g != 0u)
+    {
+        float _393;
+        if (g == 1u)
+        {
+            _393 = (p.y / (2.0 * h.y)) + 0.5;
+        }
+        else
+        {
+            float _407;
+            if (g == 2u)
+            {
+                _407 = (p.x / (2.0 * h.x)) + 0.5;
+            }
+            else
+            {
+                _407 = length(p / h);
+            }
+            _393 = _407;
+        }
+        float t = _393;
+        col = mix(in.color, in.outlineColor, float4(fast::clamp(t, 0.0, 1.0)));
+    }
+    float _434;
+    if (art > 0.0)
+    {
+        _434 = step(d, 0.0);
+    }
+    else
+    {
+        _434 = fast::clamp(0.5 - (d / w), 0.0, 1.0);
+    }
+    float cover = _434;
+    float a = col.w * cover;
+    out.pixel = float4(col.xyz * a, ((flags & 4u) != 0u) ? 0.0 : a);
+    return out;
+}
