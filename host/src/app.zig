@@ -1412,6 +1412,8 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn event(raw: ?*anyopaque, e: [*c]sdl.SDL_Event) callconv(.c) sdl.SDL_AppResult {
             const state: *State = @ptrCast(@alignCast(raw orelse return sdl.SDL_APP_CONTINUE));
+            // Before SDL restarts the game's audio stream: `host.music.activeBeforeForeground` is what the player's music was doing.
+            if (e[0].type == sdl.SDL_EVENT_WILL_ENTER_FOREGROUND) host.music.noteWillEnterForeground();
             const main_thread = sdl.SDL_IsMainThread();
             handleEvent(state, @ptrCast(e), main_thread) catch |failure| return report(failure);
             // Android queues QUIT just before TERMINATING. Stay in the callback loop for the latter.

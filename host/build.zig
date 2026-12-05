@@ -804,6 +804,19 @@ pub fn build(b: *std.Build) void {
     sharp_check.stdio = .inherit;
     sharp_check.setCwd(b.path("."));
     test_step.dependOn(&sharp_check.step);
+    // The 2D sprite features demo (GKIT-115): pivot, tiling, glow and cracks; `--check` asserts the pixels each scene needs.
+    const sprites_demo = addSpritesDemo(b, native);
+    b.installArtifact(sprites_demo);
+    const sprites_run = b.addRunArtifact(sprites_demo);
+    sprites_run.addPassthruArgs();
+    sprites_run.stdio = .inherit;
+    sprites_run.setCwd(b.path("."));
+    b.step("sprites-demo", "Render the 2D sprite features demo: sprites-demo -- [--out DIR] [--check]").dependOn(&sprites_run.step);
+    const sprites_check = b.addRunArtifact(addSpritesDemo(b, debug));
+    sprites_check.addArg("--check");
+    sprites_check.stdio = .inherit;
+    sprites_check.setCwd(b.path("."));
+    test_step.dependOn(&sprites_check.step);
     // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
     const text_fx_demo = addTextFxDemo(b, native);
     b.installArtifact(text_fx_demo);
@@ -2987,6 +3000,10 @@ fn addMaskDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
 
 fn addSharpDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "sharp-demo", "tools/sharp-demo.zig");
+}
+
+fn addSpritesDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "sprites-demo", "tools/sprites-demo.zig");
 }
 
 /// `gk_env3d` over host `m`: it reaches the renderer through the public hooks only (docs/3d.md "Environment module hooks"), so the host builds

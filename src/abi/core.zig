@@ -64,7 +64,8 @@ pub const version_patch: u8 = 3;
 pub const TicketKind = enum(u8) {
     /// File bytes (read) or an empty result (write, delete, save write, save delete): `gk_io_result_read`.
     raw,
-    /// `[source u8][quarantined u8]` + envelope bytes: `gk_save_load_result`.
+    /// `[source u8 (low nibble) | trust (high nibble)][quarantined u8]` + envelope bytes: `gk_save_load_result`, which reads
+    /// the source only.
     save_load,
 };
 

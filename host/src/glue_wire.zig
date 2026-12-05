@@ -217,6 +217,18 @@ pub fn parseIdentity(record: []const u8) ?IdentityEvent {
     return null;
 }
 
+/// The default network changed (GkConnectivity). `online` is the system's validated internet access.
+pub const ConnectivityEvent = struct { online: bool, metered: bool };
+
+pub fn parseConnectivity(record: []const u8) ?ConnectivityEvent {
+    var f = Fields.init(record);
+    const tag = f.next() orelse return null;
+    if (!std.mem.eql(u8, tag, "state")) return null;
+    const online = flag(f.next() orelse return null) orelse return null;
+    const metered = flag(f.next() orelse return null) orelse return null;
+    return .{ .online = online, .metered = metered };
+}
+
 test "store records parse into the coordinator's types" {
     const rec = "result\x1fpurchased\x1fpurchase\x1fgems_100\x1fGPA.1\x1ftoken\x1funknown\x1f0\x1f0";
     const ev = parseStore(rec).?;
@@ -284,4 +296,16 @@ test "identity records" {
     const gc = parseIdentity("game_center\x1fT:1\x1fdev.x\x1fhttps://k\x1fc2ln\x1fc2FsdA==\x1f1700000000000").?;
     try std.testing.expectEqual(@as(u64, 1700000000000), gc.game_center.timestamp);
     try std.testing.expect(parseIdentity("game_center\x1fT:1") == null);
+}
+
+test "connectivity records" {
+    const wifi = parseConnectivity("state\x1f1\x1f0").?;
+    try std.testing.expect(wifi.online and !wifi.metered);
+    const cell = parseConnectivity("state\x1f1\x1f1").?;
+    try std.testing.expect(cell.online and cell.metered);
+    try std.testing.expect(!parseConnectivity("state\x1f0\x1f0").?.online);
+    try std.testing.expect(parseConnectivity("state\x1f1") == null);
+    try std.testing.expect(parseConnectivity("state\x1f2\x1f0") == null);
+    try std.testing.expect(parseConnectivity("lost\x1f1\x1f0") == null);
+    try std.testing.expect(parseConnectivity("") == null);
 }

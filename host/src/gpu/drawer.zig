@@ -70,6 +70,7 @@ pub const RgbaPage = struct {
     pitch: u32,
 };
 pub const Sprite = batch.Sprite;
+pub const Tile = batch.Tile;
 /// Sprite materials (docs/host.md, "Sprite materials").
 pub const Material = materials.Material;
 pub const MaterialId = materials.MaterialId;
@@ -1569,7 +1570,8 @@ pub const Drawer = struct {
     /// cleared when a frame used any material. Twice `max_frame_materials`, so a probe always ends.
     material_index: [2 * materials.max_frame_materials]u16 = @splat(0),
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
-    samplers: [4]?*sdl.SDL_GPUSampler = @splat(null),
+    /// Nearest, linear, then both with mips, clamped to the edge; the same four again repeating (`Sprite.tile`).
+    samplers: [8]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
     /// A 1 x 1 array texture for the array sampler a masked run does not use (a mask pipeline binds all five). Built with
     /// the masked pipelines (`ensureMasks`), so a game without masks pays for neither.
@@ -1642,14 +1644,16 @@ pub const Drawer = struct {
         drawer.pipelines = try .init(device, dev.rgba, &drawer.materials);
         for (&drawer.samplers, 0..) |*out, i| {
             const filter: sdl.SDL_GPUFilter = if (i % 2 == 0) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
+            const mips = i % 4 >= 2;
+            const address: sdl.SDL_GPUSamplerAddressMode = if (i < 4) sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE else sdl.SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
             out.* = sdl.SDL_CreateGPUSampler(device.handle, &.{
                 .min_filter = filter,
                 .mag_filter = filter,
-                .mipmap_mode = if (i < 2) sdl.SDL_GPU_SAMPLERMIPMAPMODE_NEAREST else sdl.SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
-                .max_lod = if (i < 2) 0 else 32,
-                .address_mode_u = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
-                .address_mode_v = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
-                .address_mode_w = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                .mipmap_mode = if (!mips) sdl.SDL_GPU_SAMPLERMIPMAPMODE_NEAREST else sdl.SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+                .max_lod = if (!mips) 0 else 32,
+                .address_mode_u = address,
+                .address_mode_v = address,
+                .address_mode_w = address,
             }) orelse return error.SamplerCreation;
         }
         drawer.solid = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
@@ -3943,6 +3947,7 @@ pub const Drawer = struct {
             .sprite => |s| {
                 if (s.layer >= @max(1, s.texture.layers)) return error.InvalidTextureLayer;
                 if (s.filter == .sharp and !drawer.sharp_ready) return error.SharpNotEnabled;
+                if (s.tile.active() and !tileFits(s)) return error.InvalidSpriteTile;
                 if (s.material) |m| {
                     if (m.id != .default) {
                         try drawer.useMaterial(m, s.blend, s.texture.layers != 0);
@@ -7282,12 +7287,12 @@ pub const Drawer = struct {
                     });
                     active_clip = clip;
                 }
-                const sampler: usize = switch (run.sample) {
+                const sampler: usize = @as(usize, @as(u8, switch (run.sample) {
                     .sprite_point, .glyph_point => 0,
                     .sprite_linear, .glyph_linear, .sprite_sharp => 1,
                     .sprite_mip_point => 2,
                     .sprite_mip_linear, .sprite_mip_sharp => 3,
-                };
+                })) + @as(usize, if (run.wrap) 4 else 0);
                 if (masked != null) {
                     drawer.bindMasked(cmd, pass.?, run, sampler, target);
                     // The next unmasked run binds its one sampler again.
@@ -7679,6 +7684,16 @@ fn generateMips(device: Device, cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SD
             source = dest;
         }
     }
+}
+
+/// Whether a tiled sprite can draw: finite repeats and scroll, the source covers the whole texture (the sampler
+/// wraps at the texture's edge, not a region's) and there is no material (its shader clamps to the region).
+fn tileFits(s: Sprite) bool {
+    for (s.tile.repeat ++ s.tile.scroll) |v| if (!std.math.isFinite(v)) return false;
+    if (if (s.material) |m| m.id != .default else false) return false;
+    const whole_x = @min(s.src.x, s.src.x + s.src.w) == 0 and @abs(s.src.w) == @as(f32, @floatFromInt(s.texture.width));
+    const whole_y = @min(s.src.y, s.src.y + s.src.h) == 0 and @abs(s.src.h) == @as(f32, @floatFromInt(s.texture.height));
+    return whole_x and whole_y;
 }
 
 fn spriteSample(filter: ?Filter, default: batch.Sample) batch.Sample {
