@@ -4948,6 +4948,15 @@ test "warm masked frames allocate nothing, on either allocator, with a moving ma
     const commands = [_]ui.draw.Command{quad};
     var paints = [_]ui.draw.PaintEntry{ .{}, .{ .x = .{ 1, 0, 0, 1 }, .y = .{ 0, 1, 0, 0 } } };
     var revision: u64 = 1;
+    // SDL's Vulkan backend grows each pooled command buffer's tracking arrays the first time that buffer records more than before,
+    // and which buffers a frame lands on depends on fence timing: warm the pool so no frame below can be the first on one.
+    try drawer.warm(.{ .target = target, .frame = .{ .clear = mask_black, .layers = &.{.{ .ui = .{
+        .commands = &commands,
+        .mask_table = &.{ outer, inner },
+        .paint_table = &paints,
+        .textures = &textures,
+        .revision = revision,
+    } }} } });
     var calls: usize = 0;
     var bytes: usize = 0;
     var zig_calls: usize = 0;
@@ -5297,6 +5306,15 @@ test "warm frames with a material under moving masks allocate nothing, on either
     const commands = [_]ui.draw.Command{ matQuad(1, .{ 1, 2 }, 1), matQuad(2, .{ 1, 0 }, 0), matQuad(0, .{ 1, 0 }, 1) };
     var materials = [_]gpu.Material{ gpu.Material.glow(mat_orange, 1, 3, 1), gpu.Material.tint(mask_white, .multiply) };
     var paints = [_]ui.draw.PaintEntry{ .{}, matPose(0) };
+    // Warm the command buffer pool (see the masked test above): SDL grows a pooled buffer's tracking arrays on its first big frame.
+    try drawer.warm(.{ .target = target, .frame = .{ .clear = mask_black, .layers = &.{.{ .ui = .{
+        .commands = &commands,
+        .mask_table = &.{ outer, inner },
+        .paint_table = &paints,
+        .materials = &materials,
+        .textures = &textures,
+        .revision = 1,
+    } }} } });
     var calls: usize = 0;
     var bytes: usize = 0;
     var zig_calls: usize = 0;
