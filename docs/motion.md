@@ -218,6 +218,35 @@ whose motion has ended, after writing the final value.
   re-binding a bound target needs no free entry. Growing the table keeps the live binds. Binding a tint reserves its colour string once; `applyMotions` and the
   writes never allocate.
 
+## Sprite poses
+
+`gk_motion.Pose` (`src/motion/pose.zig`) is for world sprites that move because of something that just happened: a
+lunge, a hit squash, a ring after a landing. It is a value, not a bank. The game keeps the age of each event and asks
+for the pose of that age every frame, so there is no state to save, no handle to cancel and nothing to allocate. Use
+`Motions` when the game wants a playback it can start, loop and poll, and `Pose` when the age is already in the game's
+own state.
+
+```zig
+const m = gk.motion;
+// t is seconds since the hero attacked.
+const pose = m.Pose.lunge(toward, 5 * (1 - m.eased(.out_cubic, t / 0.08)))
+    .with(.squash(0.3 * m.wobble(t, 5, 0.11)));
+// pose.move, pose.scale, pose.turn, pose.flash go to the sprite fields.
+```
+
+| Piece | What it gives |
+|---|---|
+| `Pose = { move, scale, turn, flash }` | Offset, scale around the pivot, radians clockwise, flash weight. `.{}` is the rest pose. |
+| `a.with(b)` | Moves, turns and flashes add, scales multiply. `a.with(b)` and `b.with(a)` have the same bits; chains fold from the left. |
+| `Pose.lunge(toward, distance)` | `move = toward * distance`. `toward` is a unit direction. |
+| `Pose.squash(a)` | Scale `{1 + a, 1 - a}`: wider and shorter for a positive `a`. |
+| `eased(ease, t)` | An ease of `t` held to 0 to 1, so a finished animation is exactly at rest even for `out_back`. 0 for NaN. |
+| `wobble(t, hz, decay)` | `sin(tau * hz * t) * e^(-t / decay)`. 0 before the kick (`t < 0`), for a `decay` of 0 or less, and for NaN or infinite input. |
+| `bump(t)` | `sin(pi * t)`: 0 at 0 and 1, 1 in the middle, exactly 0 outside. |
+
+Everything goes through `gk_numeric.dmath`, so the values are bit-identical on every platform (the goldens are in the
+tests). To drive a field from a tween, read it from the bank: `pose.move = bank.get([2]f32, h) orelse .{ 0, 0 }`.
+
 ## Choosing between motions, transitions and springs
 
 | Need | Use |
