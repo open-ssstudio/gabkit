@@ -642,3 +642,58 @@ test "sealing: an asset that asks for it without a key is an error, a key withou
     try std.testing.expectEqual(lib.Status.ok, with_key.outcome.status);
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, (try plain.read("out/main.gkpack"))[4..6], .little));
 }
+
+test "sealing: assets.zig lists the sealed ids per pack, and only when something is sealed" {
+    const p = try sealedProject();
+    defer p.deinit();
+    _ = try p.bake(.{ .seal_key = key_a });
+    const text = try p.read("out/assets.zig");
+    try std.testing.expect(has(text, "pub const sealed = struct {"));
+    try std.testing.expect(has(text, "pub const main = [_]u64{ 0x"));
+    var id_text: [16]u8 = undefined;
+    _ = try std.fmt.bufPrint(&id_text, "{x:0>16}", .{assets.idOfPath("data/prices.bin")});
+    try std.testing.expect(has(text, &id_text));
+    _ = try std.fmt.bufPrint(&id_text, "{x:0>16}", .{assets.idOfPath("data/open.bin")});
+    try std.testing.expect(!has(text[std.mem.find(u8, text, "pub const sealed").?..], &id_text));
+    try std.testing.expect(has(text, "pub const boot = [_]u64{ };"));
+
+    const plain = try Project.init();
+    defer plain.deinit();
+    _ = try plain.bake(.{ .seal_key = key_a });
+    try std.testing.expect(!has(try plain.read("out/assets.zig"), "sealed"));
+}
+
+test "sealing: a root that seals nothing keeps its bake state with or without a key" {
+    const p = try Project.init();
+    defer p.deinit();
+    _ = try p.bake(.{ .out = "out1", .cache = "cache1" });
+    _ = try p.bake(.{ .out = "out2", .cache = "cache2", .seal_key = key_a });
+    try std.testing.expectEqualSlices(u8, try p.read("cache1/state.txt"), try p.read("cache2/state.txt"));
+    // And the second bake is up to date without the key.
+    const again = try p.bake(.{ .out = "out2", .cache = "cache2" });
+    try std.testing.expect(again.outcome.up_to_date);
+}
+
+test "sealing: the glyph atlases of a sealed UI folder stay unsealed" {
+    const p = try Project.init();
+    defer p.deinit();
+    try p.write("src/menu.ui/main.ui.zon", ".{}");
+    try p.write("src/menu.ui.import.zon", ".{ .seal = true, .glyphs = .{ .loc = \"hud.loc\" } }");
+    try p.write("src/hud.loc/languages.json", "{\"locales\":[{\"code\":\"en\"},{\"code\":\"ja\"}]}");
+    var diags = @import("diag.zig").Diags.init(p.arena.allocator());
+    var root = try p.tmp.dir.openDir(std.testing.io, "src", .{ .iterate = true });
+    defer root.close(std.testing.io);
+    const found = try @import("project.zig").scan(p.arena.allocator(), std.testing.io, root, &diags);
+    var ui_sealed = false;
+    var atlases: usize = 0;
+    for (found.assets) |asset| switch (asset.kind) {
+        .ui => ui_sealed = asset.seal,
+        .glyph_atlas => {
+            atlases += 1;
+            try std.testing.expect(!asset.seal);
+        },
+        else => {},
+    };
+    try std.testing.expect(ui_sealed);
+    try std.testing.expectEqual(@as(usize, 2), atlases);
+}

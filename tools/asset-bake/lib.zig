@@ -561,7 +561,11 @@ const Runner = struct {
         h.int(u32, cache.baker_version);
         h.key(r.identity);
         h.int(u64, r.list.len);
-        if (r.opts.seal_key) |*key| h.key(seal_tool.fingerprint(key));
+        // Only when something is sealed, so a root that seals nothing keeps its state with or without a key at hand.
+        const any_seal = for (r.list) |asset| {
+            if (asset.seal) break true;
+        } else false;
+        if (any_seal) if (r.opts.seal_key) |*key| h.key(seal_tool.fingerprint(key));
         for (r.list, r.keys) |asset, k| {
             h.framed(asset.path);
             h.framed(asset.pack);
@@ -766,6 +770,25 @@ const Runner = struct {
         return files;
     }
 
+    /// The entry ids of the sealed assets of each pack (empty when no asset seals).
+    fn sealedIds(r: *Runner, pack_names: []const []const u8) ![]const gen.SealedIds {
+        const any = for (r.list) |asset| {
+            if (asset.seal) break true;
+        } else false;
+        if (!any) return &.{};
+        var out: std.ArrayList(gen.SealedIds) = .empty;
+        for (pack_names) |pack| {
+            var ids: std.ArrayList(assets.Id) = .empty;
+            for (r.list, 0..) |asset, i| {
+                if (!asset.seal or !std.mem.eql(u8, asset.pack, pack)) continue;
+                for (r.objects[i].?.entries) |e| try ids.append(r.a, e.id);
+            }
+            std.mem.sort(assets.Id, ids.items, {}, std.sort.asc(assets.Id));
+            try out.append(r.a, .{ .pack = pack, .ids = ids.items });
+        }
+        return out.items;
+    }
+
     /// Packs, `assets.zig` and the generated sources, sorted by name.
     fn assemble(r: *Runner, pack_names: []const []const u8) ![]const OutFile {
         var files = try r.assemblePacks(pack_names);
@@ -776,7 +799,7 @@ const Runner = struct {
                 try gens.append(r.a, .{ .asset_index = i, .name = g.name });
             }
         }
-        try files.append(r.a, .{ .name = "assets.zig", .bytes = try gen.render(r.a, r.list, gens.items, pack_names) });
+        try files.append(r.a, .{ .name = "assets.zig", .bytes = try gen.render(r.a, r.list, gens.items, pack_names, try r.sealedIds(pack_names)) });
         std.mem.sort(OutFile, files.items, {}, struct {
             fn less(_: void, x: OutFile, y: OutFile) bool {
                 return std.mem.lessThan(u8, x.name, y.name);

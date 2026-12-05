@@ -16,10 +16,13 @@ test "the generated key unseals the baked pack in place and the marker is not in
     var pack = try gk_assets.Pack.parse(&copy);
     try pack.verify();
     try std.testing.expectEqual(@as(usize, 0), pack.find(ids.Raw.prices.id()).?.payload.len);
+    try std.testing.expectEqual(@as(usize, 1), ids.sealed.main.len);
+    try std.testing.expectEqual(ids.Raw.prices.id(), ids.sealed.main[0]);
+    try pack.expectSealed(&ids.sealed.main);
     var key = pack_key.key();
     defer std.crypto.secureZero(u8, &key);
     try pack.unseal(&copy, &key);
-    try std.testing.expectEqualStrings("PRICES-MARKER sword=100 shield=80", pack.find(ids.Raw.prices.id()).?.payload);
+    try std.testing.expectEqualStrings("PRICES-MARKER sword=100 shield=80", try pack.payloadSealed(ids.Raw.prices.id(), .raw));
     try std.testing.expectEqualStrings("OPEN-MARKER readable", pack.find(ids.Raw.open.id()).?.payload);
 }
 

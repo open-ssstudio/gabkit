@@ -1,6 +1,6 @@
 //! seal-key-scan BINARY KEYFILE PROBE_OUTPUT: the release-build check of the `pack_key` module. The probe must have printed
 //! the key (so the shares combine correctly in an optimised build), and the probe's binary must hold neither the 32 key
-//! bytes, either half of them, nor their hex text: an optimiser that folded the shares back into one literal would fail
+//! bytes, either half, any 8-byte chunk, nor their hex text: an optimiser that folded the shares back into one literal would fail
 //! this.
 
 const std = @import("std");
@@ -18,8 +18,12 @@ pub fn main(init: std.process.Init) !void {
     if (!std.mem.eql(u8, key_text, printed)) fail("the probe printed '{s}', not the key", .{printed});
     var key: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&key, key_text);
-    inline for (.{ key[0..], key[0..16], key[16..] }) |needle| {
-        if (std.mem.find(u8, binary, needle) != null) fail("the {d} raw key bytes are in the release binary in one piece", .{needle.len});
+    // The whole key, its halves and each 8-byte chunk.
+    inline for (.{ 32, 16, 8 }) |width| {
+        var at: usize = 0;
+        while (at < key.len) : (at += width) {
+            if (std.mem.find(u8, binary, key[at..][0..width]) != null) fail("{d} raw key bytes at offset {d} are in the release binary in one piece", .{ width, at });
+        }
     }
     if (std.mem.find(u8, binary, key_text) != null) fail("the key's hex text is in the release binary", .{});
     std.debug.print("seal-key-scan: {d} byte binary holds no part of the key\n", .{binary.len});
