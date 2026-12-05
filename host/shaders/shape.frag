@@ -75,7 +75,8 @@ void main() {
         float period = offsetAndBold.y;
         if ((flags & RING_DASH) != 0u) {
             float mid = h.x - 0.5 * stroke;
-            float s = atan(p.y, p.x) * mid + offsetAndBold.z;
+            // The nudge keeps atan defined at the exact centre, where the dash is clipped away by the stroke anyway.
+            float s = atan(p.y, p.x + 1e-20) * mid + offsetAndBold.z;
             d = max(d, abs(dashOffset(s, on, period)) - 0.5 * on);
         } else {
             // On a line `corner` is the half width with round caps and zero without: a dash is a rounded box in its own
@@ -87,8 +88,11 @@ void main() {
 
     if ((flags & ARC) != 0u) {
         // Fold the wedge's two sides onto one, with its middle pointing along +y, and cut along the edge.
+        // The cut is the distance to the wedge's side, a ray from the centre, so it holds for any sweep up to a full turn:
+        // the side leaves along (sin, cos) of the half sweep and the outside is the side of (cos, -sin).
         vec2 q = vec2(abs(p.x), -p.y);
-        float cut = dot(q, vec2(offsetAndBold.x, -offsetAndBold.y));
+        vec2 side = vec2(offsetAndBold.y, offsetAndBold.x);
+        float cut = length(q - side * max(dot(q, side), 0.0)) * sign(dot(q, vec2(offsetAndBold.x, -offsetAndBold.y)));
         d = max(d, cut);
         if ((flags & ROUND) != 0u) {
             float mid = h.x - 0.5 * stroke;

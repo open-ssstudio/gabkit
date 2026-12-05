@@ -47,8 +47,8 @@ fn dashDistance(t: f64, on: f64, period: f64) f64 {
     return @abs(off) - on * 0.5;
 }
 
-fn linePeriod(length: f64, on: f64, off: f64) ?f64 {
-    if (!(length > on) or !(on + off > 0)) return null;
+fn linePeriod(length: f64, on: f64, off: f64, round_caps: bool) ?f64 {
+    if (!(length > on) or !(on + off > 0) or (on == 0 and !round_caps)) return null;
     const dashes = @max(2, @round((length - on) / (on + off)) + 1);
     const period = (length - on) / (dashes - 1);
     return if (period > on) period else null;
@@ -76,8 +76,8 @@ fn distance(s: Shape, x: f64, y: f64) f64 {
             const ry = y - s.at[1];
             const r = s.half[0];
             var d = hypot(rx, ry) - r;
-            if (s.stroke > 0) {
-                const stroke = @min(s.stroke, r);
+            if (s.stroke > 0 and s.stroke < r) {
+                const stroke = s.stroke;
                 d = @max(d, -d - stroke);
                 if (s.dash) |dash| {
                     const mid = r - stroke * 0.5;
@@ -103,7 +103,14 @@ fn distance(s: Shape, x: f64, y: f64) f64 {
             const away = @abs(wrapAngle(std.math.atan2(ry, rx) - middle));
             var d = radius - r;
             d = @max(d, -d - stroke);
-            d = @max(d, radius * @sin(away - half));
+            // The distance to the wedge's side, a ray from the centre, however wide the wedge: folded so the middle points
+            // along +y, the side leaves at (sin half, cos half) and the outside is on the side of (cos half, -sin half).
+            const qx = radius * @sin(away);
+            const qy = radius * @cos(away);
+            const side_x = @sin(half);
+            const side_y = @cos(half);
+            const along = @max(qx * side_x + qy * side_y, 0);
+            d = @max(d, hypot(qx - side_x * along, qy - side_y * along) * std.math.sign(qx * side_y - qy * side_x));
             if (s.round_caps) for ([_]f64{ -half, half }) |end| {
                 const mid = r - stroke * 0.5;
                 const ex = s.at[0] + mid * @cos(middle + end);
@@ -126,8 +133,8 @@ fn distance(s: Shape, x: f64, y: f64) f64 {
                 hypot(u - std.math.clamp(u, 0, length), v) - w
             else
                 boxDistance(u - length * 0.5, v, length * 0.5, w, 0);
-            if (s.stroke > 0) d = @max(d, -d - @min(s.stroke, w));
-            if (s.dash) |dash| if (linePeriod(length, dash.on, dash.off)) |period| {
+            if (s.stroke > 0 and s.stroke < w) d = @max(d, -d - s.stroke);
+            if (s.dash) |dash| if (linePeriod(length, dash.on, dash.off, s.round_caps)) |period| {
                 // The dashes are the boxes (or capsules) between k * period + shift and that plus `on`.
                 const corner: f64 = if (s.round_caps) w else 0;
                 var nearest: f64 = std.math.inf(f64);
@@ -148,7 +155,7 @@ fn distance(s: Shape, x: f64, y: f64) f64 {
             const hx: f64 = s.half[0];
             const hy: f64 = s.half[1];
             var d = boxDistance(c * rx + sn * ry, -sn * rx + c * ry, hx, hy, std.math.clamp(s.corner, 0, @min(hx, hy)));
-            if (s.stroke > 0) d = @max(d, -d - @min(s.stroke, @min(hx, hy)));
+            if (s.stroke > 0 and s.stroke < @min(hx, hy)) d = @max(d, -d - s.stroke);
             return d;
         },
         .ellipse => unreachable,
@@ -364,6 +371,29 @@ test "discs and rings match the reference at fractional positions, thin and thic
     try f.expectDraws(.disc(.{ 64.4, 63.6 }, 25, rgba(40, 200, 255, 100)), "translucent disc");
 }
 
+test "a stroke that reaches the middle fills the shape, with no seam" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var got: Image = undefined;
+    // Pixel (64, 64) has its middle at 64.5, 64.5, where the two edges of the band would meet.
+    var disc = Shape.ring(.{ 64.5, 64.5 }, 10, 10, white);
+    var line = Shape.line(.{ 20.5, 64.5 }, .{ 100.5, 64.5 }, 6, white);
+    line.stroke = 3;
+    var oval = Shape.ellipse(.{ 64.5, 64.5 }, 30, 8, white);
+    oval.stroke = 8;
+    var box = Shape.rect(.{ .x = 44.5, .y = 54.5, .w = 40, .h = 20 }, 4, white);
+    box.stroke = 10;
+    for ([_]Shape{ disc, line, oval, box }) |s| {
+        try f.render(&.{s}, black, &got);
+        try std.testing.expect(got[(64 * size + 64) * 4] > 250);
+        if (s.kind != .ellipse) try f.expectDraws(s, "filled by its stroke");
+    }
+    disc.stroke = 25;
+    try f.render(&.{disc}, black, &got);
+    try std.testing.expect(got[(64 * size + 64) * 4] > 250);
+}
+
 test "arcs match the reference: sweeps, directions, round ends" {
     var f: Fixture = undefined;
     try f.init();
@@ -384,6 +414,11 @@ test "arcs match the reference: sweeps, directions, round ends" {
             try f.expectDraws(a, "arc with round ends");
         }
     }
+    // Almost a full turn is a ring with a hair of a gap, not a faded one.
+    try f.expectDraws(.arc(.{ 64, 64 }, 30, 4, 0.7, std.math.tau - 0.005, gold), "nearly a full turn");
+    var almost: Image = undefined;
+    try f.render(&.{.arc(.{ 64, 64 }, 30, 4, 0.7, std.math.tau - 0.005, white)}, black, &almost);
+    try std.testing.expect(almost[(46 * size + 42) * 4] > 250); // opposite the gap, in the middle of the band
     // A full turn is a ring.
     try f.expectDraws(.arc(.{ 64, 64 }, 30, 4, 0.7, std.math.tau, gold), "full turn");
     try f.expectDraws(.arc(.{ 64, 64 }, 30, 4, 0.7, -7, gold), "more than a full turn");
@@ -450,7 +485,10 @@ test "dashes: whole dashes on lines and rings, shifted, round and dotted" {
     var round = Shape.capsule(.{ 15, 60 }, .{ 110, 60 }, 3, gold);
     round.dash = .{ .on = 6, .off = 6 };
     try f.expectDraws(round, "dashed capsule");
-    // Dots.
+    // Dots need round caps: with flat ends a zero dash is a solid line.
+    var flat = Shape.line(.{ 15, 90 }, .{ 110, 90 }, 4, gold);
+    flat.dash = .{ .on = 0, .off = 9 };
+    try f.expectDraws(flat, "zero dash without round caps");
     round.dash = .{ .on = 0, .off = 9 };
     try f.expectDraws(round, "dots");
     var ring = Shape.ring(.{ 64, 64 }, 50, 5, gold);

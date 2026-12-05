@@ -3,7 +3,7 @@
 //! field. Presentation only: a `Shape` is plain data that a game fills each frame and puts in `gpu.World`.
 //!
 //! This file holds the data and the maths that turn a `Shape` into the quad the batch writes: the corners, the local
-//! coordinates and the shader's inputs. The shader's contract is documented there and in `shapeVertex` below.
+//! coordinates and the shader's inputs. The shader's contract is documented in `shaders/shape.frag`.
 const std = @import("std");
 const host = @import("../../root.zig");
 const draw = host.ui.draw;
@@ -27,13 +27,16 @@ pub const Gradient = union(enum) {
 /// Dashes along a line or around a ring, in pixels. `on` is the length of a dash and `off` the wanted gap. The gap is
 /// adjusted so whole dashes fit: a line starts and ends on a dash, a ring closes without a short dash. `shift` slides the
 /// dashes forward along a line or clockwise around a ring, and a game can animate it. With `round_caps` each dash grows by
-/// half the line width at both ends, so `on = 0` draws dots. Needs `on + off > 0`; anything else draws solid.
+/// half the line width at both ends, so a line with `on = 0` and `round_caps` draws dots. Without round caps a dash needs
+/// `on > 0`, and a ring's dashes always have flat ends and need it too. Anything that cannot make dashes (`on + off` not
+/// above zero, a zero `on` with flat ends, a dash longer than the line, a NaN) draws solid.
 pub const Dash = struct {
     on: f32,
     off: f32,
     shift: f32 = 0,
 };
 
+/// What a `Shape` is. The constructors set it: `ring` is a `disc` with a stroke and `capsule` a `line` with round caps.
 pub const Kind = enum { disc, arc, line, ellipse, rect };
 
 /// One 2D shape. Build it with a constructor (`disc`, `ring`, `arc`, `line`, `capsule`, `ellipse`, `rect`), then set any
@@ -106,6 +109,7 @@ pub const Shape = struct {
         return s;
     }
 
+    /// A filled oval with radii `rx` and `ry`. Set `stroke` for an outline and `rotation` to turn it.
     pub fn ellipse(at: [2]f32, rx: f32, ry: f32, color: Color) Shape {
         return .{ .kind = .ellipse, .at = at, .half = .{ rx, ry }, .color = color };
     }
@@ -121,7 +125,7 @@ pub const Shape = struct {
     }
 };
 
-/// Bits of `Quad.flags`; shapes/shape.frag reads the same ones.
+/// Bits of `Quad.flags`; `shaders/shape.frag` reads the same ones.
 pub const flag = struct {
     pub const arc: u32 = 1;
     pub const dash: u32 = 2;
@@ -157,12 +161,13 @@ pub const Quad = struct {
     /// Dash length, dash period and phase; or an arc's half sweep as cosine and sine.
     extra: [3]f32,
 
-    /// The pixels the anti-aliased edge may spill past the shape: half the widest ramp the shader draws, with room for a
-    /// target drawn at half size.
+    /// The pixels the anti-aliased edge may spill past the shape. The ramp is one target pixel wide, so it reaches half a
+    /// pixel past the edge when a unit is a pixel. One pixel of room holds while a target pixel covers at most two units
+    /// (a view zoomed out to half size); a shape drawn smaller than that has its outer edge cut by the quad.
     const grow: f32 = 1;
 
     fn of(s: Shape) ?Quad {
-        for ([_]f32{ s.at[0], s.at[1], s.to[0], s.to[1], s.half[0], s.half[1], s.corner, s.stroke, s.start, s.sweep, s.rotation, s.pixel }) |v|
+        for ([_]f32{ s.at[0], s.at[1], s.to[0], s.to[1], s.half[0], s.half[1], s.corner, s.stroke, s.start, s.sweep, s.rotation, s.pixel, if (s.dash) |d| d.shift else 0 }) |v|
             if (!std.math.isFinite(v)) return null;
         if (s.color.a == 0 and s.gradient == .none) return null;
         const g = Geometry.of(s) orelse return null;
@@ -203,8 +208,8 @@ pub const Quad = struct {
                 lo = .{ @min(lo[0], x), @min(lo[1], y) };
                 hi = .{ @max(hi[0], x), @max(hi[1], y) };
             }
-            // The shape's centre may be an art pixel away from where the box was measured; one more covers the snap.
-            const room = art + grow;
+            // A pixel is drawn when the middle of its art pixel is inside, so the quad reaches half an art pixel past the box.
+            const room = 0.5 * art + grow;
             const x: [2]f32 = .{ lo[0] - room, hi[0] + room };
             const y: [2]f32 = .{ lo[1] - room, hi[1] + room };
             for (0..2) |iy| for (0..2) |ix| {
@@ -284,13 +289,13 @@ const Geometry = struct {
     fn round(s: Shape) ?Geometry {
         const r = s.half[0];
         if (!(r > 0) or s.stroke < 0) return null;
-        const stroke = @min(s.stroke, r);
+        const stroke = filled(s.stroke, r);
         var g: Geometry = .{ .centre = s.at, .phi = 0, .box = .{ -r, -r, r, r }, .half = .{ r, r }, .corner = r, .stroke = stroke, .span = .{ r, r }, .any_turn = true };
         if (stroke > 0) if (s.dash) |d| {
             const mid = r - stroke * 0.5;
             if (ringPeriod(mid, d)) |period| {
                 g.flags |= flag.dash | flag.ring_dash;
-                g.extra = .{ d.on, period, -d.shift };
+                g.extra = .{ d.on, period, @mod(-d.shift, period) };
             }
         };
         return g;
@@ -340,7 +345,7 @@ const Geometry = struct {
         if (length < 1e-4) {
             // Both ends at one point: a round line is a disc, a flat one has no direction.
             if (!s.round_caps) return null;
-            return .{ .centre = s.at, .phi = 0, .box = .{ -w, -w, w, w }, .half = .{ w, w }, .corner = w, .stroke = @min(s.stroke, w), .span = .{ w, w }, .any_turn = true };
+            return .{ .centre = s.at, .phi = 0, .box = .{ -w, -w, w, w }, .half = .{ w, w }, .corner = w, .stroke = filled(s.stroke, w), .span = .{ w, w }, .any_turn = true };
         }
         const hx = length * 0.5 + round_ends;
         var g: Geometry = .{
@@ -349,12 +354,12 @@ const Geometry = struct {
             .box = .{ -hx, -w, hx, w },
             .half = .{ hx, w },
             .corner = round_ends,
-            .stroke = @min(s.stroke, w),
+            .stroke = filled(s.stroke, w),
             .span = .{ hx, w },
         };
-        if (s.dash) |d| if (linePeriod(length, d)) |period| {
+        if (s.dash) |d| if (linePeriod(length, d, s.round_caps)) |period| {
             g.flags |= flag.dash;
-            g.extra = .{ d.on, period, length * 0.5 - d.shift };
+            g.extra = .{ d.on, period, @mod(length * 0.5 - d.shift, period) };
         };
         return g;
     }
@@ -363,21 +368,27 @@ const Geometry = struct {
         const rx = s.half[0];
         const ry = s.half[1];
         if (!(rx > 0) or !(ry > 0) or s.stroke < 0) return null;
-        return .{ .centre = s.at, .phi = s.rotation, .box = .{ -rx, -ry, rx, ry }, .half = .{ rx, ry }, .corner = 0, .stroke = @min(s.stroke, @min(rx, ry)), .flags = flag.ellipse, .span = .{ rx, ry } };
+        return .{ .centre = s.at, .phi = s.rotation, .box = .{ -rx, -ry, rx, ry }, .half = .{ rx, ry }, .corner = 0, .stroke = filled(s.stroke, @min(rx, ry)), .flags = flag.ellipse, .span = .{ rx, ry } };
     }
 
     fn rectangle(s: Shape) ?Geometry {
         const hx = s.half[0];
         const hy = s.half[1];
         if (!(hx > 0) or !(hy > 0) or s.stroke < 0) return null;
-        return .{ .centre = s.at, .phi = s.rotation, .box = .{ -hx, -hy, hx, hy }, .half = .{ hx, hy }, .corner = std.math.clamp(s.corner, 0, @min(hx, hy)), .stroke = @min(s.stroke, @min(hx, hy)), .span = .{ hx, hy } };
+        return .{ .centre = s.at, .phi = s.rotation, .box = .{ -hx, -hy, hx, hy }, .half = .{ hx, hy }, .corner = std.math.clamp(s.corner, 0, @min(hx, hy)), .stroke = filled(s.stroke, @min(hx, hy)), .span = .{ hx, hy } };
     }
 };
 
+/// A stroke that reaches the middle of the shape fills it. Clamping it to the half size instead would leave a seam of
+/// half-covered pixels there, where the two edges of the band meet.
+fn filled(stroke: f32, half: f32) f32 {
+    return if (stroke >= half) 0 else stroke;
+}
+
 /// The dash period along a line of `length`, or null for a solid line. Whole dashes fit: the first starts at one end and
-/// the last ends at the other.
-fn linePeriod(length: f32, d: Dash) ?f32 {
-    if (!(d.on >= 0) or !(d.off >= 0) or !(d.on + d.off > 0) or !(length > d.on)) return null;
+/// the last ends at the other. Dots (`on = 0`) need round caps.
+fn linePeriod(length: f32, d: Dash, round_caps: bool) ?f32 {
+    if (!(d.on >= 0) or (d.on == 0 and !round_caps) or !(d.off >= 0) or !(d.on + d.off > 0) or !(length > d.on)) return null;
     const dashes = @max(2, @round((length - d.on) / (d.on + d.off)) + 1);
     const period = (length - d.on) / (dashes - 1);
     return if (period > d.on) period else null;
@@ -393,17 +404,18 @@ fn ringPeriod(mid: f32, d: Dash) ?f32 {
 }
 
 test "line dashes fit whole: the first starts at one end and the last ends at the other" {
-    const period = linePeriod(100, .{ .on = 10, .off = 6 }).?;
+    const period = linePeriod(100, .{ .on = 10, .off = 6 }, false).?;
     // 100 = 10 + (n - 1) * period with n = round(90 / 16) + 1 = 7.
     try std.testing.expectApproxEqAbs(@as(f32, 15), period, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 100), 6 * period + 10, 1e-4);
     // Too short for two dashes with a gap, a zero gap and bad input draw solid.
-    try std.testing.expectEqual(@as(?f32, null), linePeriod(15, .{ .on = 10, .off = 5 }));
-    try std.testing.expectEqual(@as(?f32, null), linePeriod(100, .{ .on = 10, .off = 0 }));
-    try std.testing.expectEqual(@as(?f32, null), linePeriod(100, .{ .on = 0, .off = 0 }));
-    try std.testing.expectEqual(@as(?f32, null), linePeriod(100, .{ .on = std.math.nan(f32), .off = 3 }));
-    // Dots: a zero dash is allowed on a line (it draws only with round caps).
-    try std.testing.expect(linePeriod(100, .{ .on = 0, .off = 10 }) != null);
+    try std.testing.expectEqual(@as(?f32, null), linePeriod(15, .{ .on = 10, .off = 5 }, false));
+    try std.testing.expectEqual(@as(?f32, null), linePeriod(100, .{ .on = 10, .off = 0 }, false));
+    try std.testing.expectEqual(@as(?f32, null), linePeriod(100, .{ .on = 0, .off = 0 }, true));
+    try std.testing.expectEqual(@as(?f32, null), linePeriod(100, .{ .on = std.math.nan(f32), .off = 3 }, false));
+    // Dots need round caps; with flat ends a zero dash draws solid.
+    try std.testing.expect(linePeriod(100, .{ .on = 0, .off = 10 }, true) != null);
+    try std.testing.expectEqual(@as(?f32, null), linePeriod(100, .{ .on = 0, .off = 10 }, false));
 }
 
 test "ring dashes divide the circle exactly" {
@@ -443,8 +455,8 @@ test "a pixel quad moves its centre onto the art grid and measures from there" {
     s.pixel = 4;
     const q = s.quad().?;
     // 51 / 4 = 12.75, so the art pixel is 48 to 52 and its middle 50.
-    try std.testing.expectApproxEqAbs(@as(f32, 50 - 10 - 4 - 1), q.xy[0][0], 1e-4);
-    try std.testing.expectApproxEqAbs(@as(f32, -15), q.uv[0][0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 50 - 10 - 2 - 1), q.xy[0][0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, -13), q.uv[0][0], 1e-4);
     try std.testing.expectEqual(@as(f32, 4), q.mode[2]);
     try std.testing.expectEqual(@as(u32, 0), q.flags & (flag.corner_x | flag.corner_y));
     // Radius 12 is 6 art pixels across: even, so the centre goes to a corner, 52 here.
@@ -452,7 +464,7 @@ test "a pixel quad moves its centre onto the art grid and measures from there" {
     even.pixel = 4;
     const e = even.quad().?;
     try std.testing.expectEqual(flag.corner_x | flag.corner_y, e.flags & (flag.corner_x | flag.corner_y));
-    try std.testing.expectApproxEqAbs(@as(f32, 52 - 12 - 4 - 1), e.xy[0][0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 52 - 12 - 2 - 1), e.xy[0][0], 1e-4);
 }
 
 test "an arc's box is the wedge, not the circle" {
