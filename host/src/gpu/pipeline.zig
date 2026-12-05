@@ -438,9 +438,26 @@ pub const Set = struct {
         var made: LightPipes = .{};
         errdefer made.deinit(device);
         made.point = try create(device, vs, point_fs, format, additive, true);
-        // Multiply: result = light * world, world alpha kept.
+        made.apply = try applyPipeline(device, post_vs, apply_fs, format);
+        set.light = made;
+    }
+
+    /// Builds only the light multiply for `format`, for the set of a window's swapchain: a lit bracket with post off multiplies
+    /// into the primary pass. The point light quads draw into the light target, so that set needs nothing else.
+    pub fn initLightApply(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        device_api.Guard.pipelineCreation();
+        if (set.light.apply != null) return;
+        const post_vs = try shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, post_vs);
+        const apply_fs = try shader(device, host.shaders.light_apply, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, apply_fs);
+        set.light.apply = try applyPipeline(device, post_vs, apply_fs, format);
+    }
+
+    /// Multiply: result = light * world, world alpha kept.
+    fn applyPipeline(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
         const zero = sdl.SDL_GPU_BLENDFACTOR_ZERO;
-        made.apply = try create(device, post_vs, apply_fs, format, .{
+        return create(device, vs, fs, format, .{
             .enable_blend = true,
             .src_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_DST_COLOR,
             .dst_color_blendfactor = zero,
@@ -449,7 +466,6 @@ pub const Set = struct {
             .dst_alpha_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
             .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
         }, false);
-        set.light = made;
     }
 
     pub fn deinit(set: Set, device: device_api.Device) void {

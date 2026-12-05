@@ -577,7 +577,7 @@ pub const State = struct {
     }
 
     /// The config the targets and passes follow: the game's when post is on, and the `off` tier when only a lit bracket
-    /// needs the world target (lighting implies a world target; the composite then runs no effect).
+    /// needs the world target (a bracket with a `scene3d` layer; a plain lit bracket draws straight to the output).
     pub fn effective(state: State) Config {
         return if (state.on()) state.config else .{ .quality = .off };
     }
@@ -597,6 +597,15 @@ pub const State = struct {
         state.height = 0;
         state.out_w = 0;
         state.out_h = 0;
+    }
+
+    /// A lit frame with post off draws straight to the output and makes no world target: keeps the drawable's size (what `logicalSize` and
+    /// the light target read) and drops an RGBA16F world left by an HDR frame, since the light target is then RGBA8. A world target of
+    /// another frame in the same session stays, so frames that alternate with a world pass do not recreate it.
+    pub fn sizeDirect(state: *State, device: dev.Device, out_w: u32, out_h: u32) void {
+        if (state.hdr) state.release(device);
+        state.out_w = out_w;
+        state.out_h = out_h;
     }
 
     /// Makes the targets match `config` for a drawable of `out_w` x `out_h`; does nothing when they already do.

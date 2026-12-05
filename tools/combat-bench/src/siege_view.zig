@@ -200,7 +200,7 @@ pub const View = struct {
             return .{ .layers = self.layers[0..4], .text = self.panel.text(), .clear = clear_color };
         }
         if (draw.lit) {
-            // The field is lit through a world target with no post effect; the HUD stays unlit, over the composite.
+            // The field is lit straight to the output with no post effect; the HUD stays unlit, drawn after the lights layer.
             self.layers = .{ .post_world, .{ .world = draw.belowLayer() }, .{ .lights = self.nightLights(&session.battle) }, .{ .post = .{} }, try self.panel.layer() };
             return .{ .layers = &self.layers, .text = self.panel.text(), .clear = clear_color };
         }

@@ -464,7 +464,7 @@ pub const Layer = union(enum) {
     /// world, so they keep their colour and still bloom. Goes inside a `post_world` ... `post` bracket, once per frame
     /// (`error.LightsNotInPost`, `LightsRepeated`). Needs `enableLighting`; with lighting never enabled it does nothing, and
     /// at tier `.off` it is validated like at every tier but draws nothing. The bracket then needs no post tier: lighting
-    /// alone gives it a world target and a composite that runs no effect.
+    /// alone is enough: with post off the lit world draws straight to the output (no world target pass, no composite).
     lights: lighting.Layer,
     /// A 3D scene (docs/3d.md "Renderer"): earlier layers on this target draw under it, later ones over it. It breaks the
     /// pass, clears depth, draws with a depth test inside its viewport and resumes the target with no depth test.
@@ -2858,6 +2858,7 @@ pub const Drawer = struct {
         var bracket_on = false;
         var lights_seen = false;
         var lights_applied = false;
+        var lit_direct = false;
         drawer.light_frame = null;
         drawer.light_hooks.reset();
         const post_on = drawer.post.on();
@@ -2938,14 +2939,27 @@ pub const Drawer = struct {
                     if (drawer.light.enabled) try validateLights(lights.?.*);
                 }
                 const lit = lights != null and drawer.light.on();
-                bracket_on = post_on or lit;
-                if (!bracket_on) continue;
-                drawer.frame_post = true;
-                if (try drawer.finishPass(active, main, false)) main_started = true;
-                const logical = postfx.logicalSize(drawer.post.effective(), main.width, main.height);
+                // Lights with post off: no effect reads the world, so a world target and a copy of it to the output would only cost
+                // a pass (2 to 3 ms on a Mali-G57). The light pass is recorded as usual and the world and the multiply draw into the
+                // primary pass, which nothing has drawn yet. A 3D scene in the bracket keeps the world pass (its depth of field,
+                // depth and pixel grid belong to it).
+                lit_direct = lit and !post_on and !main_started and active.isMain() and active.scene == null and active.first_run == drawer.batch.run_count and bracketPlain(layers[layer_index + 1 ..]);
+                bracket_on = (post_on or lit) and !lit_direct;
+                if (!bracket_on and !lit_direct) continue;
+                const logical = if (lit_direct) [2]u32{ main.width, main.height } else postfx.logicalSize(drawer.post.effective(), main.width, main.height);
+                if (bracket_on) {
+                    drawer.frame_post = true;
+                    if (try drawer.finishPass(active, main, false)) main_started = true;
+                }
                 if (lit) try drawer.lightPass(main, logical, lights.?.*, sample, if (dev_enabled) tuning else {});
-                active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
-                drawer.batch.beginPass(logical[0], logical[1]);
+                if (lit_direct) {
+                    // The primary pass goes on after the light pass, from the runs the light pass left.
+                    active.first_run = drawer.batch.run_count;
+                    drawer.batch.beginPass(main.width, main.height);
+                } else {
+                    active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
+                    drawer.batch.beginPass(logical[0], logical[1]);
+                }
             },
             .post => |params| {
                 if (!post_open) return error.PostUnpaired;
@@ -2961,7 +2975,7 @@ pub const Drawer = struct {
                 if (!post_open) return error.LightsNotInPost;
                 if (lights_applied) return error.LightsRepeated;
                 lights_applied = true;
-                if (!bracket_on or !drawer.light.on()) continue;
+                if (!(bracket_on or lit_direct) or !drawer.light.on()) continue;
                 // The multiply: the lit world is what the world target holds when the layers after this one draw on it.
                 drawer.batch.lightApplyRun(drawer.solid.?);
             },
@@ -3335,6 +3349,17 @@ pub const Drawer = struct {
             drawer.passes.appendAssumeCapacity(.{ .post = .{ .fx = @intCast(k) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
     }
 
+    /// Whether the bracket that starts before `layers` has nothing that needs the world target when post is off: a 3D scene (its depth
+    /// of field, depth and pixel grid belong to the world pass) keeps the world target.
+    fn bracketPlain(layers: []const Layer) bool {
+        for (layers) |layer| switch (layer) {
+            .scene3d => return false,
+            .post => return true,
+            else => {},
+        };
+        return true;
+    }
+
     /// The first `lights` layer before the next `post` in `layers` (the rest of an open bracket), if any.
     fn bracketLights(layers: []const Layer) ?*const lighting.Layer {
         for (layers) |*layer| switch (layer.*) {
@@ -3484,6 +3509,12 @@ pub const Drawer = struct {
         if (!drawer.frame_post) {
             // Post went off (or on) since the last boundary: the HDR slot's listeners hear it here, before the frame records.
             drawer.notifyFormats();
+            // A lit frame with post off that has no world pass: only the light target, at the drawable's size (the off tier's world size).
+            if (drawer.light_frame != null) {
+                drawer.post.sizeDirect(drawer.device, width, height);
+                try drawer.light.ensure(drawer.device, width, height, false);
+                drawer.light_hooks.resize(drawer.device);
+            }
             return;
         }
         // The HDR pipelines come first: a setPostConfig made while composing could not build them.
@@ -4843,8 +4874,10 @@ pub const Drawer = struct {
             try drawer.pipelines.initPost(drawer.device, dev.rgba);
             try drawer.pipelines.initLight(drawer.device, dev.rgba);
             if (drawer.hdr_ready) try drawer.hdr_pipelines.initLight(drawer.device, postfx.hdr_format);
-            if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+            if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba) {
                 try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format);
+                try drawer.swapchain_pipelines.initLightApply(drawer.device, drawer.swapchain_format);
+            }
         }
         drawer.light.config = config;
         drawer.light.enabled = true;
@@ -6136,6 +6169,7 @@ pub const Drawer = struct {
             if (drawer.sharp_ready) try next.initSharp(drawer.device, format);
             if (drawer.shapes_ready) try next.initShape(drawer.device, format);
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format);
+            if (drawer.light.enabled) try next.initLightApply(drawer.device, format);
             if (drawer.masks_ready) try next.initMasked(drawer.device, format);
             if (drawer.mask_materials_ready) try next.initMaskedMaterials(drawer.device, format, &drawer.materials);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);

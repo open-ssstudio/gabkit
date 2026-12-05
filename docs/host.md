@@ -2555,18 +2555,65 @@ write and a full-screen composite read to the frame. With a typical 1080 x 2400 
 
 The shaders keep to mediump-friendly maths (`#version 310 es`, `mediump` colour, `highp` for coordinates and the LUT
 lookup). Each extra pass also costs a tile flush on a tile-based GPU, which is why the tiers cut bloom levels first.
-**The Redmi frame budget is to measure**: there is no number here yet, and the tier table and the default pick above
-stay provisional until the owner's device run prices each pass (differentially, below) on a low-end Mali. Measured on
+The tier table and the default pick above stay provisional, but the passes are now priced on a Mali-G57 phone
+([2D post, lights and shadows on a Mali-G57](#2d-post-lights-and-shadows-on-a-mali-g57)). Measured on
 this machine, GPU-bound frame time of horde (400 enemies, 720 x 1440): on the RTX 3060 the target plus composite is
 under 0.02 ms at every tier, bloom adds 0.05 ms (`medium`) and 0.10 ms (`high`), and grade, vignette and flash add 0.01
 ms or less. On lavapipe (a CPU rasterizer, noisy, no meaning for a phone) the bloom chain costs 6 to 7 ms at `medium`
-and `high`. SDL has no GPU timestamp query, so a pass is priced **differentially**: draw the same frozen frame with the
+and `high`. For a pass on a machine without GPU timestamps, price it **differentially**: draw the same frozen frame with the
 pass on and off under `gk-ctl profile gpu-sync-on`, which is what `horde --check --post` does.
 
 **Profiler.** `FrameStats.post_passes` (`Stats.post_passes`, the `post_passes` field of `gk-ctl profile`, budget metric
 `post_passes`) counts the bloom and composite passes, so `gk-ctl expect post_passes '<=' 6` pins a tier's cost. The
 world pass is not counted (it is the pass the frame would have had anyway). Bloom passes count one draw each, and the
 composite counts as one draw.
+
+### 2D post, lights and shadows on a Mali-G57
+
+Measured with `tools/perf2d.zig` (GKIT-115.33) on a Redmi phone (Mali-G57, Vulkan, 720 x 1600, 33 to 34 degrees C on the battery sensor, thermal status 0).
+The scene is a resss-sized load: a ground of 720 tile sprites, 250 moving alpha sprites, 40 glows that feed the bloom, up to 48
+moving point lights and 40 shadow-casting boxes. Each row is the median GPU time of 130 frames rendered back to back (a frame per 60 Hz tick leaves
+the GPU idle and inflates every pass), taken from the per-pass timing. Runs differ by about 0.5 ms, so read a difference under 0.5 ms as noise.
+
+| Variant | GPU frame (ms) | Passes (ms) |
+|---|---:|---|
+| no post, no lights | 4.1 | scene 3.9 |
+| post `low` (grade, vignette) | 7.5 | world 3.8, composite 3.6 |
+| post `medium` | 13.5 | bloom 5.5 (5 passes), composite 3.9, world 3.9 |
+| post `high` | 13.5 | bloom 5.6 (9 passes), composite 3.8, world 3.8 |
+| post `medium` HDR | 17.7 | bloom 6.7, composite 6.1, world 3.8 |
+| post `medium`, world 360 tall (pixel-art mode) | 3.1 | composite 1.3, bloom 0.8, world 0.4, resolve 0.3 |
+| lights only, 0 lights | 5.4 | main pass 5.1 (the world and the multiply), light pass 0.2 |
+| lights only, 24 lights | 6.3 | main pass 5.1, light pass 1.1 |
+| lights only, 24 lights with shadows | 8.4 | main pass 5.1, light pass 3.2 (2 passes) |
+| lights only, 48 lights (32 shadowed) | 10.0 | light pass 5.0 (2 passes), main pass 4.9 |
+| post `medium` and 24 shadowed lights | 17.7 | bloom 5.7, world 4.8, composite 3.7, light pass 3.2 |
+| post `medium` HDR and 24 shadowed lights | 22.1 | bloom 6.3, composite 5.6, world 4.6, light pass 3.0 |
+| post `high`, lights `high`, 24 shadowed lights | 19.8 | bloom 7.1, world 4.7, composite 3.9, light pass 3.8 |
+
+What the ablations say (all with the same scene):
+
+- **A lit frame with post off used to cost a world pass and a plain copy of it.** The copy to the output cost 2.1 to 2.6 ms, so those four rows read
+  7.8, 8.4, 10.8 and 12.5 ms. The lit world now draws straight to the output (see [2D lighting](#2d-lighting)): the same pixels, byte for byte on
+  the phone, for 2.4 ms less in every row.
+- **The chain is texture-tap and bandwidth bound.** The phone does about one full-screen texture tap per nanosecond per
+  pixel. A plain copy composite costs 2.4 ms (read and write 4.6 MB each), the LUT grade adds 0.8 ms (two taps), the vignette 0.07 ms,
+  the bloom tap 1.7 ms, the light multiply about 1.0 ms. A pass with almost no pixels still costs 0.2 to 0.3 ms.
+- **Bloom is the largest single cost.** `bloom_mips` 1, 2, 3 and 5 give 10.1, 13.1, 13.5 and 13.5 ms in the frame. The level 0 up pass (8 taps, read-modify-write, 0.3 Mpx) costs about 2.5 ms and the
+  prefilter 1.6 ms. Changing the chain changes the look, so none of this was touched.
+- **Shadows cost about 3 times a plain light.** 8 lights add 1.0 ms and 24 add 2.0 ms for the shadow lookup (3 taps at `medium`), and a moving
+  light adds the atlas copy pass, 0.2 ms. On the CPU a moving light costs about 60 us in `accept`; a static scene costs nothing.
+- **The light target scale matters most among the light settings**: 24 lights cost 1.0 ms at scale 0.5 and 0.4 ms at 0.25.
+- **A smaller world is the big lever**: post `medium` at world scale 0.5 is 7.9 ms against 13.5. It is a look change, so it stays the game's
+  choice (`PostConfig.scale`, `pixel_height`).
+- **The HDR composite** read 8.4 ms before GKIT-115.33 and reads 6.1 ms now (the frame fell from 19.5 to 17.7 ms): neutral 2D tonemap skips the gamma round trip for
+  pixels under its shoulder (see [HDR post](#hdr-post)). The rest of the HDR cost is the RGBA16F world (double the bytes read) and the
+  NaN scrub.
+
+**Run it.** Desktop: `cd host && zig build perf2d-smoke -- [--mode all|N,N] [--out DIR]` (headless, writes a PNG per variant). Phone: `cd host/tests/perf2d && zig build`
+writes `zig-out/dev.gabkit.devrun.apk` (an existing test application id, Fast build with the profiler on, arm64), and `tests/perf2d/run.sh APK [all|N,N] [DIR]`
+installs it, runs it and collects the rows, the PNGs and the phone's temperatures. Two runs of the same build give the same PNG bytes, so
+a changed pixel shows up as a different file.
 
 **Example and tests.** `zig build horde -- --post [off|low|medium|high]` (window, `--shot FILE.png`, `--video`) draws
 additive bright quads on hit enemies that bloom, a grade and a vignette over the field, a flash on a kill and the HUD on
@@ -2584,8 +2631,7 @@ frame is drawn after the composite, so it cannot be the cached head-UI prefix an
 **HDR, tonemap, posterize, pixel-art mode and grain (G3-0)** are in [HDR post](#hdr-post) below.
 
 **Not done.** Automatic tier switching; MSL outputs are
-generated and **unverified on Metal**; no Mali device measurement (the tiers, the default pick and the budget are
-provisional); the head-UI prefix after the composite.
+generated and **unverified on Metal**; the head-UI prefix after the composite.
 
 ### HDR post
 
@@ -2742,11 +2788,13 @@ are not handled in pixel-art mode, like under `Config.scale` below 1.
 | `medium` | opt-in | 3 levels | yes | yes | RGBA16F world and bloom levels take 2x the bytes of RGBA8; +1 resolve pass in pixel-art mode and one RGBA8 look target of the world's size |
 | `high` | opt-in | 5 levels | yes | yes | as `medium` |
 
+**Cost of the tonemap.** Neutral 2D (the `auto` tonemap of an HDR world) is the identity below its shoulder, so the composite returns a pixel whose brightest channel is under 0.88 (encoded) without the gamma round trip of six `pow` calls. Pixels above it take the full path. The result is the same to a rounding step: on the phone scenes 34 and 113 of 1,152,000 pixels differ, by 1 of 255 in one channel.
+
 Posterize, tonemap, exposure and grain are branches on uniforms inside the one composite pass: zero extra passes, a few
 ALU operations (the AgX path has one `log2`, three `pow` and two 3 x 3 products per pixel; PBR Neutral a division).
 RGBA16F halves the fill rate of the world pass on bandwidth-bound mobile GPUs and doubles the tile store, which is why
 the low tier drops it. A 360-tall world is much cheaper than a full-size one (a 1080-tall drawable is 9x fewer world
-pixels at 360), so the pixel-art mode is a net saving on every tier that uses it. **Not priced on a Mali device**; on
+pixels at 360), so the pixel-art mode is a net saving on every tier that uses it. The Mali-G57 prices are in [the 2D passes on a phone](#2d-post-lights-and-shadows-on-a-mali-g57); on
 the demo (1280 x 720, 640 x 360 world, three lights per 210 texels, medium) lavapipe renders a frame in about 20 ms.
 The RTX 3060 bench is the owner's.
 
@@ -3150,9 +3198,12 @@ const layers = [_]gpu.Layer{
   swapchain format. At tier `off` the pipelines still exist but no target or pass does. RGBA8 unless `Config.hdr` is on,
   so the sum of all lights clamps at 1 per channel; with HDR the light target is RGBA16F and lights brighten
   ([HDR post](#hdr-post)).
-- **With post off.** Lighting implies a world target. At post tier `off` (or no `enablePost`) a lit bracket uses the off
-  tier's configuration: a world target and a composite that runs no effect. At the other tiers the chain is unchanged
-  and bloom sees the lit image.
+- **With post off.** At post tier `off` (or no `enablePost`) nothing reads the world, so a lit bracket draws straight to the output: the
+  light pass runs first, then the world, the multiply and the layers after the `lights` layer go into the primary pass. There is no
+  world pass and no composite (the composite was a plain copy that cost 2 to 3 ms on a Mali-G57, see
+  [2D post, lights and shadows on a Mali-G57](#2d-post-lights-and-shadows-on-a-mali-g57)). The colour is the same, within the rounding
+  of the old copy. The alpha is the world's own, as in an unlit frame; the old composite wrote 1. A bracket that holds a `scene3d` layer keeps the world target (its depth of field, depth and pixel grid belong to it), and so does a
+  bracket after something else drew to the output. At the other tiers the chain is unchanged and bloom sees the lit image.
 - **One lit group per frame**, in the post bracket. `error.LightsNotInPost` (a lights layer outside `post_world` ...
   `post`), `LightsRepeated` (a second lights layer, or a second lit group), `InvalidLight` and `InvalidLightLayer` (non-finite values, a radius or size at or below 0, a negative
   intensity or falloff, a scale at or below 0), `LightingNotEnabled` (`setLightConfig` before `enableLighting`) and
@@ -3178,21 +3229,21 @@ target) over the post tier's count, plus one draw for the multiply and one per r
 | Tier | Light target (of the world target) | Lights per frame | Normal maps | At 1080 x 2400 | Passes, post off | Passes with post |
 |---|---|---|---|---|---|---|
 | `off` | none | 0 | no | 0 | 1 | post tier's |
-| `low` | 0.25 | 32 | no | 270 x 600, 0.65 MB | 3 | post tier's + 1 |
-| `medium` | 0.5 | 64 | no | 540 x 1200, 2.6 MB | 3 | post tier's + 1 |
-| `high` | 0.5 | 128 | yes | 540 x 1200, 2.6 MB | 3 | post tier's + 1 |
+| `low` | 0.25 | 32 | no | 270 x 600, 0.65 MB | 2 | post tier's + 1 |
+| `medium` | 0.5 | 64 | no | 540 x 1200, 2.6 MB | 2 | post tier's + 1 |
+| `high` | 0.5 | 128 | yes | 540 x 1200, 2.6 MB | 2 | post tier's + 1 |
 
-Passes with post off are the light pass, the world pass and the composite's main pass; the world target at post tier
-`off` is full size (10.4 MB at 1080 x 2400). `Config` overrides the tier's `scale` (0.125 to 1), `max_lights` (up to 1024)
+Passes with post off are the light pass and the primary pass (the lit world draws straight to the output); a bracket with a `scene3d`
+layer still adds the world pass and the composite's main pass, which is 3. A direct frame makes only the light target; a frame that keeps a world pass makes the world target, full size at post tier
+`off` (10.4 MB at 1080 x 2400), once, and frames that alternate with a direct one keep it. `Config` overrides the tier's `scale` (0.125 to 1), `max_lights` (up to 1024)
 and `normal_maps`. Lights over the cap are dropped and counted (`lights_dropped`); lights wholly off the target are
 culled and not counted.
 
-**Cost per pass on a mobile tiler: to measure.** Expected, not measured (no Mali device run yet): the light pass is
-a clear plus one fill-rate-bound additive quad per light into a small target (at `medium`, 0.25 of the screen's pixels):
-cheap when lights are small, a few ms when many large lights overlap; the multiply is one fragment tap per world pixel
-with the world tile resident. The fragment shaders use `mediump`-safe maths with one texture tap (the multiply) or none
-(point lights). Measured on the desktop RTX 3060 (combat-bench `siege_lit`, medium, 600 x 960): about 0.36 ms per frame
-against 0.29 ms for the unlit siege and 0.38 ms for `siege_post`.
+**Cost per pass on a mobile tiler.** Priced on a Mali-G57 in
+[2D post, lights and shadows on a Mali-G57](#2d-post-lights-and-shadows-on-a-mali-g57): at 720 x 1600 the multiply costs
+about 1.0 ms, 24 overlapping lights about 1.0 ms more, and shadows about 2 ms on top of that. The fragment shaders use
+`mediump`-safe maths with one texture tap (the multiply) or none (point lights). Measured on the desktop RTX 3060
+(combat-bench `siege_lit`, medium, 600 x 960): about 0.36 ms per frame against 0.29 ms for the unlit siege and 0.38 ms for `siege_post`.
 
 **Normal maps (high only, optional).** `host.shaders.lit_normal` (registered with `Drawer.registerMaterial`, two samplers; `gpu.normalMaterial` builds the
 sprite's material) is an R2 sprite material (`shaders/custom/lit-normal.frag`) that reads a normal map as the material's second texture and shades by the ratio of the normal-aware light to the flat
@@ -3622,7 +3673,7 @@ A drained ring's storage is reused for the next registration.
 | `gpu_ns` | **approximate** GPU time, see below |
 | `draws`, `vertices`, `quads`, `instances` | `Stats` of the presents; instances are sprite plus particle instances |
 | `material_switches` | draws whose [sprite material](#sprite-materials) differs from the previous draw's (0 in a frame with no material) |
-| `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post; 1 for a lit frame with post off, the composite that applies no effect; the world pass is not counted) |
+| `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post, and for a lit frame with post off, which draws straight to the output; the world pass is not counted) |
 | `light_passes`, `lights`, `lights_dropped`, `shadow_occluders_dropped`, `shadow_segments_dropped` | [2D lighting](#2d-lighting) passes including contributor passes, lights drawn this frame (point plus sprite), lights over the tier's cap, and occluders and polygon segments the shadow2d contributor left out over its caps |
 | `light_contributors_skipped` | invalid or unprepared 2D light contributors and failed contributor callbacks |
 | `uploads`, `upload_bytes` | copies (atlas regions, deferred textures and region tables) and every byte copied to the GPU: vertices, paints, instances, particles, atlas pixels, textures |
