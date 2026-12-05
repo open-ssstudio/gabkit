@@ -139,8 +139,8 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
-    const drawer_tests = b.addTest(.{ .name = "drawer-tests", .root_module = debug.host, .filters = &.{ "tests.drawer.test.", "gpu.batch.test." } });
-    b.step("test-drawer", "Run the drawer pixel tests (sprites, sprite layers, particles, materials, masks, UI cache) and the batch unit tests").dependOn(&b.addRunArtifact(drawer_tests).step);
+    const drawer_tests = b.addTest(.{ .name = "drawer-tests", .root_module = debug.host, .filters = &.{ "tests.drawer.test.", "gpu.batch.test.", "tests.shape2d.test.", "gpu.shape2d.test." } });
+    b.step("test-drawer", "Run the drawer pixel tests (sprites, sprite layers, particles, materials, masks, shapes, UI cache) and the batch unit tests").dependOn(&b.addRunArtifact(drawer_tests).step);
     const sharp_tests = b.addTest(.{ .name = "sharp-tests", .root_module = debug.host, .filters = &.{ "tests.sharp.test.", "sharp samples carry the source bounds" } });
     b.step("test-sharp", "Run the sharp sprite filter tests: reference maths, shader model pixels, atlas edge and fallbacks").dependOn(&b.addRunArtifact(sharp_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
@@ -890,6 +890,20 @@ pub fn build(b: *std.Build) void {
     sprites_check.stdio = .inherit;
     sprites_check.setCwd(b.path("."));
     test_step.dependOn(&sprites_check.step);
+    // The 2D world demo (GKIT-115): one scene per feature in tools/world2d/, smooth and pixel at 1x and 2.5x; `--check` asserts the pixels.
+    const world2d_demo = addWorld2dDemo(b, native);
+    b.installArtifact(world2d_demo);
+    const world2d_run = b.addRunArtifact(world2d_demo);
+    world2d_run.addPassthruArgs();
+    world2d_run.stdio = .inherit;
+    world2d_run.setCwd(b.path("."));
+    b.step("world2d-demo", "Render the 2D world demo: world2d-demo -- [--scene NAME] [--out DIR] [--check]").dependOn(&world2d_run.step);
+    const world2d_check = b.addRunArtifact(addWorld2dDemo(b, debug));
+    world2d_check.addArg("--check");
+    world2d_check.stdio = .inherit;
+    world2d_check.setCwd(b.path("."));
+    b.step("world2d-demo-check", "Check the 2D world demo's pixels (720 x 1600, 1x and 2.5x)").dependOn(&world2d_check.step);
+    test_step.dependOn(&world2d_check.step);
     // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
     const text_fx_demo = addTextFxDemo(b, native);
     b.installArtifact(text_fx_demo);
@@ -3112,6 +3126,10 @@ fn addMaskDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
 
 fn addSharpDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "sharp-demo", "tools/sharp-demo.zig");
+}
+
+fn addWorld2dDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "world2d-demo", "tools/world2d-demo.zig");
 }
 
 fn addSpritesDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
