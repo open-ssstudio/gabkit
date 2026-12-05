@@ -1,11 +1,13 @@
 //! The fixture of `zig build test-harden` (docs/host.md "Hardened builds"): a game on the engine App with names that exist only
 //! here, built hardened. The test checks that the stripped binary holds none of the unsaved or error or log names and that a
-//! forced failure decodes with `gk-crash`; the test also expects the decoded panic at the line that holds the marker below.
+//! forced failure decodes with `gk-crash`; the test also expects the decoded lines at the `harden_fixture_*_line` markers below.
 const std = @import("std");
 const host = @import("gk_host");
 const engine = host.engine;
 
 pub const panic = host.crash.panic;
+/// A hardened build must not link std's segfault handler: it prints a symbolized stack (`Callbacks` refuses a root without this).
+pub const std_options: std.Options = .{ .enable_segfault_handler = false };
 
 const Crate = struct { hp_unique_crate_hp_h3: u16 = 10 };
 const SavedRow = struct { saved_row_field_h3_fixture: u16 = 1 };
@@ -58,6 +60,20 @@ fn mayFail(fail: bool) !u8 {
     return 1;
 }
 
+/// The log call is the last statement, so the compiler would make it a tail call: the test looks for the line below.
+noinline fn tailLog() void {
+    host.log.line(.warn, "harden fixture unique tail %d", .{@as(c_int, 4)}); // harden_fixture_tail_line
+}
+
+/// A wrapper with its own format, like the host's `Health.report`: it must be `inline` to keep the address in its caller.
+inline fn wrapper(comptime fmt: [:0]const u8, args: anytype) void {
+    host.log.line(.warn, fmt, args);
+}
+
+noinline fn wrappedLog() void {
+    wrapper("harden fixture unique wrapped %d", .{@as(c_int, 5)}); // harden_fixture_wrapped_line
+}
+
 /// A hardened game's `main` takes `std.process.Init.Minimal` and returns no error: with `std.process.Init`, or with an error
 /// return, std prints an error's name itself, and that links the name of every error in the program.
 pub fn main(init: std.process.Init.Minimal) void {
@@ -69,7 +85,8 @@ pub fn main(init: std.process.Init.Minimal) void {
 
 fn run(init: std.process.Init.Minimal) !void {
     const args = try init.args.toSlice(std.heap.page_allocator);
-    if (args.len < 2) return engine.main(Game, init);
+    // Without a mode, or with a `--gk-` flag first, it is the game: `engine.main` in the stripped binary.
+    if (args.len < 2 or std.mem.startsWith(u8, args[1], "--")) return engine.main(Game, init);
     const mode = args[1];
     if (std.mem.eql(u8, mode, "callback")) {
         var argv = [_][*c]u8{@constCast(args[0].ptr)};
@@ -85,11 +102,17 @@ fn run(init: std.process.Init.Minimal) !void {
         host.crash.clear();
         return;
     }
+    tailLog();
+    wrappedLog();
     host.log.line(.warn, "harden fixture unique crash log %d", .{@as(c_int, 3)});
     if (std.mem.eql(u8, mode, "panic")) {
         // The line below is the one the test looks for.
         const value = mayFail(args.len > 0) catch unreachable; // harden_fixture_panic_line
         std.process.exit(value);
+    }
+    if (std.mem.eql(u8, mode, "segv")) {
+        const nowhere: *volatile u8 = @ptrFromInt(16);
+        nowhere.* = 1; // harden_fixture_segv_line
     }
     return error.UnexpectedMode;
 }

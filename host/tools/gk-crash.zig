@@ -2,7 +2,8 @@
 //! line tables and no error names, so its report holds raw addresses and `E<code>` errors. This tool reads the report and the
 //! unstripped binary of the same build (`zig-out/symbols/<name>`) and prints the report again with each stack address and each
 //! warning or error log line resolved to a function, file and line, and each `E<code>` to its error name. The two are matched by
-//! GNU build ID; a mismatch is refused. ELF binaries only (Linux and Android).
+//! GNU build ID; a mismatch is refused. ELF binaries only (Linux and Android), whose code Zig builds with DWARF 4. A line that was inlined into its
+//! caller decodes to the chain of calls, innermost first: `log.line (log.zig:61) <- run (game.zig:91)`.
 //!
 //!     gk-crash REPORT UNSTRIPPED_BINARY      REPORT may be `-` for standard input
 const std = @import("std");
@@ -36,8 +37,6 @@ pub fn main(init: std.process.Init) !void {
     try stdout.interface.flush();
 }
 
-pub const Error = error{ BuildIdMismatch, NoBuildId, NoDebugInfo, BadReport } || std.mem.Allocator.Error || Io.Writer.Error || std.debug.ElfFile.LoadError || Io.File.OpenError || Dwarf.OpenError;
-
 /// Writes the decoded `report` to `out`. `binary_path` is the unstripped binary of the build that wrote it.
 pub fn decode(arena: std.mem.Allocator, io: Io, report: []const u8, binary_path: []const u8, out: *Io.Writer) !void {
     const file = try Io.Dir.cwd().openFile(io, binary_path, .{});
@@ -61,11 +60,16 @@ pub fn decode(arena: std.mem.Allocator, io: Io, report: []const u8, binary_path:
     var lines = std.mem.splitScalar(u8, report, '\n');
     while (lines.next()) |text| {
         if (text.len == 0 and lines.peek() == null) break;
-        if (std.mem.eql(u8, text, "modules:")) section = .modules else if (std.mem.eql(u8, text, "stack:")) section = .stack else if (std.mem.eql(u8, text, "logs:")) section = .logs else if (text.len != 0 and text[text.len - 1] == ':' and std.ascii.isAlphabetic(text[0])) section = .other;
+        // `logs:` is the last section, and a log line may end in a colon.
+        if (section != .logs) {
+            if (std.mem.eql(u8, text, "modules:")) section = .modules else if (std.mem.eql(u8, text, "stack:")) section = .stack else if (std.mem.eql(u8, text, "logs:")) section = .logs else if (text.len != 0 and text[text.len - 1] == ':' and std.ascii.isAlphabetic(text[0])) section = .other;
+        }
         try writeDecoded(out, text, &errors);
         switch (section) {
             .stack => if (stackAddress(text)) |frame| {
                 if (frame.module_zero) try symbols.write(out, frame.address -% base -% @as(u64, if (signal and first_frame) 0 else 1));
+                first_frame = false;
+            } else if (text.len != 0 and !std.mem.eql(u8, text, "stack:")) {
                 first_frame = false;
             },
             .logs => if (logAddress(text)) |address| try symbols.write(out, address -% base -% 1),
@@ -127,17 +131,103 @@ fn writeDecoded(out: *Io.Writer, text: []const u8, errors: *const ErrorNames) !v
 const Symbolizer = struct {
     arena: std.mem.Allocator,
     dwarf: *Dwarf,
+    /// The names of the subprogram DIEs of the unit last walked, by their offset in `.debug_info`.
+    names: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    names_unit: ?u64 = null,
+    table: AbbrevTable = .empty,
 
-    /// `  <function> (<file>:<line>)` for the address `vaddr` of the binary, or a note that it is unknown.
+    /// `  <function> (<file>:<line>)` for the address `vaddr` of the binary, followed by `<- <caller> (<file>:<line>)` for each
+    /// call that was inlined there, or a note that the address is unknown.
     fn write(self: *Symbolizer, out: *Io.Writer, vaddr: u64) !void {
-        var symbols: std.ArrayList(std.debug.Symbol) = .empty;
-        self.dwarf.getSymbols(self.arena, self.arena, .little, vaddr, false, &symbols) catch {
+        const unit = self.dwarf.findCompileUnit(.little, vaddr) catch {
             try out.writeAll("  (no line info)");
             return;
         };
-        for (symbols.items) |symbol| {
-            try out.print("  {s}", .{symbol.name orelse "?"});
-            if (symbol.source_location) |loc| try out.print(" ({s}:{d})", .{ loc.file_name, loc.line });
+        const row = self.dwarf.getLineNumberInfo(self.arena, self.arena, .little, unit, vaddr) catch null;
+        const scopes = self.scopeChain(unit, vaddr) catch &.{};
+        if (scopes.len == 0) {
+            try out.print("  {s}", .{self.dwarf.getSymbolName(vaddr) orelse "?"});
+        } else {
+            try out.print("  {s}", .{self.nameOf(unit, scopes[scopes.len - 1])});
+        }
+        if (row) |loc| try out.print(" ({s}:{d})", .{ loc.file_name, loc.line });
+        var i = scopes.len;
+        while (i > 1) : (i -= 1) {
+            try out.print("  <- {s}", .{self.nameOf(unit, scopes[i - 2])});
+            if (self.fileName(unit, scopes[i - 1].call_file)) |file| try out.print(" ({s}:{d})", .{ file, scopes[i - 1].call_line });
+        }
+    }
+
+    fn nameOf(self: *Symbolizer, unit: *const Dwarf.CompileUnit, scope: Die) []const u8 {
+        if (scope.name) |name| return name;
+        if (scope.origin) |origin| if (self.names.get(unit.offset + origin)) |name| return name;
+        return "?";
+    }
+
+    fn fileName(self: *Symbolizer, unit: *Dwarf.CompileUnit, index: u64) ?[]const u8 {
+        self.dwarf.populateSrcLocCache(self.arena, .little, unit) catch return null;
+        const cache = &unit.src_loc_cache.?;
+        const at = std.math.sub(u64, index, @intFromBool(cache.version < 5)) catch return null;
+        if (at >= cache.files.len) return null;
+        const file = cache.files[@intCast(at)];
+        if (file.dir_index >= cache.directories.len) return null;
+        return std.fs.path.join(self.arena, &.{ cache.directories[file.dir_index].path, file.path }) catch null;
+    }
+
+    /// The subprogram DIE that holds `vaddr` and, below it, each inlined call that holds it, outermost first.
+    fn scopeChain(self: *Symbolizer, unit: *const Dwarf.CompileUnit, vaddr: u64) ![]const Die {
+        const info = self.dwarf.section(.debug_info) orelse return &.{};
+        const strings = self.dwarf.section(.debug_str) orelse &.{};
+        const header = try readUnitHeader(info, @intCast(unit.offset));
+        if (self.table.count() == 0 or self.names_unit != unit.offset) self.table = try readAbbrevs(self.arena, (self.dwarf.section(.debug_abbrev) orelse return &.{})[header.abbrev_offset..]);
+        const collect_names = self.names_unit != unit.offset;
+        if (collect_names) self.names = .empty;
+        self.names_unit = unit.offset;
+
+        var best: []const Die = &.{};
+        var current: std.ArrayList(Die) = .empty;
+        var open: std.ArrayList(bool) = .empty;
+        var unit_base: u64 = 0;
+        const body = info[header.body_start..header.end];
+        var d = Io.Reader.fixed(body);
+        while (d.seek < body.len) {
+            const position = header.body_start + d.seek;
+            const code = try d.takeLeb128(u64);
+            if (code == 0) {
+                const hit = open.pop() orelse break;
+                if (hit) _ = current.pop();
+                continue;
+            }
+            const entry = self.table.get(code) orelse return error.BadDebugInfo;
+            const die = try readDie(&d, entry, header, strings);
+            if (die.tag == 0x11) unit_base = die.low_pc orelse 0;
+            if (collect_names and die.tag == 0x2e) if (die.name) |name| try self.names.put(self.arena, position, name);
+            const hit = (die.tag == 0x2e or die.tag == 0x1d) and self.holds(die, unit_base, vaddr);
+            if (hit) {
+                try current.append(self.arena, die);
+                best = try self.arena.dupe(Die, current.items);
+                if (!entry.children) _ = current.pop();
+            }
+            if (entry.children) try open.append(self.arena, hit);
+        }
+        return best;
+    }
+
+    /// Whether the code of `die` (its `low_pc` and `high_pc`, or its `.debug_ranges` list) includes `vaddr`.
+    fn holds(self: *Symbolizer, die: Die, unit_base: u64, vaddr: u64) bool {
+        if (die.low_pc) |low| if (die.high_pc) |high| return vaddr >= low and vaddr < (if (die.high_is_offset) low + high else high);
+        const ranges = self.dwarf.section(.debug_ranges) orelse return false;
+        const offset = die.ranges orelse return false;
+        if (offset >= ranges.len) return false;
+        var r = Io.Reader.fixed(ranges[@intCast(offset)..]);
+        var base = unit_base;
+        while (true) {
+            const start = r.takeInt(u64, .little) catch return false;
+            const end = r.takeInt(u64, .little) catch return false;
+            if (start == 0 and end == 0) return false;
+            if (start == std.math.maxInt(u64)) {
+                base = end;
+            } else if (vaddr >= base + start and vaddr < base + end) return true;
         }
     }
 };
@@ -160,9 +250,68 @@ fn buildId(binary: []const u8) ![]const u8 {
     return error.NoBuildId;
 }
 
-// ---- error names: the `anyerror` enumeration of the binary's DWARF --------------------------------------------------------
+// ---- DWARF: error names and inlined calls ---------------------------------------------------------------------------------
 
 const ErrorNames = std.AutoHashMapUnmanaged(u16, []const u8);
+
+const UnitHeader = struct { offset_size: usize, address_size: usize, abbrev_offset: usize, body_start: usize, end: usize };
+
+fn readUnitHeader(info: []const u8, unit_offset: usize) !UnitHeader {
+    var r = Io.Reader.fixed(info[unit_offset..]);
+    var offset_size: usize = 4;
+    var unit_length: u64 = try r.takeInt(u32, .little);
+    if (unit_length == 0xffff_ffff) {
+        offset_size = 8;
+        unit_length = try r.takeInt(u64, .little);
+    }
+    const end = unit_offset + r.seek + unit_length;
+    if (end > info.len) return error.BadDebugInfo;
+    const version = try r.takeInt(u16, .little);
+    var address_size: u8 = 8;
+    if (version >= 5) {
+        _ = try r.takeByte(); // unit type
+        address_size = try r.takeByte();
+    }
+    const abbrev_offset: usize = @intCast(if (offset_size == 4) try r.takeInt(u32, .little) else try r.takeInt(u64, .little));
+    if (version < 5) address_size = try r.takeByte();
+    return .{ .offset_size = offset_size, .address_size = address_size, .abbrev_offset = abbrev_offset, .body_start = unit_offset + r.seek, .end = end };
+}
+
+/// The attributes of a DIE that this tool uses.
+const Die = struct {
+    tag: u64,
+    name: ?[]const u8 = null,
+    value: ?u64 = null,
+    low_pc: ?u64 = null,
+    high_pc: ?u64 = null,
+    high_is_offset: bool = false,
+    ranges: ?u64 = null,
+    call_file: u64 = 0,
+    call_line: u64 = 0,
+    origin: ?u64 = null,
+};
+
+fn readDie(d: *Io.Reader, entry: AbbrevEntry, header: UnitHeader, strings: []const u8) !Die {
+    var die: Die = .{ .tag = entry.tag };
+    for (entry.attrs) |attr| {
+        const v = try readForm(d, attr.form, attr.implicit, header.offset_size, header.address_size, strings);
+        switch (attr.id) {
+            0x03 => die.name = v.text,
+            0x11 => die.low_pc = v.number,
+            0x12 => {
+                die.high_pc = v.number;
+                die.high_is_offset = attr.form != 0x01;
+            },
+            0x1c => die.value = v.number,
+            0x31 => die.origin = v.number,
+            0x55 => die.ranges = v.number,
+            0x58 => die.call_file = v.number orelse 0,
+            0x59 => die.call_line = v.number orelse 0,
+            else => {},
+        }
+    }
+    return die;
+}
 
 /// Zig describes the program's whole error set to the debugger as the enumeration `anyerror` whose enumerators are named
 /// `error.<Name>` and valued with the error code `@intFromError` returns. This reads just that type from `.debug_info`.
@@ -173,31 +322,13 @@ fn errorNames(arena: std.mem.Allocator, dwarf: *const Dwarf) !ErrorNames {
     const strings = dwarf.section(.debug_str) orelse &.{};
     var unit_offset: usize = 0;
     while (unit_offset + 11 <= info.len) {
-        var r = Io.Reader.fixed(info[unit_offset..]);
-        var offset_size: usize = 4;
-        var unit_length: u64 = try r.takeInt(u32, .little);
-        if (unit_length == 0xffff_ffff) {
-            offset_size = 8;
-            unit_length = try r.takeInt(u64, .little);
-        }
-        const unit_end = unit_offset + r.seek + unit_length;
-        if (unit_end > info.len) break;
-        const version = try r.takeInt(u16, .little);
-        if (version >= 5) {
-            _ = try r.takeByte(); // unit type
-            _ = try r.takeByte(); // address size
-        }
-        const abbrev_offset: usize = @intCast(if (offset_size == 4) try r.takeInt(u32, .little) else try r.takeInt(u64, .little));
-        if (version < 5) _ = try r.takeByte();
-        const address_size: usize = if (version >= 5) 8 else 8;
-        defer unit_offset = unit_end;
-
-        const table = try readAbbrevs(arena, abbrev[abbrev_offset..]);
+        const header = try readUnitHeader(info, unit_offset);
+        defer unit_offset = header.end;
+        const table = try readAbbrevs(arena, abbrev[header.abbrev_offset..]);
         var depth: usize = 0;
         var anyerror_depth: ?usize = null;
-        const body = info[unit_offset + r.seek .. unit_end];
-        var d = Io.Reader.fixed(body);
-        while (d.seek < body.len) {
+        var d = Io.Reader.fixed(info[header.body_start..header.end]);
+        while (d.seek < header.end - header.body_start) {
             const code = try d.takeLeb128(u64);
             if (code == 0) {
                 if (depth == 0) break;
@@ -208,19 +339,13 @@ fn errorNames(arena: std.mem.Allocator, dwarf: *const Dwarf) !ErrorNames {
                 };
                 continue;
             }
-            const entry = table.get(code) orelse return error.BadReport;
-            var name: ?[]const u8 = null;
-            var value: ?u64 = null;
-            for (entry.attrs) |attr| {
-                const v = try readForm(&d, attr.form, attr.implicit, offset_size, address_size, strings);
-                if (attr.id == 0x03) name = v.text; // DW_AT_name
-                if (attr.id == 0x1c) value = v.number; // DW_AT_const_value
-            }
-            if (entry.tag == 0x04 and name != null and std.mem.eql(u8, name.?, "anyerror")) anyerror_depth = depth;
-            if (entry.tag == 0x28 and anyerror_depth != null and name != null and value != null) {
+            const entry = table.get(code) orelse return error.BadDebugInfo;
+            const die = try readDie(&d, entry, header, strings);
+            if (entry.tag == 0x04 and die.name != null and std.mem.eql(u8, die.name.?, "anyerror")) anyerror_depth = depth;
+            if (entry.tag == 0x28 and anyerror_depth != null and die.name != null and die.value != null) {
                 const prefix = "error.";
-                if (std.mem.startsWith(u8, name.?, prefix) and value.? < 0x10000)
-                    try names.put(arena, @intCast(value.?), name.?[prefix.len..]);
+                if (std.mem.startsWith(u8, die.name.?, prefix) and die.value.? < 0x10000)
+                    try names.put(arena, @intCast(die.value.?), die.name.?[prefix.len..]);
             }
             if (entry.children) depth += 1;
         }
@@ -255,6 +380,16 @@ fn readAbbrevs(arena: std.mem.Allocator, bytes: []const u8) !AbbrevTable {
 
 const Value = struct { text: ?[]const u8 = null, number: ?u64 = null };
 
+fn readSized(r: *Io.Reader, size: usize) !u64 {
+    return switch (size) {
+        1 => try r.takeByte(),
+        2 => try r.takeInt(u16, .little),
+        4 => try r.takeInt(u32, .little),
+        8 => try r.takeInt(u64, .little),
+        else => error.BadDebugInfo,
+    };
+}
+
 /// One attribute value of a DIE: a string or a number when the form is one of those, and skipped otherwise.
 fn readForm(r: *Io.Reader, form: u64, implicit: i64, offset_size: usize, address_size: usize, strings: []const u8) !Value {
     const skip = struct {
@@ -264,7 +399,7 @@ fn readForm(r: *Io.Reader, form: u64, implicit: i64, offset_size: usize, address
         }
     }.by;
     switch (form) {
-        0x01 => return skip(r, address_size), // addr
+        0x01 => return .{ .number = try readSized(r, address_size) }, // addr
         0x03 => return skip(r, try r.takeInt(u16, .little)), // block2
         0x04 => return skip(r, try r.takeInt(u32, .little)), // block4
         0x05 => return .{ .number = try r.takeInt(u16, .little) }, // data2
@@ -285,11 +420,12 @@ fn readForm(r: *Io.Reader, form: u64, implicit: i64, offset_size: usize, address
             return .{ .text = std.mem.sliceTo(strings[at..], 0) };
         },
         0x0f => return .{ .number = try r.takeLeb128(u64) }, // udata
-        0x10, 0x17, 0x1d => return skip(r, offset_size), // ref_addr, sec_offset, strp_sup
-        0x11 => return skip(r, 1),
-        0x12 => return skip(r, 2),
-        0x13 => return skip(r, 4),
-        0x14 => return skip(r, 8),
+        0x10, 0x17 => return .{ .number = try readSized(r, offset_size) }, // ref_addr, sec_offset
+        0x1d => return skip(r, offset_size), // strp_sup
+        0x11 => return .{ .number = try readSized(r, 1) }, // ref1
+        0x12 => return .{ .number = try readSized(r, 2) }, // ref2
+        0x13 => return .{ .number = try readSized(r, 4) }, // ref4
+        0x14 => return .{ .number = try readSized(r, 8) }, // ref8
         0x15, 0x1a, 0x1b, 0x22, 0x23 => { // ref_udata, strx, addrx, loclistx, rnglistx
             _ = try r.takeLeb128(u64);
             return .{};
@@ -307,7 +443,7 @@ fn readForm(r: *Io.Reader, form: u64, implicit: i64, offset_size: usize, address
         0x26, 0x2a => return skip(r, 2),
         0x27, 0x2b => return skip(r, 3),
         0x28, 0x2c => return skip(r, 4),
-        else => return error.BadReport,
+        else => return error.BadDebugInfo,
     }
 }
 

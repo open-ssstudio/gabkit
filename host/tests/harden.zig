@@ -1,6 +1,8 @@
 //! The check behind `zig build test-harden`: the stripped hardened fixture holds no unsaved World, error or log name, keeps the
-//! saved names, and a failure it reports decodes with `gk-crash` and the unstripped binary. Prints the strings and symbol counts
-//! of both binaries. Arguments: stripped binary, unstripped binary, gk-crash, fixture source, scratch directory.
+//! saved names, and the failures it reports (a panic, a SIGSEGV and a failed callback) decode with `gk-crash` and the unstripped
+//! binary to the right error and line, also for log lines that are tail calls or go through a wrapper. A report of another build is
+//! refused. Prints the strings and symbol counts of both binaries. Arguments: stripped binary, unstripped binary, gk-crash, fixture
+//! source, scratch directory.
 const std = @import("std");
 
 const forbidden = [_][]const u8{
@@ -48,18 +50,6 @@ pub fn main(init: std.process.Init) !void {
         countForbidden(stripped),
     });
     try std.Io.File.stdout().writeStreamingAll(io, w.buffered());
-    if (args.len > 7) {
-        // The same fixture built without `harden`: what a release build holds today.
-        const plain = try dir.readFileAlloc(io, args[6], a, .limited(512 << 20));
-        var plain_out: [512]u8 = undefined;
-        var pw: std.Io.Writer = .fixed(&plain_out);
-        const plain_stripped = try dir.readFileAlloc(io, args[7], a, .limited(512 << 20));
-        try pw.print("harden counts: plain {d} bytes {d} strings {d} symbols {d} forbidden names; plain stripped {d} bytes {d} strings {d} forbidden names\n", .{
-            plain.len,          countStrings(plain),          countSymbols(plain),            countForbidden(plain),
-            plain_stripped.len, countStrings(plain_stripped), countForbidden(plain_stripped),
-        });
-        try std.Io.File.stdout().writeStreamingAll(io, pw.buffered());
-    }
 
     try dir.createDirPath(io, scratch);
     const prefs = try std.fmt.allocPrint(a, "{s}/prefs", .{scratch});
@@ -69,9 +59,20 @@ pub fn main(init: std.process.Init) !void {
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(120), .clock = .awake } };
 
     const source = try dir.readFileAlloc(io, source_path, a, .limited(1 << 20));
-    const panic_line = lineOf(source, "harden_fixture_panic_line") orelse return error.MissingLineMarker;
+    const panic_line = try markerLine(a, source, "panic");
+    const segv_line = try markerLine(a, source, "segv");
+    const tail_line = try markerLine(a, source, "tail");
+    const wrapped_line = try markerLine(a, source, "wrapped");
 
-    for ([_][]const u8{ "panic", "callback" }) |mode| {
+    const Case = struct { mode: []const u8, error_name: ?[]const u8, lines: []const usize };
+    const cases = [_]Case{
+        .{ .mode = "panic", .error_name = "(error.HardenFixtureUniqueError)", .lines = &.{ panic_line, tail_line, wrapped_line } },
+        .{ .mode = "segv", .error_name = null, .lines = &.{ segv_line, tail_line, wrapped_line } },
+        // The host's own check of the fixture's invalid config fails it.
+        .{ .mode = "callback", .error_name = "(error.InvalidAppConfig)", .lines = &.{} },
+    };
+    for (cases) |case| {
+        const mode = case.mode;
         const crashed = try std.process.run(a, io, .{ .argv = &.{ stripped_path, mode }, .environ_map = init.environ_map, .timeout = timeout });
         if (crashed.term.success()) {
             std.debug.print("harden: {s} did not fail\n", .{mode});
@@ -94,27 +95,42 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("harden: {s}: gk-crash failed\n{s}{s}", .{ mode, decoded.stderr, report });
             return error.DecodeFailed;
         }
-        // The panic unwraps the fixture's own error; the callback fails on the host's check of the fixture's invalid config.
-        const expected_error = if (std.mem.eql(u8, mode, "panic")) "(error.HardenFixtureUniqueError)" else "(error.InvalidAppConfig)";
-        if (std.mem.indexOf(u8, decoded.stdout, expected_error) == null) {
-            std.debug.print("harden: {s}: the decoded report does not name {s}\n{s}", .{ mode, expected_error, decoded.stdout });
+        if (case.error_name) |name| if (std.mem.indexOf(u8, decoded.stdout, name) == null) {
+            std.debug.print("harden: {s}: the decoded report does not name {s}\n{s}", .{ mode, name, decoded.stdout });
             failed = true;
-        }
-        if (std.mem.eql(u8, mode, "panic")) {
-            const expected = try std.fmt.allocPrint(a, "harden_fixture.zig:{d}", .{panic_line});
+        };
+        for (case.lines) |line| {
+            const expected = try std.fmt.allocPrint(a, "harden_fixture.zig:{d})", .{line});
             if (std.mem.indexOf(u8, decoded.stdout, expected) == null) {
-                std.debug.print("harden: panic: the decoded stack has no frame at {s}\n{s}", .{ expected, decoded.stdout });
+                std.debug.print("harden: {s}: the decoded report has nothing at {s}\n{s}", .{ mode, expected, decoded.stdout });
                 failed = true;
             }
         }
         try std.Io.File.stdout().writeStreamingAll(io, decoded.stdout);
+
+        if (std.mem.eql(u8, mode, "panic")) {
+            // A report of another build is refused: change the first digits of its build ID.
+            const marker = "build-id: ";
+            const at = (std.mem.indexOf(u8, report, marker) orelse return error.BadReport) + marker.len;
+            const tampered = try a.dupe(u8, report);
+            tampered[at] = if (tampered[at] == '0') '1' else '0';
+            const tampered_path = try std.fmt.allocPrint(a, "{s}/tampered.txt", .{scratch});
+            try dir.writeFile(io, .{ .sub_path = tampered_path, .data = tampered });
+            const refused = try std.process.run(a, io, .{ .argv = &.{ crash_tool, tampered_path, full_path }, .environ_map = init.environ_map, .timeout = timeout });
+            if (refused.term.success() or std.mem.indexOf(u8, refused.stderr, "BuildIdMismatch") == null) {
+                std.debug.print("harden: gk-crash accepted a report of another build:\n{s}{s}", .{ refused.stderr, refused.stdout });
+                failed = true;
+            }
+        }
     }
     if (failed) return error.HardenCheckFailed;
-    try std.Io.File.stdout().writeStreamingAll(io, "harden: the stripped fixture holds no unsaved name, and both failures decode.\n");
+    try std.Io.File.stdout().writeStreamingAll(io, "harden: the stripped fixture holds no unsaved name, and its failures decode.\n");
 }
 
-fn lineOf(source: []const u8, marker: []const u8) ?usize {
-    const at = std.mem.indexOf(u8, source, marker) orelse return null;
+/// The line of the fixture's `harden_fixture_<name>_line` marker.
+fn markerLine(a: std.mem.Allocator, source: []const u8, name: []const u8) !usize {
+    const marker = try std.fmt.allocPrint(a, "// harden_fixture_{s}_line", .{name});
+    const at = std.mem.indexOf(u8, source, marker) orelse return error.MissingLineMarker;
     return std.mem.count(u8, source[0..at], "\n") + 1;
 }
 

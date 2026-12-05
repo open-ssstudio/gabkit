@@ -70,7 +70,7 @@ live-control server, `--gk-listen`, `gk-ctl`) and `capture` work the same way: t
 release has it only with `.agent_control = true`. To keep all three in a release binary:
 `.host = .{ .profiler = true, .capture = true, .agent_control = true }`. `.harden = true` is the opposite: a release binary with no
 unsaved World names, error names or debug log strings, stripped on install, refused together with the three above
-(docs/host.md "Hardened builds").
+and with `asset_hot_reload` or `ui_hot_reload` (docs/host.md "Hardened builds").
 `templates/minimal/build.zig` is a complete working caller: copy it (desktop through `addGame`, Android through `addMobileApp`).
 `game.dev_dependency` and `game.release_dependency` give `module("gk_devtools")` and the like. Add `.gk-dev*/` to the game's
 `.gitignore`. Android and iOS builds do not use `addGame` (it panics for them): they stay on `addMobileApp` and
