@@ -324,19 +324,19 @@ pub const Batch = struct {
         batch.depth -= 1;
     }
 
-    /// What a sprite quad and a fill piece share: the sample the drawer can really use, the pipeline and the vertex style.
-    const Begin = struct { sample: Sample, pipeline: SpritePipeline, straight: bool, style: GlyphStyle, clip: Clip };
+    /// What a sprite quad and a fill piece share besides the vertex style: the sample the drawer can really use, the
+    /// pipeline, whether the blend is straight, and the clip.
+    const Begin = struct { sample: Sample, pipeline: SpritePipeline, straight: bool, clip: Clip };
 
     /// Null when the clip is empty, so nothing is drawn. `tiled` sprites and runs under a material, a soft mask or a blend
-    /// the sharp shaders do not cover draw `sharp` as `point`.
-    inline fn begin(batch: *Batch, s: Sprite, requested: Sample, glyph: GlyphStyle, tiled: bool) ?Begin {
+    /// the sharp shaders do not cover draw `sharp` as `point`. `style` is the caller's, filled in place.
+    inline fn begin(batch: *Batch, s: *const Sprite, requested: Sample, tiled: bool, style: *GlyphStyle) ?Begin {
         const pipeline = SpritePipeline.forBlend(s.blend);
         const sample = if (tiled or batch.material != 0 or pipeline != .alpha or !std.meta.eql(batch.mask, draw.no_masks)) requested.unsharp() else requested;
         std.debug.assert(!s.premultiplied_input or pipeline != .alpha);
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return null;
         std.debug.assert(batch.used < batch.vertices.len);
-        var style = glyph;
         var straight = false;
         switch (sample) {
             .sprite_point, .sprite_linear, .sprite_mip_point, .sprite_mip_linear, .sprite_sharp, .sprite_mip_sharp => {
@@ -365,16 +365,16 @@ pub const Batch = struct {
             .glyph_point, .glyph_linear => {},
         }
         style.layer_and_slot |= @as(u32, batch.paint_slot) << 16;
-        return .{ .sample = sample, .pipeline = pipeline, .straight = straight, .style = style, .clip = clip };
+        return .{ .sample = sample, .pipeline = pipeline, .straight = straight, .clip = clip };
     }
 
     pub fn quad(batch: *Batch, sprite: Sprite, requested: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
-        var s = sprite;
-        const tiled = s.tile.active();
-        const prep = batch.begin(s, requested, glyph, tiled) orelse return;
+        const tiled = sprite.tile.active();
+        var style = glyph;
+        const prep = batch.begin(&sprite, requested, tiled, &style) orelse return;
         const sample = prep.sample;
         const clip = prep.clip;
-        const style = prep.style;
+        var s = sprite;
         // A material may need room around the sprite: grow src and dst by the padding.
         if (batch.material != 0 and batch.material_pad != 0) {
             const pad: f32 = @floatFromInt(batch.material_pad);
@@ -439,7 +439,8 @@ pub const Batch = struct {
     /// is not a rectangle. `cell` is the whole unclipped cell: it names the texture, the tint and the source bounds a sharp
     /// sample stays inside. `wrap` samples with the repeating samplers, for a tile whose source runs past the texture.
     pub fn piece(batch: *Batch, cell: Sprite, requested: Sample, affine: ?draw.Affine, p: host.ui.fill.Piece, wrap: bool) void {
-        const prep = batch.begin(cell, requested, .{}, wrap) orelse return;
+        var style: GlyphStyle = .{};
+        const prep = batch.begin(&cell, requested, wrap, &style) orelse return;
         const run = batch.nextRun(cell.texture, prep.sample, prep.pipeline, prep.straight, wrap, prep.clip, batch.moving_stack[batch.depth]);
         const iw = 1 / @as(f32, @floatFromInt(cell.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(cell.texture.height));
@@ -451,7 +452,7 @@ pub const Batch = struct {
                 run.bounds[2] = @max(run.bounds[2], pos[0]);
                 run.bounds[3] = @max(run.bounds[3], pos[1]);
             }
-            batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ texel[0] * iw, texel[1] * ih }, .tint = cell.tint, .glyph = prep.style };
+            batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ texel[0] * iw, texel[1] * ih }, .tint = cell.tint, .glyph = style };
             batch.used += 1;
         }
         run.count += 6;

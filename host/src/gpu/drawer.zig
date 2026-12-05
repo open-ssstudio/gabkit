@@ -1547,6 +1547,8 @@ pub const Drawer = struct {
     atlas_slot: ?usize = null,
     queued: std.ArrayList(QueuedUpload) = .empty,
     upload_pixels: std.ArrayList(u8) = .empty,
+    /// The joined rows `holdUpload` builds; kept, so skipped frames allocate nothing once it has held a page.
+    hold_scratch: std.ArrayList(u8) = .empty,
     logged_growth: bool = false,
     /// A UI node asked for `Filter.sharp` before `enableSharp` (logged once).
     logged_sharp_node: bool = false,
@@ -1777,6 +1779,7 @@ pub const Drawer = struct {
         for (drawer.arrays) |array| drawer.allocator.free(array.pages);
         drawer.queued.deinit(drawer.allocator);
         drawer.upload_pixels.deinit(drawer.allocator);
+        drawer.hold_scratch.deinit(drawer.allocator);
         drawer.warm_targets.deinit(drawer.allocator);
         drawer.allocator.free(drawer.regions);
         drawer.batch.deinit(drawer.allocator);
@@ -4218,10 +4221,11 @@ pub const Drawer = struct {
     /// `Frame.skipPresent`) would lose them and its glyphs would never show. The drawer copies the pixels and applies them,
     /// in order, before the next frame's own.
     ///
-    /// The held set stays small however many frames are skipped: the text engine uploads whole rows of a page, so rows that
-    /// overlap or touch a held band of the same page join it into one band, the newer pixels over the older. Bands that do
-    /// not touch stay apart (the rows between them are not known here), so at most half the page's rows are held per page.
-    /// Allocates while a band grows, which only happens on skipped frames.
+    /// The held set stays bounded however many frames are skipped: the text engine uploads whole rows of a page, so rows
+    /// that overlap or touch a held band of the same page join it into one band, the newer pixels over the older. Bands that
+    /// do not touch stay apart (the rows between them are not known here). The held pixels never exceed one page per atlas
+    /// page, and rows a held band already has are written in place. Allocates only while the held pixels or the join buffer
+    /// grow to a size they have not had before.
     pub fn holdText(drawer: *Drawer, text: Text) !void {
         if (text.uploads.len == 0) return;
         // Validate against both applied and pending pages without publishing the new mapping, as `queueUploads` does.
@@ -4243,9 +4247,9 @@ pub const Drawer = struct {
         if (capacity_error) return error.AtlasCapacity;
     }
 
-    /// Whether a queued upload is a band of whole rows of its page.
-    fn wholeRows(item: QueuedUpload) bool {
-        return item.upload.x == 0 and item.upload.w == item.info.w;
+    /// Whether a queued upload is a band of whole rows of a page that is `info.w` wide.
+    fn wholeRows(item: QueuedUpload, info: ui.text_api.AtlasInfo) bool {
+        return item.info.w == info.w and item.upload.x == 0 and item.upload.w == info.w;
     }
 
     /// Adds `u` to the queue, joining the held bands of its page that it overlaps or touches (see `holdText`).
@@ -4256,7 +4260,7 @@ pub const Drawer = struct {
         // A partial-width upload has no rows to join: a page that holds one keeps its uploads in order instead.
         var rows_only = u.x == 0 and u.w == info.w;
         for (drawer.queued.items) |item| {
-            if (item.upload.atlas == u.atlas and !wholeRows(item)) rows_only = false;
+            if (item.upload.atlas == u.atlas and !wholeRows(item, info)) rows_only = false;
         }
         if (rows_only) {
             var grew = true;
@@ -4274,6 +4278,15 @@ pub const Drawer = struct {
                 }
             }
         }
+        const w: usize = info.w;
+        if (rows_only and joins) {
+            // A held band that already has all the new rows takes them in place.
+            for (drawer.queued.items) |item| {
+                if (item.upload.atlas != u.atlas or item.upload.y > u.y or item.upload.y + item.upload.h < u.y + u.h) continue;
+                @memcpy(drawer.upload_pixels.items[item.start + (u.y - item.upload.y) * w ..][0..u.pixels.len], u.pixels);
+                return;
+            }
+        }
         if (!rows_only or !joins) {
             try drawer.upload_pixels.ensureUnusedCapacity(drawer.allocator, u.pixels.len);
             try drawer.queued.ensureUnusedCapacity(drawer.allocator, 1);
@@ -4284,9 +4297,8 @@ pub const Drawer = struct {
             return;
         }
         // The joined band: the held bands it covers in queue order, then the new rows over them.
-        const w: usize = info.w;
-        const merged = try drawer.allocator.alloc(u8, (hi - lo) * w);
-        defer drawer.allocator.free(merged);
+        try drawer.hold_scratch.resize(drawer.allocator, (hi - lo) * w);
+        const merged = drawer.hold_scratch.items;
         try drawer.queued.ensureUnusedCapacity(drawer.allocator, 1);
         try drawer.upload_pixels.ensureUnusedCapacity(drawer.allocator, merged.len);
         const items = drawer.queued.items;

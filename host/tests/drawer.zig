@@ -6077,7 +6077,8 @@ test "held glyph uploads of many skipped frames stay one page, and the next fram
     var device = try materialDevice();
     defer sdl.SDL_Quit();
     defer device.deinit();
-    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .bitmap = .{ .width = 8, .height = 16, .layers = 1 } });
+    var counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counts.allocator(), device, .{ .bitmap = .{ .width = 8, .height = 16, .layers = 1 } });
     defer drawer.deinit();
     var reference = try gpu.Drawer.init(std.testing.allocator, device, .{ .bitmap = .{ .width = 8, .height = 16, .layers = 1 } });
     defer reference.deinit();
@@ -6088,12 +6089,16 @@ test "held glyph uploads of many skipped frames stay one page, and the next fram
     const commands = [_]ui.draw.Command{bandGlyph()};
     const clear: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     // Two thousand skipped frames, each rewriting a band that overlaps or touches the last one: they join into one.
+    var warm_allocs: usize = 0;
     for (0..2000) |i| {
+        if (i == 100) warm_allocs = counts.alloc_index + counts.resize_index;
         const top: u32 = @intCast((i * 3) % 12);
         try drawer.holdText(font.write(top, top + 4, @intCast(40 + i % 200)));
         try std.testing.expect(drawer.queued.items.len <= 2);
         try std.testing.expect(drawer.upload_pixels.items.len <= BandFont.page_w * BandFont.page_h);
     }
+    // Once the first hundred frames have grown the buffers, a skipped frame allocates nothing.
+    try std.testing.expectEqual(warm_allocs, counts.alloc_index + counts.resize_index);
     drawer.queued.clearRetainingCapacity();
     drawer.upload_pixels.clearRetainingCapacity();
     font.pixels = @splat(0);

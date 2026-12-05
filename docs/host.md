@@ -1048,8 +1048,8 @@ separate thread-local pointer scoped to the call. No SDL calls or SDL allocator 
    once. If the drawer returns `error.UploadQueueAllocation`, retry the same snapshot before
    the next capture. An allocation failure after queuing leaves the snapshot with the drawer.
    A snapshot whose frame is then not rendered (the engine's `Frame.skipPresent`) must still reach the drawer: pass it to
-   `Drawer.holdText`, which queues it for the next frame that renders and joins the held rows of a page into one band, so
-   any number of skipped frames holds at most a page. The engine's render plugin does this itself, for a skipped present and for a
+   `Drawer.holdText`, which queues it for the next frame that renders and joins held rows of a page that it overlaps or touches
+   into one band, so any number of skipped frames holds at most a page of pixels, and allocates nothing once warm. The engine's render plugin does this itself, for a skipped present and for a
    held failure of its present.
 3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
