@@ -2533,16 +2533,19 @@ the GPU idle and inflates every pass), taken from the per-pass timing. Runs diff
 | post `high` | 13.5 | bloom 5.6 (9 passes), composite 3.8, world 3.8 |
 | post `medium` HDR | 17.7 | bloom 6.7, composite 6.1, world 3.8 |
 | post `medium`, world 360 tall (pixel-art mode) | 3.1 | composite 1.3, bloom 0.8, world 0.4, resolve 0.3 |
-| lights only, 0 lights | 7.8 | world 4.9 (with the multiply), composite 2.6, light pass 0.2 |
-| lights only, 24 lights | 8.4 | world 4.8, composite 2.1, light pass 1.0 |
-| lights only, 24 lights with shadows | 10.8 | world 5.0, light pass 3.2, composite 2.4 |
-| lights only, 48 lights (32 shadowed) | 12.5 | light pass 5.1, world 5.0, composite 2.2 |
+| lights only, 0 lights | 5.4 | main pass 5.1 (the world and the multiply), light pass 0.2 |
+| lights only, 24 lights | 6.3 | main pass 5.1, light pass 1.1 |
+| lights only, 24 lights with shadows | 8.4 | main pass 5.1, light pass 3.2 (2 passes) |
+| lights only, 48 lights (32 shadowed) | 10.0 | light pass 5.0 (2 passes), main pass 4.9 |
 | post `medium` and 24 shadowed lights | 17.7 | bloom 5.7, world 4.8, composite 3.7, light pass 3.2 |
 | post `medium` HDR and 24 shadowed lights | 22.1 | bloom 6.3, composite 5.6, world 4.6, light pass 3.0 |
 | post `high`, lights `high`, 24 shadowed lights | 19.8 | bloom 7.1, world 4.7, composite 3.9, light pass 3.8 |
 
 What the ablations say (all with the same scene):
 
+- **A lit frame with post off used to cost a world pass and a plain copy of it.** The copy to the output cost 2.1 to 2.6 ms, so those four rows read
+  7.8, 8.4, 10.8 and 12.5 ms. The lit world now draws straight to the output (see [2D lighting](#2d-lighting)): the same pixels, byte for byte on
+  the phone, for 2.4 ms less in every row.
 - **The chain is texture-tap and bandwidth bound.** The phone does about one full-screen texture tap per nanosecond per
   pixel. A plain copy composite costs 2.4 ms (read and write 4.6 MB each), the LUT grade adds 0.8 ms (two taps), the vignette 0.07 ms,
   the bloom tap 1.7 ms, the light multiply about 1.0 ms. A pass with almost no pixels still costs 0.2 to 0.3 ms.
@@ -3145,9 +3148,12 @@ const layers = [_]gpu.Layer{
   swapchain format. At tier `off` the pipelines still exist but no target or pass does. RGBA8 unless `Config.hdr` is on,
   so the sum of all lights clamps at 1 per channel; with HDR the light target is RGBA16F and lights brighten
   ([HDR post](#hdr-post)).
-- **With post off.** Lighting implies a world target. At post tier `off` (or no `enablePost`) a lit bracket uses the off
-  tier's configuration: a world target and a composite that runs no effect. At the other tiers the chain is unchanged
-  and bloom sees the lit image.
+- **With post off.** At post tier `off` (or no `enablePost`) nothing reads the world, so a lit bracket draws straight to the output: the
+  light pass runs first, then the world, the multiply and the layers after the `lights` layer go into the primary pass. There is no
+  world pass and no composite (the composite was a plain copy that cost 2 to 3 ms on a Mali-G57, see
+  [2D post, lights and shadows on a Mali-G57](#2d-post-lights-and-shadows-on-a-mali-g57)). The pixels are the same, within the rounding
+  of the old copy. A bracket that holds a `scene3d` layer keeps the world target (its depth of field, depth and pixel grid belong to it), and so does a
+  bracket after something else drew to the output. At the other tiers the chain is unchanged and bloom sees the lit image.
 - **One lit group per frame**, in the post bracket. `error.LightsNotInPost` (a lights layer outside `post_world` ...
   `post`), `LightsRepeated` (a second lights layer, or a second lit group), `InvalidLight` and `InvalidLightLayer` (non-finite values, a radius or size at or below 0, a negative
   intensity or falloff, a scale at or below 0), `LightingNotEnabled` (`setLightConfig` before `enableLighting`) and
@@ -3173,12 +3179,13 @@ target) over the post tier's count, plus one draw for the multiply and one per r
 | Tier | Light target (of the world target) | Lights per frame | Normal maps | At 1080 x 2400 | Passes, post off | Passes with post |
 |---|---|---|---|---|---|---|
 | `off` | none | 0 | no | 0 | 1 | post tier's |
-| `low` | 0.25 | 32 | no | 270 x 600, 0.65 MB | 3 | post tier's + 1 |
-| `medium` | 0.5 | 64 | no | 540 x 1200, 2.6 MB | 3 | post tier's + 1 |
-| `high` | 0.5 | 128 | yes | 540 x 1200, 2.6 MB | 3 | post tier's + 1 |
+| `low` | 0.25 | 32 | no | 270 x 600, 0.65 MB | 2 | post tier's + 1 |
+| `medium` | 0.5 | 64 | no | 540 x 1200, 2.6 MB | 2 | post tier's + 1 |
+| `high` | 0.5 | 128 | yes | 540 x 1200, 2.6 MB | 2 | post tier's + 1 |
 
-Passes with post off are the light pass, the world pass and the composite's main pass; the world target at post tier
-`off` is full size (10.4 MB at 1080 x 2400). `Config` overrides the tier's `scale` (0.125 to 1), `max_lights` (up to 1024)
+Passes with post off are the light pass and the primary pass (the lit world draws straight to the output); a bracket with a `scene3d`
+layer still adds the world pass and the composite's main pass, which is 3. The world target at post tier `off` is full size
+(10.4 MB at 1080 x 2400) and is still made for a lit frame, though a direct frame does not draw into it. `Config` overrides the tier's `scale` (0.125 to 1), `max_lights` (up to 1024)
 and `normal_maps`. Lights over the cap are dropped and counted (`lights_dropped`); lights wholly off the target are
 culled and not counted.
 
@@ -3616,7 +3623,7 @@ A drained ring's storage is reused for the next registration.
 | `gpu_ns` | **approximate** GPU time, see below |
 | `draws`, `vertices`, `quads`, `instances` | `Stats` of the presents; instances are sprite plus particle instances |
 | `material_switches` | draws whose [sprite material](#sprite-materials) differs from the previous draw's (0 in a frame with no material) |
-| `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post; 1 for a lit frame with post off, the composite that applies no effect; the world pass is not counted) |
+| `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post, and for a lit frame with post off, which draws straight to the output; the world pass is not counted) |
 | `light_passes`, `lights`, `lights_dropped`, `shadow_occluders_dropped`, `shadow_segments_dropped` | [2D lighting](#2d-lighting) passes including contributor passes, lights drawn this frame (point plus sprite), lights over the tier's cap, and occluders and polygon segments the shadow2d contributor left out over its caps |
 | `light_contributors_skipped` | invalid or unprepared 2D light contributors and failed contributor callbacks |
 | `uploads`, `upload_bytes` | copies (atlas regions, deferred textures and region tables) and every byte copied to the GPU: vertices, paints, instances, particles, atlas pixels, textures |

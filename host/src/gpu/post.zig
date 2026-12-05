@@ -577,7 +577,7 @@ pub const State = struct {
     }
 
     /// The config the targets and passes follow: the game's when post is on, and the `off` tier when only a lit bracket
-    /// needs the world target (lighting implies a world target; the composite then runs no effect).
+    /// needs the world target (a bracket with a `scene3d` layer; a plain lit bracket draws straight to the output).
     pub fn effective(state: State) Config {
         return if (state.on()) state.config else .{ .quality = .off };
     }

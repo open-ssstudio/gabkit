@@ -107,12 +107,12 @@ pub const siege_post = struct {
     pub const max_draws: usize = 110;
 };
 
-/// The same siege replay at night (`Rig.useLights`: the field lit at the medium tier through a world target with no post
+/// The same siege replay at night (`Rig.useLights`: the field lit at the medium tier, straight to the output with no post
 /// effect, a lantern on the core, a glow on each shot and on struck enemies, the HUD after it). Added with R4; the four
-/// goldens above are unchanged. The draw hash covers the lights and the ambient; it changed once, when the light pass moved ahead of the world pass's runs (the review fix that lets layers after `.lights` draw unlit).
+/// goldens above are unchanged. The draw hash covers the lights and the ambient; it changed when the light pass moved ahead of the world pass's runs (the review fix that lets layers after `.lights` draw unlit), and again when a lit frame with post off stopped building a world pass and a composite (it draws straight to the output; the passes are part of the hash).
 pub const siege_lit = struct {
     pub const state_hash = siege.state_hash;
-    pub const draw_hash: u64 = 0x8b0c0329a11d9498;
+    pub const draw_hash: u64 = 0x54cba4cfa3d8511f;
     pub const max_vertices: usize = 8700;
     pub const max_draws: usize = 110;
 };

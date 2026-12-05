@@ -130,11 +130,31 @@ test "ambient light alone multiplies the world, with post off" {
         const stats = try renderLit(&drawer, &target, &full_world, .{ .ambient = ambient }, .{}, &.{}, &pixels);
         reference(&expected, ambient, &.{});
         try expectNear("ambient multiply", &pixels, &expected, 1);
-        // Light pass, world pass, and the primary pass of the composite (which runs no effect).
-        try std.testing.expectEqual(@as(usize, 3), stats.passes);
+        // Light pass and the primary pass: with post off the lit world draws straight to the output, with no world target and no composite.
+        try std.testing.expectEqual(@as(usize, 2), stats.passes);
         try std.testing.expectEqual(@as(usize, 1), stats.light_passes);
         try std.testing.expectEqual(@as(usize, 0), stats.lights);
     }
+}
+
+test "a swapchain format other than RGBA8 gets the light multiply, whichever of lighting and the format came first" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const bgra = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    // A lit frame with post off draws into the primary pass, so that pass's pipelines need the multiply (a lit bracket used to draw into
+    // the RGBA8 world target).
+    var first = try newDrawer(device, exact);
+    defer first.deinit();
+    try first.warm(.{ .target = target, .swapchain_format = bgra });
+    try std.testing.expect(first.swapchain_pipelines.light.apply != null);
+    var second = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer second.deinit();
+    try second.warm(.{ .target = target, .swapchain_format = bgra });
+    try second.enableLighting(exact);
+    try std.testing.expect(second.swapchain_pipelines.light.apply != null);
 }
 
 test "a point light at its centre, half radius, radius and outside matches the reference" {
@@ -376,9 +396,9 @@ test "tiers: pass counts, target sizes, light caps and resident memory" {
     const Row = struct { quality: gpu.LightQuality, passes: usize, light_passes: usize, lights: usize, edge: u32 };
     const rows = [_]Row{
         .{ .quality = .off, .passes = 1, .light_passes = 0, .lights = 0, .edge = 0 },
-        .{ .quality = .low, .passes = 3, .light_passes = 1, .lights = 32, .edge = 16 },
-        .{ .quality = .medium, .passes = 3, .light_passes = 1, .lights = 64, .edge = 32 },
-        .{ .quality = .high, .passes = 3, .light_passes = 1, .lights = 128, .edge = 32 },
+        .{ .quality = .low, .passes = 2, .light_passes = 1, .lights = 32, .edge = 16 },
+        .{ .quality = .medium, .passes = 2, .light_passes = 1, .lights = 64, .edge = 32 },
+        .{ .quality = .high, .passes = 2, .light_passes = 1, .lights = 128, .edge = 32 },
     };
     for (rows) |row| {
         try drawer.setLightConfig(.{ .quality = row.quality });
@@ -571,8 +591,8 @@ test "many lights are one draw, and a lit frame is steady-state allocation free 
     const layers = litLayers(&storage, &full_world, .{ .point = &many, .ambient = rgb(30, 30, 60) }, .{}, &.{});
     try drawer.warm(.{ .target = target, .frame = .{ .clear = black, .layers = layers } });
     const stats = try composed(&drawer, target, .{ .clear = black, .layers = layers });
-    // World solid, the multiply, all lights in one run, the composite: four draws.
-    try std.testing.expectEqual(@as(usize, 4), stats.draws);
+    // World solid, the multiply, all lights in one run: three draws (post is off, so there is no composite).
+    try std.testing.expectEqual(@as(usize, 3), stats.draws);
     try std.testing.expectEqual(@as(usize, 60), stats.lights);
     const allocations = counter.allocations;
     const resizes = counter.resize_index;
@@ -826,10 +846,11 @@ test "empty light contributor list preserves lit pixels, passes and digest" {
     var after: [size * size * 4]u8 = undefined;
     const a = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &before);
     const digest = drawer.frameDigest();
-    // Recorded from the same fixture against 668d62b, before the hook existed.
-    try std.testing.expectEqual(@as(u64, 0x8569e8bff14bf3d4), digest);
-    try std.testing.expectEqual(@as(usize, 4), a.draws);
-    try std.testing.expectEqual(@as(usize, 3), a.passes);
+    // Recorded from the same fixture before the hook existed (668d62b: 0x8569e8bff14bf3d4), then again when a lit frame with post off
+    // stopped building a world pass and a composite (the passes are part of the digest).
+    try std.testing.expectEqual(@as(u64, 13822744334148910961), digest);
+    try std.testing.expectEqual(@as(usize, 3), a.draws);
+    try std.testing.expectEqual(@as(usize, 2), a.passes);
     var probe: LightProbe = .{};
     try drawer.prepareLightContributor(hl.contributor(LightProbe, &probe, &.{}, 0), .{});
     defer drawer.releaseLightContributor(&probe);
@@ -983,8 +1004,8 @@ test "point shadows preserve front light and ambient, seal a box, and repeat exa
     for (0..64) |_| {
         const warm_stats = try composed(&drawer, target, frame);
         try std.testing.expectEqual(@as(usize, 0), warm_stats.light_contributors_skipped);
-        try std.testing.expectEqual(@as(usize, 3), warm_stats.passes);
-        try std.testing.expectEqual(@as(usize, 4), warm_stats.draws);
+        try std.testing.expectEqual(@as(usize, 2), warm_stats.passes);
+        try std.testing.expectEqual(@as(usize, 3), warm_stats.draws);
     }
     try drawer.wait();
     try std.testing.expectEqual(allocations, counter.allocations);
@@ -1015,7 +1036,7 @@ test "point lights beyond the shadow budget stay lit" {
     const stats = try renderLit(&drawer, &target, &full_world, .{ .point = &points, .contributors = &.{contributor} }, .{}, &.{}, &pixels);
     try std.testing.expectEqual(@as(usize, points.len), stats.lights);
     try std.testing.expectEqual(@as(usize, 1), stats.shadow_lights_dropped);
-    try std.testing.expectEqual(@as(usize, 5), stats.draws); // One extra draw switches to the base point pipeline.
+    try std.testing.expectEqual(@as(usize, 4), stats.draws); // One extra draw switches to the base point pipeline.
     try std.testing.expect(redAt(&pixels, 40, 32) > 70);
 }
 
@@ -1077,8 +1098,8 @@ test "light contributors draw after point lights in stable order with their own 
     const stats = try renderLit(&drawer, &target, &full_world, .{ .point = &points, .contributors = &contributors }, .{}, &.{}, &pixels);
     const at = (32 * size + 32) * 4;
     try expectNear("add and multiply the built-in point light", pixels[at..][0..3], &.{ 50, 20, 15 }, 1);
-    try std.testing.expectEqual(@as(usize, 6), stats.draws);
-    try std.testing.expectEqual(@as(usize, 3), stats.passes);
+    try std.testing.expectEqual(@as(usize, 5), stats.draws);
+    try std.testing.expectEqual(@as(usize, 2), stats.passes);
     try std.testing.expectEqual(@as(usize, 0), stats.light_contributors_skipped);
 }
 
