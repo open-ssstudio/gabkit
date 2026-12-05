@@ -5664,6 +5664,18 @@ const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics 
   in `stats().failed` and logs once.
 - **Check on a device.** One Bluetooth pad: the game sees `SDL_EVENT_GAMEPAD_ADDED` and button events, `play(3)` after a pad press
   rumbles the pad and not the phone, a tap on the screen sends the next play to the phone, and unplugging the pad does the same.
+  **Not checked yet (2026-12-06: the owner had no gamepad, to be done later).** Run it with the [device run](#device-runs) `live` mode, which opens the pad, logs every event with a
+  timestamp under the tag `GabKitDevRun` (`adb logcat -v epoch -s GabKitDevRun:I`) and reports it in `gk-ctl --adb dev.gabkit.devrun get live` (`pad`, `haptics`). Build it with
+  `cd host/tests/devrun && zig build -Dsurface-scale=0.8`, install, then `adb shell setprop debug.gabkit.devrun.mode live` and start the app. The steps, one action each:
+  1. Connect a gamepad to the phone over Bluetooth or USB. Expect `PAD added <name>` and `pad.open` true.
+  2. Press A. Expect `PAD button a` and `pad.last_button` "a".
+  3. Press B, X and Y. Expect each name, and a short buzz in the pad each time (tick, click, heavy click, double click) and none in the phone.
+  4. Pull the right trigger past half way, twice. Expect `PAD right trigger ... one-shot 120 ms` twice and the pad buzzing for about 0.1 s each time.
+  5. Hold the left stick at a corner. Expect `PAD left stick past 12000`, then `back to centre` on release.
+  6. Tap the screen. Expect `TOUCH down` and the phone (not the pad) buzzing, `haptics.device` "ready".
+  7. Press A again. Expect the pad (not the phone) buzzing.
+  8. Disconnect the pad, then tap the screen. Expect `PAD removed` and the phone buzzing.
+  9. Touch each screen corner with a finger (no pad needed). Expect a white square under the finger and `TOUCH down` at the corner's pixels. At `surface_scale` 0.8 this is the real-finger check of touch mapping that is still owed.
 
 ### Connectivity
 
