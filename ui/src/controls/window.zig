@@ -1,8 +1,10 @@
 //! Floating windows of GabKit UI. A `Set` owns a fixed list of windows over one canvas: each has a title bar with a
 //! collapse and a close button, drags by the title bar, resizes from all four edges and corners, folds to its title
 //! bar, fades when the pointer is elsewhere, and stacks in z-order with a click raising and focusing it. It sits beside
-//! `panels.zig` (splitters): a splitter divides one container, a window floats over the rest. Docking is planned on the
-//! same control and the same `State`.
+//! `panels.zig` (splitters): a splitter divides one container, a window floats over the rest. Docking is on the same
+//! control and the same `State`: a window dropped on another's title bar becomes a tab of it (a group shares one frame,
+//! rectangle and fold, and the active tab's frame shows), and a window dropped on the left, right or bottom edge snaps
+//! into a column or strip that follows the bounds. The middle stays empty. There is no split tree.
 //!
 //! A window is a `EkWindow` instance (`host/tools/editkit/EkWindow.ui.zon`): `Bar` (with `Title`, `CollapseSlot/Collapse`,
 //! `CloseSlot/Close` and `Focus`) over a clipped `Body` that the screen fills through `.mount = "Body"`. The set writes the frame's
@@ -36,7 +38,18 @@ pub const drag_slop: f32 = 5;
 pub const double_click: f32 = 0.35;
 pub const fold_seconds: f32 = 0.14;
 pub const max_windows = 16;
-pub const version = 2;
+/// The layout file's version. Version 2 files (all floating) are still read.
+pub const version = 3;
+/// A drop within this many pixels of the left, right or bottom edge of the bounds snaps the window there.
+pub const snap_zone: f32 = 40;
+/// The widest a tab of a group's title bar gets.
+pub const tab_max_width: f32 = 120;
+const tab_min_width: f32 = 40;
+/// The most a docked edge takes of the bounds' width (a column) or height (the bottom strip).
+const dock_max_fraction: f32 = 0.5;
+const dock_max_fraction_bottom: f32 = 0.6;
+/// A canvas keeps at least this much (or a quarter of its width) between the left and right columns for the game.
+const game_min_width: f32 = 160;
 const z_limit: u16 = 60000;
 /// The template's state category for the fold: `expanded` and `collapsed`. A template without it keeps its icon.
 pub const fold_category = "fold";
@@ -53,6 +66,10 @@ pub const Skin = struct {
     collapse: Rect = .{ .x = -42, .y = 3, .w = 18, .h = 18 },
 };
 
+/// Where a window sits: floating, or snapped to an edge of the bounds. Windows on the left and right edges stack in a
+/// full-height column, those at the bottom sit side by side in a strip between the columns.
+pub const Dock = enum { float, left, right, bottom };
+
 /// What a layout file keeps of one window.
 pub const State = struct {
     rect: Rect = .{ .x = 40, .y = 60, .w = 320, .h = 240 },
@@ -61,6 +78,13 @@ pub const State = struct {
     visible: bool = true,
     /// 0 to 1, the window's own transparency; `Set.idle_fade` multiplies it while the pointer is elsewhere.
     opacity: f32 = 1,
+    dock: Dock = .float,
+    /// 0 for a window on its own. Windows with the same nonzero group are tabs of one frame: they share the rectangle,
+    /// the dock and the fold, and only the active one shows. A group has at least two open windows and one active.
+    group: u8 = 0,
+    active: bool = true,
+    /// The order among the units (a window or a group) of one dock edge, low first.
+    slot: u8 = 0,
 };
 
 pub const Config = struct {
@@ -124,6 +148,8 @@ pub const Window = struct {
     /// The owner shows the window without opening it in the layout (a console shown alone): not persisted.
     transient: bool = false,
     skin: Skin = .{},
+    /// The size before the window was snapped to an edge, which a drag out restores; 0 when unknown.
+    float_size: [2]f32 = .{ 0, 0 },
     /// The template has the `fold` states.
     fold_states: bool = false,
     binding: ?Binding = null,
@@ -131,7 +157,7 @@ pub const Window = struct {
     applied_valid: bool = false,
 };
 
-pub const Part = enum { body, title, collapse, close, edge };
+pub const Part = enum { body, title, collapse, close, edge, tab };
 
 pub const Edge = packed struct(u4) {
     left: bool = false,
@@ -149,11 +175,21 @@ pub const Hit = struct {
     part: Part,
     /// Which edges or corner the press grabs, for `.edge`.
     edge: Edge = .{},
+    /// Which tab of the window's group, for `.tab`.
+    tab: u8 = 0,
+};
+
+/// Where a dragged window would land if it were dropped now.
+pub const Drop = union(enum) {
+    none,
+    /// A tab of this window's group.
+    tab: usize,
+    edge: Dock,
 };
 
 const Drag = union(enum) {
     none,
-    title: struct { window: usize, x: f32, y: f32, grab_x: f32, grab_y: f32, moving: bool },
+    title: struct { window: usize, x: f32, y: f32, grab_x: f32, grab_y: f32, moving: bool, from_tab: bool = false },
     resize: struct { window: usize, edge: Edge, start: Rect, x: f32, y: f32 },
 };
 
@@ -178,6 +214,11 @@ pub const Set = struct {
     /// The persisted layout changed since the owner last cleared this; a drag in progress should delay the save.
     dirty: bool = false,
     drag: Drag = .none,
+    /// While a window is dragged: where releasing it would put it. The owner may draw `dropPreview`.
+    drop: Drop = .none,
+    /// How far the left and right columns reach in and how tall the bottom strip is, canvas pixels: set by the first
+    /// window snapped to the edge and by resizing it, kept while the edge is empty, clamped to the bounds on use.
+    dock_size: [3]f32 = .{ 320, 320, 240 },
     clock: f32 = 0,
     last_click_window: ?usize = null,
     last_click: f32 = -10,
@@ -231,12 +272,12 @@ pub const Set = struct {
 
     /// Size and position within the bounds: at least the minimum size, no larger than the bounds, wholly inside them
     /// (or flush at the top-left when it cannot fit, which keeps the title bar reachable).
-    fn clampRect(set: *const Set, w: *const Window, r: Rect, h_override: ?f32) Rect {
+    fn clampRect(set: *const Set, min: [2]f32, r: Rect, h_override: ?f32) Rect {
         const b = set.bounds;
         if (b.w <= 0 or b.h <= 0) return r;
         var out = r;
-        out.w = std.math.clamp(r.w, w.min_w, @max(w.min_w, b.w));
-        out.h = std.math.clamp(r.h, w.min_h, @max(w.min_h, b.h));
+        out.w = std.math.clamp(r.w, min[0], @max(min[0], b.w));
+        out.h = std.math.clamp(r.h, min[1], @max(min[1], b.h));
         const shown_h = h_override orelse out.h;
         out.x = std.math.clamp(r.x, b.x, @max(b.x, b.x + b.w - out.w));
         out.y = std.math.clamp(r.y, b.y, @max(b.y, b.y + b.h - shown_h));
@@ -245,7 +286,8 @@ pub const Set = struct {
 
     fn constrain(set: *Set, i: usize) void {
         const w = &set.items[i];
-        w.state.rect = set.clampRect(w, w.state.rect, if (w.state.collapsed) w.skin.bar_height else null);
+        w.state.rect = set.clampRect(set.minSize(i), w.state.rect, if (w.state.collapsed) w.skin.bar_height else null);
+        set.syncGroup(i);
     }
 
     pub fn setBounds(set: *Set, bounds: Rect) void {
@@ -253,9 +295,10 @@ pub const Set = struct {
         set.fit();
     }
 
-    /// Pulls every window back inside the bounds (a canvas resize).
+    /// Pulls every window back inside the bounds (a canvas resize) and lays the docked ones out again.
     pub fn fit(set: *Set) void {
         for (0..set.items.len) |i| set.constrain(i);
+        set.layoutDocks();
     }
 
     // ── hit testing ─────────────────────────────────────────────────────────────────────────────
@@ -270,19 +313,31 @@ pub const Set = struct {
             r;
         if (!inside(reach, x, y)) return null;
         if (resizing) {
-            const edge: Edge = .{
+            // A docked window resizes from its inner edge only: the column or strip it sits in.
+            const edge = dockEdge(w.state.dock, .{
                 .left = x < r.x + grip_in,
                 .right = x >= r.x + r.w - grip_in,
                 .top = y < r.y + grip_in,
                 .bottom = y >= r.y + r.h - grip_in,
-            };
+            });
             if (edge.any()) return .{ .window = i, .part = .edge, .edge = edge };
         }
         const s = w.skin;
         if (y >= r.y + s.bar_height) return .{ .window = i, .part = .body };
         if (inside(button(r, s.close), x, y)) return .{ .window = i, .part = .close };
         if (inside(button(r, s.collapse), x, y)) return .{ .window = i, .part = .collapse };
+        if (set.tabAtPoint(i, x, y)) |k| return .{ .window = i, .part = .tab, .tab = k };
         return .{ .window = i, .part = .title };
+    }
+
+    /// The edges of a hit a window may resize from: all of them while floating, only the one facing the game when docked.
+    fn dockEdge(dock: Dock, edge: Edge) Edge {
+        return switch (dock) {
+            .float => edge,
+            .left => .{ .right = edge.right },
+            .right => .{ .left = edge.left },
+            .bottom => .{ .top = edge.top },
+        };
     }
 
     /// A title bar button's rectangle on screen, from its skin offset off the window's top-right corner.
@@ -320,17 +375,22 @@ pub const Set = struct {
     /// A press at the point: the window under it comes to the front and takes the focus, and a press on its title
     /// bar or an edge starts a drag or a resize. Returns what it hit; null (and the focus is dropped) when it hit none.
     pub fn press(set: *Set, x: f32, y: f32) ?Hit {
-        const hit = set.at(x, y) orelse {
+        var hit = set.at(x, y) orelse {
             set.drag = .none;
             set.blur();
             return null;
         };
+        // A press on a tab shows that tab, then acts on its window like a press on a title bar.
+        if (hit.part == .tab) {
+            hit.window = set.tabMember(hit.window, hit.tab);
+            set.activate(hit.window);
+        }
         set.raise(hit.window);
         set.focus(hit.window);
         switch (hit.part) {
-            .title => {
+            .title, .tab => {
                 const r = set.items[hit.window].state.rect;
-                set.drag = .{ .title = .{ .window = hit.window, .x = x, .y = y, .grab_x = x - r.x, .grab_y = y - r.y, .moving = false } };
+                set.drag = .{ .title = .{ .window = hit.window, .x = x, .y = y, .grab_x = x - r.x, .grab_y = y - r.y, .moving = false, .from_tab = hit.part == .tab } };
             },
             .edge => set.drag = .{ .resize = .{ .window = hit.window, .edge = hit.edge, .start = set.items[hit.window].state.rect, .x = x, .y = y } },
             else => set.drag = .none,
@@ -347,16 +407,24 @@ pub const Set = struct {
                 if (!t.moving) {
                     if (@max(@abs(x - t.x), @abs(y - t.y)) < drag_slop) return true;
                     t.moving = true;
+                    // Dragging a tab takes it out of its group; dragging a docked window takes it out of its edge.
+                    if (t.from_tab) set.leaveGroup(t.window);
+                    set.undock(t.window);
+                    t.grab_x = std.math.clamp(t.grab_x, 0, @max(0, set.items[t.window].state.rect.w - 30));
                 }
                 const w = &set.items[t.window];
                 w.state.rect.x = x - t.grab_x;
                 w.state.rect.y = y - t.grab_y;
                 set.constrain(t.window);
+                set.drop = set.dropAt(t.window, x, y);
                 set.changed(true);
             },
             .resize => |r| {
                 const w = &set.items[r.window];
-                w.state.rect = set.resized(w, r.start, r.edge, x - r.x, y - r.y);
+                if (w.state.dock == .float) {
+                    w.state.rect = set.resized(w, r.start, r.edge, x - r.x, y - r.y);
+                    set.syncGroup(r.window);
+                } else set.resizeDock(r.window, r.start, x - r.x, y - r.y);
                 set.changed(true);
             },
         }
@@ -394,7 +462,10 @@ pub const Set = struct {
             .none => return false,
             .resize => return true,
             .title => |t| {
-                if (t.moving) return true;
+                if (t.moving) {
+                    set.applyDrop(t.window);
+                    return true;
+                }
                 if (set.last_click_window == t.window and set.clock - set.last_click <= double_click) {
                     set.last_click_window = null;
                     set.toggleCollapse(t.window);
@@ -410,6 +481,7 @@ pub const Set = struct {
     /// The pointer was taken away (a cancelled touch, the pointer left the window): the drag stops where it is.
     pub fn cancel(set: *Set) void {
         set.drag = .none;
+        set.drop = .none;
     }
 
     /// A drag or resize is in progress: the owner holds back saving the layout until it ends.
@@ -485,19 +557,24 @@ pub const Set = struct {
             w.state.visible = true;
             set.changed(false);
         }
+        set.activate(i);
         set.constrain(i);
+        set.layoutDocks();
         set.raise(i);
         set.focus(i);
     }
 
-    /// Closes the window; a drag of it ends and the focus goes if it had it.
+    /// Closes the window; a drag of it ends and the focus goes if it had it. A closed window leaves its tab group (its
+    /// dock edge is kept: it opens there again).
     pub fn hide(set: *Set, i: usize) void {
         const w = &set.items[i];
         if (w.state.visible) {
             w.state.visible = false;
             set.changed(false);
         }
+        set.leaveGroup(i);
         set.letGo(i);
+        set.layoutDocks();
     }
 
     /// Keeps the window out of sight (or brings it back) without touching what is saved.
@@ -521,7 +598,9 @@ pub const Set = struct {
     /// Whether the window can be seen and hit.
     pub fn open(set: *const Set, i: usize) bool {
         const w = &set.items[i];
-        return (w.state.visible or w.transient) and !w.suppressed;
+        if (w.suppressed) return false;
+        // Of a tab group only the active tab shows, unless the others are out of sight themselves.
+        return w.transient or (w.state.visible and (w.state.active or set.tabCount(i) <= 1));
     }
 
     fn letGo(set: *Set, i: usize) void {
@@ -531,6 +610,7 @@ pub const Set = struct {
             .none => {},
             .title => |t| if (t.window == i) {
                 set.drag = .none;
+                set.drop = .none;
             },
             .resize => |r| if (r.window == i) {
                 set.drag = .none;
@@ -547,7 +627,7 @@ pub const Set = struct {
         const w = &set.items[i];
         if (w.state.collapsed == collapsed) return;
         w.state.collapsed = collapsed;
-        // Opening it again can push it past the bounds.
+        // Opening it again can push it past the bounds. A group folds as one.
         set.constrain(i);
         if (!w.transient) set.changed(true);
     }
@@ -572,14 +652,414 @@ pub const Set = struct {
         for (set.items, 0..) |*w, i| {
             if (states) |list| w.defaults = list[i];
             w.state = w.defaults;
+            w.float_size = .{ 0, 0 };
             if (w.state.z == 0) w.state.z = @intCast(i + 1);
         }
         set.normalizeZ();
+        set.normalizeGroups();
+        set.dock_size = .{ 320, 320, 240 };
         set.customized = false;
         set.drag = .none;
+        set.drop = .none;
         set.order_dirty = true;
         set.fit();
         set.dirty = true;
+    }
+
+    // ── tabs and docks ──────────────────────────────────────────────────────────────────────────
+
+    fn sameGroup(set: *const Set, i: usize, j: usize) bool {
+        const g = set.items[i].state.group;
+        return i == j or (g != 0 and g == set.items[j].state.group);
+    }
+
+    /// How many tabs the window's group shows: its members that are not out of sight themselves, 1 for a window alone.
+    pub fn tabCount(set: *const Set, i: usize) usize {
+        const g = set.items[i].state.group;
+        if (g == 0) return 1;
+        var n: usize = 0;
+        for (set.items) |w| {
+            if (w.state.group == g and !w.suppressed) n += 1;
+        }
+        return @max(n, 1);
+    }
+
+    /// The window behind tab `k` of the window's group (tabs follow the list order of the windows).
+    pub fn tabMember(set: *const Set, i: usize, k: usize) usize {
+        const g = set.items[i].state.group;
+        if (g == 0) return i;
+        var n: usize = 0;
+        for (set.items, 0..) |w, j| {
+            if (w.state.group != g or w.suppressed) continue;
+            if (n == k) return j;
+            n += 1;
+        }
+        return i;
+    }
+
+    /// The position of the window among the tabs of its group.
+    pub fn tabIndex(set: *const Set, i: usize) usize {
+        const g = set.items[i].state.group;
+        var n: usize = 0;
+        for (set.items, 0..) |w, j| {
+            if (j == i) return n;
+            if (g != 0 and w.state.group == g and !w.suppressed) n += 1;
+        }
+        return 0;
+    }
+
+    /// Tab `k` of the window's group on screen. The tabs replace the title in the title bar, left of the two buttons,
+    /// each as wide as the room allows up to `tab_max_width`.
+    pub fn tabRect(set: *const Set, i: usize, k: usize) Rect {
+        const w = &set.items[i];
+        const r = w.state.rect;
+        const n: f32 = @floatFromInt(set.tabCount(i));
+        const x0 = r.x + w.skin.border;
+        const x1 = r.x + r.w + w.skin.collapse.x - 2;
+        const tab_w = @max(1, @min(tab_max_width, (x1 - x0) / n));
+        return .{ .x = x0 + tab_w * @as(f32, @floatFromInt(k)), .y = r.y + w.skin.border, .w = tab_w, .h = w.skin.bar_height - w.skin.border - 1 };
+    }
+
+    fn tabAtPoint(set: *const Set, i: usize, x: f32, y: f32) ?u8 {
+        const n = set.tabCount(i);
+        if (n < 2) return null;
+        const first = set.tabRect(i, 0);
+        if (y < first.y or y >= first.y + first.h or x < first.x) return null;
+        const k: usize = @intFromFloat((x - first.x) / first.w);
+        return if (k < n) @intCast(k) else null;
+    }
+
+    /// The smallest size the window's group can take: the largest minimum of its windows.
+    fn minSize(set: *const Set, i: usize) [2]f32 {
+        var min: [2]f32 = .{ set.items[i].min_w, set.items[i].min_h };
+        const g = set.items[i].state.group;
+        if (g != 0) for (set.items) |w| {
+            if (w.state.group != g) continue;
+            min[0] = @max(min[0], w.min_w);
+            min[1] = @max(min[1], w.min_h);
+        };
+        // Room for the two title bar buttons and a readable slice of each tab.
+        if (set.tabCount(i) > 1) min[0] = @max(min[0], 56 + tab_min_width * @as(f32, @floatFromInt(set.tabCount(i))));
+        return min;
+    }
+
+    /// Copies the window's rectangle, fold and dock to the other windows of its group: they are one frame.
+    fn syncGroup(set: *Set, i: usize) void {
+        const g = set.items[i].state.group;
+        if (g == 0) return;
+        const src = set.items[i];
+        for (set.items, 0..) |*w, j| {
+            if (j == i or w.state.group != g) continue;
+            w.state.rect = src.state.rect;
+            w.state.collapsed = src.state.collapsed;
+            w.state.dock = src.state.dock;
+            w.state.slot = src.state.slot;
+            w.float_size = src.float_size;
+            w.fold = src.fold;
+        }
+    }
+
+    fn freeGroup(set: *const Set) u8 {
+        var id: u8 = 1;
+        while (id < 255) : (id += 1) {
+            const used = for (set.items) |w| {
+                if (w.state.group == id) break true;
+            } else false;
+            if (!used) return id;
+        }
+        return id;
+    }
+
+    /// Makes the window the shown tab of its group, in the place of the one shown now.
+    fn activate(set: *Set, i: usize) void {
+        const g = set.items[i].state.group;
+        if (g == 0) {
+            set.items[i].state.active = true;
+            return;
+        }
+        if (set.items[i].state.active) return;
+        for (set.items, 0..) |*w, j| {
+            if (j == i or w.state.group != g or !w.state.active) continue;
+            w.state.active = false;
+            set.items[i].state.z = w.state.z;
+        }
+        set.items[i].state.active = true;
+        set.order_dirty = true;
+        set.changed(false);
+    }
+
+    /// Takes the window out of its tab group, which keeps its rectangle and dock. A group left with one window is
+    /// dissolved, and a group that loses its shown tab shows another.
+    fn leaveGroup(set: *Set, i: usize) void {
+        const g = set.items[i].state.group;
+        if (g == 0) return;
+        const was_active = set.items[i].state.active;
+        const z = set.items[i].state.z;
+        set.items[i].state.group = 0;
+        set.items[i].state.active = true;
+        var left: usize = 0;
+        var first: ?usize = null;
+        for (set.items, 0..) |w, j| {
+            if (w.state.group != g) continue;
+            left += 1;
+            if (first == null) first = j;
+        }
+        set.order_dirty = true;
+        set.changed(false);
+        if (left == 0) return;
+        const next = &set.items[first.?];
+        if (left == 1) {
+            next.state.group = 0;
+            next.state.active = true;
+        }
+        if (was_active) {
+            next.state.active = true;
+            next.state.z = z;
+        }
+    }
+
+    /// Repairs groups after a file or a reset: a group needs two open windows and exactly one shown tab, and its windows
+    /// share the shown one's rectangle, fold and dock.
+    fn normalizeGroups(set: *Set) void {
+        for (set.items) |*w| {
+            if (!w.state.visible or w.state.group == 0) {
+                w.state.group = 0;
+                w.state.active = true;
+            }
+        }
+        var id: u16 = 1;
+        while (id < 256) : (id += 1) {
+            var count: usize = 0;
+            var first: ?usize = null;
+            var front: ?usize = null;
+            for (set.items, 0..) |w, j| {
+                if (w.state.group != id) continue;
+                count += 1;
+                if (first == null) first = j;
+                if (front == null and w.state.active) front = j;
+            }
+            if (count == 0) continue;
+            if (count == 1) {
+                set.items[first.?].state.group = 0;
+                set.items[first.?].state.active = true;
+                continue;
+            }
+            const head = front orelse first.?;
+            for (set.items, 0..) |*w, j| {
+                if (w.state.group == id) w.state.active = j == head;
+            }
+            set.syncGroup(head);
+        }
+    }
+
+    /// The first window of each docked unit (a window, or a group's first) of an edge, ordered by slot. `skip` leaves out
+    /// that window's group.
+    fn dockUnits(set: *const Set, edge: Dock, skip: ?usize, out: *[max_windows]u8) usize {
+        var n: usize = 0;
+        for (set.items, 0..) |w, i| {
+            if (w.state.dock != edge or !w.state.visible) continue;
+            if (skip) |s| if (set.sameGroup(s, i)) continue;
+            if (w.state.group != 0) {
+                var earlier = false;
+                for (set.items[0..i]) |o| {
+                    if (o.state.group == w.state.group) earlier = true;
+                }
+                if (earlier) continue;
+            }
+            out[n] = @intCast(i);
+            n += 1;
+        }
+        // Insertion sort by slot: the list is tiny and the sort is stable, so equal slots keep the list order.
+        var k: usize = 1;
+        while (k < n) : (k += 1) {
+            const unit = out[k];
+            var pos = k;
+            while (pos > 0 and set.items[out[pos - 1]].state.slot > set.items[unit].state.slot) : (pos -= 1) out[pos] = out[pos - 1];
+            out[pos] = unit;
+        }
+        return n;
+    }
+
+    /// Places every docked window: the left and right columns run the height of the bounds, the bottom strip fills
+    /// what is left between them, and the units of an edge share it equally. The left column takes at most half the
+    /// width, the right one leaves the game a quarter of the width or 160 px, and a window that cannot fit at its minimum
+    /// size overlaps its neighbour instead of leaving the bounds.
+    pub fn layoutDocks(set: *Set) void {
+        const b = set.bounds;
+        if (b.w <= 0 or b.h <= 0) return;
+        var units: [3][max_windows]u8 = undefined;
+        var n: [3]usize = undefined;
+        var thick: [3]f32 = @splat(0);
+        for (&n, [_]Dock{ .left, .right, .bottom }, 0..) |*count, edge, e| {
+            count.* = set.dockUnits(edge, null, &units[e]);
+            if (count.* == 0) continue;
+            var min: f32 = 0;
+            for (units[e][0..count.*]) |u| min = @max(min, set.minSize(u)[if (e == 2) 1 else 0]);
+            const room: f32 = switch (e) {
+                0 => b.w * dock_max_fraction,
+                1 => b.w - thick[0] - @min(game_min_width, b.w * 0.25),
+                else => b.h * dock_max_fraction_bottom,
+            };
+            thick[e] = std.math.clamp(set.dock_size[e], min, @max(min, room));
+        }
+        const span_x = b.x + thick[0];
+        const span_w = b.w - thick[0] - thick[1];
+        for (0..3) |e| {
+            const total: f32 = @floatFromInt(n[e]);
+            for (units[e][0..n[e]], 0..) |u, k| {
+                const lo: f32 = @floatFromInt(k);
+                const length: f32 = if (e == 2) span_w else b.h;
+                const from = @floor(length * lo / total);
+                const to = @floor(length * (lo + 1) / total);
+                const rect: Rect = switch (e) {
+                    0 => .{ .x = b.x, .y = b.y + from, .w = thick[0], .h = to - from },
+                    1 => .{ .x = b.x + b.w - thick[1], .y = b.y + from, .w = thick[1], .h = to - from },
+                    else => .{ .x = span_x + from, .y = b.y + b.h - thick[2], .w = to - from, .h = thick[2] },
+                };
+                const w = &set.items[u];
+                w.state.rect = set.clampRect(set.minSize(u), rect, if (w.state.collapsed) w.skin.bar_height else null);
+                set.syncGroup(u);
+            }
+        }
+    }
+
+    /// Snaps the window (and its group) to an edge, after the units already there. The first window of an empty edge
+    /// sets how far the column reaches in or how tall the strip is.
+    pub fn dockTo(set: *Set, i: usize, edge: Dock) void {
+        if (edge == .float) return set.undock(i);
+        var taken: [max_windows]u8 = undefined;
+        const count = set.dockUnits(edge, i, &taken);
+        const w = &set.items[i];
+        if (w.state.dock == .float) w.float_size = .{ w.state.rect.w, w.state.rect.h };
+        if (count == 0) set.dock_size[@intFromEnum(edge) - 1] = if (edge == .bottom) w.state.rect.h else w.state.rect.w;
+        w.state.slot = if (count == 0) 0 else set.items[taken[count - 1]].state.slot +| 1;
+        w.state.dock = edge;
+        set.syncGroup(i);
+        set.customized = true;
+        set.dirty = true;
+        set.layoutDocks();
+    }
+
+    /// Takes the window (and its group) off its edge, back to the size it had before it was snapped.
+    pub fn undock(set: *Set, i: usize) void {
+        const w = &set.items[i];
+        if (w.state.dock == .float) return;
+        w.state.dock = .float;
+        const keep = w.float_size;
+        if (keep[0] > 0) {
+            w.state.rect.w = keep[0];
+            w.state.rect.h = keep[1];
+        } else {
+            w.state.rect.w = @min(w.state.rect.w, @max(w.min_w, set.bounds.w * 0.4));
+            w.state.rect.h = @min(w.state.rect.h, @max(w.min_h, set.bounds.h * 0.5));
+        }
+        set.constrain(i);
+        set.layoutDocks();
+        set.changed(true);
+    }
+
+    /// A drag of a docked window's inner edge: the whole column or strip follows.
+    fn resizeDock(set: *Set, i: usize, start: Rect, dx: f32, dy: f32) void {
+        switch (set.items[i].state.dock) {
+            .left => set.dock_size[0] = start.w + dx,
+            .right => set.dock_size[1] = start.w - dx,
+            .bottom => set.dock_size[2] = start.h - dy,
+            .float => return,
+        }
+        set.layoutDocks();
+    }
+
+    /// Where the window dragged now would land when released at the point: a tab of the topmost other window whose title
+    /// bar is there, else an edge when the point is within `snap_zone` of the bounds' left, right or bottom, else nowhere.
+    fn dropAt(set: *const Set, dragged: usize, x: f32, y: f32) Drop {
+        const b = set.bounds;
+        var top: ?usize = null;
+        for (set.items, 0..) |w, j| {
+            if (set.sameGroup(dragged, j) or !set.open(j)) continue;
+            if (!inside(set.shown(j), x, y)) continue;
+            if (top == null or w.state.z > set.items[top.?].state.z) top = j;
+        }
+        if (top) |j| if (y < set.shown(j).y + set.items[j].skin.bar_height) return .{ .tab = j };
+        if (b.w <= 0 or b.h <= 0) return .none;
+        if (x < b.x + snap_zone) return .{ .edge = .left };
+        if (x >= b.x + b.w - snap_zone) return .{ .edge = .right };
+        if (y >= b.y + b.h - snap_zone) return .{ .edge = .bottom };
+        return .none;
+    }
+
+    fn applyDrop(set: *Set, i: usize) void {
+        const drop = set.drop;
+        set.drop = .none;
+        switch (drop) {
+            .none => {},
+            .edge => |edge| set.dockTo(i, edge),
+            .tab => |target| set.joinTab(i, target),
+        }
+    }
+
+    /// Makes the window (and its group) a tab of the target's group, shown first.
+    fn joinTab(set: *Set, i: usize, target: usize) void {
+        if (set.sameGroup(i, target)) return;
+        var group = set.items[target].state.group;
+        if (group == 0) {
+            group = set.freeGroup();
+            set.items[target].state.group = group;
+        }
+        const old = set.items[i].state.group;
+        const src = set.items[target];
+        for (set.items, 0..) |*w, j| {
+            if (j != i and !(old != 0 and w.state.group == old)) continue;
+            w.state.group = group;
+            w.state.visible = true;
+            w.state.rect = src.state.rect;
+            w.state.dock = src.state.dock;
+            w.state.slot = src.state.slot;
+            w.state.collapsed = src.state.collapsed;
+            w.fold = src.fold;
+            w.float_size = src.float_size;
+        }
+        for (set.items) |*w| {
+            if (w.state.group == group) w.state.active = false;
+        }
+        set.items[i].state.active = true;
+        set.order_dirty = true;
+        set.customized = true;
+        set.dirty = true;
+        set.constrain(i);
+        set.layoutDocks();
+    }
+
+    /// The rectangle to highlight while a window is dragged over a drop: the title bar of the window it would tab into,
+    /// or the strip or column it would take at an edge.
+    pub fn dropPreview(set: *const Set) ?Rect {
+        const b = set.bounds;
+        switch (set.drop) {
+            .none => return null,
+            .tab => |j| {
+                const r = set.shown(j);
+                return .{ .x = r.x, .y = r.y, .w = r.w, .h = set.items[j].skin.bar_height };
+            },
+            .edge => |edge| {
+                const dragged = switch (set.drag) {
+                    .title => |t| t.window,
+                    else => return null,
+                };
+                var taken: [max_windows]u8 = undefined;
+                const empty = edge == .float or set.dockUnits(edge, dragged, &taken) == 0;
+                const r = set.items[dragged].state.rect;
+                switch (edge) {
+                    .float => return null,
+                    .left, .right => {
+                        const w = @min(b.w * dock_max_fraction, if (empty) r.w else set.dock_size[@intFromEnum(edge) - 1]);
+                        return .{ .x = if (edge == .left) b.x else b.x + b.w - w, .y = b.y, .w = w, .h = b.h };
+                    },
+                    .bottom => {
+                        const h = @min(b.h * dock_max_fraction_bottom, if (empty) r.h else set.dock_size[2]);
+                        return .{ .x = b.x, .y = b.y + b.h - h, .w = b.w, .h = h };
+                    },
+                }
+            },
+        }
     }
 
     // ── time and nodes ──────────────────────────────────────────────────────────────────────────
@@ -748,12 +1228,14 @@ pub const Set = struct {
 
     /// The layout as JSON, one entry per window by name. The owner writes the bytes; this does no I/O.
     pub fn write(set: *const Set, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("{{\"version\":{d},\"customized\":{},\"idle_fade\":{d:.2},\"windows\":[", .{ version, set.customized, set.idle_fade });
+        try w.print("{{\"version\":{d},\"customized\":{},\"idle_fade\":{d:.2},\"dock_sizes\":[{d:.0},{d:.0},{d:.0}],\"windows\":[", .{
+            version, set.customized, set.idle_fade, set.dock_size[0], set.dock_size[1], set.dock_size[2],
+        });
         for (set.items, 0..) |win, i| {
             if (i != 0) try w.writeAll(",");
             const s = win.state;
-            try w.print("{{\"name\":\"{s}\",\"x\":{d:.0},\"y\":{d:.0},\"w\":{d:.0},\"h\":{d:.0},\"collapsed\":{},\"z\":{d},\"visible\":{},\"opacity\":{d:.2}}}", .{
-                win.name, s.rect.x, s.rect.y, s.rect.w, s.rect.h, s.collapsed, s.z, s.visible, s.opacity,
+            try w.print("{{\"name\":\"{s}\",\"x\":{d:.0},\"y\":{d:.0},\"w\":{d:.0},\"h\":{d:.0},\"collapsed\":{},\"z\":{d},\"visible\":{},\"opacity\":{d:.2},\"dock\":\"{s}\",\"group\":{d},\"active\":{},\"slot\":{d}}}", .{
+                win.name, s.rect.x, s.rect.y, s.rect.w, s.rect.h, s.collapsed, s.z, s.visible, s.opacity, @tagName(s.dock), s.group, s.active, s.slot,
             });
         }
         try w.writeAll("]}\n");
@@ -761,11 +1243,11 @@ pub const Set = struct {
 
     /// A rough upper bound of `write`'s output for this many windows, for the owner's buffer.
     pub fn writeBound(count: usize) usize {
-        return 96 + count * 192;
+        return 128 + count * 256;
     }
 
     /// The most a layout file may hold for `parse`: a hand-edited file can be larger than `write`'s output.
-    pub const max_file_bytes = 4096;
+    pub const max_file_bytes = 6144;
 
     const WireWindow = struct {
         name: []const u8 = "",
@@ -777,6 +1259,10 @@ pub const Set = struct {
         z: ?f64 = null,
         visible: ?bool = null,
         opacity: ?f64 = null,
+        dock: ?[]const u8 = null,
+        group: ?f64 = null,
+        active: ?bool = null,
+        slot: ?f64 = null,
     };
     /// The `windows` array, parsed into a fixed list: more than `max_windows` entries is not a layout, so the parse
     /// needs no room for the entries whatever the file holds.
@@ -800,11 +1286,12 @@ pub const Set = struct {
         version: u32 = 0,
         customized: ?bool = null,
         idle_fade: ?f64 = null,
+        dock_sizes: ?[3]f64 = null,
         windows: ?WireList = null,
     };
 
     pub const ParseError = error{
-        /// Not a version-2 layout: not JSON, another version, a field of the wrong type or too many windows.
+        /// Not a version-2 or version-3 layout: not JSON, another version, a field of the wrong type or too many windows.
         NotALayout,
         /// The parse scratch ran out (deeply nested or heavily escaped input).
         OutOfMemory,
@@ -822,8 +1309,13 @@ pub const Set = struct {
             error.OutOfMemory => error.OutOfMemory,
             else => error.NotALayout,
         };
-        if (wire.version != version) return error.NotALayout;
+        // A version-2 layout has no docks: every window floats.
+        if (wire.version != version and wire.version != 2) return error.NotALayout;
+        const docks = wire.version == version;
         if (wire.customized) |on| set.customized = on;
+        if (docks) if (wire.dock_sizes) |sizes| for (sizes, &set.dock_size) |v, *size| {
+            size.* = coordinate(std.math.clamp(v, 0, 100000), size.*);
+        };
         if (wire.idle_fade) |f| if (std.math.isFinite(f)) {
             set.idle_fade = @floatCast(std.math.clamp(f, 0.1, 1));
         };
@@ -839,9 +1331,16 @@ pub const Set = struct {
             if (entry.visible) |v| s.visible = v;
             if (entry.z) |v| s.z = @intFromFloat(std.math.clamp(@round(coordinate(v, 0)), 0, z_limit));
             if (entry.opacity) |v| s.opacity = std.math.clamp(coordinate(v, 1), 0.1, 1);
+            if (docks) {
+                if (entry.dock) |name| s.dock = std.meta.stringToEnum(Dock, name) orelse .float;
+                if (entry.group) |v| s.group = @intFromFloat(std.math.clamp(@round(coordinate(v, 0)), 0, 255));
+                if (entry.active) |v| s.active = v;
+                if (entry.slot) |v| s.slot = @intFromFloat(std.math.clamp(@round(coordinate(v, 0)), 0, 255));
+            }
             set.items[i].fold = if (s.collapsed) 1 else 0;
         }
         set.normalizeZ();
+        set.normalizeGroups();
         set.fit();
         set.dirty = false;
     }

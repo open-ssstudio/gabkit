@@ -149,3 +149,404 @@ test "window: folding switches the template's fold state" {
     try f.set.apply(&f.rig.screen);
     try t.expectEqual(@as(u32, 0), f.rig.screen.runtime.readNode(icon).?.p.sprite.?.region.?[0]);
 }
+
+// ── docking and tabs (no nodes: geometry and state only) ─────────────────────────────────────────
+
+const Rect = ui.draw.Rect;
+
+const dock_configs = [_]window.Config{
+    .{ .name = "a", .title = "A", .min_w = 100, .min_h = 60, .state = .{ .rect = .{ .x = 300, .y = 100, .w = 200, .h = 150 } } },
+    .{ .name = "b", .title = "B", .min_w = 100, .min_h = 60, .state = .{ .rect = .{ .x = 340, .y = 130, .w = 200, .h = 150 } } },
+    .{ .name = "c", .title = "C", .min_w = 120, .min_h = 80, .state = .{ .rect = .{ .x = 380, .y = 160, .w = 220, .h = 150 } } },
+    .{ .name = "d", .title = "D", .min_w = 100, .min_h = 60, .state = .{ .rect = .{ .x = 420, .y = 190, .w = 200, .h = 150 } } },
+    .{ .name = "e", .title = "E", .min_w = 100, .min_h = 60, .state = .{ .rect = .{ .x = 460, .y = 220, .w = 200, .h = 150 } } },
+};
+
+/// The standard window sizes of the dev tools, with a 30 px strip kept at the top for the menu bar.
+const sizes = [_][2]f32{ .{ 960, 640 }, .{ 1920, 1080 }, .{ 540, 1080 }, .{ 2560, 1440 } };
+
+fn bounds(size: [2]f32) Rect {
+    return .{ .x = 0, .y = 30, .w = size[0], .h = size[1] - 30 };
+}
+
+fn dockSet(buffer: *[5]window.Window, size: [2]f32) !window.Set {
+    var set = try window.Set.init(buffer, &dock_configs);
+    set.setBounds(bounds(size));
+    return set;
+}
+
+/// Press on the title bar of window `i` and drag to the point, then let go.
+fn dragTitle(set: *window.Set, i: usize, x: f32, y: f32) void {
+    // Raised first, so no other window covers the title the press lands on.
+    set.raise(i);
+    const r = set.items[i].state.rect;
+    _ = set.press(r.x + 20, r.y + 10);
+    _ = set.move(x, y);
+    _ = set.release();
+}
+
+fn expectInside(b: Rect, r: Rect) !void {
+    try t.expect(r.x >= b.x - 0.01 and r.y >= b.y - 0.01);
+    try t.expect(r.x + r.w <= b.x + b.w + 0.01 and r.y + r.h <= b.y + b.h + 0.01);
+}
+
+fn expectAllInside(set: *const window.Set) !void {
+    for (set.items) |w| if (w.state.visible) try expectInside(set.bounds, w.state.rect);
+}
+
+test "window: a version 2 layout reads as all floating and a version 3 one keeps its docks, tabs and sizes" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    // The dock fields of a version 2 file are not part of it and are ignored.
+    try set.parse("{\"version\":2,\"windows\":[{\"name\":\"a\",\"x\":50,\"y\":60,\"dock\":\"left\",\"group\":1},{\"name\":\"b\",\"group\":1}]}");
+    for (set.items) |w| {
+        try t.expectEqual(window.Dock.float, w.state.dock);
+        try t.expectEqual(@as(u8, 0), w.state.group);
+    }
+    try near(50, set.items[0].state.rect.x);
+
+    // Build a layout: A on the left, B and C as tabs, D on the bottom, then keep E floating.
+    dragTitle(&set, 0, 10, 300);
+    dragTitle(&set, 1, set.items[2].state.rect.x + 20, set.items[2].state.rect.y + 10);
+    dragTitle(&set, 3, 480, 630);
+    try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+    try t.expectEqual(@as(usize, 2), set.tabCount(1));
+    try t.expectEqual(window.Dock.bottom, set.items[3].state.dock);
+    set.dock_size[0] = 250;
+    set.layoutDocks();
+    var bytes: [window.Set.writeBound(5)]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&bytes);
+    try set.write(&w);
+    try t.expect(w.buffered().len <= window.Set.max_file_bytes);
+
+    var other_buffer: [5]window.Window = undefined;
+    var other = try dockSet(&other_buffer, sizes[0]);
+    try other.parse(w.buffered());
+    for (set.items, other.items) |a, b| {
+        try t.expectEqual(a.state.dock, b.state.dock);
+        try t.expectEqual(a.state.group, b.state.group);
+        try t.expectEqual(a.state.active, b.state.active);
+        try t.expectEqual(a.state.slot, b.state.slot);
+        try expectRect(a.state.rect, b.state.rect);
+    }
+    try near(250, other.dock_size[0]);
+    try t.expectEqual(@as(usize, 2), other.tabCount(1));
+}
+
+test "window: dropping a window on another's title bar makes them tabs, and a press on a tab shows it" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    const b = set.items[1].state.rect;
+    dragTitle(&set, 0, b.x + 20, b.y + 10);
+    try t.expectEqual(@as(usize, 2), set.tabCount(0));
+    try t.expectEqual(@as(usize, 2), set.tabCount(1));
+    try t.expect(set.items[0].state.active and !set.items[1].state.active);
+    try expectRect(set.items[0].state.rect, set.items[1].state.rect);
+    // Only the shown tab is open, so a press in the middle finds it and the other is not hit.
+    try t.expect(set.open(0) and !set.open(1));
+    try t.expectEqual(@as(usize, 0), set.at(b.x + b.w / 2, b.y + b.h / 2).?.window);
+    // Tabs follow the list order: A at 0, B at 1.
+    try t.expectEqual(@as(usize, 0), set.tabMember(0, 0));
+    try t.expectEqual(@as(usize, 1), set.tabMember(0, 1));
+    // A press on the second tab shows B; letting go without moving keeps the group.
+    const tab = set.tabRect(0, 1);
+    const hit = set.press(tab.x + 5, tab.y + 5).?;
+    try t.expectEqual(window.Part.tab, hit.part);
+    _ = set.release();
+    try t.expect(set.items[1].state.active and !set.items[0].state.active);
+    try t.expectEqual(@as(usize, 2), set.tabCount(1));
+    // The shown tab is the one in front of the others.
+    try t.expect(set.items[1].state.z > set.items[2].state.z or set.items[1].state.z != set.items[0].state.z);
+}
+
+test "window: dragging a tab out of its group leaves it floating and dissolves a group of one" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    dragTitle(&set, 0, set.items[1].state.rect.x + 20, set.items[1].state.rect.y + 10);
+    try t.expectEqual(@as(usize, 2), set.tabCount(0));
+    const tab = set.tabRect(0, 0);
+    _ = set.press(tab.x + 5, tab.y + 5);
+    _ = set.move(tab.x + 5 + 120, tab.y + 5 + 200);
+    try t.expect(set.dragging());
+    _ = set.release();
+    try t.expectEqual(@as(usize, 1), set.tabCount(0));
+    try t.expectEqual(@as(usize, 1), set.tabCount(1));
+    try t.expectEqual(@as(u8, 0), set.items[0].state.group);
+    try t.expectEqual(@as(u8, 0), set.items[1].state.group);
+    try t.expect(set.items[1].state.active and set.open(1));
+    try t.expect(set.items[0].state.rect.y > set.items[1].state.rect.y);
+}
+
+test "window: a group of three keeps its shown tab when one tab leaves, and hiding a tab leaves the group" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[1]);
+    const target = set.items[2].state.rect;
+    dragTitle(&set, 0, target.x + 20, target.y + 10);
+    dragTitle(&set, 1, target.x + 20, target.y + 10);
+    try t.expectEqual(@as(usize, 3), set.tabCount(2));
+    try t.expect(set.items[1].state.active);
+    set.hide(1);
+    try t.expectEqual(@as(usize, 2), set.tabCount(2));
+    try t.expectEqual(@as(u8, 0), set.items[1].state.group);
+    // Exactly one of the remaining two is shown.
+    try t.expect(set.items[0].state.active != set.items[2].state.active);
+    set.hide(0);
+    try t.expectEqual(@as(u8, 0), set.items[2].state.group);
+    try t.expect(set.items[2].state.active and set.open(2));
+    // A hidden window shown again is a floating one.
+    set.show(1);
+    try t.expect(set.open(1) and set.tabCount(1) == 1);
+}
+
+test "window: dropping on the left, right or bottom edge snaps into a column that follows the canvas" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    const b = set.bounds;
+    dragTitle(&set, 0, 10, 300);
+    try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+    try expectRect(.{ .x = b.x, .y = b.y, .w = 200, .h = b.h }, set.items[0].state.rect);
+    // A second window on the same edge shares the height.
+    dragTitle(&set, 1, 10, 300);
+    try near(b.h / 2, set.items[0].state.rect.h);
+    try near(b.h / 2, set.items[1].state.rect.h);
+    try near(set.items[0].state.rect.y + set.items[0].state.rect.h, set.items[1].state.rect.y);
+    // The right column and the bottom strip.
+    dragTitle(&set, 2, b.w - 5, 300);
+    try t.expectEqual(window.Dock.right, set.items[2].state.dock);
+    try near(b.x + b.w, set.items[2].state.rect.x + set.items[2].state.rect.w);
+    dragTitle(&set, 3, 480, b.y + b.h - 5);
+    try t.expectEqual(window.Dock.bottom, set.items[3].state.dock);
+    const strip = set.items[3].state.rect;
+    try near(b.y + b.h, strip.y + strip.h);
+    try near(set.items[0].state.rect.w, strip.x);
+    try near(set.items[2].state.rect.x, strip.x + strip.w);
+    // A canvas resize re-lays the columns out for the new height, no persisted pixel position involved.
+    set.setBounds(bounds(sizes[1]));
+    const nb = set.bounds;
+    try near(nb.y + nb.h, set.items[2].state.rect.y + set.items[2].state.rect.h);
+    try near(nb.x + nb.w, set.items[2].state.rect.x + set.items[2].state.rect.w);
+    try near(nb.y + nb.h, set.items[3].state.rect.y + set.items[3].state.rect.h);
+    try near(nb.h / 2, set.items[1].state.rect.h);
+    try t.expect(set.customized and set.dirty);
+}
+
+test "window: the middle stays the game: a press between the docks hits nothing, one on a dock hits it" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    dragTitle(&set, 0, 10, 300);
+    dragTitle(&set, 1, set.bounds.w - 5, 300);
+    dragTitle(&set, 2, 480, set.bounds.y + set.bounds.h - 5);
+    // Move the floaters away so nothing but the docks is left.
+    set.hide(3);
+    set.hide(4);
+    const mid_x = set.bounds.x + set.bounds.w / 2;
+    const mid_y = set.bounds.y + 100;
+    try t.expect(set.at(mid_x, mid_y) == null);
+    try t.expect(set.press(mid_x, mid_y) == null);
+    const left = set.items[0].state.rect;
+    try t.expectEqual(@as(usize, 0), set.at(left.x + 40, left.y + 100).?.window);
+    const right = set.items[1].state.rect;
+    try t.expectEqual(@as(usize, 1), set.at(right.x + 40, right.y + 100).?.window);
+    const bottom = set.items[2].state.rect;
+    try t.expectEqual(@as(usize, 2), set.at(bottom.x + 40, bottom.y + 40).?.window);
+    // A docked window resizes from its inner edge only.
+    const hit = set.at(left.x + left.w - 2, left.y + 100).?;
+    try t.expectEqual(window.Part.edge, hit.part);
+    try t.expect(hit.edge.right and !hit.edge.left);
+    try t.expect(set.at(left.x + 1, left.y + 100).?.part == .body);
+}
+
+test "window: dragging the inner edge of a docked window resizes the whole column, within the limits" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    dragTitle(&set, 0, 10, 300);
+    dragTitle(&set, 1, 10, 300);
+    const r = set.items[0].state.rect;
+    _ = set.press(r.x + r.w - 2, r.y + 100);
+    _ = set.move(r.x + r.w + 98, r.y + 100);
+    _ = set.release();
+    try near(set.items[0].state.rect.w + 0, set.items[1].state.rect.w);
+    try near(300, set.items[0].state.rect.w);
+    // Far past the bounds: the column stops at half the width; far inwards: at the largest minimum.
+    _ = set.press(set.items[0].state.rect.w - 2, 200);
+    _ = set.move(5000, 200);
+    _ = set.release();
+    try near(set.bounds.w / 2, set.items[0].state.rect.w);
+    _ = set.press(set.items[0].state.rect.w - 2, 200);
+    _ = set.move(-5000, 200);
+    _ = set.release();
+    try near(100, set.items[0].state.rect.w);
+    try expectAllInside(&set);
+}
+
+test "window: dragging a docked window out restores the size it had before it was snapped" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    const before = set.items[0].state.rect;
+    dragTitle(&set, 0, 10, 300);
+    try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+    set.dock_size[0] = 400;
+    set.layoutDocks();
+    dragTitle(&set, 0, 500, 200);
+    try t.expectEqual(window.Dock.float, set.items[0].state.dock);
+    try near(before.w, set.items[0].state.rect.w);
+    try near(before.h, set.items[0].state.rect.h);
+    try expectInside(set.bounds, set.items[0].state.rect);
+    // Dragging a docked window and letting go in the middle undocks it too.
+    dragTitle(&set, 1, 10, 300);
+    dragTitle(&set, 1, 600, 300);
+    try t.expectEqual(window.Dock.float, set.items[1].state.dock);
+}
+
+test "window: every window stays inside the bounds at the four standard sizes, docked, tabbed and floating" {
+    for (sizes) |size| {
+        var buffer: [5]window.Window = undefined;
+        var set = try dockSet(&buffer, size);
+        const b = set.bounds;
+        // A big column on each side, a bottom strip, and two tabs.
+        set.dock_size = .{ 5000, 5000, 5000 };
+        dragTitle(&set, 0, 5, 300);
+        dragTitle(&set, 1, b.w - 5, 300);
+        dragTitle(&set, 2, b.w / 2, b.y + b.h - 5);
+        dragTitle(&set, 3, set.items[4].state.rect.x + 20, set.items[4].state.rect.y + 10);
+        try expectAllInside(&set);
+        const left = set.items[0].state.rect;
+        const right = set.items[1].state.rect;
+        const bottom = set.items[2].state.rect;
+        // The game keeps a gap between the columns, the left column takes at most half the width.
+        try t.expect(left.w <= b.w / 2 + 0.01);
+        try t.expect(right.x - (left.x + left.w) >= @min(160, b.w * 0.25) - 0.01);
+        try t.expect(bottom.h <= b.h * 0.6 + 0.01);
+        try t.expect(bottom.x >= left.x + left.w - 0.01 and bottom.x + bottom.w <= right.x + 0.01);
+        // Shrinking and growing the canvas keeps everything inside.
+        for (sizes) |other| {
+            set.setBounds(bounds(other));
+            try expectAllInside(&set);
+            for (set.items) |w| {
+                try t.expect(w.state.rect.w >= w.min_w - 0.01 or w.state.rect.w >= set.bounds.w - 0.01);
+                try t.expect(w.state.rect.h >= w.min_h - 0.01 or w.state.rect.h >= set.bounds.h - 0.01);
+            }
+        }
+    }
+}
+
+test "window: a tab group is at least wide enough for its tabs, and its windows share one rectangle" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    const target = set.items[0].state.rect;
+    for ([_]usize{ 1, 2, 3, 4 }) |i| dragTitle(&set, i, target.x + 20, target.y + 10);
+    try t.expectEqual(@as(usize, 5), set.tabCount(0));
+    for (set.items) |w| {
+        try t.expect(w.state.rect.w >= 56 + 40 * 5 - 0.01);
+        try t.expect(w.state.rect.h >= 80 - 0.01);
+        try expectRect(set.items[0].state.rect, w.state.rect);
+    }
+    // Resizing the shown tab's window resizes the others.
+    const r = set.items[4].state.rect;
+    _ = set.press(r.x + r.w - 1, r.y + r.h - 1);
+    _ = set.move(r.x + r.w + 50, r.y + r.h + 40);
+    _ = set.release();
+    for (set.items) |w| try expectRect(set.items[4].state.rect, w.state.rect);
+    // Every tab fits in the title bar left of the buttons.
+    const last = set.tabRect(4, 4);
+    try t.expect(last.x + last.w <= r.x + set.items[4].state.rect.w + set.items[4].skin.collapse.x);
+    // A folded group folds as one.
+    set.setCollapsed(2, true);
+    for (set.items) |w| try t.expect(w.state.collapsed);
+}
+
+test "window: a damaged version 3 layout is repaired: lone groups dissolve, one tab shows, hidden windows leave their group" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    const text =
+        \\{"version":3,"dock_sizes":[-5,1e9,50],"windows":[
+        \\ {"name":"a","group":1,"active":true},
+        \\ {"name":"b","group":2,"active":true},
+        \\ {"name":"c","group":2,"active":true,"x":10,"y":50},
+        \\ {"name":"d","group":3,"visible":false},
+        \\ {"name":"e","group":3,"active":false,"dock":"sideways","slot":999}
+        \\]}
+    ;
+    try set.parse(text);
+    // Group 1 had one window; group 2 has exactly one shown tab; group 3 had a hidden member, so e is alone.
+    try near(0, set.dock_size[0]);
+    try near(100000, set.dock_size[1]);
+    try t.expectEqual(@as(u8, 0), set.items[0].state.group);
+    try t.expectEqual(@as(u8, 2), set.items[1].state.group);
+    try t.expect(set.items[1].state.active != set.items[2].state.active);
+    try expectRect(set.items[1].state.rect, set.items[2].state.rect);
+    try t.expectEqual(@as(u8, 0), set.items[3].state.group);
+    try t.expectEqual(@as(u8, 0), set.items[4].state.group);
+    try t.expect(set.items[4].state.active);
+    try t.expectEqual(window.Dock.float, set.items[4].state.dock);
+    try expectAllInside(&set);
+    // A group with no shown tab shows its first window.
+    var other_buffer: [5]window.Window = undefined;
+    var other = try dockSet(&other_buffer, sizes[0]);
+    try other.parse("{\"version\":3,\"windows\":[{\"name\":\"a\",\"group\":4,\"active\":false},{\"name\":\"b\",\"group\":4,\"active\":false}]}");
+    try t.expect(other.items[0].state.active and !other.items[1].state.active);
+    try t.expectEqual(@as(usize, 2), other.tabCount(0));
+}
+
+test "window: more docked windows than fit on an edge stay inside the bounds" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    const text =
+        \\{"version":3,"windows":[
+        \\ {"name":"a","dock":"left","slot":0},{"name":"b","dock":"left","slot":1},{"name":"c","dock":"left","slot":2},
+        \\ {"name":"d","dock":"left","slot":3},{"name":"e","dock":"left","slot":4}
+        \\]}
+    ;
+    try set.parse(text);
+    try expectAllInside(&set);
+    // The windows keep their minimum height (they overlap their neighbours rather than shrink below it).
+    for (set.items) |w| try t.expect(w.state.rect.h >= w.min_h - 0.01);
+    // A tiny canvas does not break it either.
+    set.setBounds(.{ .x = 0, .y = 30, .w = 120, .h = 90 });
+    for (set.items) |w| try t.expect(std.math.isFinite(w.state.rect.x) and std.math.isFinite(w.state.rect.w));
+}
+
+test "window: the drop preview shows the target while dragging and goes away on release or cancel" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    try t.expect(set.dropPreview() == null);
+    const r = set.items[0].state.rect;
+    _ = set.press(r.x + 20, r.y + 10);
+    _ = set.move(300, 400);
+    try t.expect(set.dropPreview() == null);
+    _ = set.move(8, 300);
+    const edge = set.dropPreview().?;
+    try near(0, edge.x);
+    try near(set.bounds.h, edge.h);
+    const b = set.items[1].state.rect;
+    _ = set.move(b.x + 20, b.y + 10);
+    const tab = set.dropPreview().?;
+    try near(b.w, tab.w);
+    try near(set.items[1].skin.bar_height, tab.h);
+    set.cancel();
+    try t.expect(set.dropPreview() == null);
+    // Cancelled: nothing was docked or grouped.
+    try t.expectEqual(window.Dock.float, set.items[0].state.dock);
+    try t.expectEqual(@as(usize, 1), set.tabCount(0));
+}
+
+test "window: nodes show one tab frame, and the tab strip of a group sits in its title bar" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.rig.deinit();
+    // The Open and Hidden frames of the fixture become tabs of one window.
+    f.set.show(1);
+    const target = f.set.items[0].state.rect;
+    _ = f.set.press(f.set.items[1].state.rect.x + 20, f.set.items[1].state.rect.y + 10);
+    _ = f.set.move(target.x + 20, target.y + 10);
+    _ = f.set.release();
+    try f.set.apply(&f.rig.screen);
+    try t.expectEqual(@as(usize, 2), f.set.tabCount(0));
+    const shown = f.set.items[1].state.active;
+    try t.expect(shown and !f.set.items[0].state.active);
+    try t.expect((try f.rig.screen.read(f.set.items[1].binding.?.frame)).visible);
+    try t.expect(!(try f.rig.screen.read(f.set.items[0].binding.?.frame)).visible);
+    try expectRect(f.set.items[1].state.rect, try f.frameRect(1));
+    const tab = f.set.tabRect(1, 1);
+    try t.expect(tab.y >= f.set.items[1].state.rect.y and tab.y + tab.h <= f.set.items[1].state.rect.y + f.set.items[1].skin.bar_height);
+}
