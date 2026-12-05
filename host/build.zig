@@ -908,6 +908,13 @@ pub fn build(b: *std.Build) void {
     world2d_check.setCwd(b.path("."));
     b.step("world2d-demo-check", "Render the world 2D demo scenes and assert their pixels").dependOn(&world2d_check.step);
     test_step.dependOn(&world2d_check.step);
+    // The 2D post, lights and shadows measurement (GKIT-115.33): `perf2d-smoke` runs it on this machine's GPU without a window; the phone's APK is built by tests/perf2d.
+    const perf2d_exe = executable(b, native, "perf2d-smoke", "tools/perf2d.zig");
+    const perf2d_run = b.addRunArtifact(perf2d_exe);
+    perf2d_run.addPassthruArgs();
+    perf2d_run.stdio = .inherit;
+    perf2d_run.setCwd(b.path("."));
+    b.step("perf2d-smoke", "Run the 2D post, lights and shadow2d measurement on this machine's GPU: perf2d-smoke -- [--mode all|N] [--out DIR]").dependOn(&perf2d_run.step);
     // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
     const text_fx_demo = addTextFxDemo(b, native);
     b.installArtifact(text_fx_demo);

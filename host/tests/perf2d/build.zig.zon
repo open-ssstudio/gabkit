@@ -1,0 +1,7 @@
+.{
+    .name = .host_perf2d_fixture,
+    .fingerprint = 0xbf5c0a674f96af31,
+    .version = "0.1.0",
+    .paths = .{ "build.zig", "build.zig.zon", "icons" },
+    .dependencies = .{ .gabkit_host = .{ .path = "../.." } },
+}
