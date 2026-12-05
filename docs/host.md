@@ -1992,6 +1992,45 @@ for (bars.slice()) |r| try f.solid(r.x, r.y, r.w, r.h, black);
 `zig build world2d-demo` renders the camera scene at 720x1600, 1080x1920 and 1600x900 to `host/artifacts/world2d/`. `zig build
 world2d-demo-check` asserts its pixels. Other features add a scene file under `host/tools/world2d/`.
 
+### World text
+
+`host.WorldText` (`host/src/world_text.zig`) draws numbers and short labels that follow a world point: damage and healing pops, hit
+points over an enemy, a word over a boss. It is presentation only. Your plugin or view state owns one, the simulation never reads it,
+and it uses the `View2d` you already draw the world with.
+
+```zig
+var text: host.WorldText = try .init(gpa, .{ .pops = 64, .labels = 96, .glyphs = 2048 }); // once; `format` is optional
+const hit: host.WorldText.Look = .{ .style = damage, .color = gold, .outline = .{ .width = 2, .color = ink } };
+text.pop(.{ .at = pos, .value = 120, .target = enemy_id, .look = hit }); // when the hit lands
+text.step(world_dt); // once per frame, in the time the game world runs at
+text.label(.{ .at = head, .value = hp, .look = small }); // this frame only
+if (f.text_engine) |te| try f.layer(try text.layer(te, v)); // in the game's draw; null without a window
+```
+
+- **Setup.** Add `host.WorldText.layout_class` to the classes of `Engine.reserveText` (the engine is `engine.ui`'s `State.engine`) and warm
+  the digits, the prefix and any words with `Engine.prewarmSet`. Then every number is laid out in a reserved slot and `layer` allocates
+  nothing, which `test-world-text` checks with a counting allocator. Without the class it still works but may allocate.
+- **Items.** `at` is a world point and the number is centred on it. An item holds a `value` (written by `Config.format`, plain decimal
+  by default) or up to 24 bytes of `text`. Longer text is cut at a character boundary. `Look.prefix` (up to 8 bytes) goes before a value.
+- **Look.** Sizes are the style's size in world units, scaled by `scale`. Defaults: `life` 0.6 s, `pop` 1.6 easing to 1 over `pop_time`
+  0.15 s, `rise` 24 units, `fade_from` 0.6 of the life, `merge` 0.25 s. `outline` and `shadow` are SDF effects in world units, so they keep
+  their width while the number pops. They cost nothing extra: the glyph shader draws them in the same quad, within the atlas's 6 texel
+  spread (about 3 units at size 24). A bitmap style ignores them. `inside` slides a number sideways to stay inside the area.
+- **Merging and lanes.** Hits on the same nonzero `target` with the same `style`, `color`, `scale` and `prefix` inside `merge` seconds of the last
+  one add up in one number (so a heal never adds into a hit, nor a crit into a normal hit), which moves to the new point and starts its life again, so a steady stream stays one number. A hit that cannot merge takes
+  the lowest free lane of its target, one line above the lanes below it. Target 0 never merges and has no lane. A text pop never merges.
+- **Pool.** `pops` is the number of live pops. A new pop in a full pool replaces the oldest. `age` starts a pop partway through its
+  life; an age that is negative or not a number is refused. `labels` is how many labels one frame holds; `layer` forgets them. A label without an `age` is steady: full size, opaque and
+  still. With an `age` it moves like a pop of that age, so a game can keep deriving the motion from its own fight events.
+- **Drawing.** `layer` returns one `gpu.Layer`, clipped to `v.area`. `f.layer` puts it above the `f.world` art and below the screens
+  (the HUD). A glyph is one quad. The commands live in the struct, so `glyphs` caps what one frame draws, and a glyph past it is dropped
+  and counted in `dropped_glyphs`. A number that lies wholly outside the area draws nothing.
+- **Engine.** `Frame.text_engine` is the text engine of the ui plugin, set by the Loop before any `draw` hook, with or without screens attached. It is null without a window, so check it. The Loop
+  captures the glyph uploads once after the game's `draw` ([engine](engine.md)), so text laid out there has its glyphs on the first frame.
+
+`zig build world2d-demo` renders the scene `tools/world2d/text.zig`: pops at four ages, a merged hit, three lanes, an outline over a
+bright panel, a shadow, a prefix, labels and the edges, through a camera, at 720x1600 and 1080x1920.
+
 ### Sprite materials
 
 A **material** is a fragment shader plus a 64-byte parameter block. It applies to a `Sprite` (`Sprite.material`, a

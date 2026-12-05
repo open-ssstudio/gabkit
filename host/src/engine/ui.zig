@@ -130,7 +130,7 @@ pub fn draw(s: *State, f: *Frame) !void {
     for (s.slots.items) |slot| {
         const screen = slot.screen;
         screen.view = hc.metrics.apply(&screen.runtime);
-        // Glyph uploads stay pending until every screen has painted and its textures are resident.
+        // Glyph uploads stay pending until the Loop captures them, after every screen and the game's `draw`.
         const painted = try screen.collectPaint(true);
         if (slot.options.load) |load| try load(slot.options.userdata, f.ctx, painted.list, slot.options.textures);
         try f.screens.push(.{
@@ -141,7 +141,6 @@ pub fn draw(s: *State, f: *Frame) !void {
             .canvas_scale = painted.canvas_scale,
         });
     }
-    if (s.engine) |*engine| f.text = .capture(engine.apiEngine());
 }
 
 test "engine ui: screens attach without a cap, and a detach keeps the capacity so a re-attach allocates nothing" {

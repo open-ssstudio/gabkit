@@ -26,6 +26,8 @@ pub const music = @import("src/music.zig");
 pub const view2d = @import("src/gpu/view2d.zig");
 pub const View2d = view2d.View2d;
 pub const Camera2d = view2d.Camera2d;
+/// World-anchored floating text and damage numbers (docs/host.md "World text").
+pub const WorldText = @import("src/world_text.zig");
 
 // Lazy analysis would skip the Android-only bodies in every build that does not call them; `zig build cross` must compile them.
 comptime {
@@ -260,6 +262,7 @@ test {
     _ = connectivity;
     _ = music;
     _ = view2d;
+    _ = WorldText;
     _ = device_presets;
     _ = @import("src/engine/thermal.zig");
     _ = image;

@@ -12,7 +12,7 @@ const gpu = host.gpu;
 const sdl = host.sdl;
 const Rig = @import("world2d/rig.zig").Rig;
 
-const scenes = .{ @import("world2d/camera.zig"), @import("world2d/shapes.zig") };
+const scenes = .{ @import("world2d/camera.zig"), @import("world2d/shapes.zig"), @import("world2d/text.zig") };
 const usage = "usage: zig build world2d-demo -- [--out DIR] [--check]\n";
 
 pub fn main(init: std.process.Init) !void {

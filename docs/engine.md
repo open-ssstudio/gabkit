@@ -117,7 +117,7 @@ slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 | `tick` | `(*State, *Ctx) !void` | Every fixed tick |
 | `frame` | `(*State, *Ctx) !void` | Every frame, before drawing |
 | `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw`; the World is read with `f.readWorld(W)` (const) |
-| `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks). The glyph uploads the frame captured (`f.text`) are kept by the render plugin's drawer for the next frame that presents (`Drawer.holdText`), also when a held failure of the render plugin's present skips it, so text drawn after such a frame still shows; a game that replaced the render plugin holds them itself |
+| `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks). The glyph uploads the Loop captured after the game's `draw` (`f.text`) are kept by the render plugin's drawer for the next frame that presents (`Drawer.holdText`), also when a held failure of the render plugin's present skips it, so text drawn after such a frame still shows; a game that replaced the render plugin holds them itself |
 | `event` | `(*State, *Ctx, Event) !void` | Every host event, plugins first, then the game's `event` |
 | `after_event` | `(*State, *Ctx, Event) !void` | The same event after the game's `event`, plugins in reverse order: a plugin acts on what the game's handler just did (`engine.audio` pauses after a game that paused itself, `engine.saves` writes what the handler put in the World). A failure is the event's failure (see Errors) |
 | `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for every plugin whose `start` passed or that has none (so a plugin with only a `deinit` is torn down); after a failed launch, for the plugins that had started |
@@ -279,7 +279,15 @@ pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExcee
 
 On screen the order is `below`, `layers`, `screens`, `above`, then `f.top` (the dev tools overlay, one optional layer; `engine.devtools` sets it); `f.display()` composes it into the `gpu.Frame` the drawer
 takes (always as `layers`, so it carries the paint table, textures and effects), and `f.text` is the shared glyph atlas.
+
 `f.get(Plugin)` is `ctx.get(Plugin).?` (it panics when the plugin was not added, and is a compile error for a plugin without a `State`). `f.readWorld(W)` is the game's World, const.
+
+`f.text_engine` is the ui plugin's text engine, set by the Loop before any `draw` hook runs, so every plugin and the game can lay out text
+of their own (`host.WorldText`, [host](host.md#world-text)) with or without screens attached. It is null without a host window (headless
+runs, tests) and when the ui plugin is not added, so check it. The Loop captures the engine's glyph uploads into `f.text` once per frame,
+after the game's `draw` and before `present` (and before the skipped-frame hold above), so every glyph laid out in the frame, by the
+screens or by the game, reaches the drawer in that frame. The Loop captures only while `f.text` is null, so a game that replaced the ui
+plugin and sets `f.text` itself is unaffected.
 
 `f.dt` is the real time in seconds since the previous drawn frame, for UI animation and other presentation work (a game need
 not read `SDL_GetTicksNS`). It equals `ctx.frame_dt`, which the game's and the plugins' `frame` hooks see (a UI tween advances
