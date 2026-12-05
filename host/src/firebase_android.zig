@@ -10,8 +10,9 @@ const methods = @import("glue_methods.zig");
 const crash = @import("crash.zig");
 const firebase = @import("firebase.zig");
 const watchdog = @import("watchdog.zig");
+const hostlog = @import("log.zig");
 
-const log = std.log.scoped(.gk_firebase);
+const log = hostlog.scoped(.gk_firebase);
 
 pub fn send(batch: []const u8) void {
     jni.callVoid(methods.firebase.send, .{jni.Bytes{ .data = batch }}) catch |e| logOnce(e);
@@ -21,7 +22,7 @@ var logged_failure = false;
 fn logOnce(e: jni.Error) void {
     if (logged_failure) return;
     logged_failure = true;
-    log.warn("GkFirebase call failed: {t}", .{e});
+    log.warn("GkFirebase call failed: {s}", .{hostlog.errorText(e)});
 }
 
 pub fn nowMs() u64 {
@@ -231,14 +232,14 @@ const freeze_api = struct {
         const f = frames[0..@min(frames.len, freeze_record.len - m.len - 1)];
         @memcpy(freeze_record[m.len + 1 ..][0..f.len], f);
         jni.callVoid(methods.firebase.record_freeze, .{jni.Bytes{ .data = freeze_record[0 .. m.len + 1 + f.len] }}) catch |e|
-            log_freeze.warn("GkFirebase.recordFreeze failed: {t}", .{e});
+            log_freeze.warn("GkFirebase.recordFreeze failed: {s}", .{hostlog.errorText(e)});
     }
     pub fn freezeEnded(stalled_ms: u64) void {
         jni.callVoid(methods.firebase.freeze_ended, .{@as(i32, @intCast(@min(stalled_ms, std.math.maxInt(i32))))}) catch |e|
-            log_freeze.warn("GkFirebase.freezeEnded failed: {t}", .{e});
+            log_freeze.warn("GkFirebase.freezeEnded failed: {s}", .{hostlog.errorText(e)});
     }
 };
-const log_freeze = std.log.scoped(.gk_watchdog);
+const log_freeze = hostlog.scoped(.gk_watchdog);
 
 /// `watchdog.forward`, on the watchdog thread.
 pub fn forwardFreeze(event: watchdog.Event) void {

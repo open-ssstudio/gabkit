@@ -33,11 +33,12 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const hostlog = @import("log.zig");
 
 const is_android = builtin.abi.isAndroid();
 const is_ios = builtin.os.tag == .ios;
 
-const log = std.log.scoped(.gk_credentials);
+const log = hostlog.scoped(.gk_credentials);
 
 pub const max_blob = 8 * 1024;
 /// The save-signing key's size.
@@ -158,7 +159,7 @@ pub const Credentials = struct {
                 const jni = @import("jni.zig");
                 // Java: byte[0] is "none", null is "unavailable".
                 const got = jni.callBytes(@import("glue_methods.zig").credentials.load, .{}, &self.scratch) catch |e| {
-                    log.warn("credential load unavailable: {s}", .{@errorName(e)});
+                    log.warn("credential load unavailable: {s}", .{hostlog.errorText(e)});
                     return .unavailable;
                 };
                 const blob = got orelse return .unavailable;
@@ -189,7 +190,7 @@ pub const Credentials = struct {
         self.dropUnsaved();
         switch (self.backend) {
             .memory => |m| m.len = null,
-            .android => if (comptime is_android) @import("jni.zig").callVoid(@import("glue_methods.zig").credentials.clear, .{}) catch |e| log.warn("credential clear failed: {s}", .{@errorName(e)}),
+            .android => if (comptime is_android) @import("jni.zig").callVoid(@import("glue_methods.zig").credentials.clear, .{}) catch |e| log.warn("credential clear failed: {s}", .{hostlog.errorText(e)}),
             .ios => if (comptime is_ios) ios.gk_credential_clear(),
         }
     }
@@ -218,7 +219,7 @@ pub const Credentials = struct {
                 const jni = @import("jni.zig");
                 // Java: byte[0] is "none", null is "unavailable".
                 const got = jni.callBytes(@import("glue_methods.zig").credentials.load_save_key, .{}, &self.scratch) catch |e| {
-                    log.warn("save key unavailable: {s}", .{@errorName(e)});
+                    log.warn("save key unavailable: {s}", .{hostlog.errorText(e)});
                     return .unavailable;
                 };
                 const bytes = got orelse return .unavailable;

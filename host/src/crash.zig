@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const sdl = @import("sdl");
 const linux = std.os.linux;
 const io = std.Io.Threaded.global_single_threaded.io();
+const hostlog = @import("log.zig");
 
 const log_count = 16;
 const line_bytes = 192;
@@ -38,7 +39,10 @@ var next_line: usize = 0;
 var previous_log: sdl.SDL_LogOutputFunction = null;
 var previous_log_data: ?*anyopaque = null;
 
-pub const panic = std.debug.FullPanic(onPanic);
+/// The game's panic handler. A hardened build (`HostOptions.harden`) has its own: the std handlers print error and union tag
+/// names and a symbolized stack trace, none of which a hardened binary may carry. The report has the failure and the raw stack;
+/// `gk-crash` decodes them (docs/host.md "Hardened builds").
+pub const panic = if (hostlog.harden) HardenedPanic else std.debug.FullPanic(onPanic);
 
 /// Returns null when there is no report, it cannot be read, or buf is too small.
 pub fn pending(buf: []u8) ?[]const u8 {
@@ -169,13 +173,65 @@ fn captureLog(_: ?*anyopaque, category: c_int, priority: sdl.SDL_LogPriority, me
 }
 
 pub noinline fn callbackFailure(failure: anyerror) void {
-    recordStack("callback", @errorName(failure), @returnAddress());
+    recordStack("callback", hostlog.errorText(failure), @returnAddress());
 }
 
 noinline fn onPanic(message: []const u8, first: ?usize) noreturn {
     recordStack("panic", message, first orelse @returnAddress());
     std.debug.defaultPanic(message, first);
 }
+
+noinline fn onHardenedPanic(message: []const u8, first: ?usize) noreturn {
+    const address = first orelse @returnAddress();
+    recordStack("panic", message, address);
+    // The report exists only after `init`; without it the message and the raw address are all a developer gets.
+    std.debug.print("panic: {s} at 0x{x}\n", .{ message, address });
+    std.process.abort();
+}
+
+/// `std.debug.FullPanic`'s functions with messages that carry no names: an error is its code and a union tag its number.
+/// Every other function is the stock one, whose message is fixed text and numbers.
+const HardenedPanic = struct {
+    const Full = std.debug.FullPanic(onHardenedPanic);
+    pub const call = Full.call;
+    pub const sentinelMismatch = Full.sentinelMismatch;
+    pub const outOfBounds = Full.outOfBounds;
+    pub const startGreaterThanEnd = Full.startGreaterThanEnd;
+    pub const sliceCastLenRemainder = Full.sliceCastLenRemainder;
+    pub const reachedUnreachable = Full.reachedUnreachable;
+    pub const unwrapNull = Full.unwrapNull;
+    pub const castToNull = Full.castToNull;
+    pub const incorrectAlignment = Full.incorrectAlignment;
+    pub const invalidErrorCode = Full.invalidErrorCode;
+    pub const integerOutOfBounds = Full.integerOutOfBounds;
+    pub const integerOverflow = Full.integerOverflow;
+    pub const shlOverflow = Full.shlOverflow;
+    pub const shrOverflow = Full.shrOverflow;
+    pub const divideByZero = Full.divideByZero;
+    pub const exactDivisionRemainder = Full.exactDivisionRemainder;
+    pub const integerPartOutOfBounds = Full.integerPartOutOfBounds;
+    pub const corruptSwitch = Full.corruptSwitch;
+    pub const shiftRhsTooBig = Full.shiftRhsTooBig;
+    pub const invalidEnumValue = Full.invalidEnumValue;
+    pub const forLenMismatch = Full.forLenMismatch;
+    pub const copyLenMismatch = Full.copyLenMismatch;
+    pub const memcpyAlias = Full.memcpyAlias;
+    pub const noreturnReturned = Full.noreturnReturned;
+    pub const loadUninstantiableType = Full.loadUninstantiableType;
+
+    pub fn unwrapError(err: anyerror) noreturn {
+        @branchHint(.cold);
+        std.debug.panicExtra(@returnAddress(), "attempt to unwrap error: {s}", .{hostlog.errorText(err)});
+    }
+    pub fn unexpectedErrorCode(err: anyerror) noreturn {
+        @branchHint(.cold);
+        std.debug.panicExtra(@returnAddress(), "unexpected error code, found {s}", .{hostlog.errorText(err)});
+    }
+    pub fn inactiveUnionField(active: anytype, accessed: @TypeOf(active)) noreturn {
+        @branchHint(.cold);
+        std.debug.panicExtra(@returnAddress(), "access of union field {d} while field {d} is active", .{ @backingInt(accessed), @backingInt(active) });
+    }
+};
 
 noinline fn recordStack(kind: []const u8, message: []const u8, first: usize) void {
     if (!claim(if (elf_signals) linux.gettid() else 1)) return;

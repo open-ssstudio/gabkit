@@ -6,6 +6,7 @@ const host = @import("../../../root.zig");
 const sdl = host.sdl;
 const hl = @import("../hooklight.zig");
 const Guard = @import("../device.zig").Guard;
+const hostlog = @import("../../log.zig");
 
 pub const Occluder2d = struct {
     pub const Box = struct { min: [2]f32, max: [2]f32 };
@@ -116,11 +117,11 @@ pub const Shadow2d = struct {
         }
         if (occluders_dropped != 0 and !self.logged_occluder_limit) {
             self.logged_occluder_limit = true;
-            sdl.SDL_Log("GabKit Shadow2d occluder cap (%u): dropped %zu submitted shapes", @as(c_uint, max_occluders), occluders_dropped);
+            hostlog.line(.info, "GabKit Shadow2d occluder cap (%u): dropped %zu submitted shapes", .{ @as(c_uint, max_occluders), occluders_dropped });
         }
         if (segments_dropped != 0 and !self.logged_segment_limit) {
             self.logged_segment_limit = true;
-            sdl.SDL_Log("GabKit Shadow2d segment cap (%u): dropped polygons totalling %zu edges", @as(c_uint, max_segments), segments_dropped);
+            hostlog.line(.info, "GabKit Shadow2d segment cap (%u): dropped polygons totalling %zu edges", .{ @as(c_uint, max_segments), segments_dropped });
         }
         if (self.polygon_count == 0) return false;
         // The iterator yields exactly `point_count` points (hooklight.Points); only the first `rows` are drawn. A drawer that breaks that is a defect:
@@ -133,7 +134,7 @@ pub const Shadow2d = struct {
             if (builtin.mode == .debug) @panic("Shadow2d: the light iterator yielded fewer points than point_count");
             if (!self.logged_point_mismatch) {
                 self.logged_point_mismatch = true;
-                sdl.SDL_Log("GabKit Shadow2d declined: the light iterator yielded %u points, the drawer counted %u", @as(c_uint, yielded), @as(c_uint, rows));
+                hostlog.line(.info, "GabKit Shadow2d declined: the light iterator yielded %u points, the drawer counted %u", .{ @as(c_uint, yielded), @as(c_uint, rows) });
             }
             return false;
         }

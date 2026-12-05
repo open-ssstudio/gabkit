@@ -1483,7 +1483,7 @@ pub const GroundFogEffect = struct {
             if (g.bake[0] == null) {
                 g.bake_failed = true;
                 g.counts.bake_prepare_failures +|= 1;
-                std.log.warn("ground fog: the MOTION fog's bake targets could not be created; it draws as the FX fog", .{});
+                host.log.scoped(.default).warn("ground fog: the MOTION fog's bake targets could not be created; it draws as the FX fog", .{});
             }
         }
         for (&g.sets, p.formats) |*set, format| g.ensureSlot(device, set, format, g.preparing) catch |err| return gpu.hook.narrow(err);

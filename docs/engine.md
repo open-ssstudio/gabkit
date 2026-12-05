@@ -26,6 +26,7 @@ pub fn quit(world: *World, ctx: *engine.Ctx) void { ... }                   // o
 pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 ```
 
+- `engine.main` also takes `std.process.Init.Minimal`, for a hardened build whose `main` returns `void` (docs/host.md "Hardened builds").
 - `config` is `host.app.Config` itself and must be a `const` (the host reads it at comptime). The run seed, `ctx.seed`,
   is `--gk-seed` or the script's `.seed`; with neither it is `engine.default_seed` (0), and `engine.headless` uses
   `HeadlessOptions.seed`, also 0 by default. Only a build without agent control (`-Dagent-control`, default off outside

@@ -21,6 +21,7 @@ const materials = @import("materials.zig");
 const s3 = @import("scene3d.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
+const hostlog = @import("../log.zig");
 
 pub const Device = dev.Device;
 pub const gpu_timing = dev.gpu_timing;
@@ -2595,7 +2596,7 @@ pub const Drawer = struct {
                 drawer.resident_bytes += dev.textureBytes(job.width, job.height, job.layers, job.levels, job.format);
             } else |err| {
                 if (err == error.DeviceLost) return err;
-                dev.Health.report("deferred texture {d}x{d}x{d} could not be created ({s}); it draws as a solid", .{ job.width, job.height, job.layers, @errorName(err) });
+                dev.Health.report("deferred texture {d}x{d}x{d} could not be created ({s}); it draws as a solid", .{ job.width, job.height, job.layers, hostlog.errorText(err) });
                 drawer.lazy_failures += 1;
                 drawer.freeLazyJob(entry);
                 entry.state = .failed;
@@ -2612,7 +2613,7 @@ pub const Drawer = struct {
         const upload_bytes = drawer.frame_upload_bytes;
         drawer.stageLazy() catch |err| {
             if (err == error.DeviceLost) return err;
-            dev.Health.report("deferred texture upload could not be staged ({s}); its textures draw as solids", .{@errorName(err)});
+            dev.Health.report("deferred texture upload could not be staged ({s}); its textures draw as solids", .{hostlog.errorText(err)});
             for (drawer.lazy_work.items) |entry| {
                 if (entry.state != .created and entry.state != .staged) continue;
                 const job = entry.job.?;
@@ -3274,7 +3275,7 @@ pub const Drawer = struct {
             drawer.fx_bytes.shrinkRetainingCapacity(at);
             if (!drawer.logged_composite_accept) {
                 drawer.logged_composite_accept = true;
-                sdl.SDL_Log("GabKit composite override skipped, its accept failed: %s", @errorName(err).ptr);
+                hostlog.line(.warn, "GabKit composite override skipped, its accept failed: %s", .{hostlog.errorText(err).ptr});
             }
             drawer.comp_refused += 1;
             return null;
@@ -3505,7 +3506,7 @@ pub const Drawer = struct {
                 ref.skip = true;
                 if (!drawer.logged_resize_failure) {
                     drawer.logged_resize_failure = true;
-                    sdl.SDL_Log("GabKit post effect skipped: its resize failed (%s)", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit post effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -3541,7 +3542,7 @@ pub const Drawer = struct {
     fn ensureDofEffect(drawer: *Drawer) !void {
         drawer.builtin.dof.ensure(&.{ .device = drawer.device, .formats = drawer.postFormats() }) catch |err| switch (err) {
             error.PipelineCreation, error.ShaderCreation => {
-                sdl.SDL_Log("GabKit depth of field off: creating its resources failed: %s", sdl.SDL_GetError());
+                hostlog.line(.warn, "GabKit depth of field off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 drawer.scene.dof_state = .unsupported;
                 drawer.scene.stats.dof_scenes = 0;
             },
@@ -3559,7 +3560,7 @@ pub const Drawer = struct {
         if (!drawer.post.wantsHdr()) return;
         drawer.buildHdr() catch |err| {
             drawer.post.support.color_target = false;
-            materialFailure("HDR pipelines could not be built ({s}); the world stays RGBA8", .{@errorName(err)});
+            materialFailure("HDR pipelines could not be built ({s}); the world stays RGBA8", .{hostlog.errorText(err)});
         };
     }
 
@@ -3787,7 +3788,7 @@ pub const Drawer = struct {
         if (own == .sharp and !drawer.sharp_ready) {
             if (!drawer.logged_sharp_node) {
                 drawer.logged_sharp_node = true;
-                sdl.SDL_Log("GabKit UI: a node asks for the sharp filter but Drawer.enableSharp was not called; it draws point");
+                hostlog.line(.warn, "GabKit UI: a node asks for the sharp filter but Drawer.enableSharp was not called; it draws point", .{});
             }
             return .sprite_point;
         }
@@ -4351,7 +4352,7 @@ pub const Drawer = struct {
                     (queue_capacity != 0 and drawer.queued.capacity != queue_capacity)))
             {
                 drawer.logged_upload_growth = true;
-                sdl.SDL_Log("GabKit drawer grew atlas upload queue capacity at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew atlas upload queue capacity at a frame boundary", .{});
             };
             try drawer.upload_pixels.ensureTotalCapacity(drawer.allocator, end);
             try drawer.queued.ensureUnusedCapacity(drawer.allocator, text.uploads.len);
@@ -4477,7 +4478,7 @@ pub const Drawer = struct {
             try drawer.passes.ensureTotalCapacity(drawer.allocator, passes);
             if (!drawer.logged_pass_growth) {
                 drawer.logged_pass_growth = true;
-                sdl.SDL_Log("GabKit drawer grew render pass capacity at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew render pass capacity at a frame boundary", .{});
             }
         }
         try drawer.sprite_draws.ensureTotalCapacity(drawer.allocator, sprite_layers);
@@ -4514,7 +4515,7 @@ pub const Drawer = struct {
             drawer.atlas_slot = null;
             if (!drawer.logged_growth) {
                 drawer.logged_growth = true;
-                sdl.SDL_Log("GabKit drawer grew vertex capacity at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew vertex capacity at a frame boundary", .{});
             }
         }
     }
@@ -4553,7 +4554,7 @@ pub const Drawer = struct {
             drawer.prefix = null;
             if (layers > array.size.layers and !drawer.logged_atlas_growth) {
                 drawer.logged_atlas_growth = true;
-                sdl.SDL_Log("GabKit drawer grew atlas array layers at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew atlas array layers at a frame boundary", .{});
             }
             array.size.layers = layers;
         }
@@ -4903,7 +4904,7 @@ pub const Drawer = struct {
         const owned = try copyMaterialDesc(drawer.allocator, desc);
         errdefer drawer.allocator.free(owned.bytes);
         drawer.addMaterialPipelines(slot, owned.desc) catch |err| {
-            materialFailure("material '{s}': building its pipelines failed: {s}", .{ desc.name, @errorName(err) });
+            materialFailure("material '{s}': building its pipelines failed: {s}", .{ desc.name, hostlog.errorText(err) });
             return err;
         };
         drawer.materials.custom[slot - 1] = owned.desc;
@@ -4939,7 +4940,7 @@ pub const Drawer = struct {
         const owned = try copyMaterialDesc(drawer.allocator, desc);
         errdefer drawer.allocator.free(owned.bytes);
         drawer.swapMaterialPipelines(slot, owned.desc) catch |err| {
-            materialFailure("material '{s}': rebuilding its pipelines failed: {s}", .{ desc.name, @errorName(err) });
+            materialFailure("material '{s}': rebuilding its pipelines failed: {s}", .{ desc.name, hostlog.errorText(err) });
             return err;
         };
         if (slot == 0) {
@@ -4991,8 +4992,8 @@ pub const Drawer = struct {
 
     /// Registration errors are logged with the material's name; a test run downgrades them (the test runner fails on
     /// error-level logs, and a test of the refusal itself must pass).
-    fn materialFailure(comptime fmt: []const u8, args: anytype) void {
-        if (@import("builtin").is_test) std.log.warn(fmt, args) else std.log.err(fmt, args);
+    inline fn materialFailure(comptime fmt: []const u8, args: anytype) void {
+        if (@import("builtin").is_test) hostlog.scoped(.default).warn(fmt, args) else hostlog.scoped(.default).err(fmt, args);
     }
 
     /// One 4-byte-aligned allocation holding every code blob of `desc` (SPIR-V wants word alignment) and a `Desc`
@@ -5066,7 +5067,7 @@ pub const Drawer = struct {
         if (drawer.headless or drawer.material_particles_ready or drawer.material_particles_failed or !frame.hasMaterialParticles()) return;
         drawer.buildParticleMaterials() catch |err| {
             drawer.material_particles_failed = true;
-            materialFailure("particle-layer material pipelines could not be built ({s}); particle layers draw with the default shader", .{@errorName(err)});
+            materialFailure("particle-layer material pipelines could not be built ({s}); particle layers draw with the default shader", .{hostlog.errorText(err)});
         };
     }
 
@@ -5452,7 +5453,7 @@ pub const Drawer = struct {
         drawer.ffx_refreshing = true;
         defer drawer.ffx_refreshing = false;
         if (drawer.ffx.copy_ready) drawer.ffx.ensureCopy(drawer.device, formats) catch |err| {
-            sdl.SDL_Log("GabKit frame stage copy not rebuilt for a new format: %s", @errorName(err).ptr);
+            hostlog.line(.warn, "GabKit frame stage copy not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
         };
         for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
             if (std.mem.eql(sdl.SDL_GPUTextureFormat, &e.formats, &formats)) continue;
@@ -5460,7 +5461,7 @@ pub const Drawer = struct {
             e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
                 if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
                     e.failed = formats;
-                    sdl.SDL_Log("GabKit frame effect not rebuilt for a new format: %s", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit frame effect not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5625,7 +5626,7 @@ pub const Drawer = struct {
                 ref.skip = true;
                 if (!drawer.logged_ffx_resize) {
                     drawer.logged_ffx_resize = true;
-                    sdl.SDL_Log("GabKit frame effect skipped: its resize failed (%s)", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit frame effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5823,7 +5824,7 @@ pub const Drawer = struct {
             e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
                 if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
                     e.failed = formats;
-                    sdl.SDL_Log("GabKit composite override not rebuilt for a new format: %s", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit composite override not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5925,7 +5926,7 @@ pub const Drawer = struct {
         e.notify(e.owner, &.{ .device = drawer.device, .formats = now, .previous = previous, .changed = mask }) catch |err| {
             if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &now)) {
                 e.failed = now;
-                sdl.SDL_Log("GabKit format listener failed for a new format: %s", @errorName(err).ptr);
+                hostlog.line(.warn, "GabKit format listener failed for a new format: %s", .{hostlog.errorText(err).ptr});
             }
             return;
         };
@@ -7405,7 +7406,7 @@ pub const Drawer = struct {
                     draws += layer.vtable.draw(layer.owner, cmd, pass.?, layer.layer, target.format) catch |err| failed: {
                         if (!drawer.logged_external) {
                             drawer.logged_external = true;
-                            sdl.SDL_Log("GabKit external layer not drawn: %s", @errorName(err).ptr);
+                            hostlog.line(.warn, "GabKit external layer not drawn: %s", .{hostlog.errorText(err).ptr});
                         }
                         break :failed 0;
                     };

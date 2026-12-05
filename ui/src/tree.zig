@@ -2055,9 +2055,11 @@ pub const Tree = struct {
                 if (t.shapeRichWire(n, style, width, shrink, wire, args, t.model.rich_catalog)) |result| {
                     return result;
                 } else |err| switch (err) {
-                    error.InvalidAttributes, error.UnknownStyle, error.FontLoad => std.log.scoped(.gk_ui).warn(
+                    // `inline` makes the error comptime-known, so its name is a literal and no table of every error name is linked
+                    // (a hardened build keeps none: docs/host.md "Hardened builds").
+                    inline error.InvalidAttributes, error.UnknownStyle, error.FontLoad => |known| std.log.scoped(.gk_ui).warn(
                         "lookupRich for '{s}' failed with {s}; using baked source",
-                        .{ key, @errorName(err) },
+                        .{ key, @errorName(known) },
                     ),
                     else => return err,
                 }
