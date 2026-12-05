@@ -13,6 +13,7 @@
 //! The art is drawn by `tools/mask/gen-art.py`.
 const std = @import("std");
 const host = @import("gk_host");
+const common = @import("demo-common.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const ui = host.ui;
@@ -414,8 +415,7 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     _ = try drawer.render(target.*, try demo.frame(0, 0));
     try target.readRgba(pixels);
     // Kept for inspection when a check fails.
-    try std.Io.Dir.cwd().createDirPath(io, "artifacts");
-    try target.writePng(a, "artifacts/mask-demo-check.png");
+    common.keepCheckPng(io, a, target, "artifacts/mask-demo-check.png");
     const at = struct {
         fn get(p: []const u8, width: usize, x: f32, y: f32) [3]u8 {
             const i = (@as(usize, @intFromFloat(y * scale)) * width + @as(usize, @intFromFloat(x * scale))) * 4;

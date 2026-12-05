@@ -4,7 +4,7 @@
 //! Desktop: `zig build metal-check -- [--out DIR]` runs every step on this machine's GPU without a window (the Vulkan references).
 //! iOS: the same steps run inside the app (`zig build ios-metal-sim-run`, `ios-metal-device-run`), one per tick, and write to the
 //! app's Documents/metal directory. Every step runs its demo twice: once to write the pictures and once with `--check`, which asserts
-//! the pixels the scene needs. Then the app presents a few 2D post and lighting scenes on its real swapchain, 2 seconds each, so a
+//! the pixels the scene needs. Then the app presents a few 2D post and lighting scenes on its real swapchain, ten seconds each, so a
 //! screenshot of the app shows the direct path. The log lines `METALCHECK step NAME ok|FAIL ...`, `METALCHECK END N` (offscreen
 //! steps) and `METALCHECK swapchain NAME ok|FAIL`, `METALCHECK DONE N` report the result (docs/host.md "Metal check").
 const std = @import("std");
@@ -288,7 +288,7 @@ pub fn main(init: std.process.Init) !void {
 /// The 2D post and lighting variants (indexes into `perf2d.variants`) presented on the real swapchain: no post, lights with post off
 /// (the direct path), lights with shadows, post with lights, and HDR post.
 const swapchain_variants = [_]usize{ 0, 6, 7, 9, 4 };
-const swapchain_frames = 120;
+const swapchain_frames = 600;
 
 /// iOS: one offscreen step per tick, then the swapchain scenes, so the app stays responsive.
 const Game = struct {
@@ -334,7 +334,7 @@ const Game = struct {
                     return;
                 }
                 const v = perf2d.variants[swapchain_variants[game.case]];
-                game.rig = perf2d.Rig.create(std.heap.c_allocator, ctx.device, v) catch |failure| {
+                game.rig = perf2d.Rig.createFor(std.heap.c_allocator, ctx.device, v, ctx.metrics.pixels) catch |failure| {
                     log("METALCHECK swapchain {s} FAIL {s}", .{ v.name, @errorName(failure) });
                     game.swap_failed += 1;
                     game.case += 1;

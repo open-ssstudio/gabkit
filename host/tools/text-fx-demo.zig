@@ -10,6 +10,7 @@
 //! text patches its own commands.
 const std = @import("std");
 const host = @import("gk_host");
+const common = @import("demo-common.zig");
 const fxm = @import("gk_ui_fx");
 const gpu = host.gpu;
 const sdl = host.sdl;
@@ -295,7 +296,6 @@ fn spectrum(p: []const u8, i: usize) bool {
 }
 
 fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, nodes: []const uib.Node) !void {
-    try std.Io.Dir.cwd().createDirPath(io, "artifacts");
     var live = try Demo.init(a, io, nodes, false);
     defer live.deinit();
     // The first frame is at clock zero: the typewriter has shown nothing.
@@ -320,7 +320,7 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     try expect(spectrum(late, 3), "the rainbow row shows red, green and blue");
     try expect(spectrum(late, 5) or ink(late, 5) > 200, "the mixed row draws");
     try expect(bandEqual(start, late, 4), "the plain control never changed");
-    try target.writePng(a, "artifacts/text-fx-demo-check.png");
+    common.keepCheckPng(io, a, target, "artifacts/text-fx-demo-check.png");
     const before = live.screen.textFxStats();
     try expect(before.unknown_runs == 0 and before.applied_runs > 0, "every run found its effect");
 

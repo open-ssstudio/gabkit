@@ -117,6 +117,12 @@ pub fn finishEncoder(io: std.Io, child: *std.process.Child) !void {
     if (term != .exited or term.exited != 0) return error.EncoderFailed;
 }
 
+/// Saves a failed-check picture for inspection. Best effort: a read-only working directory (an iOS app) just skips it.
+pub fn keepCheckPng(io: std.Io, a: std.mem.Allocator, target: anytype, path: [:0]const u8) void {
+    ensureParent(io, path) catch return;
+    target.writePng(a, path) catch {};
+}
+
 pub fn ensureParent(io: std.Io, path: []const u8) !void {
     if (std.fs.path.dirname(path)) |dir| {
         if (dir.len != 0) try std.Io.Dir.cwd().createDirPath(io, dir);

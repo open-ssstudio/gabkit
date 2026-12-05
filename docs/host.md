@@ -5926,12 +5926,38 @@ for the pictures and once with `--check`:
 | `hdr`, `lighting`, `post-lights` | bloom, grade, tone mappers, HDR, 2D lights and shadows with post on and off |
 | `scene3d` | PBR, shadows, fog, billboards, cards |
 
-After the steps the iOS app presents five of the 2D post and lighting scenes on its real swapchain, two seconds each, so a screenshot
-of the app shows the direct path (lit frame, post off). The log lines are `METALCHECK step NAME ok|FAIL`, `METALCHECK END n` and
-`METALCHECK DONE n`. Two GPUs never agree exactly: compare with a per-channel tolerance and expect the sharp filter's texel edges to
-differ on any pair of GPUs.
+After the steps the iOS app presents five of the 2D post and lighting scenes on its real swapchain, ten seconds each and sized to the
+swapchain, so a screenshot of the phone shows the direct path (lit frame, post off). The log lines are `METALCHECK step NAME ok|FAIL`,
+`METALCHECK END n`, `METALCHECK swapchain-show NAME`, `METALCHECK swapchain NAME ok|FAIL` and `METALCHECK DONE n`. Two GPUs never
+agree exactly: compare with a per-channel tolerance and expect the sharp filter's texel edges to differ on any pair of GPUs. The phone
+must stay unlocked: iOS refuses the launch of a locked phone and ends GPU work in the background.
+
+**Result on an iPhone 15 (A16, 1179 x 2556), 2026-12-05.** All ten steps pass on the device (the demos' own `--check` assertions) and
+the swapchain phase presents all five scenes upright and over the whole screen. Every saved picture was looked at and compared with the
+desktop frames from an RTX 3060 (Vulkan), per channel with a tolerance of 8:
+
+| Path | Device against desktop |
+|---|---|
+| Materials (glow, cracks), pivot, tiling, UI nodes, masks with materials, text effects, camera fits, shapes, world text, card billboards, 2D lights | Identical within 2 of 255 |
+| Particle layers (straight, additive, glow material), 3D scene (PBR, shadows, fog, ortho, UI view) | 0.02 percent of pixels or fewer differ, a few at triangle and glow edges |
+| Bloom, grade and tone mappers, 2D lights with shadows | 0.5 percent of pixels differ, by 24 or less (bloom and dither), 0.06 percent for shadows |
+| Sharp filter | 0.8 percent of pixels differ at texel edges, as expected on a second GPU |
+| The 2D post and lighting scenes (`perf2d`) | 3 to 4 percent differ by small amounts across the ground tiles, a few pixels by more; the same picture otherwise |
+| Swapchain (direct path, lights, shadows, post with lights, HDR post) | Draws correctly (phone screenshots) |
+
+No path draws wrongly. The checks found two bugs in the harness, both fixed: the swapchain scenes used a fixed 720 x 1600 world, so on a
+phone they filled only the top left corner (`perf2d.Rig.createFor` now spreads the scene over the swapchain), and the mask and text
+effects checks wrote a debug picture to the working directory, which an iOS app cannot write (`demo-common.keepCheckPng` skips it).
+Per-pass GPU timing is off on Metal (the log rows read `gpu timing off`), so the `perf2d` rows give CPU times only.
 
 **UIKit calls.** `host/src/ios_bridge.m` is compiled into the iOS SDL library and holds the three UIKit calls SDL does not offer:
 the keyboard height (`host.keyboard`, `Context.keyboard_inset`), the share sheet (`host.share.text`) and haptic feedback
 (`host.haptics`). The example's two buttons at the top of the screen try the last two: the blue one opens the share sheet, the
-orange one plays the next standard haptic effect.
+orange one plays the next standard haptic effect. Started with the launch argument `--smoke`
+(`xcrun devicectl device process launch --console --device UDID dev.gabkit.host --smoke`), the example runs the same calls on its own:
+the four haptic effects, the keyboard on its bar and then the share sheet, and logs what the host saw (`GabKit smoke ...`).
+
+Checked on an iPhone 15 (2026-12-05). The smoke logged keyboard inset 1227 px of 2556 (409 points at the screen's density 3) while the
+keyboard was up and 0 after it closed, and a phone screenshot showed the bar just above the keyboard; the four haptic requests all
+reached the worker; the share sheet opened over the game with the text. The owner confirmed by hand: four distinct haptic taps, the
+sheet with the text, the bar above the keyboard with typed input, and the bar dropping back when the keyboard closes.

@@ -212,12 +212,21 @@ pub const Rig = struct {
     layers: [6]gpu.Layer = undefined,
     boxes: [box_count]gpu.Occluder2d = undefined,
     variant: Variant,
+    /// The world's extent in pixels: the offscreen target's, or the swapchain's when the scene is presented (`createFor`).
+    size: [2]f32,
 
     pub fn create(a: std.mem.Allocator, device: gpu.Device, v: Variant) !*Rig {
+        return createFor(a, device, v, .{ view_w, view_h });
+    }
+
+    /// A rig whose ground, sprites, lights and shadow boxes spread over `size` pixels, for a scene presented to a swapchain of
+    /// that size. Sprite and light sizes stay in pixels.
+    pub fn createFor(a: std.mem.Allocator, device: gpu.Device, v: Variant, size: [2]f32) !*Rig {
         const rig = try a.create(Rig);
         errdefer a.destroy(rig);
         rig.a = a;
         rig.variant = v;
+        rig.size = size;
         rig.shadows = try a.create(Shadow2d);
         errdefer a.destroy(rig.shadows);
         rig.shadows.* = .{};
@@ -233,8 +242,8 @@ pub const Rig = struct {
         rig.lut = try rig.drawer.loadRgba(&lut, 256, 16, 256 * 4);
         for (&rig.boxes, 0..) |*box, i| {
             const n: u32 = @intCast(i);
-            const x = 30 + unit01(n * 3) * (view_w - 120);
-            const y = 60 + unit01(n * 3 + 1) * (view_h - 160);
+            const x = 30 + unit01(n * 3) * (size[0] - 120);
+            const y = 60 + unit01(n * 3 + 1) * (size[1] - 160);
             const w = 20 + unit01(n * 3 + 2) * 50;
             const h = 20 + unit01(n * 7 + 5) * 50;
             box.* = .{ .shape = .{ .box = .{ .min = .{ x, y }, .max = .{ x + w, y + h } } } };
@@ -248,7 +257,7 @@ pub const Rig = struct {
             w.* = .{ .sprite = .{
                 .texture = rig.texture,
                 .src = .{ .x = k * 32, .y = 0, .w = 32, .h = 32 },
-                .dst = .{ .x = col * tile, .y = row * tile, .w = tile, .h = tile },
+                .dst = .{ .x = col * size[0] / cols, .y = row * size[1] / rows, .w = size[0] / cols, .h = size[1] / rows },
                 .tint = rgba(255, 255, 255, 255),
                 .filter = .point,
             } };
@@ -274,8 +283,8 @@ pub const Rig = struct {
             const n: u32 = @intCast(i);
             const fx = unit01(n * 5 + 1);
             const fy = unit01(n * 5 + 2);
-            const x = 30 + fx * (view_w - 60) + 28 * @sin(t * (0.4 + unit01(n * 5 + 3)) + fy * 6.28);
-            const y = 30 + fy * (view_h - 60) + 28 * @cos(t * (0.3 + unit01(n * 5 + 4)) + fx * 6.28);
+            const x = 30 + fx * (rig.size[0] - 60) + 28 * @sin(t * (0.4 + unit01(n * 5 + 3)) + fy * 6.28);
+            const y = 30 + fy * (rig.size[1] - 60) + 28 * @cos(t * (0.3 + unit01(n * 5 + 4)) + fx * 6.28);
             w.* = .{ .sprite = .{
                 .texture = rig.texture,
                 .src = .{ .x = 0, .y = 32, .w = 32, .h = 32 },
@@ -287,7 +296,7 @@ pub const Rig = struct {
         rig.sprites[sprite_count] = .{ .sprite = .{
             .texture = rig.texture,
             .src = .{ .x = 64, .y = 32, .w = 32, .h = 32 },
-            .dst = .{ .x = 300, .y = 700, .w = 120, .h = 120 },
+            .dst = .{ .x = rig.size[0] / 2 - 60, .y = rig.size[1] * 0.44, .w = 120, .h = 120 },
             .tint = rgba(255, 255, 255, 255),
             .blend = .premultiplied_alpha,
         } };
@@ -305,8 +314,8 @@ pub const Rig = struct {
         for (rig.points[0..count], 0..) |*light, i| {
             const n: u32 = @intCast(i);
             const phase = (if (v.moving) t else 0) * (0.35 + unit01(n * 9 + 1) * 0.3) + @as(f32, @floatFromInt(i)) * 2.17;
-            const bx = 60 + unit01(n * 9 + 2) * (view_w - 120);
-            const by = 100 + unit01(n * 9 + 3) * (view_h - 200);
+            const bx = 60 + unit01(n * 9 + 2) * (rig.size[0] - 120);
+            const by = 100 + unit01(n * 9 + 3) * (rig.size[1] - 200);
             light.* = .{
                 .pos = .{ bx + 40 * @cos(phase), by + 40 * @sin(phase) },
                 .radius = 110 + unit01(n * 9 + 4) * 130,
