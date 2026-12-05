@@ -944,8 +944,8 @@ configs outnumber the buffer or `max_windows`.
   shown alone over a game); `open(i)` is true for a visible or transient window, and the saved `visible` is untouched.
   Raising or folding a transient window does not mark the layout dirty.
 - **Order and layout.** Z-order is the sibling order (`Tree.moveNode` and `Screen.moveNode` reorder authored
-  siblings). `State{rect, collapsed, z, visible, opacity}` is the serialisable part: `write(w)` and `parse(bytes)` read
-  and write a name-keyed JSON array (clamped, unknown windows skipped, version 3, see Docking; a file is at most
+  siblings). `State{rect, collapsed, z, visible, opacity, dock, group, active, slot}` is the serialisable part: `write(w)` and `parse(bytes)` read
+  and write a name-keyed JSON array (clamped, unknown windows skipped, version 3, see Docking and [formats/window-layout.md](formats/window-layout.md); a file is at most
   `Set.max_file_bytes`, 6 KiB, and lists at most `max_windows` windows). `parse` returns `error.NotALayout` for bytes it
   does not take and `error.OutOfMemory` when its fixed scratch runs out, and changes nothing either way.
   `resetLayout(defaults)` restores a layout; a default `State.z` above zero sets the stacking order. The control does no file I/O; the host

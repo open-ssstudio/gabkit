@@ -1442,6 +1442,8 @@ const Window = struct {
                 try w.dev.command("dt1.expect_layout", expectLayout, w, .{});
                 try w.dev.command("dt1.expect_tabs", expectTabs, w, .{});
                 try w.dev.command("dt1.expect_dock", expectDock, w, .{});
+                try w.dev.command("dt1.expect_shown", expectShown, w, .{});
+                try w.dev.command("dt1.expect_width", expectWidth, w, .{});
                 try w.dev.command("dt1.expect_middle", expectMiddle, w, .{});
                 try w.dev.command("dt1.expect_game", expectGame, w, .{});
                 try w.dev.command("dt1.click_game", clickGame, w, .{});
@@ -1595,6 +1597,21 @@ const Window = struct {
     fn expectDock(w: *Window, name: []const u8, dock: []const u8) !void {
         const set, const i = try windowIndex(w, name);
         if (!std.mem.eql(u8, @tagName(set.items[i].state.dock), dock)) return error.UnexpectedDock;
+    }
+
+    /// `name` is the shown tab of its group (or a window of its own that is open).
+    fn expectShown(w: *Window, name: []const u8) !void {
+        const set, const i = try windowIndex(w, name);
+        if (!set.open(i)) return error.WindowNotShown;
+    }
+
+    /// The window's stored width, within a pixel and a half.
+    fn expectWidth(w: *Window, name: []const u8, width: f32) !void {
+        const set, const i = try windowIndex(w, name);
+        if (@abs(set.items[i].state.rect.w - width) > 1.5) {
+            std.debug.print("window {s} is {d} wide, expected {d}\n", .{ name, set.items[i].state.rect.w, width });
+            return error.UnexpectedWindowWidth;
+        }
     }
 
     /// A press in the free middle of the screen (between the columns, above the bottom strip) hits no window.

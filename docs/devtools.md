@@ -73,8 +73,8 @@ compile error.
 
 F1 shows and hides the dev tools. A game that needs F1 for itself, or a laptop where F1 is a media key, picks others:
 `dev.init(ctx.gpa, .{ .toggle_keys = &.{ .f1, .ctrl_p } })`. The keys are `.f1` to `.f12`, `.ctrl_p`, `.ctrl_d`, `.ctrl_k`
-and `.ctrl_e`, up to four at once. The list replaces F1, so name `.f1` to keep it, and `dev.setToggleKeys` changes it
-later. The keys arrive through the host's own event path, so the game needs no SDL event filter. The File menu and the
+and `.ctrl_e`, up to four at once. The list replaces F1, so name `.f1` to keep it; an empty list is `error.NoToggleKey`, since the tools could not be shown
+again. `dev.setToggleKeys` changes it later. The keys arrive through the host's own event path, so the game needs no SDL event filter. The File menu and the
 hotkeys hint show the first key. The backtick, Ctrl+S, Ctrl+F and F3 stay as they are.
 
 ### Game windows
@@ -105,6 +105,14 @@ window. Rows past the capacity become a last row that says how many were cut. A 
 40, on a character boundary. Dragging a number, typing an exact value or flipping a check writes the game's value at the
 next frame boundary, before ticks, and counts as a change of the run for `onTouch` and the rewind history, like a console
 command. A value the game changes itself shows on the next run; the panel writes only the rows whose text or value changed.
+
+`context` and the pointers given to `value` must stay valid as long as the dev tools can run the callback, until the game quits,
+like the pointers of `tune.register`. The rows are filled again on every run, and the pointers are renewed at each run. An
+edit is applied right after the callback has run once more, to the row it was made on: it is dropped when that row's label or
+pointer is no longer the same, so a game that rearranges its rows while you type does not write into another value. Numbers
+have no range unless you give one (`valueIn`; an integer is held to its type's limits), and a range that is not finite or whose
+`min` is not below its `max` is ignored. An integer typed into a row is exact up to 64 bits; dragging goes through a 32-bit
+float, so on a very large integer drag in steps or type the value.
 
 Without `-Dagent-control`, `dev.window` is an empty function: it allocates nothing, never refers to the callback, and the
 callback and everything it uses are left out of the build. The rows are kept for the dev tools only, so a game keeps its
@@ -185,7 +193,7 @@ window the layout follows the window size.
   last refresh; without it they come from the host's frame `dt`, which under a fixed step is the tick.
 - The **Console** window holds the log and the prompt; see below.
 
-**Layout file.** Every window's rectangle, folded state, stacking order, visibility, opacity and dock, the idle fade and
+**Layout file** (the format is in [formats/window-layout.md](formats/window-layout.md)). Every window's rectangle, folded state, stacking order, visibility, opacity and dock, the idle fade and
 whether you arranged the layout persist in `devtools-windows.json`, next to the overrides file (the overrides file
 itself stays tunables-only). The file is a version-3 JSON object, `{"version":3,"customized":true,"idle_fade":1,
 "dock_sizes":[320,320,240],"windows":[{"name":"tunables","x":620,"y":52,"w":340,"h":566,"collapsed":false,"z":1,
