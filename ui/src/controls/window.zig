@@ -179,8 +179,10 @@ pub const Hit = struct {
     tab: u8 = 0,
 };
 
-/// What a drag that takes a window out of its tab group or dock changes, kept so a cancelled drag puts it back.
+/// What a drag that takes a window out of its tab group or dock changes, kept so a cancelled drag puts it back: the
+/// dragged window, the windows of its group and the dock sizes. Nothing else in the layout is touched.
 const Saved = struct {
+    member: [max_windows]bool,
     rect: [max_windows]Rect,
     dock: [max_windows]Dock,
     group: [max_windows]u8,
@@ -391,6 +393,7 @@ pub const Set = struct {
     /// A press at the point: the window under it comes to the front and takes the focus, and a press on its title
     /// bar or an edge starts a drag or a resize. Returns what it hit; null (and the focus is dropped) when it hit none.
     pub fn press(set: *Set, x: f32, y: f32) ?Hit {
+        set.saved = null;
         var hit = set.at(x, y) orelse {
             set.drag = .none;
             set.blur();
@@ -425,7 +428,7 @@ pub const Set = struct {
                     t.moving = true;
                     // Dragging a tab takes it out of its group; dragging a docked window takes it out of its edge.
                     const w = &set.items[t.window];
-                    if ((t.from_tab and w.state.group != 0) or w.state.dock != .float) set.saved = set.snapshot();
+                    if ((t.from_tab and w.state.group != 0) or w.state.dock != .float) set.saved = set.snapshot(t.window);
                     if (t.from_tab) set.leaveGroup(t.window);
                     set.undock(t.window);
                     t.grab_x = std.math.clamp(t.grab_x, 0, @max(0, set.items[t.window].state.rect.w - 30));
@@ -504,9 +507,10 @@ pub const Set = struct {
         set.restore();
     }
 
-    fn snapshot(set: *const Set) Saved {
+    fn snapshot(set: *const Set, dragged: usize) Saved {
         var out: Saved = undefined;
         for (set.items, 0..) |w, i| {
+            out.member[i] = set.sameGroup(dragged, i);
             out.rect[i] = w.state.rect;
             out.dock[i] = w.state.dock;
             out.group[i] = w.state.group;
@@ -519,11 +523,13 @@ pub const Set = struct {
         return out;
     }
 
-    /// Puts back what `snapshot` took, for a drag that ends without a drop.
+    /// Puts back what `snapshot` took, for a drag that ends without a drop, then fits the layout to the bounds as they
+    /// are now (the canvas may have changed during the drag).
     fn restore(set: *Set) void {
         const saved = set.saved orelse return;
         set.saved = null;
         for (set.items, 0..) |*w, i| {
+            if (!saved.member[i]) continue;
             w.state.rect = saved.rect[i];
             w.state.dock = saved.dock[i];
             w.state.group = saved.group[i];
@@ -533,9 +539,9 @@ pub const Set = struct {
             w.float_size = saved.float_size[i];
         }
         set.dock_size = saved.dock_size;
-        set.order_dirty = true;
+        set.normalizeZ();
         set.normalizeGroups();
-        set.layoutDocks();
+        set.fit();
     }
 
     /// A drag or resize is in progress: the owner holds back saving the layout until it ends.
@@ -716,6 +722,7 @@ pub const Set = struct {
         set.customized = false;
         set.drag = .none;
         set.drop = .none;
+        set.saved = null;
         set.order_dirty = true;
         set.fit();
         set.dirty = true;
@@ -1385,6 +1392,8 @@ pub const Set = struct {
     /// are skipped, absent or out-of-range fields keep the default or clamp to the bounds, and bytes that are not a
     /// layout of this version change nothing.
     pub fn parse(set: *Set, bytes: []const u8) ParseError!void {
+        if (bytes.len > max_file_bytes) return error.NotALayout;
+        set.saved = null;
         // The entries go into `WireList`; the scratch holds the scanner's nesting stack and the strings that need
         // unescaping (names without escapes point into `bytes`), which a file of `max_file_bytes` cannot outgrow.
         var scratch: [16 * 1024]u8 = undefined;

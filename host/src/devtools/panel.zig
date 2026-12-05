@@ -1872,7 +1872,7 @@ pub const Panel = struct {
     /// Runs the callback of every game window that is open and unfolded and due, and shows what it wrote. A click queued on
     /// a button reaches the callback now, at the boundary, between the dev tools' event and the next tick.
     fn updateGames(p: *Panel, dev: *Dev, dt: f32) !void {
-        try p.flushEdit(dev);
+        p.flushEdit();
         for (p.games, 0..) |*g, k| {
             const i = windows.count + k;
             if (!(p.set.open(i) and p.set.bodyVisible(i))) continue;
@@ -1977,22 +1977,36 @@ pub const Panel = struct {
     }
 
     /// Holds an edit until the next boundary, so a scrub that moves many times a frame writes the game once. An edit of
-    /// another row first writes the held one.
+    /// another row first writes the held one (without running the callback: this is inside an event).
     fn stageEdit(p: *Panel, row: GameRow, edit: game_window.Edit) !void {
-        if (p.pending_edit) |held| if (held.row.window != row.window or held.row.row != row.row) try p.flushEdit(p.dev_ref.?);
+        if (p.pending_edit) |held| if (held.row.window != row.window or held.row.row != row.row) p.applyEdit(p.dev_ref.?, held.row, held.edit, false);
         p.pending_edit = .{ .row = row, .edit = edit };
     }
 
-    /// Writes the held edit into the game's value. The callback runs first, so the row holds the game's pointer as it is
-    /// now; the edit is dropped when that row is no longer the one it was made on. The rewind history and the game's
-    /// touch callback hear of it like of a command (the run is no longer a pure replay).
-    fn flushEdit(p: *Panel, dev: *Dev) !void {
+    /// Writes the held edit into the game's value at the boundary.
+    fn flushEdit(p: *Panel) void {
         const held = p.pending_edit orelse return;
         p.pending_edit = null;
-        const g = &p.games[held.row.window];
+        p.applyEdit(p.dev_ref.?, held.row, held.edit, true);
+    }
+
+    /// Writes an edit into the game's value if its row is still the one it was made on. With `refresh` the callback runs
+    /// once more first, so the row holds the game's pointer as it is now; a window that is closed or folded has no
+    /// callback running and drops the edit. A click queued on a button is kept for the run after the edit, which then
+    /// sees the new value. The rewind history and the game's touch callback hear of it like of a command (the run is no
+    /// longer a pure replay).
+    fn applyEdit(p: *Panel, dev: *Dev, row: GameRow, edit: game_window.Edit, refresh: bool) void {
+        const i = windows.count + row.window;
+        if (!(p.set.open(i) and p.set.bodyVisible(i))) return;
+        const g = &p.games[row.window];
         dev.beforeCommand();
-        g.refresh();
-        if (held.row.row < g.rows.len and held.row.same(&g.rows.slots[held.row.row])) g.rows.edit(held.row.row, held.edit);
+        if (refresh) {
+            const click = g.rows.click;
+            g.rows.click = null;
+            g.refresh();
+            g.rows.click = click;
+        }
+        if (row.row < g.rows.len and row.same(&g.rows.slots[row.row])) g.rows.edit(row.row, edit);
         dev.touch();
         g.wake = true;
     }

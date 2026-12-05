@@ -641,6 +641,75 @@ test "window: a cancelled drag puts a tab, a docked window and the dock size bac
     set.hide(1);
     try t.expectEqual(@as(u8, 0), set.items[1].state.group);
     try t.expectEqual(@as(u8, 0), set.items[2].state.group);
+    // The drag ended with the hide: a cancel that follows changes nothing.
+    set.cancel();
+    try t.expectEqual(@as(u8, 0), set.items[1].state.group);
+    try t.expectEqual(@as(u8, 0), set.items[2].state.group);
+    try t.expect(!set.items[1].state.visible and set.items[2].state.active);
+}
+
+test "window: a cancel after a layout reset, a canvas resize or a window shown mid-drag only puts back the dragged window" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    dragTitle(&set, 0, 10, 300);
+    // A reset ends the drag and keeps the reset.
+    set.raise(0);
+    var r = set.items[0].state.rect;
+    _ = set.press(r.x + 20, r.y + 10);
+    _ = set.move(500, 400);
+    set.resetLayout(null);
+    set.cancel();
+    try t.expectEqual(window.Dock.float, set.items[0].state.dock);
+    try expectRect(.{ .x = 300, .y = 100, .w = 200, .h = 150 }, set.items[0].state.rect);
+
+    // A canvas resize during the drag: the cancel puts the window back and fits it to the new canvas.
+    dragTitle(&set, 0, 10, 300);
+    r = set.items[0].state.rect;
+    set.raise(0);
+    _ = set.press(r.x + 20, r.y + 10);
+    _ = set.move(500, 400);
+    set.setBounds(bounds(sizes[2]));
+    set.cancel();
+    try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+    try near(set.bounds.h, set.items[0].state.rect.h);
+    try expectAllInside(&set);
+
+    // A window shown during the drag stays shown and where it is.
+    set.hide(4);
+    set.raise(0);
+    r = set.items[0].state.rect;
+    _ = set.press(r.x + 20, r.y + 10);
+    _ = set.move(300, 300);
+    set.show(4);
+    const shown = set.items[4].state.rect;
+    set.cancel();
+    try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+    try t.expect(set.open(4));
+    try expectRect(shown, set.items[4].state.rect);
+
+    // The same for a tab: the group is whole again inside the new canvas.
+    var other_buffer: [5]window.Window = undefined;
+    var tabs = try dockSet(&other_buffer, sizes[1]);
+    dragTitle(&tabs, 0, tabs.items[1].state.rect.x + 20, tabs.items[1].state.rect.y + 10);
+    const tab = tabs.tabRect(1, 0);
+    _ = tabs.press(tab.x + 5, tab.y + 5);
+    _ = tabs.move(tab.x + 300, tab.y + 300);
+    tabs.setBounds(bounds(sizes[0]));
+    tabs.cancel();
+    try t.expectEqual(@as(usize, 2), tabs.tabCount(0));
+    try expectRect(tabs.items[0].state.rect, tabs.items[1].state.rect);
+    try expectAllInside(&tabs);
+}
+
+test "window: a layout file larger than max_file_bytes is not a layout" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    var bytes: [window.Set.max_file_bytes + 1]u8 = undefined;
+    @memset(&bytes, ' ');
+    const head = "{\"version\":3,\"windows\":[]}";
+    @memcpy(bytes[0..head.len], head);
+    try t.expectError(error.NotALayout, set.parse(&bytes));
+    try set.parse(bytes[0..window.Set.max_file_bytes]);
 }
 
 test "window: the stored dock size is what the canvas can show" {

@@ -109,9 +109,10 @@ command. A value the game changes itself shows on the next run; the panel writes
 `context` and the pointers given to `value` must stay valid as long as the dev tools can run the callback, until the game quits,
 like the pointers of `tune.register`. The rows are filled again on every run, and the pointers are renewed at each run. An
 edit is applied right after the callback has run once more, to the row it was made on: it is dropped when that row's label or
-pointer is no longer the same, so a game that rearranges its rows while you type does not write into another value. Numbers
-have no range unless you give one (`valueIn`; an integer is held to its type's limits), and a range that is not finite or whose
-`min` is not below its `max` is ignored. An integer typed into a row is exact up to 64 bits; dragging goes through a 32-bit
+pointer is no longer the same, so a game that rearranges its rows while you type does not write into another value, and
+when its window has been closed or folded since. A button's click waits for the run after the edit, so it sees the new value. Numbers
+have no range unless you give one (`valueIn`; an integer is held to its type's limits), and a range that is not finite, whose
+`min` is not below its `max` or that holds no whole number for an integer is ignored. An integer typed into a row is exact up to 64 bits; dragging goes through a 32-bit
 float, so on a very large integer drag in steps or type the value.
 
 Without `-Dagent-control`, `dev.window` is an empty function: it allocates nothing, never refers to the callback, and the

@@ -666,6 +666,8 @@ const GameState = struct {
     clicks: u32 = 0,
     runs: u32 = 0,
     extra: u32 = 0,
+    /// `lives` as the game saw it when the button's click reached it.
+    lives_at_click: u32 = 0,
 };
 
 fn drawGame(g: *GameState, rows: *host.devtools.Rows) void {
@@ -674,7 +676,10 @@ fn drawGame(g: *GameState, rows: *host.devtools.Rows) void {
     rows.value("speed", &g.speed);
     rows.value("lives", &g.lives);
     rows.value("god", &g.god);
-    if (rows.button("Spawn")) g.clicks += 1;
+    if (rows.button("Spawn")) {
+        g.clicks += 1;
+        g.lives_at_click = g.lives;
+    }
     for (0..g.extra) |i| rows.text("extra {d}", .{i});
 }
 
@@ -793,6 +798,23 @@ test "devtools panel game window shows the callback's rows, writes edits and que
     for (0..8) |_| try dev.boundary(&ctx, dt);
     try std.testing.expectEqual(@as(i64, 7), view.props[2].value.int);
 
+    // An edit and a click in the same frame: the edit is written first, so the click sees the new value.
+    const lives_node = panel.screen.runtime.findFrom(panel.controls.propRowNode(view.grid, 2).?, "Num1").?;
+    const lives_rect = (try panel.screen.read(lives_node)).rect;
+    const lives_from: host.input.Vec2 = .{ .x = lives_rect.x + lives_rect.w / 2, .y = lives_rect.y + lives_rect.h / 2 };
+    const lives_to: host.input.Vec2 = .{ .x = lives_from.x + 80, .y = lives_from.y };
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = lives_from }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_move = .{ .position = lives_to } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = lives_to } }));
+    const clicks_before = game.clicks;
+    try press(&dev, &ctx, panel, panel.screen.runtime.findFrom(panel.controls.propRowNode(view.grid, 4).?, "Pick").?);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 17), game.lives);
+    try std.testing.expectEqual(clicks_before + 1, game.clicks);
+    try std.testing.expectEqual(@as(u32, 17), game.lives_at_click);
+    game.lives = 3;
+    for (0..8) |_| try dev.boundary(&ctx, dt);
+
     // A window with more rows than its capacity ends in a note, and the panel shows exactly the capacity.
     const crowded_view = &panel.game_views[1];
     try std.testing.expectEqual(@as(usize, 3), crowded_view.shown);
@@ -865,6 +887,8 @@ const Numbers = struct {
     big: u32 = 100,
     score: i64 = 1,
     mode: Mode = .calm,
+    drift: f32 = 3,
+    level: i32 = -7,
 };
 
 fn drawNumbers(n: *Numbers, rows: *host.devtools.Rows) void {
@@ -873,6 +897,8 @@ fn drawNumbers(n: *Numbers, rows: *host.devtools.Rows) void {
     rows.value("Big", &n.big);
     rows.value("Score", &n.score);
     rows.value("Mode", &n.mode);
+    rows.value("Drift", &n.drift);
+    rows.value("Level", &n.level);
 }
 
 /// Presses the field, drags it `dx` pixels and lets go: a scrub through the grid's own number field.
@@ -916,7 +942,7 @@ test "devtools panel game window numbers: scrubbing stops at the range, typing i
     try dev.init(ctx.gpa, .{});
     defer dev.deinit();
     try std.testing.expectError(error.NoToggleKey, dev.setToggleKeys(&.{}));
-    try dev.window("numbers", .{ .title = "Numbers", .rows = 5 }, &numbers, drawNumbers);
+    try dev.window("numbers", .{ .title = "Numbers", .rows = 7 }, &numbers, drawNumbers);
     try dev.attach(&ctx);
     defer dev.detach(&ctx);
     dev.panel_open = true;
@@ -943,7 +969,20 @@ test "devtools panel game window numbers: scrubbing stops at the range, typing i
     // Integers with no range are not held to 100000: a scrub goes past it.
     try scrub(&dev, &ctx, panel, 2, 4000);
     try dev.boundary(&ctx, dt);
-    try std.testing.expect(numbers.big > 100);
+    try std.testing.expectEqual(@as(u32, 600), numbers.big);
+    // A signed integer and a float with no range scrub by their step from where they are, not to the ends of the type.
+    try scrub(&dev, &ctx, panel, 3, 4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i64, 501), numbers.score);
+    try scrub(&dev, &ctx, panel, 6, 4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i32, 493), numbers.level);
+    try scrub(&dev, &ctx, panel, 6, -8000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i32, -507), numbers.level);
+    try scrub(&dev, &ctx, panel, 5, 4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectApproxEqAbs(@as(f32, 53), numbers.drift, 0.01);
 
     // Typed values: past the old default range, and an integer no 32-bit float holds.
     const enter: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_RETURN, .key = sdl.SDLK_RETURN, .repeat = false } };

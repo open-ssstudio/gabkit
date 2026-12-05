@@ -148,6 +148,11 @@ pub const Rows = struct {
             .int => {
                 s.number = .int;
                 s.current = .{ .int = @intCast(ptr.*) };
+                // A range with no whole number in it (2.2 to 2.8) is no range.
+                if (s.range.min != null and s.range.max != null and @ceil(s.range.min.?) > @floor(s.range.max.?)) {
+                    s.range.min = null;
+                    s.range.max = null;
+                }
                 s.range.min = s.range.min orelse @as(f64, @floatFromInt(std.math.minInt(T)));
                 s.range.max = s.range.max orelse @as(f64, @floatFromInt(std.math.maxInt(T)));
             },
@@ -418,7 +423,7 @@ test "devtools game rows edits write the game's value and a click is read once" 
 }
 
 test "devtools game rows numbers keep their value: no default range, exact integers, bad ranges ignored" {
-    var slots: [8]Slot = undefined;
+    var slots: [9]Slot = undefined;
     var rows: Rows = .{ .slots = &slots };
     var gold: u32 = 3;
     var score: i64 = 1;
@@ -427,6 +432,7 @@ test "devtools game rows numbers keep their value: no default range, exact integ
     var huge: f64 = 0;
     var capped: i32 = 5;
     var broken: i32 = 5;
+    var between: i32 = 5;
     rows.begin();
     rows.value("Gold", &gold);
     rows.value("Score", &score);
@@ -436,6 +442,7 @@ test "devtools game rows numbers keep their value: no default range, exact integ
     rows.valueIn("Capped", &capped, .{ .min = 0, .max = 10 });
     rows.valueIn("Broken", &broken, .{ .min = 9, .max = 2 });
     rows.valueIn("Nan", &speed, .{ .min = std.math.nan(f64), .max = std.math.inf(f64), .step = -1 });
+    rows.valueIn("Between", &between, .{ .min = 2.2, .max = 2.8 });
     rows.end();
     // The old default of plus or minus 100000 is gone: values above it are written as they are.
     rows.edit(0, .{ .int = 250_000 });
@@ -460,6 +467,8 @@ test "devtools game rows numbers keep their value: no default range, exact integ
     rows.edit(7, .{ .float = 12345.5 });
     try testing.expectEqual(@as(f32, 12345.5), speed);
     try testing.expectEqual(@as(f32, 0), rows.slots[7].range.step);
+    rows.edit(8, .{ .int = 40 });
+    try testing.expectEqual(@as(i32, 40), between);
     try testing.expect(rows.slots[7].range.min == null and rows.slots[7].range.max == null);
     // The integer's own limits are the default range, so the panel can show them.
     try testing.expectEqual(@as(f64, 255), rows.slots[2].range.max.?);

@@ -213,7 +213,8 @@ pub const Dev = if (enabled) struct {
 
     /// Adds a window of the game's own to the dev tools: `callback(context, rows)` fills `rows` with text, editable values
     /// and buttons (see `Rows`). It runs only while the window is open, at most ten times a second, or at once after input
-    /// in the window. `name` keys the layout file (letters, digits and underscores). Call it before the dev tools first
+    /// in the window. An edit made in the window is dropped if it is closed or folded before the frame boundary applies it.
+    /// `name` keys the layout file (letters, digits and underscores). Call it before the dev tools first
     /// open, after `init`. A game has at most 8 windows. Without `-Dagent-control` this does nothing, and the callback is
     /// never compiled.
     pub fn window(dev: *Dev, name: []const u8, options: WindowOptions, context: anytype, comptime callback: fn (@TypeOf(context), *Rows) void) !void {
