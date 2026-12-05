@@ -157,6 +157,66 @@ test "a swapchain format other than RGBA8 gets the light multiply, whichever of 
     try std.testing.expect(second.swapchain_pipelines.light.apply != null);
 }
 
+test "a lit frame with post off makes no world target; a frame that needs one makes it once and alternating frames keep it" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const counters = gpu.gpu_counters;
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var side = try gpu.Offscreen.init(device, 32, 32);
+    defer side.deinit();
+    const patch = [_]gpu.World{solid(0, 0, 8, 8, rgb(255, 0, 0))};
+    const lights = [_]gpu.PointLight{.{ .pos = .{ 32, 32 }, .radius = 40 }};
+    const layer: gpu.LightLayer = .{ .ambient = rgb(40, 40, 40), .point = &lights };
+    var storage: [8]gpu.Layer = undefined;
+    const bracket = litLayers(&storage, &full_world, layer, .{}, &.{});
+    var direct_pixels: [size * size * 4]u8 = undefined;
+    var other: [size * size * 4]u8 = undefined;
+
+    const first = try composed(&drawer, target, .{ .clear = black, .layers = bracket });
+    try target.readRgba(&direct_pixels);
+    try std.testing.expect(drawer.post.world == null);
+    try std.testing.expect(drawer.light.target != null);
+    // The light pass and the primary pass.
+    try std.testing.expectEqual(@as(usize, 2), first.passes);
+
+    // Something drew to the output before the bracket, so the bracket keeps its world pass and the composite: the earlier layer's pass, the light
+    // pass, the world pass and the composite's pass.
+    var early: [8]gpu.Layer = undefined;
+    early[0] = .{ .world = &patch };
+    @memcpy(early[1..5], bracket);
+    const before_world = try composed(&drawer, target, .{ .clear = black, .layers = early[0..5] });
+    try std.testing.expectEqual(@as(usize, 4), before_world.passes);
+    try std.testing.expect(drawer.post.world != null);
+
+    // The same after an offscreen pass and a `.main` that resumed the primary target: the primary target has started, so no direct draw.
+    var resumed: [8]gpu.Layer = undefined;
+    resumed[0] = .{ .world = &patch };
+    resumed[1] = .{ .offscreen = .{ .target = side, .clear = black } };
+    resumed[2] = .{ .world = &patch };
+    resumed[3] = .main;
+    @memcpy(resumed[4..8], bracket);
+    const after_main = try composed(&drawer, target, .{ .clear = black, .layers = &resumed });
+    try std.testing.expectEqual(@as(usize, 5), after_main.passes);
+
+    // Frames that alternate keep the world target: nothing is created or released, and the direct frame draws the same pixels.
+    const made = drawer.post.created;
+    const before = counters.*;
+    for (0..4) |_| {
+        const direct = try composed(&drawer, target, .{ .clear = black, .layers = bracket });
+        try target.readRgba(&other);
+        try std.testing.expectEqual(@as(usize, 2), direct.passes);
+        try std.testing.expectEqualSlices(u8, &direct_pixels, &other);
+        _ = try composed(&drawer, target, .{ .clear = black, .layers = early[0..5] });
+    }
+    try std.testing.expectEqual(made, drawer.post.created);
+    try std.testing.expectEqual(@as(u64, 0), counters.textures_created - before.textures_created);
+    try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+}
+
 test "a point light at its centre, half radius, radius and outside matches the reference" {
     var device = try gpuDevice();
     defer sdl.SDL_Quit();
@@ -455,8 +515,8 @@ test "the light target is created and resized only at the frame boundary, includ
     var before = counters.*;
     _ = try composed(&drawer, small, .{ .clear = black, .layers = layers });
     try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
-    // The world target and the light target.
-    try std.testing.expectEqual(@as(u64, 2), counters.textures_created - before.textures_created);
+    // The light target only: a lit frame with post off draws straight to the output and makes no world target.
+    try std.testing.expectEqual(@as(u64, 1), counters.textures_created - before.textures_created);
     try std.testing.expectEqual(@as(u32, 1), drawer.light.created);
     try std.testing.expectEqual([2]u32{ 32, 32 }, drawer.lightTargetSize());
     // Same size: nothing is created.

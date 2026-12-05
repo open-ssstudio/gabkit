@@ -599,6 +599,15 @@ pub const State = struct {
         state.out_h = 0;
     }
 
+    /// A lit frame with post off draws straight to the output and makes no world target: keeps the drawable's size (what `logicalSize` and
+    /// the light target read) and drops an RGBA16F world left by an HDR frame, since the light target is then RGBA8. A world target of
+    /// another frame in the same session stays, so frames that alternate with a world pass do not recreate it.
+    pub fn sizeDirect(state: *State, device: dev.Device, out_w: u32, out_h: u32) void {
+        if (state.hdr) state.release(device);
+        state.out_w = out_w;
+        state.out_h = out_h;
+    }
+
     /// Makes the targets match `config` for a drawable of `out_w` x `out_h`; does nothing when they already do.
     /// Creates textures: call it outside the compose window or inside a `Boundary`.
     pub fn ensure(state: *State, device: dev.Device, out_w: u32, out_h: u32) !void {

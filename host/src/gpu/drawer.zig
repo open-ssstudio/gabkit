@@ -2939,33 +2939,32 @@ pub const Drawer = struct {
                     if (drawer.light.enabled) try validateLights(lights.?.*);
                 }
                 const lit = lights != null and drawer.light.on();
-                bracket_on = post_on or lit;
-                lit_direct = false;
-                if (!bracket_on) continue;
-                drawer.frame_post = true;
                 // Lights with post off: no effect reads the world, so a world target and a copy of it to the output would only cost
                 // a pass (2 to 3 ms on a Mali-G57). The light pass is recorded as usual and the world and the multiply draw into the
-                // primary pass, which nothing has drawn yet.
-                if (lit and !post_on and !main_started and active.isMain() and active.scene == null and active.first_run == drawer.batch.run_count and bracketPlain(layers[layer_index + 1 ..])) {
-                    const logical: [2]u32 = .{ main.width, main.height };
-                    try drawer.lightPass(main, logical, lights.?.*, sample, if (dev_enabled) tuning else {});
+                // primary pass, which nothing has drawn yet. A 3D scene in the bracket keeps the world pass (its depth of field,
+                // depth and pixel grid belong to it).
+                lit_direct = lit and !post_on and !main_started and active.isMain() and active.scene == null and active.first_run == drawer.batch.run_count and bracketPlain(layers[layer_index + 1 ..]);
+                bracket_on = (post_on or lit) and !lit_direct;
+                if (!bracket_on and !lit_direct) continue;
+                const logical = if (lit_direct) [2]u32{ main.width, main.height } else postfx.logicalSize(drawer.post.effective(), main.width, main.height);
+                if (bracket_on) {
+                    drawer.frame_post = true;
+                    if (try drawer.finishPass(active, main, false)) main_started = true;
+                }
+                if (lit) try drawer.lightPass(main, logical, lights.?.*, sample, if (dev_enabled) tuning else {});
+                if (lit_direct) {
+                    // The primary pass goes on after the light pass, from the runs the light pass left.
                     active.first_run = drawer.batch.run_count;
                     drawer.batch.beginPass(main.width, main.height);
-                    bracket_on = false;
-                    lit_direct = true;
-                    continue;
+                } else {
+                    active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
+                    drawer.batch.beginPass(logical[0], logical[1]);
                 }
-                if (try drawer.finishPass(active, main, false)) main_started = true;
-                const logical = postfx.logicalSize(drawer.post.effective(), main.width, main.height);
-                if (lit) try drawer.lightPass(main, logical, lights.?.*, sample, if (dev_enabled) tuning else {});
-                active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
-                drawer.batch.beginPass(logical[0], logical[1]);
             },
             .post => |params| {
                 if (!post_open) return error.PostUnpaired;
                 post_open = false;
                 if (!bracket_on) {
-                    lit_direct = false;
                     try drawer.noteIdle(params.effects);
                     if (params.composite != null) _ = drawer.refuseComposite();
                     continue;
@@ -3510,6 +3509,12 @@ pub const Drawer = struct {
         if (!drawer.frame_post) {
             // Post went off (or on) since the last boundary: the HDR slot's listeners hear it here, before the frame records.
             drawer.notifyFormats();
+            // A lit frame with post off that has no world pass: only the light target, at the drawable's size (the off tier's world size).
+            if (drawer.light_frame != null) {
+                drawer.post.sizeDirect(drawer.device, width, height);
+                try drawer.light.ensure(drawer.device, width, height, false);
+                drawer.light_hooks.resize(drawer.device);
+            }
             return;
         }
         // The HDR pipelines come first: a setPostConfig made while composing could not build them.

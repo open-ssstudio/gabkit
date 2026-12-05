@@ -918,6 +918,7 @@ pub fn build(b: *std.Build) void {
     perf2d_run.stdio = .inherit;
     perf2d_run.setCwd(b.path("."));
     b.step("perf2d-smoke", "Run the 2D post, lights and shadow2d measurement on this machine's GPU: perf2d-smoke -- [--mode all|N] [--out DIR]").dependOn(&perf2d_run.step);
+    test_step.dependOn(&perf2d_exe.step);
     // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
     const text_fx_demo = addTextFxDemo(b, native);
     b.installArtifact(text_fx_demo);

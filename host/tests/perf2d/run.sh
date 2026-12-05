@@ -14,7 +14,7 @@ OUT=${3:-artifacts/perf2d/$(date -u +%Y%m%dT%H%M%SZ)}
 TIMEOUT=${PERF2D_TIMEOUT:-600}
 SHOTS=/sdcard/Android/data/$PKG/files/shots
 mkdir -p "$OUT"
-temps() { adb shell dumpsys battery | grep -E "temperature|level"; adb shell dumpsys thermalservice | grep -E "Thermal Status|mName=(soc|gpu|skin|battery|cpu)" -A1 | grep -E "Thermal Status|mValue|mName" | head -12; }
+temps() { adb shell dumpsys battery | grep -E "temperature|level"; adb shell dumpsys thermalservice | grep -E "Thermal Status|mName=(soc|gpu|skin|battery|cpu)" -A1 | grep -E "Thermal Status|mValue|mName" | head -12 || true; }
 { echo "before:"; temps; } >"$OUT/thermal.txt"
 # The screen must stay on while the app runs. The shell cannot `settings put` that setting; `svc power stayon` writes it but names only
 # true (15), false (0), ac (1), usb (2) and wireless (4). So: 15 is already what the run needs and is left alone, 0, 1, 2 and 4 are set

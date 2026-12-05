@@ -3201,8 +3201,8 @@ const layers = [_]gpu.Layer{
 - **With post off.** At post tier `off` (or no `enablePost`) nothing reads the world, so a lit bracket draws straight to the output: the
   light pass runs first, then the world, the multiply and the layers after the `lights` layer go into the primary pass. There is no
   world pass and no composite (the composite was a plain copy that cost 2 to 3 ms on a Mali-G57, see
-  [2D post, lights and shadows on a Mali-G57](#2d-post-lights-and-shadows-on-a-mali-g57)). The pixels are the same, within the rounding
-  of the old copy. A bracket that holds a `scene3d` layer keeps the world target (its depth of field, depth and pixel grid belong to it), and so does a
+  [2D post, lights and shadows on a Mali-G57](#2d-post-lights-and-shadows-on-a-mali-g57)). The colour is the same, within the rounding
+  of the old copy. The alpha is the world's own, as in an unlit frame; the old composite wrote 1. A bracket that holds a `scene3d` layer keeps the world target (its depth of field, depth and pixel grid belong to it), and so does a
   bracket after something else drew to the output. At the other tiers the chain is unchanged and bloom sees the lit image.
 - **One lit group per frame**, in the post bracket. `error.LightsNotInPost` (a lights layer outside `post_world` ...
   `post`), `LightsRepeated` (a second lights layer, or a second lit group), `InvalidLight` and `InvalidLightLayer` (non-finite values, a radius or size at or below 0, a negative
@@ -3234,8 +3234,8 @@ target) over the post tier's count, plus one draw for the multiply and one per r
 | `high` | 0.5 | 128 | yes | 540 x 1200, 2.6 MB | 2 | post tier's + 1 |
 
 Passes with post off are the light pass and the primary pass (the lit world draws straight to the output); a bracket with a `scene3d`
-layer still adds the world pass and the composite's main pass, which is 3. The world target at post tier `off` is full size
-(10.4 MB at 1080 x 2400) and is still made for a lit frame, though a direct frame does not draw into it. `Config` overrides the tier's `scale` (0.125 to 1), `max_lights` (up to 1024)
+layer still adds the world pass and the composite's main pass, which is 3. A direct frame makes only the light target; a frame that keeps a world pass makes the world target, full size at post tier
+`off` (10.4 MB at 1080 x 2400), once, and frames that alternate with a direct one keep it. `Config` overrides the tier's `scale` (0.125 to 1), `max_lights` (up to 1024)
 and `normal_maps`. Lights over the cap are dropped and counted (`lights_dropped`); lights wholly off the target are
 culled and not counted.
 
