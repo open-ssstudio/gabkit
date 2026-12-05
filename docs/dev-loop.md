@@ -18,7 +18,7 @@ An Android app has the same two profiles (`host.addAndroidApp`, `profile = .dev 
 the **dev** APK builds `arm64-v8a` only and the **release** APK and AAB build `arm64-v8a` and `x86_64`
 (`Options.abis` overrides either; `docs/host.md` "Android APK"). A dev APK does not run on an x86_64 emulator unless the game opts in.
 
-C dependencies (SDL, FreeType, HarfBuzz) still compile through `zig cc` and are cached: only Zig code uses the own backend. The dev profile builds SDL with ReleaseFast and the host's stb image and Vorbis decoders at `-O2`, because Debug C (no optimization) made every restart wait on them: SDL's audio resampler alone took about 280 ms of a game's first tick. The release profile is unchanged.
+C dependencies (SDL, FreeType, HarfBuzz) still compile through `zig cc` and are cached: only Zig code uses the own backend. The dev profile builds SDL with ReleaseFast and the host's stb image and Vorbis decoders at `-O2`, because Debug C (no optimization) made every restart wait on them: SDL's audio resampler alone took about 280 ms of a game's first tick. This applies to every desktop Debug build of the host (tests, tools, a game's one-shot Debug build), not to Android or iOS: SDL's own asserts drop to release level and its UBSan traps are gone in those builds. The release profile is unchanged.
 
 ```zig
 const std = @import("std");
@@ -589,11 +589,15 @@ game start.
 | `start` total | 4.5 s before, 2.0 s after | |
 | Edit to new game announced | 7.4 s before (6.5 to 11.6), 3.2 s after (3.05 to 3.5) | |
 
-Two things made the "before" column. A dev binary built with `-fincremental` read an empty C environment (the linker bug in
-`host/src/environ_fix.zig`), so `SDL_GetPrefPath` failed: no crash reports and no GabKit pipeline cache, and the GPU
-driver could not find its own shader disk cache either, so every restart compiled every pipeline again (2.5 s, in
-`prepareLights` and `preparePasses`). And SDL built as Debug C made the audio resampler slow. Both are fixed: the first
-call of the host repairs the environment, and the dev profile builds SDL with ReleaseFast.
+Two things made the "before" column. A dev binary linked by Zig's own linker with `-fincremental` has a null C `environ`: the
+linker emits a copy relocation (`R_X86_64_COPY`) for it whose dynamic symbol is undefined, so the executable reads a null
+pointer while libc fills its own object (glibc's `getenv` is correct; a one-shot build links `environ` through the GOT and is
+fine, and a PIE dev executable still has the copy relocation). `SDL_GetPrefPath` then failed: no crash reports and no GabKit
+pipeline cache, and the GPU driver could not find its own shader disk cache either, so every restart compiled every pipeline
+again (2.5 s, in `prepareLights` and `preparePasses`). The first call of the host now repairs it (`host/src/environ_fix.zig`, a
+snapshot taken at startup). The linker bug is to report upstream (text in `artifacts/zig-issue-environ.md` of the GKIT-81
+worktree). The second cause was SDL built as Debug C, which made the audio resampler slow; the dev profile builds SDL with
+ReleaseFast.
 
 What is left is mostly not the engine's. The game's own Debug code is half of `start`; a game that wants a faster restart can
 make its map and World setup cheaper, or skip them when a restore follows (GKIT-79 would give that to games that adopt its

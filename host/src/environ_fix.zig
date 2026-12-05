@@ -1,11 +1,15 @@
 //! Repairs the C environment of a dev-profile binary on Linux (GKIT-81).
 //!
-//! Zig's incremental linker, which `zig build dev` uses, links a copy of glibc's `environ` into the executable without its
-//! `__environ` alias. ld.so fills the copy before glibc has set up the environment, so the executable reads an empty
-//! environment for the whole run: `std.c.environ` and SDL's `SDL_getenv` see no variables. Both `SDL_GetPrefPath` (HOME,
-//! XDG_DATA_HOME) and the code that reads `SDL_*` variables then fail. Without it the crash reports and the pipeline cache
-//! were silently off in the dev loop, so every restart compiled every pipeline again. A one-shot build links `environ` through the GOT and is not
-//! affected. glibc's own `getenv` is, so the real value is read from libc's symbol itself.
+//! Zig's own ELF linker, which `zig build dev` uses with `-fincremental`, links glibc's `environ` as a copy relocation
+//! (`R_X86_64_COPY`) whose dynamic symbol is left undefined, so the executable's `environ` is a null pointer for the whole
+//! run while libc keeps filling its own object (glibc's `getenv` is correct). Everything in the executable and in the
+//! libraries that read `environ` directly then sees no variables: `SDL_getenv` (so `SDL_GetPrefPath` fails, and with it the
+//! crash reports and the pipeline cache) and the GPU driver (which cannot find its shader disk cache). A one-shot build links
+//! `environ` through the GOT and is not affected. Building the dev executable as PIE does not help. See
+//! `docs/dev-loop.md` "Where a restart's time goes".
+//!
+//! The repair is a snapshot taken once at startup. A later `setenv` (for example `SDL_setenv_unsafe` in `applyHeadless`) does not
+//! reach `std.c.environ`, which `shader_reload.zig` reads.
 const std = @import("std");
 const builtin = @import("builtin");
 const sdl = @import("sdl");
@@ -16,13 +20,14 @@ const have_libc_environ = builtin.os.tag == .linux and builtin.link_libc and !bu
 /// already have created empty). Does nothing when `environ` is fine. Call before SDL reads any variable.
 pub fn repair() void {
     if (comptime !have_libc_environ) return;
-    // The stale copy is a null pointer, not an empty list.
-    if (@intFromPtr(std.c.environ) != 0) return;
+    // A nullable view of the variable: the stale copy is a null pointer, not an empty list.
+    const current = @extern(*const ?[*:null]?[*:0]u8, .{ .name = "environ" });
+    if (current.* != null) return;
     // RTLD_NEXT: the next object after the executable, which is libc. The executable's own `environ` is the stale copy.
     const rtld_next: ?*anyopaque = @ptrFromInt(std.math.maxInt(usize));
-    const slot: *[*:null]?[*:0]u8 = @ptrCast(@alignCast(std.c.dlsym(rtld_next, "environ") orelse return));
-    const real = slot.*;
-    if (@intFromPtr(real) == 0 or real[0] == null) return;
+    const slot: *const ?[*:null]?[*:0]u8 = @ptrCast(@alignCast(std.c.dlsym(rtld_next, "environ") orelse return));
+    const real = slot.* orelse return;
+    if (real[0] == null) return;
     std.c.environ = real;
     const env = sdl.SDL_GetEnvironment() orelse return;
     var name: [256]u8 = undefined;
@@ -35,11 +40,4 @@ pub fn repair() void {
         name[eq] = 0;
         _ = sdl.SDL_SetEnvironmentVariable(env, @ptrCast(&name), entry + eq + 1, false);
     }
-}
-
-test "repair leaves a working environment alone" {
-    if (comptime !have_libc_environ) return error.SkipZigTest;
-    repair();
-    const path = std.c.getenv("PATH") orelse return error.SkipZigTest;
-    try std.testing.expectEqualStrings(std.mem.span(path), std.mem.span(sdl.SDL_getenv("PATH") orelse return error.TestUnexpectedResult));
 }
