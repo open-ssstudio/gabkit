@@ -340,13 +340,14 @@ const Rig = struct {
 pub fn main(init: std.process.Init) !void {
     defer sdl.SDL_Quit();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    run(init, args[1..]) catch |failure| {
+    run(init.gpa, init.io, args[1..]) catch |failure| {
         std.debug.print("sprites-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
         return failure;
     };
 }
 
-fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+/// The whole demo with `main`'s arguments; the iOS metal check (`tools/metal-check.zig`) calls it too.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
     var out_dir: []const u8 = "artifacts/sprites";
     var check_only = false;
     var i: usize = 0;
@@ -361,7 +362,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             return error.InvalidArguments;
         }
     }
-    const a = init.gpa;
+    const a = gpa;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
@@ -382,7 +383,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const crack_pixels = crackPixels();
     const crack = try drawer.loadRgba(&crack_pixels, 32, 32, 32 * 4);
     defer drawer.releaseTexture(crack);
-    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .flag = flag, .brick = brick, .blob = blob, .crack = crack, .out_dir = out_dir, .io = init.io, .check_only = check_only };
+    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .flag = flag, .brick = brick, .blob = blob, .crack = crack, .out_dir = out_dir, .io = io, .check_only = check_only };
     try rig.pivot();
     try rig.tile();
     try rig.glow();

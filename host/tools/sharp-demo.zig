@@ -115,13 +115,14 @@ const Scene = struct {
 pub fn main(init: std.process.Init) !void {
     defer sdl.SDL_Quit();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    run(init, args[1..]) catch |failure| {
+    run(init.gpa, init.io, args[1..]) catch |failure| {
         std.debug.print("sharp-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
         return failure;
     };
 }
 
-fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+/// The whole demo with `main`'s arguments; the iOS metal check (`tools/metal-check.zig`) calls it too.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
     var out_dir: []const u8 = "artifacts/sharp";
     var scale: f32 = 2.5;
     var check_only = false;
@@ -140,7 +141,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             return error.InvalidArguments;
         }
     }
-    const a = init.gpa;
+    const a = gpa;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
@@ -172,7 +173,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         .filter = .point,
     };
     _ = try drawer.render(big, .{ .layers = &.{.{ .world = &.{.{ .sprite = zoom }} }} });
-    try std.Io.Dir.cwd().createDirPath(init.io, out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
     const actual_path = try std.fmt.allocPrintSentinel(a, "{s}/sharp-actual.png", .{out_dir}, 0);
     defer a.free(actual_path);
     const big_path = try std.fmt.allocPrintSentinel(a, "{s}/sharp-x3.png", .{out_dir}, 0);

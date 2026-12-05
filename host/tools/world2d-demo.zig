@@ -18,13 +18,14 @@ const usage = "usage: zig build world2d-demo -- [--out DIR] [--check]\n";
 pub fn main(init: std.process.Init) !void {
     defer sdl.SDL_Quit();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    run(init, args[1..]) catch |failure| {
+    run(init.gpa, init.io, args[1..]) catch |failure| {
         std.debug.print("world2d-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
         return failure;
     };
 }
 
-fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+/// The whole demo with `main`'s arguments; the iOS metal check (`tools/metal-check.zig`) calls it too.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
     var out_dir: []const u8 = "artifacts/world2d";
     var check_only = false;
     var i: usize = 0;
@@ -39,14 +40,14 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             return error.InvalidArguments;
         }
     }
-    const a = init.gpa;
+    const a = gpa;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
     defer device.deinit();
     var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 4096 });
     defer drawer.deinit();
-    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .out_dir = out_dir, .io = init.io, .check_only = check_only };
+    const rig: Rig = .{ .a = a, .device = device, .drawer = &drawer, .out_dir = out_dir, .io = io, .check_only = check_only };
     inline for (scenes) |scene| try scene.run(&rig);
     if (check_only) std.debug.print("world2d-demo: all checks passed\n", .{});
 }

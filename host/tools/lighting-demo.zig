@@ -192,10 +192,11 @@ fn measure(drawer: *gpu.Drawer, target: gpu.Offscreen, scene: *Scene, shadows: *
     });
 }
 
-fn offscreen(init: std.process.Init, with_shadows: bool, shot: ?[:0]const u8) !void {
+/// The headless run (`--check` when `shot` is null, else `--shot`); the iOS metal check calls it too.
+pub fn offscreen(init: common.Env, with_shadows: bool, shot: ?[:0]const u8) !void {
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
-    defer sdl.SDL_Quit();
+    defer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO);
     var device = try gpu.Device.init();
     defer device.deinit();
     std.debug.print("GPU: {s}\n", .{device.name()});
@@ -294,7 +295,7 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArguments;
         }
     }
-    if (check or shot != null) return offscreen(init, window_shadows, shot);
+    if (check or shot != null) return offscreen(.from(init), window_shadows, shot);
     window_allocator = init.gpa;
     const argv = try a.allocSentinel([*c]u8, args.len, null);
     for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);

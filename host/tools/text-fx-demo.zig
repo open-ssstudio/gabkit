@@ -187,7 +187,7 @@ const Demo = struct {
 pub fn main(init: std.process.Init) !void {
     defer sdl.SDL_Quit();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    run(init, args[1..]) catch |failure| {
+    run(init.gpa, init.io, args[1..]) catch |failure| {
         std.debug.print("text-fx-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
         return failure;
     };
@@ -206,12 +206,13 @@ fn parse(args: []const [:0]const u8) !?Mode {
     return null;
 }
 
-fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+/// The demo with `main`'s arguments; the iOS metal check calls it too.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
     const mode = (try parse(args)) orelse {
         std.debug.print("{s}", .{usage});
         return if (args.len == 0) {} else error.InvalidArguments;
     };
-    const a = init.gpa;
+    const a = gpa;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
@@ -225,15 +226,15 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
 
     switch (mode) {
         .shot => |spec| {
-            var demo = try Demo.init(a, init.io, nodes, false);
+            var demo = try Demo.init(a, io, nodes, false);
             defer demo.deinit();
             try demo.advance(&drawer, target, spec.time);
             try target.writePng(a, spec.path);
         },
         .frames => |spec| {
-            var demo = try Demo.init(a, init.io, nodes, false);
+            var demo = try Demo.init(a, io, nodes, false);
             defer demo.deinit();
-            try std.Io.Dir.cwd().createDirPath(init.io, spec.dir);
+            try std.Io.Dir.cwd().createDirPath(io, spec.dir);
             _ = try drawer.render(target, try demo.frame(0));
             for (0..spec.count) |i| {
                 _ = try drawer.render(target, try demo.frame(1.0 / 60.0));
@@ -242,7 +243,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
                 try target.writePng(a, path);
             }
         },
-        .check => try check(init.io, a, &drawer, &target, nodes),
+        .check => try check(io, a, &drawer, &target, nodes),
     }
 }
 

@@ -494,7 +494,7 @@ fn px(w: f32, h: f32) ui.schema.Size {
 // ---------------------------------------------------------------------------------------------------------------------
 // Modes
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: demo_common.Env) !void {
     defer sdl.SDL_Quit();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     run(init, args[1..]) catch |failure| {
@@ -512,7 +512,8 @@ const demo_lights = [_]gpu.Light3d{
 
 const Mode = union(enum) { shot: [:0]const u8, video: []const u8, bench, check };
 
-fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+/// The demo with `main`'s arguments (after the program name); the iOS metal check calls it too.
+pub fn run(init: demo_common.Env, args: []const [:0]const u8) !void {
     var mode: ?Mode = null;
     var ortho = false;
     var cards = false;
@@ -585,7 +586,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
 }
 
-fn video(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, path: []const u8, seconds: f32) !void {
+fn video(init: demo_common.Env, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, path: []const u8, seconds: f32) !void {
     const arena = init.arena.allocator();
     try demo_common.ensureParent(init.io, path);
     const argv = [_][]const u8{
@@ -843,7 +844,7 @@ const Cards = struct {
     }
 };
 
-fn runCards(init: std.process.Init, mode: Mode, t: ?f32, seconds: f32) !void {
+fn runCards(init: demo_common.Env, mode: Mode, t: ?f32, seconds: f32) !void {
     const a = init.gpa;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
@@ -878,7 +879,7 @@ fn cardsFrame(list: []gpu.Billboard3d, t: f32, instances: []const gpu.Instance3d
     return Cards.sceneAt(0.61 * @sin(t * 0.8), list, instances);
 }
 
-fn cardsVideo(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, cards: *Cards, instances: []const gpu.Instance3d, path: []const u8, seconds: f32) !void {
+fn cardsVideo(init: demo_common.Env, drawer: *gpu.Drawer, target: *gpu.Offscreen, cards: *Cards, instances: []const gpu.Instance3d, path: []const u8, seconds: f32) !void {
     const arena = init.arena.allocator();
     try demo_common.ensureParent(init.io, path);
     const argv = [_][]const u8{

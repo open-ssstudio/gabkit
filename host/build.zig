@@ -897,6 +897,15 @@ pub fn build(b: *std.Build) void {
     sprites_check.stdio = .inherit;
     sprites_check.setCwd(b.path("."));
     test_step.dependOn(&sprites_check.step);
+    // The Metal check (GKIT-11): the headless demos that cover the shader paths, one after another; the iOS apps run the same list.
+    const metal_check = executable(b, native, "metal-check", "tools/metal-check.zig");
+    metal_check.root_module.addImport("gk_ui_fx", native.ui.module("gk_ui_fx"));
+    b.installArtifact(metal_check);
+    const metal_run = b.addRunArtifact(metal_check);
+    metal_run.addPassthruArgs();
+    metal_run.stdio = .inherit;
+    metal_run.setCwd(b.path("."));
+    b.step("metal-check", "Render the Metal check scenes on this GPU without a window: metal-check -- [--out DIR]").dependOn(&metal_run.step);
     // The world 2D demo (GKIT-115.6 to 115.9): one scene file per feature in tools/world2d; `--check` asserts the pixels each scene needs.
     const world2d_demo = addWorld2dDemo(b, native);
     b.installArtifact(world2d_demo);
@@ -1717,48 +1726,64 @@ pub fn build(b: *std.Build) void {
     }
 }
 
-/// The mobile example (`example/mobile.zig`) as an iOS app, on a Mac only: `ios-sim-app` and `ios-app` build the bundle, and
-/// `ios-sim-run` installs it in the booted simulator and starts it (docs/host.md "iOS"). Without Xcode the steps fail when run.
+/// The mobile example (`example/mobile.zig`) and the Metal check (`tools/metal-check.zig`) as iOS apps, on a Mac only: `ios-sim-app`
+/// and `ios-app` build the bundle, and `ios-sim-run` installs it in the booted simulator and starts it (docs/host.md "iOS"); the
+/// Metal check's steps carry the prefix `ios-metal-`. Both use the one app id, so an install replaces the other app. Without Xcode the
+/// steps fail when run.
 fn addIosExample(b: *std.Build, effekseer: bool) void {
-    const sim: ios_app.Options = .{ .name = "GabKitHost", .display_name = "GabKit Host", .bundle_id = "dev.gabkit.host", .assets = b.path("tests/consumer/assets"), .create_game = undefined };
-    var device = sim;
-    device.destination = .device;
     const identity = b.option([]const u8, "ios-identity", "Signing identity for `ios-app` (a keychain name or SHA-1); needs -Dios-profile and -Dios-entitlements");
     const profile = b.option([]const u8, "ios-profile", "Provisioning profile (.mobileprovision) for `ios-app`");
     const entitlements = b.option([]const u8, "ios-entitlements", "Entitlements plist for `ios-app`");
+    const udid = b.option([]const u8, "ios-device", "Device UDID for `ios-device-run`");
+    var signing: ?ios_app.Signing = null;
     if (identity) |name| {
         if (profile == null or entitlements == null) @panic("-Dios-identity needs -Dios-profile and -Dios-entitlements");
-        device.signing = .{ .identity = .{ .name = name, .profile = .{ .cwd_relative = profile.? }, .entitlements = .{ .cwd_relative = entitlements.? } } };
+        signing = .{ .identity = .{ .name = name, .profile = .{ .cwd_relative = profile.? }, .entitlements = .{ .cwd_relative = entitlements.? } } };
     }
-    var device_app: ?ios_app.App = null;
-    var sim_app: ?ios_app.App = null;
-    for ([_]ios_app.Options{ sim, device }) |o| {
-        const on_sim = o.destination == .simulator;
-        const app = if (ios_app.unavailable(b, o)) |message| ios_app.failed(b, message) else blk: {
-            const ios_target = ios_app.target(b, o);
-            const modules = addHost(b, ios_target, .safe, effekseer, false, null, null, null, null, null, false) orelse return;
-            const game = b.createModule(.{ .root_source_file = b.path("example/mobile.zig"), .target = ios_target, .optimize = .safe });
-            break :blk ios_app.link(b, modules.host, game, o);
-        };
-        b.step(if (on_sim) "ios-sim-app" else "ios-app", if (on_sim) "Build the example as an iOS Simulator app" else "Build the example as an iOS device app (signed with -Dios-identity, -Dios-profile and -Dios-entitlements, else unsigned)").dependOn(app.install);
-        if (on_sim) sim_app = app else device_app = app;
+    const Spec = struct { prefix: []const u8, name: []const u8, display: []const u8, root: []const u8, assets: ?std.Build.LazyPath };
+    const specs = [_]Spec{
+        .{ .prefix = "ios-", .name = "GabKitHost", .display = "GabKit Host", .root = "example/mobile.zig", .assets = b.path("tests/consumer/assets") },
+        .{ .prefix = "ios-metal-", .name = "GabKitMetalCheck", .display = "GabKit Metal check", .root = "tools/metal-check.zig", .assets = null },
+    };
+    for (specs) |spec| {
+        const sim: ios_app.Options = .{ .name = spec.name, .display_name = spec.display, .bundle_id = "dev.gabkit.host", .assets = spec.assets, .create_game = undefined };
+        var device = sim;
+        device.destination = .device;
+        if (signing) |s| device.signing = s;
+        var device_app: ?ios_app.App = null;
+        var sim_app: ?ios_app.App = null;
+        for ([_]ios_app.Options{ sim, device }) |o| {
+            const on_sim = o.destination == .simulator;
+            const app = if (ios_app.unavailable(b, o)) |message| ios_app.failed(b, message) else blk: {
+                const ios_target = ios_app.target(b, o);
+                const modules = addHost(b, ios_target, .safe, effekseer, false, null, null, null, null, null, false) orelse return;
+                const game = b.createModule(.{ .root_source_file = b.path(spec.root), .target = ios_target, .optimize = .safe });
+                // The Metal check's text effects step draws with the built-in `gk_ui_fx` effects.
+                game.addImport("gk_ui_fx", modules.ui.module("gk_ui_fx"));
+                break :blk ios_app.link(b, modules.host, game, o);
+            };
+            b.step(
+                b.fmt("{s}{s}", .{ spec.prefix, if (on_sim) "sim-app" else "app" }),
+                if (on_sim) "Build the app as an iOS Simulator app" else "Build the app as an iOS device app (signed with -Dios-identity, -Dios-profile and -Dios-entitlements, else unsigned)",
+            ).dependOn(app.install);
+            if (on_sim) sim_app = app else device_app = app;
+        }
+        const run_device = b.step(b.fmt("{s}device-run", .{spec.prefix}), "Install the signed app on a phone (-Dios-device, -Dios-identity, -Dios-profile, -Dios-entitlements) and start it");
+        if (udid == null or identity == null) {
+            run_device.dependOn(&b.addFail("the device run needs -Dios-device=UDID, -Dios-identity=NAME, -Dios-profile=FILE and -Dios-entitlements=FILE (docs/host.md \"iOS\")").step);
+        } else {
+            const install_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "install", "app", "--device", udid.? });
+            install_device.addDirectoryArg(device_app.?.bundle);
+            const launch_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "process", "launch", "--terminate-existing", "--device", udid.?, device.bundle_id });
+            launch_device.step.dependOn(&install_device.step);
+            run_device.dependOn(&launch_device.step);
+        }
+        const install = b.addSystemCommand(&.{ "xcrun", "simctl", "install", "booted" });
+        install.addDirectoryArg(sim_app.?.bundle);
+        const launch = b.addSystemCommand(&.{ "xcrun", "simctl", "launch", "--terminate-running-process", "booted", sim.bundle_id });
+        launch.step.dependOn(&install.step);
+        b.step(b.fmt("{s}sim-run", .{spec.prefix}), "Install the app in the booted iOS Simulator and start it").dependOn(&launch.step);
     }
-    const udid = b.option([]const u8, "ios-device", "Device UDID for `ios-device-run`");
-    const run_device = b.step("ios-device-run", "Install the signed example on a phone (-Dios-device, -Dios-identity, -Dios-profile, -Dios-entitlements) and start it");
-    if (udid == null or identity == null) {
-        run_device.dependOn(&b.addFail("ios-device-run needs -Dios-device=UDID, -Dios-identity=NAME, -Dios-profile=FILE and -Dios-entitlements=FILE (docs/host.md \"iOS\")").step);
-    } else {
-        const install_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "install", "app", "--device", udid.? });
-        install_device.addDirectoryArg(device_app.?.bundle);
-        const launch_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "process", "launch", "--terminate-existing", "--device", udid.?, device.bundle_id });
-        launch_device.step.dependOn(&install_device.step);
-        run_device.dependOn(&launch_device.step);
-    }
-    const install = b.addSystemCommand(&.{ "xcrun", "simctl", "install", "booted" });
-    install.addDirectoryArg(sim_app.?.bundle);
-    const launch = b.addSystemCommand(&.{ "xcrun", "simctl", "launch", "--terminate-running-process", "booted", sim.bundle_id });
-    launch.step.dependOn(&install.step);
-    b.step("ios-sim-run", "Install the example in the booted iOS Simulator and start it").dependOn(&launch.step);
 }
 
 fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {
@@ -2909,6 +2934,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         // iOS SDL is Objective-C over Apple's frameworks, so it builds only where the SDK is: on a Mac (docs/host.md "iOS").
         const sdl_lib = Ios.addSdl(b, source, target, optimize);
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
+        // The keyboard height, share sheet and haptics (keyboard.zig, share.zig, haptics_ios.zig): UIKit calls SDL does not offer.
+        sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/ios_bridge.m"), .flags = &.{ "-fno-strict-aliasing", "-fobjc-arc" } });
         host.linkLibrary(sdl_lib);
     }
     return .{ .host = host, .gabkit = gabkit, .ui = ui, .rng = gabkit.module("gk_rng"), .sdl_include = source.path("include") };

@@ -6,6 +6,17 @@ const gpu = host.gpu;
 const sdl = host.sdl;
 const ui = host.ui;
 
+/// What the headless demos take from `std.process.Init`, so `tools/metal-check.zig` can run them inside an app that has no process `Init`.
+pub const Env = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    arena: *std.heap.ArenaAllocator,
+
+    pub fn from(init: std.process.Init) Env {
+        return .{ .gpa = init.gpa, .io = init.io, .arena = init.arena };
+    }
+};
+
 pub const Hud = struct {
     a: std.mem.Allocator,
     // apiEngine() captures this address, so the engine must not move.
