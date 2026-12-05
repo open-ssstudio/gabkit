@@ -195,8 +195,13 @@ orthographic camera every unit is the same size, so the choice changes with the 
 - The cluster cell lookup in the vertex shader assumes SDL's flipped Vulkan viewport. Verified on NVIDIA, lavapipe and a Mali-G57. The
   Metal shaders are generated and patched for the new bindings (`host/scripts/shaders.sh`) but have not run.
 - On a Mali-G57 the gain is modest: 1,000 enemies with 26 lights and bloom at 720x1600 take 43.3 ms as cards (with their ground shadows)
-  and 50.7 ms as vertex-animated models (without), 37.7 and 43.1 ms of it on the GPU. Drawing the rest of the scene costs far more.
-- The cost of `blend_directions` (two more texture reads for each card pixel) and of the emission texture (a third sampled texture) has not been measured on the Mali-G57.
+  and 50.7 ms as vertex-animated models (without), 37.7 and 43.1 ms of it on the GPU. Drawing the rest of the scene costs far more. Those are the 0.1.3 numbers from an
+  earlier device-run build, so they are not comparable with the next bullet: the 2026-12-06 scene gives cards 36.4 and models 39.1 ms of GPU time, 1.3 and 4.0 ms lower, and the
+  cards-to-models gap is 2.7 ms against 5.4 ms. The two runs were not repeated on one build, so the cause of the difference is not known; compare the figures within one run only.
+- The cost of `blend_directions` and of the emission texture on a Mali-G57 (720x1600, 2026-12-06, the [device run](host.md#device-runs) phone scene: 1,000 cards, 26 lights, bloom, an
+  8-direction set, the crowd turning; mean of 2 alternating runs): cards without either take 36.4 ms of GPU time, `blend_directions` 36.9 (+0.5 ms; the 3D pass +0.8), the emission texture 36.2
+  (no change beyond noise; the 3D pass +0.1) and both 37.1 (+0.7 ms; the 3D pass +1.4). The same crowd as vertex-animated models takes 39.1 ms, so blending and emission together
+  give back about a quarter of what the cards save. Run to run the whole frame moves by 0.4 ms, so the 3D pass, which reads the same either way, is the steadier number.
 - The atlas has the same size for one enemy or a thousand. A set of 5 clips of 8 frames from 8 directions at 24 texels per metre is
   1008 x 1311 texels, 5 MiB a texture in memory, 0.5 s to bake.
 

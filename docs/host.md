@@ -5513,11 +5513,37 @@ host.app.setSurfaceScale(0.8);   // at run time, for example from a graphics pre
   swapchain's size for it, so frame transitions work with the scale on.
 - **What the driver gave.** A driver may clamp the extent. `surface.setScale` logs the scale and the drawer logs "the swapchain is WxH for a WxH
   window" whenever the acquired size changes. If both are the window's size, the scale did nothing.
-- **Cost.** An estimated 1.5 to 2 ms at 0.8 on a 720x1600 phone, to be measured on the device. Rendering below the art's pixel grid is
-  not this: use `PostConfig.pixel_height` for pixel art, whose resolve still sizes its integer upscale from the window's pixels.
-- **Check on a device.** Run with `surface_scale = 0.8` and read the log: the "swapchain is 576x1280 for a 720x1600 window" line, touch at the
-  screen corners and the safe area unchanged, text soft but laid out as before, a home press and return, a rotation, `setSurfaceScale(1)` and
-  back at run time, a frame transition (snapshot) with the scale on, and the frame time against scale 1.
+- **Cost.** Measured on a Mali-G57 (720x1600, 2026-12-06, the [device run](#device-runs) `live` scenes, GPU frame span from `gk-ctl gpu`, medians of
+  six alternating runs of 120 frames each at the same install): the phone scene (1,000 vertex-animated enemies, 26 lights, HDR post at `medium`, a full-size
+  world) takes 38.7 ms at 1.0 and 37.6 ms at 0.8, so 1.1 ms (3 %). The full-screen pass that draws to the swapchain went from 4.4 to 3.0 ms and nothing else
+  moved. The night scene (world 620 px high, sun cascades, lantern, AO) shows no change (47.4 against 47.3 ms, four runs each): its world is already small
+  and the 3D passes do not depend on the swapchain. So 0.8 pays when the swapchain pass is a real share of the frame, and the first estimate of 1.5 to 2 ms was too
+  high for these scenes. Rendering below the art's pixel grid is not this: use `PostConfig.pixel_height` for pixel art, whose resolve still sizes its integer
+  upscale from the window's pixels.
+- **Checked on the device** (same runs): `Config.android.surface_scale = 0.8` gives "the swapchain is 576x1280 for a 720x1600 window" at the first frame, and
+  `setSurfaceScale` at run time gives it for the next frame and back to 720x1600 at 1.0. Eight toggles and four rotations (the window turning to 1600x720
+  gives a 1280x576 swapchain, then 576x1280 again) lost no 3D frame, created no texture in steady state (`profile` shows `textures_created` 0) and the
+  prediction needed no second guess. The window size, the safe area and touch stay the window's: five scripted fingers (`gk-ctl finger`) at the four corners
+  and the centre appeared at the same window pixels at 0.8 and at 1.0, in portrait and in landscape. Frame capture (`shot`) re-renders the frame at the window's size, so
+  it is the logical picture; the real display (`adb exec-out screencap`) shows the same picture filling the screen, a little soft. Not checked: `adb input`
+  taps (the phone refuses injected input, so touch used the agent's fingers), a frame transition with the scale on, and the home press and return with the scale on.
+
+### Device runs
+
+`dev.gabkit.devrun` (`host/tests/devrun`, source `host/tools/devrun.zig`) is the test app for what a desktop cannot measure. It is a dev-profile Fast build (live control,
+capture and the profiler on, arm64) that bakes its mesh, vertex animation and impostor set at build time. `cd host/tests/devrun && zig build` writes `zig-out/dev.gabkit.devrun.apk`;
+`-Dsurface-scale=0.8` sets `Config.android.surface_scale` (an option of that package only: `zig build devrun-apk` in `host/` does not pass it). The mode is the system property
+`debug.gabkit.devrun.mode`, matched exactly. An unknown mode ends the run with `failures=1`, and on the desktop smoke it is `error.InvalidArguments`. `scripts/devrun.sh` and
+`host/tests/perf2d` build and install the same app id, `dev.gabkit.devrun`, so each replaces the other.
+
+- **Timed runs** (`new` the default, `presets`, `impostor`, `sharp`, `all`, `crowd[:N]`, `post`, `x5` to `x8`): each renders offscreen and logs a table to logcat under the tag `GabKitDevRun`,
+  with the frame's GPU time from the per-pass timing. `scripts/devrun.sh APK [MODE]` installs, runs and collects it. `zig build devrun-smoke -- --mode M` is the same on the desktop GPU.
+- **Live scenes** (`live`, `live-night`): the scene presents to the real window, so the swapchain, touch and rotation are in play, and a person or `gk-ctl --adb dev.gabkit.devrun` drives it.
+  `live` is the phone scene (1,000 enemies, lights, bloom, vertex-animated models or impostor cards). `live-night` is the classic night scene with sun cascades, a shadowed lantern and
+  spot, AO and the crowd's lights. `gk-ctl get live` reports the window and swapchain sizes, the scene's counters, the pad probe and the haptics. `gk-ctl call live.set KEY=VALUE ...` changes
+  `scale` (0.5 to 1, calls `setSurfaceScale`), `units`, `lights` (3 to 700), `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`. The pairs apply together: one bad key or a value that is not a number fails the call and changes nothing. `gk-ctl gpu` gives the GPU
+  frame span: wait for 120 frames after a change, then read it. A red frame marks the window's edges and each held finger is a white square, so a shot shows where a touch landed. The app
+  also opens a gamepad and rumbles on its buttons, the right trigger and a touch (`pad` and `haptics` in `get live`).
 
 ### Device power and thermal
 
@@ -5640,6 +5666,18 @@ const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics 
   in `stats().failed` and logs once.
 - **Check on a device.** One Bluetooth pad: the game sees `SDL_EVENT_GAMEPAD_ADDED` and button events, `play(3)` after a pad press
   rumbles the pad and not the phone, a tap on the screen sends the next play to the phone, and unplugging the pad does the same.
+  **Not checked yet (2026-12-06: the owner had no gamepad, to be done later).** Run it with the [device run](#device-runs) `live` mode, which opens the pad, logs every event with a
+  timestamp under the tag `GabKitDevRun` (`adb logcat -v epoch -s GabKitDevRun:I`) and reports it in `gk-ctl --adb dev.gabkit.devrun get live` (`pad`, `haptics`). Build it with
+  `cd host/tests/devrun && zig build -Dsurface-scale=0.8`, install, then `adb shell setprop debug.gabkit.devrun.mode live` and start the app. The steps, one action each:
+  1. Connect a gamepad to the phone over Bluetooth or USB. Expect `PAD added <name>` and `pad.open` true.
+  2. Press A. Expect `PAD button a` and `pad.last_button` "a".
+  3. Press B, X and Y. Expect each name and a buzz in the pad for each press, following the press count: a tick, a click, a heavy click (a fourth press gives the double click), and none in the phone.
+  4. Pull the right trigger past half way, twice. Expect `PAD right trigger ... one-shot 120 ms` twice and the pad buzzing for about 0.1 s each time.
+  5. Hold the left stick at a corner. Expect `PAD left stick past 12000`, then `back to centre` on release.
+  6. Tap the screen. Expect `TOUCH down` and the phone (not the pad) buzzing, `haptics.device` "ready".
+  7. Press A again. Expect the pad (not the phone) buzzing.
+  8. Disconnect the pad, then tap the screen. Expect `PAD removed` and the phone buzzing.
+  9. Touch each screen corner with a finger (no pad needed). Expect a white square under the finger and `TOUCH down` at the corner's pixels. At `surface_scale` 0.8 this is the real-finger check of touch mapping that is still owed.
 
 ### Connectivity
 
