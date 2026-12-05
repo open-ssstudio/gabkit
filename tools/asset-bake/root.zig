@@ -7,6 +7,7 @@ pub const Outcome = lib.Outcome;
 pub const executableIdentity = lib.executableIdentity;
 pub const Status = lib.Status;
 pub const tables = @import("tables.zig");
+pub const seal_tool = @import("seal_tool.zig");
 pub const settings = @import("settings.zig");
 pub const project = @import("project.zig");
 pub const cache = @import("cache.zig");
@@ -22,5 +23,5 @@ test {
     _ = @import("anim_test.zig");
     _ = @import("vat_test.zig");
     _ = @import("fixture_gltf.zig");
-    inline for (.{ lib, tables, settings, project, cache, diag, gen, outputs, kinds, mesh_bake }) |m| testing.refAllDecls(m);
+    inline for (.{ lib, tables, seal_tool, settings, project, cache, diag, gen, outputs, kinds, mesh_bake }) |m| testing.refAllDecls(m);
 }

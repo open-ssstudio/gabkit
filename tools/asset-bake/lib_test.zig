@@ -55,6 +55,7 @@ const Project = struct {
         identity: ?cache.Key = .{ 1, 2 },
         source: []const u8 = "src",
         ui_bake: ?[]const u8 = null,
+        seal_key: ?[32]u8 = null,
     };
 
     fn bake(p: *Project, r: Run) !Result {
@@ -71,6 +72,7 @@ const Project = struct {
             .check = r.check,
             .identity = r.identity,
             .ui_bake = r.ui_bake,
+            .seal_key = r.seal_key,
         }, &out.writer, &err.writer);
         return .{ .outcome = outcome, .out = out.written(), .err = err.written() };
     }
@@ -553,4 +555,90 @@ test "bakes that share a cache take turns instead of corrupting it" {
         var name: [32]u8 = undefined;
         try std.testing.expectEqualSlices(u8, reference, try p.read(try std.fmt.bufPrint(&name, "out{d}/main.gkpack", .{i})));
     }
+}
+
+// --- sealing ---------------------------------------------------------------------------------------------------------
+
+const assets = @import("gk_assets");
+const key_a: [32]u8 = @splat(0x11);
+const key_b: [32]u8 = @splat(0x22);
+
+/// The folder default seals `data/`; `data/open.bin` opts out and `a.ogg` (outside) stays plain.
+fn sealedProject() !*Project {
+    const p = try Project.init();
+    try p.write("src/data/folder.import.zon", ".{ .seal = true }");
+    try p.write("src/data/prices.bin", "PRICES-MARKER sword=100");
+    try p.write("src/data/prices.bin.import.zon", ".{ .kind = .raw }");
+    try p.write("src/data/open.bin", "OPEN-MARKER");
+    try p.write("src/data/open.bin.import.zon", ".{ .kind = .raw, .seal = false }");
+    return p;
+}
+
+fn parsePack(p: *Project, rel: []const u8) !assets.Pack {
+    const bytes = try p.read(rel);
+    const aligned = try p.arena.allocator().alignedAlloc(u8, .fromByteUnits(assets.alignment), bytes.len);
+    @memcpy(aligned, bytes);
+    return assets.Pack.parse(aligned);
+}
+
+test "sealing: folder inheritance, an override, the marker absent, the exact bytes back" {
+    const p = try sealedProject();
+    defer p.deinit();
+    const result = try p.bake(.{ .seal_key = key_a });
+    try std.testing.expectEqual(lib.Status.ok, result.outcome.status);
+
+    const main_bytes = try p.read("out/main.gkpack");
+    try std.testing.expect(!has(main_bytes, "PRICES-MARKER"));
+    try std.testing.expect(has(main_bytes, "OPEN-MARKER"));
+    const pack = try parsePack(p, "out/main.gkpack");
+    const prices = pack.find(assets.idOfPath("data/prices.bin")).?;
+    const open = pack.find(assets.idOfPath("data/open.bin")).?;
+    const ogg = pack.find(assets.idOfPath("a.ogg")).?;
+    try std.testing.expect(prices.sealed and !open.sealed and !ogg.sealed);
+    try std.testing.expectEqual(@as(usize, 0), prices.payload.len);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("PRICES-MARKER sword=100", try pack.unsealInto(prices.id, &key_a, &buf));
+    try std.testing.expectError(error.AuthenticationFailed, pack.unsealInto(prices.id, &key_b, &buf));
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, main_bytes[4..6], .little));
+    // `boot` holds nothing sealed: still a version 1 pack.
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, (try p.read("out/boot.gkpack"))[4..6], .little));
+}
+
+test "sealing: two bakes from scratch give identical bytes" {
+    const p = try sealedProject();
+    defer p.deinit();
+    _ = try p.bake(.{ .seal_key = key_a });
+    _ = try p.bake(.{ .seal_key = key_a, .out = "out2", .cache = "cache2" });
+    try std.testing.expectEqualSlices(u8, try p.read("out/main.gkpack"), try p.read("out2/main.gkpack"));
+}
+
+test "sealing: another key bakes the packs again and reuses the cache objects" {
+    const p = try sealedProject();
+    defer p.deinit();
+    _ = try p.bake(.{ .seal_key = key_a });
+    const before = try p.read("out/main.gkpack");
+    const same = try p.bake(.{ .seal_key = key_a });
+    try std.testing.expect(same.outcome.up_to_date);
+    const other = try p.bake(.{ .seal_key = key_b });
+    try std.testing.expect(!other.outcome.up_to_date);
+    try std.testing.expectEqual(@as(u32, 0), other.outcome.baked);
+    try std.testing.expect(other.outcome.cached > 0);
+    try std.testing.expect(!std.mem.eql(u8, before, try p.read("out/main.gkpack")));
+    const pack = try parsePack(p, "out/main.gkpack");
+    var buf: [64]u8 = undefined;
+    _ = try pack.unsealInto(assets.idOfPath("data/prices.bin"), &key_b, &buf);
+}
+
+test "sealing: an asset that asks for it without a key is an error, a key without a request is not" {
+    const p = try sealedProject();
+    defer p.deinit();
+    const missing = try p.bake(.{});
+    try std.testing.expectEqual(lib.Status.errors, missing.outcome.status);
+    try std.testing.expect(has(missing.err, "no seal key"));
+
+    const plain = try Project.init();
+    defer plain.deinit();
+    const with_key = try plain.bake(.{ .seal_key = key_a });
+    try std.testing.expectEqual(lib.Status.ok, with_key.outcome.status);
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, (try plain.read("out/main.gkpack"))[4..6], .little));
 }

@@ -1172,6 +1172,10 @@ pub const AssetsOptions = struct {
     imports: []const std.Build.Module.Import = &.{},
     /// A game's own baker executable (built around `gk_asset_bake` with its config schemas) instead of `gk-asset-bake`.
     baker: ?std.Build.LazyPath = null,
+    /// The key file that seals the entries of assets with the `.seal` import setting (docs/assets.md "Sealing"): 64 hex
+    /// digits, outside git (`zig build pack-key` makes one, see `addPackKeyStep`). A game's own baker must read
+    /// `--seal-key FILE` like `gk-asset-bake` does. A changed key bakes every pack again.
+    seal_key: ?std.Build.LazyPath = null,
 };
 
 pub const BakedAssets = struct {
@@ -1182,6 +1186,9 @@ pub const BakedAssets = struct {
     /// are the same too, else its own module over the same outputs (each profile's ids import that profile's core). A returned
     /// module may be shared that way, so give a profile its imports through `AssetsOptions.imports`, never `addImport` on it.
     zig_module: *std.Build.Module,
+    /// `pack_key`: `key()` returns the seal key (stored as XOR shares, not as one literal). Set when `seal_key` is. Import it
+    /// where the game opens its packs, and wipe the copy after use (`std.crypto.secureZero`).
+    key_module: ?*std.Build.Module = null,
 
     pub fn pack(self: BakedAssets, b: *std.Build, name: []const u8) std.Build.LazyPath {
         return self.directory.path(b, b.fmt("{s}.gkpack", .{name}));
@@ -1234,6 +1241,7 @@ const BakeKey = struct {
     packs: []const []const u8,
     ui_bake: ?std.Build.LazyPath,
     glyph_bake: ?std.Build.LazyPath,
+    seal_key: ?std.Build.LazyPath,
     baker: Baker,
 };
 
@@ -1241,6 +1249,7 @@ const BakeKey = struct {
 const Bake = struct {
     key: BakeKey,
     directory: std.Build.LazyPath,
+    key_module: ?*std.Build.Module,
     modules: std.ArrayList(*std.Build.Module) = .empty,
 };
 
@@ -1324,6 +1333,8 @@ fn sameBake(a: BakeKey, b: BakeKey) bool {
     if (a.ui_bake) |path| if (!sameLazyPath(path, b.ui_bake.?)) return false;
     if ((a.glyph_bake == null) != (b.glyph_bake == null)) return false;
     if (a.glyph_bake) |path| if (!sameLazyPath(path, b.glyph_bake.?)) return false;
+    if ((a.seal_key == null) != (b.seal_key == null)) return false;
+    if (a.seal_key) |path| if (!sameLazyPath(path, b.seal_key.?)) return false;
     if (a.packs.len != b.packs.len) return false;
     for (a.packs, b.packs) |x, y| if (!std.mem.eql(u8, x, y)) return false;
     return true;
@@ -1331,11 +1342,66 @@ fn sameBake(a: BakeKey, b: BakeKey) bool {
 
 pub fn addAssets(b: *std.Build, dep: *std.Build.Dependency, options: AssetsOptions) BakedAssets {
     const baker: Baker = if (options.baker) |path| .{ .path = path } else .{ .package = dep };
-    return runAssetBake(b, baker, dep.module("gk_anim"), dep.module("gk_loc"), options);
+    return runAssetBake(b, baker, dep.module("gk_anim"), dep.module("gk_loc"), dep.namedLazyPath("gk-seal"), options);
 }
 
-fn runAssetBake(b: *std.Build, baker: Baker, anim: *std.Build.Module, loc: *std.Build.Module, options: AssetsOptions) BakedAssets {
-    const key: BakeKey = .{ .source = options.source, .packs = options.packs, .ui_bake = options.ui_bake, .glyph_bake = options.glyph_bake, .baker = baker };
+/// Where `zig build pack-key` writes the seal key when `PackKeyOptions.path` is left alone.
+pub const default_pack_key_path = "secrets/pack.key";
+
+pub const PackKeyOptions = struct {
+    /// Relative to the build root. Keep it out of git (`.gitignore` has `secrets/`).
+    path: []const u8 = default_pack_key_path,
+};
+
+/// Adds the `pack-key` step: `zig build pack-key` creates a random seal key file, or keeps the one that is there. Pass
+/// the same path to `AssetsOptions.seal_key`.
+pub fn addPackKeyStep(b: *std.Build, dep: *std.Build.Dependency, options: PackKeyOptions) void {
+    packKeyStep(b, dep.namedLazyPath("gk-seal"), options.path);
+}
+
+fn packKeyStep(b: *std.Build, seal_exe: std.Build.LazyPath, path: []const u8) void {
+    const run = b.addRunFile(seal_exe);
+    run.setCwd(b.path(""));
+    run.addArgs(&.{ "key", path });
+    run.has_side_effects = true;
+    b.step("pack-key", "Create the pack seal key file (docs/assets.md \"Sealing\"); an existing key is kept").dependOn(&run.step);
+}
+
+/// The `pack_key` module of a key file, for a game that seals data without a pack (`addSealedFile`).
+pub fn addPackKeyModule(b: *std.Build, dep: *std.Build.Dependency, key: std.Build.LazyPath) *std.Build.Module {
+    return packKeyModule(b, dep.namedLazyPath("gk-seal"), key);
+}
+
+fn packKeyModule(b: *std.Build, seal_exe: std.Build.LazyPath, key: std.Build.LazyPath) *std.Build.Module {
+    const run = b.addRunFile(seal_exe);
+    run.addArg("module");
+    run.addFileArg(key);
+    return b.createModule(.{ .root_source_file = run.addOutputFileArg("pack_key.zig") });
+}
+
+pub const SealedFileOptions = struct {
+    /// The file to seal (for example `b.path("data/economy.json")`).
+    source: std.Build.LazyPath,
+    /// The key file, as for `AssetsOptions.seal_key`.
+    key: std.Build.LazyPath,
+    /// The blob's name, which the same name must open at run time (`gk_assets.seal.openBlob`). Two blobs of one game
+    /// should have different names.
+    name: []const u8,
+};
+
+/// Seals one file at build time into a blob for `@embedFile` and `gk_assets.seal.openBlob` (docs/assets.md "Data compiled
+/// into the game"). The result is a file in the build cache: add it to a module with `addAnonymousImport`.
+pub fn addSealedFile(b: *std.Build, dep: *std.Build.Dependency, options: SealedFileOptions) std.Build.LazyPath {
+    const run = b.addRunFile(dep.namedLazyPath("gk-seal"));
+    run.addArg("file");
+    run.addFileArg(options.key);
+    run.addArg(options.name);
+    run.addFileArg(options.source);
+    return run.addOutputFileArg("sealed.bin");
+}
+
+fn runAssetBake(b: *std.Build, baker: Baker, anim: *std.Build.Module, loc: *std.Build.Module, seal_exe: std.Build.LazyPath, options: AssetsOptions) BakedAssets {
+    const key: BakeKey = .{ .source = options.source, .packs = options.packs, .ui_bake = options.ui_bake, .glyph_bake = options.glyph_bake, .seal_key = options.seal_key, .baker = baker };
     const imports = std.mem.concat(b.allocator, std.Build.Module.Import, &.{
         &.{ .{ .name = "gk_anim", .module = anim }, .{ .name = "gk_loc", .module = loc } },
         options.imports,
@@ -1344,11 +1410,11 @@ fn runAssetBake(b: *std.Build, baker: Baker, anim: *std.Build.Module, loc: *std.
     const taken = bakes.getOrPut(b.allocator, b.dupe(cache_name)) catch @panic("OOM");
     if (taken.found_existing) {
         const bake = taken.value_ptr.*;
-        if (!sameBake(bake.key, key)) std.debug.panic("addAssets: the cache name '{s}' is already used in this build by a call with different settings (source, packs, ui_bake, glyph_bake or baker); pass a distinct `.cache_name` to each call", .{cache_name});
+        if (!sameBake(bake.key, key)) std.debug.panic("addAssets: the cache name '{s}' is already used in this build by a call with different settings (source, packs, ui_bake, glyph_bake, seal_key or baker); pass a distinct `.cache_name` to each call", .{cache_name});
         for (bake.modules.items) |module| {
-            if (sameImports(module, imports)) return .{ .directory = bake.directory, .zig_module = module };
+            if (sameImports(module, imports)) return .{ .directory = bake.directory, .zig_module = module, .key_module = bake.key_module };
         }
-        return .{ .directory = bake.directory, .zig_module = typedIds(b, bake, imports) };
+        return .{ .directory = bake.directory, .zig_module = typedIds(b, bake, imports), .key_module = bake.key_module };
     }
     const bake = b.allocator.create(Bake) catch @panic("OOM");
     taken.value_ptr.* = bake;
@@ -1359,7 +1425,11 @@ fn runAssetBake(b: *std.Build, baker: Baker, anim: *std.Build.Module, loc: *std.
     // Snapshot the sources: Run hashes directory arguments by path, and edits must change it.
     const snapshot = b.addWriteFiles().addCopyDirectory(options.source, "assets", .{});
     run.addDirectoryArg2(snapshot, .{ .make_absolute = true });
-    bake.* = .{ .key = key, .directory = run.addOutputDirectoryArg2("assets", .{ .make_absolute = true }) };
+    bake.* = .{
+        .key = key,
+        .directory = run.addOutputDirectoryArg2("assets", .{ .make_absolute = true }),
+        .key_module = if (options.seal_key) |path| packKeyModule(b, seal_exe, path) else null,
+    };
     // The incremental cache outlives any one output directory, so it lives in the build's local cache (honouring
     // `--cache-dir`), not in the step's own directory. It is a pure function of the sources and does not affect what the
     // step produces.
@@ -1373,8 +1443,12 @@ fn runAssetBake(b: *std.Build, baker: Baker, anim: *std.Build.Module, loc: *std.
         run.addArg("--glyph-bake");
         run.addFileArg(exe);
     }
+    if (options.seal_key) |path| {
+        run.addArg("--seal-key");
+        run.addFileArg(path);
+    }
     for (options.packs) |name| run.addArgs(&.{ "--pack", name });
-    return .{ .directory = bake.directory, .zig_module = typedIds(b, bake, imports) };
+    return .{ .directory = bake.directory, .zig_module = typedIds(b, bake, imports), .key_module = bake.key_module };
 }
 
 /// A new typed-id module over `bake`'s outputs, remembered for a later call with the same imports.
@@ -1493,6 +1567,18 @@ fn addAssetBake(
         }),
     }).getEmittedBin();
     b.addNamedLazyPath("gk-asset-bake", baker);
+    // The sealing helper (`pack-key`, the `pack_key` module, `addSealedFile`): only `gk_assets`, so no baker libraries.
+    const seal_exe = b.addExecutable(.{
+        .name = "gk-seal",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/asset-bake/seal_main.zig"),
+            .target = host,
+            .optimize = tool_optimize,
+            .imports = &.{.{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? }},
+        }),
+    }).getEmittedBin();
+    b.addNamedLazyPath("gk-seal", seal_exe);
+    packKeyStep(b, seal_exe, default_pack_key_path);
 
     // Link the same scene bake paths and build mode as the editor, independent of editor-only code.
     const scene_identity_probe = b.addExecutable(.{
@@ -1614,9 +1700,9 @@ fn addAssetBake(
         .cache_name = "build-test",
         .packs = &.{ "main", "boot" },
     };
-    const baked = runAssetBake(b, .{ .path = baker }, host_anim, host_loc, build_test_options);
+    const baked = runAssetBake(b, .{ .path = baker }, host_anim, host_loc, seal_exe, build_test_options);
     // A repeated identical call (`addGame`'s `create_game` runs once per profile) shares the bake and the module.
-    const repeated = runAssetBake(b, .{ .path = baker }, host_anim, host_loc, build_test_options);
+    const repeated = runAssetBake(b, .{ .path = baker }, host_anim, host_loc, seal_exe, build_test_options);
     if (repeated.zig_module != baked.zig_module or repeated.directory.generated.index != baked.directory.generated.index)
         @panic("addAssets: a repeated identical call did not share the bake");
     const build_test = b.createModule(.{
@@ -1634,4 +1720,54 @@ fn addAssetBake(
     const build_run = b.addRunArtifact(b.addTest(.{ .root_module = build_test }));
     step.dependOn(&build_run.step);
     test_all.dependOn(&build_run.step);
+
+    // Sealing through the build (docs/assets.md "Sealing"): bake `tests/fixtures/seal-project` with the published test key,
+    // open the sealed pack with the generated `pack_key` module, and scan a ReleaseSafe binary that uses that module for
+    // the raw key.
+    const test_key = b.path("tests/fixtures/seal/test.key");
+    const sealed = runAssetBake(b, .{ .path = baker }, host_anim, host_loc, seal_exe, .{
+        .source = b.path("tests/fixtures/seal-project"),
+        .cache_name = "seal-test",
+        .packs = &.{"main"},
+        .seal_key = test_key,
+    });
+    const sealed_test = b.createModule(.{
+        .root_source_file = b.path("tools/asset-bake/seal_build_test.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
+            .{ .name = "assets", .module = sealed.zig_module },
+            .{ .name = "pack_key", .module = sealed.key_module.? },
+        },
+    });
+    sealed_test.addAnonymousImport("main.gkpack", .{ .root_source_file = sealed.pack(b, "main") });
+    const sealed_run = b.addRunArtifact(b.addTest(.{ .root_module = sealed_test }));
+    step.dependOn(&sealed_run.step);
+    test_all.dependOn(&sealed_run.step);
+
+    const probe = b.addExecutable(.{
+        .name = "seal-key-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/asset-bake/seal_probe.zig"),
+            .target = host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "pack_key", .module = sealed.key_module.? }},
+        }),
+    });
+    const probe_run = b.addRunArtifact(probe);
+    const scan = b.addExecutable(.{
+        .name = "seal-key-scan",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/asset-bake/seal_scan.zig"),
+            .target = host,
+            .optimize = tool_optimize,
+        }),
+    });
+    const scan_run = b.addRunArtifact(scan);
+    scan_run.addArtifactArg(probe);
+    scan_run.addFileArg(test_key);
+    scan_run.addFileArg(probe_run.captureStdOut(.{}));
+    step.dependOn(&scan_run.step);
+    test_all.dependOn(&scan_run.step);
 }
