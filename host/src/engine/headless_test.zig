@@ -249,6 +249,7 @@ const Spy = struct {
         ui_paints: usize = 0,
         effects: usize = 0,
         has_text: bool = false,
+        uploads: usize = 0,
         last_dt: f32 = -1,
         hook_dt: f32 = -1,
         /// The last display layer's world commands, and how many display layers are `TopSetter.worlds`.
@@ -259,8 +260,10 @@ const Spy = struct {
         s.frames += 1;
         s.hook_dt = ctx.frame_dt;
     }
+    var saw_engine = false;
     pub fn draw(s: *State, f: *engine.Frame) !void {
         s.draws += 1;
+        saw_engine = f.text_engine != null;
         // `Frame.get` must compile and find this plugin's own state (a comptime name in its panic message once did not).
         if (f.get(Spy) != s) return error.WrongState;
     }
@@ -294,6 +297,7 @@ const Spy = struct {
         }
         s.effects = display.frame_effects.len;
         s.has_text = display.text != null;
+        s.uploads = if (display.text) |t| t.uploads.len else 0;
     }
 };
 
@@ -349,6 +353,131 @@ fn drawingLoop() !*Loop(Drawing) {
     Drawing.layered = false;
     Drawing.skip = false;
     return loop;
+}
+
+/// Lays out `text` the way a game's `draw` does, through the frame's text engine, and returns how many glyph quads it got.
+fn layOut(f: *engine.Frame, text: []const u8) !usize {
+    const api = f.text_engine orelse return error.NoTextEngine;
+    const style = try api.style("pop");
+    const layout = try api.layout(&.{ .style = style, .text = text, .max_width = null, .wrap = .none });
+    defer api.release(layout.id);
+    return api.glyphs(layout.id).len;
+}
+
+/// Stands in for the screens the ui plugin paints before the game's `draw`.
+const ScreenLike = struct {
+    pub const name = "screen_like";
+    var attached = false;
+    var quads: usize = 0;
+    pub fn draw(f: *engine.Frame) !void {
+        if (attached) quads = try layOut(f, "abc");
+    }
+};
+
+const TextDrawing = struct {
+    pub const config = Probe.config;
+    pub const World = Probe.World;
+    var quads: usize = 0;
+    var line: []const u8 = "123";
+    var skip = false;
+    var own_capture = false;
+
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+        try app.replace(engine.render, Spy);
+        try app.add(ScreenLike);
+    }
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+    pub fn draw(_: *const World, f: *engine.Frame) !void {
+        quads = try layOut(f, line);
+        if (own_capture) f.text = .capture(f.text_engine.?);
+        if (skip) f.skipPresent();
+    }
+};
+
+/// A loop whose ui plugin owns a real text engine, as it does under a host window (a headless loop makes none).
+fn textLoop() !*Loop(TextDrawing) {
+    const loop = try testing.allocator.create(Loop(TextDrawing));
+    errdefer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .hz = 10 });
+    errdefer loop.teardown();
+    const ui = loop.core.context().get(engine.ui).?;
+    ui.engine = try host.text.Engine.init(testing.allocator, .failing, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
+    _ = try ui.engine.?.addStyle(.{ .name = "pop", .fonts = host.text.bundled_fonts, .size = 24, .mode = .sdf });
+    TextDrawing.line = "123";
+    TextDrawing.skip = false;
+    TextDrawing.own_capture = false;
+    ScreenLike.attached = false;
+    return loop;
+}
+
+test "engine frame: glyphs a game's draw lays out on the first frame reach present, with no screen attached" {
+    const loop = try textLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    const spy = loop.core.context().get(Spy).?;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expect(TextDrawing.quads == 3);
+    try testing.expect(spy.has_text);
+    try testing.expect(spy.uploads > 0);
+    // Nothing is left pending in the engine: the Loop took the uploads once.
+    const api = loop.core.context().get(engine.ui).?.engine.?.apiEngine();
+    try testing.expectEqual(@as(usize, 0), api.takeUploads().len);
+    // The glyphs are resident, so the next frame has no new upload.
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expectEqual(@as(usize, 0), spy.uploads);
+    TextDrawing.line = "9";
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expect(spy.uploads > 0);
+}
+
+test "engine frame: one capture covers the screens' glyphs and the game's, laid out in the same frame" {
+    const loop = try textLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    const spy = loop.core.context().get(Spy).?;
+    ScreenLike.attached = true;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expect(ScreenLike.quads == 3 and TextDrawing.quads == 3);
+    try testing.expect(spy.uploads > 0);
+    const api = loop.core.context().get(engine.ui).?.engine.?.apiEngine();
+    try testing.expectEqual(@as(usize, 0), api.takeUploads().len);
+}
+
+test "engine frame: a game that sets f.text itself keeps its capture, and the Loop takes nothing twice" {
+    const loop = try textLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    const spy = loop.core.context().get(Spy).?;
+    TextDrawing.own_capture = true;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expect(spy.has_text and spy.uploads > 0);
+    const api = loop.core.context().get(engine.ui).?.engine.?.apiEngine();
+    try testing.expectEqual(@as(usize, 0), api.takeUploads().len);
+}
+
+test "engine frame: the text engine is set for a plugin whose draw runs before the ui plugin's" {
+    const loop = try textLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    ScreenLike.attached = true;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    // `ScreenLike` was added after the defaults; `Spy` replaced the render plugin, which is first. Its draw saw the engine too.
+    try testing.expect(Spy.saw_engine);
+}
+
+test "engine frame: a skipped frame still captures the game's glyphs, so they are not lost with it" {
+    const loop = try textLoop();
+    defer testing.allocator.destroy(loop);
+    defer loop.teardown();
+    const spy = loop.core.context().get(Spy).?;
+    TextDrawing.skip = true;
+    try loop.frameOnce(.{ 100, 100 }, 0, 0);
+    try testing.expectEqual(@as(u32, 0), spy.presents);
+    // The capture took them from the engine (the drawer keeps them for the next presented frame; this loop has none).
+    const api = loop.core.context().get(engine.ui).?.engine.?.apiEngine();
+    try testing.expectEqual(@as(usize, 0), api.takeUploads().len);
 }
 
 test "engine frame: a frame that skips present runs no present hook, and the next frame presents again" {

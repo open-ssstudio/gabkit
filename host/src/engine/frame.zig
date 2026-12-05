@@ -150,7 +150,13 @@ pub const Frame = struct {
     screens: List(gpu.UiLayer) = .{},
     /// Frame-level effects (screen wipes), run after the last layer.
     effects: List(gpu.FrameEffect) = .{},
-    /// The glyph atlas the UI screens share; the ui plugin sets it.
+    /// The text engine the ui plugin owns, for text a game lays out itself in `draw` (`host.WorldText`). The Loop sets it before
+    /// any `draw` hook runs, so it is there for every plugin and for the game, with or without screens attached. Null without a
+    /// host window (headless runs, tests), and when the ui plugin was replaced or not added: check it. Reserve layouts at setup
+    /// (`Engine.reserveText`); the glyph uploads are captured for you.
+    text_engine: ?host.ui.text_api.Engine = null,
+    /// The glyph atlas the UI screens and `text_engine` share. The Loop captures it once after the game's `draw`, so every
+    /// glyph laid out in the frame is in it; leave it null unless the game replaced the ui plugin and owns its engine.
     text: ?gpu.Text = null,
     composed: []gpu.Layer = &.{},
     /// The layer drawn after everything else, over the UI and `above`: the dev tools overlay (`engine.devtools` sets it
