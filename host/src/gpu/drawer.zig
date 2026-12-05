@@ -1043,15 +1043,16 @@ fn sameShape(layout: DrawableSize.Pixels, w: u32, h: u32) bool {
 
 /// Android surface scale (`host.surface`): the layout size of a window frame stays the window's pixel size, and the swapchain
 /// texture may be smaller. This is the texture size to plan for before the acquire, which is when the depth and snapshot textures
-/// are sized. While the window has the size it had at the last acquire, that acquire's size is exact (the driver may round the
-/// scale another way than the host). After a window change the swapchain is recreated at the size the scale asks for. With the scale
-/// off the texture is the window's size. Zeros mean the same as the layout. A wrong plan costs the frame's 3D passes and effects,
-/// never a crash.
+/// are sized. The size the scale asks for (`bufferSize`) is the plan, except that the size of the last acquire wins while the window
+/// has not changed since and it is within a pixel of it (the driver may round the scale another way than the host, and a changed
+/// scale makes it differ by more). With the scale off the texture is the window's size. Zeros mean the same as the layout. A wrong
+/// plan costs the frame's 3D passes and effects, never a crash.
 fn predictTexture(layout: DrawableSize.Pixels, last: [2]u32, last_layout: [2]u32, active: bool, scale: f32) struct { w: u32, h: u32 } {
     if (!active) return .{ .w = 0, .h = 0 };
-    var size = last;
-    if (last[0] == 0 or last[1] == 0 or last_layout[0] != layout.width or last_layout[1] != layout.height)
-        size = host.surface.bufferSize(layout.width, layout.height, scale);
+    const asked = host.surface.bufferSize(layout.width, layout.height, scale);
+    const last_fits = last[0] != 0 and last[1] != 0 and last_layout[0] == layout.width and last_layout[1] == layout.height and
+        @max(last[0], asked[0]) - @min(last[0], asked[0]) <= 1 and @max(last[1], asked[1]) - @min(last[1], asked[1]) <= 1;
+    const size = if (last_fits) last else asked;
     if (size[0] == layout.width and size[1] == layout.height) return .{ .w = 0, .h = 0 };
     return .{ .w = size[0], .h = size[1] };
 }
@@ -1073,6 +1074,30 @@ fn adoptTexture(target: Target, w: u32, h: u32, split: bool) struct { output: Ta
     output.width = w;
     output.height = h;
     return .{ .output = output, .missed_event = true };
+}
+
+/// The texture size of a window snapshot of `size` window pixels, planned like the frame's (`predictTexture`).
+fn snapshotTexture(size: [2]u32, last: [2]u32, last_layout: [2]u32, active: bool, scale: f32) [2]u32 {
+    const plan = predictTexture(.{ .width = size[0], .height = size[1] }, last, last_layout, active, scale);
+    return if (plan.w == 0) size else .{ plan.w, plan.h };
+}
+
+/// A texture of another shape than the window's in split mode. When the window, asked again, still has the size the frame was laid out
+/// in, the window did not change: the texture is the scaled picture of it after all, and it is adopted as split. Otherwise the frame
+/// is laid out in the texture's size and `corrected` is the window's real size (or the texture's, when the window gave no answer) for
+/// the drawable cache.
+fn settleMissed(target: Target, acquired: [2]u32, window: ?DrawableSize.Pixels) struct { output: Target, corrected: ?DrawableSize.Pixels } {
+    var output = target;
+    if (window) |answer| if (answer.width == target.width and answer.height == target.height) {
+        output.pw = acquired[0];
+        output.ph = acquired[1];
+        return .{ .output = output, .corrected = null };
+    };
+    output.pw = 0;
+    output.ph = 0;
+    output.width = acquired[0];
+    output.height = acquired[1];
+    return .{ .output = output, .corrected = window orelse .{ .width = acquired[0], .height = acquired[1] } };
 }
 
 const RenderPass = struct {
@@ -1447,8 +1472,33 @@ test "surface scale keeps the layout size and takes the texture size from the sw
     const rotated = predictTexture(layout, .{ 1280, 576 }, .{ 1600, 720 }, true, 0.8);
     try std.testing.expectEqual(@as(u32, 576), rotated.w);
     try std.testing.expectEqual(@as(u32, 1280), rotated.h);
-    // The last size was the window's own (the request was ignored): the same as the layout.
-    try std.testing.expectEqual(@as(u32, 0), predictTexture(layout, .{ 720, 1600 }, .{ 720, 1600 }, true, 0.8).w);
+    // The last size was the window's own (a swapchain from before the scale was set): the new size is planned.
+    try std.testing.expectEqual(@as(u32, 576), predictTexture(layout, .{ 720, 1600 }, .{ 720, 1600 }, true, 0.8).w);
+    // A scale changed with the window unchanged: the last acquire is more than a pixel from the new size, so the new size is planned.
+    try std.testing.expectEqual(@as(u32, 504), predictTexture(layout, .{ 576, 1280 }, .{ 720, 1600 }, true, 0.7).w);
+
+    // A split-mode texture of another shape, with the window unchanged when asked again: adopted as the scaled picture.
+    const stale = settleMissed(target, .{ 576, 1280 }, .{ .width = 720, .height = 1600 });
+    try std.testing.expectEqual(@as(?DrawableSize.Pixels, null), stale.corrected);
+    try std.testing.expectEqual(@as(u32, 720), stale.output.width);
+    try std.testing.expectEqual(@as(u32, 576), stale.output.physW());
+    // The window did change: the frame is laid out in the texture's size and the cache gets the window's size.
+    const changed = settleMissed(target, .{ 1280, 576 }, .{ .width = 1600, .height = 720 });
+    try std.testing.expectEqual(@as(u32, 1280), changed.output.width);
+    try std.testing.expectEqual(@as(u32, 1600), changed.corrected.?.width);
+    // No answer from the window: the texture's size is the correction.
+    try std.testing.expectEqual(@as(u32, 1280), settleMissed(target, .{ 1280, 576 }, null).corrected.?.width);
+}
+
+test "a snapshot is sized like the frame that captures into it" {
+    // The scale off: the size as given.
+    try std.testing.expectEqual([2]u32{ 720, 1600 }, snapshotTexture(.{ 720, 1600 }, .{ 576, 1280 }, .{ 720, 1600 }, false, 0.8));
+    // Before the first present (`.resized`, nothing acquired): the size the scale asks for.
+    try std.testing.expectEqual([2]u32{ 576, 1280 }, snapshotTexture(.{ 720, 1600 }, .{ 0, 0 }, .{ 0, 0 }, true, 0.8));
+    // After a present: the acquire's size for the window's size at that acquire, even rounded another way.
+    try std.testing.expectEqual([2]u32{ 575, 1280 }, snapshotTexture(.{ 720, 1600 }, .{ 575, 1280 }, .{ 720, 1600 }, true, 0.8));
+    // A driver that kept the window's size: the same size.
+    try std.testing.expectEqual([2]u32{ 720, 1600 }, snapshotTexture(.{ 720, 1600 }, .{ 720, 1600 }, .{ 720, 1600 }, true, 1));
 }
 
 test "swapchain tracker counts images and steps on extent changes and failures" {
@@ -5740,12 +5790,10 @@ pub const Drawer = struct {
         try drawer.ffx.makeSnapshot(drawer.device, slot, texture[0], texture[1]);
     }
 
-    /// The texture size of a window snapshot of `size` window pixels: the swapchain's while the surface scale is on and `size` is the
-    /// window's size at the last acquire.
+    /// The texture size of a window snapshot of `size` window pixels: the size the frame plans for (`predictTexture`) while the surface
+    /// scale is on, so a snapshot prepared in `.resized` or before the first present matches the frame that captures into it.
     fn snapshotSize(drawer: *const Drawer, size: [2]u32) [2]u32 {
-        if (!host.surface.active() or drawer.swapchain.width == 0) return size;
-        if (size[0] != drawer.swapchain_layout[0] or size[1] != drawer.swapchain_layout[1]) return size;
-        return .{ drawer.swapchain.width, drawer.swapchain.height };
+        return snapshotTexture(size, .{ drawer.swapchain.width, drawer.swapchain.height }, drawer.swapchain_layout, host.surface.active(), host.surface.scale());
     }
 
     /// Queues a capture: at the end of the **next** frame, after its last layer and before its frame effects, the picture is copied into the
@@ -6901,14 +6949,19 @@ pub const Drawer = struct {
                 if (adopted.missed_event) {
                     // Recover from a missed event without overwriting a newer size from the watch. In split mode the acquired size is
                     // not the window's, so the window is asked.
-                    const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
-                    var actual: DrawableSize.Pixels = .{ .width = output.width, .height = output.height };
+                    var answer: ?DrawableSize.Pixels = null;
                     if (split) {
                         var w: c_int = 0;
                         var h: c_int = 0;
-                        if (sdl.SDL_GetWindowSizeInPixels(target.window.?, &w, &h)) actual = DrawableSize.read(w, h);
+                        if (sdl.SDL_GetWindowSizeInPixels(target.window.?, &w, &h)) answer = DrawableSize.read(w, h);
                     }
-                    _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
+                    const settled = settleMissed(target, .{ output.width, output.height }, if (split) answer else null);
+                    output = settled.output;
+                    output.texture = acquired_texture;
+                    if (settled.corrected) |actual| {
+                        const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
+                        _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
+                    } else drawer.swapchain_layout = .{ target.width, target.height };
                 } else {
                     drawer.swapchain_layout = .{ target.width, target.height };
                     // The scale is off and the swapchain is the window's size again.
