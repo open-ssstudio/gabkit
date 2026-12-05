@@ -2968,9 +2968,9 @@ pub const Drawer = struct {
         // The pixel grid billboards with `pixel_scale` snap to: the world target's pixels per layer unit (more or fewer than 1 on a scaled
         // world target or in pixel-art mode).
         drawer.scene.pixel_grid = .{ 1, 1 };
-        if (active.offscreen == null and w != 0 and h != 0) {
-            const physical: [2]u32 = if (active.post == .world) .{ drawer.post.width, drawer.post.height } else .{ main.physW(), main.physH() };
-            if (physical[0] != 0 and physical[1] != 0) drawer.scene.pixel_grid = .{ @as(f32, @floatFromInt(physical[0])) / @as(f32, @floatFromInt(w)), @as(f32, @floatFromInt(physical[1])) / @as(f32, @floatFromInt(h)) };
+        if (active.post == .world and active.offscreen == null and w != 0 and h != 0) {
+            const physical = postfx.physicalSize(drawer.post.effective(), main.width, main.height);
+            drawer.scene.pixel_grid = .{ @as(f32, @floatFromInt(physical[0])) / @as(f32, @floatFromInt(w)), @as(f32, @floatFromInt(physical[1])) / @as(f32, @floatFromInt(h)) };
         }
         const index = try drawer.scene.addScene(added, w, h);
         if (drawer.scene.dof_frame) |dof_index| if (dof_index == index) {

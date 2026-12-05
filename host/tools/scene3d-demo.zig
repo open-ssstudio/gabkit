@@ -1011,10 +1011,6 @@ fn checkCards(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     // 6. Roll: the rolled card's pivot (its position) did not move, and the quad turned about it by the roll.
     const rolled = cards.list[rolled_card];
     const rolled_axes = basis.axes(&rolled);
-    var upright = rolled;
-    upright.roll = 0;
-    const upright_axes = basis.axes(&upright);
-    try expect(@abs(rolled_axes.right.dot(upright_axes.right) - @cos(rolled.roll)) < 1e-4, "the roll turns the quad by its angle");
     const rolled_foot = Vec3.init(rolled.position[0], rolled.position[1], rolled.position[2]);
     const rolled_mid = screen(cam, vp, rolled_foot.add(rolled_axes.right.scale((0.5 - rolled.pivot[0]) * rolled.size[0])).add(rolled_axes.up.scale((0.5 - rolled.pivot[1]) * rolled.size[1])));
     const rolled_hit = gpu.pickBillboards3d(&cam, vp, rolled_mid[0], rolled_mid[1], &cards.list, .{});

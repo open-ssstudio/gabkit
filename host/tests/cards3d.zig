@@ -533,25 +533,29 @@ test "a pixel-exact camera sprite is src times pixel_scale pixels, its corner on
     };
 }
 
-test "a pixel-exact card is exactly src times pixel_scale pixels where it is parallel to the camera, and stays close elsewhere" {
+test "a pixel-exact card lies in the camera's plane: level bottom edge, exact size and corner anywhere on screen" {
     var rig = try Rig.init(testing.allocator);
     defer rig.deinit();
     for ([_]bool{ false, true }) |ortho| {
         const cam = tiltCamera(45, 28, ortho, .metal, Vec3.zero);
-        // On the camera's axis the card is exactly parallel to the screen (the aim point is the origin); an orthographic camera
-        // is parallel everywhere.
-        const spots = [_]Vec3{ Vec3.zero, Vec3.init(0.8, 0, -0.5) };
-        for (spots, 0..) |foot, i| {
+        const spots = [_]Vec3{ Vec3.zero, Vec3.init(0.8, 0, -0.5), Vec3.init(-0.9, 0, 0.6), Vec3.init(0.2, 0, -1.4) };
+        for (spots) |foot| {
             const card = hdCard(rig.tex, foot, .card, 1);
             const bl, const br, const tl = try builtCorners(&rig, cam, card);
-            const exact = ortho or i == 0;
-            const slack: f32 = if (exact) 0.01 else 1.5;
-            try testing.expectApproxEqAbs(@as(f32, hd_w), br[0] - bl[0], slack);
-            try testing.expectApproxEqAbs(@as(f32, hd_h), bl[1] - tl[1], slack);
-            try testing.expectApproxEqAbs(@round(bl[0]), bl[0], 0.01 + slack);
-            try testing.expectApproxEqAbs(@round(bl[1]), bl[1], 0.01 + slack);
+            try testing.expectApproxEqAbs(@as(f32, 0), br[1] - bl[1], 0.01);
+            try testing.expectApproxEqAbs(@as(f32, 0), tl[0] - bl[0], 0.01);
+            try testing.expectApproxEqAbs(@as(f32, hd_w), br[0] - bl[0], 0.01);
+            try testing.expectApproxEqAbs(@as(f32, hd_h), bl[1] - tl[1], 0.01);
+            try testing.expectApproxEqAbs(@round(bl[0]), bl[0], 0.01);
+            try testing.expectApproxEqAbs(@round(bl[1]), bl[1], 0.01);
         }
     }
+    // A pitch override keeps the card's own lean and yaw: it is not in the camera's plane any more.
+    var leaning = hdCard(rig.tex, Vec3.init(0.8, 0, -0.5), .card, 1);
+    leaning.pitch = 0;
+    const cam = tiltCamera(45, 28, false, .metal, Vec3.zero);
+    const bl, const br, _ = try builtCorners(&rig, cam, leaning);
+    try testing.expect(@abs(br[1] - bl[1]) > 1);
 }
 
 test "the corner snap keeps an odd sprite on whole pixels, and a roll snaps the pivot instead" {
@@ -570,27 +574,59 @@ test "the corner snap keeps an odd sprite on whole pixels, and a roll snaps the 
     try testing.expectApproxEqAbs(@round(pivot[1]), pivot[1], 0.01);
 }
 
-test "the feet of a pixel-exact sprite stay within half a pixel of the ground point as the camera moves" {
-    var rig = try Rig.init(testing.allocator);
-    defer rig.deinit();
-    const foot = Vec3.init(-0.9, 0, -1.3);
-    var worst: f32 = 0;
-    var last = [2]f32{ -1000, -1000 };
-    var changes: usize = 0;
-    for (0..240) |n| {
-        const shake = Vec3.init(@as(f32, @floatFromInt(n)) * 0.0021, @as(f32, @floatFromInt(n)) * -0.0013, 0);
-        const cam = tiltCamera(50, 30, false, .metal, shake);
-        const card = hdCard(rig.tex, foot, .camera, 1);
-        const bl, _, _ = try builtCorners(&rig, cam, card);
-        const truth = project(cam, foot);
-        // The pivot is the bottom middle: 48 pixels right of the corner.
-        worst = @max(worst, @max(@abs(bl[0] + 48 - truth[0]), @abs(bl[1] - truth[1])));
-        if (bl[0] != last[0] or bl[1] != last[1]) changes += 1;
-        last = bl;
+const Placed = struct { corner: [2]f32, pivot: [2]f32 };
+
+/// A `.camera` sprite of `width` texels with its pivot at the bottom middle, placed at `foot` for `cam` on a grid.
+fn placed(cam: g3.Camera, grid: [2]f32, foot: Vec3, width: f32) Placed {
+    const vp: g3.Viewport = .{ .width = vw, .height = vh };
+    const basis = gpu.BillboardBasis3d.of(&cam).withPixels(&cam, vp, grid);
+    var card = hdCard(undefined, foot, .camera, 1);
+    card.src.w = width;
+    basis.resolvePixels(&card);
+    const at = project(cam, Vec3.init(card.position[0], card.position[1], card.position[2]));
+    return .{ .corner = .{ at[0] - width * 0.5, at[1] }, .pivot = at };
+}
+
+test "a camera that follows a sprite never flips its pixel, whatever the width or the tie" {
+    const base = tiltCamera(45, 28, false, .metal, Vec3.zero);
+    // Exact halves: 95 texels with the sprite at screen x 180, and 96 at 90.5 (the pivot of an odd sprite on a tie, and a tie of the grid).
+    const spots = [_]struct { x: f32, width: f32 }{ .{ .x = 180, .width = 95 }, .{ .x = 90.5, .width = 96 }, .{ .x = 180, .width = 96 }, .{ .x = 90.5, .width = 95 } };
+    for (spots) |spot| {
+        const foot0 = try groundPoint(base, spot.x, 600);
+        var first: ?Placed = null;
+        for (0..600) |n| {
+            const t: f32 = @floatFromInt(n);
+            const delta = Vec3.init(t * 0.0137, 0, -t * 0.0091);
+            const cam = tiltCamera(45, 28, false, .metal, delta);
+            const got = placed(cam, .{ 1, 1 }, foot0.add(delta), spot.width);
+            try testing.expectApproxEqAbs(@round(got.corner[0]), got.corner[0], 0.01);
+            if (first) |f| {
+                try testing.expectApproxEqAbs(f.corner[0], got.corner[0], 0.01);
+                try testing.expectApproxEqAbs(f.corner[1], got.corner[1], 0.01);
+            } else first = got;
+        }
     }
-    try testing.expect(worst <= 0.5 + 0.01);
-    // It moved in steps, not at every frame of a slow camera.
-    try testing.expect(changes > 5 and changes < 240);
+}
+
+test "frames of different widths share their left edge, and the feet stay within a pixel of the ground, on every grid" {
+    const cam = tiltCamera(50, 30, false, .metal, Vec3.zero);
+    const feet = [_]Vec3{ Vec3.init(-0.9, 0, -1.3), Vec3.init(0.31, 0, 0.12), Vec3.init(0.77, 0, -0.4), Vec3.init(-0.05, 0, 0.9) };
+    for ([_]f32{ 1, 0.75, 0.5 }) |g| for (feet) |foot| {
+        const truth = project(cam, foot);
+        const wide = placed(cam, .{ g, g }, foot, 96);
+        const odd = placed(cam, .{ g, g }, foot, 95);
+        const wide_target = [2]f32{ wide.corner[0] * g, wide.corner[1] * g };
+        try testing.expectApproxEqAbs(@round(wide_target[0]), wide_target[0], 0.01);
+        try testing.expectApproxEqAbs(@round(wide_target[1]), wide_target[1], 0.01);
+        // The same foot, 95 or 96 wide: the left edge does not move (the pivot of the odd one is half a texel from the middle).
+        try testing.expectApproxEqAbs(wide.corner[0], odd.corner[0], 0.01);
+        try testing.expectApproxEqAbs(wide.corner[1], odd.corner[1], 0.01);
+        for ([2]Placed{ wide, odd }) |got| {
+            try testing.expect(@abs(got.pivot[0] - truth[0]) <= 1.0 / g + 0.02);
+            try testing.expect(@abs(got.pivot[1] - truth[1]) <= 1.0 / g + 0.02);
+        }
+        try testing.expect(@abs(wide.pivot[0] - truth[0]) <= 0.5 / g + 0.02);
+    };
 }
 
 test "a world target with fewer pixels snaps to its own pixels, and a sprite it cannot place keeps its size" {
@@ -639,6 +675,7 @@ test "picking and culling use the pixel-exact quad" {
     try testing.expect(gpu.pickBillboards3d(&cam, vp, at[0], at[1] - 100, &list, .{}) == null);
     try testing.expect(gpu.pickBillboards3d(&cam, vp, at[0] + 40, at[1] - 10, &list, .{}) != null);
     try testing.expect(gpu.pickBillboards3d(&cam, vp, at[0] + 60, at[1] - 10, &list, .{}) == null);
+    try testing.expect(gpu.pickBillboards3d(&cam, vp, at[0], at[1] - 90, &list, .{ .grid = .{ 0.5, 0.5 } }) != null);
     const ray = cam.unproject(at[0], at[1] - 90, vp).?;
     try testing.expect(gpu.pickBillboardsRay3d(&cam, ray, &list, .{}) == null);
     try testing.expect(gpu.pickBillboardsRay3d(&cam, ray, &list, .{ .viewport = vp }) != null);
