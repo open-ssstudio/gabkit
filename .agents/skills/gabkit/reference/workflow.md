@@ -244,15 +244,19 @@ zig build check-shots     # render each scene headless, compare with shots/appro
 
 ## Live shader reload
 
-For a sprite material (custom ones from `host.addMaterialShader`, and the built-in one) in a dev desktop build (live
-shaders are compiled out on Android, iOS and release): watch the source with `host.shader_reload.Reload` (recipe in
-[recipes.md](recipes.md)), run the game, edit the `.frag` and save.
+For a sprite material (custom ones from `host.addMaterialShader`, and the built-in one), a post effect's `FullscreenPipes` or
+GabKit's own post, 3D and UI shaders, in a dev desktop build (live shaders are compiled out on Android, iOS and release): in
+an engine game the render plugin already watches every material whose `NAME.frag` sits beside its compiled folder; for the
+rest use `host.shader_reload.Reload` (recipe in [recipes.md](recipes.md)), run the game, edit the `.frag` and save.
+
+- Post effect: `ctx.get(engine.render).?.shaders.watchPipes(&pipes, "path/to/effect.frag")` where the effect is set up.
+- GabKit's shaders: `...shaders.watchBuiltins(.{ .post = true, .scene3d = true, .ui = true })`.
 
 - Success: the frame changes within about a second; the console logs `name: reloaded in N ms`; `gk-ctl get shaders`
   shows no `error`.
 - Failure: the old shader keeps drawing; the console, the log, `diagnostic()` and `gk-ctl get shaders` give file, line
   and message.
-- Post, 3D and UI pipelines do not reload yet.
+- Not reloaded: the fog compute shaders, environment, impostor and Effekseer shaders, vertex layouts, sampler or uniform counts.
 - Commit the compiled outputs with `zig build -Dregenerate-materials=true` once the look is final (this one option is
   meant to be passed per command: it writes the compiled shaders into the source tree).
 

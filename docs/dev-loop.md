@@ -486,6 +486,12 @@ Only Linux x86_64 was measured. The watcher starts every build from its own copy
 on Windows that is what lets the install replace a running exe. It ends the game with TerminateProcess (no SIGTERM grace period) and has no
 orphan cleanup or parent-death handling. The Windows path is cross-compiled but has not been run.
 
+## Live shaders
+
+A dev build reloads edited shaders without a restart: a game's materials and post effects and GabKit's own post, 3D and UI
+shaders. The compile runs `scripts/shaders.sh` on a worker thread, a failure keeps the old shader drawing and shows in the
+console and in `gk-ctl get shaders`. Releases and the mobile hosts compile it out. Details: [host.md](host.md) "Live shaders".
+
 ## Live restart with state
 
 An engine game (`host.engine`, docs/engine.md) built with agent control on a desktop OS keeps its World across a rebuild:

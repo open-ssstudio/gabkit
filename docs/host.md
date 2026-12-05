@@ -2159,8 +2159,8 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    leaves nothing registered. Prove your own material with a `--check` or test that draws it, as
    `host/tests/consumer/src/material_check.zig` does (`zig build consumer-material-check` in `host`).
 
-**Live shaders** (`host.shader_reload`, dev builds only). Edit the `.frag` of a registered material and the running game
-follows without a restart. It is compiled in with live control (`host.devtools.enabled`, the DevTools switch: Debug by
+**Live shaders** (`host.shader_reload`, dev builds only). Edit the `.frag` of a registered material, of a post effect or of
+GabKit's own post, 3D and UI shaders, and the running game follows without a restart. It is compiled in with live control (`host.devtools.enabled`, the DevTools switch: Debug by
 default) on a desktop target (Linux, Windows, macOS), so a release build and the Android and iOS hosts contain none of it
 and never spawn a process. Guard the use with `if (comptime host.shader_reload.enabled)`.
 
@@ -2175,17 +2175,33 @@ game.shaders.driveFromHost();                                          // the ho
 // in quit: game.shaders.deinit()
 ```
 
-- A poll (every `poll_ms`, default 100) stats the source, `material.glsl` and the source's direct `#include`s (looked up
-  beside the source, then in `host/shaders`, as the compiler does; a new include is watched after the next successful
-  compile). A change runs `scripts/shaders.sh --material` (the pinned glslang and SPIRV-Cross) as a child process on a
+- A poll (every `poll_ms`, default 100) stats up to 8 watched files in turn (`polls_per_tick`), so a source with many includes
+  is seen a few rounds later, not all at once. An entry watches its source, `material.glsl` for a material, and the files it
+  includes, through other includes, up to 64 files (looked up beside the includer, then in `host/shaders`, as the compiler
+  does; a new include is watched after the next successful compile). A change runs `scripts/shaders.sh --material` (the pinned glslang and SPIRV-Cross) as a child process on a
   worker thread, then `Drawer.reloadMaterial` rebuilds that material's pipelines in every pipeline set at the next frame
   boundary, outside the compose window. Ids, parameter blocks and draws in flight are untouched; SDL frees the old
   pipelines when the GPU is done. The sampler count is the registered material's.
 - `driveFromHost()` makes the host call the reloader at every frame boundary, before the game's `tick`. Live control freezes
   the game's `tick` while paused, so without it a paused frame would wait for the resume; look development on a paused
   frame needs it. Without it, call `tick()` from the game's `tick`.
-- It covers sprite materials: the game's custom ones and the built-in one. Other built-in pipelines (post, 3D, UI) are not
-  reloadable yet.
+- Sprite materials: the game's custom ones and the built-in one. In the engine the render plugin owns the reloader
+  (`ctx.get(engine.render).?.shaders`, started with the drawer and driven by the host) and watches every registered material
+  that knows its source: `addMaterialShader` records `NAME.frag` beside the compiled folder when that file exists (live builds
+  only), so an engine game needs no reload code for its materials.
+- A game's own post effect: `shaders.watchPipes(&pipes, "src/shaders/grade.frag")` for the `hookpost.FullscreenPipes` the effect
+  builds from. The source is a plain `.frag` compiled as `shaders.sh --fragment SRC --out DIR` (glslang with `-I host/shaders`
+  and the source's folder, then SPIRV-Cross to Metal). When it compiles, the pipes build from it instead of the shader the
+  effect's `ensure` is given, at the next frame boundary that lists the effect (`Drawer.refreshEffects`); the pipes keep the
+  old pipeline until the new one builds. `pipes` must outlive the reloader or be given to `unwatchPipes`. A fragment shader
+  that changes its sampler or uniform counts needs a restart.
+- GabKit's own shaders: `shaders.watchBuiltins(.{ .post = true, .scene3d = true, .ui = true })` watches the sources of those
+  groups (asked from `scripts/shaders.sh --list`, with their includes). A change compiles every shader built from that source
+  (`--artifact NAME`) and `Drawer.reloadBuiltins` rebuilds the sprite, UI, text, post, lighting and 3D pipelines in every set,
+  all or nothing, then releases the old ones (SDL frees them when the GPU is done). Post effects built from a built-in shader
+  (the bloom, depth of field, frame copy, a game's `FullscreenPipes`) refresh at the next boundary. Built-in code reads its shader
+  through `host.builtinShader("name")`: the embedded pair in a release build, an override table in a live build. Not covered: the
+  fog compute shaders, the environment, impostor and Effekseer shaders, vertex layouts, and changes to sampler or uniform counts.
 - A compile error, or pipelines that fail to build, change nothing: the old shader keeps drawing. The error (file, line,
   message; for a failure of `shaders.sh` or SPIRV-Cross the tool's first stderr line) is logged, returned by `diagnostic()`
   (the newest failure no later reload has resolved) and by `gk-ctl get shaders` (`error`, and per material), and cleared by
@@ -2200,7 +2216,8 @@ game.shaders.driveFromHost();                                          // the ho
   process). On Windows the kill is best effort: only the compile's own process (`sh`) is killed, within 50 ms, by the
   worker thread, and a glslang or SPIRV-Cross it started may outlive the game. One reloader per process (`driveFromHost`
   asserts it). The wait after the output pipes close is not bounded separately.
-- Nothing allocates per frame while nothing changes. A reload allocates at the boundary.
+- Nothing allocates per frame while nothing changes (`horde --check` counts 0 with the reloader idle). A reload allocates at the
+  boundary.
 - Tools: `Options.glslang` / `spirv_cross`, else `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` (built executables), else the tools
   `addMaterialShader` built under the build cache (`gabkit-shader-work`), else those under `host/artifacts/shader-build`.
   The host directory is `Options.host_dir`, else `GABKIT_HOST_DIR`, else the package root the build recorded (an absolute path, resolved at configure time, so the game
@@ -2209,6 +2226,9 @@ game.shaders.driveFromHost();                                          // the ho
   `gk-live-shaders` in that build cache, so the reload runs from any directory and writes nothing under the working
   directory (only a build that recorded no cache falls back to `.zig-cache/gk-live-shaders` there). With no `scripts/shaders.sh` there the reloader logs one warning and does nothing; `init`
   never fails for it, so a Debug game always starts.
+- `scripts/shaders.sh` is a table of every GabKit shader (`--list` prints its rows `NAME SOURCE`, tab separated). `--artifact NAME
+  --out DIR` builds the named rows into `DIR` with the same bytes a full run commits; the digest test checks the committed files
+  against the same table.
 - Run `shaders.sh` before committing a live-edited source whose compiled files are committed (the host's own
   `shaders/sprite-material.frag`, or a game's `addMaterialShader` output): the live reload compiles into a scratch folder
   (`Options.work_dir`, by default under the build cache) only, and the shader digest test flags stale committed artifacts.
