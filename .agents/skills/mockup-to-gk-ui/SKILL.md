@@ -15,12 +15,12 @@ There is no HTML importer, on purpose. You read the board, you write the screen.
 ## What you need
 
 - `node` and Chrome or Chromium (`google-chrome`, `chromium`, or the Playwright cache; `--chrome PATH` or `GK_CHROME` to choose).
-  `tools/board.mjs` needs no npm package. If no browser is found it stops with a message: say so, do not guess a layout.
+  `tools/board.mjs` needs no npm package, runs Chrome with its sandbox on and the network blocked, and takes the screenshot and the rectangles in one run. A `chrome-headless-shell` binary (Playwright cache) is used when found: it has an exact viewport. If no browser is found it stops with a message: say so, do not guess a layout.
 - `python3` with Pillow for `gkzon.py` textures and the side-by-side sheet (`uv run --with pillow script.py` works).
 - GabKit's `ui-bake` and `ui-shot`: `cd ui && zig build` in a GabKit checkout, or the game's own `zig build` steps. `ui-shot`
   needs the raylib renderer (`-Drenderer=true`, on by default when `ui/` is the root package).
 - The skill's files are under `.agents/skills/mockup-to-gk-ui/`: `tools/board.mjs`, `tools/gkzon.py`, `tools/rectdiff.py`,
-  `tools/example-run-hud.py` (a whole worked screen: resss04's run HUD, 37 rectangles inside 2 px), and [reference/kit.md](reference/kit.md) for components.
+  `example/board.html` with `example/example-screen.py` (a small board and the generator that matches it, rectangles inside 2 px: copy the pattern, not the content), and [reference/kit.md](reference/kit.md) for components.
 
 Read the `gabkit` skill's [reference/ui.md](../gabkit/reference/ui.md) first if you have not written a `.ui.zon` before, and
 `docs/ui-stack.md` sections 3, 4 and 5 for the format, layout and text.
@@ -30,20 +30,24 @@ Read the `gabkit` skill's [reference/ui.md](../gabkit/reference/ui.md) first if 
 1. **Name the board.** Every part of the board you want to place exactly carries `data-gk="Path"` in its HTML, where `Path`
    is the node path in the screen (see Naming). A Claude Design prompt that works: "Add a `data-gk` attribute to every
    container, panel, bar, button and text, with a short PascalCase name; nest the names as the elements nest, joined by `/`
-   (`data-gk="Player/Head/Portrait"`). Repeated items are named `W1`, `W2`." If the board has no names, use `--select
+   (`data-gk="Panel/Head/Title"`). Repeated items are named `S1`, `S2`." If the board has no names, use `--select
    Path=CSS` rules, or add the attributes to a **copy** of the board. Never edit the designer's file.
 2. **Render the board** at its design size, in the game's font, with its rectangles:
 
    ```sh
-   node .agents/skills/mockup-to-gk-ui/tools/board.mjs design/Main.dc.html --size 1920x1080 --out artifacts/ref/hud \
+   node .agents/skills/mockup-to-gk-ui/tools/board.mjs design/Board.html --size 640x360 --out artifacts/ref/status \
      --style "@font-face{font-family:GK;src:url(file:///abs/path/NotoSans.ttf)} *{font-family:GK !important;font-weight:400 !important;letter-spacing:0 !important} img{display:none}" \
-     --select 'Player/Weapons/W1=[data-gk="Player/Weapons"] > :first-child'
+     --select 'Panel/Slots/S1=[data-gk="Panel/Slots"] > :first-child'
    ```
 
    It writes `board.png` and `rects.json` (`{"size", "nodes": {"Path": [x, y, w, h]}}`, board pixels, from the root's top-left;
-   `--root CSS` picks another origin). A `.dc.html` board needs the design runtime (`./support.js`) to expand `sc-for`,
-   `sc-if` and `{{ }}`: when it is not next to the board, give one with `--support`. Chrome loads the board's web fonts only
-   with network. The `--style` above swaps in a font file GabKit can also draw (a `.ttf`; the game's bundled fonts are
+   `--root CSS` makes that element the board: it is moved to the top-left, so the picture and the rectangles start at its corner).
+   The page is a box of exactly `--size` (absolute `right:` and `bottom:` count from it), so `vw` and `vh` units still see the
+   browser's own viewport: avoid them. The board must render the same every time (no random data, no animation); the probe runs
+   after `--wait` ms (default 500) of page time. Local files outside the board's folder are not readable unless `--allow-file-access`. A `.dc.html` board needs the design runtime (`./support.js`) to expand `sc-for`,
+   `sc-if` and `{{ }}`: when it is not next to the board, give one with `--support`. **The network is blocked** (`--proxy-server`
+   to nowhere), so web fonts and remote images do not load; `--net` allows it, only when you trust the board. Fonts must come
+   from local files: the `--style` above swaps in a font file GabKit can also draw (a `.ttf`; the game's bundled fonts are
    `.ttf.zst`, decompress with `zstd -d`), so the text widths compare. Look at `board.png` before going on.
 3. **Inventory the pieces.** List what repeats (buttons, slots, bars, cards, chips). Each is one component
    ([reference/kit.md](reference/kit.md)). List the textures by **shape**, not by colour. Icons and art come from the game's
@@ -55,7 +59,7 @@ Read the `gabkit` skill's [reference/ui.md](../gabkit/reference/ui.md) first if 
 
    ```sh
    ui-bake ui/ -o run.uib --fonts ui/fonts.zon
-   ui-shot run.uib Hud 1920 1080 hud.png fonts --assets ui --rects hud.rects.json
+   ui-shot run.uib Sample 640 360 sample.png fonts --assets ui --rects sample.rects.json
    ```
 
    or `cd ui && zig build shot -- ...` with the same arguments. `fonts` is the font asset root (the folder the font map's
@@ -64,8 +68,8 @@ Read the `gabkit` skill's [reference/ui.md](../gabkit/reference/ui.md) first if 
 6. **Compare**:
 
    ```sh
-   python3 .agents/skills/mockup-to-gk-ui/tools/rectdiff.py artifacts/ref/hud/rects.json hud.rects.json --tol 2 \
-     --sheet hud-sheet.png --board-png artifacts/ref/hud/board.png --shot-png hud.png
+   python3 .agents/skills/mockup-to-gk-ui/tools/rectdiff.py artifacts/ref/sample.rects.json sample.rects.json --tol 2 \
+     --sheet sample-sheet.png --board-png artifacts/ref/status/board.png --shot-png sample.png
    ```
 
    It lists every shared path whose x, y, right edge or bottom edge is off by more than `--tol` pixels, worst first, then
@@ -135,20 +139,20 @@ pixels: compare at the board's size.
 | `line-height` | `.line_height = k` (a factor of the font's line) |
 | `<br>` or a break the designer chose | write `\n` in the string; do not let the font break it differently |
 | `<svg>` icon, `<img>` | a sprite from the game's art. Keep the node's size; leave it empty until the art exists |
-| `sc-for` list | a loop in the generator, one named node per item (`W1`, `W2`), or a component with `reserve` and `add` for runtime lists |
+| `sc-for` list | a loop in the generator, one named node per item (`S1`, `S2`), or a component with `reserve` and `add` for runtime lists |
 | `sc-if`, a hidden state | `.visible = false` on the node, or a state category |
 
 ## Naming rules
 
-- A name is unique among its siblings and stable: game code finds nodes by path (`nodes.@"/Player/Hp/Bar"()`). Rename a node
+- A name is unique among its siblings and stable: game code finds nodes by path (`nodes.@"/Panel/Meter"()`). Rename a node
   in the generator and in the game in one change.
-- PascalCase for parts the game or this check addresses (`Player`, `HpBar`, `Weapons`), lowercase for parts nobody addresses
+- PascalCase for parts the game or this check addresses (`Panel`, `Meter`, `Slots`), lowercase for parts nobody addresses
   (`icon`, `frame`). A part that repeats in a box may repeat its lowercase name (`Bag3/icon`).
 - **Name every container too.** `ui-shot --rects` lists only nodes whose whole path is named, and a path through an unnamed
   node, or under a hidden one, is left out. A generator never writes an empty name.
-- The board's `data-gk` is the same path as the screen's: `Player/Head/Portrait` is the Portrait in Head in Player under the
+- The board's `data-gk` is the same path as the screen's: `Panel/Head/Title` is the Title in Head in Panel under the
   screen root. The root's own name is not in the path.
-- Items of one list are `W1`, `W2` (one-based), the way the game indexes them. A label inside a box is `Label` or `Text`; a
+- Items of one list are `S1`, `S2` (one-based), the way the game indexes them. A label inside a box is `Label` or `Text`; a
   number is `Value` or `Count`.
 - Parts that must not take a tap (a decoration over a button) are named so the game can skip them, or have no name in the
   game's hit rules. Keep the rule in one place, the generator.
@@ -176,8 +180,7 @@ grows down a stack means one early row has the wrong height, so fix the first of
   box). Give such a label `.fit`, or a width from the board.
 - **A glyph the font lacks:** a text symbol such as `−` (U+2212) or a script the bundled Noto subset does not cover shows as a
   gap in the shot. Pick the font for the game's languages first (`docs/text.md`); the width diff will not tell you.
-- **The font differs:** compare text only after the board and the game use the same font file (step 2). Pixelify, Fredoka and
-  other web fonts in a board are not the game's fonts unless the game bundles them.
+- **The font differs:** compare text only after the board and the game use the same font file (step 2). Web fonts in a board are not the game's fonts unless the game bundles them.
 - **A border counts twice:** CSS `border: 2px` with `padding: 14px 16px` on a `border-box` is `.padding = .{ 18, 16 }`. On
   `content-box` the outer size is `width + 2 * border + 2 * padding`. Read the board's measured rect, not the CSS number.
 - **Nine-slice corners:** the node's `.border` must be at least the corner radius plus the line, or the corner stretches. One

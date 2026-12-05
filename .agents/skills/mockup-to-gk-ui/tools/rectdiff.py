@@ -46,6 +46,8 @@ def main():
     p.add_argument('--board-png')
     p.add_argument('--shot-png')
     a = p.parse_args()
+    if a.sheet and not (a.board_png and a.shot_png):
+        p.error('--sheet needs --board-png and --shot-png')
     (bs, board), (ss, shot) = load(a.board), load(a.shot)
     if [round(v) for v in bs] != [round(v) for v in ss]:
         print(f'warning: board is {bs[0]:g}x{bs[1]:g}, shot is {ss[0]:g}x{ss[1]:g}; rects are compared as they are', file=sys.stderr)

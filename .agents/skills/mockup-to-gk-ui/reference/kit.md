@@ -41,7 +41,7 @@ and not as a diff in a screen that has twenty parts. Keep the galleries in the g
 4. Only then build the screens from the components, and run the rectangle diff on them.
 
 A screen that uses a kit component compares as fast as one that does not: `--rects` lists the component's nodes under the
-instance's path (`Hud/Slot1/Level`). A component's inner names are part of the game's code. Rename them only with the game.
+instance's path (`Slot1/Level`; the screen's root name is not in a path). A component's inner names are part of the game's code. Rename them only with the game.
 
 ## Lists that change at run time
 
