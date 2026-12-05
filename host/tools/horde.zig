@@ -1041,6 +1041,14 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
     }
     demo.played_mask = 0;
     demo.impacts = 0;
+    // A live build keeps the shader reloader running idle through the measured frames, on the counting allocator and polling every frame:
+    // watching the built-in sources must cost no allocation once it is set up (docs/host.md "Live shaders").
+    var reload: if (host.shader_reload.enabled) host.shader_reload.Reload else void = undefined;
+    if (comptime host.shader_reload.enabled) {
+        reload = try .init(a, .{ .drawer = &demo.drawer, .poll_ms = 1 });
+        try reload.watchBuiltins(.{ .post = true, .scene3d = true, .ui = true });
+    }
+    defer if (comptime host.shader_reload.enabled) reload.deinit();
     const baseline = counter.allocated_bytes;
     const start = cpuTime();
     var samples: [300]u64 = undefined;
@@ -1055,6 +1063,7 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
         // The time stamps sit inside the counter scopes, so the timings below never include reading the counters; what
         // lies between a scope's last stamp and the next one is subtracted from the frame total.
         const upd_slot = if (demo.hw_on) hw.scopeBegin() else hw.Slot{};
+        if (comptime host.shader_reload.enabled) reload.tick();
         const t = cpuTime();
         try demo.update(dt);
         const updated = cpuTime();

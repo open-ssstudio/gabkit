@@ -151,6 +151,8 @@ pub fn build(b: *std.Build) void {
     const world_text_tests = b.addTest(.{ .name = "world-text-tests", .root_module = debug.host, .filters = &.{"world_text.test."} });
     b.step("test-world-text", "Run the world text tests").dependOn(&b.addRunArtifact(world_text_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
+    const shader_live_tests = b.addTest(.{ .name = "shader-live-tests", .root_module = debug.host, .filters = &.{ "shader_reload.test.", "gpu.builtin_shaders.test.", "gpu.hookpost.test.live reload", "tests.shader_live.test." } });
+    b.step("test-shader-live", "Run the live shader reload tests: the reloader against a stub compiler, the override table, the stale marks and a rebuild on a real device").dependOn(&b.addRunArtifact(shader_live_tests).step);
     b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
     const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.cards3d.test.", "tests.scene3d_cpu.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
@@ -1841,6 +1843,15 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
     };
     const n = options.name;
+    // Live builds watch `NAME.frag` beside the compiled folder without game code (`MaterialDesc.source`, `host.shader_reload`). Absolute,
+    // as the host directory is: the game runs from any directory. Empty when the file is not there.
+    const source_path: []const u8 = blk: {
+        const rel = b.fmt("{s}/{s}.frag", .{ std.fs.path.dirname(options.compiled) orelse ".", n });
+        b.root.access(b.graph.io, rel, .{}) catch break :blk "";
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const len = b.root.root_dir.handle.realPathFile(b.graph.io, if (b.root.sub_path.len == 0) rel else b.fmt("{s}/{s}", .{ b.root.sub_path, rel }), &buf) catch break :blk "";
+        break :blk b.dupe(buf[0..len]);
+    };
     const masked_fields = if (has_masked) b.fmt(
         \\    .fragment_masked_straight = .{{ @embedFile("{[n]s}-masked-straight.frag.spv"), @embedFile("{[n]s}-masked-straight.frag.msl") }},
         \\    .fragment_masked_straight_array = .{{ @embedFile("{[n]s}-masked-straight-array.frag.spv"), @embedFile("{[n]s}-masked-straight-array.frag.msl") }},
@@ -1850,10 +1861,12 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\pub const name = "{[n]s}";
         \\/// The GABKIT_MATERIAL_ABI the shader was compiled against.
         \\pub const abi: u32 = std.fmt.parseInt(u32, std.mem.trim(u8, @embedFile("{[n]s}.abi"), " \n"), 10) catch @compileError("{[n]s}.abi is not a number");
+        \\/// The absolute path of `{[n]s}.frag` beside the compiled folder, or empty. Live builds only use it (`MaterialDesc.source`).
+        \\pub const source_path: []const u8 = "{[path]f}";
         \\const std = @import("std");
         \\/// The registration descriptor: `drawer.registerMaterial(material.desc(host.gpu.MaterialDesc))`.
         \\pub fn desc(comptime Desc: type) Desc {{
-        \\    return .{{
+        \\    var d: Desc = .{{
         \\    .name = name,
         \\    .abi = abi,
         \\    .samplers = {[samplers]d},
@@ -1862,9 +1875,11 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\    .fragment_straight = .{{ @embedFile("{[n]s}-straight.frag.spv"), @embedFile("{[n]s}-straight.frag.msl") }},
         \\    .fragment_straight_array = .{{ @embedFile("{[n]s}-straight-array.frag.spv"), @embedFile("{[n]s}-straight-array.frag.msl") }},
         \\{[masked]s}    }};
+        \\    if (@FieldType(Desc, "source") != void) d.source = source_path;
+        \\    return d;
         \\}}
         \\
-    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields });
+    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields, .path = std.zig.fmtString(source_path) });
     return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
 }
 
