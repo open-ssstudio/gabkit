@@ -3,10 +3,11 @@
 // the coverage. BAKED: the colour times the enemy's flat light, already encoded. NORMALMAP: the baked view-space normal is turned into the
 // world with the camera's axes and lit with the enemy's light sum, then encoded like the scene's output (misc.x).
 // With a blend weight (v_mix.x) the texel is the mix of two facings, weighted by their coverage so an empty texel adds no colour. With an
-// emission map (v_mix.y) the glow is added after the lighting, so it is not dimmed at night; the flash and the fog still cover it.
+// emission map (v_mix.y) the glow is added after the lighting, so it is not dimmed at night; the flash and the fog still cover it. The flat
+// path adds it in linear light like the normal-map path, and v_mix.z is the output exponent it encodes with.
 layout(location=0) in vec2 v_uv;
 layout(location=1) in vec2 v_uv2;
-layout(location=2) flat in vec2 v_mix;
+layout(location=2) flat in vec3 v_mix;
 #ifdef NORMALMAP
 layout(location=3) flat in vec3 v_colour;
 layout(location=4) flat in vec3 v_dir;
@@ -68,7 +69,11 @@ void main() {
     if (v_fog.a > 0.0) lin = mix(lin, v_fog.rgb, v_fog.a);
     out_color = vec4(misc.x > 0.5 ? pow(max(lin, vec3(0.0)), vec3(1.0 / 2.2)) : lin, 1.0);
 #else
-    out_color = vec4(albedo * v_light + glow, 1.0);
+    out_color = vec4(albedo * v_light, 1.0);
+    if (v_mix.y > 0.5) {
+        vec3 lin = pow(albedo, vec3(2.2)) * pow(v_light, vec3(1.0 / v_mix.z)) + pow(glow, vec3(2.2));
+        out_color.rgb = pow(lin, vec3(v_mix.z));
+    }
     if (v_flash.a > 0.0) out_color.rgb = mix(out_color.rgb, v_flash.rgb, v_flash.a);
     if (v_fog.a > 0.0) out_color.rgb = mix(out_color.rgb, v_fog.rgb, v_fog.a);
 #endif

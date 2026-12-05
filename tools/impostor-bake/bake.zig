@@ -125,10 +125,10 @@ fn srgbToLinear(v: u8) f32 {
     return if (c <= 0.04045) c / 12.92 else std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
 }
 
-/// Whether any material glows: a non-zero emissive colour or an emissive texture.
+/// Whether any material glows: a non-zero emissive factor (a texture only modulates it, so a zero factor glows nowhere).
 fn hasEmission(model: *const Model) bool {
     for (model.mats) |m| {
-        if (m.emissive_image != null or m.emissive[0] > 0 or m.emissive[1] > 0 or m.emissive[2] > 0) return true;
+        if (m.emissive[0] > 0 or m.emissive[1] > 0 or m.emissive[2] > 0) return true;
     }
     return false;
 }
@@ -614,32 +614,23 @@ pub fn bake(gpa: std.mem.Allocator, src: Source, opt: Options) Error!Baked {
 
     const sw = cw * ss;
     const sh = ch * ss;
+    var scratch_arena = std.heap.ArenaAllocator.init(gpa);
+    defer scratch_arena.deinit();
+    const sa = scratch_arena.allocator();
     const scratch: Scratch = .{
-        .zbuf = try gpa.alloc(f32, sw * sh),
-        .cbuf = try gpa.alloc([3]f32, sw * sh),
-        .ebuf = try gpa.alloc([3]f32, if (split_emission) sw * sh else 0),
-        .nbuf = try gpa.alloc([3]f32, sw * sh),
+        .zbuf = try sa.alloc(f32, sw * sh),
+        .cbuf = try sa.alloc([3]f32, sw * sh),
+        .ebuf = try sa.alloc([3]f32, if (split_emission) sw * sh else 0),
+        .nbuf = try sa.alloc([3]f32, sw * sh),
         .pos = pos,
         .nrm = nrm,
-        .cell_rgba = try gpa.alloc([4]u8, cw * ch),
-        .cell_n = try gpa.alloc([4]u8, cw * ch),
-        .cell_e = try gpa.alloc([4]u8, if (split_emission) cw * ch else 0),
-        .work_c = try gpa.alloc([4]u8, cw * ch),
-        .work_n = try gpa.alloc([4]u8, cw * ch),
-        .work_e = try gpa.alloc([4]u8, if (split_emission) cw * ch else 0),
+        .cell_rgba = try sa.alloc([4]u8, cw * ch),
+        .cell_n = try sa.alloc([4]u8, cw * ch),
+        .cell_e = try sa.alloc([4]u8, if (split_emission) cw * ch else 0),
+        .work_c = try sa.alloc([4]u8, cw * ch),
+        .work_n = try sa.alloc([4]u8, cw * ch),
+        .work_e = try sa.alloc([4]u8, if (split_emission) cw * ch else 0),
     };
-    defer {
-        gpa.free(scratch.zbuf);
-        gpa.free(scratch.cbuf);
-        gpa.free(scratch.ebuf);
-        gpa.free(scratch.nbuf);
-        gpa.free(scratch.cell_rgba);
-        gpa.free(scratch.cell_n);
-        gpa.free(scratch.cell_e);
-        gpa.free(scratch.work_c);
-        gpa.free(scratch.work_n);
-        gpa.free(scratch.work_e);
-    }
     const ctx: Ctx = .{ .model = &model, .images = src.images, .w = sw, .h = sh };
     const cut_scale = 0.5 / opt.alpha_cut;
     const ssf: f32 = @floatFromInt(ss);

@@ -285,7 +285,7 @@ test "a glowing model bakes its emission to its own map, and the albedo no longe
     // Outside the model nothing glows.
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, split.emission[0..4]);
 
-    // The files: the emission PNG is the map, byte for byte, and the sprite frames carry the glow.
+    // The file: the emission PNG is the map, byte for byte.
     const dir = scratch ++ "/glow-out";
     try output.writeSet(a, io, dir, "cube", split);
     const png = try std.Io.Dir.cwd().readFileAlloc(io, dir ++ "/cube-emission.png", a, .limited(1 << 24));

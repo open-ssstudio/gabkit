@@ -181,7 +181,7 @@ e.card = impostor.useCard(px, e.card, .{ .below_px = 48, .margin_px = 8 }); // c
 
 `screenHeight` projects the feet and the head with the camera and takes the vertical gap, so give it the height of the target the scene
 draws into (`Drawer.worldPixels`) and the unit's height in metres. `useCard` is a pure function: nothing is stored here. Under an
-orthographic camera every unit is the same size, so the choice changes with the zoom, not with the distance.
+orthographic camera every unit is the same size, so the choice changes with the zoom, not with the distance. `screenHeight` is meant for tilted cameras, where the distance changes a unit's size; a top-down camera shows every unit at the same size, so it always gets cards.
 
 ## Limits
 

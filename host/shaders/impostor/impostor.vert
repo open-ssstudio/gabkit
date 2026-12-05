@@ -8,7 +8,7 @@
 layout(location=0) out vec2 v_uv;
 // The second facing's coordinates, the weight of that facing (x, 0: one cell) and 1 when an emission map is bound (y).
 layout(location=1) out vec2 v_uv2;
-layout(location=2) flat out vec2 v_mix;
+layout(location=2) flat out vec3 v_mix;
 #ifdef NORMALMAP
 layout(location=3) flat out vec3 v_colour;
 layout(location=4) flat out vec3 v_dir;
@@ -32,7 +32,7 @@ void main() {
     vec2 corner_uv = vec2(cx * 0.5 + 0.5, 1.0 - cy);
     v_uv = (vec2(cells.a) + corner_uv) * sprite.zw;
     v_uv2 = (vec2(cells.b) + corner_uv) * sprite.zw;
-    v_mix = vec2(cells.w, look.x);
+    v_mix = vec3(cells.w, look.x, look.z);
     float y = mix(quad.y, quad.z, cy);
     vec3 world = e.pos + right * (cx * quad.x * e.scale) + vec3(0.0, y * e.scale, 0.0) + b * quad.w;
     gl_Position = view_proj * vec4(world, 1.0);

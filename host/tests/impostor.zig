@@ -184,7 +184,7 @@ test "a large card whose centre is off screen is drawn, a small one that far awa
 const turn = std.math.tau / 4.0;
 
 /// Four facings of one frame: red, green, blue and white cells, a flat normal and, if `glow` is set, an emission map that is green on the
-/// first cell only. The albedo is white in the second set, so only the light and the glow can colour it.
+/// first cell only. The albedo is a uniform grey (`base`) in the second set, so only the light and the glow can colour it.
 const Four = struct {
     layout: impostor.Layout,
     textures: [3]impostor.Texture,
@@ -192,7 +192,7 @@ const Four = struct {
     normal: [4 * cell * cell * 4]u8 = undefined,
     emission: [4 * cell * cell * 4]u8 = undefined,
 
-    fn init(f: *Four, white: bool, glow: bool) void {
+    fn init(f: *Four, base: ?u8, glow: bool) void {
         f.textures = .{
             .{ .kind = .color, .file = "c.png" },
             .{ .kind = .normal, .file = "n.png" },
@@ -201,7 +201,7 @@ const Four = struct {
         const palette = [4][3]u8{ .{ 255, 0, 0 }, .{ 0, 255, 0 }, .{ 0, 0, 255 }, .{ 255, 255, 255 } };
         for (0..cell) |y| for (0..4 * cell) |x| {
             const at = (y * 4 * cell + x) * 4;
-            const col = if (white) [3]u8{ 255, 255, 255 } else palette[x / cell];
+            const col = if (base) |v| [3]u8{ v, v, v } else palette[x / cell];
             f.color[at..][0..4].* = .{ col[0], col[1], col[2], 255 };
             f.normal[at..][0..4].* = .{ 128, 128, 255, 255 };
             f.emission[at..][0..4].* = if (x < cell) .{ 0, 200, 0, 255 } else .{ 0, 0, 0, 255 };
@@ -273,7 +273,7 @@ test "the height on the screen follows the distance and the zoom" {
 test "blending turns one facing into the next by how near the heading is to each" {
     const a = testing.allocator;
     var four: Four = undefined;
-    four.init(false, false);
+    four.init(null, false);
     const imgs = four.images();
     const rig = try Rig.initWith(a, four.layout, imgs[0..2]);
     defer rig.deinit(a);
@@ -325,7 +325,7 @@ test "the emission map glows at night, and the fog and the flash still cover it"
     var day: [2][3]u8 = undefined;
     {
         var plain_four: Four = undefined;
-        plain_four.init(true, false);
+        plain_four.init(255, false);
         const imgs = plain_four.images();
         const plain = try Rig.initWith(a, plain_four.layout, imgs[0..2]);
         defer plain.deinit(a);
@@ -339,7 +339,7 @@ test "the emission map glows at night, and the fog and the flash still cover it"
         }
     }
     var four: Four = undefined;
-    four.init(true, true);
+    four.init(255, true);
     const imgs = four.images();
     const glowing = try Rig.initWith(a, four.layout, imgs[0..3]);
     defer glowing.deinit(a);
@@ -370,4 +370,23 @@ test "the emission map glows at night, and the fog and the flash still cover it"
         try testing.expect(flashed[0] > 200 and flashed[1] < 40);
         e[0].flash = .{ 1, 1, 1, 0 };
     }
+}
+
+test "the glow adds in linear light on the flat path as on the normal-map path" {
+    const a = testing.allocator;
+    var four: Four = undefined;
+    four.init(128, true);
+    const imgs = four.images();
+    const rig = try Rig.initWith(a, four.layout, imgs[0..3]);
+    defer rig.deinit(a);
+    var e = [_]impostor.Impostor{.{ .position = .{ 0, 0, 0 }, .heading = 0, .time = 0, .clip = 0 }};
+    // A mid-grey albedo in half light with a glow: summing the glow in display space instead of linear light is far off the normal path.
+    rig.ambient = 0.5;
+    var s = flat;
+    s.normal_map = false;
+    const flat_px = try rig.shoot(&e, s, null);
+    s.normal_map = true;
+    const normal_px = try rig.shoot(&e, s, null);
+    try testing.expect(normal_px[1] > normal_px[0] + 60);
+    try testing.expect(near(flat_px, normal_px, 6));
 }

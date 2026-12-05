@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 888ea9f88461eaaa3206cf2a00fb0daa741a74c12337f9d8a03a32b1ab13ecf7
+// GabKit source SHA-256: 2b3e48e462c94a1bdef8b4b1d0d282571c47ea16ea1cf53188b68b8a213b3f94
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -13,7 +13,7 @@ struct main0_in
 {
     float2 v_uv [[user(locn0)]];
     float2 v_uv2 [[user(locn1)]];
-    float2 v_mix [[user(locn2), flat]];
+    float3 v_mix [[user(locn2), flat]];
     float3 v_light [[user(locn3), flat]];
     float4 v_flash [[user(locn4), flat]];
     float4 v_fog [[user(locn5), flat]];
@@ -24,16 +24,16 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> t_color [[te
     main0_out out = {};
     float4 c = t_color.sample(t_colorSmplr, in.v_uv);
     float wb = in.v_mix.x;
-    float4 _33;
+    float4 _35;
     if (wb > 0.0)
     {
-        _33 = t_color.sample(t_colorSmplr, in.v_uv2);
+        _35 = t_color.sample(t_colorSmplr, in.v_uv2);
     }
     else
     {
-        _33 = c;
+        _35 = c;
     }
-    float4 c2 = _33;
+    float4 c2 = _35;
     float wa = (1.0 - wb) * c.w;
     float wc = wb * c2.w;
     float inv = 1.0 / fast::max(wa + wc, 9.9999997473787516355514526367188e-05);
@@ -41,16 +41,16 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> t_color [[te
     {
         discard_fragment();
     }
-    float3 _79;
+    float3 _80;
     if (wb > 0.0)
     {
-        _79 = ((c.xyz * wa) + (c2.xyz * wc)) * inv;
+        _80 = ((c.xyz * wa) + (c2.xyz * wc)) * inv;
     }
     else
     {
-        _79 = c.xyz;
+        _80 = c.xyz;
     }
-    float3 albedo = _79;
+    float3 albedo = _80;
     float3 glow = float3(0.0);
     if (in.v_mix.y > 0.5)
     {
@@ -60,22 +60,30 @@ fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> t_color [[te
             glow = ((glow * wa) + (t_emission.sample(t_emissionSmplr, in.v_uv2).xyz * wc)) * inv;
         }
     }
-    out.out_color = float4((albedo * in.v_light) + glow, 1.0);
+    out.out_color = float4(albedo * in.v_light, 1.0);
+    if (in.v_mix.y > 0.5)
+    {
+        float3 lin = (powr(albedo, float3(2.2000000476837158203125)) * powr(in.v_light, float3(1.0 / in.v_mix.z))) + powr(glow, float3(2.2000000476837158203125));
+        float3 _162 = powr(lin, float3(in.v_mix.z));
+        out.out_color.x = _162.x;
+        out.out_color.y = _162.y;
+        out.out_color.z = _162.z;
+    }
     if (in.v_flash.w > 0.0)
     {
-        float4 _146 = out.out_color;
-        float3 _153 = mix(_146.xyz, in.v_flash.xyz, float3(in.v_flash.w));
-        out.out_color.x = _153.x;
-        out.out_color.y = _153.y;
-        out.out_color.z = _153.z;
+        float4 _177 = out.out_color;
+        float3 _184 = mix(_177.xyz, in.v_flash.xyz, float3(in.v_flash.w));
+        out.out_color.x = _184.x;
+        out.out_color.y = _184.y;
+        out.out_color.z = _184.z;
     }
     if (in.v_fog.w > 0.0)
     {
-        float4 _168 = out.out_color;
-        float3 _175 = mix(_168.xyz, in.v_fog.xyz, float3(in.v_fog.w));
-        out.out_color.x = _175.x;
-        out.out_color.y = _175.y;
-        out.out_color.z = _175.z;
+        float4 _197 = out.out_color;
+        float3 _204 = mix(_197.xyz, in.v_fog.xyz, float3(in.v_fog.w));
+        out.out_color.x = _204.x;
+        out.out_color.y = _204.y;
+        out.out_color.z = _204.z;
     }
     return out;
 }

@@ -56,7 +56,8 @@ pub const Atlas = struct {
 
 /// How tall a unit standing at `position` looks on the screen, in pixels, with the camera `camera` drawing into a target `viewport_height`
 /// pixels tall (the world target's, `Drawer.worldPixels`, not the window). `height` is the unit's height in metres: `Layout.top` times its
-/// scale. It is 0 when the unit is behind a perspective camera. A game compares it with `useCard` to pick the model or the card.
+/// scale. It is 0 when the unit is behind a perspective camera. A game compares it with `useCard` to pick the model or the card. It is meant for tilted
+/// cameras, where the distance changes a unit's size; a top-down camera shows every unit at the same size, so it always gets cards.
 pub fn screenHeight(camera: host.scene3d.Camera, viewport_height: f32, position: [3]f32, height: f32) f32 {
     const vp: host.scene3d.Viewport = .{ .width = viewport_height, .height = viewport_height };
     const feet = camera.project(host.scene3d.Vec3.init(position[0], position[1], position[2]), vp) orelse return 0;

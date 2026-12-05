@@ -1,4 +1,4 @@
-// GabKit source SHA-256: b9719f7dacbc1d195525fb8085cb30ac634e9220118a589b2ccb10e7f02f03cd
+// GabKit source SHA-256: 54710eceb897c8c22a02245a56f31e19b778b5c359676ad9951e853ae7323eb3
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -86,7 +86,7 @@ struct main0_out
 {
     float2 v_uv [[user(locn0)]];
     float2 v_uv2 [[user(locn1)]];
-    float2 v_mix [[user(locn2)]];
+    float3 v_mix [[user(locn2)]];
     float3 v_colour [[user(locn3)]];
     float3 v_dir [[user(locn4)]];
     float3 v_tint [[user(locn5)]];
@@ -341,7 +341,7 @@ vertex main0_out main0(const device Records& _168 [[buffer(1)]], constant Frame&
     float2 corner_uv = float2((cx * 0.5) + 0.5, 1.0 - cy);
     out.v_uv = (float2(cells.a) + corner_uv) * _175.sprite.zw;
     out.v_uv2 = (float2(cells.b) + corner_uv) * _175.sprite.zw;
-    out.v_mix = float2(cells.w, _175.look.x);
+    out.v_mix = float3(cells.w, _175.look.x, _175.look.z);
     float y = mix(_175.quad.y, _175.quad.z, cy);
     float3 world = ((e.pos + (right * ((cx * _175.quad.x) * e.scale))) + float3(0.0, y * e.scale, 0.0)) + (b * _175.quad.w);
     out.gl_Position = _175.view_proj * float4(world, 1.0);

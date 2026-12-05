@@ -2149,6 +2149,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         return error.InvalidArguments;
     }
     if ((imp_blend or imp_glow) and !imp) return error.InvalidArguments;
+    if (imp and mode != null and mode.? == .check) {
+        std.debug.print("crowd-demo: --impostors does not combine with --check: the check counts the VAT crowd, which impostors replace (test-impostor covers them)\n", .{});
+        return error.InvalidArguments;
+    }
     if ((imp or imp_bake != null) and (classic or ground or rain or thick or showcase or fog or field_on or wade)) return error.InvalidArguments;
     const chosen = mode orelse if (imp_bake != null) Mode.check else {
         std.debug.print("{s}", .{usage});
