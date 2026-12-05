@@ -1019,8 +1019,10 @@ test "a link with several boxes answers on each, and a nested card hangs from th
     const first: Rect = .{ .x = r.x + 4, .y = r.y + 4, .w = 40, .h = 10 };
     const second: Rect = .{ .x = r.x + 4, .y = r.y + 30, .w = 20, .h = 10 };
     sim.s.setLinkRects(0, 0, &.{ first, second });
-    try t.expectEqual(@as(?Rect, second), sim.s.linkPart(0, 0, .{ .x = second.x + 2, .y = second.y + 1, .w = 5, .h = 5 }));
-    try t.expectEqual(@as(?Rect, first), sim.s.linkPart(0, 0, .{ .x = 500, .y = 500, .w = 5, .h = 5 }));
+    try t.expectEqual(@as(?Rect, second), sim.s.linkPart(0, 0, 1));
+    try t.expectEqual(@as(?Rect, first), sim.s.linkPart(0, 0, 0));
+    try t.expectEqual(@as(?Rect, first), sim.s.linkPart(0, 0, 9)); // out of range: the first
+    try t.expectEqual(@as(?Rect, null), sim.s.linkPart(0, 7, 0)); // no boxes
     // The gap between the boxes is no link, even inside their bounding box.
     sim.s.hover(r.x + 10, r.y + 20, null);
     try t.expectEqual(@as(usize, 0), sim.step(1).len);
@@ -1028,4 +1030,5 @@ test "a link with several boxes answers on each, and a nested card hangs from th
     _ = sim.step(1);
     try t.expectEqual(@as(u8, 2), sim.s.len);
     try t.expectEqual(second, sim.s.cards[1].source.rect);
+    try t.expectEqual(@as(u8, 1), sim.s.cards[1].source.part);
 }

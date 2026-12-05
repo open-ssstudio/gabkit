@@ -418,15 +418,27 @@ pub const State = struct {
     }
 
     /// The first card's source is in the tree, shown, and not scrolled out of every scroll view around it.
-    fn sourceAlive(st: *const State, c: *Controls) Error!bool {
+    fn sourceAlive(st: *State, c: *Controls) Error!bool {
         const ref = st.s.cards[0].source.ref;
         if (c.screen.runtime.slot(ref) == null or !c.visible(ref)) return false;
         const link = st.s.cards[0].source.link;
         if (link == 0) return !try clippedOut(c, ref, (try c.screen.read(ref)).rect);
-        // A link source lives while its link is still there under the same name: a rewritten text closes the card.
-        const name = c.screen.runtime.linkName(ref, link) orelse return false;
-        if (nameTag(name) != st.s.cards[0].source.tag) return false;
+        // A link source lives while its link is still there under the same name: a rewritten text closes the card. The link's
+        // rect comes first because it lays the text out again, so the name read after it is the text as it is now.
         const r = (try c.screen.linkRect(ref, link)) orelse return false;
+        const name = c.screen.runtime.linkName(ref, link) orelse return false;
+        const card = &st.s.cards[0];
+        if (nameTag(name) != card.source.tag) {
+            // Another name for the same subject (an alias) keeps the card.
+            const hooks = st.hooks orelse return false;
+            const link_fn = hooks.link orelse return false;
+            const was_busy = st.busy;
+            st.busy = true;
+            defer st.busy = was_busy;
+            const subject = link_fn(hooks.ctx, name) orelse return false;
+            if (!subject.eql(card.subject)) return false;
+            card.source.tag = nameTag(name);
+        }
         return !try clippedOut(c, ref, r);
     }
 
@@ -603,24 +615,48 @@ pub const State = struct {
         }
     }
 
-    /// Tells the session where link `i` of card `card` is: its row node, or every place its body text has it (a line each).
-    fn setRowRects(st: *State, c: *Controls, card: u8, i: u8) Error!void {
-        const node = st.rows[card][i];
-        if (node == 0 or c.screen.runtime.slot(node) == null) return st.s.setLinkRect(card, i, null);
-        const marks = st.text_marks[card][i][0..st.text_mark_n[card][i]];
-        if (marks.len == 0) {
-            const r = (try c.screen.read(node)).rect;
-            return st.s.setLinkRect(card, i, .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
-        }
-        var boxes: [sess.max_link_parts]ui.draw.Rect = undefined;
-        var rects: [sess.max_link_parts]sess.Rect = undefined;
+    /// Tells the session where every link of card `card` is: its row node, or each place its body text has it (a line each).
+    /// The body's links are all found in one pass over its link cells.
+    fn setRowRects(st: *State, c: *Controls, card: u8) Error!void {
+        const cs = &st.s.cards[card];
+        var set: [max_links * max_marks]ui.Screen.LinkBoxes = undefined;
+        var owner: [max_links * max_marks]u8 = undefined;
         var n: usize = 0;
-        for (marks) |k| {
-            if (n == boxes.len) break;
-            n += try c.screen.linkRects(node, k, boxes[n..]);
+        var text: Id = 0;
+        for (0..cs.link_len) |i| {
+            const node = st.rows[card][i];
+            if (node == 0 or c.screen.runtime.slot(node) == null) {
+                st.s.setLinkRect(card, @intCast(i), null);
+                continue;
+            }
+            const marks = st.text_marks[card][i][0..st.text_mark_n[card][i]];
+            if (marks.len == 0) {
+                const r = (try c.screen.read(node)).rect;
+                st.s.setLinkRect(card, @intCast(i), .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
+                continue;
+            }
+            text = node;
+            for (marks) |k| {
+                set[n] = .{ .link = k };
+                owner[n] = @intCast(i);
+                n += 1;
+            }
         }
-        for (boxes[0..n], rects[0..n]) |b, *r| r.* = .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
-        st.s.setLinkRects(card, i, rects[0..n]);
+        if (n == 0) return;
+        try c.screen.linkBoxes(text, set[0..n]);
+        for (0..cs.link_len) |i| {
+            var rects: [sess.max_link_parts]sess.Rect = undefined;
+            var count: usize = 0;
+            for (set[0..n], owner[0..n]) |entry, who| {
+                if (who != i) continue;
+                for (entry.boxes[0..entry.n]) |b| {
+                    if (count == rects.len) break;
+                    rects[count] = .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
+                    count += 1;
+                }
+            }
+            if (st.text_mark_n[card][i] != 0 and st.rows[card][i] == text) st.s.setLinkRects(card, @intCast(i), rects[0..count]);
+        }
     }
 
     /// A fill failed: everything closes. The hide events are handled here (errors writing the tree are dropped; the
@@ -663,8 +699,8 @@ pub const State = struct {
             const parent = &st.s.cards[card - 1];
             var row = cs.source.rect;
             for (parent.linkSlice(), 0..) |l, i| if (l.eql(cs.subject)) {
-                // The box of the place the card was opened from: the one the old rect overlaps most.
-                if (st.s.linkPart(card - 1, @intCast(i), cs.source.rect)) |r| row = r;
+                // The box of the place the card was opened from.
+                if (st.s.linkPart(card - 1, @intCast(i), cs.source.part)) |r| row = r;
                 break;
             };
             st.s.setSourceRect(card, row);
@@ -692,7 +728,7 @@ pub const State = struct {
             }
         }
         // The link rows are read after the card moved, so their rects are this frame's.
-        for (0..cs.link_len) |i| try st.setRowRects(c, card, @intCast(i));
+        try st.setRowRects(c, card);
     }
 
     /// A long-press fired under `pointer`: its press on a control ends here, without a click.

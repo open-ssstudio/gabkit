@@ -2708,8 +2708,9 @@ fn uiPackage(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
 }
 
 /// The UI package behind the host's `gk_ui`, for `gabkit_ui_build.addUiBake`. A package that builds a UI project beside the host
-/// takes it from here (and its modules from `host.module("gk_host").import_table`) instead of asking for `gabkit_ui` again: it is
-/// then the same instance, whatever options the host package uses. `target` and `optimize` are the ones `dep` was made with.
+/// takes it from here, for the bake and for `module("gk_ui")`, `module("gk_ui_controls")` and `module("gk_ui_text")`, instead of asking
+/// for `gabkit_ui` again: it is then the same instance, whatever options the host package uses. (`gk_host`'s own import table has
+/// `gk_ui_controls` only when agent control is on.) `target` and `optimize` are the ones `dep` was made with.
 pub fn uiDependency(dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Dependency {
     return uiPackage(dep.builder, target, optimize, false);
 }

@@ -899,7 +899,7 @@ fn kw(id: u32) Subject {
 }
 
 fn kwOf(_: ?*anyopaque, name: []const u8) ?Subject {
-    if (std.mem.eql(u8, name, "kw:burn")) return kw(20);
+    if (std.mem.eql(u8, name, "kw:burn") or std.mem.eql(u8, name, "kw:fire")) return kw(20); // fire is an alias
     if (std.mem.eql(u8, name, "kw:poison")) return kw(21);
     if (std.mem.eql(u8, name, "kw:wrap")) return kw(22);
     return null;
@@ -1111,10 +1111,11 @@ test "text links: a text rewritten under an open card closes it, and under a wai
     try c.hover(a[0], a[1]);
     try c.step(0.6);
     try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
-    // Link 1 is another keyword now: the card was about burn, so it goes.
+    // Link 1 is another keyword now: the card was about burn, so it goes, and poison's card does not take its place.
     try setWords(&rig, swapped_words);
     try c.step(0.02);
     try t.expect(!shown(&rig, "Card0"));
+    try t.expectEqual(@as(?tips.Subject, null), c.tooltipSubject(0));
     try t.expectEqual(@as(u8, 0), c.tooltipDepth());
     // A text with no links at all.
     try setWords(&rig, "<link=kw:burn>Burn</link> <link=kw:poison>Poison</link> and <link=help>help</link>");
@@ -1155,6 +1156,10 @@ test "text links: a body link that wraps hits on its own lines, and a subject wr
     const lines = try rig.screen.linkRects(body, 1, &boxes);
     try t.expect(lines >= 4);
     try t.expectEqual(lines, @as(usize, c.gt.s.cards[0].link_part_n[0]));
+    // A list that is full drops the later boxes; it does not stretch the last one over them.
+    var two: [2]ui.draw.Rect = undefined;
+    try t.expectEqual(@as(usize, 2), try rig.screen.linkRects(body, 1, &two));
+    try t.expectEqualSlices(ui.draw.Rect, boxes[0..2], &two);
     // A point inside the link's bounding box that is on other text: before the link starts on its first line.
     const union_box = (try rig.screen.linkRect(body, 1)).?;
     try t.expect(boxes[0].x > union_box.x + 4);
@@ -1173,6 +1178,17 @@ test "text links: a body link that wraps hits on its own lines, and a subject wr
     const anchor = c.gt.s.cards[1].source.rect;
     try t.expectApproxEqAbs(boxes[1].y, anchor.y, 0.01);
     try t.expectApproxEqAbs(boxes[1].h, anchor.h, 0.01);
+    try t.expectEqual(@as(u8, 1), c.gt.s.cards[1].source.part);
+    // The source moves further than a box is high in one frame: the nested card still hangs from the same line.
+    const more = rig.id("More");
+    try c.screen.node(more).set(.y, 300);
+    try c.step(0.02);
+    var moved: [8]ui.draw.Rect = undefined;
+    try t.expectEqual(lines, try rig.screen.linkRects(body, 1, &moved));
+    try t.expect(moved[1].y - boxes[1].y > boxes[1].h);
+    try t.expectApproxEqAbs(moved[1].y, c.gt.s.cards[1].source.rect.y, 0.01);
+    try c.screen.node(more).set(.y, 260);
+    try c.step(0.02);
     // Alone, the second writing opens the same card.
     try c.closeTooltips();
     try c.hover(5, 5);
@@ -1293,4 +1309,23 @@ test "text links: Hooks.link must not call the tooltip functions" {
     try t.expectEqual(@as(?kit.controls.Error, error.InvalidState), reentered);
     try c.step(0.6);
     try t.expect(shown(&rig, "Card0"));
+}
+
+test "text links: another name for the same subject keeps the open card" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const a = try linkAt(&rig, "Words", 1);
+    try c.hover(a[0], a[1]);
+    try c.step(0.6);
+    try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
+    try setWords(&rig, "<link=kw:fire>Fire</link> <link=kw:poison>Poison</link>");
+    try c.step(0.02);
+    try t.expect(shown(&rig, "Card0"));
+    try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
+    // And it is still the card of that link: another subject at its number closes it.
+    try setWords(&rig, "<link=kw:poison>Poison</link>");
+    try c.step(0.02);
+    try t.expect(!shown(&rig, "Card0"));
 }

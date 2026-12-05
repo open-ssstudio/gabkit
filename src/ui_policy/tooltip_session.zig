@@ -471,6 +471,8 @@ pub const Source = struct {
     /// Which link of the text in `ref` this source is (one-based, as the text engine numbers them); 0 for the node
     /// itself. Two links of one text are two sources that swap the card in place.
     link: u16 = 0,
+    /// For a nested card: which box of its link in the parent card it was opened from (`Card.link_parts`).
+    part: u8 = 0,
     /// The caller's check that the source is still what it was when it was made (a hash of the link's name): the session
     /// keeps it with the card, and the caller compares it again each frame. Not part of `same`.
     tag: u64 = 0,
@@ -681,24 +683,13 @@ pub const Session = struct {
         c.link_rects[link] = if (n > 0) rects[0] else .{};
     }
 
-    /// The box of link `link` of card `card` that overlaps `near` the most (the first when none does), so a nested card
-    /// keeps hanging from the occurrence it was opened from. Null when the link has no box.
-    pub fn linkPart(s: *const Session, card: u8, link: u8, near: Rect) ?Rect {
+    /// Box `part` of link `link` of card `card`, the first when the card has fewer. Null when the link has no box.
+    pub fn linkPart(s: *const Session, card: u8, link: u8, part: u8) ?Rect {
         if (card >= s.len or link >= max_links) return null;
         const c = &s.cards[card];
-        const parts = c.link_parts[link][0..c.link_part_n[link]];
-        if (parts.len == 0) return null;
-        var best = parts[0];
-        var best_area: f32 = 0;
-        for (parts) |r| {
-            const w = @min(r.x + r.w, near.x + near.w) - @max(r.x, near.x);
-            const h = @min(r.y + r.h, near.y + near.h) - @max(r.y, near.y);
-            if (w > 0 and h > 0 and w * h > best_area) {
-                best_area = w * h;
-                best = r;
-            }
-        }
-        return best;
+        const n = c.link_part_n[link];
+        if (n == 0) return null;
+        return c.link_parts[link][if (part < n) part else 0];
     }
 
     // ── opening and closing ──────────────────────────────────────────────────────────────────
@@ -799,17 +790,18 @@ pub const Session = struct {
     pub fn drill(s: *Session, card: u8, link: u8) bool {
         if (card >= s.len or link >= s.cards[card].link_len) return false;
         const c = &s.cards[card];
-        return s.drillFrom(card, link, if (c.link_has_rect[link]) c.link_rects[link] else c.rect);
+        return s.drillFrom(card, link, if (c.link_has_rect[link]) c.link_rects[link] else c.rect, 0);
     }
 
-    /// `drill`, hanging the nested card from `rect` (the box of the link that was pointed at).
-    fn drillFrom(s: *Session, card: u8, link: u8, rect: Rect) bool {
+    /// `drill`, hanging the nested card from `rect`, box `part` of the link (the one that was pointed at).
+    fn drillFrom(s: *Session, card: u8, link: u8, rect: Rect, part: u8) bool {
         if (s.lockDepth() > card) return false;
         const c = &s.cards[card];
         if (card + 1 < s.len and s.cards[card + 1].subject.eql(c.links[link])) return true;
         s.openCard(card + 1, .{
             .ref = linkRef(c.source.ref, link),
             .subject = c.links[link],
+            .part = part,
             .rect = rect,
             .strategy = .right,
             .close = c.source.close,
@@ -864,13 +856,13 @@ pub const Session = struct {
         return null;
     }
 
-    const LinkHit = struct { link: u8, rect: Rect };
+    const LinkHit = struct { link: u8, part: u8, rect: Rect };
 
     /// The link of `card` with a box at (`x`, `y`), and that box.
     fn linkAt(s: *const Session, card: u8, x: f32, y: f32) ?LinkHit {
         const c = &s.cards[card];
         for (0..c.link_len) |i| {
-            for (c.link_parts[i][0..c.link_part_n[i]]) |r| if (r.contains(x, y)) return .{ .link = @intCast(i), .rect = r };
+            for (c.link_parts[i][0..c.link_part_n[i]], 0..) |r, part| if (r.contains(x, y)) return .{ .link = @intCast(i), .part = @intCast(part), .rect = r };
         }
         return null;
     }
@@ -927,7 +919,7 @@ pub const Session = struct {
                 const already = k + 1 < s.len and s.cards[k + 1].subject.eql(c.links[hit.link]);
                 if (already or !s.allowed(k + 1)) {
                     s.pending = null;
-                } else s.setPending(s.linkSource(k, hit.link, hit.rect), k + 1, s.cfg.drill_dwell);
+                } else s.setPending(s.linkSource(k, hit.link, hit.rect, hit.part), k + 1, s.cfg.drill_dwell);
             } else s.pending = null;
         } else if (src) |sc| {
             const same = s.len > 0 and s.cards[0].source.same(sc) and s.cards[0].subject.eql(sc.subject);
@@ -939,11 +931,12 @@ pub const Session = struct {
         s.refreshGrace();
     }
 
-    fn linkSource(s: *const Session, card: u8, link: u8, rect: Rect) Source {
+    fn linkSource(s: *const Session, card: u8, link: u8, rect: Rect, part: u8) Source {
         const c = &s.cards[card];
         return .{
             .ref = linkRef(c.source.ref, link),
             .subject = c.links[link],
+            .part = part,
             .rect = rect,
             .strategy = .right,
             .close = c.source.close,
@@ -1044,7 +1037,7 @@ pub const Session = struct {
             if (p.device == .touch) s.cards[k].pinned = true;
             const hit = s.linkAt(k, x, y);
             if (p.link != null and hit != null and hit.?.link == p.link.?) {
-                _ = s.drillFrom(k, hit.?.link, hit.?.rect);
+                _ = s.drillFrom(k, hit.?.link, hit.?.rect, hit.?.part);
             } else s.closeTo(k + 1);
             s.refreshGrace();
             return false;

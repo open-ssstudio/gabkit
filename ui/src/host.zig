@@ -335,45 +335,66 @@ pub const Screen = struct {
         return emit.paintGeometry(&s.runtime, index).map.canvasRect(local);
     }
 
+    /// The boxes of one link for `linkBoxes`: ask with `link` (and `cap`, at most `max_link_boxes`), read `boxes[0..n]`.
+    pub const LinkBoxes = struct {
+        link: u16,
+        cap: u8 = max_link_boxes,
+        n: u8 = 0,
+        boxes: [max_link_boxes]draw.Rect = undefined,
+        top: f32 = 0,
+        end: f32 = 0,
+    };
+    pub const max_link_boxes = 8;
+
     /// Like `linkRect`, but one box per line: a link that wraps gives a box on each line it covers, in reading order, and
-    /// every box lies on text (a link written twice on one line gives two). Fills `out` and returns how many it wrote; a link with more lines than `out` holds puts
-    /// the rest into the last box. Zero when the node has no laid-out text or no such link.
+    /// every box lies on text (a link written twice on one line gives two). Fills `out` (at most `max_link_boxes` of it) and
+    /// returns how many it wrote; a link with more boxes than that loses the later ones. Zero when the node has no laid-out
+    /// text or no such link.
     pub fn linkRects(s: *Screen, id: Id, link: u16, out: []draw.Rect) layout.Error!usize {
-        std.debug.assert(out.len > 0);
+        var one = [1]LinkBoxes{.{ .link = link, .cap = @intCast(@min(out.len, max_link_boxes)) }};
+        try s.linkBoxes(id, &one);
+        @memcpy(out[0..one[0].n], one[0].boxes[0..one[0].n]);
+        return one[0].n;
+    }
+
+    /// `linkRects` for several links in one pass over the text's link cells.
+    pub fn linkBoxes(s: *Screen, id: Id, set: []LinkBoxes) layout.Error!void {
+        for (set) |*b| b.n = 0;
         _ = try layout.ensure(&s.runtime, s.view);
-        const index = s.runtime.slot(id) orelse return 0;
+        const index = s.runtime.slot(id) orelse return;
         const n = &s.runtime.nodes[index];
-        const block = n.text_block orelse return 0;
-        const engine = s.runtime.engine orelse return 0;
-        const map = emit.paintGeometry(&s.runtime, index).map;
+        const block = n.text_block orelse return;
+        const engine = s.runtime.engine orelse return;
         var lines = block.cursor(engine);
-        var count: usize = 0;
-        var top: f32 = 0;
-        var end: f32 = 0;
         for (engine.linkCells(block.id), 0..) |cell, i| {
             const x = block.x + lines.offset(i, .link_end);
-            if (cell.link != link) continue;
+            if (cell.link == 0) continue;
+            const entry = for (set) |*b| {
+                if (b.link == cell.link) break b;
+            } else continue;
             const l = x + cell.left;
             const t = block.y + cell.top;
             const r = x + cell.right;
-            const b = block.y + cell.bottom;
+            const bottom = block.y + cell.bottom;
             // The same link written twice on a line is two boxes: a gap wider than most of a line's height is other text.
-            const joins = t == top and l - end <= (b - t) * 0.6;
-            if (count > 0 and (joins or count == out.len)) {
-                const box = out[count - 1];
+            const joins = t == entry.top and l - entry.end <= (bottom - t) * 0.6;
+            if (entry.n > 0 and joins) {
+                const box = entry.boxes[entry.n - 1];
                 const nl = @min(box.x, l);
                 const nt = @min(box.y, t);
-                out[count - 1] = .{ .x = nl, .y = nt, .w = @max(box.x + box.w, r) - nl, .h = @max(box.y + box.h, b) - nt };
-                end = @max(end, r);
-                continue;
+                entry.boxes[entry.n - 1] = .{ .x = nl, .y = nt, .w = @max(box.x + box.w, r) - nl, .h = @max(box.y + box.h, bottom) - nt };
+                entry.end = @max(entry.end, r);
+            } else if (entry.n < entry.cap) {
+                entry.top = t;
+                entry.end = r;
+                entry.boxes[entry.n] = .{ .x = l, .y = t, .w = r - l, .h = bottom - t };
+                entry.n += 1;
             }
-            top = t;
-            end = r;
-            out[count] = .{ .x = l, .y = t, .w = r - l, .h = b - t };
-            count += 1;
         }
-        for (out[0..count]) |*r| r.* = map.canvasRect(r.*);
-        return count;
+        const map = emit.paintGeometry(&s.runtime, index).map;
+        for (set) |*b| for (b.boxes[0..b.n]) |*r| {
+            r.* = map.canvasRect(r.*);
+        };
     }
 
     pub const Info = struct {
