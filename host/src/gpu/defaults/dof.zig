@@ -7,8 +7,7 @@ const std = @import("std");
 const host = @import("../../../root.zig");
 const sdl = host.sdl;
 const hp = @import("../hookpost.zig");
-const builtin_shaders = @import("../builtin_shaders.zig");
-const live = builtin_shaders.live;
+const live = host.shader_reload.enabled;
 
 /// Layout of the `Params` block in dof.frag.
 pub const Uniform = extern struct {
@@ -185,7 +184,7 @@ pub const Dof = struct {
 
     /// The four half-size pipelines (null: nothing to build), once, or again after a live reload changed a built-in shader.
     fn buildHalf(self: *Dof, p: *const hp.EnsureParams) hp.Error!?[4]*sdl.SDL_GPUGraphicsPipeline {
-        const current = if (comptime live) builtin_shaders.overrides.epoch else {};
+        const current = if (comptime live) hp.builtinEpoch() else {};
         if (self.low_down != null) {
             if (comptime !live) return null;
             if (self.half_epoch == current) return null;
@@ -208,7 +207,7 @@ pub const Dof = struct {
             if (slot.*) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, old);
             slot.* = pipe;
         }
-        if (comptime live) self.half_epoch = builtin_shaders.overrides.epoch;
+        if (comptime live) self.half_epoch = hp.builtinEpoch();
     }
 
     fn halfPipeline(p: *const hp.EnsureParams, fragment: [2][]const u8, samplers: u32) !*sdl.SDL_GPUGraphicsPipeline {
