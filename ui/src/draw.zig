@@ -78,6 +78,9 @@ pub const Quad = struct {
     filter: ?Filter = null,
     repeat: bool = false,
     fill: ?Fill = null,
+    /// One-based index into the host's material table for this layer (`UiLayer.materials`, set by `Tree.setMaterial`); zero
+    /// is the plain sprite shader. Only sprites carry one: a nine-slice, a solid, a glyph and a mask's shape never do.
+    material: u16 = 0,
 };
 pub const NineSlice = struct {
     texture: TextureId,

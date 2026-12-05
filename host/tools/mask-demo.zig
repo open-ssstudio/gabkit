@@ -8,6 +8,7 @@
 //!   zig build mask-demo -- --shot FILE.png            one frame, 960 x 1600
 //!   zig build mask-demo -- --frames DIR N             N frames of both scrollers (frame-000.png ...), for a video
 //!   zig build mask-demo -- --check                    renders a frame and asserts pixels the masks must hide or show
+//!   zig build mask-demo -- --materials FILE.png       materials on masked nodes (glow, a custom shader, a scrim), 720 x 1600
 //!
 //! The art is drawn by `tools/mask/gen-art.py`.
 const std = @import("std");
@@ -19,7 +20,7 @@ const uib = ui.uib;
 
 const canvas: [2]f32 = .{ 480, 800 };
 const scale = 2;
-const usage = "usage: zig build mask-demo -- [--shot FILE.png | --frames DIR N | --check]\n";
+const usage = "usage: zig build mask-demo -- [--shot FILE.png | --frames DIR N | --check | --materials FILE.png]\n";
 const bg: ui.draw.Color = .{ .r = 18, .g = 20, .b = 28, .a = 255 };
 
 const art = [_]struct { path: []const u8, bytes: []const u8, w: u32, h: u32 }{
@@ -240,7 +241,7 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-const Mode = union(enum) { shot: [:0]const u8, frames: struct { dir: []const u8, count: u32 }, check };
+const Mode = union(enum) { shot: [:0]const u8, frames: struct { dir: []const u8, count: u32 }, check, materials: [:0]const u8 };
 
 fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const mode: Mode = if (args.len == 2 and std.mem.eql(u8, args[0], "--shot"))
@@ -249,6 +250,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         .{ .frames = .{ .dir = args[1], .count = try std.fmt.parseInt(u32, args[2], 10) } }
     else if (args.len == 1 and std.mem.eql(u8, args[0], "--check"))
         .check
+    else if (args.len == 2 and std.mem.eql(u8, args[0], "--materials"))
+        .{ .materials = args[1] }
     else {
         std.debug.print("{s}", .{usage});
         return if (args.len == 0) {} else error.InvalidArguments;
@@ -260,6 +263,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer device.deinit();
     var drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
     defer drawer.deinit();
+    if (mode == .materials) return materialsShot(init.io, a, &drawer, device, mode.materials);
     var target = try gpu.Offscreen.init(device, canvas[0] * scale, canvas[1] * scale);
     defer target.deinit();
     const nodes = try build(a);
@@ -286,7 +290,119 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             }
         },
         .check => try check(init.io, a, &drawer, &target, &demo),
+        .materials => unreachable,
     }
+}
+
+// Materials on masked nodes (docs/host.md "Materials on UI nodes"): the same screen API, a material slot per node.
+
+const mat_canvas: [2]f32 = .{ 360, 800 };
+const glow_slot = 1;
+const checker_slot = 2;
+const scrim_slot = 3;
+const CheckerParams = extern struct { a: [4]f32, b: [4]f32, cell: [4]f32 };
+
+fn buildMaterials(a: std.mem.Allocator) ![]uib.Node {
+    var b: Builder = .{ .a = a };
+    errdefer b.nodes.deinit(a);
+    const root = try b.open(.{ .name = "Root", .size = px(mat_canvas[0], mat_canvas[1]) });
+    try b.leaf(label("Title", 20, 12, 320, "Materials under masks", "title", "#D8F2FF"));
+
+    // 1. Glow on stars inside a rounded panel: one at the panel's right edge (its glow is cut), one rotated, one plain.
+    try b.leaf(label("GlowLabel", 20, 54, 320, "glow in a nine-slice mask: cut, rotated, plain", "label", "#7E93B5"));
+    const panel = try b.open(.{ .name = "GlowPanel", .offset = .{ 20, 80 }, .size = px(320, 200), .mask = true, .mask_show_graphic = true, .nine = .{ .tex = "panel.png", .border = 8, .border_scale = 2, .tint = "#26324A" } });
+    try b.leaf(sprite("EdgeStar", "star.png", 262, 40, 64, 64, "#FFD26A"));
+    try b.leaf(.{ .name = "TurnedStar", .offset = .{ 120, 36 }, .size = px(72, 72), .rotation = 25, .sprite = .{ .tex = "star.png", .tint = "#7AD7FF" } });
+    try b.leaf(sprite("PlainStar", "star.png", 24, 120, 64, 64, "#FFD26A"));
+    try b.leaf(sprite("LowStar", "star.png", 120, 120, 64, 64, "#B58CFF"));
+    b.close(panel);
+
+    // 2. A custom shader (the checker stands in for a liquid) inside a two-side fade.
+    try b.leaf(label("FadeLabel", 20, 296, 320, "custom shader in a two-side fade", "label", "#7E93B5"));
+    const fade = try b.open(.{ .name = "FadeMask", .offset = .{ 20, 322 }, .size = px(320, 84), .mask = true, .nine = .{ .tex = "fade.png", .border = 16, .border_scale = 2 } });
+    try b.leaf(sprite("Liquid", "white.png", 0, 0, 320, 84, "#FFFFFF"));
+    b.close(fade);
+
+    // 3. A scrim over a portrait, inside a star mask, plain and rotated with the mask.
+    try b.leaf(label("ScrimLabel", 20, 426, 320, "scrim inside a star mask, plain and rotated", "label", "#7E93B5"));
+    const plain = try b.open(.{ .name = "StarMask", .offset = .{ 20, 452 }, .size = px(140, 140), .mask = true, .sprite = .{ .tex = "star.png" } });
+    try b.leaf(sprite("Portrait", "portrait.png", 0, 0, 140, 140, "#FFFFFF"));
+    try b.leaf(sprite("Scrim", "white.png", 0, 70, 140, 70, "#FFFFFF"));
+    b.close(plain);
+    const turned = try b.open(.{ .name = "TurnedMask", .offset = .{ 210, 462 }, .size = px(120, 120), .rotation = 25, .mask = true, .sprite = .{ .tex = "star.png" } });
+    try b.leaf(sprite("Portrait", "portrait.png", 0, 0, 120, 120, "#FFFFFF"));
+    try b.leaf(sprite("Scrim", "white.png", 0, 60, 120, 60, "#FFFFFF"));
+    b.close(turned);
+
+    // 4. The same glow with no mask, for comparison.
+    try b.leaf(label("FreeLabel", 20, 620, 320, "the same glow, no mask", "label", "#7E93B5"));
+    try b.leaf(sprite("FreeStar", "star.png", 60, 660, 64, 64, "#FFD26A"));
+    try b.leaf(.{ .name = "FreeTurned", .offset = .{ 220, 656 }, .size = px(72, 72), .rotation = 25, .sprite = .{ .tex = "star.png", .tint = "#7AD7FF" } });
+    b.close(root);
+    return b.nodes.toOwnedSlice(a);
+}
+
+fn materialsShot(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, device: gpu.Device, path: [:0]const u8) !void {
+    try drawer.enableMaterials();
+    const checker = try drawer.registerMaterial(.{
+        .name = "checker",
+        .fragment = host.shaders.checker,
+        .fragment_array = host.shaders.checker_array,
+        .fragment_straight = host.shaders.checker_straight,
+        .fragment_straight_array = host.shaders.checker_straight_array,
+        .fragment_masked_straight = host.shaders.checker_masked_straight,
+        .fragment_masked_straight_array = host.shaders.checker_masked_straight_array,
+        .abi = gpu.material_abi,
+        .samplers = 1,
+    });
+    const materials = [_]gpu.Material{
+        .glow(.{ .r = 255, .g = 255, .b = 255, .a = 255 }, 3, 9, 1),
+        .custom(checker, CheckerParams{ .a = .{ 0.2, 0.75, 0.95, 1 }, .b = .{ 0.05, 0.25, 0.5, 1 }, .cell = .{ 1, 0, 0, 0 } }, 0, null),
+        .tint(.{ .r = 0, .g = 0, .b = 0, .a = 150 }, .multiply),
+    };
+    const scale_px: f32 = scale;
+    var target = try gpu.Offscreen.init(device, mat_canvas[0] * scale_px, mat_canvas[1] * scale_px);
+    defer target.deinit();
+    const nodes = try buildMaterials(a);
+    defer a.free(nodes);
+    const engine = try a.create(host.text.Engine);
+    defer a.destroy(engine);
+    engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
+    defer engine.deinit();
+    _ = try engine.addStyle(.{ .name = "title", .fonts = host.text.bundled_fonts, .size = 28, .mode = .sdf });
+    _ = try engine.addStyle(.{ .name = "label", .fonts = host.text.bundled_fonts, .size = 15, .mode = .sdf });
+    const textures = try a.alloc(uib.Texture, art.len);
+    defer a.free(textures);
+    for (textures, art) |*t, source| t.* = .{ .path = source.path, .width = source.w, .height = source.h };
+    var documents = [_]uib.Document{.{ .name = "Materials", .kind = .screen, .canvas = mat_canvas, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }};
+    const project: ui.Project = .{ .arena = .init(a), .model = .{ .documents = &documents, .nodes = nodes, .textures = textures }, .content_hash = 0 };
+    var screen = try project.create(a, "Materials", .{ .pixels = .{ mat_canvas[0] * scale_px, mat_canvas[1] * scale_px }, .engine = engine.apiEngine() });
+    defer screen.deinit();
+    screen.setCanvas(.{ mat_canvas[0] * scale_px, mat_canvas[1] * scale_px }, mat_canvas);
+    var gpu_textures: [art.len]?gpu.Texture = @splat(null);
+    defer for (gpu_textures) |t| if (t) |texture| drawer.releaseTexture(texture);
+    for (&gpu_textures, art) |*slot, source| slot.* = try drawer.loadImage(source.bytes, .{});
+    for ([_]struct { path: []const u8, slot: u16 }{
+        .{ .path = "GlowPanel/EdgeStar", .slot = glow_slot },
+        .{ .path = "GlowPanel/TurnedStar", .slot = glow_slot },
+        .{ .path = "GlowPanel/LowStar", .slot = glow_slot },
+        .{ .path = "FadeMask/Liquid", .slot = checker_slot },
+        .{ .path = "StarMask/Scrim", .slot = scrim_slot },
+        .{ .path = "TurnedMask/Scrim", .slot = scrim_slot },
+        .{ .path = "FreeStar", .slot = glow_slot },
+        .{ .path = "FreeTurned", .slot = glow_slot },
+    }) |entry| try screen.runtime.setMaterial(screen.runtime.find(entry.path) orelse return error.MissingNode, entry.slot);
+    const display = try screen.collectPaint(true);
+    const layer = [_]gpu.Layer{.{ .ui = .{
+        .commands = display.list.commands,
+        .paint_table = display.list.paint_table,
+        .mask_table = display.list.mask_table,
+        .materials = &materials,
+        .textures = &gpu_textures,
+        .canvas_scale = display.canvas_scale,
+    } }};
+    _ = try drawer.render(target, .{ .layers = &layer, .text = .capture(engine.apiEngine()), .clear = bg });
+    try target.writePng(a, path);
 }
 
 fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {

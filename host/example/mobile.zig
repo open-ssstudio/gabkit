@@ -86,7 +86,7 @@ const Game = struct {
             },
             else => {},
         }
-        if (builtin.abi.isAndroid()) switch (e) {
+        if (builtin.abi.isAndroid() or builtin.os.tag == .ios) switch (e) {
             .background => host.sdl.SDL_Log("GabKit lifecycle .background"),
             .foreground => {
                 host.sdl.SDL_Log("GabKit lifecycle .foreground");
@@ -164,7 +164,7 @@ const Game = struct {
             else => return failure,
         };
         host.agent.captureFrame(ctx, &game.drawer, drawn);
-        if (builtin.abi.isAndroid()) {
+        if (builtin.abi.isAndroid() or builtin.os.tag == .ios) {
             if (!game.logged_first_frame) {
                 host.sdl.SDL_Log("GabKit first frame submitted");
                 game.logged_first_frame = true;
