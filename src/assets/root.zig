@@ -351,12 +351,14 @@ pub const Pack = struct {
     /// views stay slices of the pack. `bytes` is the same memory as the pack (a writable view of it). Allocates nothing and
     /// costs one pass over the sealed bytes. Call `verify` first if you want the content check.
     ///
+    /// `bytes` that are not the pack's own memory are `error.WrongBuffer`, before anything is decrypted or changed.
+    ///
     /// A pack with nothing sealed is left alone. Unsealing twice is `error.BadSealedPayload`: an entry that is already
     /// marked is refused before anything is decrypted. On `AuthenticationFailed` (a wrong key or changed bytes) the entries
     /// before the failing one are unsealed and the failing one is destroyed: the pack is not usable, close it. Wipe your
     /// copy of `key` afterwards.
-    pub fn unseal(p: *Pack, bytes: []align(alignment) u8, key: *const Key) (seal.FormatError || seal.AuthenticationError)!void {
-        std.debug.assert(bytes.ptr == p.bytes.ptr and bytes.len == p.bytes.len);
+    pub fn unseal(p: *Pack, bytes: []align(alignment) u8, key: *const Key) (seal.FormatError || seal.AuthenticationError || error{WrongBuffer})!void {
+        if (bytes.ptr != p.bytes.ptr or bytes.len != p.bytes.len) return error.WrongBuffer;
         if (!p.has_sealed) return;
         var i: u32 = 0;
         while (i < p.count) : (i += 1) {

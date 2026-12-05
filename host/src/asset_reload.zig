@@ -327,6 +327,8 @@ const Impl = struct {
         errdefer r.gpa.free(copy);
         @memcpy(copy, source.bytes);
         const view = try gk_assets.Pack.parseTrusted(copy);
+        // The proof is the caller's `Pack` value: marked bytes behind a `has_sealed = false` value are not a pack we unsealed.
+        if (view.unsealed != source.unsealed or view.has_sealed != source.has_sealed) return error.NotUnsealed;
         try view.expectSealed(r.opts.expect_sealed);
         return .{ .bytes = copy, .view = view };
     }
@@ -1460,6 +1462,14 @@ test "initial is checked like a file; a pack this process unsealed comes in as a
     try view.unseal(open, &key);
     try testing.expectError(error.BadSealedPayload, Impl.init(a, .{ .io = testing.io, .initial = open, .key = &key, .expect_sealed = sealed_list }));
     try testing.expectError(error.AmbiguousInitial, Impl.init(a, .{ .io = testing.io, .initial = bytes, .initial_unsealed = view }));
+
+    // The proof is the caller's `Pack` value: marked bytes behind a value that claims nothing is sealed are refused.
+    var claim = view;
+    claim.has_sealed = false;
+    claim.unsealed = false;
+    try testing.expectError(error.NotUnsealed, Impl.init(a, .{ .io = testing.io, .initial_unsealed = claim }));
+    claim.unsealed = true;
+    try testing.expectError(error.NotUnsealed, Impl.init(a, .{ .io = testing.io, .initial_unsealed = claim }));
 
     // As a `Pack` value it needs no key, and the list still applies.
     try testing.expectError(error.NotSealed, Impl.init(a, .{ .io = testing.io, .initial_unsealed = view, .expect_sealed = &.{gk_assets.idOfPath("raw")} }));

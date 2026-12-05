@@ -247,7 +247,8 @@ the entries before the failing one are decrypted and the failing one is destroye
 `error.BadSealedPayload`, before anything is decrypted. `gk_assets.Pack.unseal(pack, bytes, &key)` does the same on a pack you
 loaded yourself, and `Pack.verify` (call it before `unseal`) skips sealed entries once the pack is unsealed. A pack from a file
 never arrives unsealed: `Pack.parse` refuses an entry that carries the unsealed marker (`BadSealedPayload`), and
-only `unseal` in your process makes the view unsealed. For a pack compiled into
+only `unseal` in your process makes the view unsealed (the deliberate exceptions are `Pack.parseTrusted`, for memory you unsealed
+yourself, and the hot reload's `Options.initial_unsealed`; neither is for bytes from outside). For a pack compiled into
 the binary (read-only memory) `Pack.unsealInto(id, &key, out)` decrypts one entry into a buffer you own, sized with
 `Pack.plainLen(id)`. It authenticates every time: a plain entry is `error.NotSealed` and a marked one `error.BadSealedPayload`.
 
@@ -264,7 +265,8 @@ that was sealed will happily return the forger's text.
 
 The forger can also write the `UNSEALED` marker next to plain text, so that an entry looks decrypted already. No bytes from outside the
 process are trusted for it: `Pack.parse`, `openKeyed`, `open` and every reload path refuse a marked entry with `BadSealedPayload`,
-and the only unsealed view is the one `unseal` makes in your process.
+and the only unsealed view is the one `unseal` makes in your process (apart from the deliberate exceptions `Pack.parseTrusted` and
+`Options.initial_unsealed`, which take memory you unsealed yourself and are never for bytes from outside).
 
 The hot reload watcher takes `Options.key`, `Options.expect_sealed` and `Options.seal_key_file` (passed to the baker as
 `--seal-key`) and unseals every pack it reads. A `Options.key` needs `Options.expect_sealed` (`init` fails without it), and every

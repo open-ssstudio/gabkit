@@ -8,7 +8,7 @@ const host_assets = @import("assets.zig");
 const drawer_mod = @import("gpu/drawer.zig");
 const profiler = @import("profile_timeline.zig");
 
-pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || gk_assets.seal.AuthenticationError || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead, Sealed, NotSealed, NoExpectedSealed };
+pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || gk_assets.seal.AuthenticationError || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead, Sealed, NotSealed, NoExpectedSealed, WrongBuffer };
 
 pub const Id = gk_assets.Id;
 

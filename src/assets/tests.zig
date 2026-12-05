@@ -475,6 +475,23 @@ fn forgeMarker(buf: []u8, target: assets.Id) void {
     std.mem.writeInt(u64, buf[24..32], std.hash.XxHash3.hash(0, buf[assets.header_size..][0 .. view.count * assets.entry_size]), .little);
 }
 
+test "unseal refuses a buffer that is not the pack's own memory, before changing anything" {
+    const a = std.testing.allocator;
+    const bytes = try alignedCopy(a, sealed_fixture);
+    defer a.free(bytes);
+    const other = try alignedCopy(a, sealed_fixture);
+    defer a.free(other);
+    var pack = try Pack.parse(bytes);
+    try std.testing.expectError(error.WrongBuffer, pack.unseal(other, &test_key));
+    try std.testing.expectError(error.WrongBuffer, pack.unseal(bytes[0 .. bytes.len - 16], &test_key));
+    try std.testing.expect(!pack.unsealed);
+    try std.testing.expectEqualSlices(u8, sealed_fixture, bytes);
+    try std.testing.expectEqualSlices(u8, sealed_fixture, other);
+    // The right buffer still works afterwards.
+    try pack.unseal(bytes, &test_key);
+    try std.testing.expect(pack.unsealed);
+}
+
 test "a marker written next to plain text is refused everywhere" {
     const a = std.testing.allocator;
     const target = sealed_entries[1].id;
