@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 8836414e4c2ef43804e442fae62241b6a85ae178880c50dde01cbe56f9c37a33
+// GabKit source SHA-256: f34c161490cf95d6674fdb0fa401879aa85bb141ac72a15e78de659c017af9ee
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -85,10 +85,10 @@ struct main0_out
 };
 
 static inline __attribute__((always_inline))
-Enemy enemyAt(thread const uint& id, const device Records& _161, constant Frame& _168)
+Enemy enemyAt(thread const uint& id, const device Records& _173, constant Frame& _180)
 {
-    uint4 a = _161.rec[_168.lit_info.y + (id * 2u)];
-    uint4 b = _161.rec[(_168.lit_info.y + (id * 2u)) + 1u];
+    uint4 a = _173.rec[_180.lit_info.y + (id * 2u)];
+    uint4 b = _173.rec[(_180.lit_info.y + (id * 2u)) + 1u];
     Enemy e;
     e.pos = as_type<float3>(a.xyz);
     e.scale = as_type<float>(a.w);
@@ -101,18 +101,18 @@ Enemy enemyAt(thread const uint& id, const device Records& _161, constant Frame&
 }
 
 static inline __attribute__((always_inline))
-float3 towardCamera(thread const float3& pos, constant Frame& _168)
+float3 towardCamera(thread const float3& pos, constant Frame& _180)
 {
-    float3 _263;
-    if (_168.back.w > 0.5)
+    float3 _275;
+    if (_180.back.w > 0.5)
     {
-        _263 = _168.back.xyz;
+        _275 = _180.back.xyz;
     }
     else
     {
-        _263 = fast::normalize(_168.eye.xyz - pos);
+        _275 = fast::normalize(_180.eye.xyz - pos);
     }
-    return _263;
+    return _275;
 }
 
 static inline __attribute__((always_inline))
@@ -122,73 +122,73 @@ float3 rightOf(thread const float3& b)
 }
 
 static inline __attribute__((always_inline))
-uint2 cellOf(thread const Enemy& e, thread const float3& b, constant Frame& _168)
+uint2 cellOf(thread const Enemy& e, thread const float3& b, constant Frame& _180)
 {
-    float n = _168.sprite.x;
+    float n = _180.sprite.x;
     float rel = e.heading - precise::atan2(b.x, b.z);
     float k = mod(floor((rel * (n / 6.283185482025146484375)) + 0.5), n);
-    float4 c = _168.clips[e.clip & 15u];
+    float4 c = _180.clips[e.clip & 15u];
     float t = fast::max(e.time, 0.0) * c.z;
-    float _322;
+    float _334;
     if (c.w > 0.5)
     {
-        _322 = mod(floor(t), c.y);
+        _334 = mod(floor(t), c.y);
     }
     else
     {
-        _322 = fast::min(floor(t), c.y - 1.0);
+        _334 = fast::min(floor(t), c.y - 1.0);
     }
-    float f = _322;
+    float f = _334;
     uint idx = uint(((c.x + f) * n) + k);
-    uint cols = uint(_168.sprite.y);
+    uint cols = uint(_180.sprite.y);
     return uint2(idx % cols, idx / cols);
 }
 
 static inline __attribute__((always_inline))
-float4 ld(thread const uint& i, const device Lit& _401)
+float4 ld(thread const uint& i, const device Lit& _413)
 {
-    return as_type<float4>(_401.lit[i]);
+    return as_type<float4>(_413.lit[i]);
 }
 
 static inline __attribute__((always_inline))
-void gatherLights(thread const float3& world, thread float3& colour, thread float3& dir, constant Frame& _168, const device Lit& _401)
+void gatherLights(thread const float3& world, thread float3& colour, thread float3& dir, constant Frame& _180, const device Lit& _413)
 {
     colour = float3(0.0);
     dir = float3(0.0);
-    if (_168.look.w < 0.5)
+    if (_180.look.w < 0.5)
     {
         return;
     }
-    float4 clip = _168.view_proj * float4(world, 1.0);
+    float4 clip = _180.view_proj * float4(world, 1.0);
     float2 ndc = clip.xy / float2(clip.w);
-    float2 frag = _168.box.xy + (float2((ndc.x * 0.5) + 0.5, 0.5 - (ndc.y * 0.5)) * _168.box.zw);
-    float depth = dot(_168.view_z.xyz, world) + _168.view_z.w;
-    float _469;
-    if (_168.grid.w > 0.5)
+    float2 frag = _180.box.xy + (float2((ndc.x * 0.5) + 0.5, 0.5 - (ndc.y * 0.5)) * _180.box.zw);
+    float depth = dot(_180.view_z.xyz, world) + _180.view_z.w;
+    float _480;
+    if (_180.grid.w > 0.5)
     {
-        _469 = (depth - _168.depth_map.x) * _168.depth_map.z;
+        _480 = (depth - _180.depth_map.x) * _180.depth_map.z;
     }
     else
     {
-        _469 = log(fast::max(depth, _168.depth_map.x) / _168.depth_map.x) * _168.depth_map.z;
+        _480 = log(fast::max(depth, _180.depth_map.x) / _180.depth_map.x) * _180.depth_map.z;
     }
-    float slice = _469;
-    uint nx = uint(_168.grid.x);
-    uint ny = uint(_168.grid.y);
-    uint k = uint(fast::clamp(slice, 0.0, _168.grid.z - 1.0));
-    uint i = uint(fast::clamp((frag.x - _168.screen.x) * _168.screen.z, 0.0, _168.grid.x - 1.0));
-    uint j = uint(fast::clamp((frag.y - _168.screen.y) * _168.screen.w, 0.0, _168.grid.y - 1.0));
-    uint cell = min(((((k * ny) + j) * nx) + i), (uint((_168.grid.x * _168.grid.y) * _168.grid.z) - 1u));
-    uint entry = ((device uint*)&_401.lit[_168.lit_info.z + (cell >> 2u)])[cell & 3u];
+    float slice = _480;
+    uint nx = uint(_180.grid.x);
+    uint ny = uint(_180.grid.y);
+    uint k = uint(fast::clamp(slice, 0.0, _180.grid.z - 1.0));
+    uint i = uint(fast::clamp((frag.x - _180.screen.x) * _180.screen.z, 0.0, _180.grid.x - 1.0));
+    uint j = uint(fast::clamp((frag.y - _180.screen.y) * _180.screen.w, 0.0, _180.grid.y - 1.0));
+    uint cell = min(((((k * ny) + j) * nx) + i), (uint((_180.grid.x * _180.grid.y) * _180.grid.z) - 1u));
+    uint entry = ((device uint*)&_413.lit[_180.lit_info.z + (cell >> 2u)])[cell & 3u];
     uint last = (entry >> 8u) + min((entry & 255u), 48u);
     float weight = 0.0;
-    uint _579 = entry >> 8u;
-    for (uint at = _579; at < last; at++)
+    uint _590 = entry >> 8u;
+    for (uint at = _590; at < last; at++)
     {
-        uint li = ((device uint*)&_401.lit[_168.lit_info.w + (at >> 2u)])[at & 3u];
-        uint rec = _168.lit_info.x + (li * 4u);
+        uint li = ((device uint*)&_413.lit[_180.lit_info.w + (at >> 2u)])[at & 3u];
+        uint rec = _180.lit_info.x + (li * 4u);
         uint param = rec;
-        float4 a = ld(param, _401);
+        float4 a = ld(param, _413);
         float3 to_light = a.xyz - world;
         float dist2 = dot(to_light, to_light);
         float ratio = (dist2 * a.w) * a.w;
@@ -198,45 +198,51 @@ void gatherLights(thread const float3& world, thread float3& colour, thread floa
             continue;
         }
         float atten = (window * window) / (dist2 + 0.0625);
-        if (as_type<float>(((device uint*)&_401.lit[rec + 1u])[3u]) > 0.5)
+        if (as_type<float>(((device uint*)&_413.lit[rec + 1u])[3u]) > 0.5)
         {
             uint param_1 = rec + 2u;
-            float4 c = ld(param_1, _401);
-            float cone = fast::clamp(((dot(-to_light, c.xyz) * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09))) * c.w) + as_type<float>(((device uint*)&_401.lit[rec + 3u])[0u]), 0.0, 1.0);
+            float4 c = ld(param_1, _413);
+            float cone = fast::clamp(((dot(-to_light, c.xyz) * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09))) * c.w) + as_type<float>(((device uint*)&_413.lit[rec + 3u])[0u]), 0.0, 1.0);
             atten *= (cone * cone);
         }
         uint param_2 = rec + 1u;
-        float3 e = ld(param_2, _401).xyz * atten;
+        float3 e = ld(param_2, _413).xyz * atten;
         float lum = dot(e, float3(0.300000011920928955078125, 0.5, 0.20000000298023223876953125));
         colour += e;
         dir += (to_light * (rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09)) * lum));
         weight += lum;
     }
-    float3 _717;
+    float3 _728;
     if (weight > 0.0)
     {
-        _717 = dir / float3(weight);
+        _728 = dir / float3(weight);
     }
     else
     {
-        _717 = float3(0.0);
+        _728 = float3(0.0);
     }
-    dir = _717;
+    dir = _728;
 }
 
 static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _68;
-    if (f.mode.x > 0.5)
+    float d;
+    if (f.mode.x > 1.5)
     {
-        _68 = distance(world, f.eye.xyz);
+        d = length(world.xz - f.eye.xz);
     }
     else
     {
-        _68 = dot(f.view_z.xyz, world) + f.view_z.w;
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
     }
-    float d = _68;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -258,73 +264,73 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 }
 
 static inline __attribute__((always_inline))
-float fogOf(thread const float3& centre, constant Frame& _168)
+float fogOf(thread const float3& centre, constant Frame& _180)
 {
-    float _374;
-    if (_168.cfog.color.w > 0.0)
+    float _386;
+    if (_180.cfog.color.w > 0.0)
     {
         ClassicFog param;
-        param.color = _168.cfog.color;
-        param.curve = _168.cfog.curve;
-        param.mode = _168.cfog.mode;
-        param.view_z = _168.cfog.view_z;
-        param.eye = _168.cfog.eye;
+        param.color = _180.cfog.color;
+        param.curve = _180.cfog.curve;
+        param.mode = _180.cfog.mode;
+        param.view_z = _180.cfog.view_z;
+        param.eye = _180.cfog.eye;
         float3 param_1 = centre;
-        _374 = classicFogFactor(param, param_1);
+        _386 = classicFogFactor(param, param_1);
     }
     else
     {
-        _374 = 0.0;
+        _386 = 0.0;
     }
-    return _374;
+    return _386;
 }
 
 static inline __attribute__((always_inline))
-float3 irradiance(thread const float3& n, thread const float3& colour, thread const float3& dir, constant Frame& _168)
+float3 irradiance(thread const float3& n, thread const float3& colour, thread const float3& dir, constant Frame& _180)
 {
-    float3 sum = mix(_168.ground.xyz, _168.sky.xyz, float3((n.y * 0.5) + 0.5));
-    if (_168.sun_dir.w > 0.5)
+    float3 sum = mix(_180.ground.xyz, _180.sky.xyz, float3((n.y * 0.5) + 0.5));
+    if (_180.sun_dir.w > 0.5)
     {
-        sum += (_168.sun_color.xyz * fast::clamp(dot(n, _168.sun_dir.xyz), 0.0, 1.0));
+        sum += (_180.sun_color.xyz * fast::clamp(dot(n, _180.sun_dir.xyz), 0.0, 1.0));
     }
     sum += (colour * fast::clamp(dot(n, dir) + (0.4000000059604644775390625 * (1.0 - length(dir))), 0.0, 1.0));
     return sum;
 }
 
-vertex main0_out main0(const device Records& _161 [[buffer(1)]], constant Frame& _168 [[buffer(0)]], const device Lit& _401 [[buffer(2)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+vertex main0_out main0(const device Records& _173 [[buffer(1)]], constant Frame& _180 [[buffer(0)]], const device Lit& _413 [[buffer(2)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
     uint corner = uint(int(gl_VertexIndex));
     float cx = ((corner & 1u) != 0u) ? 1.0 : (-1.0);
     float cy = float((corner & 2u) != 0u);
     uint param = uint(int(gl_InstanceIndex));
-    Enemy e = enemyAt(param, _161, _168);
+    Enemy e = enemyAt(param, _173, _180);
     float3 param_1 = e.pos;
-    float3 b = towardCamera(param_1, _168);
+    float3 b = towardCamera(param_1, _180);
     float3 param_2 = b;
     float3 right = rightOf(param_2);
     Enemy param_3 = e;
     float3 param_4 = b;
-    uint2 cell = cellOf(param_3, param_4, _168);
-    out.v_uv = (float2(cell) + float2((cx * 0.5) + 0.5, 1.0 - cy)) * _168.sprite.zw;
-    float y = mix(_168.quad.y, _168.quad.z, cy);
-    float3 world = ((e.pos + (right * ((cx * _168.quad.x) * e.scale))) + float3(0.0, y * e.scale, 0.0)) + (b * _168.quad.w);
-    out.gl_Position = _168.view_proj * float4(world, 1.0);
-    float3 centre = e.pos + float3(0.0, _168.look.y * e.scale, 0.0);
+    uint2 cell = cellOf(param_3, param_4, _180);
+    out.v_uv = (float2(cell) + float2((cx * 0.5) + 0.5, 1.0 - cy)) * _180.sprite.zw;
+    float y = mix(_180.quad.y, _180.quad.z, cy);
+    float3 world = ((e.pos + (right * ((cx * _180.quad.x) * e.scale))) + float3(0.0, y * e.scale, 0.0)) + (b * _180.quad.w);
+    out.gl_Position = _180.view_proj * float4(world, 1.0);
+    float3 centre = e.pos + float3(0.0, _180.look.y * e.scale, 0.0);
     float3 param_5 = centre;
     float3 param_6;
     float3 param_7;
-    gatherLights(param_5, param_6, param_7, _168, _401);
+    gatherLights(param_5, param_6, param_7, _180, _413);
     float3 colour = param_6;
     float3 dir = param_7;
     float3 param_8 = centre;
-    float fog = fogOf(param_8, _168);
+    float fog = fogOf(param_8, _180);
     float3 n = fast::normalize(b + float3(0.0, 0.5, 0.0));
     float3 param_9 = n;
     float3 param_10 = colour;
     float3 param_11 = dir;
-    out.v_light = powr(fast::max(irradiance(param_9, param_10, param_11, _168) * e.tint, float3(0.0)), float3(_168.look.z));
-    out.v_flash = float4(powr(e.flash.xyz, float3(_168.look.z)), e.flash.w);
-    out.v_fog = float4(powr(_168.cfog.color.xyz, float3(_168.look.z)), fog);
+    out.v_light = powr(fast::max(irradiance(param_9, param_10, param_11, _180) * e.tint, float3(0.0)), float3(_180.look.z));
+    out.v_flash = float4(powr(e.flash.xyz, float3(_180.look.z)), e.flash.w);
+    out.v_fog = float4(powr(_180.cfog.color.xyz, float3(_180.look.z)), fog);
     return out;
 }
