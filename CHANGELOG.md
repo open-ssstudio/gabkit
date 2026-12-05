@@ -2,7 +2,7 @@
 
 ## 0.2.0 (2026-12-06)
 
-A large release with four angles: features (2D drawing, UI, audio, mobile, tools), performance, quality of life and bug fixes. Almost everything is opt-in. Six changes can stop code from compiling (`gpu.World` and `DistanceFogMetric` gain a value, some `ui` enums and structs grow, some error sets widen, `Material.custom` refuses an anonymous parameter literal, and `host.keyboard.bottom` takes the window), and a few change a look (crowded light cells, lit 2D frames with post off, impostor emission). They are listed with before and after code in [migrations/0.2.0.md](docs/migrations/0.2.0.md). Format versions: UI blob v12 (only a screen that uses the new node fields), save envelope v2 (only with signing on), asset pack v2 (only with a sealed entry) and window layout v3 (v2 still reads).
+A large release with four angles: features (2D drawing, UI, audio, mobile, tools), performance, quality of life and bug fixes. Almost everything is opt-in. Five changes can stop code from compiling (`gpu.World` and `DistanceFogMetric` gain a value, some `ui` enums and structs grow, some error sets widen, and `Material.custom` refuses an anonymous parameter literal), and a few change a look (crowded light cells, lit 2D frames with post off, impostor emission). They are listed with before and after code in [migrations/0.2.0.md](docs/migrations/0.2.0.md). Format versions: UI blob v12 (only a screen that uses the new node fields), save envelope v2 (only with signing on), asset pack v2 (only with a sealed entry) and window layout v3 (v2 still reads).
 
 ### Added
 
@@ -25,7 +25,6 @@ A large release with four angles: features (2D drawing, UI, audio, mobile, tools
 - **`Material.custom` refuses an anonymous parameter literal** with `comptime` fields at compile time, where it used to send zeros.
 - **Android.** The default target SDK is 36. `SDL_INIT_GAMEPAD`, `SDL_INIT_JOYSTICK` and `SDL_INIT_HAPTIC` are no longer dropped (about 100 KB more in the APK).
 - **Look changes.** A crowded 3D light cell keeps the 48 lights that matter most instead of the first 48 submitted (GKIT-115.42). A lit 2D frame with post off draws straight to the output, with the world's own alpha. The impostor baker writes glow to its own texture, so a model with emissive materials bakes to different colour bytes.
-- **`host.keyboard.bottom` takes the window**: `host.keyboard.bottom(window)`.
 - **Dev builds.** The Debug dev profile compiles SDL at ReleaseFast. The render plugin owns the shader reloader in engine games. `Frame.skipPresent` frames keep their glyph uploads.
 - **Tests.** Host and ui tests run on macOS. `engine.main` also takes `std.process.Init.Minimal` for hardened builds.
 
