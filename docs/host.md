@@ -5913,6 +5913,8 @@ profiler) are untested on iOS: use `.ReleaseSafe`. The example's iOS apps are bu
 and type-checks the Swift glue. Nothing else of iOS runs there. Without the variable, `cross` skips iOS. On a Mac, `IOS_SDKROOT=$(xcrun
 --sdk iphoneos --show-sdk-path) zig build ios-lib` runs just that archive (it also links the iOS SDL, so it needs Xcode).
 
+**Tests on macOS.** `zig build test` in `ui/` passes on an Apple Silicon Mac (the asset bake end-to-end test flaked once in four runs: one of its four concurrent bakes failed without a message, and a rerun passed). In `host/` the whole step ran on the same Mac with 1747 of 1783 tests passing and these known leftovers: the three `tests/flat3d.zig` cases (a flat cube against the cube with split corners) differ on Metal by a few pixels at silhouettes (at most 25 of 16384 pixels over 2 levels, and one case 800 pixels) where lavapipe is exact, so their pixel tolerance wants a per-GPU value; and `ui-shot` cannot open its hidden raylib window from a remote terminal session (`DisplayUnavailable`), so it needs a Mac logged in at its screen. The `gk_hw` hardware counters are Linux and Android only, so their checks skip.
+
 **Metal check.** `host/tools/metal-check.zig` renders the scenes that cover the drawer's shader paths and saves each as a PNG, on
 this machine's GPU (`zig build metal-check -- --out DIR` in `host/`, no window) and inside an iOS app (`ios-metal-sim-run`,
 `ios-metal-device-run`, which write to the app's `Documents/metal`). The steps reuse the headless demos and run each twice, once
