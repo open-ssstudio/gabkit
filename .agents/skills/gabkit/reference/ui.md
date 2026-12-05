@@ -110,4 +110,5 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
 ## Check a screen
 
 A clean bake is not a visual check. Render it (a script `shot`, `gk-ctl shot`, or `cd ui && zig build shot -- ...` for a
-lone element) and read the PNG next to the mockup.
+lone element) and read the PNG next to the mockup. To convert a mockup and compare rectangles instead of eyeballing, use
+`ui-shot ... --rects OUT.json` with the [mockup-to-gk-ui](../../mockup-to-gk-ui/SKILL.md) skill.
