@@ -339,6 +339,8 @@ test "a warm card frame with flashes is steady-state allocation free, and pickin
         c.* = bill(rig.tex, .{ @mod(f, 8) - 4, 0, -@floor(f / 8) });
         c.blend = i % 2 == 0;
         c.flash = .{ .r = 255, .g = 255, .b = 255, .a = @as(u8, @intCast(i % 3)) * 127 };
+        c.roll = if (i % 3 == 1) 0.4 else 0;
+        c.pixel_scale = if (i % 4 == 0) 1 else null;
     }
     var cubes: [8]gpu.Instance3d = undefined;
     for (&cubes, 0..) |*c, i| c.* = .{ .mesh = rig.cube, .world = Mat4.translation(Vec3.init(@floatFromInt(i), 0, 0)), .flash = .{ 1, 0, 0, 0.5 } };
@@ -352,6 +354,343 @@ test "a warm card frame with flashes is steady-state allocation free, and pickin
     }
     try testing.expectEqual(allocations, counter.allocations);
     try testing.expectEqual(resizes, counter.resize_index);
+}
+
+// -- roll and pixel-exact billboards ------------------------------------------------------------------------------------------
+
+const modes = [_]gpu.BillboardMode{ .camera, .axis_y, .card };
+
+fn corner(v: anytype) Vec3 {
+    return Vec3.init(v.pos[0], v.pos[1], v.pos[2]);
+}
+
+fn depthOf(cam: g3.Camera, p: Vec3) f32 {
+    return -cam.viewMatrix().transformPoint(p).z;
+}
+
+test "roll turns the quad about its off-centre pivot in every mode, keeping size, normal and pivot" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    const cam = gameCamera();
+    const basis = gpu.BillboardBasis3d.of(&cam);
+    for (modes) |mode| {
+        var card = bill(rig.tex, .{ 1.2, 0.3, -2 });
+        card.mode = mode;
+        card.pivot = .{ 0.25, 0.3 };
+        card.size = .{ 1, 1.5 };
+        const flat = basis.axes(&card);
+        card.roll = 0.7;
+        const turned = basis.axes(&card);
+        try testing.expectApproxEqAbs(@cos(@as(f32, 0.7)), turned.right.dot(flat.right), tol);
+        try testing.expectApproxEqAbs(-@sin(@as(f32, 0.7)), turned.right.dot(flat.up), tol);
+        try near(turned.right.cross(turned.up), flat.right.cross(flat.up));
+        try testing.expectApproxEqAbs(@as(f32, 1), turned.right.length(), tol);
+        try testing.expectApproxEqAbs(@as(f32, 1), turned.up.length(), tol);
+
+        const list = [_]gpu.Billboard3d{card};
+        try rig.prepare(.{ .camera = cam, .billboards = &list });
+        const v = rig.h.inner.scene.vertices.items;
+        try testing.expectEqual(@as(usize, 4), v.len);
+        // Corners: top left, top right, bottom left, bottom right. The pivot is where `position` is, whatever the roll.
+        const bl = corner(v[2]);
+        const pivot = bl.add(corner(v[3]).sub(bl).scale(0.25)).add(corner(v[0]).sub(bl).scale(0.3));
+        try near(pivot, Vec3.init(1.2, 0.3, -2));
+        try testing.expectApproxEqAbs(@as(f32, 1), corner(v[3]).sub(bl).length(), tol);
+        try testing.expectApproxEqAbs(@as(f32, 1.5), corner(v[0]).sub(bl).length(), tol);
+        // A camera sprite is parallel to the screen: its bottom edge turns clockwise on screen by exactly the roll.
+        if (mode == .camera) {
+            const a = project(cam, bl);
+            const b = project(cam, corner(v[3]));
+            try testing.expectApproxEqAbs(@as(f32, 0.7), std.math.atan2(b[1] - a[1], b[0] - a[0]), 1e-3);
+        }
+    }
+}
+
+test "roll keeps the flip, and a zero, negative zero or non-finite roll builds the vertices of a sprite without one" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    const cam = gameCamera();
+    var card = bill(rig.tex, .{ 0.5, 0, -1 });
+    card.src = .{ .x = 1, .y = 0, .w = 2, .h = 4 };
+    const plain = [_]gpu.Billboard3d{card};
+    try rig.prepare(.{ .camera = cam, .billboards = &plain });
+    const base = try testing.allocator.dupe(@TypeOf(rig.h.inner.scene.vertices.items[0]), rig.h.inner.scene.vertices.items);
+    defer testing.allocator.free(base);
+    for ([_]f32{ -0.0, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |roll| {
+        var c = card;
+        c.roll = roll;
+        const list = [_]gpu.Billboard3d{c};
+        try rig.prepare(.{ .camera = cam, .billboards = &list });
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(base), std.mem.sliceAsBytes(rig.h.inner.scene.vertices.items));
+    }
+    for ([_]?f32{ std.math.nan(f32), 0, -2, std.math.inf(f32) }) |scale| {
+        var c = card;
+        c.pixel_scale = scale;
+        const list = [_]gpu.Billboard3d{c};
+        try rig.prepare(.{ .camera = cam, .billboards = &list });
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(base), std.mem.sliceAsBytes(rig.h.inner.scene.vertices.items));
+    }
+    // A rolled, flipped quad keeps its geometry from the unflipped one and only swaps the texture columns.
+    var turned = card;
+    turned.roll = 0.5;
+    var flipped = turned;
+    flipped.flip_x = true;
+    const a = [_]gpu.Billboard3d{turned};
+    try rig.prepare(.{ .camera = cam, .billboards = &a });
+    const unflipped = try testing.allocator.dupe(@TypeOf(base[0]), rig.h.inner.scene.vertices.items);
+    defer testing.allocator.free(unflipped);
+    const b = [_]gpu.Billboard3d{flipped};
+    try rig.prepare(.{ .camera = cam, .billboards = &b });
+    const v = rig.h.inner.scene.vertices.items;
+    for (unflipped, v) |u, f| {
+        try testing.expectEqual(u.pos, f.pos);
+        try testing.expectEqual(u.uv[1], f.uv[1]);
+    }
+    try testing.expectEqual(unflipped[0].uv[0], v[1].uv[0]);
+    try testing.expectEqual(unflipped[1].uv[0], v[0].uv[0]);
+}
+
+test "picking follows the roll" {
+    const cam = gameCamera();
+    var card = bill(undefined, .{ 0, 1, 0 });
+    card.size = .{ 2, 0.2 };
+    card.pivot = .{ 0.5, 0.5 };
+    const centre = Vec3.init(0, 1, 0);
+    const flat = gpu.BillboardBasis3d.of(&cam).axes(&card);
+    const along_right = project(cam, centre.add(flat.right.scale(0.8)));
+    const along_up = project(cam, centre.add(flat.up.scale(0.8)));
+    var list = [_]gpu.Billboard3d{card};
+    try testing.expect(pick(cam, along_right, &list, std.math.inf(f32)) != null);
+    try testing.expect(pick(cam, along_up, &list, std.math.inf(f32)) == null);
+    // A quarter turn lays the wide quad on its end; an eighth turn about the centre keeps both points off it.
+    list[0].roll = std.math.pi / 2.0;
+    try testing.expect(pick(cam, along_right, &list, std.math.inf(f32)) == null);
+    try testing.expect(pick(cam, along_up, &list, std.math.inf(f32)) != null);
+    // About an off-centre pivot the quad swings away from the position: the far end is where the roll puts it.
+    list[0].pivot = .{ 0, 0.5 };
+    list[0].roll = std.math.pi / 2.0;
+    const rolled = gpu.BillboardBasis3d.of(&cam).axes(&list[0]);
+    try testing.expect(pick(cam, project(cam, centre.add(rolled.right.scale(1.5))), &list, std.math.inf(f32)) != null);
+    try testing.expect(pick(cam, project(cam, centre.sub(rolled.right.scale(0.5))), &list, std.math.inf(f32)) == null);
+}
+
+const hd_w = 96;
+const hd_h = 96;
+
+fn hdCard(tex: gpu.Texture, foot: Vec3, mode: gpu.BillboardMode, scale: f32) gpu.Billboard3d {
+    return .{ .texture = tex, .src = .{ .x = 0, .y = 0, .w = hd_w, .h = hd_h }, .position = .{ foot.x, foot.y, foot.z }, .size = .{ 0.1, 0.1 }, .mode = mode, .pixel_scale = scale };
+}
+
+fn tiltCamera(tilt_deg: f32, fov_deg: f32, ortho: bool, clip: g3.ClipSpace, shake: Vec3) g3.Camera {
+    const tilt = std.math.degreesToRadians(tilt_deg);
+    const toward = Vec3.init(0, @sin(tilt), @cos(tilt));
+    var cam = if (ortho)
+        g3.Camera.ortho(8, vw / vh, 0.5, 80, clip)
+    else
+        g3.Camera.perspective(std.math.degreesToRadians(fov_deg), vw / vh, 0.1, 80, clip);
+    const eye = toward.scale(12).add(shake);
+    cam.lookAt(eye, eye.sub(toward), Vec3.unit_y);
+    return cam;
+}
+
+/// The quad's corners on screen after the drawer built it: bottom left, bottom right, top left.
+fn builtCorners(rig: *Rig, cam: g3.Camera, card: gpu.Billboard3d) ![3][2]f32 {
+    const list = [_]gpu.Billboard3d{card};
+    try rig.prepare(.{ .camera = cam, .billboards = &list });
+    const v = rig.h.inner.scene.vertices.items;
+    try testing.expectEqual(@as(usize, 4), v.len);
+    return .{ project(cam, corner(v[2])), project(cam, corner(v[3])), project(cam, corner(v[0])) };
+}
+
+test "a pixel-exact camera sprite is src times pixel_scale pixels, its corner on the pixel grid and its depth kept" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    const foot = Vec3.init(0.37, 0, -0.61);
+    // The game's two cases (resss03 `pixel billboards stay 96 square`): the default camera and a steep, narrow one with shake.
+    const cases = [_]struct { tilt: f32, fov: f32, clip: g3.ClipSpace, shake: Vec3 }{
+        .{ .tilt = 45, .fov = 28, .clip = .metal, .shake = Vec3.zero },
+        .{ .tilt = 67, .fov = 39, .clip = .vulkan, .shake = Vec3.init(0.0078, -0.0156, 0.002) },
+        .{ .tilt = 30, .fov = 20, .clip = .metal, .shake = Vec3.init(0.3, 0.1, -2) },
+        .{ .tilt = 80, .fov = 60, .clip = .vulkan, .shake = Vec3.init(-1.5, 0, 1) },
+    };
+    for (cases) |c| for ([_]bool{ false, true }) |ortho| for ([_]f32{ 1, 2, 0.5 }) |scale| {
+        const cam = tiltCamera(c.tilt, c.fov, ortho, c.clip, c.shake);
+        const card = hdCard(rig.tex, foot, .camera, scale);
+        const bl, const br, const tl = try builtCorners(&rig, cam, card);
+        const px: f32 = hd_w * scale;
+        try testing.expectApproxEqAbs(@round(bl[0]), bl[0], 0.01);
+        try testing.expectApproxEqAbs(@round(bl[1]), bl[1], 0.01);
+        try testing.expectApproxEqAbs(px, br[0] - bl[0], 0.01);
+        try testing.expectApproxEqAbs(px, bl[1] - tl[1], 0.01);
+        try testing.expectApproxEqAbs(@as(f32, 0), br[1] - bl[1], 0.01);
+        // The pivot (bottom middle) sits at the foot's depth and within half a pixel of where the foot really is.
+        const v = rig.h.inner.scene.vertices.items;
+        const pivot = corner(v[2]).add(corner(v[3]).sub(corner(v[2])).scale(0.5));
+        if (!ortho) try testing.expectApproxEqAbs(depthOf(cam, foot), depthOf(cam, pivot), 1e-4);
+        const at = project(cam, pivot);
+        const truth = project(cam, foot);
+        try testing.expect(@abs(at[0] - truth[0]) <= 0.5 + 0.01 and @abs(at[1] - truth[1]) <= 0.5 + 0.01);
+    };
+}
+
+test "a pixel-exact card lies in the camera's plane: level bottom edge, exact size and corner anywhere on screen" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    for ([_]bool{ false, true }) |ortho| {
+        const cam = tiltCamera(45, 28, ortho, .metal, Vec3.zero);
+        const spots = [_]Vec3{ Vec3.zero, Vec3.init(0.8, 0, -0.5), Vec3.init(-0.9, 0, 0.6), Vec3.init(0.2, 0, -1.4) };
+        for (spots) |foot| {
+            const card = hdCard(rig.tex, foot, .card, 1);
+            const bl, const br, const tl = try builtCorners(&rig, cam, card);
+            try testing.expectApproxEqAbs(@as(f32, 0), br[1] - bl[1], 0.01);
+            try testing.expectApproxEqAbs(@as(f32, 0), tl[0] - bl[0], 0.01);
+            try testing.expectApproxEqAbs(@as(f32, hd_w), br[0] - bl[0], 0.01);
+            try testing.expectApproxEqAbs(@as(f32, hd_h), bl[1] - tl[1], 0.01);
+            try testing.expectApproxEqAbs(@round(bl[0]), bl[0], 0.01);
+            try testing.expectApproxEqAbs(@round(bl[1]), bl[1], 0.01);
+        }
+    }
+    // A pitch override keeps the card's own lean and yaw: it is not in the camera's plane any more.
+    var leaning = hdCard(rig.tex, Vec3.init(0.8, 0, -0.5), .card, 1);
+    leaning.pitch = 0;
+    const cam = tiltCamera(45, 28, false, .metal, Vec3.zero);
+    const bl, const br, _ = try builtCorners(&rig, cam, leaning);
+    try testing.expect(@abs(br[1] - bl[1]) > 1);
+}
+
+test "the corner snap keeps an odd sprite on whole pixels, and a roll snaps the pivot instead" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    const cam = tiltCamera(45, 28, false, .metal, Vec3.zero);
+    var card = hdCard(rig.tex, Vec3.init(0.8, 0, -0.6), .camera, 1);
+    card.src.w = 95; // the pivot sits half a pixel from the left edge
+    const bl, _, _ = try builtCorners(&rig, cam, card);
+    try testing.expectApproxEqAbs(@round(bl[0]), bl[0], 0.01);
+    try testing.expectApproxEqAbs(@round(bl[1]), bl[1], 0.01);
+    card.roll = 0.3;
+    const rl, const rr, _ = try builtCorners(&rig, cam, card);
+    const pivot = [2]f32{ (rl[0] + rr[0]) * 0.5, (rl[1] + rr[1]) * 0.5 };
+    try testing.expectApproxEqAbs(@round(pivot[0]), pivot[0], 0.01);
+    try testing.expectApproxEqAbs(@round(pivot[1]), pivot[1], 0.01);
+}
+
+const Placed = struct { corner: [2]f32, pivot: [2]f32 };
+
+/// A `.camera` sprite of `width` texels with its pivot at the bottom middle, placed at `foot` for `cam` on a grid.
+fn placed(cam: g3.Camera, grid: [2]f32, foot: Vec3, width: f32) Placed {
+    const vp: g3.Viewport = .{ .width = vw, .height = vh };
+    const basis = gpu.BillboardBasis3d.of(&cam).withPixels(&cam, vp, grid);
+    var card = hdCard(undefined, foot, .camera, 1);
+    card.src.w = width;
+    basis.resolvePixels(&card);
+    const at = project(cam, Vec3.init(card.position[0], card.position[1], card.position[2]));
+    return .{ .corner = .{ at[0] - width * 0.5, at[1] }, .pivot = at };
+}
+
+test "a camera that follows a sprite never flips its pixel, whatever the width or the tie" {
+    const base = tiltCamera(45, 28, false, .metal, Vec3.zero);
+    // Exact halves: 95 texels with the sprite at screen x 180, and 96 at 90.5 (the pivot of an odd sprite on a tie, and a tie of the grid).
+    const spots = [_]struct { x: f32, width: f32 }{ .{ .x = 180, .width = 95 }, .{ .x = 90.5, .width = 96 }, .{ .x = 180, .width = 96 }, .{ .x = 90.5, .width = 95 } };
+    for (spots) |spot| {
+        const foot0 = try groundPoint(base, spot.x, 600);
+        var first: ?Placed = null;
+        for (0..600) |n| {
+            const t: f32 = @floatFromInt(n);
+            const delta = Vec3.init(t * 0.0137, 0, -t * 0.0091);
+            const cam = tiltCamera(45, 28, false, .metal, delta);
+            const got = placed(cam, .{ 1, 1 }, foot0.add(delta), spot.width);
+            try testing.expectApproxEqAbs(@round(got.corner[0]), got.corner[0], 0.01);
+            if (first) |f| {
+                try testing.expectApproxEqAbs(f.corner[0], got.corner[0], 0.01);
+                try testing.expectApproxEqAbs(f.corner[1], got.corner[1], 0.01);
+            } else first = got;
+        }
+    }
+}
+
+test "frames of different widths share their left edge, and the feet stay within a pixel of the ground, on every grid" {
+    const cam = tiltCamera(50, 30, false, .metal, Vec3.zero);
+    const feet = [_]Vec3{ Vec3.init(-0.9, 0, -1.3), Vec3.init(0.31, 0, 0.12), Vec3.init(0.77, 0, -0.4), Vec3.init(-0.05, 0, 0.9) };
+    for ([_]f32{ 1, 0.75, 0.5 }) |g| for (feet) |foot| {
+        const truth = project(cam, foot);
+        const wide = placed(cam, .{ g, g }, foot, 96);
+        const odd = placed(cam, .{ g, g }, foot, 95);
+        const wide_target = [2]f32{ wide.corner[0] * g, wide.corner[1] * g };
+        try testing.expectApproxEqAbs(@round(wide_target[0]), wide_target[0], 0.01);
+        try testing.expectApproxEqAbs(@round(wide_target[1]), wide_target[1], 0.01);
+        // The same foot, 95 or 96 wide: the left edge does not move (the pivot of the odd one is half a texel from the middle).
+        try testing.expectApproxEqAbs(wide.corner[0], odd.corner[0], 0.01);
+        try testing.expectApproxEqAbs(wide.corner[1], odd.corner[1], 0.01);
+        for ([2]Placed{ wide, odd }) |got| {
+            try testing.expect(@abs(got.pivot[0] - truth[0]) <= 1.0 / g + 0.02);
+            try testing.expect(@abs(got.pivot[1] - truth[1]) <= 1.0 / g + 0.02);
+        }
+        try testing.expect(@abs(wide.pivot[0] - truth[0]) <= 0.5 / g + 0.02);
+    };
+}
+
+test "a world target with fewer pixels snaps to its own pixels, and a sprite it cannot place keeps its size" {
+    const cam = tiltCamera(45, 28, false, .metal, Vec3.zero);
+    const vp: g3.Viewport = .{ .width = vw, .height = vh };
+    const basis = gpu.BillboardBasis3d.of(&cam).withPixels(&cam, vp, .{ 0.5, 0.5 });
+    var card = hdCard(undefined, Vec3.init(1.1, 0, -0.7), .camera, 2);
+    basis.resolvePixels(&card);
+    const axes = basis.axes(&card);
+    const foot = Vec3.init(card.position[0], card.position[1], card.position[2]);
+    const left = project(cam, foot.sub(axes.right.scale(card.size[0] * 0.5)));
+    // The target pixel is two viewport pixels: the left edge lies on a multiple of 2.
+    try testing.expectApproxEqAbs(@round(left[0] * 0.5), left[0] * 0.5, 0.01);
+    try testing.expectApproxEqAbs(@round(left[1] * 0.5), left[1] * 0.5, 0.01);
+    // 96 texels at 2 pixels each, in viewport pixels.
+    const right = project(cam, foot.add(axes.right.scale(card.size[0] * 0.5)));
+    try testing.expectApproxEqAbs(@as(f32, 192), right[0] - left[0], 0.02);
+
+    // No viewport, a point behind the camera plane, an empty source: the billboard keeps `size` and `position`.
+    const none = gpu.BillboardBasis3d.of(&cam);
+    const behind = [_]Vec3{ cam.position().?.add(Vec3.init(0, 0, 5)), Vec3.init(std.math.nan(f32), 0, 0) };
+    var kept = hdCard(undefined, Vec3.init(1.1, 0, -0.7), .camera, 2);
+    none.resolvePixels(&kept);
+    try testing.expectEqual([2]f32{ 0.1, 0.1 }, kept.size);
+    for (behind) |at| {
+        var c = hdCard(undefined, at, .camera, 2);
+        basis.resolvePixels(&c);
+        try testing.expectEqual([2]f32{ 0.1, 0.1 }, c.size);
+    }
+    var empty = hdCard(undefined, Vec3.zero, .camera, 2);
+    empty.src.w = 0;
+    basis.resolvePixels(&empty);
+    try testing.expectEqual([2]f32{ 0.1, 0.1 }, empty.size);
+}
+
+test "picking and culling use the pixel-exact quad" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    const cam = tiltCamera(45, 28, false, .metal, Vec3.zero);
+    const foot = Vec3.init(0.4, 0, -0.5);
+    const list = [_]gpu.Billboard3d{hdCard(rig.tex, foot, .camera, 1)};
+    const vp: g3.Viewport = .{ .width = vw, .height = vh };
+    const at = project(cam, foot);
+    // 90 pixels above the foot is inside the 96 pixel sprite; 100 is above it; the nominal size is 0.1 metres, far less.
+    try testing.expect(gpu.pickBillboards3d(&cam, vp, at[0], at[1] - 90, &list, .{}) != null);
+    try testing.expect(gpu.pickBillboards3d(&cam, vp, at[0], at[1] - 100, &list, .{}) == null);
+    try testing.expect(gpu.pickBillboards3d(&cam, vp, at[0] + 40, at[1] - 10, &list, .{}) != null);
+    try testing.expect(gpu.pickBillboards3d(&cam, vp, at[0] + 60, at[1] - 10, &list, .{}) == null);
+    try testing.expect(gpu.pickBillboards3d(&cam, vp, at[0], at[1] - 90, &list, .{ .grid = .{ 0.5, 0.5 } }) != null);
+    const ray = cam.unproject(at[0], at[1] - 90, vp).?;
+    try testing.expect(gpu.pickBillboardsRay3d(&cam, ray, &list, .{}) == null);
+    try testing.expect(gpu.pickBillboardsRay3d(&cam, ray, &list, .{ .viewport = vp }) != null);
+    // A foot just left of the screen, its sprite (8 pixels per texel: 768 wide) still reaching in: kept; at the nominal size it is culled.
+    const off = try groundPoint(cam, -100, 400);
+    var wide = hdCard(rig.tex, off, .camera, 8);
+    const layers_wide = [_]gpu.Billboard3d{wide};
+    var layer = [_]gpu.Layer{.{ .scene3d = .{ .camera = cam, .billboards = &layers_wide } }};
+    _ = try rig.h.prepare(360, 800, .{ .layers = &layer });
+    try testing.expectEqual(@as(u32, 1), rig.h.scene3dStats().billboards);
+    wide.pixel_scale = null;
+    const layers_small = [_]gpu.Billboard3d{wide};
+    layer[0].scene3d.billboards = &layers_small;
+    _ = try rig.h.prepare(360, 800, .{ .layers = &layer });
+    try testing.expectEqual(@as(u32, 0), rig.h.scene3dStats().billboards);
 }
 
 // -- on the GPU ---------------------------------------------------------------------------------------------------------------

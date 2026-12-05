@@ -2970,6 +2970,13 @@ pub const Drawer = struct {
         }
         // Only a post bracket's effects read a kept depth (a lights-only bracket with post off has none).
         if (active.post != .world or !drawer.post.on()) added.keep_depth = false;
+        // The pixel grid billboards with `pixel_scale` snap to: the world target's pixels per layer unit (more or fewer than 1 on a scaled
+        // world target or in pixel-art mode).
+        drawer.scene.pixel_grid = .{ 1, 1 };
+        if (active.post == .world and active.offscreen == null and w != 0 and h != 0) {
+            const physical = postfx.physicalSize(drawer.post.effective(), main.width, main.height);
+            drawer.scene.pixel_grid = .{ @as(f32, @floatFromInt(physical[0])) / @as(f32, @floatFromInt(w)), @as(f32, @floatFromInt(physical[1])) / @as(f32, @floatFromInt(h)) };
+        }
         const index = try drawer.scene.addScene(added, w, h);
         if (drawer.scene.dof_frame) |dof_index| if (dof_index == index) {
             drawer.frame_dof = true;
@@ -3029,6 +3036,7 @@ pub const Drawer = struct {
             scene.dof = null;
             scene.soft_particles = false;
             scene.keep_depth = false;
+            drawer.scene.pixel_grid = .{ 1, 1 };
             const index = try drawer.scene.addScene(scene, target.tw, target.th);
             const at = drawer.batch.run_count;
             // The texture holds premultiplied colour, so the clear is premultiplied too.
