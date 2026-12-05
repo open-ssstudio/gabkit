@@ -179,7 +179,7 @@ test "hostile tables: huge offsets and sizes, overlap, misalignment, unknown kin
     base[0] = 'X';
     try std.testing.expectError(error.CorruptData, Pack.parse(base));
     @memcpy(base, fixture);
-    base[4] = 2;
+    base[4] = 3;
     try std.testing.expectError(error.VersionMismatch, Pack.parse(base));
 }
 
@@ -260,4 +260,177 @@ test "glyphAtlasId is subId of the UI id and glyphs/<code>" {
     const code: [1000]u8 = @splat('x');
     const joined = "glyphs/".* ++ code;
     try std.testing.expectEqual(assets.subId(ui, &joined), assets.glyphAtlasId(ui, &code));
+}
+
+// --- sealed entries (version 2) --------------------------------------------------------------------------------------
+
+/// The published test key. It protects nothing: the v2 fixture is sealed with it so that anyone can read the format.
+pub const test_key: assets.Key = .{ 0x47, 0x4b, 0x49, 0x54, 0x2d, 0x74, 0x65, 0x73, 0x74, 0x2d, 0x6b, 0x65, 0x79, 0x2d, 0x6e, 0x6f, 0x74, 0x2d, 0x61, 0x2d, 0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0x21, 0x21, 0x21, 0x21, 0x21, 0x21 };
+
+pub const marker = "ECONOMY-MARKER-sword=100";
+
+/// The v2 fixture. Regenerate only with a format version bump: it is the byte-level contract.
+pub const sealed_entries = [_]assets.NewEntry{
+    .{ .id = assets.idOfPath("textures/hero.png"), .kind = .texture, .payload = "GKTX-open" },
+    .{ .id = assets.idOfPath("economy/prices.table.json"), .kind = .config_table, .flags = 0, .payload = marker ++ " and more table bytes", .seal = true },
+    .{ .id = assets.idOfPath("economy/drops.table.json"), .kind = .config_table, .payload = "DROPS-MARKER-rate=0.25 and more", .seal = true },
+    .{ .id = assets.idOfPath("config/empty.raw"), .kind = .raw, .payload = "", .seal = true },
+};
+
+const sealed_fixture_array align(assets.alignment) = @embedFile("testdata/v2-sealed.gkpack").*;
+const sealed_fixture: []const u8 = &sealed_fixture_array;
+
+fn alignedCopy(a: std.mem.Allocator, bytes: []const u8) ![]align(assets.alignment) u8 {
+    const copy = try a.alignedAlloc(u8, .fromByteUnits(assets.alignment), bytes.len);
+    @memcpy(copy, bytes);
+    return copy;
+}
+
+test "builder output equals the committed v2 fixture byte for byte" {
+    const out = try assets.buildSealed(std.testing.allocator, &sealed_entries, &test_key);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualSlices(u8, sealed_fixture, out);
+    try std.testing.expectEqual(assets.sealed_format_version, std.mem.readInt(u16, out[4..6], .little));
+}
+
+test "a sealed pack reads empty until unsealed, then returns the exact bytes" {
+    const a = std.testing.allocator;
+    const bytes = try alignedCopy(a, sealed_fixture);
+    defer a.free(bytes);
+    var pack = try Pack.parse(bytes);
+    try pack.verify();
+    try std.testing.expect(pack.has_sealed);
+
+    for (sealed_entries) |e| {
+        const got = pack.find(e.id).?;
+        try std.testing.expectEqual(e.seal, got.sealed);
+        try std.testing.expectEqual(e.kind, got.kind);
+        if (e.seal) try std.testing.expectEqual(@as(usize, 0), got.payload.len) else try std.testing.expectEqualSlices(u8, e.payload, got.payload);
+    }
+    // The marker is not in the file.
+    try std.testing.expect(std.mem.find(u8, bytes, marker) == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "DROPS-MARKER") == null);
+
+    try pack.unseal(bytes, &test_key);
+    for (sealed_entries) |e| try std.testing.expectEqualSlices(u8, e.payload, pack.find(e.id).?.payload);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(pack.find(sealed_entries[1].id).?.payload.ptr) % 16);
+    // Unsealing again changes nothing.
+    try pack.unseal(bytes, &test_key);
+    try std.testing.expectEqualSlices(u8, sealed_entries[1].payload, pack.find(sealed_entries[1].id).?.payload);
+}
+
+test "unsealInto leaves the pack alone and copies into the caller's buffer" {
+    const pack = try Pack.parse(sealed_fixture);
+    var out: [64]u8 = undefined;
+    const got = try pack.unsealInto(sealed_entries[1].id, &test_key, &out);
+    try std.testing.expectEqualSlices(u8, sealed_entries[1].payload, got);
+    try std.testing.expect(std.mem.find(u8, sealed_fixture, marker) == null);
+    try std.testing.expectError(error.BufferTooSmall, pack.unsealInto(sealed_entries[1].id, &test_key, out[0..3]));
+    try std.testing.expectError(error.NotFound, pack.unsealInto(1, &test_key, &out));
+    // An entry that is not sealed is copied as it is.
+    try std.testing.expectEqualStrings("GKTX-open", try pack.unsealInto(sealed_entries[0].id, &test_key, &out));
+    try std.testing.expectError(error.AuthenticationFailed, pack.unsealInto(sealed_entries[1].id, &@as(assets.Key, @splat(0)), &out));
+}
+
+test "a wrong key, one flipped byte and swapped entries each fail authentication" {
+    const a = std.testing.allocator;
+    const bytes = try alignedCopy(a, sealed_fixture);
+    defer a.free(bytes);
+    var pack = try Pack.parse(bytes);
+    try std.testing.expectError(error.AuthenticationFailed, pack.unseal(bytes, &@as(assets.Key, @splat(7))));
+
+    // One flipped ciphertext byte.
+    @memcpy(bytes, sealed_fixture);
+    pack = try Pack.parse(bytes);
+    const start = std.mem.readInt(u64, bytes[assets.entryOffset(entryIndex(pack, sealed_entries[1].id)) + 8 ..][0..8], .little);
+    bytes[start + assets.seal.header_len + 3] ^= 1;
+    try std.testing.expectError(error.AuthenticationFailed, pack.unseal(bytes, &test_key));
+
+    // Two sealed payloads of equal length swapped: each decrypts with the other's id, which the check binds.
+    const same = [_]assets.NewEntry{
+        .{ .id = 10, .kind = .raw, .payload = "aaaaaaaa", .seal = true },
+        .{ .id = 20, .kind = .raw, .payload = "bbbbbbbb", .seal = true },
+    };
+    const built = try assets.buildSealed(a, &same, &test_key);
+    defer a.free(built);
+    var swapped = try Pack.parse(built);
+    const off0 = std.mem.readInt(u64, built[assets.entryOffset(0) + 8 ..][0..8], .little);
+    const off1 = std.mem.readInt(u64, built[assets.entryOffset(1) + 8 ..][0..8], .little);
+    var tmp: [assets.seal.header_len + 8]u8 = undefined;
+    @memcpy(&tmp, built[off0..][0..tmp.len]);
+    @memcpy(built[off0..][0..tmp.len], built[off1..][0..tmp.len]);
+    @memcpy(built[off1..][0..tmp.len], &tmp);
+    try std.testing.expectError(error.AuthenticationFailed, swapped.unseal(built, &test_key));
+}
+
+fn entryIndex(pack: Pack, id: assets.Id) u32 {
+    var i: u32 = 0;
+    while (pack.at(i).id != id) : (i += 1) {}
+    return i;
+}
+
+test "unseal allocates nothing" {
+    // `unseal` has no allocator parameter; the counter shows the copy below is the only allocation around it.
+    try std.testing.expectEqual(@as(usize, 3), @typeInfo(@TypeOf(Pack.unseal)).@"fn".param_types.len);
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const bytes = try alignedCopy(counting.allocator(), sealed_fixture);
+    defer counting.allocator().free(bytes);
+    var pack = try Pack.parse(bytes);
+    const before = counting.alloc_index;
+    try pack.unseal(bytes, &test_key);
+    try std.testing.expectEqual(before, counting.alloc_index);
+}
+
+test "a pack with nothing sealed stays version 1 and byte identical" {
+    // Asking for no seal with a key at hand changes nothing: this is the v1 fixture again.
+    const out = try assets.buildSealed(std.testing.allocator, &fixture_entries, &test_key);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualSlices(u8, fixture, out);
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, out[4..6], .little));
+    try std.testing.expectError(error.MissingKey, assets.build(std.testing.allocator, &sealed_entries));
+}
+
+test "version 1 packs refuse the storage flag, and version 2 refuses other bits" {
+    const a = std.testing.allocator;
+    const bytes = try alignedCopy(a, sealed_fixture);
+    defer a.free(bytes);
+    const Mutate = struct {
+        fn run(buf: []u8, field_offset: usize, comptime T: type, value: T) void {
+            std.mem.writeInt(T, buf[assets.header_size + field_offset ..][0..@sizeOf(T)], value, .little);
+            const count = std.mem.readInt(u32, buf[8..12], .little);
+            std.mem.writeInt(u64, buf[24..32], std.hash.XxHash3.hash(0, buf[assets.header_size..][0 .. count * assets.entry_size]), .little);
+        }
+    };
+    // Entry 0 is whichever id sorts first; set an unknown storage bit on it.
+    Mutate.run(bytes, 34, u16, 2);
+    try std.testing.expectError(error.BadReserved, Pack.parse(bytes));
+    @memcpy(bytes, sealed_fixture);
+    bytes[4] = 1;
+    try std.testing.expectError(error.BadReserved, Pack.parse(bytes));
+    @memcpy(bytes, sealed_fixture);
+    bytes[4] = 3;
+    try std.testing.expectError(error.VersionMismatch, Pack.parse(bytes));
+    // A sealed entry too short for its header.
+    @memcpy(bytes, sealed_fixture);
+    for (0..sealed_entries.len) |i| {
+        const row = assets.header_size + i * assets.entry_size;
+        if (std.mem.readInt(u16, bytes[row + 34 ..][0..2], .little) == 0) continue;
+        Mutate.run(bytes, i * assets.entry_size + 16, u64, 10);
+        break;
+    }
+    try std.testing.expectError(error.BadSealedPayload, Pack.parse(bytes));
+}
+
+test "diff compares sealed entries by stored bytes, before or after unsealing" {
+    const a = std.testing.allocator;
+    const old_bytes = try alignedCopy(a, sealed_fixture);
+    defer a.free(old_bytes);
+    const new_bytes = try alignedCopy(a, sealed_fixture);
+    defer a.free(new_bytes);
+    var old = try Pack.parse(old_bytes);
+    try old.unseal(old_bytes, &test_key);
+    var out: std.ArrayList(assets.Change) = .empty;
+    defer out.deinit(a);
+    try assets.diff(a, old, try Pack.parse(new_bytes), &out);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
 }
