@@ -5,20 +5,42 @@
 #import <UIKit/UIKit.h>
 #import <stdatomic.h>
 
+// ------------------------------------------------------------------------------------------------------------------ window
+
+// The window the game draws in: the key window of the foreground scene, else the first window.
+static UIWindow *gk_key_window(void) {
+    UIWindow *window = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
+            if (candidate.isKeyWindow) window = candidate;
+        }
+    }
+    if (window == nil) window = UIApplication.sharedApplication.windows.firstObject;
+    return window;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- keyboard
 
-// The visible keyboard height in points, measured from the bottom of the screen. Written on the main queue by the keyboard
+// The visible keyboard height in points, measured from the bottom of the window. Written on the main queue by the keyboard
 // notifications, read from any thread.
 static _Atomic(float) gk_keyboard_points = 0;
 
 static void gk_keyboard_frame(NSNotification *note) {
     NSValue *value = note.userInfo[UIKeyboardFrameEndUserInfoKey];
-    if (value == nil) return;
-    // The end frame is in the screen's coordinates, which follow the interface orientation.
-    CGRect end = value.CGRectValue;
-    CGRect screen = UIScreen.mainScreen.bounds;
-    float height = (float)(CGRectGetMaxY(screen) - CGRectGetMinY(end));
-    atomic_store(&gk_keyboard_points, height > 0 ? height : 0);
+    UIWindow *window = gk_key_window();
+    float height = 0;
+    if (value != nil && window != nil) {
+        // The end frame is in the screen's coordinates, which follow the interface orientation. Only the part that covers the
+        // window counts, and only when it reaches the window's bottom: a floating keyboard (iPad) does not cover the content.
+        CGRect end = value.CGRectValue;
+        if (!CGRectIsEmpty(end)) {
+            CGRect inWindow = [window convertRect:end fromCoordinateSpace:UIScreen.mainScreen.coordinateSpace];
+            CGRect covered = CGRectIntersection(inWindow, window.bounds);
+            if (!CGRectIsNull(covered) && CGRectGetMaxY(covered) >= CGRectGetMaxY(window.bounds) - 0.5) height = (float)CGRectGetHeight(covered);
+        }
+    }
+    atomic_store(&gk_keyboard_points, height);
 }
 
 // Observers are registered when the library loads, before any text input can show a keyboard: the show notification is posted
@@ -49,15 +71,7 @@ float gk_ios_keyboard_points(void) {
 @end
 
 static UIViewController *gk_top_controller(void) {
-    UIWindow *window = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
-        for (UIWindow *candidate in ((UIWindowScene *)scene).windows) {
-            if (candidate.isKeyWindow) window = candidate;
-        }
-    }
-    if (window == nil) window = UIApplication.sharedApplication.windows.firstObject;
-    UIViewController *top = window.rootViewController;
+    UIViewController *top = gk_key_window().rootViewController;
     while (top.presentedViewController != nil) top = top.presentedViewController;
     return top;
 }
@@ -66,8 +80,12 @@ static UIViewController *gk_top_controller(void) {
 /// when there is no view controller to present from.
 int gk_ios_share_text(const char *title, size_t title_len, const char *body, size_t body_len) {
     GKShareItem *item = [GKShareItem new];
-    item.title = [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding] ?: @"";
-    item.body = [[NSString alloc] initWithBytes:body length:body_len encoding:NSUTF8StringEncoding] ?: @"";
+    // Zig has checked the bytes are UTF-8; a nil here (bytes UTF-8 cannot decode) is still a refusal, never an empty share.
+    NSString *title_string = [[NSString alloc] initWithBytes:title length:title_len encoding:NSUTF8StringEncoding];
+    NSString *body_string = [[NSString alloc] initWithBytes:body length:body_len encoding:NSUTF8StringEncoding];
+    if (title_string == nil || body_string == nil) return 0;
+    item.title = title_string;
+    item.body = body_string;
     void (^present)(void) = ^{
         UIViewController *top = gk_top_controller();
         if (top == nil) return;
@@ -101,8 +119,13 @@ enum {
     GK_HAPTIC_DOUBLE = 4,
 };
 
+// One generator of each kind, made on first use and kept: the main queue is the only thread that touches them.
+static UISelectionFeedbackGenerator *gk_selection_generator;
+static UIImpactFeedbackGenerator *gk_impact_generators[3]; // light, medium, heavy
+
 static void gk_impact(UIImpactFeedbackStyle style, float intensity) {
-    UIImpactFeedbackGenerator *generator = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
+    UIImpactFeedbackGenerator *generator = gk_impact_generators[style];
+    if (generator == nil) generator = gk_impact_generators[style] = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
     [generator prepare];
     if (intensity > 0 && intensity < 1) [generator impactOccurredWithIntensity:intensity];
     else [generator impactOccurred];
@@ -113,9 +136,9 @@ void gk_ios_haptic(int kind, float intensity) {
     dispatch_async(dispatch_get_main_queue(), ^{
         switch (kind) {
         case GK_HAPTIC_SELECTION: {
-            UISelectionFeedbackGenerator *generator = [UISelectionFeedbackGenerator new];
-            [generator prepare];
-            [generator selectionChanged];
+            if (gk_selection_generator == nil) gk_selection_generator = [UISelectionFeedbackGenerator new];
+            [gk_selection_generator prepare];
+            [gk_selection_generator selectionChanged];
             break;
         }
         case GK_HAPTIC_LIGHT: gk_impact(UIImpactFeedbackStyleLight, intensity); break;

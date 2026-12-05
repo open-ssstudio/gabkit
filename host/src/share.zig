@@ -18,6 +18,7 @@ const Ios = struct {
 
     fn text(title: []const u8, body: []const u8) error{ShareUnavailable}!void {
         if (title.len > max_bytes or body.len > max_bytes - title.len) return error.ShareUnavailable;
+        if (!std.unicode.utf8ValidateSlice(title) or !std.unicode.utf8ValidateSlice(body)) return error.ShareUnavailable;
         if (gk_ios_share_text(title.ptr, title.len, body.ptr, body.len) == 0) return error.ShareUnavailable;
     }
 };
