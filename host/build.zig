@@ -143,6 +143,8 @@ pub fn build(b: *std.Build) void {
     b.step("test-drawer", "Run the drawer pixel tests (sprites, sprite layers, particles, materials, masks, UI cache) and the batch unit tests").dependOn(&b.addRunArtifact(drawer_tests).step);
     const sharp_tests = b.addTest(.{ .name = "sharp-tests", .root_module = debug.host, .filters = &.{ "tests.sharp.test.", "sharp samples carry the source bounds" } });
     b.step("test-sharp", "Run the sharp sprite filter tests: reference maths, shader model pixels, atlas edge and fallbacks").dependOn(&b.addRunArtifact(sharp_tests).step);
+    const view2d_tests = b.addTest(.{ .name = "view2d-tests", .root_module = debug.host, .filters = &.{"view2d.test."} });
+    b.step("test-view2d", "Run the 2D camera and world view tests").dependOn(&b.addRunArtifact(view2d_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
     b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
     const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.cards3d.test.", "tests.scene3d_cpu.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
@@ -890,6 +892,20 @@ pub fn build(b: *std.Build) void {
     sprites_check.stdio = .inherit;
     sprites_check.setCwd(b.path("."));
     test_step.dependOn(&sprites_check.step);
+    // The world 2D demo (GKIT-115.6 to 115.9): one scene file per feature in tools/world2d; `--check` asserts the pixels each scene needs.
+    const world2d_demo = addWorld2dDemo(b, native);
+    b.installArtifact(world2d_demo);
+    const world2d_run = b.addRunArtifact(world2d_demo);
+    world2d_run.addPassthruArgs();
+    world2d_run.stdio = .inherit;
+    world2d_run.setCwd(b.path("."));
+    b.step("world2d-demo", "Render the world 2D demo: world2d-demo -- [--out DIR] [--check]").dependOn(&world2d_run.step);
+    const world2d_check = b.addRunArtifact(addWorld2dDemo(b, debug));
+    world2d_check.addArg("--check");
+    world2d_check.stdio = .inherit;
+    world2d_check.setCwd(b.path("."));
+    b.step("world2d-demo-check", "Render the world 2D demo scenes and assert their pixels").dependOn(&world2d_check.step);
+    test_step.dependOn(&world2d_check.step);
     // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
     const text_fx_demo = addTextFxDemo(b, native);
     b.installArtifact(text_fx_demo);
@@ -3128,6 +3144,10 @@ fn addSharpDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
 
 fn addSpritesDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "sprites-demo", "tools/sprites-demo.zig");
+}
+
+fn addWorld2dDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "world2d-demo", "tools/world2d-demo.zig");
 }
 
 /// `gk_env3d` over host `m`: it reaches the renderer through the public hooks only (docs/3d.md "Environment module hooks"), so the host builds
