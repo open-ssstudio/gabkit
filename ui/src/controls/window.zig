@@ -179,6 +179,18 @@ pub const Hit = struct {
     tab: u8 = 0,
 };
 
+/// What a drag that takes a window out of its tab group or dock changes, kept so a cancelled drag puts it back.
+const Saved = struct {
+    rect: [max_windows]Rect,
+    dock: [max_windows]Dock,
+    group: [max_windows]u8,
+    active: [max_windows]bool,
+    slot: [max_windows]u8,
+    z: [max_windows]u16,
+    float_size: [max_windows][2]f32,
+    dock_size: [3]f32,
+};
+
 /// Where a dragged window would land if it were dropped now.
 pub const Drop = union(enum) {
     none,
@@ -216,6 +228,8 @@ pub const Set = struct {
     drag: Drag = .none,
     /// While a window is dragged: where releasing it would put it. The owner may draw `dropPreview`.
     drop: Drop = .none,
+    /// The layout before a drag took a window out of its group or edge; null when the drag changed none of that.
+    saved: ?Saved = null,
     /// How far the left and right columns reach in and how tall the bottom strip is, canvas pixels: set by the first
     /// window snapped to the edge and by resizing it, kept while the edge is empty, clamped to the bounds on use.
     dock_size: [3]f32 = .{ 320, 320, 240 },
@@ -410,6 +424,8 @@ pub const Set = struct {
                     if (@max(@abs(x - t.x), @abs(y - t.y)) < drag_slop) return true;
                     t.moving = true;
                     // Dragging a tab takes it out of its group; dragging a docked window takes it out of its edge.
+                    const w = &set.items[t.window];
+                    if ((t.from_tab and w.state.group != 0) or w.state.dock != .float) set.saved = set.snapshot();
                     if (t.from_tab) set.leaveGroup(t.window);
                     set.undock(t.window);
                     t.grab_x = std.math.clamp(t.grab_x, 0, @max(0, set.items[t.window].state.rect.w - 30));
@@ -465,6 +481,7 @@ pub const Set = struct {
             .resize => return true,
             .title => |t| {
                 if (t.moving) {
+                    set.saved = null;
                     set.applyDrop(t.window);
                     return true;
                 }
@@ -484,6 +501,41 @@ pub const Set = struct {
     pub fn cancel(set: *Set) void {
         set.drag = .none;
         set.drop = .none;
+        set.restore();
+    }
+
+    fn snapshot(set: *const Set) Saved {
+        var out: Saved = undefined;
+        for (set.items, 0..) |w, i| {
+            out.rect[i] = w.state.rect;
+            out.dock[i] = w.state.dock;
+            out.group[i] = w.state.group;
+            out.active[i] = w.state.active;
+            out.slot[i] = w.state.slot;
+            out.z[i] = w.state.z;
+            out.float_size[i] = w.float_size;
+        }
+        out.dock_size = set.dock_size;
+        return out;
+    }
+
+    /// Puts back what `snapshot` took, for a drag that ends without a drop.
+    fn restore(set: *Set) void {
+        const saved = set.saved orelse return;
+        set.saved = null;
+        for (set.items, 0..) |*w, i| {
+            w.state.rect = saved.rect[i];
+            w.state.dock = saved.dock[i];
+            w.state.group = saved.group[i];
+            w.state.active = saved.active[i];
+            w.state.slot = saved.slot[i];
+            w.state.z = saved.z[i];
+            w.float_size = saved.float_size[i];
+        }
+        set.dock_size = saved.dock_size;
+        set.order_dirty = true;
+        set.normalizeGroups();
+        set.layoutDocks();
     }
 
     /// A drag or resize is in progress: the owner holds back saving the layout until it ends.
@@ -574,8 +626,8 @@ pub const Set = struct {
             w.state.visible = false;
             set.changed(false);
         }
-        set.leaveGroup(i);
         set.letGo(i);
+        set.leaveGroup(i);
         set.layoutDocks();
     }
 
@@ -613,6 +665,7 @@ pub const Set = struct {
             .title => |t| if (t.window == i) {
                 set.drag = .none;
                 set.drop = .none;
+                set.restore();
             },
             .resize => |r| if (r.window == i) {
                 set.drag = .none;
@@ -810,6 +863,7 @@ pub const Set = struct {
         set.changed(false);
         if (left == 0) return;
         const next = &set.items[first.?];
+        defer set.raise(i);
         if (left == 1) {
             next.state.group = 0;
             next.state.active = true;
@@ -940,6 +994,18 @@ pub const Set = struct {
         }
     }
 
+    /// The most an edge's column or strip may reach in: half the width for a column, 60% of the height for the strip.
+    fn dockLimit(set: *const Set, e: usize) f32 {
+        return if (e == 2) set.bounds.h * dock_max_fraction_bottom else set.bounds.w * dock_max_fraction;
+    }
+
+    /// A size for an edge as `layoutDocks` would use it, at least `least`: what is stored, so a file never holds a
+    /// size the canvas could not show.
+    fn clampDock(set: *const Set, e: usize, size: f32, least: f32) f32 {
+        if (set.bounds.w <= 0 or set.bounds.h <= 0) return size;
+        return std.math.clamp(size, least, @max(least, set.dockLimit(e)));
+    }
+
     /// Snaps the window (and its group) to an edge, after the units already there. The first window of an empty edge
     /// sets how far the column reaches in or how tall the strip is.
     pub fn dockTo(set: *Set, i: usize, edge: Dock) void {
@@ -948,7 +1014,8 @@ pub const Set = struct {
         const count = set.dockUnits(edge, i, &taken);
         const w = &set.items[i];
         if (w.state.dock == .float) w.float_size = .{ w.state.rect.w, w.state.rect.h };
-        if (count == 0) set.dock_size[@intFromEnum(edge) - 1] = if (edge == .bottom) w.state.rect.h else w.state.rect.w;
+        const e = @intFromEnum(edge) - 1;
+        if (count == 0) set.dock_size[e] = set.clampDock(e, if (edge == .bottom) w.state.rect.h else w.state.rect.w, set.minSize(i)[if (edge == .bottom) 1 else 0]);
         w.state.slot = if (count == 0) 0 else set.items[taken[count - 1]].state.slot +| 1;
         w.state.dock = edge;
         set.syncGroup(i);
@@ -978,9 +1045,9 @@ pub const Set = struct {
     /// A drag of a docked window's inner edge: the whole column or strip follows.
     fn resizeDock(set: *Set, i: usize, start: Rect, dx: f32, dy: f32) void {
         switch (set.items[i].state.dock) {
-            .left => set.dock_size[0] = start.w + dx,
-            .right => set.dock_size[1] = start.w - dx,
-            .bottom => set.dock_size[2] = start.h - dy,
+            .left => set.dock_size[0] = set.clampDock(0, start.w + dx, 0),
+            .right => set.dock_size[1] = set.clampDock(1, start.w - dx, 0),
+            .bottom => set.dock_size[2] = set.clampDock(2, start.h - dy, 0),
             .float => return,
         }
         set.layoutDocks();
@@ -1067,11 +1134,11 @@ pub const Set = struct {
                 switch (edge) {
                     .float => return null,
                     .left, .right => {
-                        const w = @min(b.w * dock_max_fraction, if (empty) r.w else set.dock_size[@intFromEnum(edge) - 1]);
+                        const w = set.clampDock(@intFromEnum(edge) - 1, if (empty) r.w else set.dock_size[@intFromEnum(edge) - 1], 0);
                         return .{ .x = if (edge == .left) b.x else b.x + b.w - w, .y = b.y, .w = w, .h = b.h };
                     },
                     .bottom => {
-                        const h = @min(b.h * dock_max_fraction_bottom, if (empty) r.h else set.dock_size[2]);
+                        const h = set.clampDock(2, if (empty) r.h else set.dock_size[2], 0);
                         return .{ .x = b.x, .y = b.y + b.h - h, .w = b.w, .h = h };
                     },
                 }
@@ -1333,6 +1400,7 @@ pub const Set = struct {
         if (docks) if (wire.dock_sizes) |sizes| for (sizes, &set.dock_size) |v, *size| {
             size.* = coordinate(std.math.clamp(v, 0, 100000), size.*);
         };
+        for (0..3) |e| set.dock_size[e] = set.clampDock(e, set.dock_size[e], 0);
         if (wire.idle_fade) |f| if (std.math.isFinite(f)) {
             set.idle_fade = @floatCast(std.math.clamp(f, 0.1, 1));
         };

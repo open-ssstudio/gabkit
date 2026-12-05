@@ -470,7 +470,7 @@ test "window: a damaged version 3 layout is repaired: lone groups dissolve, one 
     try set.parse(text);
     // Group 1 had one window; group 2 has exactly one shown tab; group 3 had a hidden member, so e is alone.
     try near(0, set.dock_size[0]);
-    try near(100000, set.dock_size[1]);
+    try t.expect(set.dock_size[1] <= set.bounds.w / 2 + 0.01);
     try t.expectEqual(@as(u8, 0), set.items[0].state.group);
     try t.expectEqual(@as(u8, 2), set.items[1].state.group);
     try t.expect(set.items[1].state.active != set.items[2].state.active);
@@ -575,4 +575,94 @@ test "window: two wide columns on a narrow canvas shrink below their minimum rat
     set.setCollapsed(0, true);
     try near(set.items[0].state.rect.x, 0);
     try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+}
+
+test "window: a tab dragged out is the window on top, so a press in the overlap hits it" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    const target = set.items[1].state.rect;
+    dragTitle(&set, 0, target.x + 20, target.y + 10);
+    try t.expectEqual(@as(usize, 2), set.tabCount(0));
+    // Drag the shown tab (A) out by a few pixels more than the slop: it still overlaps B, now alone and shown.
+    const tab = set.tabRect(0, 0);
+    _ = set.press(tab.x + 5, tab.y + 5);
+    _ = set.move(tab.x + 5 + 20, tab.y + 5 + 30);
+    _ = set.release();
+    try t.expectEqual(@as(usize, 1), set.tabCount(0));
+    try t.expect(set.items[0].state.z != set.items[1].state.z);
+    try t.expect(set.items[0].state.z > set.items[1].state.z);
+    const r = set.items[0].state.rect;
+    try t.expectEqual(@as(usize, 0), set.at(r.x + r.w / 2, r.y + r.h / 2).?.window);
+    // A point of B outside A's new rectangle is B's.
+    try t.expectEqual(@as(usize, 1), set.at(target.x + 2, target.y + 2).?.window);
+}
+
+test "window: a cancelled drag puts a tab, a docked window and the dock size back" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    dragTitle(&set, 0, 10, 300);
+    dragTitle(&set, 1, set.items[2].state.rect.x + 20, set.items[2].state.rect.y + 10);
+    const docked = set.items[0].state;
+    const tabbed = set.items[1].state;
+    const size = set.dock_size;
+    // A docked window dragged off its edge and cancelled (a touch cancel) is back on it.
+    set.raise(0);
+    _ = set.press(docked.rect.x + 20, docked.rect.y + 10);
+    _ = set.move(500, 400);
+    try t.expectEqual(window.Dock.float, set.items[0].state.dock);
+    set.cancel();
+    try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+    try expectRect(docked.rect, set.items[0].state.rect);
+    try t.expectEqual(docked.slot, set.items[0].state.slot);
+    try t.expectEqual(size, set.dock_size);
+    try t.expect(!set.dragging());
+    // A tab dragged out and cancelled is a tab again, shown, in the same group.
+    const tab = set.tabRect(1, 1);
+    _ = set.press(tab.x + 5, tab.y + 5);
+    _ = set.move(tab.x + 200, tab.y + 200);
+    try t.expectEqual(@as(usize, 1), set.tabCount(1));
+    set.cancel();
+    try t.expectEqual(@as(usize, 2), set.tabCount(1));
+    try t.expectEqual(tabbed.group, set.items[1].state.group);
+    try expectRect(tabbed.rect, set.items[1].state.rect);
+    try t.expect(set.items[1].state.active != set.items[2].state.active);
+    // The shell closing mid-drag (suppressing the window, as F1 does) restores it too.
+    const r = set.items[0].state.rect;
+    _ = set.press(r.x + 20, r.y + 10);
+    _ = set.move(500, 400);
+    set.setSuppressed(0, true);
+    try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+    try t.expect(!set.dragging());
+    // Hiding a tab mid-drag leaves a sound group.
+    set.setSuppressed(0, false);
+    const t2 = set.tabRect(1, 0);
+    _ = set.press(t2.x + 5, t2.y + 5);
+    _ = set.move(t2.x + 200, t2.y + 200);
+    set.hide(1);
+    try t.expectEqual(@as(u8, 0), set.items[1].state.group);
+    try t.expectEqual(@as(u8, 0), set.items[2].state.group);
+}
+
+test "window: the stored dock size is what the canvas can show" {
+    var buffer: [5]window.Window = undefined;
+    var set = try dockSet(&buffer, sizes[0]);
+    set.items[0].state.rect.w = 100_000;
+    dragTitle(&set, 0, 10, 300);
+    try t.expect(set.dock_size[0] <= set.bounds.w / 2 + 0.01);
+    const r = set.items[0].state.rect;
+    _ = set.press(r.x + r.w - 2, r.y + 100);
+    _ = set.move(r.x + 50_000, r.y + 100);
+    _ = set.release();
+    try t.expect(set.dock_size[0] <= set.bounds.w / 2 + 0.01);
+    try t.expect(set.dock_size[0] >= 100);
+    // The preview of an edge with a column is as wide as the column would be.
+    set.raise(1);
+    _ = set.press(set.items[1].state.rect.x + 20, set.items[1].state.rect.y + 10);
+    _ = set.move(8, 300);
+    const preview = set.dropPreview().?;
+    try t.expect(preview.w <= set.bounds.w / 2 + 0.01);
+    set.cancel();
+    // A file with absurd sizes is clamped when read.
+    try set.parse("{\"version\":3,\"dock_sizes\":[99999,99999,99999],\"windows\":[]}");
+    try t.expect(set.dock_size[0] <= set.bounds.w / 2 + 0.01 and set.dock_size[2] <= set.bounds.h * 0.6 + 0.01);
 }
