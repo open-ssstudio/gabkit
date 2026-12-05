@@ -15,6 +15,7 @@ const logs = @import("log.zig");
 const windows = @import("windows.zig");
 const ConsoleDrawer = @import("console_drawer.zig");
 const WorldView = @import("world_panel.zig");
+const game_window = @import("game_window.zig");
 const dev_module = @import("dev.zig");
 const Dev = dev_module.Dev;
 const ui = host.ui;
@@ -26,6 +27,13 @@ const Context = host.app.Context;
 const Prop = kit.props.Prop;
 const Value = kit.props.Value;
 const Win = windows.Win;
+
+/// The View menu's ids for game windows start here, clear of `Cmd`.
+const game_cmd_base: u32 = 100;
+/// The name column of a game window's grid, canvas pixels.
+const game_name_w: f32 = 110;
+/// The most tabs a title bar has nodes for: one per window of the set.
+const max_tabs = windows.max_total;
 
 const max_text = console.line_bytes;
 const menu_height = 24;
@@ -101,25 +109,38 @@ fn check(cmd: Cmd, label: []const u8, shortcut: []const u8) kit.menus.Item {
 /// The menus' content. Controls reads it when a popup opens and toggles the marks of check and radio items in it.
 const MenuData = struct {
     file: [4]kit.menus.Item = undefined,
-    view: [9]kit.menus.Item = undefined,
+    /// The four built-in windows, one check per game window, then the layout items.
+    view: [9 + game_window.max_windows]kit.menus.Item = undefined,
+    view_len: usize = 0,
+    /// Where "Fade idle windows" sits in `view`.
+    fade_at: usize = 0,
     tools: [6]kit.menus.Item = undefined,
     help: [1]kit.menus.Item = undefined,
     menus: [4]kit.menus.Menu = undefined,
 
-    fn init(m: *MenuData) void {
+    fn init(m: *MenuData, games: []const game_window.Window, toggle: []const u8) void {
         const sep: kit.menus.Item = .{ .kind = .separator };
-        m.file = .{ item(.save, "Save overrides", "Ctrl+S"), item(.reset_all, "Reset all tunables", ""), sep, item(.close_tools, "Close dev tools", "F1") };
-        m.view = .{
+        m.file = .{ item(.save, "Save overrides", "Ctrl+S"), item(.reset_all, "Reset all tunables", ""), sep, item(.close_tools, "Close dev tools", toggle) };
+        m.view[0..4].* = .{
             check(.toggle_tunables, "Tunables", "Ctrl+F"),
             check(.toggle_profiler, "Profiler", ""),
             check(.toggle_world, "World", ""),
             check(.console, "Console", "Backtick"),
+        };
+        var n: usize = 4;
+        for (games, 0..) |*g, k| {
+            m.view[n] = .{ .kind = .check, .id = game_cmd_base + @as(u32, @intCast(k)), .label = g.title() };
+            n += 1;
+        }
+        m.fade_at = n + 1;
+        m.view[n..][0..5].* = .{
             sep,
             check(.fade_idle, "Fade idle windows", ""),
             item(.cycle_opacity, "Window opacity", ""),
             sep,
             item(.reset_layout, "Reset layout", ""),
         };
+        m.view_len = n + 5;
         m.tools = .{
             item(.pause, "Pause or resume", ""),
             item(.step, "Step one frame", ""),
@@ -131,16 +152,28 @@ const MenuData = struct {
         m.help = .{item(.hotkeys, "Hotkeys", "")};
         m.menus = .{
             .{ .label = "File", .items = &m.file },
-            .{ .label = "View", .items = &m.view },
+            .{ .label = "View", .items = m.view[0..m.view_len] },
             .{ .label = "Tools", .items = &m.tools },
             .{ .label = "Help", .items = &m.help },
         };
     }
 };
 
+/// What a game window's grid shows: its props, and a hash of each row as last shown, so a run of the callback writes only
+/// the rows that changed.
+const GameView = struct {
+    grid: Id,
+    props: []Prop,
+    shape: []u64,
+    value: []u64,
+    shown: usize = 0,
+};
+
 const Ids = struct {
-    /// The window frames, in `Win` order.
-    win: [windows.count]Id,
+    /// The window frames: the built-in ones in `Win` order, then the game's.
+    win: [windows.max_total]Id,
+    game_edit: Id,
+    drop_preview: Id,
     tunables_body: Id,
     profile_body: Id,
     console_body: Id,
@@ -235,11 +268,31 @@ pub const Panel = struct {
 
     /// The floating windows. `set.items` points into `set_items`, which is stable because the panel lives on the heap.
     set: kit.window.Set,
-    set_items: [windows.count]kit.window.Window = undefined,
+    set_items: [windows.max_total]kit.window.Window = undefined,
+    /// The game's windows (`Dev.game_windows`, which outlives the panel) and what their grids show.
+    games: []game_window.Window,
+    game_views: [game_window.max_windows]GameView = undefined,
+    game_edit_id: Id,
+    game_edit: kit.TextInput,
+    /// The row being edited in a game window's grid, in the field that opens over it.
+    editing_game: ?struct { window: usize, row: usize } = null,
+    /// An edit of a game value waiting for the next boundary: a scrub changes it many times a frame.
+    pending_edit: ?struct { window: usize, row: usize, edit: game_window.Edit } = null,
+    toggle_label: []const u8,
+    /// The `Dev` that owns this panel, set at each entry (events and the boundary), for edits staged outside them.
+    dev_ref: ?*Dev = null,
+    /// The tab nodes of each window's title bar, and what they were last written for.
+    tabs_root: [windows.max_total]Id = undefined,
+    tab_nodes: [windows.max_total][max_tabs]Id = undefined,
+    tab_label: [windows.max_total][max_tabs]Id = undefined,
+    tab_sig: [windows.max_total]u64 = @splat(0),
+    tab_valid: [windows.max_total]bool = @splat(false),
+    /// The drop highlight last written.
+    drop_shown: ?Rect = null,
     /// The body rectangles last placed, and whether each window was open and unfolded last frame.
-    body_rects: [windows.count]Rect = undefined,
-    body_valid: [windows.count]bool = @splat(false),
-    shown_prev: [windows.count]bool = @splat(false),
+    body_rects: [windows.max_total]Rect = undefined,
+    body_valid: [windows.max_total]bool = @splat(false),
+    shown_prev: [windows.max_total]bool = @splat(false),
     quick_prev: bool = false,
     focus_request: FocusRequest = .none,
     strips_shown: bool = false,
@@ -257,8 +310,9 @@ pub const Panel = struct {
     status_samples: u32 = 0,
     build_shown: ?u32 = null,
 
-    /// `saved` is the layout file's content (empty when there is none).
-    pub fn create(ctx: *Context, capacity: usize, saved: []const u8) !*Panel {
+    /// `saved` is the layout file's content (empty when there is none). `games` are the windows the game registered; they
+    /// stay valid until the panel is destroyed. `toggle` names the key that shows the tools, for the menu and the hint.
+    pub fn create(ctx: *Context, capacity: usize, saved: []const u8, games: []game_window.Window, toggle: []const u8) !*Panel {
         const a = ctx.gpa;
         const p = try a.create(Panel);
         errdefer a.destroy(p);
@@ -286,6 +340,10 @@ pub const Panel = struct {
             .textures = &.{},
             .ids = undefined,
             .set = undefined,
+            .games = games,
+            .toggle_label = toggle,
+            .game_edit_id = undefined,
+            .game_edit = undefined,
             .grid = undefined,
             .drop = undefined,
             .search_id = undefined,
@@ -353,6 +411,14 @@ pub const Panel = struct {
         errdefer p.prompt.deinit();
         p.log_search = try p.makeInput(p.log_search_id, ConsoleDrawer.search_bytes);
         errdefer p.log_search.deinit();
+        p.game_edit = try p.makeInput(p.game_edit_id, 128);
+        errdefer p.game_edit.deinit();
+        var made: usize = 0;
+        errdefer for (p.game_views[0..made]) |view| p.freeGameView(view);
+        for (games, 0..) |*g, k| {
+            p.game_views[k] = try p.makeGameView(k, g);
+            made += 1;
+        }
         try p.log_view.bind(&p.screen, &p.controls, p.ids.console_body);
         try p.world_view.bind(&p.screen, p.ids.world_view);
         try p.setupChrome();
@@ -385,6 +451,8 @@ pub const Panel = struct {
         const a = p.a;
         p.drawer.deinit();
         p.target.deinit();
+        for (p.game_views[0..p.games.len]) |view| p.freeGameView(view);
+        p.game_edit.deinit();
         p.log_search.deinit();
         p.prompt.deinit();
         p.edit.deinit();
@@ -398,6 +466,32 @@ pub const Panel = struct {
         a.free(p.entries);
         a.free(p.props);
         a.destroy(p);
+    }
+
+    /// The grid of game window `k`: its row pool and the props it shows, which are made once for the window's row count.
+    fn makeGameView(p: *Panel, k: usize, g: *const game_window.Window) !GameView {
+        var path: [32]u8 = undefined;
+        const grid = p.find(std.fmt.bufPrint(&path, "WinGame{d}/Body/Rows", .{k}) catch unreachable);
+        const rows = g.rows.slots.len;
+        try p.controls.setRows(grid, "DtPropRow", .{ .viewport = @as(f32, @floatFromInt(rows)) * windows.game_row });
+        const props = try p.a.alloc(Prop, rows);
+        errdefer p.a.free(props);
+        const shape = try p.a.alloc(u64, rows);
+        errdefer p.a.free(shape);
+        const value = try p.a.alloc(u64, rows);
+        errdefer p.a.free(value);
+        // Reserve the visibility map for every row once, as the property grid of the Tunables window does.
+        @memset(props, .{ .name = "", .kind = .section, .collapsed = true });
+        try p.controls.setProps(grid, props, p.drop);
+        try p.controls.setProps(grid, props[0..0], p.drop);
+        try p.controls.setNameWidth(grid, game_name_w);
+        return .{ .grid = grid, .props = props, .shape = shape, .value = value };
+    }
+
+    fn freeGameView(p: *Panel, view: GameView) void {
+        p.a.free(view.value);
+        p.a.free(view.shape);
+        p.a.free(view.props);
     }
 
     /// The property grid's row pool height: the display's height in pixels (so a window resized up to it never regrows
@@ -417,10 +511,16 @@ pub const Panel = struct {
 
     fn bindIds(p: *Panel) !void {
         const win_names = [windows.count][]const u8{ "WinTunables", "WinProfiler", "WinWorld", "WinConsole" };
-        var frames: [windows.count]Id = undefined;
-        for (&frames, win_names) |*id, name| id.* = p.find(name);
+        var frames: [windows.max_total]Id = undefined;
+        for (frames[0..windows.count], win_names) |*id, name| id.* = p.find(name);
+        for (0..p.games.len) |k| {
+            var name: [16]u8 = undefined;
+            frames[windows.count + k] = p.find(std.fmt.bufPrint(&name, "WinGame{d}", .{k}) catch unreachable);
+        }
         p.ids = .{
             .win = frames,
+            .game_edit = p.find("GameEdit"),
+            .drop_preview = p.find("DropPreview"),
             .tunables_body = p.find("WinTunables/Body"),
             .profile_body = p.find("WinProfiler/Body"),
             .console_body = p.find("WinConsole/Body"),
@@ -468,18 +568,34 @@ pub const Panel = struct {
         p.edit_id = p.ids.edit;
         p.prompt_id = p.ids.prompt;
         p.log_search_id = p.ids.console_search;
+        p.game_edit_id = p.ids.game_edit;
+    }
+
+    /// The first-run state of every window for a canvas: the built-in ones, then the game's.
+    fn layoutDefaults(p: *const Panel, w: f32, h: f32) [windows.max_total]kit.window.State {
+        var list: [windows.max_total]kit.window.State = undefined;
+        list[0..windows.count].* = windows.defaults(w, h);
+        for (p.games, 0..) |*g, k| list[windows.count + k] = windows.gameDefault(g, k, w, h);
+        return list;
     }
 
     /// Binds the window frames, gives them the first-run layout for this canvas and then the saved one.
     fn setupWindows(p: *Panel, canvas: [2]f32, saved: []const u8) !void {
-        p.set = try .init(&p.set_items, &windows.configs);
+        var configs: [windows.max_total]kit.window.Config = undefined;
+        configs[0..windows.count].* = windows.configs;
+        for (p.games, 0..) |*g, k| configs[windows.count + k] = windows.gameConfig(g);
+        p.set = try .init(&p.set_items, configs[0 .. windows.count + p.games.len]);
         p.set.above = p.ids.menu_bar;
         p.set.setBounds(windows.bounds(canvas[0], canvas[1]));
-        for (p.set.items, windows.defaults(canvas[0], canvas[1])) |*w, state| {
+        const defaults = p.layoutDefaults(canvas[0], canvas[1]);
+        for (p.set.items, defaults[0..p.set.items.len]) |*w, state| {
             w.defaults = state;
             w.state = state;
         }
-        for (0..windows.count) |i| try p.set.bind(&p.screen, i, p.ids.win[i]);
+        for (0..p.set.items.len) |i| {
+            try p.set.bind(&p.screen, i, p.ids.win[i]);
+            try p.bindTabs(i);
+        }
         if (saved.len != 0) p.set.parse(saved) catch |err| {
             p.layout_error = err;
         };
@@ -488,10 +604,25 @@ pub const Panel = struct {
         p.set.dirty = false;
     }
 
+    /// Finds the tab nodes in a window's title bar and warms their states and labels, so showing tabs later allocates nothing.
+    fn bindTabs(p: *Panel, i: usize) !void {
+        const rt = &p.screen.runtime;
+        const frame = p.ids.win[i];
+        p.tabs_root[i] = rt.findFrom(frame, "Bar/Tabs").?;
+        for (0..max_tabs) |k| {
+            var path: [24]u8 = undefined;
+            const tab = rt.findFrom(p.tabs_root[i], std.fmt.bufPrint(&path, "t{d}", .{k + 1}) catch unreachable).?;
+            p.tab_nodes[i][k] = tab;
+            p.tab_label[i][k] = rt.findFrom(tab, "Label").?;
+            try p.screen.node(p.tab_label[i][k]).reserveText(game_window.max_name_bytes + 8, null);
+            for ([_][]const u8{ "active", "idle" }) |state| try p.screen.node(tab).setState("dock_tab", state);
+        }
+    }
+
     /// Menus, dropdown items and tooltips.
     fn setupChrome(p: *Panel) !void {
         const c = &p.controls;
-        p.menu.init();
+        p.menu.init(p.games, p.toggle_label);
         try c.setMenuPopups(&.{ p.find("Menu0"), p.find("Menu1"), p.find("Menu2") }, 64);
         try c.setMenuBar(p.ids.menu_bar, &p.menu.menus);
         try c.setDropdown(p.ids.quality, p.ids.drop_quality, &quality_items);
@@ -814,6 +945,12 @@ pub const Panel = struct {
         p.set.show(i);
     }
 
+    /// A game window's View entry: closes the window, or shows it (a tab behind another one comes to the front).
+    fn toggleGame(p: *Panel, k: usize) void {
+        const i = windows.count + k;
+        if (p.set.open(i)) p.set.hide(i) else p.set.show(i);
+    }
+
     fn nextOpacity(current: f32) f32 {
         const steps = [_]f32{ 1, 0.85, 0.7, 0.55 };
         for (steps) |step| if (step < current - 0.01) return step;
@@ -836,12 +973,13 @@ pub const Panel = struct {
             .fade_idle => p.set.setIdleFade(if (p.set.idle_fade < 1) 1 else idle_fade),
             .cycle_opacity => if (p.set.focused) |i|
                 p.set.setOpacity(i, nextOpacity(p.set.items[i].state.opacity))
-            else for (0..windows.count) |i|
+            else for (0..p.set.items.len) |i|
                 p.set.setOpacity(i, nextOpacity(p.set.items[i].state.opacity)),
             .reset_layout => {
                 // The layout file kept after a failed read is overwritten from now on.
                 dev.layout_hold = false;
-                p.set.resetLayout(&windows.defaults(@floatFromInt(p.target.width), @floatFromInt(p.target.height)));
+                const defaults = p.layoutDefaults(@floatFromInt(p.target.width), @floatFromInt(p.target.height));
+                p.set.resetLayout(defaults[0..p.set.items.len]);
                 if (!host.profiler.enabled) p.set.items[profiler_at].state.visible = false;
             },
             .pause => if (time.step_left != 0) time.interruptStep() else time.setPaused(!time.paused),
@@ -866,13 +1004,16 @@ pub const Panel = struct {
                 dev.commands.ring.clear();
                 p.log_view.follow();
             },
-            .hotkeys => try p.say("F1 dev tools   ` console window   Ctrl+S save overrides   Ctrl+F search tunables   Esc leaves a field"),
+            .hotkeys => {
+                var line: [128]u8 = undefined;
+                try p.say(std.fmt.bufPrint(&line, "{s} dev tools   ` console window   Ctrl+S save overrides   Ctrl+F search tunables   Esc leaves a field", .{p.toggle_label}) catch "dev tools hotkeys");
+            },
         }
     }
 
     fn drain(p: *Panel, dev: *Dev, ctx: *Context) !void {
         while (p.controls.poll()) |e| {
-            if (e.node == p.search_id or e.node == p.edit_id or e.node == p.prompt_id or e.node == p.log_search_id) {
+            if (e.node == p.search_id or e.node == p.edit_id or e.node == p.prompt_id or e.node == p.log_search_id or e.node == p.game_edit_id) {
                 const input = p.inputFor(e.node);
                 if (e.kind == .focus_changed) input.setFocus(e.focused);
                 if (e.kind == .pressed) _ = try input.tap(e.x, e.y);
@@ -891,11 +1032,14 @@ pub const Panel = struct {
                     else => {},
                 }
             }
+            for (p.game_views[0..p.games.len], 0..) |view, k| if (e.node == view.grid) try p.gameEvent(k, e);
             if (p.log_view.handle(e)) continue;
             switch (e.kind) {
                 // `setQuality` ignores the echo of the tier the toolbar was just synced to.
                 .selected => if (e.node == p.ids.quality) dev.setQuality(@intCast(e.index)),
-                .menu_activated => if (std.enums.fromInt(Cmd, e.index)) |cmd| try p.command(dev, ctx, cmd),
+                .menu_activated => if (std.enums.fromInt(Cmd, e.index)) |cmd| {
+                    try p.command(dev, ctx, cmd);
+                } else if (e.index >= game_cmd_base and e.index - game_cmd_base < p.games.len) p.toggleGame(e.index - game_cmd_base),
                 .clicked => try p.clicked(dev, ctx, e.node),
                 else => {},
             }
@@ -912,6 +1056,11 @@ pub const Panel = struct {
         while (p.log_search.poll()) |e| switch (e) {
             .changed => p.log_view.setSearch(p.log_search.value()),
             .canceled, .submitted => try p.controls.blur(),
+        };
+        while (p.game_edit.poll()) |e| switch (e) {
+            .changed => {},
+            .canceled => try p.endGameEdit(false),
+            .submitted => try p.endGameEdit(true),
         };
         while (p.prompt.poll()) |e| switch (e) {
             .changed => {},
@@ -992,11 +1141,11 @@ pub const Panel = struct {
     }
 
     fn inputFor(p: *Panel, id: Id) *kit.TextInput {
-        return if (id == p.search_id) &p.search else if (id == p.edit_id) &p.edit else if (id == p.log_search_id) &p.log_search else &p.prompt;
+        return if (id == p.search_id) &p.search else if (id == p.edit_id) &p.edit else if (id == p.log_search_id) &p.log_search else if (id == p.game_edit_id) &p.game_edit else &p.prompt;
     }
 
     fn syncText(p: *Panel, ctx: *Context, open: bool) !void {
-        const needed = open and (p.search.wantsText() or p.edit.wantsText() or p.prompt.wantsText() or p.log_search.wantsText());
+        const needed = open and (p.search.wantsText() or p.edit.wantsText() or p.prompt.wantsText() or p.log_search.wantsText() or p.game_edit.wantsText());
         if (needed == p.text_owned) return;
         if (needed) {
             p.text_previous = sdl.SDL_TextInputActive(ctx.window);
@@ -1013,6 +1162,7 @@ pub const Panel = struct {
     fn focusedInput(p: *Panel) ?*kit.TextInput {
         if (p.prompt.isFocused()) return &p.prompt;
         if (p.edit.isFocused()) return &p.edit;
+        if (p.game_edit.isFocused()) return &p.game_edit;
         if (p.log_search.isFocused()) return &p.log_search;
         if (p.search.isFocused()) return &p.search;
         return null;
@@ -1072,9 +1222,11 @@ pub const Panel = struct {
             try p.blurTunables();
         }
         if (p.set.focused != console_at) try p.blurConsole();
+        if (p.editing_game) |editing| if (p.set.focused != windows.count + editing.window) try p.endGameEdit(false);
     }
 
     pub fn consume(p: *Panel, dev: *Dev, ctx: *Context, e: host.app.Event) !bool {
+        p.dev_ref = dev;
         const was_capturing = p.capturing();
         const consumed = try p.consumeEvent(dev, ctx, e);
         // A dropdown gets the focus back when its list closes (a pick, Esc, a click outside): blur it, so a key after a
@@ -1106,8 +1258,9 @@ pub const Panel = struct {
                         const hit = p.set.press(v.x, v.y).?;
                         try p.syncFieldFocus(&dev.registry);
                         p.held = true;
+                        if (hit.window >= windows.count) p.games[hit.window - windows.count].wake = true;
                         switch (hit.part) {
-                            .title, .edge => return true,
+                            .title, .edge, .tab => return true,
                             .body => if (host.profiler.enabled and hit.window == profiler_at and p.profile.click(v.x, v.y)) {
                                 p.graph_held = true;
                                 return true;
@@ -1257,6 +1410,7 @@ pub const Panel = struct {
         try p.endEdit(registry, false);
         try p.blurTunables();
         try p.blurConsole();
+        try p.endGameEdit(false);
         if (p.controls.focused() != null) try p.controls.blur();
     }
 
@@ -1315,7 +1469,10 @@ pub const Panel = struct {
         p.edit.setFocus(false);
         p.prompt.setFocus(false);
         p.log_search.setFocus(false);
+        p.game_edit.setFocus(false);
         p.editing = null;
+        p.editing_game = null;
+        try p.screen.node(p.game_edit_id).set(.visible, false);
         try p.screen.node(p.edit_id).set(.visible, false);
         try p.controls.blur();
         try p.controls.hoverLeave();
@@ -1349,7 +1506,7 @@ pub const Panel = struct {
     /// Places the contents of each window's body. Everything but the Profiler's plotted rectangles is relative to the
     /// body, so only a new size moves nodes; the Profiler also follows the window's position.
     fn placeBodies(p: *Panel) !void {
-        for (0..windows.count) |i| {
+        for (0..p.set.items.len) |i| {
             const r = p.set.bodyRect(i);
             const have = p.body_valid[i];
             const old = p.body_rects[i];
@@ -1358,6 +1515,13 @@ pub const Panel = struct {
             p.body_valid[i] = true;
             const resized = !have or r.w != old.w or r.h != old.h;
             const ids = &p.ids;
+            if (i >= windows.count) {
+                if (resized) {
+                    const pad_game = windows.game_pad;
+                    try p.setRect(p.game_views[i - windows.count].grid, pad_game, pad_game, @max(40, r.w - 2 * pad_game), @max(windows.game_row, r.h - 2 * pad_game));
+                }
+                continue;
+            }
             switch (@as(Win, @enumFromInt(i))) {
                 .tunables => if (resized) {
                     const inner = @max(40, r.w - 2 * pad);
@@ -1388,10 +1552,10 @@ pub const Panel = struct {
         }
     }
 
+    /// A window's mark is whether it is open in the layout: a tab behind another one is still checked.
     fn syncMenus(p: *Panel) void {
-        const open = [_]bool{ p.set.open(tunables_at), p.set.open(profiler_at), p.set.open(@intFromEnum(Win.world)), p.set.open(console_at) };
-        for (open, p.menu.view[0..4]) |on, *entry| entry.checked = on;
-        p.menu.view[5].checked = p.set.idle_fade < 1;
+        for (p.set.items, p.menu.view[0 .. 4 + p.games.len]) |w, *entry| entry.checked = w.state.visible;
+        p.menu.view[p.menu.fade_at].checked = p.set.idle_fade < 1;
     }
 
     /// The toolbar and status bar: only the values that changed are written. The status bar refreshes every
@@ -1477,8 +1641,8 @@ pub const Panel = struct {
         p.screen.setCanvas(canvas, canvas);
         // The windows follow the canvas: until the user arranged them they take the first-run layout for the new size.
         p.set.setBounds(windows.bounds(canvas[0], canvas[1]));
-        const defaults = windows.defaults(canvas[0], canvas[1]);
-        for (p.set.items, defaults) |*w, state| {
+        const defaults = p.layoutDefaults(canvas[0], canvas[1]);
+        for (p.set.items, defaults[0..p.set.items.len]) |*w, state| {
             w.defaults = state;
             if (!p.set.customized) w.state.rect = state.rect;
         }
@@ -1512,10 +1676,12 @@ pub const Panel = struct {
             dev.console_toggle = false;
             if (shell) try p.toggleWindow(.console);
         }
-        for (0..windows.count) |i| set.setSuppressed(i, !(shell or (quick and i == console_at)));
-        for (0..windows.count) |i| {
+        for (0..set.items.len) |i| set.setSuppressed(i, !(shell or (quick and i == console_at)));
+        for (0..set.items.len) |i| {
             const now = set.open(i) and !set.items[i].state.collapsed;
             if (p.shown_prev[i] and !now) try p.windowGone(dev, i);
+            // A game window that comes on screen fills at once.
+            if (i >= windows.count and now and !p.shown_prev[i]) p.games[i - windows.count].wake = true;
             // The Profiler's plots kept what they showed when it went away: draw them afresh when it comes back.
             if (host.profiler.enabled and i == profiler_at and now and !p.shown_prev[i]) p.profile.invalidate();
             p.shown_prev[i] = now;
@@ -1531,11 +1697,12 @@ pub const Panel = struct {
                 try p.blurTunables();
             },
             console_at => try p.blurConsole(),
-            else => {},
+            else => if (p.editing_game) |editing| if (windows.count + editing.window == i) try p.endGameEdit(false),
         }
     }
 
     pub fn update(p: *Panel, dev: *Dev, ctx: *Context, dt: f32) !void {
+        p.dev_ref = dev;
         const update_zone = host.profiler.zone("devtools.update");
         var update_open = true;
         errdefer if (update_open) update_zone.end();
@@ -1546,6 +1713,8 @@ pub const Panel = struct {
         _ = p.set.step(dt);
         try p.set.apply(&p.screen);
         try p.placeBodies();
+        try p.syncTabs();
+        try p.syncDropPreview();
         try p.placeStrips(shell);
         switch (p.focus_request) {
             .none => {},
@@ -1569,6 +1738,7 @@ pub const Panel = struct {
             else
                 p.updateValues(&dev.registry);
         }
+        try p.updateGames(dev, dt);
         if (p.set.open(console_at) and p.set.bodyVisible(console_at)) try p.log_view.refresh(&p.screen, &dev.commands.ring);
         if (p.set.open(world_at) and p.set.bodyVisible(world_at)) try p.world_view.refresh(&p.screen, dev.commands.world);
         if (p.want_save) {
@@ -1591,6 +1761,7 @@ pub const Panel = struct {
         try p.edit.step(dt);
         try p.prompt.step(dt);
         try p.log_search.step(dt);
+        try p.game_edit.step(dt);
         try p.drain(dev, ctx);
 
         // A Profiler draw rewrites its labels and plots, and the dev UI renders again: the tab draws only when what it
@@ -1622,6 +1793,228 @@ pub const Panel = struct {
             });
             p.painted = true;
         }
+    }
+
+    // ── tabs and the drop highlight ─────────────────────────────────────────────────────────────
+
+    /// Writes each shown window's title bar: the tabs of its group in place of the title, or just the title. Only a change
+    /// of the group, the active tab or the width writes nodes.
+    fn syncTabs(p: *Panel) !void {
+        const set = &p.set;
+        for (0..set.items.len) |i| {
+            if (!set.open(i)) {
+                p.tab_valid[i] = false;
+                continue;
+            }
+            const n = @min(set.tabCount(i), max_tabs);
+            var sig: u64 = n;
+            if (n > 1) {
+                sig = sig *% 31 +% set.tabIndex(i);
+                sig = sig *% 31 +% @as(u32, @bitCast(set.tabRect(i, 0).w));
+                for (0..n) |k| sig = sig *% 31 +% set.tabMember(i, k);
+            }
+            if (p.tab_valid[i] and p.tab_sig[i] == sig) continue;
+            p.tab_valid[i] = true;
+            p.tab_sig[i] = sig;
+            const screen = &p.screen;
+            const binding = set.items[i].binding.?;
+            try screen.node(binding.title).set(.visible, n <= 1);
+            try screen.node(p.tabs_root[i]).set(.visible, n > 1);
+            for (0..max_tabs) |k| {
+                const tab = screen.node(p.tab_nodes[i][k]);
+                try tab.set(.visible, k < n and n > 1);
+                if (k >= n or n <= 1) continue;
+                const member = set.tabMember(i, k);
+                const rect = set.tabRect(i, k);
+                try tab.set(.x, rect.x - set.items[i].state.rect.x - set.items[i].skin.border);
+                try tab.set(.w, .{ .px = rect.w });
+                try tab.set(.h, .{ .px = rect.h });
+                try screen.node(p.tab_label[i][k]).set(.text, .{ .literal = set.items[member].title });
+                try tab.setState("dock_tab", if (member == i) "active" else "idle");
+            }
+        }
+    }
+
+    /// The highlight over the title bar, edge column or strip a dragged window would drop into.
+    fn syncDropPreview(p: *Panel) !void {
+        const want = p.set.dropPreview();
+        if (std.meta.eql(want, p.drop_shown)) return;
+        p.drop_shown = want;
+        const node = p.screen.node(p.ids.drop_preview);
+        if (want) |r| {
+            try node.set(.x, r.x);
+            try node.set(.y, r.y);
+            try node.set(.w, .{ .px = r.w });
+            try node.set(.h, .{ .px = r.h });
+        }
+        try node.set(.visible, want != null);
+    }
+
+    // ── game windows ────────────────────────────────────────────────────────────────────────────
+
+    /// Runs the callback of every game window that is open and unfolded and due, and shows what it wrote. A click queued on
+    /// a button reaches the callback now, at the boundary, between the dev tools' event and the next tick.
+    fn updateGames(p: *Panel, dev: *Dev, dt: f32) !void {
+        try p.flushEdit(dev);
+        for (p.games, 0..) |*g, k| {
+            const i = windows.count + k;
+            if (!(p.set.open(i) and p.set.bodyVisible(i))) continue;
+            const queued = g.rows.click != null;
+            if (queued) dev.beforeCommand();
+            if (!g.tick(dt)) continue;
+            if (queued) dev.touch();
+            try p.publishGame(k);
+        }
+    }
+
+    fn propOf(s: *const game_window.Slot) Prop {
+        switch (s.shape) {
+            .text => return .{ .name = "", .kind = .string, .value = .{ .string = s.line() }, .read_only = true, .wide = true },
+            .button => return .{ .name = s.line(), .kind = .string, .value = .{ .string = "" }, .button = true },
+            .value => {
+                var prop: Prop = .{ .name = s.line(), .kind = .float, .min = s.range.min, .max = s.range.max, .step = s.range.step };
+                switch (s.current) {
+                    .bool => |v| prop = .{ .name = s.line(), .kind = .bool, .value = .{ .bool = v } },
+                    .int => |v| {
+                        prop.kind = .int;
+                        prop.value = .{ .int = v };
+                    },
+                    .float => |v| prop.value = .{ .float = v },
+                    .choice => |v| prop = .{ .name = s.line(), .kind = .choice, .value = .{ .choice = v }, .items = s.items },
+                }
+                return prop;
+            },
+        }
+    }
+
+    fn valueBits(s: *const game_window.Slot) u64 {
+        return switch (s.shape) {
+            .text => game_window.hash(s.line()),
+            .button => 0,
+            .value => switch (s.current) {
+                .bool => |v| @intFromBool(v),
+                .int => |v| @bitCast(v),
+                .float => |v| @bitCast(v),
+                .choice => |v| v,
+            },
+        };
+    }
+
+    /// Shows the rows of game window `k`. A new row count or a changed row shape or label rebuilds the grid; otherwise only the
+    /// rows whose text or value changed are written.
+    fn publishGame(p: *Panel, k: usize) !void {
+        const rows = &p.games[k].rows;
+        const view = &p.game_views[k];
+        var reshape = rows.len != view.shown;
+        for (rows.slots[0..rows.len], view.props[0..rows.len], view.shape[0..rows.len], 0..) |*slot, *prop, *shown_shape, i| {
+            prop.* = propOf(slot);
+            const shape = shapeOf(slot);
+            if (i >= view.shown or shown_shape.* != shape) reshape = true;
+            shown_shape.* = shape;
+        }
+        if (reshape) {
+            try p.controls.setProps(view.grid, view.props[0..rows.len], p.drop);
+            for (rows.slots[0..rows.len], view.value[0..rows.len]) |*slot, *value| value.* = valueBits(slot);
+            view.shown = rows.len;
+            return;
+        }
+        for (rows.slots[0..rows.len], view.value[0..rows.len], 0..) |*slot, *shown, i| {
+            const now = valueBits(slot);
+            if (now == shown.*) continue;
+            shown.* = now;
+            try p.controls.setPropValue(view.grid, @intCast(i), view.props[i].value);
+        }
+    }
+
+    fn shapeOf(slot: *const game_window.Slot) u64 {
+        const base: u64 = @as(u64, @intFromEnum(slot.shape)) << 8 | @intFromEnum(slot.number);
+        const label = if (slot.shape == .text) 0 else game_window.hash(slot.line());
+        return base ^ label ^ (@as(u64, slot.items.len) << 16);
+    }
+
+    fn gameEvent(p: *Panel, k: usize, e: kit.controls.Event) !void {
+        const g = &p.games[k];
+        g.wake = true;
+        if (e.index >= g.rows.len) return;
+        const slot = &g.rows.slots[e.index];
+        switch (e.kind) {
+            .prop_changed, .prop_committed => if (slot.shape == .value) {
+                const edit: game_window.Edit = switch (e.prop) {
+                    .bool => |v| .{ .bool = v },
+                    .int => |v| .{ .int = v },
+                    .float => |v| .{ .float = v },
+                    .choice => |v| .{ .choice = v },
+                    else => return,
+                };
+                try p.stageEdit(k, e.index, edit);
+            },
+            .pick_request => if (slot.shape == .button) g.rows.queueClick(e.index),
+            .edit_request => if (slot.shape == .value and (slot.number == .int or slot.number == .float)) try p.beginGameEdit(k, e.index),
+            else => {},
+        }
+    }
+
+    /// Holds an edit until the next boundary, so a scrub that moves many times a frame writes the game once. An edit of
+    /// another row first writes the held one.
+    fn stageEdit(p: *Panel, k: usize, row: usize, edit: game_window.Edit) !void {
+        if (p.pending_edit) |held| if (held.window != k or held.row != row) try p.flushEdit(p.dev_ref.?);
+        p.pending_edit = .{ .window = k, .row = row, .edit = edit };
+    }
+
+    /// Writes the held edit into the game's value. The rewind history and the game's touch callback hear of it like of a
+    /// command (the run is no longer a pure replay).
+    fn flushEdit(p: *Panel, dev: *Dev) !void {
+        const held = p.pending_edit orelse return;
+        p.pending_edit = null;
+        const g = &p.games[held.window];
+        dev.beforeCommand();
+        g.rows.edit(held.row, held.edit);
+        dev.touch();
+        g.wake = true;
+    }
+
+    /// Opens the field over the value of a number row, to type an exact value.
+    fn beginGameEdit(p: *Panel, k: usize, row: usize) !void {
+        const slot = &p.games[k].rows.slots[row];
+        const node = p.controls.propRowNode(p.game_views[k].grid, @intCast(row)) orelse return;
+        const rect = (try p.screen.read(node)).rect;
+        var bytes: [64]u8 = undefined;
+        const text = switch (slot.current) {
+            .int => |v| std.fmt.bufPrint(&bytes, "{d}", .{v}),
+            .float => |v| std.fmt.bufPrint(&bytes, "{d}", .{v}),
+            else => return,
+        } catch return;
+        const x = rect.x + game_name_w + 3;
+        try p.setRect(p.game_edit_id, x, rect.y, @max(48, rect.w - game_name_w - 7), rect.h);
+        try p.screen.node(p.game_edit_id).set(.visible, true);
+        p.game_edit.setValue(text);
+        p.editing_game = .{ .window = k, .row = row };
+        _ = try p.controls.focus(p.game_edit_id);
+        p.game_edit.setFocus(true);
+        _ = p.game_edit.key(.select_all, .{});
+        try p.say(slot.line());
+    }
+
+    fn endGameEdit(p: *Panel, commit: bool) !void {
+        const editing = p.editing_game orelse return;
+        p.editing_game = null;
+        try p.screen.node(p.game_edit_id).set(.visible, false);
+        try p.controls.blur();
+        p.game_edit.setFocus(false);
+        if (!commit) return;
+        const g = &p.games[editing.window];
+        if (editing.row >= g.rows.len) return;
+        const slot = &g.rows.slots[editing.row];
+        const text = std.mem.trim(u8, p.game_edit.value(), " \t");
+        const parsed = std.fmt.parseFloat(f64, text) catch return p.say("Invalid number");
+        if (!std.math.isFinite(parsed)) return p.say("Invalid number");
+        const clamped = std.math.clamp(parsed, @as(f64, slot.range.min), @as(f64, slot.range.max));
+        const edit: game_window.Edit = switch (slot.number) {
+            .int => .{ .int = @intFromFloat(@round(std.math.clamp(clamped, -9e15, 9e15))) },
+            .float => .{ .float = clamped },
+            else => return,
+        };
+        try p.stageEdit(editing.window, editing.row, edit);
     }
 
     pub fn layer(p: *Panel, ctx: *const Context) gpu.Layer {

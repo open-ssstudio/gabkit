@@ -1,0 +1,24 @@
+// The tab strip of a window group: up to twelve `DtTab`s that replace the window title in its title bar. The panel
+// places and labels the ones a group needs and shows the strip only while the window has two or more tabs.
+.{
+    .kind = .component,
+    .name = "DtTabs",
+    .root = .{
+        .name = "DtTabs",
+        .size = .{ .w = .{ .parent = -56 }, .h = .{ .percent = 100 } },
+        .children = .{
+            .{ .name = "t1", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t2", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t3", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t4", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t5", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t6", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t7", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t8", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t9", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t10", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t11", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t12", .instance = "DtTab", .overrides = .{ .visible = false } },
+        },
+    },
+}

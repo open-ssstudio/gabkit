@@ -659,5 +659,142 @@ test "devtools panel World window pages a table of 5000 rows, follows live value
     try std.testing.expect(!(world.crates.read(world.crates.idAt(1).?).?.alive));
 }
 
+const GameState = struct {
+    speed: f32 = 1,
+    lives: u32 = 3,
+    god: bool = false,
+    clicks: u32 = 0,
+    runs: u32 = 0,
+    extra: u32 = 0,
+};
+
+fn drawGame(g: *GameState, rows: *host.devtools.Rows) void {
+    g.runs += 1;
+    rows.text("runs {d}", .{g.runs});
+    rows.value("speed", &g.speed);
+    rows.value("lives", &g.lives);
+    rows.value("god", &g.god);
+    if (rows.button("Spawn")) g.clicks += 1;
+}
+
+fn drawCrowded(g: *GameState, rows: *host.devtools.Rows) void {
+    for (0..10) |i| rows.text("line {d}", .{i + g.extra});
+}
+
+fn press(dev: *Dev, ctx: *host.app.Context, panel: *@import("panel.zig").Panel, node: @import("gk_ui").host.Id) !void {
+    const rect = (try panel.screen.read(node)).rect;
+    const point: host.input.Vec2 = .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_down = point }));
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_up = .{ .position = point } }));
+}
+
+test "devtools panel game window shows the callback's rows, writes edits and queues a button click, with no warm allocation" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev game window", 960, 640, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 960, 640 }, .window = .{ 960, 640 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev game window" }).input_policy),
+        .origin = 0,
+        .gpa = counter.allocator(),
+        .tune_file = path[0..path_len],
+    };
+    defer ctx.agent.deinit();
+
+    var game: GameState = .{};
+    var crowded: GameState = .{};
+    var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{});
+    defer dev.deinit();
+    try dev.window("game", .{ .title = "Game", .rows = 6 }, &game, drawGame);
+    try dev.window("crowded", .{ .title = "Crowded", .rows = 3 }, &crowded, drawCrowded);
+    try std.testing.expectError(error.DuplicateWindow, dev.window("game", .{}, &game, drawGame));
+    try std.testing.expectError(error.DuplicateWindow, dev.window("tunables", .{}, &game, drawGame));
+    try std.testing.expectError(error.InvalidWindowName, dev.window("bad name", .{}, &game, drawGame));
+    try dev.attach(&ctx);
+    defer dev.detach(&ctx);
+    dev.panel_open = true;
+    const dt = 1.0 / 60.0;
+    try dev.boundary(&ctx, dt);
+    const panel = dev.panel.?;
+    try std.testing.expectError(error.TooLate, dev.window("late", .{}, &game, drawGame));
+    const game_at = windows.count;
+    const crowded_at = windows.count + 1;
+    // Game windows start closed, and a callback never runs while its window is closed.
+    try std.testing.expect(!panel.set.open(game_at));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 0), game.runs);
+
+    panel.set.show(game_at);
+    panel.set.show(crowded_at);
+    panel.set.hide(crowded_at);
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 1), game.runs);
+    try std.testing.expectEqual(@as(u32, 0), crowded.extra);
+    const g = &dev.game_windows[0];
+    try std.testing.expectEqual(@as(usize, 5), g.rows.len);
+    const view = &panel.game_views[0];
+    try std.testing.expectEqual(@as(usize, 5), view.shown);
+    try std.testing.expectEqualStrings("runs 1", view.props[0].value.string);
+
+    // Warm: a second of boundaries run the callback on the interval and allocate nothing.
+    counter.fail_index = counter.alloc_index;
+    for (0..60) |_| try dev.boundary(&ctx, dt);
+    // A second at 60 Hz is about ten runs on the 0.1 s interval, a few more than the frames the window was shown for.
+    try std.testing.expect(game.runs >= 9 and game.runs <= 12);
+    try std.testing.expectEqual(@as(usize, 5), view.shown);
+
+    // A bool row: a press on its check box writes the game's value at the next boundary.
+    const god_row = panel.controls.propRowNode(view.grid, 3).?;
+    try press(&dev, &ctx, panel, panel.screen.runtime.findFrom(god_row, "Check").?);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(game.god);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(view.props[3].value.bool);
+
+    // A button row: the click reaches the callback once, on the run after it.
+    const spawn_row = panel.controls.propRowNode(view.grid, 4).?;
+    try press(&dev, &ctx, panel, panel.screen.runtime.findFrom(spawn_row, "Pick").?);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 1), game.clicks);
+    for (0..30) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 1), game.clicks);
+
+    // A change of the game's own value shows without a rebuild of the grid.
+    game.lives = 7;
+    for (0..8) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i64, 7), view.props[2].value.int);
+
+    // A window with more rows than its capacity ends in a note, and the panel shows exactly the capacity.
+    counter.fail_index = std.math.maxInt(usize);
+    panel.set.show(crowded_at);
+    for (0..4) |_| try dev.boundary(&ctx, dt);
+    const crowded_view = &panel.game_views[1];
+    try std.testing.expectEqual(@as(usize, 3), crowded_view.shown);
+    try std.testing.expectEqualStrings("line 0", crowded_view.props[0].value.string);
+    try std.testing.expectEqualStrings("8 more rows not shown", crowded_view.props[2].value.string);
+    // Closing a window stops its callback.
+    panel.set.hide(crowded_at);
+    const runs = game.runs;
+    crowded.extra = 5;
+    for (0..30) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("line 0", crowded_view.props[0].value.string);
+    try std.testing.expect(game.runs > runs);
+}
+
 const world_source = @import("world_source.zig");
 const windows = @import("windows.zig");
