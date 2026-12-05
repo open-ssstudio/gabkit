@@ -317,6 +317,53 @@ test "every committed compiled shader matches its sources and SHA256SUMS" {
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
 
+test "the shaders.sh table lists exactly the committed GabKit shaders of host/shaders" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = Dir.cwd();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const listed = try std.process.run(arena, io, .{ .argv = &.{ "sh", "scripts/shaders.sh", "--list" } });
+    try std.testing.expect(listed.term == .exited and listed.term.exited == 0);
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var rows = std.mem.splitScalar(u8, listed.stdout, '\n');
+    while (rows.next()) |row| {
+        if (row.len == 0) continue;
+        var columns = std.mem.splitScalar(u8, row, '\t');
+        const name = columns.next().?;
+        const source = columns.next() orelse return error.TableRowWithoutSource;
+        try std.testing.expect(columns.next() != null);
+        try names.put(arena, name, {});
+        // Every listed shader has both compiled files and a source on disk.
+        for ([_][]const u8{ "spv", "msl" }) |ext| {
+            const path = try std.fmt.allocPrint(arena, "shaders/{s}.{s}", .{ name, ext });
+            cwd.access(io, path, .{}) catch |err| {
+                std.debug.print("{s}: listed by shaders.sh --list but missing ({t})\n", .{ path, err });
+                return error.ListedShaderMissing;
+            };
+        }
+        cwd.access(io, try std.fmt.allocPrint(arena, "shaders/{s}", .{source}), .{}) catch return error.ListedSourceMissing;
+    }
+    try std.testing.expect(names.count() > 90);
+
+    // And every compiled shader beside them is listed, but the sprite materials, which `--material` builds.
+    var dir = try cwd.openDir(io, "shaders", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var unlisted: usize = 0;
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".spv")) continue;
+        if (std.mem.startsWith(u8, entry.name, "sprite-material")) continue;
+        if (!names.contains(entry.name[0 .. entry.name.len - ".spv".len])) {
+            std.debug.print("shaders/{s}: not in the shaders.sh table\n", .{entry.name});
+            unlisted += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), unlisted);
+}
+
 /// Counts the `.spv` / `.msl` files in the repository outside the known groups' directories.
 fn unlistedCompiled(gpa: std.mem.Allocator, io: std.Io, cwd: Dir) !usize {
     var root = try cwd.openDir(io, repo_root, .{ .iterate = true });
