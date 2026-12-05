@@ -381,9 +381,9 @@ fn run() void {
 fn logResult(result: Result) void {
     switch (result) {
         .ok => {},
-        .no_vibrator => hostlog.line(.info, "GabKit haptics: this device has no vibrator", .{}),
-        .denied => hostlog.line(.info, "GabKit haptics: VIBRATE is not granted, so haptics do nothing (set Identity.vibrate = true in the APK options)", .{}),
-        .failed => hostlog.line(.info, "GabKit haptics: a vibration call failed", .{}),
+        .no_vibrator => hostlog.line(.warn, "GabKit haptics: this device has no vibrator", .{}),
+        .denied => hostlog.line(.warn, "GabKit haptics: VIBRATE is not granted, so haptics do nothing (set Identity.vibrate = true in the APK options)", .{}),
+        .failed => hostlog.line(.warn, "GabKit haptics: a vibration call failed", .{}),
     }
 }
 
@@ -435,7 +435,7 @@ pub fn stop() void {
 pub fn play(id: u32) void {
     const outcome = if (supported or thread != null) core.play(id, nowMs()) else unsupportedCall(id != 0);
     if (outcome == .queued and core.takeSignal()) signal();
-    if (outcome == .unknown_id_first) hostlog.line(.info, "GabKit haptics: unknown haptic id %u dropped (1..4 standard, 16..255 from define)", .{id});
+    if (outcome == .unknown_id_first) hostlog.line(.warn, "GabKit haptics: unknown haptic id %u dropped (1..4 standard, 16..255 from define)", .{id});
 }
 
 /// A vibration of `ms` milliseconds (cut to `Config.max_ms`); `amplitude` 1..255 where the device can, null for its default.

@@ -61,7 +61,7 @@ pub const audio = struct {
         switch (ev) {
             .foreground => if (s.paused_by_us) {
                 s.paused_by_us = false;
-                mixer.@"resume"() catch |err| hostlog.fault("engine: the audio did not resume: %s", .{hostlog.errorText(err).ptr});
+                mixer.@"resume"() catch |err| hostlog.line(.warn, "engine: the audio did not resume: %s", .{hostlog.errorText(err).ptr});
             },
             .low_memory => if (s.reclaim_on_low_memory) {
                 _ = mixer.reclaimStreams();
@@ -76,7 +76,7 @@ pub const audio = struct {
         const mixer = s.mixer orelse return;
         if (!mixer.isRunning()) return;
         s.paused_by_us = true;
-        mixer.pause() catch |err| hostlog.fault("engine: the audio did not pause: %s", .{hostlog.errorText(err).ptr});
+        mixer.pause() catch |err| hostlog.line(.warn, "engine: the audio did not pause: %s", .{hostlog.errorText(err).ptr});
     }
 
     pub fn deinit(s: *State, _: *Ctx) void {

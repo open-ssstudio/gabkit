@@ -165,7 +165,7 @@ fn acceptOne(state: *State, device: dev.Device, headless: bool, formats: Formats
     for (state.frame.entries()) |ref| if (ref.item.owner == item.owner) return .skipped;
     if (!headless and !std.mem.eql(sdl.SDL_GPUTextureFormat, &entry.formats, &formats)) {
         state.ensure(device, formats, entry) catch |err| {
-            hostlog.fault("GabKit light contributor not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
+            hostlog.line(.warn, "GabKit light contributor not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
         };
     }
     if (!entry.ready) return .skipped;

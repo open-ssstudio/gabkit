@@ -3262,7 +3262,7 @@ pub const Drawer = struct {
             drawer.fx_bytes.shrinkRetainingCapacity(at);
             if (!drawer.logged_composite_accept) {
                 drawer.logged_composite_accept = true;
-                hostlog.fault("GabKit composite override skipped, its accept failed: %s", .{hostlog.errorText(err).ptr});
+                hostlog.line(.warn, "GabKit composite override skipped, its accept failed: %s", .{hostlog.errorText(err).ptr});
             }
             drawer.comp_refused += 1;
             return null;
@@ -3493,7 +3493,7 @@ pub const Drawer = struct {
                 ref.skip = true;
                 if (!drawer.logged_resize_failure) {
                     drawer.logged_resize_failure = true;
-                    hostlog.fault("GabKit post effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
+                    hostlog.line(.warn, "GabKit post effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -3529,7 +3529,7 @@ pub const Drawer = struct {
     fn ensureDofEffect(drawer: *Drawer) !void {
         drawer.builtin.dof.ensure(&.{ .device = drawer.device, .formats = drawer.postFormats() }) catch |err| switch (err) {
             error.PipelineCreation, error.ShaderCreation => {
-                hostlog.fault("GabKit depth of field off: creating its resources failed: %s", .{sdl.SDL_GetError()});
+                hostlog.line(.warn, "GabKit depth of field off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 drawer.scene.dof_state = .unsupported;
                 drawer.scene.stats.dof_scenes = 0;
             },
@@ -4830,7 +4830,7 @@ pub const Drawer = struct {
 
     /// Registration errors are logged with the material's name; a test run downgrades them (the test runner fails on
     /// error-level logs, and a test of the refusal itself must pass).
-    fn materialFailure(comptime fmt: []const u8, args: anytype) void {
+    inline fn materialFailure(comptime fmt: []const u8, args: anytype) void {
         if (@import("builtin").is_test) hostlog.scoped(.default).warn(fmt, args) else hostlog.scoped(.default).err(fmt, args);
     }
 
@@ -5291,7 +5291,7 @@ pub const Drawer = struct {
         drawer.ffx_refreshing = true;
         defer drawer.ffx_refreshing = false;
         if (drawer.ffx.copy_ready) drawer.ffx.ensureCopy(drawer.device, formats) catch |err| {
-            hostlog.fault("GabKit frame stage copy not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
+            hostlog.line(.warn, "GabKit frame stage copy not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
         };
         for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
             if (std.mem.eql(sdl.SDL_GPUTextureFormat, &e.formats, &formats)) continue;
@@ -5299,7 +5299,7 @@ pub const Drawer = struct {
             e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
                 if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
                     e.failed = formats;
-                    hostlog.fault("GabKit frame effect not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
+                    hostlog.line(.warn, "GabKit frame effect not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5464,7 +5464,7 @@ pub const Drawer = struct {
                 ref.skip = true;
                 if (!drawer.logged_ffx_resize) {
                     drawer.logged_ffx_resize = true;
-                    hostlog.fault("GabKit frame effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
+                    hostlog.line(.warn, "GabKit frame effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5662,7 +5662,7 @@ pub const Drawer = struct {
             e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
                 if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
                     e.failed = formats;
-                    hostlog.fault("GabKit composite override not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
+                    hostlog.line(.warn, "GabKit composite override not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5764,7 +5764,7 @@ pub const Drawer = struct {
         e.notify(e.owner, &.{ .device = drawer.device, .formats = now, .previous = previous, .changed = mask }) catch |err| {
             if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &now)) {
                 e.failed = now;
-                hostlog.fault("GabKit format listener failed for a new format: %s", .{hostlog.errorText(err).ptr});
+                hostlog.line(.warn, "GabKit format listener failed for a new format: %s", .{hostlog.errorText(err).ptr});
             }
             return;
         };
@@ -7242,7 +7242,7 @@ pub const Drawer = struct {
                     draws += layer.vtable.draw(layer.owner, cmd, pass.?, layer.layer, target.format) catch |err| failed: {
                         if (!drawer.logged_external) {
                             drawer.logged_external = true;
-                            hostlog.fault("GabKit external layer not drawn: %s", .{hostlog.errorText(err).ptr});
+                            hostlog.line(.warn, "GabKit external layer not drawn: %s", .{hostlog.errorText(err).ptr});
                         }
                         break :failed 0;
                     };

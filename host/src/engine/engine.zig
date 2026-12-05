@@ -71,6 +71,7 @@ pub const thermal = defaults_mod.thermal;
 /// `pub fn main(init: std.process.Init.Minimal) void { engine.main(Game, init) catch std.process.exit(1); }`. With `Init`, std's own
 /// start code names the error that stopped it, and that links the name of every error in the program.
 pub fn main(comptime Game: type, init: anytype) !void {
+    comptime if (hostroot.log.harden and @TypeOf(init) == std.process.Init) @compileError("a hardened build's `main` takes `std.process.Init.Minimal` (docs/host.md \"Hardened builds\")");
     const minimal: std.process.Init.Minimal = if (@TypeOf(init) == std.process.Init) init.minimal else init;
     // The argument list lives as long as the process.
     const arena = if (@TypeOf(init) == std.process.Init) init.arena.allocator() else std.heap.page_allocator;

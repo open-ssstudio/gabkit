@@ -220,7 +220,7 @@ pub const State = struct {
     /// the probe read and that the driver accepts the pipelines. Either failing turns GPU particles off.
     fn createCompute(st: *State) bool {
         if (st.drawer.device.max_compute_threads < 256) {
-            hostlog.line(.info, "Effekseer: GPU particles off: the device allows %u threads per compute workgroup, 256 are needed", .{st.drawer.device.max_compute_threads});
+            hostlog.line(.warn, "Effekseer: GPU particles off: the device allows %u threads per compute workgroup, 256 are needed", .{st.drawer.device.max_compute_threads});
             return false;
         }
         const names = [c.GK_EFK_COMPUTE_SHADER_COUNT][]const u8{ "gpu_particles_clear_cs", "gpu_particles_spawn_cs", "gpu_particles_update_cs" };
@@ -228,7 +228,7 @@ pub const State = struct {
             const info = shaders.all[shaderIndex(name)].computeInfo(st.metal);
             out.* = sdl.SDL_CreateGPUComputePipeline(st.device, &info);
             if (out.* == null) {
-                hostlog.fault("Effekseer: GPU particles off: compute pipeline %s failed: %s", .{ name.ptr, sdl.SDL_GetError() });
+                hostlog.line(.warn, "Effekseer: GPU particles off: compute pipeline %s failed: %s", .{ name.ptr, sdl.SDL_GetError() });
                 return false;
             }
         }

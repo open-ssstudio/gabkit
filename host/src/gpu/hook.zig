@@ -68,11 +68,11 @@ fn inError(comptime name: []const u8) bool {
 fn logNarrowedOnce(comptime err: anyerror) bool {
     // Keyed by the error value, which is one per name; a type per name, because a comptime slice parameter would not be.
     const Once = struct {
-        const name = @errorName(err);
+        const name: [:0]const u8 = if (hostlog.harden) std.fmt.comptimePrint("E{d}", .{@intFromError(err)}) else @errorName(err);
         var logged: std.atomic.Value(bool) = .init(false);
     };
     if (Once.logged.swap(true, .monotonic)) return false;
-    hostlog.line(.info, "GabKit hook: error.%s reported as EffectFailed", .{Once.name.ptr});
+    hostlog.line(.warn, "GabKit hook: error.%s reported as EffectFailed", .{Once.name.ptr});
     return true;
 }
 

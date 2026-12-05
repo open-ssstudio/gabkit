@@ -308,7 +308,7 @@ fn textureCreate(user: ?*anyopaque, data: ?*const anyopaque, size: usize, mipmap
     // resolves (`render.State.textureFor`), so Effekseer's handle is our record, never a raw SDL texture.
     const texture = state.drawer.loadImage(bytes, .{ .mips = mipmaps }) catch |err| {
         state.allocator.destroy(record);
-        hostlog.fault("Effekseer: texture not loaded: %s", .{hostlog.errorText(err).ptr});
+        hostlog.line(.warn, "Effekseer: texture not loaded: %s", .{hostlog.errorText(err).ptr});
         return null;
     };
     record.* = .{ .texture = texture };
@@ -325,7 +325,7 @@ fn textureDestroy(user: ?*anyopaque, texture: ?*anyopaque) callconv(.c) void {
 }
 
 fn logMessage(_: ?*anyopaque, message: [*c]const u8) callconv(.c) void {
-    hostlog.line(.info, "%s", .{message});
+    hostlog.line(.warn, "%s", .{message});
 }
 
 pub const Manager = struct {

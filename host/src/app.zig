@@ -807,7 +807,23 @@ const DeferredEvents = struct {
 
 /// Game supplies config and the init, event, tick, frame and quit methods.
 /// Event payloads are borrowed for the duration of the callback.
+/// What a hardened build needs of the game's root file (docs/host.md "Hardened builds"): its own panic handler, a `main` that
+/// returns nothing and takes no `std.process.Init`, and no std segfault handler. Each of the std ones links names or the stack
+/// printer, and none of this is visible from a normal build.
+fn requireHardenedRoot() void {
+    const root = @import("root");
+    if (!@hasDecl(root, "panic")) @compileError("a hardened build needs `pub const panic = @import(\"gk_host\").crash.panic;` in the root file: std's panic handler links error names and the stack printer");
+    if (!@hasDecl(root, "std_options") or root.std_options.enable_segfault_handler)
+        @compileError("a hardened build needs `pub const std_options: std.Options = .{ .enable_segfault_handler = false };` in the root file: std's segfault handler links the stack printer");
+    if (@hasDecl(root, "main")) {
+        const info = @typeInfo(@TypeOf(root.main)).@"fn";
+        if (info.return_type.? != void or (info.param_types.len != 0 and info.param_types[0].? == std.process.Init))
+            @compileError("a hardened build needs `pub fn main(init: std.process.Init.Minimal) void`: with `std.process.Init` or an error return, std's start code prints the error by name and links every error name");
+    }
+}
+
 pub fn Callbacks(comptime Game: type) type {
+    comptime if (hostlog.harden) requireHardenedRoot();
     return struct {
         const State = struct {
             game: Game = undefined,
@@ -857,7 +873,7 @@ pub fn Callbacks(comptime Game: type) type {
             control.init(parsed.flags, config.hz, config.fixed_step) catch std.process.exit(agent.exit_script_failed);
             const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
-                hostlog.fault("GabKit crash setup: %s", .{hostlog.errorText(failure).ptr});
+                hostlog.line(.warn, "GabKit crash setup: %s", .{hostlog.errorText(failure).ptr});
             };
             if (host.firebase.enabled) host.firebase.start(config.app_version);
             try pre_init_result;
@@ -877,14 +893,14 @@ pub fn Callbacks(comptime Game: type) type {
                 var names: [128]u8 = undefined;
                 const dropped = initFlagNames(sdl_init.dropped, names[0 .. names.len - 1]);
                 names[dropped.len] = 0;
-                hostlog.line(.info, "gk: Android's SDL is built without those subsystems, so Config.init_flags lost: %s", .{@as([*:0]const u8, @ptrCast(&names))});
+                hostlog.line(.warn, "gk: Android's SDL is built without those subsystems, so Config.init_flags lost: %s", .{@as([*:0]const u8, @ptrCast(&names))});
             }
             if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | sdl_init.flags)) return error.SdlInit;
             try host.profiler.init(config.profiler);
             errdefer host.profiler.deinit();
-            host.power.start(config.power) catch |failure| hostlog.line(.info, "GabKit power sampler off: %s", .{hostlog.errorText(failure).ptr});
+            host.power.start(config.power) catch |failure| hostlog.line(.warn, "GabKit power sampler off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.power.stop();
-            host.haptics.start(config.haptics) catch |failure| hostlog.line(.info, "GabKit haptics off: %s", .{hostlog.errorText(failure).ptr});
+            host.haptics.start(config.haptics) catch |failure| hostlog.line(.warn, "GabKit haptics off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.haptics.stop();
             try host.assets.init(config.asset_root);
             // A headless run on macOS uses a real (Cocoa) window: hide it, and keep one pixel per point so scripted
@@ -955,7 +971,7 @@ pub fn Callbacks(comptime Game: type) type {
                 // Timestamp queries cost a few dozen writes a frame and exist for the profiler's per-pass list (docs/host.md "GPU pass timing").
                 .gpu_timing = host.profiler.enabled and !host.gpu.Device.videoIsHeadless(),
             }) catch |failure| {
-                hostlog.fault("GabKit GPU startup: %s", .{sdl.SDL_GetError()});
+                hostlog.line(.warn, "GabKit GPU startup: %s", .{sdl.SDL_GetError()});
                 _ = sdl.SDL_ShowSimpleMessageBox(sdl.SDL_MESSAGEBOX_ERROR, "Graphics unavailable", sdl.SDL_GetError(), window);
                 return failure;
             };
@@ -1037,7 +1053,7 @@ pub fn Callbacks(comptime Game: type) type {
             try state.game.init(&state.ctx, args);
             state.ctx.restore_image = null;
             if (parsed.flags.script == null and !parsed.flags.headless) host.watchdog.start(config.watchdog) catch |failure| {
-                hostlog.fault("GabKit watchdog: %s", .{hostlog.errorText(failure).ptr});
+                hostlog.line(.warn, "GabKit watchdog: %s", .{hostlog.errorText(failure).ptr});
             };
             return state;
         }
@@ -1232,7 +1248,7 @@ pub fn Callbacks(comptime Game: type) type {
             const ctx = &state.ctx;
             ctx.safe_override = override;
             if (window) |size| {
-                if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) hostlog.fault("gk: the window did not resize: %s", .{sdl.SDL_GetError()});
+                if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) hostlog.line(.warn, "gk: the window did not resize: %s", .{sdl.SDL_GetError()});
                 _ = sdl.SDL_SyncWindow(ctx.window);
             }
             ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
@@ -1437,7 +1453,7 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 .overflow => |overflow| {
                     if (overflow.missed)
-                        hostlog.lineIn(sdl.SDL_LOG_CATEGORY_INPUT, .warn, "GabKit deferred SDL event queue or payload exceeded its capacity", .{});
+                        hostlog.line(.warn, "GabKit deferred SDL event queue or payload exceeded its capacity", .{});
                     if (overflow.background) state.life.pauseApp();
                     if (overflow.low_memory) state.life.lowMemory();
                     if (overflow.active == true) state.life.resumeApp();
@@ -1850,7 +1866,7 @@ fn seconds(ns: u64) f32 {
 }
 
 fn report(failure: anyerror) sdl.SDL_AppResult {
-    hostlog.fault("GabKit host: %s: %s", .{ hostlog.errorText(failure).ptr, sdl.SDL_GetError() });
+    hostlog.line(.warn, "GabKit host: %s: %s", .{ hostlog.errorText(failure).ptr, sdl.SDL_GetError() });
     host.crash.callbackFailure(failure);
     return sdl.SDL_APP_FAILURE;
 }

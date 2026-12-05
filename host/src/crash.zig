@@ -182,127 +182,54 @@ noinline fn onPanic(message: []const u8, first: ?usize) noreturn {
 }
 
 noinline fn onHardenedPanic(message: []const u8, first: ?usize) noreturn {
-    recordStack("panic", message, first orelse @returnAddress());
+    const address = first orelse @returnAddress();
+    recordStack("panic", message, address);
+    // The report exists only after `init`; without it the message and the address are all a developer gets, and `gk-crash` takes both.
+    std.debug.print("panic: {s} at 0x{x}\n", .{ message, address });
     std.process.abort();
 }
 
-/// `std.debug.FullPanic`'s functions with messages that carry no names: an error is its code, a union tag its number.
+/// `std.debug.FullPanic`'s functions with messages that carry no names: an error is its code and a union tag its number.
+/// Every other function is the stock one, whose message is fixed text and numbers.
 const HardenedPanic = struct {
-    pub const call = onHardenedPanic;
+    const Full = std.debug.FullPanic(onHardenedPanic);
+    pub const call = Full.call;
+    pub const sentinelMismatch = Full.sentinelMismatch;
+    pub const outOfBounds = Full.outOfBounds;
+    pub const startGreaterThanEnd = Full.startGreaterThanEnd;
+    pub const sliceCastLenRemainder = Full.sliceCastLenRemainder;
+    pub const reachedUnreachable = Full.reachedUnreachable;
+    pub const unwrapNull = Full.unwrapNull;
+    pub const castToNull = Full.castToNull;
+    pub const incorrectAlignment = Full.incorrectAlignment;
+    pub const invalidErrorCode = Full.invalidErrorCode;
+    pub const integerOutOfBounds = Full.integerOutOfBounds;
+    pub const integerOverflow = Full.integerOverflow;
+    pub const shlOverflow = Full.shlOverflow;
+    pub const shrOverflow = Full.shrOverflow;
+    pub const divideByZero = Full.divideByZero;
+    pub const exactDivisionRemainder = Full.exactDivisionRemainder;
+    pub const integerPartOutOfBounds = Full.integerPartOutOfBounds;
+    pub const corruptSwitch = Full.corruptSwitch;
+    pub const shiftRhsTooBig = Full.shiftRhsTooBig;
+    pub const invalidEnumValue = Full.invalidEnumValue;
+    pub const forLenMismatch = Full.forLenMismatch;
+    pub const copyLenMismatch = Full.copyLenMismatch;
+    pub const memcpyAlias = Full.memcpyAlias;
+    pub const noreturnReturned = Full.noreturnReturned;
+    pub const loadUninstantiableType = Full.loadUninstantiableType;
 
-    fn fail(comptime fmt: []const u8, args: anytype, first: usize) noreturn {
-        @branchHint(.cold);
-        var buf: [96]u8 = undefined;
-        onHardenedPanic(std.fmt.bufPrint(&buf, fmt, args) catch fmt, first);
-    }
-
-    pub fn sentinelMismatch(_: anytype, _: anytype) noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("sentinel mismatch", @returnAddress());
-    }
     pub fn unwrapError(err: anyerror) noreturn {
         @branchHint(.cold);
-        fail("attempt to unwrap error: {s}", .{hostlog.errorText(err)}, @returnAddress());
-    }
-    pub fn outOfBounds(index: usize, len: usize) noreturn {
-        @branchHint(.cold);
-        fail("index out of bounds: index {d}, len {d}", .{ index, len }, @returnAddress());
-    }
-    pub fn startGreaterThanEnd(start: usize, end: usize) noreturn {
-        @branchHint(.cold);
-        fail("start index {d} is larger than end index {d}", .{ start, end }, @returnAddress());
-    }
-    pub fn inactiveUnionField(active: anytype, accessed: @TypeOf(active)) noreturn {
-        @branchHint(.cold);
-        fail("access of union field {d} while field {d} is active", .{ @backingInt(accessed), @backingInt(active) }, @returnAddress());
-    }
-    pub fn sliceCastLenRemainder(src_len: usize) noreturn {
-        @branchHint(.cold);
-        fail("slice length '{d}' does not divide exactly into destination elements", .{src_len}, @returnAddress());
+        std.debug.panicExtra(@returnAddress(), "attempt to unwrap error: {s}", .{hostlog.errorText(err)});
     }
     pub fn unexpectedErrorCode(err: anyerror) noreturn {
         @branchHint(.cold);
-        fail("unexpected error code, found {s}", .{hostlog.errorText(err)}, @returnAddress());
+        std.debug.panicExtra(@returnAddress(), "unexpected error code, found {s}", .{hostlog.errorText(err)});
     }
-    pub fn reachedUnreachable() noreturn {
+    pub fn inactiveUnionField(active: anytype, accessed: @TypeOf(active)) noreturn {
         @branchHint(.cold);
-        onHardenedPanic("reached unreachable code", @returnAddress());
-    }
-    pub fn unwrapNull() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("attempt to use null value", @returnAddress());
-    }
-    pub fn castToNull() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("cast causes pointer to be null", @returnAddress());
-    }
-    pub fn incorrectAlignment() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("incorrect alignment", @returnAddress());
-    }
-    pub fn invalidErrorCode() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("invalid error code", @returnAddress());
-    }
-    pub fn integerOutOfBounds() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("integer does not fit in destination type", @returnAddress());
-    }
-    pub fn integerOverflow() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("integer overflow", @returnAddress());
-    }
-    pub fn shlOverflow() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("left shift overflowed bits", @returnAddress());
-    }
-    pub fn shrOverflow() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("right shift overflowed bits", @returnAddress());
-    }
-    pub fn divideByZero() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("division by zero", @returnAddress());
-    }
-    pub fn exactDivisionRemainder() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("exact division produced remainder", @returnAddress());
-    }
-    pub fn integerPartOutOfBounds() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("integer part of floating point value out of bounds", @returnAddress());
-    }
-    pub fn corruptSwitch() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("switch on corrupt value", @returnAddress());
-    }
-    pub fn shiftRhsTooBig() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("shift amount is greater than the type size", @returnAddress());
-    }
-    pub fn invalidEnumValue() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("invalid enum value", @returnAddress());
-    }
-    pub fn forLenMismatch() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("for loop over objects with non-equal lengths", @returnAddress());
-    }
-    pub fn copyLenMismatch() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("source and destination arguments have non-equal lengths", @returnAddress());
-    }
-    pub fn memcpyAlias() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("@memcpy arguments alias", @returnAddress());
-    }
-    pub fn noreturnReturned() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("'noreturn' function returned", @returnAddress());
-    }
-    pub fn loadUninstantiableType() noreturn {
-        @branchHint(.cold);
-        onHardenedPanic("attempt to load uninstantiable type", @returnAddress());
+        std.debug.panicExtra(@returnAddress(), "access of union field {d} while field {d} is active", .{ @backingInt(accessed), @backingInt(active) });
     }
 };
 

@@ -290,7 +290,7 @@ pub const State = struct {
         if (!s.active(ctx)) return s.noteRefusal(ctx, why);
         s.write(ctx, true) catch |err| {
             s.last_error = err;
-            hostlog.fault("engine: the %s save failed: %s", .{ why.ptr, hostlog.errorText(err).ptr });
+            hostlog.line(.warn, "engine: the %s save failed: %s", .{ why.ptr, hostlog.errorText(err).ptr });
             return;
         };
         s.last_error = null;
@@ -304,11 +304,11 @@ pub const State = struct {
         if (app.aborted) {
             if (s.refusal_logged & 1 != 0) return;
             s.refusal_logged |= 1;
-            hostlog.fault("engine: the %s save is skipped: a tick, frame or event hook failed, so the World may be half-mutated", .{why.ptr});
+            hostlog.line(.warn, "engine: the %s save is skipped: a tick, frame or event hook failed, so the World may be half-mutated", .{why.ptr});
         } else if (s.load_failed) |err| {
             if (s.refusal_logged & 2 != 0) return;
             s.refusal_logged |= 2;
-            hostlog.fault("engine: the %s save is skipped: the save failed to load (%s); the game decides with clearLoadFailure", .{ why.ptr, hostlog.errorText(err).ptr });
+            hostlog.line(.warn, "engine: the %s save is skipped: the save failed to load (%s); the game decides with clearLoadFailure", .{ why.ptr, hostlog.errorText(err).ptr });
         }
     }
 
@@ -340,7 +340,7 @@ const adopt_tries_file = save.store.default_dir ++ "/adopt-tries";
 fn finishAdopt(rt: *io.Runtime, creds: *credentials.Credentials, key: *const [credentials.save_key_len]u8, adopted: anyerror!void) void {
     if (adopted) |_| {} else |err| {
         const tries = failedAdopts(rt) +| 1;
-        hostlog.fault("engine: signing the existing saves failed (%s), failed launch %u of %u", .{ hostlog.errorText(err).ptr, @as(c_uint, tries), @as(c_uint, max_adopt_failures) });
+        hostlog.line(.warn, "engine: signing the existing saves failed (%s), failed launch %u of %u", .{ hostlog.errorText(err).ptr, @as(c_uint, tries), @as(c_uint, max_adopt_failures) });
         if (tries < max_adopt_failures) {
             var buf: [12]u8 = undefined;
             const text = std.fmt.bufPrint(&buf, "{d}", .{tries}) catch return;

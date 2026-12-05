@@ -4077,7 +4077,7 @@ pub const State = struct {
         }
         s.makeAo(device) catch |err| switch (err) {
             error.TextureCreation, error.PipelineCreation, error.ShaderCreation => {
-                hostlog.fault("GabKit ambient occlusion off: creating its resources failed: %s", .{sdl.SDL_GetError()});
+                hostlog.line(.warn, "GabKit ambient occlusion off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 s.ao_state = .unsupported;
                 for (&s.ao_tex) |*t| {
                     if (t.*) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
@@ -4595,7 +4595,7 @@ pub const State = struct {
         if (s.fog_need[0] == 0 or s.fog_state == .unsupported) return;
         s.makeFog(device) catch |err| switch (err) {
             error.TextureCreation, error.PipelineCreation, error.ShaderCreation, error.SamplerCreation => {
-                hostlog.fault("GabKit fog off: creating its resources failed: %s", .{sdl.SDL_GetError()});
+                hostlog.line(.warn, "GabKit fog off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 s.fog_state = .unsupported;
                 // Nothing will draw with them: give the volumes back (frames in flight keep theirs until they finish).
                 s.fog_volumes.release(device);

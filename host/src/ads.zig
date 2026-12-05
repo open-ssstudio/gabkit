@@ -493,7 +493,7 @@ pub const Controller = struct {
                 st.attempt +|= 1;
                 const delay = self.retryDelayMs(st.attempt);
                 st.retry_at = self.now_ms + delay;
-                log.info("{s} load failed (code {d}: {s}); retry in {d} ms", .{ @tagName(l.format), l.code, l.message, delay });
+                log.warn("{s} load failed (code {d}: {s}); retry in {d} ms", .{ @tagName(l.format), l.code, l.message, delay });
                 self.emit(.{ .load_failed = .{ .format = l.format, .code = l.code, .retry_in_ms = delay } });
             },
             .displayed => |f| {

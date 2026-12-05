@@ -13,74 +13,46 @@ pub const harden = host_options.harden;
 pub const Level = std.log.Level;
 
 /// A line in SDL's C format (`%s`, `%d`, ...), at SDL's application category: `line(.info, "x %s", .{text})` is
-/// `SDL_Log`, `.warn` is `SDL_LogWarn` and `.err` is `SDL_LogError`. A hardened build prints no format, so pass an error
-/// through `errorText` and never as `@errorName(err)`: the name would stay in the binary.
-pub const line = if (harden) hardenedLine else plainLine;
-
-/// A failure that a player or a developer must act on, logged as `line(.info, ...)` is: a save that failed, a GPU feature that
-/// is off. A hardened build keeps it, as a warning with the call address and the arguments, where it would drop an info line.
-pub const fault = if (harden) hardenedFault else plainFault;
-
-/// Like `line`, in another SDL log category.
-pub const lineIn = if (harden) hardenedLineIn else plainLineIn;
-
-fn plainLine(comptime level: Level, comptime fmt: [:0]const u8, args: anytype) void {
-    plainLineIn(sdl.SDL_LOG_CATEGORY_APPLICATION, level, fmt, args);
-}
-
-fn plainLineIn(comptime category: c_int, comptime level: Level, comptime fmt: [:0]const u8, args: anytype) void {
-    switch (level) {
-        .err => @call(.auto, sdl.SDL_LogError, .{ category, fmt.ptr } ++ args),
-        .warn => @call(.auto, sdl.SDL_LogWarn, .{ category, fmt.ptr } ++ args),
-        .info => if (category == sdl.SDL_LOG_CATEGORY_APPLICATION) @call(.auto, sdl.SDL_Log, .{fmt.ptr} ++ args) else @call(.auto, sdl.SDL_LogInfo, .{ category, fmt.ptr } ++ args),
-        .debug => @call(.auto, sdl.SDL_LogDebug, .{ category, fmt.ptr } ++ args),
+/// `SDL_Log`, `.warn` is `SDL_LogWarn` and `.err` is `SDL_LogError`. Log a failure as `.warn` or `.err`, because a hardened build
+/// drops info and debug lines. A hardened build prints no format, so pass an error through `errorText` and never as
+/// `@errorName(err)`: the name would stay in the binary.
+///
+/// This is `inline` and its hardened call is `never_tail`, so the address of the call is in the function that wrote the line, and
+/// `gk-crash` finds the line through the inline information. A function that wraps it (a `report` that takes a format and
+/// arguments) must be `inline` too, or every message through it decodes to the wrapper.
+pub inline fn line(comptime level: Level, comptime fmt: [:0]const u8, args: anytype) void {
+    if (comptime !harden) {
+        switch (level) {
+            .err => @call(.auto, sdl.SDL_LogError, .{ sdl.SDL_LOG_CATEGORY_APPLICATION, fmt.ptr } ++ args),
+            .warn => @call(.auto, sdl.SDL_LogWarn, .{ sdl.SDL_LOG_CATEGORY_APPLICATION, fmt.ptr } ++ args),
+            .info => @call(.auto, sdl.SDL_Log, .{fmt.ptr} ++ args),
+            .debug => @call(.auto, sdl.SDL_LogDebug, .{ sdl.SDL_LOG_CATEGORY_APPLICATION, fmt.ptr } ++ args),
+        }
+        return;
     }
-}
-
-fn plainFault(comptime fmt: [:0]const u8, args: anytype) void {
-    plainLine(.info, fmt, args);
-}
-
-noinline fn hardenedFault(comptime _: [:0]const u8, args: anytype) void {
-    emit(.warn, sdl.SDL_LOG_CATEGORY_APPLICATION, @returnAddress(), args);
-}
-
-// `noinline` so that `@returnAddress` is the address after the call site.
-noinline fn hardenedLine(comptime level: Level, comptime _: [:0]const u8, args: anytype) void {
     if (comptime level == .info or level == .debug) return;
-    emit(level, sdl.SDL_LOG_CATEGORY_APPLICATION, @returnAddress(), args);
-}
-
-noinline fn hardenedLineIn(comptime category: c_int, comptime level: Level, comptime _: [:0]const u8, args: anytype) void {
-    if (comptime level == .info or level == .debug) return;
-    emit(level, category, @returnAddress(), args);
-}
-
-/// Text a caller formatted itself: `SDL_Log("%.*s", ...)` in a normal build. A hardened build prints the address of the call.
-pub const text = if (harden) hardenedText else plainText;
-
-fn plainText(comptime level: Level, message: []const u8) void {
-    line(level, "%.*s", .{ @as(c_int, @intCast(message.len)), message.ptr });
-}
-
-noinline fn hardenedText(comptime level: Level, _: []const u8) void {
-    if (comptime level == .info or level == .debug) return;
-    emit(level, sdl.SDL_LOG_CATEGORY_APPLICATION, @returnAddress(), .{});
+    @call(.never_tail, emitAtCaller, .{ level, args });
 }
 
 /// A `std.log.scoped(scope)` in a normal build, with its `err`, `warn`, `info` and `debug`. In a hardened build info and debug do
-/// nothing and warn and err print as `line` does. Pass an error through `errorText`, never as `@errorName(err)` or `{t}`.
+/// nothing and warn and err print as `line` does, so a function that wraps them must be `inline`. Pass an error through
+/// `errorText`, never as `@errorName(err)` or `{t}`.
 pub fn scoped(comptime scope: @EnumLiteral()) type {
     return if (harden) struct {
-        pub noinline fn err(comptime _: []const u8, args: anytype) void {
-            emit(.err, sdl.SDL_LOG_CATEGORY_APPLICATION, @returnAddress(), args);
+        pub inline fn err(comptime _: []const u8, args: anytype) void {
+            @call(.never_tail, emitAtCaller, .{ .err, args });
         }
-        pub noinline fn warn(comptime _: []const u8, args: anytype) void {
-            emit(.warn, sdl.SDL_LOG_CATEGORY_APPLICATION, @returnAddress(), args);
+        pub inline fn warn(comptime _: []const u8, args: anytype) void {
+            @call(.never_tail, emitAtCaller, .{ .warn, args });
         }
-        pub fn info(comptime _: []const u8, _: anytype) void {}
-        pub fn debug(comptime _: []const u8, _: anytype) void {}
+        pub inline fn info(comptime _: []const u8, _: anytype) void {}
+        pub inline fn debug(comptime _: []const u8, _: anytype) void {}
     } else std.log.scoped(scope);
+}
+
+// `noinline`: its return address is the instruction after the call, inside the function the line was written in.
+noinline fn emitAtCaller(comptime level: Level, args: anytype) void {
+    emit(level, @returnAddress(), args);
 }
 
 /// An error's name, or `E<code>` in a hardened build. The text lives in a per-thread buffer until the next call on that thread.
@@ -96,35 +68,54 @@ fn codeText(code: u16) [:0]const u8 {
 }
 
 /// `<E or W> 0x<address> <argument>...` through SDL, so the crash report's log ring keeps it.
-fn emit(comptime level: Level, comptime category: c_int, address: usize, args: anytype) void {
+fn emit(comptime level: Level, address: usize, args: anytype) void {
     var buf: [192]u8 = undefined;
     const written = lineText(&buf, level == .err, address, args);
     const n: c_int = @intCast(written.len);
     switch (level) {
-        .err => sdl.SDL_LogError(category, "%.*s", n, written.ptr),
-        else => sdl.SDL_LogWarn(category, "%.*s", n, written.ptr),
+        .err => sdl.SDL_LogError(sdl.SDL_LOG_CATEGORY_APPLICATION, "%.*s", n, written.ptr),
+        else => sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "%.*s", n, written.ptr),
     }
 }
 
-/// The text of a hardened line. Integers, floats, booleans and C or Zig strings print as themselves; any other argument is skipped.
+/// The text of a hardened line. Integers, floats, booleans and C or Zig strings print as themselves, and so does the text of a
+/// `%.*s` (its `c_int` length, then a `[*]const u8`); any other argument is skipped.
 fn lineText(buf: []u8, is_error: bool, address: usize, args: anytype) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.print("{s} 0x{x}", .{ if (is_error) "E" else "W", address }) catch {};
-    inline for (@typeInfo(@TypeOf(args)).@"struct".field_names) |field| {
+    const fields = @typeInfo(@TypeOf(args)).@"struct".field_names;
+    var length: ?usize = null;
+    inline for (fields, 0..) |field, i| {
         const value = @field(args, field);
         const T = @TypeOf(value);
+        const before_text = comptime i + 1 < fields.len and isManyBytes(@TypeOf(@field(args, fields[i + 1])));
         switch (@typeInfo(T)) {
-            .int, .comptime_int, .float, .comptime_float => w.print(" {d}", .{value}) catch {},
+            .int, .comptime_int => if (before_text and T == c_int) {
+                length = @intCast(@max(value, 0));
+            } else w.print(" {d}", .{value}) catch {},
+            .float, .comptime_float => w.print(" {d}", .{value}) catch {},
             .bool => w.print(" {}", .{value}) catch {},
             .pointer => |p| if (p.size == .slice and p.child == u8) {
                 w.print(" {s}", .{value}) catch {};
             } else if (p.child == u8 and (p.size == .c or p.sentinel_ptr != null)) {
                 w.print(" {s}", .{std.mem.span(value)}) catch {};
+            } else if (p.size == .many and p.child == u8) {
+                if (length) |n| w.print(" {s}", .{value[0..n]}) catch {};
+                length = null;
+            } else if (p.size == .one and @typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8) {
+                w.print(" {s}", .{value}) catch {};
             },
             else => {},
         }
     }
     return w.buffered();
+}
+
+fn isManyBytes(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.size == .many and p.child == u8 and p.sentinel_ptr == null,
+        else => false,
+    };
 }
 
 test "a normal build names an error and a hardened one gives its code" {
@@ -139,4 +130,7 @@ test "a hardened line is the address and the arguments, never a format" {
     try std.testing.expectEqualStrings("W 0x1f40 3 E7 2.5 true", lineText(&buf, false, 0x1f40, .{ @as(c_int, 3), code_text, @as(f32, 2.5), true }));
     try std.testing.expectEqualStrings("E 0xa", lineText(&buf, true, 0xa, .{}));
     try std.testing.expectEqualStrings("W 0x1 name", lineText(&buf, false, 1, .{@as([]const u8, "name")}));
+    const message: []const u8 = "no cache";
+    try std.testing.expectEqualStrings("W 0x2 no cache 5", lineText(&buf, false, 2, .{ @as(c_int, @intCast(message.len)), message.ptr, @as(c_int, 5) }));
+    try std.testing.expectEqualStrings("W 0x3 literal", lineText(&buf, false, 3, .{"literal"}));
 }

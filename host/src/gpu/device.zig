@@ -99,7 +99,8 @@ pub const Health = struct {
     /// Test builds only: the next N vertex or other GPU buffer creations fail.
     pub var inject_buffer_failures: u32 = 0;
 
-    pub fn report(comptime fmt: []const u8, args: anytype) void {
+    /// `inline`, so that a hardened build's log address is in the caller (docs/host.md "Hardened builds").
+    pub inline fn report(comptime fmt: []const u8, args: anytype) void {
         if (quiet) hostlog.scoped(.default).debug(fmt, args) else hostlog.scoped(.default).err(fmt, args);
     }
 
@@ -302,7 +303,7 @@ pub const Device = struct {
             const gpu_name = std.mem.span(device.name());
             if (!isLlvmpipe(gpu_name)) {
                 _ = sdl.SDL_SetError("GK_REQUIRE_SOFTWARE_GPU=1 but the GPU is \"%s\", not llvmpipe (Mesa lavapipe)", gpu_name.ptr);
-                hostlog.fault("%s", .{sdl.SDL_GetError()});
+                hostlog.line(.warn, "%s", .{sdl.SDL_GetError()});
                 return error.GpuUnavailable;
             }
         };

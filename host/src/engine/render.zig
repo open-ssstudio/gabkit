@@ -57,7 +57,7 @@ pub fn present(s: *State, f: *Frame) !void {
     _ = drawer.present(hc.window, display) catch |failure| switch (failure) {
         error.SwapchainUnavailable => return,
         error.AtlasCapacity => {
-            hostlog.fault("%s", .{sdl.SDL_GetError()});
+            hostlog.line(.warn, "%s", .{sdl.SDL_GetError()});
             @import("app.zig").quit(f.ctx);
             return;
         },
