@@ -280,12 +280,14 @@ pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExcee
 On screen the order is `below`, `layers`, `screens`, `above`, then `f.top` (the dev tools overlay, one optional layer; `engine.devtools` sets it); `f.display()` composes it into the `gpu.Frame` the drawer
 takes (always as `layers`, so it carries the paint table, textures and effects), and `f.text` is the shared glyph atlas.
 
-`f.text_engine` is the ui plugin's text engine (null without a host window), set before any `draw` hook so a game can lay out text of its own
-(`host.WorldText`, [host](host.md#world-text)) with or without screens attached. The Loop captures the engine's glyph uploads into `f.text`
-once per frame, after the game's `draw` and before `present` (and before the skipped-frame hold below), so every glyph laid out in the
-frame, by the screens or by the game, reaches the drawer in that frame. The ui plugin no longer captures in its own `draw`. A game that replaced the
-ui plugin and sets `f.text` itself keeps doing so: the Loop captures only while `f.text` is null.
 `f.get(Plugin)` is `ctx.get(Plugin).?` (it panics when the plugin was not added, and is a compile error for a plugin without a `State`). `f.readWorld(W)` is the game's World, const.
+
+`f.text_engine` is the ui plugin's text engine, set by the Loop before any `draw` hook runs, so every plugin and the game can lay out text
+of their own (`host.WorldText`, [host](host.md#world-text)) with or without screens attached. It is null without a host window (headless
+runs, tests) and when the ui plugin is not added, so check it. The Loop captures the engine's glyph uploads into `f.text` once per frame,
+after the game's `draw` and before `present` (and before the skipped-frame hold above), so every glyph laid out in the frame, by the
+screens or by the game, reaches the drawer in that frame. The Loop captures only while `f.text` is null, so a game that replaced the ui
+plugin and sets `f.text` itself is unaffected.
 
 `f.dt` is the real time in seconds since the previous drawn frame, for UI animation and other presentation work (a game need
 not read `SDL_GetTicksNS`). It equals `ctx.frame_dt`, which the game's and the plugins' `frame` hooks see (a UI tween advances

@@ -2004,7 +2004,7 @@ const hit: host.WorldText.Look = .{ .style = damage, .color = gold, .outline = .
 text.pop(.{ .at = pos, .value = 120, .target = enemy_id, .look = hit }); // when the hit lands
 text.step(world_dt); // once per frame, in the time the game world runs at
 text.label(.{ .at = head, .value = hp, .look = small }); // this frame only
-try f.layer(try text.layer(f.text_engine.?, v)); // in the game's draw
+if (f.text_engine) |te| try f.layer(try text.layer(te, v)); // in the game's draw; null without a window
 ```
 
 - **Setup.** Add `host.WorldText.layout_class` to the classes of `Engine.reserveText` (the engine is `engine.ui`'s `State.engine`) and warm
@@ -2016,16 +2016,16 @@ try f.layer(try text.layer(f.text_engine.?, v)); // in the game's draw
   0.15 s, `rise` 24 units, `fade_from` 0.6 of the life, `merge` 0.25 s. `outline` and `shadow` are SDF effects in world units, so they keep
   their width while the number pops. They cost nothing extra: the glyph shader draws them in the same quad, within the atlas's 6 texel
   spread (about 3 units at size 24). A bitmap style ignores them. `inside` slides a number sideways to stay inside the area.
-- **Merging and lanes.** Hits on the same nonzero `target` with the same `style` inside `merge` seconds of the last one add up in one
-  number, which moves to the new point and starts its life again, so a steady stream stays one number. A hit that cannot merge takes
+- **Merging and lanes.** Hits on the same nonzero `target` with the same `style`, `color`, `scale` and `prefix` inside `merge` seconds of the last
+  one add up in one number (so a heal never adds into a hit, nor a crit into a normal hit), which moves to the new point and starts its life again, so a steady stream stays one number. A hit that cannot merge takes
   the lowest free lane of its target, one line above the lanes below it. Target 0 never merges and has no lane. A text pop never merges.
 - **Pool.** `pops` is the number of live pops. A new pop in a full pool replaces the oldest. `age` starts a pop partway through its
-  life. `labels` is how many labels one frame holds; `layer` forgets them. A label without an `age` is steady: full size, opaque and
+  life; an age that is negative or not a number is refused. `labels` is how many labels one frame holds; `layer` forgets them. A label without an `age` is steady: full size, opaque and
   still. With an `age` it moves like a pop of that age, so a game can keep deriving the motion from its own fight events.
 - **Drawing.** `layer` returns one `gpu.Layer`, clipped to `v.area`. `f.layer` puts it above the `f.world` art and below the screens
   (the HUD). A glyph is one quad. The commands live in the struct, so `glyphs` caps what one frame draws, and a glyph past it is dropped
   and counted in `dropped_glyphs`. A number that lies wholly outside the area draws nothing.
-- **Engine.** `Frame.text_engine` is the text engine of the ui plugin, set before any `draw` hook, with or without screens attached. The Loop
+- **Engine.** `Frame.text_engine` is the text engine of the ui plugin, set by the Loop before any `draw` hook, with or without screens attached. It is null without a window, so check it. The Loop
   captures the glyph uploads once after the game's `draw` ([engine](engine.md)), so text laid out there has its glyphs on the first frame.
 
 `zig build world2d-demo` renders the scene `tools/world2d/text.zig`: pops at four ages, a merged hit, three lanes, an outline over a

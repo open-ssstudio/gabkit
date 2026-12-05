@@ -6,7 +6,7 @@
 //!     text.pop(.{ .at = pos, .value = 120, .target = enemy_id, .look = hit });  // pooled, lives for look.life
 //!     text.step(world_dt);                                                       // ages the pops
 //!     text.label(.{ .at = head, .value = hp, .look = small });                   // this frame only
-//!     try f.layer(try text.layer(f.text_engine.?, v));
+//!     if (f.text_engine) |te| try f.layer(try text.layer(te, v)); // null without a window, and in replays
 //!
 //! Numbers draw above the world art and below the HUD (`Frame.layer` sits between them), clipped to `View2d.area`.
 //! Positions are world units and sizes are the style's own size in world units. There are no allocations after `init`
@@ -140,22 +140,31 @@ pub fn deinit(wt: *WorldText) void {
     wt.* = undefined;
 }
 
-/// Starts a number that floats up and fades. A hit on the same nonzero `target` and style within `look.merge` seconds of
-/// the number already there adds to it, moves it to the new point and starts its life again. Any other number on that
-/// target takes the lowest free lane, one line above the others. A full pool drops its oldest pop.
+/// Starts a number that floats up and fades. A hit on the same nonzero `target` with the same style, colour, scale and prefix
+/// within `look.merge` seconds of the number already there adds to it, moves it to the new point and starts its life again, so
+/// a heal never adds into a hit and a crit never into a normal hit. Any other number on that target takes the lowest free lane,
+/// one line above the others. A full pool drops its oldest pop. An `age` that is negative or not a number is refused.
 pub fn pop(wt: *WorldText, item: Item) void {
     if (wt.pops.len == 0 or !(item.look.life > 0)) return;
-    if (item.age) |age| if (age >= item.look.life) return;
+    if (item.age) |age| if (!(age >= 0 and age < item.look.life)) return;
     var e = entry(item);
     e.moving = true;
+    // The slot a full pool gives up, chosen first so its lane counts as free.
+    var victim: ?usize = null;
+    if (wt.pop_len == wt.pops.len) {
+        var oldest: usize = 0;
+        for (wt.pops, 0..) |p, i| {
+            if (p.age > wt.pops[oldest].age) oldest = i;
+        }
+        victim = oldest;
+    }
     if (item.target != 0) {
         var lanes: u64 = 0;
         var merge_into: ?*Entry = null;
-        for (wt.pops[0..wt.pop_len]) |*p| {
+        for (wt.pops[0..wt.pop_len], 0..) |*p, i| {
             if (p.target != item.target) continue;
-            lanes |= @as(u64, 1) << @intCast(p.lane);
-            const mergeable = p.text_len == 0 and e.text_len == 0 and p.look.style == item.look.style and p.age <= item.look.merge;
-            if (mergeable and (merge_into == null or p.age < merge_into.?.age)) merge_into = p;
+            if (i != victim) lanes |= @as(u64, 1) << @intCast(p.lane);
+            if (p.age <= item.look.merge and mergeable(p, &e) and (merge_into == null or p.age < merge_into.?.age)) merge_into = p;
         }
         if (merge_into) |p| {
             e.value +|= p.value;
@@ -165,16 +174,18 @@ pub fn pop(wt: *WorldText, item: Item) void {
         }
         e.lane = @intCast(@min(@ctz(~lanes), max_lanes - 1));
     }
-    if (wt.pop_len < wt.pops.len) {
+    if (victim) |i| {
+        wt.pops[i] = e;
+    } else {
         wt.pops[wt.pop_len] = e;
         wt.pop_len += 1;
-        return;
     }
-    var oldest: usize = 0;
-    for (wt.pops, 0..) |p, i| {
-        if (p.age > wt.pops[oldest].age) oldest = i;
-    }
-    wt.pops[oldest] = e;
+}
+
+/// Two number pops that look alike: only those add up.
+fn mergeable(a: *const Entry, b: *const Entry) bool {
+    return a.text_len == 0 and b.text_len == 0 and a.look.style == b.look.style and a.look.scale == b.look.scale and
+        std.meta.eql(a.look.color, b.look.color) and std.mem.eql(u8, a.prefix[0..a.prefix_len], b.prefix[0..b.prefix_len]);
 }
 
 /// Ages the pops by `dt` seconds and frees the ones past their life. Call it with the time your game world runs at,
@@ -192,10 +203,11 @@ pub fn step(wt: *WorldText, dt: f32) void {
     }
 }
 
-/// Shows a number for this frame only: call it every frame you want it, then `layer`. `target` and `look.merge` do nothing.
+/// Shows a number for this frame only: call it every frame you want it, then `layer`. `target` and `look.merge` do nothing. An
+/// `age` that is negative or not a number is refused.
 pub fn label(wt: *WorldText, item: Item) void {
     if (wt.label_len == wt.labels.len) return;
-    if (item.age) |age| if (age >= item.look.life) return;
+    if (item.age) |age| if (!(age >= 0 and age < item.look.life)) return;
     wt.labels[wt.label_len] = entry(item);
     wt.label_len += 1;
 }
@@ -397,6 +409,48 @@ test "world_text.test.merging needs the same target and style, a target, and a v
     t.pop(.{ .at = .{ 0, 0 }, .text = "miss", .target = 9, .look = hit });
     t.pop(.{ .at = .{ 0, 0 }, .text = "miss", .target = 9, .look = hit });
     try testing.expectEqual(@as(usize, 4), t.live());
+}
+
+test "world_text.test.only pops that look alike merge: a heal never adds into a hit" {
+    var t = try tiny(testing.allocator);
+    defer t.deinit();
+    const gold: Color = .{ .r = 255, .g = 200, .b = 40, .a = 255 };
+    const heal: Color = .{ .r = 90, .g = 230, .b = 110, .a = 255 };
+    t.pop(.{ .at = .{ 0, 0 }, .value = 100, .target = 7, .look = .{ .style = 0, .color = gold } });
+    t.pop(.{ .at = .{ 0, 0 }, .value = 30, .target = 7, .look = .{ .style = 0, .color = heal, .prefix = "+" } });
+    try testing.expectEqual(@as(usize, 2), t.live());
+    t.pop(.{ .at = .{ 0, 0 }, .value = 5, .target = 7, .look = .{ .style = 0, .color = gold, .scale = 1.2 } });
+    try testing.expectEqual(@as(usize, 3), t.live());
+    t.pop(.{ .at = .{ 0, 0 }, .value = 5, .target = 7, .look = .{ .style = 0, .color = gold } });
+    try testing.expectEqual(@as(usize, 3), t.live());
+    try testing.expectEqual(@as(i64, 105), t.pops[0].value);
+}
+
+test "world_text.test.an age that is negative or not a number is refused" {
+    var t = try tiny(testing.allocator);
+    defer t.deinit();
+    for ([_]f32{ -1, std.math.nan(f32), std.math.inf(f32) }) |age| {
+        t.pop(.{ .at = .{ 0, 0 }, .value = 1, .age = age, .look = hit });
+        t.label(.{ .at = .{ 0, 0 }, .value = 1, .age = age, .look = hit });
+    }
+    try testing.expectEqual(@as(usize, 0), t.live());
+    try testing.expectEqual(@as(usize, 0), t.label_len);
+}
+
+test "world_text.test.a full pool gives up the oldest pop's lane to the new one" {
+    var t = try tiny(testing.allocator);
+    defer t.deinit();
+    t.pop(.{ .at = .{ 0, 0 }, .value = 1, .target = 7, .age = 0.5, .look = hit });
+    t.pop(.{ .at = .{ 0, 0 }, .value = 2, .target = 7, .age = 0.4, .look = hit });
+    t.pop(.{ .at = .{ 0, 0 }, .value = 3, .target = 8, .look = hit });
+    t.pop(.{ .at = .{ 0, 0 }, .value = 4, .look = hit });
+    try testing.expectEqual(@as(usize, 4), t.live());
+    // The pool is full: the oldest (value 1, lane 0) goes, so the new hit takes lane 0, not 2.
+    t.pop(.{ .at = .{ 0, 0 }, .value = 9, .target = 7, .look = hit });
+    for (t.pops) |p| {
+        if (p.value == 9) try testing.expectEqual(@as(u8, 0), p.lane);
+        try testing.expect(p.value != 1);
+    }
 }
 
 test "world_text.test.the other pops on a target take the lowest free lane, and a freed lane is used again" {

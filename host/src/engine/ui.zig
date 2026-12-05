@@ -125,9 +125,6 @@ pub fn deinit(s: *State, ctx: *Ctx) void {
 }
 
 pub fn draw(s: *State, f: *Frame) !void {
-    // Set first, so a game's `draw` can lay out text with or without screens attached. The Loop captures the glyph
-    // uploads once, after the game's `draw`.
-    if (s.engine) |*engine| f.text_engine = engine.apiEngine();
     const hc = hostOf(f.ctx) orelse return;
     if (s.slots.items.len == 0) return;
     for (s.slots.items) |slot| {

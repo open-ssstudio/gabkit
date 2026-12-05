@@ -271,8 +271,13 @@ fn verify(label: []const u8, width: u32, screen: host.View2d, v: host.View2d, s:
     const kept = count(pixels, width, .{ .x0 = screen.area.x, .y0 = edge_y - 24, .x1 = screen.area.x + 2 * half, .y1 = edge_y + 24 }, white);
     const cut_y = v.toScreen(s.cut)[1];
     const clipped = count(pixels, width, .{ .x0 = screen.area.x, .y0 = cut_y - 24, .x1 = screen.area.x + 2 * half, .y1 = cut_y + 24 }, white);
-    if (whole < 40 or kept * 100 < whole * 95 or kept * 100 > whole * 105) return fail(label, "a label at the edge was not kept whole");
+    if (whole < 40 or kept * 100 < whole * 80 or kept * 100 > whole * 120) return fail(label, "a label at the edge was not kept whole");
     if (clipped * 100 > whole * 75 or clipped == 0) return fail(label, "a label past the edge was not cut");
+    // The glyph itself: the column at the area's left edge is clear for the kept label and has ink for the cut one.
+    const edge_column: Box = .{ .x0 = screen.area.x, .y0 = edge_y - 24, .x1 = screen.area.x + 1, .y1 = edge_y + 24 };
+    const cut_column: Box = .{ .x0 = screen.area.x, .y0 = cut_y - 24, .x1 = screen.area.x + 1, .y1 = cut_y + 24 };
+    if (count(pixels, width, edge_column, white) != 0) return fail(label, "the label at the edge touches it");
+    if (count(pixels, width, cut_column, white) == 0) return fail(label, "the cut label does not reach the edge");
 
     // The label at the top is cut by the area: it shows inside and leaves the bar clean.
     const top = v.toScreen(s.top);

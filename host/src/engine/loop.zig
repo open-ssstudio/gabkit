@@ -32,6 +32,7 @@ const gk_world = @import("gk_world");
 const live_mod = @import("live.zig");
 const history_mod = @import("history.zig");
 const render = @import("render.zig");
+const ui_plugin = @import("ui.zig");
 
 /// What `Ctx.seed` is for a run that gives none. Only a build without agent control that nothing drives (no `--gk-seed`, no script, no
 /// `--gk-record`) takes a fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
@@ -349,6 +350,10 @@ pub fn Loop(comptime Game: type) type {
             var f = self.storage.frame(&ctx, alpha, size);
             // `draw` and `present` read the World const through `f.readWorld`; `f.ctx.world` stays a `frame`-time tool.
             ctx.world_ptr = null;
+            // Before every `draw` hook, so plugins in any order and the game can lay out text, even when the ui plugin's own `draw` is skipped.
+            if (ctx.get(ui_plugin)) |ui_state| {
+                if (ui_state.engine) |*text_engine| f.text_engine = text_engine.apiEngine();
+            }
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.draw orelse continue;
                 if (failedHere(app, .draw, entry.id)) continue;
@@ -382,10 +387,10 @@ pub fn Loop(comptime Game: type) type {
             }
         }
 
-        /// A frame whose present does not run (`skipPresent`, or a held failure of the render plugin's present) still
-        /// captured the text engine's glyph uploads in `draw`, and the engine hands each out once: the drawer keeps them
-        /// for the next frame that presents (`Drawer.holdText`). A game that replaced the render plugin owns its drawer,
-        /// and holds them itself. An atlas with no layer left for them ends the run, as the render plugin's present does.
+        /// The glyph uploads of a frame whose present does not run (`skipPresent`, or a held failure of the render plugin's
+        /// present) were captured above, and the text engine hands each out once, so the drawer keeps them for the next frame
+        /// that presents (`Drawer.holdText`). A game that replaced the render plugin owns its drawer and holds them itself. An atlas
+        /// with no layer left for them ends the run, as the render plugin's present does.
         fn holdText(self: *Self, f: *const Frame) void {
             const text = f.text orelse return;
             const state = self.core.context().get(render) orelse return;
