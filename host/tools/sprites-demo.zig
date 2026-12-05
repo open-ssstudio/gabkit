@@ -1,4 +1,5 @@
-//! 2D sprite features demo (GKIT-115): pivot, tiling and scrolling, the glow and cracks materials.
+//! 2D sprite features demo (GKIT-115): pivot, tiling and scrolling, the glow and cracks materials, and the UI node fill,
+//! filter and tile.
 //!
 //!   zig build sprites-demo                        writes artifacts/sprites/NAME.png, each scene enlarged 3 times
 //!   zig build sprites-demo -- --out DIR           the pictures into DIR
@@ -116,9 +117,13 @@ const Rig = struct {
 
     /// Draws the scene, then writes it and an enlarged copy, or hands the pixels to `check`.
     fn finish(r: Rig, scene: Scene, world: []const gpu.World, pixels: []u8) !void {
+        return r.finishLayers(scene, &.{.{ .world = world }}, pixels);
+    }
+
+    fn finishLayers(r: Rig, scene: Scene, layers: []const gpu.Layer, pixels: []u8) !void {
         var target = try gpu.Offscreen.init(r.device, scene.width, scene.height);
         defer target.deinit();
-        _ = try r.drawer.render(target, .{ .clear = scene.clear, .layers = &.{.{ .world = world }} });
+        _ = try r.drawer.render(target, .{ .clear = scene.clear, .layers = layers });
         try target.readRgba(pixels);
         if (r.check_only) return;
         var big = try gpu.Offscreen.init(r.device, scene.width * enlarge, scene.height * enlarge);
@@ -252,6 +257,55 @@ const Rig = struct {
         if (!(mid[0] < near[0] and mid[0] > 28)) return error.CheckFailed;
     }
 
+    /// UI nodes: the brick as a sweep at four amounts and one from 90 degrees counterclockwise, as bars from each edge and
+    /// a nine-slice sweep, as a nine-slice bar, and tiled at two scrolls with point, linear and sharp.
+    fn uiNodes(r: Rig) !void {
+        const scene: Scene = .{ .name = "ui-nodes", .width = 268, .height = 164, .clear = .{ .r = 24, .g = 28, .b = 40, .a = 255 } };
+        const textures = [_]?gpu.Texture{r.brick};
+        const whole: Rect = .{ .x = 0, .y = 0, .w = 16, .h = 16 };
+        const Cell = struct {
+            fn at(col: usize, row: usize) Rect {
+                return .{ .x = 4 + @as(f32, @floatFromInt(col)) * 52, .y = 4 + @as(f32, @floatFromInt(row)) * 52, .w = 48, .h = 48 };
+            }
+        };
+        var commands: [16]ui.draw.Command = undefined;
+        var n: usize = 0;
+        const rings = [_]ui.schema.Fill{ .{ .amount = 0.25 }, .{ .amount = 0.5 }, .{ .amount = 0.8 }, .{ .amount = 1 }, .{ .amount = 0.4, .clockwise = false, .start_angle = 90 } };
+        for (rings, 0..) |f, i| {
+            commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = Cell.at(i, 0), .tint = white, .fill = f } };
+            n += 1;
+        }
+        for ([_]ui.schema.Fill.Mode{ .from_start, .from_end, .from_top, .from_bottom }, 0..) |kind, i| {
+            commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = Cell.at(i, 1), .tint = white, .fill = .{ .amount = 0.6, .kind = kind } } };
+            n += 1;
+        }
+        commands[n] = .{ .nine_slice = .{ .texture = 0, .src = whole, .dst = Cell.at(4, 1), .border = 4, .dst_border = 12, .tint = white, .fill = .{ .amount = 0.55 } } };
+        n += 1;
+        commands[n] = .{ .nine_slice = .{ .texture = 0, .src = whole, .dst = Cell.at(0, 2), .border = 4, .dst_border = 12, .tint = white, .fill = .{ .amount = 0.6, .kind = .from_start } } };
+        n += 1;
+        const tiles = [_]struct { x: f32, filter: ?gpu.Filter }{ .{ .x = 0, .filter = null }, .{ .x = 4, .filter = null }, .{ .x = 0, .filter = .linear }, .{ .x = 4, .filter = .sharp } };
+        for (tiles, 1..) |t, i| {
+            commands[n] = .{ .quad = .{ .texture = 0, .src = .{ .x = t.x, .y = 0, .w = 40, .h = 40 }, .dst = Cell.at(i, 2), .tint = white, .repeat = true, .filter = t.filter } };
+            n += 1;
+        }
+        const pixels = try r.a.alloc(u8, scene.width * scene.height * 4);
+        defer r.a.free(pixels);
+        try r.finishLayers(scene, &.{.{ .ui = .{ .commands = commands[0..n], .textures = &textures } }}, pixels);
+        if (!r.check_only) return;
+        const lit = struct {
+            fn at(px: []const u8, col: usize, row: usize, dx: usize, dy: usize) bool {
+                return !std.mem.eql(u8, &pixelAt(px, 268, 4 + col * 52 + dx, 4 + row * 52 + dy), &.{ 24, 28, 40 });
+            }
+        };
+        // A quarter sweep from the top covers the top right quadrant only; a full amount covers every corner.
+        if (!lit.at(pixels, 0, 0, 40, 6) or lit.at(pixels, 0, 0, 6, 6) or lit.at(pixels, 0, 0, 6, 40) or lit.at(pixels, 0, 0, 40, 40)) return error.CheckFailed;
+        if (!(lit.at(pixels, 3, 0, 2, 2) and lit.at(pixels, 3, 0, 45, 45))) return error.CheckFailed;
+        // A bar of 0.6 from the start covers the left 28 pixels, and from the end the right 28.
+        if (!lit.at(pixels, 0, 1, 20, 24) or lit.at(pixels, 0, 1, 40, 24) or lit.at(pixels, 1, 1, 6, 24) or !lit.at(pixels, 1, 1, 40, 24)) return error.CheckFailed;
+        // The tiles are drawn edge to edge.
+        for (1..5) |col| if (!lit.at(pixels, col, 2, 1, 1) or !lit.at(pixels, col, 2, 46, 46)) return error.CheckFailed;
+    }
+
     /// The same blob at three damages with a crack mask tiled over it: whole, early cracks, early and heavy cracks.
     fn cracks(r: Rig) !void {
         const scene: Scene = .{ .name = "cracks", .width = 264, .height = 96, .clear = .{ .r = 40, .g = 34, .b = 46, .a = 255 } };
@@ -315,6 +369,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 1024 });
     defer drawer.deinit();
     try drawer.enableMaterials();
+    try drawer.enableSharp();
     const flag_pixels = flagPixels();
     const flag = try drawer.loadRgba(&flag_pixels, 16, 16, 16 * 4);
     defer drawer.releaseTexture(flag);
@@ -332,5 +387,6 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     try rig.tile();
     try rig.glow();
     try rig.cracks();
+    try rig.uiNodes();
     if (check_only) std.debug.print("sprites-demo: all checks passed\n", .{});
 }

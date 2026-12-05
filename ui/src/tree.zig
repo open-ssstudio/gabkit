@@ -20,6 +20,8 @@ pub const TextureRegistryError = error{ OutOfMemory, TextureIdOverflow, InvalidT
 const RuntimeTexture = struct {
     name: []const u8,
     bounds: [4]u32,
+    /// Registered as a region of a larger texture (an atlas entry), which a tiled sprite cannot repeat.
+    region: bool,
 };
 
 pub const PaintTransform = struct {
@@ -29,6 +31,9 @@ pub const PaintTransform = struct {
     dy: f32 = 0,
     px: f32 = 0.5,
     py: f32 = 0.5,
+    /// When set, scale and turn happen about this point instead of `px` and `py`: 0..1 from the left and top of the node,
+    /// not mirrored in RTL. The authored `rotation` still turns about the authored pivot.
+    pivot: ?[2]f32 = null,
     /// Degrees counterclockwise around the node pivot, added to its authored rotation.
     rotation: f32 = 0,
     /// Multiply the subtree color, including coverage alpha.
@@ -352,7 +357,7 @@ pub const Tree = struct {
                 n.next = remap(indices, n.next);
                 n.prev = remap(indices, n.prev);
                 n.texture = textureId(model, &.{}, n.p);
-                try validateProperties(n.p, textureBounds(model, &.{}, n.texture));
+                try validateProperties(n.p, textureBounds(model, &.{}, n.texture), false);
             }
             for (indices, 0..) |*destination, i| {
                 while (destination.* != i) {
@@ -669,7 +674,7 @@ pub const Tree = struct {
     pub fn registerTexture(t: *Tree, name: []const u8, width: u32, height: u32, region: ?[4]u32) TextureRegistryError!draw.TextureId {
         const bounds: [4]u32 = region orelse .{ 0, 0, width, height };
         if (!schema.validValue(.tex, .{ .string = name }) or name.len == 0 or bounds[2] == 0 or bounds[3] == 0 or
-            schema.textureIssue(width, height, bounds, 0) != null)
+            schema.textureIssue(width, height, bounds, 0, false) != null)
             return error.InvalidTexture;
         if (findTexture(t.model, t.runtime_textures.items, name) != null) return error.DuplicateTexture;
         const slots = t.runtime_textures.items;
@@ -679,7 +684,7 @@ pub const Tree = struct {
         const id = std.math.cast(draw.TextureId, t.model.textures.len + index) orelse return error.TextureIdOverflow;
         const owned = try t.a.dupe(u8, name);
         errdefer t.a.free(owned);
-        const texture: RuntimeTexture = .{ .name = owned, .bounds = bounds };
+        const texture: RuntimeTexture = .{ .name = owned, .bounds = bounds, .region = region != null };
         if (index < slots.len) {
             slots[index] = texture;
         } else {
@@ -696,17 +701,19 @@ pub const Tree = struct {
         if (index >= t.runtime_textures.items.len) return error.UnknownTexture;
         const texture = if (t.runtime_textures.items[index]) |*entry| entry else return error.UnknownTexture;
         const bounds = region orelse [4]u32{ 0, 0, width, height };
-        if (bounds[2] == 0 or bounds[3] == 0 or schema.textureIssue(width, height, bounds, 0) != null)
+        if (bounds[2] == 0 or bounds[3] == 0 or schema.textureIssue(width, height, bounds, 0, false) != null)
             return error.InvalidTexture;
         for (t.nodes, 0..) |node, i| {
             if (node.texture != id or (i >= t.static_count and node.item_root == null)) continue;
             const subregion = schema.property(node.p, .region).?.region;
             const border = if (node.p.nine) |nine| nine.border else 0;
-            if (schema.textureIssue(bounds[2], bounds[3], subregion, border) != null) return error.InvalidTexture;
+            if (schema.textureIssue(bounds[2], bounds[3], subregion, border, false) != null) return error.InvalidTexture;
+            if (node.p.tile != null and region != null) return error.InvalidTexture;
         }
         const width_changed = texture.bounds[2] != bounds[2];
         const height_changed = texture.bounds[3] != bounds[3];
         texture.bounds = bounds;
+        texture.region = region != null;
         for (t.nodes, 0..) |node, i| {
             if (node.texture != id or (i >= t.static_count and node.item_root == null)) continue;
             const node_index: Index = @intCast(i);
@@ -810,7 +817,7 @@ pub const Tree = struct {
         var new = old;
         if (!assign(&new, prop, value)) unreachable;
         const texture = if (prop == .tex) textureId(t.model, t.runtime_textures.items, new) else n.texture;
-        try validateProperties(new, textureBounds(t.model, t.runtime_textures.items, texture));
+        try validateProperties(new, textureBounds(t.model, t.runtime_textures.items, texture), isAtlasRegion(t.runtime_textures.items, t.model.textures.len, texture));
         if (prop == .mask and new.mask) try t.checkMaskDepth(id);
         const owned = switch (prop) {
             .text => .{ &n.owned_strings[0], switch (value.text) {
@@ -1039,7 +1046,7 @@ pub const Tree = struct {
         }
         for (t.pending.items) |p| {
             const id_texture = textureId(t.model, t.runtime_textures.items, p);
-            try validateProperties(p, textureBounds(t.model, t.runtime_textures.items, id_texture));
+            try validateProperties(p, textureBounds(t.model, t.runtime_textures.items, id_texture), isAtlasRegion(t.runtime_textures.items, t.model.textures.len, id_texture));
         }
         try t.checkPendingMasks();
         if (!publish) return;
@@ -1101,7 +1108,7 @@ pub const Tree = struct {
             // Old values for the tweened properties beside new ones for the rest can break a cross-property bound,
             // such as min above max or a border wider than a smaller texture. Then the whole state applies now.
             const texture = textureId(t.model, t.runtime_textures.items, now);
-            validateProperties(now, textureBounds(t.model, t.runtime_textures.items, texture)) catch {
+            validateProperties(now, textureBounds(t.model, t.runtime_textures.items, texture), isAtlasRegion(t.runtime_textures.items, t.model.textures.len, texture)) catch {
                 for (started[0..started_len]) |prop| t.cancelTween(id, prop);
                 now = new;
             };
@@ -1882,6 +1889,9 @@ pub const Tree = struct {
         inline for (@typeInfo(PaintTransform).@"struct".field_names) |field| {
             if (@FieldType(PaintTransform, field) == f32 and !std.math.isFinite(@field(transform, field))) return error.InvalidValue;
         }
+        if (transform.pivot) |pv| {
+            if (!std.math.isFinite(pv[0]) or !std.math.isFinite(pv[1])) return error.InvalidValue;
+        }
     }
 
     /// A direct write: it also cancels the motions bound to this node's paint targets.
@@ -1892,8 +1902,8 @@ pub const Tree = struct {
         t.storePaint(id, transform);
     }
 
-    /// The paint channels a write takes: the scale (both axes), the translation, the rotation, the tint.
-    pub const PaintChannels = struct { scale: bool = false, offset: bool = false, rotation: bool = false, tint: bool = false };
+    /// The paint channels a write takes: the scale (both axes), the translation, the rotation, the tint, the paint pivot.
+    pub const PaintChannels = struct { scale: bool = false, offset: bool = false, rotation: bool = false, tint: bool = false, pivot: bool = false };
 
     /// A direct write of only the `channels` of the node's paint transform: the other fields keep their values and the
     /// motions bound to them keep running; the motions bound to the written channels are cancelled. Allocation-free.
@@ -1910,6 +1920,7 @@ pub const Tree = struct {
         }
         if (channels.rotation) p.rotation = transform.rotation;
         if (channels.tint) p.tint = transform.tint;
+        if (channels.pivot) p.pivot = transform.pivot;
         try validatePaint(p);
         var keep: usize = 0;
         for (0..t.bind_len) |i| {
@@ -2177,7 +2188,19 @@ fn maskTooDeep(name: []const u8) Error {
     return error.MaskDepth;
 }
 
-fn validateProperties(p: schema.Node, bounds: ?[4]u32) Error!void {
+fn isAtlasRegion(runtime: []const ?RuntimeTexture, baked: usize, id: ?draw.TextureId) bool {
+    const index = id orelse return false;
+    return index >= baked and runtime[index - baked].?.region;
+}
+
+fn validateProperties(p: schema.Node, bounds: ?[4]u32, atlas_region: bool) Error!void {
+    if (p.fill != null and p.sprite == null and p.nine == null) return error.InvalidValue;
+    if (p.tile) |tile| {
+        if (p.sprite == null or !std.math.isFinite(tile.scale) or tile.scale <= 0 or atlas_region) return error.InvalidValue;
+    }
+    if (p.fill) |fill| {
+        if (!std.math.isFinite(fill.start_angle)) return error.InvalidValue;
+    }
     if (p.text) |style| {
         if (style.shrink != null and (style.wrap != .none or !schema.validValue(.shrink, .{ .shrink = style.shrink })))
             return error.InvalidValue;
@@ -2192,7 +2215,7 @@ fn validateProperties(p: schema.Node, bounds: ?[4]u32) Error!void {
             const tex = bounds orelse return error.InvalidValue;
             const region = schema.property(p, .region).?.region;
             const border = if (p.nine) |nine| nine.border else 0;
-            if (schema.textureIssue(tex[2], tex[3], region, border) != null) return error.InvalidValue;
+            if (schema.textureIssue(tex[2], tex[3], region, border, p.tile != null) != null) return error.InvalidValue;
         }
     }
     if (schema.property(p, .tint)) |value| {
@@ -2231,6 +2254,12 @@ fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
         .mask_show_graphic => n.mask_show_graphic = v.boolean,
         .mask_invert => n.mask_invert = v.boolean,
         .view3d => n.view3d = @intCast(v.count),
+        .fill_amount => if (n.fill) |*f| {
+            f.amount = v.number;
+        } else return false,
+        .tile_offset => if (n.tile) |*tile| {
+            tile.offset = v.pair;
+        } else return false,
         .alpha => n.alpha = v.byte,
         .tex => if (n.sprite) |*s| {
             s.tex = v.string;

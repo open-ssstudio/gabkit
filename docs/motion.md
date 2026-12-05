@@ -150,8 +150,8 @@ _ = screen.step(dt_real);                               // state transitions
 
 | Target | Value | Relayout |
 |---|---|---|
-| `.property = p` for the interpolable set: `x`, `y`, `x_percent`, `y_percent`, `rotation`, `alpha` (int), `tint` (colour), a size mode of one kind (`w`, `h` as px, percent...), set size bounds, `pivot`, `padding`, `gap`, `border`, `border_scale`, `line_height` | per property: f32, vec2, int or colour (`node.motionSource(target)` tells the kind and the current value) | as for `node.set` |
-| `.scale` | vec2, paint scale about the paint pivot | none |
+| `.property = p` for the interpolable set: `x`, `y`, `x_percent`, `y_percent`, `rotation`, `alpha` (int), `fill_amount` (a progress ring or bar), `tile_offset` (a scrolling sprite, vec2, any finite value), `tint` (colour), a size mode of one kind (`w`, `h` as px, percent...), set size bounds, `pivot`, `padding`, `gap`, `border`, `border_scale`, `line_height` | per property: f32, vec2, int or colour (`node.motionSource(target)` tells the kind and the current value) | as for `node.set` |
+| `.scale` | vec2, paint scale about the paint pivot (`px`, `py`, or `PaintTransform.pivot` when set) | none |
 | `.scale_uniform` | f32, both paint scale axes | none |
 | `.paint_offset` | vec2, paint translation in canvas pixels | none |
 | `.paint_rotation` | f32, degrees added to `rotation` | none |
@@ -174,7 +174,7 @@ whose motion has ended, after writing the final value.
 - **A direct `node.set` of a bound property cancels the motion** (a `cancelled` event is queued, the property keeps the
   set value), the same way it cancels a state transition. For an item of a sequence only the binding is dropped, and
   the sequence goes on while another item (of any tree) is still bound; once nothing holds it any more it is cancelled,
-  as when the node is removed. `setPaintTransform` cancels the paint-target motions of the node. `setPaintChannels` writes only the given channels (scale, offset, rotation, tint) and cancels only the motions bound to those; `motionEnd` reads where the motions on a target end (`Motions.endLanes`: the value at the end of the last pass, so a yoyo with an even count ends on `from` and an incremental tween on `to` plus its steps, through the curve; a punch or shake's origin). It is of the bound item that ends last (`Motions.endTime`), and null when that motion, or an enclosing sequence, loops endlessly (or the sequence loops at all): such a motion has no end value.
+  as when the node is removed. `setPaintTransform` cancels the paint-target motions of the node. `setPaintChannels` writes only the given channels (scale, offset, rotation, tint, pivot; the pivot has no motion target) and cancels only the motions bound to those; `motionEnd` reads where the motions on a target end (`Motions.endLanes`: the value at the end of the last pass, so a yoyo with an even count ends on `from` and an incremental tween on `to` plus its steps, through the curve; a punch or shake's origin). It is of the bound item that ends last (`Motions.endTime`), and null when that motion, or an enclosing sequence, loops endlessly (or the sequence loops at all): such a motion has no end value.
 - **A state selection that writes a bound property cancels the motion** and, with a transition declared, starts a state
   transition from the value on screen. A state that does not write the property leaves the motion running.
 - **A state transition that starts on a property cancels the motion on it.**
