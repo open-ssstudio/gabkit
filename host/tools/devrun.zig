@@ -2,7 +2,7 @@
 //! exits, so a phone can measure what the desktop cannot (docs/host.md "Device runs"). Every result goes to logcat under the tag
 //! `GabKitDevRun` and to a Markdown table at the end; every scene saves a PNG into the app's external files directory.
 //!
-//! New in 0.1.3 (phone-013 test branch), each logged with the frame's GPU time (per-pass GPU timing, docs/host.md "GPU pass timing"):
+//! The default scenes, each logged with the frame's GPU time (per-pass GPU timing, docs/host.md "GPU pass timing"):
 //!   presets  one night crowd scene (lights, shadows, AO, depth of field, volumetric fog) at GraphicsSetting low, medium, high and auto
 //!   impostor 1,000 enemies as vertex-animated models, then as gk_impostor cards, with a phone-sized camera (an enemy is about 25 to 30 px tall)
 //!   sharp    500 pixel-art sprites at 2.5x with the point, linear and sharp filters
@@ -19,7 +19,14 @@
 //!   text     skipped: the dedicated text stress APK (`dev.gabkit.textstress`) covers it
 //!
 //! The mode is the system property `debug.gabkit.devrun.mode` (`adb shell setprop`): `new` (default), `presets`, `impostor`, `sharp`, `all`
-//! (new, then the older scenes), `crowd`, `crowd:N`, `post`, `x8`, `x7`, `x6`, `x5`. Desktop (`zig build devrun-smoke`): `--mode M`, `--out DIR`, `--assets DIR`.
+//! (new, then the older scenes), `crowd`, `crowd:N`, `post`, `x8`, `x7`, `x6`, `x5`. An unknown mode ends the run with `failures=1` and no jobs.
+//! Desktop (`zig build devrun-smoke`): `--mode M`, `--out DIR`, `--assets DIR`; an unknown mode is `error.InvalidArguments`.
+//!
+//! Two live modes, matched exactly, run no timed jobs. The app stays open, draws a 3D crowd scene and is changed through agent control
+//! (`gk-ctl --adb dev.gabkit.devrun get live`, `call live.set KEY=VALUE ...`, all pairs or none; docs/host.md "Device runs"). They turn with the phone.
+//!   live        the impostor test's phone scene: lights and bloom, cards (impostors) or models, blend, emission, distance fog, surface scale
+//!   live-night  the classic night scene with shadows and AO (no cards): units, `lights`, `light_range`, fog, surface scale
+//! The live modes exist on the phone only; the desktop smoke rejects them.
 //!
 //! Time is the frame number (`t = n / 60`) and every hash is fixed, so each run poses the same frames; only the clock differs. The
 //! GPU time is the wait for the fence after submit with nothing else queued: SDL's GPU API has no timestamp queries.
@@ -53,6 +60,11 @@ extern "log" fn __android_log_write(priority: c_int, tag: [*:0]const u8, message
 extern "c" fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
 
 const tag = "GabKitDevRun";
+
+/// The live modes are exact names; every other mode is a timed run.
+fn isLiveMode(mode: []const u8) bool {
+    return std.mem.eql(u8, mode, "live") or std.mem.eql(u8, mode, "live-night");
+}
 const end_marker = "DEVRUN END";
 const view_w = 720;
 const view_h = 1600;
@@ -536,7 +548,7 @@ const Crowd3d = struct {
             .outer_angle = 0.3,
             .shadow = true,
         };
-        const light_count = std.math.clamp(look.lights, 2, live_max_lights);
+        const light_count = std.math.clamp(look.lights, 3, live_max_lights);
         const stride = @max(c.count / (light_count - 2), 1);
         for (c.lights[2..light_count], 0..) |*l, k| {
             const n = @min(k * stride, c.count - 1);
@@ -836,47 +848,52 @@ const Live = struct {
     }
 
     const set_spec: Agent.Spec = .{
-        .description = "Change the live scene: KEY=VALUE pairs. scale (0.5 to 1, host.app.setSurfaceScale), units, lights, light_range, cards, blend, glow, spin (0 or 1), fog (off, point, depth, radial), fog_start, fog_end, reset (counters).",
+        .description = "Change the live scene: KEY=VALUE pairs, all or none. scale (0.5 to 1, host.app.setSurfaceScale), units, lights (3 to 700), light_range, cards, blend, glow, spin (0 or 1), fog (off, point, depth, radial), fog_start, fog_end.",
         .args = &.{.{ .name = "pairs", .type = "string", .required = true, .doc = "For example: scale=0.8 fog=point." }},
         .example = "gk-ctl call live.set scale=0.8 cards=1",
     };
 
+    /// Parses every pair into a copy of the options first, so a bad pair changes nothing; only then are the options and the scale applied.
     fn setAction(userdata: ?*anyopaque, args: []const u8, w: *std.Io.Writer) anyerror!void {
         const l: *Live = @ptrCast(@alignCast(userdata.?));
+        var next = l.opts;
+        var scale: ?f32 = null;
         var it = std.mem.tokenizeAny(u8, args, " ,\t\r\n");
         while (it.next()) |pair| {
-            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return fail(w, "Use KEY=VALUE pairs: live.set scale=0.8.");
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return fail(w, "bad_args", "Use KEY=VALUE pairs: live.set scale=0.8.");
             const key = pair[0..eq];
             const value = pair[eq + 1 ..];
-            const num = std.fmt.parseFloat(f32, value) catch 0;
-            const o = &l.opts;
+            if (eql(key, "fog")) {
+                next.fog = std.meta.stringToEnum(@TypeOf(next.fog), value) orelse return fail(w, "bad_args", "fog is off, point, depth or radial.");
+                continue;
+            }
+            const num = std.fmt.parseFloat(f32, value) catch return fail(w, "bad_args", "The value must be a number.");
+            if (!std.math.isFinite(num)) return fail(w, "bad_args", "The value must be a finite number.");
             if (eql(key, "scale")) {
-                if (!(num >= 0.5 and num <= 1)) return fail(w, "scale is 0.5 to 1.");
-                host.app.setSurfaceScale(num);
+                if (!(num >= 0.5 and num <= 1)) return fail(w, "bad_args", "scale is 0.5 to 1.");
+                scale = num;
             } else if (eql(key, "units")) {
-                o.units = @intFromFloat(std.math.clamp(num, 1, @as(f32, Crowd3d.max_units)));
+                next.units = @intFromFloat(std.math.clamp(num, 1, @as(f32, Crowd3d.max_units)));
             } else if (eql(key, "lights")) {
-                o.lights = @intFromFloat(std.math.clamp(num, 2, @as(f32, live_max_lights)));
+                next.lights = @intFromFloat(std.math.clamp(num, 3, @as(f32, live_max_lights)));
             } else if (eql(key, "light_range")) {
-                o.light_range = std.math.clamp(num, 0.1, 10);
+                next.light_range = std.math.clamp(num, 0.1, 10);
             } else if (eql(key, "cards")) {
-                o.cards = num != 0;
+                next.cards = num != 0;
             } else if (eql(key, "blend")) {
-                o.blend = num != 0;
+                next.blend = num != 0;
             } else if (eql(key, "glow")) {
-                o.glow = num != 0;
+                next.glow = num != 0;
             } else if (eql(key, "spin")) {
-                o.spin = num != 0;
+                next.spin = num != 0;
             } else if (eql(key, "fog_start")) {
-                o.fog_start = num;
+                next.fog_start = num;
             } else if (eql(key, "fog_end")) {
-                o.fog_end = num;
-            } else if (eql(key, "fog")) {
-                o.fog = std.meta.stringToEnum(@TypeOf(o.fog), value) orelse return fail(w, "fog is off, point, depth or radial.");
-            } else if (eql(key, "reset")) {
-                l.scene_missed = 0;
-            } else return fail(w, "Unknown key.");
+                next.fog_end = num;
+            } else return fail(w, "bad_args", "Unknown key.");
         }
+        l.opts = next;
+        if (scale) |value| host.app.setSurfaceScale(value);
         l.scene_missed = 0;
         try w.writeAll("{\"ok\":true}");
     }
@@ -889,8 +906,8 @@ const Live = struct {
         return if (text == null) "?" else std.mem.span(text);
     }
 
-    fn fail(w: *std.Io.Writer, hint: []const u8) !void {
-        try w.print("{{\"ok\":false,\"error\":\"bad live.set\",\"code\":\"bad_args\",\"hint\":\"{s}\"}}", .{hint});
+    fn fail(w: *std.Io.Writer, code: []const u8, hint: []const u8) !void {
+        try Agent.writeFailure(w, code, "bad live.set", hint);
     }
 };
 
@@ -1057,25 +1074,33 @@ const Runner = struct {
         r.add(.text);
     }
 
+    /// A mode that is not in `modes` or `crowd:N` is a failure, so the run ends with `failures=1` and no jobs.
     fn plan(r: *Runner) void {
         const mode = r.env.mode;
-        const is = struct {
-            fn eql(a: []const u8, b: []const u8) bool {
-                return std.mem.eql(u8, a, b);
-            }
-        }.eql;
-        if (mode.len == 0 or is(mode, "new")) {
+        if (!validMode(mode)) {
+            r.report.failures += 1;
+            log("unknown mode '{s}'", .{mode});
+            return;
+        }
+        if (mode.len == 0 or std.mem.eql(u8, mode, "new")) {
             r.addNew();
-        } else if (is(mode, "all")) {
+        } else if (std.mem.eql(u8, mode, "all")) {
             r.addNew();
             r.addOlder();
-        } else if (is(mode, "presets")) r.add(.presets) else if (is(mode, "impostor")) r.add(.impostor) else if (is(mode, "sharp")) r.add(.sharp) else if (is(mode, "crowd")) {
+        } else if (std.mem.eql(u8, mode, "presets")) r.add(.presets) else if (std.mem.eql(u8, mode, "impostor")) r.add(.impostor) else if (std.mem.eql(u8, mode, "sharp")) r.add(.sharp) else if (std.mem.eql(u8, mode, "crowd")) {
             for (counts) |n| r.add(.{ .crowd = n });
         } else if (std.mem.startsWith(u8, mode, "crowd:")) {
-            if (std.fmt.parseInt(u32, mode["crowd:".len..], 10)) |n| {
-                r.add(.{ .crowd = @min(n, Crowd3d.max_units) });
-            } else |_| log("unknown mode '{s}'", .{mode});
-        } else if (is(mode, "post")) r.add(.post) else if (is(mode, "x8")) r.add(.x8) else if (is(mode, "x7")) r.add(.x7) else if (is(mode, "x6")) r.add(.x6) else if (is(mode, "x5")) r.add(.x5) else if (is(mode, "text")) r.add(.text) else log("unknown mode '{s}'", .{mode});
+            r.add(.{ .crowd = @min(std.fmt.parseInt(u32, mode["crowd:".len..], 10) catch unreachable, Crowd3d.max_units) });
+        } else if (std.mem.eql(u8, mode, "post")) r.add(.post) else if (std.mem.eql(u8, mode, "x8")) r.add(.x8) else if (std.mem.eql(u8, mode, "x7")) r.add(.x7) else if (std.mem.eql(u8, mode, "x6")) r.add(.x6) else if (std.mem.eql(u8, mode, "x5")) r.add(.x5) else if (std.mem.eql(u8, mode, "text")) r.add(.text);
+    }
+
+    const modes = [_][]const u8{ "new", "all", "presets", "impostor", "sharp", "crowd", "post", "x8", "x7", "x6", "x5", "text" };
+
+    fn validMode(mode: []const u8) bool {
+        if (mode.len == 0) return true;
+        for (modes) |m| if (std.mem.eql(u8, mode, m)) return true;
+        if (std.mem.startsWith(u8, mode, "crowd:")) return if (std.fmt.parseInt(u32, mode["crowd:".len..], 10)) |_| true else |_| false;
+        return false;
     }
 
     fn begin(r: *Runner) void {
@@ -1799,7 +1824,7 @@ const Game = struct {
     fn preInit(_: *const host.app.PreInitContext) !void {
         var mode: [92]u8 = undefined;
         const len: usize = @intCast(@max(0, __system_property_get("debug.gabkit.devrun.mode", &mode)));
-        const turns = std.mem.startsWith(u8, mode[0..len], "live");
+        const turns = isLiveMode(mode[0..len]);
         if (!sdl.SDL_SetHint(sdl.SDL_HINT_ORIENTATIONS, if (turns) "Portrait LandscapeLeft LandscapeRight" else "Portrait")) return error.PortraitUnavailable;
     }
 
@@ -1828,7 +1853,7 @@ const Game = struct {
 
         // App-specific external storage exists once Java has asked for it, which SDL_GetAndroidExternalStoragePath does.
         // Fall back to internal storage so the run still saves shots when the external directory is unusable.
-        if (mode_len >= 4 and std.mem.eql(u8, g.mode[0..4], "live")) {
+        if (isLiveMode(g.mode[0..mode_len])) {
             step.* = "start the live scene";
             const night = std.mem.eql(u8, g.mode[0..mode_len], "live-night");
             g.live = try Live.create(std.heap.c_allocator, ctx, night);
@@ -1926,11 +1951,15 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             asset_root = args[i];
         } else {
-            std.debug.print("usage: devrun-smoke --assets DIR [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5] [--out DIR]\n", .{});
+            std.debug.print("usage: devrun-smoke --assets DIR [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5|text] [--out DIR]\n", .{});
             return error.InvalidArguments;
         }
     }
     if (asset_root.len == 0) return error.MissingAssets;
+    if (!Runner.validMode(mode)) {
+        std.debug.print("unknown mode '{s}'\n", .{mode});
+        return error.InvalidArguments;
+    }
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_AUDIO_DRIVER, "dummy");
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | sdl.SDL_INIT_AUDIO)) return error.SdlInit;

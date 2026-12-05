@@ -5526,20 +5526,22 @@ host.app.setSurfaceScale(0.8);   // at run time, for example from a graphics pre
   prediction needed no second guess. The window size, the safe area and touch stay the window's: five scripted fingers (`gk-ctl finger`) at the four corners
   and the centre appeared at the same window pixels at 0.8 and at 1.0, in portrait and in landscape. Frame capture (`shot`) re-renders the frame at the window's size, so
   it is the logical picture; the real display (`adb exec-out screencap`) shows the same picture filling the screen, a little soft. Not checked: `adb input`
-  taps (the phone refuses injected input, so touch used the agent's fingers), a frame transition with the scale on.
+  taps (the phone refuses injected input, so touch used the agent's fingers), a frame transition with the scale on, and the home press and return with the scale on.
 
 ### Device runs
 
 `dev.gabkit.devrun` (`host/tests/devrun`, source `host/tools/devrun.zig`) is the test app for what a desktop cannot measure. It is a dev-profile Fast build (live control,
 capture and the profiler on, arm64) that bakes its mesh, vertex animation and impostor set at build time. `cd host/tests/devrun && zig build` writes `zig-out/dev.gabkit.devrun.apk`;
-`-Dsurface-scale=0.8` sets `Config.android.surface_scale`. The mode is the system property `debug.gabkit.devrun.mode`.
+`-Dsurface-scale=0.8` sets `Config.android.surface_scale` (an option of that package only: `zig build devrun-apk` in `host/` does not pass it). The mode is the system property
+`debug.gabkit.devrun.mode`, matched exactly. An unknown mode ends the run with `failures=1`, and on the desktop smoke it is `error.InvalidArguments`. `scripts/devrun.sh` and
+`host/tests/perf2d` build and install the same app id, `dev.gabkit.devrun`, so each replaces the other.
 
 - **Timed runs** (`new` the default, `presets`, `impostor`, `sharp`, `all`, `crowd[:N]`, `post`, `x5` to `x8`): each renders offscreen and logs a table to logcat under the tag `GabKitDevRun`,
   with the frame's GPU time from the per-pass timing. `scripts/devrun.sh APK [MODE]` installs, runs and collects it. `zig build devrun-smoke -- --mode M` is the same on the desktop GPU.
 - **Live scenes** (`live`, `live-night`): the scene presents to the real window, so the swapchain, touch and rotation are in play, and a person or `gk-ctl --adb dev.gabkit.devrun` drives it.
   `live` is the phone scene (1,000 enemies, lights, bloom, vertex-animated models or impostor cards). `live-night` is the classic night scene with sun cascades, a shadowed lantern and
   spot, AO and the crowd's lights. `gk-ctl get live` reports the window and swapchain sizes, the scene's counters, the pad probe and the haptics. `gk-ctl call live.set KEY=VALUE ...` changes
-  `scale` (calls `setSurfaceScale`), `units`, `lights`, `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`. `gk-ctl gpu` gives the GPU
+  `scale` (0.5 to 1, calls `setSurfaceScale`), `units`, `lights` (3 to 700), `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`. The pairs apply together: one bad key or a value that is not a number fails the call and changes nothing. `gk-ctl gpu` gives the GPU
   frame span: wait for 120 frames after a change, then read it. A red frame marks the window's edges and each held finger is a white square, so a shot shows where a touch landed. The app
   also opens a gamepad and rumbles on its buttons, the right trigger and a touch (`pad` and `haptics` in `get live`).
 
@@ -5669,7 +5671,7 @@ const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics 
   `cd host/tests/devrun && zig build -Dsurface-scale=0.8`, install, then `adb shell setprop debug.gabkit.devrun.mode live` and start the app. The steps, one action each:
   1. Connect a gamepad to the phone over Bluetooth or USB. Expect `PAD added <name>` and `pad.open` true.
   2. Press A. Expect `PAD button a` and `pad.last_button` "a".
-  3. Press B, X and Y. Expect each name, and a short buzz in the pad each time (tick, click, heavy click, double click) and none in the phone.
+  3. Press B, X and Y. Expect each name and a buzz in the pad for each press, following the press count: a tick, a click, a heavy click (a fourth press gives the double click), and none in the phone.
   4. Pull the right trigger past half way, twice. Expect `PAD right trigger ... one-shot 120 ms` twice and the pad buzzing for about 0.1 s each time.
   5. Hold the left stick at a corner. Expect `PAD left stick past 12000`, then `back to centre` on release.
   6. Tap the screen. Expect `TOUCH down` and the phone (not the pad) buzzing, `haptics.device` "ready".

@@ -1034,8 +1034,9 @@ pub fn build(b: *std.Build) void {
     crowd_run.stdio = .inherit;
     crowd_run.setCwd(b.path("."));
     b.step("crowd-demo", "Render the crowd demo: crowd-demo -- [--shot out.png [--t S] | --video out.mp4 --seconds S | --bench | --check]").dependOn(&crowd_run.step);
-    // The device run (docs/host.md "Device runs", phone-013 test branch): the fixed scene sequence of tools/devrun.zig. `devrun-smoke` runs it on this machine's
+    // The device run (docs/host.md "Device runs"): the fixed scene sequence of tools/devrun.zig. `devrun-smoke` runs it on this machine's
     // GPU without a window; `devrun-apk` builds the phone's APK in tests/devrun, which bakes the same pack and impostor set at build time.
+    // `test` compiles the executable (the bakes are CPU only) but does not run it: the run needs a GPU.
     const devrun_gen = b.addExecutable(.{ .name = "devrun-gen", .root_module = b.createModule(.{
         .root_source_file = b.path("tools/devrun-gen.zig"),
         .target = native.host.resolved_target.?,
@@ -1074,7 +1075,8 @@ pub fn build(b: *std.Build) void {
     devrun_run.addPassthruArgs();
     devrun_run.stdio = .inherit;
     devrun_run.setCwd(b.path("."));
-    b.step("devrun-smoke", "Run the device-run sequence on this machine's GPU: devrun-smoke -- [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5]").dependOn(&devrun_run.step);
+    b.step("devrun-smoke", "Run the device-run sequence on this machine's GPU: devrun-smoke -- [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5|text]").dependOn(&devrun_run.step);
+    test_step.dependOn(&devrun_exe.step);
     const devrun_build = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
     devrun_build.setCwd(b.path("tests/devrun"));
     devrun_build.has_side_effects = true;

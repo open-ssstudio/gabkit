@@ -5,10 +5,13 @@
 #                                                               is blocked; only checks that dev.gabkit.devrun is installed)
 #   MODE: new (default: presets, impostor and sharp) | presets | impostor | sharp | all (new, then the older scenes)
 #         | crowd | crowd:N | post | x8 | x7 | x6 | x5 | text
+#   The live modes (live, live-night) are driven by hand with gk-ctl, not by this script (docs/host.md "Device runs").
 #   RESULTS_DIR: default artifacts/devrun/<UTC timestamp>
 # Env: ANDROID_SERIAL picks the device, DEVRUN_TIMEOUT is the wait for the end marker in seconds (default 600).
 # Touches only the package dev.gabkit.devrun (install -r, force-stop, launch) plus the property debug.gabkit.devrun.mode
 # and the logcat buffer; never installs, uninstalls or stops any other package.
+# The 2D measurement APK (host/tests/perf2d, tests/perf2d/run.sh) uses the same app id, so installing either replaces the other. Do not give
+# either a new id: a phone may refuse one.
 set -euo pipefail
 
 PKG=dev.gabkit.devrun

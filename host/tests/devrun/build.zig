@@ -1,7 +1,8 @@
-//! The device run APK (GKIT-11, docs/host.md "Device runs"; the phone-013 test branch): `dev.gabkit.devrun`. `zig build devrun-apk` (from host/)
+//! The device run APK (GKIT-11, docs/host.md "Device runs"): `dev.gabkit.devrun`. `zig build devrun-apk` (from host/)
 //! installs `dev.gabkit.devrun.apk`: Fast, frame profiler on (per-pass GPU timing), the dev profile (live control and capture, for the `live` modes), arm64 only.
-//! `-Dsurface-scale=0.8` sets `Config.android.surface_scale`. The assets and
-//! the impostor set are baked here, at build time, from the generated humanoid glTF.
+//! `-Dsurface-scale=0.8` sets `Config.android.surface_scale`; it is an option of this package only, so run `zig build -Dsurface-scale=0.8` here
+//! (`zig build devrun-apk` in host/ does not pass it through). The assets and the impostor set are baked here, at build time, from the generated
+//! humanoid glTF.
 const std = @import("std");
 const host = @import("gabkit_host");
 const app_id = "dev.gabkit.devrun";
@@ -38,7 +39,7 @@ pub fn build(b: *std.Build) void {
     const staged = b.addWriteFiles();
     _ = staged.addCopyFile(baked.path(b, "main.gkpack"), "devrun/main.gkpack");
 
-    // The timing build: Fast, the frame profiler on (per-pass GPU timing needs it), agent control off, arm64 only (the phone).
+    // The timing build: Fast, the frame profiler on (per-pass GPU timing needs it), agent control on for the live modes (`gk-ctl --adb dev.gabkit.devrun`), arm64 only (the phone).
     const apk = host.addAndroidApk(b, dep, .{
         .optimize = .fast,
         .profile = .dev,
