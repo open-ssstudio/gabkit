@@ -845,10 +845,22 @@ test "the lit CPU build allocates nothing once warm" {
     var lights: [200]gpu.Light3d = undefined;
     for (&lights, 0..) |*l, i| l.* = .{ .position = .{ @as(f32, @floatFromInt(i % 20)) * 0.5 - 5, 1, @as(f32, @floatFromInt(i / 20)) - 4 }, .range = 3, .shadow = i < 6 };
     const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = cpuCamera(), .instances = &list, .lights = &lights, .shadows = .{ .cascades = 2 } } }};
-    for (0..3) |_| _ = try h.prepare(256, 256, .{ .layers = &layers });
+    // The same scene with every light piled on one point: its clusters overflow and are ranked.
+    var piled: [200]gpu.Light3d = undefined;
+    for (&piled, &lights) |*p, l| p.* = .{ .position = .{ 0, 1, 0 }, .range = 3, .intensity = 0.1 + 0.01 * l.position[0] * l.position[0], .shadow = l.shadow };
+    const crowded = [_]gpu.Layer{.{ .scene3d = .{ .camera = cpuCamera(), .instances = &list, .lights = &piled, .shadows = .{ .cascades = 2 } } }};
+    for (0..3) |_| {
+        _ = try h.prepare(256, 256, .{ .layers = &layers });
+        _ = try h.prepare(256, 256, .{ .layers = &crowded });
+    }
+    try testing.expect(h.scene3dStats().cluster_overflows > 0);
     const allocations = counter.allocations;
     const resizes = counter.resize_index;
-    for (0..8) |_| _ = try h.prepare(256, 256, .{ .layers = &layers });
+    for (0..8) |_| {
+        _ = try h.prepare(256, 256, .{ .layers = &layers });
+        _ = try h.prepare(256, 256, .{ .layers = &crowded });
+        try testing.expect(h.scene3dStats().cluster_overflows > 0);
+    }
     try testing.expectEqual(allocations, counter.allocations);
     try testing.expectEqual(resizes, counter.resize_index);
 }
@@ -941,4 +953,27 @@ test "scene effect sees exactly the assigned local shadows and their packed slic
     scene.shadows = null;
     try shoot(rig, scene);
     try testing.expectEqual(@as(usize, 0), probe.count);
+}
+
+test "two neighbouring crowded cells keep the same strong lights, so no seam shows between them" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // A top-down orthographic view 16 m high: the 16 x 16 cluster grid has one metre per cell, and the cell edge is at x = 0.
+    var cam = g3.Camera.ortho(16, 1.0, 1, 40, .metal);
+    cam.lookAt(Vec3.init(0, 20, 0), Vec3.zero, Vec3.init(0, 0, -1));
+    const list = [_]gpu.Instance3d{ground(rig)};
+    // 60 faint lights submitted first reach only the cell left of the edge; 50 strong ones piled on the edge reach both. Both cells
+    // hold more than 48, and the first 48 in submission order would be the faint ones on the left and the strong ones on the right.
+    var lights: [110]gpu.Light3d = undefined;
+    for (lights[0..60], 0..) |*l, i| l.* = .{ .position = .{ -1.5, 1, -2 + 0.07 * @as(f32, @floatFromInt(i)) }, .range = 1.2, .intensity = 0.001 };
+    for (lights[60..]) |*l| l.* = .{ .position = .{ 0, 1, 0 }, .range = 2.5, .intensity = 0.05 };
+    try shoot(rig, .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = dark, .instances = &list, .lights = &lights });
+    try testing.expect(rig.drawer.scene3dStats().cluster_overflows >= 2);
+    for ([_]f32{ -0.5, 0, 0.5 }) |z| {
+        const left = lumAt(rig, cam, Vec3.init(-0.1, 0, z));
+        const right = lumAt(rig, cam, Vec3.init(0.1, 0, z));
+        try testing.expect(left > 20 and right > 20);
+        try testing.expect(@abs(left - right) < 4);
+    }
 }

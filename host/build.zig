@@ -156,6 +156,8 @@ pub fn build(b: *std.Build) void {
     b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
     const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.cards3d.test.", "tests.scene3d_cpu.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
+    const lights3d_tests = b.addTest(.{ .name = "lights3d-tests", .root_module = debug.host, .filters = &.{"gpu.lights3d.test."} });
+    b.step("test-lights3d", "Run the cluster grid, light assignment, cascade fit and shadow atlas unit tests").dependOn(&b.addRunArtifact(lights3d_tests).step);
     const classic_fog_tests = b.addTest(.{ .name = "classic-fog-tests", .root_module = debug.host, .filters = &.{"tests.classic_fog3d.test."} });
     b.step("test-classic-fog", "Run the classic distance fog tests: the CPU maths and the pixels of every metric").dependOn(&b.addRunArtifact(classic_fog_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });
