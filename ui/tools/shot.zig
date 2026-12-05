@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--runtime-texture NODE=FILE]\n");
+        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--runtime-texture NODE=FILE] [--rects OUT.json]\n");
         return 2;
     }
     const a = init.gpa;
@@ -28,6 +28,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var safe: [4]f32 = .{ 0, 0, 0, 0 };
     var linear = false;
     var runtime_texture: ?shot_view.RuntimeTexture = null;
+    var rects_path: ?[:0]const u8 = null;
     var background: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     var i: usize = 6;
     while (i < args.len) : (i += 2) {
@@ -48,6 +49,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
             safe = try shot_view.parseSafe(value);
         } else if (ui.schema.eql(key, "--runtime-texture")) {
             runtime_texture = try shot_view.RuntimeTexture.parse(value);
+        } else if (ui.schema.eql(key, "--rects")) {
+            rects_path = value;
         } else if (ui.schema.eql(key, "--filter")) {
             if (!ui.schema.eql(value, "point") and !ui.schema.eql(value, "linear")) return error.InvalidFilter;
             linear = ui.schema.eql(value, "linear");
@@ -106,6 +109,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var alpha: usize = 3;
     while (alpha < rgba.len) : (alpha += 4) rgba[alpha] = 255;
     try render.writePng(rgba, width, height, args[4]);
+    if (rects_path) |path| {
+        var json: Io.Writer.Allocating = .init(a);
+        defer json.deinit();
+        try shot_view.writeRects(&json.writer, a, &screen.runtime, pixels);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json.written() });
+    }
     try out.print("{s} {d}x{d}: {d} nodes, {d} commands → {s}\n", .{ args[1], width, height, screen.runtime.nodes.len, frame.list.commands.len, args[4] });
     return 0;
 }

@@ -329,7 +329,7 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
         .root_source_file = b.path("tools/host_test.zig"),
         .target = ui.resolved_target.?,
         .optimize = ui.optimize.?,
-        .imports = &.{ .{ .name = "gk_ui", .module = ui }, .{ .name = "gk_ui_text", .module = shaped } },
+        .imports = &.{ .{ .name = "gk_ui", .module = ui }, .{ .name = "gk_ui_text", .module = shaped }, .{ .name = "gk_ui_shot_view", .module = b.modules.get("gk_ui_shot_view").? } },
     });
     example.addAnonymousImport("host.uib", .{ .root_source_file = fixture_blob });
     example.addAnonymousImport("host.fonts.zon", .{ .root_source_file = fixture_blob.dirname().path(b, "host.uib.fonts.zon") });

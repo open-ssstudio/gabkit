@@ -1538,6 +1538,9 @@ edits.
   the Unicode test files; one visual review per language by eye.
 - **Renders:** `ui-shot <file.uib> <element> <W> <H> <out.png> <font project dir>` renders with the optional raylib
   backend (`-Drenderer=true`). Pass `--filter point` or `linear` to match a reference's texture filter.
+  `--rects OUT.json` also writes every named, visible node's path and rectangle in shot pixels
+  (`{"size": [w, h], "scale": s, "nodes": {"Rows/Title": [x, y, w, h]}}`; the path is what `Tree.find` takes, the root, unnamed nodes, hidden
+  nodes, and everything under an unnamed or hidden node are left out). The agent skill `.agents/skills/mockup-to-gk-ui` compares it with a design board's rectangles.
 - **Performance:** the frame budget measured on the Redmi (720 x 1600, Mali-G57).
 
 ## 9. Migration
