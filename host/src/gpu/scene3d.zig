@@ -1883,7 +1883,7 @@ pub const State = struct {
     l_lamps: std.ArrayList(lights3d.Lamp) = .empty,
     l_scores: std.ArrayList(f32) = .empty,
     l_first: std.ArrayList(f32) = .empty,
-    l_counts: std.ArrayList(u16) = .empty,
+    l_counts: std.ArrayList(u32) = .empty,
     l_cells: std.ArrayList(u32) = .empty,
     l_indices: std.ArrayList(u32) = .empty,
     /// The frame and scene index `sh_mesh` and `sh_vat` hold the bounds of.
@@ -3853,7 +3853,13 @@ pub const State = struct {
             if (frustum.cullSphere(sphere) == .outside) continue;
             s.l_vis.appendAssumeCapacity(@intCast(i));
             s.l_spheres.appendAssumeCapacity(.{ .center = view.transformPoint(sphere.center), .radius = sphere.radius });
-            s.l_lamps.appendAssumeCapacity(.{ .position = view.transformPoint(pos), .range = l.range, .weight = l.intensity * (0.2126 * l.color[0] + 0.7152 * l.color[1] + 0.0722 * l.color[2]) });
+            const weight = l.intensity * (0.2126 * l.color[0] + 0.7152 * l.color[1] + 0.0722 * l.color[2]);
+            s.l_lamps.appendAssumeCapacity(.{
+                .position = view.transformPoint(pos),
+                .range = l.range,
+                .weight = if (std.math.isNan(weight)) 0 else std.math.clamp(weight, 0, 1e30),
+                .point = l.kind != .spot,
+            });
             s.l_first.appendAssumeCapacity(-1);
         }
         s.stats.lights_visible += @intCast(s.l_vis.items.len);
@@ -3975,7 +3981,13 @@ pub const State = struct {
         s.l_counts.items.len = n_cells;
         s.l_cells.items.len = n_cells;
         s.l_indices.clearRetainingCapacity();
-        s.stats.cluster_overflows += try lights3d.assign(grid, proj, s.froxels.items, s.l_spheres.items, s.l_lamps.items, s.l_counts.items, s.l_cells.items, &s.l_indices, &s.l_scores, s.a);
+        // A cell can only overflow when more lights than the cap are in the view: reserve the ranking scratch when the light list first
+        // gets that long, so the frame that first overflows allocates nothing.
+        if (s.l_vis.items.len > lights3d.max_per_cluster) {
+            try s.l_scores.ensureTotalCapacity(s.a, n_cells * lights3d.max_per_cluster);
+            s.l_scores.items.len = n_cells * lights3d.max_per_cluster;
+        }
+        s.stats.cluster_overflows += try lights3d.assign(grid, proj, s.froxels.items, s.l_spheres.items, s.l_lamps.items, s.l_counts.items, s.l_cells.items, &s.l_indices, s.l_scores.items, s.a);
 
         // The scene's chunk of the light buffer, in vec4s: lights, shadow slices, cluster cells, light indices.
         const n_lights: u32 = @intCast(s.l_vis.items.len);

@@ -845,10 +845,22 @@ test "the lit CPU build allocates nothing once warm" {
     var lights: [200]gpu.Light3d = undefined;
     for (&lights, 0..) |*l, i| l.* = .{ .position = .{ @as(f32, @floatFromInt(i % 20)) * 0.5 - 5, 1, @as(f32, @floatFromInt(i / 20)) - 4 }, .range = 3, .shadow = i < 6 };
     const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = cpuCamera(), .instances = &list, .lights = &lights, .shadows = .{ .cascades = 2 } } }};
-    for (0..3) |_| _ = try h.prepare(256, 256, .{ .layers = &layers });
+    // The same scene with every light piled on one point: its clusters overflow and are ranked.
+    var piled: [200]gpu.Light3d = undefined;
+    for (&piled, &lights) |*p, l| p.* = .{ .position = .{ 0, 1, 0 }, .range = 3, .intensity = 0.1 + 0.01 * l.position[0] * l.position[0], .shadow = l.shadow };
+    const crowded = [_]gpu.Layer{.{ .scene3d = .{ .camera = cpuCamera(), .instances = &list, .lights = &piled, .shadows = .{ .cascades = 2 } } }};
+    for (0..3) |_| {
+        _ = try h.prepare(256, 256, .{ .layers = &layers });
+        _ = try h.prepare(256, 256, .{ .layers = &crowded });
+    }
+    try testing.expect(h.scene3dStats().cluster_overflows > 0);
     const allocations = counter.allocations;
     const resizes = counter.resize_index;
-    for (0..8) |_| _ = try h.prepare(256, 256, .{ .layers = &layers });
+    for (0..8) |_| {
+        _ = try h.prepare(256, 256, .{ .layers = &layers });
+        _ = try h.prepare(256, 256, .{ .layers = &crowded });
+        try testing.expect(h.scene3dStats().cluster_overflows > 0);
+    }
     try testing.expectEqual(allocations, counter.allocations);
     try testing.expectEqual(resizes, counter.resize_index);
 }
