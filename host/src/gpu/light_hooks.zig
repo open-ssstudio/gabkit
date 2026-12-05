@@ -5,6 +5,7 @@ const dev = @import("device.zig");
 const hook = @import("hooklight.zig");
 const pipeline = @import("pipeline.zig");
 const hostlog = @import("../log.zig");
+const builtin_shaders = @import("builtin_shaders.zig");
 
 pub const capacity = 16;
 const payload_capacity = 256;
@@ -61,6 +62,8 @@ scratch_capacity: u32 = 0,
 occluded: [hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
 /// The format each `occluded` pipeline was built for (a live shader reload builds them again).
 occluded_formats: Formats = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
+/// The built-in shader epoch the `occluded` pipelines were built at (live shader reload only).
+occluded_epoch: if (builtin_shaders.live) u32 else void = if (builtin_shaders.live) 0 else {},
 frame: Frame = .{},
 
 const State = @This();
@@ -122,6 +125,7 @@ fn ensure(state: *State, device: dev.Device, formats: Formats, entry: *Prepared)
             if (format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and pipe.* == null) {
                 pipe.* = try pipeline.pointOcclusion(device, format);
                 state.occluded_formats[i] = format;
+                if (comptime builtin_shaders.live) state.occluded_epoch = builtin_shaders.overrides.epoch;
             }
         }
     }
@@ -129,16 +133,19 @@ fn ensure(state: *State, device: dev.Device, formats: Formats, entry: *Prepared)
     entry.ready = true;
 }
 
-/// Live shader reload: builds the occluded point pipelines again (all or nothing) and runs every contributor's `ensure` again, so the ones built
-/// from a shader that changed rebuild. A failure is logged and the old pipelines keep drawing; a contributor's own state (`ready`) is not touched.
+/// Live shader reload: builds the occluded point pipelines again (all or nothing) when a built-in shader changed since they were built, and runs
+/// every contributor's `ensure` again, so the ones built from a shader that changed rebuild. A failure is logged and the old pipelines keep
+/// drawing, and the rebuild is not tried again before the next change; a contributor's own state (`ready`) is not touched.
 pub fn reload(state: *State, device: dev.Device) void {
     if (state.invoking) return;
     state.invoking = true;
     defer state.invoking = false;
     var fresh: [hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
     var built = true;
+    const stale = builtin_shaders.overrides.epoch != state.occluded_epoch;
+    state.occluded_epoch = builtin_shaders.overrides.epoch;
     for (state.occluded, state.occluded_formats, &fresh) |old, format, *pipe| {
-        if (old == null) continue;
+        if (old == null or !stale) continue;
         pipe.* = pipeline.pointOcclusion(device, format) catch |err| {
             hostlog.line(.warn, "GabKit occluded light pipeline not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
             built = false;

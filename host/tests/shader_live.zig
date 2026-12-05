@@ -74,6 +74,13 @@ test "a replacement shader changes the next frame of a game-owned composite, and
     try std.testing.expectEqual([3]u8{ 0, 255, 0 }, centre(pixels));
     // The attempt is stamped: no retry (and no failed build every frame) until the next reload.
     try std.testing.expect(!owner.pipes.anyStale());
+
+    // The next reload that builds takes over again after the failed one: the effect's own shader is back, and so is the first picture.
+    owner.pipes.setOverride(null);
+    builtin_shaders.reloads +%= 1;
+    try frame(device, &drawer, &target, params, pixels);
+    try std.testing.expectEqual(before, centre(pixels));
+    try std.testing.expect(!owner.pipes.anyStale());
 }
 
 test "a post effect not listed in the frame after a reload still rebuilds the next time it is listed" {
@@ -119,6 +126,50 @@ test "a post effect not listed in the frame after a reload still rebuilds the ne
     // Listed again, it draws the new pixel.
     try frame(device, &drawer, &target, with_mine, pixels);
     try std.testing.expectEqual([3]u8{ 0, 255, 0 }, centre(pixels));
+}
+
+test "more than 32 listed post effects all rebuild after a reload, and a forgotten one is dropped from the reload marks" {
+    if (comptime !builtin_shaders.live) return error.SkipZigTest;
+    var device = try modkit.gpuDevice();
+    defer {
+        device.deinit();
+        sdl.SDL_Quit();
+    }
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    const pixels = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(pixels);
+
+    const count = 40;
+    var copies: [count]modkit.Copy = @splat(.{});
+    var list: [count]gpu.PostEffect = undefined;
+    for (&copies, &list, 0..) |*copy, *effect, i| {
+        effect.* = copy.effect(.ldr, @intCast(i));
+        try drawer.preparePostEffect(effect.*, .{ .drawable = .{ picture, picture } });
+    }
+    defer for (&copies) |*copy| {
+        drawer.forgetEffect(copy);
+        copy.deinit(device);
+    };
+    var params: gpu.PostParams = .{};
+    params.effects = &list;
+    try frame(device, &drawer, &target, params, pixels);
+    const before = centre(pixels);
+    try std.testing.expect(before[1] != 255 or before[0] != 0);
+
+    // Only the last effect gets the solid shader: it comes last in the chain, so the picture is its colour once it rebuilt.
+    copies[count - 1].pipes.setOverride(.{ solid_spv, solid_msl });
+    builtin_shaders.reloads +%= 1;
+    try frame(device, &drawer, &target, params, pixels);
+    try std.testing.expectEqual([3]u8{ 0, 255, 0 }, centre(pixels));
+    try std.testing.expectEqual(@as(usize, count), drawer.live_listed.items.len);
+
+    drawer.forgetEffect(&copies[0]);
+    try std.testing.expectEqual(@as(usize, count - 1), drawer.live_listed.items.len);
+    for (drawer.live_listed.items) |one| try std.testing.expect(one.owner != @as(*anyopaque, &copies[0]));
 }
 
 const base = @import("scene3d.zig");

@@ -352,6 +352,11 @@ const Impl = struct {
         try r.finishWatching(e);
     }
 
+    /// Stops watching every `watchPipes` effect (the engine's render plugin does this before the game's `quit`).
+    pub fn unwatchAllPipes(r: *Impl) void {
+        for (r.entries.items) |e| if (e.kind == .pipes) if (e.pipes) |pipes| r.unwatchPipes(pipes);
+    }
+
     /// Stops watching `pipes` (before the game frees them). They go back to the shader their `ensure` is given, at the next frame boundary
     /// that rebuilds them.
     pub fn unwatchPipes(r: *Impl, pipes: *hookpost.FullscreenPipes) void {
@@ -577,13 +582,29 @@ const Impl = struct {
             if (r.cursor_entry >= r.entries.items.len) r.cursor_entry = 0;
             const e = &r.entries.items[r.cursor_entry];
             if (r.cursor_watch < e.watches.items.len) {
-                if (e.watches.items[r.cursor_watch].poll(r.io, now)) e.dirty = true;
+                if (e.watches.items[r.cursor_watch].poll(r.io, now)) r.markChanged(e, r.cursor_watch, now);
                 r.cursor_watch += 1;
                 budget -= 1;
             }
             if (r.cursor_watch >= e.watches.items.len) {
                 r.cursor_watch = 0;
                 r.cursor_entry += 1;
+            }
+        }
+    }
+
+    /// A watch of `e` reported a change: `e` is dirty, and so is every entry watching the same file (a shared include), in this round, so
+    /// the entries rebuild together in one compile and not one after the other as the poll reaches each. Their watches take the new
+    /// baseline now, so the change is not seen twice.
+    fn markChanged(r: *Impl, e: *Entry, at: usize, now: u64) void {
+        e.dirty = true;
+        const path = e.watch_paths.items[at];
+        for (r.entries.items) |*other| {
+            if (other == e) continue;
+            for (other.watch_paths.items, other.watches.items) |known, *watch| {
+                if (!std.mem.eql(u8, known, path)) continue;
+                _ = watch.poll(r.io, now);
+                other.dirty = true;
             }
         }
     }
@@ -970,7 +991,7 @@ const Impl = struct {
         const diag = parseDiagnostic(stdout) orelse parseDiagnostic(stderr) orelse Diagnostic{
             .file = e.source,
             .line = 0,
-            .message = firstLine(stderr, e.source) orelse firstLine(stdout, e.source) orelse note,
+            .message = firstLine(stderr) orelse firstLine(stdout) orelse note,
         };
         if (console) report(.err, "{s}: the previous shader keeps running: {s}:{d}: {s}", .{ e.name, diag.file, diag.line, diag.message });
         const file = r.gpa.dupe(u8, diag.file) catch return;
@@ -1075,13 +1096,15 @@ fn parseDiagnostic(output: []const u8) ?Diagnostic {
 }
 
 /// The first non-blank line of `output` that is not the echo of `source` (glslang prints the file name it compiles).
-fn firstLine(output: []const u8, source: []const u8) ?[]const u8 {
-    const base = std.fs.path.basename(source);
+fn firstLine(output: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
-        if (std.mem.indexOfAny(u8, line, " \t") == null and std.mem.endsWith(u8, line, base)) continue;
+        // The path glslang echoes before its messages: a bare source name, whichever file it is.
+        if (std.mem.indexOfAny(u8, line, " \t") == null) {
+            if (std.mem.endsWith(u8, line, ".frag") or std.mem.endsWith(u8, line, ".vert") or std.mem.endsWith(u8, line, ".comp")) continue;
+        }
         return line[0..@min(line.len, 240)];
     }
     return null;
@@ -1102,10 +1125,12 @@ test "a glslang error line gives file, line and message" {
 }
 
 test "another tool's failure reports its own first line, never the echoed source path" {
-    try std.testing.expectEqualStrings("spirv-cross: simulated failure", firstLine("spirv-cross: simulated failure\n", "live.frag").?);
-    try std.testing.expectEqualStrings("boom", firstLine("/abs/dir/live.frag\n\n boom \n", "example/live.frag").?);
-    try std.testing.expect(firstLine("/abs/dir/live.frag\n", "example/live.frag") == null);
-    try std.testing.expect(firstLine("", "live.frag") == null);
+    try std.testing.expectEqualStrings("spirv-cross: simulated failure", firstLine("spirv-cross: simulated failure\n").?);
+    try std.testing.expectEqualStrings("boom", firstLine("/abs/dir/live.frag\n\n boom \n").?);
+    try std.testing.expect(firstLine("/abs/dir/live.frag\n") == null);
+    // An included file or a stage other than the entry's is echoed the same way.
+    try std.testing.expect(firstLine("/abs/dir/common.vert\n/abs/dir/other.comp\n") == null);
+    try std.testing.expect(firstLine("") == null);
 }
 
 test "include lines are found" {
@@ -1420,6 +1445,45 @@ test "a built-in source's edit lands in the override table of every shader it bu
     try rig.settle(1, 1);
     try std.testing.expectEqualStrings("// cccccccccccc\n", builtin_shaders.overrides.get("post_copy").?[0]);
     try std.testing.expect(rig.reload.diagnostic() == null);
+}
+
+test "built-in sources sharing an include, behind more than eight watches, rebuild in one compile and one reload" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.setUp(.stub);
+    defer rig.tearDown();
+    const saved = builtin_shaders.overrides.snapshot();
+    defer builtin_shaders.overrides.restore(saved);
+    rig.reload.driveFromHost();
+    const sources = [_][]const u8{ "post-copy.frag", "shape.frag", "ao-up.frag" };
+    for (sources) |name| for (0..5) |i| {
+        var file: [64]u8 = undefined;
+        try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = try std.fmt.bufPrint(&file, "host/shaders/{s}-{d}.glsl", .{ name, i }), .data = "// x\n" });
+    };
+    // The sources, written after their includes exist.
+    for (sources) |name| {
+        var text: [512]u8 = undefined;
+        var at: usize = (try std.fmt.bufPrint(&text, "#include \"shared.glsl\"\n", .{})).len;
+        for (0..5) |i| at += (try std.fmt.bufPrint(text[at..], "#include \"{s}-{d}.glsl\"\n", .{ name, i })).len;
+        var path: [64]u8 = undefined;
+        try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = try std.fmt.bufPrint(&path, "host/shaders/{s}", .{name}), .data = text[0..at] });
+    }
+    try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = "host/shaders/shared.glsl", .data = "// one\n" });
+    try rig.reload.watchBuiltins(.{ .post = true, .scene3d = true, .ui = true });
+    try std.testing.expectEqual(@as(usize, 3), rig.reload.entries.items.len);
+    var watches: usize = 0;
+    for (rig.reload.entries.items) |e| watches += e.watches.items.len;
+    try std.testing.expect(watches > 2 * polls_per_tick);
+
+    try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = "host/shaders/shared.glsl", .data = "// two\n" });
+    try rig.settle(0, 0);
+    // Rounds go on: a later round must not find the shared file changed again.
+    for (0..60) |_| {
+        boundary();
+        try Rig.io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 1), rig.reload.reloads());
+    for (rig.reload.entries.items) |e| try std.testing.expectEqual(@as(u32, 1), e.compiles);
 }
 
 test "a source with many includes is watched in turns, eight files a round, and an edit of the last one is seen" {

@@ -1130,11 +1130,8 @@ const FxRef = struct {
 
 const Builtin = enum(u8) { user, bloom, dof };
 
-const LiveListed = struct {
-    owners: [32]*anyopaque = undefined,
-    seen: [32]u32 = @splat(0),
-    count: usize = 0,
-};
+/// The reload a post effect was last refreshed at, by owner (`Drawer.live_listed`).
+const LiveSeen = struct { owner: *anyopaque, seen: u32 };
 
 /// The built-in effects' owners and the settings the renderer fills for them while composing a bracket (`accept` reads them at once).
 pub const Builtins = struct {
@@ -1550,7 +1547,7 @@ pub const Drawer = struct {
     live_refreshed: if (materials.live) u32 else void = if (materials.live) 0 else {},
     /// The reload each post effect a frame listed was last refreshed at, by owner (a frame lists an effect now and then: it refreshes the next
     /// time it is listed, not only in the frame after the reload). Live shader reload only.
-    live_listed: if (materials.live) LiveListed else void = if (materials.live) .{} else {},
+    live_listed: if (materials.live) std.ArrayList(LiveSeen) else void = if (materials.live) .empty else {},
     logged_composite_accept: bool = false,
     /// The format listeners (`addFormatListener`; the first `format_listener_count` entries, fixed capacity, never allocated), the formats the drawer
     /// last compared them against (one comparison per boundary when nothing changed), and whether `notify` is being called (add and remove
@@ -1806,6 +1803,7 @@ pub const Drawer = struct {
 
     pub fn deinit(drawer: *Drawer) void {
         drawer.scene.device = if (drawer.headless) null else drawer.device;
+        if (comptime materials.live) drawer.live_listed.deinit(drawer.allocator);
         drawer.scene.deinit();
         if (!drawer.headless) drawer.releaseGpu();
         for (drawer.lazy_blocks.items) |block| {
@@ -5092,22 +5090,18 @@ pub const Drawer = struct {
         const reloads = builtin_shaders.reloads;
         if (reloads == 0) return;
         if (listed) {
-            const table = &drawer.live_listed;
             var formats: ?[hook.slot_count]sdl.SDL_GPUTextureFormat = null;
             for (drawer.fx_list.items) |ref| {
                 if (ref.builtin != .user) continue;
-                const known: ?usize = for (table.owners[0..table.count], 0..) |owner, i| {
-                    if (owner == ref.owner) break i;
+                const known: ?*LiveSeen = for (drawer.live_listed.items) |*one| {
+                    if (one.owner == ref.owner) break one;
                 } else null;
-                const at = known orelse if (table.count < table.owners.len) blk: {
-                    table.owners[table.count] = ref.owner;
-                    table.seen[table.count] = 0;
-                    table.count += 1;
-                    break :blk table.count - 1;
-                } else null;
-                if (at) |i| {
-                    if (table.seen[i] == reloads) continue;
-                    table.seen[i] = reloads;
+                if (known) |one| {
+                    if (one.seen == reloads) continue;
+                    one.seen = reloads;
+                } else {
+                    // Live builds allocate at the boundary; when that fails the effect is refreshed now and looked at again next reload.
+                    drawer.live_listed.append(drawer.allocator, .{ .owner = ref.owner, .seen = reloads }) catch {};
                 }
                 const boundary = dev.Boundary.enter();
                 defer boundary.leave();
@@ -5660,9 +5654,15 @@ pub const Drawer = struct {
 
     /// Forgets every effect of `owner` that `preparePostEffect` or `prepareFrameEffect` registered for `warm`. **A game calls it before it frees
     /// a post effect it prepared** (the drawer keeps the pointer to call `VTable.warm`; `releaseFrameEffect` does it for a frame effect). Safe for
-    /// an owner never prepared; `deinit` needs nothing. Not from inside a `warm` hook.
+    /// an owner never prepared; `deinit` needs nothing. Also drops what the live shader reload remembers of the owner. Not from inside a `warm` hook.
     pub fn forgetEffect(drawer: *Drawer, owner: *anyopaque) void {
         std.debug.assert(!drawer.effects_warming);
+        if (comptime materials.live) {
+            for (drawer.live_listed.items, 0..) |one, i| if (one.owner == owner) {
+                _ = drawer.live_listed.swapRemove(i);
+                break;
+            };
+        }
         var i: usize = 0;
         while (i < drawer.warm_effect_count) {
             if (drawer.warm_effects[i].owner == owner) {

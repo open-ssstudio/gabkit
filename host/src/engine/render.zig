@@ -28,7 +28,9 @@ pub const State = struct {
     /// every frame boundary. It already watches every registered material that knows its source (`addMaterialShader` records it), so
     /// a game needs no code for those. For a game's own post effect call `ctx.get(engine.render).?.shaders.watchPipes(&pipes, source)`
     /// where the effect is set up, and `.shaders.watchBuiltins(.{ .post = true })` to edit GabKit's own. An engine game never creates its own
-    /// `Reload` (there is one per process, and the host drives this one). Inert until `start` and in a build without a window.
+    /// `Reload` (there is one per process, and the host drives this one). **Before a game frees pipes it watched** (an effect it drops while
+    /// running) it calls `shaders.unwatchPipes(&pipes)`: the reloader writes to them. At shutdown the loop does it for the game, before its
+    /// `quit`, with `unwatchPipes` below. Inert until `start` and in a build without a window.
     shaders: if (shader_reload.enabled) shader_reload.Reload else void = if (shader_reload.enabled) shader_reload.Reload.dormant() else {},
 };
 
@@ -51,6 +53,11 @@ pub fn start(s: *State, ctx: *Ctx) !void {
         // A full query table only costs `get shaders`: the reloader still works.
         s.shaders.attachAgent(&hc.agent) catch hostlog.line(.warn, "engine: `get shaders` is not available: the agent's query table is full", .{});
     }
+}
+
+/// Stops watching every effect's pipes (live builds). The loop calls it at teardown before the game's `quit`, which may free the effects.
+pub fn unwatchPipes(s: *State) void {
+    if (comptime shader_reload.enabled) s.shaders.unwatchAllPipes();
 }
 
 pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) void {

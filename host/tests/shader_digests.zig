@@ -45,7 +45,8 @@ const repo_root = "..";
 const skipped_dirs = [_][]const u8{ ".git", ".zig-cache", "zig-out", "zig-pkg", "artifacts" };
 
 /// Hand-compiled fixtures the live reload tests load as bytes (a one-colour fragment shader): not shaders.sh output, so they are exempt.
-const fixture_dir = "tests/data";
+/// Paths from the repository root.
+const fixtures = [_][]const u8{ "tests/data/live-solid.frag", "tests/data/live-solid.frag.spv", "tests/data/live-solid.frag.msl" };
 
 /// Includes not found next to the including file are searched here (shaders.sh passes `-I host/shaders`).
 const include_root = "shaders";
@@ -387,7 +388,10 @@ fn unlistedCompiled(gpa: std.mem.Allocator, io: std.Io, cwd: Dir) !usize {
                     var buf: [std.fs.max_path_bytes]u8 = undefined;
                     const want = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ host_dir, group.artifacts });
                     if (std.mem.eql(u8, parent, want)) break true;
-                } else std.mem.eql(u8, parent, host_dir ++ "/" ++ fixture_dir);
+                } else for (fixtures) |fixture| {
+                    var buf: [std.fs.max_path_bytes]u8 = undefined;
+                    if (std.mem.eql(u8, entry.path, try std.fmt.bufPrint(&buf, "{s}/{s}", .{ host_dir, fixture }))) break true;
+                } else false;
                 if (!known) {
                     std.debug.print("{s}: compiled shader outside the known groups; add its directory to `groups`\n", .{entry.path});
                     failures += 1;

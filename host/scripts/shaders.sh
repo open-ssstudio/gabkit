@@ -294,6 +294,8 @@ if [ -n "$artifacts" ]; then
   cd "$shaders"
   # The names are words, never patterns. At most GABKIT_SHADER_JOBS (4) rows build at once; each writes its own files.
   set -f
+  jobs=${GABKIT_SHADER_JOBS:-4}
+  case "$jobs" in ''|*[!0-9]*|0) jobs=4 ;; esac
   status=0
   running=0
   pids=
@@ -307,7 +309,7 @@ if [ -n "$artifacts" ]; then
     ) &
     pids="$pids $!"
     running=$((running + 1))
-    if [ "$running" -ge "${GABKIT_SHADER_JOBS:-4}" ]; then
+    if [ "$running" -ge "$jobs" ]; then
       for pid in $pids; do wait "$pid" || status=1; done
       pids=
       running=0

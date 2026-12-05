@@ -1031,6 +1031,8 @@ test "a shader reload rebuilds the occluded point pipeline and the shadows draw 
     var second: [size * size * 4]u8 = undefined;
     _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &first);
     const old = drawer.light_hooks.occluded[0] orelse drawer.light_hooks.occluded[1] orelse return error.NoOccludedPipeline;
+    // A built-in shader changed (the override table's epoch moves): the pipeline is made again.
+    builtin_shaders.overrides.epoch +%= 1;
     builtin_shaders.reloads +%= 1;
     _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &second);
     const now = drawer.light_hooks.occluded[0] orelse drawer.light_hooks.occluded[1];
