@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../root.zig");
+const environ_fix = @import("environ_fix.zig");
 const sdl = host.sdl;
 const input = host.input;
 const ui = host.ui;
@@ -841,6 +842,7 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         fn initialize(argc: c_int, argv: [*c][*c]u8) !*State {
+            environ_fix.repair();
             const config: Config = Game.config;
             var bad: []const u8 = "";
             const parsed = agent.flags.parse(argv[0..@intCast(argc)], &bad) catch {
