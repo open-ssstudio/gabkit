@@ -5167,6 +5167,30 @@ test "a UI node's material under a soft mask texture matches the plain sprite, o
     }
 }
 
+test "the masked material pipelines are built at the first masked frame with a material table, not with the masks" {
+    var m: MatRig = undefined;
+    try m.init();
+    defer m.deinit();
+    const keep = [_]ui.draw.MaskEntry{rectMask(0, 0, 100, 100)};
+    var px: [mask_size * mask_size * 4]u8 = undefined;
+    // Masks without a material table: the soft-mask pipelines, no material variants.
+    try m.draw(&.{matQuad(0, .{ 1, 0 }, 0)}, &keep, &.{}, &.{}, &px);
+    try std.testing.expect(m.rig.drawer.masks_ready);
+    try std.testing.expect(!m.rig.drawer.mask_materials_ready);
+    // A table without a mask builds none either.
+    const materials = [_]gpu.Material{gpu.Material.glow(mat_orange, 1, 3, 1)};
+    try m.draw(&.{matQuad(1, .{ 0, 0 }, 0)}, &.{}, &.{}, &materials, &px);
+    try std.testing.expect(!m.rig.drawer.mask_materials_ready);
+    // Both together build them, for the material registered before and the one registered after.
+    try m.draw(&.{matQuad(1, .{ 1, 0 }, 0)}, &keep, &.{}, &materials, &px);
+    try std.testing.expect(m.rig.drawer.mask_materials_ready);
+    try std.testing.expect(m.rig.drawer.pipelines.masked_materials);
+    try m.rig.drawer.prepareMaskedMaterials(); // idempotent
+    gpu.Guard.compose_open = true;
+    try std.testing.expectError(error.MasksPreparedWhileComposing, m.rig.drawer.prepareMaskedMaterials());
+    gpu.Guard.compose_open = false;
+}
+
 test "a custom material is masked without a change to its source, and a shader without the variants is refused under a mask" {
     var m: MatRig = undefined;
     try m.init();
@@ -5231,6 +5255,21 @@ test "a UI material layer leaves other frames alone: same digest with an unused 
     const stats = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &glowing, .mask_table = &table, .materials = &materials, .textures = &textures } }} });
     try std.testing.expectEqual(@as(usize, 3), stats.draws);
     try std.testing.expect(headless.digest() != without);
+}
+
+test "patching the cached first layer with a material slot and no table is an error, not a crash" {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer headless.deinit();
+    try headless.inner.enableMaterials();
+    const tex = headless.texture(8, 8);
+    const textures = [_]?gpu.Texture{ tex, tex, tex };
+    var commands = [_]ui.draw.Command{ matQuad(0, .{ 0, 0 }, 0), matQuad(0, .{ 0, 0 }, 0) };
+    _ = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = 1 } }} });
+    commands[1] = matQuad(1, .{ 0, 0 }, 0);
+    try std.testing.expectError(error.BadMaterialRef, headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = 2, .patched = .{ .begin = 1, .end = 2 } } }} }));
+    // A default-material slot in the table is the plain sprite, also in a patch.
+    const table = [_]gpu.Material{.default};
+    _ = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .materials = &table, .textures = &textures, .revision = 3 } }} });
 }
 
 test "warm frames with a material under moving masks allocate nothing, on either allocator" {

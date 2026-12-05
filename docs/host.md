@@ -2294,8 +2294,10 @@ What the node's sprite does, the material does:
 - **Cost.** The masked variant adds the mask's own work to the material's: one texture sample for a textured mask level
   (two for two nested textured masks, as for a plain masked sprite), none for a rectangle mask, and none for a fragment
   the material leaves transparent (the padding of a glow outside its reach). The masked pipelines of a material are built
-  with the soft-mask pipelines (`ensureMasks`, `prepareMasks`), two per material and pipeline set, and by `registerMaterial`
-  once the masks exist. A game with masks and no materials builds none.
+  lazily, two per material and pipeline set: at the first frame boundary whose frame has a masked UI layer with a material
+  table (the top of `render`, `present` or `warm`), or by `Drawer.prepareMaskedMaterials` at a loading screen, and by
+  `registerMaterial` once they exist. A game with masks and no UI materials builds none, and neither does one with materials
+  and no masks.
 - **Draw runs.** A layer with a material table is prepared fresh each frame and never serves as the cached first layer
   (like a layer with particles), because material runs index the frame's own table. Materials break runs as they do for
   world sprites (`Stats.material_switches`).

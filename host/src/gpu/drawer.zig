@@ -520,6 +520,16 @@ pub const Frame = struct {
         return false;
     }
 
+    /// A masked UI layer that also has a material table: the only frames that can draw a UI material under a mask (a
+    /// superset: the layer's material nodes need not be the masked ones).
+    fn hasMaskedMaterials(frame: Frame) bool {
+        for (frame.layers) |layer| switch (layer) {
+            .ui => |display| if (display.mask_table.len != 0 and display.hasMaterials()) return true,
+            else => {},
+        };
+        return false;
+    }
+
     /// True when a layer is a `scene3d`.
     fn hasScene3d(frame: Frame) bool {
         for (frame.layers) |layer| if (layer == .scene3d) return true;
@@ -1601,6 +1611,9 @@ pub const Drawer = struct {
     /// The masked particle pipelines exist too (`pipeline.Set.initMaskedParticles`); built on the first frame that needs
     /// them, or by `prepareMasks`.
     mask_particles_ready: bool = false,
+    /// The masked material pipelines exist too (`pipeline.Set.initMaskedMaterials`); built on the first frame that has a
+    /// masked UI layer with a material table, or by `prepareMaskedMaterials`.
+    mask_materials_ready: bool = false,
     /// The particle-layer material pipelines exist (`pipeline.Set.addMaterialParticles`): built at the first frame boundary with a
     /// particle layer that has a non-default material, or by `prepareParticleMaterials`; from then on every later material and
     /// format gets them at creation.
@@ -3591,7 +3604,8 @@ pub const Drawer = struct {
         // The built-in bloom's RGBA16F pipelines (the set's `hdr_ready` is not true yet, so the formats are named here).
         try drawer.builtin.bloom.ensure(&.{ .device = drawer.device, .formats = .{ dev.rgba, drawer.swapchain_format, postfx.hdr_format } });
         if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
-        if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format, &drawer.materials);
+        if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format);
+        if (drawer.mask_materials_ready) try set.initMaskedMaterials(drawer.device, postfx.hdr_format, &drawer.materials);
         if (drawer.mask_particles_ready) try set.initMaskedParticles(drawer.device, postfx.hdr_format);
         if (drawer.material_particles_ready) try set.initMaterialParticles(drawer.device, postfx.hdr_format, &drawer.materials);
         // A scene3d layer inside the post_world bracket renders into the RGBA16F world target.
@@ -3876,10 +3890,10 @@ pub const Drawer = struct {
     /// under a mask needs the masked variant of its shader. Such a layer is never cached (`UiLayer.hasMaterials`), so
     /// `geometry` is the drawer's own batch, which the material state lives on.
     fn uiMaterialQuad(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
-        std.debug.assert(geometry == &drawer.batch);
         if (q.material > display.materials.len) return error.BadMaterialRef;
         const m = &display.materials[q.material - 1];
         if (m.id == .default) return uiQuad(geometry, q, texture, sample);
+        std.debug.assert(geometry == &drawer.batch);
         if (q.fill != null or q.repeat) return error.InvalidSpriteTile;
         const array = texture.layers != 0;
         try drawer.useMaterial(m, .straight_alpha, array);
@@ -5181,6 +5195,30 @@ pub const Drawer = struct {
         if (drawer.headless or !frame.hasMasks()) return;
         if (!drawer.masks_ready) try drawer.buildMasks();
         if (!drawer.mask_particles_ready and frame.hasMaskedParticles()) try drawer.buildMaskParticles();
+        if (!drawer.mask_materials_ready and frame.hasMaskedMaterials()) try drawer.buildMaskMaterials();
+    }
+
+    /// Builds the masked material pipelines now (and the soft-mask pipelines they need), for every material registered so far
+    /// and every later one, so a loading screen pays for them instead of the first frame that draws a UI material under a mask.
+    /// Frame boundary only: inside the compose window it fails with `error.MasksPreparedWhileComposing`. Idempotent; a no-op on
+    /// a headless drawer. A game with masks but no material on a masked node never builds them.
+    pub fn prepareMaskedMaterials(drawer: *Drawer) !void {
+        if (dev.Guard.composing()) return error.MasksPreparedWhileComposing;
+        if (drawer.headless) return;
+        if (!drawer.masks_ready) try drawer.buildMasks();
+        if (!drawer.mask_materials_ready) try drawer.buildMaskMaterials();
+    }
+
+    fn buildMaskMaterials(drawer: *Drawer) !void {
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.pipelines.initMaskedMaterials(drawer.device, dev.rgba, &drawer.materials);
+        errdefer drawer.pipelines.releaseMaskedMaterials(drawer.device);
+        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMaskedMaterials(drawer.device, postfx.hdr_format, &drawer.materials);
+        errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseMaskedMaterials(drawer.device);
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+            try drawer.swapchain_pipelines.initMaskedMaterials(drawer.device, drawer.swapchain_format, &drawer.materials);
+        drawer.mask_materials_ready = true;
     }
 
     /// Builds the soft-mask pipelines and the dummy array texture now, so a loading screen pays for them instead of the
@@ -5215,12 +5253,12 @@ pub const Drawer = struct {
             drawer.releaseTexture(texture);
             drawer.solid_array = null;
         };
-        try drawer.pipelines.initMasked(drawer.device, dev.rgba, &drawer.materials);
+        try drawer.pipelines.initMasked(drawer.device, dev.rgba);
         errdefer drawer.pipelines.releaseMasked(drawer.device);
-        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMasked(drawer.device, postfx.hdr_format, &drawer.materials);
+        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMasked(drawer.device, postfx.hdr_format);
         errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseMasked(drawer.device);
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
-            try drawer.swapchain_pipelines.initMasked(drawer.device, drawer.swapchain_format, &drawer.materials);
+            try drawer.swapchain_pipelines.initMasked(drawer.device, drawer.swapchain_format);
         drawer.masks_ready = true;
     }
 
@@ -6098,7 +6136,8 @@ pub const Drawer = struct {
             if (drawer.sharp_ready) try next.initSharp(drawer.device, format);
             if (drawer.shapes_ready) try next.initShape(drawer.device, format);
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format);
-            if (drawer.masks_ready) try next.initMasked(drawer.device, format, &drawer.materials);
+            if (drawer.masks_ready) try next.initMasked(drawer.device, format);
+            if (drawer.mask_materials_ready) try next.initMaskedMaterials(drawer.device, format, &drawer.materials);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
             if (drawer.material_particles_ready) try next.initMaterialParticles(drawer.device, format, &drawer.materials);
             if (drawer.scene.ready) try drawer.scene.build(drawer.device, format);

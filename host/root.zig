@@ -223,6 +223,8 @@ pub const shaders = struct {
     pub const lit_normal_array = .{ @embedFile("shaders/custom/lit-normal-array.frag.spv"), @embedFile("shaders/custom/lit-normal-array.frag.msl") };
     pub const lit_normal_straight = .{ @embedFile("shaders/custom/lit-normal-straight.frag.spv"), @embedFile("shaders/custom/lit-normal-straight.frag.msl") };
     pub const lit_normal_straight_array = .{ @embedFile("shaders/custom/lit-normal-straight-array.frag.spv"), @embedFile("shaders/custom/lit-normal-straight-array.frag.msl") };
+    pub const lit_normal_masked_straight = .{ @embedFile("shaders/custom/lit-normal-masked-straight.frag.spv"), @embedFile("shaders/custom/lit-normal-masked-straight.frag.msl") };
+    pub const lit_normal_masked_straight_array = .{ @embedFile("shaders/custom/lit-normal-masked-straight-array.frag.spv"), @embedFile("shaders/custom/lit-normal-masked-straight-array.frag.msl") };
 };
 
 test {
