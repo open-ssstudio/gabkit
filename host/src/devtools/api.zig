@@ -7,3 +7,9 @@ pub const tune = host.tune;
 pub const console = host.console;
 pub const logs = host.devtools.logs;
 pub const BuildState = host.devtools.BuildState;
+/// The rows of a game window: `text`, `value` and `button` (see `Dev.window`).
+pub const Rows = host.devtools.Rows;
+pub const WindowOptions = host.devtools.WindowOptions;
+/// The drag range of a number row, for `Rows.valueIn`.
+pub const Range = host.devtools.game_window.Range;
+pub const ToggleKey = host.devtools.ToggleKey;

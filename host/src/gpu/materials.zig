@@ -217,6 +217,9 @@ pub const Desc = struct {
     fragment_masked_straight_array: ?Code = null,
     /// Samplers the shader reads: 1 (the sprite) or 2 (plus `Material.texture`).
     samplers: u8 = 2,
+    /// Live builds only: the `.frag` this material was compiled from, when the build knows it (`addMaterialShader` fills it for a
+    /// `NAME.frag` beside the compiled files). `host.shader_reload` watches it without any game code. Empty when unknown.
+    source: if (live) []const u8 else void = if (live) "" else {},
 };
 
 /// Live shader reload exists: live control on a desktop target (`host.shader_reload`). Everything it adds to the drawer is

@@ -232,6 +232,8 @@ pub fn Loop(comptime Game: type) type {
             // Before the game's `quit` and before any plugin deinit: the World and every plugin are whole. What `quit`
             // writes is not in this save; the background and terminating saves cover it.
             if (self.started) if (self.app.get(saves)) |s| s.quitSave(&ctx);
+            // The game's `quit` may free the effects the shader reloader watches: it lets go of them first.
+            if (self.app.get(render)) |r| render.unwatchPipes(r);
             if (self.started and @hasDecl(Game, "quit")) Game.quit(self.core.world, &ctx);
             self.teardownPlugins(&ctx);
             self.app.resumeRun();

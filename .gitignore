@@ -6,3 +6,5 @@ artifacts/
 .gk-dev/
 .gk-dev-*/
 .crashlytics/
+__pycache__/
+secrets/

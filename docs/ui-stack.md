@@ -844,6 +844,9 @@ One engine for all text, every script, English included. The U3 [text implementa
   Resolve the hit's one-based ordinal with `Screen.linkName(hit)` before changing the screen text.
   The returned name borrows the current template. Dispatch a link action when present and route other
   taps through the usual node hit test.
+  `Screen.linkRect(node, link)` gives the canvas rectangle of a link, the box around all its advance cells (a link that wraps gives
+  the box around every line of it), or null when the node has no such link. `Screen.linkRects(node, link, out)` gives one box per
+  line instead, in reading order.
 - **Runtime items:** reserve detached components in advance, append them under a parent, move them before a
   sibling (or to the end), and remove them by root ID. The optional host cap counts authored and reserved nodes.
   Text buffers and display lists retain their warmed capacity. Grow a pool during setup if a list's capacity is known.
@@ -944,15 +947,24 @@ configs outnumber the buffer or `max_windows`.
   shown alone over a game); `open(i)` is true for a visible or transient window, and the saved `visible` is untouched.
   Raising or folding a transient window does not mark the layout dirty.
 - **Order and layout.** Z-order is the sibling order (`Tree.moveNode` and `Screen.moveNode` reorder authored
-  siblings). `State{rect, collapsed, z, visible, opacity}` is the serialisable part: `write(w)` and `parse(bytes)` read
-  and write a name-keyed JSON array (clamped, unknown windows skipped, version 2; a file is at most
-  `Set.max_file_bytes`, 4 KiB, and lists at most `max_windows` windows). `parse` returns `error.NotALayout` for bytes it
+  siblings). `State{rect, collapsed, z, visible, opacity, dock, group, active, slot}` is the serialisable part: `write(w)` and `parse(bytes)` read
+  and write a name-keyed JSON array (clamped, unknown windows skipped, version 3, see Docking and [formats/window-layout.md](formats/window-layout.md); a file is at most
+  `Set.max_file_bytes`, 6 KiB, and lists at most `max_windows` windows). `parse` returns `error.NotALayout` for bytes it
   does not take and `error.OutOfMemory` when its fixed scratch runs out, and changes nothing either way.
   `resetLayout(defaults)` restores a layout; a default `State.z` above zero sets the stacking order. The control does no file I/O; the host
   writes the file atomically.
-- **Docking (planned).** Docking for the scene editor builds on this same control: a drop target splits or tabs a
-  `Set` window into a splitter pane, and the saved `State` grows a dock slot. That is layout version 3, and `parse`
-  must then migrate version-2 files (every window floating) instead of rejecting them, so saved layouts survive.
+- **Docking.** Windows float, tab or snap to the left, right or bottom edge of `setBounds` (no split tree: a column is a
+  list of windows that share its length). `State` carries `dock` (`Dock`: float, left, right, bottom), `slot` (the order on
+  an edge), `group` (0 for none; windows of one nonzero group are the tabs of one frame) and `active` (the shown tab), and
+  `Set.dock_size` how far the columns reach in and how tall the bottom strip is. Members of a group share their rectangle,
+  fold and dock, so a drag, resize or fold of one moves them all; only the active member is `open`, so the other frames
+  stay hidden and `at` finds one window per frame. The tabs are drawn by the owner in the title bar from `tabCount`,
+  `tabMember`, `tabIndex` and `tabRect(i, k)` (a press on one is `Part.tab` with `Hit.tab`). A title drag that moves past
+  the slop takes a tab out of its group and a docked window off its edge (back to `float_size`), and `Set.drop` then
+  holds where releasing would land: `Drop{none, tab, edge}`, from `dropAt` (a title bar of another window, else within 40 px
+  of an edge). `dropPreview()` is the rectangle to highlight. `layoutDocks` places the columns from `dock_size` and the
+  bounds (they shrink below the windows' minimum width rather than leave the game under a quarter of the width or 160 px), so `setBounds` (a canvas resize) lays them out again. `dockTo` and `undock` are the same operations a drag runs. The layout is version 3 (`dock_sizes` and the four fields per window); `parse` reads
+  version 2 as all-floating and repairs damaged groups. The file is at most `Set.max_file_bytes`, 6 KiB.
 
 ### Paint tables
 
@@ -1275,6 +1287,26 @@ that is removed (`clearTooltipSource`, `forget`), hidden or scrolled fully out o
 drops its dwell and armed long-press. `forget` of a subtree holding a card node deactivates the tooltips like `rebind` (set them up again). A zero `dt` moves
 no clock but the cards still follow their sources; a tooltip error never comes out of a later, unrelated call.
 
+**Links in text.** A `<link=name>` inside a text node can be a source of its own. `setTooltipSource(node, .{ .subject = tooltips.no_subject,
+.text_links = true, .strategy = ... })` makes each link of the text node a source, anchored on the link's own rectangle (`Screen.linkRect`), and
+`Hooks.link(ctx, name) ?Subject` maps the link name to the subject whose card opens (null: the link is no tooltip, as for `help`
+in a text that also links keywords). The subject in `SourceInfo` stays a required field, so a node source cannot forget it, and is
+ignored then. Registering a node again with `text_links` flipped closes the card it opened. Hover, tap, long-press and the swap work as for any
+source, so moving from one link to the next swaps the card in place after `swap_dwell`, with no hide in between. A text inside a
+button has the button's `action`: a tap clicks, a long-press on the link opens the card. The text node itself is the source, not
+the link's text: register the text node (not the button around it). The link hit is the hit test of `Screen.linkAtWithPolicy`
+with `Config.hit_policy`, made only when the pointer is over such a node. Focus and `openAt` do not open a link source. A source
+remembers a hash of its link's name, and `step` compares it every frame: a text that was rewritten under an open card (the link is
+gone, or another name sits at its number), or while the dwell for it still ran, closes the card or opens none. A link scrolled out
+of its scroll view closes its card even when the rest of the text is still in view.
+`Fill.text` names a text node inside the card (its body): each `<link=...>` in it that `Hooks.link` maps to a subject is added to the
+card's links, with the resolver's rules (a subject listed already keeps its row, the card itself and any card of the chain are
+left out, the depth limits and `max_links` apply), and a hover or tap on it drills into that card like a link row. A body link answers
+on the line it is on, not in the box around a wrapped link, and a subject written twice answers at every place it is written
+(`Screen.linkRects` gives one box per line; the session keeps up to `max_link_parts` boxes per link, and the nested card hangs from
+the one that was pointed at).
+`Hooks.link` is a callback: it must not call a tooltip function (`error.InvalidState`).
+
 **Relation resolver (GabKit's).** `resolveLinks` filters a subject's links: duplicates, a link to the subject itself,
 a link to any ancestor in the open chain are dropped; the session's `max_depth` and the per-kind `KindLimit{kind,
 max_depth}` bound the chain (a kind at its limit shows no link rows); at most `max_links` (8) per card, in the game's order.
@@ -1318,7 +1350,9 @@ given to `Controls.step` (the real frame time); no wall clock. No wire-format ch
 Recipe and check: `cd host && zig build tooltip-demo` (window: hover or tap the chips and Use; Escape), `-- --shot FILE.png`,
 `-- --video FILE.mp4 --seconds S`, `-- --check` (part of `zig build test`; the scripted mouse and touch timeline: dwell,
 travel, drill twice with the third card below the second, swap, touch tap, swap and drill, a long-press on a button that must not click,
-the bottom and top edge flips, a device switch, a third card clear of both earlier ones, and zero allocation in the controls).
+the bottom and top edge flips, a device switch, a third card clear of both earlier ones, a link in a text that opens its card, the
+next link swapping it in place with no flicker, a long-press on a link inside a button that must not click, and zero allocation in the
+controls).
 
 ### 3D views
 
@@ -1538,6 +1572,9 @@ edits.
   the Unicode test files; one visual review per language by eye.
 - **Renders:** `ui-shot <file.uib> <element> <W> <H> <out.png> <font project dir>` renders with the optional raylib
   backend (`-Drenderer=true`). Pass `--filter point` or `linear` to match a reference's texture filter.
+  `--rects OUT.json` also writes every named, visible node's path and rectangle in shot pixels
+  (`{"size": [w, h], "scale": s, "nodes": {"Rows/Title": [x, y, w, h]}}`; the path is what `Tree.find` takes, the root, unnamed nodes, hidden
+  nodes, and everything under an unnamed or hidden node are left out). The agent skill `.agents/skills/mockup-to-gk-ui` compares it with a design board's rectangles.
 - **Performance:** the frame budget measured on the Redmi (720 x 1600, Mali-G57).
 
 ## 9. Migration

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 535212d1c274174e1aa47b014c7d625cbc041662120c9abc7132064e8a4e7de9
+// GabKit source SHA-256: 151328b11853e8a7e078630aad92d183e3a14403cf76348ebf7143d05ff77fc5
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -51,22 +51,22 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-float4 fogAt(thread float4& gl_FragCoord, constant FogApply& _127, texture3d<float> t_fog, sampler t_fogSmplr)
+float4 fogAt(thread float4& gl_FragCoord, constant FogApply& _139, texture3d<float> t_fog, sampler t_fogSmplr)
 {
     float z = gl_FragCoord.z;
-    float d = (_127.fog_depth.x - (_127.fog_depth.y * z)) / ((_127.fog_depth.z * z) - _127.fog_depth.w);
-    float _148;
-    if (_127.fog_slice.x > 0.5)
+    float d = (_139.fog_depth.x - (_139.fog_depth.y * z)) / ((_139.fog_depth.z * z) - _139.fog_depth.w);
+    float _160;
+    if (_139.fog_slice.x > 0.5)
     {
-        _148 = (d - _127.fog_slice.y) * _127.fog_slice.z;
+        _160 = (d - _139.fog_slice.y) * _139.fog_slice.z;
     }
     else
     {
-        _148 = log(fast::max(d, _127.fog_slice.y) / _127.fog_slice.y) * _127.fog_slice.z;
+        _160 = log(fast::max(d, _139.fog_slice.y) / _139.fog_slice.y) * _139.fog_slice.z;
     }
-    float s = _148;
-    float2 uv = (gl_FragCoord.xy - _127.fog_screen.xy) * _127.fog_screen.zw;
-    float4 v = t_fog.sample(t_fogSmplr, float3(uv, fast::clamp(s / _127.fog_slice.w, 0.0, 1.0)), level(0.0));
+    float s = _160;
+    float2 uv = (gl_FragCoord.xy - _139.fog_screen.xy) * _139.fog_screen.zw;
+    float4 v = t_fog.sample(t_fogSmplr, float3(uv, fast::clamp(s / _139.fog_slice.w, 0.0, 1.0)), level(0.0));
     float f = fast::clamp(s * 2.0, 0.0, 1.0);
     return float4(v.xyz * f, mix(1.0, v.w, f));
 }
@@ -74,16 +74,22 @@ float4 fogAt(thread float4& gl_FragCoord, constant FogApply& _127, texture3d<flo
 static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _31;
-    if (f.mode.x > 0.5)
+    float d;
+    if (f.mode.x > 1.5)
     {
-        _31 = distance(world, f.eye.xyz);
+        d = length(world.xz - f.eye.xz);
     }
     else
     {
-        _31 = dot(f.view_z.xyz, world) + f.view_z.w;
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
     }
-    float d = _31;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -104,60 +110,60 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
     return fast::min(t, 1.0) * f.color.w;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _284 [[buffer(0)]], constant FogApply& _127 [[buffer(1)]], texture2d<float> t_sprite [[texture(0)]], texture3d<float> t_fog [[texture(1)]], sampler t_spriteSmplr [[sampler(0)]], sampler t_fogSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _295 [[buffer(0)]], constant FogApply& _139 [[buffer(1)]], texture2d<float> t_sprite [[texture(0)]], texture3d<float> t_fog [[texture(1)]], sampler t_spriteSmplr [[sampler(0)]], sampler t_fogSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
     float4 c = t_sprite.sample(t_spriteSmplr, in.v_uv) * in.v_color;
     out.out_color = c;
     if (in.v_flash.w > 0.0)
     {
-        float4 _242 = out.out_color;
-        float3 _249 = mix(_242.xyz, in.v_flash.xyz, float3(in.v_flash.w));
-        out.out_color.x = _249.x;
-        out.out_color.y = _249.y;
-        out.out_color.z = _249.z;
+        float4 _253 = out.out_color;
+        float3 _260 = mix(_253.xyz, in.v_flash.xyz, float3(in.v_flash.w));
+        out.out_color.x = _260.x;
+        out.out_color.y = _260.y;
+        out.out_color.z = _260.z;
     }
-    float4 fg = fogAt(gl_FragCoord, _127, t_fog, t_fogSmplr);
-    float4 _259 = out.out_color;
-    float3 _274 = powr(fast::max((powr(_259.xyz, float3(2.2000000476837158203125)) * fg.w) + fg.xyz, float3(0.0)), float3(0.4545454680919647216796875));
-    out.out_color.x = _274.x;
-    out.out_color.y = _274.y;
-    out.out_color.z = _274.z;
-    if (_284.cfog.color.w > 0.0)
+    float4 fg = fogAt(gl_FragCoord, _139, t_fog, t_fogSmplr);
+    float4 _270 = out.out_color;
+    float3 _285 = powr(fast::max((powr(_270.xyz, float3(2.2000000476837158203125)) * fg.w) + fg.xyz, float3(0.0)), float3(0.4545454680919647216796875));
+    out.out_color.x = _285.x;
+    out.out_color.y = _285.y;
+    out.out_color.z = _285.z;
+    if (_295.cfog.color.w > 0.0)
     {
-        float _294;
-        if (_284.cfog.mode.y > 0.5)
+        float _305;
+        if (_295.cfog.mode.y > 0.5)
         {
-            _294 = in.v_cfog;
+            _305 = in.v_cfog;
         }
         else
         {
             ClassicFog param;
-            param.color = _284.cfog.color;
-            param.curve = _284.cfog.curve;
-            param.mode = _284.cfog.mode;
-            param.view_z = _284.cfog.view_z;
-            param.eye = _284.cfog.eye;
+            param.color = _295.cfog.color;
+            param.curve = _295.cfog.curve;
+            param.mode = _295.cfog.mode;
+            param.view_z = _295.cfog.view_z;
+            param.eye = _295.cfog.eye;
             float3 param_1 = in.v_world;
-            _294 = classicFogFactor(param, param_1);
+            _305 = classicFogFactor(param, param_1);
         }
-        float cf = _294;
+        float cf = _305;
         float3 c_1 = out.out_color.xyz;
-        if (_284.cfog.mode.z > 1.5)
+        if (_295.cfog.mode.z > 1.5)
         {
-            c_1 = powr(mix(powr(c_1, float3(2.2000000476837158203125)), _284.cfog.color.xyz, float3(cf)), float3(0.4545454680919647216796875));
+            c_1 = powr(mix(powr(c_1, float3(2.2000000476837158203125)), _295.cfog.color.xyz, float3(cf)), float3(0.4545454680919647216796875));
         }
         else
         {
-            if (_284.cfog.mode.z > 0.5)
+            if (_295.cfog.mode.z > 0.5)
             {
                 float3 lin = mix(c_1 / float3(12.9200000762939453125), powr((c_1 + float3(0.054999999701976776123046875)) / float3(1.05499994754791259765625), float3(2.400000095367431640625)), step(float3(0.040449999272823333740234375), c_1));
-                lin = fast::clamp(mix(lin, _284.cfog.color.xyz, float3(cf)), float3(0.0), float3(1.0));
+                lin = fast::clamp(mix(lin, _295.cfog.color.xyz, float3(cf)), float3(0.0), float3(1.0));
                 c_1 = mix(lin * 12.9200000762939453125, (powr(lin, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), lin));
             }
             else
             {
-                c_1 = mix(c_1, _284.cfog.color.xyz, float3(cf));
+                c_1 = mix(c_1, _295.cfog.color.xyz, float3(cf));
             }
         }
         out.out_color.x = c_1.x;

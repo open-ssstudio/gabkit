@@ -219,6 +219,10 @@ pub const Prop = struct {
     pick: bool = false,
     /// A colour row shows this text beside its swatch (a palette name; empty: the swatch alone). Borrowed.
     label: []const u8 = "",
+    /// A line of text across the whole row: no name column, the value (a string) shows from the left edge. Read-only.
+    wide: bool = false,
+    /// A button row: the name is the caption of one button, and a click raises `pick_request`. The row has no value.
+    button: bool = false,
 };
 
 pub const Field = enum { check, num0, num1, num2, num3, drop, swatch, pick, reset, divider };
@@ -249,6 +253,7 @@ const Parts = struct {
     color: ?Id = null,
     text: ?Id = null,
     pick: ?Id = null,
+    pick_label: ?Id = null,
     reset: ?Id = null,
 };
 
@@ -337,13 +342,14 @@ pub fn attachRows(c: *Controls, ci: u32) Error!void {
         };
         if (p.drop) |d| p.drop_label = named(rt, rt.slot(d).?, "Label");
         if (p.swatch) |sw| p.color = named(rt, rt.slot(sw).?, "Color") orelse sw;
+        if (p.pick) |pk| p.pick_label = named(rt, rt.slot(pk).?, "Label");
         mark(c, p.check, grid, s, .check);
         for (p.num, [_]Field{ .num0, .num1, .num2, .num3 }) |n, f| mark(c, n, grid, s, f);
         mark(c, p.drop, grid, s, .drop);
         mark(c, p.swatch, grid, s, .swatch);
         mark(c, p.pick, grid, s, .pick);
         mark(c, p.reset, grid, s, .reset);
-        for ([_]?Id{ p.name, p.text, p.drop_label }) |label| try reserve(c, label, 128);
+        for ([_]?Id{ p.name, p.text, p.drop_label, p.pick_label }) |label| try reserve(c, label, 128);
         // The first write of a tint and of each state grows a buffer: do it now.
         if (p.color) |node| try c.screen.node(node).set(.tint, "#000000");
         for ([_]?Id{ p.expander, r.id }) |node| if (node) |n| for ([_][]const u8{ "collapsed", "expanded" }) |name| {
@@ -461,17 +467,26 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
         .rect => 4,
         else => 0,
     };
-    const text_shown = !section and (p.kind == .string or p.kind == .asset or p.read_only or (mixed and p.kind == .color) or (p.kind == .color and p.label.len != 0));
+    const action = p.button and !section;
+    const wide = p.wide and !section;
+    const text_shown = !section and !action and (p.kind == .string or p.kind == .asset or p.read_only or (mixed and p.kind == .color) or (p.kind == .color and p.label.len != 0));
 
     _ = try c.setState(row.id, "row_kind", if (section) "section" else "prop");
     try setText(c, parts.name, p.name);
+    try setVisible(c, parts.name, !wide and !action);
     if (parts.name) |n| try c.screen.node(n).set(.w, if (section) .fill else .{ .px = st.name_w });
     try setVisible(c, parts.expander, section);
     if (section) try setStateAny(c, parts.expander, row.id, "expander", if (p.collapsed) "collapsed" else "expanded");
     try setVisible(c, parts.check, editable and p.kind == .bool);
     try setVisible(c, parts.drop, editable and p.kind == .choice);
     try setVisible(c, parts.swatch, !section and p.kind == .color and !mixed);
-    try setVisible(c, parts.pick, editable and (p.kind == .asset or p.pick));
+    const pick = action or (editable and (p.kind == .asset or p.pick));
+    try setVisible(c, parts.pick, pick);
+    if (pick) {
+        // A button row's button carries the caption and is as wide as it needs; the others are the small "..." button.
+        try setText(c, parts.pick_label, if (action) p.name else "...");
+        if (parts.pick) |node| try c.screen.node(node).set(.w, .{ .px = if (action) std.math.clamp(@as(f32, @floatFromInt(p.name.len)) * 7 + 16, 44, 240) else 20 });
+    }
     try setVisible(c, parts.text, text_shown);
     const reset = p.overridden and section or
         editable and !mixed and (p.overridden or (if (p.default) |d| !same(p, p.value, d) else false));

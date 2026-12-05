@@ -20,6 +20,8 @@ const std = @import("std");
 
 pub const max_cards = 4;
 pub const max_links = 8;
+/// How many boxes one link keeps for hit testing: one per line it covers, and one per time it is written in a text.
+pub const max_link_parts = 8;
 /// Links a game callback can list before the resolver filters them.
 pub const max_candidates = 32;
 
@@ -464,8 +466,16 @@ pub const Device = enum(u8) { mouse, touch, focus };
 pub const CloseRule = enum(u8) { timed, tap_away, release };
 
 pub const Source = struct {
-    /// The caller's identity of the source (a node id); two sources with the same `ref` are the same source.
+    /// The caller's identity of the source (a node id); two sources with the same `ref` and `link` are the same source.
     ref: u64,
+    /// Which link of the text in `ref` this source is (one-based, as the text engine numbers them); 0 for the node
+    /// itself. Two links of one text are two sources that swap the card in place.
+    link: u16 = 0,
+    /// For a nested card: which box of its link in the parent card it was opened from (`Card.link_parts`).
+    part: u8 = 0,
+    /// The caller's check that the source is still what it was when it was made (a hash of the link's name): the session
+    /// keeps it with the card, and the caller compares it again each frame. Not part of `same`.
+    tag: u64 = 0,
     subject: Subject,
     rect: Rect,
     strategy: Strategy = .above,
@@ -477,6 +487,10 @@ pub const Source = struct {
     long_press: bool = true,
     /// The pointer, for `Strategy.pointer`.
     pointer: Vec2 = .{},
+
+    pub fn same(a: Source, b: Source) bool {
+        return a.ref == b.ref and a.link == b.link;
+    }
 };
 
 pub const Config = struct {
@@ -527,9 +541,14 @@ pub const Card = struct {
     age: f32 = 0,
     links: [max_links]Subject = undefined,
     link_len: u8 = 0,
-    /// The link rows' rects (`setLinkRect`); a link without one is not interactive.
+    /// The link rows' rects (`setLinkRect`): the first box of each link, which anchors a nested card opened by `drill`.
+    /// A link without one is not interactive.
     link_rects: [max_links]Rect = @splat(.{}),
     link_has_rect: [max_links]bool = @splat(false),
+    /// Every box a link answers to (`setLinkRects`): a link written in a wrapped text has one per line, one written twice
+    /// has boxes for each. `link_rects` is the first.
+    link_parts: [max_links][max_link_parts]Rect = undefined,
+    link_part_n: [max_links]u8 = @splat(0),
 
     pub fn linkSlice(c: *const Card) []const Subject {
         return c.links[0..c.link_len];
@@ -571,7 +590,7 @@ pub const Session = struct {
     grace_t: ?f32 = null,
     press: ?Press = null,
     /// The source a mouse press closed the card of: it does not reopen until the mouse leaves it.
-    blocked: ?u64 = null,
+    blocked: ?Source = null,
     events: [event_capacity]Event = undefined,
     head: u8 = 0,
     count: u8 = 0,
@@ -649,9 +668,28 @@ pub const Session = struct {
 
     /// Link row `link` of card `card` is at `rect` (null: the link has no row).
     pub fn setLinkRect(s: *Session, card: u8, link: u8, rect: ?Rect) void {
+        if (rect) |r| s.setLinkRects(card, link, &.{r}) else s.setLinkRects(card, link, &.{});
+    }
+
+    /// Link `link` of card `card` answers to every box in `rects` (more than `max_link_parts` are ignored); none: the link
+    /// has no row.
+    pub fn setLinkRects(s: *Session, card: u8, link: u8, rects: []const Rect) void {
         if (card >= s.len or link >= max_links) return;
-        s.cards[card].link_has_rect[link] = rect != null;
-        s.cards[card].link_rects[link] = rect orelse .{};
+        const c = &s.cards[card];
+        const n = @min(rects.len, max_link_parts);
+        @memcpy(c.link_parts[link][0..n], rects[0..n]);
+        c.link_part_n[link] = @intCast(n);
+        c.link_has_rect[link] = n > 0;
+        c.link_rects[link] = if (n > 0) rects[0] else .{};
+    }
+
+    /// Box `part` of link `link` of card `card`, the first when the card has fewer. Null when the link has no box.
+    pub fn linkPart(s: *const Session, card: u8, link: u8, part: u8) ?Rect {
+        if (card >= s.len or link >= max_links) return null;
+        const c = &s.cards[card];
+        const n = c.link_part_n[link];
+        if (n == 0) return null;
+        return c.link_parts[link][if (part < n) part else 0];
     }
 
     // ── opening and closing ──────────────────────────────────────────────────────────────────
@@ -723,7 +761,7 @@ pub const Session = struct {
             p.src = null;
             p.armed = false;
         };
-        if (s.blocked) |b| if (b == ref) {
+        if (s.blocked) |b| if (b.ref == ref) {
             s.blocked = null;
         };
     }
@@ -731,13 +769,13 @@ pub const Session = struct {
     /// The open root card's source was registered again with another subject (a recycled row): the card swaps to it in
     /// place, deeper cards and locks go. A waiting dwell on the old subject is retargeted. No-op otherwise.
     pub fn retarget(s: *Session, src: Source) void {
-        if (s.pending) |*p| if (p.depth == 0 and p.src.ref == src.ref) {
+        if (s.pending) |*p| if (p.depth == 0 and p.src.same(src)) {
             p.src = src;
         };
-        if (s.press) |*p| if (p.src) |ps| if (ps.ref == src.ref) {
+        if (s.press) |*p| if (p.src) |ps| if (ps.same(src)) {
             p.src = src;
         };
-        if (s.len == 0 or s.cards[0].source.ref != src.ref or s.cards[0].subject.eql(src.subject)) return;
+        if (s.len == 0 or !s.cards[0].source.same(src) or s.cards[0].subject.eql(src.subject)) return;
         s.openCard(0, src, s.cards[0].opened_by);
     }
 
@@ -751,18 +789,42 @@ pub const Session = struct {
     /// Opens the nested card for link `link` of card `card` at once (a key or button on a controller).
     pub fn drill(s: *Session, card: u8, link: u8) bool {
         if (card >= s.len or link >= s.cards[card].link_len) return false;
+        const c = &s.cards[card];
+        return s.drillFrom(card, link, if (c.link_has_rect[link]) c.link_rects[link] else c.rect, 0);
+    }
+
+    /// `drill`, hanging the nested card from `rect`, box `part` of the link (the one that was pointed at).
+    fn drillFrom(s: *Session, card: u8, link: u8, rect: Rect, part: u8) bool {
         if (s.lockDepth() > card) return false;
         const c = &s.cards[card];
         if (card + 1 < s.len and s.cards[card + 1].subject.eql(c.links[link])) return true;
-        const rect = if (c.link_has_rect[link]) c.link_rects[link] else c.rect;
         s.openCard(card + 1, .{
             .ref = linkRef(c.source.ref, link),
             .subject = c.links[link],
+            .part = part,
             .rect = rect,
             .strategy = .right,
             .close = c.source.close,
         }, s.device);
         return true;
+    }
+
+    /// Adds `subject` to the links of the open card `card`, as one written in the card's own text. The resolver's rules
+    /// apply: a subject already listed is not added twice, and the card itself, a card above it, a kind or session
+    /// at its depth limit and a full card add nothing. Returns the link index, the listed one when there was one, or
+    /// null when the subject is left out.
+    pub fn addLink(s: *Session, card: u8, subject: Subject) ?u8 {
+        if (card >= s.len) return null;
+        const c = &s.cards[card];
+        for (c.linkSlice(), 0..) |l, i| if (l.eql(subject)) return @intCast(i);
+        for (s.cards[0 .. card + 1]) |a| if (a.subject.eql(subject)) return null;
+        const depth = @as(usize, card) + 1;
+        if (depth >= @min(s.cfg.max_depth, max_cards)) return null;
+        if (depth + 1 > s.resolver.limitOf(subject.kind, @min(s.cfg.max_depth, max_cards))) return null;
+        if (c.link_len == max_links) return null;
+        c.links[c.link_len] = subject;
+        c.link_len += 1;
+        return c.link_len - 1;
     }
 
     /// The `ref` of the source of a nested card: its parent's source and the link.
@@ -794,9 +856,14 @@ pub const Session = struct {
         return null;
     }
 
-    fn linkAt(s: *const Session, card: u8, x: f32, y: f32) ?u8 {
+    const LinkHit = struct { link: u8, part: u8, rect: Rect };
+
+    /// The link of `card` with a box at (`x`, `y`), and that box.
+    fn linkAt(s: *const Session, card: u8, x: f32, y: f32) ?LinkHit {
         const c = &s.cards[card];
-        for (0..c.link_len) |i| if (c.link_has_rect[i] and c.link_rects[i].contains(x, y)) return @intCast(i);
+        for (0..c.link_len) |i| {
+            for (c.link_parts[i][0..c.link_part_n[i]], 0..) |r, part| if (r.contains(x, y)) return .{ .link = @intCast(i), .part = @intCast(part), .rect = r };
+        }
         return null;
     }
 
@@ -824,7 +891,7 @@ pub const Session = struct {
     }
 
     fn setPending(s: *Session, src: Source, depth: u8, need: f32) void {
-        if (s.pending) |p| if (p.depth == depth and p.src.ref == src.ref and p.src.subject.eql(src.subject)) {
+        if (s.pending) |p| if (p.depth == depth and p.src.same(src) and p.src.subject.eql(src.subject)) {
             s.pending.?.src = src;
             return;
         };
@@ -836,39 +903,41 @@ pub const Session = struct {
     /// A mouse with no button down is at (`x`, `y`); `src` is the source under it, if any and not covered by a card.
     pub fn hover(s: *Session, x: f32, y: f32, src: ?Source) void {
         s.setDevice(.mouse);
-        if (s.blocked) |b| if (src == null or src.?.ref != b) {
+        if (s.blocked) |b| if (src == null or !src.?.same(b)) {
             s.blocked = null;
         };
         s.touch = s.touchAt(x, y);
         // The caller's hit test is authoritative (hit padding can put the pointer outside the source's rect): the open
         // card's own source under the pointer keeps it.
-        if (src) |sc| if (s.len > 0 and s.cards[0].source.ref == sc.ref and s.cards[0].subject.eql(sc.subject)) {
+        if (src) |sc| if (s.len > 0 and s.cards[0].source.same(sc) and s.cards[0].subject.eql(sc.subject)) {
             s.touch = @max(s.touch, 0);
         };
         if (s.cardAt(x, y)) |k| {
             // On a card: a link row drills, anywhere else on a card ends a pending open of a source.
-            if (s.linkAt(k, x, y)) |l| {
+            if (s.linkAt(k, x, y)) |hit| {
                 const c = &s.cards[k];
-                const already = k + 1 < s.len and s.cards[k + 1].subject.eql(c.links[l]);
+                const already = k + 1 < s.len and s.cards[k + 1].subject.eql(c.links[hit.link]);
                 if (already or !s.allowed(k + 1)) {
                     s.pending = null;
-                } else s.setPending(s.linkSource(k, l), k + 1, s.cfg.drill_dwell);
+                } else s.setPending(s.linkSource(k, hit.link, hit.rect, hit.part), k + 1, s.cfg.drill_dwell);
             } else s.pending = null;
         } else if (src) |sc| {
-            const same = s.len > 0 and s.cards[0].source.ref == sc.ref and s.cards[0].subject.eql(sc.subject);
-            if (same or sc.ref == (s.blocked orelse std.math.maxInt(u64)) or !s.allowed(0)) {
+            const same = s.len > 0 and s.cards[0].source.same(sc) and s.cards[0].subject.eql(sc.subject);
+            const is_blocked = if (s.blocked) |b| b.same(sc) else false;
+            if (same or is_blocked or !s.allowed(0)) {
                 s.pending = null;
             } else s.setPending(sc, 0, if (s.len > 0) s.cfg.swap_dwell else s.cfg.dwell);
         } else s.pending = null;
         s.refreshGrace();
     }
 
-    fn linkSource(s: *const Session, card: u8, link: u8) Source {
+    fn linkSource(s: *const Session, card: u8, link: u8, rect: Rect, part: u8) Source {
         const c = &s.cards[card];
         return .{
             .ref = linkRef(c.source.ref, link),
             .subject = c.links[link],
-            .rect = c.link_rects[link],
+            .part = part,
+            .rect = rect,
             .strategy = .right,
             .close = c.source.close,
         };
@@ -888,7 +957,7 @@ pub const Session = struct {
     pub fn focus(s: *Session, src: ?Source) void {
         s.setDevice(.focus);
         s.pending = null;
-        const same = src != null and s.len > 0 and s.cards[0].source.ref == src.?.ref and s.cards[0].subject.eql(src.?.subject);
+        const same = src != null and s.len > 0 and s.cards[0].source.same(src.?) and s.cards[0].subject.eql(src.?.subject);
         if (same) {
             // The focus stays where it was: a drilled chain stays too.
             s.touch = @max(s.touch, 0);
@@ -911,7 +980,7 @@ pub const Session = struct {
         const on_card = s.cardAt(x, y);
         var p: Press = .{ .pointer = pointer, .device = dev, .start = .{ .x = x, .y = y }, .src = null, .on_card = on_card, .link = null };
         if (on_card) |k| {
-            p.link = s.linkAt(k, x, y);
+            p.link = if (s.linkAt(k, x, y)) |hit| hit.link else null;
             s.cards[k].held = true;
             s.touch = @intCast(k);
         } else if (src) |sc| {
@@ -923,7 +992,7 @@ pub const Session = struct {
                 // Pressing a control, or any source with a mouse, is no wish for its tooltip: it goes, and a mouse
                 // does not bring it back until it leaves the source.
                 s.closeAll();
-                if (dev == .mouse) s.blocked = sc.ref;
+                if (dev == .mouse) s.blocked = sc;
             }
             p.armed = long;
         } else {
@@ -966,14 +1035,15 @@ pub const Session = struct {
             // A tap or click on a link row drills, anywhere else on a card it closes the cards below it.
             // A touch tap pins (the finger cannot hover to keep it); a mouse card follows the hover, `pin` pins it.
             if (p.device == .touch) s.cards[k].pinned = true;
-            if (p.link != null and s.linkAt(k, x, y) == p.link) {
-                _ = s.drill(k, p.link.?);
+            const hit = s.linkAt(k, x, y);
+            if (p.link != null and hit != null and hit.?.link == p.link.?) {
+                _ = s.drillFrom(k, hit.?.link, hit.?.rect, hit.?.part);
             } else s.closeTo(k + 1);
             s.refreshGrace();
             return false;
         };
         if (p.device == .touch) if (p.src) |sc| if (!sc.action) {
-            const same = s.len > 0 and s.cards[0].source.ref == sc.ref and s.cards[0].subject.eql(sc.subject);
+            const same = s.len > 0 and s.cards[0].source.same(sc) and s.cards[0].subject.eql(sc.subject);
             if (same) s.closeAll() else s.openCard(0, sc, .touch);
         };
         return false;

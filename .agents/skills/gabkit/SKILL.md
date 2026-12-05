@@ -1,6 +1,6 @@
 ---
 name: gabkit
-description: Use before writing or changing game code that runs on GabKit - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), rewind and replay of a bug, screenshots and the shot gate, live shader and UI reload, GabKit UI screens, sprites and the sharp pixel-art filter, hit flash, particles, tweens and motion, tooltips, 3D and post effects, graphics presets (low, medium, high), impostor crowds, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
+description: Use before writing or changing game code that runs on GabKit - adding GabKit to a build, the game loop (the engine App and plugins, or host.app callbacks), World tables, determinism, saves and snapshots, allocation and performance rules, code conventions, tunables, the dev UI, profiler, the dev loop (zig build dev, gk-dev wait, gk-ctl), rewind and replay of a bug, screenshots and the shot gate, live shader and UI reload, GabKit UI screens (and, in the separate mockup-to-gk-ui skill, turning a mockup into them), sprites and the sharp pixel-art filter, hit flash, particles, tweens and motion, tooltips, 3D and post effects, graphics presets (low, medium, high), impostor crowds, loc, store and auth, or deciding whether a change belongs in GabKit or in the game.
 ---
 
 # Using GabKit from a game
@@ -36,6 +36,7 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 | Agent loop: `zig build dev`, `gk-dev wait`, live restart, rewind and replay, gk-ctl, scripts, capture, dev UI windows, tunables, console, shots, live reload | [reference/workflow.md](reference/workflow.md) |
 | Copy-ready code (17 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs, run resume, rewind and replay | [reference/recipes.md](reference/recipes.md) |
 | GabKit UI: `.ui.zon`, bake, screens, text, controls, rect lists, windows, motion, tooltips | [reference/ui.md](reference/ui.md) |
+| Turn a design mockup (Claude Design board, HTML/CSS) into `.ui.zon` screens and prove it matches (board render, `ui-shot --rects`, rectangle diff): the separate skill [mockup-to-gk-ui](../mockup-to-gk-ui/SKILL.md) | [../mockup-to-gk-ui/SKILL.md](../mockup-to-gk-ui/SKILL.md) |
 | Drawing: sprites and the sharp pixel-art filter, particles, Effekseer, materials, post effects and their hooks, lighting, 3D, graphics presets, impostor crowds | [reference/rendering.md](reference/rendering.md) |
 | Localization, purchases, accounts, saves, audio, ads, analytics, Crashlytics, power, thermal, frame cap, haptics | [reference/services.md](reference/services.md) |
 

@@ -14,8 +14,8 @@ layout(set=1,binding=0,std140) uniform Frame {
     vec4 ground;
     vec4 quad;       // x: half width (m), y: bottom (m, negative: under the pivot), z: top (m), w: the depth bias toward the camera (m)
     vec4 sprite;     // x: facings, y: atlas columns, z: a cell's width in uv, w: its height in uv
-    vec4 look;       // x: 1 / atlas rows (unused), y: the lighting height (m), z: output exponent (1 / 2.2 or 1), w: 1 when the scene has a light buffer
-    vec4 blob;       // x: the shadow's radius (m), y: its strength, z: its height above the ground (m)
+    vec4 look;       // x: 1 when the set has an emission map, y: the lighting height (m), z: output exponent (1 / 2.2 or 1), w: 1 when the scene has a light buffer
+    vec4 blob;       // x: the shadow's radius (m), y: its strength, z: its height above the ground (m), w: 1 to blend the two nearest facings
     vec4 box;        // xy: the scene's drawn rectangle in target pixels, zw: its size
     uvec4 lit_info;  // absolute vec4 offsets into lit[]: x: the lights, z: cluster cells, w: cluster indices; y: where the enemies start in rec[] (vec4s)
     vec4 grid;       // x, y, z: cluster counts, w: 1 when the projection is orthographic
@@ -57,18 +57,34 @@ vec3 towardCamera(vec3 pos) {
     return back.w > 0.5 ? back.xyz : normalize(eye.xyz - pos);
 }
 
-// The atlas cell (column, row) of the enemy's facing and frame: the facing is the heading relative to the camera, rounded to one of
-// `sprite.x`; the frame is the clip's clock, looping or held on the last.
-uvec2 cellOf(Enemy e, vec3 b) {
+// The atlas cells (column, row) of the enemy's facing and frame. The facing is the heading relative to the camera: rounded to one of
+// `sprite.x`, or with `blob.w` set the two facings it lies between (`a` and `b`) and the weight of `b` (`w`, 0 to 1). Without it `w` is 0 and
+// only `a` is read. The frame is the clip's clock, looping or held on the last.
+struct Cells {
+    uvec2 a;
+    uvec2 b;
+    float w;
+};
+
+Cells cellsOf(Enemy e, vec3 b) {
     float n = sprite.x;
-    float rel = e.heading - atan(b.x, b.z);
-    float k = mod(floor(rel * (n / TAU) + 0.5), n);
+    float x = (e.heading - atan(b.x, b.z)) * (n / TAU);
+    bool blend = blob.w > 0.5;
+    float low = floor(x);
+    float ka = mod(blend ? low : floor(x + 0.5), n);
+    float kb = mod(low + 1.0, n);
     vec4 c = clips[e.clip & 15u];
     float t = max(e.time, 0.0) * c.z;
     float f = c.w > 0.5 ? mod(floor(t), c.y) : min(floor(t), c.y - 1.0);
-    uint idx = uint((c.x + f) * n + k);
+    float row = (c.x + f) * n;
     uint cols = uint(sprite.y);
-    return uvec2(idx % cols, idx / cols);
+    uint ia = uint(row + ka);
+    uint ib = uint(row + kb);
+    Cells r;
+    r.a = uvec2(ia % cols, ia / cols);
+    r.b = uvec2(ib % cols, ib / cols);
+    r.w = blend ? x - low : 0.0;
+    return r;
 }
 
 vec3 rightOf(vec3 b) {

@@ -30,6 +30,8 @@ pub const Asset = struct {
     /// The generated identifier.
     name: []const u8,
     pack: []const u8,
+    /// Seal the entries of this asset (`.seal`, inherited down folders).
+    seal: bool = false,
     id: assets.Id,
     /// Project-relative paths of every input file, sorted.
     files: []const []const u8,
@@ -253,7 +255,7 @@ const Scanner = struct {
                     var own: settings.Partial(K) = .{};
                     inline for (@typeInfo(K).@"struct".field_names) |f| @field(own, f) = @field(side, f);
                     settings.overlay(&layered, own);
-                    common = .{ .pack = side.pack, .name = side.name, .kind = null };
+                    common = .{ .pack = side.pack, .name = side.name, .kind = null, .seal = side.seal };
                 }
                 if (k == .texture) mips_named = layered.mips != null;
                 effective = @unionInit(settings.Effective, @tagName(k), settings.finish(K, layered));
@@ -262,6 +264,7 @@ const Scanner = struct {
 
         const pack = if (common.pack) |p| (if (p.len != 0) p else null) else null;
         const chosen_pack = pack orelse (if (layers.pack.len != 0) layers.pack else "main");
+        const seal = common.seal orelse layers.seal;
         if (!validPackName(chosen_pack)) {
             s.diags.err(path, "pack name '{s}' must be letters, digits, '_' or '-'", .{chosen_pack});
             return;
@@ -281,6 +284,7 @@ const Scanner = struct {
             .is_dir = is_dir,
             .name = generated_name,
             .pack = try s.a.dupe(u8, chosen_pack),
+            .seal = seal,
             .id = assets.idOfPath(path),
             .files = files,
             .settings = effective,

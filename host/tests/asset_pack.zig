@@ -219,3 +219,77 @@ test "GlyphAtlases shares a locale pack between bundles and closes it once none 
     other.deinit(&engine);
     try std.testing.expect(!engine.serving("GKGA-0-en"));
 }
+
+test "openKeyed verifies, unseals in place and reads the exact bytes; open leaves sealed entries locked" {
+    if (builtin.abi.isAndroid()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const key: gk_assets.Key = @splat(0x33);
+    const prices = gk_assets.idOfPath("economy/prices.table.json");
+    const note = gk_assets.idOfPath("note.raw");
+    const bytes = try gk_assets.buildSealed(a, &.{
+        .{ .id = prices, .kind = .config_table, .payload = "PRICES-MARKER sword=100", .seal = true },
+        .{ .id = note, .kind = .raw, .payload = "plain" },
+    }, &key);
+    defer a.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "sealed.gkpack", .data = bytes });
+
+    // The forgery: the sealed bit cleared, plain text written, both hashes redone. No key needed.
+    const forged = try a.dupe(u8, bytes);
+    defer a.free(forged);
+    const index: usize = if (std.mem.readInt(u64, forged[gk_assets.header_size..][0..8], .little) == prices) 0 else 1;
+    const row = gk_assets.header_size + index * gk_assets.entry_size;
+    const offset = std.mem.readInt(u64, forged[row + 8 ..][0..8], .little);
+    const size = std.mem.readInt(u64, forged[row + 16 ..][0..8], .little);
+    @memset(forged[offset..][0..size], 0);
+    @memcpy(forged[offset..][0..11], "FORGED-LIES");
+    std.mem.writeInt(u16, forged[row + 34 ..][0..2], 0, .little);
+    std.mem.writeInt(u64, forged[row + 24 ..][0..8], gk_assets.contentHash(forged[offset..][0..size]), .little);
+    std.mem.writeInt(u64, forged[24..32], std.hash.XxHash3.hash(0, forged[gk_assets.header_size..][0 .. 2 * gk_assets.entry_size]), .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "forged.gkpack", .data = forged });
+
+    // The marker forgery: plain text behind the unsealed marker, the sealed bit left set, both hashes redone.
+    const marked = try a.dupe(u8, bytes);
+    defer a.free(marked);
+    @memset(marked[offset..][0..size], 0);
+    @memcpy(marked[offset + 40 ..][0..8], "UNSEALED");
+    @memcpy(marked[offset + 48 ..][0..11], "FORGED-LIES");
+    std.mem.writeInt(u64, marked[row + 24 ..][0..8], gk_assets.contentHash(marked[offset..][0..size]), .little);
+    std.mem.writeInt(u64, marked[24..32], std.hash.XxHash3.hash(0, marked[gk_assets.header_size..][0 .. 2 * gk_assets.entry_size]), .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "marked.gkpack", .data = marked });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try host.assets.init(root);
+    defer host.assets.deinit();
+
+    var closed = try host.asset_pack.Pack.open(a, "sealed.gkpack");
+    defer closed.close();
+    try std.testing.expectError(error.Sealed, closed.payload(prices, .config_table));
+    try std.testing.expectEqualStrings("plain", try closed.payload(note, .raw));
+
+    var pack = try host.asset_pack.Pack.openKeyed(a, "sealed.gkpack", &key, &.{prices});
+    defer pack.close();
+    try pack.verify();
+    try std.testing.expectEqualStrings("PRICES-MARKER sword=100", try pack.payload(prices, .config_table));
+    try std.testing.expectEqualStrings("PRICES-MARKER sword=100", try pack.payloadSealed(prices, .config_table));
+    try std.testing.expectEqualStrings("plain", try pack.payload(note, .raw));
+    try std.testing.expectError(error.NotSealed, pack.payloadSealed(note, .raw));
+
+    const wrong: gk_assets.Key = @splat(0x34);
+    try std.testing.expectError(error.AuthenticationFailed, host.asset_pack.Pack.openKeyed(a, "sealed.gkpack", &wrong, &.{prices}));
+    // The forged pack parses and verifies, and only the expected-sealed list catches it.
+    var plain_open = try host.asset_pack.Pack.open(a, "forged.gkpack");
+    defer plain_open.close();
+    try plain_open.verify();
+    try std.testing.expectError(error.NotSealed, host.asset_pack.Pack.openKeyed(a, "forged.gkpack", &key, &.{prices}));
+    // A file that carries the unsealed marker is refused by every way in.
+    try std.testing.expectError(error.BadSealedPayload, host.asset_pack.Pack.open(a, "marked.gkpack"));
+    try std.testing.expectError(error.BadSealedPayload, host.asset_pack.Pack.openKeyed(a, "marked.gkpack", &key, &.{prices}));
+    // The safe path is the only easy one: an empty list is an error, and so is an id the pack lacks.
+    try std.testing.expectError(error.NoExpectedSealed, host.asset_pack.Pack.openKeyed(a, "sealed.gkpack", &key, &.{}));
+    try std.testing.expectError(error.NotFound, host.asset_pack.Pack.openKeyed(a, "sealed.gkpack", &key, &.{ prices, 12345 }));
+}

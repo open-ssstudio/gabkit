@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 300bf048b57c713804e5bd78b7beece176b0d525c9032bdd4c487b34726d06c8
+// GabKit source SHA-256: 30401b7e606312109327b6e762fd2bdb87476b48f84f02fc570636bf54e33567
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -51,17 +51,17 @@ struct main0_in
 static inline __attribute__((always_inline))
 float waterShoreDistance(thread const float2& map_uv, texture2d<float> t_map, sampler t_mapSmplr)
 {
-    bool _129 = any(map_uv < float2(0.0));
-    bool _137;
-    if (!_129)
+    bool _140 = any(map_uv < float2(0.0));
+    bool _148;
+    if (!_140)
     {
-        _137 = any(map_uv > float2(1.0));
+        _148 = any(map_uv > float2(1.0));
     }
     else
     {
-        _137 = _129;
+        _148 = _140;
     }
-    if (_137)
+    if (_148)
     {
         return -16.0;
     }
@@ -82,16 +82,22 @@ float waterShoreDistance(thread const float2& map_uv, texture2d<float> t_map, sa
 static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _38;
-    if (f.mode.x > 0.5)
+    float d;
+    if (f.mode.x > 1.5)
     {
-        _38 = distance(world, f.eye.xyz);
+        d = length(world.xz - f.eye.xz);
     }
     else
     {
-        _38 = dot(f.view_z.xyz, world) + f.view_z.w;
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
     }
-    float d = _38;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -113,13 +119,13 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 }
 
 static inline __attribute__((always_inline))
-float3 encodeOutput(thread float3& c, constant Classic& _236)
+float3 encodeOutput(thread float3& c, constant Classic& _247)
 {
-    if (_236.cfog.mode.z > 1.5)
+    if (_247.cfog.mode.z > 1.5)
     {
         return powr(fast::max(c, float3(0.0)), float3(0.4545454680919647216796875));
     }
-    if (_236.cfog.mode.z > 0.5)
+    if (_247.cfog.mode.z > 0.5)
     {
         c = fast::clamp(c, float3(0.0), float3(1.0));
         float3 lo = c * 12.9200000762939453125;
@@ -129,7 +135,7 @@ float3 encodeOutput(thread float3& c, constant Classic& _236)
     return c;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant WaterSurface& water [[buffer(0)]], constant Classic& _236 [[buffer(1)]], texture2d<float> t_map [[texture(0)]], sampler t_mapSmplr [[sampler(0)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant WaterSurface& water [[buffer(0)]], constant Classic& _247 [[buffer(1)]], texture2d<float> t_map [[texture(0)]], sampler t_mapSmplr [[sampler(0)]])
 {
     main0_out out = {};
     float2 param = in.v_uv;
@@ -139,19 +145,19 @@ fragment main0_out main0(main0_in in [[stage_in]], constant WaterSurface& water 
         discard_fragment();
     }
     float3 color = water.tint.xyz;
-    if (_236.cfog.color.w > 0.0)
+    if (_247.cfog.color.w > 0.0)
     {
         ClassicFog param_1;
-        param_1.color = _236.cfog.color;
-        param_1.curve = _236.cfog.curve;
-        param_1.mode = _236.cfog.mode;
-        param_1.view_z = _236.cfog.view_z;
-        param_1.eye = _236.cfog.eye;
+        param_1.color = _247.cfog.color;
+        param_1.curve = _247.cfog.curve;
+        param_1.mode = _247.cfog.mode;
+        param_1.view_z = _247.cfog.view_z;
+        param_1.eye = _247.cfog.eye;
         float3 param_2 = in.v_world;
-        color = mix(color, _236.cfog.color.xyz, float3(classicFogFactor(param_1, param_2)));
+        color = mix(color, _247.cfog.color.xyz, float3(classicFogFactor(param_1, param_2)));
     }
     float3 param_3 = color;
-    float3 _338 = encodeOutput(param_3, _236);
-    out.out_color = float4(_338, 1.0);
+    float3 _349 = encodeOutput(param_3, _247);
+    out.out_color = float4(_349, 1.0);
     return out;
 }

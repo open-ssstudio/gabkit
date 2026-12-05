@@ -66,7 +66,9 @@ pub fn libcFile(ndk: Android, b: *std.Build) std.Build.LazyPath {
 
 /// The SDL subsystems the Android build compiles out (`SDL_<NAME>_DISABLED`). `SDL_Init` fails for any of them that has an
 /// init flag, so the host strips those flags from `Config.init_flags` (`app.platformInitFlags` derives its mask from this list).
-pub const disabled_subsystems = [_][]const u8{ "CAMERA", "HAPTIC", "HIDAPI", "JOYSTICK", "RENDER", "SENSOR" };
+/// Joystick and haptic are built (SDL's Android backends over `SDLControllerManager`); HIDAPI stays off, so there is no Bluetooth
+/// permission and pads come through Android's own input device mapping.
+pub const disabled_subsystems = [_][]const u8{ "CAMERA", "HIDAPI", "RENDER", "SENSOR" };
 
 const disabled_defines = blk: {
     var text: []const u8 = "";
@@ -85,6 +87,8 @@ pub fn addSdl(ndk: Android, b: *std.Build, release: *std.Build.Dependency, targe
         \\#undef SDL_VIDEO_RENDER_OGL_ES2
         \\#undef SDL_VIDEO_RENDER_VULKAN
         \\#undef SDL_VIDEO_RENDER_GPU
+        \\#undef SDL_JOYSTICK_HIDAPI
+        \\#undef SDL_JOYSTICK_VIRTUAL
         \\#define HAVE_O_CLOEXEC 1
         \\#define HAVE_GETAUXVAL 1
         \\#define HAVE_PTHREAD_CONDATTR_SETCLOCK 1
@@ -153,6 +157,7 @@ const sources: []const []const u8 = &.{
     "filesystem/SDL_filesystem.c",
     "gpu/SDL_gpu.c",
     "haptic/SDL_haptic.c",
+    "haptic/android/SDL_syshaptic.c",
     "hidapi/SDL_hidapi.c",
     "io/SDL_asyncio.c",
     "io/SDL_iostream.c",
@@ -161,7 +166,7 @@ const sources: []const []const u8 = &.{
     "joystick/SDL_joystick.c",
     "joystick/SDL_steam_virtual_gamepad.c",
     "joystick/controller_type.c",
-    "joystick/dummy/SDL_sysjoystick.c",
+    "joystick/android/SDL_sysjoystick.c",
     "sensor/dummy/SDL_dummysensor.c",
     "render/SDL_render.c",
     "render/SDL_render_unsupported.c",

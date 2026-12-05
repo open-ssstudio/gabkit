@@ -130,7 +130,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_profiler_off_tests.step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
-        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows" } });
+        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows", "devtools game" } });
         devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
     }
     // `console` and `log` import the agent's wire helpers, so they run inside the host module (the filters above).
@@ -142,7 +142,7 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
-    const drawer_tests = b.addTest(.{ .name = "drawer-tests", .root_module = debug.host, .filters = &.{ "tests.drawer.test.", "gpu.batch.test.", "tests.shape2d.test.", "gpu.shape2d.test." } });
+    const drawer_tests = b.addTest(.{ .name = "drawer-tests", .root_module = debug.host, .filters = &.{ "tests.drawer.test.", "gpu.batch.test.", "tests.shape2d.test.", "gpu.shape2d.test.", "gpu.drawer.test.", "surface.test." } });
     b.step("test-drawer", "Run the drawer pixel tests (sprites, sprite layers, particles, materials, masks, shapes, UI cache) and the batch unit tests").dependOn(&b.addRunArtifact(drawer_tests).step);
     const sharp_tests = b.addTest(.{ .name = "sharp-tests", .root_module = debug.host, .filters = &.{ "tests.sharp.test.", "sharp samples carry the source bounds" } });
     b.step("test-sharp", "Run the sharp sprite filter tests: reference maths, shader model pixels, atlas edge and fallbacks").dependOn(&b.addRunArtifact(sharp_tests).step);
@@ -151,9 +151,15 @@ pub fn build(b: *std.Build) void {
     const world_text_tests = b.addTest(.{ .name = "world-text-tests", .root_module = debug.host, .filters = &.{"world_text.test."} });
     b.step("test-world-text", "Run the world text tests").dependOn(&b.addRunArtifact(world_text_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
+    const shader_live_tests = b.addTest(.{ .name = "shader-live-tests", .root_module = debug.host, .filters = &.{ "shader_reload.test.", "gpu.builtin_shaders.test.", "gpu.hookpost.test.live reload", "tests.shader_live.test." } });
+    b.step("test-shader-live", "Run the live shader reload tests: the reloader against a stub compiler, the override table, the stale marks and a rebuild on a real device").dependOn(&b.addRunArtifact(shader_live_tests).step);
     b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
     const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.cards3d.test.", "tests.scene3d_cpu.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
+    const lights3d_tests = b.addTest(.{ .name = "lights3d-tests", .root_module = debug.host, .filters = &.{"gpu.lights3d.test."} });
+    b.step("test-lights3d", "Run the cluster grid, light assignment, cascade fit and shadow atlas unit tests").dependOn(&b.addRunArtifact(lights3d_tests).step);
+    const classic_fog_tests = b.addTest(.{ .name = "classic-fog-tests", .root_module = debug.host, .filters = &.{"tests.classic_fog3d.test."} });
+    b.step("test-classic-fog", "Run the classic distance fog tests: the CPU maths and the pixels of every metric").dependOn(&b.addRunArtifact(classic_fog_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });
     b.step("test-pipeline-cache", "Run the Vulkan pipeline cache tests: blob check, atomic write, save and load on a real device").dependOn(&b.addRunArtifact(pipeline_cache_tests).step);
     const gpu_timing_tests = b.addTest(.{ .name = "gpu-timing-tests", .root_module = debug.host, .filters = &.{ "gpu_timing.test.", "GPU pass timing", "live control answers over a real socket" } });
@@ -1121,8 +1127,8 @@ pub fn build(b: *std.Build) void {
         effects_check.setCwd(b.path("."));
         test_step.dependOn(&effects_check.step);
     }
-    // Classic distance fog (G3-4 phase 3): the field, the forest, the pixel-art retro look and the isometric orthographic camera.
-    for ([_][]const []const u8{ &.{"--classic-fog"}, &.{ "--classic-fog", "--forest" }, &.{ "--classic-fog", "--retro" }, &.{ "--classic-fog", "--iso" } }, 0..) |flags, n| {
+    // Classic distance fog (G3-4 phase 3): the field, the forest, the pixel-art retro look, the isometric orthographic camera and the isometric fog around a walking point.
+    for ([_][]const []const u8{ &.{"--classic-fog"}, &.{ "--classic-fog", "--forest" }, &.{ "--classic-fog", "--retro" }, &.{ "--classic-fog", "--iso" }, &.{ "--classic-fog", "--iso", "--around" } }, 0..) |flags, n| {
         const classic_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
         classic_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
         classic_check.addArgs(flags);
@@ -1866,6 +1872,15 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
     };
     const n = options.name;
+    // Live builds watch `NAME.frag` beside the compiled folder without game code (`MaterialDesc.source`, `host.shader_reload`). Absolute,
+    // as the host directory is: the game runs from any directory. Empty when the file is not there.
+    const source_path: []const u8 = blk: {
+        const rel = b.fmt("{s}/{s}.frag", .{ std.fs.path.dirname(options.compiled) orelse ".", n });
+        b.root.access(b.graph.io, rel, .{}) catch break :blk "";
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const len = b.root.root_dir.handle.realPathFile(b.graph.io, if (b.root.sub_path.len == 0) rel else b.fmt("{s}/{s}", .{ b.root.sub_path, rel }), &buf) catch break :blk "";
+        break :blk b.dupe(buf[0..len]);
+    };
     const masked_fields = if (has_masked) b.fmt(
         \\    .fragment_masked_straight = .{{ @embedFile("{[n]s}-masked-straight.frag.spv"), @embedFile("{[n]s}-masked-straight.frag.msl") }},
         \\    .fragment_masked_straight_array = .{{ @embedFile("{[n]s}-masked-straight-array.frag.spv"), @embedFile("{[n]s}-masked-straight-array.frag.msl") }},
@@ -1875,10 +1890,12 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\pub const name = "{[n]s}";
         \\/// The GABKIT_MATERIAL_ABI the shader was compiled against.
         \\pub const abi: u32 = std.fmt.parseInt(u32, std.mem.trim(u8, @embedFile("{[n]s}.abi"), " \n"), 10) catch @compileError("{[n]s}.abi is not a number");
+        \\/// The absolute path of `{[n]s}.frag` beside the compiled folder, or empty. Live builds only use it (`MaterialDesc.source`).
+        \\pub const source_path: []const u8 = "{[path]f}";
         \\const std = @import("std");
         \\/// The registration descriptor: `drawer.registerMaterial(material.desc(host.gpu.MaterialDesc))`.
         \\pub fn desc(comptime Desc: type) Desc {{
-        \\    return .{{
+        \\    var d: Desc = .{{
         \\    .name = name,
         \\    .abi = abi,
         \\    .samplers = {[samplers]d},
@@ -1887,9 +1904,11 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\    .fragment_straight = .{{ @embedFile("{[n]s}-straight.frag.spv"), @embedFile("{[n]s}-straight.frag.msl") }},
         \\    .fragment_straight_array = .{{ @embedFile("{[n]s}-straight-array.frag.spv"), @embedFile("{[n]s}-straight-array.frag.msl") }},
         \\{[masked]s}    }};
+        \\    if (@FieldType(Desc, "source") != void) d.source = source_path;
+        \\    return d;
         \\}}
         \\
-    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields });
+    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields, .path = std.zig.fmtString(source_path) });
     return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
 }
 
@@ -2724,6 +2743,22 @@ fn firebaseChannel(b: *std.Build) FirebaseChannel {
     return sharedOption(b, FirebaseChannel, "firebase", "Firebase glue channel (off, dev, beta, release); set by addAndroidApp for Glue.firebase", .off);
 }
 
+/// The UI package the host builds its `gk_ui` and `gk_ui_controls` from. These options are the only place that names them.
+fn uiPackage(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, animation: bool) *std.Build.Dependency {
+    return if (animation)
+        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true, .mesh = true, .anim3d = true })
+    else
+        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
+}
+
+/// The UI package behind the host's `gk_ui`, for `gabkit_ui_build.addUiBake`. A package that builds a UI project beside the host
+/// takes it from here, for the bake and for `module("gk_ui")`, `module("gk_ui_controls")` and `module("gk_ui_text")`, instead of asking
+/// for `gabkit_ui` again: it is then the same instance, whatever options the host package uses. (`gk_host`'s own import table has
+/// `gk_ui_controls` only when agent control is on.) `target` and `optimize` are the ones `dep` was made with.
+pub fn uiDependency(dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Dependency {
+    return uiPackage(dep.builder, target, optimize, false);
+}
+
 /// An enum option read in every `addHost` of one builder, so it is declared on first use.
 fn sharedOption(b: *std.Build, comptime T: type, comptime name: []const u8, comptime description: []const u8, default: T) T {
     if (!b.available_options_map.contains(name)) return b.option(T, name, description) orelse default;
@@ -2760,10 +2795,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         b.dependency("gabkit", .{ .target = target, .optimize = optimize, .mesh = true, .anim3d = true })
     else
         b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const ui = if (animation)
-        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true, .mesh = true, .anim3d = true })
-    else
-        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
+    const ui = uiPackage(b, target, optimize, animation);
     const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/sdl.h"),
         .target = target,

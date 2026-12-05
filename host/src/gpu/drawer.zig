@@ -18,6 +18,7 @@ const framefx = @import("framefx.zig");
 const lighting = @import("light.zig");
 const preset = @import("preset.zig");
 const materials = @import("materials.zig");
+const builtin_shaders = @import("builtin_shaders.zig");
 const s3 = @import("scene3d.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
@@ -1032,6 +1033,73 @@ const Target = struct {
     }
 };
 
+/// Whether a texture of `w` x `h` has the shape of a window of `layout` pixels, within the rounding of a scaled size.
+fn sameShape(layout: DrawableSize.Pixels, w: u32, h: u32) bool {
+    const lw: u64 = layout.width;
+    const lh: u64 = layout.height;
+    const a = lw * h;
+    const b = @as(u64, w) * lh;
+    return @max(a, b) - @min(a, b) <= lw + lh;
+}
+
+/// Android surface scale (`host.surface`): the layout size of a window frame stays the window's pixel size, and the swapchain
+/// texture may be smaller. This is the texture size to plan for before the acquire, which is when the depth and snapshot textures
+/// are sized. While neither the window nor the scale changed since the last acquire (`last_layout`, `last_scale`), that acquire's size
+/// is the plan, whatever it is: the driver may round the scale another way than the host, or clamp it to the window's size, and
+/// the plan then agrees with it from the second frame on. After a window or scale change the size the scale asks for (`bufferSize`)
+/// is the plan. With the scale off the texture is the window's size. Zeros mean the same as the layout. A wrong plan costs the
+/// frame's 3D passes and effects, never a crash, and only for the one frame after a change.
+fn predictTexture(layout: DrawableSize.Pixels, last: [2]u32, last_layout: [2]u32, last_scale: f32, active: bool, scale: f32) struct { w: u32, h: u32 } {
+    if (!active) return .{ .w = 0, .h = 0 };
+    const unchanged = last[0] != 0 and last[1] != 0 and last_layout[0] == layout.width and last_layout[1] == layout.height and last_scale == scale;
+    const size = if (unchanged) last else host.surface.bufferSize(layout.width, layout.height, scale);
+    if (size[0] == layout.width and size[1] == layout.height) return .{ .w = 0, .h = 0 };
+    return .{ .w = size[0], .h = size[1] };
+}
+
+/// What `output` becomes once the swapchain texture of `w` x `h` is acquired. A size that differs from the window's is a resize the
+/// events had not reported, and `missed_event` asks the caller to correct the cached drawable size. The exception is split mode (a
+/// surface scale, or one just turned off): a texture of the window's shape is the scaled picture of it, so the layout stays and the
+/// texture size is the swapchain's.
+fn adoptTexture(target: Target, w: u32, h: u32, split: bool) struct { output: Target, missed_event: bool } {
+    var output = target;
+    output.pw = 0;
+    output.ph = 0;
+    if (w == target.width and h == target.height) return .{ .output = output, .missed_event = false };
+    if (split and sameShape(.{ .width = target.width, .height = target.height }, w, h)) {
+        output.pw = w;
+        output.ph = h;
+        return .{ .output = output, .missed_event = false };
+    }
+    output.width = w;
+    output.height = h;
+    return .{ .output = output, .missed_event = true };
+}
+
+/// The texture size of a window snapshot of `size` window pixels, planned like the frame's (`predictTexture`).
+fn snapshotTexture(size: [2]u32, last: [2]u32, last_layout: [2]u32, last_scale: f32, active: bool, scale: f32) [2]u32 {
+    const plan = predictTexture(.{ .width = size[0], .height = size[1] }, last, last_layout, last_scale, active, scale);
+    return if (plan.w == 0) size else .{ plan.w, plan.h };
+}
+
+/// A texture of another shape than the window's in split mode. When the window, asked again, still has the size the frame was laid out
+/// in, the window did not change: the texture is the scaled picture of it after all, and it is adopted as split. Otherwise the frame
+/// is laid out in the texture's size and `corrected` is the window's real size (or the texture's, when the window gave no answer) for
+/// the drawable cache.
+fn settleMissed(target: Target, acquired: [2]u32, window: ?DrawableSize.Pixels) struct { output: Target, corrected: ?DrawableSize.Pixels } {
+    var output = target;
+    if (window) |answer| if (answer.width == target.width and answer.height == target.height) {
+        output.pw = acquired[0];
+        output.ph = acquired[1];
+        return .{ .output = output, .corrected = null };
+    };
+    output.pw = 0;
+    output.ph = 0;
+    output.width = acquired[0];
+    output.height = acquired[1];
+    return .{ .output = output, .corrected = window orelse .{ .width = acquired[0], .height = acquired[1] } };
+}
+
 const RenderPass = struct {
     offscreen: ?Offscreen = null,
     clear: ?draw.Color,
@@ -1128,6 +1196,9 @@ const FxRef = struct {
 };
 
 const Builtin = enum(u8) { user, bloom, dof };
+
+/// The reload a post effect was last refreshed at, by owner (`Drawer.live_listed`).
+const LiveSeen = struct { owner: *anyopaque, seen: u32 };
 
 /// The built-in effects' owners and the settings the renderer fills for them while composing a bracket (`accept` reads them at once).
 pub const Builtins = struct {
@@ -1363,6 +1434,90 @@ const SwapchainTracker = struct {
     }
 };
 
+test "surface scale keeps the layout size and takes the texture size from the swapchain" {
+    const layout: DrawableSize.Pixels = .{ .width = 720, .height = 1600 };
+    const target: Target = .{ .width = 720, .height = 1600, .window = null };
+    // Off: a texture of another size is a missed resize and replaces the layout, as before.
+    const missed = adoptTexture(target, 1600, 720, false);
+    try std.testing.expect(missed.missed_event);
+    try std.testing.expectEqual(@as(u32, 1600), missed.output.width);
+    try std.testing.expectEqual(@as(u32, 0), missed.output.pw);
+    const same = adoptTexture(target, 720, 1600, false);
+    try std.testing.expect(!same.missed_event);
+    try std.testing.expectEqual(@as(u32, 720), same.output.physW());
+    // On: the layout stays the window's size and the texture is the swapchain's (a fake 576 x 1280 swapchain).
+    const scaled = adoptTexture(target, 576, 1280, true);
+    try std.testing.expect(!scaled.missed_event);
+    try std.testing.expectEqual(@as(u32, 720), scaled.output.width);
+    try std.testing.expectEqual(@as(u32, 1600), scaled.output.height);
+    try std.testing.expectEqual(@as(u32, 576), scaled.output.physW());
+    try std.testing.expectEqual(@as(u32, 1280), scaled.output.physH());
+    // A scissor in layout pixels lands in texture pixels, rounded outwards.
+    const clip = scaled.output.scissor(.{ .left = 0, .top = 0, .right = 720, .bottom = 1600 });
+    try std.testing.expectEqual(@as(i32, 576), clip.right);
+    try std.testing.expectEqual(@as(i32, 1280), clip.bottom);
+    // A driver that ignored the request gives the window's size: no split.
+    const ignored = adoptTexture(target, 720, 1600, true);
+    try std.testing.expectEqual(@as(u32, 0), ignored.output.pw);
+    try std.testing.expect(!ignored.missed_event);
+    // A texture of another shape is a rotation the events had not reported, also in split mode.
+    const turned = adoptTexture(target, 1280, 576, true);
+    try std.testing.expect(turned.missed_event);
+    try std.testing.expectEqual(@as(u32, 1280), turned.output.width);
+    try std.testing.expectEqual(@as(u32, 0), turned.output.pw);
+
+    // The size planned before the acquire. Off: the window's.
+    try std.testing.expectEqual(@as(u32, 0), predictTexture(layout, .{ 576, 1280 }, .{ 720, 1600 }, 0.8, false, 0.8).w);
+    // On, window and scale unchanged since the last acquire: that acquire's size, even when the driver rounded another way.
+    try std.testing.expectEqual(@as(u32, 575), predictTexture(layout, .{ 575, 1279 }, .{ 720, 1600 }, 0.8, true, 0.8).w);
+    // Nothing acquired yet, or the window changed (a rotation): the size the scale asks for.
+    try std.testing.expectEqual(@as(u32, 576), predictTexture(layout, .{ 0, 0 }, .{ 0, 0 }, 1, true, 0.8).w);
+    const rotated = predictTexture(layout, .{ 1280, 576 }, .{ 1600, 720 }, 0.8, true, 0.8);
+    try std.testing.expectEqual(@as(u32, 576), rotated.w);
+    try std.testing.expectEqual(@as(u32, 1280), rotated.h);
+    // A scale turned on with the window unchanged, over a swapchain of the window's size: the new size is planned.
+    try std.testing.expectEqual(@as(u32, 576), predictTexture(layout, .{ 720, 1600 }, .{ 720, 1600 }, 1, true, 0.8).w);
+    // A scale changed with the window unchanged: the new size is planned for the first frame.
+    try std.testing.expectEqual(@as(u32, 504), predictTexture(layout, .{ 576, 1280 }, .{ 720, 1600 }, 0.8, true, 0.7).w);
+
+    // A driver that ignores the scale and clamps the extent to the window: at most one frame is mispredicted, then every frame plans
+    // right (no 3D passes or frame effects lost for good).
+    var last: [2]u32 = .{ 720, 1600 };
+    var last_scale: f32 = 1;
+    var wrong: u32 = 0;
+    for (0..5) |_| {
+        const plan = predictTexture(layout, last, .{ 720, 1600 }, last_scale, true, 0.8);
+        const planned: [2]u32 = if (plan.w == 0) .{ 720, 1600 } else .{ plan.w, plan.h };
+        if (planned[0] != 720 or planned[1] != 1600) wrong += 1;
+        last = .{ 720, 1600 };
+        last_scale = 0.8;
+    }
+    try std.testing.expectEqual(@as(u32, 1), wrong);
+
+    // A split-mode texture of another shape, with the window unchanged when asked again: adopted as the scaled picture.
+    const stale = settleMissed(target, .{ 576, 1280 }, .{ .width = 720, .height = 1600 });
+    try std.testing.expectEqual(@as(?DrawableSize.Pixels, null), stale.corrected);
+    try std.testing.expectEqual(@as(u32, 720), stale.output.width);
+    try std.testing.expectEqual(@as(u32, 576), stale.output.physW());
+    // The window did change: the frame is laid out in the texture's size and the cache gets the window's size.
+    const changed = settleMissed(target, .{ 1280, 576 }, .{ .width = 1600, .height = 720 });
+    try std.testing.expectEqual(@as(u32, 1280), changed.output.width);
+    try std.testing.expectEqual(@as(u32, 1600), changed.corrected.?.width);
+    // No answer from the window: the texture's size is the correction.
+    try std.testing.expectEqual(@as(u32, 1280), settleMissed(target, .{ 1280, 576 }, null).corrected.?.width);
+}
+
+test "a snapshot is sized like the frame that captures into it" {
+    // The scale off: the size as given.
+    try std.testing.expectEqual([2]u32{ 720, 1600 }, snapshotTexture(.{ 720, 1600 }, .{ 576, 1280 }, .{ 720, 1600 }, 0.8, false, 0.8));
+    // Before the first present (`.resized`, nothing acquired): the size the scale asks for.
+    try std.testing.expectEqual([2]u32{ 576, 1280 }, snapshotTexture(.{ 720, 1600 }, .{ 0, 0 }, .{ 0, 0 }, 1, true, 0.8));
+    // After a present: the acquire's size for the window's size at that acquire, even rounded another way.
+    try std.testing.expectEqual([2]u32{ 575, 1280 }, snapshotTexture(.{ 720, 1600 }, .{ 575, 1280 }, .{ 720, 1600 }, 0.8, true, 0.8));
+    // A driver that kept the window's size under the same scale: the same size.
+    try std.testing.expectEqual([2]u32{ 720, 1600 }, snapshotTexture(.{ 720, 1600 }, .{ 720, 1600 }, .{ 720, 1600 }, 0.8, true, 0.8));
+}
+
 test "swapchain tracker counts images and steps on extent changes and failures" {
     var tracker: SwapchainTracker = .{};
     for ([_]usize{ 1, 2, 3, 1, 2, 3 }) |texture| tracker.acquired(texture, 720, 1600);
@@ -1538,6 +1693,12 @@ pub const Drawer = struct {
     composite_count: usize = 0,
     /// True while `refreshComposites` calls owners' `ensure`: `prepareComposite` and `releaseComposite` are not allowed from there.
     composites_refreshing: bool = false,
+    /// The `builtin_shaders.reloads` each kind of effect refresh last ran at: the registered ones (composites, frame effects, the built-in
+    /// bloom and depth of field), then the post effects a frame lists (live shader reload only).
+    live_refreshed: if (materials.live) u32 else void = if (materials.live) 0 else {},
+    /// The reload each post effect a frame listed was last refreshed at, by owner (a frame lists an effect now and then: it refreshes the next
+    /// time it is listed, not only in the frame after the reload). Live shader reload only.
+    live_listed: if (materials.live) std.ArrayList(LiveSeen) else void = if (materials.live) .empty else {},
     logged_composite_accept: bool = false,
     /// The format listeners (`addFormatListener`; the first `format_listener_count` entries, fixed capacity, never allocated), the formats the drawer
     /// last compared them against (one comparison per boundary when nothing changed), and whether `notify` is being called (add and remove
@@ -1582,6 +1743,12 @@ pub const Drawer = struct {
     logged_upload_growth: bool = false,
     unfenced_submit: bool = false,
     swapchain: SwapchainTracker = .{},
+    /// Android surface scale: the window's pixel size when the swapchain was last acquired in split mode, and whether the window is (or
+    /// was, until a swapchain of the window's own size comes back) drawn into a smaller texture.
+    swapchain_layout: [2]u32 = .{ 0, 0 },
+    /// The surface scale at the last acquire, with `swapchain_layout`.
+    swapchain_scale: f32 = 1,
+    surface_split: bool = false,
     slots: [slot_count]Slot = @splat(.{}),
     next_slot: usize = 0,
     index: ?*sdl.SDL_GPUBuffer = null,
@@ -1671,6 +1838,8 @@ pub const Drawer = struct {
     pub fn init(a: std.mem.Allocator, device: Device, options: Options) !Drawer {
         var drawer = try initCpu(a, device, options);
         errdefer drawer.deinit();
+        // Reloads that landed before this drawer existed built nothing it holds: its effects are not asked again for them.
+        if (comptime materials.live) drawer.live_refreshed = builtin_shaders.reloads;
         const vertex_bytes = drawer.batch.vertices.len * @sizeOf(batch.Vertex);
         try drawer.allocateSlots(&drawer.slots, @intCast(vertex_bytes));
         try drawer.reserveAtlasStaging(options.upload_bytes);
@@ -1793,6 +1962,7 @@ pub const Drawer = struct {
 
     pub fn deinit(drawer: *Drawer) void {
         drawer.scene.device = if (drawer.headless) null else drawer.device;
+        if (comptime materials.live) drawer.live_listed.deinit(drawer.allocator);
         drawer.scene.deinit();
         if (!drawer.headless) drawer.releaseGpu();
         for (drawer.lazy_blocks.items) |block| {
@@ -1888,6 +2058,7 @@ pub const Drawer = struct {
         _ = try drawer.pipelinesForFormat(format);
         drawer.refreshComposites();
         drawer.refreshFrameEffects();
+        drawer.refreshEffects(false);
         // A digest read after `warm` is of no frame effects: the last frame's list is not this one's.
         drawer.ffx_list.clearRetainingCapacity();
         drawer.ffx_bytes.clearRetainingCapacity();
@@ -3520,6 +3691,7 @@ pub const Drawer = struct {
         // The HDR pipelines come first: a setPostConfig made while composing could not build them.
         drawer.prepareHdr();
         drawer.notifyFormats();
+        drawer.refreshEffects(true);
         try drawer.post.ensure(drawer.device, width, height);
         try drawer.post.ensureFx(drawer.device);
         try drawer.resizeEffects();
@@ -4754,6 +4926,12 @@ pub const Drawer = struct {
     }
 
     pub fn render(drawer: *Drawer, target: Offscreen, frame: Frame) !Stats {
+        return drawer.renderLaidOut(target, .{ target.width, target.height }, frame);
+    }
+
+    /// `render` for a frame laid out in `layout` pixels into a target of another size: every layer, clip and pixel size is in `layout`
+    /// pixels and the picture is the whole layout, scaled to the target. This is what the Android surface scale does to a window.
+    pub fn renderLaidOut(drawer: *Drawer, target: Offscreen, layout: [2]u32, frame: Frame) !Stats {
         std.debug.assert(!drawer.headless);
         var own: Profile = .{ .clock = profiler.nowNs };
         const prof = ownProfile(frame, &own);
@@ -4768,10 +4946,12 @@ pub const Drawer = struct {
             if (drawer.device.handle != target.device.handle) return error.WrongDevice;
             try drawer.ensureMasks(frame);
             drawer.ensureParticleMaterials(frame);
+            drawer.refreshEffects(false);
             try drawer.ensureScene3d(frame, null);
             break :blk Profile.mark(prof, .setup, .prepare, start);
         };
-        return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, prof, drawer.pipelines, ready);
+        const split = layout[0] != target.width or layout[1] != target.height;
+        return drawer.renderTarget(.{ .texture = target.texture, .width = layout[0], .height = layout[1], .pw = if (split) target.width else 0, .ph = if (split) target.height else 0 }, frame, prof, drawer.pipelines, ready);
     }
 
     pub fn present(drawer: *Drawer, window: *sdl.SDL_Window, frame: Frame) !Stats {
@@ -4793,12 +4973,15 @@ pub const Drawer = struct {
             const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
             drawer.refreshComposites();
             drawer.refreshFrameEffects();
+            drawer.refreshEffects(false);
             try drawer.ensureScene3d(frame, drawer.swapchain_format);
             drawer.notifyFormats();
             const pixels = try drawer.drawableSize(window);
             break :blk .{ .pipelines = pipelines, .pixels = pixels, .ready = Profile.mark(prof, .setup, .prepare, start) };
         };
-        return drawer.renderTarget(.{ .window = window, .width = setup.pixels.width, .height = setup.pixels.height, .format = try drawer.windowFormat(window) }, frame, prof, setup.pipelines, setup.ready);
+        if (host.surface.active()) drawer.surface_split = true;
+        const texture = predictTexture(setup.pixels, .{ drawer.swapchain.width, drawer.swapchain.height }, drawer.swapchain_layout, drawer.swapchain_scale, host.surface.active(), host.surface.scale());
+        return drawer.renderTarget(.{ .window = window, .width = setup.pixels.width, .height = setup.pixels.height, .format = try drawer.windowFormat(window), .pw = texture.w, .ph = texture.h }, frame, prof, setup.pipelines, setup.ready);
     }
 
     fn windowFormat(drawer: *const Drawer, window: *sdl.SDL_Window) !sdl.SDL_GPUTextureFormat {
@@ -5064,6 +5247,93 @@ pub const Drawer = struct {
         }
     }
 
+    /// Live shader reload (docs/host.md "Live shaders"): after a reload landed (`builtin_shaders.reloads` moved), calls `ensure` again for what
+    /// the drawer keeps that was built from a shader, so each rebuilds the pipelines its `FullscreenPipes` mark stale. `listed` false: the
+    /// composites, frame effects, light contributors and frame copy `prepare*` registered, and the built-in bloom and depth of field, once per
+    /// reload. `listed` true: the post effects `preparePostEffect` ran for (`live_listed`; one never prepared is left alone), each once per reload the
+    /// next time a frame lists it. Reloads before the drawer was made do not count (`init`). A failure is logged once per reload and the old pipelines keep drawing. Frame boundary only.
+    fn refreshEffects(drawer: *Drawer, comptime listed: bool) void {
+        if (comptime !materials.live) return;
+        if (drawer.headless) return;
+        const reloads = builtin_shaders.reloads;
+        if (reloads == 0) return;
+        if (listed) {
+            var formats: ?[hook.slot_count]sdl.SDL_GPUTextureFormat = null;
+            for (drawer.fx_list.items) |ref| {
+                if (ref.builtin != .user) continue;
+                // Only an effect `preparePostEffect` ran `ensure` for: the drawer never builds one the game left unprepared.
+                const one: *LiveSeen = for (drawer.live_listed.items) |*known| {
+                    if (known.owner == ref.owner) break known;
+                } else continue;
+                if (one.seen == reloads) continue;
+                one.seen = reloads;
+                const boundary = dev.Boundary.enter();
+                defer boundary.leave();
+                if (formats == null) formats = drawer.postFormats();
+                ref.vtable.ensure(ref.owner, &.{ .device = drawer.device, .formats = formats.? }) catch |err|
+                    hostlog.line(.warn, "GabKit post effect not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+            }
+            return;
+        }
+        if (drawer.live_refreshed == reloads) return;
+        drawer.live_refreshed = reloads;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        if (drawer.post.enabled) drawer.ensureBloomEffect() catch |err|
+            hostlog.line(.warn, "GabKit bloom not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        // Not `ensureDofEffect`: a failed reload keeps the old pipelines and never turns the effect off.
+        if (drawer.builtin.dof.low_down != null) drawer.builtin.dof.ensure(&.{ .device = drawer.device, .formats = drawer.postFormats() }) catch |err|
+            hostlog.line(.warn, "GabKit depth of field not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        drawer.light_hooks.reload(drawer.device);
+        const composite_formats = drawer.compositeFormats();
+        drawer.composites_refreshing = true;
+        for (drawer.composite_prepared[0..drawer.composite_count]) |e| {
+            e.ensure(e.owner, &.{ .device = drawer.device, .formats = composite_formats }) catch |err|
+                hostlog.line(.warn, "GabKit composite override not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        }
+        drawer.composites_refreshing = false;
+        const frame_formats = drawer.frameFormats();
+        drawer.ffx_refreshing = true;
+        defer drawer.ffx_refreshing = false;
+        if (drawer.ffx.copy_ready) drawer.ffx.ensureCopy(drawer.device, frame_formats) catch |err|
+            hostlog.line(.warn, "GabKit frame stage copy not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |e| {
+            e.ensure(e.owner, &.{ .device = drawer.device, .formats = frame_formats }) catch |err|
+                hostlog.line(.warn, "GabKit frame effect not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        }
+    }
+
+    /// Live builds: builds every built-in sprite, UI, text, post, lighting and 3D pipeline again from the shaders `builtinShader` gives now
+    /// (`shader_reload.Reload.watchBuiltins` has just changed them), then releases the old ones. All or nothing: on an error the old
+    /// pipelines keep drawing. Effects built from a built-in shader (the bloom, a game's `FullscreenPipes`) are refreshed at the next
+    /// boundary (`refreshEffects`). Call it between frames, never inside the compose window. Not rebuilt: the fog's compute pipelines.
+    pub fn reloadBuiltins(drawer: *Drawer) !void {
+        if (comptime !materials.live) @compileError("Drawer.reloadBuiltins needs live control on a desktop target");
+        if (dev.Guard.composing()) return error.MaterialRegisteredWhileComposing;
+        if (drawer.headless) return;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        const sets = [_]struct { set: *pipeline.Set, format: sdl.SDL_GPUTextureFormat, on: bool }{
+            .{ .set = &drawer.pipelines, .format = dev.rgba, .on = true },
+            .{ .set = &drawer.hdr_pipelines, .format = postfx.hdr_format, .on = drawer.hdr_ready },
+            .{ .set = &drawer.swapchain_pipelines, .format = drawer.swapchain_format, .on = drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba },
+        };
+        var next: [sets.len]?pipeline.Set = @splat(null);
+        errdefer for (next) |built| if (built) |set| set.deinit(drawer.device);
+        for (sets, &next) |s, *made| {
+            if (s.on) made.* = try s.set.rebuildLike(drawer.device, s.format, &drawer.materials);
+        }
+        try drawer.scene.reloadShaders(drawer.device);
+        for (sets, next) |s, made| {
+            const set = made orelse continue;
+            const old = s.set.*;
+            s.set.* = set;
+            old.deinit(drawer.device);
+        }
+        // The cached UI prefix and the sets copied into a frame in flight are the old pipelines' (SDL keeps them alive until done).
+        drawer.prefix = null;
+    }
+
     /// The samplers the registered shader of `id` reads (1 or 2), or null when `id` has no shader here (`.default`, an
     /// unregistered slot, or the built-ins before `enableMaterials`).
     pub fn materialSamplers(drawer: *const Drawer, id: MaterialId) ?u8 {
@@ -5111,6 +5381,7 @@ pub const Drawer = struct {
     fn copyMaterialDesc(a: std.mem.Allocator, desc: MaterialDesc) !struct { desc: MaterialDesc, bytes: []align(4) u8 } {
         const codes = [_]?materials.Code{ desc.fragment, desc.fragment_array, desc.fragment_straight, desc.fragment_straight_array, desc.fragment_masked_straight, desc.fragment_masked_straight_array };
         var total: usize = desc.name.len;
+        if (comptime materials.live) total += desc.source.len;
         for (codes) |code| if (code) |pair| for (pair) |blob| {
             total += std.mem.alignForward(usize, blob.len, 4);
         };
@@ -5134,6 +5405,11 @@ pub const Drawer = struct {
         }
         @memcpy(bytes[at..][0..desc.name.len], desc.name);
         out.name = bytes[at..][0..desc.name.len];
+        at += desc.name.len;
+        if (comptime materials.live) {
+            @memcpy(bytes[at..][0..desc.source.len], desc.source);
+            out.source = bytes[at..][0..desc.source.len];
+        }
         out.fragment = copies[0].?;
         out.fragment_array = copies[1].?;
         out.fragment_straight = copies[2];
@@ -5542,9 +5818,15 @@ pub const Drawer = struct {
 
     /// Forgets every effect of `owner` that `preparePostEffect` or `prepareFrameEffect` registered for `warm`. **A game calls it before it frees
     /// a post effect it prepared** (the drawer keeps the pointer to call `VTable.warm`; `releaseFrameEffect` does it for a frame effect). Safe for
-    /// an owner never prepared; `deinit` needs nothing. Not from inside a `warm` hook.
+    /// an owner never prepared; `deinit` needs nothing. Also drops what the live shader reload remembers of the owner. Not from inside a `warm` hook.
     pub fn forgetEffect(drawer: *Drawer, owner: *anyopaque) void {
         std.debug.assert(!drawer.effects_warming);
+        if (comptime materials.live) {
+            for (drawer.live_listed.items, 0..) |one, i| if (one.owner == owner) {
+                _ = drawer.live_listed.swapRemove(i);
+                break;
+            };
+        }
         var i: usize = 0;
         while (i < drawer.warm_effect_count) {
             if (drawer.warm_effects[i].owner == owner) {
@@ -5621,7 +5903,8 @@ pub const Drawer = struct {
 
     /// Makes the RGBA8 texture of snapshot `slot` (`0 ..< snapshot_slots`) at `size`, replacing the slot's old texture (its capture is lost). The
     /// game releases it (`releaseSnapshot`). A snapshot is offered to the frame effects only while its size is the drawable's: after a resize,
-    /// prepare it again at the new size and capture again. Frame boundary only (`error.PostPreparedWhileComposing`); a no-op on a headless drawer.
+    /// prepare it again at the new size and capture again. `size` is the window's pixel size; with the Android surface scale the texture is
+    /// made at the swapchain's size for it, so it matches the picture it captures. Frame boundary only (`error.PostPreparedWhileComposing`); a no-op on a headless drawer.
     pub fn prepareSnapshot(drawer: *Drawer, slot: usize, size: [2]u32) !void {
         if (dev.Guard.composing()) return error.PostPreparedWhileComposing;
         if (slot >= hookpost.snapshot_slots) return error.BadSnapshotSlot;
@@ -5634,7 +5917,14 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         try drawer.ffx.ensureCopy(drawer.device, drawer.frameFormats());
-        try drawer.ffx.makeSnapshot(drawer.device, slot, size[0], size[1]);
+        const texture = drawer.snapshotSize(size);
+        try drawer.ffx.makeSnapshot(drawer.device, slot, texture[0], texture[1]);
+    }
+
+    /// The texture size of a window snapshot of `size` window pixels: the size the frame plans for (`predictTexture`) while the surface
+    /// scale is on, so a snapshot prepared in `.resized` or before the first present matches the frame that captures into it.
+    fn snapshotSize(drawer: *const Drawer, size: [2]u32) [2]u32 {
+        return snapshotTexture(size, .{ drawer.swapchain.width, drawer.swapchain.height }, drawer.swapchain_layout, drawer.swapchain_scale, host.surface.active(), host.surface.scale());
     }
 
     /// Queues a capture: at the end of the **next** frame, after its last layer and before its frame effects, the picture is copied into the
@@ -5677,7 +5967,7 @@ pub const Drawer = struct {
         }
         try drawer.ffx_order.resize(drawer.allocator, list.len);
         hook.sortedIndices(list, drawer.ffx_order.items);
-        const drawable: [2]u32 = .{ target.width, target.height };
+        const drawable: [2]u32 = .{ target.physW(), target.physH() };
         const params: hookpost.AcceptParams = .{
             .stage = .frame,
             .size = drawable,
@@ -5726,7 +6016,7 @@ pub const Drawer = struct {
         var capturing = false;
         for (&drawer.ffx.snaps) |*snap| {
             if (!snap.pending) continue;
-            if (!sized or snap.texture == null or snap.width != target.width or snap.height != target.height) {
+            if (!sized or snap.texture == null or snap.width != target.physW() or snap.height != target.physH()) {
                 snap.pending = false;
                 drawer.ffx_captures_skipped += 1;
             } else capturing = true;
@@ -5752,13 +6042,13 @@ pub const Drawer = struct {
             return;
         }
         try drawer.ffx.ensureCopy(drawer.device, drawer.frameFormats());
-        try drawer.ffx.ensure(drawer.device, target.width, target.height, target.format, effects >= 2);
+        try drawer.ffx.ensure(drawer.device, target.physW(), target.physH(), target.format, effects >= 2);
         drawer.ffx.last_used[kind] = drawer.frame_serial;
         drawer.ffx_use = true;
         // The effects size what they own for this frame, at the boundary (never while recording); one whose `resize` fails is skipped and counted.
         for (drawer.ffx_list.items) |*ref| {
             const resize = ref.vtable.resize orelse continue;
-            resize(ref.owner, &frameResizeParams(drawer.device, ref.settings, .{ target.width, target.height }, target.format)) catch |err| {
+            resize(ref.owner, &frameResizeParams(drawer.device, ref.settings, .{ target.physW(), target.physH() }, target.format)) catch |err| {
                 ref.skip = true;
                 if (!drawer.logged_ffx_resize) {
                     drawer.logged_ffx_resize = true;
@@ -5786,7 +6076,7 @@ pub const Drawer = struct {
         };
         // A window frame whose acquired size is not the size it was composed at (a resize the events had not reported) cannot chain: the effects
         // are skipped and counted, and the picture is copied as it is.
-        const fits = output.width == st.width and output.height == st.height;
+        const fits = output.physW() == st.width and output.physH() == st.height;
         const nearest = drawer.samplers[0].?;
         var passes: usize = 0;
         for (&st.snaps) |*snap| {
@@ -5875,6 +6165,7 @@ pub const Drawer = struct {
         defer boundary.leave();
         drawer.prepareHdr();
         try effect.vtable.ensure(effect.owner, &.{ .device = drawer.device, .formats = drawer.postFormats() });
+        if (comptime materials.live) drawer.markPrepared(effect.owner);
         try drawer.fx_list.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.fx_order.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.fx_bytes.ensureTotalCapacity(drawer.allocator, fx_payload_reserve);
@@ -5886,6 +6177,17 @@ pub const Drawer = struct {
             try drawer.sizeBuiltinBloom();
             if (effect.vtable.resize) |resize| try resize(effect.owner, &drawer.resizeParams(effect.stage, effect.settings));
         }
+    }
+
+    /// Live shader reload: remembers that `owner` was prepared at the current reload; only prepared effects are asked to `ensure` again
+    /// when a frame lists them (`refreshEffects`), so an effect that was never prepared stays skipped.
+    fn markPrepared(drawer: *Drawer, owner: *anyopaque) void {
+        for (drawer.live_listed.items) |*one| if (one.owner == owner) {
+            one.seen = builtin_shaders.reloads;
+            return;
+        };
+        // Out of memory: the effect is not refreshed by a reload (it still draws its last pipelines).
+        drawer.live_listed.append(drawer.allocator, .{ .owner = owner, .seen = builtin_shaders.reloads }) catch {};
     }
 
     /// The format slots a composite override is built for: RGBA8 (the look target, an RGBA8 render target) and the swapchain's. The composite is never
@@ -6692,7 +6994,8 @@ pub const Drawer = struct {
             if (drawer.lazy_dirty) try drawer.stageLazyRecovering();
             break :blk Profile.mark(profile, .staging, .acquire, prepared);
         };
-        // The post targets are made or resized here too, never while the command buffer records.
+        // The post targets are made or resized here too, never while the command buffer records. They are laid out in the target's
+        // logical size, like the layers, whatever the size of the texture they end up in.
         try drawer.ensurePost(target.width, target.height);
         try drawer.ensureFrameStage(target);
         defer drawer.ffx_use = false;
@@ -6777,12 +7080,39 @@ pub const Drawer = struct {
                     drawer.submitWithoutFrame(cmd);
                     return error.SwapchainUnavailable;
                 }
+                const split = drawer.surface_split;
+                const seen_before = drawer.swapchain.width == output.width and drawer.swapchain.height == output.height;
                 drawer.swapchain.acquired(@intFromPtr(output.texture), output.width, output.height);
-                if (output.width != target.width or output.height != target.height) {
-                    // Recover from a missed event without overwriting a newer size from the watch.
-                    const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
-                    const actual: DrawableSize.Pixels = .{ .width = output.width, .height = output.height };
-                    _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
+                if (split and !seen_before)
+                    hostlog.line(.info, "GabKit surface scale: the swapchain is %ux%u for a %ux%u window", .{ output.width, output.height, target.width, target.height });
+                const adopted = adoptTexture(target, output.width, output.height, split);
+                const acquired_texture = output.texture;
+                output = adopted.output;
+                output.texture = acquired_texture;
+                if (adopted.missed_event) {
+                    // Recover from a missed event without overwriting a newer size from the watch. In split mode the acquired size is
+                    // not the window's, so the window is asked.
+                    var answer: ?DrawableSize.Pixels = null;
+                    if (split) {
+                        var w: c_int = 0;
+                        var h: c_int = 0;
+                        if (sdl.SDL_GetWindowSizeInPixels(target.window.?, &w, &h)) answer = DrawableSize.read(w, h);
+                    }
+                    const settled = settleMissed(target, .{ output.width, output.height }, if (split) answer else null);
+                    output = settled.output;
+                    output.texture = acquired_texture;
+                    if (settled.corrected) |actual| {
+                        const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
+                        _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
+                    } else {
+                        drawer.swapchain_layout = .{ target.width, target.height };
+                        drawer.swapchain_scale = host.surface.scale();
+                    }
+                } else {
+                    drawer.swapchain_layout = .{ target.width, target.height };
+                    drawer.swapchain_scale = host.surface.scale();
+                    // The scale is off and the swapchain is the window's size again.
+                    if (split and !host.surface.active() and output.pw == 0) drawer.surface_split = false;
                 }
             }
             // Only a frame that has its target and reaches the fenced submit is timed.

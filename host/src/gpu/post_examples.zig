@@ -40,7 +40,7 @@ pub const Shockwave = struct {
     }
 
     pub fn ensure(self: *Shockwave, p: *const hp.EnsureParams) hp.Error!void {
-        try self.pipes.ensure(p, host.shaders.post_shockwave, 1, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
+        try self.pipes.ensure(p, host.builtinShader("post_shockwave"), 1, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
     }
 
     pub fn draw(self: *Shockwave, payload: []align(16) const u8, p: *const hp.PassParams) bool {
@@ -85,7 +85,7 @@ pub const Scanline = struct {
     }
 
     pub fn ensure(self: *Scanline, p: *const hp.EnsureParams) hp.Error!void {
-        try self.pipes.ensure(p, host.shaders.post_scanline, 1, 1, &.{hp.slot_rgba8});
+        try self.pipes.ensure(p, host.builtinShader("post_scanline"), 1, 1, &.{hp.slot_rgba8});
     }
 
     pub fn draw(self: *Scanline, payload: []align(16) const u8, p: *const hp.PassParams) bool {
@@ -138,8 +138,8 @@ pub const QuickBloom = struct {
     }
 
     pub fn ensure(self: *QuickBloom, p: *const hp.EnsureParams) hp.Error!void {
-        try self.pipes.ensure(p, host.shaders.post_down_first, 1, 1, &.{hp.slot_rgba8});
-        try self.pipes.ensure(p, host.shaders.post_down_first_hdr, 1, 1, &.{hp.slot_hdr});
+        try self.pipes.ensure(p, host.builtinShader("post_down_first"), 1, 1, &.{hp.slot_rgba8});
+        try self.pipes.ensure(p, host.builtinShader("post_down_first_hdr"), 1, 1, &.{hp.slot_hdr});
     }
 
     /// The glow target follows the world target's size and format.
@@ -217,7 +217,7 @@ pub const ReinhardComposite = struct {
     }
 
     pub fn ensure(self: *ReinhardComposite, p: *const hp.EnsureParams) hp.Error!void {
-        try self.pipes.ensure(p, host.shaders.post_composite_reinhard, 2, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
+        try self.pipes.ensure(p, host.builtinShader("post_composite_reinhard"), 2, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
     }
 
     pub fn draw(self: *ReinhardComposite, payload: []align(16) const u8, p: *const hp.CompositeParams) bool {

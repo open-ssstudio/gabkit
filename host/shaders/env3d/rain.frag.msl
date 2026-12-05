@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 1cca6283b01a9f004ce9ca11358724a2e6d0e966a993f985f9ea342cb478ea0a
+// GabKit source SHA-256: abc766d4cfee4a16ea03f462ad3ba02fbcd4c50db6be0fc8868b68d12271e4f2
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -45,16 +45,22 @@ struct main0_in
 static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _32;
-    if (f.mode.x > 0.5)
+    float d;
+    if (f.mode.x > 1.5)
     {
-        _32 = distance(world, f.eye.xyz);
+        d = length(world.xz - f.eye.xz);
     }
     else
     {
-        _32 = dot(f.view_z.xyz, world) + f.view_z.w;
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
     }
-    float d = _32;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -82,7 +88,7 @@ float3 linearToSrgb(thread float3& c)
     return mix(c * 12.9200000762939453125, (powr(c, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), c));
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _208 [[buffer(0)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _219 [[buffer(0)]])
 {
     main0_out out = {};
     float shape;
@@ -110,28 +116,28 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _208 [[buff
         discard_fragment();
     }
     float3 color = in.v_color.xyz;
-    if (_208.cfog.color.w > 0.0)
+    if (_219.cfog.color.w > 0.0)
     {
         ClassicFog param;
-        param.color = _208.cfog.color;
-        param.curve = _208.cfog.curve;
-        param.mode = _208.cfog.mode;
-        param.view_z = _208.cfog.view_z;
-        param.eye = _208.cfog.eye;
+        param.color = _219.cfog.color;
+        param.curve = _219.cfog.curve;
+        param.mode = _219.cfog.mode;
+        param.view_z = _219.cfog.view_z;
+        param.eye = _219.cfog.eye;
         float3 param_1 = in.v_world;
-        color = mix(color, _208.cfog.color.xyz, float3(classicFogFactor(param, param_1)));
+        color = mix(color, _219.cfog.color.xyz, float3(classicFogFactor(param, param_1)));
     }
-    if (_208.cfog.mode.z > 1.5)
+    if (_219.cfog.mode.z > 1.5)
     {
         color = powr(fast::max(color, float3(0.0)), float3(0.4545454680919647216796875));
     }
     else
     {
-        if (_208.cfog.mode.z > 0.5)
+        if (_219.cfog.mode.z > 0.5)
         {
             float3 param_2 = color;
-            float3 _260 = linearToSrgb(param_2);
-            color = _260;
+            float3 _271 = linearToSrgb(param_2);
+            color = _271;
         }
     }
     out.out_color = float4(color, alpha);

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 300bf048b57c713804e5bd78b7beece176b0d525c9032bdd4c487b34726d06c8
+// GabKit source SHA-256: 30401b7e606312109327b6e762fd2bdb87476b48f84f02fc570636bf54e33567
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -58,17 +58,17 @@ struct main0_in
 static inline __attribute__((always_inline))
 float waterShoreDistance(thread const float2& map_uv, texture2d<float> t_map, sampler t_mapSmplr)
 {
-    bool _232 = any(map_uv < float2(0.0));
-    bool _240;
-    if (!_232)
+    bool _243 = any(map_uv < float2(0.0));
+    bool _251;
+    if (!_243)
     {
-        _240 = any(map_uv > float2(1.0));
+        _251 = any(map_uv > float2(1.0));
     }
     else
     {
-        _240 = _232;
+        _251 = _243;
     }
-    if (_240)
+    if (_251)
     {
         return -16.0;
     }
@@ -91,16 +91,16 @@ float4 fogAt(thread float4& gl_FragCoord, constant FogApply& fog, texture3d<floa
 {
     float z = gl_FragCoord.z;
     float d = (fog.fog_depth.x - (fog.fog_depth.y * z)) / ((fog.fog_depth.z * z) - fog.fog_depth.w);
-    float _158;
+    float _169;
     if (fog.fog_slice.x > 0.5)
     {
-        _158 = (d - fog.fog_slice.y) * fog.fog_slice.z;
+        _169 = (d - fog.fog_slice.y) * fog.fog_slice.z;
     }
     else
     {
-        _158 = log(fast::max(d, fog.fog_slice.y) / fog.fog_slice.y) * fog.fog_slice.z;
+        _169 = log(fast::max(d, fog.fog_slice.y) / fog.fog_slice.y) * fog.fog_slice.z;
     }
-    float s = _158;
+    float s = _169;
     float2 uv = (gl_FragCoord.xy - fog.fog_screen.xy) * fog.fog_screen.zw;
     float4 volume = t_fog.sample(t_fogSmplr, float3(uv, fast::clamp(s / fog.fog_slice.w, 0.0, 1.0)), level(0.0));
     float amount = fast::clamp(s * 2.0, 0.0, 1.0);
@@ -110,16 +110,22 @@ float4 fogAt(thread float4& gl_FragCoord, constant FogApply& fog, texture3d<floa
 static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _41;
-    if (f.mode.x > 0.5)
+    float d;
+    if (f.mode.x > 1.5)
     {
-        _41 = distance(world, f.eye.xyz);
+        d = length(world.xz - f.eye.xz);
     }
     else
     {
-        _41 = dot(f.view_z.xyz, world) + f.view_z.w;
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
     }
-    float d = _41;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -141,13 +147,13 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 }
 
 static inline __attribute__((always_inline))
-float3 encodeOutput(thread float3& c, constant Classic& _339)
+float3 encodeOutput(thread float3& c, constant Classic& _350)
 {
-    if (_339.cfog.mode.z > 1.5)
+    if (_350.cfog.mode.z > 1.5)
     {
         return powr(fast::max(c, float3(0.0)), float3(0.4545454680919647216796875));
     }
-    if (_339.cfog.mode.z > 0.5)
+    if (_350.cfog.mode.z > 0.5)
     {
         c = fast::clamp(c, float3(0.0), float3(1.0));
         float3 lo = c * 12.9200000762939453125;
@@ -157,7 +163,7 @@ float3 encodeOutput(thread float3& c, constant Classic& _339)
     return c;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant WaterSurface& water [[buffer(0)]], constant Classic& _339 [[buffer(1)]], constant FogApply& fog [[buffer(2)]], texture2d<float> t_map [[texture(0)]], texture3d<float> t_fog [[texture(1)]], sampler t_mapSmplr [[sampler(0)]], sampler t_fogSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+fragment main0_out main0(main0_in in [[stage_in]], constant WaterSurface& water [[buffer(0)]], constant Classic& _350 [[buffer(1)]], constant FogApply& fog [[buffer(2)]], texture2d<float> t_map [[texture(0)]], texture3d<float> t_fog [[texture(1)]], sampler t_mapSmplr [[sampler(0)]], sampler t_fogSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
     float2 param = in.v_uv;
@@ -169,19 +175,19 @@ fragment main0_out main0(main0_in in [[stage_in]], constant WaterSurface& water 
     float3 color = water.tint.xyz;
     float4 volume = fogAt(gl_FragCoord, fog, t_fog, t_fogSmplr);
     color = (color * volume.w) + volume.xyz;
-    if (_339.cfog.color.w > 0.0)
+    if (_350.cfog.color.w > 0.0)
     {
         ClassicFog param_1;
-        param_1.color = _339.cfog.color;
-        param_1.curve = _339.cfog.curve;
-        param_1.mode = _339.cfog.mode;
-        param_1.view_z = _339.cfog.view_z;
-        param_1.eye = _339.cfog.eye;
+        param_1.color = _350.cfog.color;
+        param_1.curve = _350.cfog.curve;
+        param_1.mode = _350.cfog.mode;
+        param_1.view_z = _350.cfog.view_z;
+        param_1.eye = _350.cfog.eye;
         float3 param_2 = in.v_world;
-        color = mix(color, _339.cfog.color.xyz, float3(classicFogFactor(param_1, param_2)));
+        color = mix(color, _350.cfog.color.xyz, float3(classicFogFactor(param_1, param_2)));
     }
     float3 param_3 = color;
-    float3 _448 = encodeOutput(param_3, _339);
-    out.out_color = float4(_448, 1.0);
+    float3 _459 = encodeOutput(param_3, _350);
+    out.out_color = float4(_459, 1.0);
     return out;
 }

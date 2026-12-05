@@ -14,6 +14,18 @@ const sdl_ios = @import("../sdl_ios.zig");
 const hostlog = @import("log.zig");
 const devtools = host.devtools;
 
+/// Settings that only Android reads. Other platforms ignore them.
+pub const AndroidConfig = struct {
+    /// Window buffers at this fraction of the screen's pixels (0.5 to 1), scaled up by the display hardware. 1, the default, is
+    /// off. Layout units, touch and the safe area do not change; text and thin lines get softer. docs/host.md "Surface scale".
+    surface_scale: f32 = 1,
+};
+
+/// Changes `Config.android.surface_scale` while the game runs, for example from a graphics preset. Main thread. A no-op off Android.
+pub fn setSurfaceScale(scale: f32) void {
+    host.surface.setScale(scale);
+}
+
 pub const Config = struct {
     title: [:0]const u8,
     org: [:0]const u8 = "GabKit",
@@ -55,6 +67,7 @@ pub const Config = struct {
     power: host.power.Config = .{},
     /// Vibration (`host.haptics.play`, `gk-ctl get haptics`); docs/host.md "Haptics". Android needs `Identity.vibrate`.
     haptics: host.haptics.Config = .{},
+    android: AndroidConfig = .{},
     /// Frame cap in Hz (`host.power.setFrameCap`); 0 is the display rate. Null: 60 on Android and iOS, the display rate
     /// on desktop. A mobile game that wants the old uncapped behaviour sets 0.
     frame_cap_hz: ?u16 = null,
@@ -188,17 +201,17 @@ const android_unsupported_init = unsupportedInit(&sdl_android.disabled_subsystem
 const ios_unsupported_init = unsupportedInit(&sdl_ios.disabled_subsystems);
 
 /// `Config.init_flags` as this platform's SDL can take them: on Android the flags of the compiled-out subsystems (camera,
-/// haptic, joystick and gamepad, sensor) are dropped, on iOS the camera flag. Joystick and gamepad return with GKIT-78.
+/// and sensor) are dropped, on iOS the camera flag. Android builds joystick, gamepad and haptic (GKIT-78), so those flags pass.
 pub fn platformInitFlags(requested: sdl.SDL_InitFlags, android: bool) struct { flags: sdl.SDL_InitFlags, dropped: sdl.SDL_InitFlags } {
     const unsupported = if (android) android_unsupported_init else if (builtin.os.tag == .ios) ios_unsupported_init else return .{ .flags = requested, .dropped = 0 };
     return .{ .flags = requested & ~unsupported, .dropped = requested & unsupported };
 }
 
-/// `SDL_INIT_GAMEPAD, SDL_INIT_SENSOR` for the flags in `dropped`, for the log line.
+/// `SDL_INIT_CAMERA, SDL_INIT_SENSOR` for the flags in `dropped`, for the log line.
 fn initFlagNames(dropped: sdl.SDL_InitFlags, buf: []u8) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     var first = true;
-    const names = comptime sdl_android.disabled_subsystems ++ [_][]const u8{"GAMEPAD"};
+    const names = comptime sdl_android.disabled_subsystems;
     inline for (names) |name| {
         if (@hasDecl(sdl, "SDL_INIT_" ++ name) and dropped & @field(sdl, "SDL_INIT_" ++ name) != 0) {
             w.print("{s}SDL_INIT_{s}", .{ if (first) "" else ", ", name }) catch {};
@@ -984,6 +997,9 @@ pub fn Callbacks(comptime Game: type) type {
             };
             errdefer device.deinit();
             host.crash.refreshModules();
+            // Before the swapchain, so the first one is already the right size. A resume or a rotation makes SDL recreate it at the scale.
+            host.surface.setWindow(window);
+            host.surface.setScale(config.android.surface_scale);
             if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, window)) return error.SwapchainInit;
             errdefer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
             device.window_format = sdl.SDL_GetGPUSwapchainTextureFormat(device.handle, window);
@@ -1524,6 +1540,7 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn dispatch(state: *State, e: *const sdl.SDL_Event) !void {
             const ctx = &state.ctx;
+            host.haptics.noteInput(e);
             switch (e.type) {
                 sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, sdl.SDL_EVENT_WINDOW_SAFE_AREA_CHANGED => {
                     ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
@@ -3919,17 +3936,19 @@ test "the orientation hint is set on Android unless the game set one, and never 
 }
 
 test "Android drops the flags of every subsystem its SDL build compiles out, other platforms keep them" {
-    const wanted = sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_GAMEPAD | sdl.SDL_INIT_SENSOR | sdl.SDL_INIT_HAPTIC | sdl.SDL_INIT_CAMERA;
+    const pads = sdl.SDL_INIT_GAMEPAD | sdl.SDL_INIT_JOYSTICK | sdl.SDL_INIT_HAPTIC;
+    const wanted = sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_SENSOR | sdl.SDL_INIT_CAMERA | pads;
     const android = platformInitFlags(wanted, true);
-    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO), android.flags);
-    try std.testing.expectEqual(wanted & ~@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO), android.dropped);
-    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_JOYSTICK, true).flags);
-    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_EVENTS, true).dropped);
+    // Joystick, gamepad and haptic are built on Android (GKIT-78): they pass through.
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO | pads), android.flags);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_SENSOR | sdl.SDL_INIT_CAMERA), android.dropped);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_JOYSTICK), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_JOYSTICK, true).flags);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_EVENTS | pads, true).dropped);
     const desktop = platformInitFlags(wanted, false);
     try std.testing.expectEqual(wanted, desktop.flags);
     try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), desktop.dropped);
     var buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("SDL_INIT_CAMERA, SDL_INIT_HAPTIC, SDL_INIT_JOYSTICK, SDL_INIT_SENSOR, SDL_INIT_GAMEPAD", initFlagNames(wanted | sdl.SDL_INIT_JOYSTICK, &buf));
+    try std.testing.expectEqualStrings("SDL_INIT_CAMERA, SDL_INIT_SENSOR", initFlagNames(wanted, &buf));
 }
 
 test "withSafeOverride scales window points to drawable pixels, clamps, and passes the platform's through" {

@@ -310,6 +310,93 @@ pub const Screen = struct {
         return s.runtime.linkName(target.node, target.link);
     }
 
+    /// Where link `link` (one-based, as `LinkHit.link`) of the text in node `id` is, in canvas pixels: the box around
+    /// all its advance cells, over the full line height. Null when the node has no laid-out text or no such link.
+    /// A link that wraps over several lines gives the box around every line of it.
+    pub fn linkRect(s: *Screen, id: Id, link: u16) layout.Error!?draw.Rect {
+        _ = try layout.ensure(&s.runtime, s.view);
+        const index = s.runtime.slot(id) orelse return null;
+        const n = &s.runtime.nodes[index];
+        const block = n.text_block orelse return null;
+        const engine = s.runtime.engine orelse return null;
+        var lines = block.cursor(engine);
+        var box: ?struct { l: f32, t: f32, r: f32, b: f32 } = null;
+        for (engine.linkCells(block.id), 0..) |cell, i| {
+            const x = block.x + lines.offset(i, .link_end);
+            if (cell.link != link) continue;
+            const l = x + cell.left;
+            const t = block.y + cell.top;
+            const r = x + cell.right;
+            const b = block.y + cell.bottom;
+            box = if (box) |u| .{ .l = @min(u.l, l), .t = @min(u.t, t), .r = @max(u.r, r), .b = @max(u.b, b) } else .{ .l = l, .t = t, .r = r, .b = b };
+        }
+        const u = box orelse return null;
+        const local: draw.Rect = .{ .x = u.l, .y = u.t, .w = u.r - u.l, .h = u.b - u.t };
+        return emit.paintGeometry(&s.runtime, index).map.canvasRect(local);
+    }
+
+    /// The boxes of one link for `linkBoxes`: ask with `link` (and `cap`, at most `max_link_boxes`), read `boxes[0..n]`.
+    pub const LinkBoxes = struct {
+        link: u16,
+        cap: u8 = max_link_boxes,
+        n: u8 = 0,
+        boxes: [max_link_boxes]draw.Rect = undefined,
+        top: f32 = 0,
+        end: f32 = 0,
+    };
+    pub const max_link_boxes = 8;
+
+    /// Like `linkRect`, but one box per line: a link that wraps gives a box on each line it covers, in reading order, and
+    /// every box lies on text (a link written twice on one line gives two). Fills `out` (at most `max_link_boxes` of it) and
+    /// returns how many it wrote; a link with more boxes than that loses the later ones. Zero when the node has no laid-out
+    /// text or no such link.
+    pub fn linkRects(s: *Screen, id: Id, link: u16, out: []draw.Rect) layout.Error!usize {
+        var one = [1]LinkBoxes{.{ .link = link, .cap = @intCast(@min(out.len, max_link_boxes)) }};
+        try s.linkBoxes(id, &one);
+        @memcpy(out[0..one[0].n], one[0].boxes[0..one[0].n]);
+        return one[0].n;
+    }
+
+    /// `linkRects` for several links in one pass over the text's link cells.
+    pub fn linkBoxes(s: *Screen, id: Id, set: []LinkBoxes) layout.Error!void {
+        for (set) |*b| b.n = 0;
+        _ = try layout.ensure(&s.runtime, s.view);
+        const index = s.runtime.slot(id) orelse return;
+        const n = &s.runtime.nodes[index];
+        const block = n.text_block orelse return;
+        const engine = s.runtime.engine orelse return;
+        var lines = block.cursor(engine);
+        for (engine.linkCells(block.id), 0..) |cell, i| {
+            const x = block.x + lines.offset(i, .link_end);
+            if (cell.link == 0) continue;
+            const entry = for (set) |*b| {
+                if (b.link == cell.link) break b;
+            } else continue;
+            const l = x + cell.left;
+            const t = block.y + cell.top;
+            const r = x + cell.right;
+            const bottom = block.y + cell.bottom;
+            // The same link written twice on a line is two boxes: a gap wider than most of a line's height is other text.
+            const joins = t == entry.top and l - entry.end <= (bottom - t) * 0.6;
+            if (entry.n > 0 and joins) {
+                const box = entry.boxes[entry.n - 1];
+                const nl = @min(box.x, l);
+                const nt = @min(box.y, t);
+                entry.boxes[entry.n - 1] = .{ .x = nl, .y = nt, .w = @max(box.x + box.w, r) - nl, .h = @max(box.y + box.h, bottom) - nt };
+                entry.end = @max(entry.end, r);
+            } else if (entry.n < entry.cap) {
+                entry.top = t;
+                entry.end = r;
+                entry.boxes[entry.n] = .{ .x = l, .y = t, .w = r - l, .h = bottom - t };
+                entry.n += 1;
+            }
+        }
+        const map = emit.paintGeometry(&s.runtime, index).map;
+        for (set) |*b| for (b.boxes[0..b.n]) |*r| {
+            r.* = map.canvasRect(r.*);
+        };
+    }
+
     pub const Info = struct {
         rect: draw.Rect,
         measured: [2]f32,

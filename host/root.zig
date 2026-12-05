@@ -15,6 +15,8 @@ pub const keyboard = @import("src/keyboard.zig");
 pub const gestures = @import("src/gestures.zig");
 /// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
 pub const power = @import("src/power.zig");
+/// Android surface scale: smaller window buffers that the display scales up (docs/host.md "Surface scale").
+pub const surface = @import("src/surface.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
 pub const haptics = @import("src/haptics.zig");
 /// Online and metered state of the default network, as a hint (docs/host.md "Connectivity").
@@ -85,6 +87,10 @@ pub const scene3d = @import("gk_scene3d");
 pub const mesh = @import("gk_mesh");
 /// Frame profiler: CPU scopes, counters, GPU time approximation and an overlay; docs/host.md "Frame profiler".
 pub const profiler = @import("src/profiler.zig");
+
+/// The built-in shader `name`, a declaration of `shaders`: the embedded pair at compile time, or in a live build (`shader_reload`) the
+/// reloaded one. Every built-in pipeline is made through it.
+pub const builtinShader = @import("src/gpu/builtin_shaders.zig").builtinShader;
 
 pub const shaders = struct {
     pub const vertex = .{ @embedFile("shaders/quad.vert.spv"), @embedFile("shaders/quad.vert.msl") };
@@ -264,6 +270,7 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
+    _ = surface;
     _ = gestures;
     _ = haptics;
     _ = connectivity;
@@ -277,11 +284,13 @@ test {
     _ = @import("src/gpu/shape2d.zig");
     _ = @import("src/gpu/uiparticles.zig");
     _ = @import("src/gpu/materials.zig");
+    _ = @import("src/gpu/builtin_shaders.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/sharp.zig");
     _ = @import("tests/shape2d.zig");
     _ = @import("tests/post.zig");
     _ = @import("tests/post_hooks.zig");
+    _ = @import("tests/shader_live.zig");
     _ = @import("tests/frame_transitions.zig");
     _ = @import("tests/composite_hook.zig");
     _ = @import("tests/format_listener.zig");

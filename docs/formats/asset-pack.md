@@ -1,10 +1,12 @@
-# Asset pack v1 (`GKPK`)
+# Asset pack v1 and v2 (`GKPK`)
 
 A pack is one little-endian file of assets: a header, a table sorted by asset id, and 16-byte-aligned payloads. The bake
 (`gk-asset-bake`, [`docs/assets.md`](../assets.md)) writes one pack per scope (`<pack>.gkpack`). The reader and writer
 are [`src/assets/root.zig`](../../src/assets/root.zig) (`Pack.parse`, `build`); the committed fixture
 [`src/assets/testdata/v1.gkpack`](../../src/assets/testdata/v1.gkpack) is read by `src/assets/tests.zig`, so a change that
-breaks version 1 fails a test. A format change bumps the version and adds a new fixture; the old fixture stays.
+breaks version 1 fails a test. A format change bumps the version and adds a new fixture; the old fixture stays. Version 2
+([`testdata/v2-sealed.gkpack`](../../src/assets/testdata/v2-sealed.gkpack), built with a published test key) adds sealed entries
+(below) and nothing else.
 
 The base address of the bytes must be 16-byte aligned (the host reads packs into aligned memory). All integers are
 unsigned. The pack is immutable while a `Pack` view is alive. `Pack.parse` validates everything once: magic, version,
@@ -15,7 +17,7 @@ never undefined behaviour.
 | Header offset | Type | Field |
 |---:|---|---|
 | 0 | byte[4] | Magic `GKPK` |
-| 4 | u16 | Version, 1 |
+| 4 | u16 | Version, 1, or 2 when at least one entry is sealed |
 | 6 | u16 | Header size, 32 |
 | 8 | u32 | Entry count |
 | 12 | u32 | Entry size, 40 |
@@ -32,11 +34,53 @@ The table follows at offset 32: `count` entries, sorted by ascending id, no dupl
 | 24 | u64 | xxHash3-64 (seed 0) of the payload |
 | 32 | u8 | Kind |
 | 33 | u8 | Flags (meaning depends on the kind) |
-| 34 | u16 | Reserved, 0 |
+| 34 | u16 | Storage flags: bit 0 sealed (version 2 only), other bits 0. Reserved and 0 in version 1 |
 | 36 | u32 | Reserved, 0 |
 
 Payloads follow the table, each starting at a 16-byte-aligned offset, in id order, padded with zero bytes. The pack is a
-pure function of the set of entries: equal inputs give identical bytes.
+pure function of the set of entries (and of the key, when entries are sealed): equal inputs give identical bytes.
+
+`Pack.parse` reads versions 1 and 2. A version 1 pack with the storage bit set fails with `BadReserved`, as does any other
+storage bit. A reader older than version 2 rejects a version 2 pack with `VersionMismatch`. The bake writes version 2 only for
+a pack that has a sealed entry; every other pack stays byte-identical version 1.
+
+## Sealed payloads (version 2)
+
+A sealed entry (storage flag bit 0, set by the `.seal` import setting, [`docs/assets.md`](../assets.md#sealing)) stores its
+payload encrypted with XChaCha20-Poly1305 (`std.crypto`). The payload size in the table is the stored size, 48 bytes more
+than the plaintext. The payload offset stays 16-aligned, and so does the ciphertext.
+
+| Payload offset | Type | Field |
+|---:|---|---|
+| 0 | byte[24] | XChaCha20 nonce |
+| 24 | byte[16] | Poly1305 tag |
+| 40 | byte[8] | Pad: zero in a file, `UNSEALED` in memory once the entry is decrypted |
+| 48 | bytes | Ciphertext, same length as the plaintext (payload size - 48) |
+
+- **Key:** 32 bytes, one per game. Two subkeys come from it with BLAKE3's key derivation (`Blake3.initKdf`, `std.crypto`),
+  each from the key bytes under its own context string: `gabkit pack seal v2 nonce key` and `gabkit pack seal v2 cipher key`.
+- **Associated data:** 12 bytes: `id` (u64 little endian), kind (u8), flags (u8) and the storage flags (u16 little endian,
+  1). Swapping two sealed entries, or changing an entry's kind or flags, fails the check.
+- **Nonce:** the first 24 bytes of BLAKE3 keyed with the nonce subkey over the 12 bytes of associated data followed by the
+  plaintext. The same input always bakes to the same bytes, and two different entries never share a nonce. The cipher
+  subkey keys XChaCha20-Poly1305.
+- **Content hash:** it covers the stored bytes (nonce, tag, pad and ciphertext), so `verify`, the hot reload `diff` and
+  the bake cache work without the key.
+- **Parse checks:** a sealed entry has at least 48 bytes and a pad that is all zero; anything else, the `UNSEALED` marker
+  included, is `BadSealedPayload`. A file never carries the marker: anyone can write it next to plain text, so bytes from
+  outside the process cannot be trusted for it.
+- **At run time:** `Pack.unseal` decrypts every sealed entry in place and writes `UNSEALED` into its pad, so the plaintext
+  is at payload offset 48 and `Asset.payload` points there. A pad that already holds the marker is refused before any
+  decryption (`BadSealedPayload`), so an unseal cannot run twice. The pack becomes unsealed through the `Pack` value
+  `unseal` was called on (`unsealed` is set there and nowhere else), and `verify` skips its sealed entries (their tags
+  checked them). `Pack.parse` of memory that was unsealed is `BadSealedPayload`; `Pack.parseTrusted` is the explicit
+  parse for such memory and for nothing else. Until `unseal`, `Asset.payload` is empty, `Asset.sealed` is true and
+  `Asset.locked` is true.
+- **What the format does not protect:** an attacker can write plain text into an entry, clear its storage bit and recompute
+  the content hash and the table hash, and the pack parses and verifies. Only the key holder can make an entry that
+  unseals, so a game that must not trust a plain entry lists the ids the bake sealed and checks them (`Pack.expectSealed`
+  fails for a plain or a missing entry) and reads through the sealed lookups (`Pack.findSealed`), see
+  [`docs/assets.md`](../assets.md#sealing).
 
 ## Ids
 

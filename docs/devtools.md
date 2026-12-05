@@ -69,6 +69,56 @@ live-control framing. The number of rows that fit depends on the encoded paths a
 `get`, `reset`, `save` and `help` are reserved, as are `tune.set`, `tune.reset` and `tune.save`; registering one is a
 compile error.
 
+### Toggle keys
+
+F1 shows and hides the dev tools. A game that needs F1 for itself, or a laptop where F1 is a media key, picks others:
+`dev.init(ctx.gpa, .{ .toggle_keys = &.{ .f1, .ctrl_p } })`. The keys are `.f1` to `.f12`, `.ctrl_p`, `.ctrl_d`, `.ctrl_k`
+and `.ctrl_e`, up to four at once. The list replaces F1, so name `.f1` to keep it; an empty list is `error.NoToggleKey`, since the tools could not be shown
+again. `dev.setToggleKeys` changes it later. The keys arrive through the host's own event path, so the game needs no SDL event filter. The File menu and the
+hotkeys hint show the first key. The backtick, Ctrl+S, Ctrl+F and F3 stay as they are.
+
+### Game windows
+
+`dev.window(name, options, context, callback)` adds a window of the game's own to the shell. One call adds one panel; the
+callback fills it with rows each time it runs:
+
+```zig
+try game.dev.window("director", .{ .title = "Director", .rows = 12 }, &game, drawDirector);
+
+fn drawDirector(game: *Game, rows: *gk.Rows) void {
+    rows.text("Wave {d} of {d}", .{ game.wave, game.waves });
+    rows.value("Spawn rate", &game.rate);                           // bool, integer, float or enum
+    rows.valueIn("Boss chance", &game.boss, .{ .min = 0, .max = 1, .step = 0.05 });
+    if (rows.button("Skip wave")) game.skipWave();                    // true once, on the run after the click
+}
+```
+
+`name` keys the layout file (letters, digits and underscores, at most 32 bytes) and `title` is shown in the title bar and
+the View menu. Call `window` after `init` and before the shell first opens; it returns `error.TooLate` after that,
+`error.DuplicateWindow` for a name in use (the built-in `tunables`, `profiler`, `world` and `console` included),
+`error.InvalidWindowName` and `error.TooManyWindows`. A game has at most 8 windows; the shell and its four built-in ones
+make 12 of the 16 a layout holds.
+
+The window allocates its row buffer once when you call `window` (`options.rows` slots of at most 64) and nothing later.
+The callback runs only while the window is open and unfolded, at most ten times a second, and at once after input in the
+window. Rows past the capacity become a last row that says how many were cut. A text row is cut at 96 bytes and a label at
+40, on a character boundary. Dragging a number, typing an exact value or flipping a check writes the game's value at the
+next frame boundary, before ticks, and counts as a change of the run for `onTouch` and the rewind history, like a console
+command. A value the game changes itself shows on the next run; the panel writes only the rows whose text or value changed.
+
+`context` and the pointers given to `value` must stay valid as long as the dev tools can run the callback, until the game quits,
+like the pointers of `tune.register`. The rows are filled again on every run, and the pointers are renewed at each run. An
+edit is applied right after the callback has run once more, to the row it was made on: it is dropped when that row's label or
+pointer is no longer the same, so a game that rearranges its rows while you type does not write into another value, and
+when its window has been closed or folded since. A button's click waits for the run after the edit, so it sees the new value. Numbers
+have no range unless you give one (`valueIn`; an integer is held to its type's limits), and a range that is not finite, whose
+`min` is not below its `max` or that holds no whole number for an integer is ignored. An integer typed into a row is exact up to 64 bits; dragging goes through a 32-bit
+float, so on a very large integer drag in steps or type the value.
+
+Without `-Dagent-control`, `dev.window` is an empty function: it allocates nothing, never refers to the callback, and the
+callback and everything it uses are left out of the build. The rows are kept for the dev tools only, so a game keeps its
+state in its own fields and does not read it back from the rows.
+
 ## Shell and floating windows
 
 The dev tools draw as a thin shell (menu bar, toolbar, status bar) and four floating windows: **Tunables**,
@@ -79,7 +129,7 @@ composites over the game, so the game's own text engine and UI are unaffected.
 
 | Key | Action |
 |---|---|
-| **F1** | Show or hide everything: the strips and every open window; over the Console shown alone, close it |
+| **F1** (or `toggle_keys`) | Show or hide everything: the strips and every open window; over the Console shown alone, close it |
 | **`** (backtick) | Open or close the Console window (a folded Console unfolds); with the shell closed it opens the Console alone over the game |
 | **Ctrl+S** | Save overrides (while the shell or the Console is visible) |
 | **Ctrl+F** | Open and raise the Tunables window and focus its search field |
@@ -103,8 +153,26 @@ the Console's title bar where both do not fit (960x640). The Console shown alone
 layout, and showing, raising or folding it there does not rewrite the layout file. Until you move, resize or fold a
 window the layout follows the window size.
 
-- The **menu bar** has File (save, reset all, close), View (a check per window, Fade idle windows, Window opacity,
-  Reset layout), Tools (pause, step, speed, capture, clear log) and Help (hotkeys). **Window opacity** steps the
+**Docking.** Windows float until you drop them somewhere; the empty middle of the screen always stays the game.
+
+- Drop a window with its title bar over another window's title bar to make them **tabs**: the tabs replace the title in
+  the shared title bar, the dragged window is the shown tab, and the group is one frame (one rectangle, one fold, one close
+  per tab). Press a tab to show it; drag a tab out of the bar to make it a window again. Closing a tab leaves the group,
+  and a group left with one window is a plain window.
+- Drop a window within 40 px of the left, right or bottom edge of the area to **snap** it into a column or strip, shown by
+  a highlight while you drag. The left and right columns run the height between the strips and the bottom strip fills the
+  width between the columns; windows on one edge share it equally in the order they were snapped. The first window on an
+  empty edge sets how far the column reaches in or how tall the strip is; dragging a docked window's inner edge resizes the
+  whole column or strip. A column takes at most half the width (the right one leaves the game a quarter of the width or
+  160 px), the bottom strip at most 60% of the height. On a narrow canvas (540 px) two columns shrink below their
+  windows' minimum width, and the bodies clip, rather than squeeze the game; a window too short for its share of a column
+  overlaps its neighbour instead of leaving the screen. The columns follow the canvas: a resize lays them out again from the stored
+  sizes, not from pixel positions. Dragging a docked window by its title takes it off the edge, back to the size it had.
+- A press goes to the game only outside every window, so the free middle between the columns takes game input as before.
+- Not supported: splits inside a column, a window dropped in the middle of another, and more than one OS window.
+
+- The **menu bar** has File (save, reset all, close), View (a check per window, the game's own windows included, Fade idle
+  windows, Window opacity, Reset layout), Tools (pause, step, speed, capture, clear log) and Help (hotkeys). **Window opacity** steps the
   focused window (every window when none has the focus) through 100, 85, 70 and 55%; **Fade idle windows** dims every
   window the pointer is not over to 55% of its opacity.
 - The **toolbar** stays a strip: play or pause, step one frame, **Back** and **Live** (the rewind history of an engine
@@ -126,15 +194,20 @@ window the layout follows the window size.
   last refresh; without it they come from the host's frame `dt`, which under a fixed step is the tick.
 - The **Console** window holds the log and the prompt; see below.
 
-**Layout file.** Every window's rectangle, folded state, stacking order, visibility and opacity, the idle fade and
+**Layout file** (the format is in [formats/window-layout.md](formats/window-layout.md)). Every window's rectangle, folded state, stacking order, visibility, opacity and dock, the idle fade and
 whether you arranged the layout persist in `devtools-windows.json`, next to the overrides file (the overrides file
-itself stays tunables-only). The file is a version-2 JSON object, `{"version":2,"customized":true,"idle_fade":1,
-"windows":[{"name":"tunables","x":620,"y":52,"w":340,"h":566,"collapsed":false,"z":1,"visible":true,"opacity":1},...]}`;
-unknown windows and fields are skipped and out-of-range values clamp to the window. Up to 4 KiB is read; a file that is
-larger, not a version-2 layout or has more than 16 windows leaves the defaults in place and logs one warning, as does a
+itself stays tunables-only). The file is a version-3 JSON object, `{"version":3,"customized":true,"idle_fade":1,
+"dock_sizes":[320,320,240],"windows":[{"name":"tunables","x":620,"y":52,"w":340,"h":566,"collapsed":false,"z":1,
+"visible":true,"opacity":1,"dock":"right","group":0,"active":true,"slot":0},...]}`. `dock` is `float`, `left`, `right` or
+`bottom`, `slot` the order on an edge, `group` the tab group (0 for none) and `active` the shown tab, and `dock_sizes` how
+far the left and right columns reach in and how tall the bottom strip is. A version-2 file is read as an all-floating
+layout and rewritten as version 3 at the next change. Unknown windows and fields are skipped, out-of-range values clamp to
+the window, and a damaged group is repaired (a group needs two open windows and one shown tab). Windows of the game are
+keyed by name: one the game no longer registers is skipped, one the file does not know starts closed at its default place.
+Up to 6 KiB is read; a file that is larger, not a version-2 or version-3 layout or has more than 16 windows leaves the
+defaults in place and logs one warning, as does a
 read error other than a missing file. Such a file is kept: window changes do not overwrite it until you pick
-**View > Reset layout** or save (Ctrl+S). Docking will bring version 3, which
-must read version-2 files as all-floating layouts. It is written atomically when a
+**View > Reset layout** or save (Ctrl+S). It is written atomically when a
 drag or resize ends or a window opens, closes, folds or comes to the front, and read once at the first boundary. A saved
 Profiler that is open in a build without `-Dprofiler` opens closed. The previous dock's `devtools-layout.json` is
 ignored; delete it.
@@ -142,10 +215,10 @@ ignored; delete it.
 **Input rules.** The shell draws over the game, and the game is always fullscreen: it never resizes or letterboxes for
 the strips or the windows. A press goes to the topmost window under the pointer (the whole rectangle, however
 transparent the window is: at 30% opacity a press inside still goes to the window, and only presses outside every window
-rectangle reach the game), else to a strip, else to the game. A press on the game blurs the windows and the shell's
+rectangle reach the game; a tab or a docked window counts as a window), else to a strip, else to the game. A press on the game blurs the windows and the shell's
 fields. Keyboard events go to the dev UI only while a control has the keyboard focus (a text field, a list, a slider)
 or a menu is open, like ImGui: a focused window with no focused field leaves the arrows, Space, Enter and Esc to the
-game, whatever the pointer hovers. The wheel and hover follow the same rectangles. F1, the backtick and
+game, whatever the pointer hovers. The wheel and hover follow the same rectangles. The toggle keys, the backtick and
 F3 stay editor keys whatever has focus.
 
 **Quality and build slots.** `dev.onQuality(context, callback)` (the context pointer first, then `fn (@TypeOf(context), u8) void`)
@@ -349,6 +422,13 @@ Profiler from hidden and checks that its frame is drawn at its state rectangle, 
 when you press on the game or close the window, and fails when the profiler's busiest-frame allocation count with the
 shell or the windows open (also during the drag and resize, and with the Profiler's plots and call tree drawing) exceeds the closed one (measured after a 90-frame warm-up,
 where the game allocates nothing; a missing profiler fails the check).
+The check also opens the demo's own window (`dev.window`), clicks its button, drops the Profiler on it as a tab, snaps
+Tunables, the Console and World to the left, bottom and right edges, drops the game window on the Console's tab, and after
+each step checks that every open window is inside the area and drawn where its state says, that the columns leave the
+game its room and that the free middle hits no window. It writes `tabs-check.png`, `snapped-check.png` and
+`mixed-check.png`.
 `zig build horde-devtools -- --check --devtools-shots 1920x1080` writes the shell and
-window screenshots (including `world-root-*.png` and `world-crates-*.png`, the World window on a small demo World) at that window size to `artifacts/devui` and makes the same allocation check. `zig build horde-devtools-bin`
+window screenshots (including `world-root-*.png` and `world-crates-*.png`, the World window on a small demo World, and
+`game-window-*.png`, `tabs-*.png`, `snapped-*.png` and `mixed-*.png` for the game window, tabs and docks) at that window size to `artifacts/devui`, runs the same docking checks and makes the same allocation check. The
+four standard sizes are 960x640, 1920x1080, 540x1080 and 2560x1440. `zig build horde-devtools-bin`
 installs the Debug executable for `--gk-listen` sessions.

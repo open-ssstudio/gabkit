@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 535212d1c274174e1aa47b014c7d625cbc041662120c9abc7132064e8a4e7de9
+// GabKit source SHA-256: 151328b11853e8a7e078630aad92d183e3a14403cf76348ebf7143d05ff77fc5
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -46,16 +46,22 @@ struct main0_in
 static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _28;
-    if (f.mode.x > 0.5)
+    float d;
+    if (f.mode.x > 1.5)
     {
-        _28 = distance(world, f.eye.xyz);
+        d = length(world.xz - f.eye.xz);
     }
     else
     {
-        _28 = dot(f.view_z.xyz, world) + f.view_z.w;
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
     }
-    float d = _28;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -76,54 +82,54 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
     return fast::min(t, 1.0) * f.color.w;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _158 [[buffer(0)]], texture2d<float> t_sprite [[texture(0)]], sampler t_spriteSmplr [[sampler(0)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _169 [[buffer(0)]], texture2d<float> t_sprite [[texture(0)]], sampler t_spriteSmplr [[sampler(0)]])
 {
     main0_out out = {};
     float4 c = t_sprite.sample(t_spriteSmplr, in.v_uv) * in.v_color;
     out.out_color = c;
     if (in.v_flash.w > 0.0)
     {
-        float4 _140 = out.out_color;
-        float3 _147 = mix(_140.xyz, in.v_flash.xyz, float3(in.v_flash.w));
-        out.out_color.x = _147.x;
-        out.out_color.y = _147.y;
-        out.out_color.z = _147.z;
+        float4 _151 = out.out_color;
+        float3 _158 = mix(_151.xyz, in.v_flash.xyz, float3(in.v_flash.w));
+        out.out_color.x = _158.x;
+        out.out_color.y = _158.y;
+        out.out_color.z = _158.z;
     }
-    if (_158.cfog.color.w > 0.0)
+    if (_169.cfog.color.w > 0.0)
     {
-        float _169;
-        if (_158.cfog.mode.y > 0.5)
+        float _180;
+        if (_169.cfog.mode.y > 0.5)
         {
-            _169 = in.v_cfog;
+            _180 = in.v_cfog;
         }
         else
         {
             ClassicFog param;
-            param.color = _158.cfog.color;
-            param.curve = _158.cfog.curve;
-            param.mode = _158.cfog.mode;
-            param.view_z = _158.cfog.view_z;
-            param.eye = _158.cfog.eye;
+            param.color = _169.cfog.color;
+            param.curve = _169.cfog.curve;
+            param.mode = _169.cfog.mode;
+            param.view_z = _169.cfog.view_z;
+            param.eye = _169.cfog.eye;
             float3 param_1 = in.v_world;
-            _169 = classicFogFactor(param, param_1);
+            _180 = classicFogFactor(param, param_1);
         }
-        float cf = _169;
+        float cf = _180;
         float3 c_1 = out.out_color.xyz;
-        if (_158.cfog.mode.z > 1.5)
+        if (_169.cfog.mode.z > 1.5)
         {
-            c_1 = powr(mix(powr(c_1, float3(2.2000000476837158203125)), _158.cfog.color.xyz, float3(cf)), float3(0.4545454680919647216796875));
+            c_1 = powr(mix(powr(c_1, float3(2.2000000476837158203125)), _169.cfog.color.xyz, float3(cf)), float3(0.4545454680919647216796875));
         }
         else
         {
-            if (_158.cfog.mode.z > 0.5)
+            if (_169.cfog.mode.z > 0.5)
             {
                 float3 lin = mix(c_1 / float3(12.9200000762939453125), powr((c_1 + float3(0.054999999701976776123046875)) / float3(1.05499994754791259765625), float3(2.400000095367431640625)), step(float3(0.040449999272823333740234375), c_1));
-                lin = fast::clamp(mix(lin, _158.cfog.color.xyz, float3(cf)), float3(0.0), float3(1.0));
+                lin = fast::clamp(mix(lin, _169.cfog.color.xyz, float3(cf)), float3(0.0), float3(1.0));
                 c_1 = mix(lin * 12.9200000762939453125, (powr(lin, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), lin));
             }
             else
             {
-                c_1 = mix(c_1, _158.cfog.color.xyz, float3(cf));
+                c_1 = mix(c_1, _169.cfog.color.xyz, float3(cf));
             }
         }
         out.out_color.x = c_1.x;
