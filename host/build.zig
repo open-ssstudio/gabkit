@@ -2699,6 +2699,22 @@ fn firebaseChannel(b: *std.Build) FirebaseChannel {
     return sharedOption(b, FirebaseChannel, "firebase", "Firebase glue channel (off, dev, beta, release); set by addAndroidApp for Glue.firebase", .off);
 }
 
+/// The UI package the host builds its `gk_ui` and `gk_ui_controls` from. These options are the only place that names them.
+fn uiPackage(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, animation: bool) *std.Build.Dependency {
+    return if (animation)
+        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true, .mesh = true, .anim3d = true })
+    else
+        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
+}
+
+/// The UI package behind the host's `gk_ui`, for `gabkit_ui_build.addUiBake`. A package that builds a UI project beside the host
+/// takes it from here, for the bake and for `module("gk_ui")`, `module("gk_ui_controls")` and `module("gk_ui_text")`, instead of asking
+/// for `gabkit_ui` again: it is then the same instance, whatever options the host package uses. (`gk_host`'s own import table has
+/// `gk_ui_controls` only when agent control is on.) `target` and `optimize` are the ones `dep` was made with.
+pub fn uiDependency(dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Dependency {
+    return uiPackage(dep.builder, target, optimize, false);
+}
+
 /// An enum option read in every `addHost` of one builder, so it is declared on first use.
 fn sharedOption(b: *std.Build, comptime T: type, comptime name: []const u8, comptime description: []const u8, default: T) T {
     if (!b.available_options_map.contains(name)) return b.option(T, name, description) orelse default;
@@ -2735,10 +2751,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         b.dependency("gabkit", .{ .target = target, .optimize = optimize, .mesh = true, .anim3d = true })
     else
         b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const ui = if (animation)
-        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true, .mesh = true, .anim3d = true })
-    else
-        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
+    const ui = uiPackage(b, target, optimize, animation);
     const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/sdl.h"),
         .target = target,

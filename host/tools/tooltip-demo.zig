@@ -26,7 +26,7 @@ const fps = 60;
 const dt: f32 = 1.0 / @as(f32, fps);
 const bg: ui.draw.Color = .{ .r = 20, .g = 22, .b = 28, .a = 255 };
 /// The scripted timeline's length, seconds.
-const script_end: f64 = 17.6;
+const script_end: f64 = 25;
 /// The shot is taken here: the three-card chain is open.
 const shot_at: f64 = 3.2;
 
@@ -56,6 +56,15 @@ fn linksOf(_: ?*anyopaque, s: tips.Subject, out: *tips.LinkList) void {
     for (itemOf(s.id).links) |id| out.add(subject(id));
 }
 
+/// A `<link=item:N>` in a text names item N; any other link is no tooltip.
+fn linkOf(_: ?*anyopaque, name: []const u8) ?tips.Subject {
+    const prefix = "item:";
+    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    const id = std.fmt.parseInt(u32, name[prefix.len..], 10) catch return null;
+    for (&items) |it| if (it.id == id) return subject(id);
+    return null;
+}
+
 // ── the scripted timeline ────────────────────────────────────────────────────────────────────
 
 const Action = union(enum) {
@@ -63,7 +72,16 @@ const Action = union(enum) {
     leave,
     down: [2]f32, // a finger
     up: [2]f32,
+    /// Link `link` of the text node `path`: the point is the middle of the link's own rect.
+    hover_link: LinkRef,
+    down_link: LinkRef,
+    up_link: LinkRef,
 };
+
+const LinkRef = struct { path: []const u8, link: u16 };
+const words_1: LinkRef = .{ .path = "Words", .link = 1 }; // Sword
+const words_2: LinkRef = .{ .path = "Words", .link = 2 }; // Shield
+const button_link: LinkRef = .{ .path = "LBtn/Label", .link = 1 }; // Potion, inside a button
 
 const Step = struct { at: f64, action: Action, note: []const u8 = "" };
 
@@ -73,6 +91,7 @@ const use_c: [2]f32 = .{ 240, 358 };
 const edge_c: [2]f32 = .{ 410, 770 };
 const top_c: [2]f32 = .{ 240, 28 };
 const empty_c: [2]f32 = .{ 240, 560 };
+const away_c: [2]f32 = .{ 40, 760 }; // clear of every card, for the link timeline
 const gap_c: [2]f32 = .{ 100, 157 }; // between the Sword chip and its card
 const sword_row1: [2]f32 = .{ 114, 212 }; // Sword card, row 1 (Iron Ore)
 const iron_row1: [2]f32 = .{ 330, 250 }; // Iron Ore card, row 1 (Mine)
@@ -115,6 +134,16 @@ const script = [_]Step{
     .{ .at = 15.8, .action = .{ .down = sword_c }, .note = "touch: tap Sword" },
     .{ .at = 15.9, .action = .{ .up = sword_c } },
     .{ .at = 16.4, .action = .{ .hover = sword_c }, .note = "mouse moves: touch card closes, dwell reopens" },
+    .{ .at = 17.7, .action = .{ .hover = away_c }, .note = "mouse: leave" },
+    .{ .at = 18.6, .action = .{ .hover_link = words_1 }, .note = "mouse: hover the Sword link in the text" },
+    .{ .at = 19.6, .action = .{ .hover_link = words_2 }, .note = "mouse: the next link swaps the card in place" },
+    .{ .at = 20.6, .action = .{ .hover = away_c }, .note = "mouse: leave" },
+    .{ .at = 21.6, .action = .{ .down_link = button_link }, .note = "touch: hold the link inside the button" },
+    .{ .at = 22.6, .action = .{ .up_link = button_link }, .note = "touch: release, no click" },
+    .{ .at = 23.2, .action = .{ .down = .{ 100, 500 } }, .note = "touch: tap empty space" },
+    .{ .at = 23.3, .action = .{ .up = .{ 100, 500 } } },
+    .{ .at = 24.0, .action = .{ .down_link = button_link }, .note = "touch: a quick tap on the button clicks" },
+    .{ .at = 24.1, .action = .{ .up_link = button_link } },
 };
 
 const Options = struct {
@@ -155,6 +184,7 @@ const Demo = struct {
     screen: ui.Screen,
     controls: kit.Controls,
     use: ui.host.Id,
+    link_button: ui.host.Id,
     uses_text: ui.host.Id,
     status: ui.host.Id,
     cards: [3]ui.host.Id,
@@ -164,6 +194,8 @@ const Demo = struct {
     clicks: u32 = 0,
     pressed: u32 = 0,
     canceled: u32 = 0,
+    link_clicks: u32 = 0,
+    link_canceled: u32 = 0,
 
     fn create(a: std.mem.Allocator, controls_alloc: std.mem.Allocator, io: std.Io) !*Demo {
         const d = try a.create(Demo);
@@ -175,6 +207,8 @@ const Demo = struct {
         d.clicks = 0;
         d.pressed = 0;
         d.canceled = 0;
+        d.link_clicks = 0;
+        d.link_canceled = 0;
         d.engine = try a.create(host.text.Engine);
         errdefer a.destroy(d.engine);
         d.engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
@@ -185,6 +219,7 @@ const Demo = struct {
         d.screen = try d.project.create(a, "Tooltip", .{ .pixels = canvas, .engine = d.engine.apiEngine() });
         errdefer d.screen.deinit();
         d.use = d.find("Use");
+        d.link_button = d.find("LBtn");
         d.uses_text = d.find("Uses");
         d.status = d.find("Status");
         d.cards = .{ d.find("Card0"), d.find("Card1"), d.find("Card2") };
@@ -202,7 +237,10 @@ const Demo = struct {
         d.controls = try kit.Controls.init(controls_alloc, &d.screen, .{ .device = .mouse, .auto_device = true, .event_capacity = 64 });
         errdefer d.controls.deinit();
         try d.controls.bindButton(d.use, .tap, null);
-        try d.controls.setTooltipCards(&d.cards, .{ .ctx = d, .fill = fillCard, .links = linksOf }, .{});
+        try d.controls.bindButton(d.link_button, .tap, null);
+        try d.controls.setTooltipCards(&d.cards, .{ .ctx = d, .fill = fillCard, .links = linksOf, .link = linkOf }, .{});
+        try d.controls.setTooltipSource(d.find("Words"), .{ .subject = tips.no_subject, .text_links = true, .strategy = .below });
+        try d.controls.setTooltipSource(d.find("LBtn/Label"), .{ .subject = tips.no_subject, .text_links = true, .strategy = .above });
         const chips = [_]struct { path: []const u8, id: u32, strategy: tips.Strategy }{
             .{ .path = "Sword", .id = 1, .strategy = .below },
             .{ .path = "Shield", .id = 2, .strategy = .below },
@@ -262,6 +300,11 @@ const Demo = struct {
     /// Drains `Controls` into the demo's counters and the status line.
     fn handle(d: *Demo) !void {
         while (d.controls.poll()) |e| {
+            if (e.node == d.link_button) switch (e.kind) {
+                .clicked => d.link_clicks += 1,
+                .canceled => d.link_canceled += 1,
+                else => {},
+            };
             if (e.node != d.use) continue;
             switch (e.kind) {
                 .pressed => d.pressed += 1,
@@ -273,12 +316,30 @@ const Demo = struct {
         try d.refreshText();
     }
 
+    /// The middle of a link's own rect.
+    fn linkPoint(d: *Demo, l: LinkRef) ![2]f32 {
+        const r = (try d.screen.linkRect(d.find(l.path), l.link)).?;
+        return .{ r.x + r.w / 2, r.y + r.h / 2 };
+    }
+
     fn act(d: *Demo, a: Action) !void {
         switch (a) {
             .hover => |p| try d.controls.hover(p[0], p[1]),
             .leave => try d.controls.hoverLeave(),
             .down => |p| try d.controls.pointerDownAs(.touch, 1, p[0], p[1]),
             .up => |p| try d.controls.pointerUp(1, p[0], p[1]),
+            .hover_link => |l| {
+                const p = try d.linkPoint(l);
+                try d.controls.hover(p[0], p[1]);
+            },
+            .down_link => |l| {
+                const p = try d.linkPoint(l);
+                try d.controls.pointerDownAs(.touch, 1, p[0], p[1]);
+            },
+            .up_link => |l| {
+                const p = try d.linkPoint(l);
+                try d.controls.pointerUp(1, p[0], p[1]);
+            },
         }
     }
 
@@ -490,6 +551,14 @@ const Check = struct {
         c.expect(std.mem.eql(u8, c.demo.cardTitle(i), want), "t={d:.2}: card {d} shows {s}, wanted {s}", .{ at, i, c.demo.cardTitle(i), want });
     }
 
+    /// Card 0 stays shown on every tick up to `seconds` (a swap in place never hides it).
+    fn staysShown(c: *Check, seconds: f64) !void {
+        while (c.demo.time + dt / 2 < seconds) {
+            try c.demo.tick(true);
+            c.expect(c.demo.shown(0), "t={d:.2}: card 0 hidden while swapping", .{c.demo.time});
+        }
+    }
+
     fn run(c: *Check) !void {
         const d = c.demo;
         // Mouse: dwell, travel to the card, drill twice (the third goes below the second), grace on the way back.
@@ -559,6 +628,28 @@ const Check = struct {
         try c.depth(16.7, 0);
         try c.depth(17.4, 1);
         c.expect(d.controls.gt.s.cards[0].opened_by == .mouse, "reopened by the mouse", .{});
+        // Links in text: each is its own source, anchored on its own rect; the next one swaps in place without flicker.
+        try c.depth(18.4, 0);
+        try c.depth(19.4, 1);
+        c.title(19.4, 0, "Sword");
+        const sword_link = (try d.screen.linkRect(d.find("Words"), 1)).?;
+        r = try c.inside(19.4, 0);
+        c.expect(@abs(r.y - (sword_link.y + sword_link.h + 6)) < 0.01, "Sword card at y {d}, its link ends at {d}", .{ r.y, sword_link.y + sword_link.h });
+        try c.staysShown(20.4);
+        try c.depth(20.4, 1);
+        c.title(20.4, 0, "Shield");
+        try c.depth(21.4, 0);
+        // A long-press on a link inside a button opens its card and the click is cancelled; a quick tap clicks.
+        try c.depth(21.9, 0);
+        c.expect(d.link_canceled == 0, "link long-press canceled early", .{});
+        try c.depth(22.3, 1);
+        c.title(22.3, 0, "Potion");
+        c.expect(d.link_canceled == 1 and d.link_clicks == 0, "link in a button: canceled {d}, clicks {d}", .{ d.link_canceled, d.link_clicks });
+        try c.depth(22.9, 1);
+        c.expect(d.link_clicks == 0, "the release after the link long-press clicked", .{});
+        try c.depth(23.8, 0);
+        try c.depth(24.7, 0);
+        c.expect(d.link_clicks == 1, "{d} link button clicks after a tap", .{d.link_clicks});
         c.expect(d.controls.dropped == 0, "{d} controls events dropped", .{d.controls.dropped});
         _ = try d.screen.collectPaint(true);
     }
