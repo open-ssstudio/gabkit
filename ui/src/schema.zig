@@ -512,6 +512,7 @@ pub const Filter = enum {
 pub const Fill = struct {
     /// Fraction drawn. Clamped to 0..1 when drawn, so a spring may overshoot.
     amount: f32 = 1,
+    /// A radial sweep, or the edge a bar grows from.
     kind: Mode = .radial,
     /// Radial only: degrees counterclockwise from the top, the same sign as `Node.rotation`.
     start_angle: f32 = 0,
@@ -525,7 +526,9 @@ pub const Fill = struct {
         from_start,
         /// A bar that grows from the inline end. Mirrors in RTL.
         from_end,
+        /// A bar that grows from the top edge.
         from_top,
+        /// A bar that grows from the bottom edge.
         from_bottom,
     };
 };
@@ -880,6 +883,7 @@ pub fn boundsOrdered(min: ?f32, max: ?f32) bool {
     return min == null or max == null or min.? <= max.?;
 }
 
+/// What is wrong with the texture a sprite node names: its region lies outside the texture, its two borders are wider than the sprite, or a tiled sprite names a region.
 pub const TextureIssue = enum { region_outside_texture, border_exceeds_extent, tiled_region };
 
 /// `tiled` is a node with a `Tile`: it repeats the whole texture, so it cannot name a region.

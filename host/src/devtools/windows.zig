@@ -13,10 +13,12 @@ pub const Rect = kit.window.Rect;
 pub const Win = enum(u8) { tunables, profiler, world, console };
 /// The built-in windows. A game's windows follow them in the set, in the order the game registered them.
 pub const count = std.enums.values(Win).len;
+/// The most windows the shell can hold: the built-in ones and the game's.
 pub const max_total = count + game_window.max_windows;
 comptime {
     std.debug.assert(max_total <= kit.window.max_windows);
 }
+/// The most bytes a layout file takes when written.
 pub const max_file_bytes = kit.window.Set.writeBound(max_total);
 /// What the dev tools read of a layout file: a larger or truncated file fails to parse and the defaults apply.
 pub const max_read_bytes = kit.window.Set.max_file_bytes;
@@ -37,8 +39,10 @@ const game_min_w: f32 = 200;
 const game_min_h: f32 = 24 + 2 * 22 + 12;
 /// The grid inside a game window's body: the padding around it and the height of one row.
 pub const game_pad: f32 = 6;
+/// The height of one row of a game window.
 pub const game_row: f32 = 22;
 
+/// The window configuration of a game window: its name and title, and a smallest size of a title bar and two rows.
 pub fn gameConfig(w: *const game_window.Window) kit.window.Config {
     return .{ .name = w.name(), .title = w.title(), .min_w = game_min_w, .min_h = game_min_h };
 }

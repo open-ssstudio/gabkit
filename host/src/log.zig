@@ -39,13 +39,17 @@ pub inline fn line(comptime level: Level, comptime fmt: [:0]const u8, args: anyt
 /// `errorText`, never as `@errorName(err)` or `{t}`.
 pub fn scoped(comptime scope: @EnumLiteral()) type {
     return if (harden) struct {
+        /// Logs an error. A hardened build prints it as `E` and the call address.
         pub inline fn err(comptime fmt: []const u8, args: anytype) void {
             @call(.never_tail, emitAtCaller, .{ .err, fmt, args });
         }
+        /// Logs a warning. A hardened build prints it as `W` and the call address.
         pub inline fn warn(comptime fmt: []const u8, args: anytype) void {
             @call(.never_tail, emitAtCaller, .{ .warn, fmt, args });
         }
+        /// Does nothing in a hardened build.
         pub inline fn info(comptime _: []const u8, _: anytype) void {}
+        /// Does nothing in a hardened build.
         pub inline fn debug(comptime _: []const u8, _: anytype) void {}
     } else std.log.scoped(scope);
 }

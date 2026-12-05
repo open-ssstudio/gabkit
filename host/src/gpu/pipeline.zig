@@ -189,6 +189,7 @@ pub const Set = struct {
         set.shape = try create(device, vs, fs, format, blendState(.alpha), true);
     }
 
+    /// Releases the shape pipeline. Call it before the device goes away.
     pub fn releaseShape(set: *Set, device: device_api.Device) void {
         if (set.shape) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         set.shape = null;
@@ -243,6 +244,7 @@ pub const Set = struct {
         set.masked_materials = true;
     }
 
+    /// Releases the pipelines of materials under a soft mask.
     pub fn releaseMaskedMaterials(set: *Set, device: device_api.Device) void {
         for (&set.materials) |*pipes| for (&pipes.masked) |*p| {
             if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);

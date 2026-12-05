@@ -14,10 +14,14 @@ const root = @import("root.zig");
 const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 const Blake3 = std.crypto.hash.Blake3;
 
+/// The 32-byte key of a game. Every sealed entry of every pack of the game uses it.
 pub const Key = [32]u8;
+/// Returned when the key is wrong or a sealed byte changed.
 pub const AuthenticationError = std.crypto.errors.AuthenticationError;
 
+/// Bytes of the nonce at the start of a sealed payload.
 pub const nonce_len = Aead.nonce_length;
+/// Bytes of the authentication tag that follows the nonce.
 pub const tag_len = Aead.tag_length;
 /// Bytes before the ciphertext: nonce, tag and 8 pad bytes that keep the ciphertext 16-aligned.
 pub const header_len = 48;
@@ -85,6 +89,7 @@ pub const FormatError = error{BadSealedPayload};
 /// Whether a stored sealed payload still holds ciphertext.
 pub const PadState = enum { locked, unsealed, bad };
 
+/// Reads the pad of a stored sealed payload: `locked` while it is still encrypted, `unsealed` once this process decrypted it, `bad` when it is neither.
 pub fn padState(stored: []const u8) PadState {
     if (stored.len < header_len) return .bad;
     const pad = stored[pad_start..header_len];

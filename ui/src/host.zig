@@ -344,6 +344,7 @@ pub const Screen = struct {
         top: f32 = 0,
         end: f32 = 0,
     };
+    /// Most boxes `linkBoxes` keeps for one link: one for each line it wraps onto.
     pub const max_link_boxes = 8;
 
     /// Like `linkRect`, but one box per line: a link that wraps gives a box on each line it covers, in reading order, and

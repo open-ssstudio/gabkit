@@ -1,6 +1,6 @@
 .{
     .name = .ui_bake_consumer,
-    .version = "0.1.3",
+    .version = "0.2.0",
     .fingerprint = 0x2da6ff6ea93ceacb,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{ .gabkit_ui = .{ .path = "../.." } },

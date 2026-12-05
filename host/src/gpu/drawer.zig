@@ -72,6 +72,7 @@ pub const RgbaPage = struct {
     pitch: u32,
 };
 pub const Sprite = batch.Sprite;
+/// Repeats and scrolls a sprite (`Sprite.tile`).
 pub const Tile = batch.Tile;
 /// Sprite materials (docs/host.md, "Sprite materials").
 pub const Material = materials.Material;
@@ -87,6 +88,7 @@ pub const Filter = batch.Filter;
 pub const World = batch.World;
 /// 2D shapes: `World.shape`, drawn after `Drawer.enableShapes` (docs/host.md, "2D shapes").
 pub const shape2d = @import("shape2d.zig");
+/// A 2D shape for `World.shape`.
 pub const Shape = shape2d.Shape;
 /// 3D scenes (docs/3d.md "Renderer"): `Layer.scene3d`, `Drawer.loadMesh`, billboards and UI 3D views.
 pub const Scene3d = s3.Scene3d;

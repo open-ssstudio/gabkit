@@ -375,6 +375,7 @@ pub const Batch = struct {
         return .{ .sample = sample, .pipeline = pipeline, .straight = straight, .clip = clip };
     }
 
+    /// Adds one sprite or glyph quad. A material that needs room around the sprite grows the quad, and a tiled sprite uses the repeating samplers.
     pub fn quad(batch: *Batch, sprite: Sprite, requested: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
         const tiled = sprite.tile.active();
         var style = glyph;

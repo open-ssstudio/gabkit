@@ -12,6 +12,7 @@ pub const mask_version: u16 = 8;
 const particles_version: u16 = 9;
 pub const hit_padding_version: u16 = 10;
 pub const view3d_version: u16 = 11;
+/// The wire version that adds the node fields `fill`, `filter` and `tile` and the properties `fill_amount` and `tile_offset`.
 pub const fill_version: u16 = 12;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
 pub const version: u16 = fill_version;

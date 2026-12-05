@@ -19,7 +19,9 @@ const is_android = builtin.abi.isAndroid();
 
 const log = hostlog.scoped(.gk_connectivity);
 
+/// What the device knows about its default network.
 pub const State = struct {
+    /// The system's own verdict: a validated internet connection. A request can still fail.
     online: bool = true,
     /// The network bills by volume or is shared with a data limit (mobile data, a metered hotspot). Avoid large downloads.
     metered: bool = false,
@@ -31,17 +33,20 @@ pub const State = struct {
 pub const Fake = struct {
     owed: ?State = null,
 
+    /// Queues a change that the next `poll` returns.
     pub fn set(f: *Fake, online: bool, metered: bool) void {
         f.owed = .{ .online = online, .metered = metered, .known = true };
     }
 };
 
+/// Where the state comes from: nothing, a `Fake` for desktop and tests, or the Android glue.
 pub const Backend = union(enum) {
     none,
     fake: *Fake,
     android: if (is_android) struct {} else void,
 };
 
+/// The backend for this platform: the Android glue on a phone, the given `Fake` on desktop, and none elsewhere.
 pub fn nativeBackend(fake: *Fake) Backend {
     if (is_android) return .{ .android = .{} };
     // The fake is for desktop builds only; any other target gets no backend, never a scripted one.
@@ -51,12 +56,14 @@ pub fn nativeBackend(fake: *Fake) Backend {
     };
 }
 
+/// Tracks the network state. Call `start` once, then `poll` each frame for changes.
 pub const Connectivity = struct {
     backend: Backend,
     current: State = .{},
     record: [64]u8 = undefined,
     dropped_records: u32 = 0,
 
+    /// Makes a tracker. It reports nothing until `start`.
     pub fn init(backend: Backend) Connectivity {
         return .{ .backend = backend };
     }

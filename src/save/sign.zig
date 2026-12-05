@@ -26,6 +26,7 @@ pub const Trust = enum(u8) {
     suspect,
 };
 
+/// Bytes of a signing key.
 pub const key_len = 32;
 
 /// The key a `Store` signs with. Where it lives on a device is the host's job.

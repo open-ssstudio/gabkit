@@ -11,7 +11,9 @@ pub const max_variants = 16;
 
 /// A closed range of values. A play picks one uniformly, so `min == max` always gives that value.
 pub const Range = struct {
+    /// The lowest value a play can pick.
     min: f32,
+    /// The highest value a play can pick.
     max: f32,
 
     /// Always `value`.
@@ -32,8 +34,10 @@ pub const Range = struct {
     }
 };
 
+/// Names one cue of a `Bank`, as returned by `add`.
 pub const CueId = enum(u32) { _ };
 
+/// How a cue plays: the range of pitch and volume picked for each play, and a limit on how many copies sound at once.
 pub const CueOptions = struct {
     /// Playback rate ratio per play: 1 is the clip's own pitch, 2 is one octave up. A range such as 0.95 to 1.05 keeps
     /// repeats from sounding identical. Must be above 0.
@@ -57,6 +61,7 @@ pub const PlayOptions = struct {
     pitch: f32 = 1,
     /// Stereo position, -1 (left) to 1 (right).
     pan: f32 = 0,
+    /// Repeat the sound until it is stopped.
     loop: bool = false,
 };
 
@@ -91,6 +96,7 @@ pub const Bank = struct {
         return .{ .mixer = mixer, .rng = .init(seed), .cues = try allocator.alloc(Cue, capacity) };
     }
 
+    /// Frees the cue table. Stop the cues first: the mixer keeps playing what it already started.
     pub fn deinit(self: *Bank, allocator: Allocator) void {
         allocator.free(self.cues);
     }

@@ -8,7 +8,9 @@ const std = @import("std");
 const host = @import("../../root.zig");
 const draw = host.ui.draw;
 
+/// The colour type of a shape: straight alpha, like a sprite tint.
 pub const Color = draw.Color;
+/// The rectangle type of a shape.
 pub const Rect = draw.Rect;
 
 /// How a shape's colour changes across it. The shape's `color` is where the gradient starts (the top, the left, the centre)
@@ -31,8 +33,11 @@ pub const Gradient = union(enum) {
 /// `on > 0`, and a ring's dashes always have flat ends and need it too. Anything that cannot make dashes (`on + off` not
 /// above zero, a zero `on` with flat ends, a dash longer than the line, a NaN) draws solid.
 pub const Dash = struct {
+    /// The length of a dash.
     on: f32,
+    /// The wanted gap between dashes.
     off: f32,
+    /// How far the dashes are slid forward, to animate them.
     shift: f32 = 0,
 };
 
@@ -127,9 +132,13 @@ pub const Shape = struct {
 
 /// Bits of `Quad.flags`; `shaders/shape.frag` reads the same ones.
 pub const flag = struct {
+    /// The shape is an arc.
     pub const arc: u32 = 1;
+    /// The edge is dashed.
     pub const dash: u32 = 2;
+    /// The shape adds to what is below it.
     pub const additive: u32 = 4;
+    /// The shape is an ellipse.
     pub const ellipse: u32 = 8;
     /// An arc's end caps.
     pub const round: u32 = 16;
@@ -140,6 +149,7 @@ pub const flag = struct {
     /// Pixel mode: the shape's centre is on the corner of an art pixel (not its middle) on this axis. Set when the shape
     /// covers an even number of art pixels that way, so its edges fall on whole art pixels.
     pub const corner_x: u32 = 256;
+    /// Same as `corner_x`, on the vertical axis.
     pub const corner_y: u32 = 512;
 };
 

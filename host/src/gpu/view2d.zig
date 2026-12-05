@@ -22,8 +22,11 @@ const Shake = @import("gk_ui_policy").shake.Shake;
 const spring = @import("gk_ui_policy").spring;
 const Rng = @import("gk_rng").Rng;
 
+/// The rectangle type of a view.
 pub const Rect = host.ui.draw.Rect;
+/// The sprite type that `View2d.sprite` maps.
 pub const Sprite = batch.Sprite;
+/// The draw command that `View2d.sprite` returns.
 pub const World = batch.World;
 
 /// How a canvas fills the window.
@@ -34,6 +37,7 @@ pub const Mode = enum {
     cover,
 };
 
+/// Where the canvas sits in the window.
 pub const Options = struct {
     /// Where the canvas sits in the free space, 0 to 1 on each axis. `.{ 0.5, 0.5 }` centres it. `.{ 0.5, 0 }` pins it to the top.
     anchor: [2]f32 = .{ 0.5, 0.5 },
@@ -46,6 +50,7 @@ pub const Bars = struct {
     items: [4]Rect = undefined,
     len: usize = 0,
 
+    /// The bars that are in use.
     pub fn slice(b: *const Bars) []const Rect {
         return b.items[0..b.len];
     }

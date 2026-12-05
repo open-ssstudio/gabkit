@@ -9,7 +9,9 @@ pub const logs = host.devtools.logs;
 pub const BuildState = host.devtools.BuildState;
 /// The rows of a game window: `text`, `value` and `button` (see `Dev.window`).
 pub const Rows = host.devtools.Rows;
+/// The options of a game window: its title, how many rows it holds and its first width (see `Dev.window`).
 pub const WindowOptions = host.devtools.WindowOptions;
 /// The drag range of a number row, for `Rows.valueIn`.
 pub const Range = host.devtools.game_window.Range;
+/// A key that shows and hides the dev tools (see `Options.toggle_keys`).
 pub const ToggleKey = host.devtools.ToggleKey;
