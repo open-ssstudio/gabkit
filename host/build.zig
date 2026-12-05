@@ -93,6 +93,9 @@ pub fn build(b: *std.Build) void {
     const test_gk_prof_step = b.step("test-gk-prof", "Test the gk-prof capture codec, reports and file safety");
     test_gk_prof_step.dependOn(&run_gk_prof_tests.step);
     test_step.dependOn(&run_gk_prof_tests.step);
+    // Plain Zig, so it runs on any host: the iOS bundle step's `__TEXT` padding (tools/macho-pad-text.zig).
+    const macho_pad_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("tools/macho-pad-text.zig"), .target = b.graph.host }) });
+    test_step.dependOn(&b.addRunArtifact(macho_pad_tests).step);
     const gk_prof_tool_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/gk-prof.zig"),
         .target = b.graph.host,
@@ -1712,6 +1715,14 @@ fn addIosExample(b: *std.Build, effekseer: bool) void {
     const sim: ios_app.Options = .{ .name = "GabKitHost", .display_name = "GabKit Host", .bundle_id = "dev.gabkit.host", .assets = b.path("tests/consumer/assets"), .create_game = undefined };
     var device = sim;
     device.destination = .device;
+    const identity = b.option([]const u8, "ios-identity", "Signing identity for `ios-app` (a keychain name or SHA-1); needs -Dios-profile and -Dios-entitlements");
+    const profile = b.option([]const u8, "ios-profile", "Provisioning profile (.mobileprovision) for `ios-app`");
+    const entitlements = b.option([]const u8, "ios-entitlements", "Entitlements plist for `ios-app`");
+    if (identity) |name| {
+        if (profile == null or entitlements == null) @panic("-Dios-identity needs -Dios-profile and -Dios-entitlements");
+        device.signing = .{ .identity = .{ .name = name, .profile = .{ .cwd_relative = profile.? }, .entitlements = .{ .cwd_relative = entitlements.? } } };
+    }
+    var device_app: ?ios_app.App = null;
     var sim_app: ?ios_app.App = null;
     for ([_]ios_app.Options{ sim, device }) |o| {
         const on_sim = o.destination == .simulator;
@@ -1721,8 +1732,19 @@ fn addIosExample(b: *std.Build, effekseer: bool) void {
             const game = b.createModule(.{ .root_source_file = b.path("example/mobile.zig"), .target = ios_target, .optimize = .safe });
             break :blk ios_app.link(b, modules.host, game, o);
         };
-        b.step(if (on_sim) "ios-sim-app" else "ios-app", if (on_sim) "Build the example as an iOS Simulator app" else "Build the example as an unsigned device app").dependOn(app.install);
-        if (on_sim) sim_app = app;
+        b.step(if (on_sim) "ios-sim-app" else "ios-app", if (on_sim) "Build the example as an iOS Simulator app" else "Build the example as an iOS device app (signed with -Dios-identity, -Dios-profile and -Dios-entitlements, else unsigned)").dependOn(app.install);
+        if (on_sim) sim_app = app else device_app = app;
+    }
+    const udid = b.option([]const u8, "ios-device", "Device UDID for `ios-device-run`");
+    const run_device = b.step("ios-device-run", "Install the signed example on a phone (-Dios-device, -Dios-identity, -Dios-profile, -Dios-entitlements) and start it");
+    if (udid == null or identity == null) {
+        run_device.dependOn(&b.addFail("ios-device-run needs -Dios-device=UDID, -Dios-identity=NAME, -Dios-profile=FILE and -Dios-entitlements=FILE (docs/host.md \"iOS\")").step);
+    } else {
+        const install_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "install", "app", "--device", udid.? });
+        install_device.addDirectoryArg(device_app.?.bundle);
+        const launch_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "process", "launch", "--terminate-existing", "--device", udid.?, device.bundle_id });
+        launch_device.step.dependOn(&install_device.step);
+        run_device.dependOn(&launch_device.step);
     }
     const install = b.addSystemCommand(&.{ "xcrun", "simctl", "install", "booted" });
     install.addDirectoryArg(sim_app.?.bundle);
