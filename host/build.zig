@@ -1710,6 +1710,14 @@ fn addIosExample(b: *std.Build, effekseer: bool) void {
     const sim: ios_app.Options = .{ .name = "GabKitHost", .display_name = "GabKit Host", .bundle_id = "dev.gabkit.host", .assets = b.path("tests/consumer/assets"), .create_game = undefined };
     var device = sim;
     device.destination = .device;
+    const identity = b.option([]const u8, "ios-identity", "Signing identity for `ios-app` (a keychain name or SHA-1); needs -Dios-profile and -Dios-entitlements");
+    const profile = b.option([]const u8, "ios-profile", "Provisioning profile (.mobileprovision) for `ios-app`");
+    const entitlements = b.option([]const u8, "ios-entitlements", "Entitlements plist for `ios-app`");
+    if (identity) |name| {
+        if (profile == null or entitlements == null) @panic("-Dios-identity needs -Dios-profile and -Dios-entitlements");
+        device.signing = .{ .identity = .{ .name = name, .profile = .{ .cwd_relative = profile.? }, .entitlements = .{ .cwd_relative = entitlements.? } } };
+    }
+    var device_app: ?ios_app.App = null;
     var sim_app: ?ios_app.App = null;
     for ([_]ios_app.Options{ sim, device }) |o| {
         const on_sim = o.destination == .simulator;
@@ -1720,8 +1728,17 @@ fn addIosExample(b: *std.Build, effekseer: bool) void {
             break :blk ios_app.link(b, modules.host, game, o);
         };
         b.step(if (on_sim) "ios-sim-app" else "ios-app", if (on_sim) "Build the example as an iOS Simulator app" else "Build the example as an unsigned device app").dependOn(app.install);
-        if (on_sim) sim_app = app;
+        if (on_sim) sim_app = app else device_app = app;
     }
+    const install_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "install", "app", "--device" });
+    const udid = b.option([]const u8, "ios-device", "Device UDID for `ios-device-run`") orelse "";
+    install_device.addArg(udid);
+    install_device.addDirectoryArg(device_app.?.bundle);
+    const launch_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "process", "launch", "--terminate-existing", "--device" });
+    launch_device.addArg(udid);
+    launch_device.addArg(device.bundle_id);
+    launch_device.step.dependOn(&install_device.step);
+    b.step("ios-device-run", "Install the signed example on a phone (-Dios-device, -Dios-identity) and start it").dependOn(&launch_device.step);
     const install = b.addSystemCommand(&.{ "xcrun", "simctl", "install", "booted" });
     install.addDirectoryArg(sim_app.?.bundle);
     const launch = b.addSystemCommand(&.{ "xcrun", "simctl", "launch", "--terminate-running-process", "booted", sim.bundle_id });

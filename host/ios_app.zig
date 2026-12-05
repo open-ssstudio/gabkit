@@ -135,7 +135,13 @@ pub fn link(b: *std.Build, host: *std.Build.Module, game: *std.Build.Module, opt
     };
     const plist = b.addWriteFiles().add("Info.plist", infoPlist(b, options));
     const assemble = b.addSystemCommand(&.{ "/bin/sh", "-c", assemble_script, "assemble" });
-    assemble.addFileArg(exe.getEmittedBin());
+    // Zig's linker leaves `__TEXT` unaligned, which a phone's kernel refuses (tools/macho-pad-text.zig).
+    const pad = b.addRunArtifact(b.addExecutable(.{ .name = "macho-pad-text", .root_module = b.createModule(.{
+        .root_source_file = host_build.path("tools/macho-pad-text.zig"),
+        .target = b.graph.host,
+    }) }));
+    pad.addFileArg(exe.getEmittedBin());
+    assemble.addFileArg(pad.addOutputFileArg(options.name));
     assemble.addFileArg(plist);
     const app_dir = b.fmt("{s}.app", .{options.name});
     const bundle = assemble.addOutputDirectoryArg(app_dir);

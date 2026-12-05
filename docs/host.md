@@ -5557,6 +5557,8 @@ cd host
 zig build ios-sim-app    # zig-out/ios/GabKitHost.app, ad hoc signed, for the simulator
 zig build ios-sim-run    # install it in the booted simulator and start it
 zig build ios-app        # the same for a device: arm64, not signed
+zig build ios-app -Dios-identity=NAME -Dios-profile=P.mobileprovision -Dios-entitlements=E.plist   # signed
+zig build ios-device-run -Dios-device=UDID -Dios-identity=... -Dios-profile=... -Dios-entitlements=...   # install and start
 ```
 
 **Simulator.** The simulator's Metal device ("Apple iOS simulator GPU") reports no GPU family. SDL_GPU's Metal driver refuses a
