@@ -135,7 +135,14 @@ pub fn link(b: *std.Build, host: *std.Build.Module, game: *std.Build.Module, opt
     };
     const plist = b.addWriteFiles().add("Info.plist", infoPlist(b, options));
     const assemble = b.addSystemCommand(&.{ "/bin/sh", "-c", assemble_script, "assemble" });
-    assemble.addFileArg(exe.getEmittedBin());
+    // Works around a Zig linker issue (to report upstream): it leaves `__TEXT` unaligned, which a phone's kernel refuses at
+    // launch. The simulator does not care. tools/macho-pad-text.zig pads it; the signature comes after.
+    const pad = b.addRunArtifact(b.addExecutable(.{ .name = "macho-pad-text", .root_module = b.createModule(.{
+        .root_source_file = host_build.path("tools/macho-pad-text.zig"),
+        .target = b.graph.host,
+    }) }));
+    pad.addFileArg(exe.getEmittedBin());
+    assemble.addFileArg(pad.addOutputFileArg(options.name));
     assemble.addFileArg(plist);
     const app_dir = b.fmt("{s}.app", .{options.name});
     const bundle = assemble.addOutputDirectoryArg(app_dir);
@@ -214,6 +221,7 @@ fn infoPlist(b: *std.Build, options: Options) []const u8 {
         \\<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
         \\<key>UILaunchScreen</key><dict/>
         \\<key>UIRequiresFullScreen</key><true/>
+        \\<key>UIApplicationSupportsIndirectInputEvents</key><true/>
         \\<key>UIStatusBarHidden</key><true/>
         \\<key>UIViewControllerBasedStatusBarAppearance</key><false/>
         \\<key>UISupportedInterfaceOrientations</key><array>{[orient]s}</array>
