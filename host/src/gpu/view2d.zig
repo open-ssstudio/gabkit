@@ -62,7 +62,8 @@ pub const View2d = struct {
     /// The whole drawable, in pixels. `bars` is everything of it that is not `area`.
     pixels: [2]f32,
 
-    /// Fits `canvas` (world units) in the window with all of it visible. `pixels` is the drawable size.
+    /// Fits `canvas` (world units) in the window with all of it visible. `pixels` is the drawable size. The origin is a whole
+    /// pixel, so `area` and `bars` meet on pixel edges.
     pub fn fit(pixels: [2]f32, canvas: [2]f32, options: Options) View2d {
         return make(.fit, pixels, canvas, options);
     }
@@ -72,6 +73,7 @@ pub const View2d = struct {
         return make(.cover, pixels, canvas, options);
     }
 
+    /// `fit` or `cover` by `mode`.
     pub fn make(mode: Mode, pixels: [2]f32, canvas: [2]f32, options: Options) View2d {
         std.debug.assert(canvas[0] > 0 and canvas[1] > 0);
         const left = @max(options.insets[0], 0);
@@ -86,15 +88,16 @@ pub const View2d = struct {
         // A window of zero size (minimised) keeps a usable map.
         const scale = if (raw > 0) raw else 1;
         const used: [2]f32 = .{ canvas[0] * scale, canvas[1] * scale };
+        // Whole pixels, so the bars and the area meet on pixel edges. The scale stays exact.
         const origin: [2]f32 = .{
-            left + (free[0] - used[0]) * std.math.clamp(options.anchor[0], 0, 1),
-            top + (free[1] - used[1]) * std.math.clamp(options.anchor[1], 0, 1),
+            @round(left + (free[0] - used[0]) * std.math.clamp(options.anchor[0], 0, 1)),
+            @round(top + (free[1] - used[1]) * std.math.clamp(options.anchor[1], 0, 1)),
         };
         return .{
             .scale = scale,
             .origin = origin,
             .area = switch (mode) {
-                .fit => .{ .x = origin[0], .y = origin[1], .w = used[0], .h = used[1] },
+                .fit => .{ .x = origin[0], .y = origin[1], .w = @round(used[0]), .h = @round(used[1]) },
                 .cover => .{ .x = left, .y = top, .w = free[0], .h = free[1] },
             },
             .pixels = pixels,
@@ -157,6 +160,8 @@ const min_bar: f32 = 0.01;
 const shake_hz: f32 = 30;
 /// The punch spring, as snkrx tuned it.
 const punch_tuning: spring.Params = .{ .stiffness = 300, .damping = 18 };
+/// The most a punch can add up to, either way.
+const max_punch: f32 = 10;
 /// A punch never shrinks the view below this fraction of its zoom.
 const min_punch_zoom: f32 = 0.05;
 
@@ -167,10 +172,14 @@ pub const Camera2d = struct {
     center: [2]f32,
     /// The world size the camera shows at `zoom` 1. Use the canvas you gave `View2d.fit`.
     canvas: [2]f32,
+    /// How far the window shows from `center` at `zoom` 1, in world units: left and right, then up and down. It starts as half the
+    /// canvas. `view` sets it from the window, so a `cover` view that crops the canvas can reach the edges of `bounds`.
+    reach: [2][2]f32,
     /// 1 shows the canvas, 2 shows half of it, magnified.
     zoom: f32 = 1,
-    /// The world rectangle the view may not leave. `move` and `view` keep the whole canvas inside it. Where it is smaller than
-    /// the canvas the view is centred on it. Null is unbounded. Shake may leave it.
+    /// The world rectangle the view may not leave. `move` and `view` keep the part of the world the window shows inside it. That is
+    /// the whole canvas for `fit`, and less of it for `cover`. Where the bounds are smaller than that, the view is centred on them.
+    /// Null is unbounded. Shake and `offset` may leave it.
     bounds: ?Rect = null,
     /// Moves the picture, in canvas units: a shake your game computed. It is scaled by `comfort`.
     offset: [2]f32 = .{ 0, 0 },
@@ -183,17 +192,19 @@ pub const Camera2d = struct {
 
     /// A camera over `canvas` units, looking at the middle of it. `seed` aims the shake, so a replay shakes the same way.
     pub fn init(canvas: [2]f32, seed: u64) Camera2d {
-        return .{ .center = .{ canvas[0] / 2, canvas[1] / 2 }, .canvas = canvas, .rng = Rng.init(seed) };
+        const half: [2]f32 = .{ canvas[0] / 2, canvas[1] / 2 };
+        return .{ .center = half, .canvas = canvas, .reach = .{ .{ half[0], half[0] }, .{ half[1], half[1] } }, .rng = Rng.init(seed) };
     }
 
-    /// Pans by a world distance. The result stays inside `bounds`.
+    /// Pans by a world distance. The result stays inside `bounds`. A distance that is not a number is ignored.
     pub fn move(c: *Camera2d, delta: [2]f32) void {
         c.lookAt(.{ c.center[0] + delta[0], c.center[1] + delta[1] });
     }
 
-    /// Puts the middle of the canvas on a world point, inside `bounds`.
+    /// Puts the middle of the canvas on a world point, inside `bounds`. A point that is not a number is ignored.
     pub fn lookAt(c: *Camera2d, point: [2]f32) void {
-        c.center = clampCenter(point, c.canvas, c.zoom, c.bounds);
+        if (!std.math.isFinite(point[0]) or !std.math.isFinite(point[1])) return;
+        c.center = clampCenter(point, c.reach, c.zoom, c.bounds);
     }
 
     /// Shakes the picture. `amplitude` is in canvas units and fades to zero over `seconds`. A weaker shake does not cut a
@@ -202,15 +213,16 @@ pub const Camera2d = struct {
         c.shaking.add(amplitude, seconds, shake_hz);
     }
 
-    /// Kicks the zoom: 0.05 grows the picture by 5 percent, then it springs back. Negative values shrink it first.
+    /// Kicks the zoom: 0.05 grows the picture by 5 percent, then it springs back. Negative values shrink it first. The total
+    /// kick stays between -10 and 10.
     pub fn punch(c: *Camera2d, amount: f32) void {
-        if (std.math.isFinite(amount)) c.punching[0] += amount;
+        if (std.math.isFinite(amount)) c.punching[0] = std.math.clamp(c.punching[0] + amount, -max_punch, max_punch);
     }
 
     /// Advances the shake and the punch by `dt` seconds. Call it once per frame, on the clock the camera should follow.
     pub fn step(c: *Camera2d, dt: f32) void {
         c.shaking.step(dt, &c.rng);
-        if (std.math.isFinite(dt) and dt > 0) spring.advance(&c.punching[0], &c.punching[1], 0, punch_tuning, dt);
+        spring.advance(&c.punching[0], &c.punching[1], 0, punch_tuning, dt);
     }
 
     /// True while a shake or a punch is still moving the picture.
@@ -218,15 +230,21 @@ pub const Camera2d = struct {
         return c.shaking.elapsed < c.shaking.duration or c.punching[0] != 0 or c.punching[1] != 0;
     }
 
-    /// The view for this frame, from the `screen` made by `View2d.fit` or `cover` for the same canvas.
-    pub fn view(c: *const Camera2d, screen: View2d) View2d {
+    /// The view for this frame, from the `screen` made by `View2d.fit` or `cover` for the same canvas. It also learns how much of
+    /// the world the window shows, for the next `move`.
+    pub fn view(c: *Camera2d, screen: View2d) View2d {
         std.debug.assert(c.zoom > 0);
+        const middle = screen.toScreen(.{ c.canvas[0] / 2, c.canvas[1] / 2 });
+        const area = screen.area;
+        c.reach = .{
+            .{ (middle[0] - area.x) / screen.scale, (area.x + area.w - middle[0]) / screen.scale },
+            .{ (middle[1] - area.y) / screen.scale, (area.y + area.h - middle[1]) / screen.scale },
+        };
         const comfort = std.math.clamp(c.comfort, 0, 1);
         const zoom = @max(c.zoom * (1 + @as(f32, @floatCast(c.punching[0])) * comfort), c.zoom * min_punch_zoom);
-        const center = clampCenter(c.center, c.canvas, zoom, c.bounds);
+        const center = clampCenter(c.center, c.reach, zoom, c.bounds);
         const scale = screen.scale * zoom;
         // The canvas middle is where the screen view puts it. The camera keeps its own world point there.
-        const middle = screen.toScreen(.{ c.canvas[0] / 2, c.canvas[1] / 2 });
         const shift: [2]f32 = .{
             (c.offset[0] + c.shaking.offset[0]) * comfort * screen.scale,
             (c.offset[1] + c.shaking.offset[1]) * comfort * screen.scale,
@@ -240,17 +258,18 @@ pub const Camera2d = struct {
     }
 };
 
-/// Keeps a view of `canvas / zoom` inside `bounds`, or centred on it where it is the smaller one.
-fn clampCenter(point: [2]f32, canvas: [2]f32, zoom: f32, bounds: ?Rect) [2]f32 {
+/// Keeps a view that reaches `reach / zoom` on each side of the centre inside `bounds`, or centred on it where it is the larger one.
+fn clampCenter(point: [2]f32, reach: [2][2]f32, zoom: f32, bounds: ?Rect) [2]f32 {
     const b = bounds orelse return point;
     const origin: [2]f32 = .{ b.x, b.y };
     const size: [2]f32 = .{ b.w, b.h };
     var out = point;
     for (0..2) |i| {
-        const half = canvas[i] / zoom / 2;
-        const low = origin[i] + half;
-        const high = origin[i] + size[i] - half;
-        out[i] = if (low > high) origin[i] + size[i] / 2 else std.math.clamp(point[i], low, high);
+        const before = reach[i][0] / zoom;
+        const after = reach[i][1] / zoom;
+        const low = origin[i] + before;
+        const high = origin[i] + size[i] - after;
+        out[i] = if (low > high) origin[i] + (size[i] - after + before) / 2 else std.math.clamp(point[i], low, high);
     }
     return out;
 }
@@ -298,7 +317,9 @@ test "view2d cover fills the window and crops the canvas" {
     try testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 1600, .h = 900 }, v.area);
     try testing.expectEqual(@as(usize, 0), v.bars().slice().len);
     // The middle of the canvas stays the middle of the window, and the top and bottom of the canvas fall outside it.
-    try expectPoint(.{ 800, 450 }, v.toScreen(.{ 240, 400 }));
+    const middle = v.toScreen(.{ 240, 400 });
+    try testing.expectApproxEqAbs(@as(f32, 800), middle[0], 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 450), middle[1], 0.5);
     try testing.expect(v.toScreen(.{ 0, 0 })[1] < 0);
     try testing.expect(v.toScreen(.{ 0, 800 })[1] > 900);
 }
@@ -344,7 +365,7 @@ test "view2d sprite maps the destination and keeps the other fields" {
 
 test "camera2d at its start is the identity map" {
     const screen: View2d = .fit(.{ 720, 1600 }, .{ 480, 800 }, .{});
-    const cam: Camera2d = .init(.{ 480, 800 }, 1);
+    var cam: Camera2d = .init(.{ 480, 800 }, 1);
     const v = cam.view(screen);
     try testing.expectEqual(screen.scale, v.scale);
     try expectPoint(screen.origin, v.origin);
@@ -428,4 +449,55 @@ test "camera2d offset and shake may leave the bounds" {
     cam.bounds = .{ .x = 0, .y = 0, .w = 480, .h = 800 };
     cam.offset = .{ 10, -20 };
     try expectPoint(.{ 10, -20 }, cam.view(screen).toScreen(.{ 0, 0 }));
+}
+
+test "camera2d cover reaches every edge of the bounds" {
+    const screen: View2d = .cover(.{ 1600, 900 }, .{ 480, 800 }, .{});
+    var cam: Camera2d = .init(.{ 480, 800 }, 1);
+    cam.bounds = .{ .x = 0, .y = 0, .w = 960, .h = 1600 };
+    _ = cam.view(screen);
+    // The window shows 480 x 270 world units (the origin is a whole pixel, so within a fraction), so the camera may go 135 from the top.
+    cam.move(.{ -5000, -5000 });
+    try testing.expectApproxEqAbs(@as(f32, 240), cam.center[0], 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 135), cam.center[1], 0.5);
+    try expectPoint(.{ screen.area.x, screen.area.y }, cam.view(screen).toScreen(.{ 0, 0 }));
+    cam.move(.{ 5000, 5000 });
+    try testing.expectApproxEqAbs(@as(f32, 1465), cam.center[1], 0.5);
+    const far = cam.view(screen).toScreen(.{ 960, 1600 });
+    try expectPoint(.{ screen.area.x + screen.area.w, screen.area.y + screen.area.h }, far);
+    // Zoomed in, the window shows less and the camera goes closer to the edge.
+    cam.zoom = 2;
+    cam.lookAt(.{ 0, 0 });
+    try testing.expectApproxEqAbs(@as(f32, 67.5), cam.center[1], 0.5);
+}
+
+test "camera2d ignores a point or distance that is not a number" {
+    var cam: Camera2d = .init(.{ 480, 800 }, 1);
+    cam.move(.{ std.math.nan(f32), 3 });
+    cam.move(.{ 1, std.math.inf(f32) });
+    cam.lookAt(.{ std.math.nan(f32), std.math.nan(f32) });
+    try expectPoint(.{ 240, 400 }, cam.center);
+    cam.bounds = .{ .x = 0, .y = 0, .w = 960, .h = 1600 };
+    cam.move(.{ std.math.nan(f32), 0 });
+    try expectPoint(.{ 240, 400 }, cam.center);
+    cam.punch(1e30);
+    try testing.expectEqual(@as(f64, 10), cam.punching[0]);
+}
+
+test "view2d keeps the origin on a whole pixel and the bars contiguous" {
+    for ([_][2]f32{ .{ 721, 1600 }, .{ 1081, 1921 }, .{ 719, 1599 } }) |size| {
+        const v: View2d = .fit(size, .{ 480, 800 }, .{});
+        try testing.expectEqual(@round(v.origin[0]), v.origin[0]);
+        try testing.expectEqual(@round(v.origin[1]), v.origin[1]);
+        var covered: f32 = v.area.w * v.area.h;
+        const bars = v.bars();
+        for (bars.slice()) |r| {
+            try testing.expectEqual(@round(r.x), r.x);
+            try testing.expectEqual(@round(r.y), r.y);
+            try testing.expectEqual(@round(r.w), r.w);
+            try testing.expectEqual(@round(r.h), r.h);
+            covered += r.w * r.h;
+        }
+        try testing.expectEqual(size[0] * size[1], covered);
+    }
 }

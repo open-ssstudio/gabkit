@@ -66,6 +66,8 @@ fn one(rig: *const Rig, c: Case, hero: gpu.Texture) !void {
     const screen = host.view2d.View2d.make(c.mode, pixels_f, canvas, .{});
     var cam: host.Camera2d = .init(canvas, 7);
     cam.bounds = .{ .x = 0, .y = 0, .w = world_size[0], .h = world_size[1] };
+    // The camera learns how much of the world the window shows from its first view, as it does in a running game.
+    _ = cam.view(screen);
     switch (c.state) {
         .mid => {
             cam.lookAt(.{ 390, 500 });
@@ -154,11 +156,11 @@ fn verify(c: Case, screen: host.View2d, v: host.View2d, pixels: []const u8, tap:
     if (screen.inside(hero_px) and !Rig.near(Rig.pixelAt(pixels, w, @intFromFloat(hero_px[0]), @intFromFloat(hero_px[1])), hero_orange)) return fail(c, "hero");
 
     if (c.state == .corner) {
-        // The camera stopped at the corner: the world's top left tile sits at the canvas corner, and the world starts there.
+        // The camera stopped at the corner: the world's top left is at the top left of what the window shows, in both modes.
         const corner = v.toScreen(.{ 0, 0 });
-        if (@abs(corner[0] - screen.toScreen(.{ 0, 0 })[0]) > 0.01 or @abs(corner[1] - screen.toScreen(.{ 0, 0 })[1]) > 0.01) return fail(c, "corner position");
-        const x: f32 = @max(corner[0], screen.area.x) + 2;
-        const y: f32 = @max(corner[1], screen.area.y) + 2;
-        if (c.mode == .fit and !Rig.near(Rig.pixelAt(pixels, w, @intFromFloat(x), @intFromFloat(y)), tileColour(0, 0))) return fail(c, "corner tile");
+        if (@abs(corner[0] - screen.area.x) > 0.01 or @abs(corner[1] - screen.area.y) > 0.01) return fail(c, "corner position");
+        const x: usize = @intFromFloat(screen.area.x + 2);
+        const y: usize = @intFromFloat(screen.area.y + 2);
+        if (!Rig.near(Rig.pixelAt(pixels, w, x, y), tileColour(0, 0))) return fail(c, "corner tile");
     }
 }

@@ -109,7 +109,6 @@ pub const Bank = struct {
     }
 
     pub fn step(self: *Bank, dt: f32) void {
-        if (!std.math.isFinite(dt) or dt <= 0) return;
         const rows = self.rows.slice();
         for (rows.items(.value), rows.items(.velocity), rows.items(.target), rows.items(.params)) |*x, *v, target, p| {
             advance(x, v, target, p, dt);
@@ -118,9 +117,11 @@ pub const Bank = struct {
 };
 
 /// Moves one spring by `dt` seconds: `x` is its value, `v` its velocity. The result is exact for any `dt`. It snaps to
-/// `target` once it is nearly still. `dt` must be finite and above zero. `Bank.step` calls this for every row; use it
-/// directly for a single spring that needs no handle, such as a camera punch.
+/// `target` once it is nearly still. `Bank.step` calls this for every row; use it
+/// directly for a single spring that needs no handle, such as a camera punch. It does nothing if `dt` is not finite or not
+/// above zero.
 pub fn advance(x: *f64, v: *f64, target: f64, p: Params, dt: f32) void {
+    if (!std.math.isFinite(dt) or dt <= 0) return;
     const offset = x.* - target;
     const velocity = v.*;
     if (offset == 0 and velocity == 0) return;

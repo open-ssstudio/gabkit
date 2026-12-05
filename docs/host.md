@@ -1929,9 +1929,11 @@ for (bars.slice()) |r| try f.solid(r.x, r.y, r.w, r.h, black);
   `area` is the rectangle that shows the world. `bars()` is everything else, including the insets.
 - `Camera2d.init(canvas, seed)` looks at the middle of the canvas. At zoom 1 with no shake the view equals `screen`. Pass the same
   canvas to `fit` and to `init`, and only canvas units to `v.*`.
-- `bounds` is a world rectangle that the canvas rectangle may not leave. Where the bounds are smaller than the canvas, the camera
-  centres on them. `cover` may show a little more than the canvas, and the camera does not clamp that part. Shake and `offset`
-  may leave the bounds.
+- `bounds` is a world rectangle that the part of the world the window shows may not leave. With `fit` that is the canvas. With `cover`
+  it is less than the canvas, and the camera reaches the edges of the bounds. Call `view` once a frame (it learns how much the window
+  shows) and `move` and `lookAt` clamp with it. Where the bounds are smaller than the view, the camera centres on them. Shake and
+  `offset` may leave the bounds. `move` and `lookAt` ignore a value that is not a number, and the punch total stays within 10.
+- `fit` puts the canvas origin on a whole pixel, so `area` and `bars()` meet on pixel edges. The scale stays exact.
 - `offset` is a shake your game computed, in canvas units. `comfort` (0 to 1) scales `offset`, shake and punch together, so 0 is a
   calm camera for a reduced-motion setting.
 - Shake uses `ui_policy.shake.Shake` at 30 Hz and the camera's own `Rng`, so the same seed shakes the same way. The punch is a
