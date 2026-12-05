@@ -550,3 +550,29 @@ test "window: nodes show one tab frame, and the tab strip of a group sits in its
     const tab = f.set.tabRect(1, 1);
     try t.expect(tab.y >= f.set.items[1].state.rect.y and tab.y + tab.h <= f.set.items[1].state.rect.y + f.set.items[1].skin.bar_height);
 }
+
+test "window: two wide columns on a narrow canvas shrink below their minimum rather than squeeze the game" {
+    const wide = [_]window.Config{
+        .{ .name = "l", .title = "L", .min_w = 255, .min_h = 100, .state = .{ .rect = .{ .x = 20, .y = 60, .w = 300, .h = 300 } } },
+        .{ .name = "r", .title = "R", .min_w = 255, .min_h = 100, .state = .{ .rect = .{ .x = 100, .y = 80, .w = 300, .h = 300 } } },
+    };
+    var buffer: [2]window.Window = undefined;
+    var set = try window.Set.init(&buffer, &wide);
+    set.setBounds(bounds(sizes[2]));
+    const b = set.bounds;
+    dragTitle(&set, 0, 5, 300);
+    dragTitle(&set, 1, b.w - 5, 300);
+    try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+    try t.expectEqual(window.Dock.right, set.items[1].state.dock);
+    const left = set.items[0].state.rect;
+    const right = set.items[1].state.rect;
+    try t.expect(right.x - (left.x + left.w) >= 135 - 0.01);
+    try expectAllInside(&set);
+    // On a wider canvas they take their minimum again.
+    set.setBounds(bounds(sizes[1]));
+    try t.expect(set.items[0].state.rect.w >= 255 - 0.01 and set.items[1].state.rect.w >= 255 - 0.01);
+    // A fold of a docked window keeps it on its edge.
+    set.setCollapsed(0, true);
+    try near(set.items[0].state.rect.x, 0);
+    try t.expectEqual(window.Dock.left, set.items[0].state.dock);
+}

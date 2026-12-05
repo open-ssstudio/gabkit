@@ -960,7 +960,7 @@ configs outnumber the buffer or `max_windows`.
   the slop takes a tab out of its group and a docked window off its edge (back to `float_size`), and `Set.drop` then
   holds where releasing would land: `Drop{none, tab, edge}`, from `dropAt` (a title bar of another window, else within 40 px
   of an edge). `dropPreview()` is the rectangle to highlight. `layoutDocks` places the columns from `dock_size` and the
-  bounds, so `setBounds` (a canvas resize) lays them out again. `dockTo` and `undock` are the same operations a drag runs. The layout is version 3 (`dock_sizes` and the four fields per window); `parse` reads
+  bounds (they shrink below the windows' minimum width rather than leave the game under a quarter of the width or 160 px), so `setBounds` (a canvas resize) lays them out again. `dockTo` and `undock` are the same operations a drag runs. The layout is version 3 (`dock_sizes` and the four fields per window); `parse` reads
   version 2 as all-floating and repairs damaged groups. The file is at most `Set.max_file_bytes`, 6 KiB.
 
 ### Paint tables

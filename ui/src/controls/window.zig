@@ -286,6 +286,8 @@ pub const Set = struct {
 
     fn constrain(set: *Set, i: usize) void {
         const w = &set.items[i];
+        // A docked window's rectangle belongs to its edge.
+        if (w.state.dock != .float) return set.layoutDocks();
         w.state.rect = set.clampRect(set.minSize(i), w.state.rect, if (w.state.collapsed) w.skin.bar_height else null);
         set.syncGroup(i);
     }
@@ -882,25 +884,38 @@ pub const Set = struct {
 
     /// Places every docked window: the left and right columns run the height of the bounds, the bottom strip fills
     /// what is left between them, and the units of an edge share it equally. The left column takes at most half the
-    /// width, the right one leaves the game a quarter of the width or 160 px, and a window that cannot fit at its minimum
-    /// size overlaps its neighbour instead of leaving the bounds.
+    /// width, the right one leaves the game a quarter of the width or 160 px, and the bottom strip takes at most 60% of
+    /// the height. When the minimum sizes of the windows would not leave the game that room, the columns shrink below
+    /// them (their bodies clip) instead of squeezing the game; a window too short for its share overlaps its neighbour.
     pub fn layoutDocks(set: *Set) void {
         const b = set.bounds;
         if (b.w <= 0 or b.h <= 0) return;
         var units: [3][max_windows]u8 = undefined;
         var n: [3]usize = undefined;
-        var thick: [3]f32 = @splat(0);
+        var least: [3]f32 = @splat(0);
         for (&n, [_]Dock{ .left, .right, .bottom }, 0..) |*count, edge, e| {
             count.* = set.dockUnits(edge, null, &units[e]);
-            if (count.* == 0) continue;
-            var min: f32 = 0;
-            for (units[e][0..count.*]) |u| min = @max(min, set.minSize(u)[if (e == 2) 1 else 0]);
+            for (units[e][0..count.*]) |u| least[e] = @max(least[e], set.minSize(u)[if (e == 2) 1 else 0]);
+        }
+        const game_room = @min(game_min_width, b.w * 0.25);
+        least[0] = @min(least[0], b.w * dock_max_fraction);
+        least[2] = @min(least[2], b.h * dock_max_fraction_bottom);
+        const columns = b.w - game_room;
+        if (least[0] + least[1] > columns) {
+            const shrink = columns / (least[0] + least[1]);
+            least[0] *= shrink;
+            least[1] *= shrink;
+        }
+        var thick: [3]f32 = @splat(0);
+        for (0..3) |e| {
+            if (n[e] == 0) continue;
             const room: f32 = switch (e) {
-                0 => b.w * dock_max_fraction,
-                1 => b.w - thick[0] - @min(game_min_width, b.w * 0.25),
+                // The left column leaves the right one its minimum.
+                0 => @min(b.w * dock_max_fraction, columns - least[1]),
+                1 => b.w - thick[0] - game_room,
                 else => b.h * dock_max_fraction_bottom,
             };
-            thick[e] = std.math.clamp(set.dock_size[e], min, @max(min, room));
+            thick[e] = std.math.clamp(set.dock_size[e], least[e], @max(least[e], room));
         }
         const span_x = b.x + thick[0];
         const span_w = b.w - thick[0] - thick[1];
@@ -917,7 +932,9 @@ pub const Set = struct {
                     else => .{ .x = span_x + from, .y = b.y + b.h - thick[2], .w = to - from, .h = thick[2] },
                 };
                 const w = &set.items[u];
-                w.state.rect = set.clampRect(set.minSize(u), rect, if (w.state.collapsed) w.skin.bar_height else null);
+                const min = set.minSize(u);
+                const fitted: [2]f32 = if (e == 2) .{ min[0], @min(min[1], thick[2]) } else .{ @min(min[0], thick[e]), min[1] };
+                w.state.rect = set.clampRect(fitted, rect, if (w.state.collapsed) w.skin.bar_height else null);
                 set.syncGroup(u);
             }
         }
