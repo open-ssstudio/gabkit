@@ -20,6 +20,8 @@ const std = @import("std");
 
 pub const max_cards = 4;
 pub const max_links = 8;
+/// How many boxes one link keeps for hit testing: one per line it covers, and one per time it is written in a text.
+pub const max_link_parts = 8;
 /// Links a game callback can list before the resolver filters them.
 pub const max_candidates = 32;
 
@@ -469,6 +471,9 @@ pub const Source = struct {
     /// Which link of the text in `ref` this source is (one-based, as the text engine numbers them); 0 for the node
     /// itself. Two links of one text are two sources that swap the card in place.
     link: u16 = 0,
+    /// The caller's check that the source is still what it was when it was made (a hash of the link's name): the session
+    /// keeps it with the card, and the caller compares it again each frame. Not part of `same`.
+    tag: u64 = 0,
     subject: Subject,
     rect: Rect,
     strategy: Strategy = .above,
@@ -534,9 +539,14 @@ pub const Card = struct {
     age: f32 = 0,
     links: [max_links]Subject = undefined,
     link_len: u8 = 0,
-    /// The link rows' rects (`setLinkRect`); a link without one is not interactive.
+    /// The link rows' rects (`setLinkRect`): the first box of each link, which anchors a nested card opened by `drill`.
+    /// A link without one is not interactive.
     link_rects: [max_links]Rect = @splat(.{}),
     link_has_rect: [max_links]bool = @splat(false),
+    /// Every box a link answers to (`setLinkRects`): a link written in a wrapped text has one per line, one written twice
+    /// has boxes for each. `link_rects` is the first.
+    link_parts: [max_links][max_link_parts]Rect = undefined,
+    link_part_n: [max_links]u8 = @splat(0),
 
     pub fn linkSlice(c: *const Card) []const Subject {
         return c.links[0..c.link_len];
@@ -656,9 +666,39 @@ pub const Session = struct {
 
     /// Link row `link` of card `card` is at `rect` (null: the link has no row).
     pub fn setLinkRect(s: *Session, card: u8, link: u8, rect: ?Rect) void {
+        if (rect) |r| s.setLinkRects(card, link, &.{r}) else s.setLinkRects(card, link, &.{});
+    }
+
+    /// Link `link` of card `card` answers to every box in `rects` (more than `max_link_parts` are ignored); none: the link
+    /// has no row.
+    pub fn setLinkRects(s: *Session, card: u8, link: u8, rects: []const Rect) void {
         if (card >= s.len or link >= max_links) return;
-        s.cards[card].link_has_rect[link] = rect != null;
-        s.cards[card].link_rects[link] = rect orelse .{};
+        const c = &s.cards[card];
+        const n = @min(rects.len, max_link_parts);
+        @memcpy(c.link_parts[link][0..n], rects[0..n]);
+        c.link_part_n[link] = @intCast(n);
+        c.link_has_rect[link] = n > 0;
+        c.link_rects[link] = if (n > 0) rects[0] else .{};
+    }
+
+    /// The box of link `link` of card `card` that overlaps `near` the most (the first when none does), so a nested card
+    /// keeps hanging from the occurrence it was opened from. Null when the link has no box.
+    pub fn linkPart(s: *const Session, card: u8, link: u8, near: Rect) ?Rect {
+        if (card >= s.len or link >= max_links) return null;
+        const c = &s.cards[card];
+        const parts = c.link_parts[link][0..c.link_part_n[link]];
+        if (parts.len == 0) return null;
+        var best = parts[0];
+        var best_area: f32 = 0;
+        for (parts) |r| {
+            const w = @min(r.x + r.w, near.x + near.w) - @max(r.x, near.x);
+            const h = @min(r.y + r.h, near.y + near.h) - @max(r.y, near.y);
+            if (w > 0 and h > 0 and w * h > best_area) {
+                best_area = w * h;
+                best = r;
+            }
+        }
+        return best;
     }
 
     // ── opening and closing ──────────────────────────────────────────────────────────────────
@@ -758,10 +798,15 @@ pub const Session = struct {
     /// Opens the nested card for link `link` of card `card` at once (a key or button on a controller).
     pub fn drill(s: *Session, card: u8, link: u8) bool {
         if (card >= s.len or link >= s.cards[card].link_len) return false;
+        const c = &s.cards[card];
+        return s.drillFrom(card, link, if (c.link_has_rect[link]) c.link_rects[link] else c.rect);
+    }
+
+    /// `drill`, hanging the nested card from `rect` (the box of the link that was pointed at).
+    fn drillFrom(s: *Session, card: u8, link: u8, rect: Rect) bool {
         if (s.lockDepth() > card) return false;
         const c = &s.cards[card];
         if (card + 1 < s.len and s.cards[card + 1].subject.eql(c.links[link])) return true;
-        const rect = if (c.link_has_rect[link]) c.link_rects[link] else c.rect;
         s.openCard(card + 1, .{
             .ref = linkRef(c.source.ref, link),
             .subject = c.links[link],
@@ -819,9 +864,14 @@ pub const Session = struct {
         return null;
     }
 
-    fn linkAt(s: *const Session, card: u8, x: f32, y: f32) ?u8 {
+    const LinkHit = struct { link: u8, rect: Rect };
+
+    /// The link of `card` with a box at (`x`, `y`), and that box.
+    fn linkAt(s: *const Session, card: u8, x: f32, y: f32) ?LinkHit {
         const c = &s.cards[card];
-        for (0..c.link_len) |i| if (c.link_has_rect[i] and c.link_rects[i].contains(x, y)) return @intCast(i);
+        for (0..c.link_len) |i| {
+            for (c.link_parts[i][0..c.link_part_n[i]]) |r| if (r.contains(x, y)) return .{ .link = @intCast(i), .rect = r };
+        }
         return null;
     }
 
@@ -872,12 +922,12 @@ pub const Session = struct {
         };
         if (s.cardAt(x, y)) |k| {
             // On a card: a link row drills, anywhere else on a card ends a pending open of a source.
-            if (s.linkAt(k, x, y)) |l| {
+            if (s.linkAt(k, x, y)) |hit| {
                 const c = &s.cards[k];
-                const already = k + 1 < s.len and s.cards[k + 1].subject.eql(c.links[l]);
+                const already = k + 1 < s.len and s.cards[k + 1].subject.eql(c.links[hit.link]);
                 if (already or !s.allowed(k + 1)) {
                     s.pending = null;
-                } else s.setPending(s.linkSource(k, l), k + 1, s.cfg.drill_dwell);
+                } else s.setPending(s.linkSource(k, hit.link, hit.rect), k + 1, s.cfg.drill_dwell);
             } else s.pending = null;
         } else if (src) |sc| {
             const same = s.len > 0 and s.cards[0].source.same(sc) and s.cards[0].subject.eql(sc.subject);
@@ -889,12 +939,12 @@ pub const Session = struct {
         s.refreshGrace();
     }
 
-    fn linkSource(s: *const Session, card: u8, link: u8) Source {
+    fn linkSource(s: *const Session, card: u8, link: u8, rect: Rect) Source {
         const c = &s.cards[card];
         return .{
             .ref = linkRef(c.source.ref, link),
             .subject = c.links[link],
-            .rect = c.link_rects[link],
+            .rect = rect,
             .strategy = .right,
             .close = c.source.close,
         };
@@ -937,7 +987,7 @@ pub const Session = struct {
         const on_card = s.cardAt(x, y);
         var p: Press = .{ .pointer = pointer, .device = dev, .start = .{ .x = x, .y = y }, .src = null, .on_card = on_card, .link = null };
         if (on_card) |k| {
-            p.link = s.linkAt(k, x, y);
+            p.link = if (s.linkAt(k, x, y)) |hit| hit.link else null;
             s.cards[k].held = true;
             s.touch = @intCast(k);
         } else if (src) |sc| {
@@ -992,8 +1042,9 @@ pub const Session = struct {
             // A tap or click on a link row drills, anywhere else on a card it closes the cards below it.
             // A touch tap pins (the finger cannot hover to keep it); a mouse card follows the hover, `pin` pins it.
             if (p.device == .touch) s.cards[k].pinned = true;
-            if (p.link != null and s.linkAt(k, x, y) == p.link) {
-                _ = s.drill(k, p.link.?);
+            const hit = s.linkAt(k, x, y);
+            if (p.link != null and hit != null and hit.?.link == p.link.?) {
+                _ = s.drillFrom(k, hit.?.link, hit.?.rect);
             } else s.closeTo(k + 1);
             s.refreshGrace();
             return false;

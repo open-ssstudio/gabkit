@@ -239,8 +239,8 @@ const Demo = struct {
         try d.controls.bindButton(d.use, .tap, null);
         try d.controls.bindButton(d.link_button, .tap, null);
         try d.controls.setTooltipCards(&d.cards, .{ .ctx = d, .fill = fillCard, .links = linksOf, .link = linkOf }, .{});
-        try d.controls.setTooltipSource(d.find("Words"), .{ .text_links = true, .strategy = .below });
-        try d.controls.setTooltipSource(d.find("LBtn/Label"), .{ .text_links = true, .strategy = .above });
+        try d.controls.setTooltipSource(d.find("Words"), .{ .subject = tips.no_subject, .text_links = true, .strategy = .below });
+        try d.controls.setTooltipSource(d.find("LBtn/Label"), .{ .subject = tips.no_subject, .text_links = true, .strategy = .above });
         const chips = [_]struct { path: []const u8, id: u32, strategy: tips.Strategy }{
             .{ .path = "Sword", .id = 1, .strategy = .below },
             .{ .path = "Shield", .id = 2, .strategy = .below },

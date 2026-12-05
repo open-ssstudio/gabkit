@@ -3,7 +3,7 @@
     .name = "TLinkCard",
     .root = .{
         .name = "TLinkCard",
-        .size = .{ .w = 150, .h = 80 },
+        .size = .{ .w = 150, .h = 170 },
         .children = .{
             .{
                 .name = "Label",
@@ -14,8 +14,8 @@
             .{
                 .name = "Body",
                 .offset = .{ 5, 30 },
-                .size = .{ .w = 140, .h = 40 },
-                .text = .{ .str = .{ .rich = "-" }, .style = "body", .wrap = .none },
+                .size = .{ .w = 140, .h = 130 },
+                .text = .{ .str = .{ .rich = "-" }, .style = "body", .wrap = .word },
             },
         },
     },

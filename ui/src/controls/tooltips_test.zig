@@ -901,6 +901,7 @@ fn kw(id: u32) Subject {
 fn kwOf(_: ?*anyopaque, name: []const u8) ?Subject {
     if (std.mem.eql(u8, name, "kw:burn")) return kw(20);
     if (std.mem.eql(u8, name, "kw:poison")) return kw(21);
+    if (std.mem.eql(u8, name, "kw:wrap")) return kw(22);
     return null;
 }
 
@@ -908,6 +909,8 @@ fn kwBody(id: u32) []const u8 {
     return switch (id) {
         20 => "<link=kw:poison>Poison</link> <link=kw:burn>Burn</link>", // the second is the card itself
         21 => "<link=kw:burn>Burn</link>", // an ancestor of the card
+        // The first link wraps over three lines and the second is the same subject again.
+        22 => "Take <link=kw:poison>very deadly Poison damage</link> or <link=kw:poison>Poison</link>",
         else => "-",
     };
 }
@@ -917,26 +920,35 @@ fn fillKw(_: ?*anyopaque, c: *kit.Controls, f: *tips.Fill) kit.controls.Error!vo
     var buf: [24]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{d}:{d}", .{ f.subject.kind, f.subject.id }) catch unreachable;
     try c.screen.node(rt.findFrom(f.card, "Label").?).set(.text, .{ .literal = s });
-    const markup = kwBody(f.subject.id);
+    const body = rt.findFrom(f.card, "Body").?;
+    try setRichText(c, body, kwBody(f.subject.id));
+    f.text = body;
+}
+
+fn setRichText(c: *kit.Controls, node: ui.host.Id, markup: []const u8) kit.controls.Error!void {
     var mem: [4096]u8 align(8) = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&mem);
     const args: ui.rich.Arguments = @splat(null);
     var diag: ui.rich.Diagnostic = undefined;
     const attrs = ui.rich.parse(markup, .{}, args, (ui.rich.Capacity.markup(markup, args) catch unreachable).alloc(fba.allocator()) catch unreachable, &diag) catch return error.InvalidValue;
-    const body = rt.findFrom(f.card, "Body").?;
-    try c.screen.node(body).setRich(attrs);
-    f.text = body;
+    try c.screen.node(node).setRich(attrs);
 }
 
 fn linkRig(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config) !void {
-    try rig.initScreen(a, cfg, .{ 240, 600 }, "TooltipLinks");
+    return linkRigAt(rig, a, cfg, .{ 240, 600 });
+}
+
+fn linkRigAt(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config, pixels: [2]f32) !void {
+    try rig.initScreen(a, cfg, pixels, "TooltipLinks");
     errdefer rig.deinit();
     const c = &rig.c;
     for ([_][]const u8{ "Card0/Label", "Card1/Label", "Card2/Label" }) |path| try c.screen.node(rig.id(path)).reserveText(32, null);
     try c.screen.reserveRichText(256, .{ .text = 64, .runs = 8, .styles = 8, .objects = 0, .links = 4, .slots = 0, .depth = 8 });
     try c.setTooltipCards(&.{ rig.id("Card0"), rig.id("Card1"), rig.id("Card2") }, .{ .fill = fillKw, .link = kwOf }, .{});
-    try c.setTooltipSource(rig.id("Words"), .{ .text_links = true, .strategy = .above });
-    try c.setTooltipSource(rig.id("LBtn/T"), .{ .text_links = true, .strategy = .above });
+    try c.setTooltipSource(rig.id("Words"), .{ .subject = tips.no_subject, .text_links = true, .strategy = .above });
+    try c.setTooltipSource(rig.id("LBtn/T"), .{ .subject = tips.no_subject, .text_links = true, .strategy = .above });
+    try c.setTooltipSource(rig.id("More"), .{ .subject = tips.no_subject, .text_links = true, .strategy = .above });
+    try c.setTooltipSource(rig.id("Sc/Clip/Inner/Long"), .{ .subject = tips.no_subject, .text_links = true, .strategy = .below });
 }
 
 fn centerOf(r: ui.draw.Rect) [2]f32 {
@@ -1082,4 +1094,203 @@ test "no allocation for links in text once warm" {
     const before = counter.alloc_index;
     try linkChurn(&rig);
     try t.expectEqual(before, counter.alloc_index);
+}
+
+fn setWords(rig: *Rig, markup: []const u8) !void {
+    try setRichText(&rig.c, rig.id("Words"), markup);
+}
+
+const swapped_words = "<link=kw:poison>Poison</link> <link=kw:burn>Burn</link> and <link=help>help</link>";
+
+test "text links: a text rewritten under an open card closes it, and under a waiting dwell opens nothing" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const a = try linkAt(&rig, "Words", 1);
+    try c.hover(a[0], a[1]);
+    try c.step(0.6);
+    try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
+    // Link 1 is another keyword now: the card was about burn, so it goes.
+    try setWords(&rig, swapped_words);
+    try c.step(0.02);
+    try t.expect(!shown(&rig, "Card0"));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    // A text with no links at all.
+    try setWords(&rig, "<link=kw:burn>Burn</link> <link=kw:poison>Poison</link> and <link=help>help</link>");
+    const b = try linkAt(&rig, "Words", 1);
+    try c.hover(b[0], b[1] + 1);
+    try c.step(0.6);
+    try t.expect(shown(&rig, "Card0"));
+    try setWords(&rig, "no links here");
+    try c.step(0.02);
+    try t.expect(!shown(&rig, "Card0"));
+    // The rewrite lands while the dwell still runs.
+    try setWords(&rig, "<link=kw:burn>Burn</link> <link=kw:poison>Poison</link> and <link=help>help</link>");
+    const d = try linkAt(&rig, "Words", 1);
+    try c.hover(d[0], d[1] + 2);
+    try c.step(0.2);
+    try setWords(&rig, swapped_words);
+    try c.step(0.2);
+    try c.step(0.2);
+    try c.step(0.2);
+    try t.expect(!shown(&rig, "Card0"));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+}
+
+test "text links: a body link that wraps hits on its own lines, and a subject written twice answers at both" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const a = try linkAt(&rig, "More", 1);
+    try c.hover(a[0], a[1]);
+    try c.step(0.6);
+    try t.expectEqualStrings("7:22", label(&rig, "Card0/Label"));
+    // Poison is one link of the card. The text engine numbers a name once, so both writings are its link 1: the first
+    // wraps over three lines and the second is on a fourth.
+    try t.expectEqual(@as(u8, 1), c.gt.s.cards[0].link_len);
+    const body = rig.id("Card0/Body");
+    var boxes: [8]ui.draw.Rect = undefined;
+    const lines = try rig.screen.linkRects(body, 1, &boxes);
+    try t.expect(lines >= 4);
+    try t.expectEqual(lines, @as(usize, c.gt.s.cards[0].link_part_n[0]));
+    // A point inside the link's bounding box that is on other text: before the link starts on its first line.
+    const union_box = (try rig.screen.linkRect(body, 1)).?;
+    try t.expect(boxes[0].x > union_box.x + 4);
+    try c.hover(union_box.x + 1, boxes[0].y + boxes[0].h / 2);
+    try c.step(0.6);
+    try t.expectEqual(@as(u8, 1), c.tooltipDepth());
+    // The second line of the first writing drills, and the card hangs beside that line.
+    const mid = centerOf(boxes[1]);
+    try c.hover(mid[0], mid[1]);
+    try c.step(0.1);
+    try t.expectEqual(@as(u8, 1), c.tooltipDepth());
+    try c.step(0.2);
+    try t.expectEqual(@as(u8, 2), c.tooltipDepth());
+    try t.expectEqualStrings("7:21", label(&rig, "Card1/Label"));
+    // It hangs from the line that was pointed at, not from the box around the whole link.
+    const anchor = c.gt.s.cards[1].source.rect;
+    try t.expectApproxEqAbs(boxes[1].y, anchor.y, 0.01);
+    try t.expectApproxEqAbs(boxes[1].h, anchor.h, 0.01);
+    // Alone, the second writing opens the same card.
+    try c.closeTooltips();
+    try c.hover(5, 5);
+    try c.step(0.1);
+    try c.hover(a[0], a[1]);
+    try c.step(0.6);
+    const again = try rig.screen.linkRects(rig.id("Card0/Body"), 1, &boxes);
+    const second = centerOf(boxes[again - 1]);
+    try c.hover(second[0], second[1]);
+    try c.step(0.4);
+    try t.expectEqual(@as(u8, 2), c.tooltipDepth());
+    try t.expectEqualStrings("7:21", label(&rig, "Card1/Label"));
+}
+
+test "text links: a link written twice on one line is two boxes" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    try setWords(&rig, "<link=kw:burn>Burn</link> and <link=kw:burn>Burn</link>");
+    var boxes: [4]ui.draw.Rect = undefined;
+    const n = try rig.screen.linkRects(rig.id("Words"), 1, &boxes);
+    try t.expectEqual(@as(usize, 2), n);
+    try t.expect(boxes[0].x + boxes[0].w < boxes[1].x);
+    // Both answer; the text between them does not.
+    const c = &rig.c;
+    const between = boxes[0].x + boxes[0].w + (boxes[1].x - boxes[0].x - boxes[0].w) / 2;
+    try c.hover(between, boxes[0].y + boxes[0].h / 2);
+    try c.step(1);
+    try t.expect(!shown(&rig, "Card0"));
+    const p = centerOf(boxes[1]);
+    try c.hover(p[0], p[1]);
+    try c.step(0.6);
+    try t.expect(shown(&rig, "Card0"));
+}
+
+test "text links: a link scrolled out of its view closes the card while its node is still in view" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const long = rig.id("Sc/Clip/Inner/Long");
+    const clip = try rect(&rig, "Sc/Clip");
+    const far = (try rig.screen.linkRect(long, 1)).?;
+    try t.expect(far.y > clip.y + clip.h); // not in view yet
+    try c.scrollTo(rig.id("Sc"), 0, far.y - clip.y - 40);
+    try c.step(0.1);
+    const p = centerOf((try rig.screen.linkRect(long, 1)).?);
+    try c.hover(p[0], p[1]);
+    try c.step(0.6);
+    try t.expect(shown(&rig, "Card0"));
+    try c.scrollTo(rig.id("Sc"), 0, 0);
+    try c.step(0.1);
+    try c.step(0.1);
+    const node = try rect(&rig, "Sc/Clip/Inner/Long");
+    try t.expect(node.y < clip.y + clip.h and node.y + node.h > clip.y); // the node is still in view
+    try t.expect(!shown(&rig, "Card0"));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+}
+
+test "text links: registering an open node source as a text of links, or back, closes its card" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const a = try linkAt(&rig, "Words", 1);
+    try c.hover(a[0], a[1]);
+    try c.step(0.6);
+    try t.expect(shown(&rig, "Card0"));
+    try c.setTooltipSource(rig.id("Words"), .{ .subject = kw(1), .strategy = .above });
+    try t.expect(!shown(&rig, "Card0"));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    // As a plain source it opens its own subject, and registering the links again closes that card.
+    try c.hover(a[0], a[1]);
+    try c.step(0.6);
+    try t.expectEqualStrings("7:1", label(&rig, "Card0/Label"));
+    try c.setTooltipSource(rig.id("Words"), .{ .subject = tips.no_subject, .text_links = true, .strategy = .above });
+    try t.expect(!shown(&rig, "Card0"));
+}
+
+test "text links: a scaled canvas anchors the card on the link in canvas pixels" {
+    var rig: Rig = undefined;
+    try linkRigAt(&rig, t.allocator, .{ .device = .mouse }, .{ 480, 1200 });
+    defer rig.deinit();
+    const c = &rig.c;
+    const burn = (try rig.screen.linkRect(rig.id("Words"), 1)).?;
+    try t.expectApproxEqAbs(@as(f32, 5), burn.x, 0.01); // canvas pixels, not device pixels
+    try c.hover((burn.x + burn.w / 2) * 2, (burn.y + burn.h / 2) * 2);
+    try c.step(0.6);
+    try t.expectEqualStrings("7:20", label(&rig, "Card0/Label"));
+    const card = try rect(&rig, "Card0");
+    try t.expectApproxEqAbs(burn.y - 6, card.y + card.h, 0.01);
+    // The second link swaps in place; the device point between the two is no link.
+    const poison = (try rig.screen.linkRect(rig.id("Words"), 2)).?;
+    try c.hover((poison.x + poison.w / 2) * 2, (poison.y + poison.h / 2) * 2);
+    try c.step(0.3);
+    try t.expectEqualStrings("7:21", label(&rig, "Card0/Label"));
+}
+
+var reentered: ?kit.controls.Error = null;
+
+fn linkReenter(ctx: ?*anyopaque, name: []const u8) ?Subject {
+    const c: *kit.Controls = @ptrCast(@alignCast(ctx.?));
+    _ = c.openTooltip(c.screen.runtime.find("Words").?) catch |err| {
+        reentered = err;
+    };
+    return kwOf(null, name);
+}
+
+test "text links: Hooks.link must not call the tooltip functions" {
+    var rig: Rig = undefined;
+    try linkRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.setTooltipCards(&.{ rig.id("Card0"), rig.id("Card1"), rig.id("Card2") }, .{ .ctx = c, .fill = fillKw, .link = linkReenter }, .{});
+    const a = try linkAt(&rig, "Words", 1);
+    reentered = null;
+    try c.hover(a[0], a[1]);
+    try t.expectEqual(@as(?kit.controls.Error, error.InvalidState), reentered);
+    try c.step(0.6);
+    try t.expect(shown(&rig, "Card0"));
 }

@@ -29,6 +29,8 @@ pub const LinkList = sess.LinkList;
 pub const Device = sess.Device;
 pub const max_cards = sess.max_cards;
 pub const max_links = sess.max_links;
+/// How many times one subject can be written in a card's body text and still answer to each (`sess.max_link_parts`).
+const max_marks = sess.max_link_parts;
 
 /// What `Hooks.fill` gets: write `subject` into the node `card`, and name the node of each link row in `rows`.
 pub const Fill = struct {
@@ -73,9 +75,12 @@ pub const Options = struct {
     hysteresis: f32 = 12,
 };
 
+/// The `SourceInfo.subject` of a `text_links` source, which has none of its own.
+pub const no_subject: Subject = .{ .kind = 0, .id = 0 };
+
 pub const SourceInfo = struct {
-    /// What the card shows. Ignored with `text_links`: each link of the text names its own subject.
-    subject: Subject = .{ .kind = 0, .id = 0 },
+    /// What the card shows. Ignored with `text_links` (pass `no_subject`): each link of the text names its own subject.
+    subject: Subject,
     /// The node is a text node and each `<link=...>` in it is its own source, anchored on the link's own rect: `Hooks.link`
     /// maps the link name to a subject, and a link it maps to null opens nothing. Moving between two links swaps the card
     /// in place. The rest of the node is no source (a source further up the tree still is). `strategy`, `close`,
@@ -102,8 +107,10 @@ pub const State = struct {
     sources: std.AutoHashMapUnmanaged(Id, SourceInfo) = .empty,
     /// The link row nodes the game named for each open card.
     rows: [max_cards][max_links]Id = @splat(@splat(0)),
-    /// Parallel to `rows`: non-zero when the row is a link (its number) in the text node `rows` names, not a node.
-    text_rows: [max_cards][max_links]u16 = @splat(@splat(0)),
+    /// Parallel to `rows`: when the row is a link written in the text node `rows` names, not a node, the numbers it has
+    /// there (`text_mark_n` of them). A subject written twice has two.
+    text_marks: [max_cards][max_links][max_marks]u16 = undefined,
+    text_mark_n: [max_cards][max_links]u8 = @splat(@splat(0)),
     shown: [max_cards]bool = @splat(false),
     /// Where each card was put last, to write the tree only when it moves.
     placed: [max_cards][2]f32 = @splat(.{ std.math.nan(f32), 0 }),
@@ -208,10 +215,17 @@ pub const State = struct {
     pub fn setSource(st: *State, c: *Controls, node: Id, info: SourceInfo) Error!void {
         if (c.screen.runtime.slot(node) == null) return error.UnknownNode;
         const old = st.sources.get(node);
-        const changed = old != null and !old.?.subject.eql(info.subject);
-        if (changed and st.reentrant()) return error.InvalidState;
+        const mode = old != null and old.?.text_links != info.text_links;
+        const changed = old != null and !old.?.text_links and !info.text_links and !old.?.subject.eql(info.subject);
+        if ((changed or mode) and st.reentrant()) return error.InvalidState;
         try st.sources.put(c.gpa, node, info);
-        if (!changed or !st.active() or info.text_links) return;
+        if (mode and st.active()) {
+            // A node source turned into a text of links (or back): the card it opened is no longer what the node is.
+            st.s.dropSource(node);
+            if (st.s.len > 0 and st.s.cards[0].source.ref == node) try st.closeAll(c);
+            return;
+        }
+        if (!changed or !st.active()) return;
         const r = (try c.screen.read(node)).rect;
         st.s.retarget(try sourceOf(c, node, info, c.controlOf(node), .{ .x = r.x + r.w / 2, .y = r.y + r.h }));
         try st.pump(c);
@@ -295,9 +309,15 @@ pub const State = struct {
         const r = (try c.screen.linkRect(node, hit.link)) orelse return null;
         var src = try sourceOf(c, node, info, ci, p);
         src.link = hit.link;
+        src.tag = nameTag(name);
         src.subject = subject;
         src.rect = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
         return src;
+    }
+
+    /// What a link source remembers of its name, to notice that the text was rewritten under an open card.
+    fn nameTag(name: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, name);
     }
 
     fn canvas(c: *const Controls, x: f32, y: f32) [2]f32 {
@@ -402,14 +422,17 @@ pub const State = struct {
         const ref = st.s.cards[0].source.ref;
         if (c.screen.runtime.slot(ref) == null or !c.visible(ref)) return false;
         const link = st.s.cards[0].source.link;
-        if (link != 0 and try c.screen.linkRect(ref, link) == null) return false;
-        return !try clippedOut(c, ref);
+        if (link == 0) return !try clippedOut(c, ref, (try c.screen.read(ref)).rect);
+        // A link source lives while its link is still there under the same name: a rewritten text closes the card.
+        const name = c.screen.runtime.linkName(ref, link) orelse return false;
+        if (nameTag(name) != st.s.cards[0].source.tag) return false;
+        const r = (try c.screen.linkRect(ref, link)) orelse return false;
+        return !try clippedOut(c, ref, r);
     }
 
-    /// Whether `node` lies fully outside the clip of a scroll view it is in.
-    fn clippedOut(c: *Controls, node: Id) Error!bool {
+    /// Whether `r`, the rect of `node` or of something in it, lies fully outside the clip of a scroll view `node` is in.
+    fn clippedOut(c: *Controls, node: Id, r: ui.draw.Rect) Error!bool {
         const rt = &c.screen.runtime;
-        const r = (try c.screen.read(node)).rect;
         var cur: ?ui.tree.Index = rt.nodes[rt.slot(node).?].parent;
         while (cur) |index| : (cur = rt.nodes[index].parent) {
             const ci = c.by_id.get(rt.publicId(index)) orelse continue;
@@ -468,7 +491,7 @@ pub const State = struct {
         st.card_n = 0;
         st.shown = @splat(false);
         st.rows = @splat(@splat(0));
-        st.text_rows = @splat(@splat(0));
+        st.text_mark_n = @splat(@splat(0));
         st.sources.clearRetainingCapacity();
     }
 
@@ -524,7 +547,7 @@ pub const State = struct {
 
     fn hide(st: *State, c: *Controls, card: u8) Error!void {
         st.rows[card] = @splat(0);
-        st.text_rows[card] = @splat(0);
+        st.text_mark_n[card] = @splat(0);
         if (!st.shown[card]) return;
         st.shown[card] = false;
         const node = st.cards[card];
@@ -536,7 +559,7 @@ pub const State = struct {
         const cs = &st.s.cards[card];
         const node = st.cards[card];
         st.rows[card] = @splat(0);
-        st.text_rows[card] = @splat(0);
+        st.text_mark_n[card] = @splat(0);
         // A source that went away (cleared, removed, scrolled out) while its open was queued: nothing to show.
         if (card == 0 and !try st.sourceAlive(c)) {
             st.s.closeAll();
@@ -570,21 +593,34 @@ pub const State = struct {
         while (c.screen.runtime.linkName(text, k)) |name| : (k += 1) {
             const subject = link_fn(hooks.ctx, name) orelse continue;
             const i = st.s.addLink(card, subject) orelse continue;
-            if (st.rows[card][i] != 0) continue;
+            // A row node the game named for the link wins; a subject written twice answers at each place.
+            const n = st.text_mark_n[card][i];
+            if (st.rows[card][i] != 0 and n == 0) continue;
+            if (n == max_marks) continue;
             st.rows[card][i] = text;
-            st.text_rows[card][i] = k;
+            st.text_marks[card][i][n] = k;
+            st.text_mark_n[card][i] = n + 1;
         }
     }
 
-    /// Where link `i` of card `card` is: its row node, or the link inside its body text.
-    fn rowRect(st: *State, c: *Controls, card: u8, i: usize) Error!?sess.Rect {
+    /// Tells the session where link `i` of card `card` is: its row node, or every place its body text has it (a line each).
+    fn setRowRects(st: *State, c: *Controls, card: u8, i: u8) Error!void {
         const node = st.rows[card][i];
-        if (node == 0 or c.screen.runtime.slot(node) == null) return null;
-        const r = if (st.text_rows[card][i] != 0)
-            (try c.screen.linkRect(node, st.text_rows[card][i])) orelse return null
-        else
-            (try c.screen.read(node)).rect;
-        return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+        if (node == 0 or c.screen.runtime.slot(node) == null) return st.s.setLinkRect(card, i, null);
+        const marks = st.text_marks[card][i][0..st.text_mark_n[card][i]];
+        if (marks.len == 0) {
+            const r = (try c.screen.read(node)).rect;
+            return st.s.setLinkRect(card, i, .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
+        }
+        var boxes: [sess.max_link_parts]ui.draw.Rect = undefined;
+        var rects: [sess.max_link_parts]sess.Rect = undefined;
+        var n: usize = 0;
+        for (marks) |k| {
+            if (n == boxes.len) break;
+            n += try c.screen.linkRects(node, k, boxes[n..]);
+        }
+        for (boxes[0..n], rects[0..n]) |b, *r| r.* = .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
+        st.s.setLinkRects(card, i, rects[0..n]);
     }
 
     /// A fill failed: everything closes. The hide events are handled here (errors writing the tree are dropped; the
@@ -627,7 +663,8 @@ pub const State = struct {
             const parent = &st.s.cards[card - 1];
             var row = cs.source.rect;
             for (parent.linkSlice(), 0..) |l, i| if (l.eql(cs.subject)) {
-                if (try st.rowRect(c, card - 1, i)) |r| row = r;
+                // The box of the place the card was opened from: the one the old rect overlaps most.
+                if (st.s.linkPart(card - 1, @intCast(i), cs.source.rect)) |r| row = r;
                 break;
             };
             st.s.setSourceRect(card, row);
@@ -655,7 +692,7 @@ pub const State = struct {
             }
         }
         // The link rows are read after the card moved, so their rects are this frame's.
-        for (0..cs.link_len) |i| st.s.setLinkRect(card, @intCast(i), try st.rowRect(c, card, i));
+        for (0..cs.link_len) |i| try st.setRowRects(c, card, @intCast(i));
     }
 
     /// A long-press fired under `pointer`: its press on a control ends here, without a click.

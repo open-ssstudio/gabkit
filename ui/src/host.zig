@@ -335,6 +335,47 @@ pub const Screen = struct {
         return emit.paintGeometry(&s.runtime, index).map.canvasRect(local);
     }
 
+    /// Like `linkRect`, but one box per line: a link that wraps gives a box on each line it covers, in reading order, and
+    /// every box lies on text (a link written twice on one line gives two). Fills `out` and returns how many it wrote; a link with more lines than `out` holds puts
+    /// the rest into the last box. Zero when the node has no laid-out text or no such link.
+    pub fn linkRects(s: *Screen, id: Id, link: u16, out: []draw.Rect) layout.Error!usize {
+        std.debug.assert(out.len > 0);
+        _ = try layout.ensure(&s.runtime, s.view);
+        const index = s.runtime.slot(id) orelse return 0;
+        const n = &s.runtime.nodes[index];
+        const block = n.text_block orelse return 0;
+        const engine = s.runtime.engine orelse return 0;
+        const map = emit.paintGeometry(&s.runtime, index).map;
+        var lines = block.cursor(engine);
+        var count: usize = 0;
+        var top: f32 = 0;
+        var end: f32 = 0;
+        for (engine.linkCells(block.id), 0..) |cell, i| {
+            const x = block.x + lines.offset(i, .link_end);
+            if (cell.link != link) continue;
+            const l = x + cell.left;
+            const t = block.y + cell.top;
+            const r = x + cell.right;
+            const b = block.y + cell.bottom;
+            // The same link written twice on a line is two boxes: a gap wider than most of a line's height is other text.
+            const joins = t == top and l - end <= (b - t) * 0.6;
+            if (count > 0 and (joins or count == out.len)) {
+                const box = out[count - 1];
+                const nl = @min(box.x, l);
+                const nt = @min(box.y, t);
+                out[count - 1] = .{ .x = nl, .y = nt, .w = @max(box.x + box.w, r) - nl, .h = @max(box.y + box.h, b) - nt };
+                end = @max(end, r);
+                continue;
+            }
+            top = t;
+            end = r;
+            out[count] = .{ .x = l, .y = t, .w = r - l, .h = b - t };
+            count += 1;
+        }
+        for (out[0..count]) |*r| r.* = map.canvasRect(r.*);
+        return count;
+    }
+
     pub const Info = struct {
         rect: draw.Rect,
         measured: [2]f32,

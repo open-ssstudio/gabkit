@@ -992,3 +992,40 @@ test "addLink: the resolver's rules for a link written in a card's own text" {
     while (sim.s.addLink(0, item(id)) != null) id += 1;
     try t.expectEqual(@as(u8, ts.max_links), sim.s.cards[0].link_len);
 }
+
+test "addLink: an ancestor is refused deeper down, and a kind's own depth limit" {
+    var sim: Sim = .{};
+    sim.init();
+    sim.s.open(A, .mouse); // item 1
+    _ = sim.pump();
+    try t.expect(sim.s.drill(0, 0)); // item 10
+    _ = sim.pump();
+    try t.expectEqual(@as(u8, 2), sim.s.len);
+    try t.expectEqual(@as(?u8, null), sim.s.addLink(1, item(1))); // the root card
+    try t.expectEqual(@as(?u8, null), sim.s.addLink(1, item(10))); // the card itself
+    try t.expect(sim.s.addLink(1, item(13)) != null);
+    // A kind that may not go deeper than two cards: a third one for it is refused, a second one is not.
+    sim.s.resolver.limits = &.{.{ .kind = item(14).kind, .max_depth = 2 }};
+    try t.expectEqual(@as(?u8, null), sim.s.addLink(1, item(14)));
+    try t.expect(sim.s.addLink(0, item(14)) != null);
+}
+
+test "a link with several boxes answers on each, and a nested card hangs from the box that was pointed at" {
+    var sim: Sim = .{};
+    sim.init();
+    sim.s.open(A, .mouse);
+    _ = sim.pump();
+    const r = sim.s.cards[0].rect;
+    const first: Rect = .{ .x = r.x + 4, .y = r.y + 4, .w = 40, .h = 10 };
+    const second: Rect = .{ .x = r.x + 4, .y = r.y + 30, .w = 20, .h = 10 };
+    sim.s.setLinkRects(0, 0, &.{ first, second });
+    try t.expectEqual(@as(?Rect, second), sim.s.linkPart(0, 0, .{ .x = second.x + 2, .y = second.y + 1, .w = 5, .h = 5 }));
+    try t.expectEqual(@as(?Rect, first), sim.s.linkPart(0, 0, .{ .x = 500, .y = 500, .w = 5, .h = 5 }));
+    // The gap between the boxes is no link, even inside their bounding box.
+    sim.s.hover(r.x + 10, r.y + 20, null);
+    try t.expectEqual(@as(usize, 0), sim.step(1).len);
+    sim.s.hover(r.x + 10, r.y + 34, null);
+    _ = sim.step(1);
+    try t.expectEqual(@as(u8, 2), sim.s.len);
+    try t.expectEqual(second, sim.s.cards[1].source.rect);
+}

@@ -8,10 +8,18 @@
             // A text with two keyword links and one that is no keyword; a button with a keyword link in its text.
             .{
                 .name = "Words",
-                .offset = .{ 5, 100 },
+                .offset = .{ 5, 200 },
                 .size = .{ .w = 230, .h = 24 },
                 .text = .{ .str = .{ .rich = "<link=kw:burn>Burn</link> <link=kw:poison>Poison</link> and <link=help>help</link>" }, .style = "body", .wrap = .none },
             },
+            // A text whose only link is wrapped body text of its own (subject 22), and a scroll view with a link far down.
+            .{
+                .name = "More",
+                .offset = .{ 5, 260 },
+                .size = .{ .w = 230, .h = 24 },
+                .text = .{ .str = .{ .rich = "<link=kw:wrap>Wrap</link>" }, .style = "body", .wrap = .none },
+            },
+            .{ .name = "Sc", .instance = "TLinkScroll", .overrides = .{ .x = 130, .y = 400 } },
             .{ .name = "LBtn", .instance = "TLinkBtn", .overrides = .{ .x = 20, .y = 300 } },
             .{ .name = "Card0", .instance = "TLinkCard", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "Card1", .instance = "TLinkCard", .overrides = .{ .x = 0, .y = 0, .visible = false } },
