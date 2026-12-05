@@ -3205,26 +3205,28 @@ pub const State = struct {
             }
         }
         vat_counted.end();
-        sortItems(s.items.items, s.sort_tmp.allocatedSlice());
-        // Opaque and masked mesh draws, grouped.
+        // Opaque and masked draws, the crowd first, then skinned ones, then the static meshes, each grouped.
         var last_key: u64 = std.math.maxInt(u64);
-        for (s.items.items) |item| {
-            const inst = &scene.instances[item.a];
-            const rec = s.meshRec(inst.mesh).?;
-            const prim = &rec.prims[item.b];
+        sortItems(s.vat_items.items, s.sort_tmp.allocatedSlice());
+        // The group (variant, VAT slot, primitive) is the key's high half: an item of the previous item's group only appends
+        // its cached record, without touching the instance.
+        for (s.vat_items.items) |item| {
             const group = item.key >> 32;
             const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(recordOf(inst, prim, clip_on and inst.wade));
-            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .mesh) {
+            s.records.appendAssumeCapacity(s.vat_cache.items[item.a]);
+            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .vat) {
                 s.draws.items[s.draws.items.len - 1].count += 1;
             } else {
-                s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+                const inst = &scene.vat_instances[item.a];
+                const vat = s.vatRec(inst.vat).?;
+                const prim = &s.meshRec(vat.mesh).?.prims[item.b];
+                s.anim_mask |= vatBit(prim.variant);
+                s.draws.appendAssumeCapacity(.{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
             }
             last_key = group;
         }
-        // Skinned opaque and masked draws, then the crowd, each grouped like the static ones.
-        sortItems(s.skin_items.items, s.sort_tmp.allocatedSlice());
         last_key = std.math.maxInt(u64);
+        sortItems(s.skin_items.items, s.sort_tmp.allocatedSlice());
         for (s.skin_items.items) |item| {
             const inst = &scene.instances[item.a];
             const rec = s.meshRec(inst.mesh).?;
@@ -3240,22 +3242,21 @@ pub const State = struct {
             }
             last_key = group;
         }
-        sortItems(s.vat_items.items, s.sort_tmp.allocatedSlice());
+        sortItems(s.items.items, s.sort_tmp.allocatedSlice());
+        // The static meshes come last: they are mostly the ground and the walls behind the characters, and what the characters
+        // already cover fails the depth test before it is shaded (a tiler shades what the early depth test lets through).
         last_key = std.math.maxInt(u64);
-        // The group (variant, VAT slot, primitive) is the key's high half: an item of the previous item's group only appends
-        // its cached record, without touching the instance.
-        for (s.vat_items.items) |item| {
+        for (s.items.items) |item| {
+            const inst = &scene.instances[item.a];
+            const rec = s.meshRec(inst.mesh).?;
+            const prim = &rec.prims[item.b];
             const group = item.key >> 32;
             const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(s.vat_cache.items[item.a]);
-            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .vat) {
+            s.records.appendAssumeCapacity(recordOf(inst, prim, clip_on and inst.wade));
+            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .mesh) {
                 s.draws.items[s.draws.items.len - 1].count += 1;
             } else {
-                const inst = &scene.vat_instances[item.a];
-                const vat = s.vatRec(inst.vat).?;
-                const prim = &s.meshRec(vat.mesh).?.prims[item.b];
-                s.anim_mask |= vatBit(prim.variant);
-                s.draws.appendAssumeCapacity(.{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
+                s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
             }
             last_key = group;
         }

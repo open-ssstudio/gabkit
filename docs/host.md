@@ -1899,7 +1899,10 @@ more than `max_pad` through `Material.custom` and the frame fails with `error.In
 
 **`glow` cost.** The glow measures how much of a disk of radius `core + soft` around each pixel the sprite covers. It reads
 the sprite's alpha at 32 points of that disk, spread evenly by area (each turned by the golden angle from the one before,
-so none line up). Each read is one `textureGather`, which fetches the 2 x 2 texels around the point and filters them
+so none line up), and a point counts for less the nearer the rim: it weighs 1 - r * r, with r its share of the reach, so a thin part
+entering at the rim does not make the glow pop. The spiral starts at an angle that depends on the pixel (hashed from the screen
+position, so it does not crawl when the sprite moves). That turns the streaks a fixed pattern gives on thin parts, such as a horn,
+into fine grain. Each read is one `textureGather`, which fetches the 2 x 2 texels around the point and filters them
 bilinearly in the shader, so the glow changes smoothly as the sprite moves instead of flickering as taps cross texel edges. For a
 straight edge the covered share is known for every distance, so dividing by the share at `core` gives full strength out to
 `core` texels and a smooth fall to nothing at the reach. Corners, holes and thin parts take the share they really have, so
@@ -1908,7 +1911,7 @@ body, as with any blur. **32 gathers for each pixel the sprite does not cover, w
 fully, or when the glow has no strength, so a card-sized sprite pays only along its border and in the grown quad. That is cheap
 beside a blur pass but not free on a fragment-bound phone: draw the glow on the few sprites that need it (the one selected, the one
 about to strike), keep `core + soft` as small as the art allows because the grown quad is more pixels to shade, and measure on
-the device. A large reach spreads the 32 points thin, so over 12 texels the falloff gets grainy. The tint only fades the
+the device. A large reach spreads the 32 points thin, so over 12 texels the grain gets coarser. The tint only fades the
 glow: a sprite that fades out takes its glow with it, and the glow never shows behind the sprite's body. Texels are the sprite's own:
 at 3x the glow is 3 times as wide on screen. As with an outline, it never reads past the sprite's region in an atlas. The gather is
 unverified on Metal (the MSL is generated). `zig build sprites-demo` draws a blob in the game's glow colours

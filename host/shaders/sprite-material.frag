@@ -102,7 +102,9 @@ void main() {
         // full strength out to `core` texels and then a soft falloff reaching nothing at `reach`; corners, holes and thin
         // parts take the share they really have, so the glow follows the shape and is never a round halo. The 32 points are
         // spread by area (point i is at radius sqrt((i + 0.5) / 32), turned by the golden angle from the one before) and
-        // each reads the alpha with bilinear filtering, so the glow changes smoothly as the sprite moves. Coverage ignores
+        // each reads the alpha with bilinear filtering. A tap weighs 1 - r * r (r its share of the reach), so a thin part
+        // entering at the rim does not pop; the edge share below is that weighted kernel's. The spiral starts at an angle
+        // that depends on the pixel, so what is left of the undersampling is fine grain, not streaks. Coverage ignores
         // the tint, which only fades the result. A covered pixel needs no glow, and a glow of no strength reads nothing.
         float core = max(p0.y, 0.0);
         float reach = core + max(p0.z, 0.0);
@@ -110,15 +112,17 @@ void main() {
         float own = c.a / max(color.a, 0.0001);
         if (own < 1.0 && reach > 0.0 && strength > 0.0) {
             vec2 at = materialTexel();
-            vec2 dir = vec2(1.0, 0.0);
+            float spin = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+            vec2 dir = vec2(cos(spin), sin(spin));
             float share = 0.0;
             for (int i = 0; i < 32; i++) {
-                share += glowAlphaAt(at + dir * (sqrt((float(i) + 0.5) / 32.0) * reach));
+                float r2 = (float(i) + 0.5) / 32.0;
+                share += glowAlphaAt(at + dir * (sqrt(r2) * reach)) * (1.0 - r2);
                 dir = vec2(dir.x * -0.7373689 - dir.y * 0.6754903, dir.x * 0.6754903 + dir.y * -0.7373689);
             }
-            share /= 32.0;
+            share /= 16.0;
             float x = min(core / reach, 0.999);
-            float edgeShare = max((acos(x) - x * sqrt(1.0 - x * x)) / 3.14159265, 0.02);
+            float edgeShare = max((acos(x) - x * (1.0 + (2.0 / 3.0) * (1.0 - x * x)) * sqrt(1.0 - x * x)) / 3.14159265, 0.02);
             float oa = strength * smoothstep(0.0, 1.0, share / edgeShare);
             c = c + vec4(p1.rgb * oa, oa) * (1.0 - c.a);
         }
