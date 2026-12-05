@@ -30,6 +30,7 @@ const assets = @import("gk_assets");
 const gk_mesh = @import("gk_mesh");
 const impostor = @import("gk_impostor");
 const imp_set = @import("devrun_imp");
+const options = @import("devrun_options");
 const lighting = @import("lighting-demo.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
@@ -69,6 +70,8 @@ const max_rows = 64;
 const row_len = 640;
 const small_lights = 24;
 const light_total = small_lights + 2;
+/// The live scenes' most lights (`lights3d.max_lights` is 1024).
+const live_max_lights = 700;
 
 // ---------------------------------------------------------------------------------------------------------------- platform
 
@@ -273,6 +276,15 @@ const Look = struct {
     scene: Scene = .classic,
     /// Draw the crowd as impostor cards instead of VAT meshes.
     impostors: bool = false,
+    /// The impostor options of the live scenes: blended facings, and the effect whose set has the emission map.
+    blend: bool = false,
+    glow: bool = false,
+    /// Lights in the frame (the first two are the lantern and the spot, the rest ride the crowd) and their range scale.
+    lights: u32 = light_total,
+    light_range: f32 = 1,
+    fog: ?gpu.DistanceFog3d = null,
+    /// 2D world commands drawn over the post (the live scenes' finger marks and edge frame).
+    overlay: []const gpu.World = &.{},
 };
 
 const Pack = struct {
@@ -309,6 +321,10 @@ const Setup = struct {
     setting: ?gpu.GraphicsSetting = null,
     /// The impostor test: a phone-sized camera over a bigger ground, full-resolution world, and the baked impostor atlas loaded.
     phone: bool = false,
+    /// A scene that presents to the window (`Live`): the phone setup keeps the impostor atlas both with and without its emission map.
+    live: bool = false,
+    /// Presenting night scene: the classic scene's lights with shadows, as `crowd-demo --night`.
+    night: bool = false,
 };
 
 /// The drawer, the target and everything the 3D scenes share; made once and kept across the crowd and post jobs.
@@ -323,8 +339,9 @@ const Crowd3d = struct {
     ground_mesh: gpu.MeshId,
     units: []gpu.VatInstance3d,
     list: [1]gpu.Instance3d = undefined,
-    lights: [light_total]gpu.Light3d = undefined,
-    layers: [3]gpu.Layer = undefined,
+    lights: [live_max_lights]gpu.Light3d = undefined,
+    layers: [4]gpu.Layer = undefined,
+    aspect: f32 = @as(f32, view_w) / view_h,
     effects: [2]gpu.PostEffect = undefined,
     shock: gpu.post_examples.Shockwave = .{},
     scan: gpu.post_examples.Scanline = .{},
@@ -338,9 +355,12 @@ const Crowd3d = struct {
     field_v: f32 = 84,
     /// The impostor effect (phone setup only), its enemies and what the scene lists.
     imp: ?impostor.ImpostorEffect = null,
+    /// The same atlas without its emission texture (live scenes only): the glow-off case of the emission cost.
+    imp_plain: ?impostor.ImpostorEffect = null,
     imp_sprites: []impostor.Impostor = &.{},
     imp_settings: impostor.Impostors3d = .{ .instances = &.{} },
     imp_effects: [1]gpu.SceneEffect3d = undefined,
+    imp_glow: bool = true,
 
     const max_units = counts[counts.len - 1];
 
@@ -382,12 +402,19 @@ const Crowd3d = struct {
             try c.drawer.prepareLights(.{ .shadows = null, .vat = true });
             c.imp_sprites = try a.alloc(impostor.Impostor, max_units);
             errdefer a.free(c.imp_sprites);
-            c.imp = try impostor.ImpostorEffect.init(&c.drawer, .{ .layout = imp_set.layout, .images = &.{
+            const plain_images = [_]impostor.Image{
                 .{ .kind = .color, .data = @embedFile("devrun-imp-color.png") },
                 .{ .kind = .normal, .data = @embedFile("devrun-imp-normal.png") },
-            } });
+            };
+            const glow_images = plain_images ++ [_]impostor.Image{.{ .kind = .emission, .data = @embedFile("devrun-imp-emission.png") }};
+            c.imp = try impostor.ImpostorEffect.init(&c.drawer, .{ .layout = imp_set.layout, .images = if (setup.live) &glow_images else &plain_images });
             errdefer c.imp.?.deinit();
             try c.imp.?.prepare();
+            if (setup.live) {
+                c.imp_plain = try impostor.ImpostorEffect.init(&c.drawer, .{ .layout = imp_set.layout, .images = &plain_images });
+                errdefer c.imp_plain.?.deinit();
+                try c.imp_plain.?.prepare();
+            }
         }
         return c;
     }
@@ -406,6 +433,7 @@ const Crowd3d = struct {
     fn destroy(c: *Crowd3d) void {
         c.drawer.wait() catch {};
         if (c.imp) |*imp| imp.deinit();
+        if (c.imp_plain) |*imp| imp.deinit();
         c.a.free(c.imp_sprites);
         c.shock.deinit(c.device);
         c.scan.deinit(c.device);
@@ -463,12 +491,12 @@ const Crowd3d = struct {
             };
         }
         c.imp_settings.instances = c.imp_sprites[0..c.count];
-        c.imp_effects[0] = c.imp.?.effect(&c.imp_settings);
+        c.imp_effects[0] = if (!c.imp_glow and c.imp_plain != null) c.imp_plain.?.effect(&c.imp_settings) else c.imp.?.effect(&c.imp_settings);
     }
 
     fn camera(c: *const Crowd3d) g3.Camera {
         // 35 degrees down, 45 around: the horde game's isometric view, sized to a portrait slice of ground.
-        var cam = g3.Camera.ortho(c.cam_height, @as(f32, view_w) / view_h, 60, 180, .metal);
+        var cam = g3.Camera.ortho(c.cam_height, c.aspect, 60, 180, .metal);
         const pitch: f32 = 35.0 * std.math.pi / 180.0;
         const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(120);
         cam.lookAt(eye, Vec3.init(0, 0, 0), Vec3.unit_y);
@@ -508,15 +536,16 @@ const Crowd3d = struct {
             .outer_angle = 0.3,
             .shadow = true,
         };
-        const stride = @max(c.count / small_lights, 1);
-        for (c.lights[2..], 0..) |*l, k| {
+        const light_count = std.math.clamp(look.lights, 2, live_max_lights);
+        const stride = @max(c.count / (light_count - 2), 1);
+        for (c.lights[2..light_count], 0..) |*l, k| {
             const n = @min(k * stride, c.count - 1);
             const w = c.units[n].world.m;
             const spark = k % 7 == 0;
             const flicker = 0.8 + 0.2 * @sin(t * 11 + @as(f32, @floatFromInt(k)) * 1.7);
             l.* = .{
                 .position = .{ w[12], if (spark) 2.4 + 0.5 * @sin(t * 2 + @as(f32, @floatFromInt(k))) else 1.5, w[14] },
-                .range = if (spark) 4.5 else 3.2,
+                .range = (if (spark) @as(f32, 4.5) else 3.2) * look.light_range,
                 .color = if (spark) .{ 0.45, 0.5, 1 } else .{ 1, 0.55, 0.2 },
                 .intensity = (if (spark) @as(f32, 6) else 3.5) * flicker,
             };
@@ -529,6 +558,8 @@ const Crowd3d = struct {
             post.effects = c.effectList();
         }
         const imp_on = look.impostors and c.imp != null;
+        c.imp_settings.blend_directions = look.blend;
+        c.imp_glow = look.glow;
         if (imp_on) c.fillImpostors();
         var shadows: ?gpu.Shadows3d = .{ .cascades = 2, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 1 };
         var ao: ?gpu.Ao3d = .{ .radius = 1.2, .intensity = 1.6, .quality = .medium };
@@ -564,16 +595,307 @@ const Crowd3d = struct {
                 .ao = ao,
                 .dof = dof,
                 .fog = fog,
-                .lights = &c.lights,
+                .lights = c.lights[0..light_count],
                 .shadows = shadows,
+                .distance_fog = look.fog,
             } },
             .{ .post = post },
+            .{ .world = look.overlay },
         };
-        return .{ .layers = &c.layers, .clear = night_sky };
+        return .{ .layers = c.layers[0 .. if (look.overlay.len == 0) 3 else 4], .clear = night_sky };
     }
 };
 
 const night_sky: host.ui.draw.Color = .{ .r = 6, .g = 8, .b = 16, .a = 255 };
+
+// ---------------------------------------------------------------------------------------------------------------- live scenes
+
+/// The settings `live.set` changes while the scene presents to the window.
+const LiveOpts = struct {
+    units: u32 = impostor_units,
+    lights: u32 = light_total,
+    light_range: f32 = 1,
+    cards: bool = false,
+    blend: bool = false,
+    glow: bool = false,
+    fog: enum { off, point, depth, radial } = .off,
+    fog_start: f32 = 10,
+    fog_end: f32 = 36,
+    /// Turn the crowd about the vertical axis, so facings change (the blend and the glow show).
+    spin: bool = false,
+};
+
+/// A scene that presents to the real window, so `Config.android.surface_scale` and a phone's touch are in play. Drawn through `gk-ctl`:
+/// `get live` reports it, `call live.set key=value ...` changes it, `get gpu` reads the GPU time, `shot` captures the frame. The mode is `live`
+/// (the impostor test's phone scene: lights and bloom, cards or models) or `live-night` (the classic night scene with shadows and AO).
+const Live = struct {
+    c: *Crowd3d,
+    night: bool,
+    opts: LiveOpts = .{},
+    t: f32 = 0,
+    frames: u64 = 0,
+    /// Frames since the last `live.set` whose 3D scene drew nothing: a frame the drawer's plan of the swapchain size got wrong.
+    scene_missed: u64 = 0,
+    marks: [8 + 4]gpu.World = undefined,
+    last_window: [2]f32 = .{ 0, 0 },
+    /// The gamepad check (GKIT-78): the pad the game opened, what it last pressed and how it rumbled.
+    pad: ?*sdl.SDL_Gamepad = null,
+    pad_id: sdl.SDL_JoystickID = 0,
+    pad_name: [64]u8 = @splat(0),
+    pad_button: [24]u8 = @splat(0),
+    pad_presses: u32 = 0,
+    pad_added: u32 = 0,
+    pad_removed: u32 = 0,
+    pad_trigger: i16 = 0,
+    pad_stick: [2]i16 = .{ 0, 0 },
+    pad_rumbles: u32 = 0,
+    touch_downs: u32 = 0,
+    trigger_high: bool = false,
+
+    fn create(gpa: std.mem.Allocator, ctx: *host.app.Context, night: bool) !*Live {
+        const l = try gpa.create(Live);
+        errdefer gpa.destroy(l);
+        l.* = .{ .c = undefined, .night = night };
+        l.c = try Crowd3d.create(gpa, ctx.device, if (night) .{ .night = true, .live = true } else .{ .phone = true, .live = true });
+        errdefer l.c.destroy();
+        liveCtx = ctx;
+        try ctx.agent.registerQuery("live", l, query);
+        try ctx.agent.registerAction("live.set", l, set_spec, setAction);
+        return l;
+    }
+
+    fn destroy(l: *Live, gpa: std.mem.Allocator) void {
+        l.c.destroy();
+        gpa.destroy(l);
+    }
+
+    fn tick(l: *Live, dt: f32) void {
+        l.t += dt;
+    }
+
+    fn square(x: f32, y: f32, w: f32, h: f32, c: host.ui.draw.Color) gpu.World {
+        return .{ .solid = .{ .dst = .{ .x = x, .y = y, .w = w, .h = h }, .tint = c } };
+    }
+
+    fn frame(l: *Live, ctx: *host.app.Context) !void {
+        const c = l.c;
+        const px = ctx.metrics.pixels;
+        l.last_window = px;
+        c.aspect = px[0] / @max(px[1], 1);
+        // A frame at the window's edge and one mark for each held contact, in window pixels: where a touch lands is where the mark is.
+        const edge = 3;
+        var n: usize = 0;
+        const red: host.ui.draw.Color = .{ .r = 255, .g = 60, .b = 60, .a = 255 };
+        const white: host.ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+        l.marks[n] = square(0, 0, px[0], edge, red);
+        l.marks[n + 1] = square(0, px[1] - edge, px[0], edge, red);
+        l.marks[n + 2] = square(0, 0, edge, px[1], red);
+        l.marks[n + 3] = square(px[0] - edge, 0, edge, px[1], red);
+        n += 4;
+        const held = ctx.fingers.active();
+        for (held.items[0..held.len]) |f| {
+            if (n == l.marks.len) break;
+            l.marks[n] = square(f.pos.x - 24, f.pos.y - 24, 48, 48, white);
+            n += 1;
+        }
+        const o = l.opts;
+        c.pose(o.units, l.t);
+        if (o.spin) for (c.units[0..c.count], 0..) |*u, i| {
+            const turn = l.t * 1.2 + @as(f32, @floatFromInt(i)) * 0.7;
+            u.world = trsTurn(u.world, turn);
+        };
+        const lamp = ground(2 * @sin(l.t * 0.37), -6 + 3 * @sin(l.t * 0.45));
+        const look: Look = .{
+            .scene = if (l.night) .classic else .phone,
+            .impostors = o.cards and !l.night,
+            .blend = o.blend,
+            .glow = o.glow,
+            .lights = o.lights,
+            .light_range = o.light_range,
+            .fog = switch (o.fog) {
+                .off => null,
+                .point => .{ .color = .{ 0.03, 0.04, 0.10 }, .start = o.fog_start, .end = o.fog_end, .distance = .around_point, .point = .{ lamp[0], 0, lamp[1] } },
+                .depth => .{ .color = .{ 0.03, 0.04, 0.10 }, .start = 100 + o.fog_start, .end = 100 + o.fog_end, .distance = .depth },
+                .radial => .{ .color = .{ 0.03, 0.04, 0.10 }, .start = 100 + o.fog_start, .end = 100 + o.fog_end, .distance = .radial },
+            },
+            .overlay = l.marks[0..n],
+        };
+        const fr = c.frame(l.t, look);
+        _ = c.drawer.present(ctx.window, fr) catch |err| {
+            if (err == error.SwapchainUnavailable) return;
+            return err;
+        };
+        l.frames += 1;
+        if (c.drawer.scene3dStats().draws == 0) l.scene_missed += 1;
+        host.agent.captureFrame(ctx, &c.drawer, fr);
+    }
+
+    /// Pad events and touches. A pad button plays the next of the four standard haptic effects, the right trigger past half a one-shot buzz, and
+    /// a touch the heavy click, so `host.haptics` shows which device (the pad or the phone) it goes to.
+    fn event(l: *Live, e: host.app.Event) void {
+        const ev = switch (e) {
+            .sdl => |ev| ev,
+            .finger => |f| {
+                if (f.phase == .down) {
+                    l.touch_downs += 1;
+                    host.haptics.play(3);
+                    const hs = host.haptics.stats();
+                    log("TOUCH down {d} at {d:.0},{d:.0} device={s} haptics requested={d} performed={d} failed={d} (the haptic goes to the device used last)", .{ f.id, f.pos.x, f.pos.y, @tagName(f.device), hs.requested, hs.performed, hs.failed });
+                }
+                return;
+            },
+            else => return,
+        };
+        switch (ev.type) {
+            sdl.SDL_EVENT_GAMEPAD_ADDED => {
+                l.pad_added += 1;
+                if (l.pad == null) {
+                    l.pad = sdl.SDL_OpenGamepad(ev.gdevice.which);
+                    if (l.pad) |pad| {
+                        l.pad_id = ev.gdevice.which;
+                        const name = cstr(sdl.SDL_GetGamepadName(pad));
+                        const n = @min(name.len, l.pad_name.len - 1);
+                        @memcpy(l.pad_name[0..n], name[0..n]);
+                        l.pad_name[n] = 0;
+                        log("PAD added {s} (id {d}, type {d})", .{ name, ev.gdevice.which, sdl.SDL_GetGamepadType(pad) });
+                    } else log("PAD open failed: {s}", .{sdl.SDL_GetError()});
+                }
+            },
+            sdl.SDL_EVENT_GAMEPAD_REMOVED => {
+                l.pad_removed += 1;
+                if (l.pad != null and l.pad_id == ev.gdevice.which) {
+                    sdl.SDL_CloseGamepad(l.pad);
+                    l.pad = null;
+                    log("PAD removed", .{});
+                }
+            },
+            sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN => {
+                const name = cstr(sdl.SDL_GetGamepadStringForButton(@intCast(ev.gbutton.button)));
+                const n = @min(name.len, l.pad_button.len - 1);
+                @memcpy(l.pad_button[0..n], name[0..n]);
+                l.pad_button[n] = 0;
+                l.pad_presses += 1;
+                const effect = 1 + (l.pad_presses - 1) % 4;
+                host.haptics.play(effect);
+                const hs = host.haptics.stats();
+                log("PAD button {s} (press {d}) -> haptic effect {d}; haptics requested={d} performed={d} failed={d}", .{ name, l.pad_presses, effect, hs.requested, hs.performed, hs.failed });
+            },
+            sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION => {
+                const axis = ev.gaxis.axis;
+                if (axis == sdl.SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
+                    l.pad_trigger = ev.gaxis.value;
+                    const high = ev.gaxis.value > 16000;
+                    if (high and !l.trigger_high) {
+                        host.haptics.oneShot(120, null);
+                        l.pad_rumbles += 1;
+                        const hs = host.haptics.stats();
+                        log("PAD right trigger {d} -> one-shot 120 ms; haptics requested={d} performed={d} failed={d}", .{ ev.gaxis.value, hs.requested, hs.performed, hs.failed });
+                    } else if (high != l.trigger_high) log("PAD right trigger released ({d})", .{ev.gaxis.value});
+                    l.trigger_high = high;
+                } else if (axis == sdl.SDL_GAMEPAD_AXIS_LEFTX or axis == sdl.SDL_GAMEPAD_AXIS_LEFTY) {
+                    const i: usize = if (axis == sdl.SDL_GAMEPAD_AXIS_LEFTX) 0 else 1;
+                    const before = @max(@abs(l.pad_stick[0]), @abs(l.pad_stick[1])) > 12000;
+                    l.pad_stick[i] = ev.gaxis.value;
+                    const after = @max(@abs(l.pad_stick[0]), @abs(l.pad_stick[1])) > 12000;
+                    if (before != after) log("PAD left stick {s} (x={d} y={d})", .{ if (after) "past 12000" else "back to centre", l.pad_stick[0], l.pad_stick[1] });
+                }
+            },
+            else => {},
+        }
+    }
+
+    fn trsTurn(m: Mat4, turn: f32) Mat4 {
+        return Mat4.fromTrs(.{ .translation = Vec3.init(m.m[12], m.m[13], m.m[14]), .rotation = g3.Quat.fromAxisAngle(Vec3.unit_y, turn), .scale = Vec3.splat(0.8) });
+    }
+
+    fn query(userdata: ?*anyopaque, w: *std.Io.Writer) anyerror!void {
+        const l: *Live = @ptrCast(@alignCast(userdata.?));
+        const o = l.opts;
+        const sw = l.c.drawer.swapchain;
+        try w.print("{{\"scene\":\"{s}\",\"frames\":{d},\"scene_missed\":{d},\"window\":[{d},{d}],\"swapchain\":[{d},{d}],\"surface_scale\":{d:.3},\"surface_active\":{},", .{
+            if (l.night) "night" else "phone",
+            l.frames,
+            l.scene_missed,
+            @as(u32, @intFromFloat(l.last_window[0])),
+            @as(u32, @intFromFloat(l.last_window[1])),
+            sw.width,
+            sw.height,
+            host.surface.scale(),
+            host.surface.active(),
+        });
+        const stats = l.c.drawer.scene3dStats();
+        try w.print("\"opts\":{{\"units\":{d},\"lights\":{d},\"light_range\":{d:.2},\"cards\":{},\"blend\":{},\"glow\":{},\"fog\":\"{s}\",\"fog_start\":{d:.1},\"fog_end\":{d:.1},\"spin\":{}}},", .{
+            o.units, o.lights, o.light_range, o.cards, o.blend, o.glow, @tagName(o.fog), o.fog_start, o.fog_end, o.spin,
+        });
+        try w.print("\"draws\":{d},\"vat\":{d},\"lights_visible\":{d},\"lights_submitted\":{d},\"cluster_overflows\":{d},\"lights_dropped\":{d},\"fingers\":{d},", .{ stats.draws, stats.vat, stats.lights_visible, stats.lights_submitted, stats.cluster_overflows, stats.lights_dropped, if (liveCtx) |ctx| ctx.fingers.active().len else 0 });
+        const hs = host.haptics.stats();
+        try w.print("\"pad\":{{\"open\":{},\"name\":\"{s}\",\"added\":{d},\"removed\":{d},\"last_button\":\"{s}\",\"presses\":{d},\"trigger\":{d},\"stick\":[{d},{d}],\"trigger_rumbles\":{d}}},", .{
+            l.pad != null, std.mem.sliceTo(&l.pad_name, 0), l.pad_added, l.pad_removed, std.mem.sliceTo(&l.pad_button, 0), l.pad_presses, l.pad_trigger, l.pad_stick[0], l.pad_stick[1], l.pad_rumbles,
+        });
+        try w.print("\"touch_downs\":{d},\"haptics\":{{\"requested\":{d},\"performed\":{d},\"failed\":{d},\"device\":\"{s}\"}}}}", .{ l.touch_downs, hs.requested, hs.performed, hs.failed, @tagName(hs.device) });
+    }
+
+    const set_spec: Agent.Spec = .{
+        .description = "Change the live scene: KEY=VALUE pairs. scale (0.5 to 1, host.app.setSurfaceScale), units, lights, light_range, cards, blend, glow, spin (0 or 1), fog (off, point, depth, radial), fog_start, fog_end, reset (counters).",
+        .args = &.{.{ .name = "pairs", .type = "string", .required = true, .doc = "For example: scale=0.8 fog=point." }},
+        .example = "gk-ctl call live.set scale=0.8 cards=1",
+    };
+
+    fn setAction(userdata: ?*anyopaque, args: []const u8, w: *std.Io.Writer) anyerror!void {
+        const l: *Live = @ptrCast(@alignCast(userdata.?));
+        var it = std.mem.tokenizeAny(u8, args, " ,\t\r\n");
+        while (it.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return fail(w, "Use KEY=VALUE pairs: live.set scale=0.8.");
+            const key = pair[0..eq];
+            const value = pair[eq + 1 ..];
+            const num = std.fmt.parseFloat(f32, value) catch 0;
+            const o = &l.opts;
+            if (eql(key, "scale")) {
+                if (!(num >= 0.5 and num <= 1)) return fail(w, "scale is 0.5 to 1.");
+                host.app.setSurfaceScale(num);
+            } else if (eql(key, "units")) {
+                o.units = @intFromFloat(std.math.clamp(num, 1, @as(f32, Crowd3d.max_units)));
+            } else if (eql(key, "lights")) {
+                o.lights = @intFromFloat(std.math.clamp(num, 2, @as(f32, live_max_lights)));
+            } else if (eql(key, "light_range")) {
+                o.light_range = std.math.clamp(num, 0.1, 10);
+            } else if (eql(key, "cards")) {
+                o.cards = num != 0;
+            } else if (eql(key, "blend")) {
+                o.blend = num != 0;
+            } else if (eql(key, "glow")) {
+                o.glow = num != 0;
+            } else if (eql(key, "spin")) {
+                o.spin = num != 0;
+            } else if (eql(key, "fog_start")) {
+                o.fog_start = num;
+            } else if (eql(key, "fog_end")) {
+                o.fog_end = num;
+            } else if (eql(key, "fog")) {
+                o.fog = std.meta.stringToEnum(@TypeOf(o.fog), value) orelse return fail(w, "fog is off, point, depth or radial.");
+            } else if (eql(key, "reset")) {
+                l.scene_missed = 0;
+            } else return fail(w, "Unknown key.");
+        }
+        l.scene_missed = 0;
+        try w.writeAll("{\"ok\":true}");
+    }
+
+    fn eql(a: []const u8, b: []const u8) bool {
+        return std.mem.eql(u8, a, b);
+    }
+
+    fn cstr(text: [*c]const u8) []const u8 {
+        return if (text == null) "?" else std.mem.span(text);
+    }
+
+    fn fail(w: *std.Io.Writer, hint: []const u8) !void {
+        try w.print("{{\"ok\":false,\"error\":\"bad live.set\",\"code\":\"bad_args\",\"hint\":\"{s}\"}}", .{hint});
+    }
+};
+
+var liveCtx: ?*host.app.Context = null;
+const Agent = host.agent.Agent;
 
 // ---------------------------------------------------------------------------------------------------------------- sharp scene
 
@@ -1459,6 +1781,10 @@ const Game = struct {
         .fixed_step = 60,
         .asset_root = "devrun",
         .pre_init = preInit,
+        .fingers = .{},
+        .init_flags = sdl.SDL_INIT_GAMEPAD,
+        .haptics = .{ .gamepad = true },
+        .android = .{ .surface_scale = options.surface_scale },
     };
 
     counter: Counter = undefined,
@@ -1467,9 +1793,14 @@ const Game = struct {
     mode: [92]u8 = undefined,
     out: [std.fs.max_path_bytes]u8 = undefined,
     ready: bool = false,
+    live: ?*Live = null,
 
+    /// Portrait for the timed runs; the live scenes also turn with the phone, to check the surface after a rotation.
     fn preInit(_: *const host.app.PreInitContext) !void {
-        if (!sdl.SDL_SetHint(sdl.SDL_HINT_ORIENTATIONS, "Portrait")) return error.PortraitUnavailable;
+        var mode: [92]u8 = undefined;
+        const len: usize = @intCast(@max(0, __system_property_get("debug.gabkit.devrun.mode", &mode)));
+        const turns = std.mem.startsWith(u8, mode[0..len], "live");
+        if (!sdl.SDL_SetHint(sdl.SDL_HINT_ORIENTATIONS, if (turns) "Portrait LandscapeLeft LandscapeRight" else "Portrait")) return error.PortraitUnavailable;
     }
 
     /// Every startup failure is logged with its step and path, then the end marker, so a run never ends silently.
@@ -1497,6 +1828,14 @@ const Game = struct {
 
         // App-specific external storage exists once Java has asked for it, which SDL_GetAndroidExternalStoragePath does.
         // Fall back to internal storage so the run still saves shots when the external directory is unusable.
+        if (mode_len >= 4 and std.mem.eql(u8, g.mode[0..4], "live")) {
+            step.* = "start the live scene";
+            const night = std.mem.eql(u8, g.mode[0..mode_len], "live-night");
+            g.live = try Live.create(std.heap.c_allocator, ctx, night);
+            log("DEVRUN LIVE scene={s} surface_scale_config={d:.2}", .{ if (night) "night" else "phone", options.surface_scale });
+            return;
+        }
+
         step.* = "create shots directory";
         const roots = [_]?[*:0]const u8{ sdl.SDL_GetAndroidExternalStoragePath(), sdl.SDL_GetAndroidInternalStoragePath() };
         var out: ?[]const u8 = null;
@@ -1536,7 +1875,8 @@ const Game = struct {
         g.ready = true;
     }
 
-    pub fn event(_: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
+    pub fn event(g: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
+        if (g.live) |l| l.event(e);
         switch (e) {
             .back => ctx.stop = true,
             .background => log("Background", .{}),
@@ -1546,14 +1886,18 @@ const Game = struct {
     }
 
     /// The jobs create drawers and pipelines, which the host refuses inside `frame` (the compose window), so they run here.
-    pub fn tick(g: *Game, ctx: *host.app.Context, _: f32) !void {
+    pub fn tick(g: *Game, ctx: *host.app.Context, dt: f32) !void {
         if (ctx.stop) return;
+        if (g.live) |l| return l.tick(dt);
         if (!g.ready or g.runner.step()) ctx.stop = true;
     }
 
-    pub fn frame(_: *Game, _: *host.app.Context, _: f32) !void {}
+    pub fn frame(g: *Game, ctx: *host.app.Context, _: f32) !void {
+        if (g.live) |l| try l.frame(ctx);
+    }
 
     pub fn quit(g: *Game, _: *host.app.Context) void {
+        if (g.live) |l| return l.destroy(std.heap.c_allocator);
         if (!g.ready) return;
         g.runner.releaseCrowd();
     }

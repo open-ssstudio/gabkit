@@ -1054,7 +1054,10 @@ pub fn build(b: *std.Build) void {
         .runtime = devrun_impostor,
         .clips = &.{ "walk:8", "attack:6" },
         .scale = 0.8,
+        .emission = true,
     });
+    const devrun_options = b.addOptions();
+    devrun_options.addOption(f32, "surface_scale", 1);
     const devrun_exe = executable(b, crowd_native, "devrun-smoke", "tools/devrun.zig");
     devrun_exe.root_module.addImport("gk_assets", crowd_native.host.import_table.get("gk_assets").?);
     devrun_exe.root_module.addImport("gk_mesh", crowd_native.host.import_table.get("gk_mesh").?);
@@ -1062,6 +1065,8 @@ pub fn build(b: *std.Build) void {
     devrun_exe.root_module.addImport("devrun_imp", devrun_imp_set.zig_module);
     devrun_exe.root_module.addAnonymousImport("devrun-imp-color.png", .{ .root_source_file = devrun_imp_set.color });
     devrun_exe.root_module.addAnonymousImport("devrun-imp-normal.png", .{ .root_source_file = devrun_imp_set.normal.? });
+    devrun_exe.root_module.addAnonymousImport("devrun-imp-emission.png", .{ .root_source_file = devrun_imp_set.emission.? });
+    devrun_exe.root_module.addOptions("devrun_options", devrun_options);
     const devrun_run = b.addRunArtifact(devrun_exe);
     devrun_run.addArg("--assets");
     devrun_run.addDirectoryArg2(devrun_baked, .{ .make_absolute = true });

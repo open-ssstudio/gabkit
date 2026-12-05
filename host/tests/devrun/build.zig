@@ -1,5 +1,6 @@
 //! The device run APK (GKIT-11, docs/host.md "Device runs"; the phone-013 test branch): `dev.gabkit.devrun`. `zig build devrun-apk` (from host/)
-//! installs `dev.gabkit.devrun.apk`, the timing build: Fast, frame profiler on (per-pass GPU timing), agent control off, arm64 only. The assets and
+//! installs `dev.gabkit.devrun.apk`: Fast, frame profiler on (per-pass GPU timing), the dev profile (live control and capture, for the `live` modes), arm64 only.
+//! `-Dsurface-scale=0.8` sets `Config.android.surface_scale`. The assets and
 //! the impostor set are baked here, at build time, from the generated humanoid glTF.
 const std = @import("std");
 const host = @import("gabkit_host");
@@ -15,8 +16,10 @@ const icons: @FieldType(Identity, "icons") = &.{
 
 var impostor_sources: std.Build.LazyPath = undefined;
 var core_dep: *std.Build.Dependency = undefined;
+var surface_scale: f32 = 1;
 
 pub fn build(b: *std.Build) void {
+    surface_scale = b.option(f32, "surface-scale", "Config.android.surface_scale of the app (0.5 to 1, default 1 = off)") orelse 1;
     const dep = b.dependency("gabkit_host", .{ .target = b.graph.host, .optimize = .fast });
     // The pack: the generator writes the glTF and its import settings, the baker turns them into main.gkpack (a mesh and a vertex-animation texture).
     core_dep = dep.builder.dependency("gabkit", .{ .target = b.graph.host, .optimize = .ReleaseSafe, .mesh = true, .anim3d = true });
@@ -38,6 +41,7 @@ pub fn build(b: *std.Build) void {
     // The timing build: Fast, the frame profiler on (per-pass GPU timing needs it), agent control off, arm64 only (the phone).
     const apk = host.addAndroidApk(b, dep, .{
         .optimize = .fast,
+        .profile = .dev,
         .host = .{ .profiler = true },
         .abis = &.{.arm64_v8a},
         .create_game = game,
@@ -48,7 +52,8 @@ pub fn build(b: *std.Build) void {
             .label = "GabKit Device Run",
             .version_code = 1,
             .version_name = "1.0",
-            .orientation = .portrait,
+            .orientation = .unspecified,
+            .vibrate = true,
             .icons = icons,
         },
     });
@@ -79,7 +84,10 @@ fn game(
         .runtime = impostor,
         .clips = &.{ "walk:8", "attack:6" },
         .scale = 0.8,
+        .emission = true,
     });
+    const options = b.addOptions();
+    options.addOption(f32, "surface_scale", surface_scale);
     const root = b.createModule(.{
         .root_source_file = dep.path("tools/devrun.zig"),
         .target = target,
@@ -93,5 +101,7 @@ fn game(
     });
     root.addAnonymousImport("devrun-imp-color.png", .{ .root_source_file = set.color });
     root.addAnonymousImport("devrun-imp-normal.png", .{ .root_source_file = set.normal.? });
+    root.addAnonymousImport("devrun-imp-emission.png", .{ .root_source_file = set.emission.? });
+    root.addOptions("devrun_options", options);
     return root;
 }
