@@ -328,6 +328,7 @@ fn decorate(t: *const Tree, n: *const Node, command: draw.Command, filters: bool
         .quad => |*q| {
             q.filter = filter;
             q.fill = fill;
+            q.material = n.material;
             if (n.p.tile) |tile| {
                 q.repeat = true;
                 // The window onto the texture is the node's size in texels, moved by the wrapped offset in repeats.

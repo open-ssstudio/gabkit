@@ -197,7 +197,7 @@ pub fn hash(m: *const Material) u64 {
 /// SPIR-V and MSL of one compiled variant, as `pipeline.shader` takes them.
 pub const Code = [2][]const u8;
 
-/// A game's own fragment shader: the four variants `host/scripts/shaders.sh` builds from one source that includes
+/// A game's own fragment shader: the variants `host/scripts/shaders.sh` builds from one source that includes
 /// material.glsl. The straight variants are optional; without them the material cannot draw with
 /// `.straight_alpha` blend.
 pub const Desc = struct {
@@ -210,6 +210,11 @@ pub const Desc = struct {
     fragment_array: Code,
     fragment_straight: ?Code = null,
     fragment_straight_array: ?Code = null,
+    /// The variants a UI node's material draws with under a soft mask (`NAME-masked-straight.frag` and `-array`, built with
+    /// `-DMATERIAL_MASKED`). Optional: a shader compiled before they existed still draws, but a mask over it fails the
+    /// frame with `error.UnmaskableMaterial` until it is compiled again with `host/scripts/shaders.sh --material`.
+    fragment_masked_straight: ?Code = null,
+    fragment_masked_straight_array: ?Code = null,
     /// Samplers the shader reads: 1 (the sprite) or 2 (plus `Material.texture`).
     samplers: u8 = 2,
 };
@@ -242,6 +247,15 @@ pub const Registry = struct {
         const desc = r.custom[slot - 1] orelse return false;
         if (!straight) return true;
         return (if (array) desc.fragment_straight_array else desc.fragment_straight) != null;
+    }
+
+    /// Whether `id` can draw under a soft mask: a UI node's material (straight-alpha blend, `array` for atlas pages). The
+    /// built-ins always can; a custom shader needs its masked variants.
+    pub fn supportsMasked(r: *const Registry, id: MaterialId, array: bool) bool {
+        const slot = shaderSlot(id) orelse return id == .default;
+        if (slot == 0) return r.builtin;
+        const desc = r.custom[slot - 1] orelse return false;
+        return (if (array) desc.fragment_masked_straight_array else desc.fragment_masked_straight) != null;
     }
 };
 

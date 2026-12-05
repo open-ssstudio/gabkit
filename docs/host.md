@@ -1575,7 +1575,7 @@ references go into the run (`batch.Run.mask`); a mask change breaks the run.
 Masked runs use `Set.masked` pipelines with shaders `sprite-mask.frag`, `sprite-mask-array.frag` and `glyph-mask.frag`
 (shared code in `shaders/mask.glsl`; no vertex shader change, the fragment uses `gl_FragCoord`). They bind five samplers (the
 sprite, then a 2D and an array sampler per mask level, with 1x1 white dummies for unused ones) and a fragment uniform block at set 3. A mask texture is
-sampled with the linear sampler, at layer 0 of an array texture (a mask must be a plain texture or sit on layer 0). A material run draws unmasked. The mask pipelines and the dummy array texture are built lazily, at the first frame boundary (the top of `render`, `present` or `warm`) whose frame has a masked UI layer, never mid-frame; a game without masks pays for neither. A game with masks calls `Drawer.prepareMasks()` at a loading screen (a frame boundary, outside `Game.frame`; it fails with `error.MasksPreparedWhileComposing` inside the compose window) so the first masked frame does not compile pipelines on a phone. A run without a mask
+sampled with the linear sampler, at layer 0 of an array texture (a mask must be a plain texture or sit on layer 0). A UI node's material draws under a mask through its own masked variant ([Materials on UI nodes](#materials-on-ui-nodes)). The mask pipelines and the dummy array texture are built lazily, at the first frame boundary (the top of `render`, `present` or `warm`) whose frame has a masked UI layer, never mid-frame; a game without masks pays for neither. A game with masks calls `Drawer.prepareMasks()` at a loading screen (a frame boundary, outside `Game.frame`; it fails with `error.MasksPreparedWhileComposing` inside the compose window) so the first masked frame does not compile pipelines on a phone. A run without a mask
 takes the old pipelines and bytes, so unmasked frames, shots and draw digests are unchanged. The frame digest includes mask data only for masked runs. **A host must forward `list.mask_table`** with `list.commands` (`UiLayer.mask_table`, or `Frame.ui_mask_table` in the flat form): the emitter always gives masked commands their references, and a missing table fails the frame with `error.BadMaskRef`. Hits are never alpha-tested.
 After editing `shaders/*.frag` (or `shaders/env3d/*`, the optional `gk_env3d` module's, with their own `shaders/env3d/SHA256SUMS`), run `zig build shaders -Dregenerate-shaders=true` and commit the spv, msl and `SHA256SUMS`.
 
@@ -2128,9 +2128,10 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    disk). Do not copy it: the build adds its directory with `-I`. `host/tests/consumer/materials/stripes.frag` is a small
    consumer-owned example, `host/shaders/custom/checker.frag` GabKit's own test shader.
 2. Compile it with `host/scripts/shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material NAME.frag --out DIR` (or set
-   `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` to built tools and drop the two source arguments). It writes four variants
+   `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` to built tools and drop the two source arguments). It writes six variants
    into `DIR` (`NAME.frag`, `NAME-array.frag` for atlas array pages, `NAME-straight.frag`, `NAME-straight-array.frag` for
-   the straight-alpha blend, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against) and
+   the straight-alpha blend, and `NAME-masked-straight.frag` and `NAME-masked-straight-array.frag` for a UI node under a
+   soft mask, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against) and
    `SHA256SUMS`. Each artifact embeds a hash of the source, `material.glsl` and anything they include. Commit `DIR`: a
    normal build needs no shader tools. The MSL is generated, **unverified on Metal**.
 3. In the game's `build.zig`, turn `DIR` into an importable module (`gabkit` is `b.dependency("gabkit_host", ...)`):
@@ -2260,6 +2261,55 @@ move). `FrameStats.material_switches` (`Stats.material_switches`, `gk-ctl profil
 **Not done (follow-ups).** A noise texture for dissolve (the hash is blocky by design); per-instance colour. The MSL
 outputs are generated and unverified. Custom shaders reload live in dev builds ("Live shaders" above), and a particle
 layer takes a material ([below](#particle-layer-materials)).
+
+### Materials on UI nodes
+
+A sprite node can draw with a material: glow, scrim, liquid or any registered custom shader on a node of a UI screen. The
+material is a runtime choice of the game, not part of the screen's format.
+
+```zig
+const materials = [_]gpu.Material{ .glow(gold, 2, 6, 1), .custom(liquid, LiquidParams{ ... }, 0, null) };
+try screen.tree.setMaterial(glow_node, 1);          // one-based slot of the table below; 0 takes the material back
+// each frame, with the layer: the table may change every frame (a glow that pulses), the slot stays
+.{ .ui = .{ .commands = list.commands, .paint_table = list.paint_table, .mask_table = list.mask_table,
+            .materials = &materials, .textures = textures } }
+```
+
+`Tree.setMaterial(node, slot)` re-emits only that node, and `Quad.material` carries the slot. `UiLayer.materials` (or
+`Frame.ui_materials` in the flat form) is the table: a game forwards it with the other tables. The drawer draws the node's
+quad like a world sprite with that material, with the straight-alpha blend, so a material needs its straight variants.
+What the node's sprite does, the material does:
+
+- **Paint pose.** The quad is the node's own, so a paint pivot, rotation and scale (`setPaintTransform`, a scroll) move
+  the material with it. A material with padding (a glow) grows the quad about the node's centre before the pose applies,
+  so the glow turns with the sprite.
+- **Soft masks.** A node under a soft mask is clipped and faded by it exactly as a plain sprite node is, a glow's
+  padding included, for a rectangle, a sprite, a nine-slice and a nested mask, hard (alpha 1) or soft. Nothing in a custom
+  shader's source changes: `shaders.sh --material` builds two more variants of it with `-DMATERIAL_MASKED`
+  (`NAME-masked-straight` and `-array`), where `materialResult()` multiplies the result's alpha by `softMask()`, the same
+  function the sprite mask shader uses, and the mask block and samplers sit after the material's own (set 3 binding 1,
+  set 2 bindings 2 to 5). `GABKIT_MATERIAL_ABI` stays 1: an older compiled shader still draws, and a mask over it fails the
+  frame with `error.UnmaskableMaterial` until it is compiled again (`-Dregenerate-materials` in a game build). A shader
+  that returns before `materialResult` skips the mask, as it skips the blend conversion.
+- **Cost.** The masked variant adds the mask's own work to the material's: one texture sample for a textured mask level
+  (two for two nested textured masks, as for a plain masked sprite), none for a rectangle mask, and none for a fragment
+  the material leaves transparent (the padding of a glow outside its reach). The masked pipelines of a material are built
+  lazily, two per material and pipeline set: at the first frame boundary whose frame has a masked UI layer with a material
+  table (the top of `render`, `present` or `warm`), or by `Drawer.prepareMaskedMaterials` at a loading screen, and by
+  `registerMaterial` once they exist. A game with masks and no UI materials builds none, and neither does one with materials
+  and no masks.
+- **Draw runs.** A layer with a material table is prepared fresh each frame and never serves as the cached first layer
+  (like a layer with particles), because material runs index the frame's own table. Materials break runs as they do for
+  world sprites (`Stats.material_switches`).
+- **Limits.** Only sprite nodes (`draw.Quad`) take a material: a nine-slice, glyphs, rect lists and 3D views draw without
+  one. A tiled or filled sprite with a material fails with `error.InvalidSpriteTile`, as a tiled world sprite does. A slot
+  past the table fails with `error.BadMaterialRef`. A material draws with the point or linear filter, never `sharp`.
+  The second sampler (`Material.texture`) is nearest and unmipped, as for world sprites.
+
+Tests: `host/tests/drawer.zig` draws a glow and the custom checker shader under rectangle, hard and texture masks (2D and
+array), upright and rotated, and compares them with the unmasked frame scaled by the mask's coverage and with the plain
+sprite, checks the frame digest with and without an unused table, and counts allocations over warm frames.
+`zig build mask-demo -- --shot out.png` shows the glow, scrim and liquid cases.
 
 ### UI particles
 

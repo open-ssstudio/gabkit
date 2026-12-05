@@ -1821,7 +1821,23 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         const file = b.fmt("{s}{s}", .{ options.name, suffix });
         _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
     }
+    // The masked variants (a UI node's material under a soft mask) are new: a `compiled` directory built before them still
+    // embeds, and a mask over its material then fails the frame until `-Dregenerate-materials` builds them.
+    const masked_suffixes = [_][]const u8{ "-masked-straight.frag.spv", "-masked-straight.frag.msl", "-masked-straight-array.frag.spv", "-masked-straight-array.frag.msl" };
+    const has_masked = options.regenerate or blk: {
+        b.root.access(b.graph.io, b.fmt("{s}/{s}{s}", .{ options.compiled, options.name, masked_suffixes[0] }), .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (has_masked) for (masked_suffixes) |suffix| {
+        const file = b.fmt("{s}{s}", .{ options.name, suffix });
+        _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
+    };
     const n = options.name;
+    const masked_fields = if (has_masked) b.fmt(
+        \\    .fragment_masked_straight = .{{ @embedFile("{[n]s}-masked-straight.frag.spv"), @embedFile("{[n]s}-masked-straight.frag.msl") }},
+        \\    .fragment_masked_straight_array = .{{ @embedFile("{[n]s}-masked-straight-array.frag.spv"), @embedFile("{[n]s}-masked-straight-array.frag.msl") }},
+        \\
+    , .{ .n = n }) else "";
     const source = b.fmt(
         \\pub const name = "{[n]s}";
         \\/// The GABKIT_MATERIAL_ABI the shader was compiled against.
@@ -1837,10 +1853,10 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\    .fragment_array = .{{ @embedFile("{[n]s}-array.frag.spv"), @embedFile("{[n]s}-array.frag.msl") }},
         \\    .fragment_straight = .{{ @embedFile("{[n]s}-straight.frag.spv"), @embedFile("{[n]s}-straight.frag.msl") }},
         \\    .fragment_straight_array = .{{ @embedFile("{[n]s}-straight-array.frag.spv"), @embedFile("{[n]s}-straight-array.frag.msl") }},
-        \\    }};
+        \\{[masked]s}    }};
         \\}}
         \\
-    , .{ .n = n, .samplers = options.samplers });
+    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields });
     return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
 }
 

@@ -79,7 +79,7 @@ const compile_timeout_s = 30;
 const poll_ns = 50 * std.time.ns_per_ms;
 const posix = @import("builtin").os.tag != .windows;
 const max_output = 64 << 10;
-const suffixes = [_][]const u8{ ".frag.spv", ".frag.msl", "-array.frag.spv", "-array.frag.msl", "-straight.frag.spv", "-straight.frag.msl", "-straight-array.frag.spv", "-straight-array.frag.msl" };
+const suffixes = [_][]const u8{ ".frag.spv", ".frag.msl", "-array.frag.spv", "-array.frag.msl", "-straight.frag.spv", "-straight.frag.msl", "-straight-array.frag.spv", "-straight-array.frag.msl", "-masked-straight.frag.spv", "-masked-straight.frag.msl", "-masked-straight-array.frag.spv", "-masked-straight-array.frag.msl" };
 const log = std.log.scoped(.shader_reload);
 
 /// One line for stderr (the game's `std.log`), `gk-ctl logs` and, while the dev tools listen, their console log (the game
@@ -574,6 +574,8 @@ const Impl = struct {
             .fragment_array = .{ files[2], files[3] },
             .fragment_straight = .{ files[4], files[5] },
             .fragment_straight_array = .{ files[6], files[7] },
+            .fragment_masked_straight = .{ files[8], files[9] },
+            .fragment_masked_straight_array = .{ files[10], files[11] },
         });
     }
 
@@ -775,7 +777,7 @@ const Rig = struct {
                 \\  exit 1
                 \\fi
                 \\mkdir -p "$out"
-                \\for s in .frag.spv .frag.msl -array.frag.spv -array.frag.msl -straight.frag.spv -straight.frag.msl -straight-array.frag.spv -straight-array.frag.msl; do
+                \\for s in .frag.spv .frag.msl -array.frag.spv -array.frag.msl -straight.frag.spv -straight.frag.msl -straight-array.frag.spv -straight-array.frag.msl -masked-straight.frag.spv -masked-straight.frag.msl -masked-straight-array.frag.spv -masked-straight-array.frag.msl; do
                 \\  cat "$src" > "$out/$name$s"
                 \\done
                 \\echo {d} > "$out/$name.abi"

@@ -73,6 +73,8 @@ pub const Node = struct {
     texture: ?draw.TextureId = null,
     /// The rect list `Tree.setRects` gave the node, borrowed from the caller.
     rects: []const draw.RectFill = &.{},
+    /// The material slot `Tree.setMaterial` gave the node's sprite (`draw.Quad.material`); zero for none.
+    material: u16 = 0,
     rect: draw.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     own_ink: paint.Ink = .{},
     subtree_ink: paint.Ink = .{},
@@ -1986,6 +1988,19 @@ pub const Tree = struct {
     pub fn setRects(t: *Tree, node_id: Id, items: []const draw.RectFill) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
         t.nodes[id].rects = items;
+        t.revision +%= 1;
+        t.markPaint(id);
+    }
+
+    /// Draws the node's sprite with the material at one-based `material` of the host's material table (`UiLayer.materials`), or
+    /// with the plain sprite shader for 0. The material follows the node's paint pose and soft masks like the sprite
+    /// does. It applies to a sprite node: a nine-slice or a tiled or filled sprite draws without it, or fails the frame
+    /// (docs/ui-stack.md, "Materials"). Only this node is emitted again. Not part of the screen's format, and not carried
+    /// over a hot reload.
+    pub fn setMaterial(t: *Tree, node_id: Id, material: u16) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        if (t.nodes[id].material == material) return;
+        t.nodes[id].material = material;
         t.revision +%= 1;
         t.markPaint(id);
     }

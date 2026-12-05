@@ -4986,6 +4986,344 @@ test "the flat frame form forwards ui_mask_table, and a masked command without i
     try std.testing.expectError(error.BadMaskRef, headless.prepare(64, 64, .{ .ui_commands = &commands }));
 }
 
+// Materials on UI nodes (docs/host.md "Materials on UI nodes"): a quad command with `material` draws that material,
+// under the command's paint pose and soft masks.
+
+const mat_blob_px = blk: {
+    // 8 x 8: an opaque 4 x 4 core in the middle with a soft rim, so a glow has an edge to follow.
+    var px: [8 * 8 * 4]u8 = @splat(0);
+    for (0..8) |y| for (0..8) |x| {
+        const inside = x >= 2 and x < 6 and y >= 2 and y < 6;
+        const rim = x >= 1 and x < 7 and y >= 1 and y < 7;
+        const a: u8 = if (inside) 255 else if (rim) 90 else 0;
+        px[(y * 8 + x) * 4 ..][0..4].* = .{ 255, 255, 255, a };
+    };
+    break :blk px;
+};
+const mat_orange: ui.draw.Color = .{ .r = 255, .g = 154, .b = 60, .a = 255 };
+fn matQuad(material: u16, refs: ui.draw.MaskRefs, slot: u16) ui.draw.Command {
+    return .{ .quad = .{
+        .texture = 2,
+        .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
+        .dst = .{ .x = 40, .y = 40, .w = 16, .h = 16 },
+        .tint = mask_white,
+        .mask = refs,
+        .paint_slot = slot,
+        .material = material,
+    } };
+}
+
+/// Rotates by `degrees` about the point (48, 48), the centre of `matQuad`'s sprite.
+fn matPose(degrees: f32) ui.draw.PaintEntry {
+    const r = degrees * std.math.pi / 180.0;
+    const c = @cos(r);
+    const s = @sin(r);
+    return .{ .x = .{ c, -s, 48 - c * 48 + s * 48, 1 }, .y = .{ s, c, 48 - s * 48 - c * 48, 0 } };
+}
+
+const MatRig = struct {
+    rig: MaskRig,
+    blob: gpu.Texture,
+    mask_texture: ?gpu.Texture = null,
+
+    fn init(m: *MatRig) !void {
+        try m.rig.init();
+        errdefer m.rig.deinit();
+        try m.rig.drawer.enableMaterials();
+        m.blob = try m.rig.drawer.loadRgba(&mat_blob_px, 8, 8, 32);
+        m.mask_texture = null;
+    }
+
+    fn deinit(m: *MatRig) void {
+        if (m.mask_texture) |t| m.rig.drawer.releaseTexture(t);
+        m.rig.drawer.releaseTexture(m.blob);
+        m.rig.deinit();
+    }
+
+    /// Draws `commands` (texture 0 solid, 1 the mask texture if any, 2 the blob) and reads the frame into `out`.
+    fn draw(m: *MatRig, commands: []const ui.draw.Command, masks: []const ui.draw.MaskEntry, paints: []const ui.draw.PaintEntry, materials: []const gpu.Material, out: *[mask_size * mask_size * 4]u8) !void {
+        const textures = [_]?gpu.Texture{ m.rig.solid, m.mask_texture, m.blob };
+        _ = try m.rig.drawer.render(m.rig.target, .{ .clear = mask_black, .layers = &.{.{ .ui = .{
+            .commands = commands,
+            .mask_table = masks,
+            .paint_table = paints,
+            .materials = materials,
+            .textures = &textures,
+        } }} });
+        try m.rig.target.readRgba(out);
+    }
+};
+
+/// Expects `masked` to be the unmasked frame scaled by `coverage(x, y)` (the clear colour is black), within `tolerance`.
+fn expectScaled(name: []const u8, unmasked: []const u8, masked: []const u8, tolerance: i32, comptime coverage: fn (x: usize, y: usize) f32) !void {
+    var bad: usize = 0;
+    var first: [2]usize = .{ 0, 0 };
+    for (0..mask_size) |y| for (0..mask_size) |x| {
+        const k = coverage(x, y);
+        for (0..3) |channel| {
+            const expected: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(unmasked[(y * mask_size + x) * 4 + channel])) * k));
+            if (@abs(expected - @as(i32, masked[(y * mask_size + x) * 4 + channel])) > tolerance) {
+                if (bad == 0) first = .{ x, y };
+                bad += 1;
+            }
+        }
+    };
+    if (bad != 0) std.debug.print("{s}: {d} channels differ, first at ({d}, {d})\n", .{ name, bad, first[0], first[1] });
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+fn halfRect(x: usize, y: usize) f32 {
+    return if (x >= 48 and x < 100 and y >= 20 and y < 100) 0.5 else 0;
+}
+
+fn hardRect(x: usize, y: usize) f32 {
+    return if (x >= 44 and x < 100 and y >= 20 and y < 52) 1 else 0;
+}
+
+fn lit(pixels: []const u8, x: usize, y: usize) bool {
+    const p = pixels[(y * mask_size + x) * 4 ..][0..3];
+    return p[0] != 0 or p[1] != 0 or p[2] != 0;
+}
+
+fn maxDifference(a: []const u8, b: []const u8) i32 {
+    var most: i32 = 0;
+    for (0..mask_size * mask_size) |i| for (0..3) |channel| {
+        most = @max(most, @as(i32, @intCast(@abs(@as(i32, a[i * 4 + channel]) - @as(i32, b[i * 4 + channel])))));
+    };
+    return most;
+}
+
+test "a glow on a UI node is clipped and faded by a soft mask and a hard mask, upright and rotated" {
+    var m: MatRig = undefined;
+    try m.init();
+    defer m.deinit();
+    const materials = [_]gpu.Material{gpu.Material.glow(mat_orange, 1, 3, 1)};
+    const paints = [_]ui.draw.PaintEntry{ .{}, matPose(30) };
+    var unmasked: [mask_size * mask_size * 4]u8 = undefined;
+    var masked: [mask_size * mask_size * 4]u8 = undefined;
+
+    // A rectangle mask at one half alpha keeps the right half of the node, faded; the left half and the glow beside it go.
+    var half = rectMask(48, 20, 52, 80);
+    half.alpha = 0.5;
+    for ([_]u16{ 0, 1 }) |slot| {
+        try m.draw(&.{matQuad(1, .{ 0, 0 }, slot)}, &.{}, &paints, &materials, &unmasked);
+        try m.draw(&.{matQuad(1, .{ 1, 0 }, slot)}, &.{half}, &paints, &materials, &masked);
+        try expectScaled(if (slot == 0) "glow, half mask" else "glow, rotated, half mask", &unmasked, &masked, 2, halfRect);
+    }
+    // The glow really is there: beside the sprite's body, outside its own rectangle, and the mask takes the left part away.
+    try m.draw(&.{matQuad(1, .{ 0, 0 }, 0)}, &.{}, &paints, &materials, &unmasked);
+    try std.testing.expect(lit(&unmasked, 38, 48));
+    try std.testing.expect(lit(&unmasked, 58, 48));
+    try m.draw(&.{matQuad(1, .{ 1, 0 }, 0)}, &.{half}, &paints, &materials, &masked);
+    try std.testing.expect(!lit(&masked, 38, 48));
+    try std.testing.expect(lit(&masked, 58, 48));
+
+    // A hard mask (alpha 1) is a clip: inside it the pixels are the unmasked ones, outside nothing, rotated too.
+    const hard = rectMask(44, 20, 56, 32);
+    for ([_]u16{ 0, 1 }) |slot| {
+        try m.draw(&.{matQuad(1, .{ 0, 0 }, slot)}, &.{}, &paints, &materials, &unmasked);
+        try m.draw(&.{matQuad(1, .{ 1, 0 }, slot)}, &.{hard}, &paints, &materials, &masked);
+        try expectScaled(if (slot == 0) "glow, hard mask" else "glow, rotated, hard mask", &unmasked, &masked, 1, hardRect);
+    }
+}
+
+test "a UI node's material under a soft mask texture matches the plain sprite, on a 2D and an array mask" {
+    var m: MatRig = undefined;
+    try m.init();
+    defer m.deinit();
+    // The tint material multiplies by white: the sprite itself, through the material shader.
+    const materials = [_]gpu.Material{ gpu.Material.tint(mask_white, .multiply), gpu.Material.glow(mat_orange, 1, 3, 1) };
+    const paints = [_]ui.draw.PaintEntry{ .{}, matPose(30) };
+    var plain: [mask_size * mask_size * 4]u8 = undefined;
+    var shaded: [mask_size * mask_size * 4]u8 = undefined;
+    var unmasked: [mask_size * mask_size * 4]u8 = undefined;
+    // Four texels across 64 px (16 each): alpha 1, 2/3, 1/3 and 0 at the texel centres 40, 56, 72 and 88.
+    const entry: ui.draw.MaskEntry = .{
+        .texture = 1,
+        .edges = .{ .{ 32, 32, 96, 96 }, .{ 24, 24, 72, 72 } },
+        .texels = .{ .{ 0, 0, 4, 4 }, .{ 0, 0, 1, 1 } },
+    };
+    for ([_]bool{ false, true }) |array| {
+        if (m.mask_texture) |t| m.rig.drawer.releaseTexture(t);
+        m.mask_texture = try m.rig.alphaTexture(4, 1, .{ 255, 170, 85, 0 }, array);
+        for ([_]u16{ 0, 1 }) |slot| {
+            try m.draw(&.{matQuad(0, .{ 1, 0 }, slot)}, &.{entry}, &paints, &.{}, &plain);
+            try m.draw(&.{matQuad(1, .{ 1, 0 }, slot)}, &.{entry}, &paints, &materials, &shaded);
+            try std.testing.expect(maxDifference(&plain, &shaded) <= 3);
+            // And it is the soft mask: a lit pixel of the plain sprite is dimmer toward the right.
+            try std.testing.expect(lit(&plain, 46, 48));
+        }
+        // The glow under the same mask: the unmasked frame, scaled by the mask's alpha at the texel centres.
+        try m.draw(&.{matQuad(2, .{ 0, 0 }, 0)}, &.{}, &paints, &materials, &unmasked);
+        try m.draw(&.{matQuad(2, .{ 1, 0 }, 0)}, &.{entry}, &paints, &materials, &shaded);
+        for ([_]struct { x: usize, k: f32 }{ .{ .x = 40, .k = 1 }, .{ .x = 56, .k = 170.0 / 255.0 }, .{ .x = 72, .k = 85.0 / 255.0 }, .{ .x = 88, .k = 0 } }) |at| {
+            for ([_]usize{ 44, 48, 52 }) |y| {
+                for (0..3) |channel| {
+                    const want = @as(f32, @floatFromInt(unmasked[(y * mask_size + at.x) * 4 + channel])) * at.k;
+                    try std.testing.expect(@abs(want - @as(f32, @floatFromInt(shaded[(y * mask_size + at.x) * 4 + channel]))) <= 7);
+                }
+            }
+        }
+    }
+}
+
+test "the masked material pipelines are built at the first masked frame with a material table, not with the masks" {
+    var m: MatRig = undefined;
+    try m.init();
+    defer m.deinit();
+    const keep = [_]ui.draw.MaskEntry{rectMask(0, 0, 100, 100)};
+    var px: [mask_size * mask_size * 4]u8 = undefined;
+    // Masks without a material table: the soft-mask pipelines, no material variants.
+    try m.draw(&.{matQuad(0, .{ 1, 0 }, 0)}, &keep, &.{}, &.{}, &px);
+    try std.testing.expect(m.rig.drawer.masks_ready);
+    try std.testing.expect(!m.rig.drawer.mask_materials_ready);
+    // A table without a mask builds none either.
+    const materials = [_]gpu.Material{gpu.Material.glow(mat_orange, 1, 3, 1)};
+    try m.draw(&.{matQuad(1, .{ 0, 0 }, 0)}, &.{}, &.{}, &materials, &px);
+    try std.testing.expect(!m.rig.drawer.mask_materials_ready);
+    // Both together build them, for the material registered before and the one registered after.
+    try m.draw(&.{matQuad(1, .{ 1, 0 }, 0)}, &keep, &.{}, &materials, &px);
+    try std.testing.expect(m.rig.drawer.mask_materials_ready);
+    try std.testing.expect(m.rig.drawer.pipelines.masked_materials);
+    try m.rig.drawer.prepareMaskedMaterials(); // idempotent
+    gpu.Guard.compose_open = true;
+    try std.testing.expectError(error.MasksPreparedWhileComposing, m.rig.drawer.prepareMaskedMaterials());
+    gpu.Guard.compose_open = false;
+}
+
+test "a custom material is masked without a change to its source, and a shader without the variants is refused under a mask" {
+    var m: MatRig = undefined;
+    try m.init();
+    defer m.deinit();
+    const checker = try m.rig.drawer.registerMaterial(.{
+        .name = "checker",
+        .fragment = host.shaders.checker,
+        .fragment_array = host.shaders.checker_array,
+        .fragment_straight = host.shaders.checker_straight,
+        .fragment_straight_array = host.shaders.checker_straight_array,
+        .fragment_masked_straight = host.shaders.checker_masked_straight,
+        .fragment_masked_straight_array = host.shaders.checker_masked_straight_array,
+        .abi = gpu.material_abi,
+        .samplers = 1,
+    });
+    const old = try m.rig.drawer.registerMaterial(.{
+        .name = "checker-old",
+        .fragment = host.shaders.checker,
+        .fragment_array = host.shaders.checker_array,
+        .fragment_straight = host.shaders.checker_straight,
+        .fragment_straight_array = host.shaders.checker_straight_array,
+        .abi = gpu.material_abi,
+        .samplers = 1,
+    });
+    const params: CheckerParams = .{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } };
+    const materials = [_]gpu.Material{ gpu.Material.custom(checker, params, 0, null), gpu.Material.custom(old, params, 0, null) };
+    const paints = [_]ui.draw.PaintEntry{ .{}, matPose(30) };
+    var unmasked: [mask_size * mask_size * 4]u8 = undefined;
+    var masked: [mask_size * mask_size * 4]u8 = undefined;
+    var half = rectMask(48, 20, 52, 80);
+    half.alpha = 0.5;
+    for ([_]u16{ 0, 1 }) |slot| {
+        try m.draw(&.{matQuad(1, .{ 0, 0 }, slot)}, &.{}, &paints, &materials, &unmasked);
+        try m.draw(&.{matQuad(1, .{ 1, 0 }, slot)}, &.{half}, &paints, &materials, &masked);
+        try expectScaled(if (slot == 0) "checker, half mask" else "checker, rotated, half mask", &unmasked, &masked, 2, halfRect);
+    }
+    // Without a mask the old shader draws; under one it is refused, not drawn unmasked.
+    try m.draw(&.{matQuad(2, .{ 0, 0 }, 0)}, &.{}, &paints, &materials, &unmasked);
+    try std.testing.expect(lit(&unmasked, 48, 48));
+    try std.testing.expectError(error.UnmaskableMaterial, m.draw(&.{matQuad(2, .{ 1, 0 }, 0)}, &.{half}, &paints, &materials, &masked));
+    try std.testing.expectError(error.BadMaterialRef, m.draw(&.{matQuad(3, .{ 0, 0 }, 0)}, &.{}, &paints, &materials, &masked));
+    var filled = matQuad(1, .{ 0, 0 }, 0);
+    filled.quad.fill = .{ .amount = 0.5 };
+    try std.testing.expectError(error.InvalidSpriteTile, m.draw(&.{filled}, &.{}, &paints, &materials, &masked));
+}
+
+test "a UI material layer leaves other frames alone: same digest with an unused table, and warm frames allocate nothing" {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer headless.deinit();
+    try headless.inner.enableMaterials();
+    const tex = headless.texture(8, 8);
+    const textures = [_]?gpu.Texture{ tex, tex, tex };
+    const table = [_]ui.draw.MaskEntry{rectMask(0, 0, 100, 100)};
+    const commands = [_]ui.draw.Command{ matQuad(0, .{ 1, 0 }, 0), matQuad(0, .{ 0, 0 }, 0) };
+    const materials = [_]gpu.Material{gpu.Material.glow(mat_orange, 1, 3, 1)};
+    _ = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .mask_table = &table, .textures = &textures } }} });
+    const without = headless.digest();
+    _ = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .mask_table = &table, .materials = &materials, .textures = &textures } }} });
+    try std.testing.expectEqual(without, headless.digest());
+    // A node with the material is a run of its own with the material in the digest.
+    const glowing = [_]ui.draw.Command{ matQuad(0, .{ 1, 0 }, 0), matQuad(1, .{ 1, 0 }, 0), matQuad(0, .{ 1, 0 }, 0) };
+    const stats = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &glowing, .mask_table = &table, .materials = &materials, .textures = &textures } }} });
+    try std.testing.expectEqual(@as(usize, 3), stats.draws);
+    try std.testing.expect(headless.digest() != without);
+}
+
+test "patching the cached first layer with a material slot and no table is an error, not a crash" {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer headless.deinit();
+    try headless.inner.enableMaterials();
+    const tex = headless.texture(8, 8);
+    const textures = [_]?gpu.Texture{ tex, tex, tex };
+    var commands = [_]ui.draw.Command{ matQuad(0, .{ 0, 0 }, 0), matQuad(0, .{ 0, 0 }, 0) };
+    _ = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = 1 } }} });
+    commands[1] = matQuad(1, .{ 0, 0 }, 0);
+    try std.testing.expectError(error.BadMaterialRef, headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = 2, .patched = .{ .begin = 1, .end = 2 } } }} }));
+    // A default-material slot in the table is the plain sprite, also in a patch.
+    const table = [_]gpu.Material{.default};
+    _ = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .materials = &table, .textures = &textures, .revision = 3 } }} });
+}
+
+test "warm frames with a material under moving masks allocate nothing, on either allocator" {
+    sdl.SDL_GetMemoryFunctions(&Memory.original_malloc, &Memory.original_calloc, &Memory.original_realloc, &Memory.original_free);
+    try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
+    defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counts.allocator(), device, .{ .linear = true });
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    var target = try gpu.Offscreen.init(device, mask_size, mask_size);
+    defer target.deinit();
+    const solid = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+    defer drawer.releaseTexture(solid);
+    const shape = try drawer.loadRgba(&.{ 255, 255, 255, 255, 255, 255, 255, 90 }, 2, 1, 8);
+    defer drawer.releaseTexture(shape);
+    const blob = try drawer.loadRgba(&mat_blob_px, 8, 8, 32);
+    defer drawer.releaseTexture(blob);
+    const textures = [_]?gpu.Texture{ solid, shape, blob };
+    var outer: ui.draw.MaskEntry = .{ .texture = 1, .edges = .{ .{ 8, 8, 100, 100 }, .{ 8, 8, 100, 100 } }, .texels = .{ .{ 0, 0, 2, 2 }, .{ 0, 0, 1, 1 } }, .slot = 1 };
+    const inner = rectMask(20, 20, 60, 60);
+    const commands = [_]ui.draw.Command{ matQuad(1, .{ 1, 2 }, 1), matQuad(2, .{ 1, 0 }, 0), matQuad(0, .{ 1, 0 }, 1) };
+    var materials = [_]gpu.Material{ gpu.Material.glow(mat_orange, 1, 3, 1), gpu.Material.tint(mask_white, .multiply) };
+    var paints = [_]ui.draw.PaintEntry{ .{}, matPose(0) };
+    var calls: usize = 0;
+    var bytes: usize = 0;
+    var zig_calls: usize = 0;
+    for (0..24) |frame| {
+        if (frame == 8) {
+            try drawer.wait();
+            calls = Memory.calls.load(.monotonic);
+            bytes = Memory.bytes.load(.monotonic);
+            zig_calls = counts.alloc_index + counts.resize_index;
+        }
+        paints[1] = matPose(@floatFromInt(frame * 7));
+        outer.alpha = if (frame % 2 == 0) 1 else 0.75;
+        materials[0] = gpu.Material.glow(mat_orange, 1, 3, @as(f32, @floatFromInt(frame % 4)) / 4);
+        _ = try drawer.render(target, .{ .clear = mask_black, .layers = &.{.{ .ui = .{
+            .commands = &commands,
+            .mask_table = &.{ outer, inner },
+            .paint_table = &paints,
+            .materials = &materials,
+            .textures = &textures,
+        } }} });
+    }
+    try drawer.wait();
+    try std.testing.expectEqual(calls, Memory.calls.load(.monotonic));
+    try std.testing.expectEqual(bytes, Memory.bytes.load(.monotonic));
+    try std.testing.expectEqual(zig_calls, counts.alloc_index + counts.resize_index);
+}
+
 // UI particle runs (docs/host.md "UI particles"): a `.particles` command draws its node's instances at its place in draw
 // order, under the clip, the soft masks and the paint pose of the command.
 
