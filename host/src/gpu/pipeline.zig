@@ -73,6 +73,8 @@ pub const Set = struct {
     post: PostPipes = .{},
     /// Lighting (`initLight`, RGBA8 set only); null for a game that never enables it.
     light: LightPipes = .{},
+    /// 2D shapes (`initShape`); null for a game that never enables them.
+    shape: ?*sdl.SDL_GPUGraphicsPipeline = null,
 
     pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat, registry: *const materials.Registry) !Set {
         const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
@@ -146,6 +148,23 @@ pub const Set = struct {
                 set.sharp_instanced[1] = try create(device, instanced_vs, raw, format, straight, false);
             }
         }
+    }
+
+    /// Builds the 2D shape pipeline (`Drawer.enableShapes`): the sprite vertex stage, the shape fragment shader (no samplers,
+    /// no uniforms) and the premultiplied-over blend, which adds when the shader writes alpha 0.
+    pub fn initShape(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        device_api.Guard.pipelineCreation();
+        if (set.shape != null) return;
+        const vs = try shader(device, host.shaders.vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        const fs = try shader(device, host.shaders.shape, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+        set.shape = try create(device, vs, fs, format, blendState(.alpha), true);
+    }
+
+    pub fn releaseShape(set: *Set, device: device_api.Device) void {
+        if (set.shape) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        set.shape = null;
     }
 
     pub fn releaseSharp(set: *Set, device: device_api.Device) void {
@@ -379,6 +398,7 @@ pub const Set = struct {
     pub fn deinit(set: Set, device: device_api.Device) void {
         set.post.deinit(device);
         set.light.deinit(device);
+        if (set.shape) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         for (set.materials) |pipes| {
             for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
             for (pipes.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
@@ -400,6 +420,7 @@ pub const Set = struct {
     pub fn bindAll(set: Set, pass: *sdl.SDL_GPURenderPass) void {
         set.post.bindAll(pass);
         set.light.bindAll(pass);
+        if (set.shape) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         for (set.materials) |pipes| {
             for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
             for (pipes.instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
@@ -429,7 +450,7 @@ pub const Set = struct {
 
     /// The pipeline of a UI run under a soft mask (`Run.mask`); null for a run no mask shader covers.
     pub fn maskedFor(set: Set, run: batch.Run) ?*sdl.SDL_GPUGraphicsPipeline {
-        if (run.mask[0] == 0 or run.light) return null;
+        if (run.mask[0] == 0 or run.light or run.shape) return null;
         if (run.particles) return set.masked[3 + @as(usize, @intFromBool(run.straight_only))];
         if (run.instanced) return null;
         return switch (run.sample) {
@@ -448,6 +469,7 @@ pub const Set = struct {
 
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
         if (run.light) return set.light.point.?;
+        if (run.shape) return set.shape.?;
         if (run.particles) return set.particles[@intFromBool(run.straight_only)].?;
         if (run.instanced) return (if (run.sample.isSharp()) set.sharp_instanced else set.instanced)[@intFromBool(run.straight_only)].?;
         return switch (run.sample) {
