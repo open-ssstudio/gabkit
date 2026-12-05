@@ -227,18 +227,21 @@ pub const Pack = struct {
         };
     }
 
-    /// Binary search over the table; no allocation.
-    pub fn find(p: Pack, id: Id) ?Asset {
+    fn indexOf(p: Pack, id: Id) ?u32 {
         var lo: u32 = 0;
         var hi: u32 = p.count;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const e = p.bytes[entryOffset(mid)..][0..8];
-            const at_mid = std.mem.readInt(u64, e, .little);
-            if (at_mid == id) return p.at(mid);
+            const at_mid = std.mem.readInt(u64, p.bytes[entryOffset(mid)..][0..8], .little);
+            if (at_mid == id) return mid;
             if (at_mid < id) lo = mid + 1 else hi = mid;
         }
         return null;
+    }
+
+    /// Binary search over the table; no allocation.
+    pub fn find(p: Pack, id: Id) ?Asset {
+        return p.at(p.indexOf(id) orelse return null);
     }
 
     /// Like `find`, but the asset must be of `kind`.
@@ -284,14 +287,7 @@ pub const Pack = struct {
     /// caller cannot write (one compiled into the binary). Size `out` from `find(id).?.payload` of an unsealed
     /// pack, or from the entry's stored size minus `seal.header_len`. An entry that is not sealed is copied as it is.
     pub fn unsealInto(p: Pack, id: Id, key: *const Key, out: []u8) UnsealError![]const u8 {
-        var lo: u32 = 0;
-        var hi: u32 = p.count;
-        const index = while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            const at_mid = std.mem.readInt(u64, p.bytes[entryOffset(mid)..][0..8], .little);
-            if (at_mid == id) break mid;
-            if (at_mid < id) lo = mid + 1 else hi = mid;
-        } else return error.NotFound;
+        const index = p.indexOf(id) orelse return error.NotFound;
         const a = p.at(index);
         if (!a.sealed or p.unsealed) {
             if (out.len < a.payload.len) return error.BufferTooSmall;

@@ -56,6 +56,12 @@ pub const Options = struct {
     out: ?[]const u8 = null,
     /// The incremental cache folder (`--cache`); default is the baker's own (`OUT/.asset-cache`).
     cache: ?[]const u8 = null,
+    /// The seal key of a pack with sealed entries (docs/assets.md "Sealing"): every pack the watcher reads, baked, pushed or
+    /// `initial`, is verified and unsealed in place with it. The watcher keeps its own copy until `deinit`, which wipes it;
+    /// wipe yours. Null: a pack with sealed entries is an error.
+    key: ?*const gk_assets.Key = null,
+    /// The key file the baker needs (`--seal-key`) when the asset root seals assets and the watcher runs it.
+    seal_key_file: ?[]const u8 = null,
     /// The pack name: `<pack>.gkpack` in `out`, and the file name a `push` must announce.
     pack: []const u8 = "main",
     /// The pack to start from instead of reading `out/<pack>.gkpack` (copied). Needed without `source`.
@@ -110,6 +116,8 @@ const Impl = struct {
     gpa: std.mem.Allocator,
     io: Io,
     opts: Options,
+    /// A copy of `Options.key`, wiped by `deinit`.
+    key: ?gk_assets.Key = null,
     owned: std.ArrayList([]u8) = .empty,
     current: ?PackBuf = null,
     previous: ?PackBuf = null,
@@ -198,6 +206,9 @@ const Impl = struct {
         r.opts.ui_bake = try r.own(options.ui_bake);
         r.opts.out = try r.own(options.out);
         r.opts.cache = try r.own(options.cache);
+        r.opts.seal_key_file = try r.own(options.seal_key_file);
+        r.opts.key = null;
+        if (options.key) |key| r.key = key.*;
         r.opts.pack = try r.own(options.pack) orelse unreachable;
         if (r.opts.source != null) {
             r.skip = .{ try r.insideSource(r.opts.out), try r.insideSource(r.opts.cache) };
@@ -239,6 +250,7 @@ const Impl = struct {
         r.entries.deinit(r.gpa);
         if (r.current) |p| p.free(r.gpa);
         if (r.previous) |p| p.free(r.gpa);
+        if (r.key) |*key| std.crypto.secureZero(u8, key);
         if (r.last_error) |e| r.gpa.free(e);
         for (r.owned.items) |s| r.gpa.free(s);
         r.owned.deinit(r.gpa);
@@ -289,7 +301,7 @@ const Impl = struct {
         const copy = try r.gpa.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), bytes.len);
         errdefer r.gpa.free(copy);
         @memcpy(copy, bytes);
-        return .{ .bytes = copy, .view = try gk_assets.Pack.parse(copy) };
+        return .{ .bytes = copy, .view = try r.parsePack(copy) };
     }
 
     fn packPath(r: *Impl, buf: []u8) ![]const u8 {
@@ -307,7 +319,19 @@ const Impl = struct {
         const bytes = try r.gpa.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), len);
         errdefer r.gpa.free(bytes);
         if (try file.readPositionalAll(r.io, bytes, 0) != len) return error.ShortRead;
-        return .{ .bytes = bytes, .view = try gk_assets.Pack.parse(bytes) };
+        return .{ .bytes = bytes, .view = try r.parsePack(bytes) };
+    }
+
+    /// Parses `bytes` (the pack's own memory). A pack with sealed entries is checked against its content hashes and
+    /// unsealed in place with `Options.key`; without a key that is `error.SealKeyMissing`.
+    fn parsePack(r: *const Impl, bytes: []align(gk_assets.alignment) u8) !gk_assets.Pack {
+        var view = try gk_assets.Pack.parse(bytes);
+        if (view.has_sealed) {
+            const key = if (r.key) |*k| k else return error.SealKeyMissing;
+            try view.verify();
+            try view.unseal(bytes, key);
+        }
+        return view;
     }
 
     /// Hooks UI reloading into the same watcher: `tick` ticks it too.
@@ -531,6 +555,7 @@ const Impl = struct {
         argv.appendSlice(r.gpa, &.{ r.opts.baker.?, r.opts.source.?, r.opts.out.? }) catch return error.OutOfMemory;
         if (r.opts.cache) |c| argv.appendSlice(r.gpa, &.{ "--cache", c }) catch return error.OutOfMemory;
         if (r.opts.ui_bake) |u| argv.appendSlice(r.gpa, &.{ "--ui-bake", u }) catch return error.OutOfMemory;
+        if (r.opts.seal_key_file) |f| argv.appendSlice(r.gpa, &.{ "--seal-key", f }) catch return error.OutOfMemory;
         const result = std.process.run(r.gpa, r.io, .{ .argv = argv.items }) catch |err| {
             _ = r.fail("cannot run the baker {s}: {s}", .{ r.opts.baker.?, @errorName(err) });
             return error.BakeFailed;
@@ -558,7 +583,7 @@ const Impl = struct {
         defer zone.end();
         var keep = false;
         defer if (!keep) next.free(r.gpa);
-        next.view.verify() catch |err| return r.fail("the pack does not verify ({s}); the previous assets keep running", .{@errorName(err)});
+        if (!next.view.unsealed) next.view.verify() catch |err| return r.fail("the pack does not verify ({s}); the previous assets keep running", .{@errorName(err)});
         var changes: std.ArrayList(gk_assets.Change) = .empty;
         defer changes.deinit(r.gpa);
         gk_assets.diff(r.gpa, if (r.current) |c| c.view else null, next.view, &changes) catch return r.fail("out of memory", .{});
@@ -756,8 +781,8 @@ const Impl = struct {
         defer if (!keep) r.gpa.free(up.bytes);
         if (up.received != up.bytes.len) return error.Incomplete;
         if (hash) |h| if (std.hash.XxHash3.hash(0, up.bytes) != h) return error.HashMismatch;
-        const view = try gk_assets.Pack.parse(up.bytes);
-        try view.verify();
+        const view = try r.parsePack(up.bytes);
+        if (!view.unsealed) try view.verify();
         if (r.queued) |old| old.free(r.gpa);
         r.queued = .{ .bytes = up.bytes, .view = view };
         keep = true;
@@ -1282,4 +1307,40 @@ test "a reloader's deinit leaves a push sink that a later reloader installed" {
     first.deinit();
     try testing.expect(ag.push_sink != null);
     try testing.expect(ag.push_sink.?.userdata == @as(?*anyopaque, &second));
+}
+
+test "with a key, sealed packs are unsealed in place at start and at every reload; without one they are refused" {
+    if (!enabled) return error.SkipZigTest;
+    const a = testing.allocator;
+    const key: gk_assets.Key = @splat(0x5a);
+    const Sealed = struct {
+        fn pack(gpa: std.mem.Allocator, one: u32, k: *const gk_assets.Key) ![]align(gk_assets.alignment) u8 {
+            var b1: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b1, one, .little);
+            return gk_assets.buildSealed(gpa, &.{
+                .{ .id = gk_assets.idOfPath("one"), .kind = .config_constants, .payload = &b1, .seal = true },
+                .{ .id = gk_assets.idOfPath("raw"), .kind = .raw, .payload = "x" },
+            }, k);
+        }
+    };
+    const p0 = try Sealed.pack(a, 1, &key);
+    defer a.free(p0);
+    try testing.expectError(error.SealKeyMissing, Impl.init(a, .{ .io = testing.io, .initial = p0 }));
+
+    var r = try Impl.init(a, .{ .io = testing.io, .initial = p0, .key = &key });
+    defer r.deinit();
+    const one = try r.watchBlob(Num, gk_assets.idOfPath("one"), .config_constants);
+    try testing.expectEqual(@as(u32, 1), one.value);
+
+    const p1 = try Sealed.pack(a, 10, &key);
+    defer a.free(p1);
+    try testing.expect(land(&r, p1));
+    try testing.expectEqual(@as(u32, 10), one.value);
+    // The same sealed pack again is not a reload, though the loaded copy holds plaintext.
+    try testing.expect(!land(&r, p1));
+
+    const wrong = try Sealed.pack(a, 99, &@as(gk_assets.Key, @splat(1)));
+    defer a.free(wrong);
+    try testing.expect(!land(&r, wrong));
+    try testing.expectEqual(@as(u32, 10), one.value);
 }

@@ -219,3 +219,38 @@ test "GlyphAtlases shares a locale pack between bundles and closes it once none 
     other.deinit(&engine);
     try std.testing.expect(!engine.serving("GKGA-0-en"));
 }
+
+test "openKeyed verifies, unseals in place and reads the exact bytes; open leaves sealed entries empty" {
+    if (builtin.abi.isAndroid()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const key: gk_assets.Key = @splat(0x33);
+    const prices = gk_assets.idOfPath("economy/prices.table.json");
+    const bytes = try gk_assets.buildSealed(a, &.{
+        .{ .id = prices, .kind = .config_table, .payload = "PRICES-MARKER sword=100", .seal = true },
+        .{ .id = gk_assets.idOfPath("note.raw"), .kind = .raw, .payload = "plain" },
+    }, &key);
+    defer a.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "sealed.gkpack", .data = bytes });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try host.assets.init(root);
+    defer host.assets.deinit();
+
+    var closed = try host.asset_pack.Pack.open(a, "sealed.gkpack");
+    defer closed.close();
+    try std.testing.expectEqual(@as(usize, 0), (try closed.payload(prices, .config_table)).len);
+
+    var pack = try host.asset_pack.Pack.openKeyed(a, "sealed.gkpack", &key);
+    defer pack.close();
+    try pack.verify();
+    try std.testing.expectEqualStrings("PRICES-MARKER sword=100", try pack.payload(prices, .config_table));
+    try std.testing.expectEqualStrings("plain", try pack.payload(gk_assets.idOfPath("note.raw"), .raw));
+
+    const wrong: gk_assets.Key = @splat(0x34);
+    try std.testing.expectError(error.AuthenticationFailed, host.asset_pack.Pack.openKeyed(a, "sealed.gkpack", &wrong));
+}

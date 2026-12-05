@@ -1,10 +1,12 @@
-# Asset pack v1 (`GKPK`)
+# Asset pack v1 and v2 (`GKPK`)
 
 A pack is one little-endian file of assets: a header, a table sorted by asset id, and 16-byte-aligned payloads. The bake
 (`gk-asset-bake`, [`docs/assets.md`](../assets.md)) writes one pack per scope (`<pack>.gkpack`). The reader and writer
 are [`src/assets/root.zig`](../../src/assets/root.zig) (`Pack.parse`, `build`); the committed fixture
 [`src/assets/testdata/v1.gkpack`](../../src/assets/testdata/v1.gkpack) is read by `src/assets/tests.zig`, so a change that
-breaks version 1 fails a test. A format change bumps the version and adds a new fixture; the old fixture stays.
+breaks version 1 fails a test. A format change bumps the version and adds a new fixture; the old fixture stays. Version 2
+([`testdata/v2-sealed.gkpack`](../../src/assets/testdata/v2-sealed.gkpack), built with a published test key) adds sealed entries
+(below) and nothing else.
 
 The base address of the bytes must be 16-byte aligned (the host reads packs into aligned memory). All integers are
 unsigned. The pack is immutable while a `Pack` view is alive. `Pack.parse` validates everything once: magic, version,
@@ -15,7 +17,7 @@ never undefined behaviour.
 | Header offset | Type | Field |
 |---:|---|---|
 | 0 | byte[4] | Magic `GKPK` |
-| 4 | u16 | Version, 1 |
+| 4 | u16 | Version, 1, or 2 when at least one entry is sealed |
 | 6 | u16 | Header size, 32 |
 | 8 | u32 | Entry count |
 | 12 | u32 | Entry size, 40 |
@@ -32,11 +34,40 @@ The table follows at offset 32: `count` entries, sorted by ascending id, no dupl
 | 24 | u64 | xxHash3-64 (seed 0) of the payload |
 | 32 | u8 | Kind |
 | 33 | u8 | Flags (meaning depends on the kind) |
-| 34 | u16 | Reserved, 0 |
+| 34 | u16 | Storage flags: bit 0 sealed (version 2 only), other bits 0. Reserved and 0 in version 1 |
 | 36 | u32 | Reserved, 0 |
 
 Payloads follow the table, each starting at a 16-byte-aligned offset, in id order, padded with zero bytes. The pack is a
-pure function of the set of entries: equal inputs give identical bytes.
+pure function of the set of entries (and of the key, when entries are sealed): equal inputs give identical bytes.
+
+`Pack.parse` reads versions 1 and 2. A version 1 pack with the storage bit set fails with `BadReserved`, as does any other
+storage bit. A reader older than version 2 rejects a version 2 pack with `VersionMismatch`. The bake writes version 2 only for
+a pack that has a sealed entry; every other pack stays byte-identical version 1.
+
+## Sealed payloads (version 2)
+
+A sealed entry (storage flag bit 0, set by the `.seal` import setting, [`docs/assets.md`](../assets.md#sealing)) stores its
+payload encrypted with XChaCha20-Poly1305 (`std.crypto`). The payload size in the table is the stored size, 48 bytes more
+than the plaintext. The payload offset stays 16-aligned, and so does the ciphertext.
+
+| Payload offset | Type | Field |
+|---:|---|---|
+| 0 | byte[24] | XChaCha20 nonce |
+| 24 | byte[16] | Poly1305 tag |
+| 40 | byte[8] | Zero |
+| 48 | bytes | Ciphertext, same length as the plaintext (payload size - 48) |
+
+- **Key:** 32 bytes, one per game.
+- **Nonce:** the first 24 bytes of keyed BLAKE3 (the key as the BLAKE3 key) over `id` (u64 little endian) followed by the
+  plaintext. The same input always bakes to the same bytes, and two different contents never share a nonce.
+- **Associated data:** 12 bytes: `id` (u64 little endian), kind (u8), flags (u8) and the storage flags (u16 little endian,
+  1). Swapping two sealed entries, or changing an entry's kind or flags, fails the check.
+- **Content hash:** it covers the stored bytes (nonce, tag, zero bytes and ciphertext), so `verify`, the hot reload `diff` and
+  the bake cache work without the key.
+- **Parse checks:** a sealed entry at least 48 bytes long (`BadSealedPayload`). The reader checks the 8 zero bytes when it
+  decrypts.
+- **At run time:** `Pack.unseal` decrypts every sealed entry in place, so the plaintext ends up at payload offset 48
+  and `Asset.payload` points there. Until then `Asset.payload` is empty and `Asset.sealed` is true.
 
 ## Ids
 

@@ -8,7 +8,7 @@ const host_assets = @import("assets.zig");
 const drawer_mod = @import("gpu/drawer.zig");
 const profiler = @import("profile_timeline.zig");
 
-pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead };
+pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || gk_assets.seal.AuthenticationError || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead };
 
 pub const Id = gk_assets.Id;
 
@@ -27,9 +27,12 @@ pub const Pack = struct {
     allocator: std.mem.Allocator,
     bytes: []align(gk_assets.alignment) u8,
     view: gk_assets.Pack,
+    /// `openKeyed` verified and unsealed the pack.
+    keyed: bool = false,
 
     /// Reads `rel_path` (relative to the `host.assets` root, e.g. `"main.gkpack"`) and validates its structure. Call
-    /// `verify` as well for a content-hash check.
+    /// `verify` as well for a content-hash check. Sealed entries stay unreadable (empty payloads): open a pack with
+    /// sealed entries with `openKeyed`.
     pub fn open(allocator: std.mem.Allocator, rel_path: []const u8) Error!Pack {
         const zone = profiler.zone("host.assets.pack.open");
         defer zone.end();
@@ -40,12 +43,28 @@ pub const Pack = struct {
         return .{ .allocator = allocator, .bytes = bytes, .view = try gk_assets.Pack.parse(bytes) };
     }
 
+    /// `open` for a pack with sealed entries (docs/assets.md "Sealing"): checks every content hash, then decrypts the
+    /// sealed entries where they sit in the pack's memory. Nothing is copied or allocated beyond `open`'s one buffer.
+    /// `error.AuthenticationFailed` means a wrong key or a changed file. Wipe your copy of `key` afterwards
+    /// (`std.crypto.secureZero`). Do not call `verify` again: it already ran.
+    pub fn openKeyed(allocator: std.mem.Allocator, rel_path: []const u8, key: *const gk_assets.Key) Error!Pack {
+        var pack = try open(allocator, rel_path);
+        errdefer pack.close();
+        try pack.view.verify();
+        try pack.view.unseal(pack.bytes, key);
+        pack.keyed = true;
+        return pack;
+    }
+
     pub fn close(pack: *Pack) void {
         pack.allocator.free(pack.bytes);
         pack.* = undefined;
     }
 
+    /// Checks the content hashes. A pack from `openKeyed` was checked when it opened (its sealed entries no longer hold
+    /// the bytes the hashes cover), so this returns at once for it.
     pub fn verify(pack: Pack) gk_assets.Error!void {
+        if (pack.keyed) return;
         return pack.view.verify();
     }
 

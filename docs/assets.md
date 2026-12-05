@@ -43,8 +43,8 @@ All files are Zig object literals. Unknown keys, unknown kinds, a sidecar with n
 parse are errors that name the file (with line and column when known).
 
 `folder.import.zon` fields: `.pack` (default pack of the folder and below), `.ignore` (file suffixes skipped here and
-below, no dot added), and one optional struct per kind (`.texture = .{ .astc = .@"4x4" }`) that sets defaults for that
-kind. Sidecar fields: `.pack`, `.name`, `.kind` plus the kind's own settings.
+below, no dot added), `.seal` (see [Sealing](#sealing)), and one optional struct per kind (`.texture = .{ .astc = .@"4x4" }`)
+that sets defaults for that kind. Sidecar fields: `.pack`, `.name`, `.kind`, `.seal` plus the kind's own settings.
 
 | Kind | Settings (default) |
 |---|---|
@@ -64,7 +64,7 @@ level pack).
 ## Running it
 
 ```bash
-zig build asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--glyph-bake EXE] [--pack NAME]...
+zig build asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--glyph-bake EXE] [--seal-key FILE] [--pack NAME]...
 ```
 
 `OUT` receives `<pack>.gkpack` per pack, `assets.zig`, `gen/*.zig` and `asset-bake.outputs`. `--check` changes nothing (it
@@ -75,7 +75,7 @@ UI scratch space is `<cache>/tmp-check/` (a bake's is `<cache>/tmp/`, cleared un
 older than a day are cleared too), and each run deletes only the scratch directories it made.
 `--ui-bake` is the `ui-bake` executable of the `ui/` package, needed only when the root has `*.ui` folders (`ui/` and
 the root packages depend on each other, so the bake runs it as a subprocess). `--glyph-bake` is that package's
-`ui-glyph-bake`, needed only when a `.ui` folder sets `.glyphs`. `--pack NAME` requires that pack to exist.
+`ui-glyph-bake`, needed only when a `.ui` folder sets `.glyphs`. `--seal-key FILE` is the key of [Sealing](#sealing). `--pack NAME` requires that pack to exist.
 
 All bakers report through one diagnostic format, `path[:line:col]: error|warning: message`, sorted by location; the
 output of the third-party bakers' logging is captured into it. A bake with errors writes nothing and leaves the previous
@@ -196,7 +196,7 @@ const a = pack.findKind(ids.Texture.hero.id(), .texture) orelse return error.Mis
 ```
 
 `find` is a binary search over the table with no allocation; `at(i)`, `len()` and `verify()` (checks every content hash,
-O(bytes): a load-time or debug check) complete the API. Texture payloads parse with `gk_assets.texture.parse`.
+O(bytes): a load-time or debug check) complete the API. Sealed entries read as empty until `unseal` ([Sealing](#sealing)). Texture payloads parse with `gk_assets.texture.parse`.
 
 The SDL host helper is `host.asset_pack`: `Pack.open(allocator, "main.gkpack")` reads the file through `host.assets` into
 aligned memory; `payload(id, kind)`, `loadTexture(drawer, id)` (PNG, JPEG and ASTC) and `spritePages(set, astc, out)`
@@ -205,6 +205,80 @@ and baked size; called inside `Game.frame` it returns a deferred drawer token, v
 [host.md](host.md) "No GPU work mid-frame"). The helper reads packs from the `host.assets` root (APK assets on Android). The horde demo
 (`host/tools/horde.zig`) embeds its pack and uses `gk_assets.Pack` directly (no `host.assets`), because it has no asset
 root at run time.
+
+## Sealing
+
+Sealing encrypts chosen pack entries at bake time, so that unzipping the APK and opening the pack in a hex viewer does not
+show your tables, prices or drop rates. It also makes an edited entry fail its check. It is friction against casual
+extraction, nothing more: the key ships inside the game, so anyone who pulls it out of the binary, hooks the decrypt call
+or dumps memory after load can read the data. Godot and Unreal work the same way. Anything worth money still belongs on
+the server.
+
+**Choose entries.** `.seal = true` in an asset's sidecar or in `folder.import.zon`, where it applies to that folder and
+below and a nearer file or folder overrides it (`.seal = false`). All the entries an asset produces (sprite pages, locale
+blobs) follow it. The baked glyph atlases of a UI bundle are never sealed (the text engine loads them without a key).
+The bake warns when one pack holds more than 8 MiB of sealed entries, because they are decrypted when the pack loads.
+
+**One key per game.** `zig build pack-key` creates `secrets/pack.key` (64 hex digits) or keeps the one that is there. In
+a game's build, call `gabkit.addPackKeyStep(b, gabkit_dep, .{})` to get the step. `secrets/` is in GabKit's `.gitignore`: add it to
+yours, and keep the key in a CI secret and a backup. A lost key only means making a new one and baking again, because no
+player data depends on it. Use the same key for every build, or every release changes every sealed pack.
+
+```zig
+// build.zig
+const assets = gabkit.addAssets(b, gabkit_dep, .{ .source = b.path("assets"), .packs = &.{"main"}, .seal_key = b.path("secrets/pack.key") });
+exe.root_module.addImport("pack_key", assets.key_module.?);
+// game
+var key = @import("pack_key").key();
+defer std.crypto.secureZero(u8, &key);
+var pack = try host.asset_pack.Pack.openKeyed(gpa, "main.gkpack", &key);
+```
+
+`openKeyed` checks the content hashes, then decrypts the sealed entries where they sit in the loaded pack. There is no
+second copy, no per-frame cost and no allocation. Views stay slices of the pack. An entry cannot be read partly or streamed
+before that, because the check needs the whole entry. Without `openKeyed` (plain `open`) a sealed entry has an empty payload and
+`Asset.sealed` is true. A wrong key or a changed byte is `error.AuthenticationFailed`, and a pack that failed is damaged: close
+it. `gk_assets.Pack.unseal(pack, bytes, &key)` does the same on a pack you loaded yourself. For a pack compiled into the binary
+(read-only memory) `Pack.unsealInto(id, &key, out)` decrypts one entry into a buffer you own. Call `verify` before
+unsealing, never after: the sealed entries then hold plaintext. A debug build asserts it.
+
+The hot reload watcher takes `Options.key` (and `Options.seal_key_file`, passed to the baker as `--seal-key`) and unseals every pack it
+reads. A game with its own baker executable has to read `--seal-key FILE` the way `main.zig` does (`gk_asset_bake`'s
+`seal_tool.readKeyFile`, then `Options.seal_key`).
+
+**What the key module does.** `pack_key.key()` rebuilds the key from four XOR shares stored in separate arrays, through volatile reads
+in a `noinline` function. A string scan or a key finder that looks for 32 raw bytes finds nothing; `test-asset-bake` builds a
+ReleaseSafe binary that uses the module and checks that. A debugger still reads the key from the stack. Wipe your copy with
+`std.crypto.secureZero` after use.
+
+**Cache and format.** The incremental cache holds unencrypted objects. A fingerprint of the key is part of the bake state, so
+a changed key bakes every pack again but reuses the cached objects. The same input and key always bake to the same bytes (the
+nonce comes from a keyed hash of the content). A pack with sealed entries is format version 2; a pack with none stays byte for
+byte version 1 ([formats/asset-pack.md](formats/asset-pack.md#sealed-payloads-version-2)). Older readers refuse version 2.
+The generated `assets.zig` still lists the paths of sealed assets in `entries`; a hardened build should leave those out.
+
+### Data compiled into the game
+
+Data that is not in a pack, such as a JSON file read with `@embedFile`, can be sealed the same way:
+
+```zig
+// build.zig
+const blob = gabkit.addSealedFile(b, gabkit_dep, .{ .source = b.path("data/economy.json"), .key = b.path("secrets/pack.key"), .name = "economy" });
+exe.root_module.addAnonymousImport("economy.sealed", .{ .root_source_file = blob });
+exe.root_module.addImport("pack_key", gabkit.addPackKeyModule(b, gabkit_dep, b.path("secrets/pack.key"))); // or `assets.key_module`
+```
+
+```zig
+// game: five lines
+const blob = @embedFile("economy.sealed");
+var buf: [seal.blobLen(blob) catch unreachable]u8 = undefined;
+var key = @import("pack_key").key();
+defer std.crypto.secureZero(u8, &key);
+const json = try seal.openBlob(blob, "economy", &key, &buf); // seal = @import("gk_assets").seal
+```
+
+`openBlob` copies and decrypts into the buffer, so the binary's own copy stays encrypted. A blob opens only under the name it was
+sealed with. Wipe the buffer when you are done with it if the data is sensitive.
 
 ## Hot reload (A3)
 
@@ -260,6 +334,9 @@ zig build test-asset-bake --summary all     # unit tests, the end-to-end increme
 cd ui && zig build test-assets              # the same with a UI bundle (needs ui-bake)
 cd host && zig build test --summary all     # host pack helper
 ```
+
+`tests/fixtures/seal-project/` and the published test key `tests/fixtures/seal/test.key` cover sealing end to end (bake, the
+generated `pack_key` module, unseal, and a scan of a release binary for the key).
 
 `tests/fixtures/assets-project/` has every kind except UI; `tests/fixtures/assets-project-ui/` adds the UI bundle. The
 end-to-end driver (`tools/asset-bake/e2e.zig`) bakes the fixture, bakes again (a no-op), changes one file (only it
