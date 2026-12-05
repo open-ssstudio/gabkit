@@ -112,7 +112,7 @@ pub const EdgeWipe = struct {
     }
 
     pub fn ensure(self: *EdgeWipe, p: *const hp.EnsureParams) hp.Error!void {
-        try self.pipes.ensure(p, host.shaders.post_edgewipe, 3, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
+        try self.pipes.ensure(p, host.builtinShader("post_edgewipe"), 3, 1, &.{ hp.slot_rgba8, hp.slot_swapchain });
     }
 
     /// Draws the wipe: false (counted as skipped, the chain unchanged) when its snapshot slot has nothing to offer (never captured, released, or at

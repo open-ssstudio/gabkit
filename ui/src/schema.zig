@@ -247,6 +247,10 @@ pub const Property = enum {
     hit_padding,
     /// The node is a 3D view: the host draws the scene registered under this id (zero: not a 3D view).
     view3d,
+    /// How much of the sprite or nine-slice is drawn, 0 to 1 (`Fill.amount`). Clamped when drawn, so springs may overshoot.
+    fill_amount,
+    /// How far the tiled sprite is scrolled, in whole repeats (`Tile.offset`). Any finite number; 1 is one whole tile.
+    tile_offset,
 };
 
 pub const Value = union(enum) {
@@ -478,6 +482,63 @@ pub const Node = struct {
     hit_padding: [2]f32 = .{ 0, 0 },
     /// 3D view id the host resolves, zero for none (docs/ui-stack.md, "3D views"). Wire v11; appended last.
     view3d: u16 = 0,
+    /// Draws only part of the sprite or nine-slice (docs/ui-stack.md, "Fill"). Wire v12.
+    fill: ?Fill = null,
+    /// Sampling filter of the sprite or nine-slice; null inherits from the parent, then the host default. Wire v12.
+    filter: ?Filter = null,
+    /// Repeats the sprite across the node (docs/ui-stack.md, "Tile"). Wire v12.
+    tile: ?Tile = null,
+};
+
+/// How a sprite, nine-slice or inline text icon samples its texture when it is not drawn at its source size. Never
+/// applies to glyphs.
+pub const Filter = enum {
+    /// Nearest texel. Crisp at whole-number scales; at 2.5x the art pixels come out two and three screen pixels wide
+    /// in turn and shimmer when the sprite moves.
+    point,
+    /// Bilinear. Smooth, so pixel art looks blurry.
+    linear,
+    /// Pixel art that stays crisp at any scale: every art pixel is flat and even, and only about one screen pixel at
+    /// each pixel edge is smoothed. When an art pixel is smaller than a screen pixel it is `linear` (with mips when the
+    /// texture has them). It keeps the sample inside the sprite's source rectangle, so a sprite in an atlas never shows
+    /// its neighbour. Call `Drawer.enableSharp` first. Sprites, sprite layers and unmasked UI quads draw it with the
+    /// `straight_alpha`, `premultiplied_alpha`, `additive` and `additive_premultiplied` blends. A sprite with a material,
+    /// a UI quad under a soft mask, a particle layer, any other blend and a 3D billboard draw `point` instead, which can
+    /// shimmer when the art is drawn smaller than its size: use `linear` there (docs/host.md, "Sharp sprites").
+    sharp,
+};
+
+/// Draws only a part of a sprite or nine-slice, like a progress ring or bar.
+pub const Fill = struct {
+    /// Fraction drawn. Clamped to 0..1 when drawn, so a spring may overshoot.
+    amount: f32 = 1,
+    /// A radial sweep, or the edge a bar grows from.
+    kind: Mode = .radial,
+    /// Radial only: degrees counterclockwise from the top, the same sign as `Node.rotation`.
+    start_angle: f32 = 0,
+    /// Radial only.
+    clockwise: bool = true,
+
+    pub const Mode = enum {
+        /// A sweep around the node centre.
+        radial,
+        /// A bar that grows from the inline start. Mirrors in RTL.
+        from_start,
+        /// A bar that grows from the inline end. Mirrors in RTL.
+        from_end,
+        /// A bar that grows from the top edge.
+        from_top,
+        /// A bar that grows from the bottom edge.
+        from_bottom,
+    };
+};
+
+/// Repeats a whole sprite texture across the node.
+pub const Tile = struct {
+    /// Canvas pixels per texture pixel. Must be above 0.
+    scale: f32 = 1,
+    /// Scroll in repeats, so 1 is one whole tile and a 0..1 loop is seamless.
+    offset: [2]f32 = .{ 0, 0 },
 };
 
 /// Where a UI particle effect emits.
@@ -583,13 +644,13 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
     return switch (prop) {
         .w, .h => .size,
         .min_w, .min_h, .max_w, .max_h, .x_percent, .y_percent => .limit,
-        .x, .y, .gap, .border, .line_height, .border_scale, .rotation => .number,
+        .x, .y, .gap, .border, .line_height, .border_scale, .rotation, .fill_amount => .number,
         .halign => .halign,
         .valign => .valign,
         .wrap => .wrap,
         .max_lines, .view3d => .count,
         .anchor => .anchor,
-        .pivot, .padding, .hit_padding => .pair,
+        .pivot, .padding, .hit_padding, .tile_offset => .pair,
         .layout => .layout,
         .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert => .boolean,
         .alpha => .byte,
@@ -634,6 +695,8 @@ pub fn property(node: Node, prop: Property) ?Value {
         .mask_show_graphic => .{ .boolean = node.mask_show_graphic },
         .mask_invert => .{ .boolean = node.mask_invert },
         .view3d => .{ .count = node.view3d },
+        .fill_amount => .{ .number = if (node.fill) |f| f.amount else return null },
+        .tile_offset => .{ .pair = if (node.tile) |t| t.offset else return null },
         .alpha => .{ .byte = node.alpha },
         .tex => .{ .string = if (node.sprite) |s| s.tex else if (node.nine) |n| n.tex else return null },
         .region => .{ .region = if (node.sprite) |s| s.region else if (node.nine) |n| n.region else return null },
@@ -668,6 +731,8 @@ pub fn nodeField(n: Node, prop: Property) []const u8 {
         .region => if (n.sprite != null) "sprite.region" else "nine.region",
         .border => "nine.border",
         .border_scale => "nine.border_scale",
+        .fill_amount => "fill.amount",
+        .tile_offset => "tile.offset",
         .tint => if (n.sprite != null) "sprite.tint" else if (n.nine != null) "nine.tint" else "text.tint",
         .text => "text.str",
         .style => "text.style",
@@ -692,6 +757,8 @@ pub fn defaultPropertyBits(node: Node) u64 {
         .name = node.name,
         .sprite = if (node.sprite != null) .{} else null,
         .nine = if (node.nine != null) .{} else null,
+        .fill = if (node.fill != null) .{} else null,
+        .tile = if (node.tile != null) .{} else null,
         .text = if (node.text != null) .{ .style = "" } else null,
         .layout = switch (node.layout) {
             .free => .free,
@@ -781,8 +848,10 @@ pub fn validValue(prop: Property, v: Value) bool {
             .x_percent, .y_percent => std.math.isFinite(bound),
             else => nonnegative(bound),
         } else true,
-        .pair => |p| nonnegative(p[0]) and nonnegative(p[1]) and
-            (prop == .padding or prop == .hit_padding or (p[0] <= 1 and p[1] <= 1)),
+        .pair => |p| if (prop == .tile_offset)
+            std.math.isFinite(p[0]) and std.math.isFinite(p[1])
+        else
+            nonnegative(p[0]) and nonnegative(p[1]) and (prop == .padding or prop == .hit_padding or (p[0] <= 1 and p[1] <= 1)),
         .layout => |layout| switch (layout) {
             .free => true,
             .row, .column => |stack| std.math.isFinite(stack.gap) and stack.align_cross != .space_between,
@@ -814,9 +883,12 @@ pub fn boundsOrdered(min: ?f32, max: ?f32) bool {
     return min == null or max == null or min.? <= max.?;
 }
 
-pub const TextureIssue = enum { region_outside_texture, border_exceeds_extent };
+/// What is wrong with the texture a sprite node names: its region lies outside the texture, its two borders are wider than the sprite, or a tiled sprite names a region.
+pub const TextureIssue = enum { region_outside_texture, border_exceeds_extent, tiled_region };
 
-pub fn textureIssue(width: u32, height: u32, region: ?[4]u32, border: f32) ?TextureIssue {
+/// `tiled` is a node with a `Tile`: it repeats the whole texture, so it cannot name a region.
+pub fn textureIssue(width: u32, height: u32, region: ?[4]u32, border: f32, tiled: bool) ?TextureIssue {
+    if (tiled and region != null) return .tiled_region;
     var extent = @min(width, height);
     if (region) |r| {
         if (r[0] > width or r[1] > height or r[2] > width - r[0] or r[3] > height - r[1])

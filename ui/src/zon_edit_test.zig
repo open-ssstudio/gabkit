@@ -80,6 +80,12 @@ fn withValue(n: schema.Node, prop: schema.Property, v: schema.Value) ?schema.Nod
         .mask_show_graphic => o.mask_show_graphic = v.boolean,
         .mask_invert => o.mask_invert = v.boolean,
         .view3d => o.view3d = @intCast(v.count),
+        .fill_amount => if (o.fill) |*f| {
+            f.amount = v.number;
+        } else return null,
+        .tile_offset => if (o.tile) |*tile| {
+            tile.offset = v.pair;
+        } else return null,
         .alpha => o.alpha = v.byte,
         .rotation => o.rotation = v.number,
         .tex => if (o.sprite) |*sp| {
@@ -860,7 +866,7 @@ fn randomString(r: std.Random, buf: []u8) []const u8 {
 test "written values read back equal" {
     var prng = std.Random.DefaultPrng.init(12345);
     const r = prng.random();
-    const base = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .layout = .{ .row = .{} }, .text = .{ .style = \"ui\" }, .children = .{ .{ .name = \"N\", .nine = .{} } } } }\n";
+    const base = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .layout = .{ .row = .{} }, .text = .{ .style = \"ui\" }, .children = .{ .{ .name = \"N\", .nine = .{}, .fill = .{}, .tile = .{} } } } }\n";
     var tried: usize = 0;
     var bufs: [3][256]u8 = undefined;
     for (0..3000) |_| {
@@ -908,7 +914,7 @@ test "written values read back equal" {
         };
         if (!schema.validValue(prop, v)) continue;
         const path: []const []const u8 = switch (prop) {
-            .tex, .region, .border, .border_scale => &.{ "Root", "N" },
+            .tex, .region, .border, .border_scale, .fill_amount, .tile_offset => &.{ "Root", "N" },
             else => root,
         };
         var src = try Source.init(gpa, base);
@@ -944,6 +950,8 @@ fn samples(prop: schema.Property) []const schema.Value {
         .padding, .hit_padding => &.{ .{ .pair = .{ 4, 8 } }, .{ .pair = .{ 0, 0 } } },
         .layout => &.{ .{ .layout = .free }, .{ .layout = .{ .column = .{ .gap = 6 } } } },
         .gap, .border, .border_scale, .line_height => &.{ .{ .number = 6 }, .{ .number = 1.5 } },
+        .fill_amount => &.{ .{ .number = 0.25 }, .{ .number = 1.5 } },
+        .tile_offset => &.{ .{ .pair = .{ 0.5, -2 } }, .{ .pair = .{ 0, 0 } } },
         .rotation => &.{ .{ .number = 45 }, .{ .number = -12.5 } },
         .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert => &.{ .{ .boolean = true }, .{ .boolean = false } },
         .alpha => &.{ .{ .byte = 128 }, .{ .byte = 255 } },

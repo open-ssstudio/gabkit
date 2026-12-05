@@ -18,9 +18,11 @@ const framefx = @import("framefx.zig");
 const lighting = @import("light.zig");
 const preset = @import("preset.zig");
 const materials = @import("materials.zig");
+const builtin_shaders = @import("builtin_shaders.zig");
 const s3 = @import("scene3d.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
+const hostlog = @import("../log.zig");
 
 pub const Device = dev.Device;
 pub const gpu_timing = dev.gpu_timing;
@@ -70,6 +72,8 @@ pub const RgbaPage = struct {
     pitch: u32,
 };
 pub const Sprite = batch.Sprite;
+/// Repeats and scrolls a sprite (`Sprite.tile`).
+pub const Tile = batch.Tile;
 /// Sprite materials (docs/host.md, "Sprite materials").
 pub const Material = materials.Material;
 pub const MaterialId = materials.MaterialId;
@@ -82,6 +86,10 @@ pub const materials_first_custom = materials.first_custom;
 pub const Blend = batch.Blend;
 pub const Filter = batch.Filter;
 pub const World = batch.World;
+/// 2D shapes: `World.shape`, drawn after `Drawer.enableShapes` (docs/host.md, "2D shapes").
+pub const shape2d = @import("shape2d.zig");
+/// A 2D shape for `World.shape`.
+pub const Shape = shape2d.Shape;
 /// 3D scenes (docs/3d.md "Renderer"): `Layer.scene3d`, `Drawer.loadMesh`, billboards and UI 3D views.
 pub const Scene3d = s3.Scene3d;
 pub const MeshId = s3.MeshId;
@@ -333,6 +341,10 @@ pub const UiLayer = struct {
     paint_table: []const draw.PaintEntry = &.{},
     /// Soft masks (`CommandList.mask_table`); a command's `mask` indexes it. Mask sprites come from `textures`.
     mask_table: []const draw.MaskEntry = &.{},
+    /// The materials of the nodes that have one (`Tree.setMaterial`): a quad command's one-based `material` indexes it.
+    /// A table with entries makes the layer prepare fresh each frame, and the layer is never the cached first layer. Read
+    /// while the frame is prepared, so the contents may change every frame (docs/host.md "Materials on UI nodes").
+    materials: []const Material = &.{},
     textures: []const ?Texture = &.{},
     /// Optional entry for each command. Null uses Options.linear. Glyphs select their own filter.
     filters: []const ?Filter = &.{},
@@ -359,6 +371,11 @@ pub const UiLayer = struct {
     /// Whether `particles` lists anything: null and empty both mean no particle runs this frame.
     pub fn hasParticles(layer: UiLayer) bool {
         return if (layer.particles) |list| list.len != 0 else false;
+    }
+
+    /// Whether `materials` lists anything.
+    pub fn hasMaterials(layer: UiLayer) bool {
+        return layer.materials.len != 0;
     }
 };
 
@@ -450,7 +467,7 @@ pub const Layer = union(enum) {
     /// world, so they keep their colour and still bloom. Goes inside a `post_world` ... `post` bracket, once per frame
     /// (`error.LightsNotInPost`, `LightsRepeated`). Needs `enableLighting`; with lighting never enabled it does nothing, and
     /// at tier `.off` it is validated like at every tier but draws nothing. The bracket then needs no post tier: lighting
-    /// alone gives it a world target and a composite that runs no effect.
+    /// alone is enough: with post off the lit world draws straight to the output (no world target pass, no composite).
     lights: lighting.Layer,
     /// A 3D scene (docs/3d.md "Renderer"): earlier layers on this target draw under it, later ones over it. It breaks the
     /// pass, clears depth, draws with a depth test inside its viewport and resumes the target with no depth test.
@@ -465,6 +482,7 @@ pub const Frame = struct {
     ui_commands: []const draw.Command = &.{},
     ui_paint_table: []const draw.PaintEntry = &.{},
     ui_mask_table: []const draw.MaskEntry = &.{},
+    ui_materials: []const Material = &.{},
     ui_textures: []const ?Texture = &.{},
     ui_canvas_scale: f32 = 1,
     above_ui: []const World = &.{},
@@ -505,6 +523,16 @@ pub const Frame = struct {
         return false;
     }
 
+    /// A masked UI layer that also has a material table: the only frames that can draw a UI material under a mask (a
+    /// superset: the layer's material nodes need not be the masked ones).
+    fn hasMaskedMaterials(frame: Frame) bool {
+        for (frame.layers) |layer| switch (layer) {
+            .ui => |display| if (display.mask_table.len != 0 and display.hasMaterials()) return true,
+            else => {},
+        };
+        return false;
+    }
+
     /// True when a layer is a `scene3d`.
     fn hasScene3d(frame: Frame) bool {
         for (frame.layers) |layer| if (layer == .scene3d) return true;
@@ -514,7 +542,7 @@ pub const Frame = struct {
     fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
         if (frame.layers.len != 0) {
             if (frame.below_ui.len != 0 or frame.ui_commands.len != 0 or
-                frame.ui_paint_table.len != 0 or frame.ui_mask_table.len != 0 or frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
+                frame.ui_paint_table.len != 0 or frame.ui_mask_table.len != 0 or frame.ui_materials.len != 0 or frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
             return frame.layers;
         }
         legacy.* = .{
@@ -523,6 +551,7 @@ pub const Frame = struct {
                 .commands = frame.ui_commands,
                 .paint_table = frame.ui_paint_table,
                 .mask_table = frame.ui_mask_table,
+                .materials = frame.ui_materials,
                 .textures = frame.ui_textures,
                 .canvas_scale = frame.ui_canvas_scale,
             } },
@@ -1006,6 +1035,73 @@ const Target = struct {
     }
 };
 
+/// Whether a texture of `w` x `h` has the shape of a window of `layout` pixels, within the rounding of a scaled size.
+fn sameShape(layout: DrawableSize.Pixels, w: u32, h: u32) bool {
+    const lw: u64 = layout.width;
+    const lh: u64 = layout.height;
+    const a = lw * h;
+    const b = @as(u64, w) * lh;
+    return @max(a, b) - @min(a, b) <= lw + lh;
+}
+
+/// Android surface scale (`host.surface`): the layout size of a window frame stays the window's pixel size, and the swapchain
+/// texture may be smaller. This is the texture size to plan for before the acquire, which is when the depth and snapshot textures
+/// are sized. While neither the window nor the scale changed since the last acquire (`last_layout`, `last_scale`), that acquire's size
+/// is the plan, whatever it is: the driver may round the scale another way than the host, or clamp it to the window's size, and
+/// the plan then agrees with it from the second frame on. After a window or scale change the size the scale asks for (`bufferSize`)
+/// is the plan. With the scale off the texture is the window's size. Zeros mean the same as the layout. A wrong plan costs the
+/// frame's 3D passes and effects, never a crash, and only for the one frame after a change.
+fn predictTexture(layout: DrawableSize.Pixels, last: [2]u32, last_layout: [2]u32, last_scale: f32, active: bool, scale: f32) struct { w: u32, h: u32 } {
+    if (!active) return .{ .w = 0, .h = 0 };
+    const unchanged = last[0] != 0 and last[1] != 0 and last_layout[0] == layout.width and last_layout[1] == layout.height and last_scale == scale;
+    const size = if (unchanged) last else host.surface.bufferSize(layout.width, layout.height, scale);
+    if (size[0] == layout.width and size[1] == layout.height) return .{ .w = 0, .h = 0 };
+    return .{ .w = size[0], .h = size[1] };
+}
+
+/// What `output` becomes once the swapchain texture of `w` x `h` is acquired. A size that differs from the window's is a resize the
+/// events had not reported, and `missed_event` asks the caller to correct the cached drawable size. The exception is split mode (a
+/// surface scale, or one just turned off): a texture of the window's shape is the scaled picture of it, so the layout stays and the
+/// texture size is the swapchain's.
+fn adoptTexture(target: Target, w: u32, h: u32, split: bool) struct { output: Target, missed_event: bool } {
+    var output = target;
+    output.pw = 0;
+    output.ph = 0;
+    if (w == target.width and h == target.height) return .{ .output = output, .missed_event = false };
+    if (split and sameShape(.{ .width = target.width, .height = target.height }, w, h)) {
+        output.pw = w;
+        output.ph = h;
+        return .{ .output = output, .missed_event = false };
+    }
+    output.width = w;
+    output.height = h;
+    return .{ .output = output, .missed_event = true };
+}
+
+/// The texture size of a window snapshot of `size` window pixels, planned like the frame's (`predictTexture`).
+fn snapshotTexture(size: [2]u32, last: [2]u32, last_layout: [2]u32, last_scale: f32, active: bool, scale: f32) [2]u32 {
+    const plan = predictTexture(.{ .width = size[0], .height = size[1] }, last, last_layout, last_scale, active, scale);
+    return if (plan.w == 0) size else .{ plan.w, plan.h };
+}
+
+/// A texture of another shape than the window's in split mode. When the window, asked again, still has the size the frame was laid out
+/// in, the window did not change: the texture is the scaled picture of it after all, and it is adopted as split. Otherwise the frame
+/// is laid out in the texture's size and `corrected` is the window's real size (or the texture's, when the window gave no answer) for
+/// the drawable cache.
+fn settleMissed(target: Target, acquired: [2]u32, window: ?DrawableSize.Pixels) struct { output: Target, corrected: ?DrawableSize.Pixels } {
+    var output = target;
+    if (window) |answer| if (answer.width == target.width and answer.height == target.height) {
+        output.pw = acquired[0];
+        output.ph = acquired[1];
+        return .{ .output = output, .corrected = null };
+    };
+    output.pw = 0;
+    output.ph = 0;
+    output.width = acquired[0];
+    output.height = acquired[1];
+    return .{ .output = output, .corrected = window orelse .{ .width = acquired[0], .height = acquired[1] } };
+}
+
 const RenderPass = struct {
     offscreen: ?Offscreen = null,
     clear: ?draw.Color,
@@ -1102,6 +1198,9 @@ const FxRef = struct {
 };
 
 const Builtin = enum(u8) { user, bloom, dof };
+
+/// The reload a post effect was last refreshed at, by owner (`Drawer.live_listed`).
+const LiveSeen = struct { owner: *anyopaque, seen: u32 };
 
 /// The built-in effects' owners and the settings the renderer fills for them while composing a bracket (`accept` reads them at once).
 pub const Builtins = struct {
@@ -1337,6 +1436,90 @@ const SwapchainTracker = struct {
     }
 };
 
+test "surface scale keeps the layout size and takes the texture size from the swapchain" {
+    const layout: DrawableSize.Pixels = .{ .width = 720, .height = 1600 };
+    const target: Target = .{ .width = 720, .height = 1600, .window = null };
+    // Off: a texture of another size is a missed resize and replaces the layout, as before.
+    const missed = adoptTexture(target, 1600, 720, false);
+    try std.testing.expect(missed.missed_event);
+    try std.testing.expectEqual(@as(u32, 1600), missed.output.width);
+    try std.testing.expectEqual(@as(u32, 0), missed.output.pw);
+    const same = adoptTexture(target, 720, 1600, false);
+    try std.testing.expect(!same.missed_event);
+    try std.testing.expectEqual(@as(u32, 720), same.output.physW());
+    // On: the layout stays the window's size and the texture is the swapchain's (a fake 576 x 1280 swapchain).
+    const scaled = adoptTexture(target, 576, 1280, true);
+    try std.testing.expect(!scaled.missed_event);
+    try std.testing.expectEqual(@as(u32, 720), scaled.output.width);
+    try std.testing.expectEqual(@as(u32, 1600), scaled.output.height);
+    try std.testing.expectEqual(@as(u32, 576), scaled.output.physW());
+    try std.testing.expectEqual(@as(u32, 1280), scaled.output.physH());
+    // A scissor in layout pixels lands in texture pixels, rounded outwards.
+    const clip = scaled.output.scissor(.{ .left = 0, .top = 0, .right = 720, .bottom = 1600 });
+    try std.testing.expectEqual(@as(i32, 576), clip.right);
+    try std.testing.expectEqual(@as(i32, 1280), clip.bottom);
+    // A driver that ignored the request gives the window's size: no split.
+    const ignored = adoptTexture(target, 720, 1600, true);
+    try std.testing.expectEqual(@as(u32, 0), ignored.output.pw);
+    try std.testing.expect(!ignored.missed_event);
+    // A texture of another shape is a rotation the events had not reported, also in split mode.
+    const turned = adoptTexture(target, 1280, 576, true);
+    try std.testing.expect(turned.missed_event);
+    try std.testing.expectEqual(@as(u32, 1280), turned.output.width);
+    try std.testing.expectEqual(@as(u32, 0), turned.output.pw);
+
+    // The size planned before the acquire. Off: the window's.
+    try std.testing.expectEqual(@as(u32, 0), predictTexture(layout, .{ 576, 1280 }, .{ 720, 1600 }, 0.8, false, 0.8).w);
+    // On, window and scale unchanged since the last acquire: that acquire's size, even when the driver rounded another way.
+    try std.testing.expectEqual(@as(u32, 575), predictTexture(layout, .{ 575, 1279 }, .{ 720, 1600 }, 0.8, true, 0.8).w);
+    // Nothing acquired yet, or the window changed (a rotation): the size the scale asks for.
+    try std.testing.expectEqual(@as(u32, 576), predictTexture(layout, .{ 0, 0 }, .{ 0, 0 }, 1, true, 0.8).w);
+    const rotated = predictTexture(layout, .{ 1280, 576 }, .{ 1600, 720 }, 0.8, true, 0.8);
+    try std.testing.expectEqual(@as(u32, 576), rotated.w);
+    try std.testing.expectEqual(@as(u32, 1280), rotated.h);
+    // A scale turned on with the window unchanged, over a swapchain of the window's size: the new size is planned.
+    try std.testing.expectEqual(@as(u32, 576), predictTexture(layout, .{ 720, 1600 }, .{ 720, 1600 }, 1, true, 0.8).w);
+    // A scale changed with the window unchanged: the new size is planned for the first frame.
+    try std.testing.expectEqual(@as(u32, 504), predictTexture(layout, .{ 576, 1280 }, .{ 720, 1600 }, 0.8, true, 0.7).w);
+
+    // A driver that ignores the scale and clamps the extent to the window: at most one frame is mispredicted, then every frame plans
+    // right (no 3D passes or frame effects lost for good).
+    var last: [2]u32 = .{ 720, 1600 };
+    var last_scale: f32 = 1;
+    var wrong: u32 = 0;
+    for (0..5) |_| {
+        const plan = predictTexture(layout, last, .{ 720, 1600 }, last_scale, true, 0.8);
+        const planned: [2]u32 = if (plan.w == 0) .{ 720, 1600 } else .{ plan.w, plan.h };
+        if (planned[0] != 720 or planned[1] != 1600) wrong += 1;
+        last = .{ 720, 1600 };
+        last_scale = 0.8;
+    }
+    try std.testing.expectEqual(@as(u32, 1), wrong);
+
+    // A split-mode texture of another shape, with the window unchanged when asked again: adopted as the scaled picture.
+    const stale = settleMissed(target, .{ 576, 1280 }, .{ .width = 720, .height = 1600 });
+    try std.testing.expectEqual(@as(?DrawableSize.Pixels, null), stale.corrected);
+    try std.testing.expectEqual(@as(u32, 720), stale.output.width);
+    try std.testing.expectEqual(@as(u32, 576), stale.output.physW());
+    // The window did change: the frame is laid out in the texture's size and the cache gets the window's size.
+    const changed = settleMissed(target, .{ 1280, 576 }, .{ .width = 1600, .height = 720 });
+    try std.testing.expectEqual(@as(u32, 1280), changed.output.width);
+    try std.testing.expectEqual(@as(u32, 1600), changed.corrected.?.width);
+    // No answer from the window: the texture's size is the correction.
+    try std.testing.expectEqual(@as(u32, 1280), settleMissed(target, .{ 1280, 576 }, null).corrected.?.width);
+}
+
+test "a snapshot is sized like the frame that captures into it" {
+    // The scale off: the size as given.
+    try std.testing.expectEqual([2]u32{ 720, 1600 }, snapshotTexture(.{ 720, 1600 }, .{ 576, 1280 }, .{ 720, 1600 }, 0.8, false, 0.8));
+    // Before the first present (`.resized`, nothing acquired): the size the scale asks for.
+    try std.testing.expectEqual([2]u32{ 576, 1280 }, snapshotTexture(.{ 720, 1600 }, .{ 0, 0 }, .{ 0, 0 }, 1, true, 0.8));
+    // After a present: the acquire's size for the window's size at that acquire, even rounded another way.
+    try std.testing.expectEqual([2]u32{ 575, 1280 }, snapshotTexture(.{ 720, 1600 }, .{ 575, 1280 }, .{ 720, 1600 }, 0.8, true, 0.8));
+    // A driver that kept the window's size under the same scale: the same size.
+    try std.testing.expectEqual([2]u32{ 720, 1600 }, snapshotTexture(.{ 720, 1600 }, .{ 720, 1600 }, .{ 720, 1600 }, 0.8, true, 0.8));
+}
+
 test "swapchain tracker counts images and steps on extent changes and failures" {
     var tracker: SwapchainTracker = .{};
     for ([_]usize{ 1, 2, 3, 1, 2, 3 }) |texture| tracker.acquired(texture, 720, 1600);
@@ -1512,6 +1695,12 @@ pub const Drawer = struct {
     composite_count: usize = 0,
     /// True while `refreshComposites` calls owners' `ensure`: `prepareComposite` and `releaseComposite` are not allowed from there.
     composites_refreshing: bool = false,
+    /// The `builtin_shaders.reloads` each kind of effect refresh last ran at: the registered ones (composites, frame effects, the built-in
+    /// bloom and depth of field), then the post effects a frame lists (live shader reload only).
+    live_refreshed: if (materials.live) u32 else void = if (materials.live) 0 else {},
+    /// The reload each post effect a frame listed was last refreshed at, by owner (a frame lists an effect now and then: it refreshes the next
+    /// time it is listed, not only in the frame after the reload). Live shader reload only.
+    live_listed: if (materials.live) std.ArrayList(LiveSeen) else void = if (materials.live) .empty else {},
     logged_composite_accept: bool = false,
     /// The format listeners (`addFormatListener`; the first `format_listener_count` entries, fixed capacity, never allocated), the formats the drawer
     /// last compared them against (one comparison per boundary when nothing changed), and whether `notify` is being called (add and remove
@@ -1546,12 +1735,22 @@ pub const Drawer = struct {
     atlas_slot: ?usize = null,
     queued: std.ArrayList(QueuedUpload) = .empty,
     upload_pixels: std.ArrayList(u8) = .empty,
+    /// The joined rows `holdUpload` builds; kept, so skipped frames allocate nothing once it has held a page.
+    hold_scratch: std.ArrayList(u8) = .empty,
     logged_growth: bool = false,
+    /// A UI node asked for `Filter.sharp` before `enableSharp` (logged once).
+    logged_sharp_node: bool = false,
     logged_pass_growth: bool = false,
     logged_atlas_growth: bool = false,
     logged_upload_growth: bool = false,
     unfenced_submit: bool = false,
     swapchain: SwapchainTracker = .{},
+    /// Android surface scale: the window's pixel size when the swapchain was last acquired in split mode, and whether the window is (or
+    /// was, until a swapchain of the window's own size comes back) drawn into a smaller texture.
+    swapchain_layout: [2]u32 = .{ 0, 0 },
+    /// The surface scale at the last acquire, with `swapchain_layout`.
+    swapchain_scale: f32 = 1,
+    surface_split: bool = false,
     slots: [slot_count]Slot = @splat(.{}),
     next_slot: usize = 0,
     index: ?*sdl.SDL_GPUBuffer = null,
@@ -1561,6 +1760,8 @@ pub const Drawer = struct {
     materials: materials.Registry = .{},
     /// The `Filter.sharp` pipelines exist (`enableSharp`) in every pipeline set; later sets get them at creation.
     sharp_ready: bool = false,
+    /// The 2D shape pipeline exists (`enableShapes`) in every pipeline set; later sets get it at creation.
+    shapes_ready: bool = false,
     /// The materials of the frame being prepared; `Run.material` indexes it. Entry 0 is the default material.
     frame_materials: std.ArrayList(Material) = .empty,
     last_material: ?*const Material = null,
@@ -1569,7 +1770,8 @@ pub const Drawer = struct {
     /// cleared when a frame used any material. Twice `max_frame_materials`, so a probe always ends.
     material_index: [2 * materials.max_frame_materials]u16 = @splat(0),
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
-    samplers: [4]?*sdl.SDL_GPUSampler = @splat(null),
+    /// Nearest, linear, then both with mips, clamped to the edge; the same four again repeating (`Sprite.tile`).
+    samplers: [8]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
     /// A 1 x 1 array texture for the array sampler a masked run does not use (a mask pipeline binds all five). Built with
     /// the masked pipelines (`ensureMasks`), so a game without masks pays for neither.
@@ -1578,6 +1780,9 @@ pub const Drawer = struct {
     /// The masked particle pipelines exist too (`pipeline.Set.initMaskedParticles`); built on the first frame that needs
     /// them, or by `prepareMasks`.
     mask_particles_ready: bool = false,
+    /// The masked material pipelines exist too (`pipeline.Set.initMaskedMaterials`); built on the first frame that has a
+    /// masked UI layer with a material table, or by `prepareMaskedMaterials`.
+    mask_materials_ready: bool = false,
     /// The particle-layer material pipelines exist (`pipeline.Set.addMaterialParticles`): built at the first frame boundary with a
     /// particle layer that has a non-default material, or by `prepareParticleMaterials`; from then on every later material and
     /// format gets them at creation.
@@ -1635,6 +1840,8 @@ pub const Drawer = struct {
     pub fn init(a: std.mem.Allocator, device: Device, options: Options) !Drawer {
         var drawer = try initCpu(a, device, options);
         errdefer drawer.deinit();
+        // Reloads that landed before this drawer existed built nothing it holds: its effects are not asked again for them.
+        if (comptime materials.live) drawer.live_refreshed = builtin_shaders.reloads;
         const vertex_bytes = drawer.batch.vertices.len * @sizeOf(batch.Vertex);
         try drawer.allocateSlots(&drawer.slots, @intCast(vertex_bytes));
         try drawer.reserveAtlasStaging(options.upload_bytes);
@@ -1642,14 +1849,16 @@ pub const Drawer = struct {
         drawer.pipelines = try .init(device, dev.rgba, &drawer.materials);
         for (&drawer.samplers, 0..) |*out, i| {
             const filter: sdl.SDL_GPUFilter = if (i % 2 == 0) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
+            const mips = i % 4 >= 2;
+            const address: sdl.SDL_GPUSamplerAddressMode = if (i < 4) sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE else sdl.SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
             out.* = sdl.SDL_CreateGPUSampler(device.handle, &.{
                 .min_filter = filter,
                 .mag_filter = filter,
-                .mipmap_mode = if (i < 2) sdl.SDL_GPU_SAMPLERMIPMAPMODE_NEAREST else sdl.SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
-                .max_lod = if (i < 2) 0 else 32,
-                .address_mode_u = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
-                .address_mode_v = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
-                .address_mode_w = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                .mipmap_mode = if (!mips) sdl.SDL_GPU_SAMPLERMIPMAPMODE_NEAREST else sdl.SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+                .max_lod = if (!mips) 0 else 32,
+                .address_mode_u = address,
+                .address_mode_v = address,
+                .address_mode_w = address,
             }) orelse return error.SamplerCreation;
         }
         drawer.solid = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
@@ -1755,6 +1964,7 @@ pub const Drawer = struct {
 
     pub fn deinit(drawer: *Drawer) void {
         drawer.scene.device = if (drawer.headless) null else drawer.device;
+        if (comptime materials.live) drawer.live_listed.deinit(drawer.allocator);
         drawer.scene.deinit();
         if (!drawer.headless) drawer.releaseGpu();
         for (drawer.lazy_blocks.items) |block| {
@@ -1771,6 +1981,7 @@ pub const Drawer = struct {
         for (drawer.arrays) |array| drawer.allocator.free(array.pages);
         drawer.queued.deinit(drawer.allocator);
         drawer.upload_pixels.deinit(drawer.allocator);
+        drawer.hold_scratch.deinit(drawer.allocator);
         drawer.warm_targets.deinit(drawer.allocator);
         drawer.allocator.free(drawer.regions);
         drawer.batch.deinit(drawer.allocator);
@@ -1849,6 +2060,7 @@ pub const Drawer = struct {
         _ = try drawer.pipelinesForFormat(format);
         drawer.refreshComposites();
         drawer.refreshFrameEffects();
+        drawer.refreshEffects(false);
         // A digest read after `warm` is of no frame effects: the last frame's list is not this one's.
         drawer.ffx_list.clearRetainingCapacity();
         drawer.ffx_bytes.clearRetainingCapacity();
@@ -2586,7 +2798,7 @@ pub const Drawer = struct {
                 drawer.resident_bytes += dev.textureBytes(job.width, job.height, job.layers, job.levels, job.format);
             } else |err| {
                 if (err == error.DeviceLost) return err;
-                dev.Health.report("deferred texture {d}x{d}x{d} could not be created ({s}); it draws as a solid", .{ job.width, job.height, job.layers, @errorName(err) });
+                dev.Health.report("deferred texture {d}x{d}x{d} could not be created ({s}); it draws as a solid", .{ job.width, job.height, job.layers, hostlog.errorText(err) });
                 drawer.lazy_failures += 1;
                 drawer.freeLazyJob(entry);
                 entry.state = .failed;
@@ -2603,7 +2815,7 @@ pub const Drawer = struct {
         const upload_bytes = drawer.frame_upload_bytes;
         drawer.stageLazy() catch |err| {
             if (err == error.DeviceLost) return err;
-            dev.Health.report("deferred texture upload could not be staged ({s}); its textures draw as solids", .{@errorName(err)});
+            dev.Health.report("deferred texture upload could not be staged ({s}); its textures draw as solids", .{hostlog.errorText(err)});
             for (drawer.lazy_work.items) |entry| {
                 if (entry.state != .created and entry.state != .staged) continue;
                 const job = entry.job.?;
@@ -2819,6 +3031,7 @@ pub const Drawer = struct {
         var bracket_on = false;
         var lights_seen = false;
         var lights_applied = false;
+        var lit_direct = false;
         drawer.light_frame = null;
         drawer.light_hooks.reset();
         const post_on = drawer.post.on();
@@ -2899,14 +3112,27 @@ pub const Drawer = struct {
                     if (drawer.light.enabled) try validateLights(lights.?.*);
                 }
                 const lit = lights != null and drawer.light.on();
-                bracket_on = post_on or lit;
-                if (!bracket_on) continue;
-                drawer.frame_post = true;
-                if (try drawer.finishPass(active, main, false)) main_started = true;
-                const logical = postfx.logicalSize(drawer.post.effective(), main.width, main.height);
+                // Lights with post off: no effect reads the world, so a world target and a copy of it to the output would only cost
+                // a pass (2 to 3 ms on a Mali-G57). The light pass is recorded as usual and the world and the multiply draw into the
+                // primary pass, which nothing has drawn yet. A 3D scene in the bracket keeps the world pass (its depth of field,
+                // depth and pixel grid belong to it).
+                lit_direct = lit and !post_on and !main_started and active.isMain() and active.scene == null and active.first_run == drawer.batch.run_count and bracketPlain(layers[layer_index + 1 ..]);
+                bracket_on = (post_on or lit) and !lit_direct;
+                if (!bracket_on and !lit_direct) continue;
+                const logical = if (lit_direct) [2]u32{ main.width, main.height } else postfx.logicalSize(drawer.post.effective(), main.width, main.height);
+                if (bracket_on) {
+                    drawer.frame_post = true;
+                    if (try drawer.finishPass(active, main, false)) main_started = true;
+                }
                 if (lit) try drawer.lightPass(main, logical, lights.?.*, sample, if (dev_enabled) tuning else {});
-                active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
-                drawer.batch.beginPass(logical[0], logical[1]);
+                if (lit_direct) {
+                    // The primary pass goes on after the light pass, from the runs the light pass left.
+                    active.first_run = drawer.batch.run_count;
+                    drawer.batch.beginPass(main.width, main.height);
+                } else {
+                    active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
+                    drawer.batch.beginPass(logical[0], logical[1]);
+                }
             },
             .post => |params| {
                 if (!post_open) return error.PostUnpaired;
@@ -2922,7 +3148,7 @@ pub const Drawer = struct {
                 if (!post_open) return error.LightsNotInPost;
                 if (lights_applied) return error.LightsRepeated;
                 lights_applied = true;
-                if (!bracket_on or !drawer.light.on()) continue;
+                if (!(bracket_on or lit_direct) or !drawer.light.on()) continue;
                 // The multiply: the lit world is what the world target holds when the layers after this one draw on it.
                 drawer.batch.lightApplyRun(drawer.solid.?);
             },
@@ -2961,6 +3187,13 @@ pub const Drawer = struct {
         }
         // Only a post bracket's effects read a kept depth (a lights-only bracket with post off has none).
         if (active.post != .world or !drawer.post.on()) added.keep_depth = false;
+        // The pixel grid billboards with `pixel_scale` snap to: the world target's pixels per layer unit (more or fewer than 1 on a scaled
+        // world target or in pixel-art mode).
+        drawer.scene.pixel_grid = .{ 1, 1 };
+        if (active.post == .world and active.offscreen == null and w != 0 and h != 0) {
+            const physical = postfx.physicalSize(drawer.post.effective(), main.width, main.height);
+            drawer.scene.pixel_grid = .{ @as(f32, @floatFromInt(physical[0])) / @as(f32, @floatFromInt(w)), @as(f32, @floatFromInt(physical[1])) / @as(f32, @floatFromInt(h)) };
+        }
         const index = try drawer.scene.addScene(added, w, h);
         if (drawer.scene.dof_frame) |dof_index| if (dof_index == index) {
             drawer.frame_dof = true;
@@ -3020,6 +3253,7 @@ pub const Drawer = struct {
             scene.dof = null;
             scene.soft_particles = false;
             scene.keep_depth = false;
+            drawer.scene.pixel_grid = .{ 1, 1 };
             const index = try drawer.scene.addScene(scene, target.tw, target.th);
             const at = drawer.batch.run_count;
             // The texture holds premultiplied colour, so the clear is premultiplied too.
@@ -3257,7 +3491,7 @@ pub const Drawer = struct {
             drawer.fx_bytes.shrinkRetainingCapacity(at);
             if (!drawer.logged_composite_accept) {
                 drawer.logged_composite_accept = true;
-                sdl.SDL_Log("GabKit composite override skipped, its accept failed: %s", @errorName(err).ptr);
+                hostlog.line(.warn, "GabKit composite override skipped, its accept failed: %s", .{hostlog.errorText(err).ptr});
             }
             drawer.comp_refused += 1;
             return null;
@@ -3286,6 +3520,17 @@ pub const Drawer = struct {
         const st = @backingInt(stage);
         for (plan.begin[st]..plan.end[st]) |k|
             drawer.passes.appendAssumeCapacity(.{ .post = .{ .fx = @intCast(k) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
+    }
+
+    /// Whether the bracket that starts before `layers` has nothing that needs the world target when post is off: a 3D scene (its depth
+    /// of field, depth and pixel grid belong to the world pass) keeps the world target.
+    fn bracketPlain(layers: []const Layer) bool {
+        for (layers) |layer| switch (layer) {
+            .scene3d => return false,
+            .post => return true,
+            else => {},
+        };
+        return true;
     }
 
     /// The first `lights` layer before the next `post` in `layers` (the rest of an open bracket), if any.
@@ -3437,11 +3682,18 @@ pub const Drawer = struct {
         if (!drawer.frame_post) {
             // Post went off (or on) since the last boundary: the HDR slot's listeners hear it here, before the frame records.
             drawer.notifyFormats();
+            // A lit frame with post off that has no world pass: only the light target, at the drawable's size (the off tier's world size).
+            if (drawer.light_frame != null) {
+                drawer.post.sizeDirect(drawer.device, width, height);
+                try drawer.light.ensure(drawer.device, width, height, false);
+                drawer.light_hooks.resize(drawer.device);
+            }
             return;
         }
         // The HDR pipelines come first: a setPostConfig made while composing could not build them.
         drawer.prepareHdr();
         drawer.notifyFormats();
+        drawer.refreshEffects(true);
         try drawer.post.ensure(drawer.device, width, height);
         try drawer.post.ensureFx(drawer.device);
         try drawer.resizeEffects();
@@ -3488,7 +3740,7 @@ pub const Drawer = struct {
                 ref.skip = true;
                 if (!drawer.logged_resize_failure) {
                     drawer.logged_resize_failure = true;
-                    sdl.SDL_Log("GabKit post effect skipped: its resize failed (%s)", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit post effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -3524,7 +3776,7 @@ pub const Drawer = struct {
     fn ensureDofEffect(drawer: *Drawer) !void {
         drawer.builtin.dof.ensure(&.{ .device = drawer.device, .formats = drawer.postFormats() }) catch |err| switch (err) {
             error.PipelineCreation, error.ShaderCreation => {
-                sdl.SDL_Log("GabKit depth of field off: creating its resources failed: %s", sdl.SDL_GetError());
+                hostlog.line(.warn, "GabKit depth of field off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 drawer.scene.dof_state = .unsupported;
                 drawer.scene.stats.dof_scenes = 0;
             },
@@ -3542,7 +3794,7 @@ pub const Drawer = struct {
         if (!drawer.post.wantsHdr()) return;
         drawer.buildHdr() catch |err| {
             drawer.post.support.color_target = false;
-            materialFailure("HDR pipelines could not be built ({s}); the world stays RGBA8", .{@errorName(err)});
+            materialFailure("HDR pipelines could not be built ({s}); the world stays RGBA8", .{hostlog.errorText(err)});
         };
     }
 
@@ -3553,10 +3805,12 @@ pub const Drawer = struct {
         var set = try pipeline.Set.init(drawer.device, postfx.hdr_format, &drawer.materials);
         errdefer set.deinit(drawer.device);
         if (drawer.sharp_ready) try set.initSharp(drawer.device, postfx.hdr_format);
+        if (drawer.shapes_ready) try set.initShape(drawer.device, postfx.hdr_format);
         // The built-in bloom's RGBA16F pipelines (the set's `hdr_ready` is not true yet, so the formats are named here).
         try drawer.builtin.bloom.ensure(&.{ .device = drawer.device, .formats = .{ dev.rgba, drawer.swapchain_format, postfx.hdr_format } });
         if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
         if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format);
+        if (drawer.mask_materials_ready) try set.initMaskedMaterials(drawer.device, postfx.hdr_format, &drawer.materials);
         if (drawer.mask_particles_ready) try set.initMaskedParticles(drawer.device, postfx.hdr_format);
         if (drawer.material_particles_ready) try set.initMaterialParticles(drawer.device, postfx.hdr_format, &drawer.materials);
         // A scene3d layer inside the post_world bracket renders into the RGBA16F world target.
@@ -3759,9 +4013,31 @@ pub const Drawer = struct {
         }
     }
 
-    fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
-        const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
-        if (sample.isSharp() and !drawer.sharp_ready) return error.SharpNotEnabled;
+    /// The sample of a UI command: the layer's per-command filter, else the command's own (a node's `filter`), else `default`.
+    /// An explicit layer filter of `sharp` fails the frame before `enableSharp`; a node's draws `point` and says so once,
+    /// because a bundle authored for sharp art should still show.
+    fn uiSample(drawer: *Drawer, display: UiLayer, own: ?Filter, i: usize, default: batch.Sample) !batch.Sample {
+        if (display.filters.len != 0) if (display.filters[i]) |explicit| {
+            if (explicit == .sharp and !drawer.sharp_ready) return error.SharpNotEnabled;
+            return spriteSample(explicit, default);
+        };
+        if (own == .sharp and !drawer.sharp_ready) {
+            if (!drawer.logged_sharp_node) {
+                drawer.logged_sharp_node = true;
+                hostlog.line(.warn, "GabKit UI: a node asks for the sharp filter but Drawer.enableSharp was not called; it draws point", .{});
+            }
+            return .sprite_point;
+        }
+        return spriteSample(own, default);
+    }
+
+    fn prepareUiCommand(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
+        const own: ?Filter = switch (cmd.*) {
+            .quad => |q| q.filter,
+            .nine_slice => |q| q.filter,
+            else => null,
+        };
+        const sample = try drawer.uiSample(display, own, i, default);
         const slot = switch (cmd.*) {
             inline .quad, .solid, .glyph, .nine_slice, .view3d, .rects => |q| q.paint_slot,
             .paint_scissor_push => |clip| clip.slot,
@@ -3777,12 +4053,10 @@ pub const Drawer = struct {
         geometry.mask = try frameMasks(display, refs, mask_base);
         defer geometry.mask = draw.no_masks;
         switch (cmd.*) {
-            .quad => |q| geometry.quad(.{
-                .texture = try lookup(display.textures, q.texture),
-                .src = q.src,
-                .dst = q.dst,
-                .tint = q.tint,
-            }, sample, .{}, q.affine),
+            .quad => |q| {
+                const texture = try lookup(display.textures, q.texture);
+                if (q.material != 0) try drawer.uiMaterialQuad(geometry, display, q, texture, sample) else try uiQuad(geometry, q, texture, sample);
+            },
             .solid => |q| geometry.quad(.{
                 .texture = drawer.solid.?,
                 .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
@@ -3816,6 +4090,37 @@ pub const Drawer = struct {
         }
     }
 
+    /// A UI quad with a material (`Quad.material`): drawn like a world sprite with that material, under the command's paint
+    /// pose and soft masks. The quad grows by the material's padding, and a fill or a tile has no room for it. A material
+    /// under a mask needs the masked variant of its shader. Such a layer is never cached (`UiLayer.hasMaterials`), so
+    /// `geometry` is the drawer's own batch, which the material state lives on.
+    fn uiMaterialQuad(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
+        if (q.material > display.materials.len) return error.BadMaterialRef;
+        const m = &display.materials[q.material - 1];
+        if (m.id == .default) return uiQuad(geometry, q, texture, sample);
+        std.debug.assert(geometry == &drawer.batch);
+        if (q.fill != null or q.repeat) return error.InvalidSpriteTile;
+        const array = texture.layers != 0;
+        try drawer.useMaterial(m, .straight_alpha, array);
+        defer geometry.material = 0;
+        if (geometry.mask[0] != 0 and !drawer.materials.supportsMasked(m.id, array)) return error.UnmaskableMaterial;
+        const s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
+        geometry.quad(s, sample, .{}, q.affine);
+    }
+
+    /// A UI quad. A tile (`q.repeat`) draws its source as a window onto the whole texture, which runs past it: the window's
+    /// size is the repeat count and its origin the scroll. It is always one piece with the repeating samplers, so a window
+    /// of exactly one repeat is still a tile: the sampler, `sharp` fallback and run do not change with the scroll, and a
+    /// scrolling tile patches in place. With a fill the pieces carry the window's texels the same way.
+    fn uiQuad(geometry: *batch.Batch, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
+        const s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
+        if (q.repeat) for ([_]f32{ q.src.x, q.src.y, q.src.w, q.src.h }) |v| if (!std.math.isFinite(v)) return error.InvalidSpriteTile;
+        if (q.fill) |f| return geometry.filled(s, sample, q.affine, f, q.dst, q.repeat);
+        // A whole bar is the plain quad's one piece, and a tile needs the piece to carry its repeating run.
+        if (q.repeat) return geometry.filled(s, sample, q.affine, .{ .amount = 1, .kind = .from_start }, q.dst, true);
+        geometry.quad(s, sample, .{}, q.affine);
+    }
+
     fn patchPrefix(drawer: *Drawer, display: UiLayer) !bool {
         const span = display.patched orelse return false;
         if (span.begin >= span.end or span.end > display.commands.len) return false;
@@ -3835,8 +4140,9 @@ pub const Drawer = struct {
             const mid = left + (right - left) / 2;
             if (runEnd(runs[mid]) <= range.begin) left = mid + 1 else right = mid;
         }
-        // A single UI command emits at most the nine quads of a nine-slice; a rect list is patched one rect at a time.
-        var vertices: [9 * 4]batch.Vertex = undefined;
+        // A single UI command emits at most the nine cells of a nine-slice, each in up to `fill.max_pieces` pieces; a rect
+        // list is patched one rect at a time.
+        var vertices: [9 * ui.fill.max_pieces * 4]batch.Vertex = undefined;
         var one_run: [1]batch.Run = undefined;
         var patch: UiPatch = .{
             .runs = runs,
@@ -3912,7 +4218,7 @@ pub const Drawer = struct {
         const prefix = &drawer.prefix.?;
         while (true) {
             const run = &patch.runs[patch.run_index];
-            if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or
+            if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or run.wrap != next.wrap or
                 !std.meta.eql(run.mask, next.mask) or
                 run.sprite_pipeline != next.sprite_pipeline or run.straight_only != next.straight_only) return false;
             // Retain a conservative bound for runs that also cover unpatched vertices.
@@ -3943,6 +4249,7 @@ pub const Drawer = struct {
             .sprite => |s| {
                 if (s.layer >= @max(1, s.texture.layers)) return error.InvalidTextureLayer;
                 if (s.filter == .sharp and !drawer.sharp_ready) return error.SharpNotEnabled;
+                if (s.tile.active() and !tileFits(s)) return error.InvalidSpriteTile;
                 if (s.material) |m| {
                     if (m.id != .default) {
                         try drawer.useMaterial(m, s.blend, s.texture.layers != 0);
@@ -3954,6 +4261,10 @@ pub const Drawer = struct {
                 drawer.batch.quad(s, spriteSampleFor(s.texture, s.filter, sample), .{}, null);
             },
             .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint, .blend = q.blend }, sample, .{}, null),
+            .shape => |s| {
+                if (!drawer.shapes_ready) return error.ShapesNotEnabled;
+                drawer.batch.shapeQuad(drawer.solid.?, s);
+            },
         };
     }
 
@@ -4175,6 +4486,119 @@ pub const Drawer = struct {
         };
     }
 
+    /// Keeps the glyph uploads of a frame that is not drawn, for the next frame that is. `Text.capture` takes the uploads
+    /// from the text engine, which hands each out once, so a frame that is captured but then never rendered (the engine's
+    /// `Frame.skipPresent`) would lose them and its glyphs would never show. The drawer copies the pixels and applies them,
+    /// in order, before the next frame's own.
+    ///
+    /// The held set stays bounded however many frames are skipped: the text engine uploads whole rows of a page, so rows
+    /// that overlap or touch a held band of the same page join it into one band, the newer pixels over the older. Bands that
+    /// do not touch stay apart (the rows between them are not known here). The held pixels never exceed one page per atlas
+    /// page, and rows a held band already has are written in place. Allocates only while the held pixels or the join buffer
+    /// grow to a size they have not had before.
+    pub fn holdText(drawer: *Drawer, text: Text) !void {
+        if (text.uploads.len == 0) return;
+        // Validate against both applied and pending pages without publishing the new mapping, as `queueUploads` does.
+        defer for (&drawer.arrays) |*array| array.rollback();
+        for (drawer.queued.items) |item| try drawer.reserveAtlasPage(item.info, item.upload.atlas);
+        var capacity_error = false;
+        for (text.uploads) |u| {
+            const info = text.engine.atlasInfo(u.atlas);
+            try atlas.Array.validateUpload(info, u);
+            drawer.reserveAtlasPage(info, u.atlas) catch |failure| switch (failure) {
+                error.AtlasCapacity => {
+                    capacity_error = true;
+                    continue;
+                },
+                else => return failure,
+            };
+            try drawer.holdUpload(u, info);
+        }
+        if (capacity_error) return error.AtlasCapacity;
+    }
+
+    /// Whether a queued upload is a band of whole rows of a page that is `info.w` wide.
+    fn wholeRows(item: QueuedUpload, info: ui.text_api.AtlasInfo) bool {
+        return item.info.w == info.w and item.upload.x == 0 and item.upload.w == info.w;
+    }
+
+    /// Adds `u` to the queue, joining the held bands of its page that it overlaps or touches (see `holdText`).
+    fn holdUpload(drawer: *Drawer, u: ui.text_api.Upload, info: ui.text_api.AtlasInfo) !void {
+        var lo = u.y;
+        var hi = u.y + u.h;
+        var joins = false;
+        // A partial-width upload has no rows to join: a page that holds one keeps its uploads in order instead.
+        var rows_only = u.x == 0 and u.w == info.w;
+        for (drawer.queued.items) |item| {
+            if (item.upload.atlas == u.atlas and !wholeRows(item, info)) rows_only = false;
+        }
+        if (rows_only) {
+            var grew = true;
+            while (grew) {
+                grew = false;
+                for (drawer.queued.items) |item| {
+                    if (item.upload.atlas != u.atlas) continue;
+                    const top = item.upload.y;
+                    const end = top + item.upload.h;
+                    if (top > hi or end < lo) continue;
+                    joins = true;
+                    if (top < lo or end > hi) grew = true;
+                    lo = @min(lo, top);
+                    hi = @max(hi, end);
+                }
+            }
+        }
+        const w: usize = info.w;
+        if (rows_only and joins) {
+            // A held band that already has all the new rows takes them in place.
+            for (drawer.queued.items) |item| {
+                if (item.upload.atlas != u.atlas or item.upload.y > u.y or item.upload.y + item.upload.h < u.y + u.h) continue;
+                @memcpy(drawer.upload_pixels.items[item.start + (u.y - item.upload.y) * w ..][0..u.pixels.len], u.pixels);
+                return;
+            }
+        }
+        if (!rows_only or !joins) {
+            try drawer.upload_pixels.ensureUnusedCapacity(drawer.allocator, u.pixels.len);
+            try drawer.queued.ensureUnusedCapacity(drawer.allocator, 1);
+            var placement = u;
+            placement.pixels = &.{};
+            drawer.queued.appendAssumeCapacity(.{ .upload = placement, .info = info, .start = drawer.upload_pixels.items.len });
+            drawer.upload_pixels.appendSliceAssumeCapacity(u.pixels);
+            return;
+        }
+        // The joined band: the held bands it covers in queue order, then the new rows over them.
+        try drawer.hold_scratch.resize(drawer.allocator, (hi - lo) * w);
+        const merged = drawer.hold_scratch.items;
+        try drawer.queued.ensureUnusedCapacity(drawer.allocator, 1);
+        try drawer.upload_pixels.ensureUnusedCapacity(drawer.allocator, merged.len);
+        const items = drawer.queued.items;
+        for (items) |item| {
+            if (item.upload.atlas != u.atlas or item.upload.y < lo or item.upload.y + item.upload.h > hi) continue;
+            @memcpy(merged[(item.upload.y - lo) * w ..][0 .. item.upload.h * w], drawer.upload_pixels.items[item.start..][0 .. item.upload.h * w]);
+        }
+        @memcpy(merged[(u.y - lo) * w ..][0..u.pixels.len], u.pixels);
+        // Drop the bands it replaces, closing the gaps in the pixel store.
+        var kept: usize = 0;
+        var cursor: usize = 0;
+        for (items) |item| {
+            if (item.upload.atlas == u.atlas and item.upload.y >= lo and item.upload.y + item.upload.h <= hi) continue;
+            const bytes = @as(usize, item.upload.w) * item.upload.h;
+            std.mem.copyForwards(u8, drawer.upload_pixels.items[cursor..][0..bytes], drawer.upload_pixels.items[item.start..][0..bytes]);
+            drawer.queued.items[kept] = item;
+            drawer.queued.items[kept].start = cursor;
+            kept += 1;
+            cursor += bytes;
+        }
+        drawer.queued.shrinkRetainingCapacity(kept);
+        drawer.upload_pixels.shrinkRetainingCapacity(cursor);
+        var placement = u;
+        placement.y = lo;
+        placement.h = hi - lo;
+        placement.pixels = &.{};
+        drawer.queued.appendAssumeCapacity(.{ .upload = placement, .info = info, .start = cursor });
+        drawer.upload_pixels.appendSliceAssumeCapacity(merged);
+    }
+
     fn queueUploads(drawer: *Drawer, text: Text) !void {
         if (text.uploads.len == 0) return;
         const queued_count = drawer.queued.items.len;
@@ -4189,7 +4613,7 @@ pub const Drawer = struct {
                     (queue_capacity != 0 and drawer.queued.capacity != queue_capacity)))
             {
                 drawer.logged_upload_growth = true;
-                sdl.SDL_Log("GabKit drawer grew atlas upload queue capacity at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew atlas upload queue capacity at a frame boundary", .{});
             };
             try drawer.upload_pixels.ensureTotalCapacity(drawer.allocator, end);
             try drawer.queued.ensureUnusedCapacity(drawer.allocator, text.uploads.len);
@@ -4232,8 +4656,9 @@ pub const Drawer = struct {
     fn uiQuadCapacity(display: UiLayer) !usize {
         var quads: usize = 0;
         for (display.commands) |*cmd| quads = try std.math.add(usize, quads, switch (cmd.*) {
-            .quad, .glyph, .solid, .view3d => 1,
-            .nine_slice => 9,
+            .quad => |q| if (q.fill) |f| ui.fill.pieceCount(f, false) else 1,
+            .glyph, .solid, .view3d => 1,
+            .nine_slice => |q| if (q.fill) |f| ui.fill.pieceCount(f, true) else 9,
             .rects => |r| r.items.len,
             .scissor_push, .paint_scissor_push, .scissor_pop => 0,
             // Its runs: one per listed batch, added below.
@@ -4314,7 +4739,7 @@ pub const Drawer = struct {
             try drawer.passes.ensureTotalCapacity(drawer.allocator, passes);
             if (!drawer.logged_pass_growth) {
                 drawer.logged_pass_growth = true;
-                sdl.SDL_Log("GabKit drawer grew render pass capacity at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew render pass capacity at a frame boundary", .{});
             }
         }
         try drawer.sprite_draws.ensureTotalCapacity(drawer.allocator, sprite_layers);
@@ -4351,7 +4776,7 @@ pub const Drawer = struct {
             drawer.atlas_slot = null;
             if (!drawer.logged_growth) {
                 drawer.logged_growth = true;
-                sdl.SDL_Log("GabKit drawer grew vertex capacity at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew vertex capacity at a frame boundary", .{});
             }
         }
     }
@@ -4390,7 +4815,7 @@ pub const Drawer = struct {
             drawer.prefix = null;
             if (layers > array.size.layers and !drawer.logged_atlas_growth) {
                 drawer.logged_atlas_growth = true;
-                sdl.SDL_Log("GabKit drawer grew atlas array layers at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew atlas array layers at a frame boundary", .{});
             }
             array.size.layers = layers;
         }
@@ -4503,6 +4928,12 @@ pub const Drawer = struct {
     }
 
     pub fn render(drawer: *Drawer, target: Offscreen, frame: Frame) !Stats {
+        return drawer.renderLaidOut(target, .{ target.width, target.height }, frame);
+    }
+
+    /// `render` for a frame laid out in `layout` pixels into a target of another size: every layer, clip and pixel size is in `layout`
+    /// pixels and the picture is the whole layout, scaled to the target. This is what the Android surface scale does to a window.
+    pub fn renderLaidOut(drawer: *Drawer, target: Offscreen, layout: [2]u32, frame: Frame) !Stats {
         std.debug.assert(!drawer.headless);
         var own: Profile = .{ .clock = profiler.nowNs };
         const prof = ownProfile(frame, &own);
@@ -4517,10 +4948,12 @@ pub const Drawer = struct {
             if (drawer.device.handle != target.device.handle) return error.WrongDevice;
             try drawer.ensureMasks(frame);
             drawer.ensureParticleMaterials(frame);
+            drawer.refreshEffects(false);
             try drawer.ensureScene3d(frame, null);
             break :blk Profile.mark(prof, .setup, .prepare, start);
         };
-        return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, prof, drawer.pipelines, ready);
+        const split = layout[0] != target.width or layout[1] != target.height;
+        return drawer.renderTarget(.{ .texture = target.texture, .width = layout[0], .height = layout[1], .pw = if (split) target.width else 0, .ph = if (split) target.height else 0 }, frame, prof, drawer.pipelines, ready);
     }
 
     pub fn present(drawer: *Drawer, window: *sdl.SDL_Window, frame: Frame) !Stats {
@@ -4542,12 +4975,15 @@ pub const Drawer = struct {
             const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
             drawer.refreshComposites();
             drawer.refreshFrameEffects();
+            drawer.refreshEffects(false);
             try drawer.ensureScene3d(frame, drawer.swapchain_format);
             drawer.notifyFormats();
             const pixels = try drawer.drawableSize(window);
             break :blk .{ .pipelines = pipelines, .pixels = pixels, .ready = Profile.mark(prof, .setup, .prepare, start) };
         };
-        return drawer.renderTarget(.{ .window = window, .width = setup.pixels.width, .height = setup.pixels.height, .format = try drawer.windowFormat(window) }, frame, prof, setup.pipelines, setup.ready);
+        if (host.surface.active()) drawer.surface_split = true;
+        const texture = predictTexture(setup.pixels, .{ drawer.swapchain.width, drawer.swapchain.height }, drawer.swapchain_layout, drawer.swapchain_scale, host.surface.active(), host.surface.scale());
+        return drawer.renderTarget(.{ .window = window, .width = setup.pixels.width, .height = setup.pixels.height, .format = try drawer.windowFormat(window), .pw = texture.w, .ph = texture.h }, frame, prof, setup.pipelines, setup.ready);
     }
 
     fn windowFormat(drawer: *const Drawer, window: *sdl.SDL_Window) !sdl.SDL_GPUTextureFormat {
@@ -4623,8 +5059,10 @@ pub const Drawer = struct {
             try drawer.pipelines.initPost(drawer.device, dev.rgba);
             try drawer.pipelines.initLight(drawer.device, dev.rgba);
             if (drawer.hdr_ready) try drawer.hdr_pipelines.initLight(drawer.device, postfx.hdr_format);
-            if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+            if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba) {
                 try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format);
+                try drawer.swapchain_pipelines.initLightApply(drawer.device, drawer.swapchain_format);
+            }
         }
         drawer.light.config = config;
         drawer.light.enabled = true;
@@ -4691,7 +5129,9 @@ pub const Drawer = struct {
 
     /// Opts in to `Filter.sharp`: builds its six pipelines in every target format the drawer has now, and in every one it
     /// creates later. Call it at boot or on a loading screen, like `enableMaterials`. A game that never calls it pays nothing.
-    /// Drawing a `.sharp` sprite, sprite layer or UI command without it fails the frame with `error.SharpNotEnabled`.
+    /// Drawing a `.sharp` sprite, sprite layer or an entry of `UiLayer.filters` without it fails the frame with
+    /// `error.SharpNotEnabled`; a UI node's own `filter = .sharp` draws `point` and is logged once. The cached UI geometry is
+    /// dropped, so those nodes draw `sharp` from the next frame.
     /// Call it between frames: inside `Game.frame` it fails with `error.SharpEnabledWhileComposing`. Safe to repeat, and if
     /// it fails nothing is left half built.
     pub fn enableSharp(drawer: *Drawer) !void {
@@ -4708,6 +5148,29 @@ pub const Drawer = struct {
                 try drawer.swapchain_pipelines.initSharp(drawer.device, drawer.swapchain_format);
         }
         drawer.sharp_ready = true;
+        // The cached UI prefix has the nodes that asked for sharp drawn as point.
+        drawer.prefix = null;
+    }
+
+    /// Opts in to 2D shapes (`World.shape`): builds the shape pipeline in every target format the drawer has now, and in every
+    /// one it creates later. Call it at boot or on a loading screen, like `enableSharp`. A game that never calls it pays
+    /// nothing, and drawing a shape without it fails the frame with `error.ShapesNotEnabled`.
+    /// Call it between frames: inside `Game.frame` it fails with `error.ShapesEnabledWhileComposing`. Safe to repeat, and if
+    /// it fails nothing is left half built.
+    pub fn enableShapes(drawer: *Drawer) !void {
+        if (drawer.shapes_ready) return;
+        if (dev.Guard.composing()) return error.ShapesEnabledWhileComposing;
+        if (!drawer.headless) {
+            const boundary = dev.Boundary.enter();
+            defer boundary.leave();
+            try drawer.pipelines.initShape(drawer.device, dev.rgba);
+            errdefer drawer.pipelines.releaseShape(drawer.device);
+            if (drawer.hdr_ready) try drawer.hdr_pipelines.initShape(drawer.device, postfx.hdr_format);
+            errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseShape(drawer.device);
+            if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+                try drawer.swapchain_pipelines.initShape(drawer.device, drawer.swapchain_format);
+        }
+        drawer.shapes_ready = true;
     }
 
     /// Registers a custom material shader (docs/host.md, "Sprite materials") and returns the id to build
@@ -4736,7 +5199,7 @@ pub const Drawer = struct {
         const owned = try copyMaterialDesc(drawer.allocator, desc);
         errdefer drawer.allocator.free(owned.bytes);
         drawer.addMaterialPipelines(slot, owned.desc) catch |err| {
-            materialFailure("material '{s}': building its pipelines failed: {s}", .{ desc.name, @errorName(err) });
+            materialFailure("material '{s}': building its pipelines failed: {s}", .{ desc.name, hostlog.errorText(err) });
             return err;
         };
         drawer.materials.custom[slot - 1] = owned.desc;
@@ -4772,7 +5235,7 @@ pub const Drawer = struct {
         const owned = try copyMaterialDesc(drawer.allocator, desc);
         errdefer drawer.allocator.free(owned.bytes);
         drawer.swapMaterialPipelines(slot, owned.desc) catch |err| {
-            materialFailure("material '{s}': rebuilding its pipelines failed: {s}", .{ desc.name, @errorName(err) });
+            materialFailure("material '{s}': rebuilding its pipelines failed: {s}", .{ desc.name, hostlog.errorText(err) });
             return err;
         };
         if (slot == 0) {
@@ -4784,6 +5247,93 @@ pub const Drawer = struct {
             drawer.materials.custom[slot - 1] = owned.desc;
             drawer.materials.owned[slot - 1] = owned.bytes;
         }
+    }
+
+    /// Live shader reload (docs/host.md "Live shaders"): after a reload landed (`builtin_shaders.reloads` moved), calls `ensure` again for what
+    /// the drawer keeps that was built from a shader, so each rebuilds the pipelines its `FullscreenPipes` mark stale. `listed` false: the
+    /// composites, frame effects, light contributors and frame copy `prepare*` registered, and the built-in bloom and depth of field, once per
+    /// reload. `listed` true: the post effects `preparePostEffect` ran for (`live_listed`; one never prepared is left alone), each once per reload the
+    /// next time a frame lists it. Reloads before the drawer was made do not count (`init`). A failure is logged once per reload and the old pipelines keep drawing. Frame boundary only.
+    fn refreshEffects(drawer: *Drawer, comptime listed: bool) void {
+        if (comptime !materials.live) return;
+        if (drawer.headless) return;
+        const reloads = builtin_shaders.reloads;
+        if (reloads == 0) return;
+        if (listed) {
+            var formats: ?[hook.slot_count]sdl.SDL_GPUTextureFormat = null;
+            for (drawer.fx_list.items) |ref| {
+                if (ref.builtin != .user) continue;
+                // Only an effect `preparePostEffect` ran `ensure` for: the drawer never builds one the game left unprepared.
+                const one: *LiveSeen = for (drawer.live_listed.items) |*known| {
+                    if (known.owner == ref.owner) break known;
+                } else continue;
+                if (one.seen == reloads) continue;
+                one.seen = reloads;
+                const boundary = dev.Boundary.enter();
+                defer boundary.leave();
+                if (formats == null) formats = drawer.postFormats();
+                ref.vtable.ensure(ref.owner, &.{ .device = drawer.device, .formats = formats.? }) catch |err|
+                    hostlog.line(.warn, "GabKit post effect not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+            }
+            return;
+        }
+        if (drawer.live_refreshed == reloads) return;
+        drawer.live_refreshed = reloads;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        if (drawer.post.enabled) drawer.ensureBloomEffect() catch |err|
+            hostlog.line(.warn, "GabKit bloom not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        // Not `ensureDofEffect`: a failed reload keeps the old pipelines and never turns the effect off.
+        if (drawer.builtin.dof.low_down != null) drawer.builtin.dof.ensure(&.{ .device = drawer.device, .formats = drawer.postFormats() }) catch |err|
+            hostlog.line(.warn, "GabKit depth of field not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        drawer.light_hooks.reload(drawer.device);
+        const composite_formats = drawer.compositeFormats();
+        drawer.composites_refreshing = true;
+        for (drawer.composite_prepared[0..drawer.composite_count]) |e| {
+            e.ensure(e.owner, &.{ .device = drawer.device, .formats = composite_formats }) catch |err|
+                hostlog.line(.warn, "GabKit composite override not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        }
+        drawer.composites_refreshing = false;
+        const frame_formats = drawer.frameFormats();
+        drawer.ffx_refreshing = true;
+        defer drawer.ffx_refreshing = false;
+        if (drawer.ffx.copy_ready) drawer.ffx.ensureCopy(drawer.device, frame_formats) catch |err|
+            hostlog.line(.warn, "GabKit frame stage copy not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |e| {
+            e.ensure(e.owner, &.{ .device = drawer.device, .formats = frame_formats }) catch |err|
+                hostlog.line(.warn, "GabKit frame effect not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        }
+    }
+
+    /// Live builds: builds every built-in sprite, UI, text, post, lighting and 3D pipeline again from the shaders `builtinShader` gives now
+    /// (`shader_reload.Reload.watchBuiltins` has just changed them), then releases the old ones. All or nothing: on an error the old
+    /// pipelines keep drawing. Effects built from a built-in shader (the bloom, a game's `FullscreenPipes`) are refreshed at the next
+    /// boundary (`refreshEffects`). Call it between frames, never inside the compose window. Not rebuilt: the fog's compute pipelines.
+    pub fn reloadBuiltins(drawer: *Drawer) !void {
+        if (comptime !materials.live) @compileError("Drawer.reloadBuiltins needs live control on a desktop target");
+        if (dev.Guard.composing()) return error.MaterialRegisteredWhileComposing;
+        if (drawer.headless) return;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        const sets = [_]struct { set: *pipeline.Set, format: sdl.SDL_GPUTextureFormat, on: bool }{
+            .{ .set = &drawer.pipelines, .format = dev.rgba, .on = true },
+            .{ .set = &drawer.hdr_pipelines, .format = postfx.hdr_format, .on = drawer.hdr_ready },
+            .{ .set = &drawer.swapchain_pipelines, .format = drawer.swapchain_format, .on = drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba },
+        };
+        var next: [sets.len]?pipeline.Set = @splat(null);
+        errdefer for (next) |built| if (built) |set| set.deinit(drawer.device);
+        for (sets, &next) |s, *made| {
+            if (s.on) made.* = try s.set.rebuildLike(drawer.device, s.format, &drawer.materials);
+        }
+        try drawer.scene.reloadShaders(drawer.device);
+        for (sets, next) |s, made| {
+            const set = made orelse continue;
+            const old = s.set.*;
+            s.set.* = set;
+            old.deinit(drawer.device);
+        }
+        // The cached UI prefix and the sets copied into a frame in flight are the old pipelines' (SDL keeps them alive until done).
+        drawer.prefix = null;
     }
 
     /// The samplers the registered shader of `id` reads (1 or 2), or null when `id` has no shader here (`.default`, an
@@ -4824,15 +5374,16 @@ pub const Drawer = struct {
 
     /// Registration errors are logged with the material's name; a test run downgrades them (the test runner fails on
     /// error-level logs, and a test of the refusal itself must pass).
-    fn materialFailure(comptime fmt: []const u8, args: anytype) void {
-        if (@import("builtin").is_test) std.log.warn(fmt, args) else std.log.err(fmt, args);
+    inline fn materialFailure(comptime fmt: []const u8, args: anytype) void {
+        if (@import("builtin").is_test) hostlog.scoped(.default).warn(fmt, args) else hostlog.scoped(.default).err(fmt, args);
     }
 
     /// One 4-byte-aligned allocation holding every code blob of `desc` (SPIR-V wants word alignment) and a `Desc`
     /// whose slices point into it.
     fn copyMaterialDesc(a: std.mem.Allocator, desc: MaterialDesc) !struct { desc: MaterialDesc, bytes: []align(4) u8 } {
-        const codes = [_]?materials.Code{ desc.fragment, desc.fragment_array, desc.fragment_straight, desc.fragment_straight_array };
+        const codes = [_]?materials.Code{ desc.fragment, desc.fragment_array, desc.fragment_straight, desc.fragment_straight_array, desc.fragment_masked_straight, desc.fragment_masked_straight_array };
         var total: usize = desc.name.len;
+        if (comptime materials.live) total += desc.source.len;
         for (codes) |code| if (code) |pair| for (pair) |blob| {
             total += std.mem.alignForward(usize, blob.len, 4);
         };
@@ -4840,7 +5391,7 @@ pub const Drawer = struct {
         const bytes = try a.alignedAlloc(u8, .@"4", total);
         var at: usize = 0;
         var out = desc;
-        var copies: [4]?materials.Code = undefined;
+        var copies: [6]?materials.Code = undefined;
         for (codes, &copies) |code, *copy| {
             const pair = code orelse {
                 copy.* = null;
@@ -4856,10 +5407,17 @@ pub const Drawer = struct {
         }
         @memcpy(bytes[at..][0..desc.name.len], desc.name);
         out.name = bytes[at..][0..desc.name.len];
+        at += desc.name.len;
+        if (comptime materials.live) {
+            @memcpy(bytes[at..][0..desc.source.len], desc.source);
+            out.source = bytes[at..][0..desc.source.len];
+        }
         out.fragment = copies[0].?;
         out.fragment_array = copies[1].?;
         out.fragment_straight = copies[2];
         out.fragment_straight_array = copies[3];
+        out.fragment_masked_straight = copies[4];
+        out.fragment_masked_straight_array = copies[5];
         return .{ .desc = out, .bytes = bytes };
     }
 
@@ -4899,7 +5457,7 @@ pub const Drawer = struct {
         if (drawer.headless or drawer.material_particles_ready or drawer.material_particles_failed or !frame.hasMaterialParticles()) return;
         drawer.buildParticleMaterials() catch |err| {
             drawer.material_particles_failed = true;
-            materialFailure("particle-layer material pipelines could not be built ({s}); particle layers draw with the default shader", .{@errorName(err)});
+            materialFailure("particle-layer material pipelines could not be built ({s}); particle layers draw with the default shader", .{hostlog.errorText(err)});
         };
     }
 
@@ -4948,6 +5506,30 @@ pub const Drawer = struct {
         if (drawer.headless or !frame.hasMasks()) return;
         if (!drawer.masks_ready) try drawer.buildMasks();
         if (!drawer.mask_particles_ready and frame.hasMaskedParticles()) try drawer.buildMaskParticles();
+        if (!drawer.mask_materials_ready and frame.hasMaskedMaterials()) try drawer.buildMaskMaterials();
+    }
+
+    /// Builds the masked material pipelines now (and the soft-mask pipelines they need), for every material registered so far
+    /// and every later one, so a loading screen pays for them instead of the first frame that draws a UI material under a mask.
+    /// Frame boundary only: inside the compose window it fails with `error.MasksPreparedWhileComposing`. Idempotent; a no-op on
+    /// a headless drawer. A game with masks but no material on a masked node never builds them.
+    pub fn prepareMaskedMaterials(drawer: *Drawer) !void {
+        if (dev.Guard.composing()) return error.MasksPreparedWhileComposing;
+        if (drawer.headless) return;
+        if (!drawer.masks_ready) try drawer.buildMasks();
+        if (!drawer.mask_materials_ready) try drawer.buildMaskMaterials();
+    }
+
+    fn buildMaskMaterials(drawer: *Drawer) !void {
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.pipelines.initMaskedMaterials(drawer.device, dev.rgba, &drawer.materials);
+        errdefer drawer.pipelines.releaseMaskedMaterials(drawer.device);
+        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMaskedMaterials(drawer.device, postfx.hdr_format, &drawer.materials);
+        errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseMaskedMaterials(drawer.device);
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+            try drawer.swapchain_pipelines.initMaskedMaterials(drawer.device, drawer.swapchain_format, &drawer.materials);
+        drawer.mask_materials_ready = true;
     }
 
     /// Builds the soft-mask pipelines and the dummy array texture now, so a loading screen pays for them instead of the
@@ -5238,9 +5820,15 @@ pub const Drawer = struct {
 
     /// Forgets every effect of `owner` that `preparePostEffect` or `prepareFrameEffect` registered for `warm`. **A game calls it before it frees
     /// a post effect it prepared** (the drawer keeps the pointer to call `VTable.warm`; `releaseFrameEffect` does it for a frame effect). Safe for
-    /// an owner never prepared; `deinit` needs nothing. Not from inside a `warm` hook.
+    /// an owner never prepared; `deinit` needs nothing. Also drops what the live shader reload remembers of the owner. Not from inside a `warm` hook.
     pub fn forgetEffect(drawer: *Drawer, owner: *anyopaque) void {
         std.debug.assert(!drawer.effects_warming);
+        if (comptime materials.live) {
+            for (drawer.live_listed.items, 0..) |one, i| if (one.owner == owner) {
+                _ = drawer.live_listed.swapRemove(i);
+                break;
+            };
+        }
         var i: usize = 0;
         while (i < drawer.warm_effect_count) {
             if (drawer.warm_effects[i].owner == owner) {
@@ -5285,7 +5873,7 @@ pub const Drawer = struct {
         drawer.ffx_refreshing = true;
         defer drawer.ffx_refreshing = false;
         if (drawer.ffx.copy_ready) drawer.ffx.ensureCopy(drawer.device, formats) catch |err| {
-            sdl.SDL_Log("GabKit frame stage copy not rebuilt for a new format: %s", @errorName(err).ptr);
+            hostlog.line(.warn, "GabKit frame stage copy not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
         };
         for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
             if (std.mem.eql(sdl.SDL_GPUTextureFormat, &e.formats, &formats)) continue;
@@ -5293,7 +5881,7 @@ pub const Drawer = struct {
             e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
                 if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
                     e.failed = formats;
-                    sdl.SDL_Log("GabKit frame effect not rebuilt for a new format: %s", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit frame effect not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5317,7 +5905,8 @@ pub const Drawer = struct {
 
     /// Makes the RGBA8 texture of snapshot `slot` (`0 ..< snapshot_slots`) at `size`, replacing the slot's old texture (its capture is lost). The
     /// game releases it (`releaseSnapshot`). A snapshot is offered to the frame effects only while its size is the drawable's: after a resize,
-    /// prepare it again at the new size and capture again. Frame boundary only (`error.PostPreparedWhileComposing`); a no-op on a headless drawer.
+    /// prepare it again at the new size and capture again. `size` is the window's pixel size; with the Android surface scale the texture is
+    /// made at the swapchain's size for it, so it matches the picture it captures. Frame boundary only (`error.PostPreparedWhileComposing`); a no-op on a headless drawer.
     pub fn prepareSnapshot(drawer: *Drawer, slot: usize, size: [2]u32) !void {
         if (dev.Guard.composing()) return error.PostPreparedWhileComposing;
         if (slot >= hookpost.snapshot_slots) return error.BadSnapshotSlot;
@@ -5330,7 +5919,14 @@ pub const Drawer = struct {
         const boundary = dev.Boundary.enter();
         defer boundary.leave();
         try drawer.ffx.ensureCopy(drawer.device, drawer.frameFormats());
-        try drawer.ffx.makeSnapshot(drawer.device, slot, size[0], size[1]);
+        const texture = drawer.snapshotSize(size);
+        try drawer.ffx.makeSnapshot(drawer.device, slot, texture[0], texture[1]);
+    }
+
+    /// The texture size of a window snapshot of `size` window pixels: the size the frame plans for (`predictTexture`) while the surface
+    /// scale is on, so a snapshot prepared in `.resized` or before the first present matches the frame that captures into it.
+    fn snapshotSize(drawer: *const Drawer, size: [2]u32) [2]u32 {
+        return snapshotTexture(size, .{ drawer.swapchain.width, drawer.swapchain.height }, drawer.swapchain_layout, drawer.swapchain_scale, host.surface.active(), host.surface.scale());
     }
 
     /// Queues a capture: at the end of the **next** frame, after its last layer and before its frame effects, the picture is copied into the
@@ -5373,7 +5969,7 @@ pub const Drawer = struct {
         }
         try drawer.ffx_order.resize(drawer.allocator, list.len);
         hook.sortedIndices(list, drawer.ffx_order.items);
-        const drawable: [2]u32 = .{ target.width, target.height };
+        const drawable: [2]u32 = .{ target.physW(), target.physH() };
         const params: hookpost.AcceptParams = .{
             .stage = .frame,
             .size = drawable,
@@ -5422,7 +6018,7 @@ pub const Drawer = struct {
         var capturing = false;
         for (&drawer.ffx.snaps) |*snap| {
             if (!snap.pending) continue;
-            if (!sized or snap.texture == null or snap.width != target.width or snap.height != target.height) {
+            if (!sized or snap.texture == null or snap.width != target.physW() or snap.height != target.physH()) {
                 snap.pending = false;
                 drawer.ffx_captures_skipped += 1;
             } else capturing = true;
@@ -5448,17 +6044,17 @@ pub const Drawer = struct {
             return;
         }
         try drawer.ffx.ensureCopy(drawer.device, drawer.frameFormats());
-        try drawer.ffx.ensure(drawer.device, target.width, target.height, target.format, effects >= 2);
+        try drawer.ffx.ensure(drawer.device, target.physW(), target.physH(), target.format, effects >= 2);
         drawer.ffx.last_used[kind] = drawer.frame_serial;
         drawer.ffx_use = true;
         // The effects size what they own for this frame, at the boundary (never while recording); one whose `resize` fails is skipped and counted.
         for (drawer.ffx_list.items) |*ref| {
             const resize = ref.vtable.resize orelse continue;
-            resize(ref.owner, &frameResizeParams(drawer.device, ref.settings, .{ target.width, target.height }, target.format)) catch |err| {
+            resize(ref.owner, &frameResizeParams(drawer.device, ref.settings, .{ target.physW(), target.physH() }, target.format)) catch |err| {
                 ref.skip = true;
                 if (!drawer.logged_ffx_resize) {
                     drawer.logged_ffx_resize = true;
-                    sdl.SDL_Log("GabKit frame effect skipped: its resize failed (%s)", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit frame effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5482,7 +6078,7 @@ pub const Drawer = struct {
         };
         // A window frame whose acquired size is not the size it was composed at (a resize the events had not reported) cannot chain: the effects
         // are skipped and counted, and the picture is copied as it is.
-        const fits = output.width == st.width and output.height == st.height;
+        const fits = output.physW() == st.width and output.physH() == st.height;
         const nearest = drawer.samplers[0].?;
         var passes: usize = 0;
         for (&st.snaps) |*snap| {
@@ -5571,6 +6167,7 @@ pub const Drawer = struct {
         defer boundary.leave();
         drawer.prepareHdr();
         try effect.vtable.ensure(effect.owner, &.{ .device = drawer.device, .formats = drawer.postFormats() });
+        if (comptime materials.live) drawer.markPrepared(effect.owner);
         try drawer.fx_list.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.fx_order.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.fx_bytes.ensureTotalCapacity(drawer.allocator, fx_payload_reserve);
@@ -5582,6 +6179,17 @@ pub const Drawer = struct {
             try drawer.sizeBuiltinBloom();
             if (effect.vtable.resize) |resize| try resize(effect.owner, &drawer.resizeParams(effect.stage, effect.settings));
         }
+    }
+
+    /// Live shader reload: remembers that `owner` was prepared at the current reload; only prepared effects are asked to `ensure` again
+    /// when a frame lists them (`refreshEffects`), so an effect that was never prepared stays skipped.
+    fn markPrepared(drawer: *Drawer, owner: *anyopaque) void {
+        for (drawer.live_listed.items) |*one| if (one.owner == owner) {
+            one.seen = builtin_shaders.reloads;
+            return;
+        };
+        // Out of memory: the effect is not refreshed by a reload (it still draws its last pipelines).
+        drawer.live_listed.append(drawer.allocator, .{ .owner = owner, .seen = builtin_shaders.reloads }) catch {};
     }
 
     /// The format slots a composite override is built for: RGBA8 (the look target, an RGBA8 render target) and the swapchain's. The composite is never
@@ -5656,7 +6264,7 @@ pub const Drawer = struct {
             e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
                 if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
                     e.failed = formats;
-                    sdl.SDL_Log("GabKit composite override not rebuilt for a new format: %s", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit composite override not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5758,7 +6366,7 @@ pub const Drawer = struct {
         e.notify(e.owner, &.{ .device = drawer.device, .formats = now, .previous = previous, .changed = mask }) catch |err| {
             if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &now)) {
                 e.failed = now;
-                sdl.SDL_Log("GabKit format listener failed for a new format: %s", @errorName(err).ptr);
+                hostlog.line(.warn, "GabKit format listener failed for a new format: %s", .{hostlog.errorText(err).ptr});
             }
             return;
         };
@@ -5863,8 +6471,11 @@ pub const Drawer = struct {
             var next = try pipeline.Set.init(drawer.device, format, &drawer.materials);
             errdefer next.deinit(drawer.device);
             if (drawer.sharp_ready) try next.initSharp(drawer.device, format);
+            if (drawer.shapes_ready) try next.initShape(drawer.device, format);
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format);
+            if (drawer.light.enabled) try next.initLightApply(drawer.device, format);
             if (drawer.masks_ready) try next.initMasked(drawer.device, format);
+            if (drawer.mask_materials_ready) try next.initMaskedMaterials(drawer.device, format, &drawer.materials);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
             if (drawer.material_particles_ready) try next.initMaterialParticles(drawer.device, format, &drawer.materials);
             if (drawer.scene.ready) try drawer.scene.build(drawer.device, format);
@@ -5909,7 +6520,7 @@ pub const Drawer = struct {
     fn prepareFrame(drawer: *Drawer, target: Target, frame: Frame) !void {
         var legacy: [3]Layer = undefined;
         const layers = try frame.orderedLayers(&legacy);
-        const head = if (layers[0] == .ui and layers[0].ui.revision != null and !layers[0].ui.hasParticles() and !drawer.hasViewCommands(layers[0].ui)) layers[0].ui else null;
+        const head = if (layers[0] == .ui and layers[0].ui.revision != null and !layers[0].ui.hasParticles() and !layers[0].ui.hasMaterials() and !drawer.hasViewCommands(layers[0].ui)) layers[0].ui else null;
         const suffix = if (head != null) layers[1..] else layers;
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {
@@ -6140,8 +6751,12 @@ pub const Drawer = struct {
             digest.add(if (run.external) 0 else textures.of(run.texture));
             digest.value(.{ run.array, run.sample, run.sprite_pipeline, run.straight_only, run.paint_slot }, 1);
             digest.value(.{ run.first, run.base_vertex, run.count, run.instanced, run.external, run.particles }, 1);
+            // Only a repeating run adds to the digest, so every frame without a tile keeps its golden.
+            if (run.wrap) digest.add(0x77726170);
             // Lighting adds to the digest only for the runs it owns, so every other frame keeps its golden.
             if (run.light or run.light_apply) digest.value(.{ run.light, run.light_apply }, 1);
+            // Only a shape run adds to the digest, so every frame without shapes keeps its golden.
+            if (run.shape) digest.add(0x73686170);
             // Only a non-default material adds to the digest, so every frame without one keeps its golden.
             if (run.material != 0) digest.material(&textures, drawer.frame_materials.items[run.material]);
             // Only a masked run adds to the digest, so every frame without a mask keeps its golden.
@@ -6381,7 +6996,8 @@ pub const Drawer = struct {
             if (drawer.lazy_dirty) try drawer.stageLazyRecovering();
             break :blk Profile.mark(profile, .staging, .acquire, prepared);
         };
-        // The post targets are made or resized here too, never while the command buffer records.
+        // The post targets are made or resized here too, never while the command buffer records. They are laid out in the target's
+        // logical size, like the layers, whatever the size of the texture they end up in.
         try drawer.ensurePost(target.width, target.height);
         try drawer.ensureFrameStage(target);
         defer drawer.ffx_use = false;
@@ -6466,12 +7082,39 @@ pub const Drawer = struct {
                     drawer.submitWithoutFrame(cmd);
                     return error.SwapchainUnavailable;
                 }
+                const split = drawer.surface_split;
+                const seen_before = drawer.swapchain.width == output.width and drawer.swapchain.height == output.height;
                 drawer.swapchain.acquired(@intFromPtr(output.texture), output.width, output.height);
-                if (output.width != target.width or output.height != target.height) {
-                    // Recover from a missed event without overwriting a newer size from the watch.
-                    const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
-                    const actual: DrawableSize.Pixels = .{ .width = output.width, .height = output.height };
-                    _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
+                if (split and !seen_before)
+                    hostlog.line(.info, "GabKit surface scale: the swapchain is %ux%u for a %ux%u window", .{ output.width, output.height, target.width, target.height });
+                const adopted = adoptTexture(target, output.width, output.height, split);
+                const acquired_texture = output.texture;
+                output = adopted.output;
+                output.texture = acquired_texture;
+                if (adopted.missed_event) {
+                    // Recover from a missed event without overwriting a newer size from the watch. In split mode the acquired size is
+                    // not the window's, so the window is asked.
+                    var answer: ?DrawableSize.Pixels = null;
+                    if (split) {
+                        var w: c_int = 0;
+                        var h: c_int = 0;
+                        if (sdl.SDL_GetWindowSizeInPixels(target.window.?, &w, &h)) answer = DrawableSize.read(w, h);
+                    }
+                    const settled = settleMissed(target, .{ output.width, output.height }, if (split) answer else null);
+                    output = settled.output;
+                    output.texture = acquired_texture;
+                    if (settled.corrected) |actual| {
+                        const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
+                        _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
+                    } else {
+                        drawer.swapchain_layout = .{ target.width, target.height };
+                        drawer.swapchain_scale = host.surface.scale();
+                    }
+                } else {
+                    drawer.swapchain_layout = .{ target.width, target.height };
+                    drawer.swapchain_scale = host.surface.scale();
+                    // The scale is off and the swapchain is the window's size again.
+                    if (split and !host.surface.active() and output.pw == 0) drawer.surface_split = false;
                 }
             }
             // Only a frame that has its target and reaches the fenced submit is timed.
@@ -7140,13 +7783,19 @@ pub const Drawer = struct {
 
     /// The sprite and both mask levels' samplers (a pipeline binds all five; the unused kind holds a placeholder) and the
     /// fragment uniform, for a run under a soft mask.
-    fn bindMasked(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, run: batch.Run, sprite_sampler: usize, target: Target) void {
+    /// Binds the sprite, the mask textures and the mask block of a masked run. A material's run (`aux` is its second texture)
+    /// has that texture at sampler 1, so the mask samplers start at 2 and the mask block is uniform 1; the material's
+    /// parameters keep uniform 0 (shaders/material.glsl with -DMATERIAL_MASKED).
+    fn bindMasked(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, run: batch.Run, sprite_sampler: usize, target: Target, aux: ?*sdl.SDL_GPUTexture) void {
         const solid = drawer.solid.?.handle;
         const solid_array = drawer.solid_array.?.handle;
         const linear = drawer.samplers[1];
         var uniform = std.mem.zeroes(softmask.Uniform);
-        var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
+        var bindings: [6]sdl.SDL_GPUTextureSamplerBinding = undefined;
         bindings[0] = .{ .texture = drawer.resolve(run.texture), .sampler = drawer.samplers[sprite_sampler] };
+        const first: usize = if (aux != null) 2 else 1;
+        // Nearest and unmipped whatever the sprite's filter: a LUT or noise texture is looked up by index, not filtered.
+        if (aux) |texture| bindings[1] = .{ .texture = texture, .sampler = drawer.samplers[0] };
         var levels: f32 = 0;
         for (run.mask, 0..) |ref, k| {
             var plain = solid;
@@ -7161,8 +7810,8 @@ pub const Drawer = struct {
                     if (resolved.level.flags() & 4 != 0) array = if (handle == solid) solid_array else handle else plain = handle;
                 }
             }
-            bindings[1 + 2 * k] = .{ .texture = plain, .sampler = linear };
-            bindings[2 + 2 * k] = .{ .texture = array, .sampler = linear };
+            bindings[first + 2 * k] = .{ .texture = plain, .sampler = linear };
+            bindings[first + 1 + 2 * k] = .{ .texture = array, .sampler = linear };
         }
         uniform.head = .{
             @as(f32, @floatFromInt(target.width)) / @as(f32, @floatFromInt(target.physW())),
@@ -7170,8 +7819,8 @@ pub const Drawer = struct {
             levels,
             0,
         };
-        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
-        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(softmask.Uniform));
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, @intCast(first + 4));
+        sdl.SDL_PushGPUFragmentUniformData(cmd, @intFromBool(aux != null), &uniform, @sizeOf(softmask.Uniform));
     }
 
     fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set, visible_prefix: usize, comptime with_lights: bool, occlusion: ?hooklight.PointOcclusion) usize {
@@ -7236,7 +7885,7 @@ pub const Drawer = struct {
                     draws += layer.vtable.draw(layer.owner, cmd, pass.?, layer.layer, target.format) catch |err| failed: {
                         if (!drawer.logged_external) {
                             drawer.logged_external = true;
-                            sdl.SDL_Log("GabKit external layer not drawn: %s", @errorName(err).ptr);
+                            hostlog.line(.warn, "GabKit external layer not drawn: %s", .{hostlog.errorText(err).ptr});
                         }
                         break :failed 0;
                     };
@@ -7248,9 +7897,10 @@ pub const Drawer = struct {
                     continue;
                 }
                 const material: Material = drawer.frame_materials.items[run.material];
-                // A material run draws unmasked: no shader combines the two.
+                // A material under a soft mask (a UI node's) has its own masked variant; `uiMaterialQuad` checked it exists.
+                const masked_material = material.id != .default and run.mask[0] != 0;
                 const masked = if (material.id == .default) pipelines.maskedFor(run) else null;
-                const p = if (material.id != .default) pipelines.forMaterial(run, material.id) else masked orelse pipelines.forRun(run);
+                const p = if (masked_material) pipelines.maskedMaterialFor(run, material.id) else if (material.id != .default) pipelines.forMaterial(run, material.id) else masked orelse pipelines.forRun(run);
                 var occluded_indices: u32 = 0;
                 if (with_lights and run.light) if (occlusion) |o| {
                     const first_vertex = @as(usize, @intCast(run.base_vertex)) + @as(usize, run.first) / 6 * 4;
@@ -7282,27 +7932,28 @@ pub const Drawer = struct {
                     });
                     active_clip = clip;
                 }
-                const sampler: usize = switch (run.sample) {
+                const sampler: usize = @as(usize, @as(u8, switch (run.sample) {
                     .sprite_point, .glyph_point => 0,
                     .sprite_linear, .glyph_linear, .sprite_sharp => 1,
                     .sprite_mip_point => 2,
                     .sprite_mip_linear, .sprite_mip_sharp => 3,
-                };
-                if (masked != null) {
-                    drawer.bindMasked(cmd, pass.?, run, sampler, target);
+                })) + @as(usize, if (run.wrap) 4 else 0);
+                const aux = if (material.id == .default) null else if (material.texture) |t| drawer.resolve(t.handle) else drawer.solid.?.handle;
+                if (masked != null or masked_material) {
+                    drawer.bindMasked(cmd, pass.?, run, sampler, target, if (masked_material) aux else null);
                     // The next unmasked run binds its one sampler again.
                     active_texture = null;
-                } else if (!run.light and (active_texture != run.texture or active_sampler != sampler)) {
+                } else if (!run.light and !run.shape and (active_texture != run.texture or active_sampler != sampler)) {
                     sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = drawer.resolve(run.texture), .sampler = drawer.samplers[sampler] }, 1);
                     active_texture = run.texture;
                     active_sampler = sampler;
                 }
                 if (material.id != .default) {
-                    // Parameter block (fragment set 3) and the second sampler, rebound with every material run.
+                    // Parameter block (fragment set 3) and the second sampler, rebound with every material run (a masked one
+                    // bound the sampler with the masks).
                     sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &material.params, @sizeOf(@TypeOf(material.params)));
-                    const aux = if (material.texture) |t| drawer.resolve(t.handle) else drawer.solid.?.handle;
                     // Nearest and unmipped whatever the sprite's filter: a LUT or noise texture is looked up by index, not filtered.
-                    sdl.SDL_BindGPUFragmentSamplers(pass, 1, &.{ .texture = aux, .sampler = drawer.samplers[0] }, 1);
+                    if (!masked_material) sdl.SDL_BindGPUFragmentSamplers(pass, 1, &.{ .texture = aux.?, .sampler = drawer.samplers[0] }, 1);
                 }
                 if (run.particles) {
                     drawParticles(cmd, pass, slot, target, drawer.particle_draws.items[run.first]);
@@ -7436,6 +8087,11 @@ pub const HeadlessDrawer = struct {
     /// `Drawer.enableSharp` without the pipelines.
     pub fn enableSharp(h: *HeadlessDrawer) !void {
         try h.inner.enableSharp();
+    }
+
+    /// `Drawer.enableShapes` without the pipeline.
+    pub fn enableShapes(h: *HeadlessDrawer) !void {
+        try h.inner.enableShapes();
     }
 
     pub fn registerMaterial(h: *HeadlessDrawer, desc: MaterialDesc) !MaterialId {
@@ -7679,6 +8335,16 @@ fn generateMips(device: Device, cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SD
             source = dest;
         }
     }
+}
+
+/// Whether a tiled sprite can draw: finite repeats and scroll, the source covers the whole texture (the sampler
+/// wraps at the texture's edge, not a region's) and there is no material (its shader clamps to the region).
+fn tileFits(s: Sprite) bool {
+    for (s.tile.repeat ++ s.tile.scroll) |v| if (!std.math.isFinite(v)) return false;
+    if (if (s.material) |m| m.id != .default else false) return false;
+    const whole_x = @min(s.src.x, s.src.x + s.src.w) == 0 and @abs(s.src.w) == @as(f32, @floatFromInt(s.texture.width));
+    const whole_y = @min(s.src.y, s.src.y + s.src.h) == 0 and @abs(s.src.h) == @as(f32, @floatFromInt(s.texture.height));
+    return whole_x and whole_y;
 }
 
 fn spriteSample(filter: ?Filter, default: batch.Sample) batch.Sample {

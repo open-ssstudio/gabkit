@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 262dd3675f10f47eb65b81b9b57c7e9454d84047cf4c80308c0ad44777797ce3
+// GabKit source SHA-256: fc9d07194a5d9855c5f34f941f0e759e766b8f926515333dfbb2d7ccf1c1b4af
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -71,16 +71,22 @@ float4 instanceFlash(thread const float& packed_rg, thread const float& packed_b
 static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _33;
-    if (f.mode.x > 0.5)
+    float d;
+    if (f.mode.x > 1.5)
     {
-        _33 = distance(world, f.eye.xyz);
+        d = length(world.xz - f.eye.xz);
     }
     else
     {
-        _33 = dot(f.view_z.xyz, world) + f.view_z.w;
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
     }
-    float d = _33;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -101,16 +107,16 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
     return fast::min(t, 1.0) * f.color.w;
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _156 [[buffer(1)]], constant Scene& _349 [[buffer(0)]])
+vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _168 [[buffer(1)]], constant Scene& _360 [[buffer(0)]])
 {
     main0_out out = {};
     uint at = in.a_caster_record * 6u;
-    float4 w0 = _156.inst[at];
-    float4 w1 = _156.inst[at + 1u];
-    float4 w2 = _156.inst[at + 2u];
-    float4 w3 = _156.inst[at + 3u];
-    float4 w4 = _156.inst[at + 4u];
-    float4 w5 = _156.inst[at + 5u];
+    float4 w0 = _168.inst[at];
+    float4 w1 = _168.inst[at + 1u];
+    float4 w2 = _168.inst[at + 2u];
+    float4 w3 = _168.inst[at + 3u];
+    float4 w4 = _168.inst[at + 4u];
+    float4 w5 = _168.inst[at + 5u];
     float3 c0 = w0.xyz;
     float3 c1 = float3(w0.w, w1.xy);
     float3 c2 = float3(w1.zw, w2.x);
@@ -130,23 +136,23 @@ vertex main0_out main0(main0_in in [[stage_in]], const device Instances& _156 [[
     float param = w5.z;
     float param_1 = w5.w;
     out.v_flash = instanceFlash(param, param_1);
-    float _354;
-    if (_349.cfog.mode.y > 0.5)
+    float _365;
+    if (_360.cfog.mode.y > 0.5)
     {
         ClassicFog param_2;
-        param_2.color = _349.cfog.color;
-        param_2.curve = _349.cfog.curve;
-        param_2.mode = _349.cfog.mode;
-        param_2.view_z = _349.cfog.view_z;
-        param_2.eye = _349.cfog.eye;
+        param_2.color = _360.cfog.color;
+        param_2.curve = _360.cfog.curve;
+        param_2.mode = _360.cfog.mode;
+        param_2.view_z = _360.cfog.view_z;
+        param_2.eye = _360.cfog.eye;
         float3 param_3 = world;
-        _354 = classicFogFactor(param_2, param_3);
+        _365 = classicFogFactor(param_2, param_3);
     }
     else
     {
-        _354 = 0.0;
+        _365 = 0.0;
     }
-    out.v_cfog = _354;
-    out.gl_Position = _349.view_proj * float4(world, 1.0);
+    out.v_cfog = _365;
+    out.gl_Position = _360.view_proj * float4(world, 1.0);
     return out;
 }

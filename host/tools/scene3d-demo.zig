@@ -16,9 +16,9 @@
 //!
 //! `--cards` (docs/3d.md "Sprite cards"): the portrait game camera (45 degrees down, 28 degrees of vertical field of view) over a
 //! checker ground, six pixel-art cards in `BillboardMode.card` (one opaque magenta probe, two faded and blended, one flashing white, one
-//! with a pitch override), their yaw following the eye position and their lean the camera's pitch. `--check` probes the pixels: the
+//! with a pitch override), a rolled one and a pixel-exact magenta one (4 pixels per texel), their yaw following the eye position and their lean the camera's pitch. `--check` probes the pixels: the
 //! card is where its quad puts it, its feet are on the ground, the flash brightens it and amount 0 changes nothing, and picking finds
-//! it (and not the ground behind a card).
+//! it (and not the ground behind a card), the pixel-exact card's texels are exactly 4 pixels wide, and a roll turns the card about its pivot.
 const std = @import("std");
 const host = @import("gk_host");
 const demo_common = @import("demo-common.zig");
@@ -497,7 +497,7 @@ fn px(w: f32, h: f32) ui.schema.Size {
 pub fn main(init: std.process.Init) !void {
     defer sdl.SDL_Quit();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    run(init, args[1..]) catch |failure| {
+    run(.from(init), args[1..]) catch |failure| {
         std.debug.print("scene3d-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
         return failure;
     };
@@ -512,7 +512,8 @@ const demo_lights = [_]gpu.Light3d{
 
 const Mode = union(enum) { shot: [:0]const u8, video: []const u8, bench, check };
 
-fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+/// The demo with `main`'s arguments (after the program name); the iOS metal check calls it too.
+pub fn run(init: demo_common.Env, args: []const [:0]const u8) !void {
     var mode: ?Mode = null;
     var ortho = false;
     var cards = false;
@@ -585,7 +586,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
 }
 
-fn video(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, path: []const u8, seconds: f32) !void {
+fn video(init: demo_common.Env, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, path: []const u8, seconds: f32) !void {
     const arena = init.arena.allocator();
     try demo_common.ensureParent(init.io, path);
     const argv = [_][]const u8{
@@ -770,13 +771,17 @@ fn cardsCameraAt(yaw: f32) g3.Camera {
 /// The index of the opaque magenta probe card and of the flashing one in `Cards.list`.
 const probe_card = 0;
 const flashing_card = 4;
+/// The rolled card and the pixel-exact magenta one (4 pixels per texel).
+const rolled_card = 6;
+const pixel_card = 7;
+const pixel_texels = 4;
 
 const Cards = struct {
     ground: gpu.MeshId,
     ground_texture: gpu.Texture,
     cat: gpu.Texture,
     magenta: gpu.Texture,
-    list: [6]gpu.Billboard3d,
+    list: [8]gpu.Billboard3d,
 
     fn resolve(ctx: ?*anyopaque, uri: []const u8) ?gpu.Texture {
         const c: *const Cards = @ptrCast(@alignCast(ctx.?));
@@ -810,6 +815,8 @@ const Cards = struct {
             .{ .texture = c.cat, .src = src, .position = .{ -1.5, 0, -6.5 }, .size = .{ 1.6, 1.6 }, .mode = .card, .blend = true, .flip_x = true, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 90 } },
             .{ .texture = c.cat, .src = src, .position = .{ 1.4, 0, -9 }, .size = .{ 1.6, 1.6 }, .mode = .card, .flash = .{ .r = 255, .g = 255, .b = 255, .a = 166 } },
             .{ .texture = c.cat, .src = src, .position = .{ 1.2, 0, 1.0 }, .size = .{ 1.6, 1.6 }, .mode = .card, .pitch = 0 },
+            .{ .texture = c.cat, .src = src, .position = .{ 0.1, 0, -6.2 }, .size = .{ 1.6, 1.6 }, .mode = .card, .pivot = .{ 0.3, 0.2 }, .roll = 0.5 },
+            .{ .texture = c.magenta, .src = src, .position = .{ -1.45, 0, -3.8 }, .size = .{ 1, 1 }, .mode = .camera, .pixel_scale = pixel_texels },
         };
         return c;
     }
@@ -837,7 +844,7 @@ const Cards = struct {
     }
 };
 
-fn runCards(init: std.process.Init, mode: Mode, t: ?f32, seconds: f32) !void {
+fn runCards(init: demo_common.Env, mode: Mode, t: ?f32, seconds: f32) !void {
     const a = init.gpa;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
@@ -872,7 +879,7 @@ fn cardsFrame(list: []gpu.Billboard3d, t: f32, instances: []const gpu.Instance3d
     return Cards.sceneAt(0.61 * @sin(t * 0.8), list, instances);
 }
 
-fn cardsVideo(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, cards: *Cards, instances: []const gpu.Instance3d, path: []const u8, seconds: f32) !void {
+fn cardsVideo(init: demo_common.Env, drawer: *gpu.Drawer, target: *gpu.Offscreen, cards: *Cards, instances: []const gpu.Instance3d, path: []const u8, seconds: f32) !void {
     const arena = init.arena.allocator();
     try demo_common.ensureParent(init.io, path);
     const argv = [_][]const u8{
@@ -973,12 +980,47 @@ fn checkCards(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen,
     try expect(Pixels.luma(cardPx(frame, flash_at)) > Pixels.luma(cardPx(none, flash_at)) + 20, "the flash brightens the card");
 
     // 4. Picking: the card is found at its centre, the empty sky is not, and a hit beyond the ground along the ray is rejected.
-    for (cards.list, 0..) |bb, i| {
+    for (cards.list[0..rolled_card], 0..) |bb, i| {
         const at = middle(basis, cam, vp, bb);
         const hit = gpu.pickBillboards3d(&cam, vp, at[0], at[1], &cards.list, .{});
         try expect(hit != null and hit.?.index == i, "a card is picked at its centre");
     }
     try expect(gpu.pickBillboards3d(&cam, vp, 5, 5, &cards.list, .{}) == null, "the sky picks nothing");
+
+    // 5. Pixel-exact: the sprite's painted texels 1 to 14 are exactly 4 pixels each, from 4 pixels in the quad's corner, and the feet
+    // are on a whole pixel. The magenta pixels in the frame are the quad's, to the pixel.
+    var placed = cards.list[pixel_card];
+    gpu.BillboardBasis3d.of(&cam).withPixels(&cam, vp, .{ 1, 1 }).resolvePixels(&placed);
+    const placed_axes = basis.axes(&placed);
+    const placed_foot = Vec3.init(placed.position[0], placed.position[1], placed.position[2]);
+    const corner = screen(cam, vp, placed_foot.sub(placed_axes.right.scale(placed.size[0] * 0.5)));
+    const quad = 16 * pixel_texels;
+    try expect(@abs(corner[0] - @round(corner[0])) < 0.01 and @abs(corner[1] - @round(corner[1])) < 0.01, "the pixel-exact quad's corner is on a pixel");
+    var low = [2]usize{ cards_w, cards_h };
+    var high = [2]usize{ 0, 0 };
+    for (0..cards_h) |y| for (0..cards_w) |x| {
+        if (!isMagenta(cardPx(frame, .{ @floatFromInt(x), @floatFromInt(y) }))) continue;
+        if (@abs(@as(f32, @floatFromInt(x)) - corner[0]) > quad + 8 or @abs(@as(f32, @floatFromInt(y)) - corner[1]) > quad + 8) continue; // the probe card
+        low = .{ @min(low[0], x), @min(low[1], y) };
+        high = .{ @max(high[0], x), @max(high[1], y) };
+    };
+    const left: usize = @intFromFloat(@round(corner[0]));
+    const bottom: usize = @intFromFloat(@round(corner[1]));
+    try expect(low[0] == left + pixel_texels and high[0] + 1 == left + 15 * pixel_texels, "the sprite's width is 4 pixels per texel");
+    try expect(low[1] == bottom - 15 * pixel_texels and high[1] + 1 == bottom - pixel_texels, "the sprite's height is 4 pixels per texel");
+
+    // 6. Roll: the rolled card's pivot (its position) did not move, and the quad turned about it by the roll.
+    const rolled = cards.list[rolled_card];
+    const rolled_axes = basis.axes(&rolled);
+    const rolled_foot = Vec3.init(rolled.position[0], rolled.position[1], rolled.position[2]);
+    const rolled_mid = screen(cam, vp, rolled_foot.add(rolled_axes.right.scale((0.5 - rolled.pivot[0]) * rolled.size[0])).add(rolled_axes.up.scale((0.5 - rolled.pivot[1]) * rolled.size[1])));
+    const rolled_hit = gpu.pickBillboards3d(&cam, vp, rolled_mid[0], rolled_mid[1], &cards.list, .{});
+    try expect(rolled_hit != null and rolled_hit.?.index == rolled_card, "the rolled card is picked at its centre");
+    var flat_list = cards.list;
+    flat_list[rolled_card].roll = 0;
+    const flat_px = try cardPixels(a, drawer, target, Cards.scene(&flat_list, instances));
+    defer a.free(flat_px);
+    try expect(!std.mem.eql(u8, frame, flat_px), "the roll changes the frame");
     const ray = cam.unproject(centre[0], centre[1], vp).?;
     const ground_t = ray.intersectPlane(g3.Plane.fromNormalPoint(Vec3.unit_y, Vec3.zero)).?;
     try expect(gpu.pickBillboards3d(&cam, vp, centre[0], centre[1], &cards.list, .{ .max_t = ground_t * 0.5 }) == null, "a card behind a nearer ground limit is rejected");

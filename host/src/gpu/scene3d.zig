@@ -14,9 +14,11 @@ const lights3d = @import("lights3d.zig");
 const wet3d = @import("wet3d.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
+const builtin_shaders = @import("builtin_shaders.zig");
 const hooks = @import("hooks3d.zig");
 const hdr_format = @import("post.zig").hdr_format;
 const profiler = @import("../profiler.zig");
+const hostlog = @import("../log.zig");
 const gpu_timing = dev.gpu_timing;
 
 pub const Texture = batch.Texture;
@@ -219,6 +221,19 @@ pub const Billboard = struct {
     /// the texture, the tint and the alpha test, the sprite's display colour is mixed toward `rgb` by `a / 255` (display colour
     /// space, not linear), before the fog. The sprite's own alpha is untouched. Alpha 0 (the default) changes nothing.
     flash: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 0 },
+    /// A turn in the quad's own plane about `pivot`, in radians. Positive turns clockwise as the camera sees the front of the sprite,
+    /// the same way as the 2D `Sprite.rotation`. It works in every mode and after `pitch`, `flip_x` and the pixel snap: the pivot stays
+    /// where `position` puts it. Zero and a non-finite value draw the sprite as it was.
+    roll: f32 = 0,
+    /// Pixel-exact drawing for 2D-HD sprites (docs/3d.md "Pixel-exact billboards"). Null (the default) draws the sprite at `size`. A
+    /// number draws it at exactly that many screen pixels per texel, with `size` ignored: the quad is `src.w * pixel_scale` by
+    /// `src.h * pixel_scale` pixels at its real depth, whatever the camera's distance, field of view or pitch. The pivot is moved
+    /// across the camera plane (never toward or away from it) so the quad's bottom left corner is on a pixel of the render target, and its
+    /// feet are within a pixel of `position`: a sprite walking on the ground moves in whole pixels and keeps its depth. A `.card` without
+    /// a `pitch` then lies in the camera's plane, not yawed toward the eye. Pixels are the units of the scene's viewport; a render scale below 1 or the
+    /// pixel-art mode snaps to the world target's own pixels. A value that is not above zero, an empty `src`, a point at or behind the
+    /// camera plane and an empty viewport draw the sprite at `size` instead.
+    pixel_scale: ?f32 = null,
 };
 
 /// The axes a billboard's quad is built on, unit length: the quad's point (x, y) metres from the pivot is
@@ -232,6 +247,12 @@ pub const BillboardBasis = struct {
     to_camera: Vec3,
     eye: Vec3,
     ortho: bool,
+    /// What `pixel_scale` billboards need; null until `withPixels`.
+    pixel: ?PixelView = null,
+
+    /// The screen a `pixel_scale` billboard is measured on: the centre of the viewport, the metres per pixel (per metre of depth for
+    /// a perspective camera), and the render target's pixels per viewport pixel.
+    pub const PixelView = struct { cx: f32, cy: f32, k: f32, grid: [2]f32 };
 
     pub fn of(camera: *const Camera) BillboardBasis {
         const view = camera.view;
@@ -246,6 +267,20 @@ pub const BillboardBasis = struct {
 
     /// The axes of `bb`: the one function the vertex builder and `pickBillboards` share.
     pub fn axes(basis: BillboardBasis, bb: *const Billboard) BillboardAxes {
+        const flat = basis.unrolledAxes(bb);
+        if (bb.roll == 0 or !std.math.isFinite(bb.roll)) return flat;
+        const s = @sin(bb.roll);
+        const c = @cos(bb.roll);
+        return .{ .right = flat.right.scale(c).sub(flat.up.scale(s)), .up = flat.right.scale(s).add(flat.up.scale(c)) };
+    }
+
+    /// Whether `bb` asks for a usable `pixel_scale`.
+    fn pixelScaled(bb: *const Billboard) bool {
+        const scale = bb.pixel_scale orelse return false;
+        return scale > 0 and std.math.isFinite(scale);
+    }
+
+    fn unrolledAxes(basis: BillboardBasis, bb: *const Billboard) BillboardAxes {
         const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
         switch (bb.mode) {
             .camera => return .{ .right = basis.right, .up = basis.up },
@@ -253,8 +288,72 @@ pub const BillboardBasis = struct {
                 const to = if (basis.ortho) basis.to_camera else basis.eye.sub(p);
                 return .{ .right = Vec3.unit_y.cross(to).normalize(basis.right), .up = Vec3.unit_y };
             },
-            .card => return basis.cardAxes(p, bb.pitch),
+            // A pixel-exact card without a pitch override lies in the camera's plane, so its edges stay on pixel rows and columns
+            // whatever its yaw toward the eye would have been.
+            .card => return if (pixelScaled(bb) and !(if (bb.pitch) |angle| std.math.isFinite(angle) else false))
+                .{ .right = basis.right, .up = basis.up }
+            else
+                basis.cardAxes(p, bb.pitch),
         }
+    }
+
+    /// This basis for billboards with `pixel_scale`, drawn into `viewport` (pixels of the scene's layer) of a target that has `grid`
+    /// pixels per viewport pixel on each axis (1 unless the world target is scaled). An empty viewport leaves `pixel` null, and
+    /// those billboards keep their `size`.
+    pub fn withPixels(basis: BillboardBasis, camera: *const Camera, viewport: g3.Viewport, grid: [2]f32) BillboardBasis {
+        var out = basis;
+        if (!(viewport.width > 0 and viewport.height > 0) or !std.math.isFinite(viewport.x + viewport.y + viewport.width + viewport.height)) return out;
+        const k = switch (camera.projection) {
+            .perspective => |p| 2 * @tan(p.fov_y * 0.5) / viewport.height,
+            .ortho => |p| p.height / viewport.height,
+        };
+        const gx = if (grid[0] > 0 and std.math.isFinite(grid[0])) grid[0] else 1;
+        const gy = if (grid[1] > 0 and std.math.isFinite(grid[1])) grid[1] else 1;
+        out.pixel = .{ .cx = viewport.x + viewport.width * 0.5, .cy = viewport.y + viewport.height * 0.5, .k = k, .grid = .{ gx, gy } };
+        return out;
+    }
+
+    /// Gives a `pixel_scale` billboard its pixel-exact `size` and `position` (see `Billboard.pixel_scale`); any other, and one the
+    /// basis cannot resolve (see `withPixels`), is left as it is. The size is chosen so the quad's own axes, as they land on screen
+    /// at the pivot, are `src` times `pixel_scale` pixels long: exact for a quad parallel to the camera plane (`.camera`, and `.card` without
+    /// a `pitch`, which `axes` then puts in the camera's plane). The snap moves the quad's bottom left corner to a pixel of the
+    /// target, so every texel covers whole pixels for a whole `pixel_scale`. The pivot is then within one pixel of the position
+    /// (the same offset for every frame of one width); a rolled quad snaps its pivot. The one function the vertex builder, the
+    /// culling and `pickBillboards` share.
+    pub fn resolvePixels(basis: BillboardBasis, bb: *Billboard) void {
+        const scale = bb.pixel_scale orelse return;
+        const view = basis.pixel orelse return;
+        const w_px = @abs(bb.src.w) * scale;
+        const h_px = @abs(bb.src.h) * scale;
+        if (!(scale > 0 and w_px > 0 and h_px > 0) or !std.math.isFinite(w_px + h_px)) return;
+        const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
+        const off = p.sub(basis.eye);
+        const metres = if (basis.ortho) view.k else view.k * -basis.to_camera.dot(off);
+        if (!(metres > 0) or !std.math.isFinite(metres)) return;
+        const flat = basis.unrolledAxes(bb);
+        const long_x = std.math.hypot(flat.right.dot(basis.right), flat.right.dot(basis.up));
+        const long_y = std.math.hypot(flat.up.dot(basis.right), flat.up.dot(basis.up));
+        if (!(long_x > 1e-3 and long_y > 1e-3)) return;
+        const sx = view.cx + off.dot(basis.right) / metres;
+        const sy = view.cy - off.dot(basis.up) / metres;
+        // The pivot goes to a pixel and the corner sits a whole number of pixels from it: left edge on a pixel column, bottom edge on a
+        // pixel row. Rounding the pivot and the offset apart keeps the offset the same while the pivot moves, and the pivot of a
+        // sprite whose animation frames differ in width does not jump sideways.
+        const turned = bb.roll != 0 and std.math.isFinite(bb.roll);
+        const fx = if (turned) 0 else bb.pivot[0] * w_px * view.grid[0];
+        const fy = if (turned) 0 else bb.pivot[1] * h_px * view.grid[1];
+        const nx = (snapPixel(sx * view.grid[0]) - snapPixel(fx) + fx) / view.grid[0];
+        const ny = (snapPixel(sy * view.grid[1]) + snapPixel(fy) - fy) / view.grid[1];
+        if (!std.math.isFinite(nx + ny)) return;
+        const moved = p.add(basis.right.scale((nx - sx) * metres)).sub(basis.up.scale((ny - sy) * metres));
+        bb.position = .{ moved.x, moved.y, moved.z };
+        bb.size = .{ w_px * metres / long_x, h_px * metres / long_y };
+    }
+
+    /// Rounds to the nearest whole pixel, a tie (half a pixel) up and a hair beyond it up too: a camera that follows a sprite keeps
+    /// the sprite on exact halves, where a plain round would flip back and forth with float noise.
+    fn snapPixel(v: f32) f32 {
+        return @floor(v + 0.5 + 1.0 / 64.0);
     }
 
     /// The sprite card's axes at the foot `p`. The yaw is toward the eye on the XZ plane, kept inside the camera's frame: with `b`
@@ -295,6 +394,12 @@ pub const PickOptions = struct {
     /// Hits farther along the ray than this are rejected: pass the distance to the ground along the same ray
     /// (`Ray.intersectPlane`) to ignore a card behind the point the player tapped.
     max_t: f32 = std.math.inf(f32),
+    /// The viewport the ray was cast in: needed to place billboards with `pixel_scale`, which keep their `size` without it.
+    /// `pickBillboards` fills it in.
+    viewport: ?g3.Viewport = null,
+    /// The render target's pixels per viewport pixel on each axis, as the drawer snaps to them: `Drawer.worldPixels` over
+    /// `worldLayerPixels` in pixel-art mode or with a render scale, 1 otherwise. Only `pixel_scale` billboards read it.
+    grid: [2]f32 = .{ 1, 1 },
 };
 
 /// The nearest billboard under the screen point (`x`, `y`, pixels in `viewport`) for `camera`: each billboard's real quad, built
@@ -306,12 +411,15 @@ pub fn pickBillboards(camera: *const Camera, viewport: g3.Viewport, x: f32, y: f
     var cam = camera.*;
     if (viewport.width > 0 and viewport.height > 0) cam.setAspect(viewport.width / viewport.height);
     const ray = cam.unproject(x, y, viewport) orelse return null;
-    return pickBillboardsRay(&cam, ray, billboards, options);
+    var with_viewport = options;
+    with_viewport.viewport = viewport;
+    return pickBillboardsRay(&cam, ray, billboards, with_viewport);
 }
 
 /// `pickBillboards` for a ray the caller already has (to share it with a ground test).
 pub fn pickBillboardsRay(camera: *const Camera, ray: g3.Ray, billboards: []const Billboard, options: PickOptions) ?BillboardHit {
-    const basis = BillboardBasis.of(camera);
+    var basis = BillboardBasis.of(camera);
+    if (options.viewport) |viewport| basis = basis.withPixels(camera, viewport, options.grid);
     var best: ?BillboardHit = null;
     for (billboards, 0..) |*bb, index| {
         const t = quadHit(basis, bb, ray) orelse continue;
@@ -321,7 +429,13 @@ pub fn pickBillboardsRay(camera: *const Camera, ray: g3.Ray, billboards: []const
     return best;
 }
 
-fn quadHit(basis: BillboardBasis, bb: *const Billboard, ray: g3.Ray) ?f32 {
+fn quadHit(basis: BillboardBasis, bb_in: *const Billboard, ray: g3.Ray) ?f32 {
+    var placed: Billboard = undefined;
+    const bb = if (bb_in.pixel_scale == null) bb_in else blk: {
+        placed = bb_in.*;
+        basis.resolvePixels(&placed);
+        break :blk &placed;
+    };
     const axes = basis.axes(bb);
     const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
     const normal = axes.right.cross(axes.up);
@@ -563,6 +677,10 @@ pub const DistanceFogMetric = enum {
     /// The planar distance along the view axis (the view depth), as an N64 fog was: the fog is thinner toward the screen edges
     /// than the same distance along a ray, and an object at the edge of the view swims as the camera turns.
     depth,
+    /// The flat distance on the ground from `DistanceFog3d.point`, whatever the camera does: a clear circle round a hero that
+    /// moves with them. Height is ignored. Set `point` every frame. It works with a perspective and an orthographic camera alike,
+    /// and the effects that follow the scene's fog (water, rain, ground fog, impostors) take it too.
+    around_point,
 };
 
 /// Classic distance fog of a scene, the cheap per-scene fog of N64-era games (docs/3d.md "Distance fog"): one flat colour, nothing
@@ -583,6 +701,8 @@ pub const DistanceFog3d = struct {
     /// Radial by default: the fog is a function of the distance to the camera, so it does not swim as the camera turns, and a
     /// ground that reaches `end` metres around the eye is enough to hide its edge. `depth` is the N64's.
     distance: DistanceFogMetric = .radial,
+    /// Where `.around_point` measures from, in world metres (the height is ignored). Ignored by the other metrics.
+    point: [3]f32 = .{ 0, 0, 0 },
     /// The most fog there is, 0 to 1. Below 1 the horizon never reaches the fog colour; 0 turns the fog off.
     max_opacity: f32 = 1,
     /// Compute the factor in the vertex stage and interpolate it across the triangle: the soft, coarse fog of a large N64 polygon (a
@@ -599,6 +719,7 @@ pub const DistanceFog3d = struct {
         f.end = std.math.clamp(if (std.math.isFinite(f.end)) f.end else d.end, f.start + @max(0.001, f.start * 1e-6), 1e7);
         f.density = std.math.clamp(if (std.math.isFinite(f.density)) f.density else d.density, 0.05, 32);
         f.max_opacity = std.math.clamp(if (std.math.isFinite(f.max_opacity)) f.max_opacity else d.max_opacity, 0, 1);
+        for (&f.point) |*c| c.* = if (std.math.isFinite(c.*)) c.* else 0;
         return f;
     }
 
@@ -613,6 +734,14 @@ pub const DistanceFog3d = struct {
             .exp2 => (1 - @exp(-(f.density * t) * (f.density * t))) / (1 - @exp(-f.density * f.density)),
         };
         return @min(shaped, 1) * f.max_opacity;
+    }
+
+    /// The fog amount (0 to `max_opacity`) at world position `pos` for a `.around_point` fog: the same maths as the shader, for a game
+    /// that fades its own markers (health bars, names) with the haze. The other metrics depend on the camera, so they give 0.
+    pub fn amountAt(in: DistanceFog3d, pos: [3]f32) f32 {
+        const f = in.sanitized();
+        if (f.distance != .around_point) return 0;
+        return f.factor(std.math.hypot(pos[0] - f.point[0], pos[2] - f.point[2]));
     }
 
     /// The colour a fully fogged fragment is written as on a target: what `Clear.fog` clears to. `float_target` is the HDR world
@@ -850,7 +979,7 @@ pub const ClassicFogUniform = extern struct {
     color: [4]f32 = @splat(0),
     /// Start, 1 / (end - start), the curve (0 linear, 1 exp, 2 exp2) and the density.
     curve: [4]f32 = @splat(0),
-    /// 1 for the eye distance, 1 for per-vertex, the target's output encoding (set at encode), the exp normaliser.
+    /// 1 for the eye distance (2 around a point, held in `eye`), 1 for per-vertex, the target's output encoding (set at encode), the exp normaliser.
     mode: [4]f32 = @splat(0),
     /// The view depth of a world point is dot(view_z.xyz, p) + view_z.w.
     view_z: [4]f32 = @splat(0),
@@ -1696,6 +1825,9 @@ pub const State = struct {
     /// The textures the scene's opaque billboards use, in first-seen order: an alpha-tested billboard sorts by its texture's
     /// index here, which does not depend on where the allocator put the texture.
     bb_textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
+    /// The render target's pixels per layer unit for the scene `addScene` is about to add (`Billboard.pixel_scale`'s snap grid);
+    /// the drawer sets it before each scene. 1 unless the world target is scaled.
+    pixel_grid: [2]f32 = .{ 1, 1 },
     stats: Stats = .{},
 
     /// The accepted environment effects of the frame's scenes (`SceneDraw.effects_begin`), and their per-scene payloads (`hooks.PayloadWriter`).
@@ -1748,8 +1880,10 @@ pub const State = struct {
     froxel_key: ?FroxelKey = null,
     l_vis: std.ArrayList(u32) = .empty,
     l_spheres: std.ArrayList(g3.Sphere) = .empty,
+    l_lamps: std.ArrayList(lights3d.Lamp) = .empty,
+    l_scores: std.ArrayList(f32) = .empty,
     l_first: std.ArrayList(f32) = .empty,
-    l_counts: std.ArrayList(u16) = .empty,
+    l_counts: std.ArrayList(u32) = .empty,
     l_cells: std.ArrayList(u32) = .empty,
     l_indices: std.ArrayList(u32) = .empty,
     /// The frame and scene index `sh_mesh` and `sh_vat` hold the bounds of.
@@ -1927,6 +2061,8 @@ pub const State = struct {
         s.froxels.deinit(s.a);
         s.l_vis.deinit(s.a);
         s.l_spheres.deinit(s.a);
+        s.l_lamps.deinit(s.a);
+        s.l_scores.deinit(s.a);
         s.l_first.deinit(s.a);
         s.l_counts.deinit(s.a);
         s.l_cells.deinit(s.a);
@@ -2059,13 +2195,13 @@ pub const State = struct {
     /// The three vertex stages (static, skinned, VAT) as shader files: the ones that write the clip distance on a device that has it, else the
     /// plain ones (docs/3d.md "Wading clip"). One choice per device, so no pipeline count depends on it.
     fn meshVertex(device: dev.Device) [2][]const u8 {
-        return if (device.clip_distance) .{ host.shaders.pbr_vertex_clip[0], host.shaders.pbr_vertex_clip[1] } else .{ host.shaders.pbr_vertex[0], host.shaders.pbr_vertex[1] };
+        return if (device.clip_distance) .{ host.builtinShader("pbr_vertex_clip")[0], host.builtinShader("pbr_vertex_clip")[1] } else .{ host.builtinShader("pbr_vertex")[0], host.builtinShader("pbr_vertex")[1] };
     }
     fn skinVertex(device: dev.Device) [2][]const u8 {
-        return if (device.clip_distance) .{ host.shaders.pbr_skin_vertex_clip[0], host.shaders.pbr_skin_vertex_clip[1] } else .{ host.shaders.pbr_skin_vertex[0], host.shaders.pbr_skin_vertex[1] };
+        return if (device.clip_distance) .{ host.builtinShader("pbr_skin_vertex_clip")[0], host.builtinShader("pbr_skin_vertex_clip")[1] } else .{ host.builtinShader("pbr_skin_vertex")[0], host.builtinShader("pbr_skin_vertex")[1] };
     }
     fn vatVertex(device: dev.Device) [2][]const u8 {
-        return if (device.clip_distance) .{ host.shaders.pbr_vat_vertex_clip[0], host.shaders.pbr_vat_vertex_clip[1] } else .{ host.shaders.pbr_vat_vertex[0], host.shaders.pbr_vat_vertex[1] };
+        return if (device.clip_distance) .{ host.builtinShader("pbr_vat_vertex_clip")[0], host.builtinShader("pbr_vat_vertex_clip")[1] } else .{ host.builtinShader("pbr_vat_vertex")[0], host.builtinShader("pbr_vat_vertex")[1] };
     }
 
     /// The model of a live id; null for an id that was unloaded, even when a later model reuses its slot.
@@ -2545,9 +2681,9 @@ pub const State = struct {
         errdefer made.deinit(device);
         const vs = try pipeline.shader(device, State.meshVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const bvs = try pipeline.shader(device, host.shaders.billboard_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
+        const bvs = try pipeline.shader(device, host.builtinShader("billboard_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, bvs);
-        const fragments = [3][2][]const u8{ host.shaders.pbr, host.shaders.pbr_mask, host.shaders.pbr_blend };
+        const fragments = [3][2][]const u8{ host.builtinShader("pbr"), host.builtinShader("pbr_mask"), host.builtinShader("pbr_blend") };
         for (fragments, 0..) |files, mode| {
             const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 2, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
@@ -2555,7 +2691,7 @@ pub const State = struct {
                 made.mesh[mode * 2 + double] = try createMesh(device, vs, fs, format, mode == 2, double == 1);
             }
         }
-        const sprite = [2][2][]const u8{ host.shaders.billboard, host.shaders.billboard_blend };
+        const sprite = [2][2][]const u8{ host.builtinShader("billboard"), host.builtinShader("billboard_blend") };
         for (sprite, 0..) |files, blend| {
             // The sprite; the classic fog's block is the only fragment uniform.
             const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
@@ -2572,6 +2708,65 @@ pub const State = struct {
         s.pipes[index] = .{ .format = format, .pipes = made };
         s.ready = true;
         if (s.fog_state == .unknown) s.fog_state = if (fogSupported(device)) .ready else .unsupported;
+    }
+
+    /// Live shader reload: builds every pipeline again from `builtinShader`, in the formats, variants and masks the scenes asked for so far,
+    /// and releases the old ones. All or nothing: on an error the old pipelines are still the scene's. Frame boundary only. The fog's
+    /// compute pipelines are not rebuilt (docs/host.md "Live shaders").
+    pub fn reloadShaders(s: *State, device: dev.Device) !void {
+        if (comptime !builtin_shaders.live) @compileError("State.reloadShaders needs live control on a desktop target");
+        if (s.headless or !s.ready) return;
+        const Held = struct {
+            sets: [pipe_sets]PipeSet,
+            shadow: [8]?*sdl.SDL_GPUGraphicsPipeline,
+            ao_depth: [16]?*sdl.SDL_GPUGraphicsPipeline,
+            ao: [4]?*sdl.SDL_GPUGraphicsPipeline,
+
+            fn release(h: @This(), d: dev.Device) void {
+                for (h.sets) |set| {
+                    set.pipes.deinit(d);
+                    set.fog.deinit(d);
+                    set.ao.deinit(d);
+                    set.ao_fog.deinit(d);
+                    for (set.slim) |list| for (list) |p| if (p) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(d.handle, x);
+                }
+                for (h.shadow) |p| if (p) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(d.handle, x);
+                for (h.ao_depth) |p| if (p) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(d.handle, x);
+                for (h.ao) |p| if (p) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(d.handle, x);
+            }
+        };
+        const old: Held = .{ .sets = s.pipes, .shadow = s.shadow_pipes, .ao_depth = s.ao_depth_pipes, .ao = .{ s.ao_view, s.ao_gen, s.ao_blur, s.ao_up } };
+        s.pipes = @splat(.{});
+        s.shadow_pipes = @splat(null);
+        s.ao_depth_pipes = @splat(null);
+        s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = .{ null, null, null, null };
+        const was_slim = s.slim;
+        errdefer {
+            s.slim = was_slim;
+            const partial: Held = .{ .sets = s.pipes, .shadow = s.shadow_pipes, .ao_depth = s.ao_depth_pipes, .ao = .{ s.ao_view, s.ao_gen, s.ao_blur, s.ao_up } };
+            partial.release(device);
+            s.pipes = old.sets;
+            s.shadow_pipes = old.shadow;
+            s.ao_depth_pipes = old.ao_depth;
+            s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = old.ao;
+        }
+        for (old.sets) |set| {
+            if (set.format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) try s.build(device, set.format);
+        }
+        try s.ensureAnim(device);
+        try s.ensureLitSets(device, std.math.maxInt(u32));
+        // `ensureSlim` turns the slim path off when a pipeline fails; a reload that fails keeps the old ones, slim path included.
+        if (was_slim and !s.slim) return error.SlimBuildFailed;
+        try s.ensureShadow(device);
+        for (old.sets, &s.pipes) |was, *set| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            if (was.fog.mesh[0] != null) try s.makeFogPipes(device, set);
+            if (was.ao.mesh[0] != null) try s.makeAoSet(device, set, false);
+            if (was.ao_fog.mesh[0] != null) try s.makeAoSet(device, set, true);
+        }
+        if (old.ao[3] != null) s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = try makeAoPipes(device);
+        if (s.ao_depth_mask != 0) try s.ensureAoDepth(device);
+        old.release(device);
     }
 
     fn skinBit(variant: u8, wide: bool) u32 {
@@ -2593,7 +2788,7 @@ pub const State = struct {
             for (set.pipes.vat, 0..) |p, k| missing = missing or (p == null and s.anim_mask & (@as(u32, 1) << @intCast(variant_count * 2 + k)) != 0);
             if (!missing) continue;
             dev.Guard.pipelineCreation();
-            const fragments = [3][2][]const u8{ host.shaders.pbr, host.shaders.pbr_mask, host.shaders.pbr_blend };
+            const fragments = [3][2][]const u8{ host.builtinShader("pbr"), host.builtinShader("pbr_mask"), host.builtinShader("pbr_blend") };
             const svs = try pipeline.shader(device, State.skinVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
             defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
             const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
@@ -2720,9 +2915,9 @@ pub const State = struct {
         fn fragmentShader(l: *LitShaders, set: LitSet, mode: usize) !*sdl.SDL_GPUShader {
             if (l.fragment[@intFromEnum(set)][mode]) |h| return h;
             const files = switch (set) {
-                .full => [3][2][]const u8{ host.shaders.pbr_lit, host.shaders.pbr_lit_mask, host.shaders.pbr_lit_blend },
-                .dry => [3][2][]const u8{ host.shaders.pbr_lit_slim, host.shaders.pbr_lit_slim_mask, host.shaders.pbr_lit_slim_blend },
-                .wet => [3][2][]const u8{ host.shaders.pbr_lit_slim_wet, host.shaders.pbr_lit_slim_wet_mask, host.shaders.pbr_lit_slim_wet_blend },
+                .full => [3][2][]const u8{ host.builtinShader("pbr_lit"), host.builtinShader("pbr_lit_mask"), host.builtinShader("pbr_lit_blend") },
+                .dry => [3][2][]const u8{ host.builtinShader("pbr_lit_slim"), host.builtinShader("pbr_lit_slim_mask"), host.builtinShader("pbr_lit_slim_blend") },
+                .wet => [3][2][]const u8{ host.builtinShader("pbr_lit_slim_wet"), host.builtinShader("pbr_lit_slim_wet_mask"), host.builtinShader("pbr_lit_slim_wet_blend") },
             }[mode];
             // Seven samplers (the material's five, the shadow atlas and the occlusion map) and the light buffer (a shader leaves some unused).
             const h = try pipeline.shader(l.device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7, 2, 1);
@@ -2788,7 +2983,7 @@ pub const State = struct {
                     slot.* = (if (s.fail_slim_build) error.SlimBuildFailed else shaders.build(set.format, kind, k)) catch |err| {
                         dev.Health.failed("slim lit pipeline creation");
                         if (dev.Health.lost()) return error.DeviceLost;
-                        dev.Health.report("slim lit pipeline {d} could not be created ({s}); scenes draw with the full lit pipelines", .{ k, @errorName(err) });
+                        dev.Health.report("slim lit pipeline {d} could not be created ({s}); scenes draw with the full lit pipelines", .{ k, hostlog.errorText(err) });
                         s.slim = false;
                         return;
                     };
@@ -2810,15 +3005,15 @@ pub const State = struct {
         if (!missing) return;
         dev.Guard.pipelineCreation();
         const clip = device.clip_distance;
-        const mvs = try pipeline.shader(device, if (clip) host.shaders.shadow_vertex_clip else host.shaders.shadow_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const mvs = try pipeline.shader(device, if (clip) host.builtinShader("shadow_vertex_clip") else host.builtinShader("shadow_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
-        const svs = try pipeline.shader(device, if (clip) host.shaders.shadow_skin_vertex_clip else host.shaders.shadow_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const svs = try pipeline.shader(device, if (clip) host.builtinShader("shadow_skin_vertex_clip") else host.builtinShader("shadow_skin_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
-        const vvs = try pipeline.shader(device, if (clip) host.shaders.shadow_vat_vertex_clip else host.shaders.shadow_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const vvs = try pipeline.shader(device, if (clip) host.builtinShader("shadow_vat_vertex_clip") else host.builtinShader("shadow_vat_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
-        const opaque_fs = try pipeline.shader(device, host.shaders.shadow, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+        const opaque_fs = try pipeline.shader(device, host.builtinShader("shadow"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, opaque_fs);
-        const mask_fs = try pipeline.shader(device, host.shaders.shadow_mask, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        const mask_fs = try pipeline.shader(device, host.builtinShader("shadow_mask"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mask_fs);
         const vertex = [4]*sdl.SDL_GPUShader{ mvs, svs, svs, vvs };
         const stream: [4]?bool = .{ null, false, true, null };
@@ -2845,9 +3040,9 @@ pub const State = struct {
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
         const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
-        const opaque_fs = try pipeline.shader(device, host.shaders.shadow, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+        const opaque_fs = try pipeline.shader(device, host.builtinShader("shadow"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, opaque_fs);
-        const mask_fs = try pipeline.shader(device, host.shaders.shadow_mask, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        const mask_fs = try pipeline.shader(device, host.builtinShader("shadow_mask"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mask_fs);
         const vertex = [4]*sdl.SDL_GPUShader{ mvs, svs, svs, vvs };
         const stream: [4]?bool = .{ null, false, true, null };
@@ -3204,43 +3399,9 @@ pub const State = struct {
             }
         }
         vat_counted.end();
-        sortItems(s.items.items, s.sort_tmp.allocatedSlice());
-        // Opaque and masked mesh draws, grouped.
+        // Opaque and masked draws, the crowd first, then skinned ones, then the static meshes, each grouped.
         var last_key: u64 = std.math.maxInt(u64);
-        for (s.items.items) |item| {
-            const inst = &scene.instances[item.a];
-            const rec = s.meshRec(inst.mesh).?;
-            const prim = &rec.prims[item.b];
-            const group = item.key >> 32;
-            const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(recordOf(inst, prim, clip_on and inst.wade));
-            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .mesh) {
-                s.draws.items[s.draws.items.len - 1].count += 1;
-            } else {
-                s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
-            }
-            last_key = group;
-        }
-        // Skinned opaque and masked draws, then the crowd, each grouped like the static ones.
-        sortItems(s.skin_items.items, s.sort_tmp.allocatedSlice());
-        last_key = std.math.maxInt(u64);
-        for (s.skin_items.items) |item| {
-            const inst = &scene.instances[item.a];
-            const rec = s.meshRec(inst.mesh).?;
-            const prim = &rec.prims[item.b];
-            const group = item.key >> 32;
-            const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(skinRecord(inst, s.skin_base.items[item.a], clip_on and inst.wade));
-            s.anim_mask |= skinBit(prim.variant, prim.skin_wide);
-            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .skin) {
-                s.draws.items[s.draws.items.len - 1].count += 1;
-            } else {
-                s.draws.appendAssumeCapacity(.{ .kind = .skin, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
-            }
-            last_key = group;
-        }
         sortItems(s.vat_items.items, s.sort_tmp.allocatedSlice());
-        last_key = std.math.maxInt(u64);
         // The group (variant, VAT slot, primitive) is the key's high half: an item of the previous item's group only appends
         // its cached record, without touching the instance.
         for (s.vat_items.items) |item| {
@@ -3258,14 +3419,57 @@ pub const State = struct {
             }
             last_key = group;
         }
+        last_key = std.math.maxInt(u64);
+        sortItems(s.skin_items.items, s.sort_tmp.allocatedSlice());
+        for (s.skin_items.items) |item| {
+            const inst = &scene.instances[item.a];
+            const rec = s.meshRec(inst.mesh).?;
+            const prim = &rec.prims[item.b];
+            const group = item.key >> 32;
+            const record_index: u32 = @intCast(s.records.items.len);
+            s.records.appendAssumeCapacity(skinRecord(inst, s.skin_base.items[item.a], clip_on and inst.wade));
+            s.anim_mask |= skinBit(prim.variant, prim.skin_wide);
+            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .skin) {
+                s.draws.items[s.draws.items.len - 1].count += 1;
+            } else {
+                s.draws.appendAssumeCapacity(.{ .kind = .skin, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+            }
+            last_key = group;
+        }
+        sortItems(s.items.items, s.sort_tmp.allocatedSlice());
+        // The static meshes come last: they are mostly the ground and the walls behind the characters, and what the characters
+        // already cover fails the depth test before it is shaded (a tiler shades what the early depth test lets through).
+        last_key = std.math.maxInt(u64);
+        for (s.items.items) |item| {
+            const inst = &scene.instances[item.a];
+            const rec = s.meshRec(inst.mesh).?;
+            const prim = &rec.prims[item.b];
+            const group = item.key >> 32;
+            const record_index: u32 = @intCast(s.records.items.len);
+            s.records.appendAssumeCapacity(recordOf(inst, prim, clip_on and inst.wade));
+            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .mesh) {
+                s.draws.items[s.draws.items.len - 1].count += 1;
+            } else {
+                s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+            }
+            last_key = group;
+        }
         // Billboards: alpha-tested ones now, blended ones with the blended meshes.
-        const toward = BillboardBasis.of(&cam);
+        const toward = BillboardBasis.of(&cam).withPixels(&cam, vp, s.pixel_grid);
         s.items.clearRetainingCapacity();
         s.bb_textures.clearRetainingCapacity();
         for (scene.billboards, 0..) |bb, n| {
             const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
             const distance = -view.transformPoint(p).z;
-            if (!frustum.containsPoint(p) and frustum.cullSphere(.{ .center = p, .radius = billboardRadius(bb) }) == .outside) continue;
+            var radius: f32 = undefined;
+            if (bb.pixel_scale == null) {
+                radius = billboardRadius(bb);
+            } else {
+                var placed = bb;
+                toward.resolvePixels(&placed);
+                radius = billboardRadius(placed);
+            }
+            if (!frustum.containsPoint(p) and frustum.cullSphere(.{ .center = p, .radius = radius }) == .outside) continue;
             s.stats.billboards += 1;
             if (bb.blend) {
                 s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = 0xFFFF_FFFF });
@@ -3280,12 +3484,12 @@ pub const State = struct {
             }
         }
         sortItems(s.items.items, s.sort_tmp.allocatedSlice());
-        for (s.items.items) |item| s.addBillboard(scene.billboards[item.a], toward, draws_begin);
+        for (s.items.items) |item| s.addBillboard(&scene.billboards[item.a], toward, draws_begin);
         const draws_blended: u32 = @intCast(s.draws.items.len);
         sortItems(s.blend_items.items, s.sort_tmp.allocatedSlice());
         for (s.blend_items.items) |item| {
             if (item.b == 0xFFFF_FFFF) {
-                s.addBillboard(scene.billboards[item.a], toward, draws_begin);
+                s.addBillboard(&scene.billboards[item.a], toward, draws_begin);
             } else if (item.b & vat_marker != 0) {
                 const inst = &scene.vat_instances[item.a];
                 const vat = s.vatRec(inst.vat).?;
@@ -3364,10 +3568,10 @@ pub const State = struct {
                 cfog = .{
                     .color = .{ f.color[0], f.color[1], f.color[2], f.max_opacity },
                     .curve = .{ f.start, 1 / (f.end - f.start), @floatFromInt(@backingInt(f.curve)), k },
-                    // An orthographic camera has no eye to measure from: it takes the view depth.
-                    .mode = .{ if (f.distance == .radial and !ortho) 1 else 0, if (f.per_vertex) 1 else 0, 0, norm },
+                    // An orthographic camera has no eye to measure from: radial takes the view depth. Around a point, `eye` holds the point.
+                    .mode = .{ if (f.distance == .around_point) 2 else if (f.distance == .radial and !ortho) 1 else 0, if (f.per_vertex) 1 else 0, 0, norm },
                     .view_z = .{ -view.m[2], -view.m[6], -view.m[10], -view.m[14] },
-                    .eye = .{ eye.x, eye.y, eye.z, 0 },
+                    .eye = if (f.distance == .around_point) .{ f.point[0], f.point[1], f.point[2], 0 } else .{ eye.x, eye.y, eye.z, 0 },
                 };
             }
         }
@@ -3632,9 +3836,11 @@ pub const State = struct {
         s.stats.lights_dropped += @intCast(scene.lights.len - take);
         s.l_vis.clearRetainingCapacity();
         s.l_spheres.clearRetainingCapacity();
+        s.l_lamps.clearRetainingCapacity();
         s.l_first.clearRetainingCapacity();
         try s.l_vis.ensureTotalCapacity(s.a, take);
         try s.l_spheres.ensureTotalCapacity(s.a, take);
+        try s.l_lamps.ensureTotalCapacity(s.a, take);
         try s.l_first.ensureTotalCapacity(s.a, take);
         for (scene.lights[0..take], 0..) |*l, i| {
             if (!validLight(l)) continue;
@@ -3647,6 +3853,13 @@ pub const State = struct {
             if (frustum.cullSphere(sphere) == .outside) continue;
             s.l_vis.appendAssumeCapacity(@intCast(i));
             s.l_spheres.appendAssumeCapacity(.{ .center = view.transformPoint(sphere.center), .radius = sphere.radius });
+            const weight = l.intensity * (0.2126 * l.color[0] + 0.7152 * l.color[1] + 0.0722 * l.color[2]);
+            s.l_lamps.appendAssumeCapacity(.{
+                .position = view.transformPoint(pos),
+                .range = l.range,
+                .weight = if (std.math.isNan(weight)) 0 else std.math.clamp(weight, 0, 1e30),
+                .point = l.kind != .spot,
+            });
             s.l_first.appendAssumeCapacity(-1);
         }
         s.stats.lights_visible += @intCast(s.l_vis.items.len);
@@ -3768,7 +3981,13 @@ pub const State = struct {
         s.l_counts.items.len = n_cells;
         s.l_cells.items.len = n_cells;
         s.l_indices.clearRetainingCapacity();
-        s.stats.cluster_overflows += try lights3d.assign(grid, proj, s.froxels.items, s.l_spheres.items, s.l_counts.items, s.l_cells.items, &s.l_indices, s.a);
+        // A cell can only overflow when more lights than the cap are in the view: reserve the ranking scratch when the light list first
+        // gets that long, so the frame that first overflows allocates nothing.
+        if (s.l_vis.items.len > lights3d.max_per_cluster) {
+            try s.l_scores.ensureTotalCapacity(s.a, n_cells * lights3d.max_per_cluster);
+            s.l_scores.items.len = n_cells * lights3d.max_per_cluster;
+        }
+        s.stats.cluster_overflows += try lights3d.assign(grid, proj, s.froxels.items, s.l_spheres.items, s.l_lamps.items, s.l_counts.items, s.l_cells.items, &s.l_indices, s.l_scores.items, s.a);
 
         // The scene's chunk of the light buffer, in vec4s: lights, shadow slices, cluster cells, light indices.
         const n_lights: u32 = @intCast(s.l_vis.items.len);
@@ -4075,7 +4294,7 @@ pub const State = struct {
         }
         s.makeAo(device) catch |err| switch (err) {
             error.TextureCreation, error.PipelineCreation, error.ShaderCreation => {
-                sdl.SDL_Log("GabKit ambient occlusion off: creating its resources failed: %s", sdl.SDL_GetError());
+                hostlog.line(.warn, "GabKit ambient occlusion off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 s.ao_state = .unsupported;
                 for (&s.ao_tex) |*t| {
                     if (t.*) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
@@ -4114,21 +4333,8 @@ pub const State = struct {
             s.ao_bytes = 2 * dev.textureBytes(small[0], small[1], 1, 1, ao_mid_format) + dev.textureBytes(small[0], small[1], 1, 1, ao_view_format) + dev.textureBytes(need[0], need[1], 1, 1, ao_format);
         }
         if (s.ao_up == null) {
-            dev.Guard.pipelineCreation();
-            const vs = try pipeline.shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-            const view = try pipeline.shader(device, host.shaders.ao_depth, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, view);
-            const gen = try pipeline.shader(device, host.shaders.ao, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, gen);
-            const blur = try pipeline.shader(device, host.shaders.ao_blur, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, blur);
-            const up = try pipeline.shader(device, host.shaders.ao_up, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, up);
-            s.ao_view = try createFullscreen(device, vs, view, ao_view_format);
-            s.ao_gen = try createFullscreen(device, vs, gen, ao_mid_format);
-            s.ao_blur = try createFullscreen(device, vs, blur, ao_mid_format);
-            s.ao_up = try createFullscreen(device, vs, up, ao_format);
+            const made = try makeAoPipes(device);
+            s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = made;
         }
         for (&s.pipes, 0..) |*set, k| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or s.ao_formats & (@as(u8, 1) << @intCast(k)) == 0) continue;
@@ -4136,6 +4342,28 @@ pub const State = struct {
             if (s.ao_fogged and s.fog_state != .unsupported) try s.makeAoSet(device, set, true);
         }
         try s.ensureAoDepth(device);
+    }
+
+    /// The occlusion's four fullscreen pipelines: the view depth, the horizon search, the denoise and the upsample. Atomic.
+    fn makeAoPipes(device: dev.Device) ![4]?*sdl.SDL_GPUGraphicsPipeline {
+        dev.Guard.pipelineCreation();
+        const vs = try pipeline.shader(device, host.builtinShader("post_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        const view = try pipeline.shader(device, host.builtinShader("ao_depth"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, view);
+        const gen = try pipeline.shader(device, host.builtinShader("ao"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, gen);
+        const blur = try pipeline.shader(device, host.builtinShader("ao_blur"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, blur);
+        const up = try pipeline.shader(device, host.builtinShader("ao_up"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, up);
+        var made: [4]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
+        errdefer for (made) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+        made[0] = try createFullscreen(device, vs, view, ao_view_format);
+        made[1] = try createFullscreen(device, vs, gen, ao_mid_format);
+        made[2] = try createFullscreen(device, vs, blur, ao_mid_format);
+        made[3] = try createFullscreen(device, vs, up, ao_format);
+        return made;
     }
 
     /// A fullscreen-triangle pipeline (post.vert, no vertex input, no depth) into one colour target, opaque.
@@ -4169,8 +4397,8 @@ pub const State = struct {
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
         const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
-        const unlit = if (fog) [2][2][]const u8{ host.shaders.pbr_fog_ao, host.shaders.pbr_fog_ao_mask } else [2][2][]const u8{ host.shaders.pbr_ao, host.shaders.pbr_ao_mask };
-        const lit = if (fog) [2][2][]const u8{ host.shaders.pbr_lit_fog_ao, host.shaders.pbr_lit_fog_ao_mask } else [2][2][]const u8{ host.shaders.pbr_lit_ao, host.shaders.pbr_lit_ao_mask };
+        const unlit = if (fog) [2][2][]const u8{ host.builtinShader("pbr_fog_ao"), host.builtinShader("pbr_fog_ao_mask") } else [2][2][]const u8{ host.builtinShader("pbr_ao"), host.builtinShader("pbr_ao_mask") };
+        const lit = if (fog) [2][2][]const u8{ host.builtinShader("pbr_lit_fog_ao"), host.builtinShader("pbr_lit_fog_ao_mask") } else [2][2][]const u8{ host.builtinShader("pbr_lit_ao"), host.builtinShader("pbr_lit_ao_mask") };
         const extra: u32 = @intFromBool(fog);
         for (0..2) |mode| {
             // The material's five textures, the fog volume, the occlusion; Scene, Material and, fogged, FogApply.
@@ -4593,7 +4821,7 @@ pub const State = struct {
         if (s.fog_need[0] == 0 or s.fog_state == .unsupported) return;
         s.makeFog(device) catch |err| switch (err) {
             error.TextureCreation, error.PipelineCreation, error.ShaderCreation, error.SamplerCreation => {
-                sdl.SDL_Log("GabKit fog off: creating its resources failed: %s", sdl.SDL_GetError());
+                hostlog.line(.warn, "GabKit fog off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 s.fog_state = .unsupported;
                 // Nothing will draw with them: give the volumes back (frames in flight keep theirs until they finish).
                 s.fog_volumes.release(device);
@@ -4686,9 +4914,9 @@ pub const State = struct {
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
         const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
-        const bvs = try pipeline.shader(device, host.shaders.billboard_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
+        const bvs = try pipeline.shader(device, host.builtinShader("billboard_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, bvs);
-        const sprite = [2][2][]const u8{ host.shaders.billboard_fog, host.shaders.billboard_fog_blend };
+        const sprite = [2][2][]const u8{ host.builtinShader("billboard_fog"), host.builtinShader("billboard_fog_blend") };
         for (sprite, 0..) |files, blend| {
             if (f.billboard[blend] != null) continue;
             // The sprite and the fog volume; the classic fog's block (binding 0) and FogApply (binding 1).
@@ -4696,8 +4924,8 @@ pub const State = struct {
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             f.billboard[blend] = try createBillboard(device, bvs, fs, set.format, blend == 1);
         }
-        const unlit = [3][2][]const u8{ host.shaders.pbr_fog, host.shaders.pbr_fog_mask, host.shaders.pbr_fog_blend };
-        const lit = [3][2][]const u8{ host.shaders.pbr_lit_fog, host.shaders.pbr_lit_fog_mask, host.shaders.pbr_lit_fog_blend };
+        const unlit = [3][2][]const u8{ host.builtinShader("pbr_fog"), host.builtinShader("pbr_fog_mask"), host.builtinShader("pbr_fog_blend") };
+        const lit = [3][2][]const u8{ host.builtinShader("pbr_lit_fog"), host.builtinShader("pbr_lit_fog_mask"), host.builtinShader("pbr_lit_fog_blend") };
         for (0..3) |mode| {
             const blend = mode == 2;
             // The material's five textures and the fog volume, three uniforms (Scene, Material, FogApply).
@@ -5186,9 +5414,15 @@ pub const State = struct {
         return std.math.hypot(x, y);
     }
 
-    fn addBillboard(s: *State, bb: Billboard, basis: BillboardBasis, draws_begin: u32) void {
+    fn addBillboard(s: *State, bb_in: *const Billboard, basis: BillboardBasis, draws_begin: u32) void {
+        var placed: Billboard = undefined;
+        const bb = if (bb_in.pixel_scale == null) bb_in else blk: {
+            placed = bb_in.*;
+            basis.resolvePixels(&placed);
+            break :blk &placed;
+        };
         const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
-        const axes = basis.axes(&bb);
+        const axes = basis.axes(bb);
         const right = axes.right;
         const up = axes.up;
         const x0 = -bb.pivot[0] * bb.size[0];

@@ -1,5 +1,7 @@
 const std = @import("std");
 const sdl_vulkan_patch = @import("third_party/sdl-vulkan/patch.zig");
+const ios_app = @import("ios_app.zig");
+const Ios = @import("sdl_ios.zig");
 // Public so a game that fetched the release tarball reaches the core and UI build helpers through `@import("gabkit_host")`.
 pub const gabkit_build = @import("gabkit");
 pub const gabkit_ui_build = @import("gabkit_ui");
@@ -8,6 +10,8 @@ pub const gabkit_ui_build = @import("gabkit_ui");
 /// module's `host_options` by `addHost`.
 var history_seconds: u16 = 30;
 var history_mb: u32 = 256;
+/// `-Dharden`, read once in `build` and given to every host module's `host_options` by `addHost` (docs/host.md "Hardened builds").
+var harden: bool = false;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -42,6 +46,8 @@ pub fn build(b: *std.Build) void {
     history_seconds = b.option(u16, "history-seconds", "Rewind history depth in seconds for dev builds (D1, docs/dev-loop.md \"Rewind\"); `Config.history` and --gk-history override it. Default 30") orelse 30;
     history_mb = b.option(u32, "history-mb", "Rewind history memory cap in MiB for the ring of World images in dev builds; `Config.history` overrides it. Default 256") orelse 256;
     const capture = b.option(bool, "capture", "Compile --gk-capture, --gk-record, the live `record` command and the media_start / media_stop script steps (docs/host.md \"Capture video and audio\"); default on for debug builds only, off for safe, fast and small. Off, they are refused and none of their code is compiled");
+    // A game sets it through `addGame`; the host's own build (tests, tools, demos) is never hardened.
+    harden = !as_root and (b.option(bool, "harden", "Release builds only: link no unsaved World names, error names or debug log strings; errors print as E<code> and `gk-crash` decodes them with the unstripped binary (docs/host.md \"Hardened builds\"). Refused with agent-control, profiler or capture") orelse false);
     const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     _ = b.addModule("gk_devtools", .{
@@ -64,6 +70,20 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "profile_capture", .module = profileCapture(b, b.graph.host, .safe) }},
     }) });
     if (!as_root) b.installArtifact(gk_prof_native);
+    // The crash report decoder, found by `addGame`'s `gk-crash` step as `dep.artifact("gk-crash")`.
+    const gk_crash_native = b.addExecutable(.{ .name = "gk-crash", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gk-crash.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    }) });
+    if (!as_root) b.installArtifact(gk_crash_native);
+    // `addGame`'s hardened release installs the binary stripped by this (`zig objcopy` is not implemented in Zig 0.17).
+    const gk_strip = b.addExecutable(.{ .name = "gk-strip", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gk-strip.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    }) });
+    if (!as_root) b.installArtifact(gk_strip);
     // The gate's image tool is part of the package so a consumer's `addShotGate` finds it as `dep.artifact("shot-diff")`.
     const shot_diff = addShotDiff(b, b.lazyDependency("stb", .{}) orelse return, test_step);
     if (!as_root) return;
@@ -73,6 +93,9 @@ pub fn build(b: *std.Build) void {
     const test_gk_prof_step = b.step("test-gk-prof", "Test the gk-prof capture codec, reports and file safety");
     test_gk_prof_step.dependOn(&run_gk_prof_tests.step);
     test_step.dependOn(&run_gk_prof_tests.step);
+    // Plain Zig, so it runs on any host: the iOS bundle step's `__TEXT` padding (tools/macho-pad-text.zig).
+    const macho_pad_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("tools/macho-pad-text.zig"), .target = b.graph.host }) });
+    test_step.dependOn(&b.addRunArtifact(macho_pad_tests).step);
     const gk_prof_tool_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/gk-prof.zig"),
         .target = b.graph.host,
@@ -107,7 +130,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_profiler_off_tests.step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
-        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows" } });
+        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows", "devtools game" } });
         devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
     }
     // `console` and `log` import the agent's wire helpers, so they run inside the host module (the filters above).
@@ -119,14 +142,24 @@ pub fn build(b: *std.Build) void {
     }
     const lighting_tests = b.addTest(.{ .name = "lighting-tests", .root_module = debug.host, .filters = &.{"tests.lighting.test."} });
     b.step("test-lighting", "Run the 2D lighting and light contribution tests").dependOn(&b.addRunArtifact(lighting_tests).step);
-    const drawer_tests = b.addTest(.{ .name = "drawer-tests", .root_module = debug.host, .filters = &.{ "tests.drawer.test.", "gpu.batch.test." } });
-    b.step("test-drawer", "Run the drawer pixel tests (sprites, sprite layers, particles, materials, masks, UI cache) and the batch unit tests").dependOn(&b.addRunArtifact(drawer_tests).step);
+    const drawer_tests = b.addTest(.{ .name = "drawer-tests", .root_module = debug.host, .filters = &.{ "tests.drawer.test.", "gpu.batch.test.", "tests.shape2d.test.", "gpu.shape2d.test.", "gpu.drawer.test.", "surface.test." } });
+    b.step("test-drawer", "Run the drawer pixel tests (sprites, sprite layers, particles, materials, masks, shapes, UI cache) and the batch unit tests").dependOn(&b.addRunArtifact(drawer_tests).step);
     const sharp_tests = b.addTest(.{ .name = "sharp-tests", .root_module = debug.host, .filters = &.{ "tests.sharp.test.", "sharp samples carry the source bounds" } });
     b.step("test-sharp", "Run the sharp sprite filter tests: reference maths, shader model pixels, atlas edge and fallbacks").dependOn(&b.addRunArtifact(sharp_tests).step);
+    const view2d_tests = b.addTest(.{ .name = "view2d-tests", .root_module = debug.host, .filters = &.{"view2d.test."} });
+    b.step("test-view2d", "Run the 2D camera and world view tests").dependOn(&b.addRunArtifact(view2d_tests).step);
+    const world_text_tests = b.addTest(.{ .name = "world-text-tests", .root_module = debug.host, .filters = &.{"world_text.test."} });
+    b.step("test-world-text", "Run the world text tests").dependOn(&b.addRunArtifact(world_text_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
+    const shader_live_tests = b.addTest(.{ .name = "shader-live-tests", .root_module = debug.host, .filters = &.{ "shader_reload.test.", "gpu.builtin_shaders.test.", "gpu.hookpost.test.live reload", "tests.shader_live.test." } });
+    b.step("test-shader-live", "Run the live shader reload tests: the reloader against a stub compiler, the override table, the stale marks and a rebuild on a real device").dependOn(&b.addRunArtifact(shader_live_tests).step);
     b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
-    const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
+    const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.cards3d.test.", "tests.scene3d_cpu.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
+    const lights3d_tests = b.addTest(.{ .name = "lights3d-tests", .root_module = debug.host, .filters = &.{"gpu.lights3d.test."} });
+    b.step("test-lights3d", "Run the cluster grid, light assignment, cascade fit and shadow atlas unit tests").dependOn(&b.addRunArtifact(lights3d_tests).step);
+    const classic_fog_tests = b.addTest(.{ .name = "classic-fog-tests", .root_module = debug.host, .filters = &.{"tests.classic_fog3d.test."} });
+    b.step("test-classic-fog", "Run the classic distance fog tests: the CPU maths and the pixels of every metric").dependOn(&b.addRunArtifact(classic_fog_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });
     b.step("test-pipeline-cache", "Run the Vulkan pipeline cache tests: blob check, atomic write, save and load on a real device").dependOn(&b.addRunArtifact(pipeline_cache_tests).step);
     const gpu_timing_tests = b.addTest(.{ .name = "gpu-timing-tests", .root_module = debug.host, .filters = &.{ "gpu_timing.test.", "GPU pass timing", "live control answers over a real socket" } });
@@ -419,6 +452,13 @@ pub fn build(b: *std.Build) void {
     const run_gk_dev_tests = b.addRunArtifact(gk_dev_tests);
     b.step("test-gk-dev", "Test the dev watcher: error parser, build counter, leftover kill").dependOn(&run_gk_dev_tests.step);
     test_step.dependOn(&run_gk_dev_tests.step);
+    const test_gk_crash = b.step("test-gk-crash", "Test the hardened-build tools: the crash report decoder and the ELF strip");
+    for ([_][]const u8{ "tools/gk-crash.zig", "tools/gk-strip.zig" }) |tool| {
+        const unit = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path(tool), .target = b.graph.host, .optimize = .debug }), .use_llvm = true, .use_lld = b.graph.host.result.os.tag != .macos });
+        const run_unit = b.addRunArtifact(unit);
+        test_gk_crash.dependOn(&run_unit.step);
+        test_step.dependOn(&run_unit.step);
+    }
 
     const gk_prof_capture = profileCapture(b, target, optimize);
     const gk_prof = b.addExecutable(.{
@@ -508,6 +548,54 @@ pub fn build(b: *std.Build) void {
         b.step("test-crash", "Check crash reports from child processes").dependOn(&crashes.step);
         test_step.dependOn(&crashes.step);
 
+        // Hardened builds (docs/host.md "Hardened builds"): the fixture is a hardened engine game built in ReleaseSafe, stripped by
+        // `gk-strip`; the runner checks its names and decodes two failures with `gk-crash` and the unstripped binary.
+        harden = true;
+        const hardened = addHost(b, target, .safe, effekseer, null, null, null, null, null, null, false) orelse return;
+        harden = false;
+        const harden_fixture = executable(b, hardened, "harden-fixture", "tests/harden_fixture.zig");
+        harden_fixture.root_module.strip = false;
+        harden_fixture.root_module.omit_frame_pointer = false;
+        harden_fixture.build_id = .sha1;
+        harden_fixture.use_llvm = true;
+        harden_fixture.use_lld = true;
+        harden_fixture.pie = true;
+        const strip_run = b.addRunArtifact(gk_strip);
+        strip_run.addArtifactArg(harden_fixture);
+        const harden_stripped = strip_run.addOutputFileArg("harden-fixture-stripped");
+        const harden_runner = b.addExecutable(.{
+            .name = "harden-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/harden.zig"),
+                .target = debug.host.resolved_target.?,
+                .optimize = .debug,
+                .link_libc = true,
+            }),
+        });
+        const harden_run = b.addRunArtifact(harden_runner);
+        harden_run.addFileArg(harden_stripped);
+        harden_run.addArtifactArg(harden_fixture);
+        harden_run.addArtifactArg(gk_crash_native);
+        harden_run.addFileArg(b.path("tests/harden_fixture.zig"));
+        harden_run.addArg("artifacts/harden");
+        harden_run.setCwd(b.path("."));
+        harden_run.stdio = .inherit;
+        // `engine.main` in the stripped binary: the game runs under a script in a hidden window and quits. It needs a GPU window, so
+        // it is a step of its own: `test` runs it, `test-harden` does not (a machine whose driver crashes on a window runs that).
+        const window_run = std.Build.Step.Run.create(b, "run the stripped harden fixture");
+        window_run.addFileArg(harden_stripped);
+        window_run.addArg("--gk-script");
+        window_run.addFileArg(b.path("tests/harden.zon"));
+        window_run.addArgs(&.{ "--gk-headless", "--gk-out", "artifacts/harden-window" });
+        window_run.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/harden-prefs");
+        window_run.setCwd(b.path("."));
+        window_run.has_side_effects = true;
+        window_run.stdio = .inherit;
+        b.step("test-harden-window", "Run the stripped hardened fixture's engine under a script in a hidden window (needs a GPU)").dependOn(&window_run.step);
+        test_step.dependOn(&window_run.step);
+        const test_harden = b.step("test-harden", "Check that a hardened build links no unsaved World, error or log name and that its crash reports decode with gk-crash");
+        test_harden.dependOn(&harden_run.step);
+        test_step.dependOn(&harden_run.step);
         const shell_exe = executable(b, debug, "shell-test", "tests/shell.zig");
         const shell = b.addRunArtifact(shell_exe);
         shell.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/shell-prefs");
@@ -802,6 +890,50 @@ pub fn build(b: *std.Build) void {
     sharp_check.stdio = .inherit;
     sharp_check.setCwd(b.path("."));
     test_step.dependOn(&sharp_check.step);
+    // The 2D sprite features demo (GKIT-115): pivot, tiling, glow and cracks; `--check` asserts the pixels each scene needs.
+    const sprites_demo = addSpritesDemo(b, native);
+    b.installArtifact(sprites_demo);
+    const sprites_run = b.addRunArtifact(sprites_demo);
+    sprites_run.addPassthruArgs();
+    sprites_run.stdio = .inherit;
+    sprites_run.setCwd(b.path("."));
+    b.step("sprites-demo", "Render the 2D sprite features demo: sprites-demo -- [--out DIR] [--check]").dependOn(&sprites_run.step);
+    const sprites_check = b.addRunArtifact(addSpritesDemo(b, debug));
+    sprites_check.addArg("--check");
+    sprites_check.stdio = .inherit;
+    sprites_check.setCwd(b.path("."));
+    test_step.dependOn(&sprites_check.step);
+    // The Metal check (GKIT-11): the headless demos that cover the shader paths, one after another; the iOS apps run the same list.
+    const metal_check = executable(b, native, "metal-check", "tools/metal-check.zig");
+    metal_check.root_module.addImport("gk_ui_fx", native.ui.module("gk_ui_fx"));
+    b.installArtifact(metal_check);
+    const metal_run = b.addRunArtifact(metal_check);
+    metal_run.addPassthruArgs();
+    metal_run.stdio = .inherit;
+    metal_run.setCwd(b.path("."));
+    b.step("metal-check", "Render the Metal check scenes on this GPU without a window: metal-check -- [--out DIR]").dependOn(&metal_run.step);
+    // The world 2D demo (GKIT-115.6 to 115.9): one scene file per feature in tools/world2d; `--check` asserts the pixels each scene needs.
+    const world2d_demo = addWorld2dDemo(b, native);
+    b.installArtifact(world2d_demo);
+    const world2d_run = b.addRunArtifact(world2d_demo);
+    world2d_run.addPassthruArgs();
+    world2d_run.stdio = .inherit;
+    world2d_run.setCwd(b.path("."));
+    b.step("world2d-demo", "Render the world 2D demo: world2d-demo -- [--out DIR] [--check]").dependOn(&world2d_run.step);
+    const world2d_check = b.addRunArtifact(addWorld2dDemo(b, debug));
+    world2d_check.addArg("--check");
+    world2d_check.stdio = .inherit;
+    world2d_check.setCwd(b.path("."));
+    b.step("world2d-demo-check", "Render the world 2D demo scenes and assert their pixels").dependOn(&world2d_check.step);
+    test_step.dependOn(&world2d_check.step);
+    // The 2D post, lights and shadows measurement (GKIT-115.33): `perf2d-smoke` runs it on this machine's GPU without a window; the phone's APK is built by tests/perf2d.
+    const perf2d_exe = executable(b, native, "perf2d-smoke", "tools/perf2d.zig");
+    const perf2d_run = b.addRunArtifact(perf2d_exe);
+    perf2d_run.addPassthruArgs();
+    perf2d_run.stdio = .inherit;
+    perf2d_run.setCwd(b.path("."));
+    b.step("perf2d-smoke", "Run the 2D post, lights and shadow2d measurement on this machine's GPU: perf2d-smoke -- [--mode all|N] [--out DIR]").dependOn(&perf2d_run.step);
+    test_step.dependOn(&perf2d_exe.step);
     // The text-effects demo (X2): `--shot [--time T]`, `--frames` for a sequence, `--check` for pixel asserts.
     const text_fx_demo = addTextFxDemo(b, native);
     b.installArtifact(text_fx_demo);
@@ -911,6 +1043,56 @@ pub fn build(b: *std.Build) void {
     crowd_run.stdio = .inherit;
     crowd_run.setCwd(b.path("."));
     b.step("crowd-demo", "Render the crowd demo: crowd-demo -- [--shot out.png [--t S] | --video out.mp4 --seconds S | --bench | --check]").dependOn(&crowd_run.step);
+    // The device run (docs/host.md "Device runs"): the fixed scene sequence of tools/devrun.zig. `devrun-smoke` runs it on this machine's
+    // GPU without a window; `devrun-apk` builds the phone's APK in tests/devrun, which bakes the same pack and impostor set at build time.
+    // `test` compiles the executable (the bakes are CPU only) but does not run it: the run needs a GPU.
+    const devrun_gen = b.addExecutable(.{ .name = "devrun-gen", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/devrun-gen.zig"),
+        .target = native.host.resolved_target.?,
+        .optimize = .ReleaseSafe,
+        .imports = &.{.{ .name = "fixture_gltf", .module = b.createModule(.{ .root_source_file = anim_gabkit.path("tools/asset-bake/fixture_gltf.zig") }) }},
+    }) });
+    const devrun_sources = b.addRunArtifact(devrun_gen).addOutputDirectoryArg("devrun-sources");
+    const devrun_bake = b.addRunFile(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    devrun_bake.addDirectoryArg(devrun_sources);
+    const devrun_baked = devrun_bake.addOutputDirectoryArg("devrun-baked");
+    const devrun_impostor = addImpostor(b, crowd_native);
+    const devrun_imp_set = gabkit_build.addImpostors(b, anim_gabkit, .{
+        .name = "devrun",
+        .source = devrun_sources.path(b, "models"),
+        .model = "soldier.gltf",
+        .runtime = devrun_impostor,
+        .clips = &.{ "walk:8", "attack:6" },
+        .scale = 0.8,
+        .emission = true,
+    });
+    const devrun_options = b.addOptions();
+    devrun_options.addOption(f32, "surface_scale", 1);
+    const devrun_exe = executable(b, crowd_native, "devrun-smoke", "tools/devrun.zig");
+    devrun_exe.root_module.addImport("gk_assets", crowd_native.host.import_table.get("gk_assets").?);
+    devrun_exe.root_module.addImport("gk_mesh", crowd_native.host.import_table.get("gk_mesh").?);
+    devrun_exe.root_module.addImport("gk_impostor", devrun_impostor);
+    devrun_exe.root_module.addImport("devrun_imp", devrun_imp_set.zig_module);
+    devrun_exe.root_module.addAnonymousImport("devrun-imp-color.png", .{ .root_source_file = devrun_imp_set.color });
+    devrun_exe.root_module.addAnonymousImport("devrun-imp-normal.png", .{ .root_source_file = devrun_imp_set.normal.? });
+    devrun_exe.root_module.addAnonymousImport("devrun-imp-emission.png", .{ .root_source_file = devrun_imp_set.emission.? });
+    devrun_exe.root_module.addOptions("devrun_options", devrun_options);
+    const devrun_run = b.addRunArtifact(devrun_exe);
+    devrun_run.addArg("--assets");
+    devrun_run.addDirectoryArg2(devrun_baked, .{ .make_absolute = true });
+    devrun_run.addArgs(&.{ "--out", "artifacts/devrun-smoke" });
+    devrun_run.addPassthruArgs();
+    devrun_run.stdio = .inherit;
+    devrun_run.setCwd(b.path("."));
+    b.step("devrun-smoke", "Run the device-run sequence on this machine's GPU: devrun-smoke -- [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5|text]").dependOn(&devrun_run.step);
+    test_step.dependOn(&devrun_exe.step);
+    const devrun_build = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
+    devrun_build.setCwd(b.path("tests/devrun"));
+    devrun_build.has_side_effects = true;
+    devrun_build.addArg("--prefix");
+    const devrun_out = devrun_build.addOutputDirectoryArg("devrun");
+    const devrun_apk = b.step("devrun-apk", "Build the device run APK into zig-out/devrun: dev.gabkit.devrun.apk (timing: Fast, profiler on)");
+    devrun_apk.dependOn(&b.addInstallFile(devrun_out.path(b, "dev.gabkit.devrun.apk"), "devrun/dev.gabkit.devrun.apk").step);
     const crowd_bench = b.addRunArtifact(crowd_demo);
     crowd_bench.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
     crowd_bench.addArgs(&.{ "--bench", "--work", "artifacts/crowd-bench" });
@@ -995,8 +1177,8 @@ pub fn build(b: *std.Build) void {
         effects_check.setCwd(b.path("."));
         test_step.dependOn(&effects_check.step);
     }
-    // Classic distance fog (G3-4 phase 3): the field, the forest, the pixel-art retro look and the isometric orthographic camera.
-    for ([_][]const []const u8{ &.{"--classic-fog"}, &.{ "--classic-fog", "--forest" }, &.{ "--classic-fog", "--retro" }, &.{ "--classic-fog", "--iso" } }, 0..) |flags, n| {
+    // Classic distance fog (G3-4 phase 3): the field, the forest, the pixel-art retro look, the isometric orthographic camera and the isometric fog around a walking point.
+    for ([_][]const []const u8{ &.{"--classic-fog"}, &.{ "--classic-fog", "--forest" }, &.{ "--classic-fog", "--retro" }, &.{ "--classic-fog", "--iso" }, &.{ "--classic-fog", "--iso", "--around" } }, 0..) |flags, n| {
         const classic_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
         classic_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
         classic_check.addArgs(flags);
@@ -1557,6 +1739,7 @@ pub fn build(b: *std.Build) void {
     consumer_steps.step.dependOn(&consumer_own_check.step);
     b.step("consumer-check-step", "Run tests/consumer's `zig build check` (addGame's compile-only dev build, and with check_step = null under its own check) and check that its step list has check and gk-prof-bin").dependOn(&consumer_steps.step);
     cross.dependOn(&consumer_steps.step);
+    if (b.graph.host.result.os.tag == .macos) addIosExample(b, effekseer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
         for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }, 0..) |mode, control, pass| {
@@ -1572,14 +1755,20 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{.{ .name = "gk_host", .module = ios.host }},
                 }),
             });
+            // On a Mac the SDK comes from `xcrun`: the archive links the iOS SDL, so it needs the SDK's frameworks, as the app does.
+            if (Ios.sdkPath(b, ios_target)) |sdk| {
+                Ios.addSdkPaths(ios_lib.root_module, sdk);
+                ios_lib.setLibCFile(Ios.libcFile(b, sdk));
+            }
             // The Debug pass (agent control on) is compile-only, like the Android one above.
-            cross.dependOn(if (pass == 0)
+            const ios_step = if (pass == 0)
                 &b.addInstallArtifact(ios_lib, .{ .dest_dir = .{ .override = .{ .custom = "cross/ios-arm64" } } }).step
             else
-                &ios_lib.step);
+                &ios_lib.step;
+            cross.dependOn(ios_step);
+            if (!b.top_level_steps.contains("ios-lib")) b.step("ios-lib", "Compile the iOS callback archive only (IOS_SDKROOT set; the iOS part of `cross`)").dependOn(ios_step);
         }
-        // The Swift glue (StoreKit 2, Keychain, Game Center) is type-checked against the iPhoneOS SDK. unverified: this
-        // machine has no iOS SDK, so the step has never run here.
+        // The Swift glue (StoreKit 2, Keychain, Game Center) is type-checked against the iPhoneOS SDK.
         const sdk_root = b.graph.environ_map.get("IOS_SDKROOT").?;
         if (b.findProgram(.{ .names = &.{"swiftc"} })) |swiftc| {
             const check = b.addSystemCommand(&.{ swiftc, "-typecheck", "-sdk", sdk_root, "-target", "arm64-apple-ios15.0" });
@@ -1590,6 +1779,66 @@ pub fn build(b: *std.Build) void {
         } else {
             cross.dependOn(&b.addFail("IOS_SDKROOT is set but swiftc is not on PATH: the Swift glue cannot be type-checked").step);
         }
+    }
+}
+
+/// The mobile example (`example/mobile.zig`) and the Metal check (`tools/metal-check.zig`) as iOS apps, on a Mac only: `ios-sim-app`
+/// and `ios-app` build the bundle, and `ios-sim-run` installs it in the booted simulator and starts it (docs/host.md "iOS"); the
+/// Metal check's steps carry the prefix `ios-metal-`. Both use the one app id, so an install replaces the other app. Without Xcode the
+/// steps fail when run.
+fn addIosExample(b: *std.Build, effekseer: bool) void {
+    const identity = b.option([]const u8, "ios-identity", "Signing identity for `ios-app` (a keychain name or SHA-1); needs -Dios-profile and -Dios-entitlements");
+    const profile = b.option([]const u8, "ios-profile", "Provisioning profile (.mobileprovision) for `ios-app`");
+    const entitlements = b.option([]const u8, "ios-entitlements", "Entitlements plist for `ios-app`");
+    const udid = b.option([]const u8, "ios-device", "Device UDID for `ios-device-run`");
+    var signing: ?ios_app.Signing = null;
+    if (identity) |name| {
+        if (profile == null or entitlements == null) @panic("-Dios-identity needs -Dios-profile and -Dios-entitlements");
+        signing = .{ .identity = .{ .name = name, .profile = .{ .cwd_relative = profile.? }, .entitlements = .{ .cwd_relative = entitlements.? } } };
+    }
+    const Spec = struct { prefix: []const u8, name: []const u8, display: []const u8, root: []const u8, assets: ?std.Build.LazyPath };
+    const specs = [_]Spec{
+        .{ .prefix = "ios-", .name = "GabKitHost", .display = "GabKit Host", .root = "example/mobile.zig", .assets = b.path("tests/consumer/assets") },
+        .{ .prefix = "ios-metal-", .name = "GabKitMetalCheck", .display = "GabKit Metal check", .root = "tools/metal-check.zig", .assets = null },
+    };
+    for (specs) |spec| {
+        const sim: ios_app.Options = .{ .name = spec.name, .display_name = spec.display, .bundle_id = "dev.gabkit.host", .assets = spec.assets, .create_game = undefined };
+        var device = sim;
+        device.destination = .device;
+        if (signing) |s| device.signing = s;
+        var device_app: ?ios_app.App = null;
+        var sim_app: ?ios_app.App = null;
+        for ([_]ios_app.Options{ sim, device }) |o| {
+            const on_sim = o.destination == .simulator;
+            const app = if (ios_app.unavailable(b, o)) |message| ios_app.failed(b, message) else blk: {
+                const ios_target = ios_app.target(b, o);
+                const modules = addHost(b, ios_target, .safe, effekseer, false, null, null, null, null, null, false) orelse return;
+                const game = b.createModule(.{ .root_source_file = b.path(spec.root), .target = ios_target, .optimize = .safe });
+                // The Metal check's text effects step draws with the built-in `gk_ui_fx` effects.
+                game.addImport("gk_ui_fx", modules.ui.module("gk_ui_fx"));
+                break :blk ios_app.link(b, modules.host, game, o);
+            };
+            b.step(
+                b.fmt("{s}{s}", .{ spec.prefix, if (on_sim) "sim-app" else "app" }),
+                if (on_sim) "Build the app as an iOS Simulator app" else "Build the app as an iOS device app (signed with -Dios-identity, -Dios-profile and -Dios-entitlements, else unsigned)",
+            ).dependOn(app.install);
+            if (on_sim) sim_app = app else device_app = app;
+        }
+        const run_device = b.step(b.fmt("{s}device-run", .{spec.prefix}), "Install the signed app on a phone (-Dios-device, -Dios-identity, -Dios-profile, -Dios-entitlements) and start it");
+        if (udid == null or identity == null) {
+            run_device.dependOn(&b.addFail("the device run needs -Dios-device=UDID, -Dios-identity=NAME, -Dios-profile=FILE and -Dios-entitlements=FILE (docs/host.md \"iOS\")").step);
+        } else {
+            const install_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "install", "app", "--device", udid.? });
+            install_device.addDirectoryArg(device_app.?.bundle);
+            const launch_device = b.addSystemCommand(&.{ "xcrun", "devicectl", "device", "process", "launch", "--terminate-existing", "--device", udid.?, device.bundle_id });
+            launch_device.step.dependOn(&install_device.step);
+            run_device.dependOn(&launch_device.step);
+        }
+        const install = b.addSystemCommand(&.{ "xcrun", "simctl", "install", "booted" });
+        install.addDirectoryArg(sim_app.?.bundle);
+        const launch = b.addSystemCommand(&.{ "xcrun", "simctl", "launch", "--terminate-running-process", "booted", sim.bundle_id });
+        launch.step.dependOn(&install.step);
+        b.step(b.fmt("{s}sim-run", .{spec.prefix}), "Install the app in the booted iOS Simulator and start it").dependOn(&launch.step);
     }
 }
 
@@ -1661,15 +1910,42 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         const file = b.fmt("{s}{s}", .{ options.name, suffix });
         _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
     }
+    // The masked variants (a UI node's material under a soft mask) are new: a `compiled` directory built before them still
+    // embeds, and a mask over its material then fails the frame until `-Dregenerate-materials` builds them.
+    const masked_suffixes = [_][]const u8{ "-masked-straight.frag.spv", "-masked-straight.frag.msl", "-masked-straight-array.frag.spv", "-masked-straight-array.frag.msl" };
+    const has_masked = options.regenerate or blk: {
+        b.root.access(b.graph.io, b.fmt("{s}/{s}{s}", .{ options.compiled, options.name, masked_suffixes[0] }), .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (has_masked) for (masked_suffixes) |suffix| {
+        const file = b.fmt("{s}{s}", .{ options.name, suffix });
+        _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
+    };
     const n = options.name;
+    // Live builds watch `NAME.frag` beside the compiled folder without game code (`MaterialDesc.source`, `host.shader_reload`). Absolute,
+    // as the host directory is: the game runs from any directory. Empty when the file is not there.
+    const source_path: []const u8 = blk: {
+        const rel = b.fmt("{s}/{s}.frag", .{ std.fs.path.dirname(options.compiled) orelse ".", n });
+        b.root.access(b.graph.io, rel, .{}) catch break :blk "";
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const len = b.root.root_dir.handle.realPathFile(b.graph.io, if (b.root.sub_path.len == 0) rel else b.fmt("{s}/{s}", .{ b.root.sub_path, rel }), &buf) catch break :blk "";
+        break :blk b.dupe(buf[0..len]);
+    };
+    const masked_fields = if (has_masked) b.fmt(
+        \\    .fragment_masked_straight = .{{ @embedFile("{[n]s}-masked-straight.frag.spv"), @embedFile("{[n]s}-masked-straight.frag.msl") }},
+        \\    .fragment_masked_straight_array = .{{ @embedFile("{[n]s}-masked-straight-array.frag.spv"), @embedFile("{[n]s}-masked-straight-array.frag.msl") }},
+        \\
+    , .{ .n = n }) else "";
     const source = b.fmt(
         \\pub const name = "{[n]s}";
         \\/// The GABKIT_MATERIAL_ABI the shader was compiled against.
         \\pub const abi: u32 = std.fmt.parseInt(u32, std.mem.trim(u8, @embedFile("{[n]s}.abi"), " \n"), 10) catch @compileError("{[n]s}.abi is not a number");
+        \\/// The absolute path of `{[n]s}.frag` beside the compiled folder, or empty. Live builds only use it (`MaterialDesc.source`).
+        \\pub const source_path: []const u8 = "{[path]f}";
         \\const std = @import("std");
         \\/// The registration descriptor: `drawer.registerMaterial(material.desc(host.gpu.MaterialDesc))`.
         \\pub fn desc(comptime Desc: type) Desc {{
-        \\    return .{{
+        \\    var d: Desc = .{{
         \\    .name = name,
         \\    .abi = abi,
         \\    .samplers = {[samplers]d},
@@ -1677,10 +1953,12 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\    .fragment_array = .{{ @embedFile("{[n]s}-array.frag.spv"), @embedFile("{[n]s}-array.frag.msl") }},
         \\    .fragment_straight = .{{ @embedFile("{[n]s}-straight.frag.spv"), @embedFile("{[n]s}-straight.frag.msl") }},
         \\    .fragment_straight_array = .{{ @embedFile("{[n]s}-straight-array.frag.spv"), @embedFile("{[n]s}-straight-array.frag.msl") }},
-        \\    }};
+        \\{[masked]s}    }};
+        \\    if (@FieldType(Desc, "source") != void) d.source = source_path;
+        \\    return d;
         \\}}
         \\
-    , .{ .n = n, .samplers = options.samplers });
+    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields, .path = std.zig.fmtString(source_path) });
     return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
 }
 
@@ -1983,6 +2261,7 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
             .effekseer = if (host.effekseer) true else @as(?bool, null),
             .profiler = host.profiler,
             .capture = host.capture,
+            .harden = if (profile == .release and host.harden) true else @as(?bool, null),
             .@"check-revision" = host.check_revision,
             .@"asset-hot-reload" = host.asset_hot_reload,
             .@"ui-hot-reload" = host.ui_hot_reload,
@@ -1993,6 +2272,8 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
         game.addImport("gk_host", dep.module("gk_host"));
         requireSingleHost(b, game, dep.module("gk_host"));
         game.omit_frame_pointer = false;
+        // A hardened release keeps its debug info here and is stripped when installed (below).
+        if (profile == .release and host.harden) game.strip = false;
         const exe = b.addExecutable(.{ .name = options.name, .root_module = game });
         if (target.result.os.tag == .linux) {
             exe.use_llvm = profile == .release or !own_backend;
@@ -2016,7 +2297,17 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     result.marker = addBuildMarker(b, dev_dep, built[0], &dev_install.step, state_name);
 
     const release_step = b.step(b.fmt("{s}release", .{options.step_prefix}), "Build and install the release profile (LLVM ReleaseSafe)");
-    release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
+    if (options.host.harden) {
+        // The installed binary has no symbols and no debug info; the full one goes to `symbols/` and is what `gk-crash` decodes a
+        // report with (it holds the error names and the line tables; the build ID ties a report to it).
+        const symbols: std.Build.InstallDir = .{ .custom = "symbols" };
+        release_step.dependOn(&b.addInstallArtifact(built[1], .{ .dest_dir = .{ .override = symbols } }).step);
+        const strip = b.addRunArtifact(dev_dep.artifact("gk-strip"));
+        strip.addArtifactArg(built[1]);
+        release_step.dependOn(&b.addInstallBinFile(strip.addOutputFileArg(built[1].out_filename), built[1].out_filename).step);
+    } else {
+        release_step.dependOn(&b.addInstallArtifact(built[1], .{}).step);
+    }
     result.release_step = release_step;
 
     // A second Compile over the dev game's module that nothing asks for a binary of, so Zig runs it with `-fno-emit-bin`.
@@ -2075,9 +2366,46 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
 
     b.step(b.fmt("{s}gk-prof-bin", .{options.step_prefix}), "Install gk-prof into zig-out/bin: run it from the build root without a rebuild per call").dependOn(&b.addInstallArtifact(dev_dep.artifact("gk-prof"), .{}).step);
 
+    // Decodes a crash report of a hardened release (docs/host.md "Hardened builds"). The binary is the unstripped one in `zig-out/symbols/`.
+    const crash_run = b.addRunArtifact(dev_dep.artifact("gk-crash"));
+    crash_run.setCwd(b.path("."));
+    crash_run.addPassthruArgs();
+    crash_run.has_side_effects = true;
+    crash_run.stdio = .inherit;
+    b.step(b.fmt("{s}gk-crash", .{options.step_prefix}), "Decode a crash report: zig build gk-crash -- report.txt zig-out/symbols/<game> (the unstripped binary of the build that wrote it)").dependOn(&crash_run.step);
+
     return result;
 }
 
+pub const IosAppOptions = ios_app.Options;
+pub const IosApp = ios_app.App;
+pub const IosDestination = ios_app.Destination;
+pub const IosSigning = ios_app.Signing;
+pub const IosModules = ios_app.Modules;
+
+/// Builds an iOS app bundle for the simulator or an iPhone (docs/host.md "iOS"). `dep` is the `gabkit_host` dependency. On a
+/// machine that cannot build it (not a Mac, or no Xcode) it still returns, and the bundle and install step fail when run.
+pub fn addIosApp(b: *std.Build, dep: *std.Build.Dependency, options: IosAppOptions) IosApp {
+    if (ios_app.unavailable(b, options)) |message| return ios_app.failed(b, message);
+    const target = ios_app.target(b, options);
+    const h = options.host;
+    const debug = options.optimize == .debug;
+    // Only options the game set are passed (null leaves an option out), as for an Android app.
+    const mobile = b.dependencyFromBuildZig(@This(), .{
+        .target = target,
+        .optimize = options.optimize,
+        .@"agent-control" = if (debug) h.agent_control orelse false else h.agent_control,
+        .effekseer = if (h.effekseer) true else @as(?bool, null),
+        .profiler = h.profiler,
+        .capture = if (debug) h.capture orelse false else h.capture,
+        .@"check-revision" = h.check_revision,
+        .@"asset-hot-reload" = h.asset_hot_reload,
+        .@"ui-hot-reload" = h.ui_hot_reload,
+    }).module("gk_host");
+    const game = options.create_game(b, dep, target, options.optimize, .{ .gk_host = mobile, .gk_ui = mobile.import_table.get("gk_ui").? });
+    requireSingleHost(b, game, mobile);
+    return ios_app.link(b, mobile, game, options);
+}
 pub const AndroidApkOptions = android_apk.Options;
 pub const AndroidApkModules = android_apk.Modules;
 pub const AndroidAbi = android_apk.Abi;
@@ -2179,6 +2507,7 @@ pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: Andro
             .effekseer = if (host_options.effekseer) true else @as(?bool, null),
             .profiler = if (dev) (host_options.profiler orelse true) else host_options.profiler,
             .capture = if (dev) (host_options.capture orelse true) else if (options.optimize == .debug) host_options.capture orelse false else host_options.capture,
+            .harden = if (host_options.harden) true else @as(?bool, null),
             .@"check-revision" = host_options.check_revision,
             .@"asset-hot-reload" = host_options.asset_hot_reload,
             .@"ui-hot-reload" = host_options.ui_hot_reload,
@@ -2464,6 +2793,22 @@ fn firebaseChannel(b: *std.Build) FirebaseChannel {
     return sharedOption(b, FirebaseChannel, "firebase", "Firebase glue channel (off, dev, beta, release); set by addAndroidApp for Glue.firebase", .off);
 }
 
+/// The UI package the host builds its `gk_ui` and `gk_ui_controls` from. These options are the only place that names them.
+fn uiPackage(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, animation: bool) *std.Build.Dependency {
+    return if (animation)
+        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true, .mesh = true, .anim3d = true })
+    else
+        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
+}
+
+/// The UI package behind the host's `gk_ui`, for `gabkit_ui_build.addUiBake`. A package that builds a UI project beside the host
+/// takes it from here, for the bake and for `module("gk_ui")`, `module("gk_ui_controls")` and `module("gk_ui_text")`, instead of asking
+/// for `gabkit_ui` again: it is then the same instance, whatever options the host package uses. (`gk_host`'s own import table has
+/// `gk_ui_controls` only when agent control is on.) `target` and `optimize` are the ones `dep` was made with.
+pub fn uiDependency(dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Dependency {
+    return uiPackage(dep.builder, target, optimize, false);
+}
+
 /// An enum option read in every `addHost` of one builder, so it is declared on first use.
 fn sharedOption(b: *std.Build, comptime T: type, comptime name: []const u8, comptime description: []const u8, default: T) T {
     if (!b.available_options_map.contains(name)) return b.option(T, name, description) orelse default;
@@ -2474,6 +2819,18 @@ fn sharedOption(b: *std.Build, comptime T: type, comptime name: []const u8, comp
     };
 }
 
+/// The stb decoders run at load time on every launch. A Debug build compiles C with no optimization, which makes them many times slower
+/// than in a release build (a dev restart waits for them), so Debug builds them at -O2. The UBSan traps stay on.
+fn decoderCFlags(optimize: std.builtin.OptimizeMode) []const []const u8 {
+    return if (optimize == .debug) &.{"-O2"} else &.{};
+}
+
+/// SDL runs the audio resampler, the window and the Vulkan setup at every launch. A Debug build of its C code (no optimization, UBSan traps)
+/// made the dev restart wait about 280 ms for audio decoding alone, so Debug builds get an optimized SDL like the other C libraries.
+fn sdlOptimize(optimize: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
+    return if (optimize == .debug) .ReleaseFast else optimize;
+}
+
 fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, capture: ?bool, animation: bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
@@ -2481,17 +2838,14 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const source = if (android or ios)
         b.lazyDependency("sdl_release", .{}) orelse return null
     else
-        b.lazyDependency("sdl", .{ .target = target, .optimize = optimize }) orelse return null;
+        b.lazyDependency("sdl", .{ .target = target, .optimize = sdlOptimize(optimize) }) orelse return null;
 
     // `animation` is the crowd demo's own instance: the one GabKit whose mesh module the host and the animation runtime share.
     const gabkit = if (animation)
         b.dependency("gabkit", .{ .target = target, .optimize = optimize, .mesh = true, .anim3d = true })
     else
         b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const ui = if (animation)
-        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true, .mesh = true, .anim3d = true })
-    else
-        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
+    const ui = uiPackage(b, target, optimize, animation);
     const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/sdl.h"),
         .target = target,
@@ -2500,7 +2854,10 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     translate.addIncludePath(source.path("include"));
     if (android) Android.init(b, target).addTranslateHeaders(translate);
-    if (ios) {
+    // On a Mac with Xcode the SDK comes from `xcrun` (`sdl_ios.zig` adds its paths where they are needed, and Zig's own Darwin libc
+    // headers cover the host's C files). Elsewhere IOS_SDKROOT names it and its headers are added by hand.
+    const ios_on_mac = ios and Ios.sdkPath(b, target) != null;
+    if (ios and !ios_on_mac) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT") orelse @panic("Set IOS_SDKROOT to the iPhoneOS SDK");
         translate.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
     }
@@ -2532,10 +2889,10 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     host.addIncludePath(source.path("include"));
     host.addIncludePath(imageHeaders(b, stb));
-    host.addCSourceFile(.{ .file = b.path("src/gpu/image.c") });
-    host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c") });
+    host.addCSourceFile(.{ .file = b.path("src/gpu/image.c"), .flags = decoderCFlags(optimize) });
+    host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c"), .flags = decoderCFlags(optimize) });
     host.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
-    if (ios) {
+    if (ios and !ios_on_mac) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
         host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
     }
@@ -2564,6 +2921,20 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     options.addOption(bool, "capture", capture orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
+    if (harden) {
+        const reason: ?[]const u8 = if (optimize == .debug)
+            "a hardened build is a release build; Debug keeps every name for the developer (use -Doptimize=ReleaseSafe or ReleaseFast)"
+        else if (target.result.ofmt != .elf)
+            "gk-crash decodes ELF binaries only (Linux and Android); on this target the report could not be decoded"
+        else if (live_control or (profiler orelse false) or (capture orelse false))
+            "a hardened build must not compile agent control, the profiler or capture (they carry World paths and command names)"
+        else if ((asset_hot_reload orelse false) or (ui_hot_reload orelse false))
+            "a hardened build must not compile asset or UI hot reload (they link every error name)"
+        else
+            null;
+        if (reason) |message| std.debug.panic("harden: {s}", .{message});
+    }
+    options.addOption(bool, "harden", harden);
     // Firebase (docs/host.md "Firebase"): set by `addAndroidApp` for an app with `Glue.firebase`. Off, `host.firebase` is
     // no-ops and nothing of it is compiled.
     const firebase = firebaseChannel(b);
@@ -2641,6 +3012,13 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         if (!android) sdl_vulkan_patch.apply(b, sdl_lib.root_module, source);
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
         host.linkLibrary(sdl_lib);
+    } else if (ios_on_mac) {
+        // iOS SDL is Objective-C over Apple's frameworks, so it builds only where the SDK is: on a Mac (docs/host.md "iOS").
+        const sdl_lib = Ios.addSdl(b, source, target, optimize);
+        sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
+        // The keyboard height, share sheet and haptics (keyboard.zig, share.zig, haptics_ios.zig): UIKit calls SDL does not offer.
+        sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/ios_bridge.m"), .flags = &.{ "-fno-strict-aliasing", "-fobjc-arc" } });
+        host.linkLibrary(sdl_lib);
     }
     return .{ .host = host, .gabkit = gabkit, .ui = ui, .rng = gabkit.module("gk_rng"), .sdl_include = source.path("include") };
 }
@@ -2682,11 +3060,14 @@ pub fn addMobileApp(b: *std.Build, host: *std.Build.Module, game: *std.Build.Mod
         .omit_frame_pointer = false,
         .strip = host.optimize.? != .debug,
         .link_libc = true,
-        .imports = &.{.{ .name = "game", .module = game }},
+        .imports = &.{ .{ .name = "game", .module = game }, .{ .name = "gk_host", .module = host } },
         .root_source_file = b.addWriteFiles().add("mobile_entry.zig",
             \\const game = @import("game");
+            \\const host = @import("gk_host");
             \\const std = @import("std");
-            \\pub const panic = if (@hasDecl(game, "panic")) game.panic else std.debug.FullPanic(std.debug.defaultPanic);
+            \\// A hardened build (docs/host.md "Hardened builds") takes both from the game: its own panic handler and no std segfault handler.
+            \\pub const panic = if (@hasDecl(game, "panic")) game.panic else if (host.log.harden) @compileError("a hardened build needs `pub const panic = host.crash.panic;` in the game's root file") else std.debug.FullPanic(std.debug.defaultPanic);
+            \\pub const std_options: std.Options = if (host.log.harden and @hasDecl(game, "std_options")) game.std_options else .{};
             \\comptime { _ = game; }
         ),
     });
@@ -2916,6 +3297,14 @@ fn addMaskDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
 
 fn addSharpDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "sharp-demo", "tools/sharp-demo.zig");
+}
+
+fn addSpritesDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "sprites-demo", "tools/sprites-demo.zig");
+}
+
+fn addWorld2dDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "world2d-demo", "tools/world2d-demo.zig");
 }
 
 /// `gk_env3d` over host `m`: it reaches the renderer through the public hooks only (docs/3d.md "Environment module hooks"), so the host builds

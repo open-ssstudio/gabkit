@@ -18,7 +18,7 @@ An Android app has the same two profiles (`host.addAndroidApp`, `profile = .dev 
 the **dev** APK builds `arm64-v8a` only and the **release** APK and AAB build `arm64-v8a` and `x86_64`
 (`Options.abis` overrides either; `docs/host.md` "Android APK"). A dev APK does not run on an x86_64 emulator unless the game opts in.
 
-C dependencies (SDL, FreeType, HarfBuzz) still compile through `zig cc` and are cached: only Zig code uses the own backend.
+C dependencies (SDL, FreeType, HarfBuzz) still compile through `zig cc` and are cached: only Zig code uses the own backend. The dev profile builds SDL with ReleaseFast and the host's stb image and Vorbis decoders at `-O2`, because Debug C (no optimization) made every restart wait on them: SDL's audio resampler alone took about 280 ms of a game's first tick. This applies to every desktop Debug build of the host (tests, tools, a game's one-shot Debug build), not to Android or iOS: SDL's own asserts drop to release level and its UBSan traps are gone in those builds. The release profile is unchanged.
 
 ```zig
 const std = @import("std");
@@ -68,7 +68,9 @@ module's import graph and panics if any module imports a `gk_host` that is not t
 profile (on in dev, off in release). `.profiler = true` keeps the frame profiler in the release binary. `agent_control` (the
 live-control server, `--gk-listen`, `gk-ctl`) and `capture` work the same way: the dev profile always has agent control on, and
 release has it only with `.agent_control = true`. To keep all three in a release binary:
-`.host = .{ .profiler = true, .capture = true, .agent_control = true }`.
+`.host = .{ .profiler = true, .capture = true, .agent_control = true }`. `.harden = true` is the opposite: a release binary with no
+unsaved World names, error names or debug log strings, stripped on install, refused together with the three above
+and with `asset_hot_reload` or `ui_hot_reload` (docs/host.md "Hardened builds").
 `templates/minimal/build.zig` is a complete working caller: copy it (desktop through `addGame`, Android through `addMobileApp`).
 `game.dev_dependency` and `game.release_dependency` give `module("gk_devtools")` and the like. Add `.gk-dev*/` to the game's
 `.gitignore`. Android and iOS builds do not use `addGame` (it panics for them): they stay on `addMobileApp` and
@@ -326,6 +328,16 @@ game on screen and now says why, with the first error in the toolbar and the con
 reader cannot make sense of logs one warning under `build` and
 leaves the slot alone until the next good file. A game run outside the watcher has no `GK_DEV_STATUS` and shows `no dev build`.
 
+**The failure banner.** The toolbar can be closed, so a failed build also draws a red bar along the bottom of the window,
+over the game and under the dev panel: `BUILD N FAILED - FIX AND SAVE` and the first error as `file:line: message`, wrapped
+to three lines (`Dev.buildBanner`, drawn by the `engine.devtools` plugin; `host/src/devtools/banner.zig`). It stays while the
+next build runs (`BUILD N FAILED - REBUILDING`) and goes with the next good build, which relaunches the game anyway. It is plain
+overlay quads: it takes no input and no hit test, builds its quads again only when the status or the window size changes, and
+allocates nothing. It is part of the dev tools, so a build without `-Dagent-control` (release) does not contain it. It uses the
+profiler overlay's 3 x 5 bitmap font (letters in one case, digits and the punctuation of compiler errors and file names; a few other characters leave a gap), so it needs the
+profiler, which the dev profile has by default. A game on `host.app.Callbacks` and not the engine App does not get it; it still
+has the toolbar slot and the console line.
+
 ## The build-start marker
 
 `zig build --watch` prints nothing when a rebuild begins (Zig 0.17.1: its progress pipe is not passed through, and `--watch`
@@ -474,6 +486,12 @@ Only Linux x86_64 was measured. The watcher starts every build from its own copy
 on Windows that is what lets the install replace a running exe. It ends the game with TerminateProcess (no SIGTERM grace period) and has no
 orphan cleanup or parent-death handling. The Windows path is cross-compiled but has not been run.
 
+## Live shaders
+
+A dev build reloads edited shaders without a restart: a game's materials and post effects and GabKit's own post, 3D and UI
+shaders. The compile runs `scripts/shaders.sh` on a worker thread, a failure keeps the old shader drawing and shows in the
+console and in `gk-ctl get shaders`. Releases and the mobile hosts compile it out. Details: [host.md](host.md) "Live shaders".
+
 ## Live restart with state
 
 An engine game (`host.engine`, docs/engine.md) built with agent control on a desktop OS keeps its World across a rebuild:
@@ -556,6 +574,41 @@ each restart: version 1 into version 2 (a type changed, so the replay says the h
 build 4 (the same type, other behaviour, so the replay reports where the run first differs). `zig build
 live-restart-bench` does the same with 10,000 units on a ReleaseFast host with live control and prints the time from the
 build's end (`.finished`) to the first restored frame.
+
+### Where a restart's time goes
+
+Measured on this machine (Linux x86_64, RTX 3060, Debug dev profile, a restored restart of resss04, GKIT-81; `start` is the new
+game's process start to its `live` announce). The watcher edit-to-announce time is the whole restart: build, old game stop, new
+game start.
+
+| Phase | Time | Owner |
+|---|---:|---|
+| Rebuild after a game edit (incremental) | 0.3 to 0.45 s | build |
+| Old game stops (image write, `quit`, Vulkan device teardown) | 0.23 s | engine |
+| Process start, then SDL video init | 0.06 to 0.09 s, then 0.07 to 0.09 s | driver |
+| Vulkan probe and device creation | 0.30 s (0.09 and 0.21) | driver |
+| Pack read and verify, textures, meshes, VAT | 0.12 s | engine |
+| Effekseer pipelines, post passes, particles | 0.11 s | engine |
+| The game's map generation and World setup (Debug game code) | 1.0 s | game |
+| World image restore, rewind history start | 0.03 s, 0.04 s | engine |
+| Audio clips decode (first tick, SDL resampler) | 0.38 s before, 0.10 s after | engine |
+| `start` total | 4.5 s before, 2.0 s after | |
+| Edit to new game announced | 7.4 s before (6.5 to 11.6), 3.2 s after (3.05 to 3.5) | |
+
+Two things made the "before" column. A dev binary linked by Zig's own linker with `-fincremental` has a null C `environ`: the
+linker emits a copy relocation (`R_X86_64_COPY`) for it whose dynamic symbol is undefined, so the executable reads a null
+pointer while libc fills its own object (glibc's `getenv` is correct; a one-shot build links `environ` through the GOT and is
+fine, and a PIE dev executable still has the copy relocation). `SDL_GetPrefPath` then failed: no crash reports and no GabKit
+pipeline cache, and the GPU driver could not find its own shader disk cache either, so every restart compiled every pipeline
+again (2.5 s, in `prepareLights` and `preparePasses`). The first call of the host now repairs it (`host/src/environ_fix.zig`, a
+snapshot taken at startup). The linker bug is to report upstream (text in `artifacts/zig-issue-environ.md` of the GKIT-81
+worktree). The second cause was SDL built as Debug C, which made the audio resampler slow; the dev profile builds SDL with
+ReleaseFast.
+
+What is left is mostly not the engine's. The game's own Debug code is half of `start`; a game that wants a faster restart can
+make its map and World setup cheaper, or skip them when a restore follows (GKIT-79 would give that to games that adopt its
+hook, about 0.5 s of the 1.0 s). A cold page cache for the binary and pack changed nothing measurable, and neither did an empty
+GabKit pipeline cache file (the driver's own cache answers).
 
 ## Rewind
 

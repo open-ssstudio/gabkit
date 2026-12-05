@@ -1,4 +1,4 @@
-//! Little-endian GKUI v4 to v11. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4 to v12. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
@@ -12,8 +12,10 @@ pub const mask_version: u16 = 8;
 const particles_version: u16 = 9;
 pub const hit_padding_version: u16 = 10;
 pub const view3d_version: u16 = 11;
+/// The wire version that adds the node fields `fill`, `filter` and `tile` and the properties `fill_amount` and `tile_offset`.
+pub const fill_version: u16 = 12;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = view3d_version;
+pub const version: u16 = fill_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
@@ -208,6 +210,7 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if (T == schema.Node and std.mem.eql(u8, name, "particles")) return particles_version;
     if (T == schema.Node and std.mem.eql(u8, name, "hit_padding")) return hit_padding_version;
     if (T == schema.Node and std.mem.eql(u8, name, "view3d")) return view3d_version;
+    if (T == schema.Node and isFillField(name)) return fill_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
     return 1;
@@ -215,6 +218,14 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
 
 fn isMaskField(comptime name: []const u8) bool {
     return std.mem.eql(u8, name, "mask") or std.mem.eql(u8, name, "mask_show_graphic") or std.mem.eql(u8, name, "mask_invert");
+}
+
+fn isFillField(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "fill") or std.mem.eql(u8, name, "filter") or std.mem.eql(u8, name, "tile");
+}
+
+fn isFillProperty(prop: schema.Property) bool {
+    return prop == .fill_amount or prop == .tile_offset;
 }
 
 fn isMaskProperty(prop: schema.Property) bool {
@@ -257,6 +268,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
                 if (wire_version < mask_version and T == schema.Property and isMaskField(name)) continue;
                 if (wire_version < hit_padding_version and T == schema.Property and std.mem.eql(u8, name, "hit_padding")) continue;
                 if (wire_version < view3d_version and T == schema.Property and std.mem.eql(u8, name, "view3d")) continue;
+                if (wire_version < fill_version and T == schema.Property and (std.mem.eql(u8, name, "fill_amount") or std.mem.eql(u8, name, "tile_offset"))) continue;
                 tags = tags ++ std.fmt.comptimePrint("{s}={d};", .{ name, @backingInt(@field(T, name)) });
             }
             break :blk tags ++ "}";
@@ -283,8 +295,13 @@ comptime {
 }
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
+const fill_schema_id: u64 = 0x4e52df830a198fa3;
 comptime {
-    if (version != view3d_version) @compileError("pin the schema id of the new wire version");
+    if (version != fill_version) @compileError("pin the schema id of the new wire version");
+}
+comptime {
+    if (schemaId(fill_version) != fill_schema_id)
+        @compileError("GKUI v12 schema changed");
 }
 comptime {
     if (schemaId(view3d_version) != view3d_schema_id)
@@ -410,7 +427,26 @@ pub fn usesView3d(model: Model) bool {
     return false;
 }
 
+/// True when the model needs the v12 fields (`fill`, `filter`, `tile`) or property tags anywhere a property can be named.
+pub fn usesFill(model: Model) bool {
+    for (model.documents) |doc| {
+        for (doc.exposes) |exposure| if (isFillProperty(exposure.prop)) return true;
+        for (doc.states) |category| for (category.states) |state| {
+            for (state.set) |patch| if (isFillProperty(patch.prop)) return true;
+            for (state.reset) |reset| if (isFillProperty(reset.prop)) return true;
+        };
+    }
+    const bits = schema.propertyBit(.fill_amount) | schema.propertyBit(.tile_offset);
+    for (model.nodes) |node| {
+        const local = node.local;
+        if (local.fill != null or local.filter != null or local.tile != null or local.authored_defaults & bits != 0) return true;
+        for (local.overrides) |patch| if (isFillProperty(patch.prop)) return true;
+    }
+    return false;
+}
+
 fn wireVersion(model: Model) u16 {
+    if (usesFill(model)) return fill_version;
     if (usesView3d(model)) return view3d_version;
     if (usesHitPadding(model)) return hit_padding_version;
     if (usesParticles(model)) return particles_version;
@@ -470,6 +506,7 @@ fn writeAt(gpa: Allocator, model: Model, wire_version: u16) Encoder.Error![]alig
         particles_version => particles_schema_id,
         hit_padding_version => hit_padding_schema_id,
         view3d_version => view3d_schema_id,
+        fill_version => fill_schema_id,
         else => unreachable,
     });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
@@ -615,6 +652,7 @@ const Decoder = struct {
                 if (T == schema.Property and isMaskProperty(tag) and r.wire_version < mask_version) return error.BadUiBinary;
                 if (T == schema.Property and tag == .hit_padding and r.wire_version < hit_padding_version) return error.BadUiBinary;
                 if (T == schema.Property and tag == .view3d and r.wire_version < view3d_version) return error.BadUiBinary;
+                if (T == schema.Property and isFillProperty(tag) and r.wire_version < fill_version) return error.BadUiBinary;
                 break :blk tag;
             },
             .optional => |info| if (try r.flag()) try r.value(info.child) else null,
@@ -636,6 +674,7 @@ const Decoder = struct {
                     particles_version => comptime minimumSize(info.child, particles_version),
                     hit_padding_version => comptime minimumSize(info.child, hit_padding_version),
                     view3d_version => comptime minimumSize(info.child, view3d_version),
+                    fill_version => comptime minimumSize(info.child, fill_version),
                     else => unreachable,
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -674,6 +713,8 @@ const Decoder = struct {
                     return error.BadUiBinary;
                 if (T == schema.Node and r.wire_version < view3d_version and out.authored_defaults & schema.propertyBit(.view3d) != 0)
                     return error.BadUiBinary;
+                if (T == schema.Node and r.wire_version < fill_version and
+                    out.authored_defaults & (schema.propertyBit(.fill_amount) | schema.propertyBit(.tile_offset)) != 0) return error.BadUiBinary;
                 break :blk out;
             },
             .@"union" => |info| switch (try r.value(info.tag_type.?)) {
@@ -737,6 +778,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         particles_version => particles_schema_id,
         hit_padding_version => hit_padding_schema_id,
         view3d_version => view3d_schema_id,
+        fill_version => fill_schema_id,
         else => return error.BadUiBinary,
     };
     const pool_off = get(u32, bytes, 20);
@@ -922,6 +964,14 @@ pub fn validateNode(n: schema.Node, inherits: bool, texture: ?Texture, wire: ?Wi
         if (particles.effect.len == 0 or !std.unicode.utf8ValidateSlice(particles.effect))
             try report.emit("particles.effect", null, "expected a nonempty effect id");
     }
+    if (n.fill) |fill| {
+        if (n.sprite == null and n.nine == null) try report.emit("fill", null, "requires a sprite or nine-slice");
+        if (!std.math.isFinite(fill.start_angle)) try report.emit("fill.start_angle", null, "expected a finite angle");
+    }
+    if (n.tile) |tile| {
+        if (n.sprite == null) try report.emit("tile", null, "requires a sprite");
+        if (!std.math.isFinite(tile.scale) or tile.scale <= 0) try report.emit("tile.scale", null, "expected a scale above 0");
+    }
     for (std.enums.values(schema.Property)) |prop| {
         const v = schema.property(n, prop) orelse continue;
         const valid = if (wire) |w| validValue(prop, v, w.textures, w.strings) else switch (prop) {
@@ -937,7 +987,8 @@ pub fn validateNode(n: schema.Node, inherits: bool, texture: ?Texture, wire: ?Wi
     if (texture) |t| {
         const region = schema.property(n, .region).?.region;
         const border = if (n.nine) |nine| nine.border else 0;
-        if (schema.textureIssue(t.width, t.height, region, border)) |issue| switch (issue) {
+        if (schema.textureIssue(t.width, t.height, region, border, n.tile != null)) |issue| switch (issue) {
+            .tiled_region => try report.emit(schema.nodeField(n, .region), null, "a tiled sprite repeats its whole texture and cannot use a region"),
             .region_outside_texture => try report.emit(schema.nodeField(n, .region), null, "region is outside the texture"),
             .border_exceeds_extent => try report.emit(schema.nodeField(n, .border), null, "twice the nine-slice border exceeds the smaller texture extent"),
         };
@@ -1640,9 +1691,11 @@ const Graph = struct {
                     const t = textures.get(texture_path) orelse continue;
                     const region = g.updated(updates, scope, path, .region, include_local);
                     const border = g.updated(updates, scope, path, .border, include_local);
+                    const tiled = g.updated(updates, scope, path, .tile_offset, include_local) != null;
                     if (g.work.exhausted) return error.ValidationLimit;
-                    if (schema.textureIssue(t.width, t.height, if (region) |v| v.region else null, if (border) |v| v.number else 0)) |issue|
+                    if (schema.textureIssue(t.width, t.height, if (region) |v| v.region else null, if (border) |v| v.number else 0, tiled)) |issue|
                         try report.emit(path, prop, switch (issue) {
+                            .tiled_region => "a tiled sprite repeats its whole texture and cannot use a region",
                             .region_outside_texture => "region is outside the texture",
                             .border_exceeds_extent => "twice the nine-slice border exceeds the smaller texture extent",
                         });
@@ -2592,4 +2645,129 @@ test "a v10 reader path rejects the view3d field, the property tag and the autho
     const forged = try writeAt(a, view3dModel(&nodes, &.{doc}), hit_padding_version);
     defer a.free(forged);
     try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), forged));
+}
+
+const fill_nodes = [_]Node{
+    .{ .end = 4, .component = null, .local = .{ .name = "Root" } },
+    .{ .end = 2, .component = null, .local = .{
+        .name = "Ring",
+        .sprite = .{ .tex = "" },
+        .fill = .{ .amount = 0.25, .kind = .radial, .start_angle = -90, .clockwise = false },
+        .filter = .sharp,
+    } },
+    .{ .end = 3, .component = null, .local = .{ .name = "Bar", .nine = .{ .tex = "" }, .fill = .{ .kind = .from_end }, .filter = .linear } },
+    .{ .end = 4, .component = null, .local = .{ .name = "Sky", .sprite = .{ .tex = "" }, .tile = .{ .scale = 2, .offset = .{ -3.5, 7 } } } },
+};
+
+test "v12 round trips fill, filter and tile, and any other model keeps its older bytes" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const model = view3dModel(&fill_nodes, &.{view3d_doc});
+    const bytes = try write(a, model);
+    defer a.free(bytes);
+    try std.testing.expectEqual(fill_version, get(u16, bytes, 4));
+    try std.testing.expectEqual(fill_schema_id, get(u64, bytes, 24));
+    try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), bytes));
+
+    // Each field alone needs v12.
+    for ([_]usize{ 1, 2, 3 }) |i| {
+        var nodes = [_]Node{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "N", .sprite = .{ .tex = "" } } },
+        };
+        switch (i) {
+            1 => nodes[1].local.fill = .{},
+            2 => nodes[1].local.filter = .point,
+            else => nodes[1].local.tile = .{},
+        }
+        const one = try write(a, view3dModel(&nodes, &.{view3d_doc}));
+        defer a.free(one);
+        try std.testing.expectEqual(fill_version, get(u16, one, 4));
+        try std.testing.expectEqualDeep(view3dModel(&nodes, &.{view3d_doc}), try read(a, arena.allocator(), one));
+    }
+
+    // The same nodes without the new fields keep the bytes the older writer gave them.
+    var plain = fill_nodes;
+    for (&plain) |*n| {
+        n.local.fill = null;
+        n.local.filter = null;
+        n.local.tile = null;
+    }
+    const old = try write(a, view3dModel(&plain, &.{view3d_doc}));
+    defer a.free(old);
+    try std.testing.expectEqual(letterbox_version, get(u16, old, 4));
+    const same = try writeAt(a, view3dModel(&plain, &.{view3d_doc}), letterbox_version);
+    defer a.free(same);
+    try std.testing.expectEqualSlices(u8, same, old);
+    plain[1].local.view3d = 3;
+    const view = try write(a, view3dModel(&plain, &.{view3d_doc}));
+    defer a.free(view);
+    try std.testing.expectEqual(view3d_version, get(u16, view, 4));
+}
+
+test "an exposure, a state patch, an override or an authored bit naming fill_amount or tile_offset forces v12" {
+    const a = std.testing.allocator;
+    var nodes = [_]Node{
+        .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "N", .sprite = .{ .tex = "" } } },
+    };
+    var doc = view3d_doc;
+    doc.exposes = &.{.{ .name = "amount", .node = "N", .prop = .fill_amount }};
+    const exposed = try write(a, view3dModel(&nodes, &.{doc}));
+    defer a.free(exposed);
+    try std.testing.expectEqual(fill_version, get(u16, exposed, 4));
+
+    doc.exposes = &.{};
+    doc.states = &.{.{ .name = "c", .states = &.{.{ .name = "s", .set = &.{.{ .node = "N", .prop = .tile_offset, .value = .{ .pair = .{ 3, -2 } } }} }} }};
+    // The targets have no fill or tile, so the model is not valid to read, but the writer only chooses a version.
+    try std.testing.expectEqual(fill_version, wireVersion(view3dModel(&nodes, &.{doc})));
+
+    doc.states = &.{};
+    nodes[1].local.overrides = &.{.{ .node = "", .prop = .fill_amount, .value = .{ .number = 0.5 } }};
+    try std.testing.expectEqual(fill_version, wireVersion(view3dModel(&nodes, &.{doc})));
+    nodes[1].local.overrides = &.{};
+    nodes[1].local.authored_defaults = schema.propertyBit(.tile_offset);
+    try std.testing.expectEqual(fill_version, wireVersion(view3dModel(&nodes, &.{doc})));
+}
+
+test "a v11 blob naming a v12 property, field or authored bit is rejected" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var nodes = [_]Node{
+        .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "N", .sprite = .{ .tex = "" } } },
+    };
+    var doc = view3d_doc;
+    doc.exposes = &.{.{ .name = "amount", .node = "N", .prop = .fill_amount }};
+    const forged = try writeAt(a, view3dModel(&nodes, &.{doc}), view3d_version);
+    defer a.free(forged);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), forged));
+
+    // The v12 blob relabelled as v11: its node records are longer than v11 allows.
+    nodes[1].local.fill = .{};
+    doc.exposes = &.{};
+    const bytes = try write(a, view3dModel(&nodes, &.{doc}));
+    defer a.free(bytes);
+    put(u16, bytes, 4, view3d_version);
+    put(u64, bytes, 24, view3d_schema_id);
+    refreshHash(bytes);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), bytes));
+}
+
+test "v12 validation: fill needs a sprite or nine-slice, tile a sprite, and a positive scale" {
+    const text_node: schema.Node = .{ .name = "T", .text = .{ .style = "ui" } };
+    var bad = [_]schema.Node{
+        .{ .name = "A", .text = text_node.text, .fill = .{} },
+        .{ .name = "B", .nine = .{ .tex = "" }, .tile = .{} },
+        .{ .name = "C", .sprite = .{ .tex = "" }, .tile = .{ .scale = 0 } },
+        .{ .name = "D", .sprite = .{ .tex = "" }, .fill = .{ .start_angle = std.math.inf(f32) } },
+        .{ .name = "E", .sprite = .{ .tex = "" }, .tile = .{ .offset = .{ std.math.nan(f32), 0 } } },
+    };
+    for (bad) |n| try std.testing.expectError(error.BadUiBinary, validateNode(n, false, null, null, 0, null));
+    bad[0] = .{ .name = "A", .sprite = .{ .tex = "" }, .fill = .{ .amount = 4 }, .tile = .{ .scale = 0.5, .offset = .{ -7, 100 } } };
+    try validateNode(bad[0], false, null, null, 0, null);
+    // A tiled sprite repeats the whole texture, so a region is an error.
+    try std.testing.expectError(error.BadUiBinary, validateNode(.{ .name = "R", .sprite = .{ .tex = "a.png", .region = .{ 0, 0, 4, 4 } }, .tile = .{} }, false, .{ .path = "a.png", .width = 8, .height = 8 }, null, 0, null));
 }

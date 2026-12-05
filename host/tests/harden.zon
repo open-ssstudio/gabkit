@@ -1,0 +1,8 @@
+// Drives the hardened fixture's engine (zig build test-harden-window): a few frames in a hidden window, then quit.
+.{
+    .seed = 1,
+    .steps = .{
+        .{ .wait_frames = 10 },
+        .quit,
+    },
+}

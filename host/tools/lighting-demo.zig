@@ -7,9 +7,9 @@ const gpu = host.gpu;
 const common = @import("demo-common.zig");
 const Shadow2d = gpu.shadow2d.Shadow2d;
 
-const width = 640;
-const height = 384;
-const colors = [_]host.ui.draw.Color{
+pub const width = 640;
+pub const height = 384;
+pub const colors = [_]host.ui.draw.Color{
     rgb(255, 174, 92), rgb(93, 195, 255), rgb(255, 103, 111), rgb(117, 247, 192), rgb(211, 158, 255),
 };
 const origins: [colors.len][2]f32 = .{ .{ 119, 133 }, .{ 490, 98 }, .{ 515, 284 }, .{ 286, 303 }, .{ 316, 82 } };
@@ -34,7 +34,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32, tint: host.ui.draw.Color) gpu.World {
     return .{ .solid = .{ .dst = .{ .x = x, .y = y, .w = w, .h = h }, .tint = tint } };
 }
 
-const Scene = struct {
+pub const Scene = struct {
     floor: [256]gpu.World = undefined,
     floor_len: usize = 0,
     markers: [3 * colors.len]gpu.World = undefined,
@@ -43,7 +43,7 @@ const Scene = struct {
     settings: Shadow2d.Settings = .{ .occluders = &obstacles },
     contributor: [1]gpu.LightContributor = undefined,
 
-    fn init() Scene {
+    pub fn init() Scene {
         var scene: Scene = .{};
         scene.add(rect(0, 0, width, height, rgb(34, 45, 55)));
         scene.add(rect(16, 16, width - 32, height - 32, rgb(138, 153, 164)));
@@ -73,7 +73,7 @@ const Scene = struct {
         scene.floor_len += 1;
     }
 
-    fn frame(scene: *Scene, shadows: *Shadow2d, on: bool, t: f32, light_count: usize) gpu.Frame {
+    pub fn frame(scene: *Scene, shadows: *Shadow2d, on: bool, t: f32, light_count: usize) gpu.Frame {
         for (scene.points[0..light_count], 0..) |*light, i| {
             const k = i % colors.len;
             const phase = t * (0.7 + @as(f32, @floatFromInt(k)) * 0.13) + @as(f32, @floatFromInt(i)) * 2.17;
@@ -192,10 +192,11 @@ fn measure(drawer: *gpu.Drawer, target: gpu.Offscreen, scene: *Scene, shadows: *
     });
 }
 
-fn offscreen(init: std.process.Init, with_shadows: bool, shot: ?[:0]const u8) !void {
+/// The headless run (`--check` when `shot` is null, else `--shot`); the iOS metal check calls it too.
+pub fn offscreen(init: common.Env, with_shadows: bool, shot: ?[:0]const u8) !void {
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
-    defer sdl.SDL_Quit();
+    defer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO);
     var device = try gpu.Device.init();
     defer device.deinit();
     std.debug.print("GPU: {s}\n", .{device.name()});
@@ -294,7 +295,7 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArguments;
         }
     }
-    if (check or shot != null) return offscreen(init, window_shadows, shot);
+    if (check or shot != null) return offscreen(.from(init), window_shadows, shot);
     window_allocator = init.gpa;
     const argv = try a.allocSentinel([*c]u8, args.len, null);
     for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);

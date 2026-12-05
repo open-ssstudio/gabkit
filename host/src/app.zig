@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../root.zig");
+const environ_fix = @import("environ_fix.zig");
 const sdl = host.sdl;
 const input = host.input;
 const ui = host.ui;
@@ -9,7 +10,21 @@ const Lifecycle = @import("clock.zig").Lifecycle;
 const agent = @import("agent/agent.zig");
 const device_presets = @import("device_presets.zig");
 const sdl_android = @import("../sdl_android.zig");
+const sdl_ios = @import("../sdl_ios.zig");
+const hostlog = @import("log.zig");
 const devtools = host.devtools;
+
+/// Settings that only Android reads. Other platforms ignore them.
+pub const AndroidConfig = struct {
+    /// Window buffers at this fraction of the screen's pixels (0.5 to 1), scaled up by the display hardware. 1, the default, is
+    /// off. Layout units, touch and the safe area do not change; text and thin lines get softer. docs/host.md "Surface scale".
+    surface_scale: f32 = 1,
+};
+
+/// Changes `Config.android.surface_scale` while the game runs, for example from a graphics preset. Main thread. A no-op off Android.
+pub fn setSurfaceScale(scale: f32) void {
+    host.surface.setScale(scale);
+}
 
 pub const Config = struct {
     title: [:0]const u8,
@@ -52,6 +67,8 @@ pub const Config = struct {
     power: host.power.Config = .{},
     /// Vibration (`host.haptics.play`, `gk-ctl get haptics`); docs/host.md "Haptics". Android needs `Identity.vibrate`.
     haptics: host.haptics.Config = .{},
+    /// Settings that only an Android build reads, such as the surface scale (docs/host.md "Surface scale").
+    android: AndroidConfig = .{},
     /// Frame cap in Hz (`host.power.setFrameCap`); 0 is the display rate. Null: 60 on Android and iOS, the display rate
     /// on desktop. A mobile game that wants the old uncapped behaviour sets 0.
     frame_cap_hz: ?u16 = null,
@@ -169,30 +186,33 @@ fn applyOrientationHint(orientation: []const u8, android: bool) void {
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_ORIENTATIONS, hint.ptr);
 }
 
-/// The `SDL_INIT_*` flags of the subsystems SDL's Android build compiles out (`sdl_android.disabled_subsystems`: the one list
-/// the SDL build and this mask share). `SDL_Init` with one of them fails ("SDL not built with joystick support"). The
-/// gamepad flag implies the joystick one.
-const android_unsupported_init: sdl.SDL_InitFlags = blk: {
+/// The `SDL_INIT_*` flags of the subsystems a mobile SDL build compiles out (`sdl_android.disabled_subsystems`,
+/// `sdl_ios.disabled_subsystems`: the one list the SDL build and this mask share). `SDL_Init` with one of them fails ("SDL not
+/// built with joystick support"). The gamepad flag implies the joystick one.
+fn unsupportedInit(comptime disabled: []const []const u8) sdl.SDL_InitFlags {
     var mask: sdl.SDL_InitFlags = 0;
-    for (sdl_android.disabled_subsystems) |name| {
+    for (disabled) |name| {
         if (@hasDecl(sdl, "SDL_INIT_" ++ name)) mask |= @field(sdl, "SDL_INIT_" ++ name);
         if (std.mem.eql(u8, name, "JOYSTICK")) mask |= sdl.SDL_INIT_GAMEPAD;
     }
-    break :blk mask;
-};
-
-/// `Config.init_flags` as this platform's SDL can take them: on Android the flags of the compiled-out subsystems (camera,
-/// haptic, joystick and gamepad, sensor) are dropped. Joystick and gamepad return with GKIT-78.
-pub fn platformInitFlags(requested: sdl.SDL_InitFlags, android: bool) struct { flags: sdl.SDL_InitFlags, dropped: sdl.SDL_InitFlags } {
-    if (!android) return .{ .flags = requested, .dropped = 0 };
-    return .{ .flags = requested & ~android_unsupported_init, .dropped = requested & android_unsupported_init };
+    return mask;
 }
 
-/// `SDL_INIT_GAMEPAD, SDL_INIT_SENSOR` for the flags in `dropped`, for the log line.
+const android_unsupported_init = unsupportedInit(&sdl_android.disabled_subsystems);
+const ios_unsupported_init = unsupportedInit(&sdl_ios.disabled_subsystems);
+
+/// `Config.init_flags` as this platform's SDL can take them: on Android the flags of the compiled-out subsystems (camera,
+/// and sensor) are dropped, on iOS the camera flag. Android builds joystick, gamepad and haptic (GKIT-78), so those flags pass.
+pub fn platformInitFlags(requested: sdl.SDL_InitFlags, android: bool) struct { flags: sdl.SDL_InitFlags, dropped: sdl.SDL_InitFlags } {
+    const unsupported = if (android) android_unsupported_init else if (builtin.os.tag == .ios) ios_unsupported_init else return .{ .flags = requested, .dropped = 0 };
+    return .{ .flags = requested & ~unsupported, .dropped = requested & unsupported };
+}
+
+/// `SDL_INIT_CAMERA, SDL_INIT_SENSOR` for the flags in `dropped`, for the log line.
 fn initFlagNames(dropped: sdl.SDL_InitFlags, buf: []u8) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     var first = true;
-    const names = comptime sdl_android.disabled_subsystems ++ [_][]const u8{"GAMEPAD"};
+    const names = comptime sdl_android.disabled_subsystems;
     inline for (names) |name| {
         if (@hasDecl(sdl, "SDL_INIT_" ++ name) and dropped & @field(sdl, "SDL_INIT_" ++ name) != 0) {
             w.print("{s}SDL_INIT_{s}", .{ if (first) "" else ", ", name }) catch {};
@@ -285,11 +305,11 @@ fn windowIs(m: Metrics, size: [2]u16) bool {
 }
 
 fn warnWindowSize(m: Metrics, want: [2]u16) void {
-    sdl.SDL_Log("gk: the window is %gx%g points, not the %dx%d that was asked for (maximized or tiled window, or larger than the screen); the layout will not match the device", m.window[0], m.window[1], @as(c_int, want[0]), @as(c_int, want[1]));
+    hostlog.line(.info, "gk: the window is %gx%g points, not the %dx%d that was asked for (maximized or tiled window, or larger than the screen); the layout will not match the device", .{ m.window[0], m.window[1], @as(c_int, want[0]), @as(c_int, want[1]) });
 }
 
 fn logHint(command: [:0]const u8, text: []const u8) void {
-    sdl.SDL_Log("gk: %s: %.*s", command.ptr, @as(c_int, @intCast(text.len)), text.ptr);
+    hostlog.line(.info, "gk: %s: %.*s", .{ command.ptr, @as(c_int, @intCast(text.len)), text.ptr });
 }
 
 const is_mobile = builtin.abi.isAndroid() or builtin.os.tag == .ios;
@@ -804,9 +824,26 @@ const DeferredEvents = struct {
     }
 };
 
+/// What a hardened build needs of the game's root file (docs/host.md "Hardened builds"): its own panic handler, a `main` that
+/// returns `void`, `u8` or `noreturn` and takes no `std.process.Init`, and no std segfault handler. Each of the std ones links names or the stack
+/// printer, and none of this is visible from a normal build.
+fn requireHardenedRoot() void {
+    const root = @import("root");
+    if (!@hasDecl(root, "panic")) @compileError("a hardened build needs `pub const panic = @import(\"gk_host\").crash.panic;` in the root file: std's panic handler links error names and the stack printer");
+    if (!@hasDecl(root, "std_options") or root.std_options.enable_segfault_handler)
+        @compileError("a hardened build needs `pub const std_options: std.Options = .{ .enable_segfault_handler = false };` in the root file: std's segfault handler links the stack printer");
+    if (@hasDecl(root, "main")) {
+        const info = @typeInfo(@TypeOf(root.main)).@"fn";
+        const returns = info.return_type.?;
+        if ((returns != void and returns != u8 and returns != noreturn) or (info.param_types.len != 0 and info.param_types[0].? == std.process.Init))
+            @compileError("a hardened build needs `pub fn main(init: std.process.Init.Minimal) void`: with `std.process.Init` or an error return, std's start code prints the error by name and links every error name");
+    }
+}
+
 /// Game supplies config and the init, event, tick, frame and quit methods.
 /// Event payloads are borrowed for the duration of the callback.
 pub fn Callbacks(comptime Game: type) type {
+    comptime if (hostlog.harden) requireHardenedRoot();
     return struct {
         const State = struct {
             game: Game = undefined,
@@ -837,6 +874,7 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         fn initialize(argc: c_int, argv: [*c][*c]u8) !*State {
+            environ_fix.repair();
             const config: Config = Game.config;
             var bad: []const u8 = "";
             const parsed = agent.flags.parse(argv[0..@intCast(argc)], &bad) catch {
@@ -856,7 +894,7 @@ pub fn Callbacks(comptime Game: type) type {
             control.init(parsed.flags, config.hz, config.fixed_step) catch std.process.exit(agent.exit_script_failed);
             const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
-                sdl.SDL_Log("GabKit crash setup: %s", @errorName(failure).ptr);
+                hostlog.line(.warn, "GabKit crash setup: %s", .{hostlog.errorText(failure).ptr});
             };
             if (host.firebase.enabled) host.firebase.start(config.app_version);
             try pre_init_result;
@@ -876,14 +914,14 @@ pub fn Callbacks(comptime Game: type) type {
                 var names: [128]u8 = undefined;
                 const dropped = initFlagNames(sdl_init.dropped, names[0 .. names.len - 1]);
                 names[dropped.len] = 0;
-                sdl.SDL_Log("gk: Android's SDL is built without those subsystems, so Config.init_flags lost: %s", @as([*:0]const u8, @ptrCast(&names)));
+                hostlog.line(.warn, "gk: this platform's SDL is built without those subsystems, so Config.init_flags lost: %s", .{@as([*:0]const u8, @ptrCast(&names))});
             }
             if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | sdl_init.flags)) return error.SdlInit;
             try host.profiler.init(config.profiler);
             errdefer host.profiler.deinit();
-            host.power.start(config.power) catch |failure| sdl.SDL_Log("GabKit power sampler off: %s", @errorName(failure).ptr);
+            host.power.start(config.power) catch |failure| hostlog.line(.warn, "GabKit power sampler off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.power.stop();
-            host.haptics.start(config.haptics) catch |failure| sdl.SDL_Log("GabKit haptics off: %s", @errorName(failure).ptr);
+            host.haptics.start(config.haptics) catch |failure| hostlog.line(.warn, "GabKit haptics off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.haptics.stop();
             try host.assets.init(config.asset_root);
             // A headless run on macOS uses a real (Cocoa) window: hide it, and keep one pixel per point so scripted
@@ -906,9 +944,9 @@ pub fn Callbacks(comptime Game: type) type {
             var height = config.height;
             const safe_override: ?SafeOverride = if (is_mobile) null else SafeOverride.init(parsed.flags.device, parsed.flags.safe_area);
             if (is_mobile) {
-                if (parsed.flags.window != null) sdl.SDL_Log("gk: --gk-window is ignored on this platform (the window is the screen)");
+                if (parsed.flags.window != null) hostlog.line(.info, "gk: --gk-window is ignored on this platform (the window is the screen)", .{});
                 if (parsed.flags.safe_area != null or parsed.flags.device != null)
-                    sdl.SDL_Log("gk: --gk-safe-area and --gk-device are ignored on this platform (the system reports the safe area)");
+                    hostlog.line(.info, "gk: --gk-safe-area and --gk-device are ignored on this platform (the system reports the safe area)", .{});
             } else {
                 if (parsed.flags.device) |d| {
                     const size = device_presets.resolve(d).window;
@@ -941,7 +979,7 @@ pub fn Callbacks(comptime Game: type) type {
             const pref = if (host.code_cache_android.supported) null else sdl.SDL_GetPrefPath(config.org.ptr, (config.app_name orelse config.title).ptr);
             defer if (pref) |dir| sdl.SDL_free(dir);
             const cache_dir: ?[]const u8 = if (host.gpu.Device.videoIsHeadless()) null else if (pref) |dir| std.mem.span(dir) else host.code_cache_android.path(&cache_dir_buf);
-            if (cache_dir == null and !host.gpu.Device.videoIsHeadless()) sdl.SDL_Log("gk pipeline cache: disabled, the cache directory is unavailable");
+            if (cache_dir == null and !host.gpu.Device.videoIsHeadless()) hostlog.line(.info, "gk pipeline cache: disabled, the cache directory is unavailable", .{});
             // The file is bound to this executable (its GNU build id, set by `crash.init` above) and the app version, so a rebuild that keeps
             // the default version still drops it.
             var build_buf: [256]u8 = undefined;
@@ -954,12 +992,15 @@ pub fn Callbacks(comptime Game: type) type {
                 // Timestamp queries cost a few dozen writes a frame and exist for the profiler's per-pass list (docs/host.md "GPU pass timing").
                 .gpu_timing = host.profiler.enabled and !host.gpu.Device.videoIsHeadless(),
             }) catch |failure| {
-                sdl.SDL_Log("GabKit GPU startup: %s", sdl.SDL_GetError());
+                hostlog.line(.warn, "GabKit GPU startup: %s", .{sdl.SDL_GetError()});
                 _ = sdl.SDL_ShowSimpleMessageBox(sdl.SDL_MESSAGEBOX_ERROR, "Graphics unavailable", sdl.SDL_GetError(), window);
                 return failure;
             };
             errdefer device.deinit();
             host.crash.refreshModules();
+            // Before the swapchain, so the first one is already the right size. A resume or a rotation makes SDL recreate it at the scale.
+            host.surface.setWindow(window);
+            host.surface.setScale(config.android.surface_scale);
             if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, window)) return error.SwapchainInit;
             errdefer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
             device.window_format = sdl.SDL_GetGPUSwapchainTextureFormat(device.handle, window);
@@ -1004,7 +1045,7 @@ pub fn Callbacks(comptime Game: type) type {
             try registerFakeInsets(state);
             if (safe_override) |o| {
                 var line: [160]u8 = undefined;
-                sdl.SDL_Log("%s", o.describe(&line).ptr);
+                hostlog.line(.info, "%s", .{o.describe(&line).ptr});
             }
             const backing = config.gpa orelse if (builtin.mode == .debug) state.debug_gpa.allocator() else a;
             errdefer if (builtin.mode == .debug and config.gpa == null) {
@@ -1036,7 +1077,7 @@ pub fn Callbacks(comptime Game: type) type {
             try state.game.init(&state.ctx, args);
             state.ctx.restore_image = null;
             if (parsed.flags.script == null and !parsed.flags.headless) host.watchdog.start(config.watchdog) catch |failure| {
-                sdl.SDL_Log("GabKit watchdog: %s", @errorName(failure).ptr);
+                hostlog.line(.warn, "GabKit watchdog: %s", .{hostlog.errorText(failure).ptr});
             };
             return state;
         }
@@ -1112,7 +1153,7 @@ pub fn Callbacks(comptime Game: type) type {
                 return;
             }
             if (ctx.stop) return;
-            // Poll only while a keyboard can be up: the Java side has no event channel into SDL.
+            // Poll only while a keyboard can be up: neither the Java side nor UIKit has an event channel into SDL.
             if (ctx.keyboard_inset != 0 or sdl.SDL_TextInputActive(ctx.window))
                 try setKeyboardInset(state, @floatFromInt(host.keyboard.bottom()));
             if (ctx.stop) return;
@@ -1168,7 +1209,7 @@ pub fn Callbacks(comptime Game: type) type {
                     const dev_zone = host.profiler.zone("frame.devtools");
                     defer dev_zone.end();
                     d.boundary(ctx, dt) catch |err| {
-                        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit dev tools panel disabled: %s", @errorName(err).ptr);
+                        hostlog.line(.warn, "GabKit dev tools panel disabled: %s", .{hostlog.errorText(err).ptr});
                         d.disablePanel(ctx);
                     };
                 }
@@ -1231,7 +1272,7 @@ pub fn Callbacks(comptime Game: type) type {
             const ctx = &state.ctx;
             ctx.safe_override = override;
             if (window) |size| {
-                if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) sdl.SDL_Log("gk: the window did not resize: %s", sdl.SDL_GetError());
+                if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) hostlog.line(.warn, "gk: the window did not resize: %s", .{sdl.SDL_GetError()});
                 _ = sdl.SDL_SyncWindow(ctx.window);
             }
             ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
@@ -1408,6 +1449,8 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn event(raw: ?*anyopaque, e: [*c]sdl.SDL_Event) callconv(.c) sdl.SDL_AppResult {
             const state: *State = @ptrCast(@alignCast(raw orelse return sdl.SDL_APP_CONTINUE));
+            // Before SDL restarts the game's audio stream: `host.music.activeBeforeForeground` is what the player's music was doing.
+            if (e[0].type == sdl.SDL_EVENT_WILL_ENTER_FOREGROUND) host.music.noteWillEnterForeground();
             const main_thread = sdl.SDL_IsMainThread();
             handleEvent(state, @ptrCast(e), main_thread) catch |failure| return report(failure);
             // Android queues QUIT just before TERMINATING. Stay in the callback loop for the latter.
@@ -1434,7 +1477,8 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 .overflow => |overflow| {
                     if (overflow.missed)
-                        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_INPUT, "GabKit deferred SDL event queue or payload exceeded its capacity");
+                        // SDL hides its input category by default, which is why this one is not `hostlog.line`.
+                        if (comptime hostlog.harden) hostlog.line(.warn, "GabKit deferred SDL event queue or payload exceeded its capacity", .{}) else sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_INPUT, "GabKit deferred SDL event queue or payload exceeded its capacity");
                     if (overflow.background) state.life.pauseApp();
                     if (overflow.low_memory) state.life.lowMemory();
                     if (overflow.active == true) state.life.resumeApp();
@@ -1497,6 +1541,7 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn dispatch(state: *State, e: *const sdl.SDL_Event) !void {
             const ctx = &state.ctx;
+            host.haptics.noteInput(e);
             switch (e.type) {
                 sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, sdl.SDL_EVENT_WINDOW_SAFE_AREA_CHANGED => {
                     ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
@@ -1681,7 +1726,7 @@ pub fn Callbacks(comptime Game: type) type {
                 }
                 if (!ctx.fingers.full_warned) {
                     ctx.fingers.full_warned = true;
-                    sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit: more than %d contacts at once; the extra one is not delivered as a finger", @as(c_int, input.max_fingers));
+                    hostlog.line(.warn, "GabKit: more than %d contacts at once; the extra one is not delivered as a finger", .{@as(c_int, input.max_fingers)});
                 }
                 return pointerEvent(state, id, .down, pos, time);
             };
@@ -1774,7 +1819,7 @@ pub fn Callbacks(comptime Game: type) type {
                         dev.detach(ctx);
                         dev.deinit();
                     } else if (ctx.tune_file != null) {
-                        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "GabKit ignored --tune-file because the game never attached dev tools");
+                        hostlog.line(.warn, "GabKit ignored --tune-file because the game never attached dev tools", .{});
                     }
                 }
                 {
@@ -1847,7 +1892,7 @@ fn seconds(ns: u64) f32 {
 }
 
 fn report(failure: anyerror) sdl.SDL_AppResult {
-    sdl.SDL_Log("GabKit host: %s: %s", @errorName(failure).ptr, sdl.SDL_GetError());
+    hostlog.line(.warn, "GabKit host: %s: %s", .{ hostlog.errorText(failure).ptr, sdl.SDL_GetError() });
     host.crash.callbackFailure(failure);
     return sdl.SDL_APP_FAILURE;
 }
@@ -3892,17 +3937,19 @@ test "the orientation hint is set on Android unless the game set one, and never 
 }
 
 test "Android drops the flags of every subsystem its SDL build compiles out, other platforms keep them" {
-    const wanted = sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_GAMEPAD | sdl.SDL_INIT_SENSOR | sdl.SDL_INIT_HAPTIC | sdl.SDL_INIT_CAMERA;
+    const pads = sdl.SDL_INIT_GAMEPAD | sdl.SDL_INIT_JOYSTICK | sdl.SDL_INIT_HAPTIC;
+    const wanted = sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_SENSOR | sdl.SDL_INIT_CAMERA | pads;
     const android = platformInitFlags(wanted, true);
-    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO), android.flags);
-    try std.testing.expectEqual(wanted & ~@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO), android.dropped);
-    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_JOYSTICK, true).flags);
-    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_EVENTS, true).dropped);
+    // Joystick, gamepad and haptic are built on Android (GKIT-78): they pass through.
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO | pads), android.flags);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_SENSOR | sdl.SDL_INIT_CAMERA), android.dropped);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_JOYSTICK), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_JOYSTICK, true).flags);
+    try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), platformInitFlags(sdl.SDL_INIT_AUDIO | sdl.SDL_INIT_EVENTS | pads, true).dropped);
     const desktop = platformInitFlags(wanted, false);
     try std.testing.expectEqual(wanted, desktop.flags);
     try std.testing.expectEqual(@as(sdl.SDL_InitFlags, 0), desktop.dropped);
     var buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("SDL_INIT_CAMERA, SDL_INIT_HAPTIC, SDL_INIT_JOYSTICK, SDL_INIT_SENSOR, SDL_INIT_GAMEPAD", initFlagNames(wanted | sdl.SDL_INIT_JOYSTICK, &buf));
+    try std.testing.expectEqualStrings("SDL_INIT_CAMERA, SDL_INIT_SENSOR", initFlagNames(wanted, &buf));
 }
 
 test "withSafeOverride scales window points to drawable pixels, clamps, and passes the platform's through" {

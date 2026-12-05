@@ -181,6 +181,72 @@ test "depth and radial distance differ at the screen edge, and agree on the axis
     try expectNear(at(&depth, 3, 64), at(&depth, 64, 64), 2);
 }
 
+test "around_point: the amount is the flat distance from the point, and the height and the camera do not count" {
+    const fog: Fog = .{ .start = 5, .end = 8, .distance = .around_point, .point = .{ 10, 99, -4 } };
+    try testing.expectEqual(@as(f32, 0), fog.amountAt(.{ 10, 0, -4 }));
+    try testing.expectEqual(@as(f32, 0), fog.amountAt(.{ 14, -30, -1 }));
+    try testing.expectEqual(@as(f32, 1), fog.amountAt(.{ 10, 0, 4 }));
+    try testing.expectApproxEqAbs(fog.factor(6.5), fog.amountAt(.{ 10 + 6.5, 7, -4 }), 1e-6);
+    // The other metrics need the camera: no amount on the CPU. A non-finite point is the origin.
+    var radial = fog;
+    radial.distance = .radial;
+    try testing.expectEqual(@as(f32, 0), radial.amountAt(.{ 50, 0, 50 }));
+    var bad = fog;
+    bad.point = .{ std.math.nan(f32), 0, std.math.inf(f32) };
+    try testing.expect(std.math.isFinite(bad.amountAt(.{ 1, 0, 1 })));
+}
+
+test "around_point: clear inside the radius, fogged outside, and the circle follows a moving point" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const bytes = try host.shapes.plane(a, 400, 1, .{ .base_color = .{ 0, 0, 0, 1 }, .metallic = 0, .roughness = 1 }, &.{});
+    defer a.free(bytes);
+    const ground = try rig.drawer.loadMesh(bytes, null);
+    const list = [_]gpu.Instance3d{.{ .mesh = ground }};
+    // The horde game's view: orthographic, 35 degrees down, 45 around, so the radial and the depth metrics could not make a circle.
+    var cam = g3.Camera.ortho(40, 1.0, 1, 400, .metal);
+    const pitch: f32 = 35.0 * std.math.pi / 180.0;
+    const yaw: f32 = 45.0 * std.math.pi / 180.0;
+    cam.lookAt(Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(120), Vec3.zero, Vec3.unit_y);
+    const vp: g3.Viewport = .{ .width = size, .height = size };
+    const near_a = Vec3.init(0, 0, 0);
+    const mid_a = Vec3.init(6.5, 0, 0);
+    const far_a = Vec3.init(-12, 0, 0);
+    const far_b = Vec3.init(12, 0, 0);
+    var fog: Fog = .{ .color = .{ 1, 1, 1 }, .start = 5, .end = 8, .distance = .around_point, .point = .{ 0, 0, 0 } };
+    const px = struct {
+        fn of(shot: *const Shot, c: g3.Camera, p: Vec3, viewport: g3.Viewport) [3]u8 {
+            const q = c.project(p, viewport).?;
+            return at(shot, @intFromFloat(q.x), @intFromFloat(q.y));
+        }
+    };
+    const frame = struct {
+        fn go(r: *Rig, c: g3.Camera, l: []const gpu.Instance3d, f: Fog) !Shot {
+            return shoot(r, .{ .camera = c, .clear = .{ .color_depth = grey }, .lighting = dark, .instances = l, .distance_fog = f });
+        }
+    };
+    const first = try frame.go(rig, cam, &list, fog);
+    try expectNear(px.of(&first, cam, near_a, vp), .{ 0, 0, 0 }, 1);
+    try expectNear(px.of(&first, cam, far_a, vp), pixelOf(.{ .color = .{ 1, 1, 1 } }), 1);
+    try expectNear(px.of(&first, cam, far_b, vp), pixelOf(.{ .color = .{ 1, 1, 1 } }), 1);
+    // In the ramp the pixel is the CPU amount.
+    const f = fog.amountAt(.{ mid_a.x, 0, mid_a.z });
+    try testing.expect(f > 0.2 and f < 0.8);
+    try expectNear(px.of(&first, cam, mid_a, vp), pixelOf(.{ .color = .{ f, f, f } }), 3);
+    // The hero walks to (12, 0, 0): the clear circle goes with it, the old place is fogged.
+    fog.point = .{ far_b.x, 3, far_b.z };
+    const moved = try frame.go(rig, cam, &list, fog);
+    try expectNear(px.of(&moved, cam, far_b, vp), .{ 0, 0, 0 }, 1);
+    try expectNear(px.of(&moved, cam, near_a, vp), pixelOf(.{ .color = .{ 1, 1, 1 } }), 1);
+    // A perspective camera gives the same circle: the metric does not use the eye.
+    const persp = lookCamera(Vec3.init(30, 25, 30), Vec3.zero, 0.8);
+    fog.point = .{ 0, 0, 0 };
+    const p_shot = try frame.go(rig, persp, &list, fog);
+    try expectNear(px.of(&p_shot, persp, near_a, vp), .{ 0, 0, 0 }, 1);
+    try expectNear(px.of(&p_shot, persp, far_b, vp), pixelOf(.{ .color = .{ 1, 1, 1 } }), 1);
+}
+
 test "per-vertex fog differs from per-pixel on a large quad" {
     const a = testing.allocator;
     const rig = try Rig.init(a);

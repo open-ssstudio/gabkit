@@ -13,6 +13,7 @@ pub const render = @import("render.zig");
 pub const ui = @import("ui.zig");
 pub const thermal = @import("thermal.zig");
 pub const saves = @import("saves.zig");
+const hostlog = @import("../log.zig");
 
 /// Adds every default plugin. The order is the hook order; the Loop binds the frame's storage before any `draw`, so
 /// nothing depends on `render` coming first. A game swaps one with `app.replace(engine.render, Mine)` after this.
@@ -60,7 +61,7 @@ pub const audio = struct {
         switch (ev) {
             .foreground => if (s.paused_by_us) {
                 s.paused_by_us = false;
-                mixer.@"resume"() catch |err| sdl.SDL_Log("engine: the audio did not resume: %s", @errorName(err).ptr);
+                mixer.@"resume"() catch |err| hostlog.line(.warn, "engine: the audio did not resume: %s", .{hostlog.errorText(err).ptr});
             },
             .low_memory => if (s.reclaim_on_low_memory) {
                 _ = mixer.reclaimStreams();
@@ -75,7 +76,7 @@ pub const audio = struct {
         const mixer = s.mixer orelse return;
         if (!mixer.isRunning()) return;
         s.paused_by_us = true;
-        mixer.pause() catch |err| sdl.SDL_Log("engine: the audio did not pause: %s", @errorName(err).ptr);
+        mixer.pause() catch |err| hostlog.line(.warn, "engine: the audio did not pause: %s", .{hostlog.errorText(err).ptr});
     }
 
     pub fn deinit(s: *State, _: *Ctx) void {
@@ -108,7 +109,8 @@ const DevtoolsState = struct {
     initialised: bool = false,
 };
 
-/// The dev tools (settings registry, overlay, console, overrides file). `start` makes the registry, so a game's
+/// The dev tools (settings registry, overlay, console, overrides file, and the red banner that shows a failed dev build's
+/// first error along the bottom until the next good build: `Dev.buildBanner`, docs/dev-loop.md). `start` makes the registry, so a game's
 /// `start` registers its settings (`host.tune.register(&ctx.get(engine.devtools).?.dev, ...)`) and `ready` attaches.
 /// `draw` puts the dev overlay on top of the frame (`Frame.top`, composed after the UI and `above`, so it is last
 /// whatever the plugin order); a game that still pushes `dev.frame(hc)` through `f.layer` is not drawn twice. Without
@@ -133,6 +135,13 @@ pub const devtools = if (host.devtools.enabled) struct {
     pub fn draw(s: *State, f: *Frame) !void {
         const hc = hostOf(f.ctx) orelse return;
         if (!s.initialised) return;
+        // Over the UI and under the dev panel. It is skipped, never failed, when the frame list has no room.
+        if (s.dev.buildBanner(f.size)) |b| {
+            if (f.above.buf.len - f.above.len >= b.bars.len + b.text.len) {
+                try f.above.pushAll(b.bars);
+                try f.above.pushAll(b.text);
+            }
+        }
         if (s.dev.frame(hc)) |layer| f.top = layer;
     }
 
@@ -172,7 +181,7 @@ pub const agent = struct {
         });
         if (app.failure) |failure| {
             const Json = host.agent.protocol.Json;
-            try w.print(",\"failure\":{{\"hook\":\"{s}\",\"plugin\":{f},\"error\":\"{s}\"}}", .{ @tagName(failure.hook), Json{ .s = failure.who }, @errorName(failure.err) });
+            try w.print(",\"failure\":{{\"hook\":\"{s}\",\"plugin\":{f},\"error\":\"{s}\"}}", .{ @tagName(failure.hook), Json{ .s = failure.who }, hostlog.errorText(failure.err) });
         }
         // The rewind history (D1): {on, from, head, cursor, in_history}.
         if (app.history_query) |q| {

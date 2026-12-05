@@ -524,7 +524,8 @@ def check_distribute():
         key = Path(scratch) / "key.json"
         key.write_text('{"fake": true}')
         env = {k: v for k, v in os.environ.items() if k not in ("FIREBASE_TOKEN",)}
-        env.update(GABKIT_FIREBASE_DRY_RUN="1", GABKIT_GRADLE_DRY_RUN="1", GOOGLE_APPLICATION_CREDENTIALS=str(key))
+        env.update(GABKIT_FIREBASE_DRY_RUN="1", GOOGLE_APPLICATION_CREDENTIALS=str(key))
+        env.pop("GABKIT_GRADLE_DRY_RUN", None)  # the distribution dry run alone must cover the Gradle uploads
         # An earlier normal build puts the app (and its mapping id) in the cache; the dry run builds the same graph.
         result = subprocess.run(["zig", "build", "sdk-distribute"], cwd=CONSUMER, env=env, capture_output=True, text=True)
         assert result.returncode == 0, result.stdout + result.stderr

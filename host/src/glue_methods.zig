@@ -37,6 +37,8 @@ pub const credentials = struct {
     pub const load: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "load", .sig = "()[B" };
     pub const store: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "store", .sig = "([B)Z" };
     pub const clear: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "clear", .sig = "()V" };
+    pub const load_save_key: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "loadSaveKey", .sig = "()[B" };
+    pub const store_save_key: Method = .{ .class = "dev/gabkit/glue/GkCredentials", .name = "storeSaveKey", .sig = "([B)Z" };
 };
 
 pub const firebase = struct {
@@ -48,4 +50,10 @@ pub const firebase = struct {
     pub const test_crash: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "testCrash", .sig = "(I)V" };
     pub const record_freeze: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "recordFreeze", .sig = "([B)V" };
     pub const freeze_ended: Method = .{ .class = "dev/gabkit/glue/GkFirebase", .name = "freezeEnded", .sig = "(I)V" };
+};
+
+pub const connectivity = struct {
+    pub const start: Method = .{ .class = "dev/gabkit/glue/GkConnectivity", .name = "start", .sig = "()V" };
+    pub const stop: Method = .{ .class = "dev/gabkit/glue/GkConnectivity", .name = "stop", .sig = "()V" };
+    pub const poll: Method = .{ .class = "dev/gabkit/glue/GkConnectivity", .name = "poll", .sig = "()[B" };
 };

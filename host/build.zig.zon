@@ -1,7 +1,7 @@
 .{
     .name = .gabkit_host,
     .fingerprint = 0x9e49acc28692a67,
-    .version = "0.1.3",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .stb = .{ .lazy = true, .url = "https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz", .hash = "N-V-__8AAMNjVQBtQqFTqLXf4ajZ6COgMe1AG_STJHG4jkdj" },
@@ -14,5 +14,5 @@
         .glslang = .{ .lazy = true, .url = "https://github.com/KhronosGroup/glslang/archive/refs/tags/16.6.0.tar.gz", .hash = "N-V-__8AAMmpvgL92dJGQdndHv_3KUj32P-C6QWT83-1-lEM" },
         .spirv_cross = .{ .lazy = true, .url = "https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz", .hash = "N-V-__8AAKz2vgDwSialcJ9XtdzlVGkyWDyQvQLWj0o_bLzG" },
     },
-    .paths = .{ "build.zig", "third_party", "sdl_android.zig", "android_apk.zig", "android_gradle.zig", "android", "ios", "build.zig.zon", "root.zig", "env3d.zig", "impostor.zig", "src", "shaders", "example", "tools", "scripts", "tests" },
+    .paths = .{ "build.zig", "third_party", "sdl_android.zig", "android_apk.zig", "android_gradle.zig", "android", "ios", "ios_app.zig", "sdl_ios.zig", "build.zig.zon", "root.zig", "env3d.zig", "impostor.zig", "src", "shaders", "example", "tools", "scripts", "tests" },
 }

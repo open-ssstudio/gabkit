@@ -1784,6 +1784,20 @@ const Editor = struct {
             try e.rowNum("Border", .border, ns.border, 0, 1000, null);
             try e.rowColor("Tint", ns.tint, authored_tint);
         }
+        if (np.sprite != null or np.nine != null) {
+            if (np.filter) |f| try e.rowStr("Filter", "{s}", .{@tagName(f)});
+            if (np.fill) |f| {
+                try e.section("Fill");
+                try e.addBound(.{ .name = "Amount", .kind = .float, .value = .{ .float = f.amount }, .default = .{ .float = 1 }, .min = 0, .max = 1, .step = 0.05, .decimals = 2, .desc = "the fraction drawn; the game drives it at run time" }, .fill_amount);
+                try e.rowStr("Mode", "{s}", .{@tagName(f.kind)});
+                if (f.kind == .radial) try e.rowStr("Sweep", "from {d} degrees, {s}", .{ f.start_angle, if (f.clockwise) "clockwise" else "counterclockwise" });
+            }
+            if (np.tile) |t| {
+                try e.section("Tile");
+                try e.addBound(.{ .name = "Offset", .kind = .vec2, .value = .{ .vec2 = t.offset }, .default = .{ .vec2 = .{ 0, 0 } }, .min = -1000, .max = 1000, .step = 0.05, .decimals = 2, .desc = "the scroll in repeats; 1 is one whole tile" }, .tile_offset);
+                try e.rowStr("Scale", "{d} canvas px per texel", .{t.scale});
+            }
+        }
         if (np.text) |t| {
             try e.section("Text");
             e.text_key = t.str == .key;
@@ -3313,7 +3327,7 @@ const Editor = struct {
                 .float => |f| .{ .size = .{ .px = @floatCast(f) } },
                 else => null,
             },
-            .x, .y, .rotation, .border => switch (v) {
+            .x, .y, .rotation, .border, .fill_amount => switch (v) {
                 .float => |f| .{ .number = @floatCast(f) },
                 else => null,
             },
@@ -3363,7 +3377,7 @@ const Editor = struct {
                 .choice => |i| if (edit.enumAt(ui.text_api.Wrap, i)) |x| .{ .wrap = x } else null,
                 else => null,
             },
-            .padding, .hit_padding => switch (v) {
+            .padding, .hit_padding, .tile_offset => switch (v) {
                 .vec2 => |p| .{ .pair = p },
                 else => null,
             },

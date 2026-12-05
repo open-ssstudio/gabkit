@@ -109,40 +109,48 @@ pub const Bank = struct {
     }
 
     pub fn step(self: *Bank, dt: f32) void {
-        if (!std.math.isFinite(dt) or dt <= 0) return;
         const rows = self.rows.slice();
         for (rows.items(.value), rows.items(.velocity), rows.items(.target), rows.items(.params)) |*x, *v, target, p| {
-            const offset = x.* - target;
-            const velocity = v.*;
-            if (offset == 0 and velocity == 0) continue;
-            const decay = @as(f64, p.damping) * 0.5;
-            const discriminant = decay * decay - p.stiffness;
-
-            // Solve x'' + damping*x' + stiffness*x = 0 for the offset from target.
-            if (discriminant < 0) {
-                const omega = @sqrt(-discriminant);
-                const envelope = @exp(-decay * dt);
-                const sin = @sin(omega * dt) / omega;
-                const cos = @cos(omega * dt);
-                x.* = target + envelope * (offset * cos + (velocity + decay * offset) * sin);
-                v.* = envelope * (velocity * cos - (decay * velocity + p.stiffness * offset) * sin);
-            } else if (discriminant == 0) {
-                const envelope = @exp(-decay * dt);
-                const slope = velocity + decay * offset;
-                x.* = target + envelope * (offset + slope * dt);
-                v.* = envelope * (velocity - decay * slope * dt);
-            } else {
-                const fast = -decay - @sqrt(discriminant);
-                const slow = @as(f64, p.stiffness) / fast;
-                const slow_part = (velocity - fast * offset) / (slow - fast) * @exp(slow * dt);
-                const fast_part = (slow * offset - velocity) / (slow - fast) * @exp(fast * dt);
-                x.* = target + slow_part + fast_part;
-                v.* = slow * slow_part + fast * fast_part;
-            }
-            snapToRest(x, v, target);
+            advance(x, v, target, p, dt);
         }
     }
 };
+
+/// Moves one spring by `dt` seconds: `x` is its value, `v` its velocity. The result is exact for any `dt`. It snaps to
+/// `target` once it is nearly still. `Bank.step` calls this for every row; use it
+/// directly for a single spring that needs no handle, such as a camera punch. It does nothing if `dt` is not finite or not
+/// above zero.
+pub fn advance(x: *f64, v: *f64, target: f64, p: Params, dt: f32) void {
+    if (!std.math.isFinite(dt) or dt <= 0) return;
+    const offset = x.* - target;
+    const velocity = v.*;
+    if (offset == 0 and velocity == 0) return;
+    const decay = @as(f64, p.damping) * 0.5;
+    const discriminant = decay * decay - p.stiffness;
+
+    // Solve x'' + damping*x' + stiffness*x = 0 for the offset from target.
+    if (discriminant < 0) {
+        const omega = @sqrt(-discriminant);
+        const envelope = @exp(-decay * dt);
+        const sin = @sin(omega * dt) / omega;
+        const cos = @cos(omega * dt);
+        x.* = target + envelope * (offset * cos + (velocity + decay * offset) * sin);
+        v.* = envelope * (velocity * cos - (decay * velocity + p.stiffness * offset) * sin);
+    } else if (discriminant == 0) {
+        const envelope = @exp(-decay * dt);
+        const slope = velocity + decay * offset;
+        x.* = target + envelope * (offset + slope * dt);
+        v.* = envelope * (velocity - decay * slope * dt);
+    } else {
+        const fast = -decay - @sqrt(discriminant);
+        const slow = @as(f64, p.stiffness) / fast;
+        const slow_part = (velocity - fast * offset) / (slow - fast) * @exp(slow * dt);
+        const fast_part = (slow * offset - velocity) / (slow - fast) * @exp(fast * dt);
+        x.* = target + slow_part + fast_part;
+        v.* = slow * slow_part + fast * fast_part;
+    }
+    snapToRest(x, v, target);
+}
 
 test "spring converges to its target after displacement and impulse" {
     const gpa = std.testing.allocator;
@@ -244,4 +252,26 @@ test "a tiny pull displaces a resting spring until it steps" {
     bank.step(1.0 / 60.0);
     try std.testing.expectEqual(@as(f32, 0), try bank.value(handle));
     try std.testing.expect(try bank.settled(handle));
+}
+
+test "spring steps keep their bit pattern across the three regimes" {
+    const allocator = std.testing.allocator;
+    var bank = try Bank.init(allocator, 4);
+    defer bank.deinit(allocator);
+    const tunings = [_]Params{ .{ .stiffness = 300, .damping = 18 }, .{ .stiffness = 100, .damping = 20 }, .{ .stiffness = 100, .damping = 30 }, .{} };
+    var handles: [4]Handle = undefined;
+    for (&handles, tunings, 0..) |*h, params, i| {
+        h.* = try bank.create(@floatFromInt(i), params);
+        try bank.setTarget(h.*, 2);
+        try bank.pull(h.*, 0.5 + @as(f32, @floatFromInt(i)), params);
+        try bank.impulse(h.*, 3 - @as(f32, @floatFromInt(i)));
+    }
+    var hasher = std.hash.Wyhash.init(0);
+    for (0..400) |i| {
+        bank.step(if (i % 3 == 0) 0.004 else 1.0 / 60.0);
+        const rows = bank.rows.slice();
+        hasher.update(std.mem.sliceAsBytes(rows.items(.value)));
+        hasher.update(std.mem.sliceAsBytes(rows.items(.velocity)));
+    }
+    try std.testing.expectEqual(@as(u64, 0xa2f0bfa154b3a010), hasher.final());
 }

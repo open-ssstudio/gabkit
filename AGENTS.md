@@ -34,7 +34,7 @@ Zig on GabKit; a host only renders, plays audio, samples input and binds platfor
 | Dev loop: build profiles (dev, release), `zig build dev` watcher, `.gk-dev/status.zon`, `--clean`, platform notes | `docs/dev-loop.md` |
 | Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox | `docs/parts.md` |
 | Touch controls (`gk_touch`): sticks and buttons from `Event.finger`, layout, ownership, edges, exclusion regions | `docs/touch.md` |
-| Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets` | `docs/assets.md` |
+| Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets`, sealing (encrypted pack entries, `pack-key`) | `docs/assets.md` |
 | On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack, pipeline cache) | `docs/formats/*.md` |
 
 One home per fact: change the owning doc and link to it. If a doc disagrees with the code, the code wins; fix the doc in
@@ -55,6 +55,8 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `tools/combat-bench` | Combat performance gate (separate package): a portrait battle and a 480-enemy siege through the real UI and host drawer; `zig build check` (headless: goldens, zero allocation, caps) and `zig build bench` (RTX 3060 timing against `baselines/`) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `src/controls/` the controls (`gk_ui_controls`: `Controls`, `TextInput`); `render/` raylib backend and shaders; `tools/` bake, shot, bench, font pack, text demo |
 | `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example, the horde and army sprite demos, the motion demo (`tools/motion-demo.zig`, sources in `tools/motion/`), the shared Dear ImGui tool shell (`tools/imgui/`), the `anim-edit` sprite animation editor on it, the particle preview (`tools/fx-preview.zig`, example effects in `tools/fx/`), the UI controls gallery (`tools/controls-demo.zig`, sources in `tools/controls/`) the editor widgets demo (`tools/dataviews-demo.zig`, sources in `tools/dataviews/`) and the editor skin demo (`tools/editkit-demo.zig`, sources in `tools/editkit/`, icons from `tools/editkit-icons.zig`) |
+| `host/tools/perf2d.zig`, `host/tests/perf2d` | The 2D post, lights and shadows measurement (`zig build perf2d-smoke` on the desktop; the phone app and `run.sh` in `tests/perf2d`; `docs/host.md` "2D post, lights and shadows on a Mali-G57") |
+| `.agents/skills/` | Agent skills shipped with the repo: `gabkit` (a game that uses GabKit) and `mockup-to-gk-ui` (a design mockup to `.ui.zon`, proved by `ui-shot --rects` against the board's rectangles; `tools/board.mjs`, `gkzon.py`, `rectdiff.py`) |
 | `suite/` | The full suite as one build graph (`zig build test-all`, `zig build cross`; see Build and verify) |
 | `scripts/` | `package.py`, the release tarball packer behind `test-package` |
 

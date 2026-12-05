@@ -26,6 +26,7 @@ pub fn quit(world: *World, ctx: *engine.Ctx) void { ... }                   // o
 pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 ```
 
+- `engine.main` also takes `std.process.Init.Minimal`, for a hardened build whose `main` returns `void` (docs/host.md "Hardened builds").
 - `config` is `host.app.Config` itself and must be a `const` (the host reads it at comptime). The run seed, `ctx.seed`,
   is `--gk-seed` or the script's `.seed`; with neither it is `engine.default_seed` (0), and `engine.headless` uses
   `HeadlessOptions.seed`, also 0 by default. Only a build without agent control (`-Dagent-control`, default off outside
@@ -74,9 +75,9 @@ Plugin and host access goes through the Ctx's `ext`, which the engine fills (the
   a `*Ctx`, and under `engine.headless` and a plain `gabkit.world.App.headless` too. In `draw` and `present` the World is
   read-only: the Ctx behind `f.ctx` has the pointer cleared (`f.ctx.world(W)` panics there), and the const view is
   `f.readWorld(W)`, a `*const W`, so a `draw` or `present` hook cannot write the simulation. (`Frame.world` is taken: it
-  pushes a draw command under the UI.) The one place without a World is a plugin `deinit` after a failed launch (the core
-  App never came up): `ctx.world_ptr` is null there and `ctx.world(W)` panics, so a `deinit` that wants the World checks
-  `ctx.world_ptr != null` first.
+  pushes a draw command under the UI.) A plugin `deinit` after a failed launch
+  also sees the World (a failed `start` or `ready` tears the plugins that started down before the World is freed), so
+  `ctx.world(W)` works in every `deinit`. The World is whatever the failed `start` left in it.
 - `ctx.get(Plugin)` is `?*Plugin.State` (null for a stateless plugin, one that was not added, and in a plain gk_world
   headless run, which has no plugins). `Frame.get(Plugin)` is the same but panics when the plugin was not added.
 - `engine.host(ctx)` is `?*host.app.Context` (window, device, input, agent), null when stepping without a window. It is
@@ -116,7 +117,7 @@ slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 | `tick` | `(*State, *Ctx) !void` | Every fixed tick |
 | `frame` | `(*State, *Ctx) !void` | Every frame, before drawing |
 | `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw`; the World is read with `f.readWorld(W)` (const) |
-| `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks) |
+| `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks). The glyph uploads the Loop captured after the game's `draw` (`f.text`) are kept by the render plugin's drawer for the next frame that presents (`Drawer.holdText`), also when a held failure of the render plugin's present skips it, so text drawn after such a frame still shows; a game that replaced the render plugin holds them itself |
 | `event` | `(*State, *Ctx, Event) !void` | Every host event, plugins first, then the game's `event` |
 | `after_event` | `(*State, *Ctx, Event) !void` | The same event after the game's `event`, plugins in reverse order: a plugin acts on what the game's handler just did (`engine.audio` pauses after a game that paused itself, `engine.saves` writes what the handler put in the World). A failure is the event's failure (see Errors) |
 | `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for every plugin whose `start` passed or that has none (so a plugin with only a `deinit` is torn down); after a failed launch, for the plugins that had started |
@@ -160,11 +161,11 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 
 | Plugin | State and behaviour |
 |---|---|
-| `engine.render` | The `gpu.Drawer`. `present` calls `Drawer.present` on `f.display()` and then `agent.captureFrame`. A swapchain that is gone skips the frame; atlas exhaustion quits. `low_memory` releases the drawer's grown per-slot buffers (`Drawer.trim`: paint table, sprite instances, particles; the next frame that needs them makes them once; `trim_on_low_memory`). Replaceable (`app.replace`) |
-| `engine.ui` | The text `Engine` (no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before (any number: the list grows on attach, 16 are reserved), and registers it with agent control (the top first); `detach(ctx, &screen)`. The texture table and the screen must outlive their attachment (detach before freeing them). The plugin does not poll controls: a game plays a feel's haptic id in its own `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (docs/host.md "Haptics"). `low_memory` trims the text engine (`Engine.trim`: unpinned dynamic atlas pages and layout scratch above the reserve; `trim_on_low_memory`; docs/ui-stack.md "Text engine") |
+| `engine.render` | The `gpu.Drawer`. `present` calls `Drawer.present` on `f.display()` and then `agent.captureFrame`. A swapchain that is gone skips the frame; atlas exhaustion quits. `low_memory` releases the drawer's grown per-slot buffers (`Drawer.trim`: paint table, sprite instances, particles; the next frame that needs them makes them once; `trim_on_low_memory`). In live builds it owns the shader reloader, `ctx.get(engine.render).?.shaders` (a game never makes its own `Reload`); a game that watched pipes (`watchPipes`) calls `unwatchPipes(&pipes)` before it frees them while running, and the loop unwatches all of them before the game's `quit` (docs/host.md "Live shaders"). Replaceable (`app.replace`) |
+| `engine.ui` | The text `Engine` (built from the bundled fonts unless the game sets `text_options`, see below; no styles yet: `engine.addStyle`) and the screen stack: `try ctx.get(engine.ui).?.attach(ctx, &screen, .{ .textures = &table, .load = loadFn })` paints the screen texture-first (paint table and the texture table the game fills, `load` runs after each paint to make the textures resident) over the ones attached before (any number: the list grows on attach, 16 are reserved), and registers it with agent control (the top first); `detach(ctx, &screen)`. `.materials = &table` forwards the material table of the screen's nodes (`Tree.setMaterial`, docs/host.md "Materials on UI nodes"); the game owns it and may change it every frame. The texture table and the screen must outlive their attachment (detach before freeing them). The plugin does not poll controls: a game plays a feel's haptic id in its own `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (docs/host.md "Haptics"). **Fonts and text options:** `State.text_options` (`host.text.Options`: `assets`, `default_fonts`, `font_root`, `atlas`, `interface_language`, `text_scale`, `raster_threads`, ...) is what `start` builds the text engine from, so a game picks its fonts without replacing the engine: set it in `plugins` after `add` (`app.get(engine.ui).?.text_options = .{ .assets = &my_fonts }`, where `app.get` is the same lookup as `ctx.get`) and then add its styles in the game's `start`. What the options point at (font asset lists and bytes) must outlive the run. Unset, it is `.{}`, the bundled fonts, exactly as before. `low_memory` trims the text engine (`Engine.trim`: unpinned dynamic atlas pages and layout scratch above the reserve; `trim_on_low_memory`; docs/ui-stack.md "Text engine") |
 | `engine.audio` | Nothing until the game calls `ctx.get(engine.audio).?.open(.{ .clips = .., .voices = .. })`, which opens the `Mixer`; it closes at shutdown. **Lifecycle:** at `background` it pauses the mixer and at `foreground` resumes it (`pause_in_background`, default on), only when the mixer was running and this plugin paused it: a mixer the game never started, or paused itself (in its own `event`, which runs first), stays the game's, so a game that pauses in its own handler needs no change. `low_memory` frees the finished streams (`reclaim_on_low_memory`). Replays (`App.past`) never pause, resume or reclaim; a live lifecycle event in history does, since it is real. Set the State fields in `plugins` after `add` to opt out |
 | `engine.assets` | `read`, `readInto`, `size`, `exists` over the root the host opened from `Config.asset_root` |
-| `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches; `draw` sets `f.top` to the dev overlay (the panel and console, when open). It has no hooks without `-Dagent-control`, so it costs nothing there. The overlay is composed last, over the UI and `above`, wherever the plugin sits in the order, so `engine.defaults` needs no special place for it; a game with its own plugin that also sets `f.top` puts devtools after it. A game that already pushes `dev.frame(hc)` through `f.layer` can keep doing so (it is not drawn twice: `display()` skips `f.top` when `layers` holds the same layer) but should delete that push to get the overlay over its UI screens. Inert headless (`engine.headless`): the registry is made so `register` works and tunables can be read, and nothing attaches (no panel, overrides file, console or agent bridge), so a game needs no headless guard |
+| `engine.devtools` | `start` makes the `Dev` registry, so the game registers settings in its `start` (`host.tune.register(&ctx.get(engine.devtools).?.dev, ..)`); `ready` attaches; `draw` sets `f.top` to the dev overlay (the panel and console, when open). Its `draw` also puts the failed-build banner (a red bar along the bottom with the first error, until the next good build; docs/dev-loop.md "What the game shows") into `f.above`. It has no hooks without `-Dagent-control`, so it costs nothing there. The overlay is composed last, over the UI and `above`, wherever the plugin sits in the order, so `engine.defaults` needs no special place for it; a game with its own plugin that also sets `f.top` puts devtools after it. A game that already pushes `dev.frame(hc)` through `f.layer` can keep doing so (it is not drawn twice: `display()` skips `f.top` when `layers` holds the same layer) but should delete that push to get the overlay over its UI screens. Inert headless (`engine.headless`): the registry is made so `register` works and tunables can be read, and nothing attaches (no panel, overrides file, console or agent bridge), so a game needs no headless guard. In its `start` a game also adds its own dev windows (`ctx.get(engine.devtools).?.dev.window(name, options, context, callback)`) and picks the keys that show the tools (`dev.setToggleKeys(&.{ .f1, .ctrl_p })`), see docs/devtools.md "Game windows" and "Toggle keys" |
 | `engine.agent` | Registers the `engine` query (ticks, seed and its source, pause state, the held failure) next to the game's own commands |
 | `engine.profiler` | Plots `engine.ticks` and puts the profiler overlay (`Config.profiler_key`, `gk-ctl profile show`) over the UI, under the dev overlay (`f.top`) |
 | `engine.saves` | Writes the game's save on `background`, `terminating` and at quit (before the game's `quit`); see "Saves" below. Nothing is written unless the game declares `Save` or registers a writer |
@@ -216,6 +217,25 @@ envelope, and `useWorld(Module, .{ .slot = .. })` picks the module in `plugins`.
 `on_terminating` or `on_quit` in `plugins` after `add`, or by leaving the plugin out (`engine.defaults` includes it). A save written in
 the game's own `event` or `quit` code (the older recipe) keeps working; delete it when moving to the plugin, or the quit saves twice.
 
+**Signed saves.** `saves.sign = true` in `plugins` (off by default) makes the plugin write signed saves ([formats/save.md](formats/save.md)
+"Signed saves") and report how far the save it loaded can be trusted: `ctx.get(engine.saves).?.trust` is `verified`, `first_seen`,
+`suspect` or `unchecked`. It detects edits and never changes or blocks a load: every parseable save loads with the same data. Turn it
+on one release after the release that ships a build that reads v2, because an older build answers `VersionMismatch` to a signed file.
+The key lives in the platform's secure storage ([host.md](host.md) "Save signing key"). Android is automatic, and the game needs
+`.maven.glue.credentials = true`. On iOS the plugin uses no key storage until the game ships `GkCredentials.swift` and sets
+`saves.key_backend = host.credentials.nativeKeyBackend()` in `plugins` (the plugin never references the iOS symbols otherwise, so a
+game without that file still links). Without a key store, and on desktop, saves stay v1 and `trust` stays `unchecked`.
+
+The order is fixed. `load` (or `prepareSigning(ctx)`) runs first, in `start`, before the game's own saves: on a device with no key it
+makes one in memory, signs every save already on disk (`Store.adopt`) and stores the key last, so a crash in between just repeats the
+work. Every load of that launch is `first_seen`. A save never makes a key: it uses the key that exists and writes plain v1 without
+one. So a game that never calls `load` (it starts a new run each launch, or it uses `setWriter`) must call `prepareSigning(ctx)` in
+`start`, or its saves stay unsigned. No other save may be in flight then: `adopt` rewrites files in place. If the storage cannot be read right now, the plugin never makes a new key: that launch saves
+plain v1 and `trust` is `unchecked`, so an honest player can be `suspect` later. Do not punish on `suspect` alone. A file `adopt`
+cannot read or write is retried on one more launch, then the key is stored anyway and that file loads as `suspect`. The key is not part
+of any snapshot and never logged; its Zig copy is zeroed in `deinit` (Java and the OS may hold copies until they are collected).
+Rolling back to an older genuine save is not detected.
+
 **Zero allocation, with exceptions.** The per-tick and per-frame rule (docs/architecture.md) holds once warm, except: the background,
 terminating and quit saves and `saveNow` (the document, its bytes and the store are made for the write and freed; a save is rare and
 the app is about to stop or the game chose the moment), the
@@ -259,7 +279,15 @@ pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExcee
 
 On screen the order is `below`, `layers`, `screens`, `above`, then `f.top` (the dev tools overlay, one optional layer; `engine.devtools` sets it); `f.display()` composes it into the `gpu.Frame` the drawer
 takes (always as `layers`, so it carries the paint table, textures and effects), and `f.text` is the shared glyph atlas.
+
 `f.get(Plugin)` is `ctx.get(Plugin).?` (it panics when the plugin was not added, and is a compile error for a plugin without a `State`). `f.readWorld(W)` is the game's World, const.
+
+`f.text_engine` is the ui plugin's text engine, set by the Loop before any `draw` hook runs, so every plugin and the game can lay out text
+of their own (`host.WorldText`, [host](host.md#world-text)) with or without screens attached. It is null without a host window (headless
+runs, tests) and when the ui plugin is not added, so check it. The Loop captures the engine's glyph uploads into `f.text` once per frame,
+after the game's `draw` and before `present` (and before the skipped-frame hold above), so every glyph laid out in the frame, by the
+screens or by the game, reaches the drawer in that frame. The Loop captures only while `f.text` is null, so a game that replaced the ui
+plugin and sets `f.text` itself is unaffected.
 
 `f.dt` is the real time in seconds since the previous drawn frame, for UI animation and other presentation work (a game need
 not read `SDL_GetTicksNS`). It equals `ctx.frame_dt`, which the game's and the plugins' `frame` hooks see (a UI tween advances

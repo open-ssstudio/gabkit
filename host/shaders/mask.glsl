@@ -7,8 +7,16 @@
 // (no inner knots) and a nine-slice. Outside the outer knots the mask is 0 (1 when inverted). No offscreen pass: the
 // position comes from gl_FragCoord, in the target's pixels, and maskHead.xy scales it to the UI's logical pixels.
 //
-// Mask textures bind at set 2 beside the sprite: binding 1 and 2 are level 0 as a 2D texture and as an array layer 0,
-// binding 3 and 4 level 1. The kind the level uses is in its flags; the other binding holds a placeholder.
+// Mask textures bind at set 2 beside the sprite: MASK_SAMPLER_BASE (default 1) and the next are level 0 as a 2D texture
+// and as an array layer 0, the two after them level 1. The kind the level uses is in its flags; the other binding holds
+// a placeholder. The uniform block is at set 3, binding MASK_UBO_BINDING (default 0). A material variant moves both
+// (material.glsl, -DMATERIAL_MASKED): its parameter block is binding 0 and its auxiliary texture sampler 1.
+#ifndef MASK_UBO_BINDING
+#define MASK_UBO_BINDING 0
+#endif
+#ifndef MASK_SAMPLER_BASE
+#define MASK_SAMPLER_BASE 1
+#endif
 struct MaskLevel {
     vec4 row0;  // xyz: u = dot(row0.xyz, vec3(pixel, 1)); w: the mask node's alpha
     vec4 row1;  // xyz: v likewise; w: flags (1 invert, 2 textured, 4 array texture)
@@ -17,14 +25,14 @@ struct MaskLevel {
     vec4 ux;    // texture coordinate at each x knot
     vec4 uy;
 };
-layout(set=3,binding=0,std140) uniform Mask {
+layout(set=3,binding=MASK_UBO_BINDING,std140) uniform Mask {
     vec4 maskHead;      // x, y: logical pixels per fragment pixel; z: levels in use (1 or 2)
     MaskLevel maskLevel[2];
 };
-layout(set=2,binding=1) uniform sampler2D maskImage0;
-layout(set=2,binding=2) uniform sampler2DArray maskArray0;
-layout(set=2,binding=3) uniform sampler2D maskImage1;
-layout(set=2,binding=4) uniform sampler2DArray maskArray1;
+layout(set=2,binding=MASK_SAMPLER_BASE) uniform sampler2D maskImage0;
+layout(set=2,binding=MASK_SAMPLER_BASE+1) uniform sampler2DArray maskArray0;
+layout(set=2,binding=MASK_SAMPLER_BASE+2) uniform sampler2D maskImage1;
+layout(set=2,binding=MASK_SAMPLER_BASE+3) uniform sampler2DArray maskArray1;
 
 float maskKnot(vec4 k, vec4 u, float p) {
     if (p < k.y) return mix(u.x, u.y, clamp((p - k.x) / max(k.y - k.x, 1e-6), 0.0, 1.0));

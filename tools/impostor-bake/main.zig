@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const asset_bake = @import("gk_asset_bake");
+const bake = @import("bake.zig");
+const layout_mod = @import("gk_impostor_layout");
 const pipeline = @import("pipeline.zig");
 const output = @import("output.zig");
 const Io = std.Io;
@@ -26,6 +28,9 @@ const usage =
     \\  --ppm N             texels per metre (24)
     \\  --scale S           the model's size as the game places it (1)
     \\  --no-normals        colour only: no normal texture (cheaper, one light per sprite)
+    \\  --emission          always write NAME-emission.png (black when the model glows nowhere); by default it is written
+    \\                      only when a material of the model is emissive
+    \\  --no-emission       add the glow to the albedo, which then takes the lighting (the baker before the emission map)
     \\  --alpha-cut C       coverage a texel needs to stay in the card, 0 to 0.5 (0.25); 0.5 is a plain cut that loses thin parts
     \\  --supersample N     samples a texel side (4)
     \\  --atlas-width N     atlas width in texels (1024)
@@ -54,6 +59,7 @@ const Args = struct {
     ppm: f32 = 24,
     scale: f32 = 1,
     normals: bool = true,
+    emission: bake.Emission = .auto,
     alpha_cut: f32 = 0.25,
     supersample: u32 = 4,
     atlas_width: u32 = 1024,
@@ -76,6 +82,10 @@ fn parseArgs(a: std.mem.Allocator, io: Io, argv: []const [:0]const u8) !Args {
             std.process.exit(0);
         } else if (std.mem.eql(u8, arg, "--no-normals")) {
             r.normals = false;
+        } else if (std.mem.eql(u8, arg, "--emission")) {
+            r.emission = .always;
+        } else if (std.mem.eql(u8, arg, "--no-emission")) {
+            r.emission = .fold;
         } else if (arg.len > 2 and std.mem.startsWith(u8, arg, "--")) {
             i += 1;
             if (i >= argv.len) fail(io, "{s} needs a value", .{arg});
@@ -104,6 +114,12 @@ fn parseArgs(a: std.mem.Allocator, io: Io, argv: []const [:0]const u8) !Args {
     return r;
 }
 
+fn withoutKind(a: std.mem.Allocator, list: []const layout_mod.Texture, kind: layout_mod.TextureKind) ![]const layout_mod.Texture {
+    var out: std.ArrayList(layout_mod.Texture) = .empty;
+    for (list) |t| if (t.kind != kind) try out.append(a, t);
+    return out.items;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -126,6 +142,7 @@ pub fn main(init: std.process.Init) !void {
         .ppm = args.ppm,
         .scale = args.scale,
         .normals = args.normals or args.sprite_frames != null,
+        .emission = args.emission,
         .alpha_cut = args.alpha_cut,
         .supersample = args.supersample,
         .atlas_width = args.atlas_width,
@@ -148,7 +165,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer baked.deinit();
     if (args.sprite_frames) |dir| try output.writeFrames(a, io, dir, baked);
-    if (!args.normals) baked.layout.textures = baked.layout.textures[0..1];
+    if (!args.normals) baked.layout.textures = try withoutKind(a, baked.layout.textures, .normal);
     try output.writeSet(a, io, args.out, name, baked);
 
     var buf: [512]u8 = undefined;

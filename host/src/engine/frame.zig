@@ -14,13 +14,14 @@ const Color = host.ui.draw.Color;
 const app_mod = @import("app.zig");
 const Ctx = app_mod.Ctx;
 const gk_world = @import("gk_world");
+const hostlog = @import("../log.zig");
 
 /// Capacities of one frame's lists. A game overrides them with `pub const frame_capacity: engine.FrameCapacity`.
 /// A list that fills past 80% logs one warning, and one that overflows fails the push with `error.CapacityExceeded`.
 pub const Capacity = struct {
     /// World commands under the UI.
     world: usize = 4096,
-    /// World commands over the UI (the profiler overlay uses up to 2048 of them, the failure line up to 1000).
+    /// World commands over the UI (the profiler overlay uses up to 2048 of them, the failure line up to 1000, the dev build banner up to 1000).
     overlay: usize = 4096,
     /// Explicit `gpu.Layer`s.
     layers: usize = 16,
@@ -65,7 +66,7 @@ pub fn List(comptime T: type) type {
             if (note.warned or l.len * 5 < l.buf.len * 4) return;
             note.warned = true;
             if (builtin.is_test and @import("app.zig").quiet_in_tests) return;
-            sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_APPLICATION, "engine: frame list \"%s\" is at 80%% of its capacity (%d); raise `frame_capacity`", note.name.ptr, @as(c_int, @intCast(l.buf.len)));
+            hostlog.line(.warn, "engine: frame list \"%s\" is at 80%% of its capacity (%d); raise `frame_capacity`", .{ note.name.ptr, @as(c_int, @intCast(l.buf.len)) });
         }
     };
 }
@@ -149,7 +150,13 @@ pub const Frame = struct {
     screens: List(gpu.UiLayer) = .{},
     /// Frame-level effects (screen wipes), run after the last layer.
     effects: List(gpu.FrameEffect) = .{},
-    /// The glyph atlas the UI screens share; the ui plugin sets it.
+    /// The text engine the ui plugin owns, for text a game lays out itself in `draw` (`host.WorldText`). The Loop sets it before
+    /// any `draw` hook runs, so it is there for every plugin and for the game, with or without screens attached. Null without a
+    /// host window (headless runs, tests), and when the ui plugin was replaced or not added: check it. Reserve layouts at setup
+    /// (`Engine.reserveText`); the glyph uploads are captured for you.
+    text_engine: ?host.ui.text_api.Engine = null,
+    /// The glyph atlas the UI screens and `text_engine` share. The Loop captures it once after the game's `draw`, so every
+    /// glyph laid out in the frame is in it; leave it null unless the game replaced the ui plugin and owns its engine.
     text: ?gpu.Text = null,
     composed: []gpu.Layer = &.{},
     /// The layer drawn after everything else, over the UI and `above`: the dev tools overlay (`engine.devtools` sets it

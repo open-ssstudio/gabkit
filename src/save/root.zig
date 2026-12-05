@@ -5,6 +5,8 @@ pub const migrate = @import("migrate.zig");
 pub const shape = @import("shape.zig");
 pub const module = @import("module.zig");
 pub const store = @import("store.zig");
+/// Signed saves: the MAC that detects edits (`docs/formats/save.md` "Signed saves").
+pub const sign = @import("sign.zig");
 pub const world = @import("world.zig");
 
 pub const Module = module.Module;
@@ -17,6 +19,9 @@ pub const intOf = migrate.intOf;
 pub const floatOf = migrate.floatOf;
 pub const setNumber = migrate.setNumber;
 pub const Store = store.Store;
+/// How far a loaded save can be trusted, and the key that signs saves: see `sign`.
+pub const Trust = sign.Trust;
+pub const Signer = sign.Signer;
 pub const LockEntry = shape.LockEntry;
 pub const schema_version = Doc.schema_version;
 pub const max_depth = Doc.max_depth;

@@ -116,7 +116,7 @@ Render, text and audio allocate through counting allocators tagged `render`, `te
 
 `draw` fills an `engine.Frame` from storage allocated at setup: `f.clear`, `f.solid(x, y, w, h, color)`, `f.world(...)`
 (under everything), `f.layer(gpu.Layer)`, `f.screens`, `f.over(...)` (over the UI), `f.effects`, plus `f.ctx`,
-`f.alpha`, `f.dt`, `f.size` (drawable pixels), `f.text`, `f.top` (the dev overlay layer, drawn last), `f.readWorld(World)` and `f.get(Plugin)` (panics when not added). Lists are fixed
+`f.alpha`, `f.dt`, `f.size` (drawable pixels), `f.text`, `f.text_engine` (the ui plugin's text engine, for text the game lays out in `draw`; the Loop captures the glyphs after `draw`), `f.top` (the dev overlay layer, drawn last), `f.readWorld(World)` and `f.get(Plugin)` (panics when not added). Lists are fixed
 capacity, fail with `error.CapacityExceeded` and warn at 80%; size them with `pub const frame_capacity:
 engine.FrameCapacity = .{ .world = 8192, .overlay = 4096, .layers = 16, .screens = 8, .effects = 4 }`.
 

@@ -1,0 +1,26 @@
+.{
+    .kind = .component,
+    .name = "TLinkBtn",
+    .root = .{
+        .name = "TLinkBtn",
+        .size = .{ .w = 200, .h = 30 },
+        .children = .{
+            .{
+                .name = "T",
+                .offset = .{ 4, 3 },
+                .size = .{ .w = 190, .h = 24 },
+                .text = .{ .str = .{ .rich = "Fire <link=kw:burn>Burn</link>" }, .style = "body", .wrap = .none },
+            },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+            .focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

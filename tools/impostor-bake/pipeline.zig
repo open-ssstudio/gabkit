@@ -22,6 +22,7 @@ pub const Request = struct {
     scale: f32 = 1,
     /// Bake the normal texture (sprite frames need it too).
     normals: bool = true,
+    emission: bake.Emission = .auto,
     alpha_cut: f32 = 0.25,
     supersample: u32 = 4,
     atlas_width: u32 = 1024,
@@ -262,6 +263,7 @@ pub fn bakeModel(gpa: std.mem.Allocator, io: Io, req: Request) !bake.Baked {
         .supersample = req.supersample,
         .atlas_width = req.atlas_width,
         .normals = req.normals,
+        .emission = req.emission,
         .alpha_cut = req.alpha_cut,
     });
 }

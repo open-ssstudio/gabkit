@@ -7,6 +7,8 @@ const dev_enabled = @import("host_options").agent_control;
 const no_dev_gain: u32 = 0xffffffff;
 /// The bus-insert hook: `Insert`, `VTable`, `Info`, `Key`, `Shared`, `Bound`, `vtableOf` (docs/host.md "Bus inserts").
 pub const insert = @import("audio/insert.zig");
+/// Sound cues with variations, pitch and volume ranges and copy limits: `cues.Bank` (docs/host.md "Sound cues").
+pub const cues = @import("audio/cues.zig");
 /// The built-in inserts, written against `insert` only.
 pub const defaults = struct {
     pub const lowpass = @import("audio/defaults/lowpass.zig");
@@ -17,6 +19,8 @@ const dbToGain = audio_policy.dbToVolume01;
 const Allocator = std.mem.Allocator;
 
 pub const sample_rate = 48_000;
+/// The most streams `Mixer.linkStreams` locks together: the leader and up to seven followers.
+pub const max_stream_layers = 8;
 /// The most `Options.max_inserts` accepts.
 pub const max_inserts_limit = 32;
 pub const Frame = [2]f32;
@@ -50,6 +54,8 @@ pub const Options = struct {
     /// Insert slots per insert bus (the longest chain). At most `max_inserts_limit` (the audio thread scans and sorts the
     /// slots of every insert bus at the start of each render); more is `error.InvalidCapacity`.
     max_inserts: usize = 4,
+    /// Voice groups `Mixer.voiceGroup` can hand out (8 bytes each). Every cue with several clips or a copy limit uses one.
+    groups: usize = 128,
 };
 /// Names an insert slot and the add that filled it; stale once the insert has been removed and its slot reclaimed.
 pub const InsertId = enum(u64) { _ };
@@ -59,10 +65,35 @@ pub const InsertOptions = struct {
     /// A bus (below `Options.insert_buses`) whose pre-insert signal the insert receives as `Info.key`.
     key_bus: ?usize = null,
 };
+/// What a play does when a copy limit is reached (`ClipOptions.max_voices`, `VoiceGroup.max_voices`).
+pub const LimitMode = enum {
+    /// The oldest copy fades out over 3 ms and the new one starts. The newest sound always plays.
+    steal_oldest,
+    /// The new play is skipped and the copies already playing run on. A skip is a normal outcome, not a lost command, so
+    /// `Mixer.droppedCommands` does not count it.
+    drop_new,
+};
 pub const ClipOptions = struct {
     bus: usize = 0,
+    /// The most copies of this clip that play at once.
     max_voices: usize = 4,
+    /// What a play does when `max_voices` copies are already playing.
+    at_limit: LimitMode = .steal_oldest,
 };
+/// A copy limit shared by every play that names it, whatever clip it plays: all the variations of a sound cue, or a
+/// class of sounds such as "boss sounds". Make one with `Mixer.voiceGroup`.
+pub const VoiceGroup = struct {
+    /// Zero means no group.
+    id: u32 = 0,
+    /// The most plays of the group that sound at once. For a play in the group this replaces its clip's own
+    /// `ClipOptions.max_voices` and `at_limit`; plays outside the group keep theirs. 0 sets no limit: the clip's own
+    /// limit applies and the group only records what started (`Mixer.groupProgress`).
+    max_voices: u16 = 0,
+    /// What a play past `max_voices` does: fade out the oldest voice of the group, or skip the new play.
+    at_limit: LimitMode = .steal_oldest,
+};
+/// See `Mixer.groupProgress`.
+pub const GroupProgress = struct { clip: ?ClipId, handle: u32 };
 /// What `setVoice` changes. A null field keeps the voice's current value (for volume and pan, its target and any ramp
 /// in flight), so changing one setting leaves the others alone.
 pub const VoiceParams = struct {
@@ -94,6 +125,8 @@ pub const PlayOptions = struct {
     /// finite value outside the range is clamped, NaN or infinity is `error.InvalidVoice`, as for volume and pitch.
     /// `setVoice` changes it while the voice plays.
     pan: f32 = 0,
+    /// Counts this play against a shared copy limit, which replaces its clip's own (`Mixer.voiceGroup`).
+    group: VoiceGroup = .{},
 };
 
 /// Left and right gains for a pan in [-1, 1]: with theta = (pan + 1) pi / 4, L = sqrt(2) cos(theta) and R = sqrt(2)
@@ -156,9 +189,14 @@ const Gain = struct {
 
     fn retarget(self: *Gain, target: f32) void {
         if (self.target == target) return;
+        self.retargetOver(target, fade_frames);
+    }
+
+    /// Always starts a new ramp from the current level, even to the target it already has.
+    fn retargetOver(self: *Gain, target: f32, frames: u32) void {
         self.target = target;
-        self.slope = (target - self.current) / fade_frames;
-        self.remaining = fade_frames;
+        self.slope = (target - self.current) / @as(f32, @floatFromInt(frames));
+        self.remaining = frames;
     }
 
     fn at(self: Gain, offset: usize) f32 {
@@ -203,6 +241,7 @@ const Voice = struct {
     fade_in: usize = 0,
     /// Pan position ramped like the gain. A voice whose pan is 0 and settled takes the unpanned mix path.
     pan: Gain = .{ .current = 0, .target = 0 },
+    group: VoiceGroup = .{},
 
     /// Whether the voice needs the panned mix path: a non-zero pan, or a ramp still running.
     fn panned(self: Voice) bool {
@@ -239,6 +278,16 @@ fn streamVolume(volume: f32) error{InvalidStream}!f32 {
 }
 
 const StreamRef = struct { slot: u32, generation: u32 };
+const StreamSet = [max_stream_layers]*Stream;
+
+/// `StreamRef` as one non-zero word, for `Stream.leader`.
+fn refWord(ref: StreamRef) u64 {
+    return @as(u64, ref.generation) << 32 | (@as(u64, ref.slot) + 1);
+}
+
+fn volumeWord(target: f32, frames: u32) u64 {
+    return @as(u64, frames) << 32 | @as(u32, @bitCast(target));
+}
 
 const Command = union(enum) {
     play: Voice,
@@ -251,6 +300,8 @@ const Command = union(enum) {
     stream_stop: struct { ref: StreamRef, frames: u32 },
     stream_pause: StreamRef,
     stream_resume: StreamRef,
+    /// `Mixer.linkStreams`: the followers join the leader's set. Applied in order with the other stream commands.
+    stream_link: struct { leader: StreamRef, followers: [max_stream_layers - 1]StreamRef, count: u8 },
     stream_crossfade: struct { from: StreamRef, to: StreamRef, frames: u32 },
     /// Hot reload: `to` replaces `from`. What happens is decided here, from where `from` is when the command arrives
     /// (earlier commands, a pending start for one, have been applied by then): playing crossfades, fading out to stop
@@ -356,9 +407,21 @@ const Stream = struct {
     generation: std.atomic.Value(u32) = .init(0),
     state: std.atomic.Value(StreamState) = .init(.ready),
     played: std.atomic.Value(u64) = .init(0),
-    /// The requested volume (an `f32` bit pattern), written by the game thread at any time and ramped to by the audio
-    /// thread; it takes no command slot, so volume changes every frame cannot crowd out stop commands.
-    volume_request: std.atomic.Value(u32) = .init(@bitCast(@as(f32, 1))),
+    /// The requested volume and its ramp, written by the game thread at any time and ramped to by the audio thread; it
+    /// takes no command slot, so volume changes every frame cannot crowd out stop commands. The low 32 bits are the
+    /// target (an `f32` bit pattern), the high 32 the ramp length in output frames (0 means the 3 ms default), so a
+    /// target and its length always arrive together.
+    volume_request: std.atomic.Value(u64) = .init(volumeWord(1, 0)),
+    /// The leader this stream follows, as `refWord` (0 for none). The audio thread sets it when a `stream_link` applies and
+    /// the game thread clears it at open; it is atomic because a stale command may still read it across a reopen. A
+    /// command on the leader runs on every open stream that names it, even once the leader itself has retired.
+    leader: std.atomic.Value(u64) = .init(0),
+    /// Game thread only: the link as `linkStreams` made it, which applies before the audio thread's `leader` does.
+    linked_to: u64 = 0,
+    linked_followers: u8 = 0,
+    /// Game thread only: a start, stop, crossfade or reload has been queued for this stream, so the audio thread may still
+    /// move it out of `ready`. `linkStreams` refuses such a stream.
+    requested: bool = false,
 
     // Written by the game thread at open, then read only.
     opened: ogg.Opened = undefined,
@@ -376,6 +439,8 @@ const Stream = struct {
     // Audio thread.
     mode: StreamState = .ready,
     volume: Gain = .{},
+    /// The last `volume_request` word `syncVolume` acted on.
+    volume_seen: u64 = volumeWord(1, 0),
     fade: Fade = .{},
     fade_end: FadeEnd = .none,
     /// Decoded source frames in `buffer`; frame 0 is one frame of history for the interpolator.
@@ -386,13 +451,32 @@ const Stream = struct {
     after_seek: bool = false,
 
     // A volume requested before the stream plays takes effect at once; later requests ramp over 3 ms.
+    // Acts on each new request word, so a new ramp length for the same target restarts the ramp from where the volume is.
     fn syncVolume(self: *Stream) void {
-        const target: f32 = @bitCast(self.volume_request.load(.monotonic));
+        const word = self.volume_request.load(.monotonic);
+        if (word == self.volume_seen) return;
+        self.volume_seen = word;
+        const target: f32 = @bitCast(@as(u32, @truncate(word)));
+        const frames: u32 = @intCast(word >> 32);
         if (self.mode == .ready) {
             self.volume = Gain.init(target);
         } else {
-            self.volume.retarget(target);
+            self.volume.retargetOver(target, if (frames == 0) fade_frames else frames);
         }
+    }
+
+    fn isUnplayed(self: *const Stream) bool {
+        return !self.requested and self.state.load(.monotonic) == .ready and self.phase.load(.acquire) == .open;
+    }
+
+    /// Whether both streams read the same source frames at the same output rate, the condition for staying in step.
+    fn sameTimeline(self: *const Stream, other: *const Stream) bool {
+        return self.total_frames == other.total_frames and self.ratio == other.ratio and self.loop == other.loop and
+            self.loop_start == other.loop_start and self.start_frame == other.start_frame;
+    }
+
+    fn requestedVolume(self: *const Stream) f32 {
+        return @bitCast(@as(u32, @truncate(self.volume_request.load(.monotonic))));
     }
 
     fn live(self: *const Stream, generation: u32) bool {
@@ -530,12 +614,23 @@ const RoutedBus = struct {
     key_peak: f32 = 0,
 };
 
+const no_clip: u32 = std.math.maxInt(u32);
+const no_handle: u32 = std.math.maxInt(u32);
+
+fn packProgress(clip: ?ClipId, handle: u32) u64 {
+    const high: u32 = if (clip) |c| @intCast(@backingInt(c)) else no_clip;
+    return @as(u64, high) << 32 | handle;
+}
+
 const Core = struct {
     voices: std.ArrayList(Voice),
     clips: []Clip,
     clip_count: std.atomic.Value(usize) = .init(0),
     /// Reload swaps applied per clip (audio thread writes, any thread reads).
     clip_generations: []std.atomic.Value(u32),
+    /// Per voice group (id - 1), written by the audio thread: the clip of the last play that started in the group (high
+    /// 32 bits, `no_clip` for none) and the handle (low 32 bits) of the last play of the group the thread has decided.
+    group_progress: []std.atomic.Value(u64),
     streams: []Stream,
     stream_scratch: [chunk_frames]Frame = undefined,
     profile: profiler.AudioRecorder = .{},
@@ -574,13 +669,16 @@ const Core = struct {
         const generations = try allocator.alloc(std.atomic.Value(u32), options.clips);
         errdefer allocator.free(generations);
         @memset(generations, .init(0));
+        const group_progress = try allocator.alloc(std.atomic.Value(u64), options.groups);
+        errdefer allocator.free(group_progress);
+        @memset(group_progress, .init(packProgress(null, no_handle)));
         const streams = try allocator.alloc(Stream, options.streams);
         errdefer allocator.free(streams);
         @memset(streams, .{});
         const buses = try allocator.alloc(SharedGain, options.buses);
         errdefer allocator.free(buses);
         @memset(buses, .{});
-        var core: Core = .{ .voices = voices, .clips = clips, .clip_generations = generations, .streams = streams, .buses = buses };
+        var core: Core = .{ .voices = voices, .clips = clips, .clip_generations = generations, .group_progress = group_progress, .streams = streams, .buses = buses };
         if (options.insert_buses != 0) {
             const max_index = std.math.maxInt(u16) - 1;
             if (options.insert_buses > options.buses or options.max_inserts == 0 or options.max_inserts > max_inserts_limit or options.insert_buses > max_index)
@@ -620,6 +718,7 @@ const Core = struct {
         allocator.free(self.streams);
         allocator.free(self.clips);
         allocator.free(self.clip_generations);
+        allocator.free(self.group_progress);
         allocator.free(self.buses);
         allocator.free(self.slots);
         allocator.free(self.chains);
@@ -678,26 +777,43 @@ const Core = struct {
                     break;
                 }
             },
-            .stream_start => |start| if (self.streamAt(start.ref)) |s| {
-                if (s.mode == .ready) s.begin(start.frames, .linear);
-            },
-            .stream_stop => |stop| if (self.streamAt(stop.ref)) |s| {
-                if (s.mode != .playing) {
-                    s.retire();
-                } else if (s.fade_end != .retire) {
-                    s.startFade(0, stop.frames, .linear, .retire);
+            .stream_start => |start| {
+                var buffer: StreamSet = undefined;
+                for (self.setOf(start.ref, &buffer)) |s| {
+                    if (s.mode == .ready) s.begin(start.frames, .linear);
                 }
             },
-            .stream_pause => |ref| if (self.streamAt(ref)) |s| {
-                if (s.mode == .playing and s.fade_end == .none) s.startFade(0, fade_frames, .linear, .pause);
+            .stream_stop => |stop| {
+                var buffer: StreamSet = undefined;
+                for (self.setOf(stop.ref, &buffer)) |s| {
+                    if (s.mode != .playing) {
+                        s.retire();
+                    } else if (s.fade_end != .retire) {
+                        s.startFade(0, stop.frames, .linear, .retire);
+                    }
+                }
             },
-            .stream_resume => |ref| if (self.streamAt(ref)) |s| {
-                if (s.mode == .paused) {
-                    s.mode = .playing;
-                    s.state.store(.playing, .monotonic);
-                    s.startFade(1, fade_frames, .linear, .none);
-                } else if (s.mode == .playing and s.fade_end == .pause) {
-                    s.startFade(1, fade_frames, .linear, .none);
+            .stream_pause => |ref| {
+                var buffer: StreamSet = undefined;
+                for (self.setOf(ref, &buffer)) |s| {
+                    if (s.mode == .playing and s.fade_end == .none) s.startFade(0, fade_frames, .linear, .pause);
+                }
+            },
+            .stream_resume => |ref| {
+                var buffer: StreamSet = undefined;
+                for (self.setOf(ref, &buffer)) |s| {
+                    if (s.mode == .paused) {
+                        s.mode = .playing;
+                        s.state.store(.playing, .monotonic);
+                        s.startFade(1, fade_frames, .linear, .none);
+                    } else if (s.mode == .playing and s.fade_end == .pause) {
+                        s.startFade(1, fade_frames, .linear, .none);
+                    }
+                }
+            },
+            .stream_link => |link| if (self.streamAt(link.leader) != null) {
+                for (link.followers[0..link.count]) |ref| {
+                    if (self.streamAt(ref)) |s| s.leader.store(refWord(link.leader), .monotonic);
                 }
             },
             .replace_clip => |swap| self.replaceClip(swap),
@@ -707,15 +823,36 @@ const Core = struct {
         return true;
     }
 
+    /// The stream `ref` names, if it is still open, then every open stream linked to it, in slot order. A leader that has
+    /// retired (it ended or its decoder failed) leaves its followers in the set, so they stay under its commands.
+    fn setOf(self: *Core, ref: StreamRef, buffer: *StreamSet) []*Stream {
+        var count: usize = 0;
+        if (self.streamAt(ref)) |s| {
+            buffer[0] = s;
+            count = 1;
+        }
+        const word = refWord(ref);
+        for (self.streams) |*s| {
+            // Phase first: a slot the game thread reopens stores `leader = 0` before it publishes `open`, so a slot seen open
+            // here has its current leader, never the one of the stream that used to live in it.
+            if (s.phase.load(.acquire) != .open or s.leader.load(.monotonic) != word) continue;
+            std.debug.assert(count < max_stream_layers);
+            buffer[count] = s;
+            count += 1;
+        }
+        return buffer[0..count];
+    }
+
     fn crossfade(self: *Core, from: StreamRef, to: StreamRef, frames: u32) void {
-        if (self.streamAt(from)) |s| {
+        var buffer: StreamSet = undefined;
+        for (self.setOf(from, &buffer)) |s| {
             if (s.mode != .playing) {
                 s.retire();
             } else if (s.fade_end != .retire) {
                 s.startFade(0, frames, .fall, .retire);
             }
         }
-        if (self.streamAt(to)) |s| switch (s.mode) {
+        for (self.setOf(to, &buffer)) |s| switch (s.mode) {
             .ready => s.begin(frames, .rise),
             .paused => {
                 s.mode = .playing;
@@ -797,16 +934,26 @@ const Core = struct {
         return if (s.live(ref.generation)) s else null;
     }
 
-    /// Releases the memory of finished streams. Game thread only.
+    /// Releases the memory of finished streams. A retired leader stays until its followers have retired too, so a command
+    /// on its id still reaches them. Game thread only.
     fn reclaimStreams(self: *Core, allocator: Allocator) usize {
         var count: usize = 0;
         for (self.streams) |*s| {
             if (s.phase.load(.acquire) != .retired) continue;
+            if (s.linked_followers != 0 and self.hasOpenFollower(s)) continue;
             s.release(allocator);
             s.phase.store(.free, .monotonic);
             count += 1;
         }
         return count;
+    }
+
+    fn hasOpenFollower(self: *const Core, leader: *const Stream) bool {
+        const word = refWord(.{ .slot = @intCast(leader - self.streams.ptr), .generation = leader.generation.load(.monotonic) });
+        for (self.streams) |*s| {
+            if (s.linked_to == word and s.phase.load(.acquire) == .open) return true;
+        }
+        return false;
     }
 
     /// Opens an Ogg stream into a free slot, ready to play. Game thread only.
@@ -850,7 +997,12 @@ const Core = struct {
         s.ratio = ratio;
         s.mode = .ready;
         s.volume = Gain.init(volume);
-        s.volume_request.store(@bitCast(volume), .monotonic);
+        s.volume_request.store(volumeWord(volume, 0), .monotonic);
+        s.leader.store(0, .monotonic);
+        s.linked_to = 0;
+        s.linked_followers = 0;
+        s.requested = false;
+        s.volume_seen = volumeWord(volume, 0);
         s.fade = .{};
         s.fade_end = .none;
         s.have = 1;
@@ -911,21 +1063,47 @@ const Core = struct {
         }
     }
 
+    const Placed = enum { started, skipped, lost };
+
+    /// Audio thread. Whether the play started, was skipped by a `drop_new` limit (a normal outcome), or was lost because
+    /// no voice could give way. Records the outcome for a grouped play. The caller counts only `false` as dropped.
     fn play(self: *Core, voice: Voice) bool {
+        const placed = self.place(voice);
+        const id = voice.group.id;
+        if (id != 0 and id <= self.group_progress.len) {
+            const slot = &self.group_progress[id - 1];
+            const clip: ?ClipId = if (placed == .started) voice.clip else blk: {
+                const old: u32 = @intCast(slot.load(.monotonic) >> 32);
+                break :blk if (old == no_clip) null else @fromBackingInt(@as(usize, old));
+            };
+            slot.store(packProgress(clip, @truncate(@backingInt(voice.handle))), .release);
+        }
+        return placed != .lost;
+    }
+
+    /// Applies the play's copy limit, then the pool limit. A grouped play with a group limit is counted against the group
+    /// only; any other play against its clip. At most one voice fades out.
+    fn place(self: *Core, voice: Voice) Placed {
+        const clip_options = self.clips[@backingInt(voice.clip)].options;
+        const limited = voice.group.id != 0 and voice.group.max_voices != 0;
+        const max_voices: usize = if (limited) voice.group.max_voices else clip_options.max_voices;
+        const at_limit = if (limited) voice.group.at_limit else clip_options.at_limit;
         const pool_full = self.voices.items.len == self.voices.capacity;
         var matches: usize = 0;
         var oldest_match: ?usize = null;
         var oldest_one_shot: ?usize = null;
         for (self.voices.items, 0..) |live, i| {
             if (!live.loop and oldest_one_shot == null) oldest_one_shot = i;
-            if (live.clip != voice.clip) continue;
+            if (if (limited) live.group.id != voice.group.id else live.clip != voice.clip) continue;
             matches += 1;
+            // A full pool never gives up a loop (music, beds) to a copy limit.
             if (oldest_match == null and (!pool_full or !live.loop)) oldest_match = i;
         }
-        const steal: ?usize = if (matches == self.clips[@backingInt(voice.clip)].options.max_voices)
-            oldest_match orelse return false
-        else if (pool_full)
-            oldest_one_shot orelse return false
+        const steal: ?usize = if (matches >= max_voices) blk: {
+            if (at_limit == .drop_new) return .skipped;
+            break :blk oldest_match orelse return .lost;
+        } else if (pool_full)
+            oldest_one_shot orelse return .lost
         else
             null;
 
@@ -936,7 +1114,7 @@ const Core = struct {
             self.fade(outgoing);
         }
         self.voices.appendAssumeCapacity(incoming);
-        return true;
+        return .started;
     }
 
     fn fade(self: *Core, original: Voice) void {
@@ -1213,6 +1391,7 @@ pub const Mixer = struct {
     /// Clip replacements the audio thread has not handed back yet (game thread only).
     swaps: std.ArrayList(*ClipSwap) = .empty,
     next_handle: u64 = 0,
+    next_group: u32 = 1,
     scratch: [chunk_frames]Frame = undefined,
     failed_writes: std.atomic.Value(usize) = .init(0),
     /// Offline mode (`enterOffline`): the device stays paused and the caller mixes with `renderOffline`. Game thread only.
@@ -1297,7 +1476,9 @@ pub const Mixer = struct {
         comptime std.debug.assert(@import("builtin").is_test);
         const limit = self.commands.write.load(.acquire);
         const clip_count = self.clipCount();
-        while (self.commands.pop(limit)) |command| _ = self.core.apply(command, clip_count);
+        while (self.commands.pop(limit)) |command| {
+            if (!self.core.apply(command, clip_count)) _ = self.commands.dropped.fetchAdd(1, .monotonic);
+        }
     }
 
     fn freeSwaps(self: *Mixer) void {
@@ -1504,7 +1685,9 @@ pub const Mixer = struct {
         if (state == .finished or prior.phase.load(.acquire) != .open) return null;
         if (self.commands.space() < 1) return error.CommandsFull;
         const frames = try fadeFrames(fade);
-        const volume: f32 = @bitCast(prior.volume_request.load(.monotonic));
+        if (prior.linked_to != 0 or prior.linked_followers != 0) return error.InvalidStream;
+        prior.requested = true;
+        const volume = prior.requestedVolume();
         const position = self.streamSourceFrame(old) orelse return null;
         var options: StreamOptions = .{
             .bus = prior.bus,
@@ -1543,7 +1726,8 @@ pub const Mixer = struct {
     /// Starts a stream that has not played yet, fading in over `fade_in` seconds (zero starts at full gain).
     /// Returns whether the command was queued.
     pub fn playStream(self: *Mixer, id: StreamId, fade_in: f32) error{ UnknownStream, InvalidStream }!bool {
-        const ref = try self.core.streamRef(id);
+        const ref = try self.leaderRef(id);
+        self.core.streams[ref.slot].requested = true;
         const frames: u32 = if (fade_in == 0) 0 else try fadeFrames(fade_in);
         return self.commands.push(.{ .stream_start = .{ .ref = ref, .frames = frames } });
     }
@@ -1552,16 +1736,25 @@ pub const Mixer = struct {
     /// finishes at once. Its slot is reclaimed by `reclaimStreams` or the next `openStream`.
     pub fn stopStream(self: *Mixer, id: StreamId, fade_out: f32) error{ UnknownStream, InvalidStream }!bool {
         const ref = try self.core.streamRef(id);
+        self.core.streams[ref.slot].requested = true;
         return self.commands.push(.{ .stream_stop = .{ .ref = ref, .frames = try fadeFrames(fade_out) } });
     }
 
     /// Fades a playing stream out over 3 ms and holds it. Its decoder stands still; `resumeStream` fades it back in.
-    pub fn pauseStream(self: *Mixer, id: StreamId) error{UnknownStream}!bool {
-        return self.commands.push(.{ .stream_pause = try self.core.streamRef(id) });
+    pub fn pauseStream(self: *Mixer, id: StreamId) error{ UnknownStream, InvalidStream }!bool {
+        return self.commands.push(.{ .stream_pause = try self.leaderRef(id) });
     }
 
-    pub fn resumeStream(self: *Mixer, id: StreamId) error{UnknownStream}!bool {
-        return self.commands.push(.{ .stream_resume = try self.core.streamRef(id) });
+    /// Fades a paused stream back in. A layer linked to a leader cannot be resumed on its own: use the leader, or get `error.InvalidStream`.
+    pub fn resumeStream(self: *Mixer, id: StreamId) error{ UnknownStream, InvalidStream }!bool {
+        return self.commands.push(.{ .stream_resume = try self.leaderRef(id) });
+    }
+
+    /// The ref of a stream that is not a follower: only a leader or a stream on its own takes calls that move playback.
+    fn leaderRef(self: *const Mixer, id: StreamId) error{ UnknownStream, InvalidStream }!StreamRef {
+        const ref = try self.core.streamRef(id);
+        if (self.core.streams[ref.slot].linked_to != 0) return error.InvalidStream;
+        return ref;
     }
 
     /// Ramps the stream's volume (clamped to [0, 1]) over 3 ms, or sets it at once before the stream plays. The request
@@ -1570,8 +1763,57 @@ pub const Mixer = struct {
     pub fn setStreamVolume(self: *Mixer, id: StreamId, volume: f32) error{ UnknownStream, InvalidStream }!bool {
         const target = try streamVolume(volume);
         const ref = try self.core.streamRef(id);
-        self.core.streams[ref.slot].volume_request.store(@bitCast(target), .monotonic);
+        self.core.streams[ref.slot].volume_request.store(volumeWord(target, 0), .monotonic);
         return true;
+    }
+
+    /// Ramps the stream's volume (clamped to [0, 1]) to `target` over `seconds` (at least 3 ms), for a layer that fades in
+    /// or out of a piece. The target and the length are stored together in one atomic, so like `setStreamVolume` it takes no
+    /// command slot, always returns true, and only the latest request before a block counts. Each new request restarts the
+    /// ramp from the current level, so a shorter fade cuts a longer one short (repeating the identical request changes
+    /// nothing). Before the stream plays, the target applies at once. Works on any
+    /// stream, linked or not, and on a layer alone.
+    pub fn fadeStreamVolume(self: *Mixer, id: StreamId, target: f32, seconds: f32) error{ UnknownStream, InvalidStream }!bool {
+        const level = try streamVolume(target);
+        const frames = try fadeFrames(seconds);
+        const ref = try self.core.streamRef(id);
+        self.core.streams[ref.slot].volume_request.store(volumeWord(level, frames), .monotonic);
+        return true;
+    }
+
+    /// Locks `followers` to `leader`, so every stream call on `leader` acts on all of them in the same audio block. Start,
+    /// pause, resume, stop and crossfade (as `from` or `to`) therefore stay locked to the sample. Each layer keeps its own
+    /// volume and bus; use `fadeStreamVolume` to bring layers in and out.
+    ///
+    /// Call it after opening the layers and before the first `playStream`. All layers must be unplayed and have the same
+    /// length, sample rate, `loop`, `loop_start` and `start_frame`, or this returns `error.InvalidStream` (so do a stream
+    /// linked already, a follower that is the leader, a duplicate, and more than `max_stream_layers - 1` followers in
+    /// all). `error.CommandsFull` means the command ring has no room: call again.
+    ///
+    /// On a follower, `playStream`, `pauseStream`, `resumeStream` and `crossfade` return `error.InvalidStream`, because they
+    /// would pull it out of step. `stopStream` ends that one layer. A layer whose decoder fails goes silent while the
+    /// others play on. A leader that has ended is kept until its followers end, so its id still controls them.
+    /// `reloadStream` on a linked stream returns `error.InvalidStream`.
+    pub fn linkStreams(self: *Mixer, leader: StreamId, followers: []const StreamId) error{ UnknownStream, InvalidStream, CommandsFull }!void {
+        const core = &self.core;
+        const leader_ref = try core.streamRef(leader);
+        const lead = &core.streams[leader_ref.slot];
+        if (followers.len == 0 or lead.linked_followers + followers.len > max_stream_layers - 1) return error.InvalidStream;
+        if (lead.linked_to != 0 or !lead.isUnplayed()) return error.InvalidStream;
+        var refs: [max_stream_layers - 1]StreamRef = undefined;
+        for (followers, 0..) |id, i| {
+            const ref = try core.streamRef(id);
+            const s = &core.streams[ref.slot];
+            if (ref.slot == leader_ref.slot or s.linked_to != 0 or s.linked_followers != 0 or !s.isUnplayed() or !lead.sameTimeline(s))
+                return error.InvalidStream;
+            for (refs[0..i]) |other| if (other.slot == ref.slot) return error.InvalidStream;
+            refs[i] = ref;
+        }
+        if (self.commands.space() < 1) return error.CommandsFull;
+        // Space was checked, and only this thread pushes: this cannot fail.
+        _ = self.commands.push(.{ .stream_link = .{ .leader = leader_ref, .followers = refs, .count = @intCast(followers.len) } });
+        lead.linked_followers += @intCast(followers.len);
+        for (refs[0..followers.len]) |ref| core.streams[ref.slot].linked_to = refWord(leader_ref);
     }
 
     /// Fades `from` out and `to` in over `seconds` with a constant-power curve (the gains' squares sum to one), then
@@ -1579,9 +1821,13 @@ pub const Mixer = struct {
     /// same audio block. `from` and `to` must differ (`error.InvalidStream`).
     pub fn crossfade(self: *Mixer, from: StreamId, to: StreamId, seconds: f32) error{ UnknownStream, InvalidStream }!bool {
         if (from == to) return error.InvalidStream;
+        const from_ref = try self.leaderRef(from);
+        const to_ref = try self.leaderRef(to);
+        self.core.streams[from_ref.slot].requested = true;
+        self.core.streams[to_ref.slot].requested = true;
         return self.commands.push(.{ .stream_crossfade = .{
-            .from = try self.core.streamRef(from),
-            .to = try self.core.streamRef(to),
+            .from = from_ref,
+            .to = to_ref,
             .frames = try fadeFrames(seconds),
         } });
     }
@@ -1608,8 +1854,31 @@ pub const Mixer = struct {
         return self.core.clip_count.load(.acquire);
     }
 
+    /// Makes a voice group: pass it as `PlayOptions.group`. At most `max_voices` plays that name it sound at once,
+    /// whatever clips they play, and `at_limit` says what a play past that does. The limit replaces the clip's own for
+    /// those plays. 0 means no group limit (see `VoiceGroup.max_voices`). `error.GroupCapacity` when `Options.groups`
+    /// are all in use.
+    pub fn voiceGroup(self: *Mixer, max_voices: u16, at_limit: LimitMode) error{GroupCapacity}!VoiceGroup {
+        if (self.next_group > self.core.group_progress.len) return error.GroupCapacity;
+        const id = self.next_group;
+        self.next_group += 1;
+        return .{ .id = id, .max_voices = max_voices, .at_limit = at_limit };
+    }
+
+    /// What the audio thread has done with the plays of a group, for choosing the next one: `clip` is the clip of the
+    /// last play that started (null if none has), and `handle` is the low 32 bits of the handle of the last play of the
+    /// group it has decided, started or skipped. Compare it with a `play` handle to learn whether the thread has caught
+    /// up. A group of this mixer only.
+    pub fn groupProgress(self: *const Mixer, group: VoiceGroup) GroupProgress {
+        if (group.id == 0 or group.id > self.core.group_progress.len) return .{ .clip = null, .handle = no_handle };
+        const packed_value = self.core.group_progress[group.id - 1].load(.acquire);
+        const clip: u32 = @intCast(packed_value >> 32);
+        return .{ .clip = if (clip == no_clip) null else @fromBackingInt(@as(usize, clip)), .handle = @truncate(packed_value) };
+    }
+
     /// Returns null if enqueueing would use a slot reserved for control commands.
-    /// The callback can also drop an enqueued play if no voice is eligible for replacement.
+    /// The callback can also drop an enqueued play if no voice is eligible for replacement (`droppedCommands` counts
+    /// those). A play skipped by a `drop_new` limit is not counted.
     pub fn play(self: *Mixer, clip: ClipId, options: PlayOptions) error{ UnknownClip, InvalidVoice }!?VoiceHandle {
         if (@backingInt(clip) >= self.clipCount()) return error.UnknownClip;
         const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch, .pan = options.pan }).validate();
@@ -1621,6 +1890,7 @@ pub const Mixer = struct {
             .gain = Gain.init(params.volume.?),
             .loop = options.loop,
             .pan = Gain.init(params.pan.?),
+            .group = options.group,
         } }))
             return null;
         self.next_handle +%= 1;
@@ -2453,9 +2723,9 @@ test "threaded callback drains commands while the producer publishes clips" {
     try std.testing.expect(stress.saw_final);
     try std.testing.expect(stress.chunks >= 2);
     try std.testing.expectEqual(@as(usize, clip_capacity), mixer.clipCount());
-    // The producer allocates one buffer per published clip after the four pool allocations (clips, their reload
-    // generations, streams, buses).
-    try std.testing.expectEqual(@as(usize, clip_capacity + 4), counting.allocations);
+    // The producer allocates one buffer per published clip after the five pool allocations (clips, their reload
+    // generations, voice groups, streams, buses).
+    try std.testing.expectEqual(@as(usize, clip_capacity + 5), counting.allocations);
 }
 
 test "threaded callback pans voices while the producer changes pan through setVoice" {
@@ -3627,7 +3897,7 @@ test "stream volume, bus and master gains scale the output" {
         try std.testing.expectApproxEqAbs(expected[0] * 0.125, frame[0], 1e-6);
     }
     // A later volume change ramps linearly over 3 ms.
-    core.streams[(try core.streamRef(id)).slot].volume_request.store(@bitCast(@as(f32, 1)), .monotonic);
+    core.streams[(try core.streamRef(id)).slot].volume_request.store(volumeWord(1, 0), .monotonic);
     var next: [fade_frames * 2]Frame = undefined;
     mixAll(&core, &next);
     for (next, reference[2000..][0..next.len], 0..) |frame, expected, i| {
@@ -3644,7 +3914,7 @@ test "a volume set just before the start is the level of the first frame" {
     defer core.deinit(allocator);
     const id = try core.openStream(allocator, fixtures.mono48, .{});
     // As when the game opens, sets the volume and starts within one frame, before the callback runs.
-    core.streams[(try core.streamRef(id)).slot].volume_request.store(@bitCast(@as(f32, 0.2)), .monotonic);
+    core.streams[(try core.streamRef(id)).slot].volume_request.store(volumeWord(0.2, 0), .monotonic);
     startStream(&core, id);
     var output: [fade_frames * 2]Frame = undefined;
     mixAll(&core, &output);
@@ -3874,11 +4144,410 @@ test "threaded callback runs streams while the producer opens, crossfades, stops
     try std.testing.expect(consumer.peak > 0);
 }
 
+fn linkedMixer(streams: usize) !Mixer {
+    return Mixer.initHeadless(std.testing.allocator, .{ .voices = 1, .clips = 1, .streams = streams });
+}
+
+/// Renders `out` in steps, as the audio callback would, and keeps the position.
+const Renderer = struct {
+    mixer: *Mixer,
+    out: []Frame,
+    pos: usize = 0,
+
+    fn run(self: *Renderer, frames: usize) void {
+        self.mixer.renderOffline(self.out[self.pos..][0..frames]);
+        self.pos += frames;
+    }
+
+    /// Start with a fade, pause, resume and stop across several loops of the 24,000-frame fixture.
+    fn script(self: *Renderer, id: StreamId) !void {
+        _ = try self.mixer.playStream(id, 0.01);
+        self.run(5001);
+        self.run(30_000);
+        _ = try self.mixer.pauseStream(id);
+        self.run(3001);
+        _ = try self.mixer.resumeStream(id);
+        self.run(40_000);
+        _ = try self.mixer.stopStream(id, 0.01);
+        self.run(2000);
+    }
+};
+
+test "linked layers start, pause, resume and loop on the same samples" {
+    const allocator = std.testing.allocator;
+    const total = 5001 + 30_000 + 3001 + 40_000 + 2000;
+    const options: StreamOptions = .{ .loop = true, .loop_start = 4000 };
+    var half = options;
+    half.volume = 0.5;
+    const solo = try allocator.alloc(Frame, total);
+    defer allocator.free(solo);
+    const pair = try allocator.alloc(Frame, total);
+    defer allocator.free(pair);
+
+    {
+        var mixer = try linkedMixer(1);
+        defer mixer.deinitHeadless();
+        const id = try mixer.openStream(fixtures.stereo44, options);
+        var renderer: Renderer = .{ .mixer = &mixer, .out = solo };
+        try renderer.script(id);
+    }
+    var mixer = try linkedMixer(2);
+    defer mixer.deinitHeadless();
+    const leader = try mixer.openStream(fixtures.stereo44, half);
+    const follower = try mixer.openStream(fixtures.stereo44, half);
+    try mixer.linkStreams(leader, &.{follower});
+    var renderer: Renderer = .{ .mixer = &mixer, .out = pair };
+    try renderer.script(leader);
+
+    // Two identical layers at half volume sum to exactly one stream at full volume (halving is exact): a layer that started
+    // or resumed a block late, or that lost its place at a loop, would differ.
+    for (solo, pair) |one, two| try std.testing.expectEqual(one, two);
+    var audible = false;
+    for (pair) |frame| audible = audible or frame[0] != 0;
+    try std.testing.expect(audible);
+    try std.testing.expectEqual(mixer.streamStatus(leader).?.played_frames, mixer.streamStatus(follower).?.played_frames);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(follower).?.state);
+    try std.testing.expectEqual(@as(usize, 2), mixer.reclaimStreams());
+    try std.testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
+}
+
+test "a crossfade moves a linked set and starts every layer of the next one together" {
+    const allocator = std.testing.allocator;
+    var mixer = try linkedMixer(4);
+    defer mixer.deinitHeadless();
+    const options: StreamOptions = .{ .loop = true };
+    const a = try mixer.openStream(fixtures.mono48, options);
+    const a2 = try mixer.openStream(fixtures.mono48, options);
+    const b = try mixer.openStream(fixtures.mono48, options);
+    const b2 = try mixer.openStream(fixtures.mono48, options);
+    try mixer.linkStreams(a, &.{a2});
+    try mixer.linkStreams(b, &.{b2});
+    const out = try allocator.alloc(Frame, 20_000);
+    defer allocator.free(out);
+    var renderer: Renderer = .{ .mixer = &mixer, .out = out };
+    _ = try mixer.playStream(a, 0);
+    renderer.run(3000);
+    try std.testing.expect(try mixer.crossfade(a, b, 0.05));
+    renderer.run(5000);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(a).?.state);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(a2).?.state);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(b).?.state);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(b2).?.state);
+    try std.testing.expectEqual(mixer.streamStatus(b).?.played_frames, mixer.streamStatus(b2).?.played_frames);
+    try std.testing.expectEqual(@as(usize, 2), mixer.reclaimStreams());
+}
+
+test "fadeStreamVolume ramps linearly over its length and brings a muted layer in" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    var mixer = try linkedMixer(2);
+    defer mixer.deinitHeadless();
+    const base = try mixer.openStream(fixtures.mono48, .{ .volume = 0.5 });
+    const layer = try mixer.openStream(fixtures.mono48, .{ .volume = 0 });
+    try mixer.linkStreams(base, &.{layer});
+    try std.testing.expectError(error.InvalidStream, mixer.fadeStreamVolume(layer, 1, -1));
+    try std.testing.expectError(error.InvalidStream, mixer.fadeStreamVolume(layer, std.math.nan(f32), 1));
+
+    const out = try allocator.alloc(Frame, 8000);
+    defer allocator.free(out);
+    var renderer: Renderer = .{ .mixer = &mixer, .out = out };
+    _ = try mixer.playStream(base, 0);
+    renderer.run(1000);
+    for (out[0..1000], reference[0..1000]) |got, want| try std.testing.expectEqual(want[0] * 0.5, got[0]); // the muted layer adds nothing
+    const fade_frames_total = 4800; // 0.1 s
+    try std.testing.expect(try mixer.fadeStreamVolume(layer, 0.5, 0.1));
+    renderer.run(7000);
+    for (0..7000) |i| {
+        const gain: f32 = 0.5 + 0.5 * @min(@as(f32, @floatFromInt(i)) / fade_frames_total, 1);
+        try std.testing.expectApproxEqAbs(reference[1000 + i][0] * gain, out[1000 + i][0], 2e-6);
+    }
+    try std.testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
+}
+
+test "fadeStreamVolume takes no command slot" {
+    var mixer = try linkedMixer(1);
+    defer mixer.deinitHeadless();
+    const id = try mixer.openStream(fixtures.mono48, .{});
+    const space = mixer.commands.space();
+    const write = mixer.commands.write.load(.monotonic);
+    try std.testing.expect(try mixer.fadeStreamVolume(id, 0.5, 2));
+    try std.testing.expectEqual(space, mixer.commands.space());
+    try std.testing.expectEqual(write, mixer.commands.write.load(.monotonic));
+}
+
+test "every new volume request restarts the ramp, whatever its length or target" {
+    var mixer = try linkedMixer(1);
+    defer mixer.deinitHeadless();
+    const id = try mixer.openStream(fixtures.mono48, .{ .loop = true, .volume = 0.5 });
+    var out: [4000]Frame = undefined;
+    _ = try mixer.playStream(id, 0);
+    mixer.renderOffline(out[0..1000]);
+    const volume = &mixer.core.streams[0].volume;
+
+    // A shorter fade to the same target cuts a longer one short.
+    _ = try mixer.fadeStreamVolume(id, 0, 4);
+    mixer.renderOffline(out[0..1000]);
+    try std.testing.expectEqual(@as(usize, 4 * sample_rate - 1000), volume.remaining);
+    _ = try mixer.fadeStreamVolume(id, 0, 0.1);
+    mixer.renderOffline(out[0..100]);
+    try std.testing.expectEqual(@as(usize, sample_rate / 10 - 100), volume.remaining);
+
+    // A plain set to the level a long fade is heading to ramps over 3 ms.
+    _ = try mixer.fadeStreamVolume(id, 1, 4);
+    mixer.renderOffline(out[0..1000]);
+    try std.testing.expect(volume.remaining > fade_frames);
+    _ = try mixer.setStreamVolume(id, 1);
+    mixer.renderOffline(out[0..100]);
+    try std.testing.expectEqual(@as(usize, fade_frames - 100), volume.remaining);
+    mixer.renderOffline(out[0..100]);
+    try std.testing.expectEqual(@as(f32, 1), volume.at(0));
+}
+
+test "a stream with a start, stop, crossfade or reload queued cannot be linked" {
+    var mixer = try linkedMixer(7);
+    defer mixer.deinitHeadless();
+    const options: StreamOptions = .{ .loop = true, .loop_start = 4000 };
+    const leader = try mixer.openStream(fixtures.stereo44, options);
+    const started = try mixer.openStream(fixtures.stereo44, options);
+    const stopped = try mixer.openStream(fixtures.stereo44, options);
+    const faded = try mixer.openStream(fixtures.stereo44, options);
+    const fade_to = try mixer.openStream(fixtures.stereo44, options);
+    const fresh = try mixer.openStream(fixtures.stereo44, options);
+    // Queued, not yet applied: the audio thread has not left `ready` for any of them.
+    _ = try mixer.playStream(started, 0);
+    _ = try mixer.stopStream(stopped, 0);
+    _ = try mixer.crossfade(faded, fade_to, 0.1);
+    try std.testing.expectEqual(StreamState.ready, mixer.streamStatus(started).?.state);
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{started}));
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{stopped}));
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{faded}));
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{fade_to}));
+    // As leader: play(L) then link, and stop(L) then link.
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(started, &.{leader}));
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(stopped, &.{leader}));
+    try mixer.linkStreams(leader, &.{fresh});
+}
+
+test "linkStreams checks the layers and followers refuse calls that would move them" {
+    var mixer = try linkedMixer(14);
+    defer mixer.deinitHeadless();
+    const options: StreamOptions = .{ .loop = true, .loop_start = 4000 };
+    const leader = try mixer.openStream(fixtures.stereo44, options);
+    const same = try mixer.openStream(fixtures.stereo44, options);
+    const other_length = try mixer.openStream(fixtures.mono48, .{ .loop = true, .loop_start = 4000 });
+    const other_loop = try mixer.openStream(fixtures.stereo44, .{ .loop = true, .loop_start = 5000 });
+    const one_shot = try mixer.openStream(fixtures.stereo44, .{});
+    const spare = try mixer.openStream(fixtures.stereo44, options); // matches the leader, so only its own guard can refuse it
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{other_length}));
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{other_loop}));
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{one_shot}));
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{}));
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{leader}));
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{ same, same }));
+    try mixer.linkStreams(leader, &.{same});
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(spare, &.{same})); // already a follower
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(same, &.{spare})); // a follower cannot lead
+    try std.testing.expectError(error.InvalidStream, mixer.reloadStream(same, fixtures.stereo44, null, 0.01));
+    try std.testing.expectError(error.InvalidStream, mixer.playStream(same, 0));
+    try std.testing.expectError(error.InvalidStream, mixer.pauseStream(same));
+    try std.testing.expectError(error.InvalidStream, mixer.resumeStream(same));
+    try std.testing.expectError(error.InvalidStream, mixer.crossfade(leader, same, 0.1));
+    try std.testing.expect(try mixer.setStreamVolume(same, 0.5));
+
+    // A leader takes seven followers in all.
+    var rest: [6]StreamId = undefined;
+    for (&rest) |*id| id.* = try mixer.openStream(fixtures.stereo44, options);
+    const extra = try mixer.openStream(fixtures.stereo44, options);
+    try mixer.linkStreams(leader, rest[0..6]);
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(leader, &.{extra}));
+
+    // A started stream cannot join.
+    _ = try mixer.playStream(extra, 0);
+    mixer.drainForTests();
+    try std.testing.expectError(error.InvalidStream, mixer.linkStreams(spare, &.{extra}));
+    try std.testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
+}
+
+test "a follower whose decoder fails goes silent and the layers around it play on" {
+    const allocator = std.testing.allocator;
+    const bytes = try allocator.dupe(u8, fixtures.multipage44);
+    defer allocator.free(bytes);
+    const damaged = try allocator.dupe(u8, fixtures.multipage44);
+    defer allocator.free(damaged);
+    var mixer = try linkedMixer(3);
+    defer mixer.deinitHeadless();
+    const options: StreamOptions = .{ .loop = true, .loop_start = 20_000 };
+    const leader = try mixer.openStream(bytes, options);
+    const bad = try mixer.openStream(damaged, options);
+    const good = try mixer.openStream(bytes, options);
+    try mixer.linkStreams(leader, &.{ bad, good });
+    // As in "a loop seek that fails": the open proved the loop point, then the seek is made to fail.
+    var pos = afterPages(damaged, 2);
+    while (true) {
+        const segments: usize = damaged[pos + 26];
+        var page: usize = 27 + segments;
+        for (damaged[pos + 27 ..][0..segments]) |size| page += size;
+        if (pos + page >= damaged.len) break;
+        std.mem.writeInt(u64, damaged[pos + 6 ..][0..8], 1, .little);
+        pos += page;
+    }
+    const out = try allocator.alloc(Frame, 100_000);
+    defer allocator.free(out);
+    var renderer: Renderer = .{ .mixer = &mixer, .out = out };
+    _ = try mixer.playStream(leader, 0);
+    renderer.run(100_000);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(bad).?.state);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(leader).?.state);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(good).?.state);
+    try std.testing.expect(mixer.streamStatus(good).?.played_frames == 100_000);
+    try std.testing.expectEqual(@as(usize, 1), mixer.reclaimStreams());
+    // The set still answers to the leader.
+    _ = try mixer.stopStream(leader, 0.01);
+    renderer.pos = 0;
+    renderer.run(1000);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(good).?.state);
+}
+
+test "a retired leader is kept until its followers end, and its id still controls them" {
+    const allocator = std.testing.allocator;
+    const damaged = try allocator.dupe(u8, fixtures.multipage44);
+    defer allocator.free(damaged);
+    var mixer = try linkedMixer(2);
+    defer mixer.deinitHeadless();
+    const options: StreamOptions = .{ .loop = true, .loop_start = 20_000 };
+    const leader = try mixer.openStream(damaged, options);
+    const follower = try mixer.openStream(fixtures.multipage44, options);
+    try mixer.linkStreams(leader, &.{follower});
+    var pos = afterPages(damaged, 2);
+    while (true) {
+        const segments: usize = damaged[pos + 26];
+        var page: usize = 27 + segments;
+        for (damaged[pos + 27 ..][0..segments]) |size| page += size;
+        if (pos + page >= damaged.len) break;
+        std.mem.writeInt(u64, damaged[pos + 6 ..][0..8], 1, .little);
+        pos += page;
+    }
+    const out = try allocator.alloc(Frame, 60_000);
+    defer allocator.free(out);
+    var renderer: Renderer = .{ .mixer = &mixer, .out = out };
+    _ = try mixer.playStream(leader, 0);
+    renderer.run(60_000);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(leader).?.state);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(follower).?.state);
+    try std.testing.expectEqual(@as(usize, 0), mixer.reclaimStreams()); // the leader waits for its follower
+    try std.testing.expect(mixer.streamStatus(leader) != null);
+    _ = try mixer.pauseStream(leader);
+    renderer.pos = 0;
+    renderer.run(1000);
+    try std.testing.expectEqual(StreamState.paused, mixer.streamStatus(follower).?.state);
+    _ = try mixer.stopStream(leader, 0.01);
+    renderer.pos = 0;
+    renderer.run(1000);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(follower).?.state);
+    try std.testing.expectEqual(@as(usize, 2), mixer.reclaimStreams());
+}
+
+test "dummy SDL driver plays two linked layers with a fade and allocates nothing on the callback path" {
+    const testing = std.testing;
+    const mem = SdlAllocations;
+    sdl.SDL_GetMemoryFunctions(&mem.original_malloc, &mem.original_calloc, &mem.original_realloc, &mem.original_free);
+    try testing.expect(sdl.SDL_SetMemoryFunctions(mem.malloc, mem.calloc, mem.realloc, mem.original_free));
+    defer _ = sdl.SDL_SetMemoryFunctions(mem.original_malloc, mem.original_calloc, mem.original_realloc, mem.original_free);
+    sdl.SDL_SetMainReady();
+    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE));
+    defer sdl.SDL_Quit();
+    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024", sdl.SDL_HINT_OVERRIDE));
+
+    var counting = testing.FailingAllocator.init(testing.allocator, .{});
+    var probe: AudioProbe = .{};
+    const mixer = try Mixer.init(counting.allocator(), .{ .voices = 1, .clips = 1, .streams = 2 });
+    defer mixer.deinit();
+    try testing.expect(sdl.SDL_SetAudioPostmixCallback(sdl.SDL_GetAudioStreamDevice(mixer.stream), AudioProbe.postmix, &probe));
+
+    const options: StreamOptions = .{ .loop = true, .loop_start = 4000 };
+    const base = try mixer.openStream(fixtures.stereo44, options);
+    const layer = try mixer.openStream(fixtures.stereo44, .{ .loop = true, .loop_start = 4000, .volume = 0 });
+    try mixer.linkStreams(base, &.{layer});
+    try testing.expect(try mixer.playStream(base, 0));
+    try mixer.@"resume"();
+    try probe.wait(4);
+
+    const zig_allocs = counting.allocations;
+    const sdl_allocs = mem.count.load(.monotonic);
+    try testing.expect(try mixer.fadeStreamVolume(layer, 1, 0.02));
+    try probe.wait(4);
+    try testing.expect(try mixer.pauseStream(base));
+    try probe.wait(2);
+    try testing.expect(try mixer.resumeStream(base));
+    try probe.wait(2);
+    try testing.expect(try mixer.fadeStreamVolume(layer, 0, 0.02));
+    try probe.wait(3);
+    try testing.expectEqual(zig_allocs, counting.allocations);
+    try testing.expectEqual(sdl_allocs, mem.count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), mixer.failedWrites());
+    try testing.expectEqual(mixer.streamStatus(base).?.played_frames, mixer.streamStatus(layer).?.played_frames);
+    try testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
+}
+
+test "threaded callback runs linked layers while the producer links, fades, pauses and stops them" {
+    const Consumer = struct {
+        mixer: *Mixer,
+        done: std.atomic.Value(bool) = .init(false),
+        bad: bool = false,
+
+        fn write(self: *@This(), frames: []const Frame) bool {
+            for (frames) |frame| {
+                for (frame) |sample| if (!std.math.isFinite(sample) or @abs(sample) > 2) {
+                    self.bad = true;
+                };
+            }
+            return true;
+        }
+
+        fn consume(self: *@This()) void {
+            while (!self.done.load(.acquire)) self.mixer.render(300, self, write);
+            self.mixer.render(chunk_frames * 3, self, write);
+        }
+    };
+
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counting.allocator();
+    var mixer: Mixer = .{
+        .allocator = allocator,
+        .core = try Core.init(allocator, .{ .voices = 1, .clips = 1, .buses = 1, .streams = 4 }),
+        .stream = undefined,
+    };
+    defer mixer.core.deinit(allocator);
+    var consumer: Consumer = .{ .mixer = &mixer };
+    const thread = try std.Thread.spawn(.{}, Consumer.consume, .{&consumer});
+    const rounds = 80;
+    {
+        defer thread.join();
+        defer consumer.done.store(true, .release);
+        for (0..rounds) |round| {
+            const lead = try openWhenFree(&mixer, fixtures.mono48, .{ .loop = true });
+            const layer = try openWhenFree(&mixer, fixtures.mono48, .{ .loop = true, .volume = 0, .copy = round % 2 == 0 });
+            try mixer.linkStreams(lead, &.{layer});
+            _ = try mixer.playStream(lead, 0.002);
+            _ = try mixer.fadeStreamVolume(layer, 1, 0.004);
+            std.Thread.yield() catch {};
+            _ = try mixer.fadeStreamVolume(layer, 0.25, 0.002);
+            _ = try mixer.pauseStream(lead);
+            _ = try mixer.resumeStream(lead);
+            std.Thread.yield() catch {};
+            _ = try mixer.stopStream(lead, 0.002);
+        }
+    }
+    try std.testing.expect(!consumer.bad);
+}
+
 test {
     _ = insert;
     _ = defaults.lowpass;
     _ = defaults.duck;
     _ = @import("audio/insert_tests.zig");
+    _ = cues;
 }
 
 test "devtools builtins audio override preserves the mixer's requested gain" {

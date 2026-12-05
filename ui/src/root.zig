@@ -13,6 +13,8 @@ pub const text_api = @import("gk_ui_text_api");
 pub const tree = @import("tree.zig");
 pub const layout = @import("layout.zig");
 pub const draw = @import("draw.zig");
+/// Clipping of a filled sprite or nine-slice cell to quads; see docs/ui-stack.md, "Fill".
+pub const fill = @import("fill.zig");
 pub const emit = @import("emit.zig");
 pub const hit = @import("hit.zig");
 /// Bridge from a GabKit `loc` catalog to `Screen.setLocale`; see docs/loc.md.
@@ -25,6 +27,8 @@ pub const motion_bind = @import("motion_bind.zig");
 
 test {
     _ = zon;
+    _ = fill;
+    _ = @import("fill_test.zig");
     _ = zon_edit;
     _ = @import("zon_edit_test.zig");
     _ = uib;
@@ -38,6 +42,7 @@ test {
     _ = @import("hit_padding_test.zig");
     _ = @import("view3d_test.zig");
     _ = @import("rects_test.zig");
+    _ = @import("material_test.zig");
     _ = @import("text_fx_test.zig");
 }
 

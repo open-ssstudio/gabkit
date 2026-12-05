@@ -31,6 +31,8 @@ const Frame = frame_mod.Frame;
 const gk_world = @import("gk_world");
 const live_mod = @import("live.zig");
 const history_mod = @import("history.zig");
+const render = @import("render.zig");
+const ui_plugin = @import("ui.zig");
 
 /// What `Ctx.seed` is for a run that gives none. Only a build without agent control that nothing drives (no `--gk-seed`, no script, no
 /// `--gk-record`) takes a fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
@@ -115,6 +117,14 @@ pub fn Loop(comptime Game: type) type {
             /// hooks: `ready` sees the final World, fresh or restored.
             pub fn start(world: *Game.World, ctx: *Ctx) !void {
                 const app = appOf(ctx);
+                // A failed launch tears the started plugins down here, while the World still stands: their `deinit` sees
+                // it as it does at shutdown, and `ctx.world(W)` works in any `deinit`.
+                errdefer {
+                    var undo = ctx.*;
+                    undo.starting = false;
+                    const self: *Self = @alignCast(@fieldParentPtr("app", app));
+                    self.teardownPlugins(&undo);
+                }
                 for (app.plugins()) |*entry| {
                     if (entry.hooks.start) |hook| try app.require(.start, entry.name, hook(ctx, entry.state));
                     // Every plugin whose start passed (or that has none) gets its `deinit`.
@@ -208,10 +218,6 @@ pub fn Loop(comptime Game: type) type {
             if (@hasDecl(Game, "plugins")) try Game.plugins(&self.app) else try self.app.add(@import("defaults.zig").defaults);
             // A game that declares `Save` gets the saves plugin writing it (docs/engine.md "Saves").
             if (comptime @hasDecl(Game, "Save")) if (self.app.get(saves)) |s| s.autoWorld(Game.Save);
-            errdefer {
-                var ctx: Ctx = .{ .seed = options.seed, .ext = &self.app.ext };
-                self.teardownPlugins(&ctx);
-            }
             self.core = try Core.init(gpa, .{ .seed = options.seed, .hz = options.hz, .ext = &self.app.ext });
             // A game `start` that loaded a save took its clock (`Ctx.setClock`, GKIT-D106).
             self.app.ticks = self.core.tick_count;
@@ -226,6 +232,8 @@ pub fn Loop(comptime Game: type) type {
             // Before the game's `quit` and before any plugin deinit: the World and every plugin are whole. What `quit`
             // writes is not in this save; the background and terminating saves cover it.
             if (self.started) if (self.app.get(saves)) |s| s.quitSave(&ctx);
+            // The game's `quit` may free the effects the shader reloader watches: it lets go of them first.
+            if (self.app.get(render)) |r| render.unwatchPipes(r);
             if (self.started and @hasDecl(Game, "quit")) Game.quit(self.core.world, &ctx);
             self.teardownPlugins(&ctx);
             self.app.resumeRun();
@@ -344,6 +352,10 @@ pub fn Loop(comptime Game: type) type {
             var f = self.storage.frame(&ctx, alpha, size);
             // `draw` and `present` read the World const through `f.readWorld`; `f.ctx.world` stays a `frame`-time tool.
             ctx.world_ptr = null;
+            // Before every `draw` hook, so plugins in any order and the game can lay out text, even when the ui plugin's own `draw` is skipped.
+            if (ctx.get(ui_plugin)) |ui_state| {
+                if (ui_state.engine) |*text_engine| f.text_engine = text_engine.apiEngine();
+            }
             for (app.plugins()) |*entry| {
                 const hook = entry.hooks.draw orelse continue;
                 if (failedHere(app, .draw, entry.id)) continue;
@@ -362,10 +374,35 @@ pub fn Loop(comptime Game: type) type {
                 try app.check(.draw, "game", r);
             }
             if (comptime live_mod.enabled) try self.drawNotice(&f);
-            if (!f.skip_present) for (app.plugins()) |*entry| {
+            // Once, after every layout of the frame (screens, plugins and the game's `draw`): the engine hands each upload out once.
+            if (f.text == null) if (f.text_engine) |text_engine| {
+                f.text = .capture(text_engine);
+            };
+            if (f.skip_present) self.holdText(&f) else for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
-                if (failedHere(app, .present, entry.id)) continue;
+                if (failedHere(app, .present, entry.id)) {
+                    // The held failure skips the render plugin's present as a skipped frame does: its glyph uploads wait.
+                    if (entry.id == gk_world.typeId(render)) self.holdText(&f);
+                    continue;
+                }
                 try app.checkAs(.present, entry.name, entry.id, hook(&f, entry.state));
+            }
+        }
+
+        /// The glyph uploads of a frame whose present does not run (`skipPresent`, or a held failure of the render plugin's
+        /// present) were captured above, and the text engine hands each out once, so the drawer keeps them for the next frame
+        /// that presents (`Drawer.holdText`). A game that replaced the render plugin owns its drawer and holds them itself. An atlas
+        /// with no layer left for them ends the run, as the render plugin's present does.
+        fn holdText(self: *Self, f: *const Frame) void {
+            const text = f.text orelse return;
+            const state = self.core.context().get(render) orelse return;
+            const drawer = &(state.drawer orelse return);
+            drawer.holdText(text) catch |failure| switch (failure) {
+                error.AtlasCapacity => {
+                    host.log.line(.warn, "%s", .{sdl.SDL_GetError()});
+                    app_mod.quit(f.ctx);
+                },
+                else => host.log.line(.warn, "engine: a skipped frame's glyph uploads could not be kept: %s", .{host.log.errorText(failure).ptr}),
             };
         }
 
@@ -427,13 +464,16 @@ pub fn Loop(comptime Game: type) type {
             const planned: ?live_mod.Restore = if (comptime live_mod.enabled) planRestore(hc) else null;
             // `--gk-record` saves the seed it ran with.
             hc.agent.seed = seed;
-            if (entropy) sdl.SDL_Log("engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", @as(c_ulonglong, seed), @as(c_ulonglong, seed));
+            if (entropy) host.log.line(.info, "engine: seed %llu from the OS; pass --gk-seed %llu to repeat this run", .{ @as(c_ulonglong, seed), @as(c_ulonglong, seed) });
             try self.setup(hc.gpa, hc, args, .{ .seed = seed, .hz = hz, .entropy = entropy, .restore = planned });
             hc.agent.seed = self.core.seed; // a loaded save's seed
             // Once per process, after `start` and any restore (the restore keeps the World's address, so the tunables
             // registered by pointer stay valid).
-            try @import("world_agent.zig").register(Self, self, &hc.agent);
-            try @import("world_agent.zig").registerTunables(Self, self);
+            // A hardened build links no World path: the World actions and tunables carry every field name (docs/host.md "Hardened builds").
+            if (comptime !host.log.harden) {
+                try @import("world_agent.zig").register(Self, self, &hc.agent);
+                try @import("world_agent.zig").registerTunables(Self, self);
+            }
             if (comptime live_mod.enabled) {
                 if (self.live.restored) {
                     const r = planned.?;

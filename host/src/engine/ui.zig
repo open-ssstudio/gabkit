@@ -9,6 +9,7 @@ const hostOf = @import("app.zig").hostOf;
 const appOf = @import("app.zig").appOf;
 const sdl = host.sdl;
 const Frame = @import("frame.zig").Frame;
+const hostlog = @import("../log.zig");
 
 pub const name = "ui";
 pub const transient = true;
@@ -24,6 +25,9 @@ pub const Options = struct {
     name: ?[]const u8 = null,
     /// The screen's texture table, indexed by `TextureId`. The game owns and fills it, with `load` or before attaching.
     textures: []?gpu.Texture = &.{},
+    /// The materials of the screen's nodes (`Tree.setMaterial`): a node's one-based slot indexes this table, which the game
+    /// owns and may change every frame (docs/host.md "Materials on UI nodes"). Empty when no node has a material.
+    materials: []const gpu.Material = &.{},
     load: ?Loader = null,
     userdata: ?*anyopaque = null,
 };
@@ -31,6 +35,10 @@ pub const Options = struct {
 const Slot = struct { screen: *host.ui.Screen, options: Options };
 
 pub const State = struct {
+    /// How `start` builds the text engine: the fonts (`assets`, `default_fonts`, `font_root`), the atlas, the interface
+    /// language and the rest of `host.text.Options`. Set it in `plugins` after `add`, before the plugins start, and
+    /// keep what it points at (font assets and bytes) alive for the whole run. The default is the bundled fonts.
+    text_options: host.text.Options = .{},
     /// Add styles with `engine.addStyle`, and pass `engine.apiEngine()` to `Project.create`. Allocates through a
     /// counting view tagged "text".
     engine: ?host.text.Engine = null,
@@ -100,7 +108,7 @@ pub const State = struct {
 };
 
 pub fn start(s: *State, ctx: *Ctx) !void {
-    if (hostOf(ctx) != null) s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, .{});
+    if (hostOf(ctx) != null) s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, s.text_options);
     try s.slots.ensureTotalCapacity(s.gpa(), reserved_screens);
 }
 
@@ -108,7 +116,7 @@ pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) void {
     if (ev != .low_memory or !s.trim_on_low_memory or appOf(ctx).past) return;
     const engine = &(s.engine orelse return);
     const freed = engine.trim();
-    if (freed != 0) sdl.SDL_Log("engine: low memory: the text engine released %d KiB", @as(c_int, @intCast(freed / 1024)));
+    if (freed != 0) hostlog.line(.info, "engine: low memory: the text engine released %d KiB", .{@as(c_int, @intCast(freed / 1024))});
 }
 
 pub fn deinit(s: *State, ctx: *Ctx) void {
@@ -125,18 +133,33 @@ pub fn draw(s: *State, f: *Frame) !void {
     for (s.slots.items) |slot| {
         const screen = slot.screen;
         screen.view = hc.metrics.apply(&screen.runtime);
-        // Glyph uploads stay pending until every screen has painted and its textures are resident.
+        // Glyph uploads stay pending until the Loop captures them, after every screen and the game's `draw`.
         const painted = try screen.collectPaint(true);
         if (slot.options.load) |load| try load(slot.options.userdata, f.ctx, painted.list, slot.options.textures);
-        try f.screens.push(.{
-            .commands = painted.list.commands,
-            .paint_table = painted.list.paint_table,
-            .mask_table = painted.list.mask_table,
-            .textures = slot.options.textures,
-            .canvas_scale = painted.canvas_scale,
-        });
+        try f.screens.push(layerOf(slot.options, painted.list, painted.canvas_scale));
     }
-    if (s.engine) |*engine| f.text = .capture(engine.apiEngine());
+}
+
+fn layerOf(options: Options, list: host.ui.draw.CommandList, canvas_scale: f32) gpu.UiLayer {
+    return .{
+        .commands = list.commands,
+        .paint_table = list.paint_table,
+        .mask_table = list.mask_table,
+        .materials = options.materials,
+        .textures = options.textures,
+        .canvas_scale = canvas_scale,
+    };
+}
+
+test "engine ui: the layer carries the screen's tables, the material table included" {
+    const materials = [_]gpu.Material{.grayscale(1)};
+    var textures: [1]?gpu.Texture = .{null};
+    const list: host.ui.draw.CommandList = .{ .textures = &.{}, .commands = &.{} };
+    const layer = layerOf(.{ .textures = &textures, .materials = &materials }, list, 2);
+    try std.testing.expectEqual(@as(usize, 1), layer.materials.len);
+    try std.testing.expectEqual(@as(usize, 1), layer.textures.len);
+    try std.testing.expectEqual(@as(f32, 2), layer.canvas_scale);
+    try std.testing.expectEqual(@as(usize, 0), layerOf(.{}, list, 1).materials.len);
 }
 
 test "engine ui: screens attach without a cap, and a detach keeps the capacity so a re-attach allocates nothing" {

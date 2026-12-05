@@ -150,8 +150,8 @@ _ = screen.step(dt_real);                               // state transitions
 
 | Target | Value | Relayout |
 |---|---|---|
-| `.property = p` for the interpolable set: `x`, `y`, `x_percent`, `y_percent`, `rotation`, `alpha` (int), `tint` (colour), a size mode of one kind (`w`, `h` as px, percent...), set size bounds, `pivot`, `padding`, `gap`, `border`, `border_scale`, `line_height` | per property: f32, vec2, int or colour (`node.motionSource(target)` tells the kind and the current value) | as for `node.set` |
-| `.scale` | vec2, paint scale about the paint pivot | none |
+| `.property = p` for the interpolable set: `x`, `y`, `x_percent`, `y_percent`, `rotation`, `alpha` (int), `fill_amount` (a progress ring or bar), `tile_offset` (a scrolling sprite, vec2, any finite value), `tint` (colour), a size mode of one kind (`w`, `h` as px, percent...), set size bounds, `pivot`, `padding`, `gap`, `border`, `border_scale`, `line_height` | per property: f32, vec2, int or colour (`node.motionSource(target)` tells the kind and the current value) | as for `node.set` |
+| `.scale` | vec2, paint scale about the paint pivot (`px`, `py`, or `PaintTransform.pivot` when set) | none |
 | `.scale_uniform` | f32, both paint scale axes | none |
 | `.paint_offset` | vec2, paint translation in canvas pixels | none |
 | `.paint_rotation` | f32, degrees added to `rotation` | none |
@@ -174,7 +174,7 @@ whose motion has ended, after writing the final value.
 - **A direct `node.set` of a bound property cancels the motion** (a `cancelled` event is queued, the property keeps the
   set value), the same way it cancels a state transition. For an item of a sequence only the binding is dropped, and
   the sequence goes on while another item (of any tree) is still bound; once nothing holds it any more it is cancelled,
-  as when the node is removed. `setPaintTransform` cancels the paint-target motions of the node. `setPaintChannels` writes only the given channels (scale, offset, rotation, tint) and cancels only the motions bound to those; `motionEnd` reads where the motions on a target end (`Motions.endLanes`: the value at the end of the last pass, so a yoyo with an even count ends on `from` and an incremental tween on `to` plus its steps, through the curve; a punch or shake's origin). It is of the bound item that ends last (`Motions.endTime`), and null when that motion, or an enclosing sequence, loops endlessly (or the sequence loops at all): such a motion has no end value.
+  as when the node is removed. `setPaintTransform` cancels the paint-target motions of the node. `setPaintChannels` writes only the given channels (scale, offset, rotation, tint, pivot; the pivot has no motion target) and cancels only the motions bound to those; `motionEnd` reads where the motions on a target end (`Motions.endLanes`: the value at the end of the last pass, so a yoyo with an even count ends on `from` and an incremental tween on `to` plus its steps, through the curve; a punch or shake's origin). It is of the bound item that ends last (`Motions.endTime`), and null when that motion, or an enclosing sequence, loops endlessly (or the sequence loops at all): such a motion has no end value.
 - **A state selection that writes a bound property cancels the motion** and, with a transition declared, starts a state
   transition from the value on screen. A state that does not write the property leaves the motion running.
 - **A state transition that starts on a property cancels the motion on it.**
@@ -217,6 +217,35 @@ whose motion has ended, after writing the final value.
 - **Storage:** `reserveMotionBinds(n)` sizes the table (one entry per target in flight). `BindingCapacity` when full;
   re-binding a bound target needs no free entry. Growing the table keeps the live binds. Binding a tint reserves its colour string once; `applyMotions` and the
   writes never allocate.
+
+## Sprite poses
+
+`gk_motion.Pose` (`src/motion/pose.zig`) is for world sprites that move because of something that just happened: a
+lunge, a hit squash, a ring after a landing. It is a value, not a bank. The game keeps the age of each event and asks
+for the pose of that age every frame, so there is no state to save, no handle to cancel and nothing to allocate. Use
+`Motions` when the game wants a playback it can start, loop and poll, and `Pose` when the age is already in the game's
+own state.
+
+```zig
+const m = gk.motion;
+// t is seconds since the hero attacked.
+const pose = m.Pose.lunge(toward, 5 * (1 - m.eased(.out_cubic, t / 0.08)))
+    .with(.squash(0.3 * m.wobble(t, 5, 0.11)));
+// pose.move, pose.scale, pose.turn, pose.flash go to the sprite fields.
+```
+
+| Piece | What it gives |
+|---|---|
+| `Pose = { move, scale, turn, flash }` | Offset, scale around the pivot, radians clockwise, flash weight. `.{}` is the rest pose. |
+| `a.with(b)` | Moves, turns and flashes add, scales multiply. `a.with(b)` and `b.with(a)` have the same bits; chains fold from the left. |
+| `Pose.lunge(toward, distance)` | `move = toward * distance`. `toward` is a unit direction. |
+| `Pose.squash(a)` | Scale `{1 + a, 1 - a}`: wider and shorter for a positive `a`. |
+| `eased(ease, t)` | An ease of `t` held to 0 to 1, so a finished animation is exactly at rest even for `out_back`. 0 for NaN. |
+| `wobble(t, hz, decay)` | `sin(tau * hz * t) * e^(-t / decay)`. 0 before the kick (`t < 0`), for a `decay` of 0 or less, and for NaN or infinite input. |
+| `bump(t)` | `sin(pi * t)`: 0 at 0 and 1, 1 in the middle, exactly 0 outside. |
+
+Everything goes through `gk_numeric.dmath`, so the values are bit-identical on every platform (the goldens are in the
+tests). To drive a field from a tween, read it from the bank: `pose.move = bank.get([2]f32, h) orelse .{ 0, 0 }`.
 
 ## Choosing between motions, transitions and springs
 

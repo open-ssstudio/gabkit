@@ -6,6 +6,8 @@ pub const safe_area = @import("gk_ui_policy").safe_area;
 pub const assets = @import("src/assets.zig");
 pub const asset_pack = @import("src/asset_pack.zig");
 pub const crash = @import("src/crash.zig");
+/// The host's own log lines and `errorText`; a hardened build links none of their text (docs/host.md "Hardened builds").
+pub const log = @import("src/log.zig");
 pub const watchdog = @import("src/watchdog.zig");
 pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
@@ -13,8 +15,31 @@ pub const keyboard = @import("src/keyboard.zig");
 pub const gestures = @import("src/gestures.zig");
 /// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
 pub const power = @import("src/power.zig");
+/// Android surface scale: smaller window buffers that the display scales up (docs/host.md "Surface scale").
+pub const surface = @import("src/surface.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
 pub const haptics = @import("src/haptics.zig");
+/// Online and metered state of the default network, as a hint (docs/host.md "Connectivity").
+pub const connectivity = @import("src/connectivity.zig");
+/// Whether the player's own music is playing (docs/host.md "Audio focus").
+pub const music = @import("src/music.zig");
+/// The 2D camera and world view: `View2d` maps a canvas or a world to window pixels, `Camera2d` pans, zooms, shakes and punches it
+/// (docs/host.md "2D camera and world view").
+pub const view2d = @import("src/gpu/view2d.zig");
+pub const View2d = view2d.View2d;
+pub const Camera2d = view2d.Camera2d;
+/// World-anchored floating text and damage numbers (docs/host.md "World text").
+pub const WorldText = @import("src/world_text.zig");
+
+// Lazy analysis would skip the Android-only bodies in every build that does not call them; `zig build cross` must compile them.
+comptime {
+    if (@import("builtin").abi.isAndroid()) {
+        _ = &connectivity.Connectivity.start;
+        _ = &connectivity.Connectivity.stop;
+        _ = &connectivity.Connectivity.poll;
+        _ = &music.noteWillEnterForeground;
+    }
+}
 pub const code_cache_android = @import("src/code_cache_android.zig");
 /// Phone presets of `--gk-device` (docs/host.md "Fake safe area and device presets").
 pub const device_presets = @import("src/device_presets.zig");
@@ -62,6 +87,10 @@ pub const scene3d = @import("gk_scene3d");
 pub const mesh = @import("gk_mesh");
 /// Frame profiler: CPU scopes, counters, GPU time approximation and an overlay; docs/host.md "Frame profiler".
 pub const profiler = @import("src/profiler.zig");
+
+/// The built-in shader `name`, a declaration of `shaders`: the embedded pair at compile time, or in a live build (`shader_reload`) the
+/// reloaded one. Every built-in pipeline is made through it.
+pub const builtinShader = @import("src/gpu/builtin_shaders.zig").builtinShader;
 
 pub const shaders = struct {
     pub const vertex = .{ @embedFile("shaders/quad.vert.spv"), @embedFile("shaders/quad.vert.msl") };
@@ -111,6 +140,8 @@ pub const shaders = struct {
     pub const light_point = .{ @embedFile("shaders/light-point.frag.spv"), @embedFile("shaders/light-point.frag.msl") };
     pub const light_point_occluded = .{ @embedFile("shaders/light-point-occluded.frag.spv"), @embedFile("shaders/light-point-occluded.frag.msl") };
     pub const light_apply = .{ @embedFile("shaders/light-apply.frag.spv"), @embedFile("shaders/light-apply.frag.msl") };
+    /// 2D shapes (docs/host.md "2D shapes"): the distance-field fragment shader behind the sprite vertex stage.
+    pub const shape = .{ @embedFile("shaders/shape.frag.spv"), @embedFile("shaders/shape.frag.msl") };
     /// The 3D renderer (docs/3d.md "Renderer"): the metal-rough PBR mesh pass in its three alpha modes and the billboard pass.
     pub const pbr_vertex = .{ @embedFile("shaders/pbr.vert.spv"), @embedFile("shaders/pbr.vert.msl") };
     pub const pbr = .{ @embedFile("shaders/pbr.frag.spv"), @embedFile("shaders/pbr.frag.msl") };
@@ -182,22 +213,30 @@ pub const shaders = struct {
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
     pub const sprite_material_straight = .{ @embedFile("shaders/sprite-material-straight.frag.spv"), @embedFile("shaders/sprite-material-straight.frag.msl") };
     pub const sprite_material_straight_array = .{ @embedFile("shaders/sprite-material-straight-array.frag.spv"), @embedFile("shaders/sprite-material-straight-array.frag.msl") };
+    /// The same under a soft mask, for a UI node's material: straight-alpha, 2D and atlas array.
+    pub const sprite_material_masked_straight = .{ @embedFile("shaders/sprite-material-masked-straight.frag.spv"), @embedFile("shaders/sprite-material-masked-straight.frag.msl") };
+    pub const sprite_material_masked_straight_array = .{ @embedFile("shaders/sprite-material-masked-straight-array.frag.spv"), @embedFile("shaders/sprite-material-masked-straight-array.frag.msl") };
     /// `shaders/custom/checker.frag`, compiled through `scripts/shaders.sh` as a game's material shader would be: the
     /// worked example of docs/host.md "Sprite materials" and the custom-material test's shader.
     pub const checker = .{ @embedFile("shaders/custom/checker.frag.spv"), @embedFile("shaders/custom/checker.frag.msl") };
     pub const checker_array = .{ @embedFile("shaders/custom/checker-array.frag.spv"), @embedFile("shaders/custom/checker-array.frag.msl") };
     pub const checker_straight = .{ @embedFile("shaders/custom/checker-straight.frag.spv"), @embedFile("shaders/custom/checker-straight.frag.msl") };
     pub const checker_straight_array = .{ @embedFile("shaders/custom/checker-straight-array.frag.spv"), @embedFile("shaders/custom/checker-straight-array.frag.msl") };
+    pub const checker_masked_straight = .{ @embedFile("shaders/custom/checker-masked-straight.frag.spv"), @embedFile("shaders/custom/checker-masked-straight.frag.msl") };
+    pub const checker_masked_straight_array = .{ @embedFile("shaders/custom/checker-masked-straight-array.frag.spv"), @embedFile("shaders/custom/checker-masked-straight-array.frag.msl") };
     /// `shaders/custom/lit-normal.frag`: the normal-mapped sprite material (register it with `Drawer.registerMaterial`, two samplers; `gpu.normalMaterial` builds the sprite's material).
     pub const lit_normal = .{ @embedFile("shaders/custom/lit-normal.frag.spv"), @embedFile("shaders/custom/lit-normal.frag.msl") };
     pub const lit_normal_array = .{ @embedFile("shaders/custom/lit-normal-array.frag.spv"), @embedFile("shaders/custom/lit-normal-array.frag.msl") };
     pub const lit_normal_straight = .{ @embedFile("shaders/custom/lit-normal-straight.frag.spv"), @embedFile("shaders/custom/lit-normal-straight.frag.msl") };
     pub const lit_normal_straight_array = .{ @embedFile("shaders/custom/lit-normal-straight-array.frag.spv"), @embedFile("shaders/custom/lit-normal-straight-array.frag.msl") };
+    pub const lit_normal_masked_straight = .{ @embedFile("shaders/custom/lit-normal-masked-straight.frag.spv"), @embedFile("shaders/custom/lit-normal-masked-straight.frag.msl") };
+    pub const lit_normal_masked_straight_array = .{ @embedFile("shaders/custom/lit-normal-masked-straight-array.frag.spv"), @embedFile("shaders/custom/lit-normal-masked-straight-array.frag.msl") };
 };
 
 test {
     _ = app;
     _ = crash;
+    _ = log;
     _ = watchdog;
     _ = engine;
     _ = agent;
@@ -231,18 +270,27 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
+    _ = surface;
     _ = gestures;
     _ = haptics;
+    _ = connectivity;
+    _ = music;
+    _ = view2d;
+    _ = WorldText;
     _ = device_presets;
     _ = @import("src/engine/thermal.zig");
     _ = image;
     _ = @import("src/gpu/batch.zig");
+    _ = @import("src/gpu/shape2d.zig");
     _ = @import("src/gpu/uiparticles.zig");
     _ = @import("src/gpu/materials.zig");
+    _ = @import("src/gpu/builtin_shaders.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/sharp.zig");
+    _ = @import("tests/shape2d.zig");
     _ = @import("tests/post.zig");
     _ = @import("tests/post_hooks.zig");
+    _ = @import("tests/shader_live.zig");
     _ = @import("tests/frame_transitions.zig");
     _ = @import("tests/composite_hook.zig");
     _ = @import("tests/format_listener.zig");

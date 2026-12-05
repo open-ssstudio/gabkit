@@ -43,11 +43,15 @@ heading relative to the camera.
 |---|---|
 | `color` | RGB: the albedo with the renderer's metal and roughness response folded in, encoded with gamma 2.2. Alpha: the coverage, scaled so that an alpha test at 0.5 cuts where the baked coverage reaches `alpha_cut` |
 | `normal` | RGB: the surface normal in view space (x right, y up, z towards the camera) as `n * 0.5 + 0.5`. Alpha: 255 where the model is, 0 elsewhere |
-| `emission` | Reserved |
+| `emission` | RGB: the light the model gives off, clamped to 0..1 and encoded with gamma 2.2. Alpha: 255 where the model is. The runtime adds it after the lighting, so it is not dimmed at night. Written only for a model with an emissive material (or when asked for); the colour texture then holds the albedo without the glow. Same size and cells as `color` |
 | `depth` | Reserved |
 
 A reader ignores kinds it does not know. A set needs a `color` texture; the others are optional. A set without `normal` is lit once per
-sprite.
+sprite. A set without `emission` has no glow.
+
+The emission kind was reserved in version 1 and is now filled in, so the version stays 1. A runtime that does not know it ignores the file and
+draws the set correctly, only without the glow. Because the glow leaves the `color` texture, **baking a model with emissive materials gives
+different `color` bytes than before** (the baker's `--no-emission` keeps the old bytes). A model without emissive materials bakes as before.
 
 Texels the model does not cover hold the colour and normal of the nearest covered texel, so a linear fetch at an edge reads no black.
 

@@ -186,6 +186,9 @@ pub const Common = struct {
     name: []const u8 = "",
     /// Forces the kind. Needed only for a file whose extension names none (`raw`).
     kind: enum { auto, texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw, mesh } = .auto,
+    /// Encrypt the asset's pack entries (all the entries it produces: sprite pages, locale blobs...) with the bake's seal
+    /// key (docs/assets.md "Sealing"). Not part of the asset's cache key: the cache holds unencrypted objects.
+    seal: bool = false,
 };
 
 /// `S` with every field optional and null by default: a layer that sets only some fields.
@@ -234,6 +237,8 @@ pub const CommonProbe = Partial(Common);
 pub const Defaults = struct {
     /// Default pack for assets in this folder and below.
     pack: ?[]const u8 = null,
+    /// Default for `.seal` in this folder and below; a nearer folder or the asset's own sidecar overrides it.
+    seal: ?bool = null,
     /// File suffixes the scan skips here and below (`".psd"`, `"notes.txt"`); no leading dot is added.
     ignore: []const []const u8 = &.{},
     texture: Partial(Texture) = .{},
@@ -252,6 +257,7 @@ pub const Defaults = struct {
 /// The running layers of folder defaults on the way down the tree.
 pub const Layers = struct {
     pack: []const u8 = "",
+    seal: bool = false,
     ignore: []const []const u8 = &.{},
     texture: Partial(Texture) = .{},
     sprite_set: Partial(SpriteSet) = .{},
@@ -268,6 +274,7 @@ pub const Layers = struct {
     pub fn apply(l: Layers, a: Allocator, d: Defaults) Allocator.Error!Layers {
         var out = l;
         if (d.pack) |p| out.pack = p;
+        if (d.seal) |v| out.seal = v;
         if (d.ignore.len != 0) {
             const joined = try a.alloc([]const u8, l.ignore.len + d.ignore.len);
             @memcpy(joined[0..l.ignore.len], l.ignore);

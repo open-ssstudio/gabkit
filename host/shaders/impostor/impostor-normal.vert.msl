@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 8836414e4c2ef43804e442fae62241b6a85ae178880c50dde01cbe56f9c37a33
+// GabKit source SHA-256: 54710eceb897c8c22a02245a56f31e19b778b5c359676ad9951e853ae7323eb3
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -31,6 +31,13 @@ struct Enemy
     uint clip;
     float3 tint;
     float4 flash;
+};
+
+struct Cells
+{
+    uint2 a;
+    uint2 b;
+    float w;
 };
 
 struct Records
@@ -78,19 +85,21 @@ struct Lit
 struct main0_out
 {
     float2 v_uv [[user(locn0)]];
-    float3 v_colour [[user(locn1)]];
-    float3 v_dir [[user(locn2)]];
-    float3 v_tint [[user(locn3)]];
-    float4 v_flash [[user(locn4)]];
-    float4 v_fog [[user(locn5)]];
+    float2 v_uv2 [[user(locn1)]];
+    float3 v_mix [[user(locn2)]];
+    float3 v_colour [[user(locn3)]];
+    float3 v_dir [[user(locn4)]];
+    float3 v_tint [[user(locn5)]];
+    float4 v_flash [[user(locn6)]];
+    float4 v_fog [[user(locn7)]];
     float4 gl_Position [[position]];
 };
 
 static inline __attribute__((always_inline))
-Enemy enemyAt(thread const uint& id, const device Records& _155, constant Frame& _162)
+Enemy enemyAt(thread const uint& id, const device Records& _168, constant Frame& _175)
 {
-    uint4 a = _155.rec[_162.lit_info.y + (id * 2u)];
-    uint4 b = _155.rec[(_162.lit_info.y + (id * 2u)) + 1u];
+    uint4 a = _168.rec[_175.lit_info.y + (id * 2u)];
+    uint4 b = _168.rec[(_175.lit_info.y + (id * 2u)) + 1u];
     Enemy e;
     e.pos = as_type<float3>(a.xyz);
     e.scale = as_type<float>(a.w);
@@ -103,18 +112,18 @@ Enemy enemyAt(thread const uint& id, const device Records& _155, constant Frame&
 }
 
 static inline __attribute__((always_inline))
-float3 towardCamera(thread const float3& pos, constant Frame& _162)
+float3 towardCamera(thread const float3& pos, constant Frame& _175)
 {
-    float3 _257;
-    if (_162.back.w > 0.5)
+    float3 _270;
+    if (_175.back.w > 0.5)
     {
-        _257 = _162.back.xyz;
+        _270 = _175.back.xyz;
     }
     else
     {
-        _257 = fast::normalize(_162.eye.xyz - pos);
+        _270 = fast::normalize(_175.eye.xyz - pos);
     }
-    return _257;
+    return _270;
 }
 
 static inline __attribute__((always_inline))
@@ -124,73 +133,100 @@ float3 rightOf(thread const float3& b)
 }
 
 static inline __attribute__((always_inline))
-uint2 cellOf(thread const Enemy& e, thread const float3& b, constant Frame& _162)
+Cells cellsOf(thread const Enemy& e, thread const float3& b, constant Frame& _175)
 {
-    float n = _162.sprite.x;
-    float rel = e.heading - precise::atan2(b.x, b.z);
-    float k = mod(floor((rel * (n / 6.283185482025146484375)) + 0.5), n);
-    float4 c = _162.clips[e.clip & 15u];
-    float t = fast::max(e.time, 0.0) * c.z;
-    float _316;
-    if (c.w > 0.5)
+    float n = _175.sprite.x;
+    float x = (e.heading - precise::atan2(b.x, b.z)) * (n / 6.283185482025146484375);
+    bool blend = _175.blob.w > 0.5;
+    float low = floor(x);
+    float _315;
+    if (blend)
     {
-        _316 = mod(floor(t), c.y);
+        _315 = low;
     }
     else
     {
-        _316 = fast::min(floor(t), c.y - 1.0);
+        _315 = floor(x + 0.5);
     }
-    float f = _316;
-    uint idx = uint(((c.x + f) * n) + k);
-    uint cols = uint(_162.sprite.y);
-    return uint2(idx % cols, idx / cols);
+    float ka = mod(_315, n);
+    float kb = mod(low + 1.0, n);
+    float4 c = _175.clips[e.clip & 15u];
+    float t = fast::max(e.time, 0.0) * c.z;
+    float _350;
+    if (c.w > 0.5)
+    {
+        _350 = mod(floor(t), c.y);
+    }
+    else
+    {
+        _350 = fast::min(floor(t), c.y - 1.0);
+    }
+    float f = _350;
+    float row = (c.x + f) * n;
+    uint cols = uint(_175.sprite.y);
+    uint ia = uint(row + ka);
+    uint ib = uint(row + kb);
+    Cells r;
+    r.a = uint2(ia % cols, ia / cols);
+    r.b = uint2(ib % cols, ib / cols);
+    float _407;
+    if (blend)
+    {
+        _407 = x - low;
+    }
+    else
+    {
+        _407 = 0.0;
+    }
+    r.w = _407;
+    return r;
 }
 
 static inline __attribute__((always_inline))
-float4 ld(thread const uint& i, const device Lit& _395)
+float4 ld(thread const uint& i, const device Lit& _459)
 {
-    return as_type<float4>(_395.lit[i]);
+    return as_type<float4>(_459.lit[i]);
 }
 
 static inline __attribute__((always_inline))
-void gatherLights(thread const float3& world, thread float3& colour, thread float3& dir, constant Frame& _162, const device Lit& _395)
+void gatherLights(thread const float3& world, thread float3& colour, thread float3& dir, constant Frame& _175, const device Lit& _459)
 {
     colour = float3(0.0);
     dir = float3(0.0);
-    if (_162.look.w < 0.5)
+    if (_175.look.w < 0.5)
     {
         return;
     }
-    float4 clip = _162.view_proj * float4(world, 1.0);
+    float4 clip = _175.view_proj * float4(world, 1.0);
     float2 ndc = clip.xy / float2(clip.w);
-    float2 frag = _162.box.xy + (float2((ndc.x * 0.5) + 0.5, 0.5 - (ndc.y * 0.5)) * _162.box.zw);
-    float depth = dot(_162.view_z.xyz, world) + _162.view_z.w;
-    float _463;
-    if (_162.grid.w > 0.5)
+    float2 frag = _175.box.xy + (float2((ndc.x * 0.5) + 0.5, 0.5 - (ndc.y * 0.5)) * _175.box.zw);
+    float depth = dot(_175.view_z.xyz, world) + _175.view_z.w;
+    float _526;
+    if (_175.grid.w > 0.5)
     {
-        _463 = (depth - _162.depth_map.x) * _162.depth_map.z;
+        _526 = (depth - _175.depth_map.x) * _175.depth_map.z;
     }
     else
     {
-        _463 = log(fast::max(depth, _162.depth_map.x) / _162.depth_map.x) * _162.depth_map.z;
+        _526 = log(fast::max(depth, _175.depth_map.x) / _175.depth_map.x) * _175.depth_map.z;
     }
-    float slice = _463;
-    uint nx = uint(_162.grid.x);
-    uint ny = uint(_162.grid.y);
-    uint k = uint(fast::clamp(slice, 0.0, _162.grid.z - 1.0));
-    uint i = uint(fast::clamp((frag.x - _162.screen.x) * _162.screen.z, 0.0, _162.grid.x - 1.0));
-    uint j = uint(fast::clamp((frag.y - _162.screen.y) * _162.screen.w, 0.0, _162.grid.y - 1.0));
-    uint cell = min(((((k * ny) + j) * nx) + i), (uint((_162.grid.x * _162.grid.y) * _162.grid.z) - 1u));
-    uint entry = ((device uint*)&_395.lit[_162.lit_info.z + (cell >> 2u)])[cell & 3u];
+    float slice = _526;
+    uint nx = uint(_175.grid.x);
+    uint ny = uint(_175.grid.y);
+    uint k = uint(fast::clamp(slice, 0.0, _175.grid.z - 1.0));
+    uint i = uint(fast::clamp((frag.x - _175.screen.x) * _175.screen.z, 0.0, _175.grid.x - 1.0));
+    uint j = uint(fast::clamp((frag.y - _175.screen.y) * _175.screen.w, 0.0, _175.grid.y - 1.0));
+    uint cell = min(((((k * ny) + j) * nx) + i), (uint((_175.grid.x * _175.grid.y) * _175.grid.z) - 1u));
+    uint entry = ((device uint*)&_459.lit[_175.lit_info.z + (cell >> 2u)])[cell & 3u];
     uint last = (entry >> 8u) + min((entry & 255u), 48u);
     float weight = 0.0;
-    uint _573 = entry >> 8u;
-    for (uint at = _573; at < last; at++)
+    uint _636 = entry >> 8u;
+    for (uint at = _636; at < last; at++)
     {
-        uint li = ((device uint*)&_395.lit[_162.lit_info.w + (at >> 2u)])[at & 3u];
-        uint rec = _162.lit_info.x + (li * 4u);
+        uint li = ((device uint*)&_459.lit[_175.lit_info.w + (at >> 2u)])[at & 3u];
+        uint rec = _175.lit_info.x + (li * 4u);
         uint param = rec;
-        float4 a = ld(param, _395);
+        float4 a = ld(param, _459);
         float3 to_light = a.xyz - world;
         float dist2 = dot(to_light, to_light);
         float ratio = (dist2 * a.w) * a.w;
@@ -200,45 +236,51 @@ void gatherLights(thread const float3& world, thread float3& colour, thread floa
             continue;
         }
         float atten = (window * window) / (dist2 + 0.0625);
-        if (as_type<float>(((device uint*)&_395.lit[rec + 1u])[3u]) > 0.5)
+        if (as_type<float>(((device uint*)&_459.lit[rec + 1u])[3u]) > 0.5)
         {
             uint param_1 = rec + 2u;
-            float4 c = ld(param_1, _395);
-            float cone = fast::clamp(((dot(-to_light, c.xyz) * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09))) * c.w) + as_type<float>(((device uint*)&_395.lit[rec + 3u])[0u]), 0.0, 1.0);
+            float4 c = ld(param_1, _459);
+            float cone = fast::clamp(((dot(-to_light, c.xyz) * rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09))) * c.w) + as_type<float>(((device uint*)&_459.lit[rec + 3u])[0u]), 0.0, 1.0);
             atten *= (cone * cone);
         }
         uint param_2 = rec + 1u;
-        float3 e = ld(param_2, _395).xyz * atten;
+        float3 e = ld(param_2, _459).xyz * atten;
         float lum = dot(e, float3(0.300000011920928955078125, 0.5, 0.20000000298023223876953125));
         colour += e;
         dir += (to_light * (rsqrt(fast::max(dist2, 9.9999999392252902907785028219223e-09)) * lum));
         weight += lum;
     }
-    float3 _711;
+    float3 _774;
     if (weight > 0.0)
     {
-        _711 = dir / float3(weight);
+        _774 = dir / float3(weight);
     }
     else
     {
-        _711 = float3(0.0);
+        _774 = float3(0.0);
     }
-    dir = _711;
+    dir = _774;
 }
 
 static inline __attribute__((always_inline))
 float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 {
-    float _62;
-    if (f.mode.x > 0.5)
+    float d;
+    if (f.mode.x > 1.5)
     {
-        _62 = distance(world, f.eye.xyz);
+        d = length(world.xz - f.eye.xz);
     }
     else
     {
-        _62 = dot(f.view_z.xyz, world) + f.view_z.w;
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
     }
-    float d = _62;
     float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
     if (t >= 1.0)
     {
@@ -260,59 +302,62 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
 }
 
 static inline __attribute__((always_inline))
-float fogOf(thread const float3& centre, constant Frame& _162)
+float fogOf(thread const float3& centre, constant Frame& _175)
 {
-    float _368;
-    if (_162.cfog.color.w > 0.0)
+    float _432;
+    if (_175.cfog.color.w > 0.0)
     {
         ClassicFog param;
-        param.color = _162.cfog.color;
-        param.curve = _162.cfog.curve;
-        param.mode = _162.cfog.mode;
-        param.view_z = _162.cfog.view_z;
-        param.eye = _162.cfog.eye;
+        param.color = _175.cfog.color;
+        param.curve = _175.cfog.curve;
+        param.mode = _175.cfog.mode;
+        param.view_z = _175.cfog.view_z;
+        param.eye = _175.cfog.eye;
         float3 param_1 = centre;
-        _368 = classicFogFactor(param, param_1);
+        _432 = classicFogFactor(param, param_1);
     }
     else
     {
-        _368 = 0.0;
+        _432 = 0.0;
     }
-    return _368;
+    return _432;
 }
 
-vertex main0_out main0(const device Records& _155 [[buffer(1)]], constant Frame& _162 [[buffer(0)]], const device Lit& _395 [[buffer(2)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+vertex main0_out main0(const device Records& _168 [[buffer(1)]], constant Frame& _175 [[buffer(0)]], const device Lit& _459 [[buffer(2)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
     uint corner = uint(int(gl_VertexIndex));
     float cx = ((corner & 1u) != 0u) ? 1.0 : (-1.0);
     float cy = float((corner & 2u) != 0u);
     uint param = uint(int(gl_InstanceIndex));
-    Enemy e = enemyAt(param, _155, _162);
+    Enemy e = enemyAt(param, _168, _175);
     float3 param_1 = e.pos;
-    float3 b = towardCamera(param_1, _162);
+    float3 b = towardCamera(param_1, _175);
     float3 param_2 = b;
     float3 right = rightOf(param_2);
     Enemy param_3 = e;
     float3 param_4 = b;
-    uint2 cell = cellOf(param_3, param_4, _162);
-    out.v_uv = (float2(cell) + float2((cx * 0.5) + 0.5, 1.0 - cy)) * _162.sprite.zw;
-    float y = mix(_162.quad.y, _162.quad.z, cy);
-    float3 world = ((e.pos + (right * ((cx * _162.quad.x) * e.scale))) + float3(0.0, y * e.scale, 0.0)) + (b * _162.quad.w);
-    out.gl_Position = _162.view_proj * float4(world, 1.0);
-    float3 centre = e.pos + float3(0.0, _162.look.y * e.scale, 0.0);
+    Cells cells = cellsOf(param_3, param_4, _175);
+    float2 corner_uv = float2((cx * 0.5) + 0.5, 1.0 - cy);
+    out.v_uv = (float2(cells.a) + corner_uv) * _175.sprite.zw;
+    out.v_uv2 = (float2(cells.b) + corner_uv) * _175.sprite.zw;
+    out.v_mix = float3(cells.w, _175.look.x, _175.look.z);
+    float y = mix(_175.quad.y, _175.quad.z, cy);
+    float3 world = ((e.pos + (right * ((cx * _175.quad.x) * e.scale))) + float3(0.0, y * e.scale, 0.0)) + (b * _175.quad.w);
+    out.gl_Position = _175.view_proj * float4(world, 1.0);
+    float3 centre = e.pos + float3(0.0, _175.look.y * e.scale, 0.0);
     float3 param_5 = centre;
     float3 param_6;
     float3 param_7;
-    gatherLights(param_5, param_6, param_7, _162, _395);
+    gatherLights(param_5, param_6, param_7, _175, _459);
     float3 colour = param_6;
     float3 dir = param_7;
     float3 param_8 = centre;
-    float fog = fogOf(param_8, _162);
+    float fog = fogOf(param_8, _175);
     out.v_colour = colour;
     out.v_dir = dir;
     out.v_tint = e.tint;
     out.v_flash = e.flash;
-    out.v_fog = float4(_162.cfog.color.xyz, fog);
+    out.v_fog = float4(_175.cfog.color.xyz, fog);
     return out;
 }

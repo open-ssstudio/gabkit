@@ -282,8 +282,15 @@ method has to be registered before the library loads. The activity sets `SOFT_IN
 and newer: the fullscreen, edge-to-edge window makes `adjustResize` unreliable, and the default would let the
 system pan the window on top of the game's own move. On Android 10 (API 29) there are no typed insets: the
 system pans the window, the inset stays 0 and no `.keyboard_inset` event fires, so games must not lift
-their content there. iOS is not built yet; its keyboard height will come from UIKit's keyboard frame
-notifications into the same event and field.
+their content there.
+
+On iOS `host/src/ios_bridge.m` registers for UIKit's `UIKeyboardWillChangeFrameNotification` and `UIKeyboardWillHideNotification`
+when the library loads, and keeps the visible keyboard height in points (the part of the keyboard's end
+frame, converted into the key window's coordinates and clipped to it). An empty frame, or a floating keyboard that does not reach the
+window's bottom, gives 0. `host/src/keyboard.zig` reads it, multiplies by the window's pixel density and reports the same event and field as
+Android, so a game moves its field the same way on both. SDL's own UIKit code also pans the view when the text area
+(`setTextArea`) is under the keyboard. A game that lifts its field by `keyboard_inset` and updates the text area then no longer
+gets that pan, because the area is already clear of the keyboard.
 
 `zig build consumer` builds `example/mobile.zig`, which has a bar near the bottom: tap it to open a name
 keyboard, type to widen the highlight (committed text and keys go to the log), and watch the bar lift clear of
@@ -396,7 +403,11 @@ start; nothing allocates per frame.
 
 ### Sharing a report
 
-Call `host.share.text(title, body)` from a running host to queue Android's system share sheet.
+Call `host.share.text(title, body)` from a running host to queue the system share sheet: Android's chooser, or on iOS a
+`UIActivityViewController` (`host/src/ios_bridge.m`). On iOS the body is the shared text and the title is the subject that mail-like
+targets use. The sheet opens over the top view controller; on an iPad it is a popover with no arrow in the middle of the screen.
+The same 32 KiB limit holds on iOS, and `error.ShareUnavailable` also covers a missing view controller. The rest of this section
+describes Android.
 The generated `MainActivity` sends both UTF-8 strings as inline `text/plain` on the UI thread.
 The combined 32 KiB UTF-8 input limit leaves room in the shared oneway Binder budget (about
 512 KiB). Android sends the body twice per Binder hop, as UTF-16 in both `EXTRA_TEXT` and
@@ -405,12 +416,84 @@ Success means the UI thread accepted the request. The activity logs and skips th
 it has yet to resume, is paused, or is finishing or destroyed. It also logs exceptions thrown
 while opening the chooser.
 `error.ShareUnavailable` covers invalid UTF-8, oversized input, a missing activity bridge, and
-failures while queuing. Desktop and iOS return `error.Unsupported`. Games can offer Copy using
+failures while queuing. Desktop returns `error.Unsupported`. Games can offer Copy using
 `SDL_SetClipboardText`; its argument is a NUL-terminated UTF-8 string.
 
 Offer the share sheet for crash reports in dev and beta builds only (owner decision, GKIT-65); the report itself is
 written in every build. With the Firebase glue, `host.firebase.offer_crash_share` is false on the `release` channel (null without the glue);
 release players' crashes reach Crashlytics instead.
+
+### Hardened builds
+
+A release build can be hardened so that its binary does not tell a reader how the game works. Set it on the release profile:
+`host.addGame(b, .{ ..., .host = .{ .harden = true } })`, or the same field of `addAndroidApp`'s `host`. It is off by default and
+for release only, and for ELF targets (Linux and Android), because `gk-crash` reads those. Combining it with `agent_control`,
+`profiler`, `capture`, `asset_hot_reload` or `ui_hot_reload` is a configure error: they carry World paths and command names, or
+link every error name. Debug and the dev profile are never hardened.
+
+What it removes from the binary:
+
+- World field names that a save does not keep. Saved field, variant and enum names stay: they are in the save format.
+  The World actions and tunables of live control are compiled out, because they are what link the field paths
+  (a game that calls `restore` itself brings names back).
+- Error names. An error prints as `E<code>`, a panic that unwraps an error says `attempt to unwrap error: E<code>`,
+  and a crash report's `message` is `E<code>`.
+- Host log text. Use `host.log.line(level, c_format, .{args})` instead of `SDL_Log`, and `host.log.scoped(.name)` instead of
+  `std.log.scoped(.name)`. A hardened build drops info and debug lines and prints a warning or an error as
+  `W 0x<call address> <arguments>` (or `E ...`), so log a failure as `.warn` or `.err`, never as info. Pass an error as
+  `host.log.errorText(err)`, never as `@errorName(err)` or `{t}`: the name would stay in the binary. Your own `std.log` and
+  `@panic` strings are yours to keep or to move to `host.log`. A function that wraps `host.log` with its own format and
+  arguments must be `inline`, or every line through it decodes to the wrapper.
+- Symbols and line tables. On desktop Linux `zig build release` installs a stripped binary in `zig-out/bin` and the full one in
+  `zig-out/symbols/`. An Android APK already ships stripped libraries and archives the full ones in `symbols/<abi>/`.
+
+The game's root file must say so, and the build stops with a message if it does not: its own panic handler, no std segfault
+handler (both of std's would link error names and the stack printer), and a `main` that takes `std.process.Init.Minimal` and
+returns `void`. With `std.process.Init`, or with an error return, std's start code prints an error by its name, and that links
+the name of every error in the program. On Android the generated entry takes `panic` and `std_options` from the game's root.
+
+```zig
+pub const panic = @import("gk_host").crash.panic;
+pub const std_options: std.Options = .{ .enable_segfault_handler = false };
+pub fn main(init: std.process.Init.Minimal) void {
+    engine.main(Game, init) catch |err| {
+        host.log.line(.err, "start failed: %s", .{host.log.errorText(err).ptr});
+        std.process.exit(1);
+    };
+}
+```
+
+A panic also prints `panic: <message> at 0x<address>` on standard error. The address is raw: decode the crash report with
+`gk-crash`, not this line.
+
+What it does not do: it does not stop a reader from disassembling the code, it does not hide strings of SDL, Zig's standard library
+or other C libraries, and it does not hide your own game's other strings (asset names, UI text, JSON keys). It also does not change
+the World image or the save format. A few host texts remain: the script runner's messages and flag hints (`--gk-script`), the
+`std.debug.print` lines for bad flags in `app.zig`, and the names of a few errors that `ui` reports as literals. World table and list
+capacity warnings are already off outside Debug unless `Opts.warn` is set, so a hardened build keeps none of them. The Android
+library still exports every global symbol (SDL's, and the host's); trimming them to what SDL and JNI look up needs a version
+script and a start check on a device, and is not done.
+
+When this was added, the test fixture (Linux x86_64, ReleaseSafe) measured as follows: plain 56.3 MB, 310677 strings, 19739
+symbols and 24 of the fixture's unsaved names; hardened 55.5 MB, 304969 strings, 19423 symbols; the installed stripped copy of the
+hardened build 11.4 MB with no symbol and none of those names (a plain build stripped the same way still held 17).
+
+To decode a crash report, keep the unstripped binary of every build you ship (the build ID in the report names it) and run
+
+```
+zig build gk-crash -- report.txt zig-out/symbols/<game>
+```
+
+`gk-crash` checks the build ID and prints the report again with each stack address and each warning or error line resolved to a
+function, file and line, and each `E<code>` followed by its error name (`E12 (error.OutOfMemory)`). A call that was inlined shows
+as a chain, innermost first: `log.line (log.zig:61) <- run (game.zig:91)`. The error names come from the unstripped binary's
+debug information, so the same binary must decode the report. For an Android build use `symbols/<abi>/libmain.so`. `gk-strip` is
+the ELF stripper that `addGame` runs; `zig objcopy` does not work in Zig 0.17. It drops the section headers, so a tool that rewrites
+binaries (`patchelf`, for one) may refuse the stripped file; patch the unstripped one before it is stripped.
+`zig build test-harden` in the host package builds a hardened fixture and checks all of this: no unsaved field, error or log name
+in the stripped binary, the saved names still there, and a forced panic, SIGSEGV and callback failure that decode to the right
+error and line (also for a log line in tail position and one through a wrapper), and a report of another build refused.
+`zig build test-harden-window` runs the stripped fixture's engine under a script in a hidden window, so it needs a GPU.
 
 ## Pre-init
 
@@ -418,10 +501,10 @@ Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` t
 the host makes its first SDL calls. The context supplies the config and command-line arguments. The hook
 can install `SDL_SetMemoryFunctions`, register a log callback, or set hints. An error stops startup.
 `Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`. On Android
-the host drops the flags of every subsystem SDL's Android build compiles out first (camera, haptic, joystick and gamepad, sensor)
-and logs one line naming them (`app.platformInitFlags`): `SDL_Init` would fail with, for example, "SDL not built with joystick
+the host drops the flags of every subsystem SDL's Android build compiles out first (camera, sensor)
+and logs one line naming them (`app.platformInitFlags`): `SDL_Init` would fail with, for example, "SDL not built with camera
 support". The mask comes from the same list that disables them in the SDL build (`sdl_android.disabled_subsystems`), so
-the two cannot drift. Joystick and gamepad return with gamepad input (GKIT-78).
+the two cannot drift. Joystick, gamepad and haptic are built on Android, so `SDL_INIT_GAMEPAD` passes (see "Gamepads on Android").
 On Android, SDL's `nativeSetupJNI` can allocate with libc `malloc` before the hook, and `nativeQuit` can
 free those blocks through the installed callbacks. Wrap SDL's original allocation functions. A custom
 `free` must accept libc blocks, as the fixture's counting wrappers do.
@@ -1047,13 +1130,20 @@ separate thread-local pointer scoped to the call. No SDL calls or SDL allocator 
    and retries queued uploads in order if preparation or submission fails. Submit each snapshot
    once. If the drawer returns `error.UploadQueueAllocation`, retry the same snapshot before
    the next capture. An allocation failure after queuing leaves the snapshot with the drawer.
+   A snapshot whose frame is then not rendered (the engine's `Frame.skipPresent`) must still reach the drawer: pass it to
+   `Drawer.holdText`, which queues it for the next frame that renders and joins held rows of a page that it overlaps or touches
+   into one band, so any number of skipped frames holds at most a page of pixels, and allocates nothing once warm. The engine's render plugin does this itself, for a skipped present and for a
+   held failure of its present.
 3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
    `Drawer.present` to draw directly to the window's swapchain. Positive world sprite rotation is
    clockwise on screen, in radians around the destination center after applying per-axis scale.
-   A negative `Sprite.scale` component mirrors the sprite about that center on the corresponding
-   axis. Both triangle windings are drawn. Set `Sprite.snap = true` to round the scaled minimum
-   corner to the nearest target pixel, with ties toward positive infinity. The scaled size is
+   `Sprite.pivot` moves that point: it is a fraction of `dst`, `.{ 0.5, 0.5 }` (the centre) by default, so
+   `.{ 0.5, 1 }` turns and scales the sprite about the middle of its bottom edge, and `.{ 0, 0 }` about its top left
+   corner. The pivot point stays where it is on screen. A game that places a sprite by its feet or a hinge sets the
+   pivot instead of moving `dst` by hand. A negative `Sprite.scale` component mirrors the sprite about the pivot on the
+   corresponding axis. Both triangle windings are drawn. Set `Sprite.snap = true` to round the scaled minimum
+   corner to the nearest target pixel, with ties toward positive infinity (the scaling is about the pivot). The scaled size is
    preserved. With rotation or shear, snapping rounds the destination origin before transforming.
    UI commands carry the affine computed from [UI paint transforms](ui-stack.md#6-states-controls-animation),
    whose rotation is counterclockwise in degrees. Solid quads use a reusable white texture.
@@ -1079,7 +1169,7 @@ Nine-slice destination borders round to pixels on the unrotated path, including 
 reflections. Both paths use the accumulated minimum absolute paint scale for the border size.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter` (`point`, `linear` or
 `sharp`, see [Sharp sprites](#sharp-sprites)), and a UI layer can supply one optional filter per draw command through
-`UiLayer.filters`. Nested clips
+`UiLayer.filters`; a UI node's own `filter` sits below it ([UI node fill, filter and tile](#ui-node-fill-filter-and-tile)). Nested clips
 intersect and restore the enclosing clip. Texture, sampler, clip and pipeline changes split
 batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs sample single-channel coverage with point filtering on unrotated nodes and bilinear filtering in rotated subtrees. SDF glyphs use bilinear
 sampling and the compositing math described in [the text contract](text.md). Outline and shadow
@@ -1323,9 +1413,10 @@ builds leave SDL's handler alone.
 ### SDL Vulkan patch
 
 `host/third_party/sdl-vulkan/patch.zig` patches SDL's Vulkan backend at build time (desktop in `build.zig`, Android in
-`sdl_android.zig`) with three independent edits to `SDL_gpu_vulkan.c`: the texture-creation change below, the
+`sdl_android.zig`) with four independent edits to `SDL_gpu_vulkan.c`: the texture-creation change below, the
 [pipeline cache](#pipeline-cache) (about 90 added lines; SDL passes `VK_NULL_HANDLE` for the pipeline cache, a `TODO` in
-the pinned source) and the per-pass timestamp queries of [GPU pass timing](#gpu-pass-timing). The texture edit makes `SDL_CreateGPUTexture` stop acquiring and submitting a command buffer: the initial layout
+the pinned source), the per-pass timestamp queries of [GPU pass timing](#gpu-pass-timing) and the swapchain extent of the
+[surface scale](#surface-scale) (Android only). The texture edit makes `SDL_CreateGPUTexture` stop acquiring and submitting a command buffer: the initial layout
 transition is queued, and `VULKAN_Submit` records every queued transition into a small preamble command buffer that goes
 into the same `vkQueueSubmit`, ahead of the submitted buffer. Queue order then initialises a texture before any buffer
 that uses it, whichever thread created or used it and in whichever order buffers were acquired; a cancelled buffer takes
@@ -1496,7 +1587,7 @@ references go into the run (`batch.Run.mask`); a mask change breaks the run.
 Masked runs use `Set.masked` pipelines with shaders `sprite-mask.frag`, `sprite-mask-array.frag` and `glyph-mask.frag`
 (shared code in `shaders/mask.glsl`; no vertex shader change, the fragment uses `gl_FragCoord`). They bind five samplers (the
 sprite, then a 2D and an array sampler per mask level, with 1x1 white dummies for unused ones) and a fragment uniform block at set 3. A mask texture is
-sampled with the linear sampler, at layer 0 of an array texture (a mask must be a plain texture or sit on layer 0). A material run draws unmasked. The mask pipelines and the dummy array texture are built lazily, at the first frame boundary (the top of `render`, `present` or `warm`) whose frame has a masked UI layer, never mid-frame; a game without masks pays for neither. A game with masks calls `Drawer.prepareMasks()` at a loading screen (a frame boundary, outside `Game.frame`; it fails with `error.MasksPreparedWhileComposing` inside the compose window) so the first masked frame does not compile pipelines on a phone. A run without a mask
+sampled with the linear sampler, at layer 0 of an array texture (a mask must be a plain texture or sit on layer 0). A UI node's material draws under a mask through its own masked variant ([Materials on UI nodes](#materials-on-ui-nodes)). The mask pipelines and the dummy array texture are built lazily, at the first frame boundary (the top of `render`, `present` or `warm`) whose frame has a masked UI layer, never mid-frame; a game without masks pays for neither. A game with masks calls `Drawer.prepareMasks()` at a loading screen (a frame boundary, outside `Game.frame`; it fails with `error.MasksPreparedWhileComposing` inside the compose window) so the first masked frame does not compile pipelines on a phone. A run without a mask
 takes the old pipelines and bytes, so unmasked frames, shots and draw digests are unchanged. The frame digest includes mask data only for masked runs. **A host must forward `list.mask_table`** with `list.commands` (`UiLayer.mask_table`, or `Frame.ui_mask_table` in the flat form): the emitter always gives masked commands their references, and a missing table fails the frame with `error.BadMaskRef`. Hits are never alpha-tested.
 After editing `shaders/*.frag` (or `shaders/env3d/*`, the optional `gk_env3d` module's, with their own `shaders/env3d/SHA256SUMS`), run `zig build shaders -Dregenerate-shaders=true` and commit the spv, msl and `SHA256SUMS`.
 
@@ -1561,8 +1652,11 @@ for a path that falls back and is drawn below 1x.
 |---|---|
 | World sprite, `straight_alpha`, `premultiplied_alpha`, `additive`, `additive_premultiplied`; plain or array texture; tint, flash, flip, rotation, `snap` | sharp |
 | `SpriteLayer` (instanced), the same blends | sharp |
-| UI quads and nine-slices through `UiLayer.filters` | sharp, when not under a soft mask |
+| UI quads and nine-slices through `UiLayer.filters`, or a node's `filter` | sharp, when not under a soft mask |
+| A UI node's `filter = .sharp` before `Drawer.enableSharp` | `point`, logged once ([UI node fill, filter and tile](#ui-node-fill-filter-and-tile)) |
+| A UI tile (`Node.tile`) | `point` |
 | A sprite or layer with a material (`Sprite.material`, `SpriteLayer.material`) | `point` |
+| A tiled sprite (`Sprite.tile`, [below](#tiled-sprites)) | `point` |
 | A UI command under a soft mask | `point` |
 | `ParticleLayer` and UI particles | `point` |
 | `replace`, `reverse_subtract` and the channel blends | `point` |
@@ -1571,6 +1665,124 @@ for a path that falls back and is drawn below 1x.
 `zig build sharp-demo` draws the same pixel art with `point`, `linear` and `sharp` side by side at 2.5x
 (`--scale S` for another, `--out DIR` for the folder, default `artifacts/sharp`), and `zig build test-sharp` runs the
 reference maths and the pixel tests against a CPU model of the shader at 1x, 2x, 2.5x and 3.3x.
+
+### 2D shapes
+
+`gpu.World.shape` draws a circle, ring, arc, line, capsule, ellipse or rounded rectangle from one quad and one fragment shader
+(`shaders/shape.frag`), with no texture and no atlas. It is for the shapes a game used to bake into an atlas or build from
+sprites: ground shadows, range rings, health bars, progress arcs, lasers, panels. Call `Drawer.enableShapes()` once at boot or
+on a loading screen, like `enableSharp`. Without it a frame that holds a shape fails with `error.ShapesNotEnabled`, and calling
+it inside `Game.frame` fails with `error.ShapesEnabledWhileComposing`.
+
+```zig
+try f.world(.{ .shape = .disc(at, 20, red) });
+try f.world(.{ .shape = .ring(at, 40, 3, gold) }); // outer radius; the stroke goes inward
+try f.world(.{ .shape = .arc(at, 40, 4, start, sweep, gold) });
+try f.world(.{ .shape = .line(a, b, 2, white) }); // also .capsule(a, b, radius, c) and .ellipse(at, rx, ry, c)
+var card: gpu.Shape = .rect(r, 8, top);
+card.gradient = .{ .vertical = bottom }; // or .horizontal, or .radial
+try f.world(.{ .shape = card });
+```
+
+The other fields of `gpu.Shape`: `stroke` (a band inside the edge: an outline of a rectangle, ellipse or capsule), `corner`,
+`rotation` (rectangles and ellipses), `dash = .{ .on, .off, .shift }` (lines, capsules and rings; the gap adjusts so whole
+dashes fit, and `shift` slides them; dots are a line with `round_caps` and `on = 0`, and a dash with no length and flat ends
+draws solid), `round_caps` (lines and arcs), `additive`, and `pixel`. A `stroke` as wide as the half size of a disc, line,
+rectangle or ellipse fills it. Linear gradients do not apply to
+arcs. A line, a capsule and a rectangle share one distance field, so a capsule with a `stroke` is an outline. Positions and
+sizes are in the units of `Sprite.dst`, and the colour is straight alpha like a sprite's `tint`.
+
+**Edges.** By default the edge is smooth: the shader measures the distance to the edge and covers one pixel of the target, so
+it is anti-aliased by exactly one pixel at any scale. `pixel` is the size of one art pixel in target pixels (2.5 for a game at
+2.5x). With it the shape is drawn as blocks: every pixel is snapped to the centre of its art pixel and covered fully or not at
+all, and the shape's centre moves to the middle of an art pixel, so a moving shape steps from block to block. The grid is the
+target's own, anchored at its top left corner. A rotated line, arc, rectangle or ellipse in pixel mode is drawn on its
+bounding box, which shades more pixels than the shape needs.
+
+**Cost.** A shape is one quad (320 bytes of vertices) and one run with its neighbours: shapes in a row share a draw, and each
+switch between sprites and shapes starts another. The shader reads no texture. A smooth arc draws only the box of its wedge,
+and a large thin ring still shades its empty middle. A frame of shapes allocates nothing once warm. The pipeline is built per
+target format, like the sharp pipelines.
+
+**Verifying.** `zig build test-drawer` runs `tests/shape2d.zig`: every kind against a CPU reference (exact distances, polar
+angles for arcs, 16 x 16 samples for ellipses), the pixel look, one quad each, the opt-in and zero allocation.
+`zig build world2d-demo` renders every shape smooth and pixel at 1x and 2.5x at 720 x 1600 and 1080 x 1920 into
+`artifacts/world2d/`; `--check` asserts the pixels. Scenes live in `tools/world2d/`, one file per feature. The Metal shader is
+generated by `scripts/shaders.sh` from the same source and has not been run.
+
+**Migration (for the 0.2.0 notes).** `gpu.World` has a new variant `shape`. An exhaustive `switch` over `gpu.World` without an
+`else` stops compiling: add a `.shape` prong, or an `else`. Drawing a shape needs `Drawer.enableShapes()` once at boot, otherwise
+the frame fails with `error.ShapesNotEnabled`. Find call sites with
+`grep -rn 'gpu\.World\|\.solid =>' --include=*.zig . | grep -v zig-pkg`.
+
+### Tiled sprites
+
+A world `Sprite` can repeat its texture over its `dst` and scroll it, so a game ships one small tile instead of a
+pre-tiled picture. Set `Sprite.tile`:
+
+```zig
+const floor: gpu.Sprite = .{
+    .texture = stone,                                   // its own texture, drawn whole
+    .src = .{ .x = 0, .y = 0, .w = 32, .h = 32 },       // the whole texture
+    .dst = .{ .x = 0, .y = 0, .w = 480, .h = 320 },
+    .tint = white,
+    .tile = .{ .repeat = .{ 480.0 / 64.0, 320.0 / 64.0 }, .scroll = .{ time * 0.1, 0 } },   // 64 pixel tiles, moving right
+};
+```
+
+`repeat` is how many times `src` appears across `dst` on each axis. It is a count and not a tile size, so the game picks
+the pixel size of one tile with `dst.w / repeat[0]`, which stays whole when the art is scaled by a whole number.
+`scroll` is a number of tiles. The pattern moves right and down as it grows (also with a negative repeat count), it wraps, and only its fraction is used, so a
+counter that runs for hours does not lose precision. `Tile{}` (repeat 1, scroll 0) is no tiling at all: the sprite
+draws exactly as before, with the same samplers and pipelines.
+
+Tiling is done by the texture sampler, which repeats instead of clamping, so it costs nothing in the fragment shader and
+works with `point`, `linear`, mips, flips (a negative `src.w` or repeat count), tint, flash, rotation, shear and every
+blend. The drawer has a repeating twin for each of its four sprite samplers. The trade-off is what the sampler can wrap:
+
+- **A whole texture only.** The sampler wraps at the edge of the texture, not at the edge of a region, so `src` must be
+  the whole texture (a mirrored source is fine). A tile inside an atlas fails the frame with `error.InvalidSpriteTile`.
+  Wrapping inside a region would need a shader that cannot blend across the region's edge with `linear`, and a second set
+  of pipelines for every blend, so it is left out. Give a tile texture its own texture, or its own array page.
+- **No material.** A material's shader clamps to the region (see [Sprite materials](#sprite-materials)), so a tiled
+  sprite with one is `error.InvalidSpriteTile` as well. A material that repeats its own second texture is
+  `Material.cracks`.
+- **`sharp` draws `point`.** The sharp shader clamps to the region too. Use `linear` for a tile drawn below 1x.
+- **`linear` wraps.** At the tile's edge a linear filter blends in the texel on the opposite side, which is what a
+  seamless tile needs.
+
+`error.InvalidSpriteTile` is also returned for a repeat count or a scroll that is infinite or not a number. A repeat count
+of zero is allowed: it shows one texel stretched, so a bar can grow from nothing. `zig build sprites-demo` draws a floor tile, repeated and scrolled
+(`artifacts/sprites/tile.png`).
+
+### UI node fill, filter and tile
+
+A UI node can carry a `fill`, a `filter` and a `tile` (`docs/ui-stack.md`, "Fill, filter, tile and paint pivot"), and the drawer
+draws them from the fields of the `Quad` and `NineSlice` commands. A filter is a `Sprite.filter`, and a tile uses the
+repeating samplers and the repeating run of a tiled sprite ([above](#tiled-sprites)).
+
+- **Filter.** `gpu.Filter` is `ui.schema.Filter`, so a node can name one. A command draws with the entry of
+  `UiLayer.filters` when that is not null, else with the node's own `filter` (a node takes its nearest ancestor's when it
+  has none), else with `Options.linear`. A change of filter splits the run, like a change of texture. `sharp` needs
+  `Drawer.enableSharp`: a node that asks for it before that draws `point` and the drawer logs it once, so a bundle
+  authored for sharp art still shows; an entry of `UiLayer.filters` that asks for it still fails the frame with
+  `error.SharpNotEnabled`. `enableSharp` drops the cached UI geometry, so the nodes already drawn as `point` are drawn
+  `sharp` from the next frame.
+- **Tile.** The command's `src` is a window onto the whole texture that runs past it: its size is the repeat count and
+  its origin the wrapped scroll. The drawer draws it as one piece with the repeating samplers, whatever the window, so a
+  window of exactly one repeat is still a tile and a scroll through it patches the cached geometry in place. It needs the
+  same things as a tiled sprite: a texture the node uses whole and no soft-mask shape. `point` and `linear` repeat, with
+  the blend at the seam that `linear` gives a tiled sprite, and `sharp` draws `point`. A window with a value that is not
+  finite fails the frame with `error.InvalidSpriteTile`.
+- **Fill.** A filled command draws as `ui.fill.pieceCount` quads (`Batch.piece`): four per sprite and 36 per nine-slice
+  for a radial fill, one and nine for a bar. The count does not depend on the amount, because the cached geometry
+  patches a command in place only while its vertex count stays, so a moving amount is a patch and not a rebuild. The
+  quads that a given amount does not need have no area. A radial piece is not a rectangle: it has its own corners and
+  texels, cut from the cell, so an amount of 1 draws the cell exactly and a sweep samples the same texels as the
+  unfilled sprite. A fill on a tile keeps the repeating sampler.
+
+The checks are `zig build test-drawer` (the tests named for UI fill, tile and filter) and `zig build sprites-demo`, which
+draws the picture (`artifacts/sprites/ui-nodes.png`).
 
 ### Instanced sprite layers
 
@@ -1752,6 +1964,85 @@ Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites acros
 distributions. It reports draw count and CPU time for preparation, encoding and submission.
 Fence waits run outside the measured interval.
 
+### 2D camera and world view
+
+`host.View2d` and `host.Camera2d` (`host/src/gpu/view2d.zig`) map the canvas your game draws in, or a world seen through a camera,
+to window pixels. They are presentation only: no allocation, no clock, and the simulation never reads them. A tap goes the other
+way. Map it with `toWorld` and give the world point to the simulation as a command.
+
+```zig
+const screen: host.View2d = .fit(hc.metrics.pixels, .{ 480, 800 }, .{}); // or .cover; options: anchor, insets
+var cam: host.Camera2d = .init(.{ 480, 800 }, seed); // once, in the game's state
+cam.bounds = .{ .x = 0, .y = 0, .w = 960, .h = 1600 };
+cam.move(.{ -drag[0], -drag[1] }); // stays inside the bounds
+cam.shake(6, 0.2); // canvas units, seconds
+cam.punch(0.05); // grows the picture 5 percent, then springs back
+cam.step(f.dt); // once per frame
+const v = cam.view(screen);
+const tap = v.toWorld(.{ p.x, p.y }); // v.inside(p) is false on the bars
+try f.world(v.sprite(hero)); // hero.dst is in world units
+const bars = screen.bars();
+for (bars.slice()) |r| try f.solid(r.x, r.y, r.w, r.h, black);
+```
+
+- `fit` shows the whole canvas and leaves bars. `cover` fills the window and crops the canvas. `anchor` (0 to 1 on each axis)
+  places the canvas in the free space, and `insets` (left, top, right, bottom, in pixels) keep space for a safe area or a dock.
+  `area` is the rectangle that shows the world. `bars()` is everything else, including the insets.
+- `Camera2d.init(canvas, seed)` looks at the middle of the canvas. At zoom 1 with no shake the view equals `screen`. Pass the same
+  canvas to `fit` and to `init`, and only canvas units to `v.*`.
+- `bounds` is a world rectangle that the part of the world the window shows may not leave. With `fit` that is the canvas. With `cover`
+  it is less than the canvas, and the camera reaches the edges of the bounds. Call `view` once a frame (it learns how much the window
+  shows) and `move` and `lookAt` clamp with it. Where the bounds are smaller than the view, the camera centres on them. Shake and
+  `offset` may leave the bounds. `move` and `lookAt` ignore a value that is not a number, and the punch total stays within 10.
+- `fit` puts the canvas origin on a whole pixel, so `area` and `bars()` meet on pixel edges. The scale stays exact.
+- `offset` is a shake your game computed, in canvas units. `comfort` (0 to 1) scales `offset`, shake and punch together, so 0 is a
+  calm camera for a reduced-motion setting.
+- Shake uses `ui_policy.shake.Shake` at 30 Hz and the camera's own `Rng`, so the same seed shakes the same way. The punch is a
+  spring (`ui_policy.spring.advance`, stiffness 300, damping 18). There is no smooth follow: call `move` or `lookAt`.
+- For pixel art set the sprite's `snap`, or use `Filter.sharp`. Both work on the mapped sprite.
+
+`zig build world2d-demo` renders the camera scene at 720x1600, 1080x1920 and 1600x900 to `host/artifacts/world2d/`. `zig build
+world2d-demo-check` asserts its pixels. Other features add a scene file under `host/tools/world2d/`.
+
+### World text
+
+`host.WorldText` (`host/src/world_text.zig`) draws numbers and short labels that follow a world point: damage and healing pops, hit
+points over an enemy, a word over a boss. It is presentation only. Your plugin or view state owns one, the simulation never reads it,
+and it uses the `View2d` you already draw the world with.
+
+```zig
+var text: host.WorldText = try .init(gpa, .{ .pops = 64, .labels = 96, .glyphs = 2048 }); // once; `format` is optional
+const hit: host.WorldText.Look = .{ .style = damage, .color = gold, .outline = .{ .width = 2, .color = ink } };
+text.pop(.{ .at = pos, .value = 120, .target = enemy_id, .look = hit }); // when the hit lands
+text.step(world_dt); // once per frame, in the time the game world runs at
+text.label(.{ .at = head, .value = hp, .look = small }); // this frame only
+if (f.text_engine) |te| try f.layer(try text.layer(te, v)); // in the game's draw; null without a window
+```
+
+- **Setup.** Add `host.WorldText.layout_class` to the classes of `Engine.reserveText` (the engine is `engine.ui`'s `State.engine`) and warm
+  the digits, the prefix and any words with `Engine.prewarmSet`. Then every number is laid out in a reserved slot and `layer` allocates
+  nothing, which `test-world-text` checks with a counting allocator. Without the class it still works but may allocate.
+- **Items.** `at` is a world point and the number is centred on it. An item holds a `value` (written by `Config.format`, plain decimal
+  by default) or up to 24 bytes of `text`. Longer text is cut at a character boundary. `Look.prefix` (up to 8 bytes) goes before a value.
+- **Look.** Sizes are the style's size in world units, scaled by `scale`. Defaults: `life` 0.6 s, `pop` 1.6 easing to 1 over `pop_time`
+  0.15 s, `rise` 24 units, `fade_from` 0.6 of the life, `merge` 0.25 s. `outline` and `shadow` are SDF effects in world units, so they keep
+  their width while the number pops. They cost nothing extra: the glyph shader draws them in the same quad, within the atlas's 6 texel
+  spread (about 3 units at size 24). A bitmap style ignores them. `inside` slides a number sideways to stay inside the area.
+- **Merging and lanes.** Hits on the same nonzero `target` with the same `style`, `color`, `scale` and `prefix` inside `merge` seconds of the last
+  one add up in one number (so a heal never adds into a hit, nor a crit into a normal hit), which moves to the new point and starts its life again, so a steady stream stays one number. A hit that cannot merge takes
+  the lowest free lane of its target, one line above the lanes below it. Target 0 never merges and has no lane. A text pop never merges.
+- **Pool.** `pops` is the number of live pops. A new pop in a full pool replaces the oldest. `age` starts a pop partway through its
+  life; an age that is negative or not a number is refused. `labels` is how many labels one frame holds; `layer` forgets them. A label without an `age` is steady: full size, opaque and
+  still. With an `age` it moves like a pop of that age, so a game can keep deriving the motion from its own fight events.
+- **Drawing.** `layer` returns one `gpu.Layer`, clipped to `v.area`. `f.layer` puts it above the `f.world` art and below the screens
+  (the HUD). A glyph is one quad. The commands live in the struct, so `glyphs` caps what one frame draws, and a glyph past it is dropped
+  and counted in `dropped_glyphs`. A number that lies wholly outside the area draws nothing.
+- **Engine.** `Frame.text_engine` is the text engine of the ui plugin, set by the Loop before any `draw` hook, with or without screens attached. It is null without a window, so check it. The Loop
+  captures the glyph uploads once after the game's `draw` ([engine](engine.md)), so text laid out there has its glyphs on the first frame.
+
+`zig build world2d-demo` renders the scene `tools/world2d/text.zig`: pops at four ages, a merged hit, three lanes, an outline over a
+bright panel, a shadow, a prefix, labels and the edges, through a camera, at 720x1600 and 1080x1920.
+
 ### Sprite materials
 
 A **material** is a fragment shader plus a 64-byte parameter block. It applies to a `Sprite` (`Sprite.material`, a
@@ -1774,10 +2065,12 @@ world[i] = .{ .sprite = .{ .texture = t, .src = s, .dst = d, .material = &frozen
 |---|---|---|
 | `flash(color, amount)` | mixes toward `color.rgb`, coverage kept | `amount + weight`, clamped; the classic hit flash |
 | `tint(color, .multiply \| .add)` | multiplies by `color` (rgb and alpha), or adds `color.rgb * color.a` clamped to coverage | fully applied at 1; `weight` mixes it in on top of that |
-| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring); the quad grows by `ceil(width)` texels |
+| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring, `max_outline`); the quad grows by `ceil(width)` texels |
 | `dissolve(threshold, edge, edge_width, cell)` | hides pixels whose noise is below the threshold; those within `edge_width` above it take `edge` | `threshold + weight`, clamped: 0 shows all, 1 none; noise is a blocky integer hash of `cell` texels (same on every GPU) |
 | `palette(lut, row)` | looks the pixel's red channel up in row `row` of the LUT texture, coverage kept | the LUT is the material's second texture |
 | `grayscale(amount)` | mixes toward Rec. 709 luma | `amount + weight` |
+| `glow(color, core, soft, amount)` | a soft glow outside the sprite that follows its alpha | `core` texels at full strength, then `soft` texels of falloff, up to 16 in all; `amount + weight` scales it; the quad grows by `ceil(core + soft)` texels |
+| `cracks(pattern, damage, ink, edge, offset)` | tiling crack mask over the opaque pixels | a pattern texel of value v shows once `damage` is above `1 - v`; `ink` on the crack, `edge` one texel right and down; the weight is ignored |
 
 An outline and a dissolve read the atlas **clamped to the sprite's region** (texel fetches, exclusive of the region's
 upper edge), so a neighbour in the atlas never bleeds in, whatever the sprite's filter. The region comes from the instanced vertex shader (`sprite-instanced.vert` built with `GABKIT_MATERIAL`, output `region`) or, for a world
@@ -1785,6 +2078,43 @@ sprite, from `quad.vert`'s `shadowColor` slot, which `Batch.quad` fills for a ma
 non-zero `Material.pad` grows the sprite's quad (and source rectangle) by that many texels on all sides, so pack the
 atlas with at least that much padding around the frames. The growth is applied before the pixel snap, so toggling the
 pad can move a snapped, non-integer-scaled sprite by one pixel; keep the pad constant for a sprite. A sprite outside its own region draws as transparent.
+
+**Room for a glow.** `Material.pad` is how many texels the quad grows by. It was limited to 4, the widest outline, and a
+glow needs about 9, so `max_pad` is now 16 (an outline still stops at 4, `max_outline`). A larger pad is more pixels to
+shade: a transparent pixel in the grown border costs the material's full taps, so pad only as far as the glow reaches
+(`glow` sets it from `core + soft`). The pad works on world sprites, sprite layers and particle layers alike. Ask for
+more than `max_pad` through `Material.custom` and the frame fails with `error.InvalidMaterial`.
+
+**`glow` cost.** The glow measures how much of a disk of radius `core + soft` around each pixel the sprite covers. It reads
+the sprite's alpha at 32 points of that disk, spread evenly by area (each turned by the golden angle from the one before,
+so none line up), and a point counts for less the nearer the rim: it weighs 1 - r * r, with r its share of the reach, so a thin part
+entering at the rim does not make the glow pop. The spiral starts at an angle that depends on the pixel (hashed from the screen
+position, so it does not crawl when the sprite moves). That turns the streaks a fixed pattern gives on thin parts, such as a horn,
+into fine grain. Each read is one `textureGather`, which fetches the 2 x 2 texels around the point and filters them
+bilinearly in the shader, so the glow changes smoothly as the sprite moves instead of flickering as taps cross texel edges. For a
+straight edge the covered share is known for every distance, so dividing by the share at `core` gives full strength out to
+`core` texels and a smooth fall to nothing at the reach. Corners, holes and thin parts take the share they really have, so
+the glow follows the shape and is never a round halo: it rounds off a little at a convex corner and a thin horn glows less than a
+body, as with any blur. **32 gathers for each pixel the sprite does not cover, whatever the reach**, and none for a pixel it covers
+fully, or when the glow has no strength, so a card-sized sprite pays only along its border and in the grown quad. That is cheap
+beside a blur pass but not free on a fragment-bound phone: draw the glow on the few sprites that need it (the one selected, the one
+about to strike), keep `core + soft` as small as the art allows because the grown quad is more pixels to shade, and measure on
+the device. A large reach spreads the 32 points thin, so over 12 texels the grain gets coarser. The tint only fades the
+glow: a sprite that fades out takes its glow with it, and the glow never shows behind the sprite's body. Texels are the sprite's own:
+at 3x the glow is 3 times as wide on screen. As with an outline, it never reads past the sprite's region in an atlas. The gather is
+unverified on Metal (the MSL is generated). `zig build sprites-demo` draws a blob in the game's glow colours
+(`artifacts/sprites/glow.png`).
+
+**`cracks`.** One greyscale pattern serves every sprite. It is read nearest, wraps, and is laid over the sprite in the
+sprite's own texels with its centre on the centre of the sprite's region (the centres of region and pattern both rounded down to a texel), moved by `offset`: give each sprite its own
+offset (its board position, say) so neighbours do not crack alike. A pattern texel with value v (the red channel, 0 to 1)
+shows once `damage` is above `1 - v`, so a mask of 255 for early cracks and 128 for heavy ones makes two stages from one
+number. `0` shows nothing, `0.25` the early cracks, `0.75` both; to follow health pass `1 - health`, and for stages at two
+thirds and one third pass the stage's own value, not the health. Cracks are drawn only where the sprite is opaque, in
+proportion to its alpha, so the silhouette does not change. The cost is two texel fetches on a pixel the sprite covers
+and none elsewhere. A hit flash must not draw cracks, so unlike the other built-ins `cracks` ignores the weight in
+`flash.a`. `zig build sprites-demo` draws a blob with the glow colours and with three damages (`artifacts/sprites/glow.png`,
+`cracks.png`).
 
 A world sprite with a material must use a premultiplied-over or straight-over blend (`premultiplied_alpha`,
 `straight_alpha`, `additive`, `additive_premultiplied`); anything else fails the frame with
@@ -1810,9 +2140,10 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    disk). Do not copy it: the build adds its directory with `-I`. `host/tests/consumer/materials/stripes.frag` is a small
    consumer-owned example, `host/shaders/custom/checker.frag` GabKit's own test shader.
 2. Compile it with `host/scripts/shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material NAME.frag --out DIR` (or set
-   `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` to built tools and drop the two source arguments). It writes four variants
+   `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` to built tools and drop the two source arguments). It writes six variants
    into `DIR` (`NAME.frag`, `NAME-array.frag` for atlas array pages, `NAME-straight.frag`, `NAME-straight-array.frag` for
-   the straight-alpha blend, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against) and
+   the straight-alpha blend, and `NAME-masked-straight.frag` and `NAME-masked-straight-array.frag` for a UI node under a
+   soft mask, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against) and
    `SHA256SUMS`. Each artifact embeds a hash of the source, `material.glsl` and anything they include. Commit `DIR`: a
    normal build needs no shader tools. The MSL is generated, **unverified on Metal**.
 3. In the game's `build.zig`, turn `DIR` into an importable module (`gabkit` is `b.dependency("gabkit_host", ...)`):
@@ -1831,6 +2162,8 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    const id = try drawer.registerMaterial(stripes.desc(gpu.MaterialDesc));
    const m = gpu.Material.custom(id, StripeParams{ .tint = .{ 1, 0, 0, 1 } }, 0, null);   // params: extern struct, <= 64 bytes
    ```
+   Pass `params` as a named `extern struct`. An anonymous literal of constants, such as `.{ .box = [4]f32{ 56, 64, 6, 0 } }`,
+   has `comptime` fields that hold no bytes, so `custom` refuses it at compile time instead of sending zeros.
    `registerMaterial` **copies** the shader bytes, so the slices need not outlive the call. It fails with
    `error.MaterialAbiMismatch` when `desc.abi` is not `gpu.material_abi` (a shader compiled before an ABI change: re-run step
    2), `error.InvalidMaterial` (`samplers` not 1 or 2), `error.TooManyMaterials` (more than 15 per drawer),
@@ -1838,8 +2171,8 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    leaves nothing registered. Prove your own material with a `--check` or test that draws it, as
    `host/tests/consumer/src/material_check.zig` does (`zig build consumer-material-check` in `host`).
 
-**Live shaders** (`host.shader_reload`, dev builds only). Edit the `.frag` of a registered material and the running game
-follows without a restart. It is compiled in with live control (`host.devtools.enabled`, the DevTools switch: Debug by
+**Live shaders** (`host.shader_reload`, dev builds only). Edit the `.frag` of a registered material, of a post effect or of
+GabKit's own post, 3D and UI shaders, and the running game follows without a restart. It is compiled in with live control (`host.devtools.enabled`, the DevTools switch: Debug by
 default) on a desktop target (Linux, Windows, macOS), so a release build and the Android and iOS hosts contain none of it
 and never spawn a process. Guard the use with `if (comptime host.shader_reload.enabled)`.
 
@@ -1854,17 +2187,39 @@ game.shaders.driveFromHost();                                          // the ho
 // in quit: game.shaders.deinit()
 ```
 
-- A poll (every `poll_ms`, default 100) stats the source, `material.glsl` and the source's direct `#include`s (looked up
-  beside the source, then in `host/shaders`, as the compiler does; a new include is watched after the next successful
-  compile). A change runs `scripts/shaders.sh --material` (the pinned glslang and SPIRV-Cross) as a child process on a
+- A poll (every `poll_ms`, default 100) stats up to 8 watched files in turn (`polls_per_tick`), so a source with many includes
+  is seen a few rounds later, not all at once. An entry watches its source, `material.glsl` for a material, and the files it
+  includes, through other includes, up to 64 files (looked up beside the includer, then in `host/shaders`, as the compiler
+  does; a new include is watched after the next successful compile). A change runs `scripts/shaders.sh --material` (the pinned glslang and SPIRV-Cross) as a child process on a
   worker thread, then `Drawer.reloadMaterial` rebuilds that material's pipelines in every pipeline set at the next frame
   boundary, outside the compose window. Ids, parameter blocks and draws in flight are untouched; SDL frees the old
   pipelines when the GPU is done. The sampler count is the registered material's.
+- An engine game uses the plugin's reloader, `ctx.get(engine.render).?.shaders`, and never creates its own (one per process). If the
+  agent's query table is full, `get shaders` is missing and the engine logs a warning; the reload still works.
 - `driveFromHost()` makes the host call the reloader at every frame boundary, before the game's `tick`. Live control freezes
   the game's `tick` while paused, so without it a paused frame would wait for the resume; look development on a paused
   frame needs it. Without it, call `tick()` from the game's `tick`.
-- It covers sprite materials: the game's custom ones and the built-in one. Other built-in pipelines (post, 3D, UI) are not
-  reloadable yet.
+- Sprite materials: the game's custom ones and the built-in one. In the engine the render plugin owns the reloader
+  (`ctx.get(engine.render).?.shaders`, started with the drawer and driven by the host) and watches every registered material
+  that knows its source: `addMaterialShader` records `NAME.frag` beside the compiled folder when that file exists (live builds
+  only), so an engine game needs no reload code for its materials.
+- A game's own post effect: `shaders.watchPipes(&pipes, "src/shaders/grade.frag")` for the `hookpost.FullscreenPipes` the effect
+  builds from. The source is a plain `.frag` compiled as `shaders.sh --fragment SRC --out DIR` (glslang with `-I host/shaders`
+  and the source's folder, then SPIRV-Cross to Metal). When it compiles, the pipes build from it instead of the shader the
+  effect's `ensure` is given, at the next frame boundary that lists the effect (`Drawer.refreshEffects`); the pipes keep the
+  old pipeline until the new one builds, and a rebuild that fails is not tried again until the next reload. `pipes` must outlive the
+  reloader or be given to `unwatchPipes`, which (like `deinit`) sends them back to the shader their `ensure` is given. A fragment shader
+  that changes its sampler or uniform counts needs a restart.
+- GabKit's own shaders: `shaders.watchBuiltins(.{ .post = true, .scene3d = true, .ui = true })` watches the sources of those
+  groups (asked from `scripts/shaders.sh --list`, with their includes). A change compiles every shader built from that source
+  (`--artifact NAME`) and `Drawer.reloadBuiltins` rebuilds the sprite, UI, text, post, lighting and 3D pipelines in every set,
+  all or nothing, then releases the old ones (SDL frees them when the GPU is done). Post effects built from a built-in shader
+  (the bloom, depth of field, frame copy, the light contributors, a game's `FullscreenPipes`) refresh at the next boundary, a post
+  effect a frame lists only now and then the next time it is listed. The depth of field rebuilds all its pipelines or none, and
+  a failed rebuild never turns it off. Sources edited together, or through a shared include, compile in one job and rebuild the
+  pipelines once; `shaders.sh --artifact` builds up to 4 rows at a time (`GABKIT_SHADER_JOBS`). Built-in code reads its shader
+  through `host.builtinShader("name")`: the embedded pair in a release build, an override table in a live build. Not covered: the
+  fog compute shaders, the environment, impostor and Effekseer shaders, vertex layouts, and changes to sampler or uniform counts.
 - A compile error, or pipelines that fail to build, change nothing: the old shader keeps drawing. The error (file, line,
   message; for a failure of `shaders.sh` or SPIRV-Cross the tool's first stderr line) is logged, returned by `diagnostic()`
   (the newest failure no later reload has resolved) and by `gk-ctl get shaders` (`error`, and per material), and cleared by
@@ -1879,7 +2234,8 @@ game.shaders.driveFromHost();                                          // the ho
   process). On Windows the kill is best effort: only the compile's own process (`sh`) is killed, within 50 ms, by the
   worker thread, and a glslang or SPIRV-Cross it started may outlive the game. One reloader per process (`driveFromHost`
   asserts it). The wait after the output pipes close is not bounded separately.
-- Nothing allocates per frame while nothing changes. A reload allocates at the boundary.
+- Nothing allocates per frame while nothing changes (`horde --check` counts 0 with the reloader idle). A reload allocates at the
+  boundary.
 - Tools: `Options.glslang` / `spirv_cross`, else `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` (built executables), else the tools
   `addMaterialShader` built under the build cache (`gabkit-shader-work`), else those under `host/artifacts/shader-build`.
   The host directory is `Options.host_dir`, else `GABKIT_HOST_DIR`, else the package root the build recorded (an absolute path, resolved at configure time, so the game
@@ -1888,6 +2244,9 @@ game.shaders.driveFromHost();                                          // the ho
   `gk-live-shaders` in that build cache, so the reload runs from any directory and writes nothing under the working
   directory (only a build that recorded no cache falls back to `.zig-cache/gk-live-shaders` there). With no `scripts/shaders.sh` there the reloader logs one warning and does nothing; `init`
   never fails for it, so a Debug game always starts.
+- `scripts/shaders.sh` is a table of every GabKit shader (`--list` prints its rows `NAME SOURCE`, tab separated). `--artifact NAME
+  --out DIR` builds the named rows into `DIR` with the same bytes a full run commits; the digest test checks the committed files
+  against the same table.
 - Run `shaders.sh` before committing a live-edited source whose compiled files are committed (the host's own
   `shaders/sprite-material.frag`, or a game's `addMaterialShader` output): the live reload compiles into a scratch folder
   (`Options.work_dir`, by default under the build cache) only, and the shader digest test flags stale committed artifacts.
@@ -1940,6 +2299,55 @@ move). `FrameStats.material_switches` (`Stats.material_switches`, `gk-ctl profil
 **Not done (follow-ups).** A noise texture for dissolve (the hash is blocky by design); per-instance colour. The MSL
 outputs are generated and unverified. Custom shaders reload live in dev builds ("Live shaders" above), and a particle
 layer takes a material ([below](#particle-layer-materials)).
+
+### Materials on UI nodes
+
+A sprite node can draw with a material: glow, scrim, liquid or any registered custom shader on a node of a UI screen. The
+material is a runtime choice of the game, not part of the screen's format.
+
+```zig
+const materials = [_]gpu.Material{ .glow(gold, 2, 6, 1), .custom(liquid, LiquidParams{ ... }, 0, null) };
+try screen.tree.setMaterial(glow_node, 1);          // one-based slot of the table below; 0 takes the material back
+// each frame, with the layer: the table may change every frame (a glow that pulses), the slot stays
+.{ .ui = .{ .commands = list.commands, .paint_table = list.paint_table, .mask_table = list.mask_table,
+            .materials = &materials, .textures = textures } }
+```
+
+`Tree.setMaterial(node, slot)` re-emits only that node, and `Quad.material` carries the slot. `UiLayer.materials` (or
+`Frame.ui_materials` in the flat form) is the table: a game forwards it with the other tables. The drawer draws the node's
+quad like a world sprite with that material, with the straight-alpha blend, so a material needs its straight variants.
+What the node's sprite does, the material does:
+
+- **Paint pose.** The quad is the node's own, so a paint pivot, rotation and scale (`setPaintTransform`, a scroll) move
+  the material with it. A material with padding (a glow) grows the quad about the node's centre before the pose applies,
+  so the glow turns with the sprite.
+- **Soft masks.** A node under a soft mask is clipped and faded by it exactly as a plain sprite node is, a glow's
+  padding included, for a rectangle, a sprite, a nine-slice and a nested mask, hard (alpha 1) or soft. Nothing in a custom
+  shader's source changes: `shaders.sh --material` builds two more variants of it with `-DMATERIAL_MASKED`
+  (`NAME-masked-straight` and `-array`), where `materialResult()` multiplies the result's alpha by `softMask()`, the same
+  function the sprite mask shader uses, and the mask block and samplers sit after the material's own (set 3 binding 1,
+  set 2 bindings 2 to 5). `GABKIT_MATERIAL_ABI` stays 1: an older compiled shader still draws, and a mask over it fails the
+  frame with `error.UnmaskableMaterial` until it is compiled again (`-Dregenerate-materials` in a game build). A shader
+  that returns before `materialResult` skips the mask, as it skips the blend conversion.
+- **Cost.** The masked variant adds the mask's own work to the material's: one texture sample for a textured mask level
+  (two for two nested textured masks, as for a plain masked sprite), none for a rectangle mask, and none for a fragment
+  the material leaves transparent (the padding of a glow outside its reach). The masked pipelines of a material are built
+  lazily, two per material and pipeline set: at the first frame boundary whose frame has a masked UI layer with a material
+  table (the top of `render`, `present` or `warm`), or by `Drawer.prepareMaskedMaterials` at a loading screen, and by
+  `registerMaterial` once they exist. A game with masks and no UI materials builds none, and neither does one with materials
+  and no masks.
+- **Draw runs.** A layer with a material table is prepared fresh each frame and never serves as the cached first layer
+  (like a layer with particles), because material runs index the frame's own table. Materials break runs as they do for
+  world sprites (`Stats.material_switches`).
+- **Limits.** Only sprite nodes (`draw.Quad`) take a material: a nine-slice, glyphs, rect lists and 3D views draw without
+  one. A tiled or filled sprite with a material fails with `error.InvalidSpriteTile`, as a tiled world sprite does. A slot
+  past the table fails with `error.BadMaterialRef`. A material draws with the point or linear filter, never `sharp`.
+  The second sampler (`Material.texture`) is nearest and unmipped, as for world sprites.
+
+Tests: `host/tests/drawer.zig` draws a glow and the custom checker shader under rectangle, hard and texture masks (2D and
+array), upright and rotated, and compares them with the unmasked frame scaled by the mask's coverage and with the plain
+sprite, checks the frame digest with and without an unused table, and counts allocations over warm frames.
+`zig build mask-demo -- --shot out.png` shows the glow, scrim and liquid cases.
 
 ### UI particles
 
@@ -2185,18 +2593,65 @@ write and a full-screen composite read to the frame. With a typical 1080 x 2400 
 
 The shaders keep to mediump-friendly maths (`#version 310 es`, `mediump` colour, `highp` for coordinates and the LUT
 lookup). Each extra pass also costs a tile flush on a tile-based GPU, which is why the tiers cut bloom levels first.
-**The Redmi frame budget is to measure**: there is no number here yet, and the tier table and the default pick above
-stay provisional until the owner's device run prices each pass (differentially, below) on a low-end Mali. Measured on
+The tier table and the default pick above stay provisional, but the passes are now priced on a Mali-G57 phone
+([2D post, lights and shadows on a Mali-G57](#2d-post-lights-and-shadows-on-a-mali-g57)). Measured on
 this machine, GPU-bound frame time of horde (400 enemies, 720 x 1440): on the RTX 3060 the target plus composite is
 under 0.02 ms at every tier, bloom adds 0.05 ms (`medium`) and 0.10 ms (`high`), and grade, vignette and flash add 0.01
 ms or less. On lavapipe (a CPU rasterizer, noisy, no meaning for a phone) the bloom chain costs 6 to 7 ms at `medium`
-and `high`. SDL has no GPU timestamp query, so a pass is priced **differentially**: draw the same frozen frame with the
+and `high`. For a pass on a machine without GPU timestamps, price it **differentially**: draw the same frozen frame with the
 pass on and off under `gk-ctl profile gpu-sync-on`, which is what `horde --check --post` does.
 
 **Profiler.** `FrameStats.post_passes` (`Stats.post_passes`, the `post_passes` field of `gk-ctl profile`, budget metric
 `post_passes`) counts the bloom and composite passes, so `gk-ctl expect post_passes '<=' 6` pins a tier's cost. The
 world pass is not counted (it is the pass the frame would have had anyway). Bloom passes count one draw each, and the
 composite counts as one draw.
+
+### 2D post, lights and shadows on a Mali-G57
+
+Measured with `tools/perf2d.zig` (GKIT-115.33) on a Redmi phone (Mali-G57, Vulkan, 720 x 1600, 33 to 34 degrees C on the battery sensor, thermal status 0).
+The scene is a resss-sized load: a ground of 720 tile sprites, 250 moving alpha sprites, 40 glows that feed the bloom, up to 48
+moving point lights and 40 shadow-casting boxes. Each row is the median GPU time of 130 frames rendered back to back (a frame per 60 Hz tick leaves
+the GPU idle and inflates every pass), taken from the per-pass timing. Runs differ by about 0.5 ms, so read a difference under 0.5 ms as noise.
+
+| Variant | GPU frame (ms) | Passes (ms) |
+|---|---:|---|
+| no post, no lights | 4.1 | scene 3.9 |
+| post `low` (grade, vignette) | 7.5 | world 3.8, composite 3.6 |
+| post `medium` | 13.5 | bloom 5.5 (5 passes), composite 3.9, world 3.9 |
+| post `high` | 13.5 | bloom 5.6 (9 passes), composite 3.8, world 3.8 |
+| post `medium` HDR | 17.7 | bloom 6.7, composite 6.1, world 3.8 |
+| post `medium`, world 360 tall (pixel-art mode) | 3.1 | composite 1.3, bloom 0.8, world 0.4, resolve 0.3 |
+| lights only, 0 lights | 5.4 | main pass 5.1 (the world and the multiply), light pass 0.2 |
+| lights only, 24 lights | 6.3 | main pass 5.1, light pass 1.1 |
+| lights only, 24 lights with shadows | 8.4 | main pass 5.1, light pass 3.2 (2 passes) |
+| lights only, 48 lights (32 shadowed) | 10.0 | light pass 5.0 (2 passes), main pass 4.9 |
+| post `medium` and 24 shadowed lights | 17.7 | bloom 5.7, world 4.8, composite 3.7, light pass 3.2 |
+| post `medium` HDR and 24 shadowed lights | 22.1 | bloom 6.3, composite 5.6, world 4.6, light pass 3.0 |
+| post `high`, lights `high`, 24 shadowed lights | 19.8 | bloom 7.1, world 4.7, composite 3.9, light pass 3.8 |
+
+What the ablations say (all with the same scene):
+
+- **A lit frame with post off used to cost a world pass and a plain copy of it.** The copy to the output cost 2.1 to 2.6 ms, so those four rows read
+  7.8, 8.4, 10.8 and 12.5 ms. The lit world now draws straight to the output (see [2D lighting](#2d-lighting)): the same pixels, byte for byte on
+  the phone, for 2.4 ms less in every row.
+- **The chain is texture-tap and bandwidth bound.** The phone does about one full-screen texture tap per nanosecond per
+  pixel. A plain copy composite costs 2.4 ms (read and write 4.6 MB each), the LUT grade adds 0.8 ms (two taps), the vignette 0.07 ms,
+  the bloom tap 1.7 ms, the light multiply about 1.0 ms. A pass with almost no pixels still costs 0.2 to 0.3 ms.
+- **Bloom is the largest single cost.** `bloom_mips` 1, 2, 3 and 5 give 10.1, 13.1, 13.5 and 13.5 ms in the frame. The level 0 up pass (8 taps, read-modify-write, 0.3 Mpx) costs about 2.5 ms and the
+  prefilter 1.6 ms. Changing the chain changes the look, so none of this was touched.
+- **Shadows cost about 3 times a plain light.** 8 lights add 1.0 ms and 24 add 2.0 ms for the shadow lookup (3 taps at `medium`), and a moving
+  light adds the atlas copy pass, 0.2 ms. On the CPU a moving light costs about 60 us in `accept`; a static scene costs nothing.
+- **The light target scale matters most among the light settings**: 24 lights cost 1.0 ms at scale 0.5 and 0.4 ms at 0.25.
+- **A smaller world is the big lever**: post `medium` at world scale 0.5 is 7.9 ms against 13.5. It is a look change, so it stays the game's
+  choice (`PostConfig.scale`, `pixel_height`).
+- **The HDR composite** read 8.4 ms before GKIT-115.33 and reads 6.1 ms now (the frame fell from 19.5 to 17.7 ms): neutral 2D tonemap skips the gamma round trip for
+  pixels under its shoulder (see [HDR post](#hdr-post)). The rest of the HDR cost is the RGBA16F world (double the bytes read) and the
+  NaN scrub.
+
+**Run it.** Desktop: `cd host && zig build perf2d-smoke -- [--mode all|N,N] [--out DIR]` (headless, writes a PNG per variant). Phone: `cd host/tests/perf2d && zig build`
+writes `zig-out/dev.gabkit.devrun.apk` (an existing test application id, Fast build with the profiler on, arm64), and `tests/perf2d/run.sh APK [all|N,N] [DIR]`
+installs it, runs it and collects the rows, the PNGs and the phone's temperatures. Two runs of the same build give the same PNG bytes, so
+a changed pixel shows up as a different file.
 
 **Example and tests.** `zig build horde -- --post [off|low|medium|high]` (window, `--shot FILE.png`, `--video`) draws
 additive bright quads on hit enemies that bloom, a grade and a vignette over the field, a flash on a kill and the HUD on
@@ -2214,8 +2669,7 @@ frame is drawn after the composite, so it cannot be the cached head-UI prefix an
 **HDR, tonemap, posterize, pixel-art mode and grain (G3-0)** are in [HDR post](#hdr-post) below.
 
 **Not done.** Automatic tier switching; MSL outputs are
-generated and **unverified on Metal**; no Mali device measurement (the tiers, the default pick and the budget are
-provisional); the head-UI prefix after the composite.
+generated and **unverified on Metal**; the head-UI prefix after the composite.
 
 ### HDR post
 
@@ -2372,11 +2826,13 @@ are not handled in pixel-art mode, like under `Config.scale` below 1.
 | `medium` | opt-in | 3 levels | yes | yes | RGBA16F world and bloom levels take 2x the bytes of RGBA8; +1 resolve pass in pixel-art mode and one RGBA8 look target of the world's size |
 | `high` | opt-in | 5 levels | yes | yes | as `medium` |
 
+**Cost of the tonemap.** Neutral 2D (the `auto` tonemap of an HDR world) is the identity below its shoulder, so the composite returns a pixel whose brightest channel is under 0.88 (encoded) without the gamma round trip of six `pow` calls. Pixels above it take the full path. The result is the same to a rounding step: on the phone scenes 34 and 113 of 1,152,000 pixels differ, by 1 of 255 in one channel.
+
 Posterize, tonemap, exposure and grain are branches on uniforms inside the one composite pass: zero extra passes, a few
 ALU operations (the AgX path has one `log2`, three `pow` and two 3 x 3 products per pixel; PBR Neutral a division).
 RGBA16F halves the fill rate of the world pass on bandwidth-bound mobile GPUs and doubles the tile store, which is why
 the low tier drops it. A 360-tall world is much cheaper than a full-size one (a 1080-tall drawable is 9x fewer world
-pixels at 360), so the pixel-art mode is a net saving on every tier that uses it. **Not priced on a Mali device**; on
+pixels at 360), so the pixel-art mode is a net saving on every tier that uses it. The Mali-G57 prices are in [the 2D passes on a phone](#2d-post-lights-and-shadows-on-a-mali-g57); on
 the demo (1280 x 720, 640 x 360 world, three lights per 210 texels, medium) lavapipe renders a frame in about 20 ms.
 The RTX 3060 bench is the owner's.
 
@@ -2780,9 +3236,12 @@ const layers = [_]gpu.Layer{
   swapchain format. At tier `off` the pipelines still exist but no target or pass does. RGBA8 unless `Config.hdr` is on,
   so the sum of all lights clamps at 1 per channel; with HDR the light target is RGBA16F and lights brighten
   ([HDR post](#hdr-post)).
-- **With post off.** Lighting implies a world target. At post tier `off` (or no `enablePost`) a lit bracket uses the off
-  tier's configuration: a world target and a composite that runs no effect. At the other tiers the chain is unchanged
-  and bloom sees the lit image.
+- **With post off.** At post tier `off` (or no `enablePost`) nothing reads the world, so a lit bracket draws straight to the output: the
+  light pass runs first, then the world, the multiply and the layers after the `lights` layer go into the primary pass. There is no
+  world pass and no composite (the composite was a plain copy that cost 2 to 3 ms on a Mali-G57, see
+  [2D post, lights and shadows on a Mali-G57](#2d-post-lights-and-shadows-on-a-mali-g57)). The colour is the same, within the rounding
+  of the old copy. The alpha is the world's own, as in an unlit frame; the old composite wrote 1. A bracket that holds a `scene3d` layer keeps the world target (its depth of field, depth and pixel grid belong to it), and so does a
+  bracket after something else drew to the output. At the other tiers the chain is unchanged and bloom sees the lit image.
 - **One lit group per frame**, in the post bracket. `error.LightsNotInPost` (a lights layer outside `post_world` ...
   `post`), `LightsRepeated` (a second lights layer, or a second lit group), `InvalidLight` and `InvalidLightLayer` (non-finite values, a radius or size at or below 0, a negative
   intensity or falloff, a scale at or below 0), `LightingNotEnabled` (`setLightConfig` before `enableLighting`) and
@@ -2808,21 +3267,21 @@ target) over the post tier's count, plus one draw for the multiply and one per r
 | Tier | Light target (of the world target) | Lights per frame | Normal maps | At 1080 x 2400 | Passes, post off | Passes with post |
 |---|---|---|---|---|---|---|
 | `off` | none | 0 | no | 0 | 1 | post tier's |
-| `low` | 0.25 | 32 | no | 270 x 600, 0.65 MB | 3 | post tier's + 1 |
-| `medium` | 0.5 | 64 | no | 540 x 1200, 2.6 MB | 3 | post tier's + 1 |
-| `high` | 0.5 | 128 | yes | 540 x 1200, 2.6 MB | 3 | post tier's + 1 |
+| `low` | 0.25 | 32 | no | 270 x 600, 0.65 MB | 2 | post tier's + 1 |
+| `medium` | 0.5 | 64 | no | 540 x 1200, 2.6 MB | 2 | post tier's + 1 |
+| `high` | 0.5 | 128 | yes | 540 x 1200, 2.6 MB | 2 | post tier's + 1 |
 
-Passes with post off are the light pass, the world pass and the composite's main pass; the world target at post tier
-`off` is full size (10.4 MB at 1080 x 2400). `Config` overrides the tier's `scale` (0.125 to 1), `max_lights` (up to 1024)
+Passes with post off are the light pass and the primary pass (the lit world draws straight to the output); a bracket with a `scene3d`
+layer still adds the world pass and the composite's main pass, which is 3. A direct frame makes only the light target; a frame that keeps a world pass makes the world target, full size at post tier
+`off` (10.4 MB at 1080 x 2400), once, and frames that alternate with a direct one keep it. `Config` overrides the tier's `scale` (0.125 to 1), `max_lights` (up to 1024)
 and `normal_maps`. Lights over the cap are dropped and counted (`lights_dropped`); lights wholly off the target are
 culled and not counted.
 
-**Cost per pass on a mobile tiler: to measure.** Expected, not measured (no Mali device run yet): the light pass is
-a clear plus one fill-rate-bound additive quad per light into a small target (at `medium`, 0.25 of the screen's pixels):
-cheap when lights are small, a few ms when many large lights overlap; the multiply is one fragment tap per world pixel
-with the world tile resident. The fragment shaders use `mediump`-safe maths with one texture tap (the multiply) or none
-(point lights). Measured on the desktop RTX 3060 (combat-bench `siege_lit`, medium, 600 x 960): about 0.36 ms per frame
-against 0.29 ms for the unlit siege and 0.38 ms for `siege_post`.
+**Cost per pass on a mobile tiler.** Priced on a Mali-G57 in
+[2D post, lights and shadows on a Mali-G57](#2d-post-lights-and-shadows-on-a-mali-g57): at 720 x 1600 the multiply costs
+about 1.0 ms, 24 overlapping lights about 1.0 ms more, and shadows about 2 ms on top of that. The fragment shaders use
+`mediump`-safe maths with one texture tap (the multiply) or none (point lights). Measured on the desktop RTX 3060
+(combat-bench `siege_lit`, medium, 600 x 960): about 0.36 ms per frame against 0.29 ms for the unlit siege and 0.38 ms for `siege_post`.
 
 **Normal maps (high only, optional).** `host.shaders.lit_normal` (registered with `Drawer.registerMaterial`, two samplers; `gpu.normalMaterial` builds the
 sprite's material) is an R2 sprite material (`shaders/custom/lit-normal.frag`) that reads a normal map as the material's second texture and shades by the ratio of the normal-aware light to the flat
@@ -3252,7 +3711,7 @@ A drained ring's storage is reused for the next registration.
 | `gpu_ns` | **approximate** GPU time, see below |
 | `draws`, `vertices`, `quads`, `instances` | `Stats` of the presents; instances are sprite plus particle instances |
 | `material_switches` | draws whose [sprite material](#sprite-materials) differs from the previous draw's (0 in a frame with no material) |
-| `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post; 1 for a lit frame with post off, the composite that applies no effect; the world pass is not counted) |
+| `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post, and for a lit frame with post off, which draws straight to the output; the world pass is not counted) |
 | `light_passes`, `lights`, `lights_dropped`, `shadow_occluders_dropped`, `shadow_segments_dropped` | [2D lighting](#2d-lighting) passes including contributor passes, lights drawn this frame (point plus sprite), lights over the tier's cap, and occluders and polygon segments the shadow2d contributor left out over its caps |
 | `light_contributors_skipped` | invalid or unprepared 2D light contributors and failed contributor callbacks |
 | `uploads`, `upload_bytes` | copies (atlas regions, deferred textures and region tables) and every byte copied to the GPU: vertices, paints, instances, particles, atlas pixels, textures |
@@ -3553,8 +4012,9 @@ and waits for its callback before releasing memory.
 `play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch), an optional `loop` flag and a
 `pan` (see [Voice pan](#voice-pan)). It returns a voice handle on enqueue, including while paused or before the
 first resume. `setVoice` changes volume, pitch and pan (every `VoiceParams` field is optional: a null one keeps the voice's current
-value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip. At the clip cap the mixer replaces the oldest voice
-of that clip. At the global cap only non-looping voices are eligible, and the mixer steals the oldest
+value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip (`ClipOptions.max_voices`). At the clip cap the mixer replaces the oldest voice
+of that clip, or with `ClipOptions.at_limit = .drop_new` skips the new play.
+A cap that spans several clips is a voice group, and replaces the clip cap for plays in it (see [Sound cues](#sound-cues)). At the global cap only non-looping voices are eligible, and the mixer steals the oldest
 eligible voice that respects the clip cap. If no voice is eligible, the callback drops the play and
 increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
 the voice's gain at the time of the command. A replacement voice fades in over the same interval.
@@ -3648,6 +4108,8 @@ silent, until started. Slots are fixed at `Options.streams`; `error.StreamCapaci
 | `crossfade(from, to, seconds)` | one command: `from` fades out and finishes, `to` starts (or resumes) and fades in, over `seconds` (at least 3 ms); `from` and `to` must differ |
 | `streamStatus(id)` | `ready`, `playing`, `paused` or `finished`, and the output frames mixed so far; null once reclaimed |
 | `reclaimStreams()` | free the memory of finished streams; `openStream` and `deinit` do it too |
+| `fadeStreamVolume(id, target, seconds)` | like `setStreamVolume`, but ramps over `seconds` (at least 3 ms) instead of 3 ms; the target and the length are stored in one atomic, so it takes no command slot either |
+| `linkStreams(leader, followers)` | lock layers to a leader (see "Layered music"); `error.InvalidStream` unless they match |
 
 `StreamOptions` has `bus`, `volume`, `loop` and `loop_start`, the source frame (at the file's rate) a loop returns to;
 the loop runs from the end of the file back to `loop_start`, and a loop point that cannot be sought is refused at open
@@ -3655,6 +4117,36 @@ the loop runs from the end of the file back to `loop_start`, and a loop point th
 stopped or crossfaded-out stream cannot be restarted: open it again. Its id goes stale, and calls on a stale id return
 `error.UnknownStream` or, if the command was already queued, have no effect even after the slot is reused. A NaN or
 infinite volume or time, a negative time, a bad bus and a crossfade of a stream with itself are `error.InvalidStream`.
+
+#### Layered music
+
+Layers are streams that play one piece together, such as a base track with drums and a heartbeat on top. Open every layer,
+link them to the first one, then use the first (the leader) for every call. A start, pause, resume, stop or crossfade on
+the leader reaches all layers in the same audio block, so they stay locked to the sample, across loops too. Separate
+calls on separate streams can land in different blocks, about 21 ms apart, which is audible.
+
+```zig
+const base = try mixer.openStream(base_ogg, .{ .bus = music, .loop = true });
+const drums = try mixer.openStream(drums_ogg, .{ .bus = music, .loop = true, .volume = 0 });
+try mixer.linkStreams(base, &.{drums}); // same length, rate, loop and loop point, or error.InvalidStream
+_ = try mixer.playStream(base, 0.5); // both start on the same sample, the drums silent
+_ = try mixer.fadeStreamVolume(drums, 1.0, 2.0); // the drums come in over 2 s, later, when the fight gets hard
+_ = try mixer.fadeStreamVolume(drums, 0.0, 2.0); // and go out again
+```
+
+- A set has the leader and up to seven followers. Link before the first `playStream`. All layers must be unplayed and match
+  in length, sample rate, `loop`, `loop_start` and `start_frame`. Each layer keeps its own bus and volume.
+- `crossfade(base, next, seconds)` with two leaders fades the whole set out and the whole next set in. The layers of the
+  next set start together.
+- On a follower, `playStream`, `pauseStream`, `resumeStream` and `crossfade` return `error.InvalidStream`, since they would
+  pull it out of step. `stopStream` ends that one layer. `reloadStream` on a linked stream is `error.InvalidStream`.
+- If a layer's decoder fails, that layer goes silent (it finishes) and the others play on. If the leader's fails, the
+  followers play on and the leader's id still controls them. `reclaimStreams` keeps a finished leader until its followers
+  have finished too, so it holds its slot until then.
+- A link takes one command slot (`error.CommandsFull` means try again). Every layer decodes like a stream of its own, so
+  four layers cost about four streams of mixing time (about 22 us each per 1,024-frame block on the desktop) and about
+  200 KiB each. The mixer allocates nothing per block.
+- A fade asked for before the layer plays applies at once.
 
 Ownership: the Ogg bytes stay in memory and are decoded in place. By default the caller owns them and must keep them
 unchanged until the stream is reclaimed or the mixer is deinitialized (right for memory-mapped or packed assets);
@@ -3717,6 +4209,46 @@ loops a stream past its length, crossfades to a second one and asserts the playe
 adds, retunes, resets and removes [bus inserts](#bus-inserts), and one that changes [voice pan](#voice-pan) through `setVoice`, each while a consumer
 thread renders. The `--check` also pans a tone hard left, hard right and to the centre and asserts the L and R peaks.
 
+### Sound cues
+
+A cue is one named sound with several clips (variations), so a repeated sound does not repeat exactly. `host.audio.cues`
+holds `Bank`, which you make once with room for your cues and a seed, then fill with `add`:
+
+```zig
+var bank = try audio.cues.Bank.init(gpa, mixer, cue_count, seed);
+defer bank.deinit(gpa);
+const hit = try bank.add(&.{ hit_a, hit_b, hit_c }, .{
+    .pitch = .{ .min = 0.94, .max = 1.06 }, // rate ratio picked per play
+    .volume = .{ .min = 0.8, .max = 1.0 },  // multiplier picked per play
+    .max_voices = 6,                        // copies of the whole cue at once
+    .at_limit = .drop_new,                  // or .steal_oldest (the default)
+});
+_ = try bank.play(hit, .{ .pitch = 1.0 + 0.05 * combo }); // PlayOptions also has volume, pan, loop
+```
+
+With more than one clip, a play never uses the clip you last heard. The pick, the pitch and the
+volume come from the bank's own `Rng` stream, seeded by you: the same seed and the same plays give the same picks, and
+the game's simulation `Rng` is never touched. A cue holds up to `cues.max_variants` (16) distinct clips, and
+`PlayOptions.pitch` and `volume` multiply the cue's picks, so a rising pitch per hit is one argument. Pitch is picked
+uniformly between the two ratios, which is even in practice for small ranges. `play` allocates nothing.
+
+The copy limit is a `VoiceGroup`: `Mixer.voiceGroup(max, mode)` returns one and `PlayOptions.group` names it, so it works
+with plain clips too (for example one limit for all boss sounds). A cue with several clips or a `max_voices` makes its own
+group; `Options.groups` (default 128) sets how many a mixer can hand out. For a play in a group with a limit, the group's
+limit replaces its clip's own `max_voices` and `at_limit`; plays outside the group keep the clip's limit. The audio thread
+counts the live voices of the group at each play. At the limit, `.steal_oldest` fades out the group's oldest voice (3 ms)
+and starts the new one, `.drop_new` skips the new play. A skip is a normal outcome, so `droppedCommands()` does not count
+it, and `play` still returns a handle for it (the handle does nothing). As with the clip cap, a full voice pool never gives
+up a looping voice.
+
+The audio thread records, per group, which clip last started (`Mixer.groupProgress`). The bank uses it so that a skipped
+play does not count as heard: with clips A and B and a limit of 1, A sounds, B is skipped, and the next play after A
+ends picks B, not A. Plays of one cue that are still waiting for the audio thread (several inside one audio chunk, about
+21 ms) are judged by the bank's own last pick, so a skip among them can still be followed by a repeat.
+
+Tests build a bank on `Mixer.initHeadless` and run the audio thread with `drainForTests` and `renderOffline`
+(`audio/cues.zig`).
+
 ### Voice pan
 
 `PlayOptions.pan` and `VoiceParams.pan` place a voice between the speakers: -1 is hard left, 0 the centre and 1 hard
@@ -3742,7 +4274,7 @@ or one whose ramp is still running, takes the panned path. That path computes th
 the sine and cosine per sample only for the frames of a ramp still in flight (a 3 ms ramp, 144 frames), so a steadily
 panned voice costs two multiplies per frame. A fade tail (a stop, a steal or a clip reload) keeps the voice's pan, and a
 voice on a routed bus is panned before the bus's inserts and its sum into the submix, so inserts see the panned signal. A queued command is
-96 bytes (the pan adds one ramp to the `play` voice); the ring stays 256 entries.
+104 bytes (the pan adds one ramp to the `play` voice, a voice group 8 bytes); the ring stays 256 entries.
 
 ### Bus inserts
 
@@ -4102,7 +4634,7 @@ The root `zig build cross` also invokes the host cross build. The host produces
 sources with the NDK sysroot. Set `ANDROID_NDK_HOME` to override the checkout at
 `~/Android/Sdk/ndk/27.1.12297006`. The build generates its SDL config header in the Zig cache. It
 includes Android video, events, touch and IME, Vulkan GPU, AAudio and OpenSL ES, and the core filesystem,
-JNI, threading and timing support. SDL_Renderer backends, GL/GLES, sensors, camera, joystick, haptics
+JNI, threading and timing support, and the joystick and haptic backends. SDL_Renderer backends, GL/GLES, sensors, camera
 and HIDAPI are disabled. SDL's no-op HID JNI registrations keep the Java glue compatible. Android
 outputs are linked with 16 KiB ELF load alignment. The cross build defaults to Debug (a compile check: nothing consumes
 its output) and strips the libraries; pass `-Dcross-optimize=safe` for libraries to ship. Root `-Dcross-optimize` and
@@ -4140,7 +4672,7 @@ For a separate dependency lookup inside the callback, pass its `target` and `opt
 per-ABI host and imports. Reserve the consumer-target `dep` argument for package paths.
 
 APK steps require Zig, the Android SDK and NDK, and JDK 17 or newer (`java`, `javac`, `jar`, and
-`keytool` for debug signing). For the default target SDK 35, install SDK platform `android-35` and build-tools
+`keytool` for debug signing). For the default target SDK 36, install SDK platform `android-36` and build-tools
 `36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
 other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
 The NDK still follows the native Android lookup above. The SDL glue uses Java 11 bytecode and
@@ -4158,7 +4690,7 @@ const apk = host.addAndroidApk(b, dep, .{
         .version_code = 1,
         .version_name = "1.0",
         .min_sdk = 29,
-        .target_sdk = 35,
+        .target_sdk = 36,
         .orientation = .portrait,
         .icons = &.{
             .{ .density = .mdpi, .path = "icons/mdpi.png" },
@@ -4190,6 +4722,29 @@ does not expose as a manifest `configChanges` flag. Android can recreate `MainAc
 case, and SDL 3.4.20 exits the process by default. The game relies on the save-on-`.background`
 contract to restore progress on the next launch. Re-entrant host initialization is a tracked
 follow-up because enabling SDL activity recreation can re-enter `main()`.
+
+**Targeting Android 16 (API 36, the default).** What an app that targets 36 gets, checked against the generated activity and
+manifest:
+
+- *Edge-to-edge cannot be opted out.* The window always draws behind the system bars. Nothing here used the opt-out
+  (`windowOptOutEdgeToEdgeEnforcement`): `.immersive` hides the bars and works from insets, `.visible` already ran under the
+  enforcement that started at target 35. No change.
+- *Predictive back is on by default.* The manifest keeps `android:enableOnBackInvokedCallback="false"` on the application, which
+  Android 16 still honours, so the back gesture and button still reach SDL as `AC_BACK` and the host as `Event.back`. Without
+  that attribute the key would no longer be delivered at target 36. The opt-out is a stopgap in Android's own plan: a
+  future Android version can remove it, and the move to `OnBackInvokedCallback` needs SDL support first.
+- *Orientation, resizability and aspect-ratio limits are ignored on displays of 600 dp and wider* (tablets, foldables, desktop
+  windowing). Android exempts apps that declare `android:appCategory="game"`, which the manifest does, so a portrait game stays
+  portrait there. If a device shows it resized anyway, the activity already declares `screenSize`, `smallestScreenSize`,
+  `screenLayout` and `orientation` in `configChanges`, so it is not recreated and the host gets `Event.resized`.
+- *Local network protection* (a runtime permission for LAN access) is opt-in on Android 16. The dev profile's live control listens on
+  loopback only, which is not covered.
+- Not affected: foreground services, job scheduling, exact alarms, media permissions and health permissions (GabKit uses none),
+  and the 16 KiB page size (already met).
+
+A phone run must confirm: the back button and gesture still raise `Event.back` on an Android 16 device; a portrait game on a tablet or
+the resizable emulator stays portrait and redraws after a window resize; and the system bars and cutout behave as before in both
+`system_bars` modes.
 
 **Android game thread.** SDL runs `main` on a thread it creates in a static method with no hook
 (`new Thread(new SDLMain(), "SDLThread")`), so ART's default stack of about 1 MB applied: a game with a 1.26 MB frame overflowed
@@ -4492,8 +5047,8 @@ once) and a keep rule. `apk-sdk` and `aab-sdk` also run `scripts/android-glue-ch
 method the Zig side looks up exists in the dex as `public static` with the exact descriptor. Check its APK with `aapt2 dump badging`, `aapt2 dump xmltree --file
 AndroidManifest.xml`, `apkanalyzer dex packages --defined-only` and `unzip -v`. It never installs it. `zig build test` in `host/` also runs the manifest merge checks (`test-android-gradle`).
 
-Play currently requires target API 36 for uploads. `Identity.target_sdk` defaults to 35 and sets it (a `target_sdk` of 36
-needs the `android-36` platform, which is installed next to `android-35`).
+Play requires target API 36 for uploads. `Identity.target_sdk` defaults to 36 and needs the `android-36` platform (see "Targeting
+Android 16" above for what the target changes).
 
 ### Store, ads and identity glue
 
@@ -4508,6 +5063,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
         .ads = true,                         // AppLovin SDK 13.7.0 + Google UMP 4.0.0 + GkAds
         .identity = true,                    // Play Games v2 22.1.0 + GkIdentity
         .credentials = true,                 // Android Keystore credential store, GkCredentials
+        .connectivity = true,                // online and metered state, GkConnectivity (adds ACCESS_NETWORK_STATE)
         .play_games_app_id = "123456789012", // required with .identity; from the build option, never a literal in the repo
         .admob_app_id = "ca-app-pub-...~...", // required with .ads: Google UMP shows this AdMob app's GDPR message
     },
@@ -4517,7 +5073,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
 
 The flags add Java source roots (`host/android/glue/common` plus one per flag), the Maven dependencies, R8 keep rules
 (`host/android/glue/rules/<flag>.pro`: the `public static` methods of the glue classes, which only native code reaches),
-manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; the Play Games
+manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; `ACCESS_NETWORK_STATE` for connectivity; the Play Games
 `com.google.android.gms.games.APP_ID` and the AdMob `com.google.android.gms.ads.APPLICATION_ID` meta-data) and their
 string resources. `.admob_app_id` is validated (`ca-app-pub-` + 16 digits + `~` + 10 digits). They go through the same
 `.maven` validation as the game's own entries, so a duplicate class or a mismatched manifest attribute fails the build.
@@ -4631,12 +5187,38 @@ host to keep (`store_credential`/`load_credential`).
   stores again, so the player gets a new guest. Then the game offers Play Games or Game Center sign-in to restore a linked
   account (`signInWithIdentity` is `WrongState` while the load is pending, so this cannot come first). A blob is deleted only on proof it can never be
   read (a bad header, a GCM tag mismatch, an invalidated or missing key); on iOS only `errSecItemNotFound` is `none` and
-  the write is `SecItemUpdate` with a fallback to `SecItemAdd`.
+  the write is `SecItemUpdate` with a fallback to `SecItemAdd`. A `store_credential` that fails (a busy Keystore) is kept in memory
+  and retried by `pump` with the same backoff until it is stored, a newer one replaces it or `clear` (sign-out) drops it, so a
+  rotated refresh token is not lost; the copy is zeroed when it goes.
 - Credentials, Android: AES-256-GCM with a key in the Android Keystore (alias `gabkit.credential.v1`), the blob in
   `gabkit-credential.bin` in `getNoBackupFilesDir()` (format: version byte 1, 12 byte IV, ciphertext), written through a
   temporary file and a rename. A file that no longer decrypts (a lost key after a restore) is dropped, which signs the
   player out rather than crashing. iOS: Keychain, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. Desktop: memory
   only (`credentials.Memory`); a game that wants a file stores the blob itself.
+
+#### Save signing key
+
+The saves plugin signs saves with a 32-byte key kept in a second entry of the credentials backends (`Credentials.loadSaveKey`,
+`storeSaveKey`; [engine.md](engine.md) "Signed saves", [formats/save.md](formats/save.md)). It is separate from the session entry, so
+signing out (`clear`, `abandonStoredCredential`) does not delete it, and the session entry's alias and file are unchanged, so players
+stay signed in. A load answers `none` (no key, or one that can never be read: a lost key), `unavailable` (retry later; never make a
+new key over it) or the key.
+
+- Android: `GkCredentials.loadSaveKey` and `storeSaveKey`. The same AES-256-GCM scheme under its own Keystore alias
+  (`gabkit.savekey.v1`) and file (`gabkit-savekey.bin`), in `getNoBackupFilesDir()`, so a backup restore brings neither.
+- iOS: a second Keychain generic password (`dev.gabkit.savekey`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) plus a marker
+  file in Application Support that is excluded from backups. A key item without its marker (a restore over the same phone, a
+  reinstall) loads as `none`, so the game makes a new key. **unverified: iOS compile.**
+- Desktop: none (`nativeKeyBackend()` and `automaticKeyBackend()` are null): saves stay v1 and every load is `unchecked`. The same
+  holds on Android without `.maven.glue.credentials = true` (the Java class is missing, so the key reads as unavailable).
+- iOS is opt-in. `engine.saves` uses `automaticKeyBackend()`, which is Android only, so it never references `gk_savekey_load` or
+  `gk_savekey_store` and a game without the newer `GkCredentials.swift` links. A game that ships the file sets
+  `saves.key_backend = host.credentials.nativeKeyBackend()` (this call references the two symbols); until then iOS saves stay v1.
+- A missing Keystore key is proved before anything is deleted or replaced. `GkCredentials` reads with `getKey` (which throws on a
+  Keystore error), never `containsAlias` (which answers false on one). On Android 10 and 11, where a down service also answers
+  null, it needs a second null and a throwaway key that the Keystore can make and delete. This applies to the session entry too.
+
+The key is written only after `Store.adopt` finished, and never logged. Calls are synchronous on the game thread; their cost is not measured yet (the phone check records the key load and verify time).
 
 #### The demo and the consumer app
 
@@ -4844,7 +5426,7 @@ to the archived one and the build ran no upload task; that the upload step's Gra
 and neither the inject task nor R8; that a Firebase build without ads (`apk-firebase-noads`) asks for none of the ad id
 permissions; that `app/symbols/<abi>/libmain.so` has the APK's build ID; the manifest defaults; and that a JSON
 without the app id fails with the plugin's message. The packaging tool's `GABKIT_GRADLE_DRY_RUN` (read at run time,
-checks only) makes the upload step's Gradle plan offline and run nothing; a build ignores it, so a stale build that
+checks only; `GABKIT_FIREBASE_DRY_RUN` sets it too) makes the upload step's Gradle plan offline and run nothing; a build ignores it, so a stale build that
 runs under it still makes its outputs. `zig build test`
 runs `GkFirebase`'s record handling on the JVM with stubs (`tests/firebase-java`) and the manifest merge of a fragment's
 `tools:` attributes.
@@ -4881,7 +5463,7 @@ comes from `firebase_app_id` or, when null, from that file by package name (only
   `crashlytics:mappingfile:upload --app=ID --resource-file=<symbols_dir>/com_google_firebase_crashlytics_mappingfileid.xml
   <symbols_dir>/mapping.txt`, `crashlytics:symbols:upload --app=ID <symbols_dir>` and `appdistribution:distribute APK --app ID
   --release-notes-file FILE [--groups ...] [--testers ...]`.
-- `GABKIT_FIREBASE_DRY_RUN=1` prints the commands (`plan: ...`) and runs none; the credentials are still required, the CLI is not.
+- `GABKIT_FIREBASE_DRY_RUN=1` prints the commands (`plan: ...`) and runs none, and makes the app route's Gradle upload step only list its Crashlytics tasks; the credentials are still required, the CLI is not.
   `zig build test` runs the wrapper against a fake `firebase` on PATH (`android-gradle-check.py wrapper`: credentials only in the
   environment, refusal, route order, id check, app id lookup, release notes, dry run), and `test-android-gradle` runs the consumer's
   `sdk-distribute` step as a dry run (the Gradle upload plan has the mapping before the symbols, the APK carries the archived id,
@@ -4914,6 +5496,65 @@ Needs a Firebase project and a device; nothing here is checked by the repository
    `llvm-symbolizer` resolves to `host.watchdog.freezeFor`, then `gk_last_freeze_ms` and the "freeze ended" log line.
    "Freeze 30 s": the system or the vendor may kill the app; relaunch it and look for `GkExit` (with
    `during_freeze=true`) beside the `GkFreeze`.
+
+### Surface scale
+
+`Config.android.surface_scale` (0.5 to 1, default 1 = off) makes the Android swapchain smaller than the screen, and the display
+hardware scales it up for free. At 0.8 every full-screen pass (the upscale, the 3D resolve, a plain copy, the UI) covers 64 % of the
+pixels. Text and thin lines get softer. It is not frame-rate-driven resizing and not FSR.
+
+```zig
+const config: host.app.Config = .{ .android = .{ .surface_scale = 0.8 } };
+host.app.setSurfaceScale(0.8);   // at run time, for example from a graphics preset; main thread
+```
+
+- **How.** SDL sizes its Vulkan swapchain from the window's pixel size, and `vkCreateSwapchainKHR` overrides
+  `ANativeWindow_setBuffersGeometry`, so the scale goes into the swapchain itself: the [SDL Vulkan patch](#sdl-vulkan-patch) takes the extent from
+  `host.surface` (`GK_SetVulkanSurfaceScale`). The host sets it before `SDL_ClaimWindowForGPUDevice`, and `setSurfaceScale` makes SDL recreate the
+  swapchain at the next frame. A resume or a rotation recreates it at the scale again. Desktop and iOS ignore the setting.
+- **Two sizes.** The window's pixel size stays the layout size: touch, the safe area, `Metrics` and `gk_touch` do not change. The drawer draws
+  the layout into the smaller texture (`Target.pw`, `ph`, the split the scaled world target uses): layers, clips, the world, light and post
+  targets keep their logical size, and only the viewport, scissors, depth and frame-effect textures use the texture's. A texture whose shape is not
+  the window's (a rotation the events had not reported) is a missed resize: the window is asked again. After `setSurfaceScale(1)` the drawer
+  keeps this split until a swapchain of the window's own size arrives.
+- **Planning.** Depth and snapshot textures are made before the swapchain is acquired. The drawer plans for the size of the last acquire while the
+  window has not changed since, and for the size the scale asks for after a change (`surface.bufferSize`, the patch's rounding). A frame whose
+  plan was wrong still draws: its post chain stretches into the texture, while its 3D scenes, frame effects and snapshot captures are skipped (and
+  counted in the stats). The next frame plans right. `prepareSnapshot(slot, size)` takes the window's pixel size and makes the texture at the
+  swapchain's size for it, so frame transitions work with the scale on.
+- **What the driver gave.** A driver may clamp the extent. `surface.setScale` logs the scale and the drawer logs "the swapchain is WxH for a WxH
+  window" whenever the acquired size changes. If both are the window's size, the scale did nothing.
+- **Cost.** Measured on a Mali-G57 (720x1600, 2026-12-06, the [device run](#device-runs) `live` scenes, GPU frame span from `gk-ctl gpu`, medians of
+  six alternating runs of 120 frames each at the same install): the phone scene (1,000 vertex-animated enemies, 26 lights, HDR post at `medium`, a full-size
+  world) takes 38.7 ms at 1.0 and 37.6 ms at 0.8, so 1.1 ms (3 %). The full-screen pass that draws to the swapchain went from 4.4 to 3.0 ms and nothing else
+  moved. The night scene (world 620 px high, sun cascades, lantern, AO) shows no change (47.4 against 47.3 ms, four runs each): its world is already small
+  and the 3D passes do not depend on the swapchain. So 0.8 pays when the swapchain pass is a real share of the frame, and the first estimate of 1.5 to 2 ms was too
+  high for these scenes. Rendering below the art's pixel grid is not this: use `PostConfig.pixel_height` for pixel art, whose resolve still sizes its integer
+  upscale from the window's pixels.
+- **Checked on the device** (same runs): `Config.android.surface_scale = 0.8` gives "the swapchain is 576x1280 for a 720x1600 window" at the first frame, and
+  `setSurfaceScale` at run time gives it for the next frame and back to 720x1600 at 1.0. Eight toggles and four rotations (the window turning to 1600x720
+  gives a 1280x576 swapchain, then 576x1280 again) lost no 3D frame, created no texture in steady state (`profile` shows `textures_created` 0) and the
+  prediction needed no second guess. The window size, the safe area and touch stay the window's: five scripted fingers (`gk-ctl finger`) at the four corners
+  and the centre appeared at the same window pixels at 0.8 and at 1.0, in portrait and in landscape. Frame capture (`shot`) re-renders the frame at the window's size, so
+  it is the logical picture; the real display (`adb exec-out screencap`) shows the same picture filling the screen, a little soft. Not checked: `adb input`
+  taps (the phone refuses injected input, so touch used the agent's fingers), a frame transition with the scale on, and the home press and return with the scale on.
+
+### Device runs
+
+`dev.gabkit.devrun` (`host/tests/devrun`, source `host/tools/devrun.zig`) is the test app for what a desktop cannot measure. It is a dev-profile Fast build (live control,
+capture and the profiler on, arm64) that bakes its mesh, vertex animation and impostor set at build time. `cd host/tests/devrun && zig build` writes `zig-out/dev.gabkit.devrun.apk`;
+`-Dsurface-scale=0.8` sets `Config.android.surface_scale` (an option of that package only: `zig build devrun-apk` in `host/` does not pass it). The mode is the system property
+`debug.gabkit.devrun.mode`, matched exactly. An unknown mode ends the run with `failures=1`, and on the desktop smoke it is `error.InvalidArguments`. `scripts/devrun.sh` and
+`host/tests/perf2d` build and install the same app id, `dev.gabkit.devrun`, so each replaces the other.
+
+- **Timed runs** (`new` the default, `presets`, `impostor`, `sharp`, `all`, `crowd[:N]`, `post`, `x5` to `x8`): each renders offscreen and logs a table to logcat under the tag `GabKitDevRun`,
+  with the frame's GPU time from the per-pass timing. `scripts/devrun.sh APK [MODE]` installs, runs and collects it. `zig build devrun-smoke -- --mode M` is the same on the desktop GPU.
+- **Live scenes** (`live`, `live-night`): the scene presents to the real window, so the swapchain, touch and rotation are in play, and a person or `gk-ctl --adb dev.gabkit.devrun` drives it.
+  `live` is the phone scene (1,000 enemies, lights, bloom, vertex-animated models or impostor cards). `live-night` is the classic night scene with sun cascades, a shadowed lantern and
+  spot, AO and the crowd's lights. `gk-ctl get live` reports the window and swapchain sizes, the scene's counters, the pad probe and the haptics. `gk-ctl call live.set KEY=VALUE ...` changes
+  `scale` (0.5 to 1, calls `setSurfaceScale`), `units`, `lights` (3 to 700), `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`. The pairs apply together: one bad key or a value that is not a number fails the call and changes nothing. `gk-ctl gpu` gives the GPU
+  frame span: wait for 120 frames after a change, then read it. A red frame marks the window's edges and each held finger is a white square, so a shot shows where a touch landed. The app
+  also opens a gamepad and rumbles on its buttons, the right trigger and a touch (`pad` and `haptics` in `get live`).
 
 ### Device power and thermal
 
@@ -4988,7 +5629,7 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
   29); 0 is "no haptic"; 5..15 are reserved; 16..255 come from `define(id, Pattern)`, where `Pattern` is `.{ .effect = .click }` or
   `.{ .one_shot = .{ .ms, .amplitude } }` (`error.InvalidId`, `InvalidPattern`, `TableFull` after 32 ids; redefining replaces). An
   unknown id is dropped, counted in `dropped_unknown` and logged once per id.
-- **Config.** `Config.haptics = .{ .min_interval_ms = 40, .max_ms = 1000 }` (`max_ms` must be above 0). There is no config switch to start off: call `setEnabled(false)` first thing (a settings toggle reads the saved choice). A play within `min_interval_ms` of the last
+- **Config.** `Config.haptics = .{ .min_interval_ms = 40, .max_ms = 1000, .gamepad = false }` (`max_ms` must be above 0; `gamepad`, see "Gamepads on Android"). There is no config switch to start off: call `setEnabled(false)` first thing (a settings toggle reads the saved choice). A play within `min_interval_ms` of the last
   accepted one is dropped (`dropped_rate`); a dropped play does not restart the window.
 - **Threads.** `play` and `oneShot` run on the frame thread and make no platform call: they check the switch and the rate limit, store
   one packed request in an atomic mailbox (the latest wins; the effect that was not yet started is replaced) and signal a semaphore.
@@ -5002,12 +5643,103 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
 - **Lifecycle and replay.** Going to the background cancels the vibration and drops plays until the app is back
   (`dropped_muted`). A replay or rewind (`engine` history) runs the game's `tick` again and plays nothing. Haptics are device output:
   play them from `event`, `frame` or a UI cue, not as a World effect.
-- **Desktop and iOS** have no backend: `start` logs one line ("no vibration on this platform"), `device == .unsupported`, and every call
-  is a counted no-op (`dropped_unsupported`). iOS needs a Core Haptics backend later; Android API 33's `VibrationAttributes`
-  (`USAGE_TOUCH`) is a later refinement.
+- **iOS** (`haptics_ios.zig`, `ios_bridge.m`): the worker enqueues one feedback event on the main queue, where UIKit wants it. Effect 1
+  (tick) is `UISelectionFeedbackGenerator`, 2 (click) a medium `UIImpactFeedbackGenerator`, 3 (heavy click) a heavy one, 4 (double
+  click) two medium impacts 90 ms apart. UIKit has no durations: a `oneShot` is a light impact up to 25 ms, medium up to 80 ms and
+  heavy above that, and its amplitude (1..255) becomes the impact's intensity; no amplitude is the style's own strength. UIKit has
+  no cancel, so cancels do nothing. The bridge reports nothing back, so `device` reads `.ready` and every play counts as
+  performed, even on a phone without a Taptic Engine (or the simulator), which is silent. No permission or Info.plist key is needed.
+- **Desktop** has no backend: `start` logs one line ("no vibration on this platform"), `device == .unsupported`, and every call
+  is a counted no-op (`dropped_unsupported`). Android API 33's `VibrationAttributes` (`USAGE_TOUCH`) is a later refinement.
 - **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
 - **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
   "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.
+
+### Gamepads on Android
+
+SDL's Android joystick and haptic backends are built into the host SDL (`sdl_android.zig`), over the `SDLControllerManager` Java glue that
+the APK already carries. HIDAPI stays off: no Bluetooth permission is asked, and Xbox and PlayStation pads work through Android's own input
+device mapping (Switch and Steam pads that need HIDAPI are not covered). Ask for the subsystem like on desktop:
+
+```zig
+const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics = .{ .gamepad = true } };
+```
+
+- **Input.** There is no GabKit pad event. The game reads raw `Event.sdl` pad events (`SDL_EVENT_GAMEPAD_ADDED`, `_BUTTON_DOWN`,
+  `_AXIS_MOTION`, `_REMOVED`) and opens the pad itself with `SDL_OpenGamepad`, as on desktop. UI focus by pad and iOS pads are not built.
+  On some pads the B button also sends the system Back key (`SDLK_AC_BACK`).
+- **Flags.** `SDL_INIT_GAMEPAD`, `SDL_INIT_JOYSTICK` and `SDL_INIT_HAPTIC` are no longer dropped on Android: a game that asks gets them
+  instead of a log line. SDL 3.4 no longer lists the phone's accelerometer as a joystick (the old hint is gone). The sensor still runs for the screen orientation, as before.
+- **Rumble.** With `Config.haptics.gamepad = true`, `host.haptics.play` and `oneShot` go to the device the player used last. A pad button,
+  or a stick moved past 12000 of 32767, selects that pad. A touch, a mouse button or a key from a keyboard selects the phone's vibrator; the Back key (what some pads send for B) and keys with no keyboard do not. Until the player
+  touches a pad, and after the pad is unplugged, plays go to the phone. The frame thread only stores which device it was (one atomic
+  store per input event, in `haptics.noteInput`). The `gk-haptics` worker opens the pad (`SDL_OpenGamepad`, counted by SDL, so it does
+  not disturb the game's own handle) and calls `SDL_RumbleGamepad`. A pad has no predefined effects, so the standard ids are fixed short
+  pulses: tick 15 ms at 25 %, click 25 ms at 50 %, heavy click 45 ms at 100 %, double click one 70 ms pulse at 75 %. A one shot keeps its
+  duration, and its amplitude 1..255 scales to the motor range (no amplitude is 63 %). One strength drives both motors. A cancel
+  (background, `setEnabled(false)`, a replay) stops the pad and the phone. `stats().device` is the last result of either device.
+- **Cost.** About 100 KB more APK, and nothing per frame. Rumble on API below 31 depends on the device: a pad that cannot rumble counts
+  in `stats().failed` and logs once.
+- **Check on a device.** One Bluetooth pad: the game sees `SDL_EVENT_GAMEPAD_ADDED` and button events, `play(3)` after a pad press
+  rumbles the pad and not the phone, a tap on the screen sends the next play to the phone, and unplugging the pad does the same.
+  **Not checked yet (2026-12-06: the owner had no gamepad, to be done later).** Run it with the [device run](#device-runs) `live` mode, which opens the pad, logs every event with a
+  timestamp under the tag `GabKitDevRun` (`adb logcat -v epoch -s GabKitDevRun:I`) and reports it in `gk-ctl --adb dev.gabkit.devrun get live` (`pad`, `haptics`). Build it with
+  `cd host/tests/devrun && zig build -Dsurface-scale=0.8`, install, then `adb shell setprop debug.gabkit.devrun.mode live` and start the app. The steps, one action each:
+  1. Connect a gamepad to the phone over Bluetooth or USB. Expect `PAD added <name>` and `pad.open` true.
+  2. Press A. Expect `PAD button a` and `pad.last_button` "a".
+  3. Press B, X and Y. Expect each name and a buzz in the pad for each press, following the press count: a tick, a click, a heavy click (a fourth press gives the double click), and none in the phone.
+  4. Pull the right trigger past half way, twice. Expect `PAD right trigger ... one-shot 120 ms` twice and the pad buzzing for about 0.1 s each time.
+  5. Hold the left stick at a corner. Expect `PAD left stick past 12000`, then `back to centre` on release.
+  6. Tap the screen. Expect `TOUCH down` and the phone (not the pad) buzzing, `haptics.device` "ready".
+  7. Press A again. Expect the pad (not the phone) buzzing.
+  8. Disconnect the pad, then tap the screen. Expect `PAD removed` and the phone buzzing.
+  9. Touch each screen corner with a finger (no pad needed). Expect a white square under the finger and `TOUCH down` at the corner's pixels. At `surface_scale` 0.8 this is the real-finger check of touch mapping that is still owed.
+
+### Connectivity
+
+`host.connectivity` tells a game that needs a server whether the device is online and whether the network is metered. It is a hint:
+`online` is the system's own verdict (a validated internet connection), a request can still fail, and the game handles that failure.
+
+```zig
+var fake: host.connectivity.Fake = .{};                  // desktop and tests; unused on a device
+var net = host.connectivity.Connectivity.init(host.connectivity.nativeBackend(&fake));
+net.start();                                             // once; Android registers the callback
+// each frame, in frame or draw (never in tick):
+while (net.poll()) |change| {                            // each change once: .online, .metered, .known
+    if (!change.online) showOfflineBanner();
+}
+const now = net.state();                                 // the last state, any time after
+```
+
+- **Android.** Set `Glue.connectivity = true` in `.maven.glue` (the Java glue needs the Gradle path, like the other glue). `GkConnectivity`
+  registers `ConnectivityManager.registerDefaultNetworkCallback`. The callback thread only pushes a record (`state`, online, metered) onto
+  `GkQueue` when the state changed; the frame thread drains it in `poll` (the same hand-over as the store and identity glue, so
+  `Connectivity` needs no lock). Online is `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; metered is the absence of
+  `NET_CAPABILITY_NOT_METERED`. When the default network is lost the state goes to offline, not metered; a late loss of the previous
+  network after a switch (Wi-Fi to mobile data) is ignored. The first non-null `poll` after `start` is the current state, offline included (a game launched with no network is told).
+- **Permission.** The flag adds `ACCESS_NETWORK_STATE` through the glue's manifest fragment. A game without the flag has neither the
+  class nor the permission: `start` logs once ("connectivity glue not in the app") and the state stays at the constant below.
+- **Elsewhere** (desktop, iOS, an Android build without the glue) `state()` is `.{ .online = true, .metered = false, .known = false }` and
+  `poll` returns null. `known` is false until the platform has reported. On desktop a `Fake` scripts changes for tests and demos:
+  `fake.set(false, false)` makes the next `poll` return offline.
+- **Not an `app.Event`.** `Event` is switched over exhaustively by the host's own history codec and tools and by games; a new tag
+  would break all of them and put a device reading into the rewind log. The poll model keeps device state out of the World.
+
+### Audio focus
+
+Android games and the player's music can overlap. The host never asks for audio focus: SDL 3.4.20's AAudio backend does not call
+`AudioManager.requestAudioFocus` (nor does its Java side), and `audio.Mixer` sets no stream role, so SDL opens a media-usage
+stream (the system default; the `SDL_AUDIO_DEVICE_STREAM_ROLE` hint only changes the usage and never touches focus). A game
+therefore does not stop Spotify or another player: the two mix. No host change was needed for that.
+
+A game that wants its own music off while the player's is on can ask `host.music.isActive()` (`AudioManager.isMusicActive()`, a binder
+call, so never every frame; always false off Android). The platform counts every app, the game included, so the read is only meaningful
+while the game's own stream is not running: SDL starts the AAudio stream when `Mixer.init` opens the device and keeps it running while
+paused, and pauses it only in the background. Read it once at startup before `Mixer.init`. After a return from the background read
+`host.music.activeBeforeForeground()` instead: SDL sends `WILL_ENTER_FOREGROUND`, restarts the AAudio stream, then sends
+`DID_ENTER_FOREGROUND`, so a live read on `Event.foreground` would see the game's own restarted stream and always say yes. The host
+samples the value in its SDL event callback on `WILL_ENTER_FOREGROUND` (`music.noteWillEnterForeground`). It stays a hint of what the
+player is doing, so offer a setting for the game's music rather than muting it for good.
 
 ### Android text stress
 
@@ -5110,6 +5842,11 @@ b.step("android-smoke", "Exercise the APK in an emulator").dependOn(smoke);
 The emulator is x86_64, so the APK must include x86_64: a release app, or a dev app with `.abis` including `.x86_64` (the
 consumer's `apk-dev-emulator`). Otherwise the install fails with `INSTALL_FAILED_NO_MATCHING_ABIS`.
 
+To see input and a frame on the emulator, install `zig-out/dev.gabkit.consumer.devemulator.apk` on it (`adb -s emulator-NNNN`),
+start it and drive it with `gk-ctl --adb dev.gabkit.consumer.devemulator --adb-own` (`shot`, `tap X,Y`). That app plays an Effekseer
+sample and, on every pointer press (`gk-ctl tap` or `adb input tap`), plays one more effect there and logs `GabKit tap N at X,Y`.
+It does not set `Config.fingers`, so `gk-ctl finger` is refused.
+
 The smoke step is a Python 3 development tool. It also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
 platform-tools (`adb`), the emulator, an installed API 34 Google APIs x86_64 system image,
 CPU virtualization support, and loopback sockets. It creates its AVD under the local Zig cache
@@ -5134,7 +5871,144 @@ timed out. Arm64 devices and real-device Vulkan drivers remain unverified.
 
 ### iOS
 
-iOS SDL is not built yet. If `IOS_SDKROOT` points to an iPhoneOS SDK, the host cross step can compile the
-arm64 Zig callback archive with target-native SDL header translation. This is a compile check. Device
-linkage would also need an iOS SDL build and the C main-callback shim. iOS packaging is deferred.
-The host has no UIKit share bridge yet.
+An iOS game is an app bundle (`.app`) built by `addIosApp`, the way `addAndroidApk` builds an APK. It runs in the simulator
+and links for an iPhone. The build must run on a Mac with Xcode, because Zig has no copy of Apple's SDK: it finds the iPhoneOS
+or iPhoneSimulator SDK with `xcrun` and never copies it. From Linux, only the compile check below runs.
+
+The pieces:
+
+- **SDL3 for iOS** (`sdl_ios.zig`). The castholm package has no iOS target, so the build compiles SDL 3.4.20 from the release
+  tarball, as it does for Android. It uses the UIKit video driver with its Metal view, SDL_GPU's Metal driver, Core Audio, the
+  main-callback loop on a `CADisplayLink` and the Apple joystick and sensor backends. OpenGL ES, SDL_Render, Vulkan, HIDAPI
+  and the camera are left out (`disabled_subsystems`). The Objective-C is compiled with `-fobjc-arc`.
+- **The entry point.** The game exports `SDL_AppInit`, `SDL_AppIterate`, `SDL_AppEvent` and `SDL_AppQuit` with
+  `host.app.Callbacks(Game).exportMobile()`, as on Android. `src/main_callbacks.c` supplies `main`, which starts
+  `UIApplicationMain`. The executable root declares `_start` so Zig adds no entry point of its own.
+- **The bundle.** `addIosApp` writes `Info.plist`, copies the executable and an optional asset directory (to `assets/`
+  in the bundle) and signs it. `host.app.Config.asset_root` is relative to the bundle root (SDL's base path), so a game with
+  `.assets` sets `asset_root = "assets"`. The plist asks for the full screen (an empty `UILaunchScreen`), arm64 and Metal.
+  Strings in the options are XML-escaped.
+
+```zig
+const std = @import("std");
+const host = @import("gabkit_host");
+
+pub fn build(b: *std.Build) void {
+    const dep = b.dependency("gabkit_host", .{});
+    const app = host.addIosApp(b, dep, .{
+        .name = "MyGame",
+        .display_name = "My Game",
+        .bundle_id = "com.example.mygame",
+        .destination = .simulator, // or .device
+        .assets = b.path("assets"), // optional: copied to assets/ in the bundle
+        .create_game = createGame,
+    });
+    b.step("ios", "Build the iOS app").dependOn(app.install); // zig-out/ios/MyGame.app
+}
+
+fn createGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, modules: host.IosModules) *std.Build.Module {
+    _ = .{ dep, modules }; // the host module is added to the game as `gk_host`
+    return b.createModule(.{ .root_source_file = b.path("src/game.zig"), .target = target, .optimize = optimize });
+}
+```
+
+`addIosApp` creates the host dependency for the iOS target itself and always returns. On Linux, or on a Mac without Xcode, the
+bundle and install step fail with a message when run, so a `build.zig` that wires an iOS app still configures everywhere.
+`IosApp.bundle` is the `.app` directory and `IosApp.exe` the linked executable (null where the app cannot be built).
+`IosSigning` is `.adhoc` (the default for the simulator), `.none` (the default for a device) or `.identity`, which signs with a
+keychain identity, embeds a provisioning profile and takes an entitlements file.
+
+The example (`example/mobile.zig`) has its own steps, on a Mac only:
+
+```
+cd host
+zig build ios-sim-app    # zig-out/ios/GabKitHost.app, ad hoc signed, for the simulator
+zig build ios-sim-run    # install it in the booted simulator and start it
+zig build ios-app        # the same for a device: arm64, not signed
+zig build ios-app -Dios-identity=NAME -Dios-profile=P.mobileprovision -Dios-entitlements=E.plist   # signed
+zig build ios-device-run -Dios-device=UDID -Dios-identity=... -Dios-profile=... -Dios-entitlements=...   # install and start
+```
+
+The `ios-*` steps and their `-Dios-*` options exist only when the build runs on a Mac. `ios-device-run` fails with a message
+unless it gets all four options.
+
+**Device binary.** Zig's Mach-O linker ends `__TEXT` at its last byte instead of the next 16 KiB page, and an iPhone refuses to
+start such a binary (the app installs, then the launch fails with "Launchd job spawn failed", error 85). The simulator does not
+mind. The bundle step runs `tools/macho-pad-text.zig` on the linked executable before signing: it rounds the size of `__TEXT`
+up, and fails if the padding would reach the next segment. A game that builds its own bundle with `addIosApp` gets this
+automatically.
+
+**Simulator.** The simulator's Metal device ("Apple iOS simulator GPU") reports no GPU family. SDL_GPU's Metal driver refuses a
+device without family Apple3 (`SDL_gpu_metal.m`, "Device does not meet the hardware requirements"), so the unchanged driver
+stops at startup there. For simulator builds only, `sdl_ios.zig` replaces that one check, after verifying the file's hash,
+like the Vulkan patch does. The simulator then draws the title, the moving quad and the text bar of the example. A device
+build keeps the check. The simulator is for layout, input and logic. Check timing and shader details on a phone.
+
+**Phone.** A device build needs a provisioning profile that lists the bundle id and the phone, and a signing identity. Neither
+comes from GabKit: Apple creates them for your account, in Xcode (automatic signing registers the id and the phone) or in the
+developer portal. Then pass them in `IosSigning.identity`. The phone must be unlocked, paired and in Developer Mode. An unsigned
+bundle is only useful to look at.
+
+**Not built yet.** There is no icon option: the bundle has no app icon (the store needs an asset catalog). The Swift glue in `host/ios/` (StoreKit, Keychain, Game Center) is type-checked but not linked into the app,
+so `host.store`, `host.credentials` and `host.identity` have no iOS backend in a bundle yet. Dev builds (agent control, the
+profiler) are untested on iOS: use `.ReleaseSafe`. The example's iOS apps are built with agent control off.
+
+**Compile check on Linux.** With `IOS_SDKROOT` set to an iPhoneOS SDK, `zig build cross` compiles the arm64 Zig callback archive
+and type-checks the Swift glue. Nothing else of iOS runs there. Without the variable, `cross` skips iOS. On a Mac, `IOS_SDKROOT=$(xcrun
+--sdk iphoneos --show-sdk-path) zig build ios-lib` runs just that archive (it also links the iOS SDL, so it needs Xcode).
+
+**Tests on macOS.** `zig build test` in `ui/` passes on an Apple Silicon Mac (the asset bake end-to-end test flaked once in four runs: one of its four concurrent bakes failed without a message, and a rerun passed). In `host/` the whole step ran on the same Mac before the fixes of this release (log: `artifacts/ios/maclogs/host-test-full.log`, 1747 of 1783 tests passed, 31 skipped, 4 failed, 1 crashed). The LLD link of two tool tests, the credentials fake and the `tune` conversion were fixed afterwards and rerun on their own (`host-test-crash-ao-profiler.log`); the full step was not repeated after those fixes. Open items:
+
+- The three `tests/flat3d.zig` cases (a flat cube against the cube with split corners) fail on Metal and pass on lavapipe. The largest differences are 25 pixels (max level 58) in the welded cube case, 800 pixels (max 118, then 54 pixels at 98) in "the flag, not the geometry, makes the welded cube flat; and a flat model adds no pipeline", and 9 pixels (max 22) in the orthographic case, of 16384. The cause is not found. The debug pictures of the four lighting variants (`artifacts/ios/metal/flat3d/dbg-split-*.png` and `dbg-flat-*.png`, side by side in `artifacts/ios/metal/sheets/flat3d-split-vs-flat.png`) look the same by eye, so the 800-pixel case is not explained by them. The per-variant diffs printed by the debug run (`flat3d-run1.log`, `flat3d-run2.log`: up to 8743 pixels, max 255) do not match what those pictures show, and that mismatch is not resolved either. Treat these as real Metal-versus-lavapipe differences until someone reads the two shaders' outputs, not as a tolerance to loosen.
+- `ui-shot` cannot open its hidden raylib window from a remote terminal session and exits with `DisplayUnavailable` (`ui-shot-displayunavailable.log`), so it needs a Mac logged in at its screen.
+
+The `gk_hw` hardware counters are Linux and Android only, so their checks skip.
+
+**Metal check.** `host/tools/metal-check.zig` renders the scenes that cover the drawer's shader paths and saves each as a PNG, on
+this machine's GPU (`zig build metal-check -- --out DIR` in `host/`, no window) and inside an iOS app (`ios-metal-sim-run`,
+`ios-metal-device-run`, which write to the app's `Documents/metal`). The steps reuse the headless demos and run each twice, once
+for the pictures and once with `--check`:
+
+| Step | Covers |
+|---|---|
+| `sprites`, `sharp` | glow and cracks materials, pivot, tiling, UI node fill, the sharp filter |
+| `world2d`, `mask` | camera fits, shapes, world text, masked UI nodes with materials |
+| `text-fx`, `particles` | text effects, instanced sprite and particle layers (straight, additive, glow material) |
+| `hdr`, `lighting`, `post-lights` | bloom, grade, tone mappers, HDR, 2D lights and shadows with post on and off |
+| `scene3d` | PBR, shadows, fog, billboards, cards |
+
+After the steps the iOS app presents five of the 2D post and lighting scenes on its real swapchain, ten seconds each and sized to the
+swapchain, so a screenshot of the phone shows the direct path (lit frame, post off). The log lines are `METALCHECK step NAME ok|FAIL`,
+`METALCHECK END n`, `METALCHECK swapchain-show NAME`, `METALCHECK swapchain NAME ok|FAIL` and `METALCHECK DONE n`. Two GPUs never
+agree exactly: compare with a per-channel tolerance and expect the sharp filter's texel edges to differ on any pair of GPUs. The phone
+must stay unlocked: iOS refuses the launch of a locked phone and ends GPU work in the background.
+
+**Result on an iPhone 15 (A16, 1179 x 2556), 2026-12-05.** All ten steps pass on the device (the demos' own `--check` assertions) and
+the swapchain phase presents all five scenes upright and over the whole screen. Every saved picture was looked at and compared with the
+desktop frames from an RTX 3060 (Vulkan), per channel with a tolerance of 8:
+
+| Path | Device against desktop |
+|---|---|
+| Materials (glow, cracks), pivot, tiling, UI nodes, masks with materials, text effects, camera fits, shapes, world text, card billboards, 2D lights | Identical within 2 of 255 |
+| Particle layers (straight, additive, glow material), 3D scene (PBR, shadows, fog, ortho, UI view) | 0.02 percent of pixels or fewer differ, a few at triangle and glow edges |
+| Bloom, grade and tone mappers, 2D lights with shadows | 0.5 percent of pixels differ, by 24 or less (bloom and dither), 0.06 percent for shadows |
+| Sharp filter | 0.8 percent of pixels differ at texel edges, as expected on a second GPU |
+| The 2D post and lighting scenes (`perf2d`) | 3 to 4 percent differ by small amounts across the ground tiles, a few pixels by more; the same picture otherwise |
+| Swapchain (direct path, lights, shadows, post with lights, HDR post) | Draws correctly (phone screenshots) |
+
+No path draws wrongly. The checks found two bugs in the harness, both fixed: the swapchain scenes used a fixed 720 x 1600 world, so on a
+phone they filled only the top left corner (`perf2d.Rig.createFor` now spreads the scene over the swapchain), and the mask and text
+effects checks wrote a debug picture to the working directory, which an iOS app cannot write (`demo-common.keepCheckPng` skips it).
+Per-pass GPU timing is off on Metal (the log rows read `gpu timing off`), so the `perf2d` rows give CPU times only.
+
+**UIKit calls.** `host/src/ios_bridge.m` is compiled into the iOS SDL library and holds the three UIKit calls SDL does not offer:
+the keyboard height (`host.keyboard`, `Context.keyboard_inset`), the share sheet (`host.share.text`) and haptic feedback
+(`host.haptics`). The example's two buttons at the top of the screen try the last two: the blue one opens the share sheet, the
+orange one plays the next standard haptic effect. Started with the launch argument `--smoke`
+(`xcrun devicectl device process launch --console --device UDID dev.gabkit.host --smoke`), the example runs the same calls on its own:
+the four haptic effects, the keyboard on its bar and then the share sheet, and logs what the host saw (`GabKit smoke ...`).
+
+Checked on an iPhone 15 (2026-12-05). The smoke logged keyboard inset 1227 px of 2556 (409 points at the screen's density 3) while the
+keyboard was up and 0 after it closed, and a phone screenshot showed the bar just above the keyboard; the four haptic requests all
+reached the worker; the share sheet opened over the game with the text. The owner confirmed by hand: four distinct haptic taps, the
+sheet with the text, the bar above the keyboard with typed input, and the bar dropping back when the keyboard closes.

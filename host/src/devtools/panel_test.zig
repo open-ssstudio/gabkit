@@ -659,5 +659,372 @@ test "devtools panel World window pages a table of 5000 rows, follows live value
     try std.testing.expect(!(world.crates.read(world.crates.idAt(1).?).?.alive));
 }
 
+const GameState = struct {
+    speed: f32 = 1,
+    lives: u32 = 3,
+    god: bool = false,
+    clicks: u32 = 0,
+    runs: u32 = 0,
+    extra: u32 = 0,
+    /// `lives` as the game saw it when the button's click reached it.
+    lives_at_click: u32 = 0,
+};
+
+fn drawGame(g: *GameState, rows: *host.devtools.Rows) void {
+    g.runs += 1;
+    rows.text("runs {d}", .{g.runs});
+    rows.value("speed", &g.speed);
+    rows.value("lives", &g.lives);
+    rows.value("god", &g.god);
+    if (rows.button("Spawn")) {
+        g.clicks += 1;
+        g.lives_at_click = g.lives;
+    }
+    for (0..g.extra) |i| rows.text("extra {d}", .{i});
+}
+
+fn drawCrowded(g: *GameState, rows: *host.devtools.Rows) void {
+    g.runs += 1;
+    for (0..10) |i| rows.text("line {d}", .{i});
+}
+
+/// A drag with the pointer through the dev tools' own event path, ending where `to` is (held there when `release` is false).
+fn dragVia(dev: *Dev, ctx: *host.app.Context, from: host.input.Vec2, to: host.input.Vec2, release: bool) !void {
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_down = from }));
+    // Out to the middle first: a short move stays under the drag slop.
+    const middle: host.input.Vec2 = .{ .x = 480, .y = 330 };
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_move = .{ .position = middle } }));
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_move = .{ .position = to } }));
+    if (release) try std.testing.expect(try dev.consume(ctx, .{ .pointer_up = .{ .position = to } }));
+}
+
+fn press(dev: *Dev, ctx: *host.app.Context, panel: *@import("panel.zig").Panel, node: @import("gk_ui").host.Id) !void {
+    const rect = (try panel.screen.read(node)).rect;
+    const point: host.input.Vec2 = .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_down = point }));
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_up = .{ .position = point } }));
+}
+
+test "devtools panel game window shows the callback's rows, writes edits and queues a button click, with no warm allocation" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev game window", 960, 640, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 960, 640 }, .window = .{ 960, 640 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev game window" }).input_policy),
+        .origin = 0,
+        .gpa = counter.allocator(),
+        .tune_file = path[0..path_len],
+    };
+    defer ctx.agent.deinit();
+
+    var game: GameState = .{};
+    var crowded: GameState = .{};
+    var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{});
+    defer dev.deinit();
+    try dev.window("game", .{ .title = "Game", .rows = 6 }, &game, drawGame);
+    try dev.window("crowded", .{ .title = "Crowded", .rows = 3 }, &crowded, drawCrowded);
+    try std.testing.expectError(error.DuplicateWindow, dev.window("game", .{}, &game, drawGame));
+    try std.testing.expectError(error.DuplicateWindow, dev.window("tunables", .{}, &game, drawGame));
+    try std.testing.expectError(error.InvalidWindowName, dev.window("bad name", .{}, &game, drawGame));
+    try dev.attach(&ctx);
+    defer dev.detach(&ctx);
+    dev.panel_open = true;
+    const dt = 1.0 / 60.0;
+    try dev.boundary(&ctx, dt);
+    const panel = dev.panel.?;
+    try std.testing.expectError(error.TooLate, dev.window("late", .{}, &game, drawGame));
+    const game_at = windows.count;
+    const crowded_at = windows.count + 1;
+    // Game windows start closed, and a callback never runs while its window is closed.
+    try std.testing.expect(!panel.set.open(game_at));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 0), game.runs);
+
+    panel.set.show(game_at);
+    panel.set.show(crowded_at);
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 1), game.runs);
+    try std.testing.expectEqual(@as(u32, 1), crowded.runs);
+    const g = &dev.game_windows[0];
+    try std.testing.expectEqual(@as(usize, 5), g.rows.len);
+    const view = &panel.game_views[0];
+    try std.testing.expectEqual(@as(usize, 5), view.shown);
+    try std.testing.expectEqualStrings("runs 1", view.props[0].value.string);
+
+    // Warm: from here on every allocation fails, so a second of boundaries and everything below allocate nothing.
+    counter.fail_index = counter.alloc_index;
+    for (0..60) |_| try dev.boundary(&ctx, dt);
+    // A second at 60 Hz is about ten runs on the 0.1 s interval, a few more than the frames the window was shown for.
+    try std.testing.expect(game.runs >= 9 and game.runs <= 12);
+    try std.testing.expectEqual(@as(usize, 5), view.shown);
+
+    // The Crowded window is open too, offset from this one: this one comes to the front for its rows' presses.
+    panel.set.raise(game_at);
+    try dev.boundary(&ctx, dt);
+    // A bool row: a press on its check box writes the game's value at the next boundary.
+    const god_row = panel.controls.propRowNode(view.grid, 3).?;
+    try press(&dev, &ctx, panel, panel.screen.runtime.findFrom(god_row, "Check").?);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(game.god);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(view.props[3].value.bool);
+
+    // A button row: the click reaches the callback once, on the run after it.
+    const spawn_row = panel.controls.propRowNode(view.grid, 4).?;
+    try press(&dev, &ctx, panel, panel.screen.runtime.findFrom(spawn_row, "Pick").?);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 1), game.clicks);
+    for (0..30) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 1), game.clicks);
+
+    // A change of the game's own value shows without a rebuild of the grid.
+    game.lives = 7;
+    for (0..8) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i64, 7), view.props[2].value.int);
+
+    // An edit and a click in the same frame: the edit is written first, so the click sees the new value.
+    const lives_node = panel.screen.runtime.findFrom(panel.controls.propRowNode(view.grid, 2).?, "Num1").?;
+    const lives_rect = (try panel.screen.read(lives_node)).rect;
+    const lives_from: host.input.Vec2 = .{ .x = lives_rect.x + lives_rect.w / 2, .y = lives_rect.y + lives_rect.h / 2 };
+    const lives_to: host.input.Vec2 = .{ .x = lives_from.x + 80, .y = lives_from.y };
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = lives_from }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_move = .{ .position = lives_to } }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = lives_to } }));
+    const clicks_before = game.clicks;
+    try press(&dev, &ctx, panel, panel.screen.runtime.findFrom(panel.controls.propRowNode(view.grid, 4).?, "Pick").?);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 17), game.lives);
+    try std.testing.expectEqual(clicks_before + 1, game.clicks);
+    try std.testing.expectEqual(@as(u32, 17), game.lives_at_click);
+    game.lives = 3;
+    for (0..8) |_| try dev.boundary(&ctx, dt);
+
+    // A window with more rows than its capacity ends in a note, and the panel shows exactly the capacity.
+    const crowded_view = &panel.game_views[1];
+    try std.testing.expectEqual(@as(usize, 3), crowded_view.shown);
+    try std.testing.expectEqualStrings("line 0", crowded_view.props[0].value.string);
+    try std.testing.expectEqualStrings("8 more rows not shown", crowded_view.props[2].value.string);
+
+    // A row reshape (a row appears, then goes) rebuilds the grid without allocating.
+    game.extra = 1;
+    for (0..4) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(usize, 6), view.shown);
+    try std.testing.expectEqualStrings("extra 0", view.props[5].value.string);
+    game.extra = 0;
+    for (0..8) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(usize, 5), view.shown);
+
+    // The first tab group: the Crowded window dropped on the title bar of the game window.
+    const set = &panel.set;
+    const gr = set.items[game_at].state.rect;
+    const cr = set.items[crowded_at].state.rect;
+    set.raise(crowded_at);
+    try dragVia(&dev, &ctx, .{ .x = cr.x + 24, .y = cr.y + 10 }, .{ .x = gr.x + 24, .y = gr.y + 10 }, true);
+    for (0..3) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(usize, 2), set.tabCount(game_at));
+    try std.testing.expect(set.items[crowded_at].state.active and !set.open(game_at));
+    try std.testing.expect((try panel.screen.read(panel.tabs_root[crowded_at])).visible);
+    try std.testing.expect(!(try panel.screen.read(panel.ids.win[game_at])).visible);
+    // A press on the other tab shows it, through the dev tools' event path, and the game never sees it.
+    const tab = set.tabRect(game_at, 0);
+    const tab_point: host.input.Vec2 = .{ .x = tab.x + 10, .y = tab.y + 8 };
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = tab_point }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = tab_point } }));
+    for (0..3) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expect(set.items[game_at].state.active and set.open(game_at) and !set.open(crowded_at));
+
+    // The first drop highlight, held over the left edge, then the first dock.
+    // (A tab dragged out of its group docks alone, so the group dissolves.)
+    const first = set.tabRect(game_at, 0);
+    try dragVia(&dev, &ctx, .{ .x = first.x + first.w / 2, .y = first.y + 8 }, .{ .x = 5, .y = 330 }, false);
+    for (0..2) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expect(panel.drop_shown != null);
+    try std.testing.expect((try panel.screen.read(panel.ids.drop_preview)).visible);
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 5, .y = 330 } } }));
+    for (0..3) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expect(panel.drop_shown == null);
+    try std.testing.expectEqual(kit_window.Dock.left, set.items[game_at].state.dock);
+    try std.testing.expectEqual(kit_window.Dock.float, set.items[crowded_at].state.dock);
+    try std.testing.expectEqual(@as(usize, 1), set.tabCount(game_at));
+    // A press in the free middle reaches the game; one on the docked windows does not.
+    try std.testing.expect(!try dev.consume(&ctx, .{ .pointer_down = .{ .x = 600, .y = 200 } }));
+    _ = try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = 600, .y = 200 } } });
+    const docked = set.items[game_at].state.rect;
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = .{ .x = docked.x + 40, .y = docked.y + docked.h / 2 } }));
+    _ = try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = docked.x + 40, .y = docked.y + docked.h / 2 } } });
+
+    // Closing both stops their callbacks.
+    set.hide(game_at);
+    set.hide(crowded_at);
+    for (0..3) |_| try dev.boundary(&ctx, dt);
+    const runs = game.runs;
+    const crowded_runs = crowded.runs;
+    for (0..30) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(runs, game.runs);
+    try std.testing.expectEqual(crowded_runs, crowded.runs);
+}
+
+const Numbers = struct {
+    const Mode = enum { calm, busy, rush };
+    count: i32 = 5,
+    ratio: f32 = 0.5,
+    big: u32 = 100,
+    score: i64 = 1,
+    mode: Mode = .calm,
+    drift: f32 = 3,
+    level: i32 = -7,
+};
+
+fn drawNumbers(n: *Numbers, rows: *host.devtools.Rows) void {
+    rows.valueIn("Count", &n.count, .{ .min = 0, .max = 10 });
+    rows.valueIn("Ratio", &n.ratio, .{ .min = -1, .max = 1 });
+    rows.value("Big", &n.big);
+    rows.value("Score", &n.score);
+    rows.value("Mode", &n.mode);
+    rows.value("Drift", &n.drift);
+    rows.value("Level", &n.level);
+}
+
+/// Presses the field, drags it `dx` pixels and lets go: a scrub through the grid's own number field.
+fn scrub(dev: *Dev, ctx: *host.app.Context, panel: *@import("panel.zig").Panel, row: u32, dx: f32) !void {
+    const node = panel.screen.runtime.findFrom(panel.controls.propRowNode(panel.game_views[0].grid, row).?, "Num1").?;
+    const rect = (try panel.screen.read(node)).rect;
+    const from: host.input.Vec2 = .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+    const to: host.input.Vec2 = .{ .x = from.x + dx, .y = from.y };
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_down = from }));
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_move = .{ .position = .{ .x = from.x + dx / 2, .y = from.y } } }));
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_move = .{ .position = to } }));
+    try std.testing.expect(try dev.consume(ctx, .{ .pointer_up = .{ .position = to } }));
+}
+
+test "devtools panel game window numbers: scrubbing stops at the range, typing is exact up to 64 bits, enums pick first and last" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev game numbers", 960, 640, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 960, 640 }, .window = .{ 960, 640 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev game numbers" }).input_policy),
+        .origin = 0,
+        .gpa = std.testing.allocator,
+        .tune_file = path[0..path_len],
+    };
+    defer ctx.agent.deinit();
+    var numbers: Numbers = .{};
+    var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{});
+    defer dev.deinit();
+    try std.testing.expectError(error.NoToggleKey, dev.setToggleKeys(&.{}));
+    try dev.window("numbers", .{ .title = "Numbers", .rows = 7 }, &numbers, drawNumbers);
+    try dev.attach(&ctx);
+    defer dev.detach(&ctx);
+    dev.panel_open = true;
+    const dt = 1.0 / 60.0;
+    try dev.boundary(&ctx, dt);
+    const panel = dev.panel.?;
+    panel.set.show(windows.count);
+    for (0..4) |_| try dev.boundary(&ctx, dt);
+
+    // Integer with a range: a scrub far either way stops at the ends, written exactly.
+    try scrub(&dev, &ctx, panel, 0, 4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i32, 10), numbers.count);
+    try scrub(&dev, &ctx, panel, 0, -4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i32, 0), numbers.count);
+    // Float with a range.
+    try scrub(&dev, &ctx, panel, 1, 4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(f32, 1), numbers.ratio);
+    try scrub(&dev, &ctx, panel, 1, -4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(f32, -1), numbers.ratio);
+    // Integers with no range are not held to 100000: a scrub goes past it.
+    try scrub(&dev, &ctx, panel, 2, 4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(u32, 600), numbers.big);
+    // A signed integer and a float with no range scrub by their step from where they are, not to the ends of the type.
+    try scrub(&dev, &ctx, panel, 3, 4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i64, 501), numbers.score);
+    try scrub(&dev, &ctx, panel, 6, 4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i32, 493), numbers.level);
+    try scrub(&dev, &ctx, panel, 6, -8000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i32, -507), numbers.level);
+    try scrub(&dev, &ctx, panel, 5, 4000);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectApproxEqAbs(@as(f32, 53), numbers.drift, 0.01);
+
+    // Typed values: past the old default range, and an integer no 32-bit float holds.
+    const enter: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_RETURN, .key = sdl.SDLK_RETURN, .repeat = false } };
+    const typed = [_]struct { row: u32, text: []const u8 }{ .{ .row = 2, .text = "250000" }, .{ .row = 2, .text = "1073741824" }, .{ .row = 3, .text = "4611686018427387905" } };
+    for (typed) |t| {
+        const node = panel.screen.runtime.findFrom(panel.controls.propRowNode(panel.game_views[0].grid, t.row).?, "Num1").?;
+        try press(&dev, &ctx, panel, node);
+        try std.testing.expect(panel.editing_game != null);
+        panel.game_edit.setValue(t.text);
+        try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &enter }));
+        for (0..3) |_| try dev.boundary(&ctx, dt);
+    }
+    try std.testing.expectEqual(@as(u32, 1073741824), numbers.big);
+    try std.testing.expectEqual(@as(i64, 4611686018427387905), numbers.score);
+    // A value the range does not allow is clamped when typed, too.
+    const node = panel.screen.runtime.findFrom(panel.controls.propRowNode(panel.game_views[0].grid, 0).?, "Num1").?;
+    try press(&dev, &ctx, panel, node);
+    panel.game_edit.setValue("99");
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &enter }));
+    for (0..3) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(i32, 10), numbers.count);
+
+    // An enum: Down opens the list and walks to the last name; opened again, Up walks back to the first.
+    const down: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_DOWN, .key = sdl.SDLK_DOWN, .repeat = false } };
+    const up: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_UP, .key = sdl.SDLK_UP, .repeat = false } };
+    const drop = panel.screen.runtime.findFrom(panel.controls.propRowNode(panel.game_views[0].grid, 4).?, "Drop").?;
+    try std.testing.expect(try panel.controls.focus(drop));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &down }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &down }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &down }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &enter }));
+    for (0..3) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(Numbers.Mode.rush, numbers.mode);
+    try std.testing.expect(try panel.controls.focus(drop));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &down }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &up }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &up }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &enter }));
+    for (0..3) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(Numbers.Mode.calm, numbers.mode);
+}
+
 const world_source = @import("world_source.zig");
+const kit_window = @import("gk_ui_controls").window;
 const windows = @import("windows.zig");

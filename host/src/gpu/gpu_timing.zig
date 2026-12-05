@@ -11,6 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sdl = @import("../../root.zig").sdl;
+const hostlog = @import("../log.zig");
 
 const vulkan_possible = !(builtin.os.tag == .ios or builtin.os.tag == .macos);
 
@@ -86,7 +87,7 @@ pub const Pass = extern struct {
 
 /// The name of a reported pass: its label, else its kind's.
 pub fn labelOf(pass: Pass) Label {
-    if (pass.label < label_count) return @enumFromInt(pass.label);
+    if (pass.label < label_count) return @fromBackingInt(@intCast(pass.label));
     return switch (pass.kind) {
         0 => .render,
         1 => .compute,
@@ -139,7 +140,7 @@ pub const Store = struct {
         var count: [label_count]u16 = @splat(0);
         var all: u64 = 0;
         for (passes) |pass| {
-            const index = @intFromEnum(labelOf(pass));
+            const index = @backingInt(labelOf(pass));
             sum[index] += pass.ns;
             count[index] +|= 1;
             all += pass.ns;
@@ -205,7 +206,7 @@ pub const Store = struct {
 
     /// One label's row, over the frames that had at least one pass of it; null when none did.
     pub fn row(s: *const Store, which: Label) ?Row {
-        const i = @intFromEnum(which);
+        const i = @backingInt(which);
         var sorted: [window]u32 = undefined;
         var n: usize = 0;
         var passes: u64 = 0;
@@ -241,7 +242,7 @@ pub const Store = struct {
 
     fn slower(_: void, a: Row, b: Row) bool {
         if (a.median_ns != b.median_ns) return a.median_ns > b.median_ns;
-        return @intFromEnum(a.label) < @intFromEnum(b.label);
+        return @backingInt(a.label) < @backingInt(b.label);
     }
 };
 
@@ -272,10 +273,12 @@ extern fn GK_GpuTimingLabel(cmd: *sdl.SDL_GPUCommandBuffer, label: u32) u32;
 extern fn GK_GpuTimingRead(device: *sdl.SDL_GPUDevice, slot: u32, out: [*]Pass, capacity: u32, count: *u32, dropped: *u32, frame_ns: *u64, start_ticks: *u64) c_int;
 
 /// A one-line SDL log tagged for logcat, like the pipeline cache's.
-fn log(comptime fmt: []const u8, args: anytype) void {
+inline fn log(comptime fmt: []const u8, args: anytype) void {
+    // Info only: a hardened build drops it before the text is formatted, so the format does not stay in the binary.
+    if (comptime hostlog.harden) return;
     var buf: [320]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "gk gpu timing: " ++ fmt, args) catch buf[0..];
-    sdl.SDL_Log("%.*s", @as(c_int, @intCast(text.len)), text.ptr);
+    hostlog.line(.info, "%.*s", .{ @as(c_int, @intCast(text.len)), text.ptr });
 }
 
 var device_handle: ?*sdl.SDL_GPUDevice = null;
@@ -419,7 +422,7 @@ pub fn hasActive() bool {
 /// Names the passes `cmd` begins from now on; returns what to pass to `restore`. Nothing unless `cmd` is the timed frame buffer.
 pub fn label(cmd: *sdl.SDL_GPUCommandBuffer, l: Label) u32 {
     if (!vulkan_possible or active != cmd) return no_label;
-    return GK_GpuTimingLabel(cmd, @intFromEnum(l));
+    return GK_GpuTimingLabel(cmd, @backingInt(l));
 }
 
 /// Whether `cmd` is the command buffer carrying this frame's timing slot.
@@ -560,7 +563,7 @@ pub fn writeJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
 // Tests of the pure parts: the store, the label table and the overflow shape.
 
 fn mk(label_id: Label, ns: u32) Pass {
-    return .{ .label = @intFromEnum(label_id), .kind = 0, .ns = ns };
+    return .{ .label = @backingInt(label_id), .kind = 0, .ns = ns };
 }
 
 test "a pass without a label is named by its kind and the overflow entry is other" {
@@ -573,7 +576,7 @@ test "a pass without a label is named by its kind and the overflow entry is othe
 }
 
 test "the table is stable: the ids the patch carries are the enum's" {
-    try std.testing.expectEqual(@as(u16, 0), @intFromEnum(Label.other));
+    try std.testing.expectEqual(@as(u16, 0), @backingInt(Label.other));
     try std.testing.expect(label_count < 0xFFFE);
     try std.testing.expect(@sizeOf(Pass) == 8);
 }
@@ -653,7 +656,7 @@ test "an empty store reports nothing and the JSON is well formed" {
 test "a full frame is a fixed-size record: no allocation to ingest" {
     var s: Store = .{};
     var passes: [max_passes]Pass = undefined;
-    for (&passes, 0..) |*p, i| p.* = mk(@enumFromInt(i % label_count), 1000);
+    for (&passes, 0..) |*p, i| p.* = mk(@fromBackingInt(@intCast(i % label_count)), 1000);
     // The standard testing allocator is never given to the store: ingestion has no allocator to call.
     for (0..3 * window) |_| s.ingest(100_000, &passes);
     try std.testing.expectEqual(@as(usize, window), s.frames());

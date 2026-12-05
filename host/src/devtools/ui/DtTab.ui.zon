@@ -1,0 +1,23 @@
+// One tab of a window group's title bar (`dock_tab` states: active or idle). The window set decides what a press does; this
+// is only the look, in the editor skin's colours. The panel writes the label, x and width.
+.{
+    .kind = .component,
+    .name = "DtTab",
+    .root = .{
+        .name = "DtTab",
+        .size = .{ .w = 88, .h = 22 },
+        .clip = true,
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#23262D" } },
+            .{ .name = "Mark", .size = .{ .w = .{ .percent = 100 }, .h = 2 }, .offset = .{ 0, 20 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3F88EA" } },
+            .{ .name = "Sep", .size = .{ .w = 1, .h = .{ .percent = 100 } }, .anchor = .top_end, .pivot = .{ 1, 0 }, .sprite = .{ .tex = "white.png", .tint = "#14161A" } },
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -8 }, .h = .{ .percent = 100 } }, .offset = .{ 4, 0 }, .clip = true, .text = .{ .style = "ui", .str = "", .halign = .center, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+        },
+    },
+    .states = .{
+        .dock_tab = .{
+            .active = .{ .{ "Bg", .tint, "#363A47" }, .{ "Mark", .visible, true }, .{ "Label", .tint, "#D6D9E0" } },
+            .idle = .{ .{ "Bg", .tint, "#23262D" }, .{ "Mark", .visible, false }, .{ "Label", .tint, "#8C92A1" } },
+        },
+    },
+}

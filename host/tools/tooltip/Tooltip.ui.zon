@@ -34,6 +34,14 @@
                 .offset = .{ 20, 640 },
                 .text = .{ .style = "ui", .str = "", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
             },
+            // Keyword links in text: each link is its own source; the button's link opens on a long-press.
+            .{
+                .name = "Words",
+                .size = .{ .w = 440, .h = 24 },
+                .offset = .{ 20, 470 },
+                .text = .{ .style = "ui", .str = .{ .rich = "Items in text: <link=item:1>Sword</link> and <link=item:2>Shield</link>, not <link=help>this</link>" }, .halign = .center, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+            .{ .name = "LBtn", .instance = "LinkBtn", .overrides = .{ .x = 20, .y = 690 } },
             .{ .name = "Edge", .instance = "Chip", .overrides = .{ .x = 350, .y = 748 } },
             // The cards are the last children of the root: they paint and hit before everything else.
             .{ .name = "Card0", .instance = "Card", .overrides = .{ .x = 0, .y = 0, .visible = false } },

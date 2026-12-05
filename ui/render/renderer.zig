@@ -129,6 +129,31 @@ fn drawSprite(tex: rl.Texture2D, src: draw.Rect, d: rl.Rectangle, c: rl.Color, s
     rl.rlSetTexture(0);
 }
 
+/// One quad of a filled sprite: the corners are in Z order and draw as the triangles 0-2-1 and 2-3-1, like `drawSprite`.
+fn drawPiece(tex: rl.Texture2D, piece: ui.fill.Piece, c: rl.Color, affine: ?draw.Affine) void {
+    const iw: f32 = 1.0 / @as(f32, @floatFromInt(tex.width));
+    const ih: f32 = 1.0 / @as(f32, @floatFromInt(tex.height));
+    rl.rlSetTexture(tex.id);
+    rl.rlBegin(rl.RL_TRIANGLES);
+    rl.rlColor4ub(c.r, c.g, c.b, c.a);
+    for ([_]usize{ 0, 2, 1, 2, 3, 1 }) |i| {
+        rl.rlTexCoord2f(piece.src[i][0] * iw, piece.src[i][1] * ih);
+        const pos = if (affine) |m| m.point(piece.pos[i][0], piece.pos[i][1]) else piece.pos[i];
+        rl.rlVertex2f(pos[0], pos[1]);
+    }
+    rl.rlEnd();
+    rl.rlSetTexture(0);
+}
+
+/// A sprite or a nine-slice cell, cut to what `fill` keeps (all of it when null).
+fn drawCell(tex: rl.Texture2D, node: draw.Rect, src: draw.Rect, dst: draw.Rect, c: rl.Color, affine: ?draw.Affine, fill: ?draw.Fill) void {
+    const f = fill orelse return drawSprite(tex, src, rect(dst), c, .{ 0, 0 }, affine);
+    var pieces: [ui.fill.max_pieces]ui.fill.Piece = undefined;
+    const out = pieces[0..ui.fill.piecesPerCell(f)];
+    ui.fill.cell(f, node, dst, src, out);
+    for (out) |piece| drawPiece(tex, piece, c, affine);
+}
+
 /// A hidden window, which exists only to own the GL context. Open before creating textures or render targets.
 pub const Window = struct {
     /// raylib logs every file load at INFO; keep only errors. Callable before the window exists.
@@ -413,6 +438,35 @@ pub const Renderer = struct {
         }
     }
 
+    /// The per-command texture state: a filter other than the renderer's, or a repeating wrap. raylib keeps both on the
+    /// texture, so a command that changes them flushes before and after. `sharp` has no raylib form and draws point.
+    const Sampler = struct {
+        filter: ?c_int,
+        restore_filter: c_int,
+        repeat: bool,
+
+        fn begin(s: Sampler, tex: rl.Texture2D) void {
+            if (s.filter == null and !s.repeat) return;
+            rl.rlDrawRenderBatchActive();
+            if (s.filter) |f| rl.SetTextureFilter(tex, f);
+            if (s.repeat) rl.SetTextureWrap(tex, rl.TEXTURE_WRAP_REPEAT);
+        }
+
+        fn end(s: Sampler, tex: rl.Texture2D) void {
+            if (s.filter == null and !s.repeat) return;
+            rl.rlDrawRenderBatchActive();
+            if (s.filter != null) rl.SetTextureFilter(tex, s.restore_filter);
+            if (s.repeat) rl.SetTextureWrap(tex, rl.TEXTURE_WRAP_CLAMP);
+        }
+    };
+
+    fn samplerFor(r: *const Renderer, id: draw.TextureId, filter: ?draw.Filter, repeat: bool) Sampler {
+        const default: c_int = if (r.linear) rl.TEXTURE_FILTER_BILINEAR else rl.TEXTURE_FILTER_POINT;
+        const wanted: c_int = if (filter) |f| (if (f == .linear) rl.TEXTURE_FILTER_BILINEAR else rl.TEXTURE_FILTER_POINT) else default;
+        // A runtime texture keeps whatever filter its owner gave it; only a baked one is known to use the default.
+        return .{ .filter = if (wanted != default and id < r.assets.len) wanted else null, .restore_filter = default, .repeat = repeat };
+    }
+
     pub fn execute(r: *const Renderer, list: draw.CommandList, width: u32, height: u32, target: Target) !void {
         const host = HostState.save();
         defer host.restore();
@@ -449,7 +503,11 @@ pub const Renderer = struct {
                 .particles => {},
                 .quad => |q| {
                     if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
-                    drawSprite(r.textures[q.texture], q.src, rect(q.dst), tint(q.tint), .{ 0, 0 }, q.affine);
+                    const tex = r.textures[q.texture];
+                    const sampler = r.samplerFor(q.texture, q.filter, q.repeat);
+                    sampler.begin(tex);
+                    drawCell(tex, q.dst, q.src, q.dst, tint(q.tint), q.affine, q.fill);
+                    sampler.end(tex);
                 },
                 .solid => |q| {
                     const white: rl.Texture2D = .{ .id = rl.rlGetTextureIdDefault(), .width = 1, .height = 1 };
@@ -462,7 +520,11 @@ pub const Renderer = struct {
                 },
                 .nine_slice => |q| {
                     if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
-                    nineSlice(r.textures[q.texture], q);
+                    const tex = r.textures[q.texture];
+                    const sampler = r.samplerFor(q.texture, q.filter, false);
+                    sampler.begin(tex);
+                    nineSlice(tex, q);
+                    sampler.end(tex);
                 },
                 .glyph => |g| {
                     if (g.atlas >= r.atlases.items.len or r.atlases.items[g.atlas].id == 0) return error.BadAtlasId;
@@ -514,7 +576,7 @@ fn nineSlice(texture: rl.Texture2D, q: draw.NineSlice) void {
         const src: draw.Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
         const dst: draw.Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
         if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
-        drawSprite(texture, src, rect(dst), tint(q.tint), .{ 0, 0 }, q.affine);
+        drawCell(texture, q.dst, src, dst, tint(q.tint), q.affine, q.fill);
     };
 }
 
@@ -661,4 +723,159 @@ test "runtime texture replacement draws through the same raylib texture ID" {
         defer a.free(pixels);
         for (0..16) |pixel| try std.testing.expectEqualSlices(u8, color, pixels[pixel * 4 ..][0..4]);
     }
+}
+
+fn testTexture(comptime w: usize, comptime h: usize, comptime pixel: fn (usize, usize) [4]u8) rl.Texture2D {
+    var data: [w * h * 4]u8 = undefined;
+    for (0..h) |y| for (0..w) |x| {
+        data[(y * w + x) * 4 ..][0..4].* = pixel(x, y);
+    };
+    const id = rl.rlLoadTexture(&data, w, h, rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+    const texture: rl.Texture2D = .{ .id = id, .width = w, .height = h, .mipmaps = 1, .format = rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    rl.SetTextureFilter(texture, rl.TEXTURE_FILTER_POINT);
+    rl.SetTextureWrap(texture, rl.TEXTURE_WRAP_CLAMP);
+    return texture;
+}
+
+/// Bright, so every drawn pixel differs from the black background. The red grows to the right, the green downward, and
+/// a white notch marks the top-left corner, so a turned or mirrored copy is easy to tell.
+fn gradientPixel(x: usize, y: usize) [4]u8 {
+    if (x < 6 and y < 6) return .{ 255, 255, 255, 255 };
+    return .{ @intCast(90 + x * 150 / 31), @intCast(90 + y * 150 / 31), 200, 255 };
+}
+
+/// A 24 by 24 frame with a 6 pixel border.
+fn framePixel(x: usize, y: usize) [4]u8 {
+    const edge = x < 6 or y < 6 or x >= 18 or y >= 18;
+    return if (edge) .{ 240, 190, 60, 255 } else .{ 60, 120, 220, 255 };
+}
+
+fn tilePixel(x: usize, y: usize) [4]u8 {
+    const on = (x / 4 + y / 4) % 2 == 0;
+    if (x == 0 or y == 0) return .{ 255, 255, 255, 255 };
+    return if (on) .{ 230, 80, 80, 255 } else .{ 80, 200, 120, 255 };
+}
+
+test "fill, nine-slice fill, tile and paint pivot draw through the raylib renderer" {
+    const a = std.testing.allocator;
+    const context = OffscreenContext.open() catch return error.SkipZigTest;
+    defer context.close();
+    const width = 360;
+    const height = 240;
+    var target = try Offscreen.init(width, height);
+    defer target.deinit();
+    const gradient = testTexture(32, 32, gradientPixel);
+    defer rl.UnloadTexture(gradient);
+    const frame = testTexture(24, 24, framePixel);
+    defer rl.UnloadTexture(frame);
+    const checker = testTexture(16, 16, tilePixel);
+    defer rl.UnloadTexture(checker);
+
+    const S = struct {
+        fn sprite(name: []const u8, x: f32, y: f32, w: f32, h: f32, tex: []const u8) ui.schema.Node {
+            return .{ .name = name, .size = .{ .w = .{ .px = w }, .h = .{ .px = h } }, .offset = .{ x, y }, .sprite = .{ .tex = tex } };
+        }
+    };
+    var list: [16]ui.uib.Node = undefined;
+    var n: usize = 0;
+    list[n] = .{ .end = 0, .component = null, .local = .{ .name = "Root" } };
+    n += 1;
+    const amounts = [_]f32{ 0.25, 0.5, 0.75, 1 };
+    const names = [_][]const u8{ "R25", "R50", "R75", "R100" };
+    for (amounts, names, 0..) |amount, name, i| {
+        var node = S.sprite(name, 8 + @as(f32, @floatFromInt(i)) * 72, 8, 64, 64, "g.png");
+        node.fill = .{ .amount = amount };
+        list[n] = .{ .end = 0, .component = null, .local = node };
+        n += 1;
+    }
+    list[n] = .{ .end = 0, .component = null, .local = S.sprite("Plain", 296, 8, 64, 64, "g.png") };
+    n += 1;
+    var bar = S.sprite("Bar", 8, 84, 160, 16, "g.png");
+    bar.fill = .{ .amount = 0.6, .kind = .from_start };
+    list[n] = .{ .end = 0, .component = null, .local = bar };
+    n += 1;
+    var nine = S.sprite("Nine", 8, 108, 160, 24, "f.png");
+    nine.sprite = null;
+    nine.nine = .{ .tex = "f.png", .border = 6 };
+    nine.fill = .{ .amount = 0.6, .kind = .from_start };
+    list[n] = .{ .end = 0, .component = null, .local = nine };
+    n += 1;
+    var nine_ring = nine;
+    nine_ring.name = "NineRing";
+    nine_ring.offset = .{ 190, 84 };
+    nine_ring.size = .{ .w = .{ .px = 64 }, .h = .{ .px = 64 } };
+    nine_ring.fill = .{ .amount = 0.4, .clockwise = false, .start_angle = 90 };
+    list[n] = .{ .end = 0, .component = null, .local = nine_ring };
+    n += 1;
+    for ([_]f32{ 0, 0.25, 0.5 }, 0..) |offset, i| {
+        var tile = S.sprite("T", 8 + @as(f32, @floatFromInt(i)) * 90, 150, 80, 40, "t.png");
+        tile.name = ([_][]const u8{ "T0", "T1", "T2" })[i];
+        tile.tile = .{ .scale = 2, .offset = .{ offset, offset } };
+        list[n] = .{ .end = 0, .component = null, .local = tile };
+        n += 1;
+    }
+    var ghost = S.sprite("Ghost", 296, 150, 48, 48, "g.png");
+    ghost.alpha = 70;
+    list[n] = .{ .end = 0, .component = null, .local = ghost };
+    n += 1;
+    list[n] = .{ .end = 0, .component = null, .local = S.sprite("Turned", 296, 150, 48, 48, "g.png") };
+    n += 1;
+    for (list[1..n], 1..) |*node, i| node.end = @intCast(i + 1);
+    list[0].end = @intCast(n);
+
+    const model: ui.uib.Model = .{
+        .documents = &.{.{ .name = "Screen", .kind = .screen, .canvas = .{ width, height }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
+        .nodes = list[0..n],
+        .textures = &.{
+            .{ .path = "g.png", .width = 32, .height = 32 },
+            .{ .path = "f.png", .width = 24, .height = 24 },
+            .{ .path = "t.png", .width = 16, .height = 16 },
+        },
+    };
+    var project: ui.Project = .{ .arena = .init(a), .model = model, .content_hash = 0 };
+    defer project.deinit();
+    var screen = try project.create(a, "Screen", .{ .pixels = .{ width, height } });
+    defer screen.deinit();
+    var renderer = Renderer.init(a);
+    defer renderer.deinit();
+    try renderer.setTexture(0, gradient);
+    try renderer.setTexture(1, frame);
+    try renderer.setTexture(2, checker);
+    // Scaled and turned about the bottom-right corner: that corner stays where the ghost's is.
+    try screen.node(screen.runtime.find("Turned").?).setPaintTransform(.{ .sx = 1.5, .sy = 1.5, .rotation = 30, .pivot = .{ 1, 1 } });
+
+    const display = try screen.collect();
+    target.begin(.{ .r = 0, .g = 0, .b = 0, .a = 255 });
+    {
+        defer target.end();
+        try renderer.execute(display.list, width, height, .offscreen);
+    }
+    const pixels = try target.readRgba(a);
+    defer a.free(pixels);
+    const at = struct {
+        fn get(buf: []const u8, x: usize, y: usize) [4]u8 {
+            return buf[(y * width + x) * 4 ..][0..4].*;
+        }
+    }.get;
+    const black = [4]u8{ 0, 0, 0, 255 };
+
+    // A full amount is the unfilled sprite, pixel for pixel.
+    for (0..64) |y| for (0..64) |x| {
+        try std.testing.expectEqualSlices(u8, &at(pixels, 296 + x, 8 + y), &at(pixels, 224 + x, 8 + y));
+    };
+    // Half a ring from the top, clockwise: the right half is drawn and the left is not.
+    try std.testing.expect(!std.mem.eql(u8, &black, &at(pixels, 80 + 48, 8 + 32)));
+    try std.testing.expectEqualSlices(u8, &black, &at(pixels, 80 + 16, 8 + 32));
+    // A quarter keeps the top-right quadrant only.
+    try std.testing.expect(!std.mem.eql(u8, &black, &at(pixels, 8 + 48, 8 + 16)));
+    try std.testing.expectEqualSlices(u8, &black, &at(pixels, 8 + 48, 8 + 48));
+    try std.testing.expectEqualSlices(u8, &black, &at(pixels, 8 + 16, 8 + 16));
+    // A bar of 0.6 of 160 pixels reaches x = 8 + 96.
+    try std.testing.expect(!std.mem.eql(u8, &black, &at(pixels, 8 + 90, 84 + 8)));
+    try std.testing.expectEqualSlices(u8, &black, &at(pixels, 8 + 100, 84 + 8));
+    // Tiles repeat with a period of 32 pixels (16 texels at 2 pixels), so a scroll of one period is the same picture.
+    try std.testing.expectEqualSlices(u8, &at(pixels, 8 + 5, 150 + 5), &at(pixels, 8 + 5 + 32, 150 + 5));
+    // The turned copy leaves the ghost's bottom-right corner alone: the pixel just inside it is drawn by both.
+    try std.testing.expect(!std.mem.eql(u8, &black, &at(pixels, 296 + 46, 150 + 46)));
+    writePng(pixels, width, height, "artifacts/fill-shot.png") catch {};
 }

@@ -12,11 +12,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const gk_auth = @import("gk_auth");
 const wire = @import("glue_wire.zig");
+const hostlog = @import("log.zig");
 
 const is_android = builtin.abi.isAndroid();
 const is_ios = builtin.os.tag == .ios;
 
-const log = std.log.scoped(.gk_identity);
+const log = hostlog.scoped(.gk_identity);
 
 pub const Purpose = enum { sign_in, link };
 
@@ -99,7 +100,7 @@ pub const Identity = struct {
             .android => if (comptime is_android) {
                 const jni = @import("jni.zig");
                 const rec = jni.callBytes(@import("glue_methods.zig").identity.poll, .{}, &self.record) catch |e| {
-                    log.warn("identity record dropped: {s}", .{@errorName(e)});
+                    log.warn("identity record dropped: {s}", .{hostlog.errorText(e)});
                     self.dropped_records += 1;
                     return null;
                 } orelse return null;
@@ -147,8 +148,8 @@ pub const Identity = struct {
                 },
             };
             result catch |e| {
-                log.warn("session refused the identity: {s}", .{@errorName(e)});
-                failure = self.keep(@errorName(e));
+                log.warn("session refused the identity: {s}", .{hostlog.errorText(e)});
+                failure = self.keep(hostlog.errorText(e));
             };
         }
         return failure;
