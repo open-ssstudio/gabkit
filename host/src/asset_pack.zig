@@ -8,6 +8,7 @@ const host_assets = @import("assets.zig");
 const drawer_mod = @import("gpu/drawer.zig");
 const profiler = @import("profile_timeline.zig");
 
+/// What the pack readers can fail with. `Sealed` means the entry is sealed and the pack is not unsealed yet, and `NotSealed` that an entry the game trusts is stored in plain text. `NoExpectedSealed` and `WrongBuffer` are mistakes in how `openKeyed` or `unseal` was called, and `AuthenticationFailed` is a wrong key or a changed file.
 pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || gk_assets.seal.AuthenticationError || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead, Sealed, NotSealed, NoExpectedSealed, WrongBuffer };
 
 pub const Id = gk_assets.Id;

@@ -89,6 +89,7 @@ pub const VoiceGroup = struct {
     /// `ClipOptions.max_voices` and `at_limit`; plays outside the group keep theirs. 0 sets no limit: the clip's own
     /// limit applies and the group only records what started (`Mixer.groupProgress`).
     max_voices: u16 = 0,
+    /// What a play past `max_voices` does: fade out the oldest voice of the group, or skip the new play.
     at_limit: LimitMode = .steal_oldest,
 };
 /// See `Mixer.groupProgress`.
@@ -1744,6 +1745,7 @@ pub const Mixer = struct {
         return self.commands.push(.{ .stream_pause = try self.leaderRef(id) });
     }
 
+    /// Fades a paused stream back in. A layer linked to a leader cannot be resumed on its own: use the leader, or get `error.InvalidStream`.
     pub fn resumeStream(self: *Mixer, id: StreamId) error{ UnknownStream, InvalidStream }!bool {
         return self.commands.push(.{ .stream_resume = try self.leaderRef(id) });
     }

@@ -19,6 +19,7 @@ const draw = host.ui.draw;
 const text_api = host.ui.text_api;
 const View2d = host.View2d;
 
+/// The colour type of a number: straight alpha, like a sprite tint.
 pub const Color = draw.Color;
 
 /// How many bytes of `Item.text` an item keeps. Longer text is cut at a character boundary.
@@ -40,13 +41,16 @@ pub const layout_class: host.text.Engine.LayoutClass = .{
     .layouts = 4,
 };
 
+/// A ring around each glyph, in world units.
 pub const Outline = struct { width: f32, color: Color };
+/// A copy of each glyph moved by `offset`, in world units.
 pub const Shadow = struct { offset: [2]f32, color: Color };
 
 /// How a number looks and moves. Distances are world units, times are seconds.
 pub const Look = struct {
     /// The text style. Outline and shadow need an SDF style.
     style: text_api.StyleId,
+    /// The colour of the glyphs, straight alpha.
     color: Color = Color.white,
     /// A constant size multiplier on the style's size (0.7 for a small hit, 1.2 for a pet).
     scale: f32 = 1,
@@ -54,6 +58,7 @@ pub const Look = struct {
     life: f32 = 0.6,
     /// The size at birth, as a multiple of the resting size. It eases down to 1 over `pop_time`.
     pop: f32 = 1.6,
+    /// Seconds a pop takes to ease from `pop` down to its resting size.
     pop_time: f32 = 0.15,
     /// How far a pop floats up over its life.
     rise: f32 = 24,
@@ -65,6 +70,7 @@ pub const Look = struct {
     prefix: []const u8 = "",
     /// Outline width is in world units, so it stays the same while a number pops. SDF styles reach about 3 units at size 24.
     outline: ?Outline = null,
+    /// A copy of the glyphs behind them. Needs an SDF style, like `outline`.
     shadow: ?Shadow = null,
     /// Slides the number sideways to stay inside `View2d.area` while its anchor is inside it.
     inside: bool = false,
@@ -83,9 +89,11 @@ pub const Item = struct {
     /// How far into its life the item starts. A pop starts at 0. A label with no age is steady: full size, opaque, not moving.
     /// With an age it animates as a pop of that age, so a game can derive the motion from its own events.
     age: ?f32 = null,
+    /// How the item looks and moves.
     look: Look,
 };
 
+/// How much a `WorldText` can hold, and how values become text.
 pub const Config = struct {
     /// Live pops. When the pool is full, a new pop replaces the oldest.
     pops: usize = 64,
@@ -123,6 +131,7 @@ format: ?Format,
 /// Glyphs left out because the command buffer (`Config.glyphs`) was full, since `init`.
 dropped_glyphs: u32 = 0,
 
+/// Makes the pools from `config`. Everything is allocated here, so drawing allocates nothing.
 pub fn init(gpa: std.mem.Allocator, config: Config) !WorldText {
     const pops = try gpa.alloc(Entry, config.pops);
     errdefer gpa.free(pops);
@@ -133,6 +142,7 @@ pub fn init(gpa: std.mem.Allocator, config: Config) !WorldText {
     return .{ .gpa = gpa, .pops = pops, .labels = labels, .commands = commands, .format = config.format };
 }
 
+/// Frees the pools.
 pub fn deinit(wt: *WorldText) void {
     wt.gpa.free(wt.pops);
     wt.gpa.free(wt.labels);

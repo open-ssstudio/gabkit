@@ -36,6 +36,7 @@ pub fn bufferSize(w: u32, h: u32, factor: f32) [2]u32 {
 var scale_bits: std.atomic.Value(u32) = .init(@bitCast(@as(f32, 1)));
 var window_ptr: ?*sdl.SDL_Window = null;
 
+/// The surface scale now in force, from `min_scale` to 1. 1 means off.
 pub fn scale() f32 {
     return @bitCast(scale_bits.load(.monotonic));
 }

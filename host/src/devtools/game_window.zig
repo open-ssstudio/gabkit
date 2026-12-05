@@ -16,8 +16,10 @@ pub const line_bytes = 96;
 pub const label_bytes = 40;
 /// Seconds between two runs of a window's callback while nothing happens in it.
 pub const interval: f32 = 0.1;
+/// The longest window name: letters, digits and underscores.
 pub const max_name_bytes = 32;
 
+/// The options of a game window.
 pub const Options = struct {
     /// The title bar text and the name in the View menu. The window's name when empty.
     title: []const u8 = "",
@@ -51,9 +53,12 @@ fn sanitize(range: Range) Range {
 /// What an edit writes back into the game's value.
 pub const Edit = union(enum) { bool: bool, int: i64, float: f64, choice: u32 };
 
+/// What a row is: a line of text, a value the player can change, or a button.
 pub const Shape = enum { text, value, button };
+/// The kind of value in a value row.
 pub const Number = enum { bool, int, float, choice };
 
+/// One row as the callback left it.
 pub const Slot = struct {
     shape: Shape = .text,
     number: Number = .float,
@@ -67,6 +72,7 @@ pub const Slot = struct {
     range: Range = .{},
     items: []const []const u8 = &.{},
 
+    /// The text of the row.
     pub fn line(s: *const Slot) []const u8 {
         return s.text[0..s.len];
     }
@@ -221,6 +227,7 @@ pub const Rows = struct {
     }
 };
 
+/// A hash of a label, used to tell that a row is still the same row.
 pub fn hash(bytes: []const u8) u64 {
     return std.hash.Wyhash.hash(0, bytes);
 }
@@ -297,10 +304,12 @@ pub const Window = struct {
     /// Input reached the window: run at the next boundary whatever the clock says.
     wake: bool = true,
 
+    /// The key of the window in the layout file.
     pub fn name(w: *const Window) []const u8 {
         return w.name_buf[0..w.name_len];
     }
 
+    /// The title shown in the title bar and the View menu.
     pub fn title(w: *const Window) []const u8 {
         return w.title_buf[0..w.title_len];
     }

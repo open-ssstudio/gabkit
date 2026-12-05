@@ -17,6 +17,7 @@ const max_error_lines = 3;
 const white: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
 const title_color: draw.Color = .{ .r = 255, .g = 214, .b = 120, .a = 255 };
 
+/// The red bar that shows a failed dev build along the bottom of the window.
 pub const Banner = struct {
     overlay: host.profiler.Overlay = .{},
     /// The two rectangles under the text: a bright edge and the red body.
@@ -26,6 +27,7 @@ pub const Banner = struct {
 
     const Key = struct { revision: u32, width: u32, height: u32 };
 
+    /// The quads of the bar: the rectangles first, then the text over them. Draw both over the game.
     pub const Draw = struct {
         bars: []const gpu.World,
         text: []const gpu.World,

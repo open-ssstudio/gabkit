@@ -220,6 +220,7 @@ pub fn parseIdentity(record: []const u8) ?IdentityEvent {
 /// The default network changed (GkConnectivity). `online` is the system's validated internet access.
 pub const ConnectivityEvent = struct { online: bool, metered: bool };
 
+/// Reads one record of `GkConnectivity`, or null when it is malformed or is not a state record.
 pub fn parseConnectivity(record: []const u8) ?ConnectivityEvent {
     var f = Fields.init(record);
     const tag = f.next() orelse return null;

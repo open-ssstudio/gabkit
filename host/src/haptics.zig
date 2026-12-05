@@ -134,6 +134,7 @@ pub const Router = struct {
     rumbling: u32 = 0,
     phone_running: bool = false,
 
+    /// The backend to hand to the haptics worker. It sends each play to the device the player used last.
     pub fn backend(r: *Router) Backend {
         return .{ .context = r, .perform = perform };
     }

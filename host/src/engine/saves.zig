@@ -357,6 +357,7 @@ fn failedAdopts(rt: *io.Runtime) u8 {
     return std.fmt.parseInt(u8, std.mem.trim(u8, raw, " \n"), 10) catch 0;
 }
 
+/// Wipes the signing key from memory.
 pub fn deinit(s: *State, _: *Ctx) void {
     s.wipeKey();
 }

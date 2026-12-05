@@ -1,6 +1,7 @@
 //! `AudioManager.isMusicActive()` over raw JNI, for `music.zig`. A binder call: the caller rate limits it. Android only.
 const builtin = @import("builtin");
 
+/// Whether this build can ask Android about music.
 pub const supported = builtin.abi.isAndroid();
 
 /// Null when the service or the method cannot be reached right now.

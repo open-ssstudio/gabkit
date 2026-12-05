@@ -67,6 +67,7 @@ pub const Config = struct {
     power: host.power.Config = .{},
     /// Vibration (`host.haptics.play`, `gk-ctl get haptics`); docs/host.md "Haptics". Android needs `Identity.vibrate`.
     haptics: host.haptics.Config = .{},
+    /// Settings that only an Android build reads, such as the surface scale (docs/host.md "Surface scale").
     android: AndroidConfig = .{},
     /// Frame cap in Hz (`host.power.setFrameCap`); 0 is the display rate. Null: 60 on Android and iOS, the display rate
     /// on desktop. A mobile game that wants the old uncapped behaviour sets 0.

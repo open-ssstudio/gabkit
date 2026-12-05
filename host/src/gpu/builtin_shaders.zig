@@ -30,6 +30,7 @@ pub const Group = enum { ui, post, scene3d };
 /// are not here: they have their own ways to reload or none.
 pub const Row = struct { name: []const u8, artifact: []const u8, group: Group };
 
+/// Every built-in shader that a live build can reload.
 pub const rows = [_]Row{
     .{ .name = "vertex", .artifact = "quad.vert", .group = .ui },
     .{ .name = "sprite_straight", .artifact = "sprite-straight.frag", .group = .ui },
@@ -140,8 +141,10 @@ pub const Overrides = struct {
     /// Counts every change (and `bump`): a pipeline built before the current value may hold an older shader.
     epoch: u32 = 0,
 
+    /// A copy of the override table, taken before a reload so a failed reload can put it back.
     pub const Snapshot = struct { names: [max_overrides][]const u8, codes: [max_overrides]Code, len: usize };
 
+    /// The override of `name`, or null when the embedded shader is in use.
     pub fn get(o: *const Overrides, name: []const u8) ?Code {
         for (o.names[0..o.len], o.codes[0..o.len]) |known, code| if (std.mem.eql(u8, known, name)) return code;
         return null;
@@ -162,6 +165,7 @@ pub const Overrides = struct {
         o.epoch +%= 1;
     }
 
+    /// Copies the table, to give to `restore`.
     pub fn snapshot(o: *const Overrides) Snapshot {
         return .{ .names = o.names, .codes = o.codes, .len = o.len };
     }
@@ -175,6 +179,7 @@ pub const Overrides = struct {
         o.epoch +%= 1;
     }
 
+    /// Drops every override, so the embedded shaders are used again.
     pub fn clear(o: *Overrides) void {
         o.len = 0;
         o.epoch +%= 1;

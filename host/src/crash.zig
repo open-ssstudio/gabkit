@@ -219,14 +219,17 @@ const HardenedPanic = struct {
     pub const noreturnReturned = Full.noreturnReturned;
     pub const loadUninstantiableType = Full.loadUninstantiableType;
 
+    /// A panic for an unwrapped error. It prints the error code, not its name, so the name stays out of the binary.
     pub fn unwrapError(err: anyerror) noreturn {
         @branchHint(.cold);
         std.debug.panicExtra(@returnAddress(), "attempt to unwrap error: {s}", .{hostlog.errorText(err)});
     }
+    /// A panic for an error the type did not list. It prints the error code, not its name.
     pub fn unexpectedErrorCode(err: anyerror) noreturn {
         @branchHint(.cold);
         std.debug.panicExtra(@returnAddress(), "unexpected error code, found {s}", .{hostlog.errorText(err)});
     }
+    /// A panic for a union read through the wrong field. It prints the two field numbers, not their names.
     pub fn inactiveUnionField(active: anytype, accessed: @TypeOf(active)) noreturn {
         @branchHint(.cold);
         std.debug.panicExtra(@returnAddress(), "access of union field {d} while field {d} is active", .{ @backingInt(accessed), @backingInt(active) });

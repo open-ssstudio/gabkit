@@ -15,8 +15,11 @@ pub const tune = @import("tune.zig");
 const build_status = @import("build_status.zig");
 const Banner = @import("banner.zig").Banner;
 const overrides = @import("overrides.zig");
+/// The window a game adds with `Dev.window`.
 pub const game_window = @import("game_window.zig");
+/// The rows a game window callback fills.
 pub const Rows = game_window.Rows;
+/// How a game window looks: its title, how many rows it holds and its first width.
 pub const WindowOptions = game_window.Options;
 
 pub const enabled = @import("host_options").agent_control;
@@ -778,6 +781,7 @@ pub const Dev = if (enabled) struct {
 /// What `Dev` is without `-Dagent-control`: every call is empty and no callback is referenced, so a game's dev code costs
 /// nothing and allocates nothing. It is always declared so a test can check that.
 pub const Disabled = struct {
+    /// Does nothing in a build without live control. The other methods of this struct do the same, so a game compiles unchanged.
     pub inline fn init(_: *@This(), _: std.mem.Allocator, _: Options) !void {}
     pub inline fn setToggleKeys(_: *@This(), _: []const ToggleKey) !void {}
     pub inline fn window(_: *@This(), _: []const u8, _: WindowOptions, context: anytype, comptime _: fn (@TypeOf(context), *Rows) void) !void {}
