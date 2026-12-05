@@ -8,7 +8,7 @@ const host_assets = @import("assets.zig");
 const drawer_mod = @import("gpu/drawer.zig");
 const profiler = @import("profile_timeline.zig");
 
-pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || gk_assets.seal.AuthenticationError || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead };
+pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || gk_assets.seal.AuthenticationError || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead, Sealed, NotSealed };
 
 pub const Id = gk_assets.Id;
 
@@ -27,8 +27,6 @@ pub const Pack = struct {
     allocator: std.mem.Allocator,
     bytes: []align(gk_assets.alignment) u8,
     view: gk_assets.Pack,
-    /// `openKeyed` verified and unsealed the pack.
-    keyed: bool = false,
 
     /// Reads `rel_path` (relative to the `host.assets` root, e.g. `"main.gkpack"`) and validates its structure. Call
     /// `verify` as well for a content-hash check. Sealed entries stay unreadable (empty payloads): open a pack with
@@ -43,16 +41,18 @@ pub const Pack = struct {
         return .{ .allocator = allocator, .bytes = bytes, .view = try gk_assets.Pack.parse(bytes) };
     }
 
-    /// `open` for a pack with sealed entries (docs/assets.md "Sealing"): checks every content hash, then decrypts the
-    /// sealed entries where they sit in the pack's memory. Nothing is copied or allocated beyond `open`'s one buffer.
-    /// `error.AuthenticationFailed` means a wrong key or a changed file. Wipe your copy of `key` afterwards
-    /// (`std.crypto.secureZero`). Do not call `verify` again: it already ran.
-    pub fn openKeyed(allocator: std.mem.Allocator, rel_path: []const u8, key: *const gk_assets.Key) Error!Pack {
+    /// `open` for a pack with sealed entries (docs/assets.md "Sealing"): refuses a pack where an entry in `expected_sealed`
+    /// (the bake's `assets.sealed.<pack>`) is stored in plain text (`error.NotSealed`, a forged pack), checks every content
+    /// hash, then decrypts the sealed entries where they sit in the pack's memory. Nothing is copied or allocated beyond
+    /// `open`'s one buffer. `error.AuthenticationFailed` means a wrong key or a changed file; a pack that was already
+    /// unsealed is `error.BadSealedPayload`. Wipe your copy of `key` afterwards (`std.crypto.secureZero`). `verify` is
+    /// not needed again.
+    pub fn openKeyed(allocator: std.mem.Allocator, rel_path: []const u8, key: *const gk_assets.Key, expected_sealed: []const Id) Error!Pack {
         var pack = try open(allocator, rel_path);
         errdefer pack.close();
+        try pack.view.expectSealed(expected_sealed);
         try pack.view.verify();
         try pack.view.unseal(pack.bytes, key);
-        pack.keyed = true;
         return pack;
     }
 
@@ -61,18 +61,21 @@ pub const Pack = struct {
         pack.* = undefined;
     }
 
-    /// Checks the content hashes. A pack from `openKeyed` was checked when it opened (its sealed entries no longer hold
-    /// the bytes the hashes cover), so this returns at once for it.
+    /// Checks the content hashes. Sealed entries that are already unsealed are skipped (`openKeyed` checked them).
     pub fn verify(pack: Pack) gk_assets.Error!void {
-        if (pack.keyed) return;
         return pack.view.verify();
     }
 
-    /// The payload of asset `id`, which must be of `kind`.
-    pub fn payload(pack: Pack, id: Id, kind: gk_assets.Kind) error{ NotFound, WrongKind }![]const u8 {
-        const asset = pack.view.find(id) orelse return error.NotFound;
-        if (asset.kind != kind) return error.WrongKind;
-        return asset.payload;
+    /// The payload of asset `id`, which must be of `kind`. A sealed entry of a pack that is not unsealed is
+    /// `error.Sealed`, never an empty slice.
+    pub fn payload(pack: Pack, id: Id, kind: gk_assets.Kind) gk_assets.ReadError![]const u8 {
+        return (try pack.view.get(id, kind)).payload;
+    }
+
+    /// `payload` for an entry the bake sealed: `error.NotSealed` when it is stored in plain text (or is still locked).
+    /// Use it for data a forged pack could change, such as prices and drop rates.
+    pub fn payloadSealed(pack: Pack, id: Id, kind: gk_assets.Kind) (gk_assets.SealedError || error{WrongKind})![]const u8 {
+        return pack.view.payloadSealed(id, kind);
     }
 
     /// Uploads a texture asset: PNG, JPEG or ASTC bytes go to `Drawer.loadImage` / `loadImageArray` with the mip
@@ -83,7 +86,7 @@ pub const Pack = struct {
 
     /// Fills `out` with the image pages of sprite set `set` (PNG, or ASTC pages when `astc`) and returns the used
     /// prefix, ready for `Drawer.loadSpriteSheet`. Fails when the set has more pages than `out` holds.
-    pub fn spritePages(pack: Pack, set: Id, astc: bool, out: [][]const u8) error{ NotFound, TooManyPages }![][]const u8 {
+    pub fn spritePages(pack: Pack, set: Id, astc: bool, out: [][]const u8) error{ NotFound, TooManyPages, Sealed }![][]const u8 {
         return spritePagesFrom(pack.view, set, astc, out);
     }
 };
@@ -268,8 +271,7 @@ pub const GlyphAtlases = struct {
 /// `loadTexture` from a parsed pack view. With `reloadable` the texture is a token `Drawer.adoptReload` can later
 /// replace (docs/assets.md "Hot reload (A3)").
 pub fn loadTextureFrom(view: gk_assets.Pack, drawer: *drawer_mod.Drawer, id: Id, reloadable: bool) !Texture {
-    const asset = view.find(id) orelse return error.NotFound;
-    if (asset.kind != .texture) return error.WrongKind;
+    const asset = try view.get(id, .texture);
     const parsed = try gk_assets.texture.parse(asset.payload);
     const options: drawer_mod.TextureOptions = .{ .mips = parsed.header.mips, .reloadable = reloadable };
     const texture = switch (parsed.header.format) {
@@ -286,10 +288,11 @@ pub fn loadTextureFrom(view: gk_assets.Pack, drawer: *drawer_mod.Drawer, id: Id,
 }
 
 /// `Pack.spritePages` over a parsed pack view.
-pub fn spritePagesFrom(view: gk_assets.Pack, set: Id, astc: bool, out: [][]const u8) error{ NotFound, TooManyPages }![][]const u8 {
+pub fn spritePagesFrom(view: gk_assets.Pack, set: Id, astc: bool, out: [][]const u8) error{ NotFound, TooManyPages, Sealed }![][]const u8 {
     var n: usize = 0;
     while (view.findKind(gk_assets.pageId(set, @intCast(n), astc), .sprite_page)) |page| : (n += 1) {
         if (n == out.len) return error.TooManyPages;
+        if (page.locked) return error.Sealed;
         out[n] = page.payload;
     }
     if (n == 0) return error.NotFound;

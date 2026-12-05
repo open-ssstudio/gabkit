@@ -209,8 +209,8 @@ root at run time.
 ## Sealing
 
 Sealing encrypts chosen pack entries at bake time, so that unzipping the APK and opening the pack in a hex viewer does not
-show your tables, prices or drop rates. It also makes an edited entry fail its check. It is friction against casual
-extraction, nothing more: the key ships inside the game, so anyone who pulls it out of the binary, hooks the decrypt call
+show your tables, prices or drop rates. It also makes an edited entry fail its check, with one condition (see
+[Tampering](#tampering)). It is friction against casual extraction, nothing more: the key ships inside the game, so anyone who pulls it out of the binary, hooks the decrypt call
 or dumps memory after load can read the data. Godot and Unreal work the same way. Anything worth money still belongs on
 the server.
 
@@ -231,20 +231,37 @@ exe.root_module.addImport("pack_key", assets.key_module.?);
 // game
 var key = @import("pack_key").key();
 defer std.crypto.secureZero(u8, &key);
-var pack = try host.asset_pack.Pack.openKeyed(gpa, "main.gkpack", &key);
+var pack = try host.asset_pack.Pack.openKeyed(gpa, "main.gkpack", &key, &assets.sealed.main); // assets = the typed-id module
 ```
 
-`openKeyed` checks the content hashes, then decrypts the sealed entries where they sit in the loaded pack. There is no
-second copy, no per-frame cost and no allocation. Views stay slices of the pack. An entry cannot be read partly or streamed
-before that, because the check needs the whole entry. Without `openKeyed` (plain `open`) a sealed entry has an empty payload and
-`Asset.sealed` is true. A wrong key or a changed byte is `error.AuthenticationFailed`, and a pack that failed is damaged: close
-it. `gk_assets.Pack.unseal(pack, bytes, &key)` does the same on a pack you loaded yourself. For a pack compiled into the binary
-(read-only memory) `Pack.unsealInto(id, &key, out)` decrypts one entry into a buffer you own. Call `verify` before
-unsealing, never after: the sealed entries then hold plaintext. A debug build asserts it.
+`openKeyed` refuses a pack where an id of the list is stored in plain text, checks the content hashes, then decrypts the sealed
+entries where they sit in the loaded pack. There is no second copy, no per-frame cost and no allocation. Views stay slices of the
+pack. An entry cannot be read partly or streamed before that, because the check needs the whole entry. The bake writes the
+list of the ids it sealed into `assets.zig` as `sealed.<pack>` (only when something is sealed).
 
-The hot reload watcher takes `Options.key` (and `Options.seal_key_file`, passed to the baker as `--seal-key`) and unseals every pack it
-reads. A game with its own baker executable has to read `--seal-key FILE` the way `main.zig` does (`gk_asset_bake`'s
-`seal_tool.readKeyFile`, then `Options.seal_key`).
+A sealed entry of a pack that is not unsealed is an error, not an empty slice: `host.asset_pack.Pack.payload`, the texture and sprite
+helpers, `Pack.get` and the hot reload `watch*` calls return `error.Sealed`. (`Pack.find` and `findKind` keep returning an `Asset`, with an
+empty payload and `locked` set.) A wrong key or a changed byte is `error.AuthenticationFailed`. A pack that failed is not usable:
+the entries before the failing one are decrypted and the failing one is destroyed, so close it. Unsealing twice is
+`error.BadSealedPayload`, before anything is decrypted. `gk_assets.Pack.unseal(pack, bytes, &key)` does the same on a pack you
+loaded yourself, and `Pack.verify` (call it before `unseal`) skips entries that are already unsealed. For a pack compiled into
+the binary (read-only memory) `Pack.unsealInto(id, &key, out)` decrypts one entry into a buffer you own, sized with
+`Pack.plainLen(id)`.
+
+### Tampering
+
+A sealed entry that is edited fails its tag, so the key is what makes a forged value impossible. But the packs themselves are
+not signed: someone without the key can write plain text into an entry, clear its sealed bit and recompute both hashes, and
+the pack parses, verifies and reads fine. Sealing only protects the data you read **through the sealed lookup**:
+`Pack.findSealed`, `Pack.payloadSealed` (and `host.asset_pack.Pack.payloadSealed`) return `error.NotSealed` for an entry that is
+plain, and `openKeyed` and `asset_reload`'s `Options.expect_sealed` take the bake's id list so that such a pack is refused as a
+whole. Read prices, drop rates and other trusted data that way. A plain `payload` read of a table that was sealed will
+happily return the forger's text.
+
+The hot reload watcher takes `Options.key`, `Options.expect_sealed` and `Options.seal_key_file` (passed to the baker as
+`--seal-key`) and unseals every pack it reads. A pack from a file, a push or `reloadPack` that arrives already unsealed is
+refused; the `initial` pack may be one `openKeyed` already unsealed. A game with its own baker executable has to read
+`--seal-key FILE` the way `main.zig` does (`gk_asset_bake`'s `seal_tool.readKeyFile`, then `Options.seal_key`).
 
 **What the key module does.** `pack_key.key()` rebuilds the key from four XOR shares stored in separate arrays, through volatile reads
 in a `noinline` function. A string scan or a key finder that looks for 32 raw bytes finds nothing; `test-asset-bake` builds a
@@ -252,7 +269,8 @@ ReleaseSafe binary that uses the module and checks that. A debugger still reads 
 `std.crypto.secureZero` after use.
 
 **Cache and format.** The incremental cache holds unencrypted objects. A fingerprint of the key is part of the bake state, so
-a changed key bakes every pack again but reuses the cached objects. The same input and key always bake to the same bytes (the
+a changed key bakes every pack again but reuses the cached objects (the fingerprint is part of the state only when some asset
+seals). The same input and key always bake to the same bytes (the
 nonce comes from a keyed hash of the content). A pack with sealed entries is format version 2; a pack with none stays byte for
 byte version 1 ([formats/asset-pack.md](formats/asset-pack.md#sealed-payloads-version-2)). Older readers refuse version 2.
 The generated `assets.zig` still lists the paths of sealed assets in `entries`; a hardened build should leave those out.
