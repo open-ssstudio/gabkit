@@ -18,6 +18,7 @@ const framefx = @import("framefx.zig");
 const lighting = @import("light.zig");
 const preset = @import("preset.zig");
 const materials = @import("materials.zig");
+const builtin_shaders = @import("builtin_shaders.zig");
 const s3 = @import("scene3d.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
@@ -1538,6 +1539,9 @@ pub const Drawer = struct {
     composite_count: usize = 0,
     /// True while `refreshComposites` calls owners' `ensure`: `prepareComposite` and `releaseComposite` are not allowed from there.
     composites_refreshing: bool = false,
+    /// The `builtin_shaders.reloads` each kind of effect refresh last ran at: the registered ones (composites, frame effects, the built-in
+    /// bloom and depth of field), then the post effects a frame lists (live shader reload only).
+    live_refreshed: if (materials.live) [2]u32 else void = if (materials.live) .{ 0, 0 } else {},
     logged_composite_accept: bool = false,
     /// The format listeners (`addFormatListener`; the first `format_listener_count` entries, fixed capacity, never allocated), the formats the drawer
     /// last compared them against (one comparison per boundary when nothing changed), and whether `notify` is being called (add and remove
@@ -1888,6 +1892,7 @@ pub const Drawer = struct {
         _ = try drawer.pipelinesForFormat(format);
         drawer.refreshComposites();
         drawer.refreshFrameEffects();
+        drawer.refreshEffects(false);
         // A digest read after `warm` is of no frame effects: the last frame's list is not this one's.
         drawer.ffx_list.clearRetainingCapacity();
         drawer.ffx_bytes.clearRetainingCapacity();
@@ -3520,6 +3525,7 @@ pub const Drawer = struct {
         // The HDR pipelines come first: a setPostConfig made while composing could not build them.
         drawer.prepareHdr();
         drawer.notifyFormats();
+        drawer.refreshEffects(true);
         try drawer.post.ensure(drawer.device, width, height);
         try drawer.post.ensureFx(drawer.device);
         try drawer.resizeEffects();
@@ -4768,6 +4774,7 @@ pub const Drawer = struct {
             if (drawer.device.handle != target.device.handle) return error.WrongDevice;
             try drawer.ensureMasks(frame);
             drawer.ensureParticleMaterials(frame);
+            drawer.refreshEffects(false);
             try drawer.ensureScene3d(frame, null);
             break :blk Profile.mark(prof, .setup, .prepare, start);
         };
@@ -4793,6 +4800,7 @@ pub const Drawer = struct {
             const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
             drawer.refreshComposites();
             drawer.refreshFrameEffects();
+            drawer.refreshEffects(false);
             try drawer.ensureScene3d(frame, drawer.swapchain_format);
             drawer.notifyFormats();
             const pixels = try drawer.drawableSize(window);
@@ -5064,6 +5072,81 @@ pub const Drawer = struct {
         }
     }
 
+    /// Live shader reload (docs/host.md "Live shaders"): after a reload landed (`builtin_shaders.reloads` moved), calls `ensure` again for what
+    /// the drawer keeps that was built from a shader, so each rebuilds the pipelines its `FullscreenPipes` mark stale. `listed` false: the
+    /// composites, frame effects and frame copy `prepare*` registered, and the built-in bloom and depth of field. `listed` true: the post effects of the
+    /// frame being prepared (the drawer registers none of those). A failure is logged once per reload and the old pipelines keep
+    /// drawing. Once per reload, at a frame boundary.
+    fn refreshEffects(drawer: *Drawer, comptime listed: bool) void {
+        if (comptime !materials.live) return;
+        if (drawer.headless) return;
+        const seen = &drawer.live_refreshed[@intFromBool(listed)];
+        if (seen.* == builtin_shaders.reloads) return;
+        seen.* = builtin_shaders.reloads;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        if (listed) {
+            const formats = drawer.postFormats();
+            for (drawer.fx_list.items) |ref| {
+                if (ref.builtin != .user) continue;
+                ref.vtable.ensure(ref.owner, &.{ .device = drawer.device, .formats = formats }) catch |err|
+                    hostlog.line(.warn, "GabKit post effect not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+            }
+            return;
+        }
+        if (drawer.post.enabled) drawer.ensureBloomEffect() catch |err|
+            hostlog.line(.warn, "GabKit bloom not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        if (drawer.builtin.dof.low_down != null) drawer.ensureDofEffect() catch |err|
+            hostlog.line(.warn, "GabKit depth of field not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        const composite_formats = drawer.compositeFormats();
+        drawer.composites_refreshing = true;
+        for (drawer.composite_prepared[0..drawer.composite_count]) |e| {
+            e.ensure(e.owner, &.{ .device = drawer.device, .formats = composite_formats }) catch |err|
+                hostlog.line(.warn, "GabKit composite override not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        }
+        drawer.composites_refreshing = false;
+        const frame_formats = drawer.frameFormats();
+        drawer.ffx_refreshing = true;
+        defer drawer.ffx_refreshing = false;
+        if (drawer.ffx.copy_ready) drawer.ffx.ensureCopy(drawer.device, frame_formats) catch |err|
+            hostlog.line(.warn, "GabKit frame stage copy not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |e| {
+            e.ensure(e.owner, &.{ .device = drawer.device, .formats = frame_formats }) catch |err|
+                hostlog.line(.warn, "GabKit frame effect not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        }
+    }
+
+    /// Live builds: builds every built-in sprite, UI, text, post, lighting and 3D pipeline again from the shaders `builtinShader` gives now
+    /// (`shader_reload.Reload.watchBuiltins` has just changed them), then releases the old ones. All or nothing: on an error the old
+    /// pipelines keep drawing. Effects built from a built-in shader (the bloom, a game's `FullscreenPipes`) are refreshed at the next
+    /// boundary (`refreshEffects`). Call it between frames, never inside the compose window. Not rebuilt: the fog's compute pipelines.
+    pub fn reloadBuiltins(drawer: *Drawer) !void {
+        if (comptime !materials.live) @compileError("Drawer.reloadBuiltins needs live control on a desktop target");
+        if (dev.Guard.composing()) return error.MaterialRegisteredWhileComposing;
+        if (drawer.headless) return;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        const sets = [_]struct { set: *pipeline.Set, format: sdl.SDL_GPUTextureFormat, on: bool }{
+            .{ .set = &drawer.pipelines, .format = dev.rgba, .on = true },
+            .{ .set = &drawer.hdr_pipelines, .format = postfx.hdr_format, .on = drawer.hdr_ready },
+            .{ .set = &drawer.swapchain_pipelines, .format = drawer.swapchain_format, .on = drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba },
+        };
+        var next: [sets.len]?pipeline.Set = @splat(null);
+        errdefer for (next) |built| if (built) |set| set.deinit(drawer.device);
+        for (sets, &next) |s, *made| {
+            if (s.on) made.* = try s.set.rebuildLike(drawer.device, s.format, &drawer.materials);
+        }
+        try drawer.scene.reloadShaders(drawer.device);
+        for (sets, next) |s, made| {
+            const set = made orelse continue;
+            const old = s.set.*;
+            s.set.* = set;
+            old.deinit(drawer.device);
+        }
+        // The cached UI prefix and the sets copied into a frame in flight are the old pipelines' (SDL keeps them alive until done).
+        drawer.prefix = null;
+    }
+
     /// The samplers the registered shader of `id` reads (1 or 2), or null when `id` has no shader here (`.default`, an
     /// unregistered slot, or the built-ins before `enableMaterials`).
     pub fn materialSamplers(drawer: *const Drawer, id: MaterialId) ?u8 {
@@ -5111,6 +5194,7 @@ pub const Drawer = struct {
     fn copyMaterialDesc(a: std.mem.Allocator, desc: MaterialDesc) !struct { desc: MaterialDesc, bytes: []align(4) u8 } {
         const codes = [_]?materials.Code{ desc.fragment, desc.fragment_array, desc.fragment_straight, desc.fragment_straight_array, desc.fragment_masked_straight, desc.fragment_masked_straight_array };
         var total: usize = desc.name.len;
+        if (comptime materials.live) total += desc.source.len;
         for (codes) |code| if (code) |pair| for (pair) |blob| {
             total += std.mem.alignForward(usize, blob.len, 4);
         };
@@ -5134,6 +5218,11 @@ pub const Drawer = struct {
         }
         @memcpy(bytes[at..][0..desc.name.len], desc.name);
         out.name = bytes[at..][0..desc.name.len];
+        at += desc.name.len;
+        if (comptime materials.live) {
+            @memcpy(bytes[at..][0..desc.source.len], desc.source);
+            out.source = bytes[at..][0..desc.source.len];
+        }
         out.fragment = copies[0].?;
         out.fragment_array = copies[1].?;
         out.fragment_straight = copies[2];

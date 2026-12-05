@@ -14,6 +14,7 @@ const lights3d = @import("lights3d.zig");
 const wet3d = @import("wet3d.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
+const builtin_shaders = @import("builtin_shaders.zig");
 const hooks = @import("hooks3d.zig");
 const hdr_format = @import("post.zig").hdr_format;
 const profiler = @import("../profiler.zig");
@@ -2175,13 +2176,13 @@ pub const State = struct {
     /// The three vertex stages (static, skinned, VAT) as shader files: the ones that write the clip distance on a device that has it, else the
     /// plain ones (docs/3d.md "Wading clip"). One choice per device, so no pipeline count depends on it.
     fn meshVertex(device: dev.Device) [2][]const u8 {
-        return if (device.clip_distance) .{ host.shaders.pbr_vertex_clip[0], host.shaders.pbr_vertex_clip[1] } else .{ host.shaders.pbr_vertex[0], host.shaders.pbr_vertex[1] };
+        return if (device.clip_distance) .{ host.builtinShader("pbr_vertex_clip")[0], host.builtinShader("pbr_vertex_clip")[1] } else .{ host.builtinShader("pbr_vertex")[0], host.builtinShader("pbr_vertex")[1] };
     }
     fn skinVertex(device: dev.Device) [2][]const u8 {
-        return if (device.clip_distance) .{ host.shaders.pbr_skin_vertex_clip[0], host.shaders.pbr_skin_vertex_clip[1] } else .{ host.shaders.pbr_skin_vertex[0], host.shaders.pbr_skin_vertex[1] };
+        return if (device.clip_distance) .{ host.builtinShader("pbr_skin_vertex_clip")[0], host.builtinShader("pbr_skin_vertex_clip")[1] } else .{ host.builtinShader("pbr_skin_vertex")[0], host.builtinShader("pbr_skin_vertex")[1] };
     }
     fn vatVertex(device: dev.Device) [2][]const u8 {
-        return if (device.clip_distance) .{ host.shaders.pbr_vat_vertex_clip[0], host.shaders.pbr_vat_vertex_clip[1] } else .{ host.shaders.pbr_vat_vertex[0], host.shaders.pbr_vat_vertex[1] };
+        return if (device.clip_distance) .{ host.builtinShader("pbr_vat_vertex_clip")[0], host.builtinShader("pbr_vat_vertex_clip")[1] } else .{ host.builtinShader("pbr_vat_vertex")[0], host.builtinShader("pbr_vat_vertex")[1] };
     }
 
     /// The model of a live id; null for an id that was unloaded, even when a later model reuses its slot.
@@ -2661,9 +2662,9 @@ pub const State = struct {
         errdefer made.deinit(device);
         const vs = try pipeline.shader(device, State.meshVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const bvs = try pipeline.shader(device, host.shaders.billboard_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
+        const bvs = try pipeline.shader(device, host.builtinShader("billboard_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, bvs);
-        const fragments = [3][2][]const u8{ host.shaders.pbr, host.shaders.pbr_mask, host.shaders.pbr_blend };
+        const fragments = [3][2][]const u8{ host.builtinShader("pbr"), host.builtinShader("pbr_mask"), host.builtinShader("pbr_blend") };
         for (fragments, 0..) |files, mode| {
             const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 2, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
@@ -2671,7 +2672,7 @@ pub const State = struct {
                 made.mesh[mode * 2 + double] = try createMesh(device, vs, fs, format, mode == 2, double == 1);
             }
         }
-        const sprite = [2][2][]const u8{ host.shaders.billboard, host.shaders.billboard_blend };
+        const sprite = [2][2][]const u8{ host.builtinShader("billboard"), host.builtinShader("billboard_blend") };
         for (sprite, 0..) |files, blend| {
             // The sprite; the classic fog's block is the only fragment uniform.
             const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
@@ -2688,6 +2689,61 @@ pub const State = struct {
         s.pipes[index] = .{ .format = format, .pipes = made };
         s.ready = true;
         if (s.fog_state == .unknown) s.fog_state = if (fogSupported(device)) .ready else .unsupported;
+    }
+
+    /// Live shader reload: builds every pipeline again from `builtinShader`, in the formats, variants and masks the scenes asked for so far,
+    /// and releases the old ones. All or nothing: on an error the old pipelines are still the scene's. Frame boundary only. The fog's
+    /// compute pipelines are not rebuilt (docs/host.md "Live shaders").
+    pub fn reloadShaders(s: *State, device: dev.Device) !void {
+        if (comptime !builtin_shaders.live) @compileError("State.reloadShaders needs live control on a desktop target");
+        if (s.headless or !s.ready) return;
+        const Held = struct {
+            sets: [pipe_sets]PipeSet,
+            shadow: [8]?*sdl.SDL_GPUGraphicsPipeline,
+            ao_depth: [16]?*sdl.SDL_GPUGraphicsPipeline,
+            ao: [4]?*sdl.SDL_GPUGraphicsPipeline,
+
+            fn release(h: @This(), d: dev.Device) void {
+                for (h.sets) |set| {
+                    set.pipes.deinit(d);
+                    set.fog.deinit(d);
+                    set.ao.deinit(d);
+                    set.ao_fog.deinit(d);
+                    for (set.slim) |list| for (list) |p| if (p) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(d.handle, x);
+                }
+                for (h.shadow) |p| if (p) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(d.handle, x);
+                for (h.ao_depth) |p| if (p) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(d.handle, x);
+                for (h.ao) |p| if (p) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(d.handle, x);
+            }
+        };
+        const old: Held = .{ .sets = s.pipes, .shadow = s.shadow_pipes, .ao_depth = s.ao_depth_pipes, .ao = .{ s.ao_view, s.ao_gen, s.ao_blur, s.ao_up } };
+        s.pipes = @splat(.{});
+        s.shadow_pipes = @splat(null);
+        s.ao_depth_pipes = @splat(null);
+        s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = .{ null, null, null, null };
+        errdefer {
+            const partial: Held = .{ .sets = s.pipes, .shadow = s.shadow_pipes, .ao_depth = s.ao_depth_pipes, .ao = .{ s.ao_view, s.ao_gen, s.ao_blur, s.ao_up } };
+            partial.release(device);
+            s.pipes = old.sets;
+            s.shadow_pipes = old.shadow;
+            s.ao_depth_pipes = old.ao_depth;
+            s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = old.ao;
+        }
+        for (old.sets) |set| {
+            if (set.format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) try s.build(device, set.format);
+        }
+        try s.ensureAnim(device);
+        try s.ensureLitSets(device, std.math.maxInt(u32));
+        try s.ensureShadow(device);
+        for (old.sets, &s.pipes) |was, *set| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            if (was.fog.mesh[0] != null) try s.makeFogPipes(device, set);
+            if (was.ao.mesh[0] != null) try s.makeAoSet(device, set, false);
+            if (was.ao_fog.mesh[0] != null) try s.makeAoSet(device, set, true);
+        }
+        if (old.ao[3] != null) s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = try makeAoPipes(device);
+        if (s.ao_depth_mask != 0) try s.ensureAoDepth(device);
+        old.release(device);
     }
 
     fn skinBit(variant: u8, wide: bool) u32 {
@@ -2709,7 +2765,7 @@ pub const State = struct {
             for (set.pipes.vat, 0..) |p, k| missing = missing or (p == null and s.anim_mask & (@as(u32, 1) << @intCast(variant_count * 2 + k)) != 0);
             if (!missing) continue;
             dev.Guard.pipelineCreation();
-            const fragments = [3][2][]const u8{ host.shaders.pbr, host.shaders.pbr_mask, host.shaders.pbr_blend };
+            const fragments = [3][2][]const u8{ host.builtinShader("pbr"), host.builtinShader("pbr_mask"), host.builtinShader("pbr_blend") };
             const svs = try pipeline.shader(device, State.skinVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
             defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
             const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
@@ -2836,9 +2892,9 @@ pub const State = struct {
         fn fragmentShader(l: *LitShaders, set: LitSet, mode: usize) !*sdl.SDL_GPUShader {
             if (l.fragment[@intFromEnum(set)][mode]) |h| return h;
             const files = switch (set) {
-                .full => [3][2][]const u8{ host.shaders.pbr_lit, host.shaders.pbr_lit_mask, host.shaders.pbr_lit_blend },
-                .dry => [3][2][]const u8{ host.shaders.pbr_lit_slim, host.shaders.pbr_lit_slim_mask, host.shaders.pbr_lit_slim_blend },
-                .wet => [3][2][]const u8{ host.shaders.pbr_lit_slim_wet, host.shaders.pbr_lit_slim_wet_mask, host.shaders.pbr_lit_slim_wet_blend },
+                .full => [3][2][]const u8{ host.builtinShader("pbr_lit"), host.builtinShader("pbr_lit_mask"), host.builtinShader("pbr_lit_blend") },
+                .dry => [3][2][]const u8{ host.builtinShader("pbr_lit_slim"), host.builtinShader("pbr_lit_slim_mask"), host.builtinShader("pbr_lit_slim_blend") },
+                .wet => [3][2][]const u8{ host.builtinShader("pbr_lit_slim_wet"), host.builtinShader("pbr_lit_slim_wet_mask"), host.builtinShader("pbr_lit_slim_wet_blend") },
             }[mode];
             // Seven samplers (the material's five, the shadow atlas and the occlusion map) and the light buffer (a shader leaves some unused).
             const h = try pipeline.shader(l.device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 7, 2, 1);
@@ -2926,15 +2982,15 @@ pub const State = struct {
         if (!missing) return;
         dev.Guard.pipelineCreation();
         const clip = device.clip_distance;
-        const mvs = try pipeline.shader(device, if (clip) host.shaders.shadow_vertex_clip else host.shaders.shadow_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const mvs = try pipeline.shader(device, if (clip) host.builtinShader("shadow_vertex_clip") else host.builtinShader("shadow_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mvs);
-        const svs = try pipeline.shader(device, if (clip) host.shaders.shadow_skin_vertex_clip else host.shaders.shadow_skin_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const svs = try pipeline.shader(device, if (clip) host.builtinShader("shadow_skin_vertex_clip") else host.builtinShader("shadow_skin_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
-        const vvs = try pipeline.shader(device, if (clip) host.shaders.shadow_vat_vertex_clip else host.shaders.shadow_vat_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const vvs = try pipeline.shader(device, if (clip) host.builtinShader("shadow_vat_vertex_clip") else host.builtinShader("shadow_vat_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
-        const opaque_fs = try pipeline.shader(device, host.shaders.shadow, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+        const opaque_fs = try pipeline.shader(device, host.builtinShader("shadow"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, opaque_fs);
-        const mask_fs = try pipeline.shader(device, host.shaders.shadow_mask, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        const mask_fs = try pipeline.shader(device, host.builtinShader("shadow_mask"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mask_fs);
         const vertex = [4]*sdl.SDL_GPUShader{ mvs, svs, svs, vvs };
         const stream: [4]?bool = .{ null, false, true, null };
@@ -2961,9 +3017,9 @@ pub const State = struct {
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
         const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
-        const opaque_fs = try pipeline.shader(device, host.shaders.shadow, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+        const opaque_fs = try pipeline.shader(device, host.builtinShader("shadow"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, opaque_fs);
-        const mask_fs = try pipeline.shader(device, host.shaders.shadow_mask, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        const mask_fs = try pipeline.shader(device, host.builtinShader("shadow_mask"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, mask_fs);
         const vertex = [4]*sdl.SDL_GPUShader{ mvs, svs, svs, vvs };
         const stream: [4]?bool = .{ null, false, true, null };
@@ -4239,21 +4295,8 @@ pub const State = struct {
             s.ao_bytes = 2 * dev.textureBytes(small[0], small[1], 1, 1, ao_mid_format) + dev.textureBytes(small[0], small[1], 1, 1, ao_view_format) + dev.textureBytes(need[0], need[1], 1, 1, ao_format);
         }
         if (s.ao_up == null) {
-            dev.Guard.pipelineCreation();
-            const vs = try pipeline.shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-            const view = try pipeline.shader(device, host.shaders.ao_depth, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, view);
-            const gen = try pipeline.shader(device, host.shaders.ao, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, gen);
-            const blur = try pipeline.shader(device, host.shaders.ao_blur, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, blur);
-            const up = try pipeline.shader(device, host.shaders.ao_up, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
-            defer sdl.SDL_ReleaseGPUShader(device.handle, up);
-            s.ao_view = try createFullscreen(device, vs, view, ao_view_format);
-            s.ao_gen = try createFullscreen(device, vs, gen, ao_mid_format);
-            s.ao_blur = try createFullscreen(device, vs, blur, ao_mid_format);
-            s.ao_up = try createFullscreen(device, vs, up, ao_format);
+            const made = try makeAoPipes(device);
+            s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = made;
         }
         for (&s.pipes, 0..) |*set, k| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or s.ao_formats & (@as(u8, 1) << @intCast(k)) == 0) continue;
@@ -4261,6 +4304,28 @@ pub const State = struct {
             if (s.ao_fogged and s.fog_state != .unsupported) try s.makeAoSet(device, set, true);
         }
         try s.ensureAoDepth(device);
+    }
+
+    /// The occlusion's four fullscreen pipelines: the view depth, the horizon search, the denoise and the upsample. Atomic.
+    fn makeAoPipes(device: dev.Device) ![4]?*sdl.SDL_GPUGraphicsPipeline {
+        dev.Guard.pipelineCreation();
+        const vs = try pipeline.shader(device, host.builtinShader("post_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        const view = try pipeline.shader(device, host.builtinShader("ao_depth"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, view);
+        const gen = try pipeline.shader(device, host.builtinShader("ao"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, gen);
+        const blur = try pipeline.shader(device, host.builtinShader("ao_blur"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, blur);
+        const up = try pipeline.shader(device, host.builtinShader("ao_up"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 2, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, up);
+        var made: [4]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
+        errdefer for (made) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+        made[0] = try createFullscreen(device, vs, view, ao_view_format);
+        made[1] = try createFullscreen(device, vs, gen, ao_mid_format);
+        made[2] = try createFullscreen(device, vs, blur, ao_mid_format);
+        made[3] = try createFullscreen(device, vs, up, ao_format);
+        return made;
     }
 
     /// A fullscreen-triangle pipeline (post.vert, no vertex input, no depth) into one colour target, opaque.
@@ -4294,8 +4359,8 @@ pub const State = struct {
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
         const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
-        const unlit = if (fog) [2][2][]const u8{ host.shaders.pbr_fog_ao, host.shaders.pbr_fog_ao_mask } else [2][2][]const u8{ host.shaders.pbr_ao, host.shaders.pbr_ao_mask };
-        const lit = if (fog) [2][2][]const u8{ host.shaders.pbr_lit_fog_ao, host.shaders.pbr_lit_fog_ao_mask } else [2][2][]const u8{ host.shaders.pbr_lit_ao, host.shaders.pbr_lit_ao_mask };
+        const unlit = if (fog) [2][2][]const u8{ host.builtinShader("pbr_fog_ao"), host.builtinShader("pbr_fog_ao_mask") } else [2][2][]const u8{ host.builtinShader("pbr_ao"), host.builtinShader("pbr_ao_mask") };
+        const lit = if (fog) [2][2][]const u8{ host.builtinShader("pbr_lit_fog_ao"), host.builtinShader("pbr_lit_fog_ao_mask") } else [2][2][]const u8{ host.builtinShader("pbr_lit_ao"), host.builtinShader("pbr_lit_ao_mask") };
         const extra: u32 = @intFromBool(fog);
         for (0..2) |mode| {
             // The material's five textures, the fog volume, the occlusion; Scene, Material and, fogged, FogApply.
@@ -4811,9 +4876,9 @@ pub const State = struct {
         defer sdl.SDL_ReleaseGPUShader(device.handle, svs);
         const vvs = try pipeline.shader(device, State.vatVertex(device), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vvs);
-        const bvs = try pipeline.shader(device, host.shaders.billboard_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
+        const bvs = try pipeline.shader(device, host.builtinShader("billboard_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, bvs);
-        const sprite = [2][2][]const u8{ host.shaders.billboard_fog, host.shaders.billboard_fog_blend };
+        const sprite = [2][2][]const u8{ host.builtinShader("billboard_fog"), host.builtinShader("billboard_fog_blend") };
         for (sprite, 0..) |files, blend| {
             if (f.billboard[blend] != null) continue;
             // The sprite and the fog volume; the classic fog's block (binding 0) and FogApply (binding 1).
@@ -4821,8 +4886,8 @@ pub const State = struct {
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             f.billboard[blend] = try createBillboard(device, bvs, fs, set.format, blend == 1);
         }
-        const unlit = [3][2][]const u8{ host.shaders.pbr_fog, host.shaders.pbr_fog_mask, host.shaders.pbr_fog_blend };
-        const lit = [3][2][]const u8{ host.shaders.pbr_lit_fog, host.shaders.pbr_lit_fog_mask, host.shaders.pbr_lit_fog_blend };
+        const unlit = [3][2][]const u8{ host.builtinShader("pbr_fog"), host.builtinShader("pbr_fog_mask"), host.builtinShader("pbr_fog_blend") };
+        const lit = [3][2][]const u8{ host.builtinShader("pbr_lit_fog"), host.builtinShader("pbr_lit_fog_mask"), host.builtinShader("pbr_lit_fog_blend") };
         for (0..3) |mode| {
             const blend = mode == 2;
             // The material's five textures and the fog volume, three uniforms (Scene, Material, FogApply).

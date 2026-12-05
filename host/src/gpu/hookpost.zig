@@ -19,6 +19,7 @@ const dev = @import("device.zig");
 const hook = @import("hook.zig");
 const pipeline = @import("pipeline.zig");
 const post = @import("post.zig");
+const builtin_shaders = @import("builtin_shaders.zig");
 
 /// The tonemap and effect-flag types `CompositeLook` carries.
 pub const Tonemap = post.Tonemap;
@@ -308,7 +309,7 @@ pub fn publishBloom(p: *const PassParams, texture: *sdl.SDL_GPUTexture, intensit
 /// The fullscreen vertex shader (post.vert: one triangle from the vertex index, `uv` 0 to 1 from the top left; no input, no uniform).
 /// The caller releases it after building its pipelines.
 pub fn fullscreenVertex(device: Device) !*sdl.SDL_GPUShader {
-    return shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+    return shader(device, host.builtinShader("post_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
 }
 
 /// A pipeline drawing the fullscreen triangle with fragment shader `fs` into `format`, no blend and no depth: what `draw` binds after
@@ -341,25 +342,75 @@ pub const FullscreenPipes = struct {
     uniforms: u32 = 0,
     /// The blend state the pipelines are built with (set it before `ensure`): none by default.
     blend: sdl.SDL_GPUColorTargetBlendState = .{},
+    /// Live shader reload (dev builds only, `host.shader_reload`): see `Live`. Absent in a release or mobile build.
+    live: if (live_shaders) Live else void = if (live_shaders) .{} else {},
 
+    const live_shaders = builtin_shaders.live;
+
+    /// What a live reload keeps for one set of pipelines: the fragment shader that replaces the one `ensure` is given, and the marks that
+    /// tell `ensure` a slot was built from an older shader.
+    pub const Live = struct {
+        /// `{ spirv, msl }` that `ensure` builds instead of its `fragment` argument; null: the argument. Owned by the reloader.
+        override: ?builtin_shaders.Code = null,
+        /// Changes with every `setOverride`.
+        epoch: u32 = 0,
+        /// The `epoch` (plus the built-in table's) each slot was built at.
+        built_epoch: [hook.slot_count]u32 = @splat(0),
+    };
+
+    /// The marker a slot is compared with: this set's own epoch and the built-in shader table's (a built-in reload makes every
+    /// effect built from `builtinShader` stale; one that is not just builds the same shader again).
+    fn currentEpoch(self: *const FullscreenPipes) u32 {
+        return self.live.epoch +% builtin_shaders.overrides.epoch;
+    }
+
+    /// Live builds: the next `ensure` builds every slot from `code` instead of its own fragment shader. `null` goes back to it.
+    pub fn setOverride(self: *FullscreenPipes, code: ?builtin_shaders.Code) void {
+        if (comptime !live_shaders) @compileError("FullscreenPipes.setOverride needs live control on a desktop target");
+        self.live.override = code;
+        self.live.epoch +%= 1;
+    }
+
+    /// Whether `slot` has a pipeline built from an older shader than the current one (live builds; always false otherwise).
+    pub fn stale(self: *const FullscreenPipes, slot: usize) bool {
+        if (comptime !live_shaders) return false;
+        return self.pipes[slot] != null and self.live.built_epoch[slot] != self.currentEpoch();
+    }
+
+    /// Whether any built slot is stale.
+    pub fn anyStale(self: *const FullscreenPipes) bool {
+        for (0..hook.slot_count) |slot| if (self.stale(slot)) return true;
+        return false;
+    }
+
+    /// Builds the slots in `wanted` that are new, changed in format, or stale. All or nothing: when one slot fails the others
+    /// keep what they had.
     pub fn ensure(self: *FullscreenPipes, p: *const hook.EnsureParams, fragment: [2][]const u8, samplers: u32, uniforms: u32, wanted: []const usize) !void {
         self.samplers = samplers;
         self.uniforms = uniforms;
+        const code = if (comptime live_shaders) (self.live.override orelse fragment) else fragment;
         var vs: ?*sdl.SDL_GPUShader = null;
         var fs: ?*sdl.SDL_GPUShader = null;
         defer {
             if (vs) |s| sdl.SDL_ReleaseGPUShader(p.device.handle, s);
             if (fs) |s| sdl.SDL_ReleaseGPUShader(p.device.handle, s);
         }
+        var made: [hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
+        errdefer for (made) |pipe| if (pipe) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(p.device.handle, handle);
         for (wanted) |slot| {
             const format = p.formats[slot];
-            if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or (self.pipes[slot] != null and self.built[slot] == format)) continue;
+            if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or made[slot] != null) continue;
+            if (self.pipes[slot] != null and self.built[slot] == format and !self.stale(slot)) continue;
             if (vs == null) vs = try fullscreenVertex(p.device);
-            if (fs == null) fs = try shader(p.device, fragment, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, uniforms, 0);
-            const made = try fullscreenPipelineBlend(p.device, vs.?, fs.?, format, self.blend);
+            if (fs == null) fs = try shader(p.device, code, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, uniforms, 0);
+            made[slot] = try fullscreenPipelineBlend(p.device, vs.?, fs.?, format, self.blend);
+        }
+        for (made, 0..) |pipe, slot| {
+            const created = pipe orelse continue;
             if (self.pipes[slot]) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(p.device.handle, old);
-            self.pipes[slot] = made;
-            self.built[slot] = format;
+            self.pipes[slot] = created;
+            self.built[slot] = p.formats[slot];
+            if (comptime live_shaders) self.live.built_epoch[slot] = self.currentEpoch();
         }
     }
 
@@ -523,4 +574,25 @@ pub fn drawFullscreenComposite(p: *const CompositeParams, pipes: *const Fullscre
     if (uniform.len != 0) sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, uniform.ptr, @intCast(uniform.len));
     sdl.SDL_DrawGPUPrimitives(p.pass, 3, 1, 0, 0);
     return true;
+}
+
+test "live reload marks a built slot stale for a new override and for a changed built-in table" {
+    if (comptime !builtin_shaders.live) return error.SkipZigTest;
+    var pipes: FullscreenPipes = .{};
+    try std.testing.expect(!pipes.anyStale());
+    // A slot counts as built once it has a pipeline; a non-null handle that is never used stands in for one.
+    const fake: *sdl.SDL_GPUGraphicsPipeline = @ptrFromInt(0x1000);
+    pipes.pipes[hook.slot_rgba8] = fake;
+    pipes.live.built_epoch[hook.slot_rgba8] = pipes.currentEpoch();
+    try std.testing.expect(!pipes.stale(hook.slot_rgba8));
+    pipes.setOverride(.{ "spv", "msl" });
+    try std.testing.expect(pipes.stale(hook.slot_rgba8));
+    try std.testing.expect(pipes.anyStale());
+    try std.testing.expect(!pipes.stale(hook.slot_hdr));
+    pipes.live.built_epoch[hook.slot_rgba8] = pipes.currentEpoch();
+    try std.testing.expect(!pipes.anyStale());
+    const saved = builtin_shaders.overrides.snapshot();
+    defer builtin_shaders.overrides.restore(saved);
+    try builtin_shaders.overrides.put("post_copy", .{ "a", "b" });
+    try std.testing.expect(pipes.stale(hook.slot_rgba8));
 }
