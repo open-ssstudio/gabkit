@@ -5513,11 +5513,35 @@ host.app.setSurfaceScale(0.8);   // at run time, for example from a graphics pre
   swapchain's size for it, so frame transitions work with the scale on.
 - **What the driver gave.** A driver may clamp the extent. `surface.setScale` logs the scale and the drawer logs "the swapchain is WxH for a WxH
   window" whenever the acquired size changes. If both are the window's size, the scale did nothing.
-- **Cost.** An estimated 1.5 to 2 ms at 0.8 on a 720x1600 phone, to be measured on the device. Rendering below the art's pixel grid is
-  not this: use `PostConfig.pixel_height` for pixel art, whose resolve still sizes its integer upscale from the window's pixels.
-- **Check on a device.** Run with `surface_scale = 0.8` and read the log: the "swapchain is 576x1280 for a 720x1600 window" line, touch at the
-  screen corners and the safe area unchanged, text soft but laid out as before, a home press and return, a rotation, `setSurfaceScale(1)` and
-  back at run time, a frame transition (snapshot) with the scale on, and the frame time against scale 1.
+- **Cost.** Measured on a Mali-G57 (720x1600, 2026-12-06, the [device run](#device-runs) `live` scenes, GPU frame span from `gk-ctl gpu`, medians of
+  six alternating runs of 120 frames each at the same install): the phone scene (1,000 vertex-animated enemies, 26 lights, HDR post at `medium`, a full-size
+  world) takes 38.7 ms at 1.0 and 37.6 ms at 0.8, so 1.1 ms (3 %). The full-screen pass that draws to the swapchain went from 4.4 to 3.0 ms and nothing else
+  moved. The night scene (world 620 px high, sun cascades, lantern, AO) shows no change (47.4 against 47.3 ms, four runs each): its world is already small
+  and the 3D passes do not depend on the swapchain. So 0.8 pays when the swapchain pass is a real share of the frame, and the first estimate of 1.5 to 2 ms was too
+  high for these scenes. Rendering below the art's pixel grid is not this: use `PostConfig.pixel_height` for pixel art, whose resolve still sizes its integer
+  upscale from the window's pixels.
+- **Checked on the device** (same runs): `Config.android.surface_scale = 0.8` gives "the swapchain is 576x1280 for a 720x1600 window" at the first frame, and
+  `setSurfaceScale` at run time gives it for the next frame and back to 720x1600 at 1.0. Eight toggles and four rotations (the window turning to 1600x720
+  gives a 1280x576 swapchain, then 576x1280 again) lost no 3D frame, created no texture in steady state (`profile` shows `textures_created` 0) and the
+  prediction needed no second guess. The window size, the safe area and touch stay the window's: five scripted fingers (`gk-ctl finger`) at the four corners
+  and the centre appeared at the same window pixels at 0.8 and at 1.0, in portrait and in landscape. Frame capture (`shot`) re-renders the frame at the window's size, so
+  it is the logical picture; the real display (`adb exec-out screencap`) shows the same picture filling the screen, a little soft. Not checked: `adb input`
+  taps (the phone refuses injected input, so touch used the agent's fingers), a frame transition with the scale on.
+
+### Device runs
+
+`dev.gabkit.devrun` (`host/tests/devrun`, source `host/tools/devrun.zig`) is the test app for what a desktop cannot measure. It is a dev-profile Fast build (live control,
+capture and the profiler on, arm64) that bakes its mesh, vertex animation and impostor set at build time. `cd host/tests/devrun && zig build` writes `zig-out/dev.gabkit.devrun.apk`;
+`-Dsurface-scale=0.8` sets `Config.android.surface_scale`. The mode is the system property `debug.gabkit.devrun.mode`.
+
+- **Timed runs** (`new` the default, `presets`, `impostor`, `sharp`, `all`, `crowd[:N]`, `post`, `x5` to `x8`): each renders offscreen and logs a table to logcat under the tag `GabKitDevRun`,
+  with the frame's GPU time from the per-pass timing. `scripts/devrun.sh APK [MODE]` installs, runs and collects it. `zig build devrun-smoke -- --mode M` is the same on the desktop GPU.
+- **Live scenes** (`live`, `live-night`): the scene presents to the real window, so the swapchain, touch and rotation are in play, and a person or `gk-ctl --adb dev.gabkit.devrun` drives it.
+  `live` is the phone scene (1,000 enemies, lights, bloom, vertex-animated models or impostor cards). `live-night` is the classic night scene with sun cascades, a shadowed lantern and
+  spot, AO and the crowd's lights. `gk-ctl get live` reports the window and swapchain sizes, the scene's counters, the pad probe and the haptics. `gk-ctl call live.set KEY=VALUE ...` changes
+  `scale` (calls `setSurfaceScale`), `units`, `lights`, `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`. `gk-ctl gpu` gives the GPU
+  frame span: wait for 120 frames after a change, then read it. A red frame marks the window's edges and each held finger is a white square, so a shot shows where a touch landed. The app
+  also opens a gamepad and rumbles on its buttons, the right trigger and a touch (`pad` and `haptics` in `get live`).
 
 ### Device power and thermal
 
