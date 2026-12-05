@@ -1,5 +1,6 @@
 const std = @import("std");
 const ui = @import("gk_ui");
+const Io = std.Io;
 
 pub const usage = "[--scaler letterbox|constant_pixel_size|constant_physical_size|expand|shrink|match[:match]] [--safe L,T,R,B]";
 
@@ -41,3 +42,42 @@ pub const RuntimeTexture = struct {
         return .{ .node = value[0..split], .path = value[split + 1 ..] };
     }
 };
+
+/// Writes the path and the rectangle of every named, visible node as JSON for `ui-shot --rects`: the size of the shot, the
+/// canvas scale, and `nodes`, an object from path (the names under the root joined by `/`, as `Tree.find` takes them) to
+/// `[x, y, w, h]` in shot pixels. Layout must be current (call `Screen.frame` first). A node with no name, and everything
+/// under one, is left out, and so is a hidden node with its subtree. The first of two siblings with one name wins.
+pub fn writeRects(w: *Io.Writer, a: std.mem.Allocator, t: *const ui.tree.Tree, pixels: [2]f32) !void {
+    try w.print("{{\"size\": [{d}, {d}], \"scale\": {d}, \"nodes\": {{", .{ pixels[0], pixels[1], t.scale });
+    var path: std.ArrayList(u8) = .empty;
+    defer path.deinit(a);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var keys = seen.keyIterator();
+        while (keys.next()) |key| a.free(key.*);
+        seen.deinit(a);
+    }
+    var first = true;
+    try writeRectsUnder(w, a, t, 0, &path, &seen, &first);
+    try w.writeAll(if (first) "}}\n" else "\n}}\n");
+}
+
+fn writeRectsUnder(w: *Io.Writer, a: std.mem.Allocator, t: *const ui.tree.Tree, parent: ui.tree.Index, path: *std.ArrayList(u8), seen: *std.StringHashMapUnmanaged(void), first: *bool) !void {
+    var child = t.nodes[parent].first;
+    while (child) |id| : (child = t.nodes[id].next) {
+        const node = &t.nodes[id];
+        if (node.p.name.len == 0 or !node.p.visible) continue;
+        const keep = path.items.len;
+        if (keep != 0) try path.append(a, '/');
+        try path.appendSlice(a, node.p.name);
+        defer path.shrinkRetainingCapacity(keep);
+        if (seen.contains(path.items)) continue;
+        try seen.put(a, try a.dupe(u8, path.items), {});
+        const origin = ui.layout.canvasToDevice(t, .{ node.rect.x, node.rect.y });
+        try w.writeAll(if (first.*) "\n  " else ",\n  ");
+        first.* = false;
+        try std.json.Stringify.encodeJsonString(path.items, .{}, w);
+        try w.print(": [{d:.2}, {d:.2}, {d:.2}, {d:.2}]", .{ origin[0], origin[1], node.rect.w * t.scale, node.rect.h * t.scale });
+        try writeRectsUnder(w, a, t, id, path, seen, first);
+    }
+}

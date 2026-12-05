@@ -1,6 +1,7 @@
 const std = @import("std");
 const ui = @import("gk_ui");
 const shaped = @import("gk_ui_text");
+const shot_view = @import("gk_ui_shot_view");
 const bindings = @import("host_bindings");
 const a = std.testing.allocator;
 
@@ -1188,4 +1189,46 @@ test "hot reload carries rich text written with setRich and text arguments throu
     try std.testing.expectEqual(label_before, after.list.commands.len);
     const span = screen.commands(screen.runtime.find("Arguments").?).?;
     try std.testing.expectEqual(argument.len, span.end - span.begin);
+}
+
+fn number(value: std.json.Value) f64 {
+    return switch (value) {
+        .integer => |i| @floatFromInt(i),
+        .float => |x| x,
+        else => unreachable,
+    };
+}
+
+test "ui-shot --rects lists each named node with its path and rectangle in shot pixels" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diag: std.zon.parse.Diagnostics = undefined;
+    const catalog = try ui.fonts.Catalog.parse(.{ .gpa = a, .arena = arena.allocator(), .source = @embedFile("host.fonts.zon"), .diagnostics = &diag });
+    var project = try ui.Project.loadWithCatalog(a, @embedFile("host.uib"), catalog);
+    defer project.deinit();
+    var engine = try catalog.createEngine(shaped, a, project, shaped.bundled_assets, .{});
+    defer engine.deinit();
+    var screen = try bindings.screens.List.create(project, a, .{ .pixels = .{ 480, 360 }, .engine = engine.apiEngine() });
+    defer screen.deinit();
+    const nodes = try bindings.screens.List.nodes(&screen);
+    _ = try bindings.components.Row.add(&screen, nodes.@"/Rows"().id);
+    _ = try screen.frame();
+
+    var json: std.Io.Writer.Allocating = .init(a);
+    defer json.deinit();
+    try shot_view.writeRects(&json.writer, a, &screen.runtime, .{ 480, 360 });
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json.written(), .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqual(@as(f64, 480), number(root.get("size").?.array.items[0]));
+    const listed = root.get("nodes").?.object;
+    // The root is the canvas, and the first Row is named like the item it adds.
+    try std.testing.expect(listed.get("Root") == null);
+    const rows = listed.get("Rows").?.array.items;
+    const title = listed.get("Rows/Title").?.array.items;
+    // The List canvas is 240 x 180 and the shot 480 x 360: the 20 px Title is 40 px in the shot.
+    try std.testing.expectEqual(@as(f64, 2), number(root.get("scale").?));
+    try std.testing.expectEqual(@as(f64, 40), number(title[3]));
+    try std.testing.expect(number(title[1]) >= number(rows[1]) and number(title[0]) >= number(rows[0]));
+    try std.testing.expect(listed.get("Rows/Row") != null);
 }
