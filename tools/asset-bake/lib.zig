@@ -14,6 +14,7 @@ const cache = @import("cache.zig");
 const outputs = @import("outputs.zig");
 const gen = @import("gen.zig");
 const tables = @import("tables.zig");
+const seal_tool = @import("seal_tool.zig");
 const diag = @import("diag.zig");
 const Diags = diag.Diags;
 const Io = std.Io;
@@ -39,6 +40,9 @@ pub const Options = struct {
     ui_bake: ?[]const u8 = null,
     /// The `ui-glyph-bake` executable (the gabkit_ui package); needed only when a UI bundle sets `.glyphs`.
     glyph_bake: ?[]const u8 = null,
+    /// The key that seals the entries of assets with `.seal` (docs/assets.md "Sealing"). Required when any asset asks for it.
+    /// A different key bakes every pack again (the cache objects stay); the key itself is never written anywhere.
+    seal_key: ?assets.Key = null,
     /// Packs that must exist (have at least one asset); a missing one is an error.
     require_packs: []const []const u8 = &.{},
     /// Config table schemas this baker links.
@@ -112,6 +116,9 @@ pub fn run(gpa: Allocator, io: Io, opts: Options, out_w: *Io.Writer, err_w: *Io.
     if (r.diags.errors != 0) result.status = .errors;
     return result;
 }
+
+/// More sealed bytes than this in one pack draw a warning: the unseal pass runs at load time.
+const sealed_warn_bytes: u64 = 8 << 20;
 
 const Runner = struct {
     gpa: Allocator,
@@ -554,10 +561,17 @@ const Runner = struct {
         h.int(u32, cache.baker_version);
         h.key(r.identity);
         h.int(u64, r.list.len);
+        // Only when something is sealed, so a root that seals nothing keeps its state with or without a key at hand.
+        const any_seal = for (r.list) |asset| {
+            if (asset.seal) break true;
+        } else false;
+        if (any_seal) if (r.opts.seal_key) |*key| h.key(seal_tool.fingerprint(key));
         for (r.list, r.keys) |asset, k| {
             h.framed(asset.path);
             h.framed(asset.pack);
             h.framed(asset.name);
+            // Mixed in only when set, so a root that seals nothing keeps the state it had before sealing existed.
+            if (asset.seal) h.int(u8, 1);
             h.key(k);
         }
         return h.final();
@@ -723,6 +737,7 @@ const Runner = struct {
         var files: std.ArrayList(OutFile) = .empty;
         for (pack_names) |pack| {
             var entries: std.ArrayList(assets.NewEntry) = .empty;
+            var sealed_bytes: u64 = 0;
             var owner: std.AutoHashMapUnmanaged(assets.Id, []const u8) = .empty;
             for (r.list, 0..) |asset, i| {
                 if (!std.mem.eql(u8, asset.pack, pack)) continue;
@@ -734,11 +749,16 @@ const Runner = struct {
                         continue;
                     }
                     got.value_ptr.* = asset.path;
-                    try entries.append(r.a, .{ .id = e.id, .kind = e.kind, .flags = e.flags, .payload = e.payload });
+                    try entries.append(r.a, .{ .id = e.id, .kind = e.kind, .flags = e.flags, .payload = e.payload, .seal = asset.seal });
+                    if (asset.seal) sealed_bytes += e.payload.len;
                 }
+                if (asset.seal and r.opts.seal_key == null)
+                    r.diags.err(asset.path, "has `.seal` set but the bake has no seal key (`--seal-key FILE`, or `seal_key` in `addAssets`; `zig build pack-key` makes one)", .{});
             }
             if (r.diags.errors != 0) continue;
-            const bytes = assets.build(r.a, entries.items) catch |e| switch (e) {
+            if (sealed_bytes > sealed_warn_bytes)
+                r.diags.warn(pack, "{d} MiB of sealed entries: they are decrypted when the pack loads, which costs load time", .{sealed_bytes >> 20});
+            const bytes = assets.buildSealed(r.a, entries.items, if (r.opts.seal_key) |*key| key else null) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     r.diags.err(pack, "cannot build pack: {s}", .{@errorName(e)});
@@ -748,6 +768,25 @@ const Runner = struct {
             try files.append(r.a, .{ .name = try std.fmt.allocPrint(r.a, "{s}.gkpack", .{pack}), .bytes = bytes });
         }
         return files;
+    }
+
+    /// The entry ids of the sealed assets of each pack (empty when no asset seals).
+    fn sealedIds(r: *Runner, pack_names: []const []const u8) ![]const gen.SealedIds {
+        const any = for (r.list) |asset| {
+            if (asset.seal) break true;
+        } else false;
+        if (!any) return &.{};
+        var out: std.ArrayList(gen.SealedIds) = .empty;
+        for (pack_names) |pack| {
+            var ids: std.ArrayList(assets.Id) = .empty;
+            for (r.list, 0..) |asset, i| {
+                if (!asset.seal or !std.mem.eql(u8, asset.pack, pack)) continue;
+                for (r.objects[i].?.entries) |e| try ids.append(r.a, e.id);
+            }
+            std.mem.sort(assets.Id, ids.items, {}, std.sort.asc(assets.Id));
+            try out.append(r.a, .{ .pack = pack, .ids = ids.items });
+        }
+        return out.items;
     }
 
     /// Packs, `assets.zig` and the generated sources, sorted by name.
@@ -760,7 +799,7 @@ const Runner = struct {
                 try gens.append(r.a, .{ .asset_index = i, .name = g.name });
             }
         }
-        try files.append(r.a, .{ .name = "assets.zig", .bytes = try gen.render(r.a, r.list, gens.items, pack_names) });
+        try files.append(r.a, .{ .name = "assets.zig", .bytes = try gen.render(r.a, r.list, gens.items, pack_names, try r.sealedIds(pack_names)) });
         std.mem.sort(OutFile, files.items, {}, struct {
             fn less(_: void, x: OutFile, y: OutFile) bool {
                 return std.mem.lessThan(u8, x.name, y.name);
