@@ -251,6 +251,16 @@ test "openKeyed verifies, unseals in place and reads the exact bytes; open leave
     std.mem.writeInt(u64, forged[24..32], std.hash.XxHash3.hash(0, forged[gk_assets.header_size..][0 .. 2 * gk_assets.entry_size]), .little);
     try tmp.dir.writeFile(io, .{ .sub_path = "forged.gkpack", .data = forged });
 
+    // The marker forgery: plain text behind the unsealed marker, the sealed bit left set, both hashes redone.
+    const marked = try a.dupe(u8, bytes);
+    defer a.free(marked);
+    @memset(marked[offset..][0..size], 0);
+    @memcpy(marked[offset + 40 ..][0..8], "UNSEALED");
+    @memcpy(marked[offset + 48 ..][0..11], "FORGED-LIES");
+    std.mem.writeInt(u64, marked[row + 24 ..][0..8], gk_assets.contentHash(marked[offset..][0..size]), .little);
+    std.mem.writeInt(u64, marked[24..32], std.hash.XxHash3.hash(0, marked[gk_assets.header_size..][0 .. 2 * gk_assets.entry_size]), .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "marked.gkpack", .data = marked });
+
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root);
     try host.assets.init(root);
@@ -276,4 +286,10 @@ test "openKeyed verifies, unseals in place and reads the exact bytes; open leave
     defer plain_open.close();
     try plain_open.verify();
     try std.testing.expectError(error.NotSealed, host.asset_pack.Pack.openKeyed(a, "forged.gkpack", &key, &.{prices}));
+    // A file that carries the unsealed marker is refused by every way in.
+    try std.testing.expectError(error.BadSealedPayload, host.asset_pack.Pack.open(a, "marked.gkpack"));
+    try std.testing.expectError(error.BadSealedPayload, host.asset_pack.Pack.openKeyed(a, "marked.gkpack", &key, &.{prices}));
+    // The safe path is the only easy one: an empty list is an error, and so is an id the pack lacks.
+    try std.testing.expectError(error.NoExpectedSealed, host.asset_pack.Pack.openKeyed(a, "sealed.gkpack", &key, &.{}));
+    try std.testing.expectError(error.NotFound, host.asset_pack.Pack.openKeyed(a, "sealed.gkpack", &key, &.{ prices, 12345 }));
 }

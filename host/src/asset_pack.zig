@@ -8,7 +8,7 @@ const host_assets = @import("assets.zig");
 const drawer_mod = @import("gpu/drawer.zig");
 const profiler = @import("profile_timeline.zig");
 
-pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || gk_assets.seal.AuthenticationError || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead, Sealed, NotSealed };
+pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || gk_assets.seal.AuthenticationError || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead, Sealed, NotSealed, NoExpectedSealed };
 
 pub const Id = gk_assets.Id;
 
@@ -41,13 +41,15 @@ pub const Pack = struct {
         return .{ .allocator = allocator, .bytes = bytes, .view = try gk_assets.Pack.parse(bytes) };
     }
 
-    /// `open` for a pack with sealed entries (docs/assets.md "Sealing"): refuses a pack where an entry in `expected_sealed`
-    /// (the bake's `assets.sealed.<pack>`) is stored in plain text (`error.NotSealed`, a forged pack), checks every content
-    /// hash, then decrypts the sealed entries where they sit in the pack's memory. Nothing is copied or allocated beyond
-    /// `open`'s one buffer. `error.AuthenticationFailed` means a wrong key or a changed file; a pack that was already
-    /// unsealed is `error.BadSealedPayload`. Wipe your copy of `key` afterwards (`std.crypto.secureZero`). `verify` is
-    /// not needed again.
+    /// `open` for a pack with sealed entries (docs/assets.md "Sealing"). `expected_sealed` is the bake's
+    /// `assets.sealed.<pack>` and must not be empty (`error.NoExpectedSealed`): the pack is refused when an entry of the
+    /// list is missing (`error.NotFound`) or stored in plain text (`error.NotSealed`), which is what a forged pack looks
+    /// like. Then every content hash is checked and the sealed entries are decrypted where they sit in the pack's memory.
+    /// Nothing is copied or allocated beyond `open`'s one buffer. `error.AuthenticationFailed` means a wrong key or a
+    /// changed file; a file that carries the unsealed marker is `error.BadSealedPayload`. Wipe your copy of `key`
+    /// afterwards (`std.crypto.secureZero`). `verify` is not needed again.
     pub fn openKeyed(allocator: std.mem.Allocator, rel_path: []const u8, key: *const gk_assets.Key, expected_sealed: []const Id) Error!Pack {
+        if (expected_sealed.len == 0) return error.NoExpectedSealed;
         var pack = try open(allocator, rel_path);
         errdefer pack.close();
         try pack.view.expectSealed(expected_sealed);
@@ -61,7 +63,8 @@ pub const Pack = struct {
         pack.* = undefined;
     }
 
-    /// Checks the content hashes. Sealed entries that are already unsealed are skipped (`openKeyed` checked them).
+    /// Checks the content hashes. After `openKeyed` the sealed entries hold plaintext, which the hash no longer covers, so
+    /// they are skipped (their tags checked them).
     pub fn verify(pack: Pack) gk_assets.Error!void {
         return pack.view.verify();
     }

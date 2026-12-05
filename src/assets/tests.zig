@@ -341,8 +341,8 @@ test "unsealInto leaves the pack alone and copies into the caller's buffer" {
     try std.testing.expect(std.mem.find(u8, sealed_fixture, marker) == null);
     try std.testing.expectError(error.BufferTooSmall, pack.unsealInto(sealed_entries[1].id, &test_key, out[0..3]));
     try std.testing.expectError(error.NotFound, pack.unsealInto(1, &test_key, &out));
-    // An entry that is not sealed is copied as it is.
-    try std.testing.expectEqualStrings("GKTX-open", try pack.unsealInto(sealed_entries[0].id, &test_key, &out));
+    // It authenticates every time: an entry that is not sealed is refused, never copied as data.
+    try std.testing.expectError(error.NotSealed, pack.unsealInto(sealed_entries[0].id, &test_key, &out));
     try std.testing.expectError(error.AuthenticationFailed, pack.unsealInto(sealed_entries[1].id, &@as(assets.Key, @splat(0)), &out));
 }
 
@@ -437,7 +437,7 @@ test "diff compares sealed entries by stored bytes, before or after unsealing" {
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
 }
 
-test "unsealing is visible through copies of the pack and through a parse of the same memory" {
+test "only unseal and parseTrusted give an unsealed view; parse refuses memory that was unsealed" {
     const a = std.testing.allocator;
     const bytes = try alignedCopy(a, sealed_fixture);
     defer a.free(bytes);
@@ -445,21 +445,67 @@ test "unsealing is visible through copies of the pack and through a parse of the
     var pack = before;
     try std.testing.expect(!before.unsealed);
     try pack.unseal(bytes, &test_key);
-    // The copy taken before `unseal` reads each entry's own marker.
-    try std.testing.expectEqualStrings(marker ++ " and more table bytes", before.find(sealed_entries[1].id).?.payload);
-    // A parse of the unsealed memory knows it, and a second unseal through it is refused.
-    var again = try Pack.parse(bytes);
+    // The copy taken before `unseal` stays locked: the entries' own bytes are not trusted.
+    try std.testing.expect(before.find(sealed_entries[1].id).?.locked);
+    try std.testing.expectEqual(@as(usize, 0), before.find(sealed_entries[1].id).?.payload.len);
+    // A parse of the unsealed memory is refused, as for any outside bytes.
+    try std.testing.expectError(error.BadSealedPayload, Pack.parse(bytes));
+    // The trusted parse of memory this process unsealed knows it, and a second unseal through it is refused.
+    var again = try Pack.parseTrusted(bytes);
     try std.testing.expect(again.unsealed and again.has_sealed);
+    try std.testing.expectEqualStrings(marker ++ " and more table bytes", try again.payloadSealed(sealed_entries[1].id, .config_table));
     try std.testing.expectError(error.BadSealedPayload, again.unseal(bytes, &test_key));
     try again.verify();
+    // On a pack that is still locked it is a plain parse.
+    const locked = try Pack.parseTrusted(sealed_fixture);
+    try std.testing.expect(locked.has_sealed and !locked.unsealed);
 }
 
-test "a failure partway leaves entries individually locked or unsealed, never half read" {
+/// Plain text behind the unsealed marker in a sealed entry, the sealed bit left set, both hashes redone: no key needed.
+fn forgeMarker(buf: []u8, target: assets.Id) void {
+    const view = Pack.parse(sealed_fixture) catch unreachable;
+    const row = assets.entryOffset(entryIndex(view, target));
+    const offset = std.mem.readInt(u64, buf[row + 8 ..][0..8], .little);
+    const size = std.mem.readInt(u64, buf[row + 16 ..][0..8], .little);
+    const lie = "FORGED-PRICES sword=1";
+    @memset(buf[offset..][0..size], 0);
+    @memcpy(buf[offset + 40 ..][0..8], "UNSEALED");
+    @memcpy(buf[offset + 48 ..][0..lie.len], lie);
+    std.mem.writeInt(u64, buf[row + 24 ..][0..8], assets.contentHash(buf[offset..][0..size]), .little);
+    std.mem.writeInt(u64, buf[24..32], std.hash.XxHash3.hash(0, buf[assets.header_size..][0 .. view.count * assets.entry_size]), .little);
+}
+
+test "a marker written next to plain text is refused everywhere" {
+    const a = std.testing.allocator;
+    const target = sealed_entries[1].id;
+    var buf: [64]u8 = undefined;
+
+    // As a file: the parse refuses it.
+    const forged = try alignedCopy(a, sealed_fixture);
+    defer a.free(forged);
+    forgeMarker(forged, target);
+    try std.testing.expectError(error.BadSealedPayload, Pack.parse(forged));
+
+    // Written into memory a pack already parsed: the entry stays locked and every lookup refuses it.
+    const live = try alignedCopy(a, sealed_fixture);
+    defer a.free(live);
+    var pack = try Pack.parse(live);
+    forgeMarker(live, target);
+    try std.testing.expect(pack.find(target).?.locked);
+    try std.testing.expectError(error.Sealed, pack.get(target, .config_table));
+    try std.testing.expectError(error.NotSealed, pack.findSealed(target));
+    try std.testing.expectError(error.NotSealed, pack.payloadSealed(target, .config_table));
+    try std.testing.expectError(error.BadSealedPayload, pack.unsealInto(target, &test_key, &buf));
+    try std.testing.expectError(error.BadSealedPayload, pack.unseal(live, &test_key));
+    try std.testing.expect(!pack.unsealed);
+}
+
+test "a failure partway leaves the pack locked, never half read" {
     const a = std.testing.allocator;
     const bytes = try alignedCopy(a, sealed_fixture);
     defer a.free(bytes);
     var pack = try Pack.parse(bytes);
-    // Break the last sealed entry (in id order) and unseal: the ones before it are done, it is not.
+    // Break the last sealed entry (in id order) and unseal: the pack fails as a whole and stays locked.
     var last: u32 = 0;
     var i: u32 = 0;
     while (i < pack.len()) : (i += 1) {
@@ -473,10 +519,12 @@ test "a failure partway leaves entries individually locked or unsealed, never ha
     while (i < pack.len()) : (i += 1) {
         const got = pack.at(i);
         if (!got.sealed) continue;
-        try std.testing.expectEqual(i == last, got.locked);
+        // Every sealed entry reads as locked, including the ones decrypted before the failure: the pack is not unsealed.
+        try std.testing.expect(got.locked and got.payload.len == 0);
     }
-    // The pack still parses: every sealed entry is either locked or marked.
-    _ = try Pack.parse(bytes);
+    // The memory now holds marked and locked entries: neither parse takes it.
+    try std.testing.expectError(error.BadSealedPayload, Pack.parse(bytes));
+    try std.testing.expectError(error.BadSealedPayload, Pack.parseTrusted(bytes));
 }
 
 test "a flag-stripping forgery parses and verifies but is refused by expectSealed and findSealed" {
@@ -512,7 +560,7 @@ test "a flag-stripping forgery parses and verifies but is refused by expectSeale
     // The genuine pack passes the same list.
     const genuine = try Pack.parse(sealed_fixture);
     try genuine.expectSealed(&.{ sealed_entries[1].id, sealed_entries[2].id, sealed_entries[3].id });
-    try genuine.expectSealed(&.{12345}); // an id that is not in the pack is ignored
+    try std.testing.expectError(error.NotFound, genuine.expectSealed(&.{12345})); // a dropped entry is as bad as a plain one
     try std.testing.expectError(error.NotSealed, genuine.expectSealed(&.{sealed_entries[0].id}));
 }
 
@@ -522,7 +570,7 @@ test "plainLen sizes the buffer of unsealInto" {
     for (sealed_entries) |e| {
         const n = pack.plainLen(e.id).?;
         try std.testing.expectEqual(e.payload.len, n);
-        try std.testing.expectEqualStrings(e.payload, try pack.unsealInto(e.id, &test_key, buf[0..n]));
+        if (e.seal) try std.testing.expectEqualStrings(e.payload, try pack.unsealInto(e.id, &test_key, buf[0..n]));
     }
     try std.testing.expect(pack.plainLen(1) == null);
 }

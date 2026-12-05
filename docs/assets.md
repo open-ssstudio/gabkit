@@ -234,7 +234,8 @@ defer std.crypto.secureZero(u8, &key);
 var pack = try host.asset_pack.Pack.openKeyed(gpa, "main.gkpack", &key, &assets.sealed.main); // assets = the typed-id module
 ```
 
-`openKeyed` refuses a pack where an id of the list is stored in plain text, checks the content hashes, then decrypts the sealed
+`openKeyed` needs that list (an empty one is `error.NoExpectedSealed`) and refuses a pack where an id of it is stored in plain
+text (`error.NotSealed`) or is missing (`error.NotFound`). It checks the content hashes, then decrypts the sealed
 entries where they sit in the loaded pack. There is no second copy, no per-frame cost and no allocation. Views stay slices of the
 pack. An entry cannot be read partly or streamed before that, because the check needs the whole entry. The bake writes the
 list of the ids it sealed into `assets.zig` as `sealed.<pack>` (only when something is sealed).
@@ -244,9 +245,11 @@ helpers, `Pack.get` and the hot reload `watch*` calls return `error.Sealed`. (`P
 empty payload and `locked` set.) A wrong key or a changed byte is `error.AuthenticationFailed`. A pack that failed is not usable:
 the entries before the failing one are decrypted and the failing one is destroyed, so close it. Unsealing twice is
 `error.BadSealedPayload`, before anything is decrypted. `gk_assets.Pack.unseal(pack, bytes, &key)` does the same on a pack you
-loaded yourself, and `Pack.verify` (call it before `unseal`) skips entries that are already unsealed. For a pack compiled into
+loaded yourself, and `Pack.verify` (call it before `unseal`) skips sealed entries once the pack is unsealed. A pack from a file
+never arrives unsealed: `Pack.parse` refuses an entry that carries the unsealed marker (`BadSealedPayload`), and
+only `unseal` in your process makes the view unsealed. For a pack compiled into
 the binary (read-only memory) `Pack.unsealInto(id, &key, out)` decrypts one entry into a buffer you own, sized with
-`Pack.plainLen(id)`.
+`Pack.plainLen(id)`. It authenticates every time: a plain entry is `error.NotSealed` and a marked one `error.BadSealedPayload`.
 
 ### Tampering
 
@@ -255,12 +258,20 @@ not signed: someone without the key can write plain text into an entry, clear it
 the pack parses, verifies and reads fine. Sealing only protects the data you read **through the sealed lookup**:
 `Pack.findSealed`, `Pack.payloadSealed` (and `host.asset_pack.Pack.payloadSealed`) return `error.NotSealed` for an entry that is
 plain, and `openKeyed` and `asset_reload`'s `Options.expect_sealed` take the bake's id list so that such a pack is refused as a
-whole. Read prices, drop rates and other trusted data that way. A plain `payload` read of a table that was sealed will
-happily return the forger's text.
+whole. `Pack.expectSealed` fails with `NotSealed` for a plain entry and with `NotFound` for an id the pack lacks, since a forger can
+drop an entry as easily as rewrite it. Read prices, drop rates and other trusted data that way. A plain `payload` read of a table
+that was sealed will happily return the forger's text.
+
+The forger can also write the `UNSEALED` marker next to plain text, so that an entry looks decrypted already. No bytes from outside the
+process are trusted for it: `Pack.parse`, `openKeyed`, `open` and every reload path refuse a marked entry with `BadSealedPayload`,
+and the only unsealed view is the one `unseal` makes in your process.
 
 The hot reload watcher takes `Options.key`, `Options.expect_sealed` and `Options.seal_key_file` (passed to the baker as
-`--seal-key`) and unseals every pack it reads. A pack from a file, a push or `reloadPack` that arrives already unsealed is
-refused; the `initial` pack may be one `openKeyed` already unsealed. A game with its own baker executable has to read
+`--seal-key`) and unseals every pack it reads. A `Options.key` needs `Options.expect_sealed` (`init` fails without it), and every
+pack, `initial` included, must hold all of its ids as sealed. A pack from a file, a push, `reloadPack` or `initial` that carries
+the unsealed marker is refused. `initial` is bytes from outside like a file. To start from a pack you already opened with
+`openKeyed`, pass its `view` as `Options.initial_unsealed`: it is copied and used without the key, and `NotUnsealed` if it is not
+unsealed. A game with its own baker executable has to read
 `--seal-key FILE` the way `main.zig` does (`gk_asset_bake`'s `seal_tool.readKeyFile`, then `Options.seal_key`).
 
 **What the key module does.** `pack_key.key()` rebuilds the key from four XOR shares stored in separate arrays, through volatile reads

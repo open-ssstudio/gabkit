@@ -76,14 +76,14 @@ pub const Error = error{
 };
 
 /// What `Pack.unsealInto` can fail with. `AuthenticationFailed` means a wrong key or changed bytes, `BadSealedPayload` a
-/// payload that is malformed or already unsealed.
-pub const UnsealError = error{ AuthenticationFailed, BadSealedPayload, NotFound, BufferTooSmall };
+/// payload that is malformed or already unsealed, `NotSealed` an entry stored in plain text.
+pub const UnsealError = error{ AuthenticationFailed, BadSealedPayload, NotSealed, NotFound, BufferTooSmall };
 
 /// What the lookups that read a payload (`Pack.get`) can fail with. `Sealed`: the entry is sealed and the pack is not unsealed yet.
 pub const ReadError = error{ NotFound, WrongKind, Sealed };
 
 /// What the lookups that demand a sealed entry (`Pack.findSealed`, `Pack.expectSealed`) can fail with. `NotSealed`: the
-/// entry is stored in plain text, or its pack is not unsealed yet.
+/// entry is stored in plain text, or its pack is not unsealed yet. `NotFound`: the id is not in the pack.
 pub const SealedError = error{ NotFound, NotSealed };
 
 /// The id of an asset: xxHash3-64 of its normalized project path (slash-separated, relative to the asset root, no
@@ -160,12 +160,27 @@ pub const Pack = struct {
     count: u32,
     /// The pack has a sealed entry.
     has_sealed: bool = false,
-    /// The pack has sealed entries and every one is decrypted (`unseal` did it, or the bytes arrived that way). Each entry
-    /// also says so in its own bytes (`Asset.locked`), so copies of a `Pack` made before `unseal` see the plaintext too.
+    /// The pack has sealed entries and every one is decrypted. Only `unseal` in this process (or `parseTrusted` on memory
+    /// this process unsealed) sets it: bytes from outside never carry it, and the entries' own bytes are not trusted
+    /// for it. A copy of the `Pack` made before `unseal` stays locked; use the one `unseal` was called on.
     unsealed: bool = false,
 
-    /// Validates the whole pack. `bytes` must start at a 16-byte-aligned address and outlive the `Pack`.
+    /// Validates the whole pack. `bytes` must start at a 16-byte-aligned address and outlive the `Pack`. This is the entry
+    /// point for every buffer that came from outside the process (a file, a download, a push): it refuses a sealed entry
+    /// whose pad holds the unsealed marker (`BadSealedPayload`), because anyone can write that marker next to plain text.
+    /// The only way to an unsealed view is `unseal` on the parsed pack.
     pub fn parse(bytes: []const u8) Error!Pack {
+        return parseWith(bytes, false);
+    }
+
+    /// `parse` for a buffer that this process unsealed itself (a copy of the memory `unseal` decrypted, which holds plaintext
+    /// and the marker): the pack comes back with `unsealed` set. Every sealed entry must carry the marker, a mix is
+    /// `BadSealedPayload`. Never call it on bytes that came from outside: a file can carry the marker beside plain text.
+    pub fn parseTrusted(bytes: []const u8) Error!Pack {
+        return parseWith(bytes, true);
+    }
+
+    fn parseWith(bytes: []const u8, trusted: bool) Error!Pack {
         if (bytes.len < header_size) return error.CorruptData;
         if (!std.mem.eql(u8, bytes[0..4], &magic)) return error.CorruptData;
         const version = std.mem.readInt(u16, bytes[4..6], .little);
@@ -183,6 +198,7 @@ pub const Pack = struct {
         const allowed_storage: u16 = if (version == sealed_format_version) seal.storage_sealed else 0;
         var has_sealed = false;
         var any_locked = false;
+        var any_marked = false;
         var floor = alignUp(table_end);
         var previous: ?Id = null;
         var i: u32 = 0;
@@ -204,11 +220,15 @@ pub const Pack = struct {
                 switch (seal.padState(bytes[@intCast(offset)..][0..@intCast(size)])) {
                     .bad => return error.BadSealedPayload,
                     .locked => any_locked = true,
-                    .unsealed => {},
+                    .unsealed => {
+                        if (!trusted) return error.BadSealedPayload;
+                        any_marked = true;
+                    },
                 }
             }
         }
-        return .{ .bytes = bytes, .count = count, .has_sealed = has_sealed, .unsealed = has_sealed and !any_locked };
+        if (any_marked and any_locked) return error.BadSealedPayload;
+        return .{ .bytes = bytes, .count = count, .has_sealed = has_sealed, .unsealed = any_marked };
     }
 
     pub fn len(p: Pack) u32 {
@@ -233,7 +253,7 @@ pub const Pack = struct {
         const e = p.bytes[entryOffset(index)..][0..entry_size];
         const sealed = p.has_sealed and p.storageFlags(index) & seal.storage_sealed != 0;
         const raw = p.stored(index);
-        const locked = sealed and seal.padState(raw) != .unsealed;
+        const locked = sealed and !p.unsealed;
         return .{
             .id = std.mem.readInt(u64, e[0..8], .little),
             .kind = @enumFromInt(e[32]),
@@ -278,10 +298,11 @@ pub const Pack = struct {
         return a;
     }
 
-    /// The asset `id`, which must be sealed in the file and unsealed by now. `error.NotSealed` for an entry stored in
-    /// plain text, and for one that is still locked. This is the lookup that keeps a flag-stripping forgery out (see
-    /// `expectSealed`): anyone can write plain text into a pack and clear the sealed bit, but only the key holder can
-    /// make an entry that unseals.
+    /// The asset `id`, which must be sealed and unsealed by now. `error.NotSealed` for an entry stored in plain text, and
+    /// for one that is still locked. It trusts the pack to have come through `unseal` (or `openKeyed`) in this process:
+    /// `parse` refuses every entry that arrives with the unsealed marker, so a file cannot fake one. Together with
+    /// `expectSealed` it keeps a flag-stripping forgery out: anyone can write plain text into a pack and clear the sealed
+    /// bit, but only the key holder can make an entry that unseals.
     pub fn findSealed(p: Pack, id: Id) SealedError!Asset {
         const a = p.find(id) orelse return error.NotFound;
         if (!a.sealed or a.locked) return error.NotSealed;
@@ -295,12 +316,14 @@ pub const Pack = struct {
         return a.payload;
     }
 
-    /// Fails with `error.NotSealed` when any id in `ids` is in this pack as a plain entry. The bake lists the ids it sealed
-    /// (`assets.zig`, `sealed.<pack>`); check them before `unseal`, since a pack where someone cleared the sealed bit and
-    /// wrote their own plain text still parses and verifies. Ids missing from the pack are ignored.
-    pub fn expectSealed(p: Pack, ids: []const Id) error{NotSealed}!void {
+    /// Checks that every id in `ids` is in this pack and stored as sealed: `error.NotSealed` for a plain entry,
+    /// `error.NotFound` for an id the pack lacks (a forger can drop an entry as easily as rewrite it). The bake lists the
+    /// ids it sealed (`assets.zig`, `sealed.<pack>`); check them before `unseal`, since a pack where someone cleared the
+    /// sealed bit and wrote their own plain text still parses and verifies. It reads the storage flag only, so it gives the
+    /// same answer before and after `unseal`.
+    pub fn expectSealed(p: Pack, ids: []const Id) SealedError!void {
         for (ids) |id| {
-            const index = p.indexOf(id) orelse continue;
+            const index = p.indexOf(id) orelse return error.NotFound;
             if (p.storageFlags(index) & seal.storage_sealed == 0) return error.NotSealed;
         }
     }
@@ -314,12 +337,12 @@ pub const Pack = struct {
     }
 
     /// Checks every payload against its content hash (O(bytes)); a load-time or debug check, not a per-frame one. The
-    /// hash covers the stored bytes, so it needs no key and works on a sealed pack. Call it before `unseal`: it skips
-    /// sealed entries that are already unsealed, which hold plaintext now and were checked by their tags.
+    /// hash covers the stored bytes, so it needs no key and works on a sealed pack. Call it before `unseal`: after it, the
+    /// sealed entries hold plaintext, which the hash no longer covers, and `verify` skips them (their tags checked them).
     pub fn verify(p: Pack) Error!void {
         var i: u32 = 0;
         while (i < p.count) : (i += 1) {
-            if (p.has_sealed and p.storageFlags(i) & seal.storage_sealed != 0 and seal.padState(p.stored(i)) == .unsealed) continue;
+            if (p.unsealed and p.storageFlags(i) & seal.storage_sealed != 0) continue;
             if (contentHash(p.stored(i)) != std.mem.readInt(u64, p.bytes[entryOffset(i)..][24..32], .little)) return error.ContentHashMismatch;
         }
     }
@@ -328,10 +351,10 @@ pub const Pack = struct {
     /// views stay slices of the pack. `bytes` is the same memory as the pack (a writable view of it). Allocates nothing and
     /// costs one pass over the sealed bytes. Call `verify` first if you want the content check.
     ///
-    /// A pack with nothing sealed is left alone. Unsealing twice is `error.BadSealedPayload`: an entry that is already marked
-    /// is refused before anything is decrypted. On `AuthenticationFailed` (a wrong key or changed bytes) the entries before
-    /// the failing one are unsealed and the failing one is destroyed: the pack is not usable, close it. Wipe your copy of
-    /// `key` afterwards.
+    /// A pack with nothing sealed is left alone. Unsealing twice is `error.BadSealedPayload`: an entry that is already
+    /// marked is refused before anything is decrypted. On `AuthenticationFailed` (a wrong key or changed bytes) the entries
+    /// before the failing one are unsealed and the failing one is destroyed: the pack is not usable, close it. Wipe your
+    /// copy of `key` afterwards.
     pub fn unseal(p: *Pack, bytes: []align(alignment) u8, key: *const Key) (seal.FormatError || seal.AuthenticationError)!void {
         std.debug.assert(bytes.ptr == p.bytes.ptr and bytes.len == p.bytes.len);
         if (!p.has_sealed) return;
@@ -347,17 +370,14 @@ pub const Pack = struct {
     }
 
     /// Decrypts the sealed entry `id` into `out` and returns the plaintext, leaving the pack as it is. For a pack the
-    /// caller cannot write (one compiled into the binary). Size `out` with `plainLen(id)`. An entry that is not sealed, or
-    /// is already unsealed, is copied as it is.
+    /// caller cannot write (one compiled into the binary). Size `out` with `plainLen(id)`. It authenticates every time: a
+    /// plain entry is `error.NotSealed`, an entry already marked unsealed is `error.BadSealedPayload`, and only a locked
+    /// entry is decrypted, so plain text a forger wrote never comes back as data.
     pub fn unsealInto(p: Pack, id: Id, key: *const Key, out: []u8) UnsealError![]const u8 {
         const index = p.indexOf(id) orelse return error.NotFound;
-        const a = p.at(index);
-        if (!a.locked) {
-            if (out.len < a.payload.len) return error.BufferTooSmall;
-            @memcpy(out[0..a.payload.len], a.payload);
-            return out[0..a.payload.len];
-        }
-        return seal.openInto(p.stored(index), id, a.kind, a.flags, key, out);
+        if (p.storageFlags(index) & seal.storage_sealed == 0) return error.NotSealed;
+        const e = p.bytes[entryOffset(index)..][0..entry_size];
+        return seal.openInto(p.stored(index), id, @enumFromInt(e[32]), e[33], key, out);
     }
 };
 

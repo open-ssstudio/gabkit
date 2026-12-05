@@ -66,17 +66,21 @@ than the plaintext. The payload offset stays 16-aligned, and so does the ciphert
   subkey keys XChaCha20-Poly1305.
 - **Content hash:** it covers the stored bytes (nonce, tag, pad and ciphertext), so `verify`, the hot reload `diff` and
   the bake cache work without the key.
-- **Parse checks:** a sealed entry has at least 48 bytes and a pad that is all zero or `UNSEALED`; anything else is
-  `BadSealedPayload`.
+- **Parse checks:** a sealed entry has at least 48 bytes and a pad that is all zero; anything else, the `UNSEALED` marker
+  included, is `BadSealedPayload`. A file never carries the marker: anyone can write it next to plain text, so bytes from
+  outside the process cannot be trusted for it.
 - **At run time:** `Pack.unseal` decrypts every sealed entry in place and writes `UNSEALED` into its pad, so the plaintext
   is at payload offset 48 and `Asset.payload` points there. A pad that already holds the marker is refused before any
-  decryption (`BadSealedPayload`), so an unseal cannot run twice and a file cannot arrive pre-marked. `Pack.parse` of memory
-  that was unsealed reports `unsealed`, and `verify` skips marked entries (their tags checked them). Until then
-  `Asset.payload` is empty, `Asset.sealed` is true and `Asset.locked` is true.
+  decryption (`BadSealedPayload`), so an unseal cannot run twice. The pack becomes unsealed through the `Pack` value
+  `unseal` was called on (`unsealed` is set there and nowhere else), and `verify` skips its sealed entries (their tags
+  checked them). `Pack.parse` of memory that was unsealed is `BadSealedPayload`; `Pack.parseTrusted` is the explicit
+  parse for such memory and for nothing else. Until `unseal`, `Asset.payload` is empty, `Asset.sealed` is true and
+  `Asset.locked` is true.
 - **What the format does not protect:** an attacker can write plain text into an entry, clear its storage bit and recompute
   the content hash and the table hash, and the pack parses and verifies. Only the key holder can make an entry that
-  unseals, so a game that must not trust a plain entry asks for sealed ones (`Pack.findSealed`, `Pack.expectSealed`,
-  [`docs/assets.md`](../assets.md#sealing)).
+  unseals, so a game that must not trust a plain entry lists the ids the bake sealed and checks them (`Pack.expectSealed`
+  fails for a plain or a missing entry) and reads through the sealed lookups (`Pack.findSealed`), see
+  [`docs/assets.md`](../assets.md#sealing).
 
 ## Ids
 

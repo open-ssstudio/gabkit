@@ -58,17 +58,24 @@ pub const Options = struct {
     cache: ?[]const u8 = null,
     /// The seal key of a pack with sealed entries (docs/assets.md "Sealing"): every pack the watcher reads, baked, pushed or
     /// `initial`, is verified and unsealed in place with it. The watcher keeps its own copy until `deinit`, which wipes it;
-    /// wipe yours. Null: a pack with sealed entries is an error.
+    /// wipe yours. Null: a pack with sealed entries is an error. A key needs `expect_sealed` (`init` fails without it).
     key: ?*const gk_assets.Key = null,
-    /// The entry ids the bake sealed (`assets.sealed.<pack>`): a pack from outside that holds one of them in plain text is
-    /// refused (`NotSealed`, a forged pack). The slice must outlive the watcher.
+    /// The entry ids the bake sealed (`assets.sealed.<pack>`). Every pack the watcher takes, `initial` and
+    /// `initial_unsealed` included, must hold all of them as sealed entries: a missing one is `NotFound`, a plain one is
+    /// `NotSealed` (a forged pack). The slice must outlive the watcher, and it must not be empty when `key` is set.
     expect_sealed: []const Id = &.{},
     /// The key file the baker needs (`--seal-key`) when the asset root seals assets and the watcher runs it.
     seal_key_file: ?[]const u8 = null,
     /// The pack name: `<pack>.gkpack` in `out`, and the file name a `push` must announce.
     pack: []const u8 = "main",
-    /// The pack to start from instead of reading `out/<pack>.gkpack` (copied). Needed without `source`.
+    /// The pack to start from instead of reading `out/<pack>.gkpack` (copied). Needed without `source`. These are bytes as
+    /// a file has them, so they come from outside however you got them: they are checked and unsealed like a file, and a
+    /// pack that carries the unsealed marker is refused (`BadSealedPayload`).
     initial: ?[]const u8 = null,
+    /// Instead of `initial`: a pack this process already unsealed (`asset_pack.Pack.view` from `openKeyed`, or the `Pack`
+    /// `unseal` was called on). Its bytes are copied and used as they are, without the key. A pack that has sealed entries
+    /// and is not unsealed is `NotUnsealed`.
+    initial_unsealed: ?gk_assets.Pack = null,
     drawer: ?*drawer_mod.Drawer = null,
     mixer: ?*audio.Mixer = null,
     /// Seconds between looks at the source folder.
@@ -211,6 +218,9 @@ const Impl = struct {
         r.opts.cache = try r.own(options.cache);
         r.opts.seal_key_file = try r.own(options.seal_key_file);
         r.opts.key = null;
+        r.opts.initial_unsealed = null;
+        if (options.key != null and options.expect_sealed.len == 0) return error.ExpectSealedMissing;
+        if (options.initial != null and options.initial_unsealed != null) return error.AmbiguousInitial;
         if (options.key) |key| r.key = key.*;
         r.opts.pack = try r.own(options.pack) orelse unreachable;
         if (r.opts.source != null) {
@@ -222,8 +232,10 @@ const Impl = struct {
         }
         // The fingerprint comes first: an edit during the first bake is then seen by the first poll.
         if (r.opts.source != null) r.fingerprint = r.sourceFingerprint() catch 0;
-        if (options.initial) |bytes| {
-            r.current = try r.copyPack(bytes, true);
+        if (options.initial_unsealed) |view| {
+            r.current = try r.copyUnsealed(view);
+        } else if (options.initial) |bytes| {
+            r.current = try r.copyPack(bytes);
         } else {
             if (r.opts.source != null) try r.bake();
             r.current = try r.readPackFile();
@@ -300,11 +312,23 @@ const Impl = struct {
         return false;
     }
 
-    fn copyPack(r: *Impl, bytes: []const u8, trusted: bool) !PackBuf {
+    fn copyPack(r: *Impl, bytes: []const u8) !PackBuf {
         const copy = try r.gpa.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), bytes.len);
         errdefer r.gpa.free(copy);
         @memcpy(copy, bytes);
-        return .{ .bytes = copy, .view = try r.parsePack(copy, trusted) };
+        return .{ .bytes = copy, .view = try r.parsePack(copy) };
+    }
+
+    /// Copies a pack this process unsealed. The proof is the `unsealed` flag of the `Pack` value the caller holds, which
+    /// only `unseal` sets: the copied bytes are never trusted for it. The expected-sealed list still applies.
+    fn copyUnsealed(r: *Impl, source: gk_assets.Pack) !PackBuf {
+        if (source.has_sealed and !source.unsealed) return error.NotUnsealed;
+        const copy = try r.gpa.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), source.bytes.len);
+        errdefer r.gpa.free(copy);
+        @memcpy(copy, source.bytes);
+        const view = try gk_assets.Pack.parseTrusted(copy);
+        try view.expectSealed(r.opts.expect_sealed);
+        return .{ .bytes = copy, .view = view };
     }
 
     fn packPath(r: *Impl, buf: []u8) ![]const u8 {
@@ -322,19 +346,16 @@ const Impl = struct {
         const bytes = try r.gpa.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), len);
         errdefer r.gpa.free(bytes);
         if (try file.readPositionalAll(r.io, bytes, 0) != len) return error.ShortRead;
-        return .{ .bytes = bytes, .view = try r.parsePack(bytes, false) };
+        return .{ .bytes = bytes, .view = try r.parsePack(bytes) };
     }
 
-    /// Parses `bytes` (the pack's own memory). A pack from outside (a file, a push, `reloadPack`) must hold the entries of
-    /// `Options.expect_sealed` as sealed, and its sealed entries are checked against their content hashes and unsealed in
-    /// place with `Options.key`; without a key that is `error.SealKeyMissing`. An outside pack that arrives already
-    /// unsealed is refused by `unseal` (`BadSealedPayload`): the marker is not something a file may carry. `trusted` is
-    /// the `Options.initial` pack, which the game may hand over already unsealed (it came from `openKeyed`): then nothing
-    /// is checked or decrypted again.
-    fn parsePack(r: *const Impl, bytes: []align(gk_assets.alignment) u8, trusted: bool) !gk_assets.Pack {
+    /// Parses `bytes` (the pack's own memory), which always come from outside: a file, a push, `reloadPack` or `initial`.
+    /// The pack must hold the entries of `Options.expect_sealed` as sealed, its sealed entries are checked against their
+    /// content hashes and unsealed in place with `Options.key`, and without a key that is `error.SealKeyMissing`. A pack
+    /// that carries the unsealed marker is refused by `parse` (`BadSealedPayload`): a file cannot fake one.
+    fn parsePack(r: *const Impl, bytes: []align(gk_assets.alignment) u8) !gk_assets.Pack {
         var view = try gk_assets.Pack.parse(bytes);
-        if (trusted and (view.unsealed or !view.has_sealed)) return view;
-        if (!trusted) try view.expectSealed(r.opts.expect_sealed);
+        try view.expectSealed(r.opts.expect_sealed);
         if (view.has_sealed) {
             const key = if (r.key) |*k| k else return error.SealKeyMissing;
             try view.verify();
@@ -489,7 +510,7 @@ const Impl = struct {
     /// never applies directly, so it cannot overlap a sprite sheet that is still landing or a second reload in the same
     /// tick. A pack queued over an unapplied one replaces it. Returns false when the copy failed (see `diagnostic()`).
     pub fn reloadPack(r: *Impl, bytes: []const u8) bool {
-        const copy = r.copyPack(bytes, false) catch |err| return r.fail("pack: {s}", .{@errorName(err)});
+        const copy = r.copyPack(bytes) catch |err| return r.fail("pack: {s}", .{@errorName(err)});
         if (r.queued) |old| old.free(r.gpa);
         r.queued = copy;
         return true;
@@ -790,7 +811,7 @@ const Impl = struct {
         defer if (!keep) r.gpa.free(up.bytes);
         if (up.received != up.bytes.len) return error.Incomplete;
         if (hash) |h| if (std.hash.XxHash3.hash(0, up.bytes) != h) return error.HashMismatch;
-        const view = try r.parsePack(up.bytes, false);
+        const view = try r.parsePack(up.bytes);
         if (!view.unsealed) try view.verify();
         if (r.queued) |old| old.free(r.gpa);
         r.queued = .{ .bytes = up.bytes, .view = view };
@@ -1354,6 +1375,8 @@ test "with a key, sealed packs are unsealed in place at start and at every reloa
     try testing.expect(!land(&r, wrong));
     try testing.expectEqual(@as(u32, 10), one.value);
 
+    try testing.expect(std.mem.find(u8, r.diagnostic().?, "AuthenticationFailed") != null);
+
     // A pack that arrives already unsealed (the marker is not something a file may carry) is refused.
     const marked = try a.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), p1.len);
     defer a.free(marked);
@@ -1361,6 +1384,28 @@ test "with a key, sealed packs are unsealed in place at start and at every reloa
     var view = try gk_assets.Pack.parse(marked);
     try view.unseal(marked, &key);
     try testing.expect(!land(&r, marked));
+    try testing.expect(std.mem.find(u8, r.diagnostic().?, "BadSealedPayload") != null);
+    try testing.expectEqual(@as(u32, 10), one.value);
+
+    // The marker forgery: plain text behind the marker, the sealed bit left set, hashes redone. No key needed.
+    const lie = try a.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), p1.len);
+    defer a.free(lie);
+    @memcpy(lie, p1);
+    const lv = try gk_assets.Pack.parse(lie);
+    var lrow: usize = 0;
+    var li: u32 = 0;
+    while (li < lv.len()) : (li += 1) {
+        if (lv.at(li).id == one_id) lrow = gk_assets.header_size + li * gk_assets.entry_size;
+    }
+    const loff = std.mem.readInt(u64, lie[lrow + 8 ..][0..8], .little);
+    const lsize = std.mem.readInt(u64, lie[lrow + 16 ..][0..8], .little);
+    @memset(lie[loff..][0..lsize], 0);
+    @memcpy(lie[loff + 40 ..][0..8], "UNSEALED");
+    lie[loff + 48] = 7;
+    std.mem.writeInt(u64, lie[lrow + 24 ..][0..8], gk_assets.contentHash(lie[loff..][0..lsize]), .little);
+    std.mem.writeInt(u64, lie[24..32], std.hash.XxHash3.hash(0, lie[gk_assets.header_size..][0 .. lv.len() * gk_assets.entry_size]), .little);
+    try testing.expect(!land(&r, lie));
+    try testing.expect(std.mem.find(u8, r.diagnostic().?, "BadSealedPayload") != null);
     try testing.expectEqual(@as(u32, 10), one.value);
 
     // A forged pack (the sealed bit cleared, plain text, hashes redone) is refused by the expected-sealed list.
@@ -1381,25 +1426,45 @@ test "with a key, sealed packs are unsealed in place at start and at every reloa
     std.mem.writeInt(u64, forged[row + 24 ..][0..8], gk_assets.contentHash(forged[off..][0..size]), .little);
     std.mem.writeInt(u64, forged[24..32], std.hash.XxHash3.hash(0, forged[gk_assets.header_size..][0 .. fv.len() * gk_assets.entry_size]), .little);
     try testing.expect(!land(&r, forged));
+    try testing.expect(std.mem.find(u8, r.diagnostic().?, "NotSealed") != null);
     try testing.expectEqual(@as(u32, 10), one.value);
 }
 
-test "an initial pack that is already unsealed starts without a second unseal" {
+test "initial is checked like a file; a pack this process unsealed comes in as a Pack value" {
     if (!enabled) return error.SkipZigTest;
     const a = testing.allocator;
     const key: gk_assets.Key = @splat(0x5a);
+    const one_id = gk_assets.idOfPath("one");
     var b1: [4]u8 = undefined;
     std.mem.writeInt(u32, &b1, 7, .little);
     const bytes = try gk_assets.buildSealed(a, &.{
-        .{ .id = gk_assets.idOfPath("one"), .kind = .config_constants, .payload = &b1, .seal = true },
+        .{ .id = one_id, .kind = .config_constants, .payload = &b1, .seal = true },
         .{ .id = gk_assets.idOfPath("raw"), .kind = .raw, .payload = "x" },
     }, &key);
     defer a.free(bytes);
-    var view = try gk_assets.Pack.parse(bytes);
-    try view.unseal(bytes, &key);
-    // Needs no key: the entries are decrypted and `verify` skips them.
-    var r = try Impl.init(a, .{ .io = testing.io, .initial = bytes });
+    const sealed_list: []const Id = &.{one_id};
+
+    // Raw bytes need the key and the list, and the list is mandatory with a key.
+    try testing.expectError(error.SealKeyMissing, Impl.init(a, .{ .io = testing.io, .initial = bytes }));
+    try testing.expectError(error.ExpectSealedMissing, Impl.init(a, .{ .io = testing.io, .initial = bytes, .key = &key }));
+    try testing.expectError(error.NotFound, Impl.init(a, .{ .io = testing.io, .initial = bytes, .key = &key, .expect_sealed = &.{12345} }));
+    var ok = try Impl.init(a, .{ .io = testing.io, .initial = bytes, .key = &key, .expect_sealed = sealed_list });
+    ok.deinit();
+
+    // The unsealed copy, handed over as bytes, is a pack from outside that carries the marker: refused with the key too.
+    const open = try a.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), bytes.len);
+    defer a.free(open);
+    @memcpy(open, bytes);
+    var view = try gk_assets.Pack.parse(open);
+    try testing.expectError(error.NotUnsealed, Impl.init(a, .{ .io = testing.io, .initial_unsealed = view }));
+    try view.unseal(open, &key);
+    try testing.expectError(error.BadSealedPayload, Impl.init(a, .{ .io = testing.io, .initial = open, .key = &key, .expect_sealed = sealed_list }));
+    try testing.expectError(error.AmbiguousInitial, Impl.init(a, .{ .io = testing.io, .initial = bytes, .initial_unsealed = view }));
+
+    // As a `Pack` value it needs no key, and the list still applies.
+    try testing.expectError(error.NotSealed, Impl.init(a, .{ .io = testing.io, .initial_unsealed = view, .expect_sealed = &.{gk_assets.idOfPath("raw")} }));
+    var r = try Impl.init(a, .{ .io = testing.io, .initial_unsealed = view, .expect_sealed = sealed_list });
     defer r.deinit();
-    try testing.expectEqual(@as(u32, 7), (try r.watchBlob(Num, gk_assets.idOfPath("one"), .config_constants)).value);
+    try testing.expectEqual(@as(u32, 7), (try r.watchBlob(Num, one_id, .config_constants)).value);
     try r.viewOfCurrent().?.verify();
 }

@@ -55,6 +55,7 @@ const Project = struct {
         identity: ?cache.Key = .{ 1, 2 },
         source: []const u8 = "src",
         ui_bake: ?[]const u8 = null,
+        glyph_bake: ?[]const u8 = null,
         seal_key: ?[32]u8 = null,
     };
 
@@ -72,6 +73,7 @@ const Project = struct {
             .check = r.check,
             .identity = r.identity,
             .ui_bake = r.ui_bake,
+            .glyph_bake = r.glyph_bake,
             .seal_key = r.seal_key,
         }, &out.writer, &err.writer);
         return .{ .outcome = outcome, .out = out.written(), .err = err.written() };
@@ -674,26 +676,67 @@ test "sealing: a root that seals nothing keeps its bake state with or without a 
     try std.testing.expect(again.outcome.up_to_date);
 }
 
-test "sealing: the glyph atlases of a sealed UI folder stay unsealed" {
+/// Stand-ins for `ui-bake` and `ui-glyph-bake` that write fixed bytes: the bake of a sealed UI folder with glyph atlases.
+const fake_ui_bake_fonts =
+    \\#!/bin/sh
+    \\src="$1"; uib="$3"; zig="$5"; deps="$7"
+    \\printf 'bundle' > "$uib"
+    \\printf '.{}' > "$uib.fonts.zon"
+    \\printf 'pub const ui = 1;\n' > "$zig"
+    \\printf '%s\n' "$src/a.ui.zon" > "$deps"
+    \\exit 0
+    \\
+;
+const fake_glyph_bake =
+    \\#!/bin/sh
+    \\out="$6"; deps="$8"; blob="${12}"; code="${blob%%=*}"
+    \\mkdir -p "$out"
+    \\printf 'ATLAS-%s' "$code" > "$out/$code.gkga"
+    \\: > "$deps"
+    \\exit 0
+    \\
+;
+
+fn installScript(p: *Project, name: []const u8, text: []const u8) ![]const u8 {
+    try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = text });
+    const path = p.path(name);
+    const result = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "chmod", "+x", path } });
+    std.testing.allocator.free(result.stdout);
+    std.testing.allocator.free(result.stderr);
+    return path;
+}
+
+test "sealing: the glyph atlases of a sealed UI folder stay unsealed in the baked pack" {
+    try skipWithoutShell();
     const p = try Project.init();
     defer p.deinit();
-    try p.write("src/menu.ui/main.ui.zon", ".{}");
-    try p.write("src/menu.ui.import.zon", ".{ .seal = true, .glyphs = .{ .loc = \"hud.loc\" } }");
-    try p.write("src/hud.loc/languages.json", "{\"locales\":[{\"code\":\"en\"},{\"code\":\"ja\"}]}");
-    var diags = @import("diag.zig").Diags.init(p.arena.allocator());
-    var root = try p.tmp.dir.openDir(std.testing.io, "src", .{ .iterate = true });
-    defer root.close(std.testing.io);
-    const found = try @import("project.zig").scan(p.arena.allocator(), std.testing.io, root, &diags);
-    var ui_sealed = false;
-    var atlases: usize = 0;
-    for (found.assets) |asset| switch (asset.kind) {
-        .ui => ui_sealed = asset.seal,
-        .glyph_atlas => {
-            atlases += 1;
-            try std.testing.expect(!asset.seal);
-        },
-        else => {},
-    };
-    try std.testing.expect(ui_sealed);
-    try std.testing.expectEqual(@as(usize, 2), atlases);
+    const ui_exe = try installScript(p, "fake-ui-bake-fonts", fake_ui_bake_fonts);
+    const glyph_exe = try installScript(p, "fake-glyph-bake", fake_glyph_bake);
+    try p.write("src/menu.ui/a.ui.zon", ".{}");
+    try p.write("src/menu.ui/fonts.zon", ".{}");
+    try p.write("src/menu.ui.import.zon", ".{ .seal = true, .verify = false, .glyphs = .{ .loc = \"hud.loc\" } }");
+    try p.write("src/hud.loc/languages.json", "{\"version\":1,\"source\":\"en\",\"tables\":[\"UI\"],\"locales\":[{\"code\":\"en\",\"name\":\"English\"},{\"code\":\"ja\",\"name\":\"Japanese\"}]}");
+    try p.write("src/hud.loc/UI.csv", "Key,en,ja\nplay,Play,PLAY-JA\n");
+    const result = try p.bake(.{ .ui_bake = ui_exe, .glyph_bake = glyph_exe, .seal_key = key_a });
+    try std.testing.expectEqual(lib.Status.ok, result.outcome.status);
+
+    const ui_id = assets.idOfPath("menu.ui");
+    var found: usize = 0;
+    var ui_checked = false;
+    for ([_][]const u8{ "en", "ja" }) |code| {
+        const pack = try parsePack(p, try std.fmt.allocPrint(p.arena.allocator(), "out/glyphs-{s}.gkpack", .{code}));
+        const atlas = pack.find(assets.glyphAtlasId(ui_id, code)) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(!atlas.sealed and !atlas.locked);
+        try std.testing.expectEqual(assets.Kind.glyph_atlas, atlas.kind);
+        try std.testing.expect(has(atlas.payload, "ATLAS-"));
+        found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), found);
+    // The bundle itself is sealed, in the main pack.
+    const main = try parsePack(p, "out/main.gkpack");
+    if (main.find(ui_id)) |ui| {
+        try std.testing.expect(ui.sealed);
+        ui_checked = true;
+    }
+    try std.testing.expect(ui_checked);
 }
