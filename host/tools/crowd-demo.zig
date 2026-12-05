@@ -1689,10 +1689,10 @@ const Demo = struct {
             .outer_angle = 0.3,
             .shadow = true,
         };
-        // Torches and sparks on every few units: they march with them.
+        // Torches and sparks on every few units, at most one a unit: they march with them.
         const stride = @max(d.units / crowd_lights, 1);
         for (d.lights[2..], 0..) |*l, k| {
-            if (d.showcase and k >= d.units) {
+            if (k >= d.units) {
                 l.* = .{ .position = .{ 0, 0, 0 }, .range = 0 };
                 continue;
             }

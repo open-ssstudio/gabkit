@@ -19,8 +19,8 @@ pub const atlas_side_default: u32 = 8192;
 pub const atlas_side_min: u32 = 512;
 pub const atlas_side_max: u32 = 16384;
 pub const max_lights = 1024;
-/// Lights one cluster holds; the rest of a crowded cluster are dropped (nearest the camera is not preserved: the light list
-/// order decides) and the cluster counts as an overflow.
+/// Lights one cluster holds. A crowded cluster keeps the ones that matter most there (`Lamp`'s importance), whatever order the
+/// lights were submitted in, and counts as an overflow.
 pub const max_per_cluster = 48;
 pub const max_cascades = 4;
 pub const max_shadow_spots = 4;
@@ -169,21 +169,86 @@ fn cellRange(g: Grid, proj: Mat4, s: g3.Sphere) ?Range {
     return r;
 }
 
-fn touches(box: Aabb, s: g3.Sphere) bool {
-    const dx = @max(@max(box.min.x - s.center.x, s.center.x - box.max.x), 0);
-    const dy = @max(@max(box.min.y - s.center.y, s.center.y - box.max.y), 0);
-    const dz = @max(@max(box.min.z - s.center.z, s.center.z - box.max.z), 0);
-    return dx * dx + dy * dy + dz * dz <= s.radius * s.radius;
+/// The squared distance from a point to a box (zero inside it).
+fn boxGap2(box: Aabb, p: Vec3) f32 {
+    const dx = @max(@max(box.min.x - p.x, p.x - box.max.x), 0);
+    const dy = @max(@max(box.min.y - p.y, p.y - box.max.y), 0);
+    const dz = @max(@max(box.min.z - p.z, p.z - box.max.z), 0);
+    return dx * dx + dy * dy + dz * dz;
 }
 
-/// Assigns each sphere (a light's view-space bound; sphere `n` is light index `n`) to the cells it touches. `bounds` is
-/// `froxels`' output, `counts` a scratch of `g.cells()` entries, `cells` receives one word per cell
+fn touches(box: Aabb, s: g3.Sphere) bool {
+    return boxGap2(box, s.center) <= s.radius * s.radius;
+}
+
+/// What the cluster cap needs to rank a light: where it is and how far it reaches (view space), and how strong it is.
+pub const Lamp = struct {
+    position: Vec3,
+    range: f32,
+    /// The light's intensity times its colour's luminance.
+    weight: f32,
+};
+
+/// How much a light adds at the nearest point of a cell: the shader's own falloff (the windowed inverse square) times the
+/// light's weight. Cheap, and it ranks the lights of one cell the way the eye would.
+fn importance(box: Aabb, l: Lamp) f32 {
+    const d2 = boxGap2(box, l.position);
+    const u = d2 / (l.range * l.range);
+    const window = @max(1 - u * u, 0);
+    return l.weight * window * window / (d2 + 0.0625);
+}
+
+/// Whether the light at slot `a` of a cell is less important than the one at `b`. A tie goes to the lower light index, so the
+/// kept set is the top of a total order and never depends on the order the lights were met in.
+fn weaker(sc: []const f32, idx: []const u32, a: usize, b: usize) bool {
+    return sc[a] < sc[b] or (sc[a] == sc[b] and idx[a] > idx[b]);
+}
+
+fn swap(sc: []f32, idx: []u32, a: usize, b: usize) void {
+    std.mem.swap(f32, &sc[a], &sc[b]);
+    std.mem.swap(u32, &idx[a], &idx[b]);
+}
+
+/// A full cell is a min-heap on importance, the weakest light at the root. A light stronger than the root replaces it.
+fn heapOffer(sc: []f32, idx: []u32, count: u32, light: u32, score: f32) u32 {
+    if (count < max_per_cluster) {
+        var at: usize = count;
+        sc[at] = score;
+        idx[at] = light;
+        while (at > 0) {
+            const parent = (at - 1) / 2;
+            if (!weaker(sc, idx, at, parent)) break;
+            swap(sc, idx, at, parent);
+            at = parent;
+        }
+        return count + 1;
+    }
+    if (score < sc[0] or (score == sc[0] and light > idx[0])) return count;
+    sc[0] = score;
+    idx[0] = light;
+    var at: usize = 0;
+    while (true) {
+        const left = 2 * at + 1;
+        if (left >= max_per_cluster) break;
+        const weakest = if (left + 1 < max_per_cluster and weaker(sc, idx, left + 1, left)) left + 1 else left;
+        if (!weaker(sc, idx, weakest, at)) break;
+        swap(sc, idx, weakest, at);
+        at = weakest;
+    }
+    return count;
+}
+
+const overflow_flag: u32 = 1 << 31;
+
+/// Assigns each sphere (a light's view-space bound; sphere `n` is light index `n`, and `lamps[n]` its importance) to the cells it
+/// touches. `bounds` is `froxels`' output, `counts` a scratch of `g.cells()` entries, `cells` receives one word per cell
 /// (`first index << 8 | count`, count at most `max_per_cluster`) and `indices` the light indices they point into, appended
-/// (the caller reserved nothing: it grows here, only when the list has never been this long). Returns the number of cells that
-/// lost a light to the per-cluster cap.
-pub fn assign(g: Grid, proj: Mat4, bounds: []const Aabb, spheres: []const g3.Sphere, counts: []u16, cells: []u32, indices: *std.ArrayList(u32), a: std.mem.Allocator) !u32 {
+/// (the caller reserved nothing: it grows here, only when the list has never been this long). A cell with more lights than the cap
+/// keeps the most important ones (`importance`), whatever the order of the lights. `scores` is a scratch that grows the same way,
+/// used only when a cell overflows. Returns the number of cells that lost a light to the cap.
+pub fn assign(g: Grid, proj: Mat4, bounds: []const Aabb, spheres: []const g3.Sphere, lamps: []const Lamp, counts: []u16, cells: []u32, indices: *std.ArrayList(u32), scores: *std.ArrayList(f32), a: std.mem.Allocator) !u32 {
     const n = g.cells();
-    std.debug.assert(bounds.len == n and counts.len >= n and cells.len >= n);
+    std.debug.assert(bounds.len == n and counts.len >= n and cells.len >= n and lamps.len == spheres.len);
     @memset(counts[0..n], 0);
     for (spheres) |*s| {
         const r = cellRange(g, proj, s.*) orelse continue;
@@ -203,15 +268,22 @@ pub fn assign(g: Grid, proj: Mat4, bounds: []const Aabb, spheres: []const g3.Sph
     var overflow: u32 = 0;
     for (0..n) |c| {
         cells[c] = total;
-        if (counts[c] > max_per_cluster) overflow += 1;
+        if (counts[c] > max_per_cluster) {
+            overflow += 1;
+            cells[c] |= overflow_flag;
+        }
         total += @min(counts[c], max_per_cluster);
     }
     const start = indices.items.len;
     try indices.ensureUnusedCapacity(a, total);
     indices.items.len += total;
     const out = indices.items[start..];
+    if (overflow != 0) {
+        try scores.ensureTotalCapacity(a, total);
+        scores.items.len = total;
+    }
     @memset(counts[0..n], 0);
-    for (spheres, 0..) |*s, light| {
+    for (spheres, lamps, 0..) |*s, lamp, light| {
         const r = cellRange(g, proj, s.*) orelse continue;
         var k = r.k0;
         while (k <= r.k1) : (k += 1) {
@@ -220,15 +292,19 @@ pub fn assign(g: Grid, proj: Mat4, bounds: []const Aabb, spheres: []const g3.Sph
                 var i = r.i0;
                 while (i <= r.i1) : (i += 1) {
                     const c = g.index(i, j, k);
-                    if (counts[c] < max_per_cluster and touches(bounds[c], s.*)) {
-                        out[cells[c] + counts[c]] = @intCast(light);
+                    if (!touches(bounds[c], s.*)) continue;
+                    const first = cells[c] & ~overflow_flag;
+                    if (cells[c] & overflow_flag != 0) {
+                        counts[c] = @intCast(heapOffer(scores.items[first..][0..max_per_cluster], out[first..][0..max_per_cluster], counts[c], @intCast(light), importance(bounds[c], lamp)));
+                    } else {
+                        out[first + counts[c]] = @intCast(light);
                         counts[c] += 1;
                     }
                 }
             }
         }
     }
-    for (0..n) |c| cells[c] = ((cells[c] + @as(u32, @intCast(start))) << 8) | counts[c];
+    for (0..n) |c| cells[c] = (((cells[c] & ~overflow_flag) + @as(u32, @intCast(start))) << 8) | counts[c];
     return overflow;
 }
 
@@ -628,7 +704,10 @@ fn checkAssignment(ortho: bool, aspect: f32) !void {
     defer a.free(cells);
     var indices: std.ArrayList(u32) = .empty;
     defer indices.deinit(a);
-    const overflow = try assign(grid, proj, bounds, &spheres, counts, cells, &indices, a);
+    var scores: std.ArrayList(f32) = .empty;
+    defer scores.deinit(a);
+    const lamps = testLamps(spheres.len, &spheres, null);
+    const overflow = try assign(grid, proj, bounds, &spheres, &lamps, counts, cells, &indices, &scores, a);
     try testing.expectEqual(@as(u32, 0), overflow);
     const inv_proj = proj.inverse().?;
     var total: usize = 0;
@@ -668,7 +747,16 @@ test "cluster assignment matches the brute-force sphere-box test, orthographic a
     try checkAssignment(true, 1.0);
 }
 
-test "a cluster holds at most max_per_cluster lights and overflows are counted" {
+/// One lamp per sphere, at its centre with its radius as the range; `weights` (or 1) is the strength.
+fn testLamps(comptime n: usize, spheres: *const [n]g3.Sphere, weights: ?*const [n]f32) [n]Lamp {
+    var out: [n]Lamp = undefined;
+    for (&out, spheres, 0..) |*l, sp, i| l.* = .{ .position = sp.center, .range = sp.radius, .weight = if (weights) |w| w[i] else 1 };
+    return out;
+}
+
+/// The cells of 100 lights piled on one point, `weights` deciding which 48 a crowded cell keeps. Returns the weights a crowded cell
+/// kept, sorted, and how many cells overflowed.
+fn crowdedWeights(weights: *const [100]f32, out: *[max_per_cluster]f32) !u32 {
     const a = testing.allocator;
     const cam = testCamera(false, 1.0);
     const proj = cam.projectionMatrix();
@@ -678,24 +766,61 @@ test "a cluster holds at most max_per_cluster lights and overflows are counted" 
     froxels(grid, proj.inverse().?, bounds);
     var spheres: [100]g3.Sphere = undefined;
     for (&spheres) |*s| s.* = .{ .center = Vec3.init(0, 0, -10), .radius = 0.2 };
+    const lamps = testLamps(100, &spheres, weights);
     const counts = try a.alloc(u16, grid.cells());
     defer a.free(counts);
     const cells = try a.alloc(u32, grid.cells());
     defer a.free(cells);
     var indices: std.ArrayList(u32) = .empty;
     defer indices.deinit(a);
-    const overflow = try assign(grid, proj, bounds, &spheres, counts, cells, &indices, a);
+    var scores: std.ArrayList(f32) = .empty;
+    defer scores.deinit(a);
+    const overflow = try assign(grid, proj, bounds, &spheres, &lamps, counts, cells, &indices, &scores, a);
     var crowded: u32 = 0;
+    var seen = false;
     for (cells) |c| {
         try testing.expect((c & 255) <= max_per_cluster);
-        if (c & 255 == max_per_cluster) crowded += 1;
+        if (c & 255 != max_per_cluster) continue;
+        crowded += 1;
+        var kept: [max_per_cluster]f32 = undefined;
+        for (indices.items[c >> 8 ..][0..max_per_cluster], &kept) |light, *w| w.* = weights[light];
+        std.mem.sort(f32, &kept, {}, std.sort.asc(f32));
+        if (!seen) out.* = kept else try testing.expectEqualSlices(f32, out, &kept);
+        seen = true;
     }
     try testing.expect(crowded >= 1);
     try testing.expectEqual(crowded, overflow);
-    // The lights kept are the first ones submitted.
-    for (cells) |c| if (c & 255 == max_per_cluster) {
-        for (indices.items[c >> 8 ..][0..max_per_cluster], 0..) |light, i| try testing.expectEqual(@as(u32, @intCast(i)), light);
-    };
+    return overflow;
+}
+
+test "a crowded cluster keeps the strongest lights, whatever order they were submitted in" {
+    var weights: [100]f32 = undefined;
+    for (&weights, 0..) |*w, i| w.* = @floatFromInt(i + 1);
+    var want: [max_per_cluster]f32 = undefined;
+    for (&want, 0..) |*w, i| w.* = @floatFromInt(53 + i); // the 48 largest: 53 to 100
+    var kept: [max_per_cluster]f32 = undefined;
+    _ = try crowdedWeights(&weights, &kept);
+    try testing.expectEqualSlices(f32, &want, &kept);
+    // Reversed, and shuffled by a fixed permutation: the same lights stay.
+    var reversed: [100]f32 = undefined;
+    for (&reversed, 0..) |*w, i| w.* = weights[99 - i];
+    _ = try crowdedWeights(&reversed, &kept);
+    try testing.expectEqualSlices(f32, &want, &kept);
+    var shuffled: [100]f32 = undefined;
+    for (&shuffled, 0..) |*w, i| w.* = weights[(i * 37 + 11) % 100];
+    _ = try crowdedWeights(&shuffled, &kept);
+    try testing.expectEqualSlices(f32, &want, &kept);
+}
+
+test "a light matters more the nearer and the stronger it is, and not at all beyond its range" {
+    const box: Aabb = .{ .min = Vec3.init(-1, -1, -1), .max = Vec3.init(1, 1, 1) };
+    const near: Lamp = .{ .position = Vec3.init(0, 0, 0), .range = 8, .weight = 1 };
+    const far: Lamp = .{ .position = Vec3.init(5, 0, 0), .range = 8, .weight = 1 };
+    const strong: Lamp = .{ .position = Vec3.init(5, 0, 0), .range = 8, .weight = 10 };
+    const out: Lamp = .{ .position = Vec3.init(9.5, 0, 0), .range = 8, .weight = 100 };
+    try testing.expect(importance(box, near) > importance(box, far));
+    try testing.expect(importance(box, strong) > importance(box, far));
+    try testing.expectEqual(@as(f32, 0), importance(box, out));
 }
 
 fn fitFor(cam: g3.Camera, travel: Vec3, res: u32, out: []Cascade, count: u32) void {
