@@ -490,10 +490,10 @@ Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` t
 the host makes its first SDL calls. The context supplies the config and command-line arguments. The hook
 can install `SDL_SetMemoryFunctions`, register a log callback, or set hints. An error stops startup.
 `Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`. On Android
-the host drops the flags of every subsystem SDL's Android build compiles out first (camera, haptic, joystick and gamepad, sensor)
-and logs one line naming them (`app.platformInitFlags`): `SDL_Init` would fail with, for example, "SDL not built with joystick
+the host drops the flags of every subsystem SDL's Android build compiles out first (camera, sensor)
+and logs one line naming them (`app.platformInitFlags`): `SDL_Init` would fail with, for example, "SDL not built with camera
 support". The mask comes from the same list that disables them in the SDL build (`sdl_android.disabled_subsystems`), so
-the two cannot drift. Joystick and gamepad return with gamepad input (GKIT-78).
+the two cannot drift. Joystick, gamepad and haptic are built on Android, so `SDL_INIT_GAMEPAD` passes (see "Gamepads on Android").
 On Android, SDL's `nativeSetupJNI` can allocate with libc `malloc` before the hook, and `nativeQuit` can
 free those blocks through the installed callbacks. Wrap SDL's original allocation functions. A custom
 `free` must accept libc blocks, as the fixture's counting wrappers do.
@@ -4564,7 +4564,7 @@ The root `zig build cross` also invokes the host cross build. The host produces
 sources with the NDK sysroot. Set `ANDROID_NDK_HOME` to override the checkout at
 `~/Android/Sdk/ndk/27.1.12297006`. The build generates its SDL config header in the Zig cache. It
 includes Android video, events, touch and IME, Vulkan GPU, AAudio and OpenSL ES, and the core filesystem,
-JNI, threading and timing support. SDL_Renderer backends, GL/GLES, sensors, camera, joystick, haptics
+JNI, threading and timing support, and the joystick and haptic backends. SDL_Renderer backends, GL/GLES, sensors, camera
 and HIDAPI are disabled. SDL's no-op HID JNI registrations keep the Java glue compatible. Android
 outputs are linked with 16 KiB ELF load alignment. The cross build defaults to Debug (a compile check: nothing consumes
 its output) and strips the libraries; pass `-Dcross-optimize=safe` for libraries to ship. Root `-Dcross-optimize` and
@@ -5500,7 +5500,7 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
   29); 0 is "no haptic"; 5..15 are reserved; 16..255 come from `define(id, Pattern)`, where `Pattern` is `.{ .effect = .click }` or
   `.{ .one_shot = .{ .ms, .amplitude } }` (`error.InvalidId`, `InvalidPattern`, `TableFull` after 32 ids; redefining replaces). An
   unknown id is dropped, counted in `dropped_unknown` and logged once per id.
-- **Config.** `Config.haptics = .{ .min_interval_ms = 40, .max_ms = 1000 }` (`max_ms` must be above 0). There is no config switch to start off: call `setEnabled(false)` first thing (a settings toggle reads the saved choice). A play within `min_interval_ms` of the last
+- **Config.** `Config.haptics = .{ .min_interval_ms = 40, .max_ms = 1000, .gamepad = false }` (`max_ms` must be above 0; `gamepad`, see "Gamepads on Android"). There is no config switch to start off: call `setEnabled(false)` first thing (a settings toggle reads the saved choice). A play within `min_interval_ms` of the last
   accepted one is dropped (`dropped_rate`); a dropped play does not restart the window.
 - **Threads.** `play` and `oneShot` run on the frame thread and make no platform call: they check the switch and the rate limit, store
   one packed request in an atomic mailbox (the latest wins; the effect that was not yet started is replaced) and signal a semaphore.
@@ -5520,6 +5520,34 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
 - **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
 - **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
   "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.
+
+### Gamepads on Android
+
+SDL's Android joystick and haptic backends are built into the host SDL (`sdl_android.zig`), over the `SDLControllerManager` Java glue that
+the APK already carries. HIDAPI stays off: no Bluetooth permission is asked, and Xbox and PlayStation pads work through Android's own input
+device mapping (Switch and Steam pads that need HIDAPI are not covered). Ask for the subsystem like on desktop:
+
+```zig
+const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics = .{ .gamepad = true } };
+```
+
+- **Input.** There is no GabKit pad event. The game reads raw `Event.sdl` pad events (`SDL_EVENT_GAMEPAD_ADDED`, `_BUTTON_DOWN`,
+  `_AXIS_MOTION`, `_REMOVED`) and opens the pad itself with `SDL_OpenGamepad`, as on desktop. UI focus by pad and iOS pads are not built.
+  On some pads the B button also sends the system Back key (`SDLK_AC_BACK`).
+- **Flags.** `SDL_INIT_GAMEPAD`, `SDL_INIT_JOYSTICK` and `SDL_INIT_HAPTIC` are no longer dropped on Android: a game that asks gets them
+  instead of a log line. The phone's accelerometer is not listed as a joystick in SDL 3.4 (the old hint is gone), so no sensor runs.
+- **Rumble.** With `Config.haptics.gamepad = true`, `host.haptics.play` and `oneShot` go to the device the player used last. A pad button,
+  or a stick moved past 12000 of 32767, selects that pad. A touch, key or mouse button selects the phone's vibrator. Until the player
+  touches a pad, and after the pad is unplugged, plays go to the phone. The frame thread only stores which device it was (one atomic
+  store per input event, in `haptics.noteInput`). The `gk-haptics` worker opens the pad (`SDL_OpenGamepad`, counted by SDL, so it does
+  not disturb the game's own handle) and calls `SDL_RumbleGamepad`. A pad has no predefined effects, so the standard ids are fixed short
+  pulses: tick 15 ms at 25 %, click 25 ms at 50 %, heavy click 45 ms at 100 %, double click one 70 ms pulse at 75 %. A one shot keeps its
+  duration, and its amplitude 1..255 scales to the motor range (no amplitude is 63 %). One strength drives both motors. A cancel
+  (background, `setEnabled(false)`, a replay) stops the pad and the phone. `stats().device` is the last result of either device.
+- **Cost.** About 100 KB more APK, and nothing per frame. Rumble on API below 31 depends on the device: a pad that cannot rumble counts
+  in `stats().failed` and logs once.
+- **Check on a device.** One Bluetooth pad: the game sees `SDL_EVENT_GAMEPAD_ADDED` and button events, `play(3)` after a pad press
+  rumbles the pad and not the phone, a tap on the screen sends the next play to the phone, and unplugging the pad does the same.
 
 ### Connectivity
 

@@ -3,6 +3,10 @@
 //! and signals a semaphore; a `gk-haptics` worker makes the platform call (JNI on Android), so no binder call and no
 //! allocation ever runs on the frame thread.
 //!
+//! With `Config.gamepad`, the worker sends each play to the device the player used last: the pad through
+//! `SDL_RumbleGamepad`, or the phone's vibrator. The frame thread only records which device that was (one atomic store
+//! per input event).
+//!
 //! Haptics are device output, not game state: play from `event` and `frame`, and a replay or rewind plays nothing.
 //! Desktop and iOS have no backend: every call is a counted no-op.
 const std = @import("std");
@@ -36,6 +40,9 @@ pub const Config = struct {
     min_interval_ms: u32 = 40,
     /// The longest `oneShot` or defined pattern: longer asks are cut to it. Must be above 0.
     max_ms: u32 = 1000,
+    /// Play on the gamepad the player used last instead of the phone. Needs `SDL_INIT_GAMEPAD` in `Config.init_flags`.
+    /// The phone's vibrator is used until a pad button or stick is touched, and again after a touch, key or click.
+    gamepad: bool = false,
 };
 
 /// What the worker is asked to do; one 32-bit word in the mailbox.
@@ -90,6 +97,77 @@ pub const Result = enum(u8) {
 pub const Backend = struct {
     context: ?*anyopaque = null,
     perform: *const fn (context: ?*anyopaque, request: Request) Result,
+};
+
+/// One gamepad rumble: both motors at the same `strength` (0 to 65535) for `ms`. Zero strength and zero ms stop it.
+pub const Rumble = struct { strength: u16, ms: u32 };
+
+/// The pad strength of a `oneShot` with no amplitude.
+const default_pad_strength: u16 = 0xA000;
+
+/// How a request sounds on a pad. A pad cannot play the phone's predefined effects, so each effect is a fixed short
+/// pulse. A one shot keeps its duration, and its amplitude (1 to 255) scales to the full motor range.
+pub fn rumbleFor(request: Request) Rumble {
+    return switch (request) {
+        .effect => |e| switch (e) {
+            .tick => .{ .strength = 0x4000, .ms = 15 },
+            .click => .{ .strength = 0x8000, .ms = 25 },
+            .heavy_click => .{ .strength = 0xFFFF, .ms = 45 },
+            .double_click => .{ .strength = 0xC000, .ms = 70 },
+        },
+        .one_shot => |o| .{ .strength = if (o.amplitude == 0) default_pad_strength else @as(u16, o.amplitude) * 257, .ms = o.ms },
+        .cancel => .{ .strength = 0, .ms = 0 },
+    };
+}
+
+/// A stick moved less than this (of 32767) is drift, not the player using the pad.
+const pad_axis_threshold = 12000;
+
+/// Picks the device a play goes to. `last_pad` is written by the frame thread (`noteInput`) and read by the worker; the
+/// other fields belong to the worker. A test builds one with fake backends.
+pub const Router = struct {
+    /// The `SDL_JoystickID` of the pad the player used last. 0 is the phone (SDL ids start at 1).
+    last_pad: std.atomic.Value(u32) = .init(0),
+    phone: Backend,
+    pad: *const fn (id: u32, rumble: Rumble) Result,
+    /// The pad that may still be rumbling, and whether the phone may still be vibrating: a cancel stops both.
+    rumbling: u32 = 0,
+    phone_running: bool = false,
+
+    pub fn backend(r: *Router) Backend {
+        return .{ .context = r, .perform = perform };
+    }
+
+    fn perform(context: ?*anyopaque, request: Request) Result {
+        const r: *Router = @ptrCast(@alignCast(context.?));
+        if (request == .cancel) {
+            if (r.rumbling != 0) _ = r.pad(r.rumbling, rumbleFor(request));
+            r.rumbling = 0;
+            if (!r.phone_running) return .ok;
+            r.phone_running = false;
+            return r.phone.perform(r.phone.context, request);
+        }
+        const id = r.last_pad.load(.monotonic);
+        if (id == 0) {
+            r.phone_running = true;
+            return r.phone.perform(r.phone.context, request);
+        }
+        r.rumbling = id;
+        return r.pad(id, rumbleFor(request));
+    }
+
+    /// The frame thread: remembers which device `e` came from. A pad button or a stick past the drift threshold means the
+    /// pad, a touch, key or mouse button the phone, and a pad that is unplugged hands the plays back to the phone.
+    pub fn noteInput(r: *Router, e: *const sdl.SDL_Event) void {
+        const now: u32 = switch (e.type) {
+            sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN => e.gbutton.which,
+            sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION => if (@abs(@as(i32, e.gaxis.value)) > pad_axis_threshold) e.gaxis.which else return,
+            sdl.SDL_EVENT_FINGER_DOWN, sdl.SDL_EVENT_KEY_DOWN, sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => 0,
+            sdl.SDL_EVENT_GAMEPAD_REMOVED => if (r.last_pad.load(.monotonic) == e.gdevice.which) 0 else return,
+            else => return,
+        };
+        if (r.last_pad.load(.monotonic) != now) r.last_pad.store(now, .monotonic);
+    }
 };
 
 pub const Device = enum(u8) {
@@ -357,10 +435,37 @@ pub const Core = struct {
 pub const supported = android.supported;
 
 var core: Core = .{};
+var router: Router = .{ .phone = .{ .perform = android.perform }, .pad = sdlRumble };
+/// Set once by `start` before any input is dispatched; off, `noteInput` costs one load.
+var routing = false;
+/// The pad the worker has open, worker thread only. SDL counts opens, so this one never disturbs the game's own.
+var open_pad: ?*sdl.SDL_Gamepad = null;
+var open_pad_id: u32 = 0;
 var thread: ?std.Thread = null;
 var wake: ?*sdl.SDL_Semaphore = null;
 var stopping: std.atomic.Value(bool) = .init(false);
 var worker_backend: Backend = undefined;
+
+/// The worker: rumbles pad `id`, opening it first when it is not the one open already.
+fn sdlRumble(id: u32, rumble: Rumble) Result {
+    if (open_pad == null or open_pad_id != id) {
+        closePad();
+        open_pad = sdl.SDL_OpenGamepad(id);
+        open_pad_id = id;
+    }
+    const pad = open_pad orelse return .failed;
+    return if (sdl.SDL_RumbleGamepad(pad, rumble.strength, rumble.strength, rumble.ms)) .ok else .failed;
+}
+
+fn closePad() void {
+    if (open_pad) |pad| sdl.SDL_CloseGamepad(pad);
+    open_pad = null;
+}
+
+/// The frame thread: tell haptics which device the player just used (`Config.gamepad`). No platform call, no allocation.
+pub fn noteInput(e: *const sdl.SDL_Event) void {
+    if (routing) router.noteInput(e);
+}
 
 fn nowMs() u64 {
     return sdl.SDL_GetTicks();
@@ -398,7 +503,9 @@ pub fn start(config: Config) !void {
         hostlog.line(.info, "GabKit haptics: no vibration on this platform", .{});
         return;
     }
-    try startWith(config, .{ .perform = android.perform });
+    router = .{ .phone = .{ .perform = android.perform }, .pad = sdlRumble };
+    try startWith(config, if (config.gamepad) router.backend() else .{ .perform = android.perform });
+    routing = config.gamepad;
 }
 
 fn startWith(config: Config, backend: Backend) !void {
@@ -426,8 +533,10 @@ pub fn stop() void {
     signal();
     t.join();
     thread = null;
+    routing = false;
     sdl.SDL_DestroySemaphore(wake);
     wake = null;
+    closePad();
     android.release();
 }
 
@@ -763,6 +872,77 @@ test "haptics the worker thread carries out a play and cancels on stop" {
     try std.testing.expectEqual(@as(u32, 1), stats().dropped_muted);
     stop();
     try std.testing.expect(thread == null);
+}
+
+const FakePad = struct {
+    var calls: [8]struct { id: u32, rumble: Rumble } = undefined;
+    var n: usize = 0;
+
+    fn rumble(id: u32, r: Rumble) Result {
+        calls[n] = .{ .id = id, .rumble = r };
+        n += 1;
+        return .ok;
+    }
+};
+
+test "haptics pad rumble maps effects to fixed pulses and amplitudes to motor strength" {
+    try std.testing.expectEqual(Rumble{ .strength = 0x4000, .ms = 15 }, rumbleFor(.{ .effect = .tick }));
+    try std.testing.expectEqual(Rumble{ .strength = 0xFFFF, .ms = 45 }, rumbleFor(.{ .effect = .heavy_click }));
+    try std.testing.expectEqual(Rumble{ .strength = 0xFFFF, .ms = 200 }, rumbleFor(.{ .one_shot = .{ .ms = 200, .amplitude = 255 } }));
+    try std.testing.expectEqual(Rumble{ .strength = 257, .ms = 30 }, rumbleFor(.{ .one_shot = .{ .ms = 30, .amplitude = 1 } }));
+    try std.testing.expectEqual(Rumble{ .strength = default_pad_strength, .ms = 30 }, rumbleFor(.{ .one_shot = .{ .ms = 30, .amplitude = 0 } }));
+    try std.testing.expectEqual(Rumble{ .strength = 0, .ms = 0 }, rumbleFor(.cancel));
+}
+
+test "haptics plays follow the device the player used last" {
+    FakePad.n = 0;
+    var phone: Fake = .{};
+    var r: Router = .{ .phone = phone.backend(), .pad = FakePad.rumble };
+    const backend = r.backend();
+    var e: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN } };
+    const play_click: Request = .{ .effect = .click };
+
+    // Nothing used yet: the phone.
+    try std.testing.expectEqual(Result.ok, backend.perform(backend.context, play_click));
+    try std.testing.expectEqual(@as(usize, 1), phone.n);
+    try std.testing.expectEqual(@as(usize, 0), FakePad.n);
+
+    // A button on pad 7: the pad. A stick inside the drift zone changes nothing; one past it does.
+    e = .{ .gbutton = .{ .type = sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN, .which = 7 } };
+    r.noteInput(&e);
+    try std.testing.expectEqual(@as(u32, 7), r.last_pad.load(.monotonic));
+    e = .{ .gaxis = .{ .type = sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION, .which = 9, .value = 3000 } };
+    r.noteInput(&e);
+    try std.testing.expectEqual(@as(u32, 7), r.last_pad.load(.monotonic));
+    _ = backend.perform(backend.context, .{ .one_shot = .{ .ms = 100, .amplitude = 255 } });
+    try std.testing.expectEqual(@as(usize, 1), phone.n);
+    try std.testing.expectEqual(@as(u32, 7), FakePad.calls[0].id);
+    try std.testing.expectEqual(Rumble{ .strength = 0xFFFF, .ms = 100 }, FakePad.calls[0].rumble);
+    e = .{ .gaxis = .{ .type = sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION, .which = 9, .value = -20000 } };
+    r.noteInput(&e);
+    try std.testing.expectEqual(@as(u32, 9), r.last_pad.load(.monotonic));
+
+    // A cancel stops the pad that rumbled, and the phone is not asked: it was not used since its cancel.
+    _ = backend.perform(backend.context, .{ .effect = .tick });
+    _ = backend.perform(backend.context, .cancel);
+    try std.testing.expectEqual(Rumble{ .strength = 0, .ms = 0 }, FakePad.calls[FakePad.n - 1].rumble);
+    try std.testing.expectEqual(@as(u32, 9), FakePad.calls[FakePad.n - 1].id);
+
+    // A touch hands plays back to the phone, and unplugging the pad in use does too.
+    e = .{ .tfinger = .{ .type = sdl.SDL_EVENT_FINGER_DOWN } };
+    r.noteInput(&e);
+    try std.testing.expectEqual(@as(u32, 0), r.last_pad.load(.monotonic));
+    e = .{ .gbutton = .{ .type = sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN, .which = 9 } };
+    r.noteInput(&e);
+    e = .{ .gdevice = .{ .type = sdl.SDL_EVENT_GAMEPAD_REMOVED, .which = 4 } };
+    r.noteInput(&e);
+    try std.testing.expectEqual(@as(u32, 9), r.last_pad.load(.monotonic));
+    e = .{ .gdevice = .{ .type = sdl.SDL_EVENT_GAMEPAD_REMOVED, .which = 9 } };
+    r.noteInput(&e);
+    try std.testing.expectEqual(@as(u32, 0), r.last_pad.load(.monotonic));
+    const before = phone.n;
+    _ = backend.perform(backend.context, play_click);
+    try std.testing.expectEqual(before + 1, phone.n);
 }
 
 test "haptics without a backend every call is a counted no-op" {
