@@ -151,7 +151,9 @@ void main() {
         highp vec3 hc = scrub(texture(world, uv).rgb);
         if (shape.z > 0.0) hc += scrub(texture(bloom, uv).rgb) * shape.z;
         if (look.x != 1.0) hc = min(hc * look.x, vec3(65000.0));
-        if (look.y > 0.5) {
+        // Neutral 2D is the identity below its shoulder (0.76 in linear light, 0.8827 as an encoded value), so a pixel whose brightest
+        // channel is under 0.88 skips the gamma round trip (six pow calls) and keeps its value: most of a sprite scene.
+        if (look.y > 0.5 && !(look.y > 3.5 && max(hc.r, max(hc.g, hc.b)) < 0.88)) {
             highp vec3 lin = toLinear(hc);
             if (look.y < 1.5) hc = toDisplay(pbrNeutral(lin, true));
             else if (look.y < 3.5) hc = agx(lin, look.y > 2.5);

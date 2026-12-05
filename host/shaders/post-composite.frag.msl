@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 1c02648c280071b4678c2a5bce897ce734f70ce92173c1e07daa6848a5a0f31b
+// GabKit source SHA-256: e93eb64e343202efcf9a648aa79374a02fe27edaf59a18f970f9a7b7d3f34777
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -212,7 +212,27 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _62 [[buffer
         {
             hc = fast::min(hc * _62.look.x, float3(65000.0));
         }
-        if (_62.look.y > 0.5)
+        bool _604 = _62.look.y > 0.5;
+        bool _625;
+        if (_604)
+        {
+            bool _610 = _62.look.y > 3.5;
+            bool _623;
+            if (_610)
+            {
+                _623 = fast::max(hc.x, fast::max(hc.y, hc.z)) < 0.87999999523162841796875;
+            }
+            else
+            {
+                _623 = _610;
+            }
+            _625 = !_623;
+        }
+        else
+        {
+            _625 = _604;
+        }
+        if (_625)
         {
             float3 param_2 = hc;
             float3 lin = toLinear(param_2);
@@ -220,8 +240,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _62 [[buffer
             {
                 float3 param_3 = lin;
                 bool param_4 = true;
-                float3 _621 = pbrNeutral(param_3, param_4);
-                float3 param_5 = _621;
+                float3 _642 = pbrNeutral(param_3, param_4);
+                float3 param_5 = _642;
                 hc = toDisplay(param_5);
             }
             else
@@ -230,15 +250,15 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _62 [[buffer
                 {
                     float3 param_6 = lin;
                     bool param_7 = _62.look.y > 2.5;
-                    float3 _638 = agx(param_6, param_7);
-                    hc = _638;
+                    float3 _658 = agx(param_6, param_7);
+                    hc = _658;
                 }
                 else
                 {
                     float3 param_8 = lin;
                     bool param_9 = false;
-                    float3 _644 = pbrNeutral(param_8, param_9);
-                    float3 param_10 = _644;
+                    float3 _664 = pbrNeutral(param_8, param_9);
+                    float3 param_10 = _664;
                     hc = toDisplay(param_10);
                 }
             }
@@ -249,17 +269,17 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _62 [[buffer
     if (_62.shape.w > 0.0)
     {
         float3 g = c;
-        bool _666 = _62.grade.y > 0.5;
-        bool _672;
-        if (_666)
+        bool _686 = _62.grade.y > 0.5;
+        bool _692;
+        if (_686)
         {
-            _672 = _62.grade.z > 0.0;
+            _692 = _62.grade.z > 0.0;
         }
         else
         {
-            _672 = _666;
+            _692 = _686;
         }
-        if (_672)
+        if (_692)
         {
             int2 param_11 = pix + int2(_62.fx.zw);
             g += float3(((bayer8(param_11) - 0.5) * _62.grade.z) / (_62.grade.x - 1.0));
@@ -284,17 +304,17 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _62 [[buffer
     }
     if (_62.look.z > 0.0)
     {
-        float _773;
+        float _793;
         if (_62.look.w > 0.0)
         {
             int2 param_15 = pix + int2(_62.fx.zw);
-            _773 = mix(0.5, bayer8(param_15), _62.look.w);
+            _793 = mix(0.5, bayer8(param_15), _62.look.w);
         }
         else
         {
-            _773 = 0.5;
+            _793 = 0.5;
         }
-        float t = _773;
+        float t = _793;
         c = floor((fast::clamp(c, float3(0.0), float3(1.0)) * _62.look.z) + float3(t)) / float3(_62.look.z);
     }
     out.pixel = float4(fast::clamp(c, float3(0.0), float3(1.0)), 1.0);
