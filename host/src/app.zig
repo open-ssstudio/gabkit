@@ -997,7 +997,7 @@ pub fn Callbacks(comptime Game: type) type {
             };
             errdefer device.deinit();
             host.crash.refreshModules();
-            // Before the swapchain: its size comes from the window's buffers.
+            // Before the swapchain, so the first one is already the right size. A resume or a rotation makes SDL recreate it at the scale.
             host.surface.setWindow(window);
             host.surface.setScale(config.android.surface_scale);
             if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, window)) return error.SwapchainInit;
@@ -1115,7 +1115,6 @@ pub fn Callbacks(comptime Game: type) type {
             }
             if (life.low_memory) try deliverGame(state, .low_memory);
             if (life.resumed) {
-                host.surface.apply(ctx.window);
                 host.power.reapplyFrameCap();
                 host.watchdog.foreground();
                 host.haptics.resumed();
@@ -1544,8 +1543,6 @@ pub fn Callbacks(comptime Game: type) type {
             host.haptics.noteInput(e);
             switch (e.type) {
                 sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, sdl.SDL_EVENT_WINDOW_SAFE_AREA_CHANGED => {
-                    // A rotation or a new surface forgets the buffer size.
-                    if (e.type == sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED and host.surface.active()) host.surface.apply(ctx.window);
                     ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
                     ctx.syncGestures();
                     try deliver(state, .{ .resized = ctx.metrics });

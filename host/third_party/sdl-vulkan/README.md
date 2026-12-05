@@ -1,7 +1,7 @@
 # SDL Vulkan patch
 
-Three independent edits to SDL 3.4.20's `SDL_gpu_vulkan.c`: deferred texture transitions (below), the persistent pipeline cache
-and per-pass GPU timestamp queries (the last two sections).
+Four independent edits to SDL 3.4.20's `SDL_gpu_vulkan.c`: deferred texture transitions (below), the persistent pipeline cache,
+per-pass GPU timestamp queries and the Android surface scale (the last three sections).
 
 ## Texture creation
 
@@ -114,3 +114,19 @@ Limits: untested on a Mali device here (desktop Vulkan covers it); only the one 
 bottom-of-pipe, so on a GPU that overlaps the vertex work of a pass with the fragment work of the one before, that overlap is charged to
 whichever pair sees it. Re-check on an SDL upgrade: the SHA-256 guard stops the build, then confirm the six pass functions, `VULKAN_Submit`, `VULKAN_Cancel` and `VULKAN_AcquireCommandBuffer` still look as
 the edits assume.
+
+## Android surface scale (GKIT-91)
+
+SDL 3.4.20 sizes a Vulkan swapchain from `SDL_GetWindowSizeInPixels` (`VULKAN_ClaimWindow`, and the pixel-size event while it runs) and clamps it to
+the surface's extent limits, and `vkCreateSwapchainKHR` then overrides any `ANativeWindow_setBuffersGeometry`. A smaller swapchain therefore
+has to be asked for in the swapchain itself. About 50 added lines, Android only (`#ifdef SDL_PLATFORM_ANDROID`; other platforms get a no-op export):
+
+- `gkSurfaceScaleBits`, the bits of a float in (0, 1], 1 by default, is read in `VULKAN_INTERNAL_CreateSwapchain` after SDL computed the extent. A scale
+  below 1 makes the extent `floor(window pixels * scale + 0.5)` per side (at least 1, inside the surface's min and max extent). The window's own size
+  (`swapchainCreateWidth`, `swapchainCreateHeight`) is not touched, so a rotation or a resume recreates the swapchain at the scale again.
+- `GK_SetVulkanSurfaceScale(window, scale)` sets it (out of range or NaN is 1). When the value changes, the window's `needsSwapchainRecreate` is set, so the
+  swapchain is rebuilt at the next acquire. A window not claimed yet only gets the value for its first swapchain.
+- `host/src/surface.zig` calls it (before the window is claimed, and from `host.app.setSurfaceScale`) and mirrors the rounding in `bufferSize`.
+
+Limits: a driver may clamp the extent, so the host trusts the acquired size over its own plan. SDL ignores `VK_SUBOPTIMAL_KHR` on Android, so a swapchain that
+differs from the surface does not recreate every frame. Untested on a Mali device here.

@@ -1547,3 +1547,80 @@ test "point shader selects the CPU diamond bins across all quadrants" {
     };
     try std.testing.expect(checked >= 1000);
 }
+
+fn splitTexel(pixels: []const u8, width: usize, x: usize, y: usize) [3]u8 {
+    const at = (y * width + x) * 4;
+    return .{ pixels[at], pixels[at + 1], pixels[at + 2] };
+}
+
+fn expectColor(label: []const u8, actual: [3]u8, expected: [3]u8, tolerance: u8) !void {
+    for (actual, expected) |a, e| {
+        if ((if (a > e) a - e else e - a) > tolerance) {
+            std.debug.print("{s}: got {any}, expected {any}\n", .{ label, actual, expected });
+            return error.PixelMismatch;
+        }
+    }
+}
+
+// Android surface scale (docs/host.md "Surface scale"): the frame is laid out in the window's 100 x 100 pixels and the swapchain
+// texture is 80 x 80 (scale 0.8). Everything must land where the layout says, scaled, and the whole layout must be on the texture.
+test "a frame laid out in window pixels fills a smaller target through post, world and light, uncropped and aligned" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .bloom_mips = 0 });
+    const layout = [2]u32{ 100, 100 };
+    const tex = 80;
+    var target = try gpu.Offscreen.init(device, tex, tex);
+    defer target.deinit();
+    try drawer.warm(.{ .target = target });
+    var pixels: [tex * tex * 4]u8 = undefined;
+
+    // The world: blue everywhere, red over the lower right quarter of the layout (50..100).
+    const red = rgb(255, 0, 0);
+    const blue = rgb(0, 0, 255);
+    const scene = [_]gpu.World{ solid(0, 0, 100, 100, blue), solid(50, 50, 50, 50, red) };
+    {
+        const layers = [_]gpu.Layer{ .post_world, .{ .world = &scene }, .{ .post = .{ .tonemap = .none } } };
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        _ = try drawer.renderLaidOut(target, layout, .{ .clear = black, .layers = &layers });
+    }
+    try target.readRgba(&pixels);
+    try expectColor("top left", splitTexel(&pixels, tex, 0, 0), .{ 0, 0, 255 }, 2);
+    try expectColor("blue before the red edge, x", splitTexel(&pixels, tex, 37, 60), .{ 0, 0, 255 }, 2);
+    try expectColor("red after the edge, x", splitTexel(&pixels, tex, 43, 60), .{ 255, 0, 0 }, 2);
+    try expectColor("blue before the red edge, y", splitTexel(&pixels, tex, 60, 37), .{ 0, 0, 255 }, 2);
+    try expectColor("red after the edge, y", splitTexel(&pixels, tex, 60, 43), .{ 255, 0, 0 }, 2);
+    try expectColor("bottom right corner", splitTexel(&pixels, tex, tex - 1, tex - 1), .{ 255, 0, 0 }, 2);
+    try expectColor("top right corner", splitTexel(&pixels, tex, tex - 1, 0), .{ 0, 0, 255 }, 2);
+
+    // The lit world: ambient 64 and a point light at layout (75, 75), radius 40, so at texel (60, 60), radius 32.
+    const lit_world = [_]gpu.World{solid(0, 0, 100, 100, world_color)};
+    const points = [_]gpu.PointLight{.{ .pos = .{ 75, 75 }, .radius = 40, .falloff = 1 }};
+    {
+        const layers = [_]gpu.Layer{ .post_world, .{ .world = &lit_world }, .{ .lights = .{ .ambient = rgb(64, 64, 64), .point = &points } }, .{ .post = .{ .tonemap = .none } } };
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        _ = try drawer.renderLaidOut(target, layout, .{ .clear = black, .layers = &layers });
+    }
+    try target.readRgba(&pixels);
+    const centre = splitTexel(&pixels, tex, 60, 60);
+    const left = splitTexel(&pixels, tex, 42, 60);
+    const right = splitTexel(&pixels, tex, 78, 60);
+    const up = splitTexel(&pixels, tex, 60, 42);
+    const down = splitTexel(&pixels, tex, 60, 78);
+    // Brightest at the light, the same at equal distances (a shifted or stretched light target breaks this), dark far from it.
+    try expectColor("light centre", centre, .{ world_color.r, world_color.g, world_color.b }, 12);
+    try expectColor("light, left and right", left, right, 6);
+    try expectColor("light, up and down", up, down, 6);
+    try expectColor("light, horizontal and vertical", left, up, 6);
+    try std.testing.expect(left[0] < centre[0] - 4);
+    const far = splitTexel(&pixels, tex, 4, 4);
+    try expectColor("ambient only", far, .{ world_color.r / 4, world_color.g / 4, world_color.b / 4 }, 4);
+    // The light target must not stop short of the right and bottom edges: the corner beyond the radius is ambient, not black.
+    try expectColor("ambient at the lower left", splitTexel(&pixels, tex, 4, tex - 5), .{ world_color.r / 4, world_color.g / 4, world_color.b / 4 }, 4);
+    try expectColor("ambient at the upper right", splitTexel(&pixels, tex, tex - 5, 4), .{ world_color.r / 4, world_color.g / 4, world_color.b / 4 }, 4);
+}
