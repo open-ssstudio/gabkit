@@ -4,6 +4,7 @@ const draw = host.ui.draw;
 const sdl = host.sdl;
 const Rect = draw.Rect;
 const materials = @import("materials.zig");
+const shape2d = @import("shape2d.zig");
 
 pub const Texture = struct {
     handle: *sdl.SDL_GPUTexture,
@@ -91,6 +92,8 @@ pub const Sprite = struct {
 pub const World = union(enum) {
     sprite: Sprite,
     solid: struct { dst: Rect, tint: draw.Color, blend: Blend = .straight_alpha },
+    /// A 2D shape (`gpu.Shape`); needs `Drawer.enableShapes`.
+    shape: shape2d.Shape,
 };
 
 pub const GlyphStyle = extern struct {
@@ -235,6 +238,8 @@ pub const Run = struct {
     post: bool = false,
     /// Point lights (quads of the light pass whose fragment shader draws the falloff; no texture is bound).
     light: bool = false,
+    /// 2D shapes (`shape2d`): quads whose fragment shader draws a distance field; no texture is bound.
+    shape: bool = false,
     /// The multiply of the light target onto the world, vertex-less, at the end of the world pass. Always `instanced` too.
     light_apply: bool = false,
 };
@@ -260,6 +265,8 @@ pub const Batch = struct {
     mask: draw.MaskRefs = draw.no_masks,
     /// The next `quad` run is a point light (`pointLight` sets and restores it).
     light: bool = false,
+    /// The next `quad` run is a 2D shape (`shapeQuad` sets and restores it).
+    shape: bool = false,
 
     pub fn init(a: std.mem.Allocator, max_quads: u32) !Batch {
         const vertices = try a.alloc(Vertex, @as(usize, max_quads) * 4);
@@ -541,12 +548,36 @@ pub const Batch = struct {
         run.count += 6;
     }
 
+    /// One 2D shape as a quad (shape2d.zig, shapes/shape.frag): no texture is bound, `solid` is only a handle the run carries.
+    /// Shapes in a row share one run. A shape with nothing to draw adds nothing.
+    pub fn shapeQuad(batch: *Batch, solid: Texture, s: shape2d.Shape) void {
+        const clip = batch.clips[batch.depth];
+        if (clip.left == clip.right or clip.top == clip.bottom) return;
+        const q = s.quad() orelse return;
+        std.debug.assert(batch.used < batch.vertices.len);
+        batch.shape = true;
+        defer batch.shape = false;
+        const run = batch.nextRun(solid, .sprite_linear, .alpha, false, false, clip, batch.moving_stack[batch.depth]);
+        const style: GlyphStyle = .{
+            .layer_and_slot = q.flags,
+            .mode = q.mode,
+            .outline = q.outline,
+            .shadow = q.shadow,
+            .offset_and_bold = q.extra,
+        };
+        for (0..4) |i| {
+            batch.vertices[batch.used] = .{ .xy = q.xy[i], .uv = q.uv[i], .tint = s.color, .glyph = style };
+            batch.used += 1;
+        }
+        run.count += 6;
+    }
+
     fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, wrap: bool, clip: Clip, moving_clip: u32) *Run {
         const local = batch.used % batch.chunk_vertices;
         const array = texture.layers != 0;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.wrap == wrap and last.material == batch.material and std.meta.eql(last.mask, batch.mask) and last.light == batch.light and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
+            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.wrap == wrap and last.material == batch.material and std.meta.eql(last.mask, batch.mask) and last.light == batch.light and last.shape == batch.shape and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
                 // A mixed run keeps its draw boundary and uses shader premultiplication.
                 if (last.paint_slot != batch.paint_slot) last.paint_slot = 0;
                 last.straight_only = last.straight_only and straight;
@@ -555,7 +586,7 @@ pub const Batch = struct {
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .wrap = wrap, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .material = batch.material, .mask = batch.mask, .light = batch.light, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .wrap = wrap, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .material = batch.material, .mask = batch.mask, .light = batch.light, .shape = batch.shape, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 
