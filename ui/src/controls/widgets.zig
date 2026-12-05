@@ -50,7 +50,10 @@ pub const Value = struct {
 fn quantize(v: *const Value, x: f32) f32 {
     const r = std.math.clamp(x, v.min, v.max);
     if (v.step <= 0) return r;
-    return std.math.clamp(v.min + @round((r - v.min) / v.step) * v.step, v.min, v.max);
+    // Steps count from the minimum, unless it is so far out (an unbounded float, a 64-bit integer) that `r - min` would
+    // overflow or lose every digit: then from zero.
+    const base: f32 = if (@abs(v.min) <= 1e6) v.min else 0;
+    return std.math.clamp(base + @round((r - base) / v.step) * v.step, v.min, v.max);
 }
 
 fn unit(v: *const Value) f32 {

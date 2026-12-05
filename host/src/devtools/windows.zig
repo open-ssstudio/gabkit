@@ -1,16 +1,23 @@
-//! The dev shell's four floating windows: their names, minimum sizes and the first-run layout. The window control
-//! (`gk_ui_controls.window`) owns the behaviour and the layout file's format; this file only says what the dev tools put
-//! in it. The file sits next to the overrides file and is written by `dev.zig` with an atomic replace.
+//! The dev shell's windows: the four built-in ones (names, minimum sizes, the first-run layout) and the ones a game adds
+//! with `dev.window`. The window control (`gk_ui_controls.window`) owns the behaviour and the layout file's format; this
+//! file only says what the dev tools put in it. The file sits next to the overrides file and is written by `dev.zig` with
+//! an atomic replace.
 const std = @import("std");
 const kit = @import("gk_ui_controls");
+const game_window = @import("game_window.zig");
 
 pub const file_name = "devtools-windows.json";
 pub const State = kit.window.State;
 pub const Rect = kit.window.Rect;
 
 pub const Win = enum(u8) { tunables, profiler, world, console };
+/// The built-in windows. A game's windows follow them in the set, in the order the game registered them.
 pub const count = std.enums.values(Win).len;
-pub const max_file_bytes = kit.window.Set.writeBound(count);
+pub const max_total = count + game_window.max_windows;
+comptime {
+    std.debug.assert(max_total <= kit.window.max_windows);
+}
+pub const max_file_bytes = kit.window.Set.writeBound(max_total);
 /// What the dev tools read of a layout file: a larger or truncated file fails to parse and the defaults apply.
 pub const max_read_bytes = kit.window.Set.max_file_bytes;
 
@@ -24,6 +31,17 @@ pub const configs = [count]kit.window.Config{
     .{ .name = "world", .title = "World", .min_w = 240, .min_h = 140 },
     .{ .name = "console", .title = "Console", .min_w = 320, .min_h = 130 },
 };
+
+/// A game window's smallest size: a title bar and two rows.
+const game_min_w: f32 = 200;
+const game_min_h: f32 = 24 + 2 * 22 + 12;
+/// The grid inside a game window's body: the padding around it and the height of one row.
+pub const game_pad: f32 = 6;
+pub const game_row: f32 = 22;
+
+pub fn gameConfig(w: *const game_window.Window) kit.window.Config {
+    return .{ .name = w.name(), .title = w.title(), .min_w = game_min_w, .min_h = game_min_h };
+}
 
 /// The area the windows live in for a canvas of this size.
 pub fn bounds(w: f32, h: f32) Rect {
@@ -83,6 +101,18 @@ pub fn defaults(w: f32, h: f32) [count]State {
     list[@intFromEnum(Win.world)] = .{ .rect = world, .visible = false };
     for (stacking, 1..) |win, z| list[@intFromEnum(win)].z = @intCast(z);
     return list;
+}
+
+/// A game window's first-run state: closed, floating near the top left, each one a little lower and further right than
+/// the one before, tall enough for all of its rows where the canvas allows.
+pub fn gameDefault(w: *const game_window.Window, k: usize, canvas_w: f32, canvas_h: f32) State {
+    const b = bounds(canvas_w, canvas_h);
+    const step: f32 = 26 * @as(f32, @floatFromInt(k));
+    const width = @min(w.width, b.w - 2 * gap);
+    const want = 24 + 2 * game_pad + game_row * @as(f32, @floatFromInt(w.rows.slots.len)) + 2;
+    const x = @min(b.x + gap + step, b.x + b.w - width);
+    const y = @min(b.y + gap + step, b.y + @max(0, b.h - game_min_h));
+    return .{ .rect = .{ .x = x, .y = y, .w = width, .h = @min(want, b.h - (y - b.y)) }, .visible = false };
 }
 
 fn overlaps(a: Rect, b: Rect) bool {

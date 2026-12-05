@@ -190,14 +190,23 @@ The dev UI is a thin shell (menu bar, toolbar, status bar) and four floating win
 
 | Key | Does |
 |---|---|
-| F1 | Show or hide the shell and every open window |
+| F1 | Show or hide the shell and every open window (`dev.init(gpa, .{ .toggle_keys = &.{ .f1, .ctrl_p } })` picks others, no SDL event filter needed) |
 | backtick | Open or close the Console (alone over the game when the shell is closed) |
 | Ctrl+S | Save overrides to `tune/overrides.json` (`--tune-file PATH` for another file) |
 | Ctrl+F | Raise Tunables and focus its search |
 | Esc | Leave a text field; close a Console shown alone |
 
-- Windows drag by the title bar, resize from any edge, fold and close; View reopens them. The layout persists in
-  `devtools-windows.json` beside the overrides file.
+- Windows drag by the title bar, resize from any edge, fold and close; View reopens them. Drop a window on another's title
+  bar to make tabs, or within 40 px of the left, right or bottom edge to snap it into a column that follows the canvas;
+  the free middle stays the game and a press reaches it only outside every window. The layout persists in
+  `devtools-windows.json` beside the overrides file (version 3; a version-2 file reads as all floating).
+- **A window of your own:** `try dev.window("director", .{ .title = "Director", .rows = 12 }, &game, draw)` after `init`
+  and before the shell first opens, with `fn draw(game: *Game, rows: *gk.Rows) void` calling `rows.text("Wave {d}", .{n})`,
+  `rows.value("Rate", &game.rate)` (bool, integer, float or enum; `rows.valueIn(label, ptr, .{ .min, .max, .step })`) and
+  `if (rows.button("Skip")) ...` (true once after the click). Up to 8 windows and 64 rows each, allocated once. The callback
+  runs only while the window is open, at most 10 times a second or at once after input, so keep the state in your own
+  fields. Without `agent-control` the call is an empty stub that never refers to the callback. Not for ImGui-style
+  immediate layouts: rows only.
 - The toolbar has pause, step, speed, **Back** (one tick; Shift: one image) and **Live** when the rewind history is on,
   the quality tier (`dev.onQuality(context, callback)`), capture, save and the build slot. The status bar shows fps,
   frame time, Work, Wait, `GPU~` and allocations, and `hist 30 s | 3410 / 3600 | IN HISTORY` while rewound.

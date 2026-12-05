@@ -947,15 +947,24 @@ configs outnumber the buffer or `max_windows`.
   shown alone over a game); `open(i)` is true for a visible or transient window, and the saved `visible` is untouched.
   Raising or folding a transient window does not mark the layout dirty.
 - **Order and layout.** Z-order is the sibling order (`Tree.moveNode` and `Screen.moveNode` reorder authored
-  siblings). `State{rect, collapsed, z, visible, opacity}` is the serialisable part: `write(w)` and `parse(bytes)` read
-  and write a name-keyed JSON array (clamped, unknown windows skipped, version 2; a file is at most
-  `Set.max_file_bytes`, 4 KiB, and lists at most `max_windows` windows). `parse` returns `error.NotALayout` for bytes it
+  siblings). `State{rect, collapsed, z, visible, opacity, dock, group, active, slot}` is the serialisable part: `write(w)` and `parse(bytes)` read
+  and write a name-keyed JSON array (clamped, unknown windows skipped, version 3, see Docking and [formats/window-layout.md](formats/window-layout.md); a file is at most
+  `Set.max_file_bytes`, 6 KiB, and lists at most `max_windows` windows). `parse` returns `error.NotALayout` for bytes it
   does not take and `error.OutOfMemory` when its fixed scratch runs out, and changes nothing either way.
   `resetLayout(defaults)` restores a layout; a default `State.z` above zero sets the stacking order. The control does no file I/O; the host
   writes the file atomically.
-- **Docking (planned).** Docking for the scene editor builds on this same control: a drop target splits or tabs a
-  `Set` window into a splitter pane, and the saved `State` grows a dock slot. That is layout version 3, and `parse`
-  must then migrate version-2 files (every window floating) instead of rejecting them, so saved layouts survive.
+- **Docking.** Windows float, tab or snap to the left, right or bottom edge of `setBounds` (no split tree: a column is a
+  list of windows that share its length). `State` carries `dock` (`Dock`: float, left, right, bottom), `slot` (the order on
+  an edge), `group` (0 for none; windows of one nonzero group are the tabs of one frame) and `active` (the shown tab), and
+  `Set.dock_size` how far the columns reach in and how tall the bottom strip is. Members of a group share their rectangle,
+  fold and dock, so a drag, resize or fold of one moves them all; only the active member is `open`, so the other frames
+  stay hidden and `at` finds one window per frame. The tabs are drawn by the owner in the title bar from `tabCount`,
+  `tabMember`, `tabIndex` and `tabRect(i, k)` (a press on one is `Part.tab` with `Hit.tab`). A title drag that moves past
+  the slop takes a tab out of its group and a docked window off its edge (back to `float_size`), and `Set.drop` then
+  holds where releasing would land: `Drop{none, tab, edge}`, from `dropAt` (a title bar of another window, else within 40 px
+  of an edge). `dropPreview()` is the rectangle to highlight. `layoutDocks` places the columns from `dock_size` and the
+  bounds (they shrink below the windows' minimum width rather than leave the game under a quarter of the width or 160 px), so `setBounds` (a canvas resize) lays them out again. `dockTo` and `undock` are the same operations a drag runs. The layout is version 3 (`dock_sizes` and the four fields per window); `parse` reads
+  version 2 as all-floating and repairs damaged groups. The file is at most `Set.max_file_bytes`, 6 KiB.
 
 ### Paint tables
 

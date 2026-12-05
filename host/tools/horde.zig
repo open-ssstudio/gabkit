@@ -187,6 +187,28 @@ const HordeTuning = struct {
     pub const tune = .{ .speed = .{ .min = 0, .max = 4, .step = 0.05, .unit = "x", .doc = "Simulation speed of the horde demo." } };
 };
 
+/// The values behind the demo's dev window (`dev.window`): a few rows of each kind.
+const GameRows = struct {
+    boost: f32 = 1,
+    lives: u32 = 3,
+    shield: bool = false,
+    clicks: u32 = 0,
+    runs: u32 = 0,
+};
+
+fn drawGameRows(w: *Window, rows: *host.devtools.Rows) void {
+    const g = &w.game_rows;
+    g.runs += 1;
+    rows.text("Enemies {d}   presses {d}", .{ w.demo.count, w.presses });
+    rows.valueIn("Boost", &g.boost, .{ .min = 0, .max = 4, .step = 0.1 });
+    rows.value("Lives", &g.lives);
+    rows.value("Shield", &g.shield);
+    if (rows.button("Add a life")) {
+        g.clicks += 1;
+        g.lives += 1;
+    }
+}
+
 const Options = struct {
     mode: Mode = .{},
     action: union(enum) {
@@ -1398,6 +1420,8 @@ const Window = struct {
     tuning: if (host.devtools.enabled) HordeTuning else void = if (host.devtools.enabled) .{} else {},
     touched: bool = false,
     presses: u32 = 0,
+    /// What the demo's own dev window edits and counts, for the `--devtools` checks.
+    game_rows: GameRows = .{},
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
         w.* = .{};
@@ -1416,6 +1440,7 @@ const Window = struct {
                 for (0..6) |i| _ = try w.shot_world.crates.add(.{ .hp = @intCast(40 + 9 * i), .team = if (i % 2 == 0) .cat else .dog, .burning = i == 3 });
                 w.dev.commands.world = host.devtools.world_source.of(ShotWorld, &w.shot_world);
             }
+            try w.dev.window("horde_game", .{ .title = "Horde", .rows = 8 }, w, drawGameRows);
             try w.dev.command("set_enemy_count", setEnemyCount, w, .{ .doc = "Set the number of enemies in the demo.", .example = "gk-ctl call set_enemy_count --json '{\"n\":300}'" });
             if (window_opts.devtools_check) {
                 try w.dev.command("dt1.expect_speed", expectSpeed, w, .{});
@@ -1424,6 +1449,15 @@ const Window = struct {
                 try w.dev.command("dt1.window", windowAction, w, .{});
                 try w.dev.command("dt1.world_go", worldGo, w, .{});
                 try w.dev.command("dt1.expect_open", expectOpen, w, .{});
+                try w.dev.command("dt1.drag_window", dragWindow, w, .{});
+                try w.dev.command("dt1.expect_layout", expectLayout, w, .{});
+                try w.dev.command("dt1.expect_tabs", expectTabs, w, .{});
+                try w.dev.command("dt1.expect_dock", expectDock, w, .{});
+                try w.dev.command("dt1.expect_shown", expectShown, w, .{});
+                try w.dev.command("dt1.expect_width", expectWidth, w, .{});
+                try w.dev.command("dt1.expect_middle", expectMiddle, w, .{});
+                try w.dev.command("dt1.expect_game", expectGame, w, .{});
+                try w.dev.command("dt1.click_game", clickGame, w, .{});
                 try w.dev.command("dt1.expect_collapsed", expectCollapsed, w, .{});
                 try w.dev.command("dt1.expect_rect", expectRect, w, .{});
                 try w.dev.command("dt1.opacity", setOpacity, w, .{});
@@ -1500,6 +1534,132 @@ const Window = struct {
     fn expectOpen(w: *Window, name: []const u8, on: bool) !void {
         const set, const i = try windowIndex(w, name);
         if (set.open(i) != on) return error.UnexpectedWindowOpen;
+    }
+
+    /// Drags a window by its title bar through the set's own press, move and release, as a pointer would: `target` is `left`,
+    /// `right`, `bottom`, `float` (the middle of the game) or `tab:NAME` (the title bar of that window).
+    fn dragWindow(w: *Window, name: []const u8, target: []const u8) !void {
+        const set, const i = try windowIndex(w, name);
+        const b = set.bounds;
+        // The target is raised first so nothing covers its title bar, then the dragged window comes to the front.
+        if (std.mem.startsWith(u8, target, "tab:")) set.raise(set.index(target[4..]) orelse return error.UnknownWindow);
+        set.show(i);
+        var x = b.x + b.w / 2;
+        var y = b.y + b.h / 2;
+        if (std.mem.eql(u8, target, "left")) {
+            x = b.x + 8;
+        } else if (std.mem.eql(u8, target, "right")) {
+            x = b.x + b.w - 8;
+        } else if (std.mem.eql(u8, target, "bottom")) {
+            y = b.y + b.h - 8;
+        } else if (std.mem.startsWith(u8, target, "tab:")) {
+            const other = set.index(target[4..]) orelse return error.UnknownWindow;
+            const r = set.items[other].state.rect;
+            x = r.x + 24;
+            y = r.y + 10;
+        } else if (!std.mem.eql(u8, target, "float")) return error.UnknownTarget;
+        const r = set.items[i].state.rect;
+        const hit = set.press(r.x + 24, r.y + 10) orelse return error.DragMissedWindow;
+        if (hit.window != i) return error.DragMissedWindow;
+        // Out to the middle first: a short move would stay under the drag slop and count as a click.
+        _ = set.move(b.x + b.w / 2, b.y + b.h / 2);
+        _ = set.move(x, y);
+        _ = set.release();
+    }
+
+    /// Every open window is wholly inside the bounds and drawn where its state says; docked columns leave the game its room.
+    fn expectLayout(w: *Window) !void {
+        const panel = w.dev.panel orelse return error.MissingPanel;
+        const set = &panel.set;
+        const b = set.bounds;
+        var left: f32 = b.x;
+        var right: f32 = b.x + b.w;
+        for (set.items, 0..) |item, i| {
+            if (!set.open(i)) continue;
+            const r = item.state.rect;
+            if (r.x < b.x - 0.5 or r.y < b.y - 0.5 or r.x + r.w > b.x + b.w + 0.5 or r.y + r.h > b.y + b.h + 0.5) {
+                std.debug.print("window {s} is at {d} {d} {d} {d}, outside the bounds {d} {d} {d} {d}\n", .{ item.name, r.x, r.y, r.w, r.h, b.x, b.y, b.w, b.h });
+                return error.WindowOutsideBounds;
+            }
+            const shown = set.shown(i);
+            const node = (try panel.screen.read(item.binding.?.frame)).rect;
+            if (@abs(node.x - shown.x) > 1.5 or @abs(node.y - shown.y) > 1.5 or @abs(node.w - shown.w) > 1.5 or @abs(node.h - shown.h) > 1.5) {
+                std.debug.print("window {s} is drawn at {d} {d} {d} {d}, its state is {d} {d} {d} {d}\n", .{ item.name, node.x, node.y, node.w, node.h, shown.x, shown.y, shown.w, shown.h });
+                return error.UnexpectedWindowNodeRect;
+            }
+            if (item.state.dock == .left) left = @max(left, r.x + r.w);
+            if (item.state.dock == .right) right = @min(right, r.x);
+        }
+        const room = @min(160, b.w * 0.25);
+        if (right - left < room - 0.5) {
+            std.debug.print("the game has {d} px between the columns, expected {d}\n", .{ right - left, room });
+            return error.NoRoomForTheGame;
+        }
+    }
+
+    fn expectTabs(w: *Window, name: []const u8, n: usize) !void {
+        const set, const i = try windowIndex(w, name);
+        if (set.tabCount(i) != n) {
+            std.debug.print("window {s} has {d} tabs, expected {d}\n", .{ name, set.tabCount(i), n });
+            return error.UnexpectedTabs;
+        }
+    }
+
+    fn expectDock(w: *Window, name: []const u8, dock: []const u8) !void {
+        const set, const i = try windowIndex(w, name);
+        if (!std.mem.eql(u8, @tagName(set.items[i].state.dock), dock)) return error.UnexpectedDock;
+    }
+
+    /// `name` is the shown tab of its group (or a window of its own that is open).
+    fn expectShown(w: *Window, name: []const u8) !void {
+        const set, const i = try windowIndex(w, name);
+        if (!set.open(i)) return error.WindowNotShown;
+    }
+
+    /// The window's stored width, within a pixel and a half.
+    fn expectWidth(w: *Window, name: []const u8, width: f32) !void {
+        const set, const i = try windowIndex(w, name);
+        if (@abs(set.items[i].state.rect.w - width) > 1.5) {
+            std.debug.print("window {s} is {d} wide, expected {d}\n", .{ name, set.items[i].state.rect.w, width });
+            return error.UnexpectedWindowWidth;
+        }
+    }
+
+    /// A press in the free middle of the screen (between the columns, above the bottom strip) hits no window.
+    fn expectMiddle(w: *Window) !void {
+        const panel = w.dev.panel orelse return error.MissingPanel;
+        const set = &panel.set;
+        var left: f32 = set.bounds.x;
+        var right: f32 = set.bounds.x + set.bounds.w;
+        var bottom: f32 = set.bounds.y + set.bounds.h;
+        for (set.items, 0..) |item, i| {
+            if (!set.open(i)) continue;
+            const r = item.state.rect;
+            switch (item.state.dock) {
+                .left => left = @max(left, r.x + r.w),
+                .right => right = @min(right, r.x),
+                .bottom => bottom = @min(bottom, r.y),
+                .float => {},
+            }
+        }
+        // A floating window may stand in the middle; a docked one never does.
+        const hit = set.at((left + right) / 2, (set.bounds.y + bottom) / 2) orelse return;
+        if (set.items[hit.window].state.dock != .float) return error.MiddleIsNotTheGame;
+    }
+
+    /// `what` is `runs`, `clicks` or `lives`, `min` the least it may be.
+    fn expectGame(w: *Window, what: []const u8, min: u32) !void {
+        const value: u32 = if (std.mem.eql(u8, what, "runs")) w.game_rows.runs else if (std.mem.eql(u8, what, "clicks")) w.game_rows.clicks else if (std.mem.eql(u8, what, "lives")) w.game_rows.lives else return error.UnknownValue;
+        if (value < min) {
+            std.debug.print("game {s} is {d}, expected at least {d}\n", .{ what, value, min });
+            return error.UnexpectedGameValue;
+        }
+    }
+
+    /// Presses the dev window's "Add a life" button as a click on its row would.
+    fn clickGame(w: *Window) !void {
+        w.dev.game_windows[0].rows.queueClick(4);
+        w.dev.game_windows[0].wake = true;
     }
 
     fn expectCollapsed(w: *Window, name: []const u8, on: bool) !void {
