@@ -18,7 +18,7 @@ An Android app has the same two profiles (`host.addAndroidApp`, `profile = .dev 
 the **dev** APK builds `arm64-v8a` only and the **release** APK and AAB build `arm64-v8a` and `x86_64`
 (`Options.abis` overrides either; `docs/host.md` "Android APK"). A dev APK does not run on an x86_64 emulator unless the game opts in.
 
-C dependencies (SDL, FreeType, HarfBuzz) still compile through `zig cc` and are cached: only Zig code uses the own backend.
+C dependencies (SDL, FreeType, HarfBuzz) still compile through `zig cc` and are cached: only Zig code uses the own backend. The dev profile builds SDL with ReleaseFast and the host's stb image and Vorbis decoders at `-O2`, because Debug C (no optimization) made every restart wait on them: SDL's audio resampler alone took about 280 ms of a game's first tick. The release profile is unchanged.
 
 ```zig
 const std = @import("std");
@@ -566,6 +566,37 @@ each restart: version 1 into version 2 (a type changed, so the replay says the h
 build 4 (the same type, other behaviour, so the replay reports where the run first differs). `zig build
 live-restart-bench` does the same with 10,000 units on a ReleaseFast host with live control and prints the time from the
 build's end (`.finished`) to the first restored frame.
+
+### Where a restart's time goes
+
+Measured on this machine (Linux x86_64, RTX 3060, Debug dev profile, a restored restart of resss04, GKIT-81; `start` is the new
+game's process start to its `live` announce). The watcher edit-to-announce time is the whole restart: build, old game stop, new
+game start.
+
+| Phase | Time | Owner |
+|---|---:|---|
+| Rebuild after a game edit (incremental) | 0.3 to 0.45 s | build |
+| Old game stops (image write, `quit`, Vulkan device teardown) | 0.23 s | engine |
+| Process start, then SDL video init | 0.06 to 0.09 s, then 0.07 to 0.09 s | driver |
+| Vulkan probe and device creation | 0.30 s (0.09 and 0.21) | driver |
+| Pack read and verify, textures, meshes, VAT | 0.12 s | engine |
+| Effekseer pipelines, post passes, particles | 0.11 s | engine |
+| The game's map generation and World setup (Debug game code) | 1.0 s | game |
+| World image restore, rewind history start | 0.03 s, 0.04 s | engine |
+| Audio clips decode (first tick, SDL resampler) | 0.38 s before, 0.10 s after | engine |
+| `start` total | 4.5 s before, 2.0 s after | |
+| Edit to new game announced | 7.4 s before (6.5 to 11.6), 3.2 s after (3.05 to 3.5) | |
+
+Two things made the "before" column. A dev binary built with `-fincremental` read an empty C environment (the linker bug in
+`host/src/environ_fix.zig`), so `SDL_GetPrefPath` failed: no crash reports and no GabKit pipeline cache, and the GPU
+driver could not find its own shader disk cache either, so every restart compiled every pipeline again (2.5 s, in
+`prepareLights` and `preparePasses`). And SDL built as Debug C made the audio resampler slow. Both are fixed: the first
+call of the host repairs the environment, and the dev profile builds SDL with ReleaseFast.
+
+What is left is mostly not the engine's. The game's own Debug code is half of `start`; a game that wants a faster restart can
+make its map and World setup cheaper, or skip them when a restore follows (GKIT-79 would give that to games that adopt its
+hook, about 0.5 s of the 1.0 s). A cold page cache for the binary and pack changed nothing measurable, and neither did an empty
+GabKit pipeline cache file (the driver's own cache answers).
 
 ## Rewind
 
