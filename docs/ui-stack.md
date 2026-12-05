@@ -1022,13 +1022,23 @@ scale of the mask node work, and a mask nested in a rotated parent too.
 - **Runs:** any change of mask breaks a draw run, so a masked list costs one run per distinct mask. A frame with no
   mask emits byte-identical commands and uses the unmasked pipelines.
 - **Hit testing is not alpha-tested.** A masked-out pixel still receives taps; clip with `.clip` where hits matter.
-- **Limits:** the mask texture is sampled at layer 0 with the linear sampler; a sprite run with a material draws
-  unmasked; the raylib renderer ignores masks; a deferred mask texture that is not ready yet shows everything.
+- **Limits:** the mask texture is sampled at layer 0 with the linear sampler; a node's material is masked like its
+  sprite ([Materials](#materials)); the raylib renderer ignores masks; a deferred mask texture that is not ready yet shows everything.
   See [host.md](host.md#soft-masks) for the shaders and [ui-bin.md](formats/ui-bin.md) for format v8.
 
 Example and check: `cd host && zig build mask-demo -- --shot out.png` (icon-shaped mask, rotated mask, nine-slice rounded
 panel over a scrolling list, two-side fade strip over a horizontal scroll, inverted mask); `-- --frames DIR N` writes the scroll
 sequence and `-- --check` asserts pixels (also part of `zig build test`).
+
+### Materials
+
+A sprite node can draw with a material (a glow, scrim, liquid or custom shader of the host's, `gpu.Material`).
+`Tree.setMaterial(node, slot)` gives the node a one-based slot of the host's material table (`UiLayer.materials`); zero
+takes it back. The emitted sprite command carries it as `draw.Quad.material`, so the screen's format, the baked `.uib` and
+the command's other fields do not change, and the material is not carried over a hot reload. The material follows the
+node's paint pose and its soft masks like the sprite does. Only a plain sprite takes one: a nine-slice, text, rect
+lists and 3D views ignore it, and a filled or tiled sprite with a material fails the frame in the host. How the host draws
+it, what it costs and what a custom shader needs: [host.md](host.md#materials-on-ui-nodes).
 
 ### UI particles
 

@@ -11,9 +11,17 @@
 // GABKIT_MATERIAL_ABI is the version of this contract (the varyings, samplers and block binding below, and the
 // helper semantics). shaders.sh records it beside every compiled material (NAME.abi) and Drawer.registerMaterial
 // refuses a shader built against another one. Bump it with any change a compiled shader could notice.
+// -DMATERIAL_MASKED (with -DMATERIAL_STRAIGHT) builds the variant a UI node's material uses under a soft mask: it
+// declares the mask block and samplers of mask.glsl (set 3 binding 1, set 2 bindings 2 to 5) and materialResult scales the
+// result by softMask(), as the plain sprite's mask shader does. A game shader changes nothing for it.
 #ifndef GABKIT_MATERIAL_GLSL
 #define GABKIT_MATERIAL_GLSL
 #define GABKIT_MATERIAL_ABI 1
+#ifdef MATERIAL_MASKED
+#define MASK_UBO_BINDING 1
+#define MASK_SAMPLER_BASE 2
+#include "mask.glsl"
+#endif
 layout(location=0) in vec2 texcoord;
 layout(location=1) in vec4 color;
 layout(location=2) flat in vec4 mode;     // x: blend code, w: array layer
@@ -81,7 +89,14 @@ vec4 materialSource() {
 vec4 materialResult(vec4 c) {
 #ifdef MATERIAL_STRAIGHT
     c.rgb = c.a > 0.0 ? c.rgb / c.a : vec3(0.0);
+#ifdef MATERIAL_MASKED
+    // A transparent pixel (the padding of a glow) reads no mask texture.
+    if (c.a > 0.0) c.a *= softMask();
+#endif
 #else
+#ifdef MATERIAL_MASKED
+    c *= softMask();
+#endif
     if (mode.x == 2.0 || mode.x == 3.0)
         c.a = 0.0;
 #endif

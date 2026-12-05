@@ -338,6 +338,10 @@ pub const UiLayer = struct {
     paint_table: []const draw.PaintEntry = &.{},
     /// Soft masks (`CommandList.mask_table`); a command's `mask` indexes it. Mask sprites come from `textures`.
     mask_table: []const draw.MaskEntry = &.{},
+    /// The materials of the nodes that have one (`Tree.setMaterial`): a quad command's one-based `material` indexes it.
+    /// A table with entries makes the layer prepare fresh each frame, and the layer is never the cached first layer. Read
+    /// while the frame is prepared, so the contents may change every frame (docs/host.md "Materials on UI nodes").
+    materials: []const Material = &.{},
     textures: []const ?Texture = &.{},
     /// Optional entry for each command. Null uses Options.linear. Glyphs select their own filter.
     filters: []const ?Filter = &.{},
@@ -364,6 +368,11 @@ pub const UiLayer = struct {
     /// Whether `particles` lists anything: null and empty both mean no particle runs this frame.
     pub fn hasParticles(layer: UiLayer) bool {
         return if (layer.particles) |list| list.len != 0 else false;
+    }
+
+    /// Whether `materials` lists anything.
+    pub fn hasMaterials(layer: UiLayer) bool {
+        return layer.materials.len != 0;
     }
 };
 
@@ -470,6 +479,7 @@ pub const Frame = struct {
     ui_commands: []const draw.Command = &.{},
     ui_paint_table: []const draw.PaintEntry = &.{},
     ui_mask_table: []const draw.MaskEntry = &.{},
+    ui_materials: []const Material = &.{},
     ui_textures: []const ?Texture = &.{},
     ui_canvas_scale: f32 = 1,
     above_ui: []const World = &.{},
@@ -519,7 +529,7 @@ pub const Frame = struct {
     fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
         if (frame.layers.len != 0) {
             if (frame.below_ui.len != 0 or frame.ui_commands.len != 0 or
-                frame.ui_paint_table.len != 0 or frame.ui_mask_table.len != 0 or frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
+                frame.ui_paint_table.len != 0 or frame.ui_mask_table.len != 0 or frame.ui_materials.len != 0 or frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
             return frame.layers;
         }
         legacy.* = .{
@@ -528,6 +538,7 @@ pub const Frame = struct {
                 .commands = frame.ui_commands,
                 .paint_table = frame.ui_paint_table,
                 .mask_table = frame.ui_mask_table,
+                .materials = frame.ui_materials,
                 .textures = frame.ui_textures,
                 .canvas_scale = frame.ui_canvas_scale,
             } },
@@ -3580,7 +3591,7 @@ pub const Drawer = struct {
         // The built-in bloom's RGBA16F pipelines (the set's `hdr_ready` is not true yet, so the formats are named here).
         try drawer.builtin.bloom.ensure(&.{ .device = drawer.device, .formats = .{ dev.rgba, drawer.swapchain_format, postfx.hdr_format } });
         if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
-        if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format);
+        if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format, &drawer.materials);
         if (drawer.mask_particles_ready) try set.initMaskedParticles(drawer.device, postfx.hdr_format);
         if (drawer.material_particles_ready) try set.initMaterialParticles(drawer.device, postfx.hdr_format, &drawer.materials);
         // A scene3d layer inside the post_world bracket renders into the RGBA16F world target.
@@ -3823,7 +3834,10 @@ pub const Drawer = struct {
         geometry.mask = try frameMasks(display, refs, mask_base);
         defer geometry.mask = draw.no_masks;
         switch (cmd.*) {
-            .quad => |q| try uiQuad(geometry, q, try lookup(display.textures, q.texture), sample),
+            .quad => |q| {
+                const texture = try lookup(display.textures, q.texture);
+                if (q.material != 0) try drawer.uiMaterialQuad(geometry, display, q, texture, sample) else try uiQuad(geometry, q, texture, sample);
+            },
             .solid => |q| geometry.quad(.{
                 .texture = drawer.solid.?,
                 .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
@@ -3855,6 +3869,24 @@ pub const Drawer = struct {
             // A frame-by-frame run that `prepareParticles` records; the cached prefix never holds one.
             .particles => {},
         }
+    }
+
+    /// A UI quad with a material (`Quad.material`): drawn like a world sprite with that material, under the command's paint
+    /// pose and soft masks. The quad grows by the material's padding, and a fill or a tile has no room for it. A material
+    /// under a mask needs the masked variant of its shader. Such a layer is never cached (`UiLayer.hasMaterials`), so
+    /// `geometry` is the drawer's own batch, which the material state lives on.
+    fn uiMaterialQuad(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
+        std.debug.assert(geometry == &drawer.batch);
+        if (q.material > display.materials.len) return error.BadMaterialRef;
+        const m = &display.materials[q.material - 1];
+        if (m.id == .default) return uiQuad(geometry, q, texture, sample);
+        if (q.fill != null or q.repeat) return error.InvalidSpriteTile;
+        const array = texture.layers != 0;
+        try drawer.useMaterial(m, .straight_alpha, array);
+        defer geometry.material = 0;
+        if (geometry.mask[0] != 0 and !drawer.materials.supportsMasked(m.id, array)) return error.UnmaskableMaterial;
+        const s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
+        geometry.quad(s, sample, .{}, q.affine);
     }
 
     /// A UI quad. A tile (`q.repeat`) draws its source as a window onto the whole texture, which runs past it: the window's
@@ -5030,7 +5062,7 @@ pub const Drawer = struct {
     /// One 4-byte-aligned allocation holding every code blob of `desc` (SPIR-V wants word alignment) and a `Desc`
     /// whose slices point into it.
     fn copyMaterialDesc(a: std.mem.Allocator, desc: MaterialDesc) !struct { desc: MaterialDesc, bytes: []align(4) u8 } {
-        const codes = [_]?materials.Code{ desc.fragment, desc.fragment_array, desc.fragment_straight, desc.fragment_straight_array };
+        const codes = [_]?materials.Code{ desc.fragment, desc.fragment_array, desc.fragment_straight, desc.fragment_straight_array, desc.fragment_masked_straight, desc.fragment_masked_straight_array };
         var total: usize = desc.name.len;
         for (codes) |code| if (code) |pair| for (pair) |blob| {
             total += std.mem.alignForward(usize, blob.len, 4);
@@ -5039,7 +5071,7 @@ pub const Drawer = struct {
         const bytes = try a.alignedAlloc(u8, .@"4", total);
         var at: usize = 0;
         var out = desc;
-        var copies: [4]?materials.Code = undefined;
+        var copies: [6]?materials.Code = undefined;
         for (codes, &copies) |code, *copy| {
             const pair = code orelse {
                 copy.* = null;
@@ -5059,6 +5091,8 @@ pub const Drawer = struct {
         out.fragment_array = copies[1].?;
         out.fragment_straight = copies[2];
         out.fragment_straight_array = copies[3];
+        out.fragment_masked_straight = copies[4];
+        out.fragment_masked_straight_array = copies[5];
         return .{ .desc = out, .bytes = bytes };
     }
 
@@ -5181,12 +5215,12 @@ pub const Drawer = struct {
             drawer.releaseTexture(texture);
             drawer.solid_array = null;
         };
-        try drawer.pipelines.initMasked(drawer.device, dev.rgba);
+        try drawer.pipelines.initMasked(drawer.device, dev.rgba, &drawer.materials);
         errdefer drawer.pipelines.releaseMasked(drawer.device);
-        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMasked(drawer.device, postfx.hdr_format);
+        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMasked(drawer.device, postfx.hdr_format, &drawer.materials);
         errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseMasked(drawer.device);
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
-            try drawer.swapchain_pipelines.initMasked(drawer.device, drawer.swapchain_format);
+            try drawer.swapchain_pipelines.initMasked(drawer.device, drawer.swapchain_format, &drawer.materials);
         drawer.masks_ready = true;
     }
 
@@ -6064,7 +6098,7 @@ pub const Drawer = struct {
             if (drawer.sharp_ready) try next.initSharp(drawer.device, format);
             if (drawer.shapes_ready) try next.initShape(drawer.device, format);
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format);
-            if (drawer.masks_ready) try next.initMasked(drawer.device, format);
+            if (drawer.masks_ready) try next.initMasked(drawer.device, format, &drawer.materials);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
             if (drawer.material_particles_ready) try next.initMaterialParticles(drawer.device, format, &drawer.materials);
             if (drawer.scene.ready) try drawer.scene.build(drawer.device, format);
@@ -6109,7 +6143,7 @@ pub const Drawer = struct {
     fn prepareFrame(drawer: *Drawer, target: Target, frame: Frame) !void {
         var legacy: [3]Layer = undefined;
         const layers = try frame.orderedLayers(&legacy);
-        const head = if (layers[0] == .ui and layers[0].ui.revision != null and !layers[0].ui.hasParticles() and !drawer.hasViewCommands(layers[0].ui)) layers[0].ui else null;
+        const head = if (layers[0] == .ui and layers[0].ui.revision != null and !layers[0].ui.hasParticles() and !layers[0].ui.hasMaterials() and !drawer.hasViewCommands(layers[0].ui)) layers[0].ui else null;
         const suffix = if (head != null) layers[1..] else layers;
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {
@@ -7344,13 +7378,19 @@ pub const Drawer = struct {
 
     /// The sprite and both mask levels' samplers (a pipeline binds all five; the unused kind holds a placeholder) and the
     /// fragment uniform, for a run under a soft mask.
-    fn bindMasked(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, run: batch.Run, sprite_sampler: usize, target: Target) void {
+    /// Binds the sprite, the mask textures and the mask block of a masked run. A material's run (`aux` is its second texture)
+    /// has that texture at sampler 1, so the mask samplers start at 2 and the mask block is uniform 1; the material's
+    /// parameters keep uniform 0 (shaders/material.glsl with -DMATERIAL_MASKED).
+    fn bindMasked(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, run: batch.Run, sprite_sampler: usize, target: Target, aux: ?*sdl.SDL_GPUTexture) void {
         const solid = drawer.solid.?.handle;
         const solid_array = drawer.solid_array.?.handle;
         const linear = drawer.samplers[1];
         var uniform = std.mem.zeroes(softmask.Uniform);
-        var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
+        var bindings: [6]sdl.SDL_GPUTextureSamplerBinding = undefined;
         bindings[0] = .{ .texture = drawer.resolve(run.texture), .sampler = drawer.samplers[sprite_sampler] };
+        const first: usize = if (aux != null) 2 else 1;
+        // Nearest and unmipped whatever the sprite's filter: a LUT or noise texture is looked up by index, not filtered.
+        if (aux) |texture| bindings[1] = .{ .texture = texture, .sampler = drawer.samplers[0] };
         var levels: f32 = 0;
         for (run.mask, 0..) |ref, k| {
             var plain = solid;
@@ -7365,8 +7405,8 @@ pub const Drawer = struct {
                     if (resolved.level.flags() & 4 != 0) array = if (handle == solid) solid_array else handle else plain = handle;
                 }
             }
-            bindings[1 + 2 * k] = .{ .texture = plain, .sampler = linear };
-            bindings[2 + 2 * k] = .{ .texture = array, .sampler = linear };
+            bindings[first + 2 * k] = .{ .texture = plain, .sampler = linear };
+            bindings[first + 1 + 2 * k] = .{ .texture = array, .sampler = linear };
         }
         uniform.head = .{
             @as(f32, @floatFromInt(target.width)) / @as(f32, @floatFromInt(target.physW())),
@@ -7374,8 +7414,8 @@ pub const Drawer = struct {
             levels,
             0,
         };
-        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
-        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(softmask.Uniform));
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, @intCast(first + 4));
+        sdl.SDL_PushGPUFragmentUniformData(cmd, @intFromBool(aux != null), &uniform, @sizeOf(softmask.Uniform));
     }
 
     fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set, visible_prefix: usize, comptime with_lights: bool, occlusion: ?hooklight.PointOcclusion) usize {
@@ -7452,9 +7492,10 @@ pub const Drawer = struct {
                     continue;
                 }
                 const material: Material = drawer.frame_materials.items[run.material];
-                // A material run draws unmasked: no shader combines the two.
+                // A material under a soft mask (a UI node's) has its own masked variant; `uiMaterialQuad` checked it exists.
+                const masked_material = material.id != .default and run.mask[0] != 0;
                 const masked = if (material.id == .default) pipelines.maskedFor(run) else null;
-                const p = if (material.id != .default) pipelines.forMaterial(run, material.id) else masked orelse pipelines.forRun(run);
+                const p = if (masked_material) pipelines.maskedMaterialFor(run, material.id) else if (material.id != .default) pipelines.forMaterial(run, material.id) else masked orelse pipelines.forRun(run);
                 var occluded_indices: u32 = 0;
                 if (with_lights and run.light) if (occlusion) |o| {
                     const first_vertex = @as(usize, @intCast(run.base_vertex)) + @as(usize, run.first) / 6 * 4;
@@ -7492,8 +7533,9 @@ pub const Drawer = struct {
                     .sprite_mip_point => 2,
                     .sprite_mip_linear, .sprite_mip_sharp => 3,
                 })) + @as(usize, if (run.wrap) 4 else 0);
-                if (masked != null) {
-                    drawer.bindMasked(cmd, pass.?, run, sampler, target);
+                const aux = if (material.id == .default) null else if (material.texture) |t| drawer.resolve(t.handle) else drawer.solid.?.handle;
+                if (masked != null or masked_material) {
+                    drawer.bindMasked(cmd, pass.?, run, sampler, target, if (masked_material) aux else null);
                     // The next unmasked run binds its one sampler again.
                     active_texture = null;
                 } else if (!run.light and !run.shape and (active_texture != run.texture or active_sampler != sampler)) {
@@ -7502,11 +7544,11 @@ pub const Drawer = struct {
                     active_sampler = sampler;
                 }
                 if (material.id != .default) {
-                    // Parameter block (fragment set 3) and the second sampler, rebound with every material run.
+                    // Parameter block (fragment set 3) and the second sampler, rebound with every material run (a masked one
+                    // bound the sampler with the masks).
                     sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &material.params, @sizeOf(@TypeOf(material.params)));
-                    const aux = if (material.texture) |t| drawer.resolve(t.handle) else drawer.solid.?.handle;
                     // Nearest and unmipped whatever the sprite's filter: a LUT or noise texture is looked up by index, not filtered.
-                    sdl.SDL_BindGPUFragmentSamplers(pass, 1, &.{ .texture = aux, .sampler = drawer.samplers[0] }, 1);
+                    if (!masked_material) sdl.SDL_BindGPUFragmentSamplers(pass, 1, &.{ .texture = aux.?, .sampler = drawer.samplers[0] }, 1);
                 }
                 if (run.particles) {
                     drawParticles(cmd, pass, slot, target, drawer.particle_draws.items[run.first]);

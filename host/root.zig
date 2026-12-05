@@ -207,12 +207,17 @@ pub const shaders = struct {
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
     pub const sprite_material_straight = .{ @embedFile("shaders/sprite-material-straight.frag.spv"), @embedFile("shaders/sprite-material-straight.frag.msl") };
     pub const sprite_material_straight_array = .{ @embedFile("shaders/sprite-material-straight-array.frag.spv"), @embedFile("shaders/sprite-material-straight-array.frag.msl") };
+    /// The same under a soft mask, for a UI node's material: straight-alpha, 2D and atlas array.
+    pub const sprite_material_masked_straight = .{ @embedFile("shaders/sprite-material-masked-straight.frag.spv"), @embedFile("shaders/sprite-material-masked-straight.frag.msl") };
+    pub const sprite_material_masked_straight_array = .{ @embedFile("shaders/sprite-material-masked-straight-array.frag.spv"), @embedFile("shaders/sprite-material-masked-straight-array.frag.msl") };
     /// `shaders/custom/checker.frag`, compiled through `scripts/shaders.sh` as a game's material shader would be: the
     /// worked example of docs/host.md "Sprite materials" and the custom-material test's shader.
     pub const checker = .{ @embedFile("shaders/custom/checker.frag.spv"), @embedFile("shaders/custom/checker.frag.msl") };
     pub const checker_array = .{ @embedFile("shaders/custom/checker-array.frag.spv"), @embedFile("shaders/custom/checker-array.frag.msl") };
     pub const checker_straight = .{ @embedFile("shaders/custom/checker-straight.frag.spv"), @embedFile("shaders/custom/checker-straight.frag.msl") };
     pub const checker_straight_array = .{ @embedFile("shaders/custom/checker-straight-array.frag.spv"), @embedFile("shaders/custom/checker-straight-array.frag.msl") };
+    pub const checker_masked_straight = .{ @embedFile("shaders/custom/checker-masked-straight.frag.spv"), @embedFile("shaders/custom/checker-masked-straight.frag.msl") };
+    pub const checker_masked_straight_array = .{ @embedFile("shaders/custom/checker-masked-straight-array.frag.spv"), @embedFile("shaders/custom/checker-masked-straight-array.frag.msl") };
     /// `shaders/custom/lit-normal.frag`: the normal-mapped sprite material (register it with `Drawer.registerMaterial`, two samplers; `gpu.normalMaterial` builds the sprite's material).
     pub const lit_normal = .{ @embedFile("shaders/custom/lit-normal.frag.spv"), @embedFile("shaders/custom/lit-normal.frag.msl") };
     pub const lit_normal_array = .{ @embedFile("shaders/custom/lit-normal-array.frag.spv"), @embedFile("shaders/custom/lit-normal-array.frag.msl") };

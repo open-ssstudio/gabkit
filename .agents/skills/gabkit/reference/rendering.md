@@ -60,6 +60,9 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
   `host.addMaterialShader`, `drawer.registerMaterial(module.desc(gpu.MaterialDesc))`, then
   `gpu.Material.custom(id, params, pad, aux)` (params: an `extern struct` of at most 64 bytes, a multiple of 4,
   std140 layout). Recipe 10 in [recipes.md](recipes.md); worked example `host/tests/consumer`.
+- A UI sprite node takes a material too: `tree.setMaterial(node, slot)` and a table `UiLayer.materials` (one-based slot), drawn
+  under the node's paint pose and soft masks (`docs/host.md` "Materials on UI nodes"). Recompile custom shaders once
+  (`-Dregenerate-materials`) for the masked variants; without them a mask over the material fails with `error.UnmaskableMaterial`.
 - Live reload in Debug desktop builds: `host.shader_reload` ([workflow.md](workflow.md)).
 - Never commit hand-compiled `.spv`/`.msl` made outside `addMaterialShader`; the module checks the ABI at registration
   (`error.MaterialAbiMismatch`).
