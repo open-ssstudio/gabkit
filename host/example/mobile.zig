@@ -86,7 +86,7 @@ const Game = struct {
             },
             else => {},
         }
-        if (builtin.abi.isAndroid()) switch (e) {
+        if (builtin.abi.isAndroid() or builtin.os.tag == .ios) switch (e) {
             .background => host.sdl.SDL_Log("GabKit lifecycle .background"),
             .foreground => {
                 host.sdl.SDL_Log("GabKit lifecycle .foreground");
