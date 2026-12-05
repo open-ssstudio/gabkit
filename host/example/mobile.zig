@@ -30,6 +30,8 @@ const Game = struct {
     // Text field smoke: tap the bar near the bottom, type, watch it lift clear of the keyboard.
     focused: bool = false,
     typed: u32 = 0,
+    // Two buttons at the top: the left one opens the share sheet, the right one plays the next haptic effect.
+    next_effect: u32 = 1,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
         if (builtin.abi.isAndroid()) debugSmoke();
@@ -117,7 +119,33 @@ const Game = struct {
         try ctx.stopText();
     }
 
+    /// The share (`index` 0) and haptic (1) buttons in drawable pixels.
+    fn button(ctx: *host.app.Context, index: usize) struct { x: f32, y: f32, w: f32, h: f32 } {
+        const w = ctx.metrics.pixels[0];
+        const h = ctx.metrics.pixels[1];
+        const top = @max(ctx.metrics.safe[1], h * 0.04);
+        return .{ .x = w * (0.1 + 0.45 * @as(f32, @floatFromInt(index))), .y = top, .w = w * 0.35, .h = h * 0.07 };
+    }
+
+    fn inside(r: anytype, p: host.input.Vec2) bool {
+        return p.x >= r.x and p.x <= r.x + r.w and p.y >= r.y and p.y <= r.y + r.h;
+    }
+
     fn tap(game: *Game, ctx: *host.app.Context, p: host.input.Vec2) !void {
+        if (inside(button(ctx, 0), p)) {
+            host.share.text("GabKit Host", "Shared from the GabKit Host example.") catch |failure| {
+                host.sdl.SDL_Log("GabKit share failed: %s", @errorName(failure).ptr);
+                return;
+            };
+            host.sdl.SDL_Log("GabKit share requested");
+            return;
+        }
+        if (inside(button(ctx, 1), p)) {
+            host.haptics.play(game.next_effect);
+            host.sdl.SDL_Log("GabKit haptic effect %u", game.next_effect);
+            game.next_effect = game.next_effect % 4 + 1;
+            return;
+        }
         const f = field(ctx);
         if (p.x < f.x or p.x > f.x + f.w or p.y < f.y or p.y > f.y + f.h) return game.unfocus(ctx);
         if (game.focused) return;
@@ -152,7 +180,15 @@ const Game = struct {
             .dst = .{ .x = f.x, .y = f.y, .w = @min(f.w, 8 * @as(f32, @floatFromInt(game.typed))), .h = f.h },
             .tint = .{ .r = 240, .g = 200, .b = 90, .a = 255 },
         } };
-        const below = [_]gpu.World{ rect, bar, typed };
+        const share = button(ctx, 0);
+        const haptic = button(ctx, 1);
+        const below = [_]gpu.World{
+            rect,
+            bar,
+            typed,
+            .{ .solid = .{ .dst = .{ .x = share.x, .y = share.y, .w = share.w, .h = share.h }, .tint = .{ .r = 70, .g = 150, .b = 200, .a = 255 } } },
+            .{ .solid = .{ .dst = .{ .x = haptic.x, .y = haptic.y, .w = haptic.w, .h = haptic.h }, .tint = .{ .r = 200, .g = 110, .b = 70, .a = 255 } } },
+        };
         const drawn: gpu.Frame = .{
             .below_ui = &below,
             .ui_commands = display.list.commands,

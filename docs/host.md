@@ -282,8 +282,14 @@ method has to be registered before the library loads. The activity sets `SOFT_IN
 and newer: the fullscreen, edge-to-edge window makes `adjustResize` unreliable, and the default would let the
 system pan the window on top of the game's own move. On Android 10 (API 29) there are no typed insets: the
 system pans the window, the inset stays 0 and no `.keyboard_inset` event fires, so games must not lift
-their content there. iOS is not built yet; its keyboard height will come from UIKit's keyboard frame
-notifications into the same event and field.
+their content there.
+
+On iOS `host/src/ios_bridge.m` registers for UIKit's `UIKeyboardWillChangeFrameNotification` and `UIKeyboardWillHideNotification`
+when the library loads, and keeps the visible keyboard height in points (the screen's height minus the top of the keyboard's end
+frame). `host/src/keyboard.zig` reads it, multiplies by the window's pixel density and reports the same event and field as
+Android, so a game moves its field the same way on both. SDL's own UIKit code also pans the view when the text area
+(`setTextArea`) is under the keyboard. A game that lifts its field by `keyboard_inset` and updates the text area then no longer
+gets that pan, because the area is already clear of the keyboard.
 
 `zig build consumer` builds `example/mobile.zig`, which has a bar near the bottom: tap it to open a name
 keyboard, type to widen the highlight (committed text and keys go to the log), and watch the bar lift clear of
@@ -396,7 +402,11 @@ start; nothing allocates per frame.
 
 ### Sharing a report
 
-Call `host.share.text(title, body)` from a running host to queue Android's system share sheet.
+Call `host.share.text(title, body)` from a running host to queue the system share sheet: Android's chooser, or on iOS a
+`UIActivityViewController` (`host/src/ios_bridge.m`). On iOS the body is the shared text and the title is the subject that mail-like
+targets use. The sheet opens over the top view controller; on an iPad it is a popover with no arrow in the middle of the screen.
+The same 32 KiB limit holds on iOS, and `error.ShareUnavailable` also covers a missing view controller. The rest of this section
+describes Android.
 The generated `MainActivity` sends both UTF-8 strings as inline `text/plain` on the UI thread.
 The combined 32 KiB UTF-8 input limit leaves room in the shared oneway Binder budget (about
 512 KiB). Android sends the body twice per Binder hop, as UTF-16 in both `EXTRA_TEXT` and
@@ -405,7 +415,7 @@ Success means the UI thread accepted the request. The activity logs and skips th
 it has yet to resume, is paused, or is finishing or destroyed. It also logs exceptions thrown
 while opening the chooser.
 `error.ShareUnavailable` covers invalid UTF-8, oversized input, a missing activity bridge, and
-failures while queuing. Desktop and iOS return `error.Unsupported`. Games can offer Copy using
+failures while queuing. Desktop returns `error.Unsupported`. Games can offer Copy using
 `SDL_SetClipboardText`; its argument is a NUL-terminated UTF-8 string.
 
 Offer the share sheet for crash reports in dev and beta builds only (owner decision, GKIT-65); the report itself is
@@ -5514,9 +5524,14 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
 - **Lifecycle and replay.** Going to the background cancels the vibration and drops plays until the app is back
   (`dropped_muted`). A replay or rewind (`engine` history) runs the game's `tick` again and plays nothing. Haptics are device output:
   play them from `event`, `frame` or a UI cue, not as a World effect.
-- **Desktop and iOS** have no backend: `start` logs one line ("no vibration on this platform"), `device == .unsupported`, and every call
-  is a counted no-op (`dropped_unsupported`). iOS needs a Core Haptics backend later; Android API 33's `VibrationAttributes`
-  (`USAGE_TOUCH`) is a later refinement.
+- **iOS** (`haptics_ios.zig`, `ios_bridge.m`): the worker enqueues one feedback event on the main queue, where UIKit wants it. Effect 1
+  (tick) is `UISelectionFeedbackGenerator`, 2 (click) a medium `UIImpactFeedbackGenerator`, 3 (heavy click) a heavy one, 4 (double
+  click) two medium impacts 90 ms apart. UIKit has no durations: a `oneShot` is a light impact up to 25 ms, medium up to 80 ms and
+  heavy above that, and its amplitude (1..255) becomes the impact's intensity; no amplitude is the style's own strength. UIKit has
+  no cancel, so cancels do nothing. The bridge reports nothing back, so `device` stays `.unknown` and a phone without a Taptic
+  Engine (or the simulator) is silent without a count. No permission or Info.plist key is needed.
+- **Desktop** has no backend: `start` logs one line ("no vibration on this platform"), `device == .unsupported`, and every call
+  is a counted no-op (`dropped_unsupported`). Android API 33's `VibrationAttributes` (`USAGE_TOUCH`) is a later refinement.
 - **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
 - **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
   "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.
@@ -5778,4 +5793,25 @@ profiler) are untested on iOS: use `.ReleaseSafe`. The example's iOS apps are bu
 and type-checks the Swift glue. Nothing else of iOS runs there. Without the variable, `cross` skips iOS. On a Mac, `IOS_SDKROOT=$(xcrun
 --sdk iphoneos --show-sdk-path) zig build ios-lib` runs just that archive (it also links the iOS SDL, so it needs Xcode).
 
-The host has no UIKit share bridge yet.
+**Metal check.** `host/tools/metal-check.zig` renders the scenes that cover the drawer's shader paths and saves each as a PNG, on
+this machine's GPU (`zig build metal-check -- --out DIR` in `host/`, no window) and inside an iOS app (`ios-metal-sim-run`,
+`ios-metal-device-run`, which write to the app's `Documents/metal`). The steps reuse the headless demos and run each twice, once
+for the pictures and once with `--check`:
+
+| Step | Covers |
+|---|---|
+| `sprites`, `sharp` | glow and cracks materials, pivot, tiling, UI node fill, the sharp filter |
+| `world2d`, `mask` | camera fits, shapes, world text, masked UI nodes with materials |
+| `text-fx`, `particles` | text effects, instanced sprite and particle layers (straight, additive, glow material) |
+| `hdr`, `lighting`, `post-lights` | bloom, grade, tone mappers, HDR, 2D lights and shadows with post on and off |
+| `scene3d` | PBR, shadows, fog, billboards, cards |
+
+After the steps the iOS app presents five of the 2D post and lighting scenes on its real swapchain, two seconds each, so a screenshot
+of the app shows the direct path (lit frame, post off). The log lines are `METALCHECK step NAME ok|FAIL`, `METALCHECK END n` and
+`METALCHECK DONE n`. Two GPUs never agree exactly: compare with a per-channel tolerance and expect the sharp filter's texel edges to
+differ on any pair of GPUs.
+
+**UIKit calls.** `host/src/ios_bridge.m` is compiled into the iOS SDL library and holds the three UIKit calls SDL does not offer:
+the keyboard height (`host.keyboard`, `Context.keyboard_inset`), the share sheet (`host.share.text`) and haptic feedback
+(`host.haptics`). The example's two buttons at the top of the screen try the last two: the blue one opens the share sheet, the
+orange one plays the next standard haptic effect.

@@ -1,16 +1,29 @@
 const builtin = @import("builtin");
+const sdl = @import("sdl");
 
-/// Bottom inset of the on-screen keyboard in drawable pixels, 0 when hidden, off Android, or on Android 10
+/// Bottom inset of the on-screen keyboard in drawable pixels of `window`, 0 when hidden, on desktop, or on Android 10
 /// and older, where the system pans the window instead. SDL reports only shown or hidden, so the generated
-/// `MainActivity` publishes the height in a static field. Call from the SDL callback thread.
-pub fn bottom() i32 {
-    if (!builtin.abi.isAndroid()) return 0;
-    return Android.bottom();
+/// `MainActivity` publishes the height in a static field on Android, and `ios_bridge.m` keeps UIKit's keyboard frame
+/// on iOS. Call from the SDL callback thread.
+pub fn bottom(window: *sdl.SDL_Window) i32 {
+    if (builtin.abi.isAndroid()) return Android.bottom();
+    if (builtin.os.tag == .ios) return Ios.bottom(window);
+    return 0;
 }
+
+const Ios = struct {
+    extern fn gk_ios_keyboard_points() f32;
+
+    fn bottom(window: *sdl.SDL_Window) i32 {
+        const points = gk_ios_keyboard_points();
+        if (points <= 0) return 0;
+        // SDL sizes an iOS window in points; the drawable has `density` pixels to each.
+        return @intFromFloat(@round(points * sdl.SDL_GetWindowPixelDensity(window)));
+    }
+};
 
 const Android = struct {
     const ndk = @import("asset_ndk");
-    const sdl = @import("sdl");
 
     // The activity class is process-lifetime, so the global ref and field id are cached once.
     var class: ndk.jclass = null;

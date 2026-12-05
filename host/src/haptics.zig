@@ -4,12 +4,13 @@
 //! allocation ever runs on the frame thread.
 //!
 //! Haptics are device output, not game state: play from `event` and `frame`, and a replay or rewind plays nothing.
-//! Desktop and iOS have no backend: every call is a counted no-op.
+//! Android (`haptics_android.zig`) and iOS (`haptics_ios.zig`) have a backend; desktop has none: every call is a counted no-op.
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../root.zig");
 const sdl = host.sdl;
 const android = @import("haptics_android.zig");
+const ios = @import("haptics_ios.zig");
 const hostlog = @import("log.zig");
 
 /// The ids `play` knows without `define`: the platform's predefined effects (`VibrationEffect.EFFECT_*`).
@@ -354,7 +355,7 @@ pub const Core = struct {
     }
 };
 
-pub const supported = android.supported;
+pub const supported = android.supported or ios.supported;
 
 var core: Core = .{};
 var thread: ?std.Thread = null;
@@ -387,7 +388,7 @@ fn logResult(result: Result) void {
     }
 }
 
-/// Starts the worker. Call once after SDL is initialised; a second call is ignored. Desktop and iOS have no backend: it
+/// Starts the worker. Call once after SDL is initialised; a second call is ignored. Desktop has no backend: it
 /// logs one line and every later call is a counted no-op. A thread that cannot start leaves haptics off: they are
 /// advisory, so the host logs it and goes on.
 pub fn start(config: Config) !void {
@@ -398,7 +399,7 @@ pub fn start(config: Config) !void {
         hostlog.line(.info, "GabKit haptics: no vibration on this platform", .{});
         return;
     }
-    try startWith(config, .{ .perform = android.perform });
+    try startWith(config, .{ .perform = if (ios.supported) ios.perform else android.perform });
 }
 
 fn startWith(config: Config, backend: Backend) !void {
