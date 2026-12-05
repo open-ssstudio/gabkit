@@ -19,6 +19,7 @@
 //! exposure, bloom, tonemap, grade, vignette, flash, grain, posterize + dither (docs/host.md "HDR post").
 const std = @import("std");
 const host = @import("gk_host");
+const Env = @import("demo-common.zig").Env;
 const gpu = host.gpu;
 const sdl = host.sdl;
 const ui = host.ui;
@@ -315,7 +316,7 @@ fn ensureParent(io: std.Io, path: []const u8) !void {
     }
 }
 
-fn writePng(init: std.process.Init, rig: *Rig, path: []const u8) !void {
+fn writePng(init: Env, rig: *Rig, path: []const u8) !void {
     try ensureParent(init.io, path);
     const path_z = try init.arena.allocator().allocSentinel(u8, path.len, 0);
     @memcpy(path_z, path);
@@ -323,9 +324,9 @@ fn writePng(init: std.process.Init, rig: *Rig, path: []const u8) !void {
 }
 
 /// The mid-wipe frame of `--frame-wipe --shot`: a wavy, angled edge with a green band and a shadow, halfway.
-fn runWipeShot(init: std.process.Init, path: []const u8) !void {
+fn runWipeShot(init: Env, path: []const u8) !void {
     try initOffscreen();
-    defer sdl.SDL_Quit();
+    defer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO);
     const rig = try Rig.init(init.gpa, canvas_w, canvas_h, false);
     defer rig.deinit(init.gpa);
     try rig.prepareWipe();
@@ -340,9 +341,9 @@ fn runWipeShot(init: std.process.Init, path: []const u8) !void {
     std.debug.print("hdr-demo: wrote {s} (mid-wipe), {d} frame effect drawn, {d} skipped, {d} frame passes on {s}\n", .{ path, stats.frame_effects, stats.frame_effects_skipped, stats.frame_passes, rig.device.name() });
 }
 
-fn runShot(init: std.process.Init, path: []const u8, variant: usize, fx_on: bool, comp_on: bool) !void {
+fn runShot(init: Env, path: []const u8, variant: usize, fx_on: bool, comp_on: bool) !void {
     try initOffscreen();
-    defer sdl.SDL_Quit();
+    defer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO);
     const rig = try Rig.init(init.gpa, canvas_w, canvas_h, fx_on);
     defer rig.deinit(init.gpa);
     if (comp_on) try rig.enableComposite();
@@ -363,9 +364,9 @@ fn runShot(init: std.process.Init, path: []const u8, variant: usize, fx_on: bool
     std.debug.print("hdr-demo: wrote {s} ({s})\n", .{ path, variants[variant].name });
 }
 
-fn runVideo(init: std.process.Init, path: []const u8, seconds: f32, variant: usize, fx_on: bool, comp_on: bool, wipe_on: bool) !void {
+fn runVideo(init: Env, path: []const u8, seconds: f32, variant: usize, fx_on: bool, comp_on: bool, wipe_on: bool) !void {
     try initOffscreen();
-    defer sdl.SDL_Quit();
+    defer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO);
     const rig = try Rig.init(init.gpa, canvas_w, canvas_h, fx_on);
     defer rig.deinit(init.gpa);
     if (comp_on) try rig.enableComposite();
@@ -440,7 +441,7 @@ fn expect(ok: bool, comptime msg: []const u8, args: anytype) !void {
 /// digest, the same one for the same frame, and the empty list's digest equal to no list; on the GPU: both effects drawn, none skipped, pixels
 /// changed in the ring and by the tint, the rest of the picture unchanged under the shockwave only, no allocation and no new target when warm,
 /// and an effect that was not prepared skipped and counted.
-fn runFxCheck(init: std.process.Init) !void {
+fn runFxCheck(init: Env) !void {
     var checks: usize = 0;
     {
         var headless = try gpu.HeadlessDrawer.init(init.gpa, .{ .max_quads = 4096 });
@@ -464,7 +465,7 @@ fn runFxCheck(init: std.process.Init) !void {
         checks += 4;
     }
     try initOffscreen();
-    defer sdl.SDL_Quit();
+    defer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO);
     var counter = std.testing.FailingAllocator.init(init.gpa, .{});
     const rig = Rig.init(counter.allocator(), canvas_w, canvas_h, true) catch |err| {
         std.debug.print("hdr-demo shockwave check: no GPU device ({s}); headless checks passed ({d})\n", .{ @errorName(err), checks });
@@ -539,7 +540,7 @@ fn runFxCheck(init: std.process.Init) !void {
 /// a capture alone changes no pixel, progress 0 is the snapshot byte for byte and 1 the live frame, 0.5 with a straight edge is the live frame left of
 /// the middle and the snapshot right of it, the band and the shadow are where the settings say, a skipped wipe shows the live frame, and a warm frame
 /// allocates nothing and creates nothing.
-fn runWipeCheck(init: std.process.Init) !void {
+fn runWipeCheck(init: Env) !void {
     var checks: usize = 0;
     {
         var headless = try gpu.HeadlessDrawer.init(init.gpa, .{ .max_quads = 4096 });
@@ -565,7 +566,7 @@ fn runWipeCheck(init: std.process.Init) !void {
         checks += 2;
     }
     try initOffscreen();
-    defer sdl.SDL_Quit();
+    defer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO);
     var counter = std.testing.FailingAllocator.init(init.gpa, .{});
     const rig = Rig.init(counter.allocator(), canvas_w, canvas_h, false) catch |err| {
         std.debug.print("hdr-demo frame-wipe check: no GPU device ({s}); headless checks passed ({d})\n", .{ @errorName(err), checks });
@@ -697,7 +698,7 @@ fn reinhardRef(c: f64, white: f64) u8 {
 /// `--composite --check`: the composite override against the same frame without it. Headless: a different digest, the same one for the same frame,
 /// and the same pass count; on the GPU: drawn once and none skipped, the picture changed, a flat region of a plain frame equal (within one level) to the
 /// CPU reference of the Reinhard curve, no allocation and no new target when warm, and an unprepared override skipped and counted.
-fn runCompositeCheck(init: std.process.Init) !void {
+fn runCompositeCheck(init: Env) !void {
     var checks: usize = 0;
     var reinhard: examples.ReinhardComposite = .{};
     const settings: examples.ReinhardComposite.Settings = .{ .white_point = 2.5 };
@@ -724,7 +725,7 @@ fn runCompositeCheck(init: std.process.Init) !void {
         checks += 3;
     }
     try initOffscreen();
-    defer sdl.SDL_Quit();
+    defer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO);
     var counter = std.testing.FailingAllocator.init(init.gpa, .{});
     const rig = Rig.init(counter.allocator(), canvas_w, canvas_h, false) catch |err| {
         std.debug.print("hdr-demo composite check: no GPU device ({s}); headless checks passed ({d})\n", .{ @errorName(err), checks });
@@ -805,7 +806,7 @@ fn runCompositeCheck(init: std.process.Init) !void {
     std.debug.print("hdr-demo composite check: {d} checks passed on {s}; the override changed {d} pixels\n", .{ checks, rig.device.name(), changed });
 }
 
-fn runCheck(init: std.process.Init) !void {
+fn runCheck(init: Env) !void {
     var checks: usize = 0;
     // Headless: pass counts and a stable digest for every variant, no GPU involved.
     {
@@ -831,7 +832,7 @@ fn runCheck(init: std.process.Init) !void {
         }
     }
     try initOffscreen();
-    defer sdl.SDL_Quit();
+    defer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_VIDEO);
     var counter = std.testing.FailingAllocator.init(init.gpa, .{});
     const rig = Rig.init(counter.allocator(), canvas_w, canvas_h, false) catch |err| {
         std.debug.print("hdr-demo check: no GPU device ({s}); headless checks passed ({d})\n", .{ @errorName(err), checks });
@@ -942,8 +943,12 @@ fn runCheck(init: std.process.Init) !void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    const arena = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(arena);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    return run(.from(init), args[1..]);
+}
+
+/// The demo with `main`'s arguments (after the program name); the iOS metal check calls it too.
+pub fn run(init: Env, args: []const [:0]const u8) !void {
     var shot: ?[]const u8 = null;
     var video: ?[]const u8 = null;
     var seconds: f32 = 8;
@@ -952,7 +957,7 @@ pub fn main(init: std.process.Init) !void {
     var shockwave = false;
     var composite = false;
     var frame_wipe = false;
-    var i: usize = 1;
+    var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--check")) {

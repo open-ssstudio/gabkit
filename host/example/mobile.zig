@@ -30,8 +30,15 @@ const Game = struct {
     // Text field smoke: tap the bar near the bottom, type, watch it lift clear of the keyboard.
     focused: bool = false,
     typed: u32 = 0,
+    // Two buttons at the top: the left one opens the share sheet, the right one plays the next haptic effect.
+    next_effect: u32 = 1,
+    // `--smoke` (an iOS launch argument): on its own, play the four haptic effects, raise the keyboard, then open the share sheet, and
+    // log what the host saw, so a device run needs no touches (docs/host.md "UIKit calls").
+    smoke: bool = false,
+    smoke_time: f32 = 0,
+    smoke_step: u8 = 0,
 
-    pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
+    pub fn init(game: *Game, ctx: *host.app.Context, args: [][*c]u8) !void {
         if (builtin.abi.isAndroid()) debugSmoke();
         var message: [256]u8 = undefined;
         const len = host.assets.readInto("fixture/message.txt", &message) catch |failure| switch (failure) {
@@ -60,6 +67,12 @@ const Game = struct {
         game.log_resumed_frame = false;
         game.focused = false;
         game.typed = 0;
+        game.smoke = false;
+        game.smoke_time = 0;
+        game.smoke_step = 0;
+        for (args) |arg| {
+            if (std.mem.eql(u8, std.mem.span(arg), "--smoke")) game.smoke = true;
+        }
     }
 
     pub fn event(game: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
@@ -117,7 +130,33 @@ const Game = struct {
         try ctx.stopText();
     }
 
+    /// The share (`index` 0) and haptic (1) buttons in drawable pixels.
+    fn button(ctx: *host.app.Context, index: usize) struct { x: f32, y: f32, w: f32, h: f32 } {
+        const w = ctx.metrics.pixels[0];
+        const h = ctx.metrics.pixels[1];
+        const top = @max(ctx.metrics.safe[1], h * 0.04);
+        return .{ .x = w * (0.1 + 0.45 * @as(f32, @floatFromInt(index))), .y = top, .w = w * 0.35, .h = h * 0.07 };
+    }
+
+    fn inside(r: anytype, p: host.input.Vec2) bool {
+        return p.x >= r.x and p.x <= r.x + r.w and p.y >= r.y and p.y <= r.y + r.h;
+    }
+
     fn tap(game: *Game, ctx: *host.app.Context, p: host.input.Vec2) !void {
+        if (inside(button(ctx, 0), p)) {
+            host.share.text("GabKit Host", "Shared from the GabKit Host example.") catch |failure| {
+                host.sdl.SDL_Log("GabKit share failed: %s", @errorName(failure).ptr);
+                return;
+            };
+            host.sdl.SDL_Log("GabKit share requested");
+            return;
+        }
+        if (inside(button(ctx, 1), p)) {
+            host.haptics.play(game.next_effect);
+            host.sdl.SDL_Log("GabKit haptic effect %u", game.next_effect);
+            game.next_effect = game.next_effect % 4 + 1;
+            return;
+        }
         const f = field(ctx);
         if (p.x < f.x or p.x > f.x + f.w or p.y < f.y or p.y > f.y + f.h) return game.unfocus(ctx);
         if (game.focused) return;
@@ -131,8 +170,40 @@ const Game = struct {
         });
     }
 
-    pub fn tick(game: *Game, _: *host.app.Context, dt: f32) !void {
+    pub fn tick(game: *Game, ctx: *host.app.Context, dt: f32) !void {
         game.elapsed = @mod(game.elapsed + dt, 2 * std.math.pi);
+        if (game.smoke) try game.runSmoke(ctx, dt);
+    }
+
+    /// One timeline of the device smoke: haptics at 2 to 3.5 s, the keyboard at 6 s (hidden at 12 s), the share sheet at 15 s.
+    fn runSmoke(game: *Game, ctx: *host.app.Context, dt: f32) !void {
+        game.smoke_time += dt;
+        const t = game.smoke_time;
+        const step = game.smoke_step;
+        if (step < 4 and t > 2 + 0.5 * @as(f32, @floatFromInt(step))) {
+            host.haptics.play(step + 1);
+            const s = host.haptics.stats();
+            host.sdl.SDL_Log("GabKit smoke haptic effect %u requested %u performed %u failed %u", step + 1, s.requested, s.performed, s.failed);
+            game.smoke_step += 1;
+        } else if (step == 4 and t > 6) {
+            game.smoke_step += 1;
+            game.tap(ctx, .{ .x = field(ctx).x + 4, .y = field(ctx).y + 4 }) catch |failure| host.sdl.SDL_Log("GabKit smoke keyboard failed: %s", @errorName(failure).ptr);
+            host.sdl.SDL_Log("GabKit smoke keyboard asked");
+        } else if (step == 5 and t > 9) {
+            game.smoke_step += 1;
+            const f = field(ctx);
+            host.sdl.SDL_Log("GabKit smoke keyboard inset %d px, field top %d of %d px, text active %d", @as(c_int, @intFromFloat(ctx.keyboard_inset)), @as(c_int, @intFromFloat(f.y)), @as(c_int, @intFromFloat(ctx.metrics.pixels[1])), @as(c_int, @intFromBool(host.sdl.SDL_TextInputActive(ctx.window))));
+        } else if (step == 6 and t > 12) {
+            game.smoke_step += 1;
+            try game.unfocus(ctx);
+        } else if (step == 7 and t > 15) {
+            game.smoke_step += 1;
+            host.share.text("GabKit Host", "Shared from the GabKit Host smoke.") catch |failure| {
+                host.sdl.SDL_Log("GabKit smoke share failed: %s", @errorName(failure).ptr);
+                return;
+            };
+            host.sdl.SDL_Log("GabKit smoke share requested");
+        }
     }
 
     pub fn frame(game: *Game, ctx: *host.app.Context, alpha: f32) !void {
@@ -152,7 +223,15 @@ const Game = struct {
             .dst = .{ .x = f.x, .y = f.y, .w = @min(f.w, 8 * @as(f32, @floatFromInt(game.typed))), .h = f.h },
             .tint = .{ .r = 240, .g = 200, .b = 90, .a = 255 },
         } };
-        const below = [_]gpu.World{ rect, bar, typed };
+        const share = button(ctx, 0);
+        const haptic = button(ctx, 1);
+        const below = [_]gpu.World{
+            rect,
+            bar,
+            typed,
+            .{ .solid = .{ .dst = .{ .x = share.x, .y = share.y, .w = share.w, .h = share.h }, .tint = .{ .r = 70, .g = 150, .b = 200, .a = 255 } } },
+            .{ .solid = .{ .dst = .{ .x = haptic.x, .y = haptic.y, .w = haptic.w, .h = haptic.h }, .tint = .{ .r = 200, .g = 110, .b = 70, .a = 255 } } },
+        };
         const drawn: gpu.Frame = .{
             .below_ui = &below,
             .ui_commands = display.list.commands,

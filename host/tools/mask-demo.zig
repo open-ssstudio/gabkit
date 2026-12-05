@@ -13,6 +13,7 @@
 //! The art is drawn by `tools/mask/gen-art.py`.
 const std = @import("std");
 const host = @import("gk_host");
+const common = @import("demo-common.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const ui = host.ui;
@@ -235,7 +236,7 @@ const Demo = struct {
 pub fn main(init: std.process.Init) !void {
     defer sdl.SDL_Quit();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    run(init, args[1..]) catch |failure| {
+    run(init.gpa, init.io, args[1..]) catch |failure| {
         std.debug.print("mask-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
         return failure;
     };
@@ -243,7 +244,8 @@ pub fn main(init: std.process.Init) !void {
 
 const Mode = union(enum) { shot: [:0]const u8, frames: struct { dir: []const u8, count: u32 }, check, materials: [:0]const u8 };
 
-fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+/// The whole demo with `main`'s arguments; the iOS metal check (`tools/metal-check.zig`) calls it too.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
     const mode: Mode = if (args.len == 2 and std.mem.eql(u8, args[0], "--shot"))
         .{ .shot = args[1] }
     else if (args.len == 3 and std.mem.eql(u8, args[0], "--frames"))
@@ -256,19 +258,19 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("{s}", .{usage});
         return if (args.len == 0) {} else error.InvalidArguments;
     };
-    const a = init.gpa;
+    const a = gpa;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     var device = try gpu.Device.init();
     defer device.deinit();
     var drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
     defer drawer.deinit();
-    if (mode == .materials) return materialsShot(init.io, a, &drawer, device, mode.materials);
+    if (mode == .materials) return materialsShot(io, a, &drawer, device, mode.materials);
     var target = try gpu.Offscreen.init(device, canvas[0] * scale, canvas[1] * scale);
     defer target.deinit();
     const nodes = try build(a);
     defer a.free(nodes);
-    var demo = try Demo.init(a, init.io, nodes, &drawer);
+    var demo = try Demo.init(a, io, nodes, &drawer);
     defer demo.deinit(&drawer);
 
     switch (mode) {
@@ -277,7 +279,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             try target.writePng(a, path);
         },
         .frames => |spec| {
-            try std.Io.Dir.cwd().createDirPath(init.io, spec.dir);
+            try std.Io.Dir.cwd().createDirPath(io, spec.dir);
             for (0..spec.count) |i| {
                 const t: f32 = @floatFromInt(i);
                 // The list wraps once per clip; the strip scrolls steadily.
@@ -289,7 +291,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
                 try target.writePng(a, path);
             }
         },
-        .check => try check(init.io, a, &drawer, &target, &demo),
+        .check => try check(io, a, &drawer, &target, &demo),
         .materials => unreachable,
     }
 }
@@ -413,8 +415,7 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     _ = try drawer.render(target.*, try demo.frame(0, 0));
     try target.readRgba(pixels);
     // Kept for inspection when a check fails.
-    try std.Io.Dir.cwd().createDirPath(io, "artifacts");
-    try target.writePng(a, "artifacts/mask-demo-check.png");
+    common.keepCheckPng(io, a, target, "artifacts/mask-demo-check.png");
     const at = struct {
         fn get(p: []const u8, width: usize, x: f32, y: f32) [3]u8 {
             const i = (@as(usize, @intFromFloat(y * scale)) * width + @as(usize, @intFromFloat(x * scale))) * 4;

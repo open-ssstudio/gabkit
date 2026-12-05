@@ -40,7 +40,7 @@ const glow_count = 40;
 const max_lights = 48;
 const box_count = 40;
 
-const Variant = struct {
+pub const Variant = struct {
     name: []const u8,
     /// Null: no `enablePost` at all.
     post: ?gpu.PostConfig = null,
@@ -55,7 +55,7 @@ const Variant = struct {
     moving: bool = true,
 };
 
-const variants = [_]Variant{
+pub const variants = [_]Variant{
     .{ .name = "bare" },
     .{ .name = "post low", .post = .{ .quality = .low } },
     .{ .name = "post medium", .post = .{ .quality = .medium } },
@@ -196,7 +196,7 @@ fn lutPixels() [256 * 16 * 4]u8 {
     return out;
 }
 
-const Rig = struct {
+pub const Rig = struct {
     a: std.mem.Allocator,
     drawer: gpu.Drawer,
     target: gpu.Offscreen,
@@ -212,12 +212,21 @@ const Rig = struct {
     layers: [6]gpu.Layer = undefined,
     boxes: [box_count]gpu.Occluder2d = undefined,
     variant: Variant,
+    /// The world's extent in pixels: the offscreen target's, or the swapchain's when the scene is presented (`createFor`).
+    size: [2]f32,
 
-    fn create(a: std.mem.Allocator, device: gpu.Device, v: Variant) !*Rig {
+    pub fn create(a: std.mem.Allocator, device: gpu.Device, v: Variant) !*Rig {
+        return createFor(a, device, v, .{ view_w, view_h });
+    }
+
+    /// A rig whose ground, sprites, lights and shadow boxes spread over `size` pixels, for a scene presented to a swapchain of
+    /// that size. Sprite and light sizes stay in pixels.
+    pub fn createFor(a: std.mem.Allocator, device: gpu.Device, v: Variant, size: [2]f32) !*Rig {
         const rig = try a.create(Rig);
         errdefer a.destroy(rig);
         rig.a = a;
         rig.variant = v;
+        rig.size = size;
         rig.shadows = try a.create(Shadow2d);
         errdefer a.destroy(rig.shadows);
         rig.shadows.* = .{};
@@ -233,8 +242,8 @@ const Rig = struct {
         rig.lut = try rig.drawer.loadRgba(&lut, 256, 16, 256 * 4);
         for (&rig.boxes, 0..) |*box, i| {
             const n: u32 = @intCast(i);
-            const x = 30 + unit01(n * 3) * (view_w - 120);
-            const y = 60 + unit01(n * 3 + 1) * (view_h - 160);
+            const x = 30 + unit01(n * 3) * (size[0] - 120);
+            const y = 60 + unit01(n * 3 + 1) * (size[1] - 160);
             const w = 20 + unit01(n * 3 + 2) * 50;
             const h = 20 + unit01(n * 7 + 5) * 50;
             box.* = .{ .shape = .{ .box = .{ .min = .{ x, y }, .max = .{ x + w, y + h } } } };
@@ -248,7 +257,7 @@ const Rig = struct {
             w.* = .{ .sprite = .{
                 .texture = rig.texture,
                 .src = .{ .x = k * 32, .y = 0, .w = 32, .h = 32 },
-                .dst = .{ .x = col * tile, .y = row * tile, .w = tile, .h = tile },
+                .dst = .{ .x = col * size[0] / cols, .y = row * size[1] / rows, .w = size[0] / cols, .h = size[1] / rows },
                 .tint = rgba(255, 255, 255, 255),
                 .filter = .point,
             } };
@@ -256,7 +265,7 @@ const Rig = struct {
         return rig;
     }
 
-    fn destroy(rig: *Rig) void {
+    pub fn destroy(rig: *Rig) void {
         rig.drawer.wait() catch {};
         rig.drawer.releaseLightContributor(rig.shadows);
         rig.shadows.deinit(rig.target.device);
@@ -268,14 +277,14 @@ const Rig = struct {
         rig.a.destroy(rig);
     }
 
-    fn frame(rig: *Rig, t: f32) gpu.Frame {
+    pub fn frame(rig: *Rig, t: f32) gpu.Frame {
         const v = rig.variant;
         for (rig.sprites[0..sprite_count], 0..) |*w, i| {
             const n: u32 = @intCast(i);
             const fx = unit01(n * 5 + 1);
             const fy = unit01(n * 5 + 2);
-            const x = 30 + fx * (view_w - 60) + 28 * @sin(t * (0.4 + unit01(n * 5 + 3)) + fy * 6.28);
-            const y = 30 + fy * (view_h - 60) + 28 * @cos(t * (0.3 + unit01(n * 5 + 4)) + fx * 6.28);
+            const x = 30 + fx * (rig.size[0] - 60) + 28 * @sin(t * (0.4 + unit01(n * 5 + 3)) + fy * 6.28);
+            const y = 30 + fy * (rig.size[1] - 60) + 28 * @cos(t * (0.3 + unit01(n * 5 + 4)) + fx * 6.28);
             w.* = .{ .sprite = .{
                 .texture = rig.texture,
                 .src = .{ .x = 0, .y = 32, .w = 32, .h = 32 },
@@ -287,7 +296,7 @@ const Rig = struct {
         rig.sprites[sprite_count] = .{ .sprite = .{
             .texture = rig.texture,
             .src = .{ .x = 64, .y = 32, .w = 32, .h = 32 },
-            .dst = .{ .x = 300, .y = 700, .w = 120, .h = 120 },
+            .dst = .{ .x = rig.size[0] / 2 - 60, .y = rig.size[1] * 0.44, .w = 120, .h = 120 },
             .tint = rgba(255, 255, 255, 255),
             .blend = .premultiplied_alpha,
         } };
@@ -305,8 +314,8 @@ const Rig = struct {
         for (rig.points[0..count], 0..) |*light, i| {
             const n: u32 = @intCast(i);
             const phase = (if (v.moving) t else 0) * (0.35 + unit01(n * 9 + 1) * 0.3) + @as(f32, @floatFromInt(i)) * 2.17;
-            const bx = 60 + unit01(n * 9 + 2) * (view_w - 120);
-            const by = 100 + unit01(n * 9 + 3) * (view_h - 200);
+            const bx = 60 + unit01(n * 9 + 2) * (rig.size[0] - 120);
+            const by = 100 + unit01(n * 9 + 3) * (rig.size[1] - 200);
             light.* = .{
                 .pos = .{ bx + 40 * @cos(phase), by + 40 * @sin(phase) },
                 .radius = 110 + unit01(n * 9 + 4) * 130,
@@ -335,14 +344,15 @@ const Rig = struct {
 
 // ---------------------------------------------------------------------------------------------------------------- the runner
 
-const Env = struct {
+/// What `Runner` needs: `mode` picks the variants (`all` or a comma list of numbers), `out_dir` is where the pictures go.
+pub const Env = struct {
     io: std.Io,
     out_dir: []const u8,
     mode: []const u8,
     model: []const u8,
 };
 
-const Runner = struct {
+pub const Runner = struct {
     gpa: std.mem.Allocator,
     env: Env,
     device: gpu.Device,
@@ -357,7 +367,7 @@ const Runner = struct {
     failures: u32 = 0,
     done: bool = false,
 
-    fn init(gpa: std.mem.Allocator, env: Env, device: gpu.Device) Runner {
+    pub fn init(gpa: std.mem.Allocator, env: Env, device: gpu.Device) Runner {
         var r: Runner = .{ .gpa = gpa, .env = env, .device = device };
         if (!std.mem.eql(u8, env.mode, "all")) {
             r.selected = 0;
@@ -376,7 +386,7 @@ const Runner = struct {
         while (r.case < variants.len and r.selected & (@as(u64, 1) << @intCast(r.case)) == 0) r.case += 1;
     }
 
-    fn begin(r: *Runner) void {
+    pub fn begin(r: *Runner) void {
         r.started_ns = wallNs();
         log("PERF2D BEGIN device={s} mode={s} variants={d} gpu={s} driver={s} gpu_timing={s} view={d}x{d}", .{
             r.env.model,
@@ -391,7 +401,7 @@ const Runner = struct {
     }
 
     /// One unit of work per call (a frame of the case in progress, or the case's set-up). True once everything has run.
-    fn step(r: *Runner) bool {
+    pub fn step(r: *Runner) bool {
         if (r.done) return true;
         if (r.case >= variants.len) {
             log("{s} failures={d} seconds={d:.1}", .{ end_marker, r.failures, ms(wallNs() - r.started_ns) / 1000 });
@@ -412,7 +422,7 @@ const Runner = struct {
         return false;
     }
 
-    fn release(r: *Runner) void {
+    pub fn release(r: *Runner) void {
         if (r.rig) |rig| rig.destroy();
         r.rig = null;
     }

@@ -1152,7 +1152,7 @@ pub fn Callbacks(comptime Game: type) type {
                 return;
             }
             if (ctx.stop) return;
-            // Poll only while a keyboard can be up: the Java side has no event channel into SDL.
+            // Poll only while a keyboard can be up: neither the Java side nor UIKit has an event channel into SDL.
             if (ctx.keyboard_inset != 0 or sdl.SDL_TextInputActive(ctx.window))
                 try setKeyboardInset(state, @floatFromInt(host.keyboard.bottom()));
             if (ctx.stop) return;

@@ -434,6 +434,7 @@ const FakeSession = struct {
     const Cmd = union(enum) { load_credential, store_credential: Blob, clear_credential, open_browser: Blob };
     queue: []const Cmd = &.{},
     next: usize = 0,
+    one: Cmd = .load_credential,
 
     fn nextCommand(self: *FakeSession) ?Cmd {
         if (self.next >= self.queue.len) return null;
@@ -445,7 +446,9 @@ const FakeSession = struct {
     }
     fn onCredential(_: *FakeSession, _: ?[]const u8, _: u64) void {}
     fn feed(self: *FakeSession, cmd: Cmd) void {
-        self.queue = &.{cmd};
+        // The queue points into the session: `&.{cmd}` would point into this call's stack frame.
+        self.one = cmd;
+        self.queue = (&self.one)[0..1];
         self.next = 0;
     }
 };

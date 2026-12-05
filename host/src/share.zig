@@ -2,11 +2,26 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// Queue the system share sheet from a running host. Both strings must be UTF-8.
-/// Success means Android accepted the request onto its UI thread's queue.
+/// Success means the platform accepted the request onto its UI thread's queue: Android's `Intent.createChooser`, or on iOS a
+/// `UIActivityViewController` (the title is the subject for mail-like targets, the body is the shared text).
 pub fn text(title: []const u8, body: []const u8) error{ Unsupported, ShareUnavailable }!void {
-    if (!builtin.abi.isAndroid()) return error.Unsupported;
-    return Android.text(title, body);
+    if (builtin.abi.isAndroid()) return Android.text(title, body);
+    if (builtin.os.tag == .ios) return Ios.text(title, body);
+    return error.Unsupported;
 }
+
+const Ios = struct {
+    extern fn gk_ios_share_text(title: [*]const u8, title_len: usize, body: [*]const u8, body_len: usize) c_int;
+
+    // Same cap as the Android binder budget, so one text shares the same way on both.
+    const max_bytes = 32 * 1024;
+
+    fn text(title: []const u8, body: []const u8) error{ShareUnavailable}!void {
+        if (title.len > max_bytes or body.len > max_bytes - title.len) return error.ShareUnavailable;
+        if (!std.unicode.utf8ValidateSlice(title) or !std.unicode.utf8ValidateSlice(body)) return error.ShareUnavailable;
+        if (gk_ios_share_text(title.ptr, title.len, body.ptr, body.len) == 0) return error.ShareUnavailable;
+    }
+};
 
 const Android = struct {
     const ndk = @import("asset_ndk");
@@ -46,6 +61,6 @@ const Android = struct {
     }
 };
 
-test "share is unsupported off Android" {
-    if (!builtin.abi.isAndroid()) try std.testing.expectError(error.Unsupported, text("Title", "Body"));
+test "share is unsupported off Android and iOS" {
+    if (!builtin.abi.isAndroid() and builtin.os.tag != .ios) try std.testing.expectError(error.Unsupported, text("Title", "Body"));
 }

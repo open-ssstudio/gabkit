@@ -6,6 +6,17 @@ const gpu = host.gpu;
 const sdl = host.sdl;
 const ui = host.ui;
 
+/// What the headless demos take from `std.process.Init`, so `tools/metal-check.zig` can run them inside an app that has no process `Init`.
+pub const Env = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    arena: *std.heap.ArenaAllocator,
+
+    pub fn from(init: std.process.Init) Env {
+        return .{ .gpa = init.gpa, .io = init.io, .arena = init.arena };
+    }
+};
+
 pub const Hud = struct {
     a: std.mem.Allocator,
     // apiEngine() captures this address, so the engine must not move.
@@ -104,6 +115,12 @@ pub fn finishEncoder(io: std.Io, child: *std.process.Child) !void {
     child.stdin = null;
     const term = try child.wait(io);
     if (term != .exited or term.exited != 0) return error.EncoderFailed;
+}
+
+/// Saves a failed-check picture for inspection. Best effort: a read-only working directory (an iOS app) just skips it.
+pub fn keepCheckPng(io: std.Io, a: std.mem.Allocator, target: anytype, path: [:0]const u8) void {
+    ensureParent(io, path) catch return;
+    target.writePng(a, path) catch {};
 }
 
 pub fn ensureParent(io: std.Io, path: []const u8) !void {

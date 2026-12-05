@@ -3,6 +3,7 @@
 //! note and the unwind tables are in segments, so they stay. `addGame` uses it for the installed binary of a hardened release,
 //! because `zig objcopy` is not implemented in Zig 0.17. Usage: `gk-strip IN OUT`.
 const std = @import("std");
+const builtin = @import("builtin");
 
 // ELF64, little endian: the fields this tool reads, in the order of the specification.
 const Ehdr = extern struct {
@@ -61,6 +62,8 @@ pub fn strip(arena: std.mem.Allocator, input: []const u8) error{ NotElf64, Unsup
 }
 
 test "strip keeps every loaded segment and the build ID, and drops the section headers and what follows the last segment" {
+    // The test strips its own executable, which is an ELF file on Linux only.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

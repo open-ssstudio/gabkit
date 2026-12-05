@@ -8,12 +8,13 @@
 //! per input event).
 //!
 //! Haptics are device output, not game state: play from `event` and `frame`, and a replay or rewind plays nothing.
-//! Desktop and iOS have no backend: every call is a counted no-op.
+//! Android (`haptics_android.zig`) and iOS (`haptics_ios.zig`) have a backend; desktop has none: every call is a counted no-op.
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("../root.zig");
 const sdl = host.sdl;
 const android = @import("haptics_android.zig");
+const ios = @import("haptics_ios.zig");
 const hostlog = @import("log.zig");
 
 /// The ids `play` knows without `define`: the platform's predefined effects (`VibrationEffect.EFFECT_*`).
@@ -435,10 +436,13 @@ pub const Core = struct {
     }
 };
 
-pub const supported = android.supported;
+pub const supported = android.supported or ios.supported;
+
+/// The platform's vibration backend: iOS feedback generators or Android's vibrator.
+const platform_backend = if (ios.supported) ios.perform else android.perform;
 
 var core: Core = .{};
-var router: Router = .{ .phone = .{ .perform = android.perform }, .pad = sdlRumble };
+var router: Router = .{ .phone = .{ .perform = platform_backend }, .pad = sdlRumble };
 /// Set once by `start` before any input is dispatched; off, `noteInput` costs one load.
 var routing = false;
 /// The pad the worker has open, worker thread only. SDL counts opens, so this one never disturbs the game's own.
@@ -495,7 +499,7 @@ fn logResult(result: Result) void {
     }
 }
 
-/// Starts the worker. Call once after SDL is initialised; a second call is ignored. Desktop and iOS have no backend: it
+/// Starts the worker. Call once after SDL is initialised; a second call is ignored. Desktop has no backend: it
 /// logs one line and every later call is a counted no-op. A thread that cannot start leaves haptics off: they are
 /// advisory, so the host logs it and goes on.
 pub fn start(config: Config) !void {
@@ -506,8 +510,8 @@ pub fn start(config: Config) !void {
         hostlog.line(.info, "GabKit haptics: no vibration on this platform", .{});
         return;
     }
-    router = .{ .phone = .{ .perform = android.perform }, .pad = sdlRumble };
-    try startWith(config, if (config.gamepad) router.backend() else .{ .perform = android.perform });
+    router = .{ .phone = .{ .perform = platform_backend }, .pad = sdlRumble };
+    try startWith(config, if (config.gamepad) router.backend() else .{ .perform = platform_backend });
     routing = config.gamepad;
 }
 
