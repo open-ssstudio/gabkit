@@ -4,7 +4,8 @@
 //!   zig build audio-demo -- --check                    headless: SDL's dummy driver, asserts the streams advanced
 //!   zig build audio-demo -- --bench [FILE.ogg] [--loop-start FRAME]   mixer cost per 1,024-frame chunk with a stream playing
 //!   zig build audio-demo -- --inserts [--seconds N]    play bus inserts: music under a low-pass sweep, then ducked by a voice
-//!   (--check also runs the inserts check headless: it measures the low-pass cut and the duck depth and asserts both,
+//!   (--check also runs the layer check headless: two linked streams fade, pause and resume together and mix equal frames,
+//!   the inserts check headless: it measures the low-pass cut and the duck depth and asserts both,
 //!   and the pan check: a tone panned hard left, hard right and centre, with the L and R peaks asserted)
 const std = @import("std");
 const host = @import("gk_host");
@@ -61,6 +62,7 @@ fn run(gpa: std.mem.Allocator, mode: Mode, bytes: ?[]const u8, seconds: f32, loo
     switch (mode) {
         .check => {
             try check(mixer);
+            try layerCheck(gpa);
             try insertsCheck(gpa);
             try panCheck(gpa);
         },
@@ -247,6 +249,42 @@ fn check(mixer: *audio.Mixer) !void {
     if (mixer.failedWrites() != 0 or mixer.droppedCommands() != 0) return error.AudioFailed;
     if (mixer.reclaimStreams() != 2) return error.ReclaimFailed;
     std.debug.print("audio-demo check: ok, looped stream played {d} frames, crossfaded to a second stream\n", .{gone.played_frames});
+}
+
+/// Two linked layers of one loop: the second fades in, the pair pauses and resumes together, and both have mixed the same
+/// number of frames at the end, across several passes of the loop.
+fn layerCheck(gpa: std.mem.Allocator) !void {
+    const mixer = try audio.Mixer.init(gpa, .{ .clips = 1, .voices = 1, .streams = 2 });
+    defer mixer.deinit();
+    const base = try mixer.openStream(fixtures.stereo44, .{ .loop = true, .loop_start = 4000 });
+    const layer = try mixer.openStream(fixtures.stereo44, .{ .loop = true, .loop_start = 4000, .volume = 0 });
+    try mixer.linkStreams(base, &.{layer});
+    if (!try mixer.playStream(base, 0)) return error.QueueFull;
+    try mixer.@"resume"();
+    try waitFor(mixer, base, audio.sample_rate / 4);
+    if (!try mixer.fadeStreamVolume(layer, 1, 0.1)) return error.QueueFull;
+    try waitFor(mixer, base, audio.sample_rate);
+    if (!try mixer.pauseStream(base)) return error.QueueFull;
+    try waitState(mixer, layer, .paused);
+    try waitState(mixer, base, .paused);
+    if (!try mixer.resumeStream(base)) return error.QueueFull;
+    try waitFor(mixer, base, audio.sample_rate * 3 / 2);
+    if (!try mixer.stopStream(base, 0.01)) return error.QueueFull;
+    try waitState(mixer, layer, .finished);
+    try waitState(mixer, base, .finished);
+    const frames = mixer.streamStatus(base).?.played_frames;
+    if (frames != mixer.streamStatus(layer).?.played_frames) return error.LayersDrifted;
+    if (mixer.failedWrites() != 0 or mixer.droppedCommands() != 0) return error.AudioFailed;
+    if (mixer.reclaimStreams() != 2) return error.ReclaimFailed;
+    std.debug.print("audio-demo layer check: ok, two linked layers mixed {d} frames each, paused and resumed together\n", .{frames});
+}
+
+fn waitState(mixer: *audio.Mixer, id: audio.StreamId, state: audio.StreamState) !void {
+    const deadline = sdl.SDL_GetTicks() + 2000;
+    while (mixer.streamStatus(id).?.state != state) {
+        if (sdl.SDL_GetTicks() >= deadline) return error.StateStalled;
+        sdl.SDL_Delay(2);
+    }
 }
 
 fn bench(mixer: *audio.Mixer, bytes: ?[]const u8, loop_start: u32) !void {
