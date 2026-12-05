@@ -220,6 +220,7 @@ fn infoPlist(b: *std.Build, options: Options) []const u8 {
         \\<key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>metal</string></array>
         \\<key>UILaunchScreen</key><dict/>
         \\<key>UIRequiresFullScreen</key><true/>
+        \\<key>UIApplicationSupportsIndirectInputEvents</key><true/>
         \\<key>UIStatusBarHidden</key><true/>
         \\<key>UIViewControllerBasedStatusBarAppearance</key><false/>
         \\<key>UISupportedInterfaceOrientations</key><array>{[orient]s}</array>

@@ -164,7 +164,7 @@ const Game = struct {
             else => return failure,
         };
         host.agent.captureFrame(ctx, &game.drawer, drawn);
-        if (builtin.abi.isAndroid()) {
+        if (builtin.abi.isAndroid() or builtin.os.tag == .ios) {
             if (!game.logged_first_frame) {
                 host.sdl.SDL_Log("GabKit first frame submitted");
                 game.logged_first_frame = true;
