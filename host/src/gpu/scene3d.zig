@@ -677,6 +677,10 @@ pub const DistanceFogMetric = enum {
     /// The planar distance along the view axis (the view depth), as an N64 fog was: the fog is thinner toward the screen edges
     /// than the same distance along a ray, and an object at the edge of the view swims as the camera turns.
     depth,
+    /// The flat distance on the ground from `DistanceFog3d.point`, whatever the camera does: a clear circle round a hero that
+    /// moves with them. Height is ignored. Set `point` every frame. It works with a perspective and an orthographic camera alike,
+    /// and the effects that follow the scene's fog (water, rain, ground fog, impostors) take it too.
+    around_point,
 };
 
 /// Classic distance fog of a scene, the cheap per-scene fog of N64-era games (docs/3d.md "Distance fog"): one flat colour, nothing
@@ -697,6 +701,8 @@ pub const DistanceFog3d = struct {
     /// Radial by default: the fog is a function of the distance to the camera, so it does not swim as the camera turns, and a
     /// ground that reaches `end` metres around the eye is enough to hide its edge. `depth` is the N64's.
     distance: DistanceFogMetric = .radial,
+    /// Where `.around_point` measures from, in world metres (the height is ignored). Ignored by the other metrics.
+    point: [3]f32 = .{ 0, 0, 0 },
     /// The most fog there is, 0 to 1. Below 1 the horizon never reaches the fog colour; 0 turns the fog off.
     max_opacity: f32 = 1,
     /// Compute the factor in the vertex stage and interpolate it across the triangle: the soft, coarse fog of a large N64 polygon (a
@@ -713,6 +719,7 @@ pub const DistanceFog3d = struct {
         f.end = std.math.clamp(if (std.math.isFinite(f.end)) f.end else d.end, f.start + @max(0.001, f.start * 1e-6), 1e7);
         f.density = std.math.clamp(if (std.math.isFinite(f.density)) f.density else d.density, 0.05, 32);
         f.max_opacity = std.math.clamp(if (std.math.isFinite(f.max_opacity)) f.max_opacity else d.max_opacity, 0, 1);
+        for (&f.point) |*c| c.* = if (std.math.isFinite(c.*)) c.* else 0;
         return f;
     }
 
@@ -727,6 +734,14 @@ pub const DistanceFog3d = struct {
             .exp2 => (1 - @exp(-(f.density * t) * (f.density * t))) / (1 - @exp(-f.density * f.density)),
         };
         return @min(shaped, 1) * f.max_opacity;
+    }
+
+    /// The fog amount (0 to `max_opacity`) at world position `pos` for a `.around_point` fog: the same maths as the shader, for a game
+    /// that fades its own markers (health bars, names) with the haze. The other metrics depend on the camera, so they give 0.
+    pub fn amountAt(in: DistanceFog3d, pos: [3]f32) f32 {
+        const f = in.sanitized();
+        if (f.distance != .around_point) return 0;
+        return f.factor(std.math.hypot(pos[0] - f.point[0], pos[2] - f.point[2]));
     }
 
     /// The colour a fully fogged fragment is written as on a target: what `Clear.fog` clears to. `float_target` is the HDR world
@@ -964,7 +979,7 @@ pub const ClassicFogUniform = extern struct {
     color: [4]f32 = @splat(0),
     /// Start, 1 / (end - start), the curve (0 linear, 1 exp, 2 exp2) and the density.
     curve: [4]f32 = @splat(0),
-    /// 1 for the eye distance, 1 for per-vertex, the target's output encoding (set at encode), the exp normaliser.
+    /// 1 for the eye distance (2 around a point, held in `eye`), 1 for per-vertex, the target's output encoding (set at encode), the exp normaliser.
     mode: [4]f32 = @splat(0),
     /// The view depth of a world point is dot(view_z.xyz, p) + view_z.w.
     view_z: [4]f32 = @splat(0),
@@ -3549,10 +3564,10 @@ pub const State = struct {
                 cfog = .{
                     .color = .{ f.color[0], f.color[1], f.color[2], f.max_opacity },
                     .curve = .{ f.start, 1 / (f.end - f.start), @floatFromInt(@backingInt(f.curve)), k },
-                    // An orthographic camera has no eye to measure from: it takes the view depth.
-                    .mode = .{ if (f.distance == .radial and !ortho) 1 else 0, if (f.per_vertex) 1 else 0, 0, norm },
+                    // An orthographic camera has no eye to measure from: radial takes the view depth. Around a point, `eye` holds the point.
+                    .mode = .{ if (f.distance == .around_point) 2 else if (f.distance == .radial and !ortho) 1 else 0, if (f.per_vertex) 1 else 0, 0, norm },
                     .view_z = .{ -view.m[2], -view.m[6], -view.m[10], -view.m[14] },
-                    .eye = .{ eye.x, eye.y, eye.z, 0 },
+                    .eye = if (f.distance == .around_point) .{ f.point[0], f.point[1], f.point[2], 0 } else .{ eye.x, eye.y, eye.z, 0 },
                 };
             }
         }

@@ -811,6 +811,9 @@ pub const ImpostorSetOptions = struct {
     scale: f32 = 1,
     /// Bake the normal texture too (per-pixel lighting). False: colour only.
     normals: bool = true,
+    /// The model has glowing (emissive) parts: bake them to `name-emission.png`, a separate texture the runtime adds after the lighting, so the glow stays
+    /// lit at night. The file is written even when the model glows nowhere (black). False: the glow is added to the albedo and takes the lighting.
+    emission: bool = false,
     /// The coverage a texel needs to stay in the card, 0 to 0.5. 0.5 loses thin parts.
     alpha_cut: f32 = 0.25,
     /// Samples per texel along each axis, for smooth edges.
@@ -833,6 +836,8 @@ pub const BakedImpostorSet = struct {
     color: std.Build.LazyPath,
     /// The normal atlas, `name-normal.png`. Null when `normals` is false.
     normal: ?std.Build.LazyPath,
+    /// The emission atlas, `name-emission.png`. Null unless `emission` is set.
+    emission: ?std.Build.LazyPath,
     /// The manifest, `name.zon` (docs/formats/impostor.md).
     manifest: std.Build.LazyPath,
     /// `@import` of the typed clip ids (`Clip`) and the manifest (`layout`), a `gk_impostor_layout.Layout` constant.
@@ -867,6 +872,7 @@ pub fn addImpostors(b: *std.Build, dep: *std.Build.Dependency, options: Impostor
     });
     if (options.vat_fps) |fps| run.addArgs(&.{ "--vat-fps", b.fmt("{d}", .{fps}) });
     if (!options.normals) run.addArg("--no-normals");
+    run.addArg(if (options.emission) "--emission" else "--no-emission");
     var frames: ?std.Build.LazyPath = null;
     if (options.sprite_frames) {
         run.addArg("--sprite-frames");
@@ -876,6 +882,7 @@ pub fn addImpostors(b: *std.Build, dep: *std.Build.Dependency, options: Impostor
         .directory = output,
         .color = output.path(b, b.fmt("{s}-color.png", .{options.name})),
         .normal = if (options.normals) output.path(b, b.fmt("{s}-normal.png", .{options.name})) else null,
+        .emission = if (options.emission) output.path(b, b.fmt("{s}-emission.png", .{options.name})) else null,
         .manifest = output.path(b, b.fmt("{s}.zon", .{options.name})),
         .zig_module = b.createModule(.{
             .root_source_file = output.path(b, b.fmt("{s}.zig", .{options.name})),

@@ -6,16 +6,19 @@
 // direction, which the fragment shader dots with the baked normal.
 #include "impostor.glsl"
 layout(location=0) out vec2 v_uv;
+// The second facing's coordinates, the weight of that facing (x, 0: one cell) and 1 when an emission map is bound (y).
+layout(location=1) out vec2 v_uv2;
+layout(location=2) flat out vec3 v_mix;
 #ifdef NORMALMAP
-layout(location=1) flat out vec3 v_colour;
-layout(location=2) flat out vec3 v_dir;
-layout(location=3) flat out vec3 v_tint;
+layout(location=3) flat out vec3 v_colour;
+layout(location=4) flat out vec3 v_dir;
+layout(location=5) flat out vec3 v_tint;
+layout(location=6) flat out vec4 v_flash;
+layout(location=7) flat out vec4 v_fog;
+#else
+layout(location=3) flat out vec3 v_light;
 layout(location=4) flat out vec4 v_flash;
 layout(location=5) flat out vec4 v_fog;
-#else
-layout(location=1) flat out vec3 v_light;
-layout(location=2) flat out vec4 v_flash;
-layout(location=3) flat out vec4 v_fog;
 #endif
 
 void main() {
@@ -25,8 +28,11 @@ void main() {
     Enemy e = enemyAt(uint(gl_InstanceIndex));
     vec3 b = towardCamera(e.pos);
     vec3 right = rightOf(b);
-    uvec2 cell = cellOf(e, b);
-    v_uv = (vec2(cell) + vec2(cx * 0.5 + 0.5, 1.0 - cy)) * sprite.zw;
+    Cells cells = cellsOf(e, b);
+    vec2 corner_uv = vec2(cx * 0.5 + 0.5, 1.0 - cy);
+    v_uv = (vec2(cells.a) + corner_uv) * sprite.zw;
+    v_uv2 = (vec2(cells.b) + corner_uv) * sprite.zw;
+    v_mix = vec3(cells.w, look.x, look.z);
     float y = mix(quad.y, quad.z, cy);
     vec3 world = e.pos + right * (cx * quad.x * e.scale) + vec3(0.0, y * e.scale, 0.0) + b * quad.w;
     gl_Position = view_proj * vec4(world, 1.0);

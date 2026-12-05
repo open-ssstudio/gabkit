@@ -20,10 +20,11 @@
 //!                                                              the graphics preset (docs/host.md "Graphics presets") as a ceiling on the shadows, fog, AO, depth of field and post tier
 //!                                                              of the scene: `high` is the scene as asked, `auto` is this GPU's level. With the flag the scene asks for post tier `high`; also acts on `--ground-fog --iso`'s shadows and fog. Not with `--check`.
 //!   zig build crowd-demo -- --impostors [--night]             the crowd as impostors (GKIT-107, docs/impostors.md); `--imp-ab` alternates 3D and impostors every two seconds
+//!                                                              `--imp-blend` blends the two nearest facings (use it with `--spin`); `--imp-glow` gives the soldier emissive eyes, baked to an emission map
 //!                                                              (the switch is only what the scene lists: `vat_instances` or the effect); `--imp-bake DIR` bakes the atlas, writes its PNGs and exits;
 //!                                                              `--spin` turns every unit, `--zoom H` the camera's height in metres, `--px N` the world's pixel height, `--model F.glb` the crowd's model
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
-//!   zig build crowd-demo -- --classic-fog [--forest | --retro | --iso] ...  classic distance fog (G3-4 phase 3), see below
+//!   zig build crowd-demo -- --classic-fog [--forest | --retro | --iso [--around]] ...  classic distance fog (G3-4 phase 3), see below
 //!   zig build crowd-demo -- --field [--field-debug] ...        the fogged night over the interaction field (G3-5a), see below
 //!   zig build crowd-demo -- --field-showcase ...               five walkers on curving paths and a lantern in untouched fog: the trails are readable
 //!   zig build crowd-demo -- --ground-fog [--iso] ...           Zelda-style ground fog (G3-4d), see below
@@ -59,12 +60,13 @@ const Mat4 = g3.Mat4;
 // a pale sky that is the fog colour, linear fog from 25 m to 90 m on the depth, the horde fading into the haze and the ground's edge
 // invisible. `--forest` is a greenish haze at a closer range among trees; `--retro` renders at 240 pixels tall with the posterize and
 // Bayer dither of the post chain and per-vertex fog; `--iso` is the isometric orthographic camera of the horde game (the radial
-// distance degrades to the depth there). `--off` shows the same scene without the fog; the camera creeps forward with the clock.
+// distance degrades to the depth there); `--iso --around` centres a 5 m to 8 m fog on a point that walks (`.around_point`, GKIT-74), so the
+// view is clear round it and hazy beyond. `--off` shows the same scene without the fog; the camera creeps forward with the clock.
 // `--ground-fog` (G3-4d, docs/3d.md "Ground fog (G3-4d)"): four heroes walking circles through a thin rolling cloud layer on a dark
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-blend] [--imp-glow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso [--around]]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -245,7 +247,8 @@ const tile_size = 10;
 const retro_pixel_height = 240;
 
 /// The sky of every classic look is its fog colour (the OoT recipe: fog colour = sky colour).
-fn classicFog(look: Classic, iso: bool) gpu.DistanceFog3d {
+fn classicFog(look: Classic, iso: bool, around: ?[3]f32) gpu.DistanceFog3d {
+    if (around) |p| return .{ .color = .{ 0.62, 0.72, 0.84 }, .start = 5, .end = 8, .curve = .linear, .distance = .around_point, .point = p };
     // The isometric camera is 120 m from what it looks at: the same recipe, started where the ground begins.
     if (iso) return .{ .color = .{ 0.62, 0.72, 0.84 }, .start = 100, .end = 190, .curve = .linear, .distance = .radial };
     return switch (look) {
@@ -453,6 +456,8 @@ const Demo = struct {
     /// `--classic-fog`: the look; `iso` puts the isometric orthographic camera under it.
     classic: Classic = .none,
     iso: bool = false,
+    /// `--classic-fog --iso --around`: the fog is centred on a walking point (`DistanceFogMetric.around_point`).
+    around: bool = false,
     /// The classic check draws the ground and the heroes alone, so the horizon can be read without a unit standing on it.
     hide_crowd: bool = false,
     /// `--wade`: every unit opts into the wading clip and the day scene names a water level (docs/3d.md "Wading clip").
@@ -741,6 +746,11 @@ const Demo = struct {
         const slide = d.panShift();
         cam.lookAt(eye.add(Vec3.init(d.focus[0] + 6 + slide, 0, d.focus[1])), Vec3.init(d.focus[0] + slide, if (d.zoom != null) 0.7 else 0, d.focus[1]), Vec3.unit_y);
         return cam;
+    }
+
+    /// `--around`: the point the fog is centred on, a slow loop about the focus; 10 m apart at t = 2.6 s and 7.9 s.
+    fn aroundPoint(d: *const Demo, t: f32) [3]f32 {
+        return .{ d.focus[0] + 5 * @sin(t * 0.6), 0, d.focus[1] + 3 * @sin(t * 0.9 + 1) };
     }
 
     fn panShift(d: *const Demo) f32 {
@@ -1202,7 +1212,7 @@ const Demo = struct {
     /// edge and the far trees vanish into the background; `--off` keeps the scene and drops the fog.
     fn classicFrame(d: *Demo) gpu.Frame {
         const on = d.effectsOn();
-        const look = classicFog(d.classic, d.iso);
+        const look = classicFog(d.classic, d.iso, if (d.around) d.aroundPoint(d.time) else null);
         const tint: host.ui.draw.Color = switch (d.classic) {
             .forest => .{ .r = 150, .g = 180, .b = 140, .a = 255 },
             else => .{ .r = 170, .g = 200, .b = 225, .a = 255 },
@@ -1798,6 +1808,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var preset_setting: ?gpu.GraphicsSetting = null;
     var pan = false;
     var classic = false;
+    var around = false;
     var forest = false;
     var retro = false;
     var iso = false;
@@ -1841,6 +1852,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var imp_clips: ?[]const u8 = null;
     var imp_states = false;
     var imp_haze = false;
+    var imp_blend = false;
+    var imp_glow = false;
     var spin = false;
     var zoom: ?f32 = null;
     var focus: [2]f32 = .{ -6, 0 };
@@ -1938,6 +1951,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             pan = true;
         } else if (std.mem.eql(u8, arg, "--classic-fog")) {
             classic = true;
+        } else if (std.mem.eql(u8, arg, "--around")) {
+            around = true;
         } else if (std.mem.eql(u8, arg, "--forest")) {
             forest = true;
         } else if (std.mem.eql(u8, arg, "--retro")) {
@@ -2018,6 +2033,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             i += 1;
             ground_seed = try std.fmt.parseInt(u32, args[i], 10);
             seed_given = true;
+        } else if (std.mem.eql(u8, arg, "--imp-blend")) {
+            imp_blend = true;
+        } else if (std.mem.eql(u8, arg, "--imp-glow")) {
+            imp_glow = true;
         } else if (std.mem.eql(u8, arg, "--impostors")) {
             imp = true;
         } else if (std.mem.eql(u8, arg, "--imp-ab")) {
@@ -2117,7 +2136,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         iso = true;
     }
     const look: Classic = if (!classic) .none else if (retro) .retro else if (forest) .forest else .field;
-    if ((!classic and !ground and !rain and (forest or retro or iso)) or (!classic and ground and !rain and (forest or retro)) or (rain and !thick and (classic or fog or field_on or ao or dof != .none or showcase)) or (classic and (night or ao or dof != .none)) or (forest and retro) or (ground and !rain and !thick and (classic or night or ao or dof != .none)) or
+    if ((around and !(classic and iso and !forest and !retro)) or (!classic and !ground and !rain and (forest or retro or iso)) or (!classic and ground and !rain and (forest or retro)) or (rain and !thick and (classic or fog or field_on or ao or dof != .none or showcase)) or (classic and (night or ao or dof != .none)) or (forest and retro) or (ground and !rain and !thick and (classic or night or ao or dof != .none)) or
         (thick and (ground_ref or classic or ao or (!water and dof != .none) or showcase or !std.math.isFinite(at) or at < 0 or at > 3600 or !std.math.isFinite(seconds) or seconds <= 0 or seconds > 3600 or frames == 0)) or
         (thick_plain and !thick) or (shafts and (!thick or thick_plain)) or
         (shaft_lights != null and (!shafts or shaft_lights.? > 4)))
@@ -2127,6 +2146,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
     if (wade and (classic or ground or rain or thick or night or fog or field_on or ao or dof != .none or showcase)) {
         std.debug.print("{s}", .{usage});
+        return error.InvalidArguments;
+    }
+    if ((imp_blend or imp_glow) and !imp) return error.InvalidArguments;
+    if (imp and mode != null and mode.? == .check) {
+        std.debug.print("crowd-demo: --impostors does not combine with --check: the check counts the VAT crowd, which impostors replace (test-impostor covers them)\n", .{});
         return error.InvalidArguments;
     }
     if ((imp or imp_bake != null) and (classic or ground or rain or thick or showcase or fog or field_on or wade)) return error.InvalidArguments;
@@ -2151,7 +2175,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         at = @round(at * 60) / 60;
     }
     const a = init.gpa;
-    const loaded = try Assets.load(a, init.io, baker, work, thick, model, horde_path);
+    const loaded = try Assets.load(a, init.io, baker, work, thick or imp_glow, model, horde_path);
     defer loaded.deinit(a);
     var set: ?ImpostorSet = null;
     defer if (set) |*x| x.deinit(a);
@@ -2241,6 +2265,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
     demo.post_height = drawer.postConfig().pixel_height;
     try demo.setClassic(look, iso);
+    demo.around = around;
     demo.gf_ref = ground_ref;
     demo.gf_dense = ground_dense;
     demo.gf_motion = fog_motion;
@@ -2283,7 +2308,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         try demo.imp.?.prepare();
         demo.imp_on = true;
         demo.imp_ab = imp_ab;
-        demo.imp_settings = .{ .instances = &.{}, .normal_map = imp_normal, .shadow = imp_shadow };
+        demo.imp_settings = .{ .instances = &.{}, .normal_map = imp_normal, .shadow = imp_shadow, .blend_directions = imp_blend };
         demo.imp_sprites = try a.alloc(impostor.Impostor, demo.crowd.len);
     }
     if (rain) {
@@ -2328,7 +2353,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
 const ImpostorSet = struct {
     arena: std.heap.ArenaAllocator,
     layout: impostor.Layout,
-    images: [2]impostor.Image,
+    images: [3]impostor.Image,
     image_count: usize,
 
     fn deinit(set: *ImpostorSet, a: std.mem.Allocator) void {
@@ -3416,6 +3441,7 @@ fn checkClassic(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscree
     defer a.free(px);
     const px2 = try a.alloc(u8, px.len);
     defer a.free(px2);
+    if (demo.around) return checkAround(drawer, target, demo, px, px2);
     demo.effects_off = false;
     demo.alternate = false;
     _ = try drawer.render(target.*, try demo.frame(1.5));
@@ -3479,6 +3505,50 @@ fn checkClassic(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscree
     try expect(!close(ground_off, beyond_off, 12), "without the fog the ground's edge shows");
     try expect(!close(pixelAt(px, w, w / 2, h - 2), sky_px, 16), "the near ground keeps its colour");
     std.debug.print("crowd-demo classic fog check ({s}): passed (sky {any}, edge {any} / {any})\n", .{ @tagName(demo.classic), sky_px, ground, beyond });
+}
+
+/// `--classic-fog --iso --around`: round the walking point the ground is clear, 12 m to either side of it the picture is the one fog
+/// colour, and when the point has walked 10 m away its old place is fogged and the new one is clear.
+fn checkAround(drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, px: []u8, px2: []u8) !void {
+    const w: usize = target.width;
+    const vp: g3.Viewport = .{ .width = @floatFromInt(w), .height = @floatFromInt(target.height) };
+    demo.effects_off = false;
+    demo.alternate = false;
+    const times = [2]f32{ 2.6, 7.9 };
+    const frames = [2][]u8{ px, px2 };
+    var points: [2]Vec3 = undefined;
+    for (times, 0..) |t, n| {
+        _ = try drawer.render(target.*, try demo.frame(t));
+        try drawer.wait();
+        try target.readRgba(frames[n]);
+        const q = demo.aroundPoint(t);
+        points[n] = Vec3.init(q[0], q[1], q[2]);
+    }
+    try expect(drawer.scene3dStats().distance_fog_scenes == 1 and drawer.scene3dStats().fog_scenes == 0, "one distance-fogged scene");
+    try expect(pixelHash(px) != pixelHash(px2), "the picture follows the point");
+    const cam = demo.camera();
+    const sample = struct {
+        fn at(c: g3.Camera, v: g3.Viewport, frame: []const u8, width: usize, p: Vec3) ![3]u8 {
+            const s = c.project(p, v) orelse return error.CheckFailed;
+            return pixelAt(frame, width, @intFromFloat(std.math.clamp(s.x, 0, v.width - 1)), @intFromFloat(std.math.clamp(s.y, 0, v.height - 1)));
+        }
+    };
+    try expect(points[0].sub(points[1]).length() > 9, "the two points are far enough apart");
+    const east = Vec3.init(12, 0, 0);
+    const west = Vec3.init(-12, 0, 0);
+    var fogged_old: [3]u8 = undefined;
+    for (0..2) |n| {
+        const other = 1 - n;
+        const here = try sample.at(cam, vp, frames[n], w, points[n]);
+        const fog_e = try sample.at(cam, vp, frames[n], w, points[n].add(east));
+        const fog_w = try sample.at(cam, vp, frames[n], w, points[n].add(west));
+        try expect(close(fog_e, fog_w, 3), "outside the circle the ground is one colour");
+        try expect(!close(here, fog_e, 40), "round the point the ground is clear");
+        const old_place = try sample.at(cam, vp, frames[n], w, points[other]);
+        try expect(close(old_place, fog_e, 3), "where the point was the ground is fogged");
+        fogged_old = fog_e;
+    }
+    std.debug.print("crowd-demo around-point fog check: passed (fog colour {any}, clear and fogged follow the point)\n", .{fogged_old});
 }
 
 /// Brightness sum and the summed absolute difference between horizontal neighbours (a measure of detail) of the RGBA pixels.

@@ -156,6 +156,8 @@ pub fn build(b: *std.Build) void {
     b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
     const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.cards3d.test.", "tests.scene3d_cpu.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
+    const classic_fog_tests = b.addTest(.{ .name = "classic-fog-tests", .root_module = debug.host, .filters = &.{"tests.classic_fog3d.test."} });
+    b.step("test-classic-fog", "Run the classic distance fog tests: the CPU maths and the pixels of every metric").dependOn(&b.addRunArtifact(classic_fog_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });
     b.step("test-pipeline-cache", "Run the Vulkan pipeline cache tests: blob check, atomic write, save and load on a real device").dependOn(&b.addRunArtifact(pipeline_cache_tests).step);
     const gpu_timing_tests = b.addTest(.{ .name = "gpu-timing-tests", .root_module = debug.host, .filters = &.{ "gpu_timing.test.", "GPU pass timing", "live control answers over a real socket" } });
@@ -1114,8 +1116,8 @@ pub fn build(b: *std.Build) void {
         effects_check.setCwd(b.path("."));
         test_step.dependOn(&effects_check.step);
     }
-    // Classic distance fog (G3-4 phase 3): the field, the forest, the pixel-art retro look and the isometric orthographic camera.
-    for ([_][]const []const u8{ &.{"--classic-fog"}, &.{ "--classic-fog", "--forest" }, &.{ "--classic-fog", "--retro" }, &.{ "--classic-fog", "--iso" } }, 0..) |flags, n| {
+    // Classic distance fog (G3-4 phase 3): the field, the forest, the pixel-art retro look, the isometric orthographic camera and the isometric fog around a walking point.
+    for ([_][]const []const u8{ &.{"--classic-fog"}, &.{ "--classic-fog", "--forest" }, &.{ "--classic-fog", "--retro" }, &.{ "--classic-fog", "--iso" }, &.{ "--classic-fog", "--iso", "--around" } }, 0..) |flags, n| {
         const classic_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
         classic_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
         classic_check.addArgs(flags);
