@@ -1,9 +1,11 @@
 //! Sealed pack entries (docs/formats/asset-pack.md "Sealed payloads", docs/assets.md "Sealing"): XChaCha20-Poly1305 from
 //! `std.crypto`, one nonce per entry, headless and allocation free.
 //!
-//! A sealed payload is `nonce[24] ++ tag[16] ++ zero[8] ++ ciphertext`. The nonce is the first 24 bytes of keyed BLAKE3
-//! over `id ++ plaintext`, so the same input always seals to the same bytes and two contents never share a nonce. The
-//! associated data is the entry's id, kind and flags, so a payload moved to another entry fails its check.
+//! A sealed payload is `nonce[24] ++ tag[16] ++ pad[8] ++ ciphertext`. Two subkeys come from the game key with BLAKE3's key
+//! derivation, one for the nonce and one for the cipher. The nonce is the first 24 bytes of BLAKE3 keyed with the nonce
+//! subkey over the 12-byte associated data followed by the plaintext, so the same input always seals to the same bytes and
+//! two entries never share a nonce. The associated data is the entry's id, kind, flags and storage flags, so a payload moved
+//! to another entry fails its check. `pad` is zero in a file and `unsealed_marker` once `openInPlace` decrypted the entry.
 //!
 //! This is friction against casual extraction, not secrecy: the key ships inside the game (`docs/assets.md`).
 
@@ -17,10 +19,14 @@ pub const AuthenticationError = std.crypto.errors.AuthenticationError;
 
 pub const nonce_len = Aead.nonce_length;
 pub const tag_len = Aead.tag_length;
-/// Bytes before the ciphertext: nonce, tag and 8 zero bytes that keep the ciphertext 16-aligned.
+/// Bytes before the ciphertext: nonce, tag and 8 pad bytes that keep the ciphertext 16-aligned.
 pub const header_len = 48;
 /// Storage flag bit 0 of a table entry: the payload is sealed.
 pub const storage_sealed: u16 = 1;
+/// What `openInPlace` writes into the 8 pad bytes after it decrypted an entry. A file never holds it, so a second
+/// unseal of the same memory is `BadSealedPayload` before any decryption.
+pub const unsealed_marker: [8]u8 = "UNSEALED".*;
+const pad_start = nonce_len + tag_len;
 
 /// Size of the sealed payload of `plain_len` plaintext bytes.
 pub fn sealedLen(plain_len: usize) usize {
@@ -37,40 +43,71 @@ fn associatedData(id: root.Id, kind: root.Kind, flags: u8) [12]u8 {
     return ad;
 }
 
-fn nonceOf(key: *const Key, id: root.Id, plaintext: []const u8) [nonce_len]u8 {
-    var id_bytes: [8]u8 = undefined;
-    std.mem.writeInt(u64, &id_bytes, id, .little);
-    var h = Blake3.init(.{ .key = key.* });
-    h.update(&id_bytes);
-    h.update(plaintext);
-    var nonce: [nonce_len]u8 = undefined;
-    h.final(&nonce);
-    return nonce;
-}
+const Subkeys = struct {
+    nonce: Key,
+    cipher: Key,
+
+    fn of(key: *const Key) Subkeys {
+        var out: Subkeys = undefined;
+        inline for (.{ .{ "gabkit pack seal v2 nonce key", &out.nonce }, .{ "gabkit pack seal v2 cipher key", &out.cipher } }) |part| {
+            var h = Blake3.initKdf(part[0], .{});
+            h.update(key);
+            h.final(part[1]);
+        }
+        return out;
+    }
+
+    fn wipe(k: *Subkeys) void {
+        std.crypto.secureZero(u8, &k.nonce);
+        std.crypto.secureZero(u8, &k.cipher);
+    }
+};
 
 /// Seals `plaintext` into `out`, which must be exactly `sealedLen(plaintext.len)` bytes.
 pub fn seal(out: []u8, id: root.Id, kind: root.Kind, flags: u8, plaintext: []const u8, key: *const Key) void {
     std.debug.assert(out.len == sealedLen(plaintext.len));
-    const nonce = nonceOf(key, id, plaintext);
+    var keys = Subkeys.of(key);
+    defer keys.wipe();
+    const ad = associatedData(id, kind, flags);
+    var h = Blake3.init(.{ .key = keys.nonce });
+    h.update(&ad);
+    h.update(plaintext);
+    var nonce: [nonce_len]u8 = undefined;
+    h.final(&nonce);
     out[0..nonce_len].* = nonce;
-    @memset(out[nonce_len + tag_len .. header_len], 0);
-    Aead.encrypt(out[header_len..], out[nonce_len..][0..tag_len], plaintext, &associatedData(id, kind, flags), nonce, key.*);
+    @memset(out[pad_start..header_len], 0);
+    Aead.encrypt(out[header_len..], out[nonce_len..][0..tag_len], plaintext, &ad, nonce, keys.cipher);
 }
 
 /// What a stored sealed payload can be wrong in before any crypto runs.
 pub const FormatError = error{BadSealedPayload};
 
-fn checkFormat(stored: []const u8) FormatError!void {
-    if (stored.len < header_len) return error.BadSealedPayload;
-    for (stored[nonce_len + tag_len .. header_len]) |b| if (b != 0) return error.BadSealedPayload;
+/// Whether a stored sealed payload still holds ciphertext.
+pub const PadState = enum { locked, unsealed, bad };
+
+pub fn padState(stored: []const u8) PadState {
+    if (stored.len < header_len) return .bad;
+    const pad = stored[pad_start..header_len];
+    if (std.mem.allEqual(u8, pad, 0)) return .locked;
+    if (std.mem.eql(u8, pad, &unsealed_marker)) return .unsealed;
+    return .bad;
 }
 
-/// Decrypts the stored sealed payload in place: afterwards `stored[header_len..]` is the plaintext. On
-/// `AuthenticationFailed` the ciphertext is destroyed: close the pack.
+/// A payload that is too short, has a pad that is neither zero nor the marker, or is already unsealed is not decryptable.
+fn checkFormat(stored: []const u8) FormatError!void {
+    if (padState(stored) != .locked) return error.BadSealedPayload;
+}
+
+/// Decrypts the stored sealed payload in place and marks it: afterwards `stored[header_len..]` is the plaintext. An
+/// already unsealed payload is `BadSealedPayload`. On `AuthenticationFailed` the ciphertext is destroyed and the payload
+/// stays marked locked: discard the memory.
 pub fn openInPlace(stored: []u8, id: root.Id, kind: root.Kind, flags: u8, key: *const Key) (FormatError || AuthenticationError)!void {
     try checkFormat(stored);
+    var keys = Subkeys.of(key);
+    defer keys.wipe();
     const body = stored[header_len..];
-    try Aead.decrypt(body, body, stored[nonce_len..][0..tag_len].*, &associatedData(id, kind, flags), stored[0..nonce_len].*, key.*);
+    try Aead.decrypt(body, body, stored[nonce_len..][0..tag_len].*, &associatedData(id, kind, flags), stored[0..nonce_len].*, keys.cipher);
+    stored[pad_start..header_len].* = unsealed_marker;
 }
 
 /// Decrypts the stored sealed payload into `out` (at least the plaintext length) and returns the plaintext. `stored`
@@ -79,7 +116,9 @@ pub fn openInto(stored: []const u8, id: root.Id, kind: root.Kind, flags: u8, key
     try checkFormat(stored);
     const body = stored[header_len..];
     if (out.len < body.len) return error.BufferTooSmall;
-    try Aead.decrypt(out[0..body.len], body, stored[nonce_len..][0..tag_len].*, &associatedData(id, kind, flags), stored[0..nonce_len].*, key.*);
+    var keys = Subkeys.of(key);
+    defer keys.wipe();
+    try Aead.decrypt(out[0..body.len], body, stored[nonce_len..][0..tag_len].*, &associatedData(id, kind, flags), stored[0..nonce_len].*, keys.cipher);
     return out[0..body.len];
 }
 
@@ -121,6 +160,12 @@ test "seal then open returns the exact bytes, in place and into a buffer" {
 
     try openInPlace(&sealed, 7, .raw, 0, &test_key);
     try std.testing.expectEqualStrings(plain, sealed[header_len..]);
+    try std.testing.expectEqual(PadState.unsealed, padState(&sealed));
+    // A second unseal fails its format check before any decryption: the bytes are untouched.
+    const after = sealed;
+    try std.testing.expectError(error.BadSealedPayload, openInPlace(&sealed, 7, .raw, 0, &test_key));
+    try std.testing.expectError(error.BadSealedPayload, openInto(&sealed, 7, .raw, 0, &test_key, &out));
+    try std.testing.expectEqualSlices(u8, &after, &sealed);
 }
 
 test "the same input seals to the same bytes, another key to other bytes" {
@@ -147,7 +192,7 @@ test "a wrong key, another id, kind or flags, and any flipped byte fail the chec
         try std.testing.expectError(error.AuthenticationFailed, openInto(&sealed, 9, .config_table, 3, &test_key, &out));
         sealed[i] ^= 1;
     }
-    sealed[nonce_len + tag_len] = 1;
+    sealed[pad_start] = 1;
     try std.testing.expectError(error.BadSealedPayload, openInto(&sealed, 9, .config_table, 3, &test_key, &out));
     try std.testing.expectError(error.BadSealedPayload, openInto(sealed[0 .. header_len - 1], 9, .config_table, 3, &test_key, &out));
 }

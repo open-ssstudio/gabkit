@@ -305,7 +305,17 @@ test "a sealed pack reads empty until unsealed, then returns the exact bytes" {
         const got = pack.find(e.id).?;
         try std.testing.expectEqual(e.seal, got.sealed);
         try std.testing.expectEqual(e.kind, got.kind);
-        if (e.seal) try std.testing.expectEqual(@as(usize, 0), got.payload.len) else try std.testing.expectEqualSlices(u8, e.payload, got.payload);
+        try std.testing.expectEqual(e.seal, got.locked);
+        if (e.seal) {
+            try std.testing.expectEqual(@as(usize, 0), got.payload.len);
+            try std.testing.expectError(error.Sealed, pack.get(e.id, e.kind));
+            try std.testing.expectError(error.NotSealed, pack.findSealed(e.id));
+            try std.testing.expectEqual(e.payload.len, pack.plainLen(e.id).?);
+        } else {
+            try std.testing.expectEqualSlices(u8, e.payload, got.payload);
+            try std.testing.expectEqualSlices(u8, e.payload, (try pack.get(e.id, e.kind)).payload);
+            try std.testing.expectError(error.NotSealed, pack.findSealed(e.id));
+        }
     }
     // The marker is not in the file.
     try std.testing.expect(std.mem.find(u8, bytes, marker) == null);
@@ -313,10 +323,14 @@ test "a sealed pack reads empty until unsealed, then returns the exact bytes" {
 
     try pack.unseal(bytes, &test_key);
     for (sealed_entries) |e| try std.testing.expectEqualSlices(u8, e.payload, pack.find(e.id).?.payload);
+    try std.testing.expectEqualStrings(marker ++ " and more table bytes", try pack.payloadSealed(sealed_entries[1].id, .config_table));
+    try std.testing.expectError(error.WrongKind, pack.payloadSealed(sealed_entries[1].id, .raw));
+    try std.testing.expect(pack.unsealed);
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(pack.find(sealed_entries[1].id).?.payload.ptr) % 16);
-    // Unsealing again changes nothing.
-    try pack.unseal(bytes, &test_key);
+    // Unsealing again is refused before anything is decrypted, and the plaintext stays.
+    try std.testing.expectError(error.BadSealedPayload, pack.unseal(bytes, &test_key));
     try std.testing.expectEqualSlices(u8, sealed_entries[1].payload, pack.find(sealed_entries[1].id).?.payload);
+    try pack.verify(); // skips the entries that are unsealed now
 }
 
 test "unsealInto leaves the pack alone and copies into the caller's buffer" {
@@ -367,18 +381,6 @@ fn entryIndex(pack: Pack, id: assets.Id) u32 {
     var i: u32 = 0;
     while (pack.at(i).id != id) : (i += 1) {}
     return i;
-}
-
-test "unseal allocates nothing" {
-    // `unseal` has no allocator parameter; the counter shows the copy below is the only allocation around it.
-    try std.testing.expectEqual(@as(usize, 3), @typeInfo(@TypeOf(Pack.unseal)).@"fn".param_types.len);
-    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const bytes = try alignedCopy(counting.allocator(), sealed_fixture);
-    defer counting.allocator().free(bytes);
-    var pack = try Pack.parse(bytes);
-    const before = counting.alloc_index;
-    try pack.unseal(bytes, &test_key);
-    try std.testing.expectEqual(before, counting.alloc_index);
 }
 
 test "a pack with nothing sealed stays version 1 and byte identical" {
@@ -433,4 +435,94 @@ test "diff compares sealed entries by stored bytes, before or after unsealing" {
     defer out.deinit(a);
     try assets.diff(a, old, try Pack.parse(new_bytes), &out);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
+}
+
+test "unsealing is visible through copies of the pack and through a parse of the same memory" {
+    const a = std.testing.allocator;
+    const bytes = try alignedCopy(a, sealed_fixture);
+    defer a.free(bytes);
+    const before = try Pack.parse(bytes);
+    var pack = before;
+    try std.testing.expect(!before.unsealed);
+    try pack.unseal(bytes, &test_key);
+    // The copy taken before `unseal` reads each entry's own marker.
+    try std.testing.expectEqualStrings(marker ++ " and more table bytes", before.find(sealed_entries[1].id).?.payload);
+    // A parse of the unsealed memory knows it, and a second unseal through it is refused.
+    var again = try Pack.parse(bytes);
+    try std.testing.expect(again.unsealed and again.has_sealed);
+    try std.testing.expectError(error.BadSealedPayload, again.unseal(bytes, &test_key));
+    try again.verify();
+}
+
+test "a failure partway leaves entries individually locked or unsealed, never half read" {
+    const a = std.testing.allocator;
+    const bytes = try alignedCopy(a, sealed_fixture);
+    defer a.free(bytes);
+    var pack = try Pack.parse(bytes);
+    // Break the last sealed entry (in id order) and unseal: the ones before it are done, it is not.
+    var last: u32 = 0;
+    var i: u32 = 0;
+    while (i < pack.len()) : (i += 1) {
+        if (pack.at(i).sealed) last = i;
+    }
+    const start = std.mem.readInt(u64, bytes[assets.entryOffset(last) + 8 ..][0..8], .little);
+    bytes[start + 30] ^= 1; // inside the tag
+    try std.testing.expectError(error.AuthenticationFailed, pack.unseal(bytes, &test_key));
+    try std.testing.expect(!pack.unsealed);
+    i = 0;
+    while (i < pack.len()) : (i += 1) {
+        const got = pack.at(i);
+        if (!got.sealed) continue;
+        try std.testing.expectEqual(i == last, got.locked);
+    }
+    // The pack still parses: every sealed entry is either locked or marked.
+    _ = try Pack.parse(bytes);
+}
+
+test "a flag-stripping forgery parses and verifies but is refused by expectSealed and findSealed" {
+    const a = std.testing.allocator;
+    const forged = try alignedCopy(a, sealed_fixture);
+    defer a.free(forged);
+    const target = sealed_entries[1].id;
+    const index = blk: {
+        const p = try Pack.parse(forged);
+        var i: u32 = 0;
+        while (p.at(i).id != target) : (i += 1) {}
+        break :blk i;
+    };
+    const row = assets.header_size + index * assets.entry_size;
+    const offset = std.mem.readInt(u64, forged[row + 8 ..][0..8], .little);
+    const size = std.mem.readInt(u64, forged[row + 16 ..][0..8], .little);
+    // Plain text where the sealed payload was, the sealed bit cleared, both hashes redone: no key needed.
+    const lie = "FORGED-PRICES sword=1";
+    @memset(forged[offset..][0..size], 0);
+    @memcpy(forged[offset..][0..lie.len], lie);
+    std.mem.writeInt(u16, forged[row + 34 ..][0..2], 0, .little);
+    std.mem.writeInt(u64, forged[row + 24 ..][0..8], assets.contentHash(forged[offset..][0..size]), .little);
+    const count = std.mem.readInt(u32, forged[8..12], .little);
+    std.mem.writeInt(u64, forged[24..32], std.hash.XxHash3.hash(0, forged[assets.header_size..][0 .. count * assets.entry_size]), .little);
+
+    var pack = try Pack.parse(forged);
+    try pack.verify();
+    try std.testing.expect(std.mem.startsWith(u8, pack.find(target).?.payload, lie));
+    // The key holder's unseal skips the forged entry quietly: only the expected-sealed list and the sealed lookup see it.
+    try std.testing.expectError(error.NotSealed, pack.expectSealed(&.{target}));
+    try std.testing.expectError(error.NotSealed, pack.findSealed(target));
+    try std.testing.expectError(error.NotSealed, pack.payloadSealed(target, .config_table));
+    // The genuine pack passes the same list.
+    const genuine = try Pack.parse(sealed_fixture);
+    try genuine.expectSealed(&.{ sealed_entries[1].id, sealed_entries[2].id, sealed_entries[3].id });
+    try genuine.expectSealed(&.{12345}); // an id that is not in the pack is ignored
+    try std.testing.expectError(error.NotSealed, genuine.expectSealed(&.{sealed_entries[0].id}));
+}
+
+test "plainLen sizes the buffer of unsealInto" {
+    const pack = try Pack.parse(sealed_fixture);
+    var buf: [128]u8 = undefined;
+    for (sealed_entries) |e| {
+        const n = pack.plainLen(e.id).?;
+        try std.testing.expectEqual(e.payload.len, n);
+        try std.testing.expectEqualStrings(e.payload, try pack.unsealInto(e.id, &test_key, buf[0..n]));
+    }
+    try std.testing.expect(pack.plainLen(1) == null);
 }

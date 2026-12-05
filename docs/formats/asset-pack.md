@@ -54,20 +54,29 @@ than the plaintext. The payload offset stays 16-aligned, and so does the ciphert
 |---:|---|---|
 | 0 | byte[24] | XChaCha20 nonce |
 | 24 | byte[16] | Poly1305 tag |
-| 40 | byte[8] | Zero |
+| 40 | byte[8] | Pad: zero in a file, `UNSEALED` in memory once the entry is decrypted |
 | 48 | bytes | Ciphertext, same length as the plaintext (payload size - 48) |
 
-- **Key:** 32 bytes, one per game.
-- **Nonce:** the first 24 bytes of keyed BLAKE3 (the key as the BLAKE3 key) over `id` (u64 little endian) followed by the
-  plaintext. The same input always bakes to the same bytes, and two different contents never share a nonce.
+- **Key:** 32 bytes, one per game. Two subkeys come from it with BLAKE3's key derivation (`Blake3.initKdf`, `std.crypto`),
+  each from the key bytes under its own context string: `gabkit pack seal v2 nonce key` and `gabkit pack seal v2 cipher key`.
 - **Associated data:** 12 bytes: `id` (u64 little endian), kind (u8), flags (u8) and the storage flags (u16 little endian,
   1). Swapping two sealed entries, or changing an entry's kind or flags, fails the check.
-- **Content hash:** it covers the stored bytes (nonce, tag, zero bytes and ciphertext), so `verify`, the hot reload `diff` and
+- **Nonce:** the first 24 bytes of BLAKE3 keyed with the nonce subkey over the 12 bytes of associated data followed by the
+  plaintext. The same input always bakes to the same bytes, and two different entries never share a nonce. The cipher
+  subkey keys XChaCha20-Poly1305.
+- **Content hash:** it covers the stored bytes (nonce, tag, pad and ciphertext), so `verify`, the hot reload `diff` and
   the bake cache work without the key.
-- **Parse checks:** a sealed entry at least 48 bytes long (`BadSealedPayload`). The reader checks the 8 zero bytes when it
-  decrypts.
-- **At run time:** `Pack.unseal` decrypts every sealed entry in place, so the plaintext ends up at payload offset 48
-  and `Asset.payload` points there. Until then `Asset.payload` is empty and `Asset.sealed` is true.
+- **Parse checks:** a sealed entry has at least 48 bytes and a pad that is all zero or `UNSEALED`; anything else is
+  `BadSealedPayload`.
+- **At run time:** `Pack.unseal` decrypts every sealed entry in place and writes `UNSEALED` into its pad, so the plaintext
+  is at payload offset 48 and `Asset.payload` points there. A pad that already holds the marker is refused before any
+  decryption (`BadSealedPayload`), so an unseal cannot run twice and a file cannot arrive pre-marked. `Pack.parse` of memory
+  that was unsealed reports `unsealed`, and `verify` skips marked entries (their tags checked them). Until then
+  `Asset.payload` is empty, `Asset.sealed` is true and `Asset.locked` is true.
+- **What the format does not protect:** an attacker can write plain text into an entry, clear its storage bit and recompute
+  the content hash and the table hash, and the pack parses and verifies. Only the key holder can make an entry that
+  unseals, so a game that must not trust a plain entry asks for sealed ones (`Pack.findSealed`, `Pack.expectSealed`,
+  [`docs/assets.md`](../assets.md#sealing)).
 
 ## Ids
 
