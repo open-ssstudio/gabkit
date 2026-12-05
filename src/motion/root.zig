@@ -13,10 +13,15 @@ pub const Curve = curves.Curve;
 pub const Key = curves.Key;
 pub const motions = @import("motions.zig");
 pub const Motions = motions.Motions;
+/// Poses of a world sprite as a pure function of an age (`docs/motion.md` "Sprite poses").
 pub const pose = @import("pose.zig");
+/// Offset, scale, turn and flash of a sprite at one moment.
 pub const Pose = pose.Pose;
+/// Applies an easing curve to a time from 0 to 1.
 pub const eased = pose.eased;
+/// A damped sine: a kick that rings and settles.
 pub const wobble = pose.wobble;
+/// A single hump that starts and ends at 0.
 pub const bump = pose.bump;
 
 // ---- easing ----------------------------------------------------------------------------------------------------

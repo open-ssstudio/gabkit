@@ -488,6 +488,7 @@ pub const Source = struct {
     /// The pointer, for `Strategy.pointer`.
     pointer: Vec2 = .{},
 
+    /// Whether two sources are the same place: the same node and the same link inside its text.
     pub fn same(a: Source, b: Source) bool {
         return a.ref == b.ref and a.link == b.link;
     }

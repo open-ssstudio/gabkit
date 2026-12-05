@@ -13,6 +13,7 @@ const hash = @import("gk_hash");
 const Allocator = std.mem.Allocator;
 
 pub const texture = @import("texture.zig");
+/// Sealing: encrypting pack entries at bake time and decrypting them in place.
 pub const seal = @import("seal.zig");
 /// The 32-byte key that seals and unseals pack entries.
 pub const Key = seal.Key;
@@ -433,6 +434,7 @@ pub const NewEntry = struct {
     seal: bool = false,
 };
 
+/// What `build` and `buildSealed` can fail with. `MissingKey` means an entry asked to be sealed and no key was given.
 pub const BuildError = error{ DuplicateId, PackTooLarge, MissingKey } || Allocator.Error;
 
 /// Builds a pack with no sealed entry (`NewEntry.seal` is `error.MissingKey`; see `buildSealed`). Entries are sorted by

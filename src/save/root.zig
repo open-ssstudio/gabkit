@@ -5,6 +5,7 @@ pub const migrate = @import("migrate.zig");
 pub const shape = @import("shape.zig");
 pub const module = @import("module.zig");
 pub const store = @import("store.zig");
+/// Signed saves: the MAC that detects edits (`docs/formats/save.md` "Signed saves").
 pub const sign = @import("sign.zig");
 pub const world = @import("world.zig");
 

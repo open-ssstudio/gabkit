@@ -23,7 +23,9 @@ const Ticket = io.Ticket;
 const Doc = @import("doc.zig");
 const sign = @import("sign.zig");
 
+/// How far a loaded save can be trusted (`sign.Trust`).
 pub const Trust = sign.Trust;
+/// The key a store signs with (`sign.Signer`).
 pub const Signer = sign.Signer;
 
 pub const Error = files.Error;

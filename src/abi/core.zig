@@ -56,6 +56,7 @@ pub const gk_runtime_options = extern struct {
 /// `struct_size` of the original options layout (no root directory).
 pub const options_v1_size = 8;
 
+/// The library version, packed by `gk_version` as `major << 16 | minor << 8 | patch`.
 pub const version_major: u8 = 0;
 pub const version_minor: u8 = 2;
 pub const version_patch: u8 = 0;
