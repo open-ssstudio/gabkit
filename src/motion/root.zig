@@ -13,6 +13,11 @@ pub const Curve = curves.Curve;
 pub const Key = curves.Key;
 pub const motions = @import("motions.zig");
 pub const Motions = motions.Motions;
+pub const pose = @import("pose.zig");
+pub const Pose = pose.Pose;
+pub const eased = pose.eased;
+pub const wobble = pose.wobble;
+pub const bump = pose.bump;
 
 // ---- easing ----------------------------------------------------------------------------------------------------
 
@@ -493,4 +498,5 @@ test "projectile control point golden" {
 test {
     _ = motions;
     _ = curves;
+    _ = pose;
 }
