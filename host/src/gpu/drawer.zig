@@ -1838,6 +1838,8 @@ pub const Drawer = struct {
     pub fn init(a: std.mem.Allocator, device: Device, options: Options) !Drawer {
         var drawer = try initCpu(a, device, options);
         errdefer drawer.deinit();
+        // Reloads that landed before this drawer existed built nothing it holds: its effects are not asked again for them.
+        if (comptime materials.live) drawer.live_refreshed = builtin_shaders.reloads;
         const vertex_bytes = drawer.batch.vertices.len * @sizeOf(batch.Vertex);
         try drawer.allocateSlots(&drawer.slots, @intCast(vertex_bytes));
         try drawer.reserveAtlasStaging(options.upload_bytes);
@@ -5248,8 +5250,8 @@ pub const Drawer = struct {
     /// Live shader reload (docs/host.md "Live shaders"): after a reload landed (`builtin_shaders.reloads` moved), calls `ensure` again for what
     /// the drawer keeps that was built from a shader, so each rebuilds the pipelines its `FullscreenPipes` mark stale. `listed` false: the
     /// composites, frame effects, light contributors and frame copy `prepare*` registered, and the built-in bloom and depth of field, once per
-    /// reload. `listed` true: the post effects of the frame being prepared (the drawer registers none of those), each once per reload the
-    /// next time a frame lists it. A failure is logged once per reload and the old pipelines keep drawing. Frame boundary only.
+    /// reload. `listed` true: the post effects `preparePostEffect` ran for (`live_listed`; one never prepared is left alone), each once per reload the
+    /// next time a frame lists it. Reloads before the drawer was made do not count (`init`). A failure is logged once per reload and the old pipelines keep drawing. Frame boundary only.
     fn refreshEffects(drawer: *Drawer, comptime listed: bool) void {
         if (comptime !materials.live) return;
         if (drawer.headless) return;
@@ -5259,16 +5261,12 @@ pub const Drawer = struct {
             var formats: ?[hook.slot_count]sdl.SDL_GPUTextureFormat = null;
             for (drawer.fx_list.items) |ref| {
                 if (ref.builtin != .user) continue;
-                const known: ?*LiveSeen = for (drawer.live_listed.items) |*one| {
-                    if (one.owner == ref.owner) break one;
-                } else null;
-                if (known) |one| {
-                    if (one.seen == reloads) continue;
-                    one.seen = reloads;
-                } else {
-                    // Live builds allocate at the boundary; when that fails the effect is refreshed now and looked at again next reload.
-                    drawer.live_listed.append(drawer.allocator, .{ .owner = ref.owner, .seen = reloads }) catch {};
-                }
+                // Only an effect `preparePostEffect` ran `ensure` for: the drawer never builds one the game left unprepared.
+                const one: *LiveSeen = for (drawer.live_listed.items) |*known| {
+                    if (known.owner == ref.owner) break known;
+                } else continue;
+                if (one.seen == reloads) continue;
+                one.seen = reloads;
                 const boundary = dev.Boundary.enter();
                 defer boundary.leave();
                 if (formats == null) formats = drawer.postFormats();
@@ -6167,6 +6165,7 @@ pub const Drawer = struct {
         defer boundary.leave();
         drawer.prepareHdr();
         try effect.vtable.ensure(effect.owner, &.{ .device = drawer.device, .formats = drawer.postFormats() });
+        if (comptime materials.live) drawer.markPrepared(effect.owner);
         try drawer.fx_list.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.fx_order.ensureTotalCapacity(drawer.allocator, fx_reserve);
         try drawer.fx_bytes.ensureTotalCapacity(drawer.allocator, fx_payload_reserve);
@@ -6178,6 +6177,17 @@ pub const Drawer = struct {
             try drawer.sizeBuiltinBloom();
             if (effect.vtable.resize) |resize| try resize(effect.owner, &drawer.resizeParams(effect.stage, effect.settings));
         }
+    }
+
+    /// Live shader reload: remembers that `owner` was prepared at the current reload; only prepared effects are asked to `ensure` again
+    /// when a frame lists them (`refreshEffects`), so an effect that was never prepared stays skipped.
+    fn markPrepared(drawer: *Drawer, owner: *anyopaque) void {
+        for (drawer.live_listed.items) |*one| if (one.owner == owner) {
+            one.seen = builtin_shaders.reloads;
+            return;
+        };
+        // Out of memory: the effect is not refreshed by a reload (it still draws its last pipelines).
+        drawer.live_listed.append(drawer.allocator, .{ .owner = owner, .seen = builtin_shaders.reloads }) catch {};
     }
 
     /// The format slots a composite override is built for: RGBA8 (the look target, an RGBA8 render target) and the swapchain's. The composite is never

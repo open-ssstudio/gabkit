@@ -331,6 +331,13 @@ pub fn fullscreenPipelineBlend(device: Device, vs: *sdl.SDL_GPUShader, fs: *sdl.
     }) orelse error.PipelineCreation;
 }
 
+/// Live shader reload: the epoch of the built-in shader table, which moves when a reload replaced a built-in shader (always 0 in a build
+/// without live shaders). An effect that builds its own pipelines from `host.builtinShader` compares it with the epoch it built at.
+pub fn builtinEpoch() u32 {
+    if (comptime !builtin_shaders.live) return 0;
+    return builtin_shaders.overrides.epoch;
+}
+
 /// The pipelines of a fullscreen effect, one per format slot (`EnsureParams.formats`): what a one-shader effect keeps as its state. `ensure`
 /// builds the slots in `wanted` whose format is known and changed (the vertex shader is built and released inside), `pipeline(slot)` is the
 /// one `draw` binds, null when that slot was never built (`draw` then returns false and the frame counts a skip). The fragment shader is
