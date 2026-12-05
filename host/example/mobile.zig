@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 const Game = struct {
-    pub const config: host.app.Config = .{ .title = "GabKit Host" };
+    pub const config: host.app.Config = .{ .title = "GabKit Host", .asset_root = if (builtin.os.tag == .ios) "assets" else "" };
     drawer: gpu.Drawer,
     text: host.text.Engine,
     tree: ui.tree.Tree,

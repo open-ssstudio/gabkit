@@ -5717,3 +5717,414 @@ test "cracks sit on the texel grid for a region of odd size" {
     };
     try std.testing.expect(inked > 3);
 }
+
+// UI nodes: fill, filter and tile on a command (docs/ui-stack.md, "Fill, filter, tile and paint pivot").
+
+const node_out = 16;
+const NodePixels = [node_out * node_out * 4]u8;
+
+fn nodeQuad() ui.draw.Quad {
+    return .{
+        .texture = 0,
+        .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h },
+        .dst = .{ .x = 0, .y = 0, .w = node_out, .h = node_out },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+    };
+}
+
+fn renderNode(drawer: *gpu.Drawer, target: *gpu.Offscreen, tex: gpu.Texture, command: ui.draw.Command, filters: []const ?gpu.Filter, pixels: *NodePixels) !void {
+    const textures = [_]?gpu.Texture{tex};
+    const commands = [_]ui.draw.Command{command};
+    _ = try drawer.render(target.*, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .filters = filters } }} });
+    try target.readRgba(pixels);
+}
+
+fn litPixels(pixels: *const NodePixels, x0: usize, y0: usize, x1: usize, y1: usize) usize {
+    var n: usize = 0;
+    for (y0..y1) |y| for (x0..x1) |x| {
+        n += @intFromBool(pixels[(y * node_out + x) * 4] != 0 or pixels[(y * node_out + x) * 4 + 1] != 0 or pixels[(y * node_out + x) * 4 + 2] != 0);
+    };
+    return n;
+}
+
+test "a UI fill of 1 draws the unfilled sprite, and a smaller amount cuts a bar or a sweep" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+
+    var plain: NodePixels = undefined;
+    try renderNode(&drawer, &target, tex, .{ .quad = nodeQuad() }, &.{}, &plain);
+    try std.testing.expectEqual(node_out * node_out, litPixels(&plain, 0, 0, node_out, node_out));
+    var q = nodeQuad();
+    var got: NodePixels = undefined;
+    for ([_]ui.schema.Fill.Mode{ .radial, .from_start, .from_end, .from_top, .from_bottom }) |kind| {
+        q.fill = .{ .amount = 1, .kind = kind };
+        try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+        try std.testing.expectEqualSlices(u8, &plain, &got);
+        q.fill = .{ .amount = 0, .kind = kind };
+        try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+        try std.testing.expectEqual(0, litPixels(&got, 0, 0, node_out, node_out));
+    }
+    // A bar from the start keeps the left 6 columns, with the texels the plain sprite has there.
+    q.fill = .{ .amount = 0.375, .kind = .from_start };
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqual(6 * node_out, litPixels(&got, 0, 0, node_out, node_out));
+    for (0..node_out) |y| for (0..6) |x|
+        try std.testing.expectEqualSlices(u8, plain[(y * node_out + x) * 4 ..][0..4], got[(y * node_out + x) * 4 ..][0..4]);
+    // A clockwise sweep of a quarter from the top covers the top right quadrant and nothing of the left half.
+    q.fill = .{ .amount = 0.25, .kind = .radial };
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqual(0, litPixels(&got, 0, 0, 7, node_out));
+    try std.testing.expectEqual(0, litPixels(&got, 0, 9, node_out, node_out));
+    try std.testing.expect(litPixels(&got, 9, 0, node_out, 7) > 40);
+    // A nine-slice fills the same way, and its full amount is the unfilled nine-slice.
+    var nine: ui.draw.NineSlice = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h }, .dst = .{ .x = 0, .y = 0, .w = node_out, .h = node_out }, .border = 0.5, .dst_border = 4, .tint = q.tint };
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{}, &plain);
+    nine.fill = .{ .amount = 1 };
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &plain, &got);
+    nine.fill = .{ .amount = 0.5, .kind = .from_start };
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{}, &got);
+    try std.testing.expectEqual(8 * node_out, litPixels(&got, 0, 0, node_out, node_out));
+}
+
+test "a patched UI fill keeps its quad count and matches a fresh build, and a new fill rebuilds" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var cached = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer cached.deinit();
+    var fresh = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer fresh.deinit();
+    const atlas = tileAtlas();
+    const tex = try cached.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer cached.releaseTexture(tex);
+    const textures = [_]?gpu.Texture{tex};
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+    var q = nodeQuad();
+    q.fill = .{ .amount = 0.2, .kind = .radial };
+    var commands = [_]ui.draw.Command{.{ .quad = q }};
+    var revision: u64 = 1;
+    var got: NodePixels = undefined;
+    var want: NodePixels = undefined;
+    const clear: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    for (0..6) |i| {
+        commands[0].quad.fill.?.amount = 0.2 + 0.15 * @as(f32, @floatFromInt(i));
+        const stats = try cached.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = revision, .patched = if (i == 0) null else .{ .begin = 0, .end = 1 } } }} });
+        try std.testing.expectEqual(4, stats.quads);
+        try target.readRgba(&got);
+        _ = try fresh.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures } }} });
+        try target.readRgba(&want);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+        revision += 1;
+    }
+    try std.testing.expectEqual(1, cached.prefix_builds);
+    try std.testing.expectEqual(5, cached.prefix_patches);
+    // The same command without a fill has one quad instead of four: the patch gives up and the layer is rebuilt.
+    commands[0].quad.fill = null;
+    _ = try cached.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = revision, .patched = .{ .begin = 0, .end = 1 } } }} });
+    try std.testing.expectEqual(2, cached.prefix_builds);
+}
+
+test "a UI tile repeats through the repeating sampler, seams included, and sharp draws it nearest" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableSharp();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+    var q = nodeQuad();
+    q.repeat = true;
+    // A window of 2 x 8 tiles over the 16 pixel node: each texel is 2 pixels wide and 1 tall.
+    q.src = .{ .x = 0, .y = 0, .w = tile_w * 2, .h = tile_h * 8 };
+    var got: NodePixels = undefined;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try expectTiled(&got, .{ 0, 0 });
+    // The window moved by a quarter tile across and half a tile down: the pattern moves left and up.
+    q.src.x = 1;
+    q.src.y = 1;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try expectTiled(&got, .{ 3, 1 });
+    // The same tile through the world sprite's own tile is the same pixels.
+    var world: NodePixels = undefined;
+    const sprite: gpu.Sprite = .{ .texture = tex, .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h }, .dst = .{ .x = 0, .y = 0, .w = node_out, .h = node_out }, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 }, .filter = .point, .tile = .{ .repeat = .{ 2, 8 }, .scroll = .{ 0.75, 0.5 } } };
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+    try target.readRgba(&world);
+    try std.testing.expectEqualSlices(u8, &world, &got);
+    // Linear blends across the seam: the first column reads a quarter of the last texel of the row, not a clamped edge.
+    q.src.x = 0;
+    q.src.y = 0;
+    q.filter = .linear;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    const first = tileTexel(0, 0);
+    const last = tileTexel(tile_w - 1, 0);
+    for (0..3) |c| {
+        const want = 0.75 * @as(f32, @floatFromInt(first[c])) + 0.25 * @as(f32, @floatFromInt(last[c]));
+        try std.testing.expect(@abs(@as(f32, @floatFromInt(got[c])) - want) <= 2);
+    }
+    // Point and sharp draw the same pixels, because no sharp shader repeats.
+    var point: NodePixels = undefined;
+    q.filter = .point;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &point);
+    q.filter = .sharp;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    // A tile window that is not finite fails the frame.
+    q.src.w = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidSpriteTile, renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got));
+}
+
+test "a node filter beats the default, the layer's entry beats the node, and a node's sharp before enableSharp draws point" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    const atlas = tileAtlas();
+    const tex = try drawer.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+    // 4 x 2 texels over 10 x 5 pixels: 2.5 pixels a texel, so point and linear and sharp all differ.
+    var q = nodeQuad();
+    q.dst = .{ .x = 0, .y = 0, .w = 10, .h = 5 };
+    var point: NodePixels = undefined;
+    var linear: NodePixels = undefined;
+    var got: NodePixels = undefined;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{.point}, &point);
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{.linear}, &linear);
+    try std.testing.expect(!std.mem.eql(u8, &point, &linear));
+    // The default is point (`Options.linear` is off); the node's own filter changes it.
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    q.filter = .linear;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &linear, &got);
+    // An entry of the layer's filter list wins over the node's.
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{.point}, &got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    // A null entry leaves the node's own.
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{null}, &got);
+    try std.testing.expectEqualSlices(u8, &linear, &got);
+    // The node asks for sharp before `enableSharp`: it draws point, while the layer's explicit entry is an error.
+    q.filter = .sharp;
+    try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    try std.testing.expectError(error.SharpNotEnabled, renderNode(&drawer, &target, tex, .{ .quad = q }, &.{.sharp}, &got));
+    // After `enableSharp` the same node draws sharp, even through a cached prefix built before it.
+    const textures = [_]?gpu.Texture{tex};
+    const commands = [_]ui.draw.Command{.{ .quad = q }};
+    const layer: gpu.UiLayer = .{ .commands = &commands, .textures = &textures, .revision = 1 };
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .ui = layer }} });
+    try target.readRgba(&got);
+    try std.testing.expectEqualSlices(u8, &point, &got);
+    try drawer.enableSharp();
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .ui = layer }} });
+    try target.readRgba(&got);
+    try std.testing.expect(!std.mem.eql(u8, &point, &got));
+    // The filter of a node never reaches a glyph or a solid: a nine-slice takes it like a quad.
+    var nine: ui.draw.NineSlice = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h }, .dst = .{ .x = 0, .y = 0, .w = 10, .h = 5 }, .border = 0.5, .dst_border = 2, .tint = q.tint, .filter = .linear };
+    var nine_linear: NodePixels = undefined;
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{}, &nine_linear);
+    nine.filter = null;
+    try renderNode(&drawer, &target, tex, .{ .nine_slice = nine }, &.{.linear}, &got);
+    try std.testing.expectEqualSlices(u8, &nine_linear, &got);
+}
+
+test "glyph uploads taken for a frame that skips the present reach the next frame that draws" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .bitmap = .{ .width = 8, .height = 8, .layers = 1 } });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, 8, 8);
+    defer target.deinit();
+    var font: Font = .{};
+    const glyph: ui.draw.Glyph = .{ .atlas = Font.atlas_id, .mode = .bitmap, .src = Font.glyph_size, .dst = Font.glyph_size, .tint = .white };
+    const commands = [_]ui.draw.Command{.{ .glyph = glyph }};
+    // The engine has staged the page's pixels; `capture` (what the ui plugin does in `draw`) takes them.
+    font.first = .{.{ .atlas = Font.atlas_id, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &font.coverage }};
+    font.pending = true;
+    const skipped: gpu.Text = .capture(font.engine());
+    try std.testing.expectEqual(1, skipped.uploads.len);
+    // The frame skipped its present: the engine will not hand the uploads out again, so the drawer keeps them.
+    try drawer.holdText(skipped);
+    // The next frame's capture is empty, and the glyph still draws.
+    const next: gpu.Text = .capture(font.engine());
+    try std.testing.expectEqual(0, next.uploads.len);
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .ui_commands = &commands, .text = next });
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for (0..64) |i| try std.testing.expect(pixels[i * 4] > 200);
+    // A held upload is applied once: the frame after it starts with nothing held.
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .ui_commands = &commands, .text = next });
+    try target.readRgba(&pixels);
+    for (0..64) |i| try std.testing.expect(pixels[i * 4] > 200);
+}
+
+test "a tile of exactly one repeat stays a tile as it scrolls: one patched command, no rebuild" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var cached = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer cached.deinit();
+    var fresh = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer fresh.deinit();
+    try cached.enableSharp();
+    try fresh.enableSharp();
+    const atlas = tileAtlas();
+    const tex = try cached.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer cached.releaseTexture(tex);
+    const textures = [_]?gpu.Texture{tex};
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+    const clear: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    for ([_]gpu.Filter{ .point, .sharp }) |filter| {
+        var q = nodeQuad();
+        q.repeat = true;
+        q.filter = filter;
+        var commands = [_]ui.draw.Command{.{ .quad = q }};
+        var got: NodePixels = undefined;
+        var want: NodePixels = undefined;
+        const builds = cached.prefix_builds;
+        const patches = cached.prefix_patches;
+        // The window is one repeat across and down at offset 0, then moves an eighth of a tile across and a quarter of one down a frame, through a whole tile.
+        for (0..10) |i| {
+            commands[0].quad.src.x = @as(f32, @floatFromInt(i)) * 0.5;
+            commands[0].quad.src.y = @as(f32, @floatFromInt(i)) * 0.25;
+            const stats = try cached.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = 100 + i, .patched = if (i == 0) null else .{ .begin = 0, .end = 1 } } }} });
+            try std.testing.expectEqual(1, stats.quads);
+            try target.readRgba(&got);
+            _ = try fresh.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures } }} });
+            try target.readRgba(&want);
+            try std.testing.expectEqualSlices(u8, &want, &got);
+        }
+        try std.testing.expectEqual(builds + 1, cached.prefix_builds);
+        try std.testing.expectEqual(patches + 9, cached.prefix_patches);
+        // At offset 0 the one repeat is the texture across the node, and it repeats at the seam: linear blends in the far edge.
+        commands[0].quad.src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h };
+        commands[0].quad.filter = .linear;
+        _ = try fresh.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures } }} });
+        try target.readRgba(&want);
+        const first = tileTexel(0, 0);
+        const last = tileTexel(tile_w - 1, 0);
+        // Only red, which does not change down the texture, so the rows blending at the top edge do not matter.
+        const blend = 0.625 * @as(f32, @floatFromInt(first[0])) + 0.375 * @as(f32, @floatFromInt(last[0]));
+        try std.testing.expect(@abs(@as(f32, @floatFromInt(want[0])) - blend) <= 2);
+    }
+}
+
+/// A text engine with one page of 8 x 16 texels whose rows the test fills, for the held-upload tests.
+const BandFont = struct {
+    const atlas_id = 3;
+    const page_w = 8;
+    const page_h = 16;
+    pixels: [page_w * page_h]u8 = @splat(0),
+    staged: [1]api.Upload = undefined,
+    pending: bool = false,
+
+    fn style(_: *anyopaque, _: []const u8) api.Error!api.StyleId {
+        return 0;
+    }
+    fn layout(_: *anyopaque, _: *const api.Request) api.Error!api.Layout {
+        return .{ .id = @fromBackingInt(@intCast(0)), .metrics = .{ .w = page_w, .h = page_h, .baseline = page_h, .lines = 1 } };
+    }
+    fn glyphs(_: *anyopaque, _: api.LayoutId) []const api.Glyph {
+        return &.{};
+    }
+    fn release(_: *anyopaque, _: api.LayoutId) void {}
+    fn atlasInfo(_: *anyopaque, _: u16) api.AtlasInfo {
+        return .{ .w = page_w, .h = page_h, .mode = .bitmap };
+    }
+    fn takeUploads(ptr: *anyopaque) []const api.Upload {
+        const f: *BandFont = @ptrCast(@alignCast(ptr));
+        if (!f.pending) return &.{};
+        f.pending = false;
+        return &f.staged;
+    }
+    fn engine(font: *BandFont) api.Engine {
+        return .{ .ptr = font, .vtable = &.{ .style = style, .layout = layout, .glyphs = glyphs, .release = release, .atlasInfo = atlasInfo, .takeUploads = takeUploads } };
+    }
+
+    /// The engine writes `value` into rows `top` to `end` of its page and stages them as one upload, then the caller takes it.
+    fn write(font: *BandFont, top: u32, end: u32, value: u8) gpu.Text {
+        @memset(font.pixels[top * page_w .. end * page_w], value);
+        font.staged = .{.{ .atlas = atlas_id, .x = 0, .y = top, .w = page_w, .h = end - top, .pixels = font.pixels[top * page_w .. end * page_w] }};
+        font.pending = true;
+        return .capture(font.engine());
+    }
+};
+
+fn bandGlyph() ui.draw.Command {
+    const src: api.Rect = .{ .x = 0, .y = 0, .w = BandFont.page_w, .h = BandFont.page_h };
+    return .{ .glyph = .{ .atlas = BandFont.atlas_id, .mode = .bitmap, .src = src, .dst = src, .tint = .white } };
+}
+
+test "held glyph uploads of many skipped frames stay one page, and the next frame draws the newest rows" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .bitmap = .{ .width = 8, .height = 16, .layers = 1 } });
+    defer drawer.deinit();
+    var reference = try gpu.Drawer.init(std.testing.allocator, device, .{ .bitmap = .{ .width = 8, .height = 16, .layers = 1 } });
+    defer reference.deinit();
+    var target = try gpu.Offscreen.init(device, 8, 16);
+    defer target.deinit();
+    var font: BandFont = .{};
+    var ref_font: BandFont = .{};
+    const commands = [_]ui.draw.Command{bandGlyph()};
+    const clear: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    // Two thousand skipped frames, each rewriting a band that overlaps or touches the last one: they join into one.
+    for (0..2000) |i| {
+        const top: u32 = @intCast((i * 3) % 12);
+        try drawer.holdText(font.write(top, top + 4, @intCast(40 + i % 200)));
+        try std.testing.expect(drawer.queued.items.len <= 2);
+        try std.testing.expect(drawer.upload_pixels.items.len <= BandFont.page_w * BandFont.page_h);
+    }
+    drawer.queued.clearRetainingCapacity();
+    drawer.upload_pixels.clearRetainingCapacity();
+    font.pixels = @splat(0);
+    // Bands that overlap join with the newer rows on top; a band apart stays apart until one touches both.
+    try drawer.holdText(font.write(0, 6, 10));
+    try drawer.holdText(font.write(4, 10, 20));
+    try std.testing.expectEqual(1, drawer.queued.items.len);
+    try drawer.holdText(font.write(12, 16, 30));
+    try std.testing.expectEqual(2, drawer.queued.items.len);
+    try drawer.holdText(font.write(10, 12, 40));
+    try std.testing.expectEqual(1, drawer.queued.items.len);
+    try std.testing.expectEqual(BandFont.page_w * BandFont.page_h, drawer.upload_pixels.items.len);
+    // The frame that draws takes nothing new, and shows rows 0..3 as 10, 4..9 as 20, 10..11 as 40 and 12..15 as 30.
+    _ = try drawer.render(target, .{ .clear = clear, .ui_commands = &commands, .text = .capture(font.engine()) });
+    var got: [8 * 16 * 4]u8 = undefined;
+    try target.readRgba(&got);
+    // The same page uploaded whole on one frame is the picture it must give.
+    ref_font.pixels = font.pixels;
+    ref_font.staged = .{.{ .atlas = BandFont.atlas_id, .x = 0, .y = 0, .w = BandFont.page_w, .h = BandFont.page_h, .pixels = &ref_font.pixels }};
+    ref_font.pending = true;
+    _ = try reference.render(target, .{ .clear = clear, .ui_commands = &commands, .text = .capture(ref_font.engine()) });
+    var want: [8 * 16 * 4]u8 = undefined;
+    try target.readRgba(&want);
+    try std.testing.expectEqualSlices(u8, &want, &got);
+    // And the rows really are the four values: brighter further down the list 10 < 20 < 40, with 30 in between.
+    const red = struct {
+        fn row(pixels: *const [8 * 16 * 4]u8, y: usize) u8 {
+            return pixels[y * 8 * 4];
+        }
+    };
+    try std.testing.expect(red.row(&got, 0) < red.row(&got, 5));
+    try std.testing.expect(red.row(&got, 5) < red.row(&got, 13));
+    try std.testing.expect(red.row(&got, 13) < red.row(&got, 10));
+}

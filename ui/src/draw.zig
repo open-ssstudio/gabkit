@@ -1,6 +1,7 @@
 //! Renderer-neutral commands in device pixels, except source rectangles in texture texels.
 const std = @import("std");
 const text = @import("gk_ui_text_api");
+const schema = @import("schema.zig");
 
 pub const Rect = text.Rect;
 pub const TextureId = u32;
@@ -56,8 +57,28 @@ pub const max_mask_depth = 2;
 pub const MaskRefs = [max_mask_depth]u16;
 pub const no_masks: MaskRefs = @splat(0);
 
+/// Sampling filter of a sprite or nine-slice. `sharp` needs the host to have enabled the sharp filter.
+pub const Filter = schema.Filter;
+
+/// What a filled sprite or nine-slice keeps (`schema.Fill`). The kinds are physical here: `from_start` is the left edge
+/// and `from_end` the right one, because emission mirrors them in RTL. The geometry is in `fill.zig`.
+pub const Fill = schema.Fill;
+
 pub const Solid = struct { dst: Rect, tint: Color, affine: ?Affine = null, paint_slot: u16 = 0, mask: MaskRefs = no_masks };
-pub const Quad = struct { texture: TextureId, src: Rect, dst: Rect, tint: Color, affine: ?Affine = null, paint_slot: u16 = 0, mask: MaskRefs = no_masks };
+/// A sprite. `filter` null takes the host default; the node's own value or the nearest ancestor's is already resolved.
+/// With `repeat` the host samples with a repeating sampler and `src` may run past the texture (a tiled sprite).
+pub const Quad = struct {
+    texture: TextureId,
+    src: Rect,
+    dst: Rect,
+    tint: Color,
+    affine: ?Affine = null,
+    paint_slot: u16 = 0,
+    mask: MaskRefs = no_masks,
+    filter: ?Filter = null,
+    repeat: bool = false,
+    fill: ?Fill = null,
+};
 pub const NineSlice = struct {
     texture: TextureId,
     src: Rect,
@@ -69,6 +90,8 @@ pub const NineSlice = struct {
 
     paint_slot: u16 = 0,
     mask: MaskRefs = no_masks,
+    filter: ?Filter = null,
+    fill: ?Fill = null,
 
     pub fn destinationEdges(q: NineSlice) [2][4]f32 {
         // Keep the same device border width when the local axes stretch by different amounts.

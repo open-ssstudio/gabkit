@@ -31,6 +31,7 @@ const Frame = frame_mod.Frame;
 const gk_world = @import("gk_world");
 const live_mod = @import("live.zig");
 const history_mod = @import("history.zig");
+const render = @import("render.zig");
 
 /// What `Ctx.seed` is for a run that gives none. Only a build without agent control that nothing drives (no `--gk-seed`, no script, no
 /// `--gk-record`) takes a fresh seed from the OS instead, logs it and reports it in `gk-ctl get engine`.
@@ -366,10 +367,31 @@ pub fn Loop(comptime Game: type) type {
                 try app.check(.draw, "game", r);
             }
             if (comptime live_mod.enabled) try self.drawNotice(&f);
-            if (!f.skip_present) for (app.plugins()) |*entry| {
+            if (f.skip_present) self.holdText(&f) else for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
-                if (failedHere(app, .present, entry.id)) continue;
+                if (failedHere(app, .present, entry.id)) {
+                    // The held failure skips the render plugin's present as a skipped frame does: its glyph uploads wait.
+                    if (entry.id == gk_world.typeId(render)) self.holdText(&f);
+                    continue;
+                }
                 try app.checkAs(.present, entry.name, entry.id, hook(&f, entry.state));
+            }
+        }
+
+        /// A frame whose present does not run (`skipPresent`, or a held failure of the render plugin's present) still
+        /// captured the text engine's glyph uploads in `draw`, and the engine hands each out once: the drawer keeps them
+        /// for the next frame that presents (`Drawer.holdText`). A game that replaced the render plugin owns its drawer,
+        /// and holds them itself. An atlas with no layer left for them ends the run, as the render plugin's present does.
+        fn holdText(self: *Self, f: *const Frame) void {
+            const text = f.text orelse return;
+            const state = self.core.context().get(render) orelse return;
+            const drawer = &(state.drawer orelse return);
+            drawer.holdText(text) catch |failure| switch (failure) {
+                error.AtlasCapacity => {
+                    sdl.SDL_Log("%s", sdl.SDL_GetError());
+                    app_mod.quit(f.ctx);
+                },
+                else => sdl.SDL_Log("engine: a skipped frame's glyph uploads could not be kept: %s", @errorName(failure).ptr),
             };
         }
 
