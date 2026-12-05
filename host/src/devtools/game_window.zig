@@ -27,8 +27,26 @@ pub const Options = struct {
     width: f32 = 280,
 };
 
-/// The drag range of a number row. A float steps by 0.1 and an integer by 1 when `step` is 0.
-pub const Range = struct { min: f32 = -100_000, max: f32 = 100_000, step: f32 = 0 };
+/// The range of a number row, in the value's own units. A bound left null is the limit of the value's type (an
+/// integer) or no limit (a float). A float steps by 0.1 and an integer by 1 when `step` is 0. A range that is not
+/// finite, or whose `min` is not below its `max`, is ignored.
+pub const Range = struct { min: ?f64 = null, max: ?f64 = null, step: f32 = 0 };
+
+fn sanitize(range: Range) Range {
+    var r = range;
+    if (r.min) |m| if (!std.math.isFinite(m)) {
+        r.min = null;
+    };
+    if (r.max) |m| if (!std.math.isFinite(m)) {
+        r.max = null;
+    };
+    if (r.min != null and r.max != null and !(r.min.? < r.max.?)) {
+        r.min = null;
+        r.max = null;
+    }
+    if (!(std.math.isFinite(r.step) and r.step >= 0)) r.step = 0;
+    return r;
+}
 
 /// What an edit writes back into the game's value.
 pub const Edit = union(enum) { bool: bool, int: i64, float: f64, choice: u32 };
@@ -53,11 +71,37 @@ pub const Slot = struct {
         return s.text[0..s.len];
     }
 
+    /// The edit with a number brought into the row's range. An integer keeps every bit up to 64: the range is compared
+    /// as a real number, never through a 32-bit float.
+    pub fn fit(s: *const Slot, e: Edit) Edit {
+        switch (e) {
+            .int => |v| {
+                var out = v;
+                if (s.range.min) |m| if (@as(f64, @floatFromInt(out)) < m) {
+                    out = floatToInt(@ceil(m));
+                };
+                if (s.range.max) |m| if (@as(f64, @floatFromInt(out)) > m) {
+                    out = floatToInt(@floor(m));
+                };
+                return .{ .int = out };
+            },
+            .float => |v| {
+                if (!std.math.isFinite(v)) return e;
+                return .{ .float = std.math.clamp(v, s.range.min orelse v, s.range.max orelse v) };
+            },
+            else => return e,
+        }
+    }
+
     fn set(s: *Slot, bytes: []const u8) void {
         s.len = @intCast(utf8Prefix(bytes, @min(bytes.len, s.text.len)));
         @memcpy(s.text[0..s.len], bytes[0..s.len]);
     }
 };
+
+fn floatToInt(v: f64) i64 {
+    return @intFromFloat(std.math.clamp(v, -9.2e18, 9.2e18));
+}
 
 /// The longest prefix of `bytes` up to `limit` bytes that does not cut a UTF-8 sequence.
 pub fn utf8Prefix(bytes: []const u8, limit: usize) usize {
@@ -94,7 +138,7 @@ pub const Rows = struct {
     pub fn valueIn(r: *Rows, label: []const u8, ptr: anytype, range: Range) void {
         const T = comptime valueType(@TypeOf(ptr));
         const s = r.next() orelse return;
-        s.* = .{ .shape = .value, .text = s.text, .target = ptr, .write = Writer(T).write, .range = range };
+        s.* = .{ .shape = .value, .text = s.text, .target = ptr, .write = Writer(T).write, .range = sanitize(range) };
         s.set(label[0..utf8Prefix(label, label_bytes)]);
         switch (@typeInfo(T)) {
             .bool => {
@@ -104,6 +148,8 @@ pub const Rows = struct {
             .int => {
                 s.number = .int;
                 s.current = .{ .int = @intCast(ptr.*) };
+                s.range.min = s.range.min orelse @as(f64, @floatFromInt(std.math.minInt(T)));
+                s.range.max = s.range.max orelse @as(f64, @floatFromInt(std.math.maxInt(T)));
             },
             .float => {
                 s.number = .float;
@@ -166,7 +212,7 @@ pub const Rows = struct {
         if (index >= r.len) return;
         const s = &r.slots[index];
         if (s.shape != .value) return;
-        if (s.write) |write| write(s.target.?, e);
+        if (s.write) |write| write(s.target.?, s.fit(e));
     }
 };
 
@@ -181,7 +227,7 @@ fn valueType(comptime P: type) type {
     const T = info.pointer.child;
     switch (@typeInfo(T)) {
         .bool, .float => {},
-        .int => |i| if (i.bits > 63 or (i.signedness == .unsigned and i.bits > 62)) @compileError("a dev window integer takes at most 62 bits"),
+        .int => |i| if (i.bits > 64 or (i.signedness == .unsigned and i.bits > 63)) @compileError("a dev window integer takes at most 64 bits signed or 63 unsigned"),
         .@"enum" => |e| if (e.field_names.len == 0) @compileError("a dev window enum needs at least one field"),
         else => @compileError("a dev window value takes a pointer to a bool, integer, float or enum"),
     }
@@ -261,10 +307,15 @@ pub const Window = struct {
         if (w.clock < interval and !w.wake) return false;
         w.clock = 0;
         w.wake = false;
+        w.refresh();
+        return true;
+    }
+
+    /// Runs the callback now, whatever the clock says: the rows then point at what the game holds at this moment.
+    pub fn refresh(w: *Window) void {
         w.rows.begin();
         w.run(w.context, &w.rows);
         w.rows.end();
-        return true;
     }
 };
 
@@ -364,6 +415,54 @@ test "devtools game rows edits write the game's value and a click is read once" 
     fill(&rows, &rate, &count, &on, &mode, &skipped);
     rows.end();
     try testing.expectEqual(@as(u32, 1), skipped);
+}
+
+test "devtools game rows numbers keep their value: no default range, exact integers, bad ranges ignored" {
+    var slots: [8]Slot = undefined;
+    var rows: Rows = .{ .slots = &slots };
+    var gold: u32 = 3;
+    var score: i64 = 1;
+    var wide: u8 = 7;
+    var speed: f32 = 1;
+    var huge: f64 = 0;
+    var capped: i32 = 5;
+    var broken: i32 = 5;
+    rows.begin();
+    rows.value("Gold", &gold);
+    rows.value("Score", &score);
+    rows.value("Wide", &wide);
+    rows.value("Speed", &speed);
+    rows.value("Huge", &huge);
+    rows.valueIn("Capped", &capped, .{ .min = 0, .max = 10 });
+    rows.valueIn("Broken", &broken, .{ .min = 9, .max = 2 });
+    rows.valueIn("Nan", &speed, .{ .min = std.math.nan(f64), .max = std.math.inf(f64), .step = -1 });
+    rows.end();
+    // The old default of plus or minus 100000 is gone: values above it are written as they are.
+    rows.edit(0, .{ .int = 250_000 });
+    try testing.expectEqual(@as(u32, 250_000), gold);
+    rows.edit(0, .{ .int = 1 << 30 });
+    try testing.expectEqual(@as(u32, 1 << 30), gold);
+    rows.edit(0, .{ .int = -4 });
+    try testing.expectEqual(@as(u32, 0), gold);
+    rows.edit(1, .{ .int = (1 << 62) + 1 });
+    try testing.expectEqual(@as(i64, (1 << 62) + 1), score);
+    rows.edit(2, .{ .int = 1000 });
+    try testing.expectEqual(@as(u8, 255), wide);
+    rows.edit(4, .{ .float = 1e300 });
+    try testing.expectEqual(@as(f64, 1e300), huge);
+    rows.edit(5, .{ .int = 99 });
+    try testing.expectEqual(@as(i32, 10), capped);
+    rows.edit(5, .{ .int = -99 });
+    try testing.expectEqual(@as(i32, 0), capped);
+    // A range with min at or above max, or not finite, does not clamp and never panics.
+    rows.edit(6, .{ .int = 100 });
+    try testing.expectEqual(@as(i32, 100), broken);
+    rows.edit(7, .{ .float = 12345.5 });
+    try testing.expectEqual(@as(f32, 12345.5), speed);
+    try testing.expectEqual(@as(f32, 0), rows.slots[7].range.step);
+    try testing.expect(rows.slots[7].range.min == null and rows.slots[7].range.max == null);
+    // The integer's own limits are the default range, so the panel can show them.
+    try testing.expectEqual(@as(f64, 255), rows.slots[2].range.max.?);
 }
 
 test "devtools game rows cut long text and labels at a character boundary" {

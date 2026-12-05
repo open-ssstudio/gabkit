@@ -159,6 +159,23 @@ const MenuData = struct {
     }
 };
 
+/// A row of a game window as it was when an edit began: the label and the value's address say it is still the same row
+/// when the edit is applied, however the callback has changed its rows since.
+const GameRow = struct {
+    window: usize,
+    row: usize,
+    label: u64,
+    target: *anyopaque,
+
+    fn of(window: usize, row: usize, slot: *const game_window.Slot) ?GameRow {
+        return .{ .window = window, .row = row, .label = game_window.hash(slot.line()), .target = slot.target orelse return null };
+    }
+
+    fn same(r: GameRow, slot: *const game_window.Slot) bool {
+        return slot.shape == .value and slot.target == r.target and game_window.hash(slot.line()) == r.label;
+    }
+};
+
 /// What a game window's grid shows: its props, and a hash of each row as last shown, so a run of the callback writes only
 /// the rows that changed.
 const GameView = struct {
@@ -275,9 +292,9 @@ pub const Panel = struct {
     game_edit_id: Id,
     game_edit: kit.TextInput,
     /// The row being edited in a game window's grid, in the field that opens over it.
-    editing_game: ?struct { window: usize, row: usize } = null,
+    editing_game: ?GameRow = null,
     /// An edit of a game value waiting for the next boundary: a scrub changes it many times a frame.
-    pending_edit: ?struct { window: usize, row: usize, edit: game_window.Edit } = null,
+    pending_edit: ?struct { row: GameRow, edit: game_window.Edit } = null,
     toggle_label: []const u8,
     /// The `Dev` that owns this panel, set at each entry (events and the boundary), for edits staged outside them.
     dev_ref: ?*Dev = null,
@@ -1872,7 +1889,12 @@ pub const Panel = struct {
             .text => return .{ .name = "", .kind = .string, .value = .{ .string = s.line() }, .read_only = true, .wide = true },
             .button => return .{ .name = s.line(), .kind = .string, .value = .{ .string = "" }, .button = true },
             .value => {
-                var prop: Prop = .{ .name = s.line(), .kind = .float, .min = s.range.min, .max = s.range.max, .step = s.range.step };
+                // The grid works in 32-bit floats: a missing bound is the widest finite one. The game's value is written
+                // exactly by `Rows.edit`, which applies the real range.
+                const wide = std.math.floatMax(f32);
+                const lo: f32 = if (s.range.min) |m| @floatCast(std.math.clamp(m, -wide, wide)) else -wide;
+                const hi: f32 = if (s.range.max) |m| @floatCast(std.math.clamp(m, -wide, wide)) else wide;
+                var prop: Prop = .{ .name = s.line(), .kind = .float, .min = lo, .max = hi, .step = s.range.step };
                 switch (s.current) {
                     .bool => |v| prop = .{ .name = s.line(), .kind = .bool, .value = .{ .bool = v } },
                     .int => |v| {
@@ -1946,7 +1968,7 @@ pub const Panel = struct {
                     .choice => |v| .{ .choice = v },
                     else => return,
                 };
-                try p.stageEdit(k, e.index, edit);
+                try p.stageEdit(GameRow.of(k, e.index, slot) orelse return, edit);
             },
             .pick_request => if (slot.shape == .button) g.rows.queueClick(e.index),
             .edit_request => if (slot.shape == .value and (slot.number == .int or slot.number == .float)) try p.beginGameEdit(k, e.index),
@@ -1956,19 +1978,21 @@ pub const Panel = struct {
 
     /// Holds an edit until the next boundary, so a scrub that moves many times a frame writes the game once. An edit of
     /// another row first writes the held one.
-    fn stageEdit(p: *Panel, k: usize, row: usize, edit: game_window.Edit) !void {
-        if (p.pending_edit) |held| if (held.window != k or held.row != row) try p.flushEdit(p.dev_ref.?);
-        p.pending_edit = .{ .window = k, .row = row, .edit = edit };
+    fn stageEdit(p: *Panel, row: GameRow, edit: game_window.Edit) !void {
+        if (p.pending_edit) |held| if (held.row.window != row.window or held.row.row != row.row) try p.flushEdit(p.dev_ref.?);
+        p.pending_edit = .{ .row = row, .edit = edit };
     }
 
-    /// Writes the held edit into the game's value. The rewind history and the game's touch callback hear of it like of a
-    /// command (the run is no longer a pure replay).
+    /// Writes the held edit into the game's value. The callback runs first, so the row holds the game's pointer as it is
+    /// now; the edit is dropped when that row is no longer the one it was made on. The rewind history and the game's
+    /// touch callback hear of it like of a command (the run is no longer a pure replay).
     fn flushEdit(p: *Panel, dev: *Dev) !void {
         const held = p.pending_edit orelse return;
         p.pending_edit = null;
-        const g = &p.games[held.window];
+        const g = &p.games[held.row.window];
         dev.beforeCommand();
-        g.rows.edit(held.row, held.edit);
+        g.refresh();
+        if (held.row.row < g.rows.len and held.row.same(&g.rows.slots[held.row.row])) g.rows.edit(held.row.row, held.edit);
         dev.touch();
         g.wake = true;
     }
@@ -1976,6 +2000,7 @@ pub const Panel = struct {
     /// Opens the field over the value of a number row, to type an exact value.
     fn beginGameEdit(p: *Panel, k: usize, row: usize) !void {
         const slot = &p.games[k].rows.slots[row];
+        const origin = GameRow.of(k, row, slot) orelse return;
         const node = p.controls.propRowNode(p.game_views[k].grid, @intCast(row)) orelse return;
         const rect = (try p.screen.read(node)).rect;
         var bytes: [64]u8 = undefined;
@@ -1988,13 +2013,15 @@ pub const Panel = struct {
         try p.setRect(p.game_edit_id, x, rect.y, @max(48, rect.w - game_name_w - 7), rect.h);
         try p.screen.node(p.game_edit_id).set(.visible, true);
         p.game_edit.setValue(text);
-        p.editing_game = .{ .window = k, .row = row };
+        p.editing_game = origin;
         _ = try p.controls.focus(p.game_edit_id);
         p.game_edit.setFocus(true);
         _ = p.game_edit.key(.select_all, .{});
         try p.say(slot.line());
     }
 
+    /// Ends the typed edit. An integer row takes the digits as an integer, exactly up to 64 bits; the range is applied
+    /// when the game is written, so the same limits hold for typing and scrubbing.
     fn endGameEdit(p: *Panel, commit: bool) !void {
         const editing = p.editing_game orelse return;
         p.editing_game = null;
@@ -2003,18 +2030,23 @@ pub const Panel = struct {
         p.game_edit.setFocus(false);
         if (!commit) return;
         const g = &p.games[editing.window];
-        if (editing.row >= g.rows.len) return;
+        if (editing.row >= g.rows.len or !editing.same(&g.rows.slots[editing.row])) return;
         const slot = &g.rows.slots[editing.row];
         const text = std.mem.trim(u8, p.game_edit.value(), " \t");
-        const parsed = std.fmt.parseFloat(f64, text) catch return p.say("Invalid number");
-        if (!std.math.isFinite(parsed)) return p.say("Invalid number");
-        const clamped = std.math.clamp(parsed, @as(f64, slot.range.min), @as(f64, slot.range.max));
         const edit: game_window.Edit = switch (slot.number) {
-            .int => .{ .int = @intFromFloat(@round(std.math.clamp(clamped, -9e15, 9e15))) },
-            .float => .{ .float = clamped },
+            .int => .{ .int = std.fmt.parseInt(i64, text, 10) catch blk: {
+                const f = std.fmt.parseFloat(f64, text) catch return p.say("Invalid number");
+                if (!std.math.isFinite(f) or @abs(f) > 9e15) return p.say("Invalid number");
+                break :blk @intFromFloat(@round(f));
+            } },
+            .float => .{ .float = blk: {
+                const f = std.fmt.parseFloat(f64, text) catch return p.say("Invalid number");
+                if (!std.math.isFinite(f)) return p.say("Invalid number");
+                break :blk f;
+            } },
             else => return,
         };
-        try p.stageEdit(editing.window, editing.row, edit);
+        try p.stageEdit(editing, edit);
     }
 
     pub fn layer(p: *Panel, ctx: *const Context) gpu.Layer {

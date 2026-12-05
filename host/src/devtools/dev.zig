@@ -110,7 +110,7 @@ pub const max_toggle_keys = 4;
 pub const Options = struct {
     /// Includes built-ins. Override files stay limited to 64 KiB and live query replies to 56 KiB.
     tune_capacity: usize = tune.Registry.default_capacity,
-    /// The keys that show or hide the dev tools, at most `max_toggle_keys`. Setting them replaces F1: list `.f1` to keep it.
+    /// The keys that show or hide the dev tools, one to `max_toggle_keys`. Setting them replaces F1: list `.f1` to keep it.
     /// The game no longer needs an SDL event filter to move the shortcut.
     toggle_keys: []const ToggleKey = &.{.f1},
 };
@@ -196,8 +196,11 @@ pub const Dev = if (enabled) struct {
         dev.registry_allocator = allocator;
     }
 
-    /// Replaces the keys that show or hide the dev tools (see `Options.toggle_keys`). It can be called at any time.
+    /// Replaces the keys that show or hide the dev tools (see `Options.toggle_keys`). At least one key is needed, or the
+    /// tools could not be shown again, so an empty list is `error.NoToggleKey`. It can be called at any time, but the
+    /// menu and the hint name the first key as it was when the shell was first made.
     pub fn setToggleKeys(dev: *Dev, keys: []const ToggleKey) !void {
+        if (keys.len == 0) return error.NoToggleKey;
         if (keys.len > max_toggle_keys) return error.TooManyToggleKeys;
         for (keys, 0..) |key, i| dev.toggle_keys[i] = key;
         dev.toggle_count = @intCast(keys.len);
@@ -673,7 +676,7 @@ pub const Dev = if (enabled) struct {
         if (dev.panel) |panel| try panel.beforeFrame(dev, ctx);
         if (dev.visible()) {
             if (dev.panel == null) {
-                const toggle = if (dev.toggle_count != 0) dev.toggle_keys[0].label() else "F1";
+                const toggle = dev.toggle_keys[0].label();
                 const panel = try Panel.create(ctx, dev.registry.storage.len, dev.layout_bytes[0..dev.layout_len], dev.game_windows[0..dev.game_window_count], toggle);
                 dev.panel = panel;
                 if (panel.layout_error) |err| {
