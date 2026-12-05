@@ -5356,7 +5356,79 @@ timed out. Arm64 devices and real-device Vulkan drivers remain unverified.
 
 ### iOS
 
-iOS SDL is not built yet. If `IOS_SDKROOT` points to an iPhoneOS SDK, the host cross step can compile the
-arm64 Zig callback archive with target-native SDL header translation. This is a compile check. Device
-linkage would also need an iOS SDL build and the C main-callback shim. iOS packaging is deferred.
+An iOS game is an app bundle (`.app`) built by `addIosApp`, the way `addAndroidApk` builds an APK. It runs in the simulator
+and links for an iPhone. The build must run on a Mac with Xcode, because Zig has no copy of Apple's SDK: it finds the iPhoneOS
+or iPhoneSimulator SDK with `xcrun` and never copies it. From Linux, only the compile check below runs.
+
+The pieces:
+
+- **SDL3 for iOS** (`sdl_ios.zig`). The castholm package has no iOS target, so the build compiles SDL 3.4.20 from the release
+  tarball, as it does for Android. It uses the UIKit video driver with its Metal view, SDL_GPU's Metal driver, Core Audio, the
+  main-callback loop on a `CADisplayLink` and the Apple joystick and sensor backends. OpenGL ES, SDL_Render, Vulkan, HIDAPI
+  and the camera are left out (`disabled_subsystems`). The Objective-C is compiled with `-fobjc-arc`.
+- **The entry point.** The game exports `SDL_AppInit`, `SDL_AppIterate`, `SDL_AppEvent` and `SDL_AppQuit` with
+  `host.app.Callbacks(Game).exportMobile()`, as on Android. `src/main_callbacks.c` supplies `main`, which starts
+  `UIApplicationMain`. The executable root declares `_start` so Zig adds no entry point of its own.
+- **The bundle.** `addIosApp` writes `Info.plist`, copies the executable and an optional asset directory (to `assets/`
+  in the bundle) and signs it. `host.app.Config.asset_root` is relative to the bundle root (SDL's base path), so a game with
+  `.assets` sets `asset_root = "assets"`. The plist asks for the full screen (an empty `UILaunchScreen`), arm64 and Metal.
+  Strings in the options are XML-escaped.
+
+```zig
+const std = @import("std");
+const host = @import("gabkit_host");
+
+pub fn build(b: *std.Build) void {
+    const dep = b.dependency("gabkit_host", .{});
+    const app = host.addIosApp(b, dep, .{
+        .name = "MyGame",
+        .display_name = "My Game",
+        .bundle_id = "com.example.mygame",
+        .destination = .simulator, // or .device
+        .assets = b.path("assets"), // optional: copied to assets/ in the bundle
+        .create_game = createGame,
+    });
+    b.step("ios", "Build the iOS app").dependOn(app.install); // zig-out/ios/MyGame.app
+}
+
+fn createGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, modules: host.IosModules) *std.Build.Module {
+    _ = .{ dep, modules }; // the host module is added to the game as `gk_host`
+    return b.createModule(.{ .root_source_file = b.path("src/game.zig"), .target = target, .optimize = optimize });
+}
+```
+
+`addIosApp` creates the host dependency for the iOS target itself and always returns. On Linux, or on a Mac without Xcode, the
+bundle and install step fail with a message when run, so a `build.zig` that wires an iOS app still configures everywhere.
+`IosApp.bundle` is the `.app` directory and `IosApp.exe` the linked executable (null where the app cannot be built).
+`IosSigning` is `.adhoc` (the default for the simulator), `.none` (the default for a device) or `.identity`, which signs with a
+keychain identity, embeds a provisioning profile and takes an entitlements file.
+
+The example (`example/mobile.zig`) has its own steps, on a Mac only:
+
+```
+cd host
+zig build ios-sim-app    # zig-out/ios/GabKitHost.app, ad hoc signed, for the simulator
+zig build ios-sim-run    # install it in the booted simulator and start it
+zig build ios-app        # the same for a device: arm64, not signed
+```
+
+**Simulator.** The simulator's Metal device ("Apple iOS simulator GPU") reports no GPU family. SDL_GPU's Metal driver refuses a
+device without family Apple3 (`SDL_gpu_metal.m`, "Device does not meet the hardware requirements"), so the unchanged driver
+stops at startup there. For simulator builds only, `sdl_ios.zig` replaces that one check, after verifying the file's hash,
+like the Vulkan patch does. The simulator then draws the title, the moving quad and the text bar of the example. A device
+build keeps the check. The simulator is for layout, input and logic. Check timing and shader details on a phone.
+
+**Phone.** A device build needs a provisioning profile that lists the bundle id and the phone, and a signing identity. Neither
+comes from GabKit: Apple creates them for your account, in Xcode (automatic signing registers the id and the phone) or in the
+developer portal. Then pass them in `IosSigning.identity`. The phone must be unlocked, paired and in Developer Mode. An unsigned
+bundle is only useful to look at.
+
+**Not built yet.** There is no icon option: the bundle has no app icon (the store needs an asset catalog). The Swift glue in `host/ios/` (StoreKit, Keychain, Game Center) is type-checked but not linked into the app,
+so `host.store`, `host.credentials` and `host.identity` have no iOS backend in a bundle yet. Dev builds (agent control, the
+profiler) are untested on iOS: use `.ReleaseSafe`. The example's iOS apps are built with agent control off.
+
+**Compile check on Linux.** With `IOS_SDKROOT` set to an iPhoneOS SDK, `zig build cross` compiles the arm64 Zig callback archive
+and type-checks the Swift glue. Nothing else of iOS runs there. Without the variable, `cross` skips iOS. On a Mac, `IOS_SDKROOT=$(xcrun
+--sdk iphoneos --show-sdk-path) zig build ios-lib` runs just that archive (it also links the iOS SDL, so it needs Xcode).
+
 The host has no UIKit share bridge yet.
