@@ -15,6 +15,9 @@ pub const tune = @import("tune.zig");
 const build_status = @import("build_status.zig");
 const Banner = @import("banner.zig").Banner;
 const overrides = @import("overrides.zig");
+pub const game_window = @import("game_window.zig");
+pub const Rows = game_window.Rows;
+pub const WindowOptions = game_window.Options;
 
 pub const enabled = @import("host_options").agent_control;
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -48,9 +51,68 @@ const OverrideStorage = struct {
 /// What the toolbar's build slot shows. The host sets it with `Dev.setBuildStatus`.
 pub const BuildState = enum { none, building, ok, failed };
 
+/// A key that shows or hides the dev tools. The function keys match with any modifier; the Ctrl keys match with Ctrl and
+/// no Alt.
+pub const ToggleKey = enum {
+    f1,
+    f2,
+    f3,
+    f4,
+    f5,
+    f6,
+    f7,
+    f8,
+    f9,
+    f10,
+    f11,
+    f12,
+    ctrl_p,
+    ctrl_d,
+    ctrl_k,
+    ctrl_e,
+
+    /// How the key reads in a menu or a hint: `F1`, `Ctrl+P`.
+    pub fn label(key: ToggleKey) []const u8 {
+        return switch (key) {
+            inline else => |k| comptime blk: {
+                const name = @tagName(k);
+                break :blk if (name[0] == 'f') "F" ++ name[1..] else "Ctrl+" ++ &[_]u8{std.ascii.toUpper(name[5])};
+            },
+        };
+    }
+
+    fn matches(key: ToggleKey, code: u32, mod: u16) bool {
+        const ctrl = mod & sdl.SDL_KMOD_CTRL != 0 and mod & sdl.SDL_KMOD_ALT == 0;
+        return switch (key) {
+            .f1 => code == sdl.SDLK_F1,
+            .f2 => code == sdl.SDLK_F2,
+            .f3 => code == sdl.SDLK_F3,
+            .f4 => code == sdl.SDLK_F4,
+            .f5 => code == sdl.SDLK_F5,
+            .f6 => code == sdl.SDLK_F6,
+            .f7 => code == sdl.SDLK_F7,
+            .f8 => code == sdl.SDLK_F8,
+            .f9 => code == sdl.SDLK_F9,
+            .f10 => code == sdl.SDLK_F10,
+            .f11 => code == sdl.SDLK_F11,
+            .f12 => code == sdl.SDLK_F12,
+            .ctrl_p => ctrl and code == sdl.SDLK_P,
+            .ctrl_d => ctrl and code == sdl.SDLK_D,
+            .ctrl_k => ctrl and code == sdl.SDLK_K,
+            .ctrl_e => ctrl and code == sdl.SDLK_E,
+        };
+    }
+};
+
+/// How many toggle keys a game can set.
+pub const max_toggle_keys = 4;
+
 pub const Options = struct {
     /// Includes built-ins. Override files stay limited to 64 KiB and live query replies to 56 KiB.
     tune_capacity: usize = tune.Registry.default_capacity,
+    /// The keys that show or hide the dev tools, at most `max_toggle_keys`. Setting them replaces F1: list `.f1` to keep it.
+    /// The game no longer needs an SDL event filter to move the shortcut.
+    toggle_keys: []const ToggleKey = &.{.f1},
 };
 
 /// The quality dropdown's entries: Auto, Low, Medium, High.
@@ -68,6 +130,12 @@ pub const Dev = if (enabled) struct {
     override_storage: ?*OverrideStorage = null,
     path: []const u8 = overrides.default_path,
     explicit_path: bool = false,
+    toggle_keys: [max_toggle_keys]ToggleKey = .{ .f1, .f1, .f1, .f1 },
+    toggle_count: u8 = 1,
+    /// The windows a game added with `window`, in order. The panel makes their frames when it is created, so they are
+    /// registered before the dev tools first open.
+    game_windows: [game_window.max_windows]game_window.Window = undefined,
+    game_window_count: u8 = 0,
     panel: ?*Panel = null,
     panel_open: bool = false,
     panel_disabled: bool = false,
@@ -123,8 +191,50 @@ pub const Dev = if (enabled) struct {
         if (dev.registry_allocator != null) return error.DevtoolsAlreadyInitialized;
         if (options.tune_capacity == 0 or options.tune_capacity > std.math.maxInt(u32) / 2)
             return error.InvalidTuneCapacity;
+        try dev.setToggleKeys(options.toggle_keys);
         dev.registry = .init(try allocator.alloc(tune.Row, options.tune_capacity));
         dev.registry_allocator = allocator;
+    }
+
+    /// Replaces the keys that show or hide the dev tools (see `Options.toggle_keys`). It can be called at any time.
+    pub fn setToggleKeys(dev: *Dev, keys: []const ToggleKey) !void {
+        if (keys.len > max_toggle_keys) return error.TooManyToggleKeys;
+        for (keys, 0..) |key, i| dev.toggle_keys[i] = key;
+        dev.toggle_count = @intCast(keys.len);
+    }
+
+    fn isToggle(dev: *const Dev, code: u32, mod: u16) bool {
+        for (dev.toggle_keys[0..dev.toggle_count]) |key| if (key.matches(code, mod)) return true;
+        return false;
+    }
+
+    /// Adds a window of the game's own to the dev tools: `callback(context, rows)` fills `rows` with text, editable values
+    /// and buttons (see `Rows`). It runs only while the window is open, at most ten times a second, or at once after input
+    /// in the window. `name` keys the layout file (letters, digits and underscores). Call it before the dev tools first
+    /// open, after `init`. A game has at most 8 windows. Without `-Dagent-control` this does nothing, and the callback is
+    /// never compiled.
+    pub fn window(dev: *Dev, name: []const u8, options: WindowOptions, context: anytype, comptime callback: fn (@TypeOf(context), *Rows) void) !void {
+        const allocator = dev.registry_allocator orelse return error.DevtoolsNotInitialized;
+        if (dev.panel != null) return error.TooLate;
+        if (!game_window.validName(name)) return error.InvalidWindowName;
+        for (windows.configs) |builtin| if (std.mem.eql(u8, builtin.name, name)) return error.DuplicateWindow;
+        for (dev.game_windows[0..dev.game_window_count]) |*existing| if (std.mem.eql(u8, existing.name(), name)) return error.DuplicateWindow;
+        if (dev.game_window_count == game_window.max_windows) return error.TooManyWindows;
+        const rows = std.math.clamp(options.rows, 1, game_window.max_rows);
+        const slots = try allocator.alloc(game_window.Slot, rows);
+        const Wrap = struct {
+            fn run(erased: *anyopaque, r: *Rows) void {
+                callback(@ptrCast(@alignCast(erased)), r);
+            }
+        };
+        const w = &dev.game_windows[dev.game_window_count];
+        w.* = .{ .width = options.width, .rows = .{ .slots = slots }, .context = @ptrCast(@constCast(context)), .run = Wrap.run };
+        @memcpy(w.name_buf[0..name.len], name);
+        w.name_len = @intCast(name.len);
+        const title = if (options.title.len != 0) options.title else name;
+        w.title_len = @intCast(game_window.utf8Prefix(title, w.title_buf.len));
+        @memcpy(w.title_buf[0..w.title_len], title[0..w.title_len]);
+        dev.game_window_count += 1;
     }
 
     /// Borrow the list and its strings until replaced or the dev tools shut down.
@@ -506,9 +616,9 @@ pub const Dev = if (enabled) struct {
         }
         switch (e) {
             .sdl => |raw| if (raw.type == sdl.SDL_EVENT_KEY_DOWN or raw.type == sdl.SDL_EVENT_KEY_UP) {
-                if (raw.key.key == sdl.SDLK_F1) {
+                if (dev.isToggle(raw.key.key, raw.key.mod)) {
                     if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) {
-                        // F1 over the console shown alone closes it; otherwise it shows or hides the whole shell.
+                        // The toggle key over the console shown alone closes it; otherwise it shows or hides the whole shell.
                         if (dev.console_open and !dev.panel_open) {
                             dev.console_open = false;
                         } else {
@@ -563,12 +673,13 @@ pub const Dev = if (enabled) struct {
         if (dev.panel) |panel| try panel.beforeFrame(dev, ctx);
         if (dev.visible()) {
             if (dev.panel == null) {
-                const panel = try Panel.create(ctx, dev.registry.storage.len, dev.layout_bytes[0..dev.layout_len]);
+                const toggle = if (dev.toggle_count != 0) dev.toggle_keys[0].label() else "F1";
+                const panel = try Panel.create(ctx, dev.registry.storage.len, dev.layout_bytes[0..dev.layout_len], dev.game_windows[0..dev.game_window_count], toggle);
                 dev.panel = panel;
                 if (panel.layout_error) |err| {
                     dev.layout_hold = true;
                     dev.commands.logAs(.warn, .tune, switch (err) {
-                        error.NotALayout => windows.file_name ++ " is not a version-2 window layout (or is over 4 KiB)" ++ layout_kept,
+                        error.NotALayout => windows.file_name ++ " is not a version-2 or version-3 window layout (or is over 6 KiB)" ++ layout_kept,
                         error.OutOfMemory => windows.file_name ++ " is too deeply nested or escaped to read" ++ layout_kept,
                     });
                 }
@@ -626,6 +737,7 @@ pub const Dev = if (enabled) struct {
         }
         if (dev.panel) |panel| panel.destroy();
         dev.panel = null;
+        for (dev.game_windows[0..dev.game_window_count]) |w| dev.registry_allocator.?.free(w.rows.slots);
         dev.builtin_settings = .{};
         dev.freeRegistry();
         dev.* = .{};
@@ -657,26 +769,32 @@ pub const Dev = if (enabled) struct {
     pub fn exportDiff(dev: *const Dev, path: []const u8) !void {
         try overrides.save(&dev.registry, dir(), io, path, .{ .format = .diff });
     }
-} else struct {
-    pub inline fn init(_: *Dev, _: std.mem.Allocator, _: Options) !void {}
-    pub inline fn declareGroups(_: *Dev, _: []const []const u8) void {}
+} else Disabled;
+
+/// What `Dev` is without `-Dagent-control`: every call is empty and no callback is referenced, so a game's dev code costs
+/// nothing and allocates nothing. It is always declared so a test can check that.
+pub const Disabled = struct {
+    pub inline fn init(_: *@This(), _: std.mem.Allocator, _: Options) !void {}
+    pub inline fn setToggleKeys(_: *@This(), _: []const ToggleKey) !void {}
+    pub inline fn window(_: *@This(), _: []const u8, _: WindowOptions, context: anytype, comptime _: fn (@TypeOf(context), *Rows) void) !void {}
+    pub inline fn declareGroups(_: *@This(), _: []const []const u8) void {}
     pub inline fn deinit(_: *Dev) void {}
-    pub fn addTunables(_: *Dev, comptime _: []const u8, _: anytype) !void {}
-    pub inline fn attach(_: *Dev, _: *host.app.Context) !void {}
-    pub inline fn detach(_: *Dev, _: *host.app.Context) void {}
-    pub inline fn command(_: *Dev, comptime _: []const u8, comptime callback: anytype, _: console.ContextOf(callback), comptime _: console.Options) !void {}
-    pub inline fn onTouch(_: *Dev, context: anytype, comptime _: fn (@TypeOf(context)) void) void {}
-    pub inline fn log(_: *Dev, _: []const u8) void {}
-    pub inline fn logAs(_: *Dev, _: logs.Severity, _: logs.Category, _: []const u8) void {}
-    pub inline fn setBuildStatus(_: *Dev, _: u32, _: BuildState, _: []const u8) void {}
-    pub inline fn onQuality(_: *Dev, context: anytype, comptime callback: fn (@TypeOf(context), u8) void) void {
+    pub fn addTunables(_: *@This(), comptime _: []const u8, _: anytype) !void {}
+    pub inline fn attach(_: *@This(), _: *host.app.Context) !void {}
+    pub inline fn detach(_: *@This(), _: *host.app.Context) void {}
+    pub inline fn command(_: *@This(), comptime _: []const u8, comptime callback: anytype, _: console.ContextOf(callback), comptime _: console.Options) !void {}
+    pub inline fn onTouch(_: *@This(), context: anytype, comptime _: fn (@TypeOf(context)) void) void {}
+    pub inline fn log(_: *@This(), _: []const u8) void {}
+    pub inline fn logAs(_: *@This(), _: logs.Severity, _: logs.Category, _: []const u8) void {}
+    pub inline fn setBuildStatus(_: *@This(), _: u32, _: BuildState, _: []const u8) void {}
+    pub inline fn onQuality(_: *@This(), context: anytype, comptime callback: fn (@TypeOf(context), u8) void) void {
         comptime _ = console.ContextOf(callback);
     }
-    pub inline fn setQuality(_: *Dev, _: u8) void {}
-    pub inline fn submit(_: *Dev, _: []const u8) !void {}
+    pub inline fn setQuality(_: *@This(), _: u8) void {}
+    pub inline fn submit(_: *@This(), _: []const u8) !void {}
     pub inline fn save(_: *Dev) !void {}
-    pub inline fn exportDiff(_: *const Dev, _: []const u8) !void {}
-    pub inline fn frame(_: *Dev, _: *const host.app.Context) ?host.gpu.Layer {
+    pub inline fn exportDiff(_: *const @This(), _: []const u8) !void {}
+    pub inline fn frame(_: *@This(), _: *const host.app.Context) ?host.gpu.Layer {
         return null;
     }
 };
@@ -765,4 +883,19 @@ test "devtools app build slot follows the watcher's status file and logs a failu
     try tmp.dir.deleteFile(tio, "status.zon");
     dev.pollBuildStatus(now);
     try std.testing.expectEqual(BuildState.ok, dev.build_state);
+}
+
+test "devtools windows a disabled game window never references its callback and allocates nothing" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var dev: Disabled = .{};
+    var game: u32 = 0;
+    try dev.init(counter.allocator(), .{ .toggle_keys = &.{ .f1, .ctrl_p } });
+    // Analysing this function would stop the build: the stub takes it as a comptime value and drops it.
+    try dev.window("director", .{ .title = "Director", .rows = 24 }, &game, struct {
+        fn draw(_: *u32, _: *Rows) void {
+            @compileError("a disabled dev window must not reference its callback");
+        }
+    }.draw);
+    try std.testing.expectEqual(@as(usize, 0), counter.alloc_index);
+    try std.testing.expectEqual(@as(usize, 0), @sizeOf(Disabled));
 }
