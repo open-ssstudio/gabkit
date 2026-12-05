@@ -32,6 +32,8 @@ pub fn sdkPath(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
     const slot: usize = if (target.result.abi == .simulator) 1 else 0;
     if (!sdk_probed[slot]) {
         sdk_probed[slot] = true;
+        // The answer depends on the machine's Xcode, which the build cache cannot see.
+        b.graph.poisonCache();
         sdk_cache[slot] = std.zig.system.darwin.getSdk(b.graph.arena, b.graph.io, &target.result);
     }
     return sdk_cache[slot];

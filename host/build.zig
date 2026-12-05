@@ -1559,7 +1559,7 @@ pub fn build(b: *std.Build) void {
     consumer_steps.step.dependOn(&consumer_own_check.step);
     b.step("consumer-check-step", "Run tests/consumer's `zig build check` (addGame's compile-only dev build, and with check_step = null under its own check) and check that its step list has check and gk-prof-bin").dependOn(&consumer_steps.step);
     cross.dependOn(&consumer_steps.step);
-    if (as_root and b.graph.host.result.os.tag == .macos) addIosExample(b, effekseer);
+    if (b.graph.host.result.os.tag == .macos) addIosExample(b, effekseer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
         for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }, 0..) |mode, control, pass| {
@@ -2123,12 +2123,22 @@ pub const IosModules = ios_app.Modules;
 pub fn addIosApp(b: *std.Build, dep: *std.Build.Dependency, options: IosAppOptions) IosApp {
     if (ios_app.unavailable(b, options)) |message| return ios_app.failed(b, message);
     const target = ios_app.target(b, options);
+    const h = options.host;
+    const debug = options.optimize == .debug;
+    // Only options the game set are passed (null leaves an option out), as for an Android app.
     const mobile = b.dependencyFromBuildZig(@This(), .{
         .target = target,
         .optimize = options.optimize,
-        .@"agent-control" = false,
+        .@"agent-control" = if (debug) h.agent_control orelse false else h.agent_control,
+        .effekseer = if (h.effekseer) true else @as(?bool, null),
+        .profiler = h.profiler,
+        .capture = if (debug) h.capture orelse false else h.capture,
+        .@"check-revision" = h.check_revision,
+        .@"asset-hot-reload" = h.asset_hot_reload,
+        .@"ui-hot-reload" = h.ui_hot_reload,
     }).module("gk_host");
     const game = options.create_game(b, dep, target, options.optimize, .{ .gk_host = mobile, .gk_ui = mobile.import_table.get("gk_ui").? });
+    requireSingleHost(b, game, mobile);
     return ios_app.link(b, mobile, game, options);
 }
 pub const AndroidApkOptions = android_apk.Options;

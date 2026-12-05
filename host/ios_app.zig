@@ -2,6 +2,7 @@
 //! assets and signs the result into a `.app` directory. It runs on a Mac, because Zig needs Apple's SDK to link UIKit and Metal.
 const std = @import("std");
 const sdl_ios = @import("sdl_ios.zig");
+const android_apk = @import("android_apk.zig");
 
 pub const Destination = enum {
     /// The iOS Simulator on an Apple silicon Mac. It runs an ad hoc signed bundle and needs no account.
@@ -55,6 +56,8 @@ pub const Options = struct {
     assets: ?std.Build.LazyPath = null,
     /// Defaults to `.adhoc` for the simulator and `.none` for a device.
     signing: ?Signing = null,
+    /// The host package's options, as for `AndroidApkOptions.host`. Only options the game set reach the host dependency.
+    host: android_apk.HostOptions = .{},
     /// Builds the game's root module for the iOS target. `addIosApp` adds the `gk_host` import to it itself.
     create_game: *const fn (b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, modules: Modules) *std.Build.Module,
 };

@@ -5153,6 +5153,7 @@ The pieces:
   Strings in the options are XML-escaped.
 
 ```zig
+const std = @import("std");
 const host = @import("gabkit_host");
 
 pub fn build(b: *std.Build) void {
