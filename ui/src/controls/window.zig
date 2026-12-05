@@ -78,10 +78,12 @@ pub const State = struct {
     visible: bool = true,
     /// 0 to 1, the window's own transparency; `Set.idle_fade` multiplies it while the pointer is elsewhere.
     opacity: f32 = 1,
+    /// The edge the window is snapped to, or `float`.
     dock: Dock = .float,
     /// 0 for a window on its own. Windows with the same nonzero group are tabs of one frame: they share the rectangle,
     /// the dock and the fold, and only the active one shows. A group has at least two open windows and one active.
     group: u8 = 0,
+    /// The shown tab of its group. A window with no group is active.
     active: bool = true,
     /// The order among the units (a window or a group) of one dock edge, low first.
     slot: u8 = 0,
@@ -157,6 +159,7 @@ pub const Window = struct {
     applied_valid: bool = false,
 };
 
+/// The part of a window a pointer is over. `tab` is a tab in the title bar of a tabbed group.
 pub const Part = enum { body, title, collapse, close, edge, tab };
 
 pub const Edge = packed struct(u4) {

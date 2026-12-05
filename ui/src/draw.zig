@@ -93,7 +93,9 @@ pub const NineSlice = struct {
 
     paint_slot: u16 = 0,
     mask: MaskRefs = no_masks,
+    /// Sampling filter. Null takes the host default; a node's own value or its nearest ancestor's is already resolved.
     filter: ?Filter = null,
+    /// Draws only part of the nine-slice (a progress bar, for example).
     fill: ?Fill = null,
 
     pub fn destinationEdges(q: NineSlice) [2][4]f32 {
