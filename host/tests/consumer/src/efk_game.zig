@@ -34,12 +34,15 @@ const Game = struct {
     /// The dependent file the loader last returned; it only needs to live until the next call.
     dependent: ?[]u8 = null,
     logged_first_frame: bool = false,
+    /// A pointer press (touch, `adb input tap` or `gk-ctl tap`) plays one more effect there and is counted in the log, so an emulator check sees input.
+    taps: u32 = 0,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
         const a = std.heap.c_allocator;
         game.dependent = null;
         game.handles = @splat(.invalid);
         game.logged_first_frame = false;
+        game.taps = 0;
         game.drawer = try gpu.Drawer.init(a, ctx.device, .{});
         errdefer game.drawer.deinit();
         // The manager keeps a pointer to the drawer: both stay where they are in `game`.
@@ -64,8 +67,17 @@ const Game = struct {
         return game.dependent;
     }
 
-    pub fn event(_: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
-        if (e == .back) ctx.stop = true;
+    pub fn event(game: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
+        switch (e) {
+            .back => ctx.stop = true,
+            .pointer_down => |at| {
+                game.taps += 1;
+                const handle = game.manager.play(game.effect, at.x, at.y, 0);
+                game.manager.setScale(handle, effect_scale, effect_scale, effect_scale);
+                host.sdl.SDL_Log("GabKit tap %u at %d,%d", game.taps, @as(c_int, @intFromFloat(at.x)), @as(c_int, @intFromFloat(at.y)));
+            },
+            else => {},
+        }
     }
 
     pub fn tick(game: *Game, ctx: *host.app.Context, dt: f32) !void {

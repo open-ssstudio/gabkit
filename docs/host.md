@@ -5826,6 +5826,11 @@ b.step("android-smoke", "Exercise the APK in an emulator").dependOn(smoke);
 The emulator is x86_64, so the APK must include x86_64: a release app, or a dev app with `.abis` including `.x86_64` (the
 consumer's `apk-dev-emulator`). Otherwise the install fails with `INSTALL_FAILED_NO_MATCHING_ABIS`.
 
+To see input and a frame on the emulator, install `zig-out/dev.gabkit.consumer.devemulator.apk` on it (`adb -s emulator-NNNN`),
+start it and drive it with `gk-ctl --adb dev.gabkit.consumer.devemulator --adb-own` (`shot`, `tap X,Y`). That app plays an Effekseer
+sample and, on every pointer press (`gk-ctl tap` or `adb input tap`), plays one more effect there and logs `GabKit tap N at X,Y`.
+It does not set `Config.fingers`, so `gk-ctl finger` is refused.
+
 The smoke step is a Python 3 development tool. It also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
 platform-tools (`adb`), the emulator, an installed API 34 Google APIs x86_64 system image,
 CPU virtualization support, and loopback sockets. It creates its AVD under the local Zig cache
