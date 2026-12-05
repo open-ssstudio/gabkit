@@ -4070,6 +4070,8 @@ silent, until started. Slots are fixed at `Options.streams`; `error.StreamCapaci
 | `crossfade(from, to, seconds)` | one command: `from` fades out and finishes, `to` starts (or resumes) and fades in, over `seconds` (at least 3 ms); `from` and `to` must differ |
 | `streamStatus(id)` | `ready`, `playing`, `paused` or `finished`, and the output frames mixed so far; null once reclaimed |
 | `reclaimStreams()` | free the memory of finished streams; `openStream` and `deinit` do it too |
+| `fadeStreamVolume(id, target, seconds)` | like `setStreamVolume`, but ramps over `seconds` (at least 3 ms) instead of 3 ms; the target and the length are stored in one atomic, so it takes no command slot either |
+| `linkStreams(leader, followers)` | lock layers to a leader (see "Layered music"); `error.InvalidStream` unless they match |
 
 `StreamOptions` has `bus`, `volume`, `loop` and `loop_start`, the source frame (at the file's rate) a loop returns to;
 the loop runs from the end of the file back to `loop_start`, and a loop point that cannot be sought is refused at open
@@ -4077,6 +4079,36 @@ the loop runs from the end of the file back to `loop_start`, and a loop point th
 stopped or crossfaded-out stream cannot be restarted: open it again. Its id goes stale, and calls on a stale id return
 `error.UnknownStream` or, if the command was already queued, have no effect even after the slot is reused. A NaN or
 infinite volume or time, a negative time, a bad bus and a crossfade of a stream with itself are `error.InvalidStream`.
+
+#### Layered music
+
+Layers are streams that play one piece together, such as a base track with drums and a heartbeat on top. Open every layer,
+link them to the first one, then use the first (the leader) for every call. A start, pause, resume, stop or crossfade on
+the leader reaches all layers in the same audio block, so they stay locked to the sample, across loops too. Separate
+calls on separate streams can land in different blocks, about 21 ms apart, which is audible.
+
+```zig
+const base = try mixer.openStream(base_ogg, .{ .bus = music, .loop = true });
+const drums = try mixer.openStream(drums_ogg, .{ .bus = music, .loop = true, .volume = 0 });
+try mixer.linkStreams(base, &.{drums}); // same length, rate, loop and loop point, or error.InvalidStream
+_ = try mixer.playStream(base, 0.5); // both start on the same sample, the drums silent
+_ = try mixer.fadeStreamVolume(drums, 1.0, 2.0); // the drums come in over 2 s, later, when the fight gets hard
+_ = try mixer.fadeStreamVolume(drums, 0.0, 2.0); // and go out again
+```
+
+- A set has the leader and up to seven followers. Link before the first `playStream`. All layers must be unplayed and match
+  in length, sample rate, `loop`, `loop_start` and `start_frame`. Each layer keeps its own bus and volume.
+- `crossfade(base, next, seconds)` with two leaders fades the whole set out and the whole next set in. The layers of the
+  next set start together.
+- On a follower, `playStream`, `pauseStream`, `resumeStream` and `crossfade` return `error.InvalidStream`, since they would
+  pull it out of step. `stopStream` ends that one layer. `reloadStream` on a linked stream is `error.InvalidStream`.
+- If a layer's decoder fails, that layer goes silent (it finishes) and the others play on. If the leader's fails, the
+  followers play on and the leader's id still controls them. `reclaimStreams` keeps a finished leader until its followers
+  have finished too, so it holds its slot until then.
+- A link takes one command slot (`error.CommandsFull` means try again). Every layer decodes like a stream of its own, so
+  four layers cost about four streams of mixing time (about 22 us each per 1,024-frame block on the desktop) and about
+  200 KiB each. The mixer allocates nothing per block.
+- A fade asked for before the layer plays applies at once.
 
 Ownership: the Ogg bytes stay in memory and are decoded in place. By default the caller owns them and must keep them
 unchanged until the stream is reclaimed or the mixer is deinitialized (right for memory-mapped or packed assets);
