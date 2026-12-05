@@ -162,7 +162,10 @@ pub const Router = struct {
         const now: u32 = switch (e.type) {
             sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN => e.gbutton.which,
             sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION => if (@abs(@as(i32, e.gaxis.value)) > pad_axis_threshold) e.gaxis.which else return,
-            sdl.SDL_EVENT_FINGER_DOWN, sdl.SDL_EVENT_KEY_DOWN, sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => 0,
+            // The system Back key is what some pads send for their B button, and Android's own keys have no keyboard (`which` 0): neither
+            // is the phone being used.
+            sdl.SDL_EVENT_KEY_DOWN => if (e.key.which == 0 or e.key.key == sdl.SDLK_AC_BACK) return else 0,
+            sdl.SDL_EVENT_FINGER_DOWN, sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => 0,
             sdl.SDL_EVENT_GAMEPAD_REMOVED => if (r.last_pad.load(.monotonic) == e.gdevice.which) 0 else return,
             else => return,
         };
@@ -899,7 +902,7 @@ test "haptics plays follow the device the player used last" {
     var phone: Fake = .{};
     var r: Router = .{ .phone = phone.backend(), .pad = FakePad.rumble };
     const backend = r.backend();
-    var e: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN } };
+    var e: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .which = 1, .key = sdl.SDLK_A } };
     const play_click: Request = .{ .effect = .click };
 
     // Nothing used yet: the phone.
@@ -928,6 +931,12 @@ test "haptics plays follow the device the player used last" {
     try std.testing.expectEqual(Rumble{ .strength = 0, .ms = 0 }, FakePad.calls[FakePad.n - 1].rumble);
     try std.testing.expectEqual(@as(u32, 9), FakePad.calls[FakePad.n - 1].id);
 
+    // The Back key a pad's B button sends, and a key with no keyboard, are not the phone.
+    e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .which = 1, .key = sdl.SDLK_AC_BACK } };
+    r.noteInput(&e);
+    e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .which = 0, .key = sdl.SDLK_A } };
+    r.noteInput(&e);
+    try std.testing.expectEqual(@as(u32, 9), r.last_pad.load(.monotonic));
     // A touch hands plays back to the phone, and unplugging the pad in use does too.
     e = .{ .tfinger = .{ .type = sdl.SDL_EVENT_FINGER_DOWN } };
     r.noteInput(&e);
