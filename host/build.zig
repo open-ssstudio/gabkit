@@ -1,5 +1,7 @@
 const std = @import("std");
 const sdl_vulkan_patch = @import("third_party/sdl-vulkan/patch.zig");
+const ios_app = @import("ios_app.zig");
+const Ios = @import("sdl_ios.zig");
 // Public so a game that fetched the release tarball reaches the core and UI build helpers through `@import("gabkit_host")`.
 pub const gabkit_build = @import("gabkit");
 pub const gabkit_ui_build = @import("gabkit_ui");
@@ -1570,6 +1572,7 @@ pub fn build(b: *std.Build) void {
     consumer_steps.step.dependOn(&consumer_own_check.step);
     b.step("consumer-check-step", "Run tests/consumer's `zig build check` (addGame's compile-only dev build, and with check_step = null under its own check) and check that its step list has check and gk-prof-bin").dependOn(&consumer_steps.step);
     cross.dependOn(&consumer_steps.step);
+    if (b.graph.host.result.os.tag == .macos) addIosExample(b, effekseer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
         for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }, 0..) |mode, control, pass| {
@@ -1585,14 +1588,20 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{.{ .name = "gk_host", .module = ios.host }},
                 }),
             });
+            // On a Mac the SDK comes from `xcrun`: the archive links the iOS SDL, so it needs the SDK's frameworks, as the app does.
+            if (Ios.sdkPath(b, ios_target)) |sdk| {
+                Ios.addSdkPaths(ios_lib.root_module, sdk);
+                ios_lib.setLibCFile(Ios.libcFile(b, sdk));
+            }
             // The Debug pass (agent control on) is compile-only, like the Android one above.
-            cross.dependOn(if (pass == 0)
+            const ios_step = if (pass == 0)
                 &b.addInstallArtifact(ios_lib, .{ .dest_dir = .{ .override = .{ .custom = "cross/ios-arm64" } } }).step
             else
-                &ios_lib.step);
+                &ios_lib.step;
+            cross.dependOn(ios_step);
+            if (!b.top_level_steps.contains("ios-lib")) b.step("ios-lib", "Compile the iOS callback archive only (IOS_SDKROOT set; the iOS part of `cross`)").dependOn(ios_step);
         }
-        // The Swift glue (StoreKit 2, Keychain, Game Center) is type-checked against the iPhoneOS SDK. unverified: this
-        // machine has no iOS SDK, so the step has never run here.
+        // The Swift glue (StoreKit 2, Keychain, Game Center) is type-checked against the iPhoneOS SDK.
         const sdk_root = b.graph.environ_map.get("IOS_SDKROOT").?;
         if (b.findProgram(.{ .names = &.{"swiftc"} })) |swiftc| {
             const check = b.addSystemCommand(&.{ swiftc, "-typecheck", "-sdk", sdk_root, "-target", "arm64-apple-ios15.0" });
@@ -1604,6 +1613,31 @@ pub fn build(b: *std.Build) void {
             cross.dependOn(&b.addFail("IOS_SDKROOT is set but swiftc is not on PATH: the Swift glue cannot be type-checked").step);
         }
     }
+}
+
+/// The mobile example (`example/mobile.zig`) as an iOS app, on a Mac only: `ios-sim-app` and `ios-app` build the bundle, and
+/// `ios-sim-run` installs it in the booted simulator and starts it (docs/host.md "iOS"). Without Xcode the steps fail when run.
+fn addIosExample(b: *std.Build, effekseer: bool) void {
+    const sim: ios_app.Options = .{ .name = "GabKitHost", .display_name = "GabKit Host", .bundle_id = "dev.gabkit.host", .assets = b.path("tests/consumer/assets"), .create_game = undefined };
+    var device = sim;
+    device.destination = .device;
+    var sim_app: ?ios_app.App = null;
+    for ([_]ios_app.Options{ sim, device }) |o| {
+        const on_sim = o.destination == .simulator;
+        const app = if (ios_app.unavailable(b, o)) |message| ios_app.failed(b, message) else blk: {
+            const ios_target = ios_app.target(b, o);
+            const modules = addHost(b, ios_target, .safe, effekseer, false, null, null, null, null, null, false) orelse return;
+            const game = b.createModule(.{ .root_source_file = b.path("example/mobile.zig"), .target = ios_target, .optimize = .safe });
+            break :blk ios_app.link(b, modules.host, game, o);
+        };
+        b.step(if (on_sim) "ios-sim-app" else "ios-app", if (on_sim) "Build the example as an iOS Simulator app" else "Build the example as an unsigned device app").dependOn(app.install);
+        if (on_sim) sim_app = app;
+    }
+    const install = b.addSystemCommand(&.{ "xcrun", "simctl", "install", "booted" });
+    install.addDirectoryArg(sim_app.?.bundle);
+    const launch = b.addSystemCommand(&.{ "xcrun", "simctl", "launch", "--terminate-running-process", "booted", sim.bundle_id });
+    launch.step.dependOn(&install.step);
+    b.step("ios-sim-run", "Install the example in the booted iOS Simulator and start it").dependOn(&launch.step);
 }
 
 fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {
@@ -2091,6 +2125,35 @@ pub fn addGame(b: *std.Build, options: GameOptions) Game {
     return result;
 }
 
+pub const IosAppOptions = ios_app.Options;
+pub const IosApp = ios_app.App;
+pub const IosDestination = ios_app.Destination;
+pub const IosSigning = ios_app.Signing;
+pub const IosModules = ios_app.Modules;
+
+/// Builds an iOS app bundle for the simulator or an iPhone (docs/host.md "iOS"). `dep` is the `gabkit_host` dependency. On a
+/// machine that cannot build it (not a Mac, or no Xcode) it still returns, and the bundle and install step fail when run.
+pub fn addIosApp(b: *std.Build, dep: *std.Build.Dependency, options: IosAppOptions) IosApp {
+    if (ios_app.unavailable(b, options)) |message| return ios_app.failed(b, message);
+    const target = ios_app.target(b, options);
+    const h = options.host;
+    const debug = options.optimize == .debug;
+    // Only options the game set are passed (null leaves an option out), as for an Android app.
+    const mobile = b.dependencyFromBuildZig(@This(), .{
+        .target = target,
+        .optimize = options.optimize,
+        .@"agent-control" = if (debug) h.agent_control orelse false else h.agent_control,
+        .effekseer = if (h.effekseer) true else @as(?bool, null),
+        .profiler = h.profiler,
+        .capture = if (debug) h.capture orelse false else h.capture,
+        .@"check-revision" = h.check_revision,
+        .@"asset-hot-reload" = h.asset_hot_reload,
+        .@"ui-hot-reload" = h.ui_hot_reload,
+    }).module("gk_host");
+    const game = options.create_game(b, dep, target, options.optimize, .{ .gk_host = mobile, .gk_ui = mobile.import_table.get("gk_ui").? });
+    requireSingleHost(b, game, mobile);
+    return ios_app.link(b, mobile, game, options);
+}
 pub const AndroidApkOptions = android_apk.Options;
 pub const AndroidApkModules = android_apk.Modules;
 pub const AndroidAbi = android_apk.Abi;
@@ -2513,7 +2576,10 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     translate.addIncludePath(source.path("include"));
     if (android) Android.init(b, target).addTranslateHeaders(translate);
-    if (ios) {
+    // On a Mac with Xcode the SDK comes from `xcrun` (`sdl_ios.zig` adds its paths where they are needed, and Zig's own Darwin libc
+    // headers cover the host's C files). Elsewhere IOS_SDKROOT names it and its headers are added by hand.
+    const ios_on_mac = ios and Ios.sdkPath(b, target) != null;
+    if (ios and !ios_on_mac) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT") orelse @panic("Set IOS_SDKROOT to the iPhoneOS SDK");
         translate.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
     }
@@ -2548,7 +2614,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     host.addCSourceFile(.{ .file = b.path("src/gpu/image.c") });
     host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c") });
     host.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
-    if (ios) {
+    if (ios and !ios_on_mac) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
         host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
     }
@@ -2652,6 +2718,11 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     if (!ios) {
         const sdl_lib = if (android) Android.init(b, target).addSdl(b, source, target, optimize) else source.artifact("SDL3");
         if (!android) sdl_vulkan_patch.apply(b, sdl_lib.root_module, source);
+        sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
+        host.linkLibrary(sdl_lib);
+    } else if (ios_on_mac) {
+        // iOS SDL is Objective-C over Apple's frameworks, so it builds only where the SDK is: on a Mac (docs/host.md "iOS").
+        const sdl_lib = Ios.addSdl(b, source, target, optimize);
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
         host.linkLibrary(sdl_lib);
     }
