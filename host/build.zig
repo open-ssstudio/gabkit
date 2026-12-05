@@ -2645,6 +2645,18 @@ fn sharedOption(b: *std.Build, comptime T: type, comptime name: []const u8, comp
     };
 }
 
+/// The stb decoders run at load time on every launch. A Debug build compiles C with no optimization, which makes them many times slower
+/// than in a release build (a dev restart waits for them), so Debug builds them at -O2. The UBSan traps stay on.
+fn decoderCFlags(optimize: std.builtin.OptimizeMode) []const []const u8 {
+    return if (optimize == .debug) &.{"-O2"} else &.{};
+}
+
+/// SDL runs the audio resampler, the window and the Vulkan setup at every launch. A Debug build of its C code (no optimization, UBSan traps)
+/// made the dev restart wait about 280 ms for audio decoding alone, so Debug builds get an optimized SDL like the other C libraries.
+fn sdlOptimize(optimize: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
+    return if (optimize == .debug) .ReleaseFast else optimize;
+}
+
 fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, capture: ?bool, animation: bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
@@ -2652,7 +2664,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const source = if (android or ios)
         b.lazyDependency("sdl_release", .{}) orelse return null
     else
-        b.lazyDependency("sdl", .{ .target = target, .optimize = optimize }) orelse return null;
+        b.lazyDependency("sdl", .{ .target = target, .optimize = sdlOptimize(optimize) }) orelse return null;
 
     // `animation` is the crowd demo's own instance: the one GabKit whose mesh module the host and the animation runtime share.
     const gabkit = if (animation)
@@ -2706,8 +2718,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     });
     host.addIncludePath(source.path("include"));
     host.addIncludePath(imageHeaders(b, stb));
-    host.addCSourceFile(.{ .file = b.path("src/gpu/image.c") });
-    host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c") });
+    host.addCSourceFile(.{ .file = b.path("src/gpu/image.c"), .flags = decoderCFlags(optimize) });
+    host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c"), .flags = decoderCFlags(optimize) });
     host.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
     if (ios and !ios_on_mac) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
