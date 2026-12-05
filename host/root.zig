@@ -15,6 +15,8 @@ pub const keyboard = @import("src/keyboard.zig");
 pub const gestures = @import("src/gestures.zig");
 /// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
 pub const power = @import("src/power.zig");
+/// Android surface scale: smaller window buffers that the display scales up (docs/host.md "Surface scale").
+pub const surface = @import("src/surface.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
 pub const haptics = @import("src/haptics.zig");
 /// Online and metered state of the default network, as a hint (docs/host.md "Connectivity").
@@ -264,6 +266,7 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
+    _ = surface;
     _ = gestures;
     _ = haptics;
     _ = connectivity;

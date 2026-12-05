@@ -1,4 +1,4 @@
-//! Build-time patch of SDL 3.4.20's Vulkan GPU backend (`gpu/vulkan/SDL_gpu_vulkan.c`), three independent edits:
+//! Build-time patch of SDL 3.4.20's Vulkan GPU backend (`gpu/vulkan/SDL_gpu_vulkan.c`), four independent edits:
 //! 1. texture creation no longer acquires and submits a command buffer of its own. Its first layout transition is recorded
 //!    at the next submit, into a preamble command buffer that goes into the same `vkQueueSubmit` ahead of the submitted buffer.
 //! 2. one VkPipelineCache for every graphics and compute pipeline, seeded by the host with the previous run's blob
@@ -6,6 +6,8 @@
 //! 3. per-pass GPU timestamp queries (GKIT-93; `GK_GpuTimingInit`, `GK_GpuTimingBegin`, `GK_GpuTimingLabel`, `GK_GpuTimingRead`): a
 //!    VkQueryPool per frame slot, a bottom-of-pipe timestamp pair around every render, compute and copy pass of a command buffer the host
 //!    attached, and a non-blocking read-back.
+//! 4. Android surface scale (GKIT-91; `GK_SetVulkanSurfaceScale`): the swapchain extent is the window's pixel size times the host's scale,
+//!    because SDL sizes the swapchain from the window and `vkCreateSwapchainKHR` overrides `ANativeWindow_setBuffersGeometry`.
 //! Reason, behaviour and limits: `third_party/sdl-vulkan/README.md` and `docs/host.md` ("SDL Vulkan patch").
 //!
 //! The pinned source stays untouched: `apply` reads it, checks its SHA-256 against the reviewed file, replaces exact text
@@ -1172,6 +1174,92 @@ const edits = [_]Edit{
         \\}
         \\
         \\static SDL_PropertiesID VULKAN_GetDeviceProperties(
+        ,
+    },
+    // Surface scale: the extent of the swapchain (Android only).
+    .{
+        .old =
+        \\static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+        \\    VulkanRenderer *renderer,
+        \\    WindowData *windowData)
+        \\{
+        ,
+        .new =
+        \\// gabkit patch: surface scale (GKIT-91). The bits of a float in (0, 1]; 1 is off and the default. Android only: it is read when a
+        \\// swapchain is created and the host sets it with GK_SetVulkanSurfaceScale.
+        \\static SDL_AtomicInt gkSurfaceScaleBits = { 0x3f800000 };
+        \\
+        \\static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+        \\    VulkanRenderer *renderer,
+        \\    WindowData *windowData)
+        \\{
+        ,
+    },
+    .{
+        .old =
+        \\    windowData->height = SDL_clamp(windowData->swapchainCreateHeight,
+        \\        swapchainSupportDetails.capabilities.minImageExtent.height,
+        \\        swapchainSupportDetails.capabilities.maxImageExtent.height);
+        \\#endif
+        ,
+        .new =
+        \\    windowData->height = SDL_clamp(windowData->swapchainCreateHeight,
+        \\        swapchainSupportDetails.capabilities.minImageExtent.height,
+        \\        swapchainSupportDetails.capabilities.maxImageExtent.height);
+        \\#ifdef SDL_PLATFORM_ANDROID
+        \\    // gabkit patch: the host asked for a smaller swapchain than the window; the display scales it up. The window's pixel size stays
+        \\    // the host's layout size, so swapchainCreateWidth and Height (the window's) are not changed. The rounding matches host/src/surface.zig.
+        \\    {
+        \\        float gkScale;
+        \\        Sint32 gkBits = SDL_GetAtomicInt(&gkSurfaceScaleBits);
+        \\        SDL_memcpy(&gkScale, &gkBits, sizeof(gkScale));
+        \\        if (gkScale > 0.0f && gkScale < 1.0f) {
+        \\            float scaledWidth = SDL_floorf((float)windowData->swapchainCreateWidth * gkScale + 0.5f);
+        \\            float scaledHeight = SDL_floorf((float)windowData->swapchainCreateHeight * gkScale + 0.5f);
+        \\            windowData->width = SDL_clamp(SDL_max((Uint32)scaledWidth, 1),
+        \\                swapchainSupportDetails.capabilities.minImageExtent.width,
+        \\                swapchainSupportDetails.capabilities.maxImageExtent.width);
+        \\            windowData->height = SDL_clamp(SDL_max((Uint32)scaledHeight, 1),
+        \\                swapchainSupportDetails.capabilities.minImageExtent.height,
+        \\                swapchainSupportDetails.capabilities.maxImageExtent.height);
+        \\        }
+        \\    }
+        \\#endif
+        \\#endif
+        ,
+    },
+    .{
+        .old =
+        \\static bool VULKAN_INTERNAL_OnWindowResize(void *userdata, SDL_Event *e)
+        \\{
+        ,
+        .new =
+        \\// gabkit patch: sets the surface scale (0.5 to 1; 1 is off) the swapchain of every window is made at, and makes the window's
+        \\// swapchain be recreated at the next acquire when the scale changed. Call from the thread that owns the window. A window that is not
+        \\// claimed yet only gets the new scale for its first swapchain. Does nothing off Android.
+        \\SDL_DECLSPEC void SDLCALL GK_SetVulkanSurfaceScale(SDL_Window *window, float scale);
+        \\SDL_DECLSPEC void SDLCALL GK_SetVulkanSurfaceScale(SDL_Window *window, float scale)
+        \\{
+        \\#ifdef SDL_PLATFORM_ANDROID
+        \\    Sint32 bits;
+        \\    if (!(scale > 0.0f) || scale > 1.0f) {
+        \\        scale = 1.0f;
+        \\    }
+        \\    SDL_memcpy(&bits, &scale, sizeof(bits));
+        \\    if (SDL_SetAtomicInt(&gkSurfaceScaleBits, bits) != bits) {
+        \\        WindowData *windowData = window != NULL ? VULKAN_INTERNAL_FetchWindowData(window) : NULL;
+        \\        if (windowData != NULL) {
+        \\            windowData->needsSwapchainRecreate = true;
+        \\        }
+        \\    }
+        \\#else
+        \\    (void)window;
+        \\    (void)scale;
+        \\#endif
+        \\}
+        \\
+        \\static bool VULKAN_INTERNAL_OnWindowResize(void *userdata, SDL_Event *e)
+        \\{
         ,
     },
 };

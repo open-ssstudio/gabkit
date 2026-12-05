@@ -490,10 +490,10 @@ Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` t
 the host makes its first SDL calls. The context supplies the config and command-line arguments. The hook
 can install `SDL_SetMemoryFunctions`, register a log callback, or set hints. An error stops startup.
 `Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`. On Android
-the host drops the flags of every subsystem SDL's Android build compiles out first (camera, haptic, joystick and gamepad, sensor)
-and logs one line naming them (`app.platformInitFlags`): `SDL_Init` would fail with, for example, "SDL not built with joystick
+the host drops the flags of every subsystem SDL's Android build compiles out first (camera, sensor)
+and logs one line naming them (`app.platformInitFlags`): `SDL_Init` would fail with, for example, "SDL not built with camera
 support". The mask comes from the same list that disables them in the SDL build (`sdl_android.disabled_subsystems`), so
-the two cannot drift. Joystick and gamepad return with gamepad input (GKIT-78).
+the two cannot drift. Joystick, gamepad and haptic are built on Android, so `SDL_INIT_GAMEPAD` passes (see "Gamepads on Android").
 On Android, SDL's `nativeSetupJNI` can allocate with libc `malloc` before the hook, and `nativeQuit` can
 free those blocks through the installed callbacks. Wrap SDL's original allocation functions. A custom
 `free` must accept libc blocks, as the fixture's counting wrappers do.
@@ -1402,9 +1402,10 @@ builds leave SDL's handler alone.
 ### SDL Vulkan patch
 
 `host/third_party/sdl-vulkan/patch.zig` patches SDL's Vulkan backend at build time (desktop in `build.zig`, Android in
-`sdl_android.zig`) with three independent edits to `SDL_gpu_vulkan.c`: the texture-creation change below, the
+`sdl_android.zig`) with four independent edits to `SDL_gpu_vulkan.c`: the texture-creation change below, the
 [pipeline cache](#pipeline-cache) (about 90 added lines; SDL passes `VK_NULL_HANDLE` for the pipeline cache, a `TODO` in
-the pinned source) and the per-pass timestamp queries of [GPU pass timing](#gpu-pass-timing). The texture edit makes `SDL_CreateGPUTexture` stop acquiring and submitting a command buffer: the initial layout
+the pinned source), the per-pass timestamp queries of [GPU pass timing](#gpu-pass-timing) and the swapchain extent of the
+[surface scale](#surface-scale) (Android only). The texture edit makes `SDL_CreateGPUTexture` stop acquiring and submitting a command buffer: the initial layout
 transition is queued, and `VULKAN_Submit` records every queued transition into a small preamble command buffer that goes
 into the same `vkQueueSubmit`, ahead of the submitted buffer. Queue order then initialises a texture before any buffer
 that uses it, whichever thread created or used it and in whichever order buffers were acquired; a cancelled buffer takes
@@ -4596,7 +4597,7 @@ The root `zig build cross` also invokes the host cross build. The host produces
 sources with the NDK sysroot. Set `ANDROID_NDK_HOME` to override the checkout at
 `~/Android/Sdk/ndk/27.1.12297006`. The build generates its SDL config header in the Zig cache. It
 includes Android video, events, touch and IME, Vulkan GPU, AAudio and OpenSL ES, and the core filesystem,
-JNI, threading and timing support. SDL_Renderer backends, GL/GLES, sensors, camera, joystick, haptics
+JNI, threading and timing support, and the joystick and haptic backends. SDL_Renderer backends, GL/GLES, sensors, camera
 and HIDAPI are disabled. SDL's no-op HID JNI registrations keep the Java glue compatible. Android
 outputs are linked with 16 KiB ELF load alignment. The cross build defaults to Debug (a compile check: nothing consumes
 its output) and strips the libraries; pass `-Dcross-optimize=safe` for libraries to ship. Root `-Dcross-optimize` and
@@ -5459,6 +5460,39 @@ Needs a Firebase project and a device; nothing here is checked by the repository
    "Freeze 30 s": the system or the vendor may kill the app; relaunch it and look for `GkExit` (with
    `during_freeze=true`) beside the `GkFreeze`.
 
+### Surface scale
+
+`Config.android.surface_scale` (0.5 to 1, default 1 = off) makes the Android swapchain smaller than the screen, and the display
+hardware scales it up for free. At 0.8 every full-screen pass (the upscale, the 3D resolve, a plain copy, the UI) covers 64 % of the
+pixels. Text and thin lines get softer. It is not frame-rate-driven resizing and not FSR.
+
+```zig
+const config: host.app.Config = .{ .android = .{ .surface_scale = 0.8 } };
+host.app.setSurfaceScale(0.8);   // at run time, for example from a graphics preset; main thread
+```
+
+- **How.** SDL sizes its Vulkan swapchain from the window's pixel size, and `vkCreateSwapchainKHR` overrides
+  `ANativeWindow_setBuffersGeometry`, so the scale goes into the swapchain itself: the [SDL Vulkan patch](#sdl-vulkan-patch) takes the extent from
+  `host.surface` (`GK_SetVulkanSurfaceScale`). The host sets it before `SDL_ClaimWindowForGPUDevice`, and `setSurfaceScale` makes SDL recreate the
+  swapchain at the next frame. A resume or a rotation recreates it at the scale again. Desktop and iOS ignore the setting.
+- **Two sizes.** The window's pixel size stays the layout size: touch, the safe area, `Metrics` and `gk_touch` do not change. The drawer draws
+  the layout into the smaller texture (`Target.pw`, `ph`, the split the scaled world target uses): layers, clips, the world, light and post
+  targets keep their logical size, and only the viewport, scissors, depth and frame-effect textures use the texture's. A texture whose shape is not
+  the window's (a rotation the events had not reported) is a missed resize: the window is asked again. After `setSurfaceScale(1)` the drawer
+  keeps this split until a swapchain of the window's own size arrives.
+- **Planning.** Depth and snapshot textures are made before the swapchain is acquired. The drawer plans for the size of the last acquire while the
+  window has not changed since, and for the size the scale asks for after a change (`surface.bufferSize`, the patch's rounding). A frame whose
+  plan was wrong still draws: its post chain stretches into the texture, while its 3D scenes, frame effects and snapshot captures are skipped (and
+  counted in the stats). The next frame plans right. `prepareSnapshot(slot, size)` takes the window's pixel size and makes the texture at the
+  swapchain's size for it, so frame transitions work with the scale on.
+- **What the driver gave.** A driver may clamp the extent. `surface.setScale` logs the scale and the drawer logs "the swapchain is WxH for a WxH
+  window" whenever the acquired size changes. If both are the window's size, the scale did nothing.
+- **Cost.** An estimated 1.5 to 2 ms at 0.8 on a 720x1600 phone, to be measured on the device. Rendering below the art's pixel grid is
+  not this: use `PostConfig.pixel_height` for pixel art, whose resolve still sizes its integer upscale from the window's pixels.
+- **Check on a device.** Run with `surface_scale = 0.8` and read the log: the "swapchain is 576x1280 for a 720x1600 window" line, touch at the
+  screen corners and the safe area unchanged, text soft but laid out as before, a home press and return, a rotation, `setSurfaceScale(1)` and
+  back at run time, a frame transition (snapshot) with the scale on, and the frame time against scale 1.
+
 ### Device power and thermal
 
 `host.power` reports battery and thermal state and owns the frame cap. A `gk-power` thread samples once a second
@@ -5532,7 +5566,7 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
   29); 0 is "no haptic"; 5..15 are reserved; 16..255 come from `define(id, Pattern)`, where `Pattern` is `.{ .effect = .click }` or
   `.{ .one_shot = .{ .ms, .amplitude } }` (`error.InvalidId`, `InvalidPattern`, `TableFull` after 32 ids; redefining replaces). An
   unknown id is dropped, counted in `dropped_unknown` and logged once per id.
-- **Config.** `Config.haptics = .{ .min_interval_ms = 40, .max_ms = 1000 }` (`max_ms` must be above 0). There is no config switch to start off: call `setEnabled(false)` first thing (a settings toggle reads the saved choice). A play within `min_interval_ms` of the last
+- **Config.** `Config.haptics = .{ .min_interval_ms = 40, .max_ms = 1000, .gamepad = false }` (`max_ms` must be above 0; `gamepad`, see "Gamepads on Android"). There is no config switch to start off: call `setEnabled(false)` first thing (a settings toggle reads the saved choice). A play within `min_interval_ms` of the last
   accepted one is dropped (`dropped_rate`); a dropped play does not restart the window.
 - **Threads.** `play` and `oneShot` run on the frame thread and make no platform call: they check the switch and the rate limit, store
   one packed request in an atomic mailbox (the latest wins; the effect that was not yet started is replaced) and signal a semaphore.
@@ -5552,6 +5586,34 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
 - **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
 - **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
   "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.
+
+### Gamepads on Android
+
+SDL's Android joystick and haptic backends are built into the host SDL (`sdl_android.zig`), over the `SDLControllerManager` Java glue that
+the APK already carries. HIDAPI stays off: no Bluetooth permission is asked, and Xbox and PlayStation pads work through Android's own input
+device mapping (Switch and Steam pads that need HIDAPI are not covered). Ask for the subsystem like on desktop:
+
+```zig
+const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics = .{ .gamepad = true } };
+```
+
+- **Input.** There is no GabKit pad event. The game reads raw `Event.sdl` pad events (`SDL_EVENT_GAMEPAD_ADDED`, `_BUTTON_DOWN`,
+  `_AXIS_MOTION`, `_REMOVED`) and opens the pad itself with `SDL_OpenGamepad`, as on desktop. UI focus by pad and iOS pads are not built.
+  On some pads the B button also sends the system Back key (`SDLK_AC_BACK`).
+- **Flags.** `SDL_INIT_GAMEPAD`, `SDL_INIT_JOYSTICK` and `SDL_INIT_HAPTIC` are no longer dropped on Android: a game that asks gets them
+  instead of a log line. SDL 3.4 no longer lists the phone's accelerometer as a joystick (the old hint is gone). The sensor still runs for the screen orientation, as before.
+- **Rumble.** With `Config.haptics.gamepad = true`, `host.haptics.play` and `oneShot` go to the device the player used last. A pad button,
+  or a stick moved past 12000 of 32767, selects that pad. A touch, a mouse button or a key from a keyboard selects the phone's vibrator; the Back key (what some pads send for B) and keys with no keyboard do not. Until the player
+  touches a pad, and after the pad is unplugged, plays go to the phone. The frame thread only stores which device it was (one atomic
+  store per input event, in `haptics.noteInput`). The `gk-haptics` worker opens the pad (`SDL_OpenGamepad`, counted by SDL, so it does
+  not disturb the game's own handle) and calls `SDL_RumbleGamepad`. A pad has no predefined effects, so the standard ids are fixed short
+  pulses: tick 15 ms at 25 %, click 25 ms at 50 %, heavy click 45 ms at 100 %, double click one 70 ms pulse at 75 %. A one shot keeps its
+  duration, and its amplitude 1..255 scales to the motor range (no amplitude is 63 %). One strength drives both motors. A cancel
+  (background, `setEnabled(false)`, a replay) stops the pad and the phone. `stats().device` is the last result of either device.
+- **Cost.** About 100 KB more APK, and nothing per frame. Rumble on API below 31 depends on the device: a pad that cannot rumble counts
+  in `stats().failed` and logs once.
+- **Check on a device.** One Bluetooth pad: the game sees `SDL_EVENT_GAMEPAD_ADDED` and button events, `play(3)` after a pad press
+  rumbles the pad and not the phone, a tap on the screen sends the next play to the phone, and unplugging the pad does the same.
 
 ### Connectivity
 
