@@ -45,7 +45,7 @@ pub const State = struct {
     /// Builds the copy pipelines for the slots whose format changed. Frame boundary only.
     pub fn ensureCopy(state: *State, device: dev.Device, formats: [hook.slot_count]sdl.SDL_GPUTextureFormat) !void {
         state.copy_ready = true;
-        try state.copy.ensure(&.{ .device = device, .formats = formats }, host.shaders.post_copy, 1, 0, &.{ hook.slot_rgba8, hook.slot_swapchain });
+        try state.copy.ensure(&.{ .device = device, .formats = formats }, host.builtinShader("post_copy"), 1, 0, &.{ hook.slot_rgba8, hook.slot_swapchain });
     }
 
     /// Makes the targets for a `width` x `height` frame in `format` (`want_b`: also the partner), after remaking them when the size or format

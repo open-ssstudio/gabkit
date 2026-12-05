@@ -6,6 +6,7 @@ const gpu = host.gpu;
 const ui = host.ui;
 const sdl = host.sdl;
 const light = @import("../src/gpu/light.zig");
+const builtin_shaders = @import("../src/gpu/builtin_shaders.zig");
 
 const Color = ui.draw.Color;
 
@@ -1006,6 +1007,37 @@ test "unprepared and failing light contributors are skipped and counted" {
 
 fn redAt(pixels: []const u8, x: usize, y: usize) u8 {
     return pixels[(y * size + x) * 4];
+}
+
+test "a shader reload rebuilds the occluded point pipeline and the shadows draw the same" {
+    if (comptime !builtin_shaders.live) return error.SkipZigTest;
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    try drawer.enableLighting(exact);
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var shadows: Shadow2d = .{};
+    defer shadows.deinit(device);
+    var walls = [_]gpu.Occluder2d{.{ .shape = .{ .box = .{ .min = .{ 25, 12 }, .max = .{ 29, 52 } } } }};
+    const contributor = shadows.contributor(&.{ .occluders = &walls });
+    try drawer.prepareLightContributor(contributor, Shadow2d.hint);
+    defer drawer.releaseLightContributor(&shadows);
+    var points = [_]gpu.PointLight{.{ .pos = .{ 14.5, 32.5 }, .radius = 48, .falloff = 1 }};
+    const layer: gpu.LightLayer = .{ .ambient = rgb(24, 24, 24), .point = &points, .contributors = &.{contributor} };
+    var first: [size * size * 4]u8 = undefined;
+    var second: [size * size * 4]u8 = undefined;
+    _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &first);
+    const old = drawer.light_hooks.occluded[0] orelse drawer.light_hooks.occluded[1] orelse return error.NoOccludedPipeline;
+    // A built-in shader changed (the override table's epoch moves): the pipeline is made again.
+    builtin_shaders.overrides.epoch +%= 1;
+    builtin_shaders.reloads +%= 1;
+    _ = try renderLit(&drawer, &target, &full_world, layer, .{}, &.{}, &second);
+    const now = drawer.light_hooks.occluded[0] orelse drawer.light_hooks.occluded[1];
+    try std.testing.expect(now != null and now.? != old);
+    try std.testing.expectEqualSlices(u8, &first, &second);
 }
 
 test "point shadows preserve front light and ambient, seal a box, and repeat exactly" {

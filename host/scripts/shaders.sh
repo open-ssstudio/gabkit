@@ -4,6 +4,12 @@
 #   shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material SRC.frag --out DIR
 #                                                                one game's sprite-material shader: the six variants,
 #                                                                NAME.abi and SHA256SUMS in DIR
+#   shaders.sh --list                                            every GabKit shader as ARTIFACT, SOURCE and DEFINES, tab-separated
+#                                                                (needs no tools; the live reload reads it)
+#   shaders.sh [TOOLS] --artifact NAME [--artifact NAME]... --out DIR
+#                                                                only these GabKit shaders, as DIR/NAME.spv and DIR/NAME.msl
+#   shaders.sh [TOOLS] --fragment SRC.frag --out DIR             one game's plain fragment shader (a post effect), as
+#                                                                DIR/NAME.frag.spv and DIR/NAME.frag.msl, like a hand-run glslang and SPIRV-Cross
 #   shaders.sh --work DIR ...                                    the same, building the tools under DIR/gabkit-shader-work
 # With GABKIT_GLSLANG and GABKIT_SPIRV_CROSS set to built executables the two source arguments are not needed and
 # nothing is built; otherwise the two tools are built under GABKIT_SHADER_WORK (default host/artifacts/shader-build), or under
@@ -19,7 +25,12 @@ if [ "${1:-}" = "--work" ]; then
 fi
 glslang_bin=${GABKIT_GLSLANG:-}
 cross_bin=${GABKIT_SPIRV_CROSS:-}
-if [ -z "$glslang_bin" ] || [ -z "$cross_bin" ]; then
+list=
+if [ "${1:-}" = "--list" ]; then
+  list=1
+  shift
+fi
+if [ -z "$list" ] && { [ -z "$glslang_bin" ] || [ -z "$cross_bin" ]; }; then
   glslang=$(cd "$1" && pwd)
   cross=$(cd "$2" && pwd)
   shift 2
@@ -34,17 +45,22 @@ if [ -z "$glslang_bin" ] || [ -z "$cross_bin" ]; then
   cross_bin=$work/cross/spirv-cross
 fi
 material=
+fragment=
+artifacts=
 out=
 while [ $# -gt 0 ]; do
   case "$1" in
     --material) material=$2; shift 2 ;;
+    --fragment) fragment=$2; shift 2 ;;
+    --artifact) artifacts="$artifacts $2"; shift 2 ;;
     --out) out=$2; shift 2 ;;
     *) echo "shaders.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-if [ -n "$material" ]; then
-  [ -n "$out" ] || { echo "shaders.sh: --material needs --out DIR" >&2; exit 2; }
-  material=$(cd "$(dirname "$material")" && pwd)/$(basename "$material")
+if [ -n "$material$fragment$artifacts" ]; then
+  [ -n "$out" ] || { echo "shaders.sh: --material, --fragment and --artifact need --out DIR" >&2; exit 2; }
+  [ -n "$material" ] && material=$(cd "$(dirname "$material")" && pwd)/$(basename "$material")
+  [ -n "$fragment" ] && fragment=$(cd "$(dirname "$fragment")" && pwd)/$(basename "$fragment")
   mkdir -p "$out"
   out=$(cd "$out" && pwd)
 fi
@@ -75,213 +91,126 @@ build_material() {
   echo "$abi" > "$dir/$name.abi"
 }
 
-if [ -n "$material" ]; then
-  build_material "$material" "$out"
-  (cd "$out" && sha256sum -- *.frag.spv *.frag.msl *.abi > SHA256SUMS)
-  exit 0
-fi
+# The GabKit shaders of host/shaders: one row per compiled file, `ARTIFACT SOURCE [DEFINES...]`. A source is built into several
+# artifacts by its defines. `--list` prints the rows as tab-separated columns (the live reload reads them), `--artifact NAME`
+# builds one row into `--out DIR`, and a plain run builds every row in host/shaders.
+table() {
+  cat <<'EOT'
+quad.vert quad.vert
+sprite-instanced.vert sprite-instanced.vert
+quad-material.vert quad.vert -DGABKIT_MATERIAL
+sprite-instanced-material.vert sprite-instanced.vert -DGABKIT_MATERIAL
+sprite-particle.vert sprite-particle.vert
+sprite-particle-material.vert sprite-particle-material.vert
+sprite.frag sprite.frag
+sprite-straight.frag sprite-straight.frag
+sprite-array.frag sprite.frag -DSPRITE_ARRAY
+sprite-straight-array.frag sprite-straight.frag -DSPRITE_ARRAY
+sprite-sharp.frag sprite.frag -DSPRITE_SHARP
+sprite-sharp-array.frag sprite.frag -DSPRITE_SHARP -DSPRITE_ARRAY
+sprite-straight-sharp.frag sprite-straight.frag -DSPRITE_SHARP
+sprite-straight-sharp-array.frag sprite-straight.frag -DSPRITE_SHARP -DSPRITE_ARRAY
+glyph.frag glyph.frag
+sprite-mask.frag sprite-mask.frag
+sprite-mask-array.frag sprite-mask.frag -DSPRITE_ARRAY
+sprite-mask-shared.frag sprite-mask-shared.frag
+sprite-mask-premul.frag sprite-mask-premul.frag
+glyph-mask.frag glyph-mask.frag
+post.vert post.vert
+post-down.frag post-down.frag
+post-down-first.frag post-down.frag -DPREFILTER
+post-down-first-hdr.frag post-down.frag -DPREFILTER -DHDR
+post-up.frag post-up.frag
+post-composite.frag post-composite.frag
+post-composite-reinhard.frag post-composite-reinhard.frag
+post-upscale.frag post-upscale.frag
+post-shockwave.frag post-shockwave.frag
+post-scanline.frag post-scanline.frag
+post-copy.frag post-copy.frag
+post-rotate.frag post-rotate.frag
+post-edgewipe.frag post-edgewipe.frag
+light-point.frag light-point.frag
+light-point-occluded.frag light-point-occluded.frag
+light-apply.frag light-apply.frag
+shape.frag shape.frag
+pbr.vert pbr.vert
+pbr-skin.vert pbr-skin.vert
+pbr-vat.vert pbr-vat.vert
+pbr-clip.vert pbr.vert -DCLIP
+pbr-skin-clip.vert pbr-skin.vert -DCLIP
+pbr-vat-clip.vert pbr-vat.vert -DCLIP
+pbr-shadow.vert pbr.vert -DPOOLED_CASTER
+pbr-skin-shadow.vert pbr-skin.vert -DPOOLED_CASTER
+pbr-vat-shadow.vert pbr-vat.vert -DPOOLED_CASTER
+pbr-shadow-clip.vert pbr.vert -DPOOLED_CASTER -DCLIP
+pbr-skin-shadow-clip.vert pbr-skin.vert -DPOOLED_CASTER -DCLIP
+pbr-vat-shadow-clip.vert pbr-vat.vert -DPOOLED_CASTER -DCLIP
+pbr.frag pbr.frag
+pbr-mask.frag pbr.frag -DALPHA_MASK
+pbr-blend.frag pbr.frag -DALPHA_BLEND
+pbr-lit.frag pbr.frag -DLIGHTS
+pbr-lit-mask.frag pbr.frag -DLIGHTS -DALPHA_MASK
+pbr-lit-blend.frag pbr.frag -DLIGHTS -DALPHA_BLEND
+pbr-lit-slim.frag pbr.frag -DLIGHTS -DSLIM
+pbr-lit-slim-mask.frag pbr.frag -DLIGHTS -DSLIM -DALPHA_MASK
+pbr-lit-slim-blend.frag pbr.frag -DLIGHTS -DSLIM -DALPHA_BLEND
+pbr-lit-slim-wet.frag pbr.frag -DLIGHTS -DSLIM -DWET
+pbr-lit-slim-wet-mask.frag pbr.frag -DLIGHTS -DSLIM -DWET -DALPHA_MASK
+pbr-lit-slim-wet-blend.frag pbr.frag -DLIGHTS -DSLIM -DWET -DALPHA_BLEND
+shadow.frag shadow.frag
+shadow-mask.frag shadow-mask.frag
+billboard.vert billboard.vert
+billboard.frag billboard.frag
+billboard-blend.frag billboard.frag -DBLEND
+pbr-fog.frag pbr.frag -DFOG
+pbr-fog-mask.frag pbr.frag -DFOG -DALPHA_MASK
+pbr-fog-blend.frag pbr.frag -DFOG -DALPHA_BLEND
+pbr-lit-fog.frag pbr.frag -DLIGHTS -DFOG
+pbr-lit-fog-mask.frag pbr.frag -DLIGHTS -DFOG -DALPHA_MASK
+pbr-lit-fog-blend.frag pbr.frag -DLIGHTS -DFOG -DALPHA_BLEND
+billboard-fog.frag billboard.frag -DFOG
+billboard-fog-blend.frag billboard.frag -DFOG -DBLEND
+fog-inject.comp fog-inject.comp
+fog-integrate.comp fog-integrate.comp
+pbr-ao.frag pbr.frag -DAO
+pbr-ao-mask.frag pbr.frag -DAO -DALPHA_MASK
+pbr-lit-ao.frag pbr.frag -DLIGHTS -DAO
+pbr-lit-ao-mask.frag pbr.frag -DLIGHTS -DAO -DALPHA_MASK
+pbr-fog-ao.frag pbr.frag -DFOG -DAO
+pbr-fog-ao-mask.frag pbr.frag -DFOG -DAO -DALPHA_MASK
+pbr-lit-fog-ao.frag pbr.frag -DLIGHTS -DFOG -DAO
+pbr-lit-fog-ao-mask.frag pbr.frag -DLIGHTS -DFOG -DAO -DALPHA_MASK
+ao.frag ao.frag
+ao-blur.frag ao-blur.frag
+ao-up.frag ao-up.frag
+ao-depth.frag ao-depth.frag
+dof.frag dof.frag
+dof-low.frag dof-low.frag
+dof-low-down.frag dof-low.frag -DDOF_DOWN
+dof-low-blur.frag dof-low.frag -DDOF_BLUR
+dof-mid.frag dof-mid.frag
+dof-mid-down.frag dof-mid.frag -DDOF_DOWN
+dof-mid-gather.frag dof-mid.frag -DDOF_GATHER
+EOT
+}
 
-cd "$shaders"
-build_material "$PWD/sprite-material.frag" "$PWD"
-for f in custom/*.frag; do build_material "$PWD/$f" "$PWD/custom"; done
-for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instanced-material.vert sprite-particle.vert sprite-particle-material.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag sprite-sharp.frag sprite-sharp-array.frag sprite-straight-sharp.frag sprite-straight-sharp-array.frag glyph.frag sprite-mask.frag sprite-mask-array.frag sprite-mask-shared.frag sprite-mask-premul.frag glyph-mask.frag post.vert post-down.frag post-down-first.frag post-down-first-hdr.frag post-up.frag post-composite.frag post-composite-reinhard.frag post-upscale.frag post-shockwave.frag post-scanline.frag post-copy.frag post-rotate.frag post-edgewipe.frag light-point.frag light-point-occluded.frag light-apply.frag shape.frag pbr.vert pbr-skin.vert pbr-vat.vert pbr-clip.vert pbr-skin-clip.vert pbr-vat-clip.vert pbr-shadow.vert pbr-skin-shadow.vert pbr-vat-shadow.vert pbr-shadow-clip.vert pbr-skin-shadow-clip.vert pbr-vat-shadow-clip.vert pbr.frag pbr-mask.frag pbr-blend.frag pbr-lit.frag pbr-lit-mask.frag pbr-lit-blend.frag pbr-lit-slim.frag pbr-lit-slim-mask.frag pbr-lit-slim-blend.frag pbr-lit-slim-wet.frag pbr-lit-slim-wet-mask.frag pbr-lit-slim-wet-blend.frag shadow.frag shadow-mask.frag billboard.vert billboard.frag billboard-blend.frag pbr-fog.frag pbr-fog-mask.frag pbr-fog-blend.frag pbr-lit-fog.frag pbr-lit-fog-mask.frag pbr-lit-fog-blend.frag billboard-fog.frag billboard-fog-blend.frag fog-inject.comp fog-integrate.comp pbr-ao.frag pbr-ao-mask.frag pbr-lit-ao.frag pbr-lit-ao-mask.frag pbr-fog-ao.frag pbr-fog-ao-mask.frag pbr-lit-fog-ao.frag pbr-lit-fog-ao-mask.frag ao.frag ao-blur.frag ao-up.frag ao-depth.frag dof.frag dof-low.frag dof-low-down.frag dof-low-blur.frag dof-mid.frag dof-mid-down.frag dof-mid-gather.frag; do
-  source=$artifact
-  set -- "-I$PWD"
-  case "$artifact" in
-    sprite-particle-material.vert)
-      # Its own source (not the GABKIT_MATERIAL variant of sprite-particle.vert): the default particle shader's artifacts stay put.
-      ;;
-    *-material.vert)
-      source=${artifact%-material.vert}.vert
-      set -- "$@" -DGABKIT_MATERIAL
-      ;;
-    # Sharp pixel-art sampling (Filter.sharp): the same sources with the bounds clamp and the derivative maths in.
-    sprite-sharp.frag | sprite-sharp-array.frag)
-      source=sprite.frag
-      set -- "$@" -DSPRITE_SHARP
-      case "$artifact" in *-array.frag) set -- "$@" -DSPRITE_ARRAY ;; esac
-      ;;
-    sprite-straight-sharp.frag | sprite-straight-sharp-array.frag)
-      source=sprite-straight.frag
-      set -- "$@" -DSPRITE_SHARP
-      case "$artifact" in *-array.frag) set -- "$@" -DSPRITE_ARRAY ;; esac
-      ;;
-    sprite-array.frag | sprite-straight-array.frag)
-      source=${artifact%-array.frag}.frag
-      set -- "$@" -DSPRITE_ARRAY
-      ;;
-    sprite-mask-array.frag)
-      source=sprite-mask.frag
-      set -- "$@" -DSPRITE_ARRAY
-      ;;
-    post-down-first.frag)
-      source=post-down.frag
-      set -- "$@" -DPREFILTER
-      ;;
-    post-down-first-hdr.frag)
-      source=post-down.frag
-      set -- "$@" -DPREFILTER -DHDR
-      ;;
-    # The wading clip's vertex stages (docs/3d.md "Wading clip"): the same sources with the clip distance written.
-    pbr-clip.vert)
-      source=pbr.vert
-      set -- "$@" -DCLIP
-      ;;
-    pbr-skin-clip.vert)
-      source=pbr-skin.vert
-      set -- "$@" -DCLIP
-      ;;
-    pbr-vat-clip.vert)
-      source=pbr-vat.vert
-      set -- "$@" -DCLIP
-      ;;
-    pbr*-shadow.vert)
-      source=${artifact%-shadow.vert}.vert
-      set -- "$@" -DPOOLED_CASTER
-      ;;
-    pbr*-shadow-clip.vert)
-      source=${artifact%-shadow-clip.vert}.vert
-      set -- "$@" -DPOOLED_CASTER -DCLIP
-      ;;
-    # The depth of field's half-size passes (docs/3d.md "Depth of field"): one source each, the pass picked by a define.
-    dof-low-down.frag)
-      source=dof-low.frag
-      set -- "$@" -DDOF_DOWN
-      ;;
-    dof-low-blur.frag)
-      source=dof-low.frag
-      set -- "$@" -DDOF_BLUR
-      ;;
-    dof-mid-down.frag)
-      source=dof-mid.frag
-      set -- "$@" -DDOF_DOWN
-      ;;
-    dof-mid-gather.frag)
-      source=dof-mid.frag
-      set -- "$@" -DDOF_GATHER
-      ;;
-    pbr-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DALPHA_MASK
-      ;;
-    pbr-blend.frag)
-      source=pbr.frag
-      set -- "$@" -DALPHA_BLEND
-      ;;
-    pbr-lit.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS
-      ;;
-    pbr-lit-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DALPHA_MASK
-      ;;
-    pbr-lit-slim.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DSLIM
-      ;;
-    pbr-lit-slim-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DSLIM -DALPHA_MASK
-      ;;
-    pbr-lit-slim-blend.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DSLIM -DALPHA_BLEND
-      ;;
-    pbr-lit-slim-wet.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DSLIM -DWET
-      ;;
-    pbr-lit-slim-wet-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DSLIM -DWET -DALPHA_MASK
-      ;;
-    pbr-lit-slim-wet-blend.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DSLIM -DWET -DALPHA_BLEND
-      ;;
-    pbr-lit-blend.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DALPHA_BLEND
-      ;;
-    billboard-blend.frag)
-      source=billboard.frag
-      set -- "$@" -DBLEND
-      ;;
-    pbr-fog.frag)
-      source=pbr.frag
-      set -- "$@" -DFOG
-      ;;
-    pbr-fog-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DFOG -DALPHA_MASK
-      ;;
-    pbr-fog-blend.frag)
-      source=pbr.frag
-      set -- "$@" -DFOG -DALPHA_BLEND
-      ;;
-    pbr-lit-fog.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DFOG
-      ;;
-    pbr-lit-fog-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DFOG -DALPHA_MASK
-      ;;
-    pbr-lit-fog-blend.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DFOG -DALPHA_BLEND
-      ;;
-    pbr-ao.frag)
-      source=pbr.frag
-      set -- "$@" -DAO
-      ;;
-    pbr-ao-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DAO -DALPHA_MASK
-      ;;
-    pbr-lit-ao.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DAO
-      ;;
-    pbr-lit-ao-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DAO -DALPHA_MASK
-      ;;
-    pbr-fog-ao.frag)
-      source=pbr.frag
-      set -- "$@" -DFOG -DAO
-      ;;
-    pbr-fog-ao-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DFOG -DAO -DALPHA_MASK
-      ;;
-    pbr-lit-fog-ao.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DFOG -DAO
-      ;;
-    pbr-lit-fog-ao-mask.frag)
-      source=pbr.frag
-      set -- "$@" -DLIGHTS -DFOG -DAO -DALPHA_MASK
-      ;;
-    billboard-fog.frag)
-      source=billboard.frag
-      set -- "$@" -DFOG
-      ;;
-    billboard-fog-blend.frag)
-      source=billboard.frag
-      set -- "$@" -DFOG -DBLEND
-      ;;
-  esac
-  "$glslang_bin" --target-env vulkan1.0 -V "$@" "$source" -o "$artifact.spv"
+# build_artifact NAME SOURCE DEFINES DIR: builds one table row (SOURCE is relative to host/shaders, where this runs) as
+# DIR/NAME.spv and DIR/NAME.msl, with the source hash stamped and the Metal fix-ups of the row applied.
+build_artifact() {
+  name=$1
+  source=$2
+  defines=$3
+  artifact=$4/$name
+  # shellcheck disable=SC2086
+  "$glslang_bin" --target-env vulkan1.0 -V "-I$shaders" $defines "$source" -o "$artifact.spv"
   # The wading-clip stages write a hardware clip distance; the Metal copy for the fragment stage ([[user(clip0)]]) is dropped, no fragment reads it.
-  case "$artifact" in
+  case "$name" in
     pbr*-clip.vert) cross_extra=--msl-no-clip-distance-user-varying ;;
     *) cross_extra= ;;
   esac
   # shellcheck disable=SC2086
   "$cross_bin" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding $cross_extra --output "$artifact.msl"
-  case "$artifact" in
+  case "$name" in
     quad.vert | quad-material.vert)
       # SPIR-V has separate descriptor sets. SDL Metal puts storage after uniforms.
       sed -i -E 's/(const device PaintTable\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
@@ -343,8 +272,58 @@ for artifact in quad.vert sprite-instanced.vert quad-material.vert sprite-instan
       ;;
   esac
   sed -i '${/^$/d;}' "$artifact.msl"
-  python3 ../scripts/shader-source-hash.py "$source" "$artifact"
-done
+  python3 "$here/scripts/shader-source-hash.py" "$source" "$artifact"
+}
+
+if [ -n "$list" ]; then
+  table | while read -r name source defines; do printf '%s\t%s\t%s\n' "$name" "$source" "$defines"; done
+  exit 0
+fi
+if [ -n "$material" ]; then
+  build_material "$material" "$out"
+  (cd "$out" && sha256sum -- *.frag.spv *.frag.msl *.abi > SHA256SUMS)
+  exit 0
+fi
+if [ -n "$fragment" ]; then
+  name=$(basename "$fragment")
+  "$glslang_bin" --target-env vulkan1.0 -V "-I$shaders" "-I$(dirname "$fragment")" "$fragment" -o "$out/$name.spv"
+  "$cross_bin" "$out/$name.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$out/$name.msl"
+  exit 0
+fi
+if [ -n "$artifacts" ]; then
+  cd "$shaders"
+  # The names are words, never patterns. At most GABKIT_SHADER_JOBS (4) rows build at once; each writes its own files.
+  set -f
+  jobs=${GABKIT_SHADER_JOBS:-4}
+  case "$jobs" in ''|*[!0-9]*|0) jobs=4 ;; esac
+  status=0
+  running=0
+  pids=
+  for wanted in $artifacts; do
+    (
+      table | { found=; while read -r name source defines; do
+        [ "$name" = "$wanted" ] || continue
+        build_artifact "$name" "$source" "$defines" "$out"
+        found=1
+      done; [ -n "$found" ] || { echo "shaders.sh: no shader named $wanted (shaders.sh --list)" >&2; exit 1; }; }
+    ) &
+    pids="$pids $!"
+    running=$((running + 1))
+    if [ "$running" -ge "$jobs" ]; then
+      for pid in $pids; do wait "$pid" || status=1; done
+      pids=
+      running=0
+    fi
+  done
+  for pid in $pids; do wait "$pid" || status=1; done
+  set +f
+  exit "$status"
+fi
+
+cd "$shaders"
+build_material "$PWD/sprite-material.frag" "$PWD"
+for f in custom/*.frag; do build_material "$PWD/$f" "$PWD/custom"; done
+table | while read -r name source defines; do build_artifact "$name" "$source" "$defines" "$PWD"; done
 # The environment module's shaders (gk_env3d, docs/3d.md "Environment module hooks"): host/shaders/env3d, with its own SHA256SUMS. A source
 # includes the host's shared classic-fog.glsl through -I.
 (

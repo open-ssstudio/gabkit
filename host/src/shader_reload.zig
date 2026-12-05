@@ -1,27 +1,32 @@
-//! Live shader reload for SDL hosts (docs/host.md "Live shaders"). Edit the GLSL source of a sprite material and the running
-//! game shows the new look within a second, without a restart: the host watches the sources, recompiles a changed one with
-//! `scripts/shaders.sh --material` (the pinned glslang and SPIRV-Cross) in a child process on a worker thread, and swaps the
-//! material's pipelines at the next frame boundary (`Drawer.reloadMaterial`).
+//! Live shader reload for SDL hosts (docs/host.md "Live shaders"). Edit a GLSL source and the running game shows the new look within
+//! a second, without a restart: the host watches the sources, recompiles a changed one with `scripts/shaders.sh` (the pinned glslang and
+//! SPIRV-Cross) in a child process on a worker thread, and swaps the pipelines at the next frame boundary.
 //!
 //! Compiled in only with live control (`host.devtools.enabled`, the switch DevTools uses) on a desktop target. Guard the use
 //! with `if (comptime host.shader_reload.enabled)`; naming `Reload` in a build without it is a compile error, so a release
 //! build and the mobile hosts carry none of this (no process is ever spawned there).
 //!
-//! - Covers sprite materials: the game's custom ones (`watchMaterial`, the source `addMaterialShader` was built from) and
-//!   the host's built-in material shader (`watchBuiltin`, `shaders/sprite-material.frag`). Other built-in pipelines (post,
-//!   3D, UI) are not reloadable yet.
+//! - Sprite materials: the game's custom ones (`watchMaterial`, the source `addMaterialShader` was built from) and the host's
+//!   built-in material shader (`watchBuiltin`, `shaders/sprite-material.frag`), swapped with `Drawer.reloadMaterial`. With
+//!   `Options.watch_registered` (the engine's render plugin sets it) every registered material that knows its source is watched
+//!   without a call.
+//! - A game's own post effect: `watchPipes` gives a `hookpost.FullscreenPipes` a replacement fragment shader. The drawer rebuilds
+//!   the effect's pipelines at the next boundary it is listed in (`Drawer.refreshEffects`).
+//! - The built-in post, 3D and UI pipelines: `watchBuiltins` watches the sources of those groups and, on a change, rebuilds every
+//!   shader built from it (`builtin_shaders.overrides`, `Drawer.reloadBuiltins`). Not covered: the fog's compute shaders, the
+//!   environment, impostor and Effekseer shaders, vertex layouts, and a change to a shader's sampler or uniform counts.
 //! - A compile error, or a pipeline that fails to build, changes nothing: the old shader keeps drawing and `diagnostic()`,
 //!   `get shaders` (agent control) and the log carry file, line and message. While the dev tools listen, the same line
 //!   (an error for a failure, an info line when a shader reloads again) also lands in their console log in the game window,
 //!   cut to the log's 192 bytes with a `...` marker.
-//! - Nothing allocates per frame while nothing changes: `tick` only stats a few files every `poll_ms`.
+//! - Nothing allocates per frame while nothing changes: `tick` only stats up to `polls_per_tick` files every `poll_ms`, in turn.
 //! - `driveFromHost` makes the host call `tick` at every frame boundary, paused or not, so look development on a paused frame
 //!   works; without it the game calls `tick` itself.
 //! - Tools: `Options.glslang` / `spirv_cross`, else GABKIT_GLSLANG / GABKIT_SPIRV_CROSS (built executables), else the ones
 //!   `addMaterialShader` built under the build cache (`gabkit-shader-work`), else `host/artifacts/shader-build`.
-//! - One compile at a time, one overall deadline of `compile_timeout_s` (30 s) for the whole run, output included. A compile
-//!   that outlives it, or is abandoned by `deinit`, has its whole process group killed (the `sh` and its compiler children;
-//!   on Windows only `sh`, best effort).
+//! - One compile at a time, one overall deadline of `compile_timeout_s` (30 s, plus 2 s a built-in shader) for the whole run, output
+//!   included. A compile that outlives it, or is abandoned by `deinit`, has its whole process group killed (the `sh` and its compiler
+//!   children; on Windows only `sh`, best effort).
 //! - The GabKit host directory (`scripts/shaders.sh`, `shaders/material.glsl`) is `Options.host_dir`, else GABKIT_HOST_DIR, else
 //!   the package root the build recorded. When it has no `scripts/shaders.sh` the reloader logs one warning and does nothing.
 const std = @import("std");
@@ -29,6 +34,8 @@ const host = @import("../root.zig");
 const sdl = host.sdl;
 const drawer_mod = @import("gpu/drawer.zig");
 const materials = @import("gpu/materials.zig");
+const hookpost = @import("gpu/hookpost.zig");
+const builtin_shaders = @import("gpu/builtin_shaders.zig");
 const agent_mod = @import("agent/agent.zig");
 const Watch = @import("file_watch.zig").Watch;
 
@@ -46,8 +53,29 @@ pub const Options = struct {
     /// Where compiled artifacts land, one folder per material. Null: `gk-live-shaders` in the build cache the build recorded
     /// (absolute, so the game runs from any directory), else `.zig-cache/gk-live-shaders` under the working directory.
     work_dir: ?[]const u8 = null,
-    /// Milliseconds between looks at the source files.
+    /// Milliseconds between two rounds of looks at the source files (`polls_per_tick` files each).
     poll_ms: u32 = 100,
+    /// Watch every registered material whose descriptor knows its source (`MaterialDesc.source`, filled by `addMaterialShader`), as it
+    /// is registered. The engine's render plugin turns it on, so an engine game needs no reload code.
+    watch_registered: bool = false,
+};
+
+/// The groups of built-in shaders `watchBuiltins` watches.
+pub const Builtins = struct {
+    /// The post chain (composite, upscale, bloom, depth of field, frame copy, 2D lights).
+    post: bool = false,
+    /// The 3D scene: lit, shadow, billboard, fog and occlusion variants.
+    scene3d: bool = false,
+    /// The sprite, text, particle, mask and shape pipelines of the 2D and UI layers.
+    ui: bool = false,
+
+    fn has(b: Builtins, group: builtin_shaders.Group) bool {
+        return switch (group) {
+            .post => b.post,
+            .scene3d => b.scene3d,
+            .ui => b.ui,
+        };
+    }
 };
 
 pub const Material = struct {
@@ -73,8 +101,13 @@ pub fn boundary() void {
     if (driven) |r| r.tick();
 }
 
-const max_watch = 8;
+/// Files one source may watch: itself and what it includes.
+const max_watch = 64;
+/// Files looked at in one round, in turn across everything watched: a built-in group of 64 files is seen every eight rounds.
+pub const polls_per_tick = 8;
 const compile_timeout_s = 30;
+/// Extra seconds a built-in source gets for each shader built from it.
+const artifact_timeout_s = 2;
 /// How often the worker looks at the deadline and at `deinit` while the compiler runs.
 const poll_ns = 50 * std.time.ns_per_ms;
 const posix = @import("builtin").os.tag != .windows;
@@ -101,6 +134,14 @@ const Impl = struct {
     glslang: ?[]u8 = null,
     spirv_cross: ?[]u8 = null,
     entries: std.ArrayList(Entry) = .empty,
+    /// The compiled bytes the built-in override table points into, one per shader (replaced when it reloads).
+    blobs: std.ArrayList(Blob) = .empty,
+    /// Where the next round of `polls_per_tick` looks starts: a watch of an entry, in turn across all entries.
+    cursor_entry: usize = 0,
+    cursor_watch: usize = 0,
+    next_poll_ns: u64 = 0,
+    /// Registered material slots `watch_registered` already looked at (watched, or without a usable source).
+    registered_seen: u32 = 0,
     job: ?*Job = null,
     generation: u32 = 0,
     failures: u32 = 0,
@@ -109,20 +150,35 @@ const Impl = struct {
     /// The compile deadline. Tests shorten it.
     timeout_ns: u64 = compile_timeout_s * std.time.ns_per_s,
 
+    const Kind = enum { material, pipes, builtin };
+
+    /// What an entry swaps: a sprite material's pipelines, a game effect's `FullscreenPipes`, or the built-in shaders one source builds.
     const Entry = struct {
-        id: drawer_mod.MaterialId,
+        kind: Kind = .material,
+        /// `.material`: the registered material.
+        id: drawer_mod.MaterialId = .default,
+        /// `.pipes`: the effect's pipes (the game keeps them alive, or calls `unwatchPipes`). Null once unwatched.
+        pipes: ?*hookpost.FullscreenPipes = null,
+        /// `.pipes`: the compiled bytes the pipes' override points into.
+        blob: ?[]align(4) u8 = null,
+        /// `.builtin`: the shaders this source builds, as rows of the table in `builtin_shaders`.
+        artifacts: std.ArrayList(builtin_shaders.Row) = .empty,
         name: []u8,
         source: []u8,
         out_dir: []u8,
-        watches: [max_watch]Watch = undefined,
-        watch_paths: [max_watch][]u8 = undefined,
-        watch_count: usize = 0,
+        watches: std.ArrayList(Watch) = .empty,
+        watch_paths: std.ArrayList([]u8) = .empty,
         dirty: bool = false,
+        /// The 64-file limit was reached and warned about.
+        capped: bool = false,
         compiles: u32 = 0,
         failures: u32 = 0,
         last_ms: u32 = 0,
         failure: ?Failure = null,
     };
+
+    /// Compiled bytes of one built-in shader: the SPIR-V (4-aligned), then the Metal source.
+    const Blob = struct { name: []const u8, bytes: []align(4) u8 };
 
     const Failure = struct {
         file: []u8,
@@ -136,6 +192,8 @@ const Impl = struct {
     /// One compile on a worker thread. Everything the worker touches comes from `std.heap.smp_allocator`.
     const Job = struct {
         entry: usize,
+        /// Other built-in entries this compile serves (sources edited together, or sharing an include): one job, one apply.
+        others: []usize = &.{},
         argv: []const []const u8 = &.{},
         glslang: ?[]u8 = null,
         spirv_cross: ?[]u8 = null,
@@ -156,6 +214,12 @@ const Impl = struct {
         note: []u8 = &.{},
         elapsed_ms: u32 = 0,
     };
+
+    /// A reloader that does nothing and owns nothing (`active()` is false), for a field that exists before the drawer does. `deinit`
+    /// is safe on it; assign an `init` result to make it work.
+    pub fn dormant() Impl {
+        return .{ .gpa = std.heap.c_allocator, .opts = .{ .drawer = undefined }, .io = std.Io.Threaded.global_single_threaded.io() };
+    }
 
     /// Never fails for a missing host directory or tool (the reloader then logs once and stays inert): a Debug game always
     /// starts. Only an allocation failure is an error.
@@ -221,8 +285,19 @@ const Impl = struct {
                 freeJob(job);
             }
         }
+        // Nothing may keep pointing at the bytes freed below: the effects go back to their own shaders and the built-in table is emptied, so
+        // a pipeline built after this builds the embedded ones. `reloads` moves so the drawer rebuilds what was built from the overrides.
+        var changed = r.blobs.items.len != 0;
+        for (r.entries.items) |e| if (e.kind == .pipes) if (e.pipes) |pipes| {
+            pipes.setOverride(null);
+            changed = true;
+        };
+        if (r.blobs.items.len != 0) builtin_shaders.overrides.clear();
+        if (changed) builtin_shaders.reloads +%= 1;
         for (r.entries.items) |*e| r.freeEntry(e);
         r.entries.deinit(r.gpa);
+        for (r.blobs.items) |blob| r.gpa.free(blob.bytes);
+        r.blobs.deinit(r.gpa);
         if (r.glslang) |p| r.gpa.free(p);
         if (r.spirv_cross) |p| r.gpa.free(p);
         r.gpa.free(r.script);
@@ -252,20 +327,126 @@ const Impl = struct {
     /// `error.FileNotFound` when the source is not there, `error.UnknownMaterial` when `id` is not registered.
     pub fn watchMaterial(r: *Impl, material: Material) !void {
         if (!r.active()) return;
-        std.Io.Dir.cwd().access(r.io, material.source, .{}) catch |err| switch (err) {
+        try r.requireFile(material.source);
+        if (r.opts.drawer.materialSamplers(material.id) == null) return error.UnknownMaterial;
+        const base = std.fs.path.basename(material.source);
+        const name = if (std.mem.endsWith(u8, base, ".frag")) base[0 .. base.len - ".frag".len] else base;
+        const e = try r.addEntry(.material, name, material.source, name);
+        e.id = material.id;
+        e.dirty = material.compile_now;
+        try r.finishWatching(e);
+    }
+
+    /// Watches a game's own post effect: its fragment shader `source` (a plain `.frag` as `scripts/shaders.sh --fragment` compiles it).
+    /// When it changes and compiles, `pipes` builds from the new shader instead of the one its `ensure` is given, at the next
+    /// frame boundary the effect is drawn at. Call it where the effect is set up; `pipes` must outlive the reloader or be given to
+    /// `unwatchPipes`. The slice is copied. `error.FileNotFound` when the source is not there.
+    pub fn watchPipes(r: *Impl, pipes: *hookpost.FullscreenPipes, source: []const u8) !void {
+        if (!r.active()) return;
+        try r.requireFile(source);
+        const name = std.fs.path.basename(source);
+        const dir = try std.fmt.allocPrint(r.gpa, "pipes-{s}", .{name});
+        defer r.gpa.free(dir);
+        const e = try r.addEntry(.pipes, name, source, dir);
+        e.pipes = pipes;
+        try r.finishWatching(e);
+    }
+
+    /// Stops watching every `watchPipes` effect (the engine's render plugin does this before the game's `quit`).
+    pub fn unwatchAllPipes(r: *Impl) void {
+        for (r.entries.items) |e| if (e.kind == .pipes) if (e.pipes) |pipes| r.unwatchPipes(pipes);
+    }
+
+    /// Stops watching `pipes` (before the game frees them). They go back to the shader their `ensure` is given, at the next frame boundary
+    /// that rebuilds them.
+    pub fn unwatchPipes(r: *Impl, pipes: *hookpost.FullscreenPipes) void {
+        for (r.entries.items) |*e| {
+            if (e.kind != .pipes or e.pipes != pipes) continue;
+            pipes.setOverride(null);
+            builtin_shaders.reloads +%= 1;
+            e.pipes = null;
+            e.dirty = false;
+            if (e.blob) |bytes| r.gpa.free(bytes);
+            e.blob = null;
+            r.clearWatches(e);
+        }
+    }
+
+    /// Watches the sources of the built-in shaders of `groups` (and what they include): an edit of `post-composite.frag`,
+    /// `pbr.frag`, `sprite.frag` and the like rebuilds every pipeline made from it. Call it once. It asks `scripts/shaders.sh --list`
+    /// which shaders each source builds, so it needs no compiler until a source changes.
+    pub fn watchBuiltins(r: *Impl, groups: Builtins) !void {
+        if (!r.active()) return;
+        const listing = r.listShaders() catch |err| {
+            log.warn("the built-in shader list could not be read ({s}): built-ins are not watched", .{@errorName(err)});
+            return;
+        };
+        defer r.gpa.free(listing);
+        var lines = std.mem.splitScalar(u8, listing, '\n');
+        while (lines.next()) |line| {
+            var columns = std.mem.splitScalar(u8, line, '\t');
+            const artifact = columns.next() orelse continue;
+            const source = columns.next() orelse continue;
+            const row = builtin_shaders.rowOfArtifact(artifact) orelse continue;
+            if (!groups.has(row.group)) continue;
+            const known: ?*Entry = for (r.entries.items) |*e| {
+                if (e.kind == .builtin and std.mem.eql(u8, e.name, source)) break e;
+            } else null;
+            const e = known orelse blk: {
+                const path = try std.fmt.allocPrint(r.gpa, "{s}/shaders/{s}", .{ r.host_dir, source });
+                defer r.gpa.free(path);
+                r.requireFile(path) catch continue;
+                const created = try r.addEntry(.builtin, source, path, "builtin");
+                r.finishWatching(created) catch |err| {
+                    log.warn("{s}: not watched: {s}", .{ source, @errorName(err) });
+                    continue;
+                };
+                break :blk created;
+            };
+            const listed = for (e.artifacts.items) |have| {
+                if (std.mem.eql(u8, have.artifact, row.artifact)) break true;
+            } else false;
+            if (!listed) try e.artifacts.append(r.gpa, row);
+        }
+    }
+
+    /// The rows of `shaders.sh --list`, run to completion now (a shell only: no compiler runs).
+    fn listShaders(r: *Impl) ![]u8 {
+        var threaded: std.Io.Threaded = .init(r.gpa, .{ .environ = processEnviron() });
+        defer threaded.deinit();
+        var env = try processEnviron().createMap(r.gpa);
+        defer env.deinit();
+        const result = try std.process.run(r.gpa, threaded.io(), .{ .argv = &.{ "sh", r.script, "--list" }, .environ_map = &env, .stdout_limit = .limited(max_output) });
+        defer r.gpa.free(result.stderr);
+        errdefer r.gpa.free(result.stdout);
+        if (result.term != .exited or result.term.exited != 0) return error.ListFailed;
+        return result.stdout;
+    }
+
+    fn requireFile(r: *Impl, source: []const u8) !void {
+        std.Io.Dir.cwd().access(r.io, source, .{}) catch |err| switch (err) {
             error.FileNotFound => {
-                log.warn("{s}: no such file, nothing is watched", .{material.source});
+                log.warn("{s}: no such file, nothing is watched", .{source});
                 return error.FileNotFound;
             },
             else => return err,
         };
-        if (r.opts.drawer.materialSamplers(material.id) == null) return error.UnknownMaterial;
-        var entry = try r.makeEntry(material);
-        r.entries.append(r.gpa, entry) catch |err| {
-            r.freeEntry(&entry);
-            return err;
-        };
-        const e = &r.entries.items[r.entries.items.len - 1];
+    }
+
+    /// Appends an entry of `kind` (copies of `name` and `source`, `out_dir` under the work directory) and returns it. The pointer is valid
+    /// until the next entry is added.
+    fn addEntry(r: *Impl, kind: Kind, name: []const u8, source: []const u8, out: []const u8) !*Entry {
+        var entry: Entry = .{ .kind = kind, .name = &.{}, .source = &.{}, .out_dir = &.{} };
+        errdefer r.freeEntry(&entry);
+        entry.name = try r.gpa.dupe(u8, name);
+        entry.source = try r.gpa.dupe(u8, source);
+        entry.out_dir = try std.fmt.allocPrint(r.gpa, "{s}/{s}", .{ r.work_dir, out });
+        try r.entries.append(r.gpa, entry);
+        return &r.entries.items[r.entries.items.len - 1];
+    }
+
+    /// Watches what `e` reads. A source that cannot be scanned leaves the entry out.
+    fn finishWatching(r: *Impl, e: *Entry) !void {
         r.scanWatches(e) catch |err| {
             r.freeEntry(e);
             _ = r.entries.pop();
@@ -273,23 +454,23 @@ const Impl = struct {
         };
     }
 
-    fn makeEntry(r: *Impl, material: Material) !Entry {
-        const base = std.fs.path.basename(material.source);
-        const name = try r.gpa.dupe(u8, if (std.mem.endsWith(u8, base, ".frag")) base[0 .. base.len - ".frag".len] else base);
-        errdefer r.gpa.free(name);
-        const source = try r.gpa.dupe(u8, material.source);
-        errdefer r.gpa.free(source);
-        const out_dir = try std.fmt.allocPrint(r.gpa, "{s}/{s}", .{ r.work_dir, name });
-        return .{ .id = material.id, .name = name, .source = source, .out_dir = out_dir, .dirty = material.compile_now };
-    }
-
     fn freeEntry(r: *Impl, e: *Entry) void {
         r.gpa.free(e.name);
         r.gpa.free(e.source);
         r.gpa.free(e.out_dir);
-        for (e.watch_paths[0..e.watch_count]) |path| r.gpa.free(path);
-        e.watch_count = 0;
+        r.clearWatches(e);
+        e.watches.deinit(r.gpa);
+        e.watch_paths.deinit(r.gpa);
+        e.artifacts.deinit(r.gpa);
+        if (e.blob) |bytes| r.gpa.free(bytes);
+        e.blob = null;
         r.clearFailure(e);
+    }
+
+    fn clearWatches(r: *Impl, e: *Entry) void {
+        for (e.watch_paths.items) |path| r.gpa.free(path);
+        e.watch_paths.clearRetainingCapacity();
+        e.watches.clearRetainingCapacity();
     }
 
     /// Watches the host's own `shaders/sprite-material.frag`, the shader behind `Material.flash`, `tint`, `outline`,
@@ -301,18 +482,27 @@ const Impl = struct {
         try r.watchMaterial(.{ .id = .flash, .source = source, .compile_now = compile_now });
     }
 
-    /// Adds the watches `e` lacks: its source, the prelude every material includes, and the files the source includes
-    /// directly. Existing watches keep their baseline, so an edit made while a compile ran is still seen.
+    /// Adds the watches `e` lacks: its source, the prelude every material includes, and the files they include, through other includes up to
+    /// four deep. Existing watches keep their baseline, so an edit made while a compile ran is still seen.
     fn scanWatches(r: *Impl, e: *Entry) !void {
-        try r.addWatch(e, e.source);
-        try r.addWatch(e, r.prelude);
-        const text = std.Io.Dir.cwd().readFileAlloc(r.io, e.source, r.gpa, .limited(1 << 20)) catch return;
+        _ = try r.addWatch(e, e.source);
+        if (e.kind == .material) _ = try r.addWatch(e, r.prelude);
+        r.scanIncludes(e, e.source, 0) catch |err| switch (err) {
+            error.TooManyIncludes => if (!e.capped) {
+                e.capped = true;
+                log.warn("{s}: more than {d} files to watch, the rest is not watched", .{ e.name, max_watch });
+            },
+            else => |other| return other,
+        };
+    }
+
+    fn scanIncludes(r: *Impl, e: *Entry, file: []const u8, depth: u32) !void {
+        const text = std.Io.Dir.cwd().readFileAlloc(r.io, file, r.gpa, .limited(1 << 20)) catch return;
         defer r.gpa.free(text);
-        const dir = std.fs.path.dirname(e.source) orelse ".";
+        const dir = std.fs.path.dirname(file) orelse ".";
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| {
             const include = includeOf(line) orelse continue;
-            if (std.mem.eql(u8, include, "material.glsl")) continue;
             // The compiler looks beside the includer first, then in `-I host/shaders` (shaders.sh).
             const beside = try std.fs.path.join(r.gpa, &.{ dir, include });
             defer r.gpa.free(beside);
@@ -322,25 +512,44 @@ const Impl = struct {
                 std.Io.Dir.cwd().access(r.io, candidate, .{}) catch continue;
                 break candidate;
             } else continue;
-            r.addWatch(e, path) catch |err| switch (err) {
-                error.TooManyIncludes => break,
-                else => return err,
+            const fresh = try r.addWatch(e, path);
+            if (fresh and depth < 3) try r.scanIncludes(e, path, depth + 1);
+        }
+    }
+
+    /// Adds a watch on `path` unless `e` has it; true when it is new.
+    fn addWatch(r: *Impl, e: *Entry, path: []const u8) !bool {
+        for (e.watch_paths.items) |known| if (std.mem.eql(u8, known, path)) return false;
+        if (e.watch_paths.items.len == max_watch) return error.TooManyIncludes;
+        const owned = try r.gpa.dupe(u8, path);
+        errdefer r.gpa.free(owned);
+        try e.watch_paths.ensureUnusedCapacity(r.gpa, 1);
+        try e.watches.ensureUnusedCapacity(r.gpa, 1);
+        e.watch_paths.appendAssumeCapacity(owned);
+        var watch: Watch = .init(r.io, owned);
+        watch.interval_ns = 0;
+        e.watches.appendAssumeCapacity(watch);
+        return true;
+    }
+
+    /// Registered materials that know their source (`MaterialDesc.source`) and were not looked at yet are watched.
+    fn watchRegistered(r: *Impl) void {
+        for (r.opts.drawer.materials.custom, 0..) |entry, slot| {
+            const desc = entry orelse continue;
+            const bit = @as(u32, 1) << @intCast(slot);
+            if (r.registered_seen & bit != 0 or desc.source.len == 0) continue;
+            r.registered_seen |= bit;
+            const id: drawer_mod.MaterialId = @enumFromInt(materials.first_custom + slot);
+            r.watchMaterial(.{ .id = id, .source = desc.source }) catch |err| switch (err) {
+                // `watchMaterial` said why for a missing file.
+                error.FileNotFound => {},
+                else => log.warn("{s}: not watched: {s}", .{ desc.name, @errorName(err) }),
             };
         }
     }
 
-    fn addWatch(r: *Impl, e: *Entry, path: []const u8) !void {
-        for (e.watch_paths[0..e.watch_count]) |known| if (std.mem.eql(u8, known, path)) return;
-        if (e.watch_count == max_watch) return error.TooManyIncludes;
-        const owned = try r.gpa.dupe(u8, path);
-        e.watch_paths[e.watch_count] = owned;
-        e.watches[e.watch_count] = .init(r.io, owned);
-        e.watches[e.watch_count].interval_ns = @as(u64, r.opts.poll_ms) * std.time.ns_per_ms;
-        e.watch_count += 1;
-    }
-
-    /// Call once per frame, outside the compose window (or `driveFromHost`, and the host does). Looks at the files every
-    /// `poll_ms`, starts a compile for a changed one and applies a finished compile.
+    /// Call once per frame, outside the compose window (or `driveFromHost`, and the host does). Every `poll_ms` it looks at
+    /// `polls_per_tick` files in turn, starts a compile for a changed one and applies a finished compile.
     pub fn tick(r: *Impl) void {
         if (!r.active()) return;
         if (r.job) |job| if (job.state.load(.acquire) == 2) {
@@ -348,10 +557,10 @@ const Impl = struct {
             r.finish(job);
         };
         const now = sdl.SDL_GetTicksNS();
-        for (r.entries.items) |*e| {
-            for (e.watches[0..e.watch_count]) |*w| {
-                if (w.poll(r.io, now)) e.dirty = true;
-            }
+        if (now >= r.next_poll_ns) {
+            r.next_poll_ns = now + @as(u64, r.opts.poll_ms) * std.time.ns_per_ms;
+            if (r.opts.watch_registered) r.watchRegistered();
+            r.pollFiles(now);
         }
         if (r.job != null) return;
         for (r.entries.items, 0..) |*e, i| {
@@ -359,6 +568,44 @@ const Impl = struct {
             e.dirty = false;
             r.start(i);
             return;
+        }
+    }
+
+    /// Looks at the next `polls_per_tick` watched files, continuing where the last round stopped.
+    fn pollFiles(r: *Impl, now: u64) void {
+        var total: usize = 0;
+        for (r.entries.items) |e| total += e.watches.items.len;
+        var budget = @min(polls_per_tick, total);
+        // Entries without watches (an unwatched effect) cost a step but no look.
+        var steps = r.entries.items.len + budget;
+        while (budget > 0 and steps > 0) : (steps -= 1) {
+            if (r.cursor_entry >= r.entries.items.len) r.cursor_entry = 0;
+            const e = &r.entries.items[r.cursor_entry];
+            if (r.cursor_watch < e.watches.items.len) {
+                if (e.watches.items[r.cursor_watch].poll(r.io, now)) r.markChanged(e, r.cursor_watch, now);
+                r.cursor_watch += 1;
+                budget -= 1;
+            }
+            if (r.cursor_watch >= e.watches.items.len) {
+                r.cursor_watch = 0;
+                r.cursor_entry += 1;
+            }
+        }
+    }
+
+    /// A watch of `e` reported a change: `e` is dirty, and so is every entry watching the same file (a shared include), in this round, so
+    /// the entries rebuild together in one compile and not one after the other as the poll reaches each. Their watches take the new
+    /// baseline now, so the change is not seen twice.
+    fn markChanged(r: *Impl, e: *Entry, at: usize, now: u64) void {
+        e.dirty = true;
+        const path = e.watch_paths.items[at];
+        for (r.entries.items) |*other| {
+            if (other == e) continue;
+            for (other.watch_paths.items, other.watches.items) |known, *watch| {
+                if (!std.mem.eql(u8, known, path)) continue;
+                _ = watch.poll(r.io, now);
+                other.dirty = true;
+            }
         }
     }
 
@@ -379,43 +626,98 @@ const Impl = struct {
 
     fn start(r: *Impl, index: usize) void {
         const e = &r.entries.items[index];
+        if (e.kind == .pipes and e.pipes == null) return;
+        if (e.kind == .builtin and e.artifacts.items.len == 0) return;
         if ((r.glslang == null and std.c.getenv("GABKIT_GLSLANG") == null) or (r.spirv_cross == null and std.c.getenv("GABKIT_SPIRV_CROSS") == null)) {
-            r.fail(e, "", "", "cannot compile: set GABKIT_GLSLANG and GABKIT_SPIRV_CROSS to built glslang and SPIRV-Cross (docs/host.md \"Live shaders\")");
+            r.fail(e, "", "", "cannot compile: set GABKIT_GLSLANG and GABKIT_SPIRV_CROSS to built glslang and SPIRV-Cross (docs/host.md \"Live shaders\")", true);
             return;
         }
         const job = r.newJob(index) catch {
-            r.fail(e, "", "", "out of memory");
+            r.fail(e, "", "", "out of memory", true);
             return;
         };
         job.thread = std.Thread.spawn(.{}, work, .{job}) catch |err| {
             freeJob(job);
             var buf: [96]u8 = undefined;
-            r.fail(e, "", "", std.fmt.bufPrint(&buf, "cannot start the compile thread: {s}", .{@errorName(err)}) catch "cannot start the compile thread");
+            r.fail(e, "", "", std.fmt.bufPrint(&buf, "cannot start the compile thread: {s}", .{@errorName(err)}) catch "cannot start the compile thread", true);
             return;
         };
         r.job = job;
+        for (job.others) |other| r.entries.items[other].dirty = false;
     }
 
-    /// `sh shaders.sh --material SOURCE --out DIR`; the tool paths set here reach the child through its environment.
+    /// The built-in rows of a job: those of its lead entry and of the entries it merged, each shader once.
+    fn jobRows(r: *Impl, job: *const Job, out: *std.ArrayList(builtin_shaders.Row)) !void {
+        for ([_][]const usize{ &.{job.entry}, job.others }) |group| {
+            for (group) |index| for (r.entries.items[index].artifacts.items) |row| {
+                const listed = for (out.items) |have| {
+                    if (std.mem.eql(u8, have.artifact, row.artifact)) break true;
+                } else false;
+                if (!listed) try out.append(r.gpa, row);
+            };
+        }
+    }
+
+    /// `sh shaders.sh --material SOURCE --out DIR` (a sprite material), `--fragment SOURCE --out DIR` (a game's post effect) or
+    /// `--artifact NAME... --out DIR` (the built-in shaders of a source); the tool paths set here reach the child through its environment.
     fn newJob(r: *Impl, index: usize) !*Job {
         const smp = std.heap.smp_allocator;
         const e = &r.entries.items[index];
         const job = try smp.create(Job);
         job.* = .{ .entry = index, .timeout_ns = r.timeout_ns };
         errdefer freeJob(job);
-        const argv = try smp.alloc([]const u8, 6);
+        var rows: std.ArrayList(builtin_shaders.Row) = .empty;
+        defer rows.deinit(r.gpa);
+        if (e.kind == .builtin) {
+            // Every built-in source that changed since the last compile rides along: one process, one rebuild of the pipelines.
+            var others: std.ArrayList(usize) = .empty;
+            defer others.deinit(r.gpa);
+            for (r.entries.items, 0..) |*other, i| {
+                if (i != index and other.kind == .builtin and other.dirty) try others.append(r.gpa, i);
+            }
+            job.others = try smp.dupe(usize, others.items);
+            try r.jobRows(job, &rows);
+            job.timeout_ns += @as(u64, rows.items.len) * artifact_timeout_s * std.time.ns_per_s;
+        }
+        const argv = try smp.alloc([]const u8, if (e.kind == .builtin) 4 + 2 * rows.items.len else 6);
         @memset(argv, "");
         job.argv = argv;
-        for (argv, [_][]const u8{ "sh", r.script, "--material", e.source, "--out", e.out_dir }) |*arg, text| arg.* = try smp.dupe(u8, text);
+        var at: usize = 0;
+        try putArg(argv, &at, "sh");
+        try putArg(argv, &at, r.script);
+        switch (e.kind) {
+            .material => {
+                try putArg(argv, &at, "--material");
+                try putArg(argv, &at, e.source);
+            },
+            .pipes => {
+                try putArg(argv, &at, "--fragment");
+                try putArg(argv, &at, e.source);
+            },
+            .builtin => for (rows.items) |row| {
+                try putArg(argv, &at, "--artifact");
+                try putArg(argv, &at, row.artifact);
+            },
+        }
+        try putArg(argv, &at, "--out");
+        try putArg(argv, &at, e.out_dir);
+        std.debug.assert(at == argv.len);
         if (r.glslang) |p| job.glslang = try smp.dupe(u8, p);
         if (r.spirv_cross) |p| job.spirv_cross = try smp.dupe(u8, p);
         return job;
+    }
+
+    /// Copies `text` into the next free slot of a job's argument list (`freeJob` frees them).
+    fn putArg(argv: [][]const u8, at: *usize, text: []const u8) !void {
+        argv[at.*] = try std.heap.smp_allocator.dupe(u8, text);
+        at.* += 1;
     }
 
     fn freeJob(job: *Job) void {
         const smp = std.heap.smp_allocator;
         for (job.argv) |arg| smp.free(arg);
         smp.free(job.argv);
+        smp.free(job.others);
         if (job.glslang) |p| smp.free(p);
         if (job.spirv_cross) |p| smp.free(p);
         smp.free(job.stdout);
@@ -448,7 +750,10 @@ const Impl = struct {
         if (job.spirv_cross) |p| env.put("GABKIT_SPIRV_CROSS", p) catch {};
         const result = compile(job, smp, io, &env, started + job.timeout_ns) catch |err| {
             job.note = switch (err) {
-                error.Timeout => std.fmt.allocPrint(smp, "shader compile timed out after {d} s", .{compile_timeout_s}),
+                error.Timeout => if (job.timeout_ns % std.time.ns_per_s == 0)
+                    std.fmt.allocPrint(smp, "shader compile timed out after {d} s", .{job.timeout_ns / std.time.ns_per_s})
+                else
+                    std.fmt.allocPrint(smp, "shader compile timed out after {d} ms", .{job.timeout_ns / std.time.ns_per_ms}),
                 error.Abandoned => smp.dupe(u8, "shader compile abandoned at quit"),
                 error.StreamTooLong => std.fmt.allocPrint(smp, "the shader compiler printed more than {d} KiB", .{max_output >> 10}),
                 else => std.fmt.allocPrint(smp, "cannot run the shader compiler: {s}", .{@errorName(err)}),
@@ -531,26 +836,50 @@ const Impl = struct {
         defer freeJob(job);
         job.thread.join();
         const e = &r.entries.items[job.entry];
+        const reason = if (job.note.len != 0) job.note else "the shader compiler failed";
+        // The entries a merged compile served share its result; only the lead reports to the console.
         e.last_ms = job.elapsed_ms;
+        for (job.others) |other| r.entries.items[other].last_ms = job.elapsed_ms;
         if (!job.ok) {
-            r.fail(e, job.stdout, job.stderr, if (job.note.len != 0) job.note else "the shader compiler failed");
+            r.fail(e, job.stdout, job.stderr, reason, true);
+            for (job.others) |other| r.fail(&r.entries.items[other], job.stdout, job.stderr, reason, false);
             return;
         }
-        r.apply(e) catch |err| {
+        r.apply(e, job) catch |err| {
             var buf: [128]u8 = undefined;
-            r.fail(e, "", "", std.fmt.bufPrint(&buf, "the compiled shader was refused: {s}", .{@errorName(err)}) catch "the compiled shader was refused");
+            const text = std.fmt.bufPrint(&buf, "the compiled shader was refused: {s}", .{@errorName(err)}) catch "the compiled shader was refused";
+            r.fail(e, "", "", text, true);
+            for (job.others) |other| r.fail(&r.entries.items[other], "", "", text, false);
             return;
         };
-        e.compiles += 1;
         r.generation += 1;
-        r.clearFailure(e);
-        // A new `#include` of the edit is watched from now on.
-        r.scanWatches(e) catch |err| log.warn("{s}: includes are not all watched: {s}", .{ e.name, @errorName(err) });
-        report(.info, "{s}: reloaded in {d} ms", .{ e.name, job.elapsed_ms });
+        for ([_][]const usize{ &.{job.entry}, job.others }) |group| for (group) |index| {
+            const done = &r.entries.items[index];
+            done.compiles += 1;
+            r.clearFailure(done);
+            // A new `#include` of the edit is watched from now on.
+            r.scanWatches(done) catch |err| log.warn("{s}: includes are not all watched: {s}", .{ done.name, @errorName(err) });
+        };
+        if (job.others.len == 0) {
+            report(.info, "{s}: reloaded in {d} ms", .{ e.name, job.elapsed_ms });
+        } else report(.info, "{s} and {d} more sources: reloaded in {d} ms", .{ e.name, job.others.len, job.elapsed_ms });
     }
 
-    /// Reads the compiled variants and swaps them in. Allocates at the frame boundary only.
-    fn apply(r: *Impl, e: *Entry) !void {
+    /// Reads the compiled shaders and swaps them in. Allocates at the frame boundary only.
+    fn apply(r: *Impl, e: *Entry, job: *const Job) !void {
+        switch (e.kind) {
+            .material => try r.applyMaterial(e),
+            .pipes => try r.applyPipes(e),
+            .builtin => {
+                var rows: std.ArrayList(builtin_shaders.Row) = .empty;
+                defer rows.deinit(r.gpa);
+                try r.jobRows(job, &rows);
+                try r.applyBuiltin(rows.items, e.out_dir);
+            },
+        }
+    }
+
+    fn applyMaterial(r: *Impl, e: *Entry) !void {
         // The sampler count is the registered material's, never a second copy that could disagree.
         const samplers = r.opts.drawer.materialSamplers(e.id) orelse return error.UnknownMaterial;
         var files: [suffixes.len][]u8 = undefined;
@@ -579,18 +908,92 @@ const Impl = struct {
         });
     }
 
+    /// Hands the compiled shader to the effect's pipes. They rebuild at the next boundary that lists the effect (`Drawer.refreshEffects`).
+    fn applyPipes(r: *Impl, e: *Entry) !void {
+        const pipes = e.pipes orelse return;
+        const compiled = try r.readCompiled(e.out_dir, e.name);
+        pipes.setOverride(compiled.code());
+        if (e.blob) |old| r.gpa.free(old);
+        e.blob = compiled.all;
+        builtin_shaders.reloads +%= 1;
+    }
+
+    /// One compiled shader: its SPIR-V, then its Metal source, in one 4-aligned allocation (SPIR-V is read as words).
+    const Compiled = struct {
+        all: []align(4) u8,
+        spv_len: usize,
+
+        fn code(c: Compiled) builtin_shaders.Code {
+            return .{ c.all[0..c.spv_len], c.all[c.spv_len..] };
+        }
+    };
+
+    /// Reads `DIR/NAME.spv` and `DIR/NAME.msl`.
+    fn readCompiled(r: *Impl, dir: []const u8, name: []const u8) !Compiled {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = std.Io.Dir.cwd();
+        const spv = try cwd.readFileAlloc(r.io, try std.fmt.bufPrint(&path_buf, "{s}/{s}.spv", .{ dir, name }), r.gpa, .limited(8 << 20));
+        defer r.gpa.free(spv);
+        if (spv.len == 0 or spv.len % 4 != 0) return error.BadShaderFile;
+        const msl = try cwd.readFileAlloc(r.io, try std.fmt.bufPrint(&path_buf, "{s}/{s}.msl", .{ dir, name }), r.gpa, .limited(8 << 20));
+        defer r.gpa.free(msl);
+        const all = try r.gpa.alignedAlloc(u8, .@"4", spv.len + msl.len);
+        @memcpy(all[0..spv.len], spv);
+        @memcpy(all[spv.len..], msl);
+        return .{ .all = all, .spv_len = spv.len };
+    }
+
+    /// Reads every shader of a built-in source, puts them in the override table and rebuilds the drawer's pipelines from it. All or
+    /// nothing: on an error the table is as it was.
+    fn applyBuiltin(r: *Impl, rows: []const builtin_shaders.Row, out_dir: []const u8) !void {
+        var fresh: std.ArrayList(Blob) = .empty;
+        defer {
+            for (fresh.items) |blob| r.gpa.free(blob.bytes);
+            fresh.deinit(r.gpa);
+        }
+        var codes: std.ArrayList(builtin_shaders.Code) = .empty;
+        defer codes.deinit(r.gpa);
+        for (rows) |row| {
+            const compiled = try r.readCompiled(out_dir, row.artifact);
+            fresh.append(r.gpa, .{ .name = row.name, .bytes = compiled.all }) catch |err| {
+                r.gpa.free(compiled.all);
+                return err;
+            };
+            try codes.append(r.gpa, compiled.code());
+        }
+        // Room for the landed bytes first: nothing can fail once the pipelines are rebuilt.
+        try r.blobs.ensureUnusedCapacity(r.gpa, fresh.items.len);
+        const table = &builtin_shaders.overrides;
+        const saved = table.snapshot();
+        errdefer table.restore(saved);
+        for (fresh.items, codes.items) |blob, code| try table.put(blob.name, code);
+        try r.opts.drawer.reloadBuiltins();
+        // Landed: the table points into `fresh` now, which `r` keeps in place of what it replaced.
+        for (fresh.items) |blob| {
+            const slot: ?*Blob = for (r.blobs.items) |*known| {
+                if (std.mem.eql(u8, known.name, blob.name)) break known;
+            } else null;
+            if (slot) |known| {
+                r.gpa.free(known.bytes);
+                known.bytes = blob.bytes;
+            } else r.blobs.appendAssumeCapacity(blob);
+        }
+        fresh.clearRetainingCapacity();
+        builtin_shaders.reloads +%= 1;
+    }
+
     /// Records a failure of `e`. The compiler's own `ERROR: file:line: message` wins; otherwise the first line of stderr (the
     /// tools and `shaders.sh` report there), skipping the source path glslang echoes on stdout; otherwise `note`.
-    fn fail(r: *Impl, e: *Entry, stdout: []const u8, stderr: []const u8, note: []const u8) void {
+    fn fail(r: *Impl, e: *Entry, stdout: []const u8, stderr: []const u8, note: []const u8, comptime console: bool) void {
         r.failures += 1;
         e.failures += 1;
         r.clearFailure(e);
         const diag = parseDiagnostic(stdout) orelse parseDiagnostic(stderr) orelse Diagnostic{
             .file = e.source,
             .line = 0,
-            .message = firstLine(stderr, e.source) orelse firstLine(stdout, e.source) orelse note,
+            .message = firstLine(stderr) orelse firstLine(stdout) orelse note,
         };
-        report(.err, "{s}: the previous shader keeps running: {s}:{d}: {s}", .{ e.name, diag.file, diag.line, diag.message });
+        if (console) report(.err, "{s}: the previous shader keeps running: {s}:{d}: {s}", .{ e.name, diag.file, diag.line, diag.message });
         const file = r.gpa.dupe(u8, diag.file) catch return;
         const message = r.gpa.dupe(u8, diag.message) catch {
             r.gpa.free(file);
@@ -621,7 +1024,7 @@ const Impl = struct {
         try w.writeAll(",\"materials\":[");
         for (r.entries.items, 0..) |e, i| {
             if (i != 0) try w.writeByte(',');
-            try w.writeAll("{\"name\":");
+            try w.print("{{\"kind\":\"{s}\",\"name\":", .{@tagName(e.kind)});
             try std.json.Stringify.encodeJsonString(e.name, .{}, w);
             try w.print(",\"compiles\":{d},\"failures\":{d},\"ms\":{d},\"error\":", .{ e.compiles, e.failures, e.last_ms });
             if (e.failure) |f| {
@@ -693,13 +1096,15 @@ fn parseDiagnostic(output: []const u8) ?Diagnostic {
 }
 
 /// The first non-blank line of `output` that is not the echo of `source` (glslang prints the file name it compiles).
-fn firstLine(output: []const u8, source: []const u8) ?[]const u8 {
-    const base = std.fs.path.basename(source);
+fn firstLine(output: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0) continue;
-        if (std.mem.indexOfAny(u8, line, " \t") == null and std.mem.endsWith(u8, line, base)) continue;
+        // The path glslang echoes before its messages: a bare source name, whichever file it is.
+        if (std.mem.indexOfAny(u8, line, " \t") == null) {
+            if (std.mem.endsWith(u8, line, ".frag") or std.mem.endsWith(u8, line, ".vert") or std.mem.endsWith(u8, line, ".comp")) continue;
+        }
         return line[0..@min(line.len, 240)];
     }
     return null;
@@ -720,10 +1125,12 @@ test "a glslang error line gives file, line and message" {
 }
 
 test "another tool's failure reports its own first line, never the echoed source path" {
-    try std.testing.expectEqualStrings("spirv-cross: simulated failure", firstLine("spirv-cross: simulated failure\n", "live.frag").?);
-    try std.testing.expectEqualStrings("boom", firstLine("/abs/dir/live.frag\n\n boom \n", "example/live.frag").?);
-    try std.testing.expect(firstLine("/abs/dir/live.frag\n", "example/live.frag") == null);
-    try std.testing.expect(firstLine("", "live.frag") == null);
+    try std.testing.expectEqualStrings("spirv-cross: simulated failure", firstLine("spirv-cross: simulated failure\n").?);
+    try std.testing.expectEqualStrings("boom", firstLine("/abs/dir/live.frag\n\n boom \n").?);
+    try std.testing.expect(firstLine("/abs/dir/live.frag\n") == null);
+    // An included file or a stage other than the entry's is echoed the same way.
+    try std.testing.expect(firstLine("/abs/dir/common.vert\n/abs/dir/other.comp\n") == null);
+    try std.testing.expect(firstLine("") == null);
 }
 
 test "include lines are found" {
@@ -751,6 +1158,7 @@ const Rig = struct {
         rig.temp = std.testing.tmpDir(.{});
         errdefer rig.temp.cleanup();
         try rig.temp.dir.createDirPath(io, "host/scripts");
+        try rig.temp.dir.createDirPath(io, "host/shaders");
         try rig.temp.dir.createDirPath(io, "src");
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const len = try rig.temp.dir.realPathFile(io, ".", &buf);
@@ -763,6 +1171,22 @@ const Rig = struct {
         if (script_kind == .stub) {
             const script = try std.fmt.allocPrint(a,
                 \\set -eu
+                \\case "$1" in
+                \\--list) printf 'post-copy.frag\tpost-copy.frag\nshape.frag\tshape.frag\nao-up.frag\tao-up.frag\n'; exit 0;;
+                \\--artifact)
+                \\  names=""
+                \\  while [ "$#" -gt 0 ]; do
+                \\    case "$1" in --artifact) names="$names $2"; shift 2;; --out) out=$2; shift 2;; *) shift;; esac
+                \\  done
+                \\  mkdir -p "$out"
+                \\  for n in $names; do
+                \\    src="$(dirname "$0")/../shaders/$n"
+                \\    if grep -q BROKEN "$src"; then echo "ERROR: $src:3: 'boom' : syntax error"; exit 1; fi
+                \\    cat "$src" > "$out/$n.spv"
+                \\    cat "$src" > "$out/$n.msl"
+                \\  done
+                \\  exit 0;;
+                \\esac
                 \\src=$2
                 \\out=$4
                 \\name=$(basename "$src" .frag)
@@ -884,6 +1308,210 @@ test "a worker's finished compile reaches the drawer, a failure keeps the old sh
     try rig.settle(3, 2);
     try std.testing.expectEqualStrings("// fixed\n", rig.code(rig.id));
     try std.testing.expect(rig.reload.diagnostic() == null);
+}
+
+test "a post effect's pipes take the compiled shader as an override and a broken edit keeps the last one" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.setUp(.stub);
+    defer rig.tearDown();
+    rig.reload.driveFromHost();
+
+    try rig.write("grade.frag", "// aaaaaaaaaaaa\n");
+    const path = try rig.sourcePath("grade.frag");
+    defer a.free(path);
+    var pipes: hookpost.FullscreenPipes = .{};
+    try rig.reload.watchPipes(&pipes, path);
+    try std.testing.expect(pipes.live.override == null);
+
+    const before = builtin_shaders.reloads;
+    try rig.write("grade.frag", "// bbbbbbbbbbbb\n");
+    try rig.settle(0, 0);
+    try std.testing.expectEqualStrings("// bbbbbbbbbbbb\n", pipes.live.override.?[0]);
+    try std.testing.expectEqualStrings("// bbbbbbbbbbbb\n", pipes.live.override.?[1]);
+    try std.testing.expect(builtin_shaders.reloads != before);
+    try std.testing.expectEqualStrings("pipes", @tagName(rig.reload.entries.items[0].kind));
+
+    try rig.write("grade.frag", "BROKEN        \n");
+    try rig.settle(1, 0);
+    try std.testing.expectEqualStrings("// bbbbbbbbbbbb\n", pipes.live.override.?[0]);
+    try std.testing.expect(std.mem.endsWith(u8, rig.reload.diagnostic().?, "'boom' : syntax error"));
+
+    // Unwatched, the pipes are their own again and an edit compiles nothing.
+    rig.reload.unwatchPipes(&pipes);
+    try std.testing.expect(pipes.live.override == null);
+    try rig.write("grade.frag", "// cccccccccccc\n");
+    for (0..40) |_| {
+        boundary();
+        try Rig.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expect(pipes.live.override == null);
+}
+
+test "deinit leaves no override behind: the effects and the built-in table are back to the embedded shaders" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.setUp(.stub);
+    defer rig.tearDown();
+    const saved = builtin_shaders.overrides.snapshot();
+    defer builtin_shaders.overrides.restore(saved);
+    rig.reload.driveFromHost();
+
+    try rig.write("grade.frag", "// aaaaaaaaaaaa\n");
+    const path = try rig.sourcePath("grade.frag");
+    defer a.free(path);
+    var pipes: hookpost.FullscreenPipes = .{};
+    try rig.reload.watchPipes(&pipes, path);
+    try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = "host/shaders/post-copy.frag", .data = "// aaaaaaaaaaaa\n" });
+    try rig.reload.watchBuiltins(.{ .post = true });
+    try rig.write("grade.frag", "// bbbbbbbbbbbb\n");
+    try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = "host/shaders/post-copy.frag", .data = "// bbbbbbbbbbbb\n" });
+    try rig.settle(0, 0);
+    try rig.settle(1, 0);
+    try std.testing.expect(pipes.live.override != null);
+    try std.testing.expect(builtin_shaders.overrides.get("post_copy") != null);
+    const embedded = host.builtinShader("shape");
+    const before = builtin_shaders.reloads;
+    rig.reload.deinit();
+    rig.reload = Impl.dormant();
+    try std.testing.expect(pipes.live.override == null);
+    try std.testing.expect(builtin_shaders.overrides.get("post_copy") == null);
+    try std.testing.expect(builtin_shaders.reloads != before);
+    // A pipeline built now reads the embedded pair.
+    try std.testing.expectEqual(embedded[0].ptr, host.builtinShader("shape")[0].ptr);
+    try std.testing.expectEqual(host.shaders.post_copy[0].ptr, host.builtinShader("post_copy")[0].ptr);
+}
+
+test "built-in sources edited together share one compile and one reload" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.setUp(.stub);
+    defer rig.tearDown();
+    const saved = builtin_shaders.overrides.snapshot();
+    defer builtin_shaders.overrides.restore(saved);
+    rig.reload.driveFromHost();
+    const io = Rig.io;
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/post-copy.frag", .data = "// aaaaaaaaaaaa\n" });
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/shape.frag", .data = "// shape1111111\n" });
+    try rig.reload.watchBuiltins(.{ .post = true, .ui = true });
+    try std.testing.expectEqual(@as(usize, 2), rig.reload.entries.items.len);
+
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/post-copy.frag", .data = "// bbbbbbbbbbbb\n" });
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/shape.frag", .data = "// shape2222222\n" });
+    try rig.settle(0, 0);
+    try std.testing.expectEqual(@as(u32, 1), rig.reload.reloads());
+    try std.testing.expectEqualStrings("// bbbbbbbbbbbb\n", builtin_shaders.overrides.get("post_copy").?[0]);
+    try std.testing.expectEqualStrings("// shape2222222\n", builtin_shaders.overrides.get("shape").?[0]);
+    for (rig.reload.entries.items) |e| try std.testing.expectEqual(@as(u32, 1), e.compiles);
+    // Nothing else is dirty: no second compile follows.
+    for (0..20) |_| {
+        boundary();
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 1), rig.reload.reloads());
+}
+
+test "a built-in source's edit lands in the override table of every shader it builds, a broken one leaves it alone" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.setUp(.stub);
+    defer rig.tearDown();
+    const saved = builtin_shaders.overrides.snapshot();
+    defer builtin_shaders.overrides.restore(saved);
+    rig.reload.driveFromHost();
+
+    const io = Rig.io;
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/post-copy.frag", .data = "// aaaaaaaaaaaa\n" });
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/shape.frag", .data = "// shape1111111\n" });
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/ao-up.frag", .data = "// ao_up_1111111\n" });
+    // Only the groups asked for are watched: ao-up is 3D.
+    try rig.reload.watchBuiltins(.{ .post = true, .ui = true });
+    try std.testing.expectEqual(@as(usize, 2), rig.reload.entries.items.len);
+
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/post-copy.frag", .data = "// bbbbbbbbbbbb\n" });
+    try rig.settle(0, 0);
+    const code = builtin_shaders.overrides.get("post_copy").?;
+    try std.testing.expectEqualStrings("// bbbbbbbbbbbb\n", code[0]);
+    try std.testing.expect(builtin_shaders.overrides.get("shape") == null);
+
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/post-copy.frag", .data = "BROKEN        \n" });
+    try rig.settle(1, 0);
+    try std.testing.expectEqualStrings("// bbbbbbbbbbbb\n", builtin_shaders.overrides.get("post_copy").?[0]);
+    try std.testing.expect(rig.reload.diagnostic() != null);
+
+    try rig.temp.dir.writeFile(io, .{ .sub_path = "host/shaders/post-copy.frag", .data = "// cccccccccccc\n" });
+    try rig.settle(1, 1);
+    try std.testing.expectEqualStrings("// cccccccccccc\n", builtin_shaders.overrides.get("post_copy").?[0]);
+    try std.testing.expect(rig.reload.diagnostic() == null);
+}
+
+test "built-in sources sharing an include, behind more than eight watches, rebuild in one compile and one reload" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var rig: Rig = undefined;
+    try rig.setUp(.stub);
+    defer rig.tearDown();
+    const saved = builtin_shaders.overrides.snapshot();
+    defer builtin_shaders.overrides.restore(saved);
+    rig.reload.driveFromHost();
+    const sources = [_][]const u8{ "post-copy.frag", "shape.frag", "ao-up.frag" };
+    for (sources) |name| for (0..5) |i| {
+        var file: [64]u8 = undefined;
+        try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = try std.fmt.bufPrint(&file, "host/shaders/{s}-{d}.glsl", .{ name, i }), .data = "// x\n" });
+    };
+    // The sources, written after their includes exist.
+    for (sources) |name| {
+        var text: [512]u8 = undefined;
+        var at: usize = (try std.fmt.bufPrint(&text, "#include \"shared.glsl\"\n", .{})).len;
+        for (0..5) |i| at += (try std.fmt.bufPrint(text[at..], "#include \"{s}-{d}.glsl\"\n", .{ name, i })).len;
+        var path: [64]u8 = undefined;
+        try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = try std.fmt.bufPrint(&path, "host/shaders/{s}", .{name}), .data = text[0..at] });
+    }
+    try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = "host/shaders/shared.glsl", .data = "// one\n" });
+    try rig.reload.watchBuiltins(.{ .post = true, .scene3d = true, .ui = true });
+    try std.testing.expectEqual(@as(usize, 3), rig.reload.entries.items.len);
+    var watches: usize = 0;
+    for (rig.reload.entries.items) |e| watches += e.watches.items.len;
+    try std.testing.expect(watches > 2 * polls_per_tick);
+
+    try rig.temp.dir.writeFile(Rig.io, .{ .sub_path = "host/shaders/shared.glsl", .data = "// two\n" });
+    try rig.settle(0, 0);
+    // Rounds go on: a later round must not find the shared file changed again.
+    for (0..60) |_| {
+        boundary();
+        try Rig.io.sleep(.fromMilliseconds(3), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 1), rig.reload.reloads());
+    for (rig.reload.entries.items) |e| try std.testing.expectEqual(@as(u32, 1), e.compiles);
+}
+
+test "a source with many includes is watched in turns, eight files a round, and an edit of the last one is seen" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var rig: Rig = undefined;
+    try rig.setUp(.stub);
+    defer rig.tearDown();
+    rig.reload.driveFromHost();
+
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(a);
+    for (0..40) |i| {
+        var name: [24]u8 = undefined;
+        const file = try std.fmt.bufPrint(&name, "inc{d}.glsl", .{i});
+        try rig.write(file, "// x\n");
+        try source.print(a, "#include \"{s}\"\n", .{file});
+    }
+    try rig.write("a.frag", source.items);
+    const path = try rig.sourcePath("a.frag");
+    defer a.free(path);
+    try rig.reload.watchMaterial(.{ .id = rig.id, .source = path });
+    // The source, the prelude and 40 includes (more than the old limit of 8).
+    try std.testing.expectEqual(@as(usize, 42), rig.reload.entries.items[0].watches.items.len);
+
+    try rig.write("inc39.glsl", "// edited\n");
+    try rig.settle(0, 0);
+    try std.testing.expectEqual(@as(u32, 1), rig.reload.reloads());
 }
 
 const Console = struct {
@@ -1024,7 +1652,7 @@ test "a compile past its deadline, or running at deinit, has its whole process g
     const timed_out = try runningGroup(&rig);
     try rig.settle(0, 0);
     try std.testing.expectEqual(@as(u32, 1), rig.reload.failures);
-    try std.testing.expect(std.mem.endsWith(u8, rig.reload.diagnostic().?, ":0: shader compile timed out after 30 s"));
+    try std.testing.expect(std.mem.endsWith(u8, rig.reload.diagnostic().?, ":0: shader compile timed out after 300 ms"));
     try expectGroupGone(timed_out);
 
     // `deinit` mid-compile: the group is killed at once, without waiting for the deadline.

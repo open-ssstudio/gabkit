@@ -87,10 +87,10 @@ pub const Bloom = struct {
     }
 
     pub fn ensure(self: *Bloom, p: *const hp.EnsureParams) hp.Error!void {
-        try self.down_first.ensure(p, host.shaders.post_down_first, 1, 1, &.{hp.slot_rgba8});
-        try self.down_first.ensure(p, host.shaders.post_down_first_hdr, 1, 1, &.{hp.slot_hdr});
-        try self.down.ensure(p, host.shaders.post_down, 1, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
-        try self.up.ensure(p, host.shaders.post_up, 1, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
+        try self.down_first.ensure(p, host.builtinShader("post_down_first"), 1, 1, &.{hp.slot_rgba8});
+        try self.down_first.ensure(p, host.builtinShader("post_down_first_hdr"), 1, 1, &.{hp.slot_hdr});
+        try self.down.ensure(p, host.builtinShader("post_down"), 1, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
+        try self.up.ensure(p, host.builtinShader("post_up"), 1, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
     }
 
     /// Makes the levels for the world target's size and format when they are not there already (every level in the world target's format), and

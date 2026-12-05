@@ -4124,6 +4124,36 @@ test "a reload that fails in a later pipeline set leaves every set on the old sh
     try std.testing.expect(old_bytes != drawer.materials.owned[slot - 1].ptr);
 }
 
+test "rebuilding the built-in pipelines that fails in a later set leaves every set on the old pipelines" {
+    if (comptime !host.shader_reload.enabled) return error.SkipZigTest;
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try particleMaterialRig(device);
+    defer drawer.deinit();
+    const desc: gpu.MaterialDesc = .{ .name = "checker", .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .fragment_straight = host.shaders.checker_straight, .fragment_straight_array = host.shaders.checker_straight_array, .abi = gpu.material_abi, .samplers = 1 };
+    _ = try drawer.registerMaterial(desc);
+    try drawer.prepareParticleMaterials();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    try std.testing.expect(drawer.hdr_ready);
+    const rgba_sprite = drawer.pipelines.sprites[0][0].?;
+    const rgba_post = drawer.pipelines.post.composite.?;
+    const hdr_sprite = drawer.hdr_pipelines.sprites[0][0].?;
+
+    // The RGBA8 set is rebuilt first and succeeds; the HDR set then fails on its material: nothing is swapped.
+    pipeline.test_fail_format = sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    defer pipeline.test_fail_format = null;
+    try std.testing.expectError(error.InjectedPipelineFailure, drawer.reloadBuiltins());
+    try std.testing.expectEqual(rgba_sprite, drawer.pipelines.sprites[0][0].?);
+    try std.testing.expectEqual(rgba_post, drawer.pipelines.post.composite.?);
+    try std.testing.expectEqual(hdr_sprite, drawer.hdr_pipelines.sprites[0][0].?);
+
+    pipeline.test_fail_format = null;
+    try drawer.reloadBuiltins();
+    try std.testing.expect(rgba_sprite != drawer.pipelines.sprites[0][0].?);
+    try std.testing.expect(hdr_sprite != drawer.hdr_pipelines.sprites[0][0].?);
+}
+
 test "particle-material pipelines follow the HDR and swapchain sets built after they were prepared" {
     var device = try materialDevice();
     defer sdl.SDL_Quit();

@@ -83,14 +83,14 @@ pub const Set = struct {
     shape: ?*sdl.SDL_GPUGraphicsPipeline = null,
 
     pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat, registry: *const materials.Registry) !Set {
-        const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const vs = try shader(device, .{ host.builtinShader("vertex")[0], host.builtinShader("vertex")[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const glyph = try shader(device, .{ host.shaders.glyph[0], host.shaders.glyph[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+        const glyph = try shader(device, .{ host.builtinShader("glyph")[0], host.builtinShader("glyph")[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, glyph);
 
-        const instanced_vs = try shader(device, host.shaders.sprite_instanced, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const instanced_vs = try shader(device, host.builtinShader("sprite_instanced"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, instanced_vs);
-        const particle_vs = try shader(device, host.shaders.sprite_particle, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const particle_vs = try shader(device, host.builtinShader("sprite_particle"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);
 
         var set: Set = .{};
@@ -98,8 +98,8 @@ pub const Set = struct {
         const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
         for (
             &set.sprites,
-            [_][2][]const u8{ host.shaders.sprite, host.shaders.sprite_array },
-            [_][2][]const u8{ host.shaders.sprite_straight, host.shaders.sprite_straight_array },
+            [_][2][]const u8{ host.builtinShader("sprite"), host.builtinShader("sprite_array") },
+            [_][2][]const u8{ host.builtinShader("sprite_straight"), host.builtinShader("sprite_straight_array") },
             [_]bool{ false, true },
         ) |*sprites, shared_files, straight_files, array| {
             const fs = try shader(device, shared_files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
@@ -132,15 +132,15 @@ pub const Set = struct {
         device_api.Guard.pipelineCreation();
         if (set.sharp[0][0] != null) return;
         errdefer set.releaseSharp(device);
-        const vs = try shader(device, host.shaders.vertex_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const vs = try shader(device, host.builtinShader("vertex_material"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const instanced_vs = try shader(device, host.shaders.sprite_instanced_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const instanced_vs = try shader(device, host.builtinShader("sprite_instanced_material"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, instanced_vs);
         const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
         for (
             &set.sharp,
-            [_][2][]const u8{ host.shaders.sprite_sharp, host.shaders.sprite_sharp_array },
-            [_][2][]const u8{ host.shaders.sprite_straight_sharp, host.shaders.sprite_straight_sharp_array },
+            [_][2][]const u8{ host.builtinShader("sprite_sharp"), host.builtinShader("sprite_sharp_array") },
+            [_][2][]const u8{ host.builtinShader("sprite_straight_sharp"), host.builtinShader("sprite_straight_sharp_array") },
             [_]bool{ false, true },
         ) |*pipes, shared_files, straight_files, array| {
             const fs = try shader(device, shared_files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
@@ -156,14 +156,35 @@ pub const Set = struct {
         }
     }
 
+    /// Live shader reload: a new set for `format` with the same parts as `old` has (sharp, shapes, post, lighting, masks, particle
+    /// materials), built from the shaders `builtinShader` gives now. Atomic: on an error nothing is left built. The caller releases `old`.
+    pub fn rebuildLike(old: *const Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, registry: *const materials.Registry) !Set {
+        var set = try init(device, format, registry);
+        errdefer set.deinit(device);
+        if (old.sharp[0][0] != null) try set.initSharp(device, format);
+        if (old.shape != null) try set.initShape(device, format);
+        if (old.post.composite != null) try set.initPost(device, format);
+        if (old.light.point != null) try set.initLight(device, format) else if (old.light.apply != null) try set.initLightApply(device, format);
+        if (old.masked[0] != null) try set.initMasked(device, format);
+        if (old.masked_materials) try set.initMaskedMaterials(device, format, registry);
+        if (old.masked[3] != null) try set.initMaskedParticles(device, format);
+        for (old.materials) |pipes| {
+            if (pipes.particles[0] != null) {
+                try set.initMaterialParticles(device, format, registry);
+                break;
+            }
+        }
+        return set;
+    }
+
     /// Builds the 2D shape pipeline (`Drawer.enableShapes`): the sprite vertex stage, the shape fragment shader (no samplers,
     /// no uniforms) and the premultiplied-over blend, which adds when the shader writes alpha 0.
     pub fn initShape(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
         device_api.Guard.pipelineCreation();
         if (set.shape != null) return;
-        const vs = try shader(device, host.shaders.vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const vs = try shader(device, host.builtinShader("vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const fs = try shader(device, host.shaders.shape, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+        const fs = try shader(device, host.builtinShader("shape"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
         set.shape = try create(device, vs, fs, format, blendState(.alpha), true);
     }
@@ -192,12 +213,12 @@ pub const Set = struct {
     pub fn initMasked(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
         device_api.Guard.pipelineCreation();
         if (set.masked[0] != null) return;
-        const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const vs = try shader(device, .{ host.builtinShader("vertex")[0], host.builtinShader("vertex")[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
         var made: [5]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
         errdefer for (made) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
-        const files = [_][2][]const u8{ host.shaders.sprite_mask, host.shaders.sprite_mask_array, host.shaders.glyph_mask, host.shaders.sprite_mask_premul, host.shaders.sprite_mask_shared };
+        const files = [_][2][]const u8{ host.builtinShader("sprite_mask"), host.builtinShader("sprite_mask_array"), host.builtinShader("glyph_mask"), host.builtinShader("sprite_mask_premul"), host.builtinShader("sprite_mask_shared") };
         for (&made, files, 0..) |*slot, pair, i| {
             const fs = try shader(device, pair, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
@@ -245,7 +266,7 @@ pub const Set = struct {
             if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
             p.* = null;
         };
-        const vs = try shader(device, host.shaders.vertex_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const vs = try shader(device, host.builtinShader("vertex_material"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
         for (&pipes.masked, [_]materials.Code{ straight, straight_array }) |*slot_pipe, code| {
             const fs = try shader(device, code, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 6, 2, 0);
@@ -260,11 +281,11 @@ pub const Set = struct {
         device_api.Guard.pipelineCreation();
         std.debug.assert(set.masked[0] != null);
         if (set.masked[3] != null) return;
-        const particle_vs = try shader(device, host.shaders.sprite_particle, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const particle_vs = try shader(device, host.builtinShader("sprite_particle"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);
         var made: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
         errdefer for (made) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
-        const files = [_][2][]const u8{ host.shaders.sprite_mask_shared, host.shaders.sprite_mask_array };
+        const files = [_][2][]const u8{ host.builtinShader("sprite_mask_shared"), host.builtinShader("sprite_mask_array") };
         for (&made, files, 0..) |*slot, pair, i| {
             const fs = try shader(device, pair, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
@@ -298,9 +319,9 @@ pub const Set = struct {
         errdefer set.removeMaterial(device, slot);
         // Material pipelines have their own vertex variants (GABKIT_MATERIAL): they carry the region bounds and the
         // padding, so the default sprite pipelines and their shaders are unchanged by materials.
-        const vs = try shader(device, host.shaders.vertex_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const vs = try shader(device, host.builtinShader("vertex_material"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const instanced_vs = try shader(device, host.shaders.sprite_instanced_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const instanced_vs = try shader(device, host.builtinShader("sprite_instanced_material"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, instanced_vs);
         const pipes = &set.materials[slot];
         for (0..2) |array| for (0..2) |straight| {
@@ -333,7 +354,7 @@ pub const Set = struct {
         if (pipes.particles[0] != null) return;
         if (comptime builtin.is_test) if (test_fail_format == format) return error.InjectedPipelineFailure;
         errdefer set.removeMaterialParticles(device, slot);
-        const particle_vs = try shader(device, host.shaders.sprite_particle_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const particle_vs = try shader(device, host.builtinShader("sprite_particle_material"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);
         for (0..2) |straight| {
             const code = if (straight == 1) (desc.fragment_straight_array orelse continue) else desc.fragment_array;
@@ -408,14 +429,14 @@ pub const Set = struct {
     pub fn initPost(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
         device_api.Guard.pipelineCreation();
         if (set.post.composite != null) return;
-        const vs = try shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+        const vs = try shader(device, host.builtinShader("post_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
         var made: PostPipes = .{};
         errdefer made.deinit(device);
-        const composite = try shader(device, host.shaders.post_composite, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 3, 1, 0);
+        const composite = try shader(device, host.builtinShader("post_composite"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 3, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, composite);
         made.composite = try create(device, vs, composite, format, .{}, false);
-        const upscale = try shader(device, host.shaders.post_upscale, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+        const upscale = try shader(device, host.builtinShader("post_upscale"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, upscale);
         made.upscale = try create(device, vs, upscale, format, .{}, false);
         set.post.composite = made.composite;
@@ -427,13 +448,13 @@ pub const Set = struct {
     pub fn initLight(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
         device_api.Guard.pipelineCreation();
         if (set.light.point != null) return;
-        const vs = try shader(device, host.shaders.vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        const vs = try shader(device, host.builtinShader("vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const point_fs = try shader(device, host.shaders.light_point, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+        const point_fs = try shader(device, host.builtinShader("light_point"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, point_fs);
-        const post_vs = try shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+        const post_vs = try shader(device, host.builtinShader("post_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, post_vs);
-        const apply_fs = try shader(device, host.shaders.light_apply, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+        const apply_fs = try shader(device, host.builtinShader("light_apply"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, apply_fs);
         var made: LightPipes = .{};
         errdefer made.deinit(device);
@@ -447,9 +468,9 @@ pub const Set = struct {
     pub fn initLightApply(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
         device_api.Guard.pipelineCreation();
         if (set.light.apply != null) return;
-        const post_vs = try shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+        const post_vs = try shader(device, host.builtinShader("post_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, post_vs);
-        const apply_fs = try shader(device, host.shaders.light_apply, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+        const apply_fs = try shader(device, host.builtinShader("light_apply"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, apply_fs);
         set.light.apply = try applyPipeline(device, post_vs, apply_fs, format);
     }
@@ -593,9 +614,9 @@ pub const LightPipes = struct {
 /// A point-light batch that samples the pre-light stage's optional polar atlas.
 pub fn pointOcclusion(device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
     device_api.Guard.pipelineCreation();
-    const vs = try shader(device, host.shaders.vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+    const vs = try shader(device, host.builtinShader("vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
     defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-    const fs = try shader(device, host.shaders.light_point_occluded, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+    const fs = try shader(device, host.builtinShader("light_point_occluded"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
     defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
     return create(device, vs, fs, format, additive, true);
 }
