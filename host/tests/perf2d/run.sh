@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # On-device run of the 2D measurement (tools/perf2d.zig): install the APK, run it, collect logcat, shots and the phone's temperatures.
 # Usage: run.sh [--no-install] APK|- [MODE] [RESULTS_DIR]      MODE: all (default) or a variant number
-# Touches only dev.gabkit.devrun (install -r, force-stop, launch), the property debug.gabkit.perf2d.mode and the logcat buffer.
+# Touches only dev.gabkit.devrun (install -r, force-stop, launch), the property debug.gabkit.perf2d.mode, the logcat buffer and, while it runs,
+# stay_on_while_plugged_in (restored on exit).
 set -euo pipefail
 PKG=dev.gabkit.devrun
 TAG=GabKitPerf2d
@@ -15,7 +16,18 @@ SHOTS=/sdcard/Android/data/$PKG/files/shots
 mkdir -p "$OUT"
 temps() { adb shell dumpsys battery | grep -E "temperature|level"; adb shell dumpsys thermalservice | grep -E "Thermal Status|mName=(soc|gpu|skin|battery|cpu)" -A1 | grep -E "Thermal Status|mValue|mName" | head -12; }
 { echo "before:"; temps; } >"$OUT/thermal.txt"
-adb shell svc power stayon true
+# The screen must stay on while the app runs. The shell cannot `settings put` that setting; `svc power stayon` writes it but names only
+# true (15), false (0), ac (1), usb (2) and wireless (4). So: 15 is already what the run needs and is left alone, 0, 1, 2 and 4 are set
+# to true for the run and put back on exit, and any other value is left alone.
+STAY=$(adb shell settings get global stay_on_while_plugged_in | tr -d '\r')
+case $STAY in
+    0) BACK=false ;; 1) BACK=ac ;; 2) BACK=usb ;; 4) BACK=wireless ;; 15) BACK= ;;
+    *) BACK= ; echo "perf2d: stay_on_while_plugged_in is $STAY, left as it is" >&2 ;;
+esac
+if [[ $STAY =~ ^(0|1|2|4)$ ]]; then
+    trap 'adb shell svc power stayon "$BACK" >/dev/null' EXIT
+    adb shell svc power stayon true
+fi
 adb shell wm dismiss-keyguard
 adb shell am force-stop "$PKG"
 if ((INSTALL)); then adb install -r "$APK" | tee "$OUT/install.txt"; fi
