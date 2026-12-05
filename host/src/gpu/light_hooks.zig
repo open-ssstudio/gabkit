@@ -59,6 +59,8 @@ invoking: bool = false,
 payloads: std.ArrayListAligned(u8, .@"16") = .empty,
 scratch_capacity: u32 = 0,
 occluded: [hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+/// The format each `occluded` pipeline was built for (a live shader reload builds them again).
+occluded_formats: Formats = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
 frame: Frame = .{},
 
 const State = @This();
@@ -116,13 +118,45 @@ fn ensure(state: *State, device: dev.Device, formats: Formats, entry: *Prepared)
     entry.formats = formats;
     entry.ready = false;
     if (entry.vtable.preLight != null) {
-        for (formats, &state.occluded) |format, *pipe| {
-            if (format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and pipe.* == null)
+        for (formats, &state.occluded, 0..) |format, *pipe, i| {
+            if (format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and pipe.* == null) {
                 pipe.* = try pipeline.pointOcclusion(device, format);
+                state.occluded_formats[i] = format;
+            }
         }
     }
     try entry.vtable.ensure(entry.owner, &.{ .device = device, .formats = formats });
     entry.ready = true;
+}
+
+/// Live shader reload: builds the occluded point pipelines again (all or nothing) and runs every contributor's `ensure` again, so the ones built
+/// from a shader that changed rebuild. A failure is logged and the old pipelines keep drawing; a contributor's own state (`ready`) is not touched.
+pub fn reload(state: *State, device: dev.Device) void {
+    if (state.invoking) return;
+    state.invoking = true;
+    defer state.invoking = false;
+    var fresh: [hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
+    var built = true;
+    for (state.occluded, state.occluded_formats, &fresh) |old, format, *pipe| {
+        if (old == null) continue;
+        pipe.* = pipeline.pointOcclusion(device, format) catch |err| {
+            hostlog.line(.warn, "GabKit occluded light pipeline not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+            built = false;
+            break;
+        };
+    }
+    for (&state.occluded, fresh) |*old, pipe| {
+        const made = pipe orelse continue;
+        if (built) {
+            sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, old.*.?);
+            old.* = made;
+        } else sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, made);
+    }
+    for (state.registry[0..state.count]) |entry| {
+        if (!entry.ready) continue;
+        entry.vtable.ensure(entry.owner, &.{ .device = device, .formats = entry.formats }) catch |err|
+            hostlog.line(.warn, "GabKit light contributor not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+    }
 }
 
 pub fn resize(state: *State, device: dev.Device) void {

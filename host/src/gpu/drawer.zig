@@ -1130,6 +1130,12 @@ const FxRef = struct {
 
 const Builtin = enum(u8) { user, bloom, dof };
 
+const LiveListed = struct {
+    owners: [32]*anyopaque = undefined,
+    seen: [32]u32 = @splat(0),
+    count: usize = 0,
+};
+
 /// The built-in effects' owners and the settings the renderer fills for them while composing a bracket (`accept` reads them at once).
 pub const Builtins = struct {
     bloom: bloom_effect.Bloom = .{},
@@ -1541,7 +1547,10 @@ pub const Drawer = struct {
     composites_refreshing: bool = false,
     /// The `builtin_shaders.reloads` each kind of effect refresh last ran at: the registered ones (composites, frame effects, the built-in
     /// bloom and depth of field), then the post effects a frame lists (live shader reload only).
-    live_refreshed: if (materials.live) [2]u32 else void = if (materials.live) .{ 0, 0 } else {},
+    live_refreshed: if (materials.live) u32 else void = if (materials.live) 0 else {},
+    /// The reload each post effect a frame listed was last refreshed at, by owner (a frame lists an effect now and then: it refreshes the next
+    /// time it is listed, not only in the frame after the reload). Live shader reload only.
+    live_listed: if (materials.live) LiveListed else void = if (materials.live) .{} else {},
     logged_composite_accept: bool = false,
     /// The format listeners (`addFormatListener`; the first `format_listener_count` entries, fixed capacity, never allocated), the formats the drawer
     /// last compared them against (one comparison per boundary when nothing changed), and whether `notify` is being called (add and remove
@@ -5074,30 +5083,50 @@ pub const Drawer = struct {
 
     /// Live shader reload (docs/host.md "Live shaders"): after a reload landed (`builtin_shaders.reloads` moved), calls `ensure` again for what
     /// the drawer keeps that was built from a shader, so each rebuilds the pipelines its `FullscreenPipes` mark stale. `listed` false: the
-    /// composites, frame effects and frame copy `prepare*` registered, and the built-in bloom and depth of field. `listed` true: the post effects of the
-    /// frame being prepared (the drawer registers none of those). A failure is logged once per reload and the old pipelines keep
-    /// drawing. Once per reload, at a frame boundary.
+    /// composites, frame effects, light contributors and frame copy `prepare*` registered, and the built-in bloom and depth of field, once per
+    /// reload. `listed` true: the post effects of the frame being prepared (the drawer registers none of those), each once per reload the
+    /// next time a frame lists it. A failure is logged once per reload and the old pipelines keep drawing. Frame boundary only.
     fn refreshEffects(drawer: *Drawer, comptime listed: bool) void {
         if (comptime !materials.live) return;
         if (drawer.headless) return;
-        const seen = &drawer.live_refreshed[@intFromBool(listed)];
-        if (seen.* == builtin_shaders.reloads) return;
-        seen.* = builtin_shaders.reloads;
-        const boundary = dev.Boundary.enter();
-        defer boundary.leave();
+        const reloads = builtin_shaders.reloads;
+        if (reloads == 0) return;
         if (listed) {
-            const formats = drawer.postFormats();
+            const table = &drawer.live_listed;
+            var formats: ?[hook.slot_count]sdl.SDL_GPUTextureFormat = null;
             for (drawer.fx_list.items) |ref| {
                 if (ref.builtin != .user) continue;
-                ref.vtable.ensure(ref.owner, &.{ .device = drawer.device, .formats = formats }) catch |err|
+                const known: ?usize = for (table.owners[0..table.count], 0..) |owner, i| {
+                    if (owner == ref.owner) break i;
+                } else null;
+                const at = known orelse if (table.count < table.owners.len) blk: {
+                    table.owners[table.count] = ref.owner;
+                    table.seen[table.count] = 0;
+                    table.count += 1;
+                    break :blk table.count - 1;
+                } else null;
+                if (at) |i| {
+                    if (table.seen[i] == reloads) continue;
+                    table.seen[i] = reloads;
+                }
+                const boundary = dev.Boundary.enter();
+                defer boundary.leave();
+                if (formats == null) formats = drawer.postFormats();
+                ref.vtable.ensure(ref.owner, &.{ .device = drawer.device, .formats = formats.? }) catch |err|
                     hostlog.line(.warn, "GabKit post effect not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
             }
             return;
         }
+        if (drawer.live_refreshed == reloads) return;
+        drawer.live_refreshed = reloads;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
         if (drawer.post.enabled) drawer.ensureBloomEffect() catch |err|
             hostlog.line(.warn, "GabKit bloom not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
-        if (drawer.builtin.dof.low_down != null) drawer.ensureDofEffect() catch |err|
+        // Not `ensureDofEffect`: a failed reload keeps the old pipelines and never turns the effect off.
+        if (drawer.builtin.dof.low_down != null) drawer.builtin.dof.ensure(&.{ .device = drawer.device, .formats = drawer.postFormats() }) catch |err|
             hostlog.line(.warn, "GabKit depth of field not rebuilt after a shader reload: %s", .{hostlog.errorText(err).ptr});
+        drawer.light_hooks.reload(drawer.device);
         const composite_formats = drawer.compositeFormats();
         drawer.composites_refreshing = true;
         for (drawer.composite_prepared[0..drawer.composite_count]) |e| {

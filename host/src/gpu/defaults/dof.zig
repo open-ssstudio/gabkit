@@ -166,32 +166,49 @@ pub const Dof = struct {
         self.half_size = .{ 0, 0 };
     }
 
+    /// Builds every level's pipelines, so a level can change while the game runs with nothing to compile. All or nothing: the seven sets (the
+    /// three full-size passes and the four half-size ones) are built first and installed together, so a failed live reload leaves the whole
+    /// effect on its old shaders, and is not tried again until the next reload.
     pub fn ensure(self: *Dof, p: *const hp.EnsureParams) hp.Error!void {
-        // Every level's pipelines are built here, so a level can change while the game runs with nothing to compile.
-        try self.pipes.ensure(p, host.builtinShader("dof"), 2, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
-        try self.low.ensure(p, host.builtinShader("dof_low"), 3, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
-        try self.mid.ensure(p, host.builtinShader("dof_mid"), 3, 1, &.{ hp.slot_rgba8, hp.slot_hdr });
-        try self.ensureHalf(p);
+        const wanted = [_]usize{ hp.slot_rgba8, hp.slot_hdr };
+        const targets = [_]*hp.FullscreenPipes{ &self.pipes, &self.low, &self.mid };
+        const codes = [_][2][]const u8{ host.builtinShader("dof"), host.builtinShader("dof_low"), host.builtinShader("dof_mid") };
+        const samplers = [_]u32{ 2, 3, 3 };
+        var pending: [3]hp.FullscreenPipes.Pending = undefined;
+        var built: usize = 0;
+        errdefer for (targets[0..built], pending[0..built]) |target, one| target.abandon(p.device, one);
+        while (built < targets.len) : (built += 1) pending[built] = try targets[built].build(p, codes[built], samplers[built], 1, &wanted);
+        const half = try self.buildHalf(p);
+        for (targets, pending) |target, one| target.commit(p.device, one);
+        if (half) |made| self.commitHalf(p.device, made);
     }
 
-    /// The four half-size pipelines, once, or again after a live reload changed a built-in shader (all four or none).
-    fn ensureHalf(self: *Dof, p: *const hp.EnsureParams) hp.Error!void {
+    /// The four half-size pipelines (null: nothing to build), once, or again after a live reload changed a built-in shader.
+    fn buildHalf(self: *Dof, p: *const hp.EnsureParams) hp.Error!?[4]*sdl.SDL_GPUGraphicsPipeline {
         const current = if (comptime live) builtin_shaders.overrides.epoch else {};
         if (self.low_down != null) {
-            if (comptime !live) return;
-            if (self.half_epoch == current) return;
+            if (comptime !live) return null;
+            if (self.half_epoch == current) return null;
         }
+        // A failure keeps the old four and does not try again for this epoch.
+        errdefer if (comptime live) {
+            if (self.low_down != null) self.half_epoch = current;
+        };
         var made: [4]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
         errdefer for (made) |pipe| if (pipe) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(p.device.handle, x);
         made[0] = try halfPipeline(p, host.builtinShader("dof_low_down"), 2);
         made[1] = try halfPipeline(p, host.builtinShader("dof_low_blur"), 1);
         made[2] = try halfPipeline(p, host.builtinShader("dof_mid_down"), 2);
         made[3] = try halfPipeline(p, host.builtinShader("dof_mid_gather"), 1);
+        return .{ made[0].?, made[1].?, made[2].?, made[3].? };
+    }
+
+    fn commitHalf(self: *Dof, device: hp.Device, made: [4]*sdl.SDL_GPUGraphicsPipeline) void {
         for ([_]*?*sdl.SDL_GPUGraphicsPipeline{ &self.low_down, &self.low_blur, &self.mid_down, &self.mid_gather }, made) |slot, pipe| {
-            if (slot.*) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(p.device.handle, old);
+            if (slot.*) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, old);
             slot.* = pipe;
         }
-        if (comptime live) self.half_epoch = current;
+        if (comptime live) self.half_epoch = builtin_shaders.overrides.epoch;
     }
 
     fn halfPipeline(p: *const hp.EnsureParams, fragment: [2][]const u8, samplers: u32) !*sdl.SDL_GPUGraphicsPipeline {

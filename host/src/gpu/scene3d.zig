@@ -2721,7 +2721,9 @@ pub const State = struct {
         s.shadow_pipes = @splat(null);
         s.ao_depth_pipes = @splat(null);
         s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = .{ null, null, null, null };
+        const was_slim = s.slim;
         errdefer {
+            s.slim = was_slim;
             const partial: Held = .{ .sets = s.pipes, .shadow = s.shadow_pipes, .ao_depth = s.ao_depth_pipes, .ao = .{ s.ao_view, s.ao_gen, s.ao_blur, s.ao_up } };
             partial.release(device);
             s.pipes = old.sets;
@@ -2734,6 +2736,8 @@ pub const State = struct {
         }
         try s.ensureAnim(device);
         try s.ensureLitSets(device, std.math.maxInt(u32));
+        // `ensureSlim` turns the slim path off when a pipeline fails; a reload that fails keeps the old ones, slim path included.
+        if (was_slim and !s.slim) return error.SlimBuildFailed;
         try s.ensureShadow(device);
         for (old.sets, &s.pipes) |was, *set| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;

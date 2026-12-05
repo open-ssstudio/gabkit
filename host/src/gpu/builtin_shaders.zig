@@ -181,6 +181,18 @@ pub const Overrides = struct {
     }
 };
 
+/// Whether `code` is a GabKit shader: an embedded one a row names, or an override `builtinShader` hands out. A game's own shader is not,
+/// so a reload of the built-ins does not mark the pipelines built from it stale.
+pub fn isBuiltin(code: Code) bool {
+    inline for (rows) |row| {
+        if (@field(host.shaders, row.name)[0].ptr == code[0].ptr) return true;
+    }
+    if (comptime live) {
+        for (overrides.codes[0..overrides.len]) |known| if (known[0].ptr == code[0].ptr) return true;
+    }
+    return false;
+}
+
 /// Counts the reloads that landed, of the built-in table or of a watched effect's shader (`shader_reload`): the drawer refreshes its
 /// effects once per change.
 pub var reloads: u32 = 0;

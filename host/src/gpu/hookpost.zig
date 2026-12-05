@@ -354,14 +354,16 @@ pub const FullscreenPipes = struct {
         override: ?builtin_shaders.Code = null,
         /// Changes with every `setOverride`.
         epoch: u32 = 0,
-        /// The `epoch` (plus the built-in table's) each slot was built at.
+        /// The `epoch` (plus the built-in table's, when `builtin`) each slot was last built, or attempted, at.
         built_epoch: [hook.slot_count]u32 = @splat(0),
+        /// The last `ensure` was given a GabKit shader (`builtin_shaders.isBuiltin`) and no override: a reload of the built-ins marks these pipes
+        /// stale. A game's own shader (the water's reflection) is not affected by it.
+        builtin: bool = false,
     };
 
-    /// The marker a slot is compared with: this set's own epoch and the built-in shader table's (a built-in reload makes every
-    /// effect built from `builtinShader` stale; one that is not just builds the same shader again).
+    /// The marker a slot is compared with: this set's own epoch and, for pipes built from a GabKit shader, the built-in table's.
     fn currentEpoch(self: *const FullscreenPipes) u32 {
-        return self.live.epoch +% builtin_shaders.overrides.epoch;
+        return self.live.epoch +% (if (self.live.builtin) builtin_shaders.overrides.epoch else 0);
     }
 
     /// Live builds: the next `ensure` builds every slot from `code` instead of its own fragment shader. `null` goes back to it.
@@ -384,33 +386,65 @@ pub const FullscreenPipes = struct {
     }
 
     /// Builds the slots in `wanted` that are new, changed in format, or stale. All or nothing: when one slot fails the others
-    /// keep what they had.
+    /// keep what they had. A stale slot that fails keeps its old pipeline and is not tried again until the next reload.
     pub fn ensure(self: *FullscreenPipes, p: *const hook.EnsureParams, fragment: [2][]const u8, samplers: u32, uniforms: u32, wanted: []const usize) !void {
+        const pending = try self.build(p, fragment, samplers, uniforms, wanted);
+        self.commit(p.device, pending);
+    }
+
+    /// What `build` made and has not installed yet.
+    pub const Pending = struct {
+        made: [hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+        formats: [hook.slot_count]sdl.SDL_GPUTextureFormat = @splat(sdl.SDL_GPU_TEXTUREFORMAT_INVALID),
+        /// The slots a build was tried for (live reload: a failed one is not tried again for this shader).
+        attempted: [hook.slot_count]bool = @splat(false),
+    };
+
+    /// `ensure` in two steps, for an effect that must install several sets of pipes together: `build` makes the pipelines, and `commit` (which
+    /// cannot fail) installs them and releases the old ones. A set that is not committed goes to `abandon`.
+    pub fn build(self: *FullscreenPipes, p: *const hook.EnsureParams, fragment: [2][]const u8, samplers: u32, uniforms: u32, wanted: []const usize) !Pending {
         self.samplers = samplers;
         self.uniforms = uniforms;
         const code = if (comptime live_shaders) (self.live.override orelse fragment) else fragment;
+        if (comptime live_shaders) self.live.builtin = self.live.override == null and builtin_shaders.isBuiltin(fragment);
+        var pending: Pending = .{ .formats = p.formats };
+        errdefer self.abandon(p.device, pending);
         var vs: ?*sdl.SDL_GPUShader = null;
         var fs: ?*sdl.SDL_GPUShader = null;
         defer {
             if (vs) |s| sdl.SDL_ReleaseGPUShader(p.device.handle, s);
             if (fs) |s| sdl.SDL_ReleaseGPUShader(p.device.handle, s);
         }
-        var made: [hook.slot_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null);
-        errdefer for (made) |pipe| if (pipe) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(p.device.handle, handle);
         for (wanted) |slot| {
             const format = p.formats[slot];
-            if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or made[slot] != null) continue;
+            if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID or pending.made[slot] != null) continue;
             if (self.pipes[slot] != null and self.built[slot] == format and !self.stale(slot)) continue;
+            pending.attempted[slot] = true;
             if (vs == null) vs = try fullscreenVertex(p.device);
             if (fs == null) fs = try shader(p.device, code, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, samplers, uniforms, 0);
-            made[slot] = try fullscreenPipelineBlend(p.device, vs.?, fs.?, format, self.blend);
+            pending.made[slot] = try fullscreenPipelineBlend(p.device, vs.?, fs.?, format, self.blend);
         }
-        for (made, 0..) |pipe, slot| {
+        return pending;
+    }
+
+    /// Installs what `build` made.
+    pub fn commit(self: *FullscreenPipes, device: Device, pending: Pending) void {
+        for (pending.made, 0..) |pipe, slot| {
             const created = pipe orelse continue;
-            if (self.pipes[slot]) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(p.device.handle, old);
+            if (self.pipes[slot]) |old| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, old);
             self.pipes[slot] = created;
-            self.built[slot] = p.formats[slot];
+            self.built[slot] = pending.formats[slot];
             if (comptime live_shaders) self.live.built_epoch[slot] = self.currentEpoch();
+        }
+    }
+
+    /// Releases what `build` made. A live reload that failed keeps the old pipelines and marks them as tried, so nothing retries it every frame.
+    pub fn abandon(self: *FullscreenPipes, device: Device, pending: Pending) void {
+        for (pending.made) |pipe| if (pipe) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        if (comptime live_shaders) {
+            for (pending.attempted, 0..) |was, slot| {
+                if (was and self.pipes[slot] != null) self.live.built_epoch[slot] = self.currentEpoch();
+            }
         }
     }
 
@@ -594,5 +628,8 @@ test "live reload marks a built slot stale for a new override and for a changed 
     const saved = builtin_shaders.overrides.snapshot();
     defer builtin_shaders.overrides.restore(saved);
     try builtin_shaders.overrides.put("post_copy", .{ "a", "b" });
+    // A game's own shader is not stale for a change of the built-ins; a GabKit one is.
+    try std.testing.expect(!pipes.stale(hook.slot_rgba8));
+    pipes.live.builtin = true;
     try std.testing.expect(pipes.stale(hook.slot_rgba8));
 }

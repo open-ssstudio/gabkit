@@ -72,7 +72,53 @@ test "a replacement shader changes the next frame of a game-owned composite, and
     builtin_shaders.reloads +%= 1;
     try frame(device, &drawer, &target, params, pixels);
     try std.testing.expectEqual([3]u8{ 0, 255, 0 }, centre(pixels));
-    try std.testing.expect(owner.pipes.anyStale());
+    // The attempt is stamped: no retry (and no failed build every frame) until the next reload.
+    try std.testing.expect(!owner.pipes.anyStale());
+}
+
+test "a post effect not listed in the frame after a reload still rebuilds the next time it is listed" {
+    if (comptime !builtin_shaders.live) return error.SkipZigTest;
+    var device = try modkit.gpuDevice();
+    defer {
+        device.deinit();
+        sdl.SDL_Quit();
+    }
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    var target = try gpu.Offscreen.init(device, picture, picture);
+    defer target.deinit();
+    const pixels = try std.testing.allocator.alloc(u8, picture * picture * 4);
+    defer std.testing.allocator.free(pixels);
+
+    var listed: modkit.Copy = .{};
+    defer listed.deinit(device);
+    defer drawer.forgetEffect(&listed);
+    var other: modkit.Copy = .{};
+    defer other.deinit(device);
+    defer drawer.forgetEffect(&other);
+    var mine = [_]gpu.PostEffect{listed.effect(.ldr, 0)};
+    var theirs = [_]gpu.PostEffect{other.effect(.ldr, 0)};
+    try drawer.preparePostEffect(mine[0], .{ .drawable = .{ picture, picture } });
+    try drawer.preparePostEffect(theirs[0], .{ .drawable = .{ picture, picture } });
+    var with_mine: gpu.PostParams = .{};
+    with_mine.effects = &mine;
+    var with_theirs: gpu.PostParams = .{};
+    with_theirs.effects = &theirs;
+
+    try frame(device, &drawer, &target, with_mine, pixels);
+    const before = centre(pixels);
+    try std.testing.expect(before[1] != 255 or before[0] != 0);
+
+    // A reload lands, and the next frames list another effect (and none): the effect that is not listed misses them.
+    listed.pipes.setOverride(.{ solid_spv, solid_msl });
+    builtin_shaders.reloads +%= 1;
+    try frame(device, &drawer, &target, with_theirs, pixels);
+    try frame(device, &drawer, &target, .{}, pixels);
+    try std.testing.expectEqual(before, centre(pixels));
+    // Listed again, it draws the new pixel.
+    try frame(device, &drawer, &target, with_mine, pixels);
+    try std.testing.expectEqual([3]u8{ 0, 255, 0 }, centre(pixels));
 }
 
 const base = @import("scene3d.zig");
