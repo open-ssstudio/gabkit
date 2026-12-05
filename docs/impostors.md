@@ -37,6 +37,8 @@ const skel = gabkit.addImpostors(b, gabkit_dep, .{
 exe.root_module.addImport("skel", skel.zig_module);
 exe.root_module.addAnonymousImport("skel-color.png", .{ .root_source_file = skel.color });
 exe.root_module.addAnonymousImport("skel-normal.png", .{ .root_source_file = skel.normal.? });
+// A model with glowing parts: set `.emission = true` above, and add (`skel.emission` is null without it)
+// exe.root_module.addAnonymousImport("skel-emission.png", .{ .root_source_file = skel.emission.? });
 exe.root_module.addImport("gk_impostor", host_dep.module("gk_impostor"));
 ```
 
@@ -66,6 +68,7 @@ var crowd = try impostor.ImpostorEffect.init(&drawer, .{
     .images = &.{
         .{ .kind = .color, .data = @embedFile("skel-color.png") },
         .{ .kind = .normal, .data = @embedFile("skel-normal.png") },
+        // .{ .kind = .emission, .data = @embedFile("skel-emission.png") }, // only for a set baked with emission
     },
 });
 defer crowd.deinit(); // after drawer.wait()
@@ -117,12 +120,23 @@ albedo, so a baked enemy matches the 3D look.
 | `--supersample N` | 4 | Samples per texel side |
 | `--atlas-width N` | 1024 | Atlas width in texels |
 | `--vat-fps N` | 30 | The rate the animation is sampled at (or the model's own `.import.zon`) |
+| `--emission` | when the model glows | Always write `NAME-emission.png`, black if the model glows nowhere (what the build helper's `.emission = true` passes) |
+| `--no-emission` | off | Add the glow to the albedo, so it takes the lighting (the baker before the emission map; the build helper's default) |
 | `--sprite-frames DIR` | off | Also write plain lit frames and a `sprites.anim.zon` for `sprite-bake` ([anim.md](anim.md)) |
 
 The same input gives the same bytes. The set has at most 16 clips.
 
 **The model's own `MODEL.import.zon`** is kept: its `vat_clips`, `vat_once`, `vat_fps` and any other setting stay. The options only add what the file leaves out. A
 `--vat-fps`, `--clip` or `once|loop` that the file sets differently stops the bake with a message naming the setting, so nothing is ignored silently.
+
+**Glowing parts.** A material with an emissive colour or texture (a lantern, eyes, a magic sword) used to be added to the albedo, so
+the lighting dimmed it and it went dark at night. By default the baker now writes it to its own `NAME-emission.png` instead, and takes it out of the
+colour atlas. The runtime adds that texture after the lighting, so the glow keeps its brightness in the dark, and the hit flash and the
+distance fog still cover it. A model without emissive materials bakes exactly as before and has no emission texture. **A model that does
+glow bakes to different colour bytes** (its glow is no longer in the colour atlas), so rebake and load the emission texture with it
+(`.{ .kind = .emission, ... }` in `Atlas.images`); an older runtime ignores the texture and draws the set without the glow. The emission is clamped to 0..1 and stored with gamma 2.2 like the
+colour. `gabkit.addImpostors` keeps the old behaviour unless `.emission = true`, because a build cannot know whether the model glows; then
+`skel.emission` is the file, and it exists even for a model that does not glow (black). The plain frames of `--sprite-frames` carry the glow.
 
 **Thin parts.** A sword or an antenna is thinner than a texel at 16 texels per metre, and a plain alpha test at 0.5 drops it. The baker
 keeps the true coverage of each texel (the share of its samples the model covers) and rescales it so that the runtime's test at 0.5
@@ -138,10 +152,14 @@ main pass, in two instanced draws however many enemies there are: the ground sha
   frame's effect storage (`PayloadWriter.storage`), which the renderer uploads with the rest of the frame and hands back as
   `PassParams.effect_storage`. Enemies whose card (a sphere around it, with the shadow inside) is outside the view frustum are dropped on the CPU, so a large card or a zoomed-in camera does not pop at the edge.
 - **Facing and frame.** The vertex shader picks the direction nearest to the heading relative to the camera, and the frame from the clip's
-  clock. The card is upright, turns about Y toward the camera and is pushed toward it by `depth_bias` so the feet clear the ground.
+  clock. With `blend_directions` it picks the two directions the heading lies between instead and the fragment shader mixes them by the
+  angle, weighted by each cell's coverage so an empty texel adds no colour and the normal is mixed and renormalised. It reads the colour and normal textures twice (4 reads instead of 2), so it costs a little more for each card pixel;
+  a fast turn shows a faint double image. Eight directions or more look best. The card is upright, turns about Y toward the camera and is pushed toward it by `depth_bias` so the feet clear the ground.
 - **Light.** Once per enemy in the vertex stage: the hemisphere ambient, the sun (no shadow) and the clustered point and spot lights, as a
   sum and a luminance-weighted mean direction. With `normal_map` (the default) the fragment shader turns the baked normal to the world
   and dots it with them; without it, one flat light per card, scaled by `flat_gain`.
+- **Emission.** A set with an emission texture adds it to the lit colour (one more read, mixed by the same angle when blending). It is not
+  lit and not tinted, so a glow stays bright at night; the flash and the fog still cover it.
 - **Flash and tint.** `Impostor.flash` mixes the lit enemy toward a colour after lighting, as the mesh shaders do. `tint` multiplies the albedo.
 - **Fog.** The scene's classic distance fog (`Scene3d.distance_fog`) applies per enemy, at the card's centre, with the same curves and
   encoding as the meshes. The shadow fades with it. Volumetric fog is not applied.
@@ -150,20 +168,37 @@ main pass, in two instanced draws however many enemies there are: the ground sha
 To see it: `zig build crowd-demo -- --impostors` from `host/` (also `--imp-ab`, `--imp-haze`, `--imp-states`, `--model FILE.glb`). The checks are
 `zig build test-impostor` in `host/` (pixels) and `zig build test-impostor-bake` (the baker).
 
+## Cards or models by size on screen
+
+The game keeps one flag for each enemy and builds both lists (enemies as cards in the effect's `instances`, the rest in `vat_instances`).
+Two helpers choose the flag with a dead zone, as Unity's LOD group fade and Godot's visibility range margin do, so an enemy
+near the line does not flicker between the two:
+
+```zig
+const px = impostor.screenHeight(camera, world_height_px, e.pos, skel.layout.top * e.scale); // pixels tall on the screen
+e.card = impostor.useCard(px, e.card, .{ .below_px = 48, .margin_px = 8 }); // card below 40 px, model again above 56 px
+```
+
+`screenHeight` projects the feet and the head with the camera and takes the vertical gap, so give it the height of the target the scene
+draws into (`Drawer.worldPixels`) and the unit's height in metres. `useCard` is a pure function: nothing is stored here. Under an
+orthographic camera every unit is the same size, so the choice changes with the zoom, not with the distance.
+
 ## Limits
 
 - A scene that holds only impostors draws nothing: the renderer runs no pass for a scene with no draws of its own, so keep a mesh (the ground) in it.
 - No sun or lantern shadow is received, no AO and no depth of field input: the card writes depth like a mesh, at the card's depth.
 - The light is gathered once per enemy. A lantern close to one side shades the whole enemy by one direction; the normal map only adds
   detail inside it.
-- Facings are quantised to `directions`, and frames to the clip's frame count. An enemy turning slowly pops between cells.
+- Facings are quantised to `directions`, and frames to the clip's frame count. An enemy turning slowly pops between cells unless `blend_directions` is on (frames still pop).
+- Not built yet: a tight outline mesh instead of the whole card, depth per pixel for correct overlap, and hemi-octahedral views for props.
 - The fog is one amount per enemy, from its centre.
 - The cluster cell lookup in the vertex shader assumes SDL's flipped Vulkan viewport. Verified on NVIDIA, lavapipe and a Mali-G57. The
   Metal shaders are generated and patched for the new bindings (`host/scripts/shaders.sh`) but have not run.
 - On a Mali-G57 the gain is modest: 1,000 enemies with 26 lights and bloom at 720x1600 take 43.3 ms as cards (with their ground shadows)
   and 50.7 ms as vertex-animated models (without), 37.7 and 43.1 ms of it on the GPU. Drawing the rest of the scene costs far more.
+- The cost of `blend_directions` (two more texture reads for each card pixel) and of the emission texture (a third sampled texture) has not been measured on the Mali-G57.
 - The atlas has the same size for one enemy or a thousand. A set of 5 clips of 8 frames from 8 directions at 24 texels per metre is
   1008 x 1311 texels, 5 MiB a texture in memory, 0.5 s to bake.
 
 The format reserves room for later work, so a set written today stays readable: a version, a list of textures (emission and depth are
-named but not drawn), a per-cell outline for tighter cards, and a hemi-octahedral view layout for props seen from many angles.
+named; emission is drawn, depth is not), a per-cell outline for tighter cards, and a hemi-octahedral view layout for props seen from many angles.

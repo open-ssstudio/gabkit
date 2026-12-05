@@ -48,11 +48,36 @@ pub const Image = struct {
     encoded: bool = true,
 };
 
-/// A baked set: its manifest and the textures the manifest lists. Kinds this version does not draw (emission, depth) may be passed and are ignored.
+/// A baked set: its manifest and the textures the manifest lists. The colour, normal and emission textures are used; a kind this version does not draw (depth) may be passed and is ignored.
 pub const Atlas = struct {
     layout: Layout,
     images: []const Image,
 };
+
+/// How tall a unit standing at `position` looks on the screen, in pixels, with the camera `camera` drawing into a target `viewport_height`
+/// pixels tall (the world target's, `Drawer.worldPixels`, not the window). `height` is the unit's height in metres: `Layout.top` times its
+/// scale. It is 0 when the unit is behind a perspective camera. A game compares it with `useCard` to pick the model or the card.
+pub fn screenHeight(camera: host.scene3d.Camera, viewport_height: f32, position: [3]f32, height: f32) f32 {
+    const vp: host.scene3d.Viewport = .{ .width = viewport_height, .height = viewport_height };
+    const feet = camera.project(host.scene3d.Vec3.init(position[0], position[1], position[2]), vp) orelse return 0;
+    const head = camera.project(host.scene3d.Vec3.init(position[0], position[1] + height, position[2]), vp) orelse return 0;
+    return @abs(feet.y - head.y);
+}
+
+/// When a unit changes between its model and its card (`useCard`).
+pub const CardSwitch = struct {
+    /// A unit shorter than this many pixels is drawn as a card.
+    below_px: f32 = 48,
+    /// Half the width of the dead zone round `below_px`: a model becomes a card below `below_px - margin_px`, and a card becomes a model
+    /// again above `below_px + margin_px`, so a unit near the line does not flicker between the two.
+    margin_px: f32 = 8,
+};
+
+/// Whether a unit `px` pixels tall (`screenHeight`) is a card. `was_card` is what the game chose for it last frame, and the game keeps it
+/// (a bool on the unit): the answer only changes when `px` leaves the dead zone. A pure function.
+pub fn useCard(px: f32, was_card: bool, settings: CardSwitch) bool {
+    return if (was_card) px < settings.below_px + settings.margin_px else px < settings.below_px - settings.margin_px;
+}
 
 /// What one scene asks for. Give `ImpostorEffect.effect` a pointer to it and list the result in `Scene3d.effects`. The pointer must stay valid
 /// until `Drawer.render` has returned.
@@ -63,6 +88,10 @@ pub const Impostors3d = struct {
     normal_map: bool = true,
     /// Scales the tint of the flat lighting, which lights a camera-facing card and so reads brighter than the shaded model; 0.65 matches the demo's day scene.
     flat_gain: f32 = 0.65,
+    /// Blends the two facings an enemy lies between, by how near it is to each, instead of snapping to the nearest one: a turning enemy
+    /// no longer jumps from cell to cell. It reads the colour and normal textures twice, so it costs a little more per card pixel. A fast
+    /// turn shows a faint double image. Needs a set baked with enough directions (8 or more) to look right.
+    blend_directions: bool = false,
     /// Draws the soft blob on the ground under each enemy.
     shadow: bool = true,
     /// How dark the blob is at its centre, 0 to 1.
@@ -157,6 +186,8 @@ pub const ImpostorEffect = struct {
     color: gpu.Texture,
     /// Absent for a set baked without normals: it is then lit once per enemy.
     normal: ?gpu.Texture,
+    /// Absent for a set without glowing parts. The glow is added after the lighting, so it stays bright at night.
+    emission: ?gpu.Texture,
     layout: Layout,
     clips: [max_clips][4]f32,
     device: ?hooks.Device = null,
@@ -177,22 +208,26 @@ pub const ImpostorEffect = struct {
         errdefer if (color) |t| drawer.releaseTexture(t);
         var normal: ?gpu.Texture = null;
         errdefer if (normal) |t| drawer.releaseTexture(t);
+        var emission: ?gpu.Texture = null;
+        errdefer if (emission) |t| drawer.releaseTexture(t);
         for (atlas.images) |img| {
             const slot: *?gpu.Texture = switch (img.kind) {
                 .color => &color,
                 .normal => &normal,
+                .emission => &emission,
                 else => continue,
             };
             if (slot.* != null) continue;
             slot.* = if (img.encoded) try drawer.loadImage(img.data, .{}) else try drawer.loadRgba(img.data, l.width, l.height, l.width * 4);
         }
-        return .{ .drawer = drawer, .color = color orelse return error.MissingColorTexture, .normal = normal, .layout = l, .clips = clips };
+        return .{ .drawer = drawer, .color = color orelse return error.MissingColorTexture, .normal = normal, .emission = emission, .layout = l, .clips = clips };
     }
 
     /// Wait for the drawer first (`Drawer.wait`): frames in flight may still use the objects.
     pub fn deinit(r: *ImpostorEffect) void {
         r.drawer.releaseTexture(r.color);
         if (r.normal) |t| r.drawer.releaseTexture(t);
+        if (r.emission) |t| r.drawer.releaseTexture(t);
         if (r.device) |d| {
             for (&r.sets) |*set| set.release(d);
             if (r.sampler) |s| sdl.SDL_ReleaseGPUSampler(d.handle, s);
@@ -234,8 +269,8 @@ pub const ImpostorEffect = struct {
         f.ground = p.scene.ground;
         f.quad = .{ a.half_width, a.bottom, a.top, s.depth_bias };
         f.sprite = .{ @floatFromInt(a.directions), @floatFromInt(a.columns), @as(f32, @floatFromInt(a.cell[0])) / @as(f32, @floatFromInt(a.width)), @as(f32, @floatFromInt(a.cell[1])) / @as(f32, @floatFromInt(a.height)) };
-        f.look = .{ 0, a.light_height, if (p.scene.misc[0] > 0.5) 1.0 / 2.2 else 1.0, 0 };
-        f.blob = .{ s.shadow_radius, s.shadow_strength, 0.02, 0 };
+        f.look = .{ if (r.emission != null) 1 else 0, a.light_height, if (p.scene.misc[0] > 0.5) 1.0 / 2.2 else 1.0, 0 };
+        f.blob = .{ s.shadow_radius, s.shadow_strength, 0.02, if (s.blend_directions) 1 else 0 };
         f.view_z = p.view_z;
         f.clips = r.clips;
         // The camera's axes in the world: right is horizontal, view up completes them.
@@ -325,8 +360,8 @@ pub const ImpostorEffect = struct {
             set.* = .{ .format = format };
         }
         const names = [2]struct { vs: [2][]const u8, fs: [2][]const u8, samplers: u32, uniforms: u32 }{
-            .{ .vs = shaders.impostor_vertex, .fs = shaders.impostor, .samplers = 1, .uniforms = 0 },
-            .{ .vs = shaders.impostor_normal_vertex, .fs = shaders.impostor_normal, .samplers = 2, .uniforms = 1 },
+            .{ .vs = shaders.impostor_vertex, .fs = shaders.impostor, .samplers = 2, .uniforms = 0 },
+            .{ .vs = shaders.impostor_normal_vertex, .fs = shaders.impostor_normal, .samplers = 3, .uniforms = 1 },
         };
         for (names, 0..) |n, i| {
             if (set.sprite[i] != null) continue;
@@ -391,6 +426,8 @@ pub const ImpostorEffect = struct {
         const blob_pipe = set.blob orelse return;
         const color = p.resolver.resolve(p.resolver.ctx, r.color.handle);
         const normal = p.resolver.resolve(p.resolver.ctx, (r.normal orelse r.color).handle);
+        // Bound even when the set has none: the shader only reads it when the frame block says there is one.
+        const emission = p.resolver.resolve(p.resolver.ctx, (r.emission orelse r.color).handle);
         var f = h.frame;
         f.lit_info[1] = h.first;
         f.view_proj = p.view_proj;
@@ -416,8 +453,13 @@ pub const ImpostorEffect = struct {
             sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &buffers, if (is_blob) 1 else 2);
             sdl.SDL_PushGPUVertexUniformData(p.cmd, 0, &f, @sizeOf(Frame));
             if (!is_blob) {
-                const bindings = [2]sdl.SDL_GPUTextureSamplerBinding{ .{ .texture = color, .sampler = sampler }, .{ .texture = normal, .sampler = sampler } };
-                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (normal_map) 2 else 1);
+                // The flat shader has the colour and the emission, the normal-map one the colour, the normal and the emission.
+                const bindings = [3]sdl.SDL_GPUTextureSamplerBinding{
+                    .{ .texture = color, .sampler = sampler },
+                    .{ .texture = if (normal_map) normal else emission, .sampler = sampler },
+                    .{ .texture = emission, .sampler = sampler },
+                };
+                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, if (normal_map) 3 else 2);
                 if (normal_map) sdl.SDL_PushGPUFragmentUniformData(p.cmd, 0, &h.shade, @sizeOf(Shade));
             }
             sdl.SDL_DrawGPUPrimitives(pass, 4, h.count, 0, 0);

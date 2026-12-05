@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 09dc7cf59485ba89de76ab9f3776c83f66aec1af811506d647e736e2c270a456
+// GabKit source SHA-256: 888ea9f88461eaaa3206cf2a00fb0daa741a74c12337f9d8a03a32b1ab13ecf7
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -24,30 +24,73 @@ struct main0_out
 struct main0_in
 {
     float2 v_uv [[user(locn0)]];
-    float3 v_colour [[user(locn1), flat]];
-    float3 v_dir [[user(locn2), flat]];
-    float3 v_tint [[user(locn3), flat]];
-    float4 v_flash [[user(locn4), flat]];
-    float4 v_fog [[user(locn5), flat]];
+    float2 v_uv2 [[user(locn1)]];
+    float2 v_mix [[user(locn2), flat]];
+    float3 v_colour [[user(locn3), flat]];
+    float3 v_dir [[user(locn4), flat]];
+    float3 v_tint [[user(locn5), flat]];
+    float4 v_flash [[user(locn6), flat]];
+    float4 v_fog [[user(locn7), flat]];
 };
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Shade& _47 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_normal [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_normalSmplr [[sampler(1)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Shade& _158 [[buffer(0)]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_normal [[texture(1)]], texture2d<float> t_emission [[texture(2)]], sampler t_colorSmplr [[sampler(0)]], sampler t_normalSmplr [[sampler(1)]], sampler t_emissionSmplr [[sampler(2)]])
 {
     main0_out out = {};
     float4 c = t_color.sample(t_colorSmplr, in.v_uv);
-    if (c.w < 0.5)
+    float wb = in.v_mix.x;
+    float4 _33;
+    if (wb > 0.0)
+    {
+        _33 = t_color.sample(t_colorSmplr, in.v_uv2);
+    }
+    else
+    {
+        _33 = c;
+    }
+    float4 c2 = _33;
+    float wa = (1.0 - wb) * c.w;
+    float wc = wb * c2.w;
+    float inv = 1.0 / fast::max(wa + wc, 9.9999997473787516355514526367188e-05);
+    if (mix(c.w, c2.w, wb) < 0.5)
     {
         discard_fragment();
     }
-    float3 nv = (t_normal.sample(t_normalSmplr, in.v_uv).xyz * 2.0) - float3(1.0);
-    float3 n = fast::normalize(((_47.right.xyz * nv.x) + (_47.up.xyz * nv.y)) + (_47.back.xyz * nv.z));
-    float3 sum = mix(_47.ground.xyz, _47.sky.xyz, float3((n.y * 0.5) + 0.5));
-    if (_47.sun_dir.w > 0.5)
+    float3 _79;
+    if (wb > 0.0)
     {
-        sum += (_47.sun_color.xyz * fast::clamp(dot(n, _47.sun_dir.xyz), 0.0, 1.0));
+        _79 = ((c.xyz * wa) + (c2.xyz * wc)) * inv;
+    }
+    else
+    {
+        _79 = c.xyz;
+    }
+    float3 albedo = _79;
+    float3 glow = float3(0.0);
+    if (in.v_mix.y > 0.5)
+    {
+        glow = t_emission.sample(t_emissionSmplr, in.v_uv).xyz;
+        if (wb > 0.0)
+        {
+            glow = ((glow * wa) + (t_emission.sample(t_emissionSmplr, in.v_uv2).xyz * wc)) * inv;
+        }
+    }
+    float3 nv = (t_normal.sample(t_normalSmplr, in.v_uv).xyz * 2.0) - float3(1.0);
+    if (wb > 0.0)
+    {
+        nv = ((nv * wa) + (((t_normal.sample(t_normalSmplr, in.v_uv2).xyz * 2.0) - float3(1.0)) * wc)) * inv;
+    }
+    float3 n = fast::normalize(((_158.right.xyz * nv.x) + (_158.up.xyz * nv.y)) + (_158.back.xyz * nv.z));
+    float3 sum = mix(_158.ground.xyz, _158.sky.xyz, float3((n.y * 0.5) + 0.5));
+    if (_158.sun_dir.w > 0.5)
+    {
+        sum += (_158.sun_color.xyz * fast::clamp(dot(n, _158.sun_dir.xyz), 0.0, 1.0));
     }
     sum += (in.v_colour * fast::clamp(dot(n, in.v_dir) + (0.4000000059604644775390625 * (1.0 - length(in.v_dir))), 0.0, 1.0));
-    float3 lin = (powr(c.xyz, float3(2.2000000476837158203125)) * in.v_tint) * sum;
+    float3 lin = (powr(albedo, float3(2.2000000476837158203125)) * in.v_tint) * sum;
+    if (in.v_mix.y > 0.5)
+    {
+        lin += powr(glow, float3(2.2000000476837158203125));
+    }
     if (in.v_flash.w > 0.0)
     {
         lin = mix(lin, in.v_flash.xyz, float3(in.v_flash.w));
@@ -56,15 +99,15 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Shade& _47 [[buffer(
     {
         lin = mix(lin, in.v_fog.xyz, float3(in.v_fog.w));
     }
-    float3 _175;
-    if (_47.misc.x > 0.5)
+    float3 _290;
+    if (_158.misc.x > 0.5)
     {
-        _175 = powr(fast::max(lin, float3(0.0)), float3(0.4545454680919647216796875));
+        _290 = powr(fast::max(lin, float3(0.0)), float3(0.4545454680919647216796875));
     }
     else
     {
-        _175 = lin;
+        _290 = lin;
     }
-    out.out_color = float4(_175, 1.0);
+    out.out_color = float4(_290, 1.0);
     return out;
 }

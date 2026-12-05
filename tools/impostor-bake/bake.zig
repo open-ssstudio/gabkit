@@ -1,7 +1,8 @@
 //! The impostor baker's core (docs/impostors.md): renders a model from the game's camera pitch, in a number of directions and a few frames of each
 //! clip, into one atlas of albedo and coverage and, optionally, a view-space normal map. It is a small CPU rasteriser over the posed
 //! triangles, so it draws what the game's model draws, sword included, with the model's real materials: base colour factor and texture, vertex
-//! colour, emissive, alpha masks, and the renderer's metal-rough response folded into the albedo. Supersampling gives anti-aliased coverage.
+//! colour, emissive, alpha masks, and the renderer's metal-rough response folded into the albedo. A model with emissive parts gets a separate
+//! emission map, so the glow does not take the lighting (`Options.emission`). Supersampling gives anti-aliased coverage.
 //! All cells share one size, the union of every frame's and direction's extent, so the card is as tight as the model allows.
 //!
 //! The bake is a pure function of its inputs: the same model and options give the same bytes.
@@ -24,6 +25,16 @@ pub const Source = struct {
 
 pub const ClipSpec = struct { name: []const u8, frames: u32 };
 
+/// What the baker does with a model's emissive parts.
+pub const Emission = enum {
+    /// A separate emission map when the model has an emissive material, and none otherwise.
+    auto,
+    /// Always write the map (black when the model glows nowhere), so a build can rely on the file.
+    always,
+    /// The emission is added to the albedo, which then takes the lighting: the baker's behaviour before the emission map.
+    fold,
+};
+
 pub const Options = struct {
     /// Names the output files: `<name>-color.png`, `<name>-normal.png`.
     name: []const u8 = "impostor",
@@ -42,6 +53,7 @@ pub const Options = struct {
     /// The atlas is as wide as whole cells fit in this many texels.
     atlas_width: u32 = 1024,
     normals: bool = true,
+    emission: Emission = .auto,
     /// A texel stays in the card where its coverage reaches this (0.5 is a plain cut). Lower keeps thin parts, swords and bones, at the
     /// price of fattening every edge by up to half a texel: coverage is scaled so the shader's alpha test at 0.5 cuts here.
     alpha_cut: f32 = 0.25,
@@ -54,6 +66,8 @@ pub const Baked = struct {
     color: []u8,
     /// The view-space normals, or empty.
     normal: []u8,
+    /// The emission as display-encoded (gamma 2.2) rgb, alpha 255 where the model is, or empty when the set has no emission map.
+    emission: []u8,
     /// The true coverage of every texel of `color`, for sprite frames that blend: one byte a texel.
     coverage: []u8,
 
@@ -63,7 +77,7 @@ pub const Baked = struct {
 
     /// Bytes of the textures.
     pub fn bytes(b: Baked) usize {
-        return b.color.len + b.normal.len;
+        return b.color.len + b.normal.len + b.emission.len;
     }
 };
 
@@ -109,6 +123,14 @@ fn metalFold(metallic: f32, roughness: f32) f32 {
 fn srgbToLinear(v: u8) f32 {
     const c = @as(f32, @floatFromInt(v)) / 255.0;
     return if (c <= 0.04045) c / 12.92 else std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
+}
+
+/// Whether any material glows: a non-zero emissive colour or an emissive texture.
+fn hasEmission(model: *const Model) bool {
+    for (model.mats) |m| {
+        if (m.emissive_image != null or m.emissive[0] > 0 or m.emissive[1] > 0 or m.emissive[2] > 0) return true;
+    }
+    return false;
 }
 
 /// The 4x4 of a node's local transform, column-major.
@@ -349,13 +371,17 @@ fn sample(img: Image, uv: [2]f32, wrap: [2]u8) [4]f32 {
 const Scratch = struct {
     zbuf: []f32,
     cbuf: [][3]f32,
+    /// Emission samples, empty when the emission folds into `cbuf`.
+    ebuf: [][3]f32,
     nbuf: [][3]f32,
     pos: [][3]f32,
     nrm: [][3]f32,
     cell_rgba: [][4]u8,
     cell_n: [][4]u8,
+    cell_e: [][4]u8,
     work_c: [][4]u8,
     work_n: [][4]u8,
+    work_e: [][4]u8,
 };
 
 const Ctx = struct { model: *const Model, images: []const ?Image, w: usize, h: usize };
@@ -406,8 +432,10 @@ fn rasterize(ctx: Ctx, ti: usize, s: Scratch) void {
                 const e = sample(img, uv, mat.wrap);
                 for (0..3) |k| em[k] *= e[k];
             }
+            const split = s.ebuf.len != 0;
             for (0..3) |k| {
-                s.cbuf[at][k] = tex[k] * mat.factor[k] * vc[k] + em[k];
+                s.cbuf[at][k] = tex[k] * mat.factor[k] * vc[k] + if (split) 0 else em[k];
+                if (split) s.ebuf[at][k] = em[k];
                 s.nbuf[at][k] = w0 * s.nrm[t[0]][k] + w1 * s.nrm[t[1]][k] + w2 * s.nrm[t[2]][k];
             }
         }
@@ -420,6 +448,7 @@ fn resolve(s: Scratch, cw: usize, ch: usize, ss: usize) void {
         var cover: f32 = 0;
         var c = [3]f32{ 0, 0, 0 };
         var n = [3]f32{ 0, 0, 0 };
+        var e = [3]f32{ 0, 0, 0 };
         for (0..ss) |j| for (0..ss) |i| {
             const at = (y * ss + j) * cw * ss + x * ss + i;
             if (std.math.isInf(s.zbuf[at])) continue;
@@ -427,12 +456,14 @@ fn resolve(s: Scratch, cw: usize, ch: usize, ss: usize) void {
             for (0..3) |k| {
                 c[k] += s.cbuf[at][k];
                 n[k] += s.nbuf[at][k];
+                if (s.ebuf.len != 0) e[k] += s.ebuf[at][k];
             }
         };
         const o = y * cw + x;
         if (cover == 0) {
             s.cell_rgba[o] = .{ 0, 0, 0, 0 };
             s.cell_n[o] = .{ 128, 128, 255, 0 };
+            if (s.ebuf.len != 0) s.cell_e[o] = .{ 0, 0, 0, 0 };
             continue;
         }
         const len = @max(@sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), 1e-6);
@@ -440,7 +471,9 @@ fn resolve(s: Scratch, cw: usize, ch: usize, ss: usize) void {
             const lin = std.math.clamp(c[k] / cover, 0, 1);
             s.cell_rgba[o][k] = @intFromFloat(@round(std.math.pow(f32, lin, 1.0 / 2.2) * 255));
             s.cell_n[o][k] = @intFromFloat(@round((n[k] / len * 0.5 + 0.5) * 255));
+            if (s.ebuf.len != 0) s.cell_e[o][k] = @intFromFloat(@round(std.math.pow(f32, std.math.clamp(e[k] / cover, 0, 1), 1.0 / 2.2) * 255));
         }
+        if (s.ebuf.len != 0) s.cell_e[o][3] = 255;
         s.cell_rgba[o][3] = @intFromFloat(@round(cover / @as(f32, @floatFromInt(ss * ss)) * 255));
         s.cell_n[o][3] = 255;
     };
@@ -450,6 +483,8 @@ fn resolve(s: Scratch, cw: usize, ch: usize, ss: usize) void {
 fn dilate(s: Scratch, w: usize, h: usize) void {
     @memcpy(s.work_c[0 .. w * h], s.cell_rgba);
     @memcpy(s.work_n[0 .. w * h], s.cell_n);
+    const split = s.ebuf.len != 0;
+    if (split) @memcpy(s.work_e[0 .. w * h], s.cell_e);
     for (0..h) |y| for (0..w) |x| {
         const o = y * w + x;
         if (s.work_c[o][3] != 0) continue;
@@ -468,6 +503,7 @@ fn dilate(s: Scratch, w: usize, h: usize) void {
         if (best) |q| {
             s.cell_rgba[o][0..3].* = s.work_c[q][0..3].*;
             s.cell_n[o][0..3].* = s.work_n[q][0..3].*;
+            if (split) s.cell_e[o][0..3].* = s.work_e[q][0..3].*;
         }
     };
 }
@@ -478,13 +514,18 @@ pub fn bake(gpa: std.mem.Allocator, src: Source, opt: Options) Error!Baked {
     if (!std.math.isFinite(opt.pixels_per_metre) or opt.pixels_per_metre <= 0 or opt.pixels_per_metre > 1024) return error.BadOptions;
     if (!std.math.isFinite(opt.scale) or opt.scale <= 0 or !std.math.isFinite(opt.pitch) or opt.pitch < 0 or opt.pitch >= std.math.pi / 2.0) return error.BadOptions;
     if (!std.math.isFinite(opt.alpha_cut) or opt.alpha_cut <= 0 or opt.alpha_cut > 0.5) return error.BadOptions;
-    var baked: Baked = .{ .arena = std.heap.ArenaAllocator.init(gpa), .layout = undefined, .color = &.{}, .normal = &.{}, .coverage = &.{} };
+    var baked: Baked = .{ .arena = std.heap.ArenaAllocator.init(gpa), .layout = undefined, .color = &.{}, .normal = &.{}, .emission = &.{}, .coverage = &.{} };
     errdefer baked.arena.deinit();
     const arena = baked.arena.allocator();
 
     const model = try buildModel(gpa, src);
     defer freeModel(gpa, model);
     const nv = model.vertex_count;
+    const split_emission = switch (opt.emission) {
+        .auto => hasEmission(&model),
+        .always => true,
+        .fold => false,
+    };
     const cam: Camera = .{ .s = @sin(opt.pitch), .c = @cos(opt.pitch) };
     const ppm = opt.pixels_per_metre;
     const ss = opt.supersample;
@@ -564,32 +605,40 @@ pub fn bake(gpa: std.mem.Allocator, src: Source, opt: Options) Error!Baked {
     const height = rows * ch;
     const color = try arena.alloc(u8, @as(usize, width) * height * 4);
     const normal = if (opt.normals) try arena.alloc(u8, color.len) else try arena.alloc(u8, 0);
+    const emission = if (split_emission) try arena.alloc(u8, color.len) else try arena.alloc(u8, 0);
     const coverage = try arena.alloc(u8, @as(usize, width) * height);
     @memset(color, 0);
     @memset(coverage, 0);
     for (0..normal.len / 4) |i| normal[i * 4 ..][0..4].* = .{ 128, 128, 255, 0 };
+    @memset(emission, 0);
 
     const sw = cw * ss;
     const sh = ch * ss;
     const scratch: Scratch = .{
         .zbuf = try gpa.alloc(f32, sw * sh),
         .cbuf = try gpa.alloc([3]f32, sw * sh),
+        .ebuf = try gpa.alloc([3]f32, if (split_emission) sw * sh else 0),
         .nbuf = try gpa.alloc([3]f32, sw * sh),
         .pos = pos,
         .nrm = nrm,
         .cell_rgba = try gpa.alloc([4]u8, cw * ch),
         .cell_n = try gpa.alloc([4]u8, cw * ch),
+        .cell_e = try gpa.alloc([4]u8, if (split_emission) cw * ch else 0),
         .work_c = try gpa.alloc([4]u8, cw * ch),
         .work_n = try gpa.alloc([4]u8, cw * ch),
+        .work_e = try gpa.alloc([4]u8, if (split_emission) cw * ch else 0),
     };
     defer {
         gpa.free(scratch.zbuf);
         gpa.free(scratch.cbuf);
+        gpa.free(scratch.ebuf);
         gpa.free(scratch.nbuf);
         gpa.free(scratch.cell_rgba);
         gpa.free(scratch.cell_n);
+        gpa.free(scratch.cell_e);
         gpa.free(scratch.work_c);
         gpa.free(scratch.work_n);
+        gpa.free(scratch.work_e);
     }
     const ctx: Ctx = .{ .model = &model, .images = src.images, .w = sw, .h = sh };
     const cut_scale = 0.5 / opt.alpha_cut;
@@ -624,6 +673,7 @@ pub fn bake(gpa: std.mem.Allocator, src: Source, opt: Options) Error!Baked {
                     color[at..][0..4].* = texel;
                     color[at + 3] = @intFromFloat(@min(255.0, @round(@as(f32, @floatFromInt(texel[3])) * cut_scale)));
                     if (opt.normals) normal[at..][0..4].* = scratch.cell_n[y * cw + x];
+                    if (split_emission) emission[at..][0..4].* = scratch.cell_e[y * cw + x];
                 };
             }
         }
@@ -631,11 +681,17 @@ pub fn bake(gpa: std.mem.Allocator, src: Source, opt: Options) Error!Baked {
     }
 
     const inv_ppm = 1.0 / ppm;
-    const textures = try arena.alloc(layout_mod.Texture, if (opt.normals) 2 else 1);
+    const textures = try arena.alloc(layout_mod.Texture, 1 + @as(usize, @intFromBool(opt.normals)) + @intFromBool(split_emission));
     textures[0] = .{ .kind = .color, .file = try std.fmt.allocPrint(arena, "{s}-color.png", .{opt.name}) };
-    if (opt.normals) textures[1] = .{ .kind = .normal, .file = try std.fmt.allocPrint(arena, "{s}-normal.png", .{opt.name}) };
+    var next: usize = 1;
+    if (opt.normals) {
+        textures[next] = .{ .kind = .normal, .file = try std.fmt.allocPrint(arena, "{s}-normal.png", .{opt.name}) };
+        next += 1;
+    }
+    if (split_emission) textures[next] = .{ .kind = .emission, .file = try std.fmt.allocPrint(arena, "{s}-emission.png", .{opt.name}) };
     baked.color = color;
     baked.normal = normal;
+    baked.emission = emission;
     baked.coverage = coverage;
     baked.layout = .{
         .directions = opt.directions,

@@ -20,6 +20,7 @@
 //!                                                              the graphics preset (docs/host.md "Graphics presets") as a ceiling on the shadows, fog, AO, depth of field and post tier
 //!                                                              of the scene: `high` is the scene as asked, `auto` is this GPU's level. With the flag the scene asks for post tier `high`; also acts on `--ground-fog --iso`'s shadows and fog. Not with `--check`.
 //!   zig build crowd-demo -- --impostors [--night]             the crowd as impostors (GKIT-107, docs/impostors.md); `--imp-ab` alternates 3D and impostors every two seconds
+//!                                                              `--imp-blend` blends the two nearest facings (use it with `--spin`); `--imp-glow` gives the soldier emissive eyes, baked to an emission map
 //!                                                              (the switch is only what the scene lists: `vat_instances` or the effect); `--imp-bake DIR` bakes the atlas, writes its PNGs and exits;
 //!                                                              `--spin` turns every unit, `--zoom H` the camera's height in metres, `--px N` the world's pixel height, `--model F.glb` the crowd's model
 //!   zig build lights-demo -- ...                               the same with --night: the horde at night (G3-3), see below
@@ -65,7 +66,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso [--around]]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-blend] [--imp-glow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso [--around]]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -1851,6 +1852,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var imp_clips: ?[]const u8 = null;
     var imp_states = false;
     var imp_haze = false;
+    var imp_blend = false;
+    var imp_glow = false;
     var spin = false;
     var zoom: ?f32 = null;
     var focus: [2]f32 = .{ -6, 0 };
@@ -2030,6 +2033,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             i += 1;
             ground_seed = try std.fmt.parseInt(u32, args[i], 10);
             seed_given = true;
+        } else if (std.mem.eql(u8, arg, "--imp-blend")) {
+            imp_blend = true;
+        } else if (std.mem.eql(u8, arg, "--imp-glow")) {
+            imp_glow = true;
         } else if (std.mem.eql(u8, arg, "--impostors")) {
             imp = true;
         } else if (std.mem.eql(u8, arg, "--imp-ab")) {
@@ -2141,6 +2148,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("{s}", .{usage});
         return error.InvalidArguments;
     }
+    if ((imp_blend or imp_glow) and !imp) return error.InvalidArguments;
     if ((imp or imp_bake != null) and (classic or ground or rain or thick or showcase or fog or field_on or wade)) return error.InvalidArguments;
     const chosen = mode orelse if (imp_bake != null) Mode.check else {
         std.debug.print("{s}", .{usage});
@@ -2163,7 +2171,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         at = @round(at * 60) / 60;
     }
     const a = init.gpa;
-    const loaded = try Assets.load(a, init.io, baker, work, thick, model, horde_path);
+    const loaded = try Assets.load(a, init.io, baker, work, thick or imp_glow, model, horde_path);
     defer loaded.deinit(a);
     var set: ?ImpostorSet = null;
     defer if (set) |*x| x.deinit(a);
@@ -2296,7 +2304,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         try demo.imp.?.prepare();
         demo.imp_on = true;
         demo.imp_ab = imp_ab;
-        demo.imp_settings = .{ .instances = &.{}, .normal_map = imp_normal, .shadow = imp_shadow };
+        demo.imp_settings = .{ .instances = &.{}, .normal_map = imp_normal, .shadow = imp_shadow, .blend_directions = imp_blend };
         demo.imp_sprites = try a.alloc(impostor.Impostor, demo.crowd.len);
     }
     if (rain) {
@@ -2341,7 +2349,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
 const ImpostorSet = struct {
     arena: std.heap.ArenaAllocator,
     layout: impostor.Layout,
-    images: [2]impostor.Image,
+    images: [3]impostor.Image,
     image_count: usize,
 
     fn deinit(set: *ImpostorSet, a: std.mem.Allocator) void {

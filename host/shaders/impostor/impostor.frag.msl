@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 09dc7cf59485ba89de76ab9f3776c83f66aec1af811506d647e736e2c270a456
+// GabKit source SHA-256: 888ea9f88461eaaa3206cf2a00fb0daa741a74c12337f9d8a03a32b1ab13ecf7
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -12,35 +12,70 @@ struct main0_out
 struct main0_in
 {
     float2 v_uv [[user(locn0)]];
-    float3 v_light [[user(locn1), flat]];
-    float4 v_flash [[user(locn2), flat]];
-    float4 v_fog [[user(locn3), flat]];
+    float2 v_uv2 [[user(locn1)]];
+    float2 v_mix [[user(locn2), flat]];
+    float3 v_light [[user(locn3), flat]];
+    float4 v_flash [[user(locn4), flat]];
+    float4 v_fog [[user(locn5), flat]];
 };
 
-fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> t_color [[texture(0)]], sampler t_colorSmplr [[sampler(0)]])
+fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> t_color [[texture(0)]], texture2d<float> t_emission [[texture(1)]], sampler t_colorSmplr [[sampler(0)]], sampler t_emissionSmplr [[sampler(1)]])
 {
     main0_out out = {};
     float4 c = t_color.sample(t_colorSmplr, in.v_uv);
-    if (c.w < 0.5)
+    float wb = in.v_mix.x;
+    float4 _33;
+    if (wb > 0.0)
+    {
+        _33 = t_color.sample(t_colorSmplr, in.v_uv2);
+    }
+    else
+    {
+        _33 = c;
+    }
+    float4 c2 = _33;
+    float wa = (1.0 - wb) * c.w;
+    float wc = wb * c2.w;
+    float inv = 1.0 / fast::max(wa + wc, 9.9999997473787516355514526367188e-05);
+    if (mix(c.w, c2.w, wb) < 0.5)
     {
         discard_fragment();
     }
-    out.out_color = float4(c.xyz * in.v_light, 1.0);
+    float3 _79;
+    if (wb > 0.0)
+    {
+        _79 = ((c.xyz * wa) + (c2.xyz * wc)) * inv;
+    }
+    else
+    {
+        _79 = c.xyz;
+    }
+    float3 albedo = _79;
+    float3 glow = float3(0.0);
+    if (in.v_mix.y > 0.5)
+    {
+        glow = t_emission.sample(t_emissionSmplr, in.v_uv).xyz;
+        if (wb > 0.0)
+        {
+            glow = ((glow * wa) + (t_emission.sample(t_emissionSmplr, in.v_uv2).xyz * wc)) * inv;
+        }
+    }
+    out.out_color = float4((albedo * in.v_light) + glow, 1.0);
     if (in.v_flash.w > 0.0)
     {
-        float4 _54 = out.out_color;
-        float3 _61 = mix(_54.xyz, in.v_flash.xyz, float3(in.v_flash.w));
-        out.out_color.x = _61.x;
-        out.out_color.y = _61.y;
-        out.out_color.z = _61.z;
+        float4 _146 = out.out_color;
+        float3 _153 = mix(_146.xyz, in.v_flash.xyz, float3(in.v_flash.w));
+        out.out_color.x = _153.x;
+        out.out_color.y = _153.y;
+        out.out_color.z = _153.z;
     }
     if (in.v_fog.w > 0.0)
     {
-        float4 _78 = out.out_color;
-        float3 _85 = mix(_78.xyz, in.v_fog.xyz, float3(in.v_fog.w));
-        out.out_color.x = _85.x;
-        out.out_color.y = _85.y;
-        out.out_color.z = _85.z;
+        float4 _168 = out.out_color;
+        float3 _175 = mix(_168.xyz, in.v_fog.xyz, float3(in.v_fog.w));
+        out.out_color.x = _175.x;
+        out.out_color.y = _175.y;
+        out.out_color.z = _175.z;
     }
     return out;
 }

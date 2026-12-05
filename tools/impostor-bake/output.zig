@@ -1,4 +1,4 @@
-//! What `impostor-bake` writes: the atlas PNGs, the manifest (`<name>.zon`), the generated module with typed clip ids (`<name>.zig`), and,
+//! What `impostor-bake` writes: the atlas PNGs (colour, normal and, for a model that glows, emission), the manifest (`<name>.zon`), the generated module with typed clip ids (`<name>.zig`), and,
 //! on request, plain sprite frames with a `sprites.anim.zon` that `sprite-bake` accepts.
 const std = @import("std");
 const bake = @import("bake.zig");
@@ -25,6 +25,7 @@ pub fn writeSet(a: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8,
         const pixels = switch (t.kind) {
             .color => baked.color,
             .normal => baked.normal,
+            .emission => baked.emission,
             else => continue,
         };
         const png = try image.encode(a, pixels, baked.layout.width, baked.layout.height);
@@ -119,7 +120,9 @@ pub fn writeFrames(a: std.mem.Allocator, io: Io, dir: []const u8, baked: bake.Ba
                     };
                     const lit = 0.5 + 0.7 * @max(0, (n[0] * frame_light[0] + n[1] * frame_light[1] + n[2] * frame_light[2]) / len);
                     for (0..3) |c| {
-                        const lin = std.math.pow(f32, @as(f32, @floatFromInt(baked.color[at + c])) / 255.0, 2.2) * lit;
+                        // The glow is not lit: it comes back on top of the lit albedo.
+                        const glow = if (baked.emission.len != 0) std.math.pow(f32, @as(f32, @floatFromInt(baked.emission[at + c])) / 255.0, 2.2) else 0;
+                        const lin = std.math.pow(f32, @as(f32, @floatFromInt(baked.color[at + c])) / 255.0, 2.2) * lit + glow;
                         const srgb = if (lin <= 0.0031308) lin * 12.92 else 1.055 * std.math.pow(f32, lin, 1.0 / 2.4) - 0.055;
                         pixels[o + c] = @intFromFloat(@round(std.math.clamp(srgb, 0, 1) * 255));
                     }

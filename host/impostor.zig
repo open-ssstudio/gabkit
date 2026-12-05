@@ -11,6 +11,10 @@ pub const shaders = @import("src/impostor/shaders.zig");
 pub const ImpostorEffect = impostor.ImpostorEffect;
 /// The settings of one scene: its enemies and how they are lit and shadowed.
 pub const Impostors3d = impostor.Impostors3d;
+/// A unit's height on the screen in pixels, and the thresholds and the call that choose between its model and its card.
+pub const screenHeight = impostor.screenHeight;
+pub const CardSwitch = impostor.CardSwitch;
+pub const useCard = impostor.useCard;
 /// One enemy: where it stands, which way it faces and which frame of which clip it shows.
 pub const Impostor = impostor.Impostor;
 /// A baked set as the game holds it: the manifest and the texture files.

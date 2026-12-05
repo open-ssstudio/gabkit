@@ -228,3 +228,80 @@ test "the model's own import settings stay, the request adds to them, and a clas
     req.clips = &loop;
     try std.testing.expectError(error.SidecarModeConflict, pipeline.bakeModel(a, io, req));
 }
+
+/// The cube with an orange `emissiveFactor`, in its own folder with the files it names. `a` is an arena: nothing is freed.
+fn glowingCube(a: std.mem.Allocator, dir: []const u8) ![]const u8 {
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const src = "tests/fixtures/assets-project";
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ dir, "models" }));
+    try cwd.createDirPath(io, try std.fs.path.join(a, &.{ dir, "textures" }));
+    const text = try cwd.readFileAlloc(io, cube, a, .limited(1 << 20));
+    const glowing = try std.mem.replaceOwned(u8, a, text, "\"doubleSided\": true", "\"emissiveFactor\": [1, 0.4, 0], \"doubleSided\": true");
+    try std.testing.expect(glowing.len > text.len);
+    const model = try std.fs.path.join(a, &.{ dir, "models", "cube.gltf" });
+    try cwd.writeFile(io, .{ .sub_path = model, .data = glowing });
+    for ([_][]const u8{ "models/cube.bin", "textures/hero.png" }) |file| {
+        const bytes = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ src, file }), a, .limited(1 << 22));
+        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, file }), .data = bytes });
+    }
+    return model;
+}
+
+test "a glowing model bakes its emission to its own map, and the albedo no longer holds it" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const model = try glowingCube(arena.allocator(), scratch ++ "/glow");
+    var req = request(model, scratch ++ "/glow-work");
+    req.name = "cube";
+    var split = try pipeline.bakeModel(a, io, req);
+    defer split.deinit();
+    req.emission = .fold;
+    var folded = try pipeline.bakeModel(a, io, req);
+    defer folded.deinit();
+    try layout_mod.validate(split.layout);
+    try std.testing.expect(split.layout.textureOf(.emission) != null);
+    try std.testing.expectEqualStrings("cube-emission.png", split.layout.textureOf(.emission).?.file);
+    try std.testing.expect(folded.layout.textureOf(.emission) == null and folded.emission.len == 0);
+    try std.testing.expectEqual(split.color.len, split.emission.len);
+    // The same cells, the same cover; the glow is orange, so red leads green, and every texel the model covers has it.
+    try std.testing.expectEqualSlices(u8, split.coverage, folded.coverage);
+    var glowing: usize = 0;
+    var darker: usize = 0;
+    var i: usize = 0;
+    while (i < split.color.len) : (i += 4) {
+        if (split.coverage[i / 4] < 128) continue;
+        const e = split.emission[i..][0..4];
+        try std.testing.expect(e[3] == 255);
+        if (e[0] > 100 and e[0] > e[1]) glowing += 1;
+        // Taking the glow out of the albedo never makes a texel brighter, and makes the lit part of the cube darker.
+        for (0..3) |c| try std.testing.expect(split.color[i + c] <= folded.color[i + c]);
+        if (split.color[i] < folded.color[i]) darker += 1;
+    }
+    try std.testing.expect(glowing > 20);
+    try std.testing.expect(darker > 20);
+    // Outside the model nothing glows.
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, split.emission[0..4]);
+
+    // The files: the emission PNG is the map, byte for byte, and the sprite frames carry the glow.
+    const dir = scratch ++ "/glow-out";
+    try output.writeSet(a, io, dir, "cube", split);
+    const png = try std.Io.Dir.cwd().readFileAlloc(io, dir ++ "/cube-emission.png", a, .limited(1 << 24));
+    defer a.free(png);
+    const dec = try image.decode(a, png);
+    defer a.free(dec.rgba);
+    try std.testing.expectEqualSlices(u8, split.emission, dec.rgba);
+
+    // A model that does not glow has no map, unless one is asked for, and then it is black.
+    var plain = try pipeline.bakeModel(a, io, request(cube, scratch ++ "/noglow"));
+    defer plain.deinit();
+    try std.testing.expect(plain.emission.len == 0 and plain.layout.textureOf(.emission) == null);
+    var always_req = request(cube, scratch ++ "/noglow");
+    always_req.emission = .always;
+    var always = try pipeline.bakeModel(a, io, always_req);
+    defer always.deinit();
+    try std.testing.expectEqual(always.color.len, always.emission.len);
+    for (always.emission, 0..) |b, k| if (k % 4 != 3) try std.testing.expectEqual(@as(u8, 0), b);
+}
