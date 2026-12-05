@@ -5718,7 +5718,7 @@ test "cracks sit on the texel grid for a region of odd size" {
     try std.testing.expect(inked > 3);
 }
 
-// UI nodes: fill, filter and tile on a command (docs/ui-stack.md, "Fill, tile and filter").
+// UI nodes: fill, filter and tile on a command (docs/ui-stack.md, "Fill, filter, tile and paint pivot").
 
 const node_out = 16;
 const NodePixels = [node_out * node_out * 4]u8;
@@ -5944,83 +5944,6 @@ test "a node filter beats the default, the layer's entry beats the node, and a n
     try std.testing.expectEqualSlices(u8, &nine_linear, &got);
 }
 
-fn nodeArt() [8 * 8 * 4]u8 {
-    var pixels: [8 * 8 * 4]u8 = undefined;
-    for (0..8) |y| for (0..8) |x| {
-        const edge = x == 0 or y == 0 or x == 7 or y == 7;
-        const stripe = (x + y) % 4 < 2;
-        pixels[(y * 8 + x) * 4 ..][0..4].* = if (edge) .{ 250, 220, 90, 255 } else if (stripe) .{ @intCast(60 + x * 20), 150, @intCast(255 - y * 25), 255 } else .{ 30, @intCast(70 + y * 15), 140, 255 };
-    };
-    return pixels;
-}
-
-test "render the UI node features to artifacts/ui-nodes.png" {
-    var device = try materialDevice();
-    defer sdl.SDL_Quit();
-    defer device.deinit();
-    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 512 });
-    defer drawer.deinit();
-    const art = nodeArt();
-    const tex = try drawer.loadRgba(&art, 8, 8, 32);
-    defer drawer.releaseTexture(tex);
-    const textures = [_]?gpu.Texture{tex};
-    const w = 5 * 96 + 8;
-    const h = 4 * 96 + 8;
-    var target = try gpu.Offscreen.init(device, w, h);
-    defer target.deinit();
-    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
-    var commands: [40]ui.draw.Command = undefined;
-    var n: usize = 0;
-    const Cell = struct {
-        fn at(col: usize, row: usize) ui.draw.Rect {
-            return .{ .x = 8 + @as(f32, @floatFromInt(col)) * 96, .y = 8 + @as(f32, @floatFromInt(row)) * 96, .w = 80, .h = 80 };
-        }
-    };
-    const whole: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
-    // Row 0: a sweep at four amounts, then from 90 degrees counterclockwise.
-    const rings = [_]ui.schema.Fill{
-        .{ .amount = 0.25 },
-        .{ .amount = 0.5 },
-        .{ .amount = 0.8 },
-        .{ .amount = 1 },
-        .{ .amount = 0.4, .clockwise = false, .start_angle = 90 },
-    };
-    for (rings, 0..) |f, i| {
-        commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = Cell.at(i, 0), .tint = white, .fill = f } };
-        n += 1;
-    }
-    // Row 1: bars from each edge, then a nine-slice bar and a nine-slice sweep.
-    const bars = [_]ui.schema.Fill.Mode{ .from_start, .from_end, .from_top, .from_bottom };
-    for (bars, 0..) |kind, i| {
-        commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = Cell.at(i, 1), .tint = white, .fill = .{ .amount = 0.6, .kind = kind } } };
-        n += 1;
-    }
-    commands[n] = .{ .nine_slice = .{ .texture = 0, .src = whole, .dst = Cell.at(4, 1), .border = 2, .dst_border = 16, .tint = white, .fill = .{ .amount = 0.55, .kind = .radial } } };
-    n += 1;
-    // Row 2: a nine-slice bar, then the tile at offsets 0 and 0.25 (point), linear and sharp.
-    commands[n] = .{ .nine_slice = .{ .texture = 0, .src = whole, .dst = Cell.at(0, 2), .border = 2, .dst_border = 16, .tint = white, .fill = .{ .amount = 0.6, .kind = .from_start } } };
-    n += 1;
-    const tiles = [_]struct { x: f32, filter: ?gpu.Filter }{ .{ .x = 0, .filter = null }, .{ .x = 2, .filter = null }, .{ .x = 0, .filter = .linear }, .{ .x = 2, .filter = .sharp } };
-    for (tiles, 1..) |t, i| {
-        commands[n] = .{ .quad = .{ .texture = 0, .src = .{ .x = t.x, .y = 0, .w = 20, .h = 20 }, .dst = Cell.at(i, 2), .tint = white, .repeat = true, .filter = t.filter } };
-        n += 1;
-    }
-    // Row 3: one sprite at 2.5x with the three filters, then a filled tile.
-    for ([_]gpu.Filter{ .point, .linear, .sharp }, 0..) |f, i| {
-        var dst = Cell.at(i, 3);
-        dst.w = 20;
-        dst.h = 20;
-        commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = dst, .tint = white, .filter = f } };
-        n += 1;
-    }
-    commands[n] = .{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 20, .h = 20 }, .dst = Cell.at(3, 3), .tint = white, .repeat = true, .fill = .{ .amount = 0.6 } } };
-    n += 1;
-    try drawer.enableSharp();
-    _ = try drawer.render(target, .{ .clear = .{ .r = 20, .g = 24, .b = 36, .a = 255 }, .layers = &.{.{ .ui = .{ .commands = commands[0..n], .textures = &textures } }} });
-    try std.Io.Dir.cwd().createDirPath(std.testing.io, "artifacts");
-    try target.writePng(std.testing.allocator, "artifacts/ui-nodes.png");
-}
-
 test "glyph uploads taken for a frame that skips the present reach the next frame that draws" {
     var device = try materialDevice();
     defer sdl.SDL_Quit();
@@ -6050,4 +5973,158 @@ test "glyph uploads taken for a frame that skips the present reach the next fram
     _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .ui_commands = &commands, .text = next });
     try target.readRgba(&pixels);
     for (0..64) |i| try std.testing.expect(pixels[i * 4] > 200);
+}
+
+test "a tile of exactly one repeat stays a tile as it scrolls: one patched command, no rebuild" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var cached = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer cached.deinit();
+    var fresh = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer fresh.deinit();
+    try cached.enableSharp();
+    try fresh.enableSharp();
+    const atlas = tileAtlas();
+    const tex = try cached.loadRgba(&atlas, tile_w, tile_h, tile_w * 4);
+    defer cached.releaseTexture(tex);
+    const textures = [_]?gpu.Texture{tex};
+    var target = try gpu.Offscreen.init(device, node_out, node_out);
+    defer target.deinit();
+    const clear: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    for ([_]gpu.Filter{ .point, .sharp }) |filter| {
+        var q = nodeQuad();
+        q.repeat = true;
+        q.filter = filter;
+        var commands = [_]ui.draw.Command{.{ .quad = q }};
+        var got: NodePixels = undefined;
+        var want: NodePixels = undefined;
+        const builds = cached.prefix_builds;
+        const patches = cached.prefix_patches;
+        // The window is one repeat across and down at offset 0, then moves an eighth of a tile across and a quarter of one down a frame, through a whole tile.
+        for (0..10) |i| {
+            commands[0].quad.src.x = @as(f32, @floatFromInt(i)) * 0.5;
+            commands[0].quad.src.y = @as(f32, @floatFromInt(i)) * 0.25;
+            const stats = try cached.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures, .revision = 100 + i, .patched = if (i == 0) null else .{ .begin = 0, .end = 1 } } }} });
+            try std.testing.expectEqual(1, stats.quads);
+            try target.readRgba(&got);
+            _ = try fresh.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures } }} });
+            try target.readRgba(&want);
+            try std.testing.expectEqualSlices(u8, &want, &got);
+        }
+        try std.testing.expectEqual(builds + 1, cached.prefix_builds);
+        try std.testing.expectEqual(patches + 9, cached.prefix_patches);
+        // At offset 0 the one repeat is the texture across the node, and it repeats at the seam: linear blends in the far edge.
+        commands[0].quad.src = .{ .x = 0, .y = 0, .w = tile_w, .h = tile_h };
+        commands[0].quad.filter = .linear;
+        _ = try fresh.render(target, .{ .clear = clear, .layers = &.{.{ .ui = .{ .commands = &commands, .textures = &textures } }} });
+        try target.readRgba(&want);
+        const first = tileTexel(0, 0);
+        const last = tileTexel(tile_w - 1, 0);
+        // Only red, which does not change down the texture, so the rows blending at the top edge do not matter.
+        const blend = 0.625 * @as(f32, @floatFromInt(first[0])) + 0.375 * @as(f32, @floatFromInt(last[0]));
+        try std.testing.expect(@abs(@as(f32, @floatFromInt(want[0])) - blend) <= 2);
+    }
+}
+
+/// A text engine with one page of 8 x 16 texels whose rows the test fills, for the held-upload tests.
+const BandFont = struct {
+    const atlas_id = 3;
+    const page_w = 8;
+    const page_h = 16;
+    pixels: [page_w * page_h]u8 = @splat(0),
+    staged: [1]api.Upload = undefined,
+    pending: bool = false,
+
+    fn style(_: *anyopaque, _: []const u8) api.Error!api.StyleId {
+        return 0;
+    }
+    fn layout(_: *anyopaque, _: *const api.Request) api.Error!api.Layout {
+        return .{ .id = @fromBackingInt(@intCast(0)), .metrics = .{ .w = page_w, .h = page_h, .baseline = page_h, .lines = 1 } };
+    }
+    fn glyphs(_: *anyopaque, _: api.LayoutId) []const api.Glyph {
+        return &.{};
+    }
+    fn release(_: *anyopaque, _: api.LayoutId) void {}
+    fn atlasInfo(_: *anyopaque, _: u16) api.AtlasInfo {
+        return .{ .w = page_w, .h = page_h, .mode = .bitmap };
+    }
+    fn takeUploads(ptr: *anyopaque) []const api.Upload {
+        const f: *BandFont = @ptrCast(@alignCast(ptr));
+        if (!f.pending) return &.{};
+        f.pending = false;
+        return &f.staged;
+    }
+    fn engine(font: *BandFont) api.Engine {
+        return .{ .ptr = font, .vtable = &.{ .style = style, .layout = layout, .glyphs = glyphs, .release = release, .atlasInfo = atlasInfo, .takeUploads = takeUploads } };
+    }
+
+    /// The engine writes `value` into rows `top` to `end` of its page and stages them as one upload, then the caller takes it.
+    fn write(font: *BandFont, top: u32, end: u32, value: u8) gpu.Text {
+        @memset(font.pixels[top * page_w .. end * page_w], value);
+        font.staged = .{.{ .atlas = atlas_id, .x = 0, .y = top, .w = page_w, .h = end - top, .pixels = font.pixels[top * page_w .. end * page_w] }};
+        font.pending = true;
+        return .capture(font.engine());
+    }
+};
+
+fn bandGlyph() ui.draw.Command {
+    const src: api.Rect = .{ .x = 0, .y = 0, .w = BandFont.page_w, .h = BandFont.page_h };
+    return .{ .glyph = .{ .atlas = BandFont.atlas_id, .mode = .bitmap, .src = src, .dst = src, .tint = .white } };
+}
+
+test "held glyph uploads of many skipped frames stay one page, and the next frame draws the newest rows" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .bitmap = .{ .width = 8, .height = 16, .layers = 1 } });
+    defer drawer.deinit();
+    var reference = try gpu.Drawer.init(std.testing.allocator, device, .{ .bitmap = .{ .width = 8, .height = 16, .layers = 1 } });
+    defer reference.deinit();
+    var target = try gpu.Offscreen.init(device, 8, 16);
+    defer target.deinit();
+    var font: BandFont = .{};
+    var ref_font: BandFont = .{};
+    const commands = [_]ui.draw.Command{bandGlyph()};
+    const clear: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    // Two thousand skipped frames, each rewriting a band that overlaps or touches the last one: they join into one.
+    for (0..2000) |i| {
+        const top: u32 = @intCast((i * 3) % 12);
+        try drawer.holdText(font.write(top, top + 4, @intCast(40 + i % 200)));
+        try std.testing.expect(drawer.queued.items.len <= 2);
+        try std.testing.expect(drawer.upload_pixels.items.len <= BandFont.page_w * BandFont.page_h);
+    }
+    drawer.queued.clearRetainingCapacity();
+    drawer.upload_pixels.clearRetainingCapacity();
+    font.pixels = @splat(0);
+    // Bands that overlap join with the newer rows on top; a band apart stays apart until one touches both.
+    try drawer.holdText(font.write(0, 6, 10));
+    try drawer.holdText(font.write(4, 10, 20));
+    try std.testing.expectEqual(1, drawer.queued.items.len);
+    try drawer.holdText(font.write(12, 16, 30));
+    try std.testing.expectEqual(2, drawer.queued.items.len);
+    try drawer.holdText(font.write(10, 12, 40));
+    try std.testing.expectEqual(1, drawer.queued.items.len);
+    try std.testing.expectEqual(BandFont.page_w * BandFont.page_h, drawer.upload_pixels.items.len);
+    // The frame that draws takes nothing new, and shows rows 0..3 as 10, 4..9 as 20, 10..11 as 40 and 12..15 as 30.
+    _ = try drawer.render(target, .{ .clear = clear, .ui_commands = &commands, .text = .capture(font.engine()) });
+    var got: [8 * 16 * 4]u8 = undefined;
+    try target.readRgba(&got);
+    // The same page uploaded whole on one frame is the picture it must give.
+    ref_font.pixels = font.pixels;
+    ref_font.staged = .{.{ .atlas = BandFont.atlas_id, .x = 0, .y = 0, .w = BandFont.page_w, .h = BandFont.page_h, .pixels = &ref_font.pixels }};
+    ref_font.pending = true;
+    _ = try reference.render(target, .{ .clear = clear, .ui_commands = &commands, .text = .capture(ref_font.engine()) });
+    var want: [8 * 16 * 4]u8 = undefined;
+    try target.readRgba(&want);
+    try std.testing.expectEqualSlices(u8, &want, &got);
+    // And the rows really are the four values: brighter further down the list 10 < 20 < 40, with 30 in between.
+    const red = struct {
+        fn row(pixels: *const [8 * 16 * 4]u8, y: usize) u8 {
+            return pixels[y * 8 * 4];
+        }
+    };
+    try std.testing.expect(red.row(&got, 0) < red.row(&got, 5));
+    try std.testing.expect(red.row(&got, 5) < red.row(&got, 13));
+    try std.testing.expect(red.row(&got, 13) < red.row(&got, 10));
 }

@@ -329,7 +329,7 @@ pub const Batch = struct {
 
     /// Null when the clip is empty, so nothing is drawn. `tiled` sprites and runs under a material, a soft mask or a blend
     /// the sharp shaders do not cover draw `sharp` as `point`.
-    fn begin(batch: *Batch, s: Sprite, requested: Sample, glyph: GlyphStyle, tiled: bool) ?Begin {
+    inline fn begin(batch: *Batch, s: Sprite, requested: Sample, glyph: GlyphStyle, tiled: bool) ?Begin {
         const pipeline = SpritePipeline.forBlend(s.blend);
         const sample = if (tiled or batch.material != 0 or pipeline != .alpha or !std.meta.eql(batch.mask, draw.no_masks)) requested.unsharp() else requested;
         std.debug.assert(!s.premultiplied_input or pipeline != .alpha);

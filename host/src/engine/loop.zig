@@ -369,19 +369,30 @@ pub fn Loop(comptime Game: type) type {
             if (comptime live_mod.enabled) try self.drawNotice(&f);
             if (f.skip_present) self.holdText(&f) else for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
-                if (failedHere(app, .present, entry.id)) continue;
+                if (failedHere(app, .present, entry.id)) {
+                    // The held failure skips the render plugin's present as a skipped frame does: its glyph uploads wait.
+                    if (entry.id == gk_world.typeId(render)) self.holdText(&f);
+                    continue;
+                }
                 try app.checkAs(.present, entry.name, entry.id, hook(&f, entry.state));
             }
         }
 
-        /// A frame that skips its present still captured the text engine's glyph uploads in `draw`, and the engine hands
-        /// each out once: the drawer keeps them for the next frame that presents (`Drawer.holdText`). A game that replaced
-        /// the render plugin owns its drawer, and holds them itself.
+        /// A frame whose present does not run (`skipPresent`, or a held failure of the render plugin's present) still
+        /// captured the text engine's glyph uploads in `draw`, and the engine hands each out once: the drawer keeps them
+        /// for the next frame that presents (`Drawer.holdText`). A game that replaced the render plugin owns its drawer,
+        /// and holds them itself. An atlas with no layer left for them ends the run, as the render plugin's present does.
         fn holdText(self: *Self, f: *const Frame) void {
             const text = f.text orelse return;
             const state = self.core.context().get(render) orelse return;
             const drawer = &(state.drawer orelse return);
-            drawer.holdText(text) catch |failure| sdl.SDL_Log("engine: a skipped frame's glyph uploads could not be kept: %s", @errorName(failure).ptr);
+            drawer.holdText(text) catch |failure| switch (failure) {
+                error.AtlasCapacity => {
+                    sdl.SDL_Log("%s", sdl.SDL_GetError());
+                    app_mod.quit(f.ctx);
+                },
+                else => sdl.SDL_Log("engine: a skipped frame's glyph uploads could not be kept: %s", @errorName(failure).ptr),
+            };
         }
 
         /// The plugin `frame` hooks, then the game's; skipped while a failure is held. Also the replay of a `frame` record.

@@ -3839,22 +3839,16 @@ pub const Drawer = struct {
         }
     }
 
-    /// A UI quad. A tile (`q.repeat`) is a sprite tiled through `Sprite.tile`: its source is a window onto the whole
-    /// texture, which runs past it, so the window's size is the repeat count and its origin the scroll. With a fill the
-    /// pieces carry the window's texels themselves, drawn with the same repeating samplers.
+    /// A UI quad. A tile (`q.repeat`) draws its source as a window onto the whole texture, which runs past it: the window's
+    /// size is the repeat count and its origin the scroll. It is always one piece with the repeating samplers, so a window
+    /// of exactly one repeat is still a tile: the sampler, `sharp` fallback and run do not change with the scroll, and a
+    /// scrolling tile patches in place. With a fill the pieces carry the window's texels the same way.
     fn uiQuad(geometry: *batch.Batch, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
-        const w: f32 = @floatFromInt(texture.width);
-        const h: f32 = @floatFromInt(texture.height);
-        var s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
-        if (q.repeat) {
-            for ([_]f32{ q.src.x, q.src.y, q.src.w, q.src.h }) |v| if (!std.math.isFinite(v)) return error.InvalidSpriteTile;
-            if (q.fill) |f| return geometry.filled(s, sample, q.affine, f, q.dst, true);
-            s.src = .{ .x = 0, .y = 0, .w = w, .h = h };
-            const rx = q.src.w / w;
-            const ry = q.src.h / h;
-            // `Batch.quad` samples from minus the scroll, along the sign of the repeat.
-            s.tile = .{ .repeat = .{ rx, ry }, .scroll = .{ -q.src.x / w * std.math.sign(rx), -q.src.y / h * std.math.sign(ry) } };
-        } else if (q.fill) |f| return geometry.filled(s, sample, q.affine, f, q.dst, false);
+        const s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
+        if (q.repeat) for ([_]f32{ q.src.x, q.src.y, q.src.w, q.src.h }) |v| if (!std.math.isFinite(v)) return error.InvalidSpriteTile;
+        if (q.fill) |f| return geometry.filled(s, sample, q.affine, f, q.dst, q.repeat);
+        // A whole bar is the plain quad's one piece, and a tile needs the piece to carry its repeating run.
+        if (q.repeat) return geometry.filled(s, sample, q.affine, .{ .amount = 1, .kind = .from_start }, q.dst, true);
         geometry.quad(s, sample, .{}, q.affine);
     }
 
@@ -4222,9 +4216,105 @@ pub const Drawer = struct {
     /// Keeps the glyph uploads of a frame that is not drawn, for the next frame that is. `Text.capture` takes the uploads
     /// from the text engine, which hands each out once, so a frame that is captured but then never rendered (the engine's
     /// `Frame.skipPresent`) would lose them and its glyphs would never show. The drawer copies the pixels and applies them,
-    /// in order, before the next frame's own. Allocates only while the held uploads outgrow the queue the frames use anyway.
+    /// in order, before the next frame's own.
+    ///
+    /// The held set stays small however many frames are skipped: the text engine uploads whole rows of a page, so rows that
+    /// overlap or touch a held band of the same page join it into one band, the newer pixels over the older. Bands that do
+    /// not touch stay apart (the rows between them are not known here), so at most half the page's rows are held per page.
+    /// Allocates while a band grows, which only happens on skipped frames.
     pub fn holdText(drawer: *Drawer, text: Text) !void {
-        try drawer.queueFrameText(text);
+        if (text.uploads.len == 0) return;
+        // Validate against both applied and pending pages without publishing the new mapping, as `queueUploads` does.
+        defer for (&drawer.arrays) |*array| array.rollback();
+        for (drawer.queued.items) |item| try drawer.reserveAtlasPage(item.info, item.upload.atlas);
+        var capacity_error = false;
+        for (text.uploads) |u| {
+            const info = text.engine.atlasInfo(u.atlas);
+            try atlas.Array.validateUpload(info, u);
+            drawer.reserveAtlasPage(info, u.atlas) catch |failure| switch (failure) {
+                error.AtlasCapacity => {
+                    capacity_error = true;
+                    continue;
+                },
+                else => return failure,
+            };
+            try drawer.holdUpload(u, info);
+        }
+        if (capacity_error) return error.AtlasCapacity;
+    }
+
+    /// Whether a queued upload is a band of whole rows of its page.
+    fn wholeRows(item: QueuedUpload) bool {
+        return item.upload.x == 0 and item.upload.w == item.info.w;
+    }
+
+    /// Adds `u` to the queue, joining the held bands of its page that it overlaps or touches (see `holdText`).
+    fn holdUpload(drawer: *Drawer, u: ui.text_api.Upload, info: ui.text_api.AtlasInfo) !void {
+        var lo = u.y;
+        var hi = u.y + u.h;
+        var joins = false;
+        // A partial-width upload has no rows to join: a page that holds one keeps its uploads in order instead.
+        var rows_only = u.x == 0 and u.w == info.w;
+        for (drawer.queued.items) |item| {
+            if (item.upload.atlas == u.atlas and !wholeRows(item)) rows_only = false;
+        }
+        if (rows_only) {
+            var grew = true;
+            while (grew) {
+                grew = false;
+                for (drawer.queued.items) |item| {
+                    if (item.upload.atlas != u.atlas) continue;
+                    const top = item.upload.y;
+                    const end = top + item.upload.h;
+                    if (top > hi or end < lo) continue;
+                    joins = true;
+                    if (top < lo or end > hi) grew = true;
+                    lo = @min(lo, top);
+                    hi = @max(hi, end);
+                }
+            }
+        }
+        if (!rows_only or !joins) {
+            try drawer.upload_pixels.ensureUnusedCapacity(drawer.allocator, u.pixels.len);
+            try drawer.queued.ensureUnusedCapacity(drawer.allocator, 1);
+            var placement = u;
+            placement.pixels = &.{};
+            drawer.queued.appendAssumeCapacity(.{ .upload = placement, .info = info, .start = drawer.upload_pixels.items.len });
+            drawer.upload_pixels.appendSliceAssumeCapacity(u.pixels);
+            return;
+        }
+        // The joined band: the held bands it covers in queue order, then the new rows over them.
+        const w: usize = info.w;
+        const merged = try drawer.allocator.alloc(u8, (hi - lo) * w);
+        defer drawer.allocator.free(merged);
+        try drawer.queued.ensureUnusedCapacity(drawer.allocator, 1);
+        try drawer.upload_pixels.ensureUnusedCapacity(drawer.allocator, merged.len);
+        const items = drawer.queued.items;
+        for (items) |item| {
+            if (item.upload.atlas != u.atlas or item.upload.y < lo or item.upload.y + item.upload.h > hi) continue;
+            @memcpy(merged[(item.upload.y - lo) * w ..][0 .. item.upload.h * w], drawer.upload_pixels.items[item.start..][0 .. item.upload.h * w]);
+        }
+        @memcpy(merged[(u.y - lo) * w ..][0..u.pixels.len], u.pixels);
+        // Drop the bands it replaces, closing the gaps in the pixel store.
+        var kept: usize = 0;
+        var cursor: usize = 0;
+        for (items) |item| {
+            if (item.upload.atlas == u.atlas and item.upload.y >= lo and item.upload.y + item.upload.h <= hi) continue;
+            const bytes = @as(usize, item.upload.w) * item.upload.h;
+            std.mem.copyForwards(u8, drawer.upload_pixels.items[cursor..][0..bytes], drawer.upload_pixels.items[item.start..][0..bytes]);
+            drawer.queued.items[kept] = item;
+            drawer.queued.items[kept].start = cursor;
+            kept += 1;
+            cursor += bytes;
+        }
+        drawer.queued.shrinkRetainingCapacity(kept);
+        drawer.upload_pixels.shrinkRetainingCapacity(cursor);
+        var placement = u;
+        placement.y = lo;
+        placement.h = hi - lo;
+        placement.pixels = &.{};
+        drawer.queued.appendAssumeCapacity(.{ .upload = placement, .info = info, .start = cursor });
+        drawer.upload_pixels.appendSliceAssumeCapacity(merged);
     }
 
     fn queueUploads(drawer: *Drawer, text: Text) !void {
@@ -4744,7 +4834,9 @@ pub const Drawer = struct {
 
     /// Opts in to `Filter.sharp`: builds its six pipelines in every target format the drawer has now, and in every one it
     /// creates later. Call it at boot or on a loading screen, like `enableMaterials`. A game that never calls it pays nothing.
-    /// Drawing a `.sharp` sprite, sprite layer or UI command without it fails the frame with `error.SharpNotEnabled`.
+    /// Drawing a `.sharp` sprite, sprite layer or an entry of `UiLayer.filters` without it fails the frame with
+    /// `error.SharpNotEnabled`; a UI node's own `filter = .sharp` draws `point` and is logged once. The cached UI geometry is
+    /// dropped, so those nodes draw `sharp` from the next frame.
     /// Call it between frames: inside `Game.frame` it fails with `error.SharpEnabledWhileComposing`. Safe to repeat, and if
     /// it fails nothing is left half built.
     pub fn enableSharp(drawer: *Drawer) !void {
@@ -4761,7 +4853,7 @@ pub const Drawer = struct {
                 try drawer.swapchain_pipelines.initSharp(drawer.device, drawer.swapchain_format);
         }
         drawer.sharp_ready = true;
-        // A cached UI prefix drew the nodes that asked for sharp as point.
+        // The cached UI prefix has the nodes that asked for sharp drawn as point.
         drawer.prefix = null;
     }
 

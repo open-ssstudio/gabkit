@@ -1048,7 +1048,9 @@ separate thread-local pointer scoped to the call. No SDL calls or SDL allocator 
    once. If the drawer returns `error.UploadQueueAllocation`, retry the same snapshot before
    the next capture. An allocation failure after queuing leaves the snapshot with the drawer.
    A snapshot whose frame is then not rendered (the engine's `Frame.skipPresent`) must still reach the drawer: pass it to
-   `Drawer.holdText`, which queues it for the next frame that renders. The engine's render plugin does this itself.
+   `Drawer.holdText`, which queues it for the next frame that renders and joins the held rows of a page into one band, so
+   any number of skipped frames holds at most a page. The engine's render plugin does this itself, for a skipped present and for a
+   held failure of its present.
 3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
    `Drawer.present` to draw directly to the window's swapchain. Positive world sprite rotation is
@@ -1622,9 +1624,9 @@ of zero is allowed: it shows one texel stretched, so a bar can grow from nothing
 
 ### UI node fill, filter and tile
 
-A UI node can carry a `fill`, a `filter` and a `tile` (`docs/ui-stack.md`, "Fill, tile and filter"), and the drawer
-draws them from the fields of the `Quad` and `NineSlice` commands. It adds no second mechanism: a tile is a `Sprite.tile`
-([above](#tiled-sprites)) and a filter is a `Sprite.filter`.
+A UI node can carry a `fill`, a `filter` and a `tile` (`docs/ui-stack.md`, "Fill, filter, tile and paint pivot"), and the drawer
+draws them from the fields of the `Quad` and `NineSlice` commands. A filter is a `Sprite.filter`, and a tile uses the
+repeating samplers and the repeating run of a tiled sprite ([above](#tiled-sprites)).
 
 - **Filter.** `gpu.Filter` is `ui.schema.Filter`, so a node can name one. A command draws with the entry of
   `UiLayer.filters` when that is not null, else with the node's own `filter` (a node takes its nearest ancestor's when it
@@ -1634,8 +1636,9 @@ draws them from the fields of the `Quad` and `NineSlice` commands. It adds no se
   `error.SharpNotEnabled`. `enableSharp` drops the cached UI geometry, so the nodes already drawn as `point` are drawn
   `sharp` from the next frame.
 - **Tile.** The command's `src` is a window onto the whole texture that runs past it: its size is the repeat count and
-  its origin the wrapped scroll. The drawer turns it into a `Sprite.tile` over the whole texture, so it needs the same
-  things: the repeating samplers, a texture the node uses whole, and no soft-mask shape. `point` and `linear` repeat, with
+  its origin the wrapped scroll. The drawer draws it as one piece with the repeating samplers, whatever the window, so a
+  window of exactly one repeat is still a tile and a scroll through it patches the cached geometry in place. It needs the
+  same things as a tiled sprite: a texture the node uses whole and no soft-mask shape. `point` and `linear` repeat, with
   the blend at the seam that `linear` gives a tiled sprite, and `sharp` draws `point`. A window with a value that is not
   finite fails the frame with `error.InvalidSpriteTile`.
 - **Fill.** A filled command draws as `ui.fill.pieceCount` quads (`Batch.piece`): four per sprite and 36 per nine-slice
@@ -1645,8 +1648,8 @@ draws them from the fields of the `Quad` and `NineSlice` commands. It adds no se
   texels, cut from the cell, so an amount of 1 draws the cell exactly and a sweep samples the same texels as the
   unfilled sprite. A fill on a tile keeps the repeating sampler.
 
-The checks are `zig build test-drawer` (the four tests named for UI fill, tile and filter) and the picture it writes,
-`artifacts/ui-nodes.png`.
+The checks are `zig build test-drawer` (the tests named for UI fill, tile and filter) and `zig build sprites-demo`, which
+draws the picture (`artifacts/sprites/ui-nodes.png`).
 
 ### Instanced sprite layers
 

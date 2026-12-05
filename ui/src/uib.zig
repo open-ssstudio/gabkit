@@ -2756,9 +2756,6 @@ test "a v11 blob naming a v12 property, field or authored bit is rejected" {
 }
 
 test "v12 validation: fill needs a sprite or nine-slice, tile a sprite, and a positive scale" {
-    const a = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
     const text_node: schema.Node = .{ .name = "T", .text = .{ .style = "ui" } };
     var bad = [_]schema.Node{
         .{ .name = "A", .text = text_node.text, .fill = .{} },
@@ -2772,5 +2769,4 @@ test "v12 validation: fill needs a sprite or nine-slice, tile a sprite, and a po
     try validateNode(bad[0], false, null, null, 0, null);
     // A tiled sprite repeats the whole texture, so a region is an error.
     try std.testing.expectError(error.BadUiBinary, validateNode(.{ .name = "R", .sprite = .{ .tex = "a.png", .region = .{ 0, 0, 4, 4 } }, .tile = .{} }, false, .{ .path = "a.png", .width = 8, .height = 8 }, null, 0, null));
-    _ = &arena;
 }
