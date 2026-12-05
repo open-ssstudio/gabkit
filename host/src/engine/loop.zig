@@ -367,6 +367,10 @@ pub fn Loop(comptime Game: type) type {
                 try app.check(.draw, "game", r);
             }
             if (comptime live_mod.enabled) try self.drawNotice(&f);
+            // Once, after every layout of the frame (screens, plugins and the game's `draw`): the engine hands each upload out once.
+            if (f.text == null) if (f.text_engine) |text_engine| {
+                f.text = .capture(text_engine);
+            };
             if (f.skip_present) self.holdText(&f) else for (app.plugins()) |*entry| {
                 const hook = entry.hooks.present orelse continue;
                 if (failedHere(app, .present, entry.id)) {
