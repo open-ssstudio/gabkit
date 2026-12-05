@@ -2182,6 +2182,8 @@ game.shaders.driveFromHost();                                          // the ho
   worker thread, then `Drawer.reloadMaterial` rebuilds that material's pipelines in every pipeline set at the next frame
   boundary, outside the compose window. Ids, parameter blocks and draws in flight are untouched; SDL frees the old
   pipelines when the GPU is done. The sampler count is the registered material's.
+- An engine game uses the plugin's reloader, `ctx.get(engine.render).?.shaders`, and never creates its own (one per process). If the
+  agent's query table is full, `get shaders` is missing and the engine logs a warning; the reload still works.
 - `driveFromHost()` makes the host call the reloader at every frame boundary, before the game's `tick`. Live control freezes
   the game's `tick` while paused, so without it a paused frame would wait for the resume; look development on a paused
   frame needs it. Without it, call `tick()` from the game's `tick`.
@@ -2193,13 +2195,17 @@ game.shaders.driveFromHost();                                          // the ho
   builds from. The source is a plain `.frag` compiled as `shaders.sh --fragment SRC --out DIR` (glslang with `-I host/shaders`
   and the source's folder, then SPIRV-Cross to Metal). When it compiles, the pipes build from it instead of the shader the
   effect's `ensure` is given, at the next frame boundary that lists the effect (`Drawer.refreshEffects`); the pipes keep the
-  old pipeline until the new one builds. `pipes` must outlive the reloader or be given to `unwatchPipes`. A fragment shader
+  old pipeline until the new one builds, and a rebuild that fails is not tried again until the next reload. `pipes` must outlive the
+  reloader or be given to `unwatchPipes`, which (like `deinit`) sends them back to the shader their `ensure` is given. A fragment shader
   that changes its sampler or uniform counts needs a restart.
 - GabKit's own shaders: `shaders.watchBuiltins(.{ .post = true, .scene3d = true, .ui = true })` watches the sources of those
   groups (asked from `scripts/shaders.sh --list`, with their includes). A change compiles every shader built from that source
   (`--artifact NAME`) and `Drawer.reloadBuiltins` rebuilds the sprite, UI, text, post, lighting and 3D pipelines in every set,
   all or nothing, then releases the old ones (SDL frees them when the GPU is done). Post effects built from a built-in shader
-  (the bloom, depth of field, frame copy, a game's `FullscreenPipes`) refresh at the next boundary. Built-in code reads its shader
+  (the bloom, depth of field, frame copy, the light contributors, a game's `FullscreenPipes`) refresh at the next boundary, a post
+  effect a frame lists only now and then the next time it is listed. The depth of field rebuilds all its pipelines or none, and
+  a failed rebuild never turns it off. Sources edited together, or through a shared include, compile in one job and rebuild the
+  pipelines once; `shaders.sh --artifact` builds up to 4 rows at a time (`GABKIT_SHADER_JOBS`). Built-in code reads its shader
   through `host.builtinShader("name")`: the embedded pair in a release build, an override table in a live build. Not covered: the
   fog compute shaders, the environment, impostor and Effekseer shaders, vertex layouts, and changes to sampler or uniform counts.
 - A compile error, or pipelines that fail to build, change nothing: the old shader keeps drawing. The error (file, line,

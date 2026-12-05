@@ -27,8 +27,8 @@ pub const State = struct {
     /// Live builds only (`shader_reload.enabled`): the shader reloader of this drawer, started with the drawer and driven by the host at
     /// every frame boundary. It already watches every registered material that knows its source (`addMaterialShader` records it), so
     /// a game needs no code for those. For a game's own post effect call `ctx.get(engine.render).?.shaders.watchPipes(&pipes, source)`
-    /// where the effect is set up, and `.shaders.watchBuiltins(.{ .post = true })` to edit GabKit's own. Inert until `start` and in
-    /// a build without a window.
+    /// where the effect is set up, and `.shaders.watchBuiltins(.{ .post = true })` to edit GabKit's own. An engine game never creates its own
+    /// `Reload` (there is one per process, and the host drives this one). Inert until `start` and in a build without a window.
     shaders: if (shader_reload.enabled) shader_reload.Reload else void = if (shader_reload.enabled) shader_reload.Reload.dormant() else {},
 };
 
@@ -48,7 +48,8 @@ pub fn start(s: *State, ctx: *Ctx) !void {
         s.shaders = shader_reload.Reload.dormant();
         s.shaders = try shader_reload.Reload.init(std.heap.c_allocator, .{ .drawer = &s.drawer.?, .watch_registered = true });
         s.shaders.driveFromHost();
-        try s.shaders.attachAgent(&hc.agent);
+        // A full query table only costs `get shaders`: the reloader still works.
+        s.shaders.attachAgent(&hc.agent) catch hostlog.line(.warn, "engine: `get shaders` is not available: the agent's query table is full", .{});
     }
 }
 

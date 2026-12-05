@@ -292,14 +292,30 @@ if [ -n "$fragment" ]; then
 fi
 if [ -n "$artifacts" ]; then
   cd "$shaders"
+  # The names are words, never patterns. At most GABKIT_SHADER_JOBS (4) rows build at once; each writes its own files.
+  set -f
+  status=0
+  running=0
+  pids=
   for wanted in $artifacts; do
-    table | { found=; while read -r name source defines; do
-      [ "$name" = "$wanted" ] || continue
-      build_artifact "$name" "$source" "$defines" "$out"
-      found=1
-    done; [ -n "$found" ] || { echo "shaders.sh: no shader named $wanted (shaders.sh --list)" >&2; exit 1; }; }
+    (
+      table | { found=; while read -r name source defines; do
+        [ "$name" = "$wanted" ] || continue
+        build_artifact "$name" "$source" "$defines" "$out"
+        found=1
+      done; [ -n "$found" ] || { echo "shaders.sh: no shader named $wanted (shaders.sh --list)" >&2; exit 1; }; }
+    ) &
+    pids="$pids $!"
+    running=$((running + 1))
+    if [ "$running" -ge "${GABKIT_SHADER_JOBS:-4}" ]; then
+      for pid in $pids; do wait "$pid" || status=1; done
+      pids=
+      running=0
+    fi
   done
-  exit 0
+  for pid in $pids; do wait "$pid" || status=1; done
+  set +f
+  exit "$status"
 fi
 
 cd "$shaders"

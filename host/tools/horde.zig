@@ -1047,6 +1047,8 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
     if (comptime host.shader_reload.enabled) {
         reload = try .init(a, .{ .drawer = &demo.drawer, .poll_ms = 1 });
         try reload.watchBuiltins(.{ .post = true, .scene3d = true, .ui = true });
+        // An idle reloader that watches nothing would prove nothing.
+        if (!reload.active() or reload.entries.items.len == 0) return error.ReloaderIdle;
     }
     defer if (comptime host.shader_reload.enabled) reload.deinit();
     const baseline = counter.allocated_bytes;
