@@ -439,10 +439,10 @@ pub const Core = struct {
 pub const supported = android.supported or ios.supported;
 
 /// The platform's vibration backend: iOS feedback generators or Android's vibrator.
-const phone = if (ios.supported) ios.perform else android.perform;
+const platform_backend = if (ios.supported) ios.perform else android.perform;
 
 var core: Core = .{};
-var router: Router = .{ .phone = .{ .perform = phone }, .pad = sdlRumble };
+var router: Router = .{ .phone = .{ .perform = platform_backend }, .pad = sdlRumble };
 /// Set once by `start` before any input is dispatched; off, `noteInput` costs one load.
 var routing = false;
 /// The pad the worker has open, worker thread only. SDL counts opens, so this one never disturbs the game's own.
@@ -510,8 +510,8 @@ pub fn start(config: Config) !void {
         hostlog.line(.info, "GabKit haptics: no vibration on this platform", .{});
         return;
     }
-    router = .{ .phone = .{ .perform = phone }, .pad = sdlRumble };
-    try startWith(config, if (config.gamepad) router.backend() else .{ .perform = phone });
+    router = .{ .phone = .{ .perform = platform_backend }, .pad = sdlRumble };
+    try startWith(config, if (config.gamepad) router.backend() else .{ .perform = platform_backend });
     routing = config.gamepad;
 }
 
