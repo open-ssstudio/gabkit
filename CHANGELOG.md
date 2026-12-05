@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.2.0 (2026-12-06)
+
+A large release with four angles: features (2D drawing, UI, audio, mobile, tools), performance, quality of life and bug fixes. Almost everything is opt-in. Six changes can stop code from compiling (`gpu.World` and `DistanceFogMetric` gain a value, some `ui` enums and structs grow, some error sets widen, `Material.custom` refuses an anonymous parameter literal, and `host.keyboard.bottom` takes the window), and a few change a look (crowded light cells, lit 2D frames with post off, impostor emission). They are listed with before and after code in [migrations/0.2.0.md](docs/migrations/0.2.0.md). Format versions: UI blob v12 (only a screen that uses the new node fields), save envelope v2 (only with signing on), asset pack v2 (only with a sealed entry) and window layout v3 (v2 still reads).
+
+### Added
+
+- 2D drawing. `gpu.World.shape` draws a disc, ring, arc, line, capsule, ellipse or rounded rectangle from one quad with strokes, dashes, gradients and a pixel-art edge (`Drawer.enableShapes`, GKIT-115.8). `Sprite.pivot` turns and scales about any point (GKIT-115.1). `Sprite.tile` repeats and scrolls a whole texture (GKIT-115.2). `Material.glow` and `Material.cracks` (GKIT-115.3, 115.4; `Material.max_pad` is 16). `host.View2d` and `host.Camera2d` fit or cover a canvas with a clamped pan, shake and punch (GKIT-115.6). `host.WorldText` draws pooled, merging damage numbers and labels that follow a world point, and `Frame.text_engine` gives any plugin the text engine (GKIT-115.7). `gk_motion` gains `Pose`, `eased`, `wobble` and `bump` for sprite motion, and `ui_policy.spring.advance` is public (GKIT-115.9).
+- 3D. `DistanceFogMetric.around_point` gives a hero a clear circle of fog (`DistanceFog3d.point`, GKIT-74). `Billboard.roll` and `Billboard.pixel_scale` for pixel-exact billboards, with `PickOptions.viewport` (GKIT-115.10, 115.11). Impostors: `Impostors3d.blend_directions` mixes two facings, a baked emission map keeps glow bright at night (`formats/impostor.md`, `--emission`, `addImpostors(.emission)`), and `impostor.screenHeight` and `useCard` choose model or card by size on screen with a dead zone (GKIT-111.1).
+- UI. Node `fill` (radial and bars), `filter` and `tile` with the properties `fill_amount` and `tile_offset`, UI blob v12, and `PaintTransform.pivot` (GKIT-73, GKIT-82, GKIT-115.2, 115.13). `Tree.setMaterial` draws a sprite node with a host material, clipped and faded by soft masks (GKIT-83). Tooltip links inside text and card bodies: `Hooks.link`, `SourceInfo.text_links`, `Fill.text`, `Screen.linkRect` and `linkRects`, and `host.uiDependency` (GKIT-115.14). `engine.ui` takes `text_options` (GKIT-115.12). The `gk_ui_controls` window has tabs, edge docks and layout v3 (GKIT-24.3).
+- Audio. Sound cues with variations, pitch and volume ranges and a no-repeat rule (`audio.cues.Bank`, GKIT-115.15). Voice groups that limit copies across clips (`Mixer.voiceGroup`, `ClipOptions.at_limit`, GKIT-115.16). Layered music: `Mixer.linkStreams` locks up to seven stems to a leader sample for sample, and `fadeStreamVolume` ramps a layer (GKIT-115.17). `host.music.isActive` and `activeBeforeForeground` ask whether the player's own music is on (GKIT-115.18).
+- Assets and saves. A `.seal` import setting encrypts chosen pack entries with XChaCha20-Poly1305 (asset pack v2 only when sealed): `Pack.openKeyed`, `unseal`, `unsealInto`, `findSealed`, `payloadSealed`, `expectSealed`, `zig build pack-key`, `addAssets(.seal_key)`, `addSealedFile` and the hot reload `key` and `expect_sealed` options. It is friction, not secrecy (GKIT-115.29). Signed saves: envelope v2 with a MAC, `Store.signer`, `Store.adopt`, `Trust` on every load, `engine.saves` `sign` and a per-install key in the Android Keystore or iOS Keychain (GKIT-115.26).
+- Hardened release builds. `.host = .{ .harden = true }` removes unsaved World field names, error names and debug log text from a release binary, strips it on install, and `zig build gk-crash` decodes a report. `host.log` is the logging front for it (GKIT-115.25).
+- Mobile. Android gamepads and gamepad rumble (`Config.haptics.gamepad`, GKIT-78). `Config.android.surface_scale` and `host.app.setSurfaceScale` shrink the swapchain (GKIT-91). `host.connectivity` reports online and metered state, opt in with `Glue.connectivity` (GKIT-72). Android target SDK 36 is the default (GKIT-115.19). iPhone builds: `addIosApp` builds an app bundle on a Mac with SDL3 for iOS, pads `__TEXT` for the phone, signs it and runs it with `ios-device-run` (GKIT-106).
+- iOS: the host reads the on-screen keyboard height (`Context.keyboard_inset`, `.keyboard_inset` event), shares text through UIActivityViewController (`host.share.text`) and plays haptics (`host.haptics`) through UIKit feedback generators (`host/src/ios_bridge.m`).
+- iOS: the Metal check (`zig build metal-check`, `ios-metal-sim-run`, `ios-metal-device-run`) matched the desktop frames on an iPhone 15.
+- Dev loop and tools. Live reload of game and built-in shaders: a game's materials, post effects, and GabKit's own post, 3D and UI shaders (GKIT-115.34). `dev.window` adds a window of the game's own, and dev windows tab and dock to the edges with `toggle_keys` and layout v3 (GKIT-24.3). A failed dev build draws a red banner with the first error (GKIT-115.35). `ui-shot --rects OUT.json` and the `mockup-to-gk-ui` skill (GKIT-75). The `gabkit` skill has a "before you write your own" table (GKIT-115.36). The `dev.gabkit.devrun` app runs live phone scenes with per-pass GPU time.
+
+### Changed
+
+- **`gpu.World` has a new variant `shape`, `DistanceFogMetric` has `around_point`.** An exhaustive `switch` over either needs a prong.
+- **Some `ui` types grow.** `schema.Property` (`fill_amount`, `tile_offset`), `window.Part` (`tab`), `PaintChannels.pivot`, `draw.Quad` and `NineSlice` (`filter`, `repeat`, `fill`, `material`), and `schema.textureIssue` takes a `tiled` argument.
+- **Some error sets widen.** `pauseStream` and `resumeStream` can return `InvalidStream`, `Pack.payload` and `spritePages` can return `Sealed`, and `BuildError` has `MissingKey`.
+- **`Material.custom` refuses an anonymous parameter literal** with `comptime` fields at compile time, where it used to send zeros.
+- **Android.** The default target SDK is 36. `SDL_INIT_GAMEPAD`, `SDL_INIT_JOYSTICK` and `SDL_INIT_HAPTIC` are no longer dropped (about 100 KB more in the APK).
+- **Look changes.** A crowded 3D light cell keeps the 48 lights that matter most instead of the first 48 submitted (GKIT-115.42). A lit 2D frame with post off draws straight to the output, with the world's own alpha. The impostor baker writes glow to its own texture, so a model with emissive materials bakes to different colour bytes.
+- **`host.keyboard.bottom` takes the window**: `host.keyboard.bottom(window)`.
+- **Dev builds.** The Debug dev profile compiles SDL at ReleaseFast. The render plugin owns the shader reloader in engine games. `Frame.skipPresent` frames keep their glyph uploads.
+- **Tests.** Host and ui tests run on macOS. `engine.main` also takes `std.process.Init.Minimal` for hardened builds.
+
+### Fixed
+
+- A plugin `deinit` after a failed launch sees the World, so a failed `start` or `ready` no longer needs a `world_ptr` check (GKIT-115.38).
+- Glyph uploads of a frame that skips its present were lost: `Drawer.holdText` keeps them for the next frame that draws, without allocating (GKIT-115.38).
+- Firebase dry runs of the app route now also make the Gradle Crashlytics upload a plan (GKIT-71.1). The profiler window-present test no longer depends on wall-clock load (GKIT-84).
+- Live reload before a drawer existed, and effects that were never prepared, are no longer refreshed or rebuilt in error (GKIT-115.34).
+- Clustered lights no longer show seams where a crowded cell dropped lights in submission order (GKIT-115.42).
+- A dev binary linked incrementally had a null C `environ`, which left crash reports and the pipeline cache off and made every restart compile every pipeline again (GKIT-81).
+- The glow kernel gives grain instead of streaks on thin parts, and cracks work on odd-size sprites (GKIT-115.3, 115.4).
+- Gamepad rumble no longer goes back to the phone when the Back key or a key without a keyboard is pressed (GKIT-78).
+- The session store retries a credential that a busy Keystore refused, and a missing Keystore key is proved before anything is deleted (GKIT-115.39).
+- An Android game started without a network reports offline on its first `poll` (GKIT-72).
+
+### Performance
+
+Measured on a Mali-G57 phone at 720x1600 unless noted (numbers from `docs/host.md`, `docs/3d.md`, `docs/dev-loop.md`).
+
+- Drawing the crowd and skinned meshes before the static meshes lets the ground fail the early depth test: the resss04 late fight went from 64.9 to 59.9 ms, 5.0 ms less (GKIT-103).
+- A lit 2D frame with post off no longer runs a world pass and a plain copy: 2.1 to 2.6 ms less in every lit row (GKIT-115.33).
+- The Neutral 2D tonemap skips its gamma round trip below the shoulder: the HDR composite went from 8.4 to 6.1 ms and the frame from 19.5 to 17.7 ms (GKIT-115.33).
+- A restored dev restart of the reference game takes 3.2 s instead of 7.4 s (the game's first tick is 2.0 s instead of 4.5 s), from the repaired `environ`, SDL built optimised in Debug and quicker audio decode (GKIT-81).
+- Plain sprites skip the shared prologue copy, and held glyph uploads join and write in place without allocating (GKIT-115.38).
+- `Config.android.surface_scale = 0.8` saved 1.1 ms of 38.7 ms in the phone scene and nothing in a scene with a small world; a light in the 3D pass costs about 50 microseconds and fog 0.6 to 0.9 ms (measured, `docs/3d.md`).
+- Measured and not changed: the shadow pass is about 13 ms of a 49 ms frame and almost all of it is the crowd's vertex work, `ao_up` is 4.4 ms mostly in the driver, and linear output would save at most 3.2 ms (GKIT-115.31, 115.32, 103.3).
+
 ## 0.1.3 (2026-12-04)
 
 Three opt-in features. A game that uses none of them draws the same pixels as on 0.1.2. Two changes can stop code from compiling (`Filter` has a third value, and three scene-hook structs gain fields), listed in [migrations/0.1.3.md](docs/migrations/0.1.3.md).
