@@ -21,6 +21,7 @@ const materials = @import("materials.zig");
 const s3 = @import("scene3d.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
+const hostlog = @import("../log.zig");
 
 pub const Device = dev.Device;
 pub const gpu_timing = dev.gpu_timing;
@@ -1547,7 +1548,11 @@ pub const Drawer = struct {
     atlas_slot: ?usize = null,
     queued: std.ArrayList(QueuedUpload) = .empty,
     upload_pixels: std.ArrayList(u8) = .empty,
+    /// The joined rows `holdUpload` builds; kept, so skipped frames allocate nothing once it has held a page.
+    hold_scratch: std.ArrayList(u8) = .empty,
     logged_growth: bool = false,
+    /// A UI node asked for `Filter.sharp` before `enableSharp` (logged once).
+    logged_sharp_node: bool = false,
     logged_pass_growth: bool = false,
     logged_atlas_growth: bool = false,
     logged_upload_growth: bool = false,
@@ -1775,6 +1780,7 @@ pub const Drawer = struct {
         for (drawer.arrays) |array| drawer.allocator.free(array.pages);
         drawer.queued.deinit(drawer.allocator);
         drawer.upload_pixels.deinit(drawer.allocator);
+        drawer.hold_scratch.deinit(drawer.allocator);
         drawer.warm_targets.deinit(drawer.allocator);
         drawer.allocator.free(drawer.regions);
         drawer.batch.deinit(drawer.allocator);
@@ -2590,7 +2596,7 @@ pub const Drawer = struct {
                 drawer.resident_bytes += dev.textureBytes(job.width, job.height, job.layers, job.levels, job.format);
             } else |err| {
                 if (err == error.DeviceLost) return err;
-                dev.Health.report("deferred texture {d}x{d}x{d} could not be created ({s}); it draws as a solid", .{ job.width, job.height, job.layers, @errorName(err) });
+                dev.Health.report("deferred texture {d}x{d}x{d} could not be created ({s}); it draws as a solid", .{ job.width, job.height, job.layers, hostlog.errorText(err) });
                 drawer.lazy_failures += 1;
                 drawer.freeLazyJob(entry);
                 entry.state = .failed;
@@ -2607,7 +2613,7 @@ pub const Drawer = struct {
         const upload_bytes = drawer.frame_upload_bytes;
         drawer.stageLazy() catch |err| {
             if (err == error.DeviceLost) return err;
-            dev.Health.report("deferred texture upload could not be staged ({s}); its textures draw as solids", .{@errorName(err)});
+            dev.Health.report("deferred texture upload could not be staged ({s}); its textures draw as solids", .{hostlog.errorText(err)});
             for (drawer.lazy_work.items) |entry| {
                 if (entry.state != .created and entry.state != .staged) continue;
                 const job = entry.job.?;
@@ -2965,6 +2971,13 @@ pub const Drawer = struct {
         }
         // Only a post bracket's effects read a kept depth (a lights-only bracket with post off has none).
         if (active.post != .world or !drawer.post.on()) added.keep_depth = false;
+        // The pixel grid billboards with `pixel_scale` snap to: the world target's pixels per layer unit (more or fewer than 1 on a scaled
+        // world target or in pixel-art mode).
+        drawer.scene.pixel_grid = .{ 1, 1 };
+        if (active.post == .world and active.offscreen == null and w != 0 and h != 0) {
+            const physical = postfx.physicalSize(drawer.post.effective(), main.width, main.height);
+            drawer.scene.pixel_grid = .{ @as(f32, @floatFromInt(physical[0])) / @as(f32, @floatFromInt(w)), @as(f32, @floatFromInt(physical[1])) / @as(f32, @floatFromInt(h)) };
+        }
         const index = try drawer.scene.addScene(added, w, h);
         if (drawer.scene.dof_frame) |dof_index| if (dof_index == index) {
             drawer.frame_dof = true;
@@ -3024,6 +3037,7 @@ pub const Drawer = struct {
             scene.dof = null;
             scene.soft_particles = false;
             scene.keep_depth = false;
+            drawer.scene.pixel_grid = .{ 1, 1 };
             const index = try drawer.scene.addScene(scene, target.tw, target.th);
             const at = drawer.batch.run_count;
             // The texture holds premultiplied colour, so the clear is premultiplied too.
@@ -3261,7 +3275,7 @@ pub const Drawer = struct {
             drawer.fx_bytes.shrinkRetainingCapacity(at);
             if (!drawer.logged_composite_accept) {
                 drawer.logged_composite_accept = true;
-                sdl.SDL_Log("GabKit composite override skipped, its accept failed: %s", @errorName(err).ptr);
+                hostlog.line(.warn, "GabKit composite override skipped, its accept failed: %s", .{hostlog.errorText(err).ptr});
             }
             drawer.comp_refused += 1;
             return null;
@@ -3492,7 +3506,7 @@ pub const Drawer = struct {
                 ref.skip = true;
                 if (!drawer.logged_resize_failure) {
                     drawer.logged_resize_failure = true;
-                    sdl.SDL_Log("GabKit post effect skipped: its resize failed (%s)", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit post effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -3528,7 +3542,7 @@ pub const Drawer = struct {
     fn ensureDofEffect(drawer: *Drawer) !void {
         drawer.builtin.dof.ensure(&.{ .device = drawer.device, .formats = drawer.postFormats() }) catch |err| switch (err) {
             error.PipelineCreation, error.ShaderCreation => {
-                sdl.SDL_Log("GabKit depth of field off: creating its resources failed: %s", sdl.SDL_GetError());
+                hostlog.line(.warn, "GabKit depth of field off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 drawer.scene.dof_state = .unsupported;
                 drawer.scene.stats.dof_scenes = 0;
             },
@@ -3546,7 +3560,7 @@ pub const Drawer = struct {
         if (!drawer.post.wantsHdr()) return;
         drawer.buildHdr() catch |err| {
             drawer.post.support.color_target = false;
-            materialFailure("HDR pipelines could not be built ({s}); the world stays RGBA8", .{@errorName(err)});
+            materialFailure("HDR pipelines could not be built ({s}); the world stays RGBA8", .{hostlog.errorText(err)});
         };
     }
 
@@ -3763,9 +3777,31 @@ pub const Drawer = struct {
         }
     }
 
-    fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
-        const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
-        if (sample.isSharp() and !drawer.sharp_ready) return error.SharpNotEnabled;
+    /// The sample of a UI command: the layer's per-command filter, else the command's own (a node's `filter`), else `default`.
+    /// An explicit layer filter of `sharp` fails the frame before `enableSharp`; a node's draws `point` and says so once,
+    /// because a bundle authored for sharp art should still show.
+    fn uiSample(drawer: *Drawer, display: UiLayer, own: ?Filter, i: usize, default: batch.Sample) !batch.Sample {
+        if (display.filters.len != 0) if (display.filters[i]) |explicit| {
+            if (explicit == .sharp and !drawer.sharp_ready) return error.SharpNotEnabled;
+            return spriteSample(explicit, default);
+        };
+        if (own == .sharp and !drawer.sharp_ready) {
+            if (!drawer.logged_sharp_node) {
+                drawer.logged_sharp_node = true;
+                hostlog.line(.warn, "GabKit UI: a node asks for the sharp filter but Drawer.enableSharp was not called; it draws point", .{});
+            }
+            return .sprite_point;
+        }
+        return spriteSample(own, default);
+    }
+
+    fn prepareUiCommand(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
+        const own: ?Filter = switch (cmd.*) {
+            .quad => |q| q.filter,
+            .nine_slice => |q| q.filter,
+            else => null,
+        };
+        const sample = try drawer.uiSample(display, own, i, default);
         const slot = switch (cmd.*) {
             inline .quad, .solid, .glyph, .nine_slice, .view3d, .rects => |q| q.paint_slot,
             .paint_scissor_push => |clip| clip.slot,
@@ -3781,12 +3817,7 @@ pub const Drawer = struct {
         geometry.mask = try frameMasks(display, refs, mask_base);
         defer geometry.mask = draw.no_masks;
         switch (cmd.*) {
-            .quad => |q| geometry.quad(.{
-                .texture = try lookup(display.textures, q.texture),
-                .src = q.src,
-                .dst = q.dst,
-                .tint = q.tint,
-            }, sample, .{}, q.affine),
+            .quad => |q| try uiQuad(geometry, q, try lookup(display.textures, q.texture), sample),
             .solid => |q| geometry.quad(.{
                 .texture = drawer.solid.?,
                 .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
@@ -3820,6 +3851,19 @@ pub const Drawer = struct {
         }
     }
 
+    /// A UI quad. A tile (`q.repeat`) draws its source as a window onto the whole texture, which runs past it: the window's
+    /// size is the repeat count and its origin the scroll. It is always one piece with the repeating samplers, so a window
+    /// of exactly one repeat is still a tile: the sampler, `sharp` fallback and run do not change with the scroll, and a
+    /// scrolling tile patches in place. With a fill the pieces carry the window's texels the same way.
+    fn uiQuad(geometry: *batch.Batch, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
+        const s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
+        if (q.repeat) for ([_]f32{ q.src.x, q.src.y, q.src.w, q.src.h }) |v| if (!std.math.isFinite(v)) return error.InvalidSpriteTile;
+        if (q.fill) |f| return geometry.filled(s, sample, q.affine, f, q.dst, q.repeat);
+        // A whole bar is the plain quad's one piece, and a tile needs the piece to carry its repeating run.
+        if (q.repeat) return geometry.filled(s, sample, q.affine, .{ .amount = 1, .kind = .from_start }, q.dst, true);
+        geometry.quad(s, sample, .{}, q.affine);
+    }
+
     fn patchPrefix(drawer: *Drawer, display: UiLayer) !bool {
         const span = display.patched orelse return false;
         if (span.begin >= span.end or span.end > display.commands.len) return false;
@@ -3839,8 +3883,9 @@ pub const Drawer = struct {
             const mid = left + (right - left) / 2;
             if (runEnd(runs[mid]) <= range.begin) left = mid + 1 else right = mid;
         }
-        // A single UI command emits at most the nine quads of a nine-slice; a rect list is patched one rect at a time.
-        var vertices: [9 * 4]batch.Vertex = undefined;
+        // A single UI command emits at most the nine cells of a nine-slice, each in up to `fill.max_pieces` pieces; a rect
+        // list is patched one rect at a time.
+        var vertices: [9 * ui.fill.max_pieces * 4]batch.Vertex = undefined;
         var one_run: [1]batch.Run = undefined;
         var patch: UiPatch = .{
             .runs = runs,
@@ -3916,7 +3961,7 @@ pub const Drawer = struct {
         const prefix = &drawer.prefix.?;
         while (true) {
             const run = &patch.runs[patch.run_index];
-            if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or
+            if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or run.wrap != next.wrap or
                 !std.meta.eql(run.mask, next.mask) or
                 run.sprite_pipeline != next.sprite_pipeline or run.straight_only != next.straight_only) return false;
             // Retain a conservative bound for runs that also cover unpatched vertices.
@@ -4180,6 +4225,119 @@ pub const Drawer = struct {
         };
     }
 
+    /// Keeps the glyph uploads of a frame that is not drawn, for the next frame that is. `Text.capture` takes the uploads
+    /// from the text engine, which hands each out once, so a frame that is captured but then never rendered (the engine's
+    /// `Frame.skipPresent`) would lose them and its glyphs would never show. The drawer copies the pixels and applies them,
+    /// in order, before the next frame's own.
+    ///
+    /// The held set stays bounded however many frames are skipped: the text engine uploads whole rows of a page, so rows
+    /// that overlap or touch a held band of the same page join it into one band, the newer pixels over the older. Bands that
+    /// do not touch stay apart (the rows between them are not known here). The held pixels never exceed one page per atlas
+    /// page, and rows a held band already has are written in place. Allocates only while the held pixels or the join buffer
+    /// grow to a size they have not had before.
+    pub fn holdText(drawer: *Drawer, text: Text) !void {
+        if (text.uploads.len == 0) return;
+        // Validate against both applied and pending pages without publishing the new mapping, as `queueUploads` does.
+        defer for (&drawer.arrays) |*array| array.rollback();
+        for (drawer.queued.items) |item| try drawer.reserveAtlasPage(item.info, item.upload.atlas);
+        var capacity_error = false;
+        for (text.uploads) |u| {
+            const info = text.engine.atlasInfo(u.atlas);
+            try atlas.Array.validateUpload(info, u);
+            drawer.reserveAtlasPage(info, u.atlas) catch |failure| switch (failure) {
+                error.AtlasCapacity => {
+                    capacity_error = true;
+                    continue;
+                },
+                else => return failure,
+            };
+            try drawer.holdUpload(u, info);
+        }
+        if (capacity_error) return error.AtlasCapacity;
+    }
+
+    /// Whether a queued upload is a band of whole rows of a page that is `info.w` wide.
+    fn wholeRows(item: QueuedUpload, info: ui.text_api.AtlasInfo) bool {
+        return item.info.w == info.w and item.upload.x == 0 and item.upload.w == info.w;
+    }
+
+    /// Adds `u` to the queue, joining the held bands of its page that it overlaps or touches (see `holdText`).
+    fn holdUpload(drawer: *Drawer, u: ui.text_api.Upload, info: ui.text_api.AtlasInfo) !void {
+        var lo = u.y;
+        var hi = u.y + u.h;
+        var joins = false;
+        // A partial-width upload has no rows to join: a page that holds one keeps its uploads in order instead.
+        var rows_only = u.x == 0 and u.w == info.w;
+        for (drawer.queued.items) |item| {
+            if (item.upload.atlas == u.atlas and !wholeRows(item, info)) rows_only = false;
+        }
+        if (rows_only) {
+            var grew = true;
+            while (grew) {
+                grew = false;
+                for (drawer.queued.items) |item| {
+                    if (item.upload.atlas != u.atlas) continue;
+                    const top = item.upload.y;
+                    const end = top + item.upload.h;
+                    if (top > hi or end < lo) continue;
+                    joins = true;
+                    if (top < lo or end > hi) grew = true;
+                    lo = @min(lo, top);
+                    hi = @max(hi, end);
+                }
+            }
+        }
+        const w: usize = info.w;
+        if (rows_only and joins) {
+            // A held band that already has all the new rows takes them in place.
+            for (drawer.queued.items) |item| {
+                if (item.upload.atlas != u.atlas or item.upload.y > u.y or item.upload.y + item.upload.h < u.y + u.h) continue;
+                @memcpy(drawer.upload_pixels.items[item.start + (u.y - item.upload.y) * w ..][0..u.pixels.len], u.pixels);
+                return;
+            }
+        }
+        if (!rows_only or !joins) {
+            try drawer.upload_pixels.ensureUnusedCapacity(drawer.allocator, u.pixels.len);
+            try drawer.queued.ensureUnusedCapacity(drawer.allocator, 1);
+            var placement = u;
+            placement.pixels = &.{};
+            drawer.queued.appendAssumeCapacity(.{ .upload = placement, .info = info, .start = drawer.upload_pixels.items.len });
+            drawer.upload_pixels.appendSliceAssumeCapacity(u.pixels);
+            return;
+        }
+        // The joined band: the held bands it covers in queue order, then the new rows over them.
+        try drawer.hold_scratch.resize(drawer.allocator, (hi - lo) * w);
+        const merged = drawer.hold_scratch.items;
+        try drawer.queued.ensureUnusedCapacity(drawer.allocator, 1);
+        try drawer.upload_pixels.ensureUnusedCapacity(drawer.allocator, merged.len);
+        const items = drawer.queued.items;
+        for (items) |item| {
+            if (item.upload.atlas != u.atlas or item.upload.y < lo or item.upload.y + item.upload.h > hi) continue;
+            @memcpy(merged[(item.upload.y - lo) * w ..][0 .. item.upload.h * w], drawer.upload_pixels.items[item.start..][0 .. item.upload.h * w]);
+        }
+        @memcpy(merged[(u.y - lo) * w ..][0..u.pixels.len], u.pixels);
+        // Drop the bands it replaces, closing the gaps in the pixel store.
+        var kept: usize = 0;
+        var cursor: usize = 0;
+        for (items) |item| {
+            if (item.upload.atlas == u.atlas and item.upload.y >= lo and item.upload.y + item.upload.h <= hi) continue;
+            const bytes = @as(usize, item.upload.w) * item.upload.h;
+            std.mem.copyForwards(u8, drawer.upload_pixels.items[cursor..][0..bytes], drawer.upload_pixels.items[item.start..][0..bytes]);
+            drawer.queued.items[kept] = item;
+            drawer.queued.items[kept].start = cursor;
+            kept += 1;
+            cursor += bytes;
+        }
+        drawer.queued.shrinkRetainingCapacity(kept);
+        drawer.upload_pixels.shrinkRetainingCapacity(cursor);
+        var placement = u;
+        placement.y = lo;
+        placement.h = hi - lo;
+        placement.pixels = &.{};
+        drawer.queued.appendAssumeCapacity(.{ .upload = placement, .info = info, .start = cursor });
+        drawer.upload_pixels.appendSliceAssumeCapacity(merged);
+    }
+
     fn queueUploads(drawer: *Drawer, text: Text) !void {
         if (text.uploads.len == 0) return;
         const queued_count = drawer.queued.items.len;
@@ -4194,7 +4352,7 @@ pub const Drawer = struct {
                     (queue_capacity != 0 and drawer.queued.capacity != queue_capacity)))
             {
                 drawer.logged_upload_growth = true;
-                sdl.SDL_Log("GabKit drawer grew atlas upload queue capacity at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew atlas upload queue capacity at a frame boundary", .{});
             };
             try drawer.upload_pixels.ensureTotalCapacity(drawer.allocator, end);
             try drawer.queued.ensureUnusedCapacity(drawer.allocator, text.uploads.len);
@@ -4237,8 +4395,9 @@ pub const Drawer = struct {
     fn uiQuadCapacity(display: UiLayer) !usize {
         var quads: usize = 0;
         for (display.commands) |*cmd| quads = try std.math.add(usize, quads, switch (cmd.*) {
-            .quad, .glyph, .solid, .view3d => 1,
-            .nine_slice => 9,
+            .quad => |q| if (q.fill) |f| ui.fill.pieceCount(f, false) else 1,
+            .glyph, .solid, .view3d => 1,
+            .nine_slice => |q| if (q.fill) |f| ui.fill.pieceCount(f, true) else 9,
             .rects => |r| r.items.len,
             .scissor_push, .paint_scissor_push, .scissor_pop => 0,
             // Its runs: one per listed batch, added below.
@@ -4319,7 +4478,7 @@ pub const Drawer = struct {
             try drawer.passes.ensureTotalCapacity(drawer.allocator, passes);
             if (!drawer.logged_pass_growth) {
                 drawer.logged_pass_growth = true;
-                sdl.SDL_Log("GabKit drawer grew render pass capacity at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew render pass capacity at a frame boundary", .{});
             }
         }
         try drawer.sprite_draws.ensureTotalCapacity(drawer.allocator, sprite_layers);
@@ -4356,7 +4515,7 @@ pub const Drawer = struct {
             drawer.atlas_slot = null;
             if (!drawer.logged_growth) {
                 drawer.logged_growth = true;
-                sdl.SDL_Log("GabKit drawer grew vertex capacity at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew vertex capacity at a frame boundary", .{});
             }
         }
     }
@@ -4395,7 +4554,7 @@ pub const Drawer = struct {
             drawer.prefix = null;
             if (layers > array.size.layers and !drawer.logged_atlas_growth) {
                 drawer.logged_atlas_growth = true;
-                sdl.SDL_Log("GabKit drawer grew atlas array layers at a frame boundary");
+                hostlog.line(.info, "GabKit drawer grew atlas array layers at a frame boundary", .{});
             }
             array.size.layers = layers;
         }
@@ -4696,7 +4855,9 @@ pub const Drawer = struct {
 
     /// Opts in to `Filter.sharp`: builds its six pipelines in every target format the drawer has now, and in every one it
     /// creates later. Call it at boot or on a loading screen, like `enableMaterials`. A game that never calls it pays nothing.
-    /// Drawing a `.sharp` sprite, sprite layer or UI command without it fails the frame with `error.SharpNotEnabled`.
+    /// Drawing a `.sharp` sprite, sprite layer or an entry of `UiLayer.filters` without it fails the frame with
+    /// `error.SharpNotEnabled`; a UI node's own `filter = .sharp` draws `point` and is logged once. The cached UI geometry is
+    /// dropped, so those nodes draw `sharp` from the next frame.
     /// Call it between frames: inside `Game.frame` it fails with `error.SharpEnabledWhileComposing`. Safe to repeat, and if
     /// it fails nothing is left half built.
     pub fn enableSharp(drawer: *Drawer) !void {
@@ -4713,6 +4874,8 @@ pub const Drawer = struct {
                 try drawer.swapchain_pipelines.initSharp(drawer.device, drawer.swapchain_format);
         }
         drawer.sharp_ready = true;
+        // The cached UI prefix has the nodes that asked for sharp drawn as point.
+        drawer.prefix = null;
     }
 
     /// Registers a custom material shader (docs/host.md, "Sprite materials") and returns the id to build
@@ -4741,7 +4904,7 @@ pub const Drawer = struct {
         const owned = try copyMaterialDesc(drawer.allocator, desc);
         errdefer drawer.allocator.free(owned.bytes);
         drawer.addMaterialPipelines(slot, owned.desc) catch |err| {
-            materialFailure("material '{s}': building its pipelines failed: {s}", .{ desc.name, @errorName(err) });
+            materialFailure("material '{s}': building its pipelines failed: {s}", .{ desc.name, hostlog.errorText(err) });
             return err;
         };
         drawer.materials.custom[slot - 1] = owned.desc;
@@ -4777,7 +4940,7 @@ pub const Drawer = struct {
         const owned = try copyMaterialDesc(drawer.allocator, desc);
         errdefer drawer.allocator.free(owned.bytes);
         drawer.swapMaterialPipelines(slot, owned.desc) catch |err| {
-            materialFailure("material '{s}': rebuilding its pipelines failed: {s}", .{ desc.name, @errorName(err) });
+            materialFailure("material '{s}': rebuilding its pipelines failed: {s}", .{ desc.name, hostlog.errorText(err) });
             return err;
         };
         if (slot == 0) {
@@ -4829,8 +4992,8 @@ pub const Drawer = struct {
 
     /// Registration errors are logged with the material's name; a test run downgrades them (the test runner fails on
     /// error-level logs, and a test of the refusal itself must pass).
-    fn materialFailure(comptime fmt: []const u8, args: anytype) void {
-        if (@import("builtin").is_test) std.log.warn(fmt, args) else std.log.err(fmt, args);
+    inline fn materialFailure(comptime fmt: []const u8, args: anytype) void {
+        if (@import("builtin").is_test) hostlog.scoped(.default).warn(fmt, args) else hostlog.scoped(.default).err(fmt, args);
     }
 
     /// One 4-byte-aligned allocation holding every code blob of `desc` (SPIR-V wants word alignment) and a `Desc`
@@ -4904,7 +5067,7 @@ pub const Drawer = struct {
         if (drawer.headless or drawer.material_particles_ready or drawer.material_particles_failed or !frame.hasMaterialParticles()) return;
         drawer.buildParticleMaterials() catch |err| {
             drawer.material_particles_failed = true;
-            materialFailure("particle-layer material pipelines could not be built ({s}); particle layers draw with the default shader", .{@errorName(err)});
+            materialFailure("particle-layer material pipelines could not be built ({s}); particle layers draw with the default shader", .{hostlog.errorText(err)});
         };
     }
 
@@ -5290,7 +5453,7 @@ pub const Drawer = struct {
         drawer.ffx_refreshing = true;
         defer drawer.ffx_refreshing = false;
         if (drawer.ffx.copy_ready) drawer.ffx.ensureCopy(drawer.device, formats) catch |err| {
-            sdl.SDL_Log("GabKit frame stage copy not rebuilt for a new format: %s", @errorName(err).ptr);
+            hostlog.line(.warn, "GabKit frame stage copy not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
         };
         for (drawer.ffx_prepared[0..drawer.ffx_prepared_count]) |*e| {
             if (std.mem.eql(sdl.SDL_GPUTextureFormat, &e.formats, &formats)) continue;
@@ -5298,7 +5461,7 @@ pub const Drawer = struct {
             e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
                 if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
                     e.failed = formats;
-                    sdl.SDL_Log("GabKit frame effect not rebuilt for a new format: %s", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit frame effect not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5463,7 +5626,7 @@ pub const Drawer = struct {
                 ref.skip = true;
                 if (!drawer.logged_ffx_resize) {
                     drawer.logged_ffx_resize = true;
-                    sdl.SDL_Log("GabKit frame effect skipped: its resize failed (%s)", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit frame effect skipped: its resize failed (%s)", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5661,7 +5824,7 @@ pub const Drawer = struct {
             e.ensure(e.owner, &.{ .device = drawer.device, .formats = formats }) catch |err| {
                 if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &formats)) {
                     e.failed = formats;
-                    sdl.SDL_Log("GabKit composite override not rebuilt for a new format: %s", @errorName(err).ptr);
+                    hostlog.line(.warn, "GabKit composite override not rebuilt for a new format: %s", .{hostlog.errorText(err).ptr});
                 }
             };
         }
@@ -5763,7 +5926,7 @@ pub const Drawer = struct {
         e.notify(e.owner, &.{ .device = drawer.device, .formats = now, .previous = previous, .changed = mask }) catch |err| {
             if (!std.mem.eql(sdl.SDL_GPUTextureFormat, &e.failed, &now)) {
                 e.failed = now;
-                sdl.SDL_Log("GabKit format listener failed for a new format: %s", @errorName(err).ptr);
+                hostlog.line(.warn, "GabKit format listener failed for a new format: %s", .{hostlog.errorText(err).ptr});
             }
             return;
         };
@@ -6145,6 +6308,8 @@ pub const Drawer = struct {
             digest.add(if (run.external) 0 else textures.of(run.texture));
             digest.value(.{ run.array, run.sample, run.sprite_pipeline, run.straight_only, run.paint_slot }, 1);
             digest.value(.{ run.first, run.base_vertex, run.count, run.instanced, run.external, run.particles }, 1);
+            // Only a repeating run adds to the digest, so every frame without a tile keeps its golden.
+            if (run.wrap) digest.add(0x77726170);
             // Lighting adds to the digest only for the runs it owns, so every other frame keeps its golden.
             if (run.light or run.light_apply) digest.value(.{ run.light, run.light_apply }, 1);
             // Only a non-default material adds to the digest, so every frame without one keeps its golden.
@@ -7241,7 +7406,7 @@ pub const Drawer = struct {
                     draws += layer.vtable.draw(layer.owner, cmd, pass.?, layer.layer, target.format) catch |err| failed: {
                         if (!drawer.logged_external) {
                             drawer.logged_external = true;
-                            sdl.SDL_Log("GabKit external layer not drawn: %s", @errorName(err).ptr);
+                            hostlog.line(.warn, "GabKit external layer not drawn: %s", .{hostlog.errorText(err).ptr});
                         }
                         break :failed 0;
                     };

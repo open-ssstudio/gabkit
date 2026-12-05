@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const host = @import("../../root.zig");
 const gk_world = @import("gk_world");
 const Frame = @import("frame.zig").Frame;
+const hostlog = @import("../log.zig");
 
 pub const Event = host.app.Event;
 
@@ -246,7 +247,7 @@ pub const App = struct {
         var line: [note_capacity + 16]u8 = undefined;
         const text = std.fmt.bufPrint(&line, "engine: {s}", .{failureLine(&inner, hook, who, err)}) catch "engine: hook failed";
         host.crash.log(text);
-        host.sdl.SDL_Log("%.*s", @as(c_int, @intCast(text.len)), text.ptr);
+        hostlog.line(.warn, "%.*s", .{ @as(c_int, @intCast(text.len)), text.ptr });
     }
 
     /// Whether a failure now is held rather than ending the run: somebody is there to look and resume, which is live
@@ -328,7 +329,7 @@ pub const HistoryQuery = struct {
 const note_capacity = 192;
 
 fn failureLine(buf: []u8, hook: Hook, who: []const u8, err: anyerror) []const u8 {
-    return std.fmt.bufPrint(buf, "{s} hook of {s:.64} failed: {s:.64}", .{ @tagName(hook), who, @errorName(err) }) catch buf[0..0];
+    return std.fmt.bufPrint(buf, "{s} hook of {s:.64} failed: {s:.64}", .{ @tagName(hook), who, hostlog.errorText(err) }) catch buf[0..0];
 }
 
 const typeId = gk_world.typeId;

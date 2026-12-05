@@ -9,6 +9,7 @@ const batch = @import("batch.zig");
 const dev = @import("device.zig");
 const hookpost = @import("hookpost.zig");
 const bloom_effect = @import("defaults/bloom.zig");
+const hostlog = @import("../log.zig");
 
 pub const Texture = batch.Texture;
 
@@ -638,7 +639,7 @@ pub const State = struct {
         next.last_made = state.calls;
         if (next.streak == 3 and !next.warned) {
             next.warned = true;
-            sdl.SDL_Log("GabKit post targets were recreated on 3 frames in a row: post follows one output size, so alternating between outputs of different sizes recreates them every frame");
+            hostlog.line(.info, "GabKit post targets were recreated on 3 frames in a row: post follows one output size, so alternating between outputs of different sizes recreates them every frame", .{});
         }
         state.release(device);
         state.* = next;

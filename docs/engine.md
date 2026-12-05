@@ -26,6 +26,7 @@ pub fn quit(world: *World, ctx: *engine.Ctx) void { ... }                   // o
 pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
 ```
 
+- `engine.main` also takes `std.process.Init.Minimal`, for a hardened build whose `main` returns `void` (docs/host.md "Hardened builds").
 - `config` is `host.app.Config` itself and must be a `const` (the host reads it at comptime). The run seed, `ctx.seed`,
   is `--gk-seed` or the script's `.seed`; with neither it is `engine.default_seed` (0), and `engine.headless` uses
   `HeadlessOptions.seed`, also 0 by default. Only a build without agent control (`-Dagent-control`, default off outside
@@ -116,7 +117,7 @@ slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 | `tick` | `(*State, *Ctx) !void` | Every fixed tick |
 | `frame` | `(*State, *Ctx) !void` | Every frame, before drawing |
 | `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw`; the World is read with `f.readWorld(W)` (const) |
-| `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks) |
+| `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks). The glyph uploads the frame captured (`f.text`) are kept by the render plugin's drawer for the next frame that presents (`Drawer.holdText`), also when a held failure of the render plugin's present skips it, so text drawn after such a frame still shows; a game that replaced the render plugin holds them itself |
 | `event` | `(*State, *Ctx, Event) !void` | Every host event, plugins first, then the game's `event` |
 | `after_event` | `(*State, *Ctx, Event) !void` | The same event after the game's `event`, plugins in reverse order: a plugin acts on what the game's handler just did (`engine.audio` pauses after a game that paused itself, `engine.saves` writes what the handler put in the World). A failure is the event's failure (see Errors) |
 | `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for every plugin whose `start` passed or that has none (so a plugin with only a `deinit` is torn down); after a failed launch, for the plugins that had started |

@@ -412,6 +412,78 @@ Offer the share sheet for crash reports in dev and beta builds only (owner decis
 written in every build. With the Firebase glue, `host.firebase.offer_crash_share` is false on the `release` channel (null without the glue);
 release players' crashes reach Crashlytics instead.
 
+### Hardened builds
+
+A release build can be hardened so that its binary does not tell a reader how the game works. Set it on the release profile:
+`host.addGame(b, .{ ..., .host = .{ .harden = true } })`, or the same field of `addAndroidApp`'s `host`. It is off by default and
+for release only, and for ELF targets (Linux and Android), because `gk-crash` reads those. Combining it with `agent_control`,
+`profiler`, `capture`, `asset_hot_reload` or `ui_hot_reload` is a configure error: they carry World paths and command names, or
+link every error name. Debug and the dev profile are never hardened.
+
+What it removes from the binary:
+
+- World field names that a save does not keep. Saved field, variant and enum names stay: they are in the save format.
+  The World actions and tunables of live control are compiled out, because they are what link the field paths
+  (a game that calls `restore` itself brings names back).
+- Error names. An error prints as `E<code>`, a panic that unwraps an error says `attempt to unwrap error: E<code>`,
+  and a crash report's `message` is `E<code>`.
+- Host log text. Use `host.log.line(level, c_format, .{args})` instead of `SDL_Log`, and `host.log.scoped(.name)` instead of
+  `std.log.scoped(.name)`. A hardened build drops info and debug lines and prints a warning or an error as
+  `W 0x<call address> <arguments>` (or `E ...`), so log a failure as `.warn` or `.err`, never as info. Pass an error as
+  `host.log.errorText(err)`, never as `@errorName(err)` or `{t}`: the name would stay in the binary. Your own `std.log` and
+  `@panic` strings are yours to keep or to move to `host.log`. A function that wraps `host.log` with its own format and
+  arguments must be `inline`, or every line through it decodes to the wrapper.
+- Symbols and line tables. On desktop Linux `zig build release` installs a stripped binary in `zig-out/bin` and the full one in
+  `zig-out/symbols/`. An Android APK already ships stripped libraries and archives the full ones in `symbols/<abi>/`.
+
+The game's root file must say so, and the build stops with a message if it does not: its own panic handler, no std segfault
+handler (both of std's would link error names and the stack printer), and a `main` that takes `std.process.Init.Minimal` and
+returns `void`. With `std.process.Init`, or with an error return, std's start code prints an error by its name, and that links
+the name of every error in the program. On Android the generated entry takes `panic` and `std_options` from the game's root.
+
+```zig
+pub const panic = @import("gk_host").crash.panic;
+pub const std_options: std.Options = .{ .enable_segfault_handler = false };
+pub fn main(init: std.process.Init.Minimal) void {
+    engine.main(Game, init) catch |err| {
+        host.log.line(.err, "start failed: %s", .{host.log.errorText(err).ptr});
+        std.process.exit(1);
+    };
+}
+```
+
+A panic also prints `panic: <message> at 0x<address>` on standard error. The address is raw: decode the crash report with
+`gk-crash`, not this line.
+
+What it does not do: it does not stop a reader from disassembling the code, it does not hide strings of SDL, Zig's standard library
+or other C libraries, and it does not hide your own game's other strings (asset names, UI text, JSON keys). It also does not change
+the World image or the save format. A few host texts remain: the script runner's messages and flag hints (`--gk-script`), the
+`std.debug.print` lines for bad flags in `app.zig`, and the names of a few errors that `ui` reports as literals. World table and list
+capacity warnings are already off outside Debug unless `Opts.warn` is set, so a hardened build keeps none of them. The Android
+library still exports every global symbol (SDL's, and the host's); trimming them to what SDL and JNI look up needs a version
+script and a start check on a device, and is not done.
+
+When this was added, the test fixture (Linux x86_64, ReleaseSafe) measured as follows: plain 56.3 MB, 310677 strings, 19739
+symbols and 24 of the fixture's unsaved names; hardened 55.5 MB, 304969 strings, 19423 symbols; the installed stripped copy of the
+hardened build 11.4 MB with no symbol and none of those names (a plain build stripped the same way still held 17).
+
+To decode a crash report, keep the unstripped binary of every build you ship (the build ID in the report names it) and run
+
+```
+zig build gk-crash -- report.txt zig-out/symbols/<game>
+```
+
+`gk-crash` checks the build ID and prints the report again with each stack address and each warning or error line resolved to a
+function, file and line, and each `E<code>` followed by its error name (`E12 (error.OutOfMemory)`). A call that was inlined shows
+as a chain, innermost first: `log.line (log.zig:61) <- run (game.zig:91)`. The error names come from the unstripped binary's
+debug information, so the same binary must decode the report. For an Android build use `symbols/<abi>/libmain.so`. `gk-strip` is
+the ELF stripper that `addGame` runs; `zig objcopy` does not work in Zig 0.17. It drops the section headers, so a tool that rewrites
+binaries (`patchelf`, for one) may refuse the stripped file; patch the unstripped one before it is stripped.
+`zig build test-harden` in the host package builds a hardened fixture and checks all of this: no unsaved field, error or log name
+in the stripped binary, the saved names still there, and a forced panic, SIGSEGV and callback failure that decode to the right
+error and line (also for a log line in tail position and one through a wrapper), and a report of another build refused.
+`zig build test-harden-window` runs the stripped fixture's engine under a script in a hidden window, so it needs a GPU.
+
 ## Pre-init
 
 Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` to configure SDL before
@@ -1047,6 +1119,10 @@ separate thread-local pointer scoped to the call. No SDL calls or SDL allocator 
    and retries queued uploads in order if preparation or submission fails. Submit each snapshot
    once. If the drawer returns `error.UploadQueueAllocation`, retry the same snapshot before
    the next capture. An allocation failure after queuing leaves the snapshot with the drawer.
+   A snapshot whose frame is then not rendered (the engine's `Frame.skipPresent`) must still reach the drawer: pass it to
+   `Drawer.holdText`, which queues it for the next frame that renders and joins held rows of a page that it overlaps or touches
+   into one band, so any number of skipped frames holds at most a page of pixels, and allocates nothing once warm. The engine's render plugin does this itself, for a skipped present and for a
+   held failure of its present.
 3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
    `Drawer.present` to draw directly to the window's swapchain. Positive world sprite rotation is
@@ -1082,7 +1158,7 @@ Nine-slice destination borders round to pixels on the unrotated path, including 
 reflections. Both paths use the accumulated minimum absolute paint scale for the border size.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter` (`point`, `linear` or
 `sharp`, see [Sharp sprites](#sharp-sprites)), and a UI layer can supply one optional filter per draw command through
-`UiLayer.filters`. Nested clips
+`UiLayer.filters`; a UI node's own `filter` sits below it ([UI node fill, filter and tile](#ui-node-fill-filter-and-tile)). Nested clips
 intersect and restore the enclosing clip. Texture, sampler, clip and pipeline changes split
 batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs sample single-channel coverage with point filtering on unrotated nodes and bilinear filtering in rotated subtrees. SDF glyphs use bilinear
 sampling and the compositing math described in [the text contract](text.md). Outline and shadow
@@ -1564,7 +1640,9 @@ for a path that falls back and is drawn below 1x.
 |---|---|
 | World sprite, `straight_alpha`, `premultiplied_alpha`, `additive`, `additive_premultiplied`; plain or array texture; tint, flash, flip, rotation, `snap` | sharp |
 | `SpriteLayer` (instanced), the same blends | sharp |
-| UI quads and nine-slices through `UiLayer.filters` | sharp, when not under a soft mask |
+| UI quads and nine-slices through `UiLayer.filters`, or a node's `filter` | sharp, when not under a soft mask |
+| A UI node's `filter = .sharp` before `Drawer.enableSharp` | `point`, logged once ([UI node fill, filter and tile](#ui-node-fill-filter-and-tile)) |
+| A UI tile (`Node.tile`) | `point` |
 | A sprite or layer with a material (`Sprite.material`, `SpriteLayer.material`) | `point` |
 | A tiled sprite (`Sprite.tile`, [below](#tiled-sprites)) | `point` |
 | A UI command under a soft mask | `point` |
@@ -1615,6 +1693,35 @@ blend. The drawer has a repeating twin for each of its four sprite samplers. The
 `error.InvalidSpriteTile` is also returned for a repeat count or a scroll that is infinite or not a number. A repeat count
 of zero is allowed: it shows one texel stretched, so a bar can grow from nothing. `zig build sprites-demo` draws a floor tile, repeated and scrolled
 (`artifacts/sprites/tile.png`).
+
+### UI node fill, filter and tile
+
+A UI node can carry a `fill`, a `filter` and a `tile` (`docs/ui-stack.md`, "Fill, filter, tile and paint pivot"), and the drawer
+draws them from the fields of the `Quad` and `NineSlice` commands. A filter is a `Sprite.filter`, and a tile uses the
+repeating samplers and the repeating run of a tiled sprite ([above](#tiled-sprites)).
+
+- **Filter.** `gpu.Filter` is `ui.schema.Filter`, so a node can name one. A command draws with the entry of
+  `UiLayer.filters` when that is not null, else with the node's own `filter` (a node takes its nearest ancestor's when it
+  has none), else with `Options.linear`. A change of filter splits the run, like a change of texture. `sharp` needs
+  `Drawer.enableSharp`: a node that asks for it before that draws `point` and the drawer logs it once, so a bundle
+  authored for sharp art still shows; an entry of `UiLayer.filters` that asks for it still fails the frame with
+  `error.SharpNotEnabled`. `enableSharp` drops the cached UI geometry, so the nodes already drawn as `point` are drawn
+  `sharp` from the next frame.
+- **Tile.** The command's `src` is a window onto the whole texture that runs past it: its size is the repeat count and
+  its origin the wrapped scroll. The drawer draws it as one piece with the repeating samplers, whatever the window, so a
+  window of exactly one repeat is still a tile and a scroll through it patches the cached geometry in place. It needs the
+  same things as a tiled sprite: a texture the node uses whole and no soft-mask shape. `point` and `linear` repeat, with
+  the blend at the seam that `linear` gives a tiled sprite, and `sharp` draws `point`. A window with a value that is not
+  finite fails the frame with `error.InvalidSpriteTile`.
+- **Fill.** A filled command draws as `ui.fill.pieceCount` quads (`Batch.piece`): four per sprite and 36 per nine-slice
+  for a radial fill, one and nine for a bar. The count does not depend on the amount, because the cached geometry
+  patches a command in place only while its vertex count stays, so a moving amount is a patch and not a rebuild. The
+  quads that a given amount does not need have no area. A radial piece is not a rectangle: it has its own corners and
+  texels, cut from the cell, so an amount of 1 draws the cell exactly and a sweep samples the same texels as the
+  unfilled sprite. A fill on a tile keeps the repeating sampler.
+
+The checks are `zig build test-drawer` (the tests named for UI fill, tile and filter) and `zig build sprites-demo`, which
+draws the picture (`artifacts/sprites/ui-nodes.png`).
 
 ### Instanced sprite layers
 

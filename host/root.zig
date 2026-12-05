@@ -6,6 +6,8 @@ pub const safe_area = @import("gk_ui_policy").safe_area;
 pub const assets = @import("src/assets.zig");
 pub const asset_pack = @import("src/asset_pack.zig");
 pub const crash = @import("src/crash.zig");
+/// The host's own log lines and `errorText`; a hardened build links none of their text (docs/host.md "Hardened builds").
+pub const log = @import("src/log.zig");
 pub const watchdog = @import("src/watchdog.zig");
 pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
@@ -212,6 +214,7 @@ pub const shaders = struct {
 test {
     _ = app;
     _ = crash;
+    _ = log;
     _ = watchdog;
     _ = engine;
     _ = agent;

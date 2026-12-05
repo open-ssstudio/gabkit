@@ -11,6 +11,7 @@ const host_options = @import("host_options");
 const gk = @import("gk_analytics");
 const gk_store = @import("gk_store");
 const firebase = @import("firebase.zig");
+const hostlog = @import("log.zig");
 
 pub const Catalog = gk.Catalog;
 pub const Stats = gk.Stats;
@@ -95,7 +96,7 @@ pub fn AnalyticsSized(comptime C: type, comptime queue_bytes: usize) type {
         fn noteFull(self: *Self, dropped_before: u64) void {
             if (builtin.mode == .debug and !self.warned_full and self.queue.stats.dropped != dropped_before) {
                 self.warned_full = true;
-                std.log.scoped(.gk_analytics).warn("queue full: events dropped until the next pump", .{});
+                hostlog.scoped(.gk_analytics).warn("queue full: events dropped until the next pump", .{});
             }
         }
 
@@ -118,7 +119,7 @@ pub fn AnalyticsSized(comptime C: type, comptime queue_bytes: usize) type {
         /// The opaque account id (never an email or a name); null clears. Over 256 characters it is refused and logged.
         pub fn setUserId(self: *Self, id: ?[]const u8) void {
             self.checkThread();
-            self.queue.userId(id) catch std.log.scoped(.gk_analytics).warn("user id refused: over 256 characters", .{});
+            self.queue.userId(id) catch hostlog.scoped(.gk_analytics).warn("user id refused: over 256 characters", .{});
         }
 
         /// A user property (null clears); the value is cut to 36 characters. Firebase keeps 25 property names per app
@@ -133,7 +134,7 @@ pub fn AnalyticsSized(comptime C: type, comptime queue_bytes: usize) type {
             if (!known and value != null) {
                 if (self.property_count == self.properties.len) {
                     self.queue.stats.refused += 1;
-                    std.log.scoped(.gk_analytics).warn("user property `{s}` refused: over Firebase's 25 names ({d} for the game)", .{ name, self.properties.len });
+                    hostlog.scoped(.gk_analytics).warn("user property `{s}` refused: over Firebase's 25 names ({d} for the game)", .{ name, self.properties.len });
                     return;
                 }
                 self.properties[self.property_count] = name;
@@ -214,7 +215,7 @@ fn logSend(_: ?*anyopaque, batch: []const u8) void {
         log_lens[log_next] = @intCast(line.len);
         log_next = (log_next + 1) % log_keep;
         log_total += 1;
-        std.log.scoped(.gk_analytics).info("{s}", .{line});
+        hostlog.scoped(.gk_analytics).info("{s}", .{line});
     }
 }
 

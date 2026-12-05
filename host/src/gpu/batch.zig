@@ -30,22 +30,8 @@ pub const Blend = enum {
     green_only,
     blue_only,
 };
-/// How a sprite samples its texture when it is not drawn at its source size.
-pub const Filter = enum {
-    /// Nearest texel. Crisp at whole-number scales; at 2.5x the art pixels come out two and three screen pixels wide
-    /// in turn and shimmer when the sprite moves.
-    point,
-    /// Bilinear. Smooth, so pixel art looks blurry.
-    linear,
-    /// Pixel art that stays crisp at any scale: every art pixel is flat and even, and only about one screen pixel at
-    /// each pixel edge is smoothed. When an art pixel is smaller than a screen pixel it is `linear` (with mips when the
-    /// texture has them). It keeps the sample inside the sprite's source rectangle, so a sprite in an atlas never shows
-    /// its neighbour. Call `Drawer.enableSharp` first. Sprites, sprite layers and unmasked UI quads draw it with the
-    /// `straight_alpha`, `premultiplied_alpha`, `additive` and `additive_premultiplied` blends. A sprite with a material,
-    /// a UI quad under a soft mask, a particle layer, any other blend and a 3D billboard draw `point` instead, which can
-    /// shimmer when the art is drawn smaller than its size: use `linear` there (docs/host.md, "Sharp sprites").
-    sharp,
-};
+/// How a sprite samples its texture when it is not drawn at its source size (`ui.schema.Filter`, so a UI node can name one).
+pub const Filter = host.ui.schema.Filter;
 
 /// Repeats a sprite's source over its destination, and scrolls it (`Sprite.tile`).
 pub const Tile = struct {
@@ -338,17 +324,19 @@ pub const Batch = struct {
         batch.depth -= 1;
     }
 
-    pub fn quad(batch: *Batch, sprite: Sprite, requested: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
-        var s = sprite;
+    /// What a sprite quad and a fill piece share besides the vertex style: the sample the drawer can really use, the
+    /// pipeline, whether the blend is straight, and the clip.
+    const Begin = struct { sample: Sample, pipeline: SpritePipeline, straight: bool, clip: Clip };
+
+    /// Null when the clip is empty, so nothing is drawn. `tiled` sprites and runs under a material, a soft mask or a blend
+    /// the sharp shaders do not cover draw `sharp` as `point`. `style` is the caller's, filled in place.
+    inline fn begin(batch: *Batch, s: *const Sprite, requested: Sample, tiled: bool, style: *GlyphStyle) ?Begin {
         const pipeline = SpritePipeline.forBlend(s.blend);
-        // The sharp shaders cover the alpha-family blends without a material or a soft mask.
-        const tiled = s.tile.active();
         const sample = if (tiled or batch.material != 0 or pipeline != .alpha or !std.meta.eql(batch.mask, draw.no_masks)) requested.unsharp() else requested;
         std.debug.assert(!s.premultiplied_input or pipeline != .alpha);
         const clip = batch.clips[batch.depth];
-        if (clip.left == clip.right or clip.top == clip.bottom) return;
+        if (clip.left == clip.right or clip.top == clip.bottom) return null;
         std.debug.assert(batch.used < batch.vertices.len);
-        var style = glyph;
         var straight = false;
         switch (sample) {
             .sprite_point, .sprite_linear, .sprite_mip_point, .sprite_mip_linear, .sprite_sharp, .sprite_mip_sharp => {
@@ -369,24 +357,36 @@ pub const Batch = struct {
                     @as(f32, @floatFromInt(s.flash.b)) / 255,
                     @as(f32, @floatFromInt(s.flash.a)) / 255,
                 };
-                if (batch.material != 0 or sample.isSharp()) {
-                    // A material or sharp shader clamps to the sprite's region (bounds in texels, in the shadow slot, which
-                    // only glyphs read) and a material may need room around it: grow src and dst by the padding.
+                // A material or sharp shader clamps to the sprite's region (bounds in texels, in the shadow slot, which
+                // only glyphs read).
+                if (batch.material != 0 or sample.isSharp())
                     style.shadow = .{ @min(s.src.x, s.src.x + s.src.w), @min(s.src.y, s.src.y + s.src.h), @max(s.src.x, s.src.x + s.src.w), @max(s.src.y, s.src.y + s.src.h) };
-                    if (batch.material != 0 and batch.material_pad != 0) {
-                        const pad: f32 = @floatFromInt(batch.material_pad);
-                        const old_dst = s.dst;
-                        grow(&s.src.x, &s.src.w, &s.dst.x, &s.dst.w, pad);
-                        grow(&s.src.y, &s.src.h, &s.dst.y, &s.dst.h, pad);
-                        // The pivot is a fraction of dst: keep it on the same point of the sprite as dst grows about its centre.
-                        if (s.dst.w != 0) s.pivot[0] = 0.5 + (s.pivot[0] - 0.5) * old_dst.w / s.dst.w;
-                        if (s.dst.h != 0) s.pivot[1] = 0.5 + (s.pivot[1] - 0.5) * old_dst.h / s.dst.h;
-                    }
-                }
             },
             .glyph_point, .glyph_linear => {},
         }
         style.layer_and_slot |= @as(u32, batch.paint_slot) << 16;
+        return .{ .sample = sample, .pipeline = pipeline, .straight = straight, .clip = clip };
+    }
+
+    pub fn quad(batch: *Batch, sprite: Sprite, requested: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
+        const tiled = sprite.tile.active();
+        var style = glyph;
+        const prep = batch.begin(&sprite, requested, tiled, &style) orelse return;
+        const sample = prep.sample;
+        const clip = prep.clip;
+        var s = sprite;
+        // A material may need room around the sprite: grow src and dst by the padding.
+        if (batch.material != 0 and batch.material_pad != 0) {
+            const pad: f32 = @floatFromInt(batch.material_pad);
+            const old_dst = s.dst;
+            grow(&s.src.x, &s.src.w, &s.dst.x, &s.dst.w, pad);
+            grow(&s.src.y, &s.src.h, &s.dst.y, &s.dst.h, pad);
+            // The pivot is a fraction of dst: keep it on the same point of the sprite as dst grows about its centre.
+            if (s.dst.w != 0) s.pivot[0] = 0.5 + (s.pivot[0] - 0.5) * old_dst.w / s.dst.w;
+            if (s.dst.h != 0) s.pivot[1] = 0.5 + (s.pivot[1] - 0.5) * old_dst.h / s.dst.h;
+        }
+        const pipeline = prep.pipeline;
+        const straight = prep.straight;
         const run = batch.nextRun(s.texture, sample, pipeline, straight, tiled, clip, batch.moving_stack[batch.depth]);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
@@ -432,6 +432,29 @@ pub const Batch = struct {
             batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = style };
             batch.used += 1;
         };
+        run.count += 6;
+    }
+
+    /// One quad of a filled UI sprite (`ui.fill`): its four corners and the texel of each, in Z order, so a clipped wedge
+    /// is not a rectangle. `cell` is the whole unclipped cell: it names the texture, the tint and the source bounds a sharp
+    /// sample stays inside. `wrap` samples with the repeating samplers, for a tile whose source runs past the texture.
+    pub fn piece(batch: *Batch, cell: Sprite, requested: Sample, affine: ?draw.Affine, p: host.ui.fill.Piece, wrap: bool) void {
+        var style: GlyphStyle = .{};
+        const prep = batch.begin(&cell, requested, wrap, &style) orelse return;
+        const run = batch.nextRun(cell.texture, prep.sample, prep.pipeline, prep.straight, wrap, prep.clip, batch.moving_stack[batch.depth]);
+        const iw = 1 / @as(f32, @floatFromInt(cell.texture.width));
+        const ih = 1 / @as(f32, @floatFromInt(cell.texture.height));
+        for (p.pos, p.src) |xy, texel| {
+            const pos = if (affine) |m| m.point(xy[0], xy[1]) else xy;
+            if (run.paint_slot != 0) {
+                run.bounds[0] = @min(run.bounds[0], pos[0]);
+                run.bounds[1] = @min(run.bounds[1], pos[1]);
+                run.bounds[2] = @max(run.bounds[2], pos[0]);
+                run.bounds[3] = @max(run.bounds[3], pos[1]);
+            }
+            batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ texel[0] * iw, texel[1] * ih }, .tint = cell.tint, .glyph = style };
+            batch.used += 1;
+        }
         run.count += 6;
     }
 
@@ -536,6 +559,7 @@ pub const Batch = struct {
         return run;
     }
 
+    /// Draws a nine-slice, cut to `q.fill` when it has one.
     pub fn nineSlice(batch: *Batch, q: draw.NineSlice, texture: Texture, sample: Sample) void {
         const sx = [4]f32{ q.src.x, q.src.x + q.border, q.src.x + q.src.w - q.border, q.src.x + q.src.w };
         const sy = [4]f32{ q.src.y, q.src.y + q.border, q.src.y + q.src.h - q.border, q.src.y + q.src.h };
@@ -544,8 +568,18 @@ pub const Batch = struct {
             const src: Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
             const dst: Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
             if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
-            batch.quad(.{ .src = src, .dst = dst, .texture = texture, .tint = q.tint }, sample, .{}, q.affine);
+            const cell: Sprite = .{ .src = src, .dst = dst, .texture = texture, .tint = q.tint };
+            if (q.fill) |f| batch.filled(cell, sample, q.affine, f, q.dst, false) else batch.quad(cell, sample, .{}, q.affine);
         };
+    }
+
+    /// A sprite or one cell of a nine-slice cut to `fill`, as `ui.fill.piecesPerCell` pieces. `node` is the whole sprite or
+    /// nine-slice rectangle the fill sweeps around.
+    pub fn filled(batch: *Batch, cell: Sprite, sample: Sample, affine: ?draw.Affine, fill: draw.Fill, node: Rect, wrap: bool) void {
+        var pieces: [host.ui.fill.max_pieces]host.ui.fill.Piece = undefined;
+        const out = pieces[0..host.ui.fill.piecesPerCell(fill)];
+        host.ui.fill.cell(fill, node, cell.dst, cell.src, out);
+        for (out) |p| batch.piece(cell, sample, affine, p, wrap);
     }
 };
 
@@ -826,4 +860,29 @@ test "a mirrored tile scrolls the same way as an unmirrored one" {
     try std.testing.expectApproxEqAbs(@as(f32, 3.75), batch.vertices[3].uv[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), batch.vertices[4].uv[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, -3.75), batch.vertices[7].uv[0], 1e-6);
+}
+
+test "a filled sprite at amount 1 writes the plain quad, and the other pieces have no area" {
+    var batch = try Batch.init(std.testing.allocator, 8);
+    defer batch.deinit(std.testing.allocator);
+    batch.beginPass(100, 100);
+    const texture: Texture = .{ .handle = @ptrFromInt(1), .width = 16, .height = 16 };
+    const sprite: Sprite = .{ .texture = texture, .src = .{ .x = 2, .y = 3, .w = 8, .h = 8 }, .dst = .{ .x = 10.5, .y = 20, .w = 30, .h = 24 }, .tint = .{ .r = 9, .g = 8, .b = 7, .a = 255 } };
+    batch.quad(sprite, .sprite_point, .{}, null);
+    batch.filled(sprite, .sprite_point, null, .{ .amount = 1, .kind = .radial }, sprite.dst, false);
+    try std.testing.expectEqual(5 * 4, batch.used);
+    try std.testing.expectEqual(1, batch.run_count);
+    for (0..4) |i| {
+        try std.testing.expectEqual(batch.vertices[i].xy, batch.vertices[4 + i].xy);
+        try std.testing.expectEqual(batch.vertices[i].uv, batch.vertices[4 + i].uv);
+    }
+    // The three pieces after it are points: every corner is the same position.
+    for (2..5) |piece| for (1..4) |i| try std.testing.expectEqual(batch.vertices[piece * 4].xy, batch.vertices[piece * 4 + i].xy);
+    // The same count at any amount, so a patch never changes the vertex count.
+    batch.reset(0);
+    batch.beginPass(100, 100);
+    batch.filled(sprite, .sprite_point, null, .{ .amount = 0.3, .kind = .radial }, sprite.dst, false);
+    try std.testing.expectEqual(4 * 4, batch.used);
+    batch.filled(sprite, .sprite_point, null, .{ .amount = 0.3, .kind = .from_start }, sprite.dst, false);
+    try std.testing.expectEqual(5 * 4, batch.used);
 }

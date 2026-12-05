@@ -9,6 +9,7 @@ const Ctx = @import("app.zig").Ctx;
 const hostOf = @import("app.zig").hostOf;
 const appOf = @import("app.zig").appOf;
 const Frame = @import("frame.zig").Frame;
+const hostlog = @import("../log.zig");
 
 pub const name = "render";
 
@@ -41,7 +42,7 @@ pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) void {
     if (ev != .low_memory or !s.trim_on_low_memory or appOf(ctx).past) return;
     const drawer = &(s.drawer orelse return);
     const freed = drawer.trim();
-    if (freed != 0) sdl.SDL_Log("engine: low memory: the drawer released %d KiB", @as(c_int, @intCast(freed / 1024)));
+    if (freed != 0) hostlog.line(.info, "engine: low memory: the drawer released %d KiB", .{@as(c_int, @intCast(freed / 1024))});
 }
 
 pub fn deinit(s: *State, _: *Ctx) void {
@@ -56,7 +57,7 @@ pub fn present(s: *State, f: *Frame) !void {
     _ = drawer.present(hc.window, display) catch |failure| switch (failure) {
         error.SwapchainUnavailable => return,
         error.AtlasCapacity => {
-            sdl.SDL_Log("%s", sdl.SDL_GetError());
+            hostlog.line(.warn, "%s", .{sdl.SDL_GetError()});
             @import("app.zig").quit(f.ctx);
             return;
         },

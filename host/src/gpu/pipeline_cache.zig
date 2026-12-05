@@ -13,13 +13,26 @@ const hash = @import("gk_hash");
 const gk_io = @import("gk_io");
 
 const std_io = std.Io.Threaded.global_single_threaded.io();
+const hostlog = @import("../log.zig");
 
 /// One SDL log line (it reaches logcat on Android and the crash report's recent lines), tagged so it is easy to find.
 const log = struct {
-    fn info(comptime fmt: []const u8, args: anytype) void {
+    inline fn info(comptime fmt: []const u8, args: anytype) void {
+        emit(.info, fmt, args);
+    }
+    /// A cache that is ignored or not saved: the game still runs, but every shader is compiled again.
+    inline fn warn(comptime fmt: []const u8, args: anytype) void {
+        emit(.warn, fmt, args);
+    }
+    /// `inline` all the way down: a hardened build must not format the text first, because the format would stay in the binary.
+    inline fn emit(comptime level: hostlog.Level, comptime fmt: []const u8, args: anytype) void {
+        if (comptime hostlog.harden) {
+            if (comptime level == .warn) hostlog.scoped(.gk_pipeline_cache).warn(fmt, args);
+            return;
+        }
         var buf: [320]u8 = undefined;
         const text = std.fmt.bufPrint(&buf, "gk pipeline cache: " ++ fmt, args) catch buf[0..];
-        sdl.SDL_Log("%.*s", @as(c_int, @intCast(text.len)), text.ptr);
+        hostlog.line(level, "%.*s", .{ @as(c_int, @intCast(text.len)), text.ptr });
     }
 };
 
@@ -98,11 +111,11 @@ pub fn read(gpa: std.mem.Allocator, dir_path: []const u8, build: u64) ?Loaded {
     defer dir.close(std_io);
     // `.limited(n)` refuses a file of exactly n bytes, so ask for one more than the largest valid file.
     const file = gk_io.files.readFile(dir, std_io, gpa, file_name, .limited(envelope_bytes + max_bytes + 1)) catch |err| {
-        if (err != error.NotFound) log.info("ignored {s}: {s}", .{ file_name, @errorName(err) });
+        if (err != error.NotFound) log.warn("ignored {s}: {s}", .{ file_name, hostlog.errorText(err) });
         return null;
     };
     const payload = decode(file, build) catch |err| {
-        log.info("ignored {s}: {s}", .{ file_name, @errorName(err) });
+        log.warn("ignored {s}: {s}", .{ file_name, hostlog.errorText(err) });
         if (err == error.OtherBuild) gk_io.files.delete(dir, std_io, file_name) catch {};
         gpa.free(file);
         return null;
@@ -162,7 +175,7 @@ pub fn prepare(dir: []const u8, build: []const u8) void {
     if (!vulkan_possible) return;
     stats = .{};
     known_bytes = 0;
-    if (dir.len == 0 or dir.len > dir_buf.len) return log.info("disabled: no cache directory", .{});
+    if (dir.len == 0 or dir.len > dir_buf.len) return log.warn("disabled: no cache directory", .{});
     @memcpy(dir_buf[0..dir.len], dir);
     dir_len = dir.len;
     build_id = buildId(build);
@@ -180,7 +193,7 @@ pub fn attach(device: *sdl.SDL_GPUDevice) void {
     stats.loaded_bytes = GK_GetVulkanPipelineCacheLoadedBytes(device);
     known_bytes = @intCast(stats.loaded_bytes);
     if (seed != null) {
-        if (stats.loaded_bytes == 0) log.info("ignored {s}: written for another GPU or driver", .{file_name}) else log.info("loaded {d} bytes", .{stats.loaded_bytes});
+        if (stats.loaded_bytes == 0) log.warn("ignored {s}: written for another GPU or driver", .{file_name}) else log.info("loaded {d} bytes", .{stats.loaded_bytes});
     } else log.info("no usable cache file", .{});
     abandon();
 }
@@ -201,16 +214,16 @@ pub fn save(device: *sdl.SDL_GPUDevice) void {
     var driver_version: u32 = 0;
     // A header alone has no pipelines in it (some drivers, lavapipe for one, keep nothing in the object): nothing to persist.
     if (!GK_GetVulkanPipelineCacheData(device, null, &size, &driver_version) or size <= driver_header_bytes or size == known_bytes) return;
-    if (size > max_bytes) return log.info("not saved: {d} bytes exceeds the {d} byte cap", .{ size, max_bytes });
+    if (size > max_bytes) return log.warn("not saved: {d} bytes exceeds the {d} byte cap", .{ size, max_bytes });
     const gpa = std.heap.c_allocator;
     const buf = gpa.alloc(u8, envelope_bytes + size) catch return;
     defer gpa.free(buf);
     var got = size;
     // The driver may grow the cache between the two calls: VK_INCOMPLETE then, and the file is not written this time.
-    if (!GK_GetVulkanPipelineCacheData(device, buf[envelope_bytes..].ptr, &got, &driver_version)) return log.info("not saved: the driver returned no complete cache data (asked {d} bytes)", .{size});
-    if (got <= driver_header_bytes or got > max_bytes) return log.info("not saved: the driver returned {d} bytes", .{got});
+    if (!GK_GetVulkanPipelineCacheData(device, buf[envelope_bytes..].ptr, &got, &driver_version)) return log.warn("not saved: the driver returned no complete cache data (asked {d} bytes)", .{size});
+    if (got <= driver_header_bytes or got > max_bytes) return log.warn("not saved: the driver returned {d} bytes", .{got});
     writeEnvelope(buf, got, driver_version, build_id);
-    writeAtomic(gpa, dir_buf[0..dir_len], buf[0 .. envelope_bytes + got]) catch |err| return log.info("not saved: {s}", .{@errorName(err)});
+    writeAtomic(gpa, dir_buf[0..dir_len], buf[0 .. envelope_bytes + got]) catch |err| return log.warn("not saved: {s}", .{hostlog.errorText(err)});
     known_bytes = got;
     stats.saved_bytes = got;
     stats.saves += 1;

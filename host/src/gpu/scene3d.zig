@@ -17,6 +17,7 @@ const pipeline = @import("pipeline.zig");
 const hooks = @import("hooks3d.zig");
 const hdr_format = @import("post.zig").hdr_format;
 const profiler = @import("../profiler.zig");
+const hostlog = @import("../log.zig");
 const gpu_timing = dev.gpu_timing;
 
 pub const Texture = batch.Texture;
@@ -219,6 +220,19 @@ pub const Billboard = struct {
     /// the texture, the tint and the alpha test, the sprite's display colour is mixed toward `rgb` by `a / 255` (display colour
     /// space, not linear), before the fog. The sprite's own alpha is untouched. Alpha 0 (the default) changes nothing.
     flash: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 0 },
+    /// A turn in the quad's own plane about `pivot`, in radians. Positive turns clockwise as the camera sees the front of the sprite,
+    /// the same way as the 2D `Sprite.rotation`. It works in every mode and after `pitch`, `flip_x` and the pixel snap: the pivot stays
+    /// where `position` puts it. Zero and a non-finite value draw the sprite as it was.
+    roll: f32 = 0,
+    /// Pixel-exact drawing for 2D-HD sprites (docs/3d.md "Pixel-exact billboards"). Null (the default) draws the sprite at `size`. A
+    /// number draws it at exactly that many screen pixels per texel, with `size` ignored: the quad is `src.w * pixel_scale` by
+    /// `src.h * pixel_scale` pixels at its real depth, whatever the camera's distance, field of view or pitch. The pivot is moved
+    /// across the camera plane (never toward or away from it) so the quad's bottom left corner is on a pixel of the render target, and its
+    /// feet are within a pixel of `position`: a sprite walking on the ground moves in whole pixels and keeps its depth. A `.card` without
+    /// a `pitch` then lies in the camera's plane, not yawed toward the eye. Pixels are the units of the scene's viewport; a render scale below 1 or the
+    /// pixel-art mode snaps to the world target's own pixels. A value that is not above zero, an empty `src`, a point at or behind the
+    /// camera plane and an empty viewport draw the sprite at `size` instead.
+    pixel_scale: ?f32 = null,
 };
 
 /// The axes a billboard's quad is built on, unit length: the quad's point (x, y) metres from the pivot is
@@ -232,6 +246,12 @@ pub const BillboardBasis = struct {
     to_camera: Vec3,
     eye: Vec3,
     ortho: bool,
+    /// What `pixel_scale` billboards need; null until `withPixels`.
+    pixel: ?PixelView = null,
+
+    /// The screen a `pixel_scale` billboard is measured on: the centre of the viewport, the metres per pixel (per metre of depth for
+    /// a perspective camera), and the render target's pixels per viewport pixel.
+    pub const PixelView = struct { cx: f32, cy: f32, k: f32, grid: [2]f32 };
 
     pub fn of(camera: *const Camera) BillboardBasis {
         const view = camera.view;
@@ -246,6 +266,20 @@ pub const BillboardBasis = struct {
 
     /// The axes of `bb`: the one function the vertex builder and `pickBillboards` share.
     pub fn axes(basis: BillboardBasis, bb: *const Billboard) BillboardAxes {
+        const flat = basis.unrolledAxes(bb);
+        if (bb.roll == 0 or !std.math.isFinite(bb.roll)) return flat;
+        const s = @sin(bb.roll);
+        const c = @cos(bb.roll);
+        return .{ .right = flat.right.scale(c).sub(flat.up.scale(s)), .up = flat.right.scale(s).add(flat.up.scale(c)) };
+    }
+
+    /// Whether `bb` asks for a usable `pixel_scale`.
+    fn pixelScaled(bb: *const Billboard) bool {
+        const scale = bb.pixel_scale orelse return false;
+        return scale > 0 and std.math.isFinite(scale);
+    }
+
+    fn unrolledAxes(basis: BillboardBasis, bb: *const Billboard) BillboardAxes {
         const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
         switch (bb.mode) {
             .camera => return .{ .right = basis.right, .up = basis.up },
@@ -253,8 +287,72 @@ pub const BillboardBasis = struct {
                 const to = if (basis.ortho) basis.to_camera else basis.eye.sub(p);
                 return .{ .right = Vec3.unit_y.cross(to).normalize(basis.right), .up = Vec3.unit_y };
             },
-            .card => return basis.cardAxes(p, bb.pitch),
+            // A pixel-exact card without a pitch override lies in the camera's plane, so its edges stay on pixel rows and columns
+            // whatever its yaw toward the eye would have been.
+            .card => return if (pixelScaled(bb) and !(if (bb.pitch) |angle| std.math.isFinite(angle) else false))
+                .{ .right = basis.right, .up = basis.up }
+            else
+                basis.cardAxes(p, bb.pitch),
         }
+    }
+
+    /// This basis for billboards with `pixel_scale`, drawn into `viewport` (pixels of the scene's layer) of a target that has `grid`
+    /// pixels per viewport pixel on each axis (1 unless the world target is scaled). An empty viewport leaves `pixel` null, and
+    /// those billboards keep their `size`.
+    pub fn withPixels(basis: BillboardBasis, camera: *const Camera, viewport: g3.Viewport, grid: [2]f32) BillboardBasis {
+        var out = basis;
+        if (!(viewport.width > 0 and viewport.height > 0) or !std.math.isFinite(viewport.x + viewport.y + viewport.width + viewport.height)) return out;
+        const k = switch (camera.projection) {
+            .perspective => |p| 2 * @tan(p.fov_y * 0.5) / viewport.height,
+            .ortho => |p| p.height / viewport.height,
+        };
+        const gx = if (grid[0] > 0 and std.math.isFinite(grid[0])) grid[0] else 1;
+        const gy = if (grid[1] > 0 and std.math.isFinite(grid[1])) grid[1] else 1;
+        out.pixel = .{ .cx = viewport.x + viewport.width * 0.5, .cy = viewport.y + viewport.height * 0.5, .k = k, .grid = .{ gx, gy } };
+        return out;
+    }
+
+    /// Gives a `pixel_scale` billboard its pixel-exact `size` and `position` (see `Billboard.pixel_scale`); any other, and one the
+    /// basis cannot resolve (see `withPixels`), is left as it is. The size is chosen so the quad's own axes, as they land on screen
+    /// at the pivot, are `src` times `pixel_scale` pixels long: exact for a quad parallel to the camera plane (`.camera`, and `.card` without
+    /// a `pitch`, which `axes` then puts in the camera's plane). The snap moves the quad's bottom left corner to a pixel of the
+    /// target, so every texel covers whole pixels for a whole `pixel_scale`. The pivot is then within one pixel of the position
+    /// (the same offset for every frame of one width); a rolled quad snaps its pivot. The one function the vertex builder, the
+    /// culling and `pickBillboards` share.
+    pub fn resolvePixels(basis: BillboardBasis, bb: *Billboard) void {
+        const scale = bb.pixel_scale orelse return;
+        const view = basis.pixel orelse return;
+        const w_px = @abs(bb.src.w) * scale;
+        const h_px = @abs(bb.src.h) * scale;
+        if (!(scale > 0 and w_px > 0 and h_px > 0) or !std.math.isFinite(w_px + h_px)) return;
+        const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
+        const off = p.sub(basis.eye);
+        const metres = if (basis.ortho) view.k else view.k * -basis.to_camera.dot(off);
+        if (!(metres > 0) or !std.math.isFinite(metres)) return;
+        const flat = basis.unrolledAxes(bb);
+        const long_x = std.math.hypot(flat.right.dot(basis.right), flat.right.dot(basis.up));
+        const long_y = std.math.hypot(flat.up.dot(basis.right), flat.up.dot(basis.up));
+        if (!(long_x > 1e-3 and long_y > 1e-3)) return;
+        const sx = view.cx + off.dot(basis.right) / metres;
+        const sy = view.cy - off.dot(basis.up) / metres;
+        // The pivot goes to a pixel and the corner sits a whole number of pixels from it: left edge on a pixel column, bottom edge on a
+        // pixel row. Rounding the pivot and the offset apart keeps the offset the same while the pivot moves, and the pivot of a
+        // sprite whose animation frames differ in width does not jump sideways.
+        const turned = bb.roll != 0 and std.math.isFinite(bb.roll);
+        const fx = if (turned) 0 else bb.pivot[0] * w_px * view.grid[0];
+        const fy = if (turned) 0 else bb.pivot[1] * h_px * view.grid[1];
+        const nx = (snapPixel(sx * view.grid[0]) - snapPixel(fx) + fx) / view.grid[0];
+        const ny = (snapPixel(sy * view.grid[1]) + snapPixel(fy) - fy) / view.grid[1];
+        if (!std.math.isFinite(nx + ny)) return;
+        const moved = p.add(basis.right.scale((nx - sx) * metres)).sub(basis.up.scale((ny - sy) * metres));
+        bb.position = .{ moved.x, moved.y, moved.z };
+        bb.size = .{ w_px * metres / long_x, h_px * metres / long_y };
+    }
+
+    /// Rounds to the nearest whole pixel, a tie (half a pixel) up and a hair beyond it up too: a camera that follows a sprite keeps
+    /// the sprite on exact halves, where a plain round would flip back and forth with float noise.
+    fn snapPixel(v: f32) f32 {
+        return @floor(v + 0.5 + 1.0 / 64.0);
     }
 
     /// The sprite card's axes at the foot `p`. The yaw is toward the eye on the XZ plane, kept inside the camera's frame: with `b`
@@ -295,6 +393,12 @@ pub const PickOptions = struct {
     /// Hits farther along the ray than this are rejected: pass the distance to the ground along the same ray
     /// (`Ray.intersectPlane`) to ignore a card behind the point the player tapped.
     max_t: f32 = std.math.inf(f32),
+    /// The viewport the ray was cast in: needed to place billboards with `pixel_scale`, which keep their `size` without it.
+    /// `pickBillboards` fills it in.
+    viewport: ?g3.Viewport = null,
+    /// The render target's pixels per viewport pixel on each axis, as the drawer snaps to them: `Drawer.worldPixels` over
+    /// `worldLayerPixels` in pixel-art mode or with a render scale, 1 otherwise. Only `pixel_scale` billboards read it.
+    grid: [2]f32 = .{ 1, 1 },
 };
 
 /// The nearest billboard under the screen point (`x`, `y`, pixels in `viewport`) for `camera`: each billboard's real quad, built
@@ -306,12 +410,15 @@ pub fn pickBillboards(camera: *const Camera, viewport: g3.Viewport, x: f32, y: f
     var cam = camera.*;
     if (viewport.width > 0 and viewport.height > 0) cam.setAspect(viewport.width / viewport.height);
     const ray = cam.unproject(x, y, viewport) orelse return null;
-    return pickBillboardsRay(&cam, ray, billboards, options);
+    var with_viewport = options;
+    with_viewport.viewport = viewport;
+    return pickBillboardsRay(&cam, ray, billboards, with_viewport);
 }
 
 /// `pickBillboards` for a ray the caller already has (to share it with a ground test).
 pub fn pickBillboardsRay(camera: *const Camera, ray: g3.Ray, billboards: []const Billboard, options: PickOptions) ?BillboardHit {
-    const basis = BillboardBasis.of(camera);
+    var basis = BillboardBasis.of(camera);
+    if (options.viewport) |viewport| basis = basis.withPixels(camera, viewport, options.grid);
     var best: ?BillboardHit = null;
     for (billboards, 0..) |*bb, index| {
         const t = quadHit(basis, bb, ray) orelse continue;
@@ -321,7 +428,13 @@ pub fn pickBillboardsRay(camera: *const Camera, ray: g3.Ray, billboards: []const
     return best;
 }
 
-fn quadHit(basis: BillboardBasis, bb: *const Billboard, ray: g3.Ray) ?f32 {
+fn quadHit(basis: BillboardBasis, bb_in: *const Billboard, ray: g3.Ray) ?f32 {
+    var placed: Billboard = undefined;
+    const bb = if (bb_in.pixel_scale == null) bb_in else blk: {
+        placed = bb_in.*;
+        basis.resolvePixels(&placed);
+        break :blk &placed;
+    };
     const axes = basis.axes(bb);
     const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
     const normal = axes.right.cross(axes.up);
@@ -1696,6 +1809,9 @@ pub const State = struct {
     /// The textures the scene's opaque billboards use, in first-seen order: an alpha-tested billboard sorts by its texture's
     /// index here, which does not depend on where the allocator put the texture.
     bb_textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
+    /// The render target's pixels per layer unit for the scene `addScene` is about to add (`Billboard.pixel_scale`'s snap grid);
+    /// the drawer sets it before each scene. 1 unless the world target is scaled.
+    pixel_grid: [2]f32 = .{ 1, 1 },
     stats: Stats = .{},
 
     /// The accepted environment effects of the frame's scenes (`SceneDraw.effects_begin`), and their per-scene payloads (`hooks.PayloadWriter`).
@@ -2788,7 +2904,7 @@ pub const State = struct {
                     slot.* = (if (s.fail_slim_build) error.SlimBuildFailed else shaders.build(set.format, kind, k)) catch |err| {
                         dev.Health.failed("slim lit pipeline creation");
                         if (dev.Health.lost()) return error.DeviceLost;
-                        dev.Health.report("slim lit pipeline {d} could not be created ({s}); scenes draw with the full lit pipelines", .{ k, @errorName(err) });
+                        dev.Health.report("slim lit pipeline {d} could not be created ({s}); scenes draw with the full lit pipelines", .{ k, hostlog.errorText(err) });
                         s.slim = false;
                         return;
                     };
@@ -3260,13 +3376,21 @@ pub const State = struct {
             last_key = group;
         }
         // Billboards: alpha-tested ones now, blended ones with the blended meshes.
-        const toward = BillboardBasis.of(&cam);
+        const toward = BillboardBasis.of(&cam).withPixels(&cam, vp, s.pixel_grid);
         s.items.clearRetainingCapacity();
         s.bb_textures.clearRetainingCapacity();
         for (scene.billboards, 0..) |bb, n| {
             const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
             const distance = -view.transformPoint(p).z;
-            if (!frustum.containsPoint(p) and frustum.cullSphere(.{ .center = p, .radius = billboardRadius(bb) }) == .outside) continue;
+            var radius: f32 = undefined;
+            if (bb.pixel_scale == null) {
+                radius = billboardRadius(bb);
+            } else {
+                var placed = bb;
+                toward.resolvePixels(&placed);
+                radius = billboardRadius(placed);
+            }
+            if (!frustum.containsPoint(p) and frustum.cullSphere(.{ .center = p, .radius = radius }) == .outside) continue;
             s.stats.billboards += 1;
             if (bb.blend) {
                 s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = 0xFFFF_FFFF });
@@ -3281,12 +3405,12 @@ pub const State = struct {
             }
         }
         sortItems(s.items.items, s.sort_tmp.allocatedSlice());
-        for (s.items.items) |item| s.addBillboard(scene.billboards[item.a], toward, draws_begin);
+        for (s.items.items) |item| s.addBillboard(&scene.billboards[item.a], toward, draws_begin);
         const draws_blended: u32 = @intCast(s.draws.items.len);
         sortItems(s.blend_items.items, s.sort_tmp.allocatedSlice());
         for (s.blend_items.items) |item| {
             if (item.b == 0xFFFF_FFFF) {
-                s.addBillboard(scene.billboards[item.a], toward, draws_begin);
+                s.addBillboard(&scene.billboards[item.a], toward, draws_begin);
             } else if (item.b & vat_marker != 0) {
                 const inst = &scene.vat_instances[item.a];
                 const vat = s.vatRec(inst.vat).?;
@@ -4076,7 +4200,7 @@ pub const State = struct {
         }
         s.makeAo(device) catch |err| switch (err) {
             error.TextureCreation, error.PipelineCreation, error.ShaderCreation => {
-                sdl.SDL_Log("GabKit ambient occlusion off: creating its resources failed: %s", sdl.SDL_GetError());
+                hostlog.line(.warn, "GabKit ambient occlusion off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 s.ao_state = .unsupported;
                 for (&s.ao_tex) |*t| {
                     if (t.*) |x| sdl.SDL_ReleaseGPUTexture(device.handle, x);
@@ -4594,7 +4718,7 @@ pub const State = struct {
         if (s.fog_need[0] == 0 or s.fog_state == .unsupported) return;
         s.makeFog(device) catch |err| switch (err) {
             error.TextureCreation, error.PipelineCreation, error.ShaderCreation, error.SamplerCreation => {
-                sdl.SDL_Log("GabKit fog off: creating its resources failed: %s", sdl.SDL_GetError());
+                hostlog.line(.warn, "GabKit fog off: creating its resources failed: %s", .{sdl.SDL_GetError()});
                 s.fog_state = .unsupported;
                 // Nothing will draw with them: give the volumes back (frames in flight keep theirs until they finish).
                 s.fog_volumes.release(device);
@@ -5187,9 +5311,15 @@ pub const State = struct {
         return std.math.hypot(x, y);
     }
 
-    fn addBillboard(s: *State, bb: Billboard, basis: BillboardBasis, draws_begin: u32) void {
+    fn addBillboard(s: *State, bb_in: *const Billboard, basis: BillboardBasis, draws_begin: u32) void {
+        var placed: Billboard = undefined;
+        const bb = if (bb_in.pixel_scale == null) bb_in else blk: {
+            placed = bb_in.*;
+            basis.resolvePixels(&placed);
+            break :blk &placed;
+        };
         const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
-        const axes = basis.axes(&bb);
+        const axes = basis.axes(bb);
         const right = axes.right;
         const up = axes.up;
         const x0 = -bb.pivot[0] * bb.size[0];

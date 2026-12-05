@@ -1,4 +1,4 @@
-# UI blob v4–v11 (`GKUI`)
+# UI blob v4–v12 (`GKUI`)
 
 GabKit UI uses one `*.ui.zon` per screen or component. `ui-bake` validates a project and writes one
 `*.uib`. Source of truth: `ui/src/schema.zig`, `zon.zig`, `bake.zig`, and `uib.zig`.
@@ -56,6 +56,14 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   See [paint tables](../ui-stack.md#paint-tables) for the runtime contract.
   The `rotation` field defaults to zero degrees and turns counterclockwise on screen about `pivot`.
   RTL mirrors the horizontal pivot and preserves the angle's sign. Rotation affects paint and hit geometry.
+  `fill`, `filter` and `tile` are optional node fields (v12). `.fill = .{ .amount = 1, .kind = .radial, .start_angle = 0,
+  .clockwise = true }` draws part of a sprite or nine-slice (`kind` is `.radial`, `.from_start`, `.from_end`, `.from_top`
+  or `.from_bottom`); `amount` is clamped to 0..1 when drawn and `start_angle` is degrees counterclockwise from the top, the
+  sign of `rotation`. `.filter = .point` (or `.linear`, `.sharp`) picks the sampling filter of a sprite, nine-slice or inline
+  text icon; a node without one takes its nearest ancestor's, then the host default. `.tile = .{ .scale = 1, .offset = .{ 0, 0 } }`
+  repeats a whole sprite texture (`scale` above 0 is canvas pixels per texel, `offset` is in whole repeats). `fill` needs a sprite or
+  nine-slice, `tile` a sprite, and a tiled sprite cannot have a `region`. The properties `fill_amount` and `tile_offset`
+  (an override, exposure or state patch value) write `fill.amount` and `tile.offset`; `filter` has no property.
   A nine-slice's `border_scale` multiplies the source border to compute the destination border. An empty
   texture path hides the renderable. `texture_aspect` multiplies the source aspect on width and its
   reciprocal on height. Bounds must be ordered. A region must fit its PNG, and twice the nine-slice
@@ -92,7 +100,7 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 ## Binary
 
-Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions), v8 (soft masks: node fields `mask`, `mask_show_graphic`, `mask_invert` and their properties), v9 (UI particles: the node field `particles`; pinned, schema id `0x8cbe1ee5859f6713` = `particles_schema_id` in `ui/src/uib.zig`), v10 (hit padding: the node field `hit_padding`, an f32 pair of canvas px each side, and the `hit_padding` property tag, the last property ordinal, `pair` value tag; pinned, schema id `0x33d9ddab93ad7caf` = `hit_padding_schema_id`), v11 (3D views: the node field `view3d`, a `u16` id appended after `hit_padding`, and the `view3d` property tag, the last property ordinal, whose patch value is a `count`; pinned, schema id `0x132195791c8b3edd` = `view3d_schema_id`). Each pinned version has a compile-time check that fails when its schema changes (a change needs the next version; write, decode and size each have an explicit arm per version). The writer emits v8 only when a node or patch uses a mask, v9 only when a node has `particles` (it carries mask data too, if any), and v10 only when a node, patch or exposure uses `hit_padding` (it carries particles and mask data too, if any); and v11 only when a node, override, exposure or state patch uses `view3d` (it carries the older data too, if any); any other model keeps its older bytes, and an older reader path rejects the data of a newer version.
+Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions), v8 (soft masks: node fields `mask`, `mask_show_graphic`, `mask_invert` and their properties), v9 (UI particles: the node field `particles`; pinned, schema id `0x8cbe1ee5859f6713` = `particles_schema_id` in `ui/src/uib.zig`), v10 (hit padding: the node field `hit_padding`, an f32 pair of canvas px each side, and the `hit_padding` property tag, the last property ordinal, `pair` value tag; pinned, schema id `0x33d9ddab93ad7caf` = `hit_padding_schema_id`), v11 (3D views: the node field `view3d`, a `u16` id appended after `hit_padding`, and the `view3d` property tag, the last property ordinal, whose patch value is a `count`; pinned, schema id `0x132195791c8b3edd` = `view3d_schema_id`). Each pinned version has a compile-time check that fails when its schema changes (a change needs the next version; write, decode and size each have an explicit arm per version). The writer emits v8 only when a node or patch uses a mask, v9 only when a node has `particles` (it carries mask data too, if any), and v10 only when a node, patch or exposure uses `hit_padding` (it carries particles and mask data too, if any); and v11 only when a node, override, exposure or state patch uses `view3d` (it carries the older data too, if any); v12 (node fill, filter and tile: the node fields `fill` (`?Fill`: `f32 amount`, `enum kind`, `f32 start_angle`, `bool clockwise`), `filter` (`?Filter`: `point`, `linear`, `sharp`) and `tile` (`?Tile`: `f32 scale`, `f32[2] offset`), appended in that order after `view3d`, and the property tags `fill_amount` (a `number`) and `tile_offset` (a `pair`, any finite numbers), the last two property ordinals; pinned, schema id `0x4e52df830a198fa3` = `fill_schema_id`). The writer emits v12 only when a node has one of the three fields, or an override, exposure, state patch, state reset or authored-default bit names `fill_amount` or `tile_offset` (it carries the older data too, if any). Any other model keeps its older bytes, and an older reader path rejects the data of a newer version. The reader still takes v1 to v11.
 
 Little-endian. All offsets are bytes from the start of the blob unless stated otherwise. The writer returns an
 8-byte-aligned buffer. Records start at 8-byte alignment and each encoded word starts at a multiple of 4; the
@@ -103,7 +111,7 @@ before graph validation. Both calls release the temporary validation allocations
 
 ```text
 0      [4]u8  magic "GKUI"
-4      u16    format_version = 4, 5, 6, 7, 8, or 9
+4      u16    format_version = 4 to 12
 6      u16    header_size = 32
 8      u64    content_hash     XxHash3-64 (seed 0) over bytes [16 .. total_size)
 16     u32    total_size       must equal byte length

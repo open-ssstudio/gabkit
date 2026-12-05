@@ -20,9 +20,9 @@ fn fi(value: u32) f32 {
     return @floatFromInt(value);
 }
 
-fn own(t: *Tree, n: *Node, map: Paint, slot: u16, masks: draw.MaskRefs, a: Allocator, commands: *std.ArrayList(draw.Command)) Error!void {
+fn own(t: *Tree, n: *Node, map: Paint, slot: u16, masks: draw.MaskRefs, filters: bool, a: Allocator, commands: *std.ArrayList(draw.Command)) Error!void {
     const start = commands.items.len;
-    try ownGeometry(t, n, map, a, commands);
+    try ownGeometry(t, n, map, filters, a, commands);
     if (slot == 0 and masks[0] == 0 and schema.equal(map.tint, draw.Color.white)) return;
     for (commands.items[start..]) |*command| switch (command.*) {
         inline .quad, .solid, .nine_slice, .glyph, .particles, .view3d, .rects => |*q, tag| {
@@ -40,7 +40,7 @@ fn own(t: *Tree, n: *Node, map: Paint, slot: u16, masks: draw.MaskRefs, a: Alloc
     };
 }
 
-fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(draw.Command)) Error!void {
+fn ownGeometry(t: *Tree, n: *Node, map: Paint, filters: bool, a: Allocator, commands: *std.ArrayList(draw.Command)) Error!void {
     if (n.p.alpha == 0) return;
     const affine = map.affine(t, n.rect);
     if (n.p.view3d != 0 and (!n.p.mask or n.p.mask_show_graphic)) {
@@ -64,7 +64,7 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
             if (n.p.particles != null) try commands.append(a, particlesCommand(t, n, map));
             return;
         };
-        try commands.append(a, command);
+        try commands.append(a, decorate(t, n, command, filters));
     };
     if (n.rects.len != 0) try commands.append(a, rectsCommand(t, n, map, affine));
     if (n.p.particles != null) try commands.append(a, particlesCommand(t, n, map));
@@ -79,6 +79,7 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
             .width = effect.width,
             .color = .{ .r = effect.color[0], .g = effect.color[1], .b = effect.color[2], .a = n.p.alpha },
         } else null;
+        const icon_filter = if (filters) inheritedFilter(t, n) else null;
         const engine = t.engine.?;
         const glyphs = engine.glyphs(block.id);
         const rich = engine.richGlyphs(block.id);
@@ -119,6 +120,7 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
                             .src = .{ .x = 0, .y = 0, .w = fi(texture.width), .h = fi(texture.height) },
                             .dst = dst,
                             .affine = glyph_affine,
+                            .filter = icon_filter,
                             .tint = if (attrs.inherit_tint) tint else .{ .r = 255, .g = 255, .b = 255, .a = fxAlpha(node_tint.a, fx) },
                         } });
                         continue;
@@ -297,6 +299,61 @@ fn shape(t: *const Tree, n: *const Node, map: Paint, affine: ?draw.Affine, tex: 
     return .{ .quad = .{ .texture = tex, .src = src, .dst = dst, .tint = tint, .affine = affine } };
 }
 
+/// A node's sampling filter: its own, or the nearest ancestor's.
+fn inheritedFilter(t: *const Tree, n: *const Node) ?schema.Filter {
+    var at: ?*const Node = n;
+    while (at) |node| : (at = if (node.parent) |p| &t.nodes[p] else null) {
+        if (node.p.filter) |filter| return filter;
+    }
+    return null;
+}
+
+fn anyFilter(t: *const Tree) bool {
+    for (t.nodes) |n| if (n.p.filter != null) return true;
+    return false;
+}
+
+/// Adds the filter, fill and tile of a node to its sprite or nine-slice command. A soft mask's shape skips this.
+fn decorate(t: *const Tree, n: *const Node, command: draw.Command, filters: bool) draw.Command {
+    var out = command;
+    const filter = if (filters) inheritedFilter(t, n) else null;
+    var fill = n.p.fill;
+    // The command's kinds are physical: from_start is the left edge.
+    if (fill) |*f| if (t.view.?.rtl) switch (f.kind) {
+        .from_start => f.kind = .from_end,
+        .from_end => f.kind = .from_start,
+        else => {},
+    };
+    switch (out) {
+        .quad => |*q| {
+            q.filter = filter;
+            q.fill = fill;
+            if (n.p.tile) |tile| {
+                q.repeat = true;
+                // The window onto the texture is the node's size in texels, moved by the wrapped offset in repeats.
+                const texels = tile.scale * @as(f32, @floatCast(t.sprite_unit_scale));
+                const whole = q.src;
+                q.src = .{
+                    .x = whole.x + wrap(tile.offset[0]) * whole.w,
+                    .y = whole.y + wrap(tile.offset[1]) * whole.h,
+                    .w = n.rect.w / texels,
+                    .h = n.rect.h / texels,
+                };
+            }
+        },
+        .nine_slice => |*q| {
+            q.filter = filter;
+            q.fill = fill;
+        },
+        else => unreachable,
+    }
+    return out;
+}
+
+fn wrap(offset: f32) f32 {
+    return offset - @floor(offset);
+}
+
 /// The mask table entry of a mask node, emitted at `map` inside paint slot `slot`.
 fn maskEntry(t: *const Tree, n: *const Node, map: Paint, slot: u16) draw.MaskEntry {
     const affine = map.affine(t, n.rect);
@@ -384,6 +441,8 @@ pub const Cache = struct {
     /// Soft masks of the cached list, in walk order, and whether the tree had any at the last rebuild.
     masks: std.ArrayList(draw.MaskEntry) = .empty,
     mask_active: bool = false,
+    /// Some node has a `filter`, so a command resolves it through its ancestors.
+    filter_active: bool = false,
     mask_warned: bool = false,
     margin_rebuilds: u64 = 0,
     next_guard: ?struct { index: Index, delta: [2]f64 } = null,
@@ -459,6 +518,7 @@ pub const Cache = struct {
         c.entries.clearRetainingCapacity();
         c.masks.clearRetainingCapacity();
         c.mask_active = anyMask(t);
+        c.filter_active = anyFilter(t);
         c.table_active = false;
         c.table_saturated = false;
         if (enabled) {
@@ -595,7 +655,7 @@ pub const Cache = struct {
                 n.mask_entry = @intCast(c.masks.items.len);
             }
         }
-        try own(t, n, painted.map, slot, masks, c.a, &c.commands);
+        try own(t, n, painted.map, slot, masks, c.filter_active, c.a, &c.commands);
         n.cmd_self_end = @intCast(c.commands.items.len);
         const children = painted.childScope(scope.clip, n.p.clip);
         var child = n.first;
@@ -754,7 +814,7 @@ pub const Cache = struct {
         const masks = if (c.mask_active) maskChain(t, n) else draw.no_masks;
         if (n.mask_entry != 0) c.masks.items[n.mask_entry - 1] = maskEntry(t, n, p.map, slot);
         const stats = t.fx_stats;
-        try own(t, n, p.map, slot, masks, c.a, &c.scratch);
+        try own(t, n, p.map, slot, masks, c.filter_active, c.a, &c.scratch);
         const count = n.cmd_self_end - n.cmd_begin;
         if (c.scratch.items.len != count) {
             // Only plain lists splice: paint slots and masks refer to the walk's layout of the list. A node with no

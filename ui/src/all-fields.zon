@@ -38,6 +38,13 @@
                 .size = .{ .w = .{ .texture = 50 }, .h = .{ .fit = 0 } },
                 .sprite = .{ .tex = "icon.png", .region = .{ 0, 0, 8, 8 }, .tint = "#123456" },
                 .view3d = 7,
+                .fill = .{ .amount = 0.5, .kind = .from_end, .start_angle = 90, .clockwise = false },
+                .filter = .sharp,
+            },
+            .{
+                .name = "Meter",
+                .sprite = .{ .tex = "icon.png" },
+                .tile = .{ .scale = 2, .offset = .{ 0.25, -1 } },
             },
             .{
                 .name = "Caption",
@@ -75,6 +82,8 @@
                 .{ "", .gap, 5 },
                 .{ "Icon", .ignore_layout, true },
                 .{ "Icon", .view3d, 9 },
+                .{ "Icon", .fill_amount, 0.25 },
+                .{ "Meter", .tile_offset, .{ 0.5, 2 } },
                 .{ "Icon", .visible, true },
                 .{ "", .clip, false },
                 .{ "Icon", .tex, "alt.png" },

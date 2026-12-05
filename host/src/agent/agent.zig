@@ -8,6 +8,7 @@ const sdl = host.sdl;
 const ui = host.ui;
 const Vec2 = host.input.Vec2;
 const world_path = @import("gk_world").path;
+const hostlog = @import("../log.zig");
 pub const format = @import("script.zig");
 pub const flags = @import("flags.zig");
 pub const record = @import("record.zig");
@@ -284,7 +285,7 @@ pub const Agent = struct {
                 var buf: [media.max_dir + 1]u8 = undefined;
                 const dir = a.outPath(&buf, path) orelse "";
                 a.media.start(a.gpa, a.hz, dir, .{ .dir = dir }) catch |failure| {
-                    a.complain("gk: --gk-capture {s}: {s}\n", .{ path, @errorName(failure) });
+                    a.complain("gk: --gk-capture {s}: {s}\n", .{ path, hostlog.errorText(failure) });
                     return error.InvalidScript;
                 };
             }
@@ -300,7 +301,7 @@ pub const Agent = struct {
     }
 
     pub fn deinit(a: *Agent) void {
-        a.stopMedia() catch |failure| std.debug.print("gk: capture failed to finish: {s}\n", .{@errorName(failure)});
+        a.stopMedia() catch |failure| std.debug.print("gk: capture failed to finish: {s}\n", .{hostlog.errorText(failure)});
         a.cancelOwnedCapture();
         if (live_on) if (a.control) |c| c.deinit(a);
         if (a.arena) |*arena| arena.deinit();
@@ -931,7 +932,7 @@ pub const Agent = struct {
                     return false;
                 };
                 a.media.start(a.gpa, a.hz, dir, .{ .dir = dir, .every = m.every, .video = m.video, .audio = m.audio }) catch |failure| {
-                    a.fail("media_start failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+                    a.fail("media_start failed: {s} {s}", .{ hostlog.errorText(failure), sdl.SDL_GetError() });
                     return false;
                 };
                 a.media_from_script = true;
@@ -947,7 +948,7 @@ pub const Agent = struct {
                     return false;
                 }
                 a.stopMedia() catch |failure| {
-                    a.fail("media_stop failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+                    a.fail("media_stop failed: {s} {s}", .{ hostlog.errorText(failure), sdl.SDL_GetError() });
                     return false;
                 };
                 return a.done();
@@ -959,7 +960,7 @@ pub const Agent = struct {
                 }
                 if (a.phase == 0) {
                     a.capture = profiler.startCapture(request, a.captureDir(), null) catch |failure| {
-                        a.fail("profiler capture failed: {s}", .{@errorName(failure)});
+                        a.fail("profiler capture failed: {s}", .{hostlog.errorText(failure)});
                         return false;
                     };
                     a.phase = 1;
@@ -981,7 +982,7 @@ pub const Agent = struct {
                         return a.done();
                     },
                     .failed => {
-                        a.fail("profiler capture failed: {s}", .{@errorName(handle.failure().?)});
+                        a.fail("profiler capture failed: {s}", .{hostlog.errorText(handle.failure().?)});
                         return false;
                     },
                 }
@@ -990,7 +991,7 @@ pub const Agent = struct {
                 if (a.findAction(c.name)) |action| {
                     var writer: std.Io.Writer = .fixed(action.script_reply);
                     action.run(action.userdata, c.args, &writer) catch |failure| {
-                        a.fail("action \"{s}\" failed: {s}", .{ c.name, if (failure == error.WriteFailed) "reply_too_large" else @errorName(failure) });
+                        a.fail("action \"{s}\" failed: {s}", .{ c.name, if (failure == error.WriteFailed) "reply_too_large" else hostlog.errorText(failure) });
                         return false;
                     };
                     const ok = actionReplyOk(writer.buffered()) orelse {
@@ -1013,7 +1014,7 @@ pub const Agent = struct {
                     return false;
                 };
                 command.run(command.userdata, c.args) catch |failure| {
-                    a.fail("command \"{s}\" failed: {s}", .{ c.name, @errorName(failure) });
+                    a.fail("command \"{s}\" failed: {s}", .{ c.name, hostlog.errorText(failure) });
                     return false;
                 };
                 return a.done();
@@ -1054,7 +1055,7 @@ pub const Agent = struct {
     /// Ends the capture at the end of the run (the host calls it before reading `exitCode`): a capture that cannot be
     /// finished fails the run.
     pub fn endMedia(a: *Agent) void {
-        a.stopMedia() catch |failure| a.captureFailed("capture failed to finish: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+        a.stopMedia() catch |failure| a.captureFailed("capture failed to finish: {s} {s}", .{ hostlog.errorText(failure), sdl.SDL_GetError() });
     }
 
     /// A capture failure no script step owns (`--gk-capture`, or the end of the run): it fails the run and stops it
@@ -1072,8 +1073,8 @@ pub const Agent = struct {
         _ = a.media.stop() catch {};
         a.media_from_script = false;
         if (a.has_script and a.status == .running) {
-            a.fail("media capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
-        } else a.captureFailed("capture failed: {s} {s}", .{ @errorName(failure), sdl.SDL_GetError() });
+            a.fail("media capture failed: {s} {s}", .{ hostlog.errorText(failure), sdl.SDL_GetError() });
+        } else a.captureFailed("capture failed: {s} {s}", .{ hostlog.errorText(failure), sdl.SDL_GetError() });
     }
 
     fn failFalse(a: *Agent, comptime fmt: []const u8, args: anytype) bool {
@@ -1194,7 +1195,7 @@ pub const Agent = struct {
             return null;
         };
         const info = found.screen.read(found.id) catch |failure| {
-            a.fail("cannot lay out \"{s}\": {s}", .{ path, @errorName(failure) });
+            a.fail("cannot lay out \"{s}\": {s}", .{ path, hostlog.errorText(failure) });
             return null;
         };
         if (!info.visible) {
@@ -1293,7 +1294,7 @@ pub const Agent = struct {
         switch (cond) {
             .exists => return null,
             .visible, .hidden => {
-                const info = found.screen.read(found.id) catch |failure| return a.note("cannot lay out \"{s}\": {s}", .{ path, @errorName(failure) });
+                const info = found.screen.read(found.id) catch |failure| return a.note("cannot lay out \"{s}\": {s}", .{ path, hostlog.errorText(failure) });
                 if (cond == .visible) return if (info.visible) null else a.note("node \"{s}\" is not visible", .{path});
                 return if (!info.visible) null else a.note("node \"{s}\" is visible", .{path});
             },
@@ -1475,7 +1476,7 @@ pub fn captureFrame(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: hos
     if (!a.shot_pending) return;
     a.shot_pending = false;
     const path = a.shot_buf[0..a.shot_len :0];
-    writeShot(ctx, drawer, frame, path) catch |failure| a.fail("shot \"{s}\" failed: {s} {s}", .{ path, @errorName(failure), sdl.SDL_GetError() });
+    writeShot(ctx, drawer, frame, path) catch |failure| a.fail("shot \"{s}\" failed: {s} {s}", .{ path, hostlog.errorText(failure), sdl.SDL_GetError() });
 }
 
 fn writeShot(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.Frame, path: [:0]const u8) !void {
