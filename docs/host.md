@@ -285,8 +285,9 @@ system pans the window, the inset stays 0 and no `.keyboard_inset` event fires, 
 their content there.
 
 On iOS `host/src/ios_bridge.m` registers for UIKit's `UIKeyboardWillChangeFrameNotification` and `UIKeyboardWillHideNotification`
-when the library loads, and keeps the visible keyboard height in points (the screen's height minus the top of the keyboard's end
-frame). `host/src/keyboard.zig` reads it, multiplies by the window's pixel density and reports the same event and field as
+when the library loads, and keeps the visible keyboard height in points (the part of the keyboard's end
+frame, converted into the key window's coordinates and clipped to it). An empty frame, or a floating keyboard that does not reach the
+window's bottom, gives 0. `host/src/keyboard.zig` reads it, multiplies by the window's pixel density and reports the same event and field as
 Android, so a game moves its field the same way on both. SDL's own UIKit code also pans the view when the text area
 (`setTextArea`) is under the keyboard. A game that lifts its field by `keyboard_inset` and updates the text area then no longer
 gets that pan, because the area is already clear of the keyboard.
@@ -5620,8 +5621,8 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
   (tick) is `UISelectionFeedbackGenerator`, 2 (click) a medium `UIImpactFeedbackGenerator`, 3 (heavy click) a heavy one, 4 (double
   click) two medium impacts 90 ms apart. UIKit has no durations: a `oneShot` is a light impact up to 25 ms, medium up to 80 ms and
   heavy above that, and its amplitude (1..255) becomes the impact's intensity; no amplitude is the style's own strength. UIKit has
-  no cancel, so cancels do nothing. The bridge reports nothing back, so `device` stays `.unknown` and a phone without a Taptic
-  Engine (or the simulator) is silent without a count. No permission or Info.plist key is needed.
+  no cancel, so cancels do nothing. The bridge reports nothing back, so `device` reads `.ready` and every play counts as
+  performed, even on a phone without a Taptic Engine (or the simulator), which is silent. No permission or Info.plist key is needed.
 - **Desktop** has no backend: `start` logs one line ("no vibration on this platform"), `device == .unsupported`, and every call
   is a counted no-op (`dropped_unsupported`). Android API 33's `VibrationAttributes` (`USAGE_TOUCH`) is a later refinement.
 - **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
@@ -5913,7 +5914,12 @@ profiler) are untested on iOS: use `.ReleaseSafe`. The example's iOS apps are bu
 and type-checks the Swift glue. Nothing else of iOS runs there. Without the variable, `cross` skips iOS. On a Mac, `IOS_SDKROOT=$(xcrun
 --sdk iphoneos --show-sdk-path) zig build ios-lib` runs just that archive (it also links the iOS SDL, so it needs Xcode).
 
-**Tests on macOS.** `zig build test` in `ui/` passes on an Apple Silicon Mac (the asset bake end-to-end test flaked once in four runs: one of its four concurrent bakes failed without a message, and a rerun passed). In `host/` the whole step ran on the same Mac with 1747 of 1783 tests passing and these known leftovers: the three `tests/flat3d.zig` cases (a flat cube against the cube with split corners) differ on Metal by a few pixels at silhouettes (at most 25 of 16384 pixels over 2 levels, and one case 800 pixels) where lavapipe is exact, so their pixel tolerance wants a per-GPU value; and `ui-shot` cannot open its hidden raylib window from a remote terminal session (`DisplayUnavailable`), so it needs a Mac logged in at its screen. The `gk_hw` hardware counters are Linux and Android only, so their checks skip.
+**Tests on macOS.** `zig build test` in `ui/` passes on an Apple Silicon Mac (the asset bake end-to-end test flaked once in four runs: one of its four concurrent bakes failed without a message, and a rerun passed). In `host/` the whole step ran on the same Mac before the fixes of this release (log: `artifacts/ios/maclogs/host-test-full.log`, 1747 of 1783 tests passed, 31 skipped, 4 failed, 1 crashed). The LLD link of two tool tests, the credentials fake and the `tune` conversion were fixed afterwards and rerun on their own (`host-test-crash-ao-profiler.log`); the full step was not repeated after those fixes. Open items:
+
+- The three `tests/flat3d.zig` cases (a flat cube against the cube with split corners) fail on Metal and pass on lavapipe. The largest differences are 25 pixels (max level 58) in the welded cube case, 800 pixels (max 118, then 54 pixels at 98) in "the flag, not the geometry, makes the welded cube flat; and a flat model adds no pipeline", and 9 pixels (max 22) in the orthographic case, of 16384. The cause is not found. The debug pictures of the four lighting variants (`artifacts/ios/metal/flat3d/dbg-split-*.png` and `dbg-flat-*.png`, side by side in `artifacts/ios/metal/sheets/flat3d-split-vs-flat.png`) look the same by eye, so the 800-pixel case is not explained by them. The per-variant diffs printed by the debug run (`flat3d-run1.log`, `flat3d-run2.log`: up to 8743 pixels, max 255) do not match what those pictures show, and that mismatch is not resolved either. Treat these as real Metal-versus-lavapipe differences until someone reads the two shaders' outputs, not as a tolerance to loosen.
+- `ui-shot` cannot open its hidden raylib window from a remote terminal session and exits with `DisplayUnavailable` (`ui-shot-displayunavailable.log`), so it needs a Mac logged in at its screen.
+
+The `gk_hw` hardware counters are Linux and Android only, so their checks skip.
 
 **Metal check.** `host/tools/metal-check.zig` renders the scenes that cover the drawer's shader paths and saves each as a PNG, on
 this machine's GPU (`zig build metal-check -- --out DIR` in `host/`, no window) and inside an iOS app (`ios-metal-sim-run`,

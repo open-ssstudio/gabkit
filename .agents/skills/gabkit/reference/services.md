@@ -106,5 +106,5 @@ sign-in, analytics or crash reporting.
   for your own (table of 32); `oneShot(ms, amplitude)`; `setEnabled(false)` for a settings toggle; `stats()`. No platform call on the frame
   thread; rate limit `Config.haptics.min_interval_ms` (40), `max_ms` 1000. A UI feel's haptic ids play from your `Controls.poll` loop: `if (e.kind == .cue) host.haptics.play(e.haptic);`.
 - Android: set `Identity.vibrate = true` in the APK options or haptics do nothing (one log line, `stats().device == .permission_denied`).
-  Background cancels and drops plays; a replay plays nothing. Desktop and iOS: counted no-ops. Play from `event`, `frame` or a cue, never
+  Background cancels and drops plays; a replay plays nothing. iOS: real Taptic feedback (`stats().device` reads `.ready`, every play counts as performed); share and the keyboard inset are real on iOS too. Desktop: counted no-ops. Play from `event`, `frame` or a cue, never
   as a World effect. `gk-ctl get haptics`.
