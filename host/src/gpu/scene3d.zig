@@ -28,6 +28,7 @@ pub const Vec3 = g3.Vec3;
 pub const Camera = g3.Camera;
 pub const Wet3d = wet3d.Wet3d;
 pub const WetOcclusion3d = wet3d.Occlusion;
+pub const WetQuality3d = wet3d.Quality;
 pub const OcclusionRefresh3d = wet3d.Refresh;
 pub const WetPuddles3d = wet3d.Puddles;
 pub const WetStamp3d = wet3d.Stamp;
@@ -1017,6 +1018,8 @@ const WetUniform = extern struct {
     map2: [4]f32 = @splat(0),
     stamps: [wet3d.max_stamps][4]f32 = @splat(@splat(0)),
     pools: [wet3d.max_pools][4]f32 = @splat(@splat(0)),
+    /// x: 1 for `Wet3d.Quality.cheap`.
+    cheap: [4]f32 = @splat(0),
 };
 /// A scene's wet settings, sanitised, with its stamps and pools (`State.acceptWet`).
 const WetDraw = struct {
@@ -6120,6 +6123,7 @@ pub const State = struct {
             .map2 = .{ if (have) s.occ_top else r.floor + 1, if (have) s.occ_range else 1, @floatFromInt(wd.stamp_count), @floatFromInt(wd.pool_count) },
             .stamps = wd.stamps,
             .pools = wd.pools,
+            .cheap = .{ if (r.quality == .cheap) 1 else 0, 0, 0, 0 },
         };
     }
 

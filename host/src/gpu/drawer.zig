@@ -137,6 +137,7 @@ pub const SoftHint3d = s3.SoftHint;
 /// `Drawer.prepareOcclusion`, `Drawer.setMeshPorosity`. The streaks, splashes and lightning are `gk_env3d`'s `RainEffect`.
 pub const Wet3d = s3.Wet3d;
 pub const WetOcclusion3d = s3.WetOcclusion3d;
+pub const WetQuality3d = s3.WetQuality3d;
 pub const OcclusionRefresh3d = s3.OcclusionRefresh3d;
 pub const WetPuddles3d = s3.WetPuddles3d;
 pub const WetStamp3d = s3.WetStamp3d;

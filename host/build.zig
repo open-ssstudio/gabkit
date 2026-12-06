@@ -158,7 +158,7 @@ pub fn build(b: *std.Build) void {
     const shader_live_tests = b.addTest(.{ .name = "shader-live-tests", .root_module = debug.host, .filters = &.{ "shader_reload.test.", "gpu.builtin_shaders.test.", "gpu.hookpost.test.live reload", "tests.shader_live.test." } });
     b.step("test-shader-live", "Run the live shader reload tests: the reloader against a stub compiler, the override table, the stale marks and a rebuild on a real device").dependOn(&b.addRunArtifact(shader_live_tests).step);
     b.step("test-preset", "Run the graphics preset tests").dependOn(&b.addRunArtifact(preset_tests).step);
-    const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.cards3d.test.", "tests.scene3d_cpu.test.", "tests.outline3d.test.", "tests.lights3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
+    const ao_tests = b.addTest(.{ .name = "ao-tests", .root_module = debug.host, .filters = &.{ "tests.ao3d.test.", "tests.flat3d.test.", "tests.scene3d.test.", "tests.cards3d.test.", "tests.scene3d_cpu.test.", "tests.outline3d.test.", "tests.lights3d.test.", "tests.wet3d.test.", "tests.post_hooks.test.depth of field", "tests.post_hooks.test.a game-owned Dof", "tests.post_hooks.test.keep_depth", "tests.post_hooks.test.PassParams.depth" } });
     b.step("test-ao", "Run the 3D scene, lights, ambient occlusion and depth of field (with its post hooks) pixel tests").dependOn(&b.addRunArtifact(ao_tests).step);
     const lights3d_tests = b.addTest(.{ .name = "lights3d-tests", .root_module = debug.host, .filters = &.{"gpu.lights3d.test."} });
     b.step("test-lights3d", "Run the cluster grid, light assignment, cascade fit and shadow atlas unit tests").dependOn(&b.addRunArtifact(lights3d_tests).step);
@@ -1076,6 +1076,7 @@ pub fn build(b: *std.Build) void {
     devrun_exe.root_module.addImport("gk_assets", crowd_native.host.import_table.get("gk_assets").?);
     devrun_exe.root_module.addImport("gk_mesh", crowd_native.host.import_table.get("gk_mesh").?);
     devrun_exe.root_module.addImport("gk_impostor", devrun_impostor);
+    devrun_exe.root_module.addImport("gk_env3d", addEnv3d(b, crowd_native));
     devrun_exe.root_module.addImport("devrun_imp", devrun_imp_set.zig_module);
     devrun_exe.root_module.addAnonymousImport("devrun-imp-color.png", .{ .root_source_file = devrun_imp_set.color });
     devrun_exe.root_module.addAnonymousImport("devrun-imp-normal.png", .{ .root_source_file = devrun_imp_set.normal.? });

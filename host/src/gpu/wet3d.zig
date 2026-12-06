@@ -80,6 +80,16 @@ pub const Pool = struct {
     radius: f32 = 1.5,
 };
 
+/// How much work the wet surfaces take. `Preset.wet` sets it from the graphics level.
+pub const Quality = enum {
+    /// Darker and glossier surfaces only, as `full` shades a surface in the open, with no puddles, ripples, rings or map lookup (the puddles'
+    /// settings, `stamps`, `pools` and `light_size` have no effect). It is for a phone: the puddle noise and the ripples were most of the
+    /// rain's cost there. Declared first: the enums of a preset run from the cheapest to the dearest.
+    cheap,
+    /// Wetness, puddles with their reflections, ripples, footstep rings and the rain occlusion map's shelter.
+    full,
+};
+
 /// How wet the scene is, as the renderer sees it: every lit PBR surface reads it (darker, glossier, puddles, ripples). Rain is this plus the
 /// `gk_env3d` module's streaks; a wet scene that is not raining is `intensity = 0`.
 pub const Wet3d = struct {
@@ -109,6 +119,8 @@ pub const Wet3d = struct {
     /// the scene asks for is used, and with none the whole scene is exposed. When both ask, this one decides the map (the effect samples it, whatever its window or resolution:
     /// `Rain3d.wetFor` leaves it null so the effect's request decides).
     occlusion: ?Occlusion = null,
+    /// `full` (the default) or `cheap`.
+    quality: Quality = .full,
 };
 
 /// `Wet3d` with every number finite and inside its range.

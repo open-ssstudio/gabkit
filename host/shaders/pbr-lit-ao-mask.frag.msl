@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 06f6eeb09c691356fb1111f57dde249e3cee78c101173d6e046304f8107ae1d3
+// GabKit source SHA-256: c82f59ac50d251a09f152d2c265022b63e2734def41cf99c54ab3ae55a58ddb6
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -70,6 +70,7 @@ struct Scene
     float4 wet_map2;
     float4 wet_stamp[8];
     float4 wet_pool[4];
+    float4 wet3;
     ClassicFog_1 cfog;
 };
 
@@ -775,42 +776,56 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _283 [[buffer
                 ng = -ng;
             }
         }
-        float3 param_1 = in.v_world;
-        float3 param_2 = ng;
-        float expo = rainExposure(param_1, param_2, _283, t_rain, t_rainSmplr);
-        float w = (_283.wet.x * expo) * mix(0.5, 1.0, fast::clamp(ng.y, 0.0, 1.0));
-        float4 _2134 = base;
-        float3 _2136 = _2134.xyz * (1.0 - ((0.5 * w) * _1846.wet_params.x));
-        base.x = _2136.x;
-        base.y = _2136.y;
-        base.z = _2136.z;
-        roughness = mix(roughness, fast::max(roughness * 0.4000000059604644775390625, 0.070000000298023223876953125), w * 0.89999997615814208984375);
-        spec_boost = 1.0 + (0.60000002384185791015625 * w);
-        float flat_ground = (smoothstep(0.87999999523162841796875, 0.98500001430511474609375, ng.y) * expo) * (1.0 - smoothstep(0.1500000059604644775390625, 0.5, in.v_world.y - (_283.wet_map2.x - _283.wet_map2.y)));
-        float rim = 0.0;
-        if (flat_ground > 0.0)
+        if (_283.wet3.x > 0.5)
         {
-            float cover = _283.wet.y * smoothstep(0.3499999940395355224609375, 1.0, _283.wet.x);
-            float2 param_3 = in.v_world.xz;
-            float param_4 = cover;
-            float depth_in = puddleDepth(param_3, param_4, _283);
-            puddle_w = smoothstep(0.0, 0.0900000035762786865234375, depth_in) * flat_ground;
-            rim = (smoothstep(0.0, 0.0199999995529651641845703125, depth_in) * (1.0 - smoothstep(0.0199999995529651641845703125, 0.100000001490116119384765625, depth_in))) * flat_ground;
+            float wc = _283.wet.x * mix(0.5, 1.0, fast::clamp(ng.y, 0.0, 1.0));
+            float4 _2132 = base;
+            float3 _2134 = _2132.xyz * (1.0 - ((0.5 * wc) * _1846.wet_params.x));
+            base.x = _2134.x;
+            base.y = _2134.y;
+            base.z = _2134.z;
+            roughness = mix(roughness, fast::max(roughness * 0.4000000059604644775390625, 0.070000000298023223876953125), wc * 0.89999997615814208984375);
+            spec_boost = 1.0 + (0.60000002384185791015625 * wc);
         }
-        if (puddle_w > 0.0)
+        else
         {
-            float2 param_5 = in.v_world.xz;
-            float2 slope = rippleSlope(param_5, _283);
-            float3 flat_n = fast::normalize(float3(-slope.x, 1.0, -slope.y));
-            n = fast::normalize(mix(n, flat_n, float3(puddle_w)));
-            float4 _2236 = base;
-            float3 _2238 = _2236.xyz * (1.0 - (0.7200000286102294921875 * puddle_w));
-            base.x = _2238.x;
-            base.y = _2238.y;
-            base.z = _2238.z;
-            roughness = mix(roughness, 0.0500000007450580596923828125, puddle_w);
-            metallic = mix(metallic, 0.0, puddle_w);
-            spec_boost = mix(spec_boost, _283.wet2.x * ((1.0 + (1.5 * rim)) + (5.0 * fast::min(length(slope), 1.0))), puddle_w);
+            float3 param_1 = in.v_world;
+            float3 param_2 = ng;
+            float expo = rainExposure(param_1, param_2, _283, t_rain, t_rainSmplr);
+            float w = (_283.wet.x * expo) * mix(0.5, 1.0, fast::clamp(ng.y, 0.0, 1.0));
+            float4 _2175 = base;
+            float3 _2177 = _2175.xyz * (1.0 - ((0.5 * w) * _1846.wet_params.x));
+            base.x = _2177.x;
+            base.y = _2177.y;
+            base.z = _2177.z;
+            roughness = mix(roughness, fast::max(roughness * 0.4000000059604644775390625, 0.070000000298023223876953125), w * 0.89999997615814208984375);
+            spec_boost = 1.0 + (0.60000002384185791015625 * w);
+            float flat_ground = (smoothstep(0.87999999523162841796875, 0.98500001430511474609375, ng.y) * expo) * (1.0 - smoothstep(0.1500000059604644775390625, 0.5, in.v_world.y - (_283.wet_map2.x - _283.wet_map2.y)));
+            float rim = 0.0;
+            if (flat_ground > 0.0)
+            {
+                float cover = _283.wet.y * smoothstep(0.3499999940395355224609375, 1.0, _283.wet.x);
+                float2 param_3 = in.v_world.xz;
+                float param_4 = cover;
+                float depth_in = puddleDepth(param_3, param_4, _283);
+                puddle_w = smoothstep(0.0, 0.0900000035762786865234375, depth_in) * flat_ground;
+                rim = (smoothstep(0.0, 0.0199999995529651641845703125, depth_in) * (1.0 - smoothstep(0.0199999995529651641845703125, 0.100000001490116119384765625, depth_in))) * flat_ground;
+            }
+            if (puddle_w > 0.0)
+            {
+                float2 param_5 = in.v_world.xz;
+                float2 slope = rippleSlope(param_5, _283);
+                float3 flat_n = fast::normalize(float3(-slope.x, 1.0, -slope.y));
+                n = fast::normalize(mix(n, flat_n, float3(puddle_w)));
+                float4 _2276 = base;
+                float3 _2278 = _2276.xyz * (1.0 - (0.7200000286102294921875 * puddle_w));
+                base.x = _2278.x;
+                base.y = _2278.y;
+                base.z = _2278.z;
+                roughness = mix(roughness, 0.0500000007450580596923828125, puddle_w);
+                metallic = mix(metallic, 0.0, puddle_w);
+                spec_boost = mix(spec_boost, _283.wet2.x * ((1.0 + (1.5 * rim)) + (5.0 * fast::min(length(slope), 1.0))), puddle_w);
+            }
         }
     }
     float3 f0 = mix(float3(0.039999999105930328369140625), base.xyz, float3(metallic));
@@ -857,8 +872,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _283 [[buffer
     float param_28 = n_dot_v;
     float param_29 = depth;
     float param_30 = _283.wet2.y * puddle_w;
-    float3 _2397 = clusterLights(param_20, param_21, param_22, param_23, param_24, param_25, param_26, param_27, param_28, param_29, param_30, _283, _1075, t_shadow, t_shadowSmplr, gl_FragCoord);
-    color = _2397;
+    float3 _2437 = clusterLights(param_20, param_21, param_22, param_23, param_24, param_25, param_26, param_27, param_28, param_29, param_30, _283, _1075, t_shadow, t_shadowSmplr, gl_FragCoord);
+    color = _2437;
     float ao = 1.0;
     if ((_1846.flags.x & 16u) != 0u)
     {
@@ -891,10 +906,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _283 [[buffer
     }
     if (_283.cfog.color.w > 0.0)
     {
-        float _2522;
+        float _2562;
         if (_283.cfog.mode.y > 0.5)
         {
-            _2522 = in.v_cfog;
+            _2562 = in.v_cfog;
         }
         else
         {
@@ -905,9 +920,9 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _283 [[buffer
             param_37.view_z = _283.cfog.view_z;
             param_37.eye = _283.cfog.eye;
             float3 param_38 = in.v_world;
-            _2522 = classicFogFactor(param_37, param_38);
+            _2562 = classicFogFactor(param_37, param_38);
         }
-        float cf = _2522;
+        float cf = _2562;
         color = mix(color, _283.cfog.color.xyz, float3(cf));
     }
     if (_283.misc.x > 1.5)
@@ -919,8 +934,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _283 [[buffer
         if (_283.misc.x > 0.5)
         {
             float3 param_39 = color;
-            float3 _2572 = linearToSrgb(param_39);
-            color = _2572;
+            float3 _2612 = linearToSrgb(param_39);
+            color = _2612;
         }
     }
     out.out_color = float4(color, alpha);
