@@ -514,6 +514,21 @@ pub const NodeHandle = struct {
         try n.screen.runtime.setPaintChannels(n.id, channels, transform);
     }
 
+    /// Puts this node where a `gk_motion.RewardFlight` icon is (docs/motion.md "Rewards flying to a counter"). `rest` is
+    /// the node's own centre in canvas pixels (the `from` you gave `Flight.icon`; `screen.read(id)` gives the rect).
+    /// It writes the paint offset, the paint scale and the paint tint: an icon that is not `visible` gets a fully
+    /// transparent tint, a visible one an opaque white tint. Call it once a frame for each icon after reading the flight at
+    /// the same age. It allocates nothing and never relayouts. It owns those three paint channels of the node.
+    pub fn placeFlightIcon(n: NodeHandle, icon: motion_bind.motion_module.reward_flight.Icon, rest: [2]f32) tree.Error!void {
+        try n.setPaintChannels(.{ .scale = true, .offset = true, .tint = true }, .{
+            .sx = icon.scale,
+            .sy = icon.scale,
+            .dx = icon.pos[0] - rest[0],
+            .dy = icon.pos[1] - rest[1],
+            .tint = if (icon.visible) .white else .{ .r = 255, .g = 255, .b = 255, .a = 0 },
+        });
+    }
+
     // ---- motions bound to this node (docs/motion.md "UI binding") ---------------------------------------------------
 
     pub const MotionError = tree.Error || motion_bind.motion_module.motions.Error;

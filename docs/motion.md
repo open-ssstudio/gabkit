@@ -247,12 +247,79 @@ const pose = m.Pose.lunge(toward, 5 * (1 - m.eased(.out_cubic, t / 0.08)))
 Everything goes through `gk_numeric.dmath`, so the values are bit-identical on every platform (the goldens are in the
 tests). To drive a field from a tween, read it from the bank: `pose.move = bank.get([2]f32, h) orelse .{ 0, 0 }`.
 
+## Rewards flying to a counter
+
+`gk_motion.RewardFlight` (`src/motion/reward_flight.zig`) plays the "you got N things" beat: icons leave one after
+another, hop, fly along an arc to a counter, the counter steps up as each one lands and the counter's node rings. Like
+`Pose` it is a value, not a bank: the game keeps the age (seconds since the flight started) and asks for the state at that age
+every frame. Nothing is stored or allocated, the same age gives the same bits on every platform, and a rewind or a replay
+needs nothing saved. It knows no currencies and no art. It gives positions, scales and integers.
+
+```zig
+const m = gk.motion;
+// Start: remember the time, and where the icons rest and the counter sits (canvas pixels).
+var flight: m.RewardFlight = .{ .count = 5, .to = counter_center, .config = .{ .reduced_motion = settings.reduced_motion } };
+// Every frame, with age = now - started:
+for (icons, rests, 0..) |node, rest, i| try node.placeFlightIcon(flight.icon(i, age, rest), rest);
+const shown = flight.counter(age, before, after); // set the counter text when it changes
+const ring = flight.ring(age);                    // scale of the counter's node
+// done when age >= flight.settledAt()
+```
+
+| Call | Gives |
+|---|---|
+| `icon(i, age, from)` | `Icon{ phase, pos, scale, visible }`: `waiting`, `hop`, `flight` or `landed`. Visible only in `hop` and `flight`, and opaque the whole time |
+| `arrivals(age)` | How many icons have landed. The same test decides when an icon disappears and when the counter steps |
+| `counter(age, from, to)` | The integer to show. Each arrival adds an equal share, counted up over `count_time` |
+| `ring(age)` | The counter's scale: 1 at rest, a damped swing after each arrival, exactly 1 once settled |
+| `leavesAt(i)`, `arrivesAt(i)`, `duration()`, `settledAt()` | The schedule, for sound cues or for holding the screen open |
+
+**Timings** (`Config`, seconds; defaults follow the [UI motion standard](ui-motion-standard.md), resss05's claim strip and
+its Archero and Clash Royale like feel): `stagger` 0.07 between icons, `hop_time` 0.22 and `hop_height` 48 (an icon pops in
+from `start_scale` 0.4 with `out_back`, opaque from its first frame), `hold` 0, `flight_time` 0.34 with `flight_ease` `in_quad`
+(the standard's wipe and fold values: it accelerates into the counter), `end_scale` 0.55, `count_time` 0.18, and a ring
+of `ring_strength` 0.3 at `ring_hz` 3 with `ring_decay` 0.12 (the standard's 0.12 s beat). A negative or non-finite time
+counts as 0. A flight of 5 icons is over in 0.28 + 0.56 = 0.84 s, and settled about 0.2 s later. Shorter or longer flights
+keep the ratios, as the standard says.
+
+**The arc.** `arc.point(kind, from, to, bend, t)` is a quadratic or cubic Bezier. `bend` is the height of the bulge as a
+fraction of the distance (0.25 puts the middle of the path an eighth of the distance off the line, same for both kinds; positive bends to the left
+of travel on screen, so up when flying right, negative to the right, 0 is a straight line). The cubic has a flatter top and steeper ends.
+`bend_spread` (0.4) varies the bend per icon with a fixed sequence, so icons fan out and the same icon always takes the same
+path. The path is a plain function: use it alone for any lob or pickup.
+
+**The counter.** `countUp(from, to, t, ease)` (also public) counts whole numbers in integer arithmetic: `to` exactly at `t >= 1`,
+never past it (an `out_back` ease is held between the ends), never backward. A `Motions` `.int` tween rounds in f32, which
+cannot show every whole number above 16 777 216; use `countUp` for big totals. `Flight.counter` splits the total in
+`count` exact shares (`from + total * k / count` in 128-bit integers), so the shares always add up to the total, and counts
+each arrival's share over `count_time`. Arrivals closer together than `count_time` count at the same time; only the 32
+newest arrivals count at once, older ones show as finished.
+
+**Ring.** Each arrival restarts the swing from rest, as a retriggered punch does. Apply `ring` to the counter node's scale
+(`setPaintChannels(.{ .scale = true }, ...)`).
+
+**Reduced motion.** `Config.reduced_motion` follows the player's setting. With `reduced = .skip` (the default) no icon is shown, the
+counter is on its final value from age 0 and the ring stays 1. With `.straight` the icons fly in a straight line without a hop, in
+at most 0.2 s and 0.03 s apart, the counter steps on each arrival and does not ring. Either way the final number is exact.
+
+**UI.** `NodeHandle.placeFlightIcon(icon, rest)` (`ui/src/host.zig`) writes the paint offset, scale and tint of a node so that
+it sits where the flight says, with no relayout. `rest` is the node's own centre (`screen.read(id).rect`), the same value you
+gave `Flight.icon` as `from`. A node that is not `visible` gets a transparent paint tint, so give each icon its own node (or
+list item) and let the flight own those three paint channels. The counter text is your own `set(.text, ...)`; set it when the number
+changes. Start a flight from the node that was tapped by passing that node's centre as `from` for every icon, or give each icon
+its own origin (a broken crate, a card).
+
+Demo: `host/tools/motion-demo.zig` has a Claim button with five coins flying to a counter at the top (a scripted claim at 2.0 s and a
+second one at 5.2 s under reduced motion; `--shot` writes `coins-hop`, `coins-fly`, `coins-fly2` and `coins-ring` frames).
+Not a bank motion, so `Motions` capacity and events are untouched.
+
 ## Choosing between motions, transitions and springs
 
 | Need | Use |
 |---|---|
 | Visual states of a control (hover, pushed, selected) | `.ui.zon` state transitions |
 | Slide in, pulse, bounce, colour loop, a number counting, a timeline of these | `Motions` bound to the node |
+| Rewards that fly to a counter, with the counter stepping and ringing | `RewardFlight` (a pure function of an age) |
 | Springs and shake of the world or the HUD driven by velocity | `ui_policy.spring`, `ui_policy.shake` (see the port catalog) |
 
 `ui_policy.tween` stays for the C ABI and existing callers; new Zig code uses `Motions`.
