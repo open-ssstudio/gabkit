@@ -33,7 +33,7 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 | **Code conventions**: the rules for game code on GabKit, each with its reason and source | [reference/conventions.md](reference/conventions.md) |
 | Common pitfalls: mistakes games on GabKit have made, and the right way | [reference/pitfalls.md](reference/pitfalls.md) |
 | Profiler zones, Work and Wait, hardware counters, budgets, captures, the combat bench | [reference/performance.md](reference/performance.md) |
-| Agent loop: `zig build dev`, `gk-dev wait`, live restart, rewind and replay, gk-ctl, scripts, capture, dev UI windows, tunables, console, shots, live reload | [reference/workflow.md](reference/workflow.md) |
+| Agent loop: `zig build dev`, `gk-dev wait`, live restart, rewind and replay, gk-ctl, scripts, capture, dev UI windows, tunables, console, shots, effect gallery (preview scenes, scrub the clock, stills), live reload | [reference/workflow.md](reference/workflow.md) |
 | Copy-ready code (17 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs, run resume, rewind and replay | [reference/recipes.md](reference/recipes.md) |
 | GabKit UI: `.ui.zon`, bake, screens, text, controls, rect lists, windows, motion, tooltips | [reference/ui.md](reference/ui.md) |
 | Turn a design mockup (Claude Design board, HTML/CSS) into `.ui.zon` screens and prove it matches (board render, `ui-shot --rects`, rectangle diff): the separate skill [mockup-to-gk-ui](../mockup-to-gk-ui/SKILL.md) | [../mockup-to-gk-ui/SKILL.md](../mockup-to-gk-ui/SKILL.md) |

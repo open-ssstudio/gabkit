@@ -199,6 +199,11 @@ Not in `engine.defaults`, add with `try app.add(engine.thermal)`: `engine.therma
 thermal status or worse and restores the game's cap at `.light` or better (`.moderate` holds). It reads `host.power.status()` in
 `frame` only, never `tick`, and writes nothing to the World (docs/host.md "Device power and thermal").
 
+`engine.gallery` (dev builds; in any other build it is `add` and nothing else) is the effect preview program: a game adds scenes in
+`start` and the plugin runs one at a time on a clock the developer can pause, scrub and step, with keys, `gk-ctl gallery` commands and
+a still per scene for the shot gate. It never writes the World (a scene that keeps state keeps it in its own `userdata`), so the rewind history and `history verify` see
+the same World with or without it, and its frame and event hooks do nothing while the history replays a logged frame or event. Add it with `try app.add(engine.gallery)` (docs/dev-loop.md "Effect gallery").
+
 **Saves (`engine.saves`).** A game opts in by declaring `pub const Save = engine.save.WorldModule(World, .{ .version = 1 })` in its
 module (docs/world.md "Saves"; a `Save` that is not that module for the game's `World` is a compile error); the Loop then wires the
 plugin to it. Loading stays the game's decision, in its `start`, after it built the new World. **Catch the error, never `try` it, and

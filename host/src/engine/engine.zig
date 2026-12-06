@@ -6,6 +6,7 @@ const app_mod = @import("app.zig");
 const world_mod = @import("gk_world");
 const defaults_mod = @import("defaults.zig");
 const loop_mod = @import("loop.zig");
+const gallery_mod = @import("gallery.zig");
 
 pub const App = app_mod.App;
 /// The one core context, `gabkit.world.Ctx` (`seed`, `ticks`, `hz`, `dt`, `time`, `alpha`, `ctx.rng(.name)`,
@@ -61,6 +62,13 @@ pub const profiler = defaults_mod.profiler;
 pub const analytics = defaults_mod.analytics;
 /// Writes the game's `Save` when the app goes to the background, is terminated or quits (docs/engine.md "Saves").
 pub const saves = defaults_mod.saves;
+/// Opt-in, dev builds: one looping scene at a time with a clock you can pause, scrub and step, keys, `gk-ctl gallery` commands and a
+/// still per scene for the shot gate. Add it with `try app.add(engine.gallery)`, then give it scenes with
+/// `try ctx.get(engine.gallery).?.add(.{ ... })` in `start`. In a build without dev tools it is `add` and nothing else (docs/dev-loop.md
+/// "Effect gallery").
+pub const gallery = gallery_mod.gallery;
+/// What a gallery scene is: a name, a loop length, a still time, and `init`, `tick` and `draw` functions that the game owns.
+pub const GalleryScene = gallery_mod.Scene;
 /// Opt-in: caps to 30 fps at `.severe` thermal status or worse (docs/host.md "Device power and thermal").
 pub const thermal = defaults_mod.thermal;
 
@@ -161,6 +169,7 @@ test {
     _ = @import("headless_test.zig");
     _ = @import("history_test.zig");
     _ = @import("history.zig");
+    _ = @import("gallery_test.zig");
     _ = @import("ui.zig");
     _ = live;
 }

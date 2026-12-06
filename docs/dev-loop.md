@@ -647,6 +647,104 @@ make its map and World setup cheaper, or skip them when a restore follows (GKIT-
 hook, about 0.5 s of the 1.0 s). A cold page cache for the binary and pack changed nothing measurable, and neither did an empty
 GabKit pipeline cache file (the driver's own cache answers).
 
+## Effect gallery
+
+An effect is judged by looking at it, again and again, at one moment of its life. The engine's `gallery` plugin is a preview
+program inside the game: one looping scene at a time, a clock you can pause, scrub and step, and a still of every scene.
+It is the Unity VFX Graph preview window, Godot's "run this scene" and a Storybook story for effects, and it is in a dev
+build only (`-Dagent-control`, like the dev tools). In any other build `engine.gallery` is `add` and nothing else, so a game
+needs no guard and ships nothing. Code: `host/src/engine/gallery.zig`; example: `host/tools/gallery-demo.zig`.
+
+The game owns the scenes. A scene is a name and up to three functions, and it keeps any state of its own in `userdata`: the plugin
+never writes the World, so the rewind history and `history verify` see the same World with or without a gallery.
+
+```zig
+pub fn plugins(app: *engine.App) !void {
+    try app.add(engine.defaults);
+    try app.add(engine.gallery);
+}
+
+pub fn start(world: *World, ctx: *engine.Ctx) !void {
+    const g = ctx.get(engine.gallery).?;
+    try g.add(.{ .name = "sparks", .length = 1.6, .still = 0.35, .userdata = &sparks, .draw = drawSparks });
+    try g.add(.{ .name = "embers", .still = 2, .userdata = &embers, .draw = drawFx });   // no length: it loops with no seam
+}
+
+fn drawSparks(userdata: ?*anyopaque, f: *engine.Frame, t: f64) !void {
+    f.clear = bg;
+    const n = particles.stateless.emit(&effect, .{ .seed = 1, .at = centre }, t, &instances);
+    ...                                                  // then push the shapes with f.world(.{ .shape = shape })
+}
+```
+
+| Scene field | Meaning |
+|---|---|
+| `name` | What `gallery scene NAME` takes, and the file name of its still. Unique, no `/`, `\` or `..` |
+| `length` | Seconds in one loop; the clock wraps at it. Zero wraps at 600 s, which suits a looping effect |
+| `still` | The time of the scene's still (`gallery shots`, the shot gate). Less than `length` when there is one |
+| `draw(userdata, f, t)` | Draws the scene at clock time `t` into the frame. Read the World with `f.readWorld`. Null: the game's own `draw` draws it |
+| `init(userdata)` | Resets `userdata`. Runs when the scene starts (and again when a scene with a `tick` goes back to time 0) |
+| `tick(userdata, t)` | For a scene that keeps state: advances `userdata` by one fixed step of 1/60 s; `t` is the time at the start of the step |
+
+A name is at most 128 bytes. `add` refuses a bad name, a duplicate, a `still` that is not inside the `length`, and more than 64 scenes.
+A scene whose `init`, `tick` or `draw` returns an error is logged once and draws nothing until it is started again; the text line
+says `failed`, and a shots run counts it as failed and goes on.
+
+**A still at `t` is exact.** `particles.stateless.emit` ([particles.md](particles.md#stateless-mode)) and the beams and bolts
+(`gpu.Beam`, `gpu.Bolt` with `.time = t`, [host.md](host.md)) are pure functions of time, so a `draw` that passes them `t`
+shows the same pixels however the clock got there: playing, scrubbing, stepping or jumping. A scene that keeps state gives a `tick`:
+the plugin then builds the state for any time from `init` and fixed steps, going back to `init` when the time goes back, so
+its stills are exact too. The cost is the steps replayed (36,000 for a jump to 600 s of a scene with no length), so keep a
+stateful scene short or give it a `length`. A frame runs at most 2000 steps: a longer jump finishes over the next frames, the text line
+says `catching up`, the query `gallery.idle` is false and `gallery.shot` is refused until it is done. A held Down or `,` key does
+not repeat in a stateful scene, because each step back restarts it from `init`.
+
+**Keys in the window.** Left and Right change the scene, Space pauses, `,` and `.` step one frame back and forward (they
+pause), Down and Up scrub a quarter second, Home restarts the scene, H hides the line of text (scene, number, time, paused)
+in the corner. The keys are handled before the game's `event`, so a game that wants them for itself can see them too. They do
+nothing while a text field has the keyboard (`SDL_TextInputActive`).
+`--gallery-scene NAME`, `--gallery-time T` and `--gallery-paused` start the program on a scene, as "run the current scene".
+
+**`gk-ctl gallery`.** Each is the call of a `gallery.*` action ([agent-control.md](formats/agent-control.md)); a change lands at
+the next frame.
+
+| Command | Action | What it does |
+|---|---|---|
+| `gallery list` | `gallery.list` | The scenes (name, length, still), the scene on screen, its time and whether it is paused |
+| `gallery scene NAME` / `next` / `prev` | `gallery.scene` | Shows a scene from time 0 |
+| `gallery time T` | `gallery.time` | Sets the clock (wrapped into the length) |
+| `gallery step [N]` | `gallery.step` | Pauses and moves N frames of 1/60 s, negative goes back (default 1) |
+| `gallery pause` / `resume` | `gallery.pause`, `gallery.resume` | Stops and runs the clock. They are the gallery's, not the game's `pause` |
+| `gallery show NAME [T]` | `gallery.show` | A still setup: the scene at T (default its `still`), paused, with no HUD |
+| `gallery shot [PATH]` | `gallery.shot` | A PNG of the next frame without the HUD, default `gallery/SCENE.png` under `--gk-out` |
+| `gallery shots [DIR]` | `gallery.shots` | Every scene at its `still` time into `DIR/SCENE.png` (default `gallery`), see below |
+
+`get gallery` answers the scene, time, whether it is paused, the scene count and the state of a shots run
+([agent-control.md](formats/agent-control.md#gallery-actions)).
+
+**`gallery shots`** runs over the next frames: for each scene it shows the still time, takes the shot, shows another
+time, comes back to the still time and takes a second shot. It then compares the two files byte for byte, logs one line per
+scene (`gallery: sparks: identical at t=0.350`), deletes the second file when they match and keeps it as `SCENE.again.png` when
+they do not. A scene that does not come back to the same pixels is not a function of its clock: that is the bug to fix. The
+gallery goes back to the scene, time and pause it had. `gk-ctl gallery shots` sends a script that starts the run, waits for the
+query `gallery.idle` and expects `gallery.shots_ok`, so its exit code is 2 when a scene differs, fails or does not finish in 20000
+frames. The run moves one step per frame and waits for the scene to catch up and for each shot to be written before it moves on, so a
+still is always of the frame it asked for. The same query pair works in a script of your own. A shot or `DIR` is relative with no `..`
+and lands under `--gk-out`. Shots allocate (like every shot); the clock, the keys and the draws do not.
+
+`gk-ctl` needs a game started with `--gk-listen` (or under `zig build dev`). Run the example:
+
+```bash
+cd host
+zig build gk-ctl                                         # once: zig-out/bin/gk-ctl
+zig build gallery-demo                                   # a window; Left and Right change the scene
+zig build gallery-demo -- --gk-listen --gk-out artifacts/gallery &    # then, from another shell:
+zig-out/bin/gk-ctl --dir artifacts/gallery gallery shots
+```
+
+The stills feed the shot gate ([shot-gate.md](shot-gate.md#gallery-stills)). A scene is not saved by a live restart: after one
+the gallery starts on the first scene again (use `--gallery-scene`, or `gallery scene NAME`).
+
 ## Rewind
 
 A dev build of an engine game keeps a rewind history: a ring of World images and a log of everything that changed the

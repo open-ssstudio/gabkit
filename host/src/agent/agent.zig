@@ -905,13 +905,10 @@ pub const Agent = struct {
                 return a.done();
             },
             .shot => |path| {
-                const written = a.outPath(a.shot_buf[0..a.shot_buf.len], path) orelse {
-                    a.fail("the shot path is too long", .{});
+                _ = a.requestShot(path) orelse {
+                    a.fail("the shot path is too long, absolute, or has a .. component; use a relative path under --gk-out", .{});
                     return false;
                 };
-                a.shot_buf[written.len] = 0;
-                a.shot_len = written.len;
-                a.shot_pending = true;
             },
             .media_start => |m| {
                 if (comptime !capture_on) {
@@ -1031,6 +1028,27 @@ pub const Agent = struct {
         }
         a.current = null;
         return false;
+    }
+
+    /// Whether `path` may name a shot: relative, with no `..` component, so a shot lands under `--gk-out` (or the working directory).
+    pub fn shotPathOk(path: []const u8) bool {
+        if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
+        var parts = std.mem.tokenizeAny(u8, path, "/\\");
+        while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return false;
+        return true;
+    }
+
+    /// Asks for a PNG of the frame drawn next (what a script's `shot` step and the live `shot` command do), written when the game
+    /// calls `captureFrame` for it. `path` is relative with no `..` (`shotPathOk`) and lands under `--gk-out`. Returns the resolved
+    /// path, valid until the next shot request, or null when the path is not allowed or does not fit. A second request in the same
+    /// frame replaces the first. The engine's `gallery` plugin uses it.
+    pub fn requestShot(a: *Agent, path: []const u8) ?[:0]const u8 {
+        if (!shotPathOk(path)) return null;
+        const written = a.outPath(a.shot_buf[0..a.shot_buf.len], path) orelse return null;
+        a.shot_buf[written.len] = 0;
+        a.shot_len = written.len;
+        a.shot_pending = true;
+        return a.shot_buf[0..written.len :0];
     }
 
     /// `path` as a shot would resolve it: absolute, or under `--gk-out`.
@@ -2540,6 +2558,22 @@ test "capture is not compiled: --gk-capture and --gk-record are refused, and so 
     try std.testing.expect(std.mem.indexOf(u8, a.reasonText(), "step 1: media_stop: ") != null);
     // Shots and the rest of a script load as before.
     try a.setScript("ok.zon", ".{ .steps = .{ .{ .wait_frames = 1 }, .{ .shot = \"a.png\" } } }");
+}
+
+test "engine gallery: a shot path stays under --gk-out, for a script step, the live command and the gallery: no absolute path, no .. component" {
+    var a: Agent = .{ .gpa = std.testing.allocator, .out_dir = "artifacts/shots" };
+    defer a.deinit();
+    for ([_][]const u8{ "/etc/x.png", "../x.png", "a/../../x.png", "a/..", "a\\..\\b.png", "" }) |bad| {
+        try std.testing.expect(a.requestShot(bad) == null);
+        try std.testing.expect(!a.shot_pending);
+    }
+    // Relative paths, dots inside a name, and nested directories are fine; a pending shot resolves under the out directory.
+    try std.testing.expectEqualStrings("artifacts/shots/a/b..c.png", a.requestShot("a/b..c.png").?);
+    try std.testing.expect(a.shot_pending);
+    try std.testing.expectEqualStrings("artifacts/shots/gallery/x.png", a.requestShot("gallery/x.png").?);
+    // A script that names a bad path fails at the step, not by writing there.
+    try std.testing.expect(Agent.shotPathOk("remote.png"));
+    try std.testing.expect(!Agent.shotPathOk("/tmp/x.png"));
 }
 
 test "screens register without a cap, and removing them keeps the capacity so a re-register allocates nothing" {
