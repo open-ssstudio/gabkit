@@ -211,7 +211,7 @@ pub const Notifications = struct {
     }
 
     /// Declares an Android channel: the name the player sees in the system settings and how loudly it interrupts. Call it before
-    /// `schedule` uses the channel; calling it again renames the channel, the system keeps its importance. iOS has no channels:
+    /// `schedule` uses the channel; calling it again renames the channel (its importance can only go down, and not after the player changed it). iOS has no channels:
     /// the call does nothing.
     pub fn defineChannel(self: *Notifications, id: []const u8, name: []const u8, importance: Importance) Error!void {
         if (id.len == 0 or id.len > max_channel or name.len == 0 or name.len > max_title or !validText(id) or !validText(name)) return error.InvalidRequest;
@@ -383,6 +383,14 @@ fn unixNow() i64 {
 fn androidAnswer(_: ?*anyopaque, _: [*c]const u8, _: bool) callconv(.c) void {
     android_answered.store(true, .release);
 }
+
+// The game opts in to the iOS notification delegate by using this file: the bridge looks for this symbol at launch, before any Zig runs,
+// and takes over the notification center's delegate only when it is linked (host/src/ios_bridge.m). A game that never touches
+// `host.notifications` does not analyze the file, so the symbol is absent and its delegate (or an SDK's) is left alone.
+comptime {
+    if (is_ios) @export(&opt_in, .{ .name = "gk_ios_notifications_enabled" });
+}
+const opt_in: c_int = 1;
 
 extern fn gk_ios_notif_start() void;
 extern fn gk_ios_notif_request() void;

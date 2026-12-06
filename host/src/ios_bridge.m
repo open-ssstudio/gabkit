@@ -233,13 +233,30 @@ static GKNotificationDelegate *gk_notif_delegate; // the center keeps only a wea
 
 // A tap that launched the app is delivered once the delegate is set, and the delegate must be set before launch finishes. The game's
 // own start comes later (SDL runs it after UIKit launched), so the delegate is set here: the notification is posted as launch ends.
+// Only a game that uses notifications gets this: notifications.zig exports `gk_ios_notifications_enabled` when it is part of the build,
+// and the symbol is weak here, so an app without it keeps whatever delegate it or an SDK sets. A delegate that something else sets after
+// launch replaces this one; that code then owns the taps and must forward the game's ("gk.") notifications itself.
+extern const int gk_ios_notifications_enabled __attribute__((weak));
+
 __attribute__((constructor)) static void gk_notif_observe(void) {
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
-        UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
-        gk_notif_delegate = [GKNotificationDelegate new];
-        gk_notif_delegate.previous = center.delegate;
-        center.delegate = gk_notif_delegate;
-    }];
+    @autoreleasepool {
+        if (&gk_ios_notifications_enabled == NULL) return;
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+            UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+            gk_notif_delegate = [GKNotificationDelegate new];
+            gk_notif_delegate.previous = center.delegate;
+            center.delegate = gk_notif_delegate;
+        }];
+    }
+}
+
+// Schedule, cancel and cancel-all run in order on one serial queue: a cancel-all waits for its two lookups and removals, so a
+// notification scheduled right after it (the same frame) is not removed with the others.
+static dispatch_queue_t gk_notif_queue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("gabkit.notifications", DISPATCH_QUEUE_SERIAL); });
+    return queue;
 }
 
 /// Reads the permission and keeps it up to date when the app returns from the settings. Call once.
@@ -277,30 +294,41 @@ int gk_ios_notif_schedule(uint32_t id, double delay_seconds, const char *title, 
     // A time-interval trigger must be at least one second.
     UNTimeIntervalNotificationTrigger *trigger = [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:MAX(delay_seconds, 1.0) repeats:NO];
     UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:gk_notif_identifier(id) content:content trigger:trigger];
-    [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:nil];
+    dispatch_async(gk_notif_queue(), ^{ [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:nil]; });
     return 1;
 }
 
 /// Removes the pending request and the delivered notification with this id.
 void gk_ios_notif_cancel(uint32_t id) {
     NSArray<NSString *> *identifiers = @[ gk_notif_identifier(id) ];
-    [UNUserNotificationCenter.currentNotificationCenter removePendingNotificationRequestsWithIdentifiers:identifiers];
-    [UNUserNotificationCenter.currentNotificationCenter removeDeliveredNotificationsWithIdentifiers:identifiers];
+    dispatch_async(gk_notif_queue(), ^{
+        [UNUserNotificationCenter.currentNotificationCenter removePendingNotificationRequestsWithIdentifiers:identifiers];
+        [UNUserNotificationCenter.currentNotificationCenter removeDeliveredNotificationsWithIdentifiers:identifiers];
+    });
 }
 
 /// Removes every pending and delivered notification of the game (identifier "gk.<id>"), and no one else's.
 void gk_ios_notif_cancel_all(void) {
-    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
-    [center getPendingNotificationRequestsWithCompletionHandler:^(NSArray<UNNotificationRequest *> *requests) {
-        NSMutableArray<NSString *> *identifiers = [NSMutableArray new];
-        for (UNNotificationRequest *request in requests) if ([request.identifier hasPrefix:gk_notif_prefix]) [identifiers addObject:request.identifier];
-        [center removePendingNotificationRequestsWithIdentifiers:identifiers];
-    }];
-    [center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *notifications) {
-        NSMutableArray<NSString *> *identifiers = [NSMutableArray new];
-        for (UNNotification *note in notifications) if ([note.request.identifier hasPrefix:gk_notif_prefix]) [identifiers addObject:note.request.identifier];
-        [center removeDeliveredNotificationsWithIdentifiers:identifiers];
-    }];
+    dispatch_async(gk_notif_queue(), ^{
+        UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+        dispatch_group_t done = dispatch_group_create();
+        dispatch_group_enter(done);
+        [center getPendingNotificationRequestsWithCompletionHandler:^(NSArray<UNNotificationRequest *> *requests) {
+            NSMutableArray<NSString *> *identifiers = [NSMutableArray new];
+            for (UNNotificationRequest *request in requests) if ([request.identifier hasPrefix:gk_notif_prefix]) [identifiers addObject:request.identifier];
+            [center removePendingNotificationRequestsWithIdentifiers:identifiers];
+            dispatch_group_leave(done);
+        }];
+        dispatch_group_enter(done);
+        [center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *notifications) {
+            NSMutableArray<NSString *> *identifiers = [NSMutableArray new];
+            for (UNNotification *note in notifications) if ([note.request.identifier hasPrefix:gk_notif_prefix]) [identifiers addObject:note.request.identifier];
+            [center removeDeliveredNotificationsWithIdentifiers:identifiers];
+            dispatch_group_leave(done);
+        }];
+        // Bounded, so a center that never answers cannot hold every later schedule.
+        dispatch_group_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    });
 }
 
 /// Returns 1 and the id of the latest tap the game has not taken yet, else 0.

@@ -92,7 +92,7 @@ public final class GkNotifications {
     }
 
     /**
-     * Declares a channel, and renames it when it exists (the system keeps its importance, the player owns that). The definition is
+     * Declares a channel, and updates it when it exists: the name changes, the importance can only go down, and not after the player changed it. The definition is
      * also kept in the preferences, so a channel the player deleted is made again with its name. The game targets Android 14 or
      * later, where the permission dialog shows only when the game asks, so a channel can be made at once.
      * importance: 0 low, 1 default, 2 high.
@@ -202,9 +202,11 @@ public final class GkNotifications {
             Context context = app();
             int state = permission(context);
             if (state != published) {
+                boolean first = published == -1;
                 published = state;
-                // Notifications that came due while they were off are kept: show them now.
-                if (state == 1) restore(context);
+                // Notifications that came due while they were off are kept: show them now. The first report follows reset(), which
+                // has just done it.
+                if (state == 1 && !first) restore(context);
                 QUEUE.push("perm", Integer.toString(state));
             }
         } catch (RuntimeException failure) {
@@ -240,7 +242,7 @@ public final class GkNotifications {
      * notification kept while notifications were off). Overdue by more than a day is dropped, not shown. Safe to repeat: an
      * alarm for the same id replaces the old one.
      */
-    static void restore(Context context) {
+    static synchronized void restore(Context context) {
         SharedPreferences prefs = prefs(context);
         SharedPreferences.Editor edit = prefs.edit();
         long now = System.currentTimeMillis();
@@ -265,7 +267,7 @@ public final class GkNotifications {
      * Posts the stored notification of an alarm, once. When notifications are off it stays stored: the next restore (the game
      * starting, or the permission turning granted) shows it, unless it is then more than a day late.
      */
-    static void post(Context context, int id) {
+    static synchronized void post(Context context, int id) {
         SharedPreferences prefs = prefs(context);
         String stored = prefs.getString("n" + id, null);
         if (stored == null) return;
