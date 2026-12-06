@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "material.glsl"
 // The built-in materials, one shader switched by a kind (the MaterialId): 1 flash, 2 tint, 3 outline, 4 dissolve,
-// 5 palette, 6 grayscale, 7 glow, 8 cracks. Outline takes 8 texel fetches per ring, up to 4 rings; glow takes 32 bilinear gathers for the
+// 5 palette, 6 grayscale, 7 glow, 8 cracks. Outline takes 8 texel fetches per ring, up to 4 rings, for the pixels the sprite does not cover; glow takes 32 bilinear gathers for the
 // pixels the sprite does not cover. Parameters (docs/host.md, "Sprite materials"):
 //   p0.x base amount, added to the instance weight (cracks: the damage, no weight); p0.y, p0.z kind-specific (palette: row;
 //        glow: core and soft texels; cracks: pattern offset in texels); p0.w kind
@@ -63,21 +63,24 @@ void main() {
             c.rgb = min(c.rgb + p1.rgb * p1.a * c.a * t, vec3(c.a));
         }
     } else if (kind == 3) {
-        float width = clamp(p0.y, 0.0, 4.0);
-        int rings = int(ceil(width));
-        vec2 at = materialTexel();
-        float reach = 0.0;
-        for (int k = 1; k <= rings; k++) {
-            float r = width * float(k) / float(rings);
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    if (dx == 0 && dy == 0) continue;
-                    reach = max(reach, materialAlphaAt(at + vec2(float(dx), float(dy)) * r));
+        // The ring shows only where the sprite is not opaque, so a covered pixel reads nothing (the same early out as the glow).
+        if (c.a < 1.0) {
+            float width = clamp(p0.y, 0.0, 4.0);
+            int rings = int(ceil(width));
+            vec2 at = materialTexel();
+            float reach = 0.0;
+            for (int k = 1; k <= rings; k++) {
+                float r = width * float(k) / float(rings);
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        if (dx == 0 && dy == 0) continue;
+                        reach = max(reach, materialAlphaAt(at + vec2(float(dx), float(dy)) * r));
+                    }
                 }
             }
+            float oa = p1.a * reach * t;
+            c = c + vec4(p1.rgb * oa, oa) * (1.0 - c.a);
         }
-        float oa = p1.a * reach * t;
-        c = c + vec4(p1.rgb * oa, oa) * (1.0 - c.a);
     } else if (kind == 4) {
         vec2 local = materialTexel() - region.xy;
         float cell = max(p0.z, 1.0);

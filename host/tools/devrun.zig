@@ -17,15 +17,18 @@
 //!   x6       audio bus inserts (low-pass and duck): the offline check, then a short real-time play
 //!   x5       particle layer with built-in materials on a sprite sheet
 //!   text     skipped: the dedicated text stress APK (`dev.gabkit.textstress`) covers it
+//!   fx2d     the 2D effects worst case (devrun/fx2d.zig: 63 blocks with sprite materials, 30 trails, 30 crits, beams, bolts, floating text,
+//!            a reward flight) whole, then with each part off (never in `new` or `all`)
 //!
 //! The mode is the system property `debug.gabkit.devrun.mode` (`adb shell setprop`): `new` (default), `presets`, `impostor`, `sharp`, `all`
-//! (new, then the older scenes), `crowd`, `crowd:N`, `post`, `x8`, `x7`, `x6`, `x5`. An unknown mode ends the run with `failures=1` and no jobs.
+//! (new, then the older scenes), `crowd`, `crowd:N`, `post`, `x8`, `x7`, `x6`, `x5`, `fx2d`. An unknown mode ends the run with `failures=1` and no jobs.
 //! Desktop (`zig build devrun-smoke`): `--mode M`, `--out DIR`, `--assets DIR`; an unknown mode is `error.InvalidArguments`.
 //!
-//! Two live modes, matched exactly, run no timed jobs. The app stays open, draws a 3D crowd scene and is changed through agent control
+//! Three live modes, matched exactly, run no timed jobs. The app stays open, draws a 3D crowd scene and is changed through agent control
 //! (`gk-ctl --adb dev.gabkit.devrun get live`, `call live.set KEY=VALUE ...`, all pairs or none; docs/host.md "Device runs"). They turn with the phone.
 //!   live        the impostor test's phone scene: lights and bloom, cards (impostors) or models, blend, emission, distance fog, surface scale
 //!   live-night  the classic night scene with shadows and AO (no cards): units, `lights`, `light_range`, fog, surface scale
+//!   fx2d-live   the fx2d scene presented to the window: `call fx2d.set blocks=N trails=N crits=N debris=N materials=0|1 beams=0|1 text=0|1 reward=0|1 scale=S`
 //! The live modes exist on the phone only; the desktop smoke rejects them.
 //!
 //! Time is the frame number (`t = n / 60`) and every hash is fixed, so each run poses the same frames; only the clock differs. The
@@ -40,6 +43,7 @@ const env3d = @import("gk_env3d");
 const imp_set = @import("devrun_imp");
 const options = @import("devrun_options");
 const lighting = @import("lighting-demo.zig");
+const fx2d = @import("devrun/fx2d.zig");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const g3 = host.scene3d;
@@ -64,7 +68,7 @@ const tag = "GabKitDevRun";
 
 /// The live modes are exact names; every other mode is a timed run.
 fn isLiveMode(mode: []const u8) bool {
-    return std.mem.eql(u8, mode, "live") or std.mem.eql(u8, mode, "live-night");
+    return std.mem.eql(u8, mode, "live") or std.mem.eql(u8, mode, "live-night") or std.mem.eql(u8, mode, "fx2d-live");
 }
 const end_marker = "DEVRUN END";
 const view_w = 720;
@@ -981,6 +985,84 @@ const Live = struct {
     }
 };
 
+/// The 2D effects scene on the real window (`fx2d-live`): `get fx2d` reports what the last frame held and cost, `call fx2d.set KEY=VALUE ...`
+/// changes what is drawn, `get gpu` reads the GPU time and `profile` the CPU scopes (`fx2d.build`, `drawer.prepare`, `drawer.encode`).
+const Fx2dLive = struct {
+    scene: *fx2d.Fx2d,
+    opts: fx2d.Options = .{},
+    frames: u64 = 0,
+    stats: gpu.Stats = .{ .quads = 0, .draws = 0 },
+    last_window: [2]f32 = .{ 0, 0 },
+
+    fn create(gpa: std.mem.Allocator, ctx: *host.app.Context) !*Fx2dLive {
+        const l = try gpa.create(Fx2dLive);
+        errdefer gpa.destroy(l);
+        l.* = .{ .scene = undefined };
+        l.scene = try fx2d.Fx2d.create(gpa, std.Io.Threaded.global_single_threaded.io(), ctx.device);
+        errdefer l.scene.destroy();
+        try ctx.agent.registerQuery("fx2d", l, query);
+        try ctx.agent.registerAction("fx2d.set", l, set_spec, setAction);
+        return l;
+    }
+
+    fn destroy(l: *Fx2dLive, gpa: std.mem.Allocator) void {
+        l.scene.destroy();
+        gpa.destroy(l);
+    }
+
+    fn frame(l: *Fx2dLive, ctx: *host.app.Context) !void {
+        const px = ctx.metrics.pixels;
+        l.last_window = px;
+        const t = @as(f32, @floatFromInt(l.frames)) / 60.0;
+        const fr = try l.scene.frame(t, px, l.opts);
+        l.stats = l.scene.drawer.present(ctx.window, fr) catch |err| {
+            if (err == error.SwapchainUnavailable) return;
+            return err;
+        };
+        l.frames += 1;
+        host.agent.captureFrame(ctx, &l.scene.drawer, fr);
+    }
+
+    fn query(userdata: ?*anyopaque, w: *std.Io.Writer) anyerror!void {
+        const l: *Fx2dLive = @ptrCast(@alignCast(userdata.?));
+        const o = l.opts;
+        const c = l.scene.counts;
+        const s = l.stats;
+        const sw = l.scene.drawer.swapchain;
+        try w.print("{{\"scene\":\"fx2d\",\"frames\":{d},\"window\":[{d},{d}],\"swapchain\":[{d},{d}],\"surface_scale\":{d:.3},", .{ l.frames, @as(u32, @intFromFloat(l.last_window[0])), @as(u32, @intFromFloat(l.last_window[1])), sw.width, sw.height, host.surface.scale() });
+        try w.print("\"opts\":{{\"blocks\":{d},\"materials\":{},\"kinds\":{d},\"trails\":{d},\"crits\":{d},\"beams\":{},\"text\":{},\"reward\":{},\"debris\":{d}}},", .{ o.blocks, o.materials, o.kinds, o.trails, o.crits, o.beams, o.text, o.reward, o.debris });
+        try w.print("\"counts\":{{\"blocks\":{d},\"materials\":{d},\"particles\":{d},\"shapes\":{d},\"debris\":{d},\"labels\":{d}}},", .{ c.blocks, c.materials, c.particles, c.shapes, c.debris, c.labels });
+        try w.print("\"stats\":{{\"quads\":{d},\"draws\":{d},\"vertices\":{d},\"vertex_upload_bytes\":{d},\"paint_upload_bytes\":{d},\"instance_upload_bytes\":{d},\"particle_upload_bytes\":{d},\"upload_bytes\":{d},\"uploads\":{d},\"instances\":{d},\"material_switches\":{d}}}}}", .{ s.quads, s.draws, s.vertices, s.vertex_upload_bytes, s.paint_upload_bytes, s.instance_upload_bytes, s.particle_upload_bytes, s.upload_bytes, s.uploads, s.instances, s.material_switches });
+    }
+
+    const set_spec: Agent.Spec = .{
+        .description = "Change the 2D effects scene: KEY=VALUE pairs, all or none. blocks (0 to 63), trails (0 to 30), crits (0 to 30), debris (0 to 256), materials, beams, text, reward (0 or 1), kinds (1 heat, 2 cracks, 4 outline, 8 ward, added), scale (0.5 to 1, host.app.setSurfaceScale).",
+        .args = &.{.{ .name = "pairs", .type = "string", .required = true, .doc = "For example: blocks=63 trails=0 materials=0." }},
+        .example = "gk-ctl call fx2d.set trails=0 crits=0",
+    };
+
+    fn setAction(userdata: ?*anyopaque, args: []const u8, w: *std.Io.Writer) anyerror!void {
+        const l: *Fx2dLive = @ptrCast(@alignCast(userdata.?));
+        var next = l.opts;
+        var scale: ?f32 = null;
+        var it = std.mem.tokenizeAny(u8, args, " ,\t\r\n");
+        while (it.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return Live.fail(w, "bad_args", "Use KEY=VALUE pairs: fx2d.set trails=0.");
+            const key = pair[0..eq];
+            const num = std.fmt.parseFloat(f32, pair[eq + 1 ..]) catch return Live.fail(w, "bad_args", "The value must be a number.");
+            if (!std.math.isFinite(num)) return Live.fail(w, "bad_args", "The value must be a finite number.");
+            const count: u32 = @intFromFloat(std.math.clamp(num, 0, 4096));
+            if (Live.eql(key, "scale")) {
+                if (!(num >= 0.5 and num <= 1)) return Live.fail(w, "bad_args", "scale is 0.5 to 1.");
+                scale = num;
+            } else if (Live.eql(key, "blocks")) next.blocks = @min(count, fx2d.max_blocks) else if (Live.eql(key, "trails")) next.trails = @min(count, 30) else if (Live.eql(key, "crits")) next.crits = @min(count, 30) else if (Live.eql(key, "debris")) next.debris = @min(count, fx2d.max_debris) else if (Live.eql(key, "kinds")) next.kinds = @intCast(@min(count, 15)) else if (Live.eql(key, "materials")) next.materials = num != 0 else if (Live.eql(key, "beams")) next.beams = num != 0 else if (Live.eql(key, "text")) next.text = num != 0 else if (Live.eql(key, "reward")) next.reward = num != 0 else return Live.fail(w, "bad_args", "Unknown key.");
+        }
+        l.opts = next;
+        if (scale) |value| host.app.setSurfaceScale(value);
+        try w.writeAll("{\"ok\":true}");
+    }
+};
+
 /// The local notification check (GKIT-116.12, docs/host.md "Local notifications"): `get notify` reports the permission, the launch id and
 /// the events heard; `call notify.request`, `call notify.schedule SECONDS [ID]` and `call notify.cancel_all` drive `host.notifications`.
 const Notify = struct {
@@ -1167,9 +1249,34 @@ const SharpRig = struct {
     }
 };
 
+/// The 2D effects scene and the offscreen target the timed `fx2d` job draws into.
+const Fx2dRig = struct {
+    a: std.mem.Allocator,
+    scene: *fx2d.Fx2d,
+    target: gpu.Offscreen,
+    /// CPU time of building each measured frame (`Fx2d.frame`), before the drawer sees it.
+    build: [measure_frames]u64 = undefined,
+
+    fn create(a: std.mem.Allocator, io: std.Io, device: gpu.Device) !*Fx2dRig {
+        const rig = try a.create(Fx2dRig);
+        errdefer a.destroy(rig);
+        rig.* = .{ .a = a, .scene = undefined, .target = undefined };
+        rig.scene = try fx2d.Fx2d.create(a, io, device);
+        errdefer rig.scene.destroy();
+        rig.target = try gpu.Offscreen.init(device, view_w, view_h);
+        return rig;
+    }
+
+    fn destroy(rig: *Fx2dRig) void {
+        rig.target.deinit();
+        rig.scene.destroy();
+        rig.a.destroy(rig);
+    }
+};
+
 // ---------------------------------------------------------------------------------------------------------------- the runner
 
-const Job = union(enum) { crowd: u32, post, x8, x7, x6, x5, text, presets, impostor, sharp };
+const Job = union(enum) { crowd: u32, post, x8, x7, x6, x5, text, presets, impostor, sharp, fx2d };
 
 const Runner = struct {
     gpa: std.mem.Allocator,
@@ -1182,6 +1289,7 @@ const Runner = struct {
     job: usize = 0,
     crowd: ?*Crowd3d = null,
     sharp_rig: ?*SharpRig = null,
+    fx_rig: ?*Fx2dRig = null,
     /// The case in progress of a job that has several (a graphics setting, a way to draw the crowd, a filter).
     case: u32 = 0,
     /// The crowd job in progress: the frame it is on and what each measured frame cost.
@@ -1244,10 +1352,10 @@ const Runner = struct {
             for (counts) |n| r.add(.{ .crowd = n });
         } else if (std.mem.startsWith(u8, mode, "crowd:")) {
             r.add(.{ .crowd = @min(std.fmt.parseInt(u32, mode["crowd:".len..], 10) catch unreachable, Crowd3d.max_units) });
-        } else if (std.mem.eql(u8, mode, "post")) r.add(.post) else if (std.mem.eql(u8, mode, "x8")) r.add(.x8) else if (std.mem.eql(u8, mode, "x7")) r.add(.x7) else if (std.mem.eql(u8, mode, "x6")) r.add(.x6) else if (std.mem.eql(u8, mode, "x5")) r.add(.x5) else if (std.mem.eql(u8, mode, "text")) r.add(.text);
+        } else if (std.mem.eql(u8, mode, "post")) r.add(.post) else if (std.mem.eql(u8, mode, "x8")) r.add(.x8) else if (std.mem.eql(u8, mode, "x7")) r.add(.x7) else if (std.mem.eql(u8, mode, "x6")) r.add(.x6) else if (std.mem.eql(u8, mode, "x5")) r.add(.x5) else if (std.mem.eql(u8, mode, "text")) r.add(.text) else if (std.mem.eql(u8, mode, "fx2d")) r.add(.fx2d);
     }
 
-    const modes = [_][]const u8{ "new", "all", "presets", "impostor", "sharp", "crowd", "post", "x8", "x7", "x6", "x5", "text" };
+    const modes = [_][]const u8{ "new", "all", "presets", "impostor", "sharp", "crowd", "post", "x8", "x7", "x6", "x5", "text", "fx2d" };
 
     fn validMode(mode: []const u8) bool {
         if (mode.len == 0) return true;
@@ -1273,6 +1381,8 @@ const Runner = struct {
         r.crowd = null;
         if (r.sharp_rig) |rig| rig.destroy();
         r.sharp_rig = null;
+        if (r.fx_rig) |rig| rig.destroy();
+        r.fx_rig = null;
     }
 
     fn ensureCrowd(r: *Runner) !*Crowd3d {
@@ -1291,7 +1401,7 @@ const Runner = struct {
         const job = r.jobs[r.job];
         // The shared 3D state lives only across the crowd and post jobs.
         switch (job) {
-            .crowd, .post, .presets, .impostor, .sharp => {},
+            .crowd, .post, .presets, .impostor, .sharp, .fx2d => {},
             else => r.releaseCrowd(),
         }
         const finished = r.run(job) catch |err| blk: {
@@ -1322,6 +1432,7 @@ const Runner = struct {
             .presets => "presets",
             .impostor => "impostor",
             .sharp => "sharp",
+            .fx2d => "fx2d",
         };
     }
 
@@ -1336,6 +1447,7 @@ const Runner = struct {
             .presets => r.runPresets(),
             .impostor => r.runImpostor(),
             .sharp => r.runSharp(),
+            .fx2d => r.runFx2d(),
             .text => blk: {
                 r.report.row("| text | skipped | the text stress APK (dev.gabkit.textstress) covers prewarm and baked atlases |", .{});
                 break :blk true;
@@ -1566,6 +1678,77 @@ const Runner = struct {
         var name_buf: [32]u8 = undefined;
         try r.saveShot(&rig.target, try std.fmt.bufPrint(&name_buf, "sharp-{s}", .{@tagName(filter)}));
         r.gpuRow("sharp", @tagName(filter), sharp_sprites, stats.draws, "{d} sprites at 2.5x ({d} px each)", .{ sharp_sprites, @as(usize, @intFromFloat(sharp_art * sharp_scale)) });
+        return true;
+    }
+
+    // ----------------------------------------------------------------------------------------------------- fx2d
+
+    const Fx2dVariant = struct { name: []const u8, options: fx2d.Options };
+    const no_shapes: fx2d.Options = .{ .trails = 0, .crits = 0, .beams = false, .reward = false };
+    const fx2d_variants = [_]Fx2dVariant{
+        .{ .name = "full", .options = .{} },
+        .{ .name = "no materials", .options = .{ .materials = false } },
+        .{ .name = "no shapes", .options = no_shapes },
+        .{ .name = "no text", .options = .{ .text = false } },
+        .{ .name = "no debris", .options = .{ .debris = 0 } },
+        .{ .name = "blocks, default material", .options = .{ .materials = false, .trails = 0, .crits = 0, .beams = false, .reward = false, .text = false, .debris = 0 } },
+        .{ .name = "blocks, materials", .options = .{ .trails = 0, .crits = 0, .beams = false, .reward = false, .text = false, .debris = 0 } },
+        .{ .name = "blocks, heat", .options = .{ .kinds = fx2d.kind.heat, .trails = 0, .crits = 0, .beams = false, .reward = false, .text = false, .debris = 0 } },
+        .{ .name = "blocks, cracks", .options = .{ .kinds = fx2d.kind.cracks, .trails = 0, .crits = 0, .beams = false, .reward = false, .text = false, .debris = 0 } },
+        .{ .name = "blocks, outline", .options = .{ .kinds = fx2d.kind.outline, .trails = 0, .crits = 0, .beams = false, .reward = false, .text = false, .debris = 0 } },
+        .{ .name = "blocks, ward", .options = .{ .kinds = fx2d.kind.ward, .trails = 0, .crits = 0, .beams = false, .reward = false, .text = false, .debris = 0 } },
+        .{ .name = "shapes only", .options = .{ .blocks = 0, .text = false, .debris = 0 } },
+        .{ .name = "text only", .options = .{ .blocks = 0, .trails = 0, .crits = 0, .beams = false, .reward = false, .debris = 0 } },
+    };
+
+    fn runFx2d(r: *Runner) !bool {
+        if (r.case >= fx2d_variants.len) return true;
+        const variant = fx2d_variants[r.case];
+        const done = r.fx2dFrame(variant) catch |err| {
+            r.caseFailed("fx2d", err);
+            r.nextCase();
+            return r.case >= fx2d_variants.len;
+        };
+        if (done) r.nextCase();
+        if (done and r.case >= fx2d_variants.len) {
+            r.releaseCrowd();
+            return true;
+        }
+        return false;
+    }
+
+    fn fx2dFrame(r: *Runner, variant: Fx2dVariant) !bool {
+        if (r.fx_rig == null) r.fx_rig = try Fx2dRig.create(r.gpa, r.env.io, r.device);
+        const rig = r.fx_rig.?;
+        const n = r.frame_i;
+        const t = @as(f32, @floatFromInt(n)) / 60.0;
+        const start = wallNs();
+        const fr = try rig.scene.frame(t, .{ view_w, view_h }, variant.options);
+        const built = wallNs() - start;
+        const finished = try r.timedRender(&rig.scene.drawer, rig.target, fr);
+        if (n >= warm_frames) rig.build[r.measured - 1] = built;
+        if (!finished) return false;
+        const stats = try rig.scene.drawer.render(rig.target, fr);
+        try rig.scene.drawer.wait();
+        var name_buf: [48]u8 = undefined;
+        const slug = try std.fmt.bufPrint(&name_buf, "fx2d-{s}", .{variant.name});
+        for (slug) |*c| if (c.* == ' ' or c.* == ',') {
+            c.* = '-';
+        };
+        try r.saveShot(&rig.target, slug);
+        const c = rig.scene.counts;
+        r.gpuRow("fx2d", variant.name, stats.quads, stats.draws, "{d} verts, {d:.0} KB copied, {d} material switches, build p50 {d:.2} ms, {d} blocks ({d} with materials), {d} particles, {d} shapes, {d} debris, {d} labels", .{
+            stats.vertices,
+            @as(f64, @floatFromInt(stats.upload_bytes)) / 1024.0,
+            stats.material_switches,
+            ms(percentile(rig.build[0..r.measured], 50)),
+            c.blocks,
+            c.materials,
+            c.particles,
+            c.shapes,
+            c.debris,
+            c.labels,
+        });
         return true;
     }
 
@@ -1972,12 +2155,13 @@ const Game = struct {
     out: [std.fs.max_path_bytes]u8 = undefined,
     ready: bool = false,
     live: ?*Live = null,
+    fx: ?*Fx2dLive = null,
 
-    /// Portrait for the timed runs; the live scenes also turn with the phone, to check the surface after a rotation.
+    /// Portrait for the timed runs and the 2D effects scene; the other live scenes also turn with the phone, to check the surface after a rotation.
     fn preInit(_: *const host.app.PreInitContext) !void {
         var mode: [92]u8 = undefined;
         const len: usize = @intCast(@max(0, __system_property_get("debug.gabkit.devrun.mode", &mode)));
-        const turns = isLiveMode(mode[0..len]);
+        const turns = isLiveMode(mode[0..len]) and !std.mem.eql(u8, mode[0..len], "fx2d-live");
         if (!sdl.SDL_SetHint(sdl.SDL_HINT_ORIENTATIONS, if (turns) "Portrait LandscapeLeft LandscapeRight" else "Portrait")) return error.PortraitUnavailable;
     }
 
@@ -2006,6 +2190,12 @@ const Game = struct {
 
         // App-specific external storage exists once Java has asked for it, which SDL_GetAndroidExternalStoragePath does.
         // Fall back to internal storage so the run still saves shots when the external directory is unusable.
+        if (std.mem.eql(u8, g.mode[0..mode_len], "fx2d-live")) {
+            step.* = "start the 2D effects scene";
+            g.fx = try Fx2dLive.create(std.heap.c_allocator, ctx);
+            log("DEVRUN LIVE scene=fx2d surface_scale_config={d:.2}", .{options.surface_scale});
+            return;
+        }
         if (isLiveMode(g.mode[0..mode_len])) {
             step.* = "start the live scene";
             const night = std.mem.eql(u8, g.mode[0..mode_len], "live-night");
@@ -2067,15 +2257,18 @@ const Game = struct {
     pub fn tick(g: *Game, ctx: *host.app.Context, dt: f32) !void {
         if (ctx.stop) return;
         if (g.live) |l| return l.tick(dt);
+        if (g.fx != null) return;
         if (!g.ready or g.runner.step()) ctx.stop = true;
     }
 
     pub fn frame(g: *Game, ctx: *host.app.Context, _: f32) !void {
         if (g.live) |l| try l.frame(ctx);
+        if (g.fx) |l| try l.frame(ctx);
     }
 
     pub fn quit(g: *Game, _: *host.app.Context) void {
         if (g.live) |l| return l.destroy(std.heap.c_allocator);
+        if (g.fx) |l| return l.destroy(std.heap.c_allocator);
         if (!g.ready) return;
         g.runner.releaseCrowd();
     }
@@ -2104,7 +2297,7 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             asset_root = args[i];
         } else {
-            std.debug.print("usage: devrun-smoke --assets DIR [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5|text] [--out DIR]\n", .{});
+            std.debug.print("usage: devrun-smoke --assets DIR [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5|text|fx2d] [--out DIR]\n", .{});
             return error.InvalidArguments;
         }
     }
