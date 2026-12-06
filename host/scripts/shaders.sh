@@ -191,6 +191,13 @@ dof-low-blur.frag dof-low.frag -DDOF_BLUR
 dof-mid.frag dof-mid.frag
 dof-mid-down.frag dof-mid.frag -DDOF_DOWN
 dof-mid-gather.frag dof-mid.frag -DDOF_GATHER
+outline.vert outline.vert
+outline-skin.vert outline-skin.vert
+outline-vat.vert outline-vat.vert
+outline-clip.vert outline.vert -DCLIP
+outline-skin-clip.vert outline-skin.vert -DCLIP
+outline-vat-clip.vert outline-vat.vert -DCLIP
+outline.frag outline.frag
 EOT
 }
 
@@ -205,7 +212,7 @@ build_artifact() {
   "$glslang_bin" --target-env vulkan1.0 -V "-I$shaders" $defines "$source" -o "$artifact.spv"
   # The wading-clip stages write a hardware clip distance; the Metal copy for the fragment stage ([[user(clip0)]]) is dropped, no fragment reads it.
   case "$name" in
-    pbr*-clip.vert) cross_extra=--msl-no-clip-distance-user-varying ;;
+    pbr*-clip.vert | outline*-clip.vert) cross_extra=--msl-no-clip-distance-user-varying ;;
     *) cross_extra= ;;
   esac
   # shellcheck disable=SC2086
@@ -255,17 +262,17 @@ build_artifact() {
       sed -i -E 's/(access::write> o_fog) \[\[texture\(0\)\]\]/\1 [[texture(1)]]/' "$artifact.msl"
       grep -q 'o_fog \[\[texture(1)\]\]' "$artifact.msl"
       ;;
-    pbr.vert | pbr-clip.vert | pbr-shadow.vert | pbr-shadow-clip.vert)
+    pbr.vert | pbr-clip.vert | pbr-shadow.vert | pbr-shadow-clip.vert | outline.vert | outline-clip.vert)
       # The instance storage buffer sits behind the one uniform block.
       sed -i -E 's/(const device Instances\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
       grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\]' "$artifact.msl"
       ;;
-    pbr-skin.vert | pbr-skin-clip.vert | pbr-skin-shadow.vert | pbr-skin-shadow-clip.vert)
+    pbr-skin.vert | pbr-skin-clip.vert | pbr-skin-shadow.vert | pbr-skin-shadow-clip.vert | outline-skin.vert | outline-skin-clip.vert)
       # Two storage buffers (instances, palette) behind the one uniform block.
       sed -i -E 's/(const device Palette\& [[:alnum:]_]+) \[\[buffer\(1\)\]\]/\1 [[buffer(2)]]/; s/(const device Instances\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
       grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\].*Palette& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
       ;;
-    pbr-vat.vert | pbr-vat-clip.vert | pbr-vat-shadow.vert | pbr-vat-shadow-clip.vert)
+    pbr-vat.vert | pbr-vat-clip.vert | pbr-vat-shadow.vert | pbr-vat-shadow-clip.vert | outline-vat.vert | outline-vat-clip.vert)
       # Two storage buffers (instances, atlas) behind the one uniform block, as for pbr-skin.vert.
       sed -i -E 's/(const device Atlas\& [[:alnum:]_]+) \[\[buffer\(1\)\]\]/\1 [[buffer(2)]]/; s/(const device Instances\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$artifact.msl"
       grep -q 'Instances& [[:alnum:]_]* \[\[buffer(1)\]\].*Atlas& [[:alnum:]_]* \[\[buffer(2)\]\]' "$artifact.msl"
@@ -451,4 +458,4 @@ for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
   sed -i '${/^$/d;}' "$source.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$source"
 done
-sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite-particle-material.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* sprite-sharp*.frag* sprite-straight-sharp*.frag* sprite-sharp.glsl glyph.frag* sprite-mask*.frag* glyph-mask.frag* mask.glsl classic-fog.glsl pbr-flash.glsl post.vert* post-down.frag* post-down-first.frag.* post-down-first-hdr.frag.* post-up.frag* post-composite.frag* post-composite-reinhard.frag* post-upscale.frag* post-shockwave.frag* post-scanline.frag* post-copy.frag* post-rotate.frag* post-edgewipe.frag* light-point.frag* light-point-occluded.frag* light-apply.frag* shape.frag* pbr.vert* pbr-skin.vert* pbr-vat.vert* pbr-clip.vert* pbr-skin-clip.vert* pbr-vat-clip.vert* pbr*-shadow*.vert.* pbr.frag* pbr-mask.frag* pbr-blend.frag* pbr-lit.frag* pbr-lit-mask.frag* pbr-lit-blend.frag* pbr-lit-slim*.frag* shadow.frag* shadow-mask.frag* billboard.vert* billboard.frag* billboard-blend.frag* pbr-fog.frag* pbr-fog-mask.frag* pbr-fog-blend.frag* pbr-lit-fog.frag* pbr-lit-fog-mask.frag* pbr-lit-fog-blend.frag* billboard-fog.frag* billboard-fog-blend.frag* fog-inject.comp* fog-integrate.comp* pbr-ao.frag* pbr-ao-mask.frag* pbr-lit-ao.frag* pbr-lit-ao-mask.frag* pbr-fog-ao.frag* pbr-fog-ao-mask.frag* pbr-lit-fog-ao.frag* pbr-lit-fog-ao-mask.frag* ao.frag* ao-blur.frag* ao-up.frag* ao-depth.frag* dof.frag* dof-low*.frag* dof-mid*.frag* dof-common.glsl material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS
+sha256sum quad.vert* quad-material.vert* sprite-instanced.vert* sprite-instanced-material.vert* sprite-particle.vert* sprite-particle-material.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* sprite-sharp*.frag* sprite-straight-sharp*.frag* sprite-sharp.glsl glyph.frag* sprite-mask*.frag* glyph-mask.frag* mask.glsl classic-fog.glsl pbr-flash.glsl outline.glsl post.vert* post-down.frag* post-down-first.frag.* post-down-first-hdr.frag.* post-up.frag* post-composite.frag* post-composite-reinhard.frag* post-upscale.frag* post-shockwave.frag* post-scanline.frag* post-copy.frag* post-rotate.frag* post-edgewipe.frag* light-point.frag* light-point-occluded.frag* light-apply.frag* shape.frag* pbr.vert* pbr-skin.vert* pbr-vat.vert* pbr-clip.vert* pbr-skin-clip.vert* pbr-vat-clip.vert* pbr*-shadow*.vert.* pbr.frag* pbr-mask.frag* pbr-blend.frag* pbr-lit.frag* pbr-lit-mask.frag* pbr-lit-blend.frag* pbr-lit-slim*.frag* shadow.frag* shadow-mask.frag* billboard.vert* billboard.frag* billboard-blend.frag* pbr-fog.frag* pbr-fog-mask.frag* pbr-fog-blend.frag* pbr-lit-fog.frag* pbr-lit-fog-mask.frag* pbr-lit-fog-blend.frag* billboard-fog.frag* billboard-fog-blend.frag* fog-inject.comp* fog-integrate.comp* pbr-ao.frag* pbr-ao-mask.frag* pbr-lit-ao.frag* pbr-lit-ao-mask.frag* pbr-fog-ao.frag* pbr-fog-ao-mask.frag* pbr-lit-fog-ao.frag* pbr-lit-fog-ao-mask.frag* ao.frag* ao-blur.frag* ao-up.frag* ao-depth.frag* dof.frag* dof-low*.frag* dof-mid*.frag* outline*.vert* outline.frag* dof-common.glsl material.glsl sprite-material*.frag* sprite-material.abi custom/*.frag* custom/*.abi effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS

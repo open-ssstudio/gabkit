@@ -1,0 +1,79 @@
+// GabKit source SHA-256: 1eb83643e7000b466e17e6cac94e02996071c95ed7d64477977978e93bb4b5e5
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Scene
+{
+    float4x4 view_proj;
+    uint4 draw;
+    float4 pixel;
+};
+
+struct Instances
+{
+    float4 inst[1];
+};
+
+struct main0_out
+{
+    float4 v_color [[user(locn0)]];
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float3 a_position [[attribute(0)]];
+    float4 a_normal [[attribute(1)]];
+};
+
+static inline __attribute__((always_inline))
+float4 outlineClip(thread const float4x4& view_proj, thread const float3& world, thread const float3& world_normal, thread const float& width, thread const float4& pixel)
+{
+    float4 clip = view_proj * float4(world, 1.0);
+    if (width <= 0.0)
+    {
+        clip.z *= 1.00010001659393310546875;
+        return clip;
+    }
+    float2 d = (view_proj * float4(world_normal, 0.0)).xy * pixel.zw;
+    d *= rsqrt(fast::max(dot(d, d), 9.9999999600419720025001879548654e-13));
+    float _76 = clip.w;
+    float4 _78 = clip;
+    float2 _80 = _78.xy + ((d * (pixel.xy * width)) * _76);
+    clip.x = _80.x;
+    clip.y = _80.y;
+    clip.z *= 0.99989998340606689453125;
+    return clip;
+}
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _100 [[buffer(0)]], const device Instances& _117 [[buffer(1)]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    uint at = (_100.draw.x + uint(int(gl_InstanceIndex))) * 6u;
+    float4 w0 = _117.inst[at];
+    float4 w1 = _117.inst[at + 1u];
+    float4 w2 = _117.inst[at + 2u];
+    float4 w3 = _117.inst[at + 3u];
+    float4 w4 = _117.inst[at + 4u];
+    float4 w5 = _117.inst[at + 5u];
+    float3 c0 = w0.xyz;
+    float3 c1 = float3(w0.w, w1.xy);
+    float3 c2 = float3(w1.zw, w2.x);
+    float3 t = w2.yzw;
+    float3 world = (float3x3(float3(c0), float3(c1), float3(c2)) * in.a_position) + t;
+    float3 n0 = cross(c1, c2);
+    float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
+    float3 normal = (float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip) * in.a_normal.xyz;
+    out.v_color = w3;
+    float4x4 param = _100.view_proj;
+    float3 param_1 = world;
+    float3 param_2 = normal;
+    float param_3 = w4.x;
+    float4 param_4 = _100.pixel;
+    out.gl_Position = outlineClip(param, param_1, param_2, param_3, param_4);
+    return out;
+}
