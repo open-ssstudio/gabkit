@@ -42,13 +42,15 @@ const State = struct {
     logged: bool = false,
     /// `power.setUncapped(true)` is in force.
     hint: bool = false,
+    /// The game changed the swapchain behind the host's back: a measurement puts its mode back at the next `sync`.
+    dirty: bool = false,
 };
 var state: State = .{};
 
 /// Whether `sync` has work this frame: `want` changed, or a failed switch is due for its retry.
 fn due(s: State, want: bool, now_ms: u64) bool {
     if (s.failed) return want != s.failed_want or now_ms >= s.retry_ms;
-    return want != s.settled;
+    return want != s.settled or (want and s.dirty);
 }
 
 /// The mode to be in: while measuring the best uncapped one the window supports, else the game's own. A game that already
@@ -70,6 +72,7 @@ fn settle(s: *State, want: bool, target: PresentMode, ok: bool, now_ms: u64) voi
     }
     s.mode = target;
     s.settled = want;
+    s.dirty = false;
     s.failed = false;
     s.logged = false;
 }
@@ -83,12 +86,19 @@ fn sdlMode(m: PresentMode) sdl.SDL_GPUPresentMode {
 }
 
 /// A game that sets its own swapchain parameters (`SDL_SetGPUSwapchainParameters`) calls this after each change, because SDL has
-/// no getter. A measurement then restores these, and keeps the composition while it presents uncapped. Main thread.
+/// no getter. A measurement then restores these, and keeps the composition while it presents uncapped. A change made during a
+/// measurement is overridden until the measurement ends. It is safe and free in a build without the profiler. Main thread.
 pub fn noteGamePresent(present: sdl.SDL_GPUPresentMode, composition: sdl.SDL_GPUSwapchainComposition) void {
+    if (!available) return;
     const m: PresentMode = if (present == sdl.SDL_GPU_PRESENTMODE_IMMEDIATE) .immediate else if (present == sdl.SDL_GPU_PRESENTMODE_MAILBOX) .mailbox else .vsync;
-    state.game_mode = m;
-    state.composition = composition;
-    if (!state.settled) state.mode = m;
+    note(&state, m, composition);
+}
+
+fn note(s: *State, m: PresentMode, composition: sdl.SDL_GPUSwapchainComposition) void {
+    s.game_mode = m;
+    s.composition = composition;
+    s.mode = m;
+    s.dirty = true;
 }
 
 /// Called once a frame on the main thread, between frames, with whether a measurement is on. Does work only when that changes,
@@ -179,7 +189,7 @@ var clock_mhz: std.atomic.Value(u32) = .init(0);
 var clock_max_mhz: std.atomic.Value(u32) = .init(0);
 var clock_samples: std.atomic.Value(u32) = .init(0);
 var clock_at_ms: std.atomic.Value(u32) = .init(0);
-/// The lowest and highest graphics clock seen since the sampler started, to show the idle clock-down next to the busy clock.
+/// The lowest graphics clock seen since the last measurement began (or since the sampler started, before one), to show the idle clock-down next to the busy clock.
 var clock_min_seen: std.atomic.Value(u32) = .init(0);
 
 fn setReason(r: Reason) void {
@@ -280,6 +290,24 @@ test "a game's own mode comes back after a measurement, and an uncapped game kee
     settle(&s, false, targetMode(s, false, true, true), true, 2);
     try std.testing.expectEqual(PresentMode.vsync, s.mode);
     try std.testing.expect(!due(s, false, 3));
+}
+
+test "a game that changes the swapchain during a measurement gets the uncapped mode put back" {
+    var s: State = .{};
+    settle(&s, true, targetMode(s, true, true, true), true, 0);
+    try std.testing.expectEqual(PresentMode.immediate, s.mode);
+    try std.testing.expect(!due(s, true, 1));
+    note(&s, .vsync, sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR);
+    try std.testing.expectEqual(PresentMode.vsync, s.mode);
+    try std.testing.expect(due(s, true, 2));
+    try std.testing.expectEqual(PresentMode.immediate, targetMode(s, true, true, true));
+    settle(&s, true, .immediate, true, 2);
+    try std.testing.expect(!due(s, true, 3));
+    // Out of a measurement the note only records the game's mode.
+    settle(&s, false, targetMode(s, false, true, true), true, 4);
+    note(&s, .mailbox, sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR);
+    try std.testing.expect(!due(s, false, 5));
+    try std.testing.expectEqual(PresentMode.mailbox, s.mode);
 }
 
 test "a failed switch retries once a second, at once when the want changes, and clears on success" {
