@@ -21,8 +21,8 @@ pub var quiet_in_tests = false;
 pub const max_plugins = 32;
 
 /// The hook names, in the order one run reaches them: `start`, `ready` once; `tick`, `frame`, `draw`, `present`, `event`
-/// and `after_event` while running; `deinit` once.
-pub const Hook = enum { start, ready, tick, frame, draw, present, event, deinit, after_event };
+/// and `after_event` while running; `deinit` once. `restored` is the game's, after a World image was put back.
+pub const Hook = enum { start, ready, tick, frame, draw, present, event, deinit, after_event, restored };
 
 /// Why the run is held: the hook that failed, the plugin or game that owned it, and the error.
 /// `id` is the plugin entry's id, null for the game.
@@ -269,7 +269,7 @@ pub const App = struct {
     /// `check` for plugin `id` (an `Entry.id`; null for the game).
     pub fn checkAs(app: *App, hook: Hook, who: [:0]const u8, id: ?*const anyopaque, result: anyerror!void) !void {
         result catch |err| {
-            if (hook == .tick or hook == .frame or hook == .event or hook == .after_event) app.aborted = true;
+            if (hook == .tick or hook == .frame or hook == .event or hook == .after_event or hook == .restored) app.aborted = true;
             if (app.shouldHold()) {
                 if (app.failure != null) return;
                 app.report(hook, who, err);

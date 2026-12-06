@@ -21,6 +21,7 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void { ... }                  // f
 pub fn frame(world: *World, ctx: *engine.Ctx) !void { ... }                 // optional, once per frame
 pub fn draw(world: *const World, f: *engine.Frame) !void { ... }            // optional; const World
 pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void { ... } // optional
+pub fn restored(world: *World, ctx: *engine.Ctx) !void { ... }              // optional, after the World was put back from an image
 pub fn quit(world: *World, ctx: *engine.Ctx) void { ... }                   // optional, before plugins deinit
 
 pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
@@ -122,7 +123,15 @@ slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 | `after_event` | `(*State, *Ctx, Event) !void` | The same event after the game's `event`, plugins in reverse order: a plugin acts on what the game's handler just did (`engine.audio` pauses after a game that paused itself, `engine.saves` writes what the handler put in the World). A failure is the event's failure (see Errors) |
 | `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for every plugin whose `start` passed or that has none (so a plugin with only a `deinit` is torn down); after a failed launch, for the plugins that had started |
 
-`ready`, `present` and `after_event`, and the game's `quit`, are additions to the spec's hook list; see `Hook` in `app.zig`.
+`ready`, `present` and `after_event`, and the game's `quit` and `restored`, are additions to the spec's hook list; see `Hook` in `app.zig`.
+
+The game's optional `restored(world, ctx)` runs when its World was just put back from an image, so state that mirrors the outside
+world (fingers that are held, the window size) is stale: after a live-restart restore (before the plugins' `ready`; `engine.host(ctx)`
+has the current metrics), after `Loop.restore` and `restoreWith`, and when the rewind history goes live again (Play in history
+branches, or a replay reaches the head). It does not run for a rewind or a replay inside history: that World is the log's own past,
+and the logged events bring the state back exactly. Plugins have no such hook. It may change the World; in the history it is followed
+by a cut (an image at the head), so the log stays exact. A failure is held like any other hook's (`restored hook of game failed`).
+`pad.restored(viewport)` of `gk_touch` is its use ([touch.md](touch.md#after-a-restore)).
 `engine.appOf(ctx).past` is true only while a logged event is being replayed (rewind history, below): a plugin that acts on the
 outside world (audio, saves, a network call) does nothing then, because the event already happened once. `engine.appOf(ctx).inHistory()`
 is true while the World is held in the past at the history cursor. A live lifecycle event arriving then is real (audio pauses, caches

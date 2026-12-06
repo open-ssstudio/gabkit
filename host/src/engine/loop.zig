@@ -136,6 +136,10 @@ pub fn Loop(comptime Game: type) type {
                     try app.require(.start, "game", Game.start(world, ctx));
                 }
                 restoreAfterStart(app, world, ctx);
+                if (comptime live_mod.enabled and @hasDecl(Game, "restored")) {
+                    const self: *Self = @alignCast(@fieldParentPtr("app", app));
+                    if (self.live.restored) try app.require(.restored, "game", Game.restored(world, ctx));
+                }
                 for (app.plugins()) |*entry| {
                     const ready = entry.hooks.ready orelse continue;
                     try app.require(.ready, entry.name, ready(ctx, entry.state));
@@ -324,8 +328,25 @@ pub fn Loop(comptime Game: type) type {
             try self.core.restoreWith(image, report, options);
             self.app.ticks = self.core.tick_count;
             self.app.seed = self.core.seed;
+            // Before the cut, so the image holds what the hook did. In history, the branch runs the hook.
+            var notified = false;
+            if (comptime history_mod.enabled) if (self.hist.in_history) {
+                _ = History.branch(self);
+                notified = true;
+            };
+            if (!notified) _ = self.notifyRestored();
             // A loaded World is not in the log: a cut.
             if (comptime history_mod.enabled) History.cut(self);
+        }
+
+        /// Runs the game's optional `restored` hook: its World was just replaced from an image (or the rewind history
+        /// went live), so state that mirrors the outside world (held fingers, the window) is stale. A failure is the
+        /// hook's. True when the game has the hook: the World may have changed, and the history needs a cut.
+        pub fn notifyRestored(self: *Self) bool {
+            if (comptime !@hasDecl(Game, "restored")) return false;
+            var ctx = self.core.context();
+            self.app.check(.restored, "game", Game.restored(self.core.world, &ctx)) catch {};
+            return true;
         }
 
         /// The hook that failed, when it is `hook` of plugin `id` (null: the game): a held failure is not retried every

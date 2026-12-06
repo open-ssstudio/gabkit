@@ -765,3 +765,59 @@ test "engine headless: a logged background is past when the replay delivers it a
     try testing.expectEqual(@as(u32, 2), probe.live);
     try testing.expect(!loop.app.past);
 }
+
+/// A game with the optional `restored` hook, which changes the World (as the touch pad's does).
+const Restoring = struct {
+    pub const config: engine.Config = .{ .title = "restoring", .hz = 10 };
+    pub const World = struct { steps: u32 = 0, restored: u32 = 0 };
+
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        world.steps += 1;
+    }
+
+    pub fn restored(world: *World, _: *engine.Ctx) !void {
+        world.restored += 1;
+    }
+};
+
+test "engine headless: the game's restored hook runs after a restore and when the history goes live, and the log stays exact" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const R = Loop(Restoring);
+    const gpa = testing.allocator;
+    const loop = try gpa.create(R);
+    defer gpa.destroy(loop);
+    try loop.setup(gpa, null, &.{}, .{ .seed = 9, .hz = 10 });
+    defer loop.teardown();
+    try loop.startHistory(30, 256 << 20, 1 << 20);
+    try loop.tickN(20);
+    try testing.expectEqual(@as(u32, 0), loop.core.world.restored);
+
+    // An image put back: the hook runs once.
+    const image = try loop.writeSnapshotAlloc(gpa);
+    defer gpa.free(image);
+    try loop.tickN(5);
+    var report: gk_world.RestoreReport = .{};
+    try loop.restore(image, &report);
+    try testing.expectEqual(@as(u32, 1), loop.core.world.restored);
+    try loop.tickN(10);
+
+    // A rewind is the log's own past: no hook. Replaying to the head makes the World live again: the hook runs.
+    _ = try R.History.rewind(loop, 25);
+    try testing.expectEqual(@as(u32, 1), loop.core.world.restored);
+    _ = try R.History.replayTo(loop, null, false, false);
+    try testing.expect(!loop.hist.in_history);
+    try testing.expectEqual(@as(u32, 2), loop.core.world.restored);
+
+    // Play in history branches (the future with the hook above is dropped): the hook runs, and the cut puts an image at
+    // the branch, so a later rewind there has what the hook did.
+    _ = try R.History.rewind(loop, 28);
+    try testing.expectEqual(@as(u32, 1), loop.core.world.restored);
+    try loop.tickN(1);
+    try testing.expectEqual(@as(u32, 2), loop.core.world.restored);
+    try loop.tickN(4);
+    const r = try R.History.rewind(loop, 28);
+    try testing.expectEqual(@as(u64, 28), r.image_tick);
+    try testing.expectEqual(@as(u32, 2), loop.core.world.restored);
+}

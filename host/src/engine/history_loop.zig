@@ -197,8 +197,13 @@ pub fn Ops(comptime Loop: type) type {
             const h = &self.hist;
             if (!h.on or h.replaying) return;
             if (h.in_history) _ = branch(self);
-            h.seed = self.core.seed;
-            h.cut(self.core.world, self.core.tick_count);
+            cutNow(self);
+        }
+
+        /// A cut at the head: the World changed outside the log (the game's `restored` hook), so the log restarts from an image.
+        fn cutNow(self: *Loop) void {
+            self.hist.seed = self.core.seed;
+            self.hist.cut(self.core.world, self.core.tick_count);
         }
 
         /// Puts the World back to what the log says it is at the cursor: the newest image at or before it, replayed to
@@ -242,6 +247,7 @@ pub fn Ops(comptime Loop: type) type {
             const dropped = h.log.end - h.cursor;
             h.branch();
             log(self, "history: branched at tick {d}; the future after it is dropped ({d} log bytes)", .{ at, dropped });
+            if (self.notifyRestored()) cutNow(self);
             return at;
         }
 
@@ -478,11 +484,14 @@ pub fn Ops(comptime Loop: type) type {
                     h.cursor_tick = s.tick;
                 };
             }
+            const was_in_history = h.in_history;
             var r = replay(self, if (target) |t| .{ .tick = t } else .{ .pos = h.log.end }, check, stop_on_diverge) catch |err| {
                 log(self, "history: replay failed ({s})", .{@errorName(err)});
                 return error.Held;
             };
             pause(self);
+            // The replay reached the head: the World is live again, but the real fingers and window moved on meanwhile.
+            if (was_in_history and !h.in_history and self.notifyRestored()) cutNow(self);
             r.ns = now() - t0;
             return r;
         }
