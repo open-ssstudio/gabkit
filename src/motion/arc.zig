@@ -15,8 +15,8 @@ pub const Kind = enum {
 /// The point at `t` (0 is `from`, 1 is `to`) on the arc. `t` is not clamped, so an ease that overshoots carries the
 /// point past the ends along the same curve.
 ///
-/// `bend` is how far the middle of the arc sits off the straight line, as a fraction of the distance between the two
-/// points: 0.5 puts the top of the arc half a line length off the line. A positive `bend` bulges to the left of the
+/// `bend` sets how far the arc bulges: its middle sits `bend / 2` of the distance between the two points off the straight
+/// line, so a `bend` of 0.5 puts the middle a quarter of the distance off the line. A positive `bend` bulges to the left of the
 /// direction of travel as seen on screen with y down (up when flying right). A negative `bend` bulges to the right.
 /// Two equal points, or a `bend` of 0, give a straight line.
 pub fn point(kind: Kind, from: [2]f32, to: [2]f32, bend: f32, t: f32) [2]f32 {

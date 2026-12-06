@@ -1,8 +1,9 @@
 //! Motion demo (U10): `gk_motion` motions bound to UI nodes (`tools/motion/Motion.ui.zon`). A panel slides in, a square
 //! pulses (yoyo, infinite), a button punches when pressed, a swatch loops its colour, and five coins fly from a button
-//! to a counter (`RewardFlight`, scripted at 2.0 s; a second claim at 5.2 s runs with reduced motion).
+//! to a counter (`RewardFlight`, scripted at 2.0 s; a second claim at 5.2 s runs with reduced motion). In a window, the
+//! Claim reward button starts a flight on click.
 //!
-//!   zig build motion-demo                              a window: click the button to punch it
+//!   zig build motion-demo                              a window: click Punch to punch it, Claim reward to fly the coins
 //!   zig build motion-demo -- --shot FILE.png           three frames offscreen: FILE.png (slide), FILE-punch.png, FILE-late.png
 //!   zig build motion-demo -- --video FILE.mp4 --seconds S   a fixed 60 fps timeline rendered offscreen and piped to ffmpeg
 //!   zig build motion-demo -- --check                   headless run with asserts and a zero-allocation check
@@ -78,6 +79,7 @@ const Demo = struct {
     swatch: ui.host.Id,
     coins: [coin_count]ui.host.Id,
     coin_rest: [coin_count][2]f32 = @splat(.{ 0, 0 }),
+    claim_button: ui.host.Id,
     bank_node: ui.host.Id,
     bank_count: ui.host.Id,
     flight: mb.motion_module.RewardFlight = .{ .count = coin_count, .to = .{ 0, 0 } },
@@ -126,12 +128,14 @@ const Demo = struct {
         d.button = d.find("Button");
         d.swatch = d.find("Swatch");
         d.bank_node = d.find("Bank");
+        d.claim_button = d.find("Claim");
         d.bank_count = d.find("Bank/BankCount");
         inline for (&d.coins, 1..) |*coin, n| coin.* = d.find(std.fmt.comptimePrint("Coin{d}", .{n}));
         try d.screen.node(d.bank_count).reserveText(32, null);
         // The bind table: one entry per property or paint channel in flight at once (x, alpha, 2 scales, tint).
         try d.screen.reserveMotionBinds(8);
-        // The coins start hidden: the flight is not running yet.
+        // A hidden node has no rect: read where each coin rests now, then hide them until the first claim.
+        for (d.coins, &d.coin_rest) |coin, *rest| rest.* = try d.center(coin);
         try d.placeCoins(-1);
         d.bank = try mb.Motions.init(a, .{ .capacity = 16, .event_capacity = 16 });
         errdefer d.bank.deinit(a);
@@ -176,9 +180,8 @@ const Demo = struct {
         return .{ r.x + r.w / 2, r.y + r.h / 2 };
     }
 
-    /// Starts a flight of the coins to the bank. The rest places are read once, from the layout.
+    /// Starts a flight of the coins to the bank. The rest places were read once at the start, while the coins were shown.
     fn claim(d: *Demo, reduced: bool) !void {
-        for (d.coins, &d.coin_rest) |coin, *rest| rest.* = try d.center(coin);
         d.held_before = d.held;
         d.held += claim_amount;
         d.flight = .{ .count = coin_count, .to = try d.center(d.bank_node), .config = .{ .reduced_motion = reduced, .reduced = .skip } };
@@ -334,7 +337,8 @@ fn runShot(init: std.process.Init, path: []const u8) !void {
         .{ 2.0 + 0.30, "coins-hop" },
         .{ 2.0 + 0.50, "coins-fly" },
         .{ 2.0 + 0.66, "coins-fly2" },
-        .{ 2.0 + 0.90, "coins-ring" },
+        .{ 2.0 + 0.80, "coins-ring" },
+        .{ 2.0 + 0.95, "coins-ring2" },
         .{ 4.0, "late" },
     };
     for (stages) |stage| {
@@ -468,8 +472,7 @@ const Check = struct {
         c.expect(d.peak_ring > 1.05, "the bank rang to {d}", .{d.peak_ring});
         c.expect(d.shown == claim_amount, "the counter shows {d} after the first claim", .{d.shown});
         for (d.coins, d.coin_rest) |coin, rest| {
-            const paint = d.paint(coin);
-            c.expect(paint.tint.a == 0, "a coin is gone after it landed", .{});
+            c.expect(!d.screen.runtime.nodes[coin].p.visible, "a coin is hidden after it landed", .{});
             c.expect(rest[0] > 0, "coin rest {d}", .{rest[0]});
         }
         c.expect(d.paint(d.bank_node).sx == 1, "the bank rests at {d}", .{d.paint(d.bank_node).sx});
@@ -544,6 +547,8 @@ const Window = struct {
             .pointer_down => |p| {
                 const rect = (try w.demo.screen.read(w.demo.button)).rect;
                 if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h) try w.demo.press();
+                const claim = (try w.demo.screen.read(w.demo.claim_button)).rect;
+                if (p.x >= claim.x and p.x < claim.x + claim.w and p.y >= claim.y and p.y < claim.y + claim.h) try w.demo.claim(false);
             },
             else => {},
         }

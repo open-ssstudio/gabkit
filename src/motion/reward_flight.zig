@@ -41,7 +41,8 @@ pub const Config = struct {
     flight_ease: root.Ease = .in_quad,
     /// The curve of the flight path.
     arc: arc.Kind = .quadratic,
-    /// How far the path bulges off the straight line, as a fraction of its length (`arc.point`).
+    /// How far the path bulges off the straight line, as a fraction of its length: the middle of the path sits `bend / 2`
+    /// of the distance off the line, so 0.25 puts it an eighth of the distance off (`arc.point`).
     bend: f32 = 0.25,
     /// How much each icon's bend differs from `bend`, as a fraction of it. Icons fan out, and the same icon always
     /// gets the same bend. 0 gives every icon the same path.
@@ -215,39 +216,55 @@ pub const Flight = struct {
     /// How many recent arrivals can be counting at once. Older ones are shown as finished.
     const counting = 32;
 
+    /// How many recent arrivals can still ring at once. Older kicks are below 1 percent.
+    const ringing = 16;
+
     /// The number to show for the counter at `age`, going from `from_value` to `to_value`. Each arrival adds an equal
     /// share (whole numbers that sum to the total, no float rounding), counted up over `count_time`, and it is exactly
-    /// `to_value` once `age >= settledAt()`. It never goes backward when `to_value >= from_value`. With nothing
-    /// flying, or a skipped motion, it is `to_value`.
+    /// `to_value` once `age >= settledAt()`. It never goes backward when `to_value >= from_value`, unless `count_ease` is
+    /// an elastic or bounce ease (those swing). With nothing flying, or a skipped motion, it is `to_value`. A negative or
+    /// NaN age gives `from_value`.
     pub fn counter(f: Flight, age: f32, from_value: i64, to_value: i64) i64 {
         if (f.count == 0 or f.skipped()) return to_value;
+        if (age >= f.settledAt()) return to_value;
         const c = f.eff();
         const k: u32 = f.arrivals(age);
         if (k == 0) return from_value;
         const window = time(c.count_time);
         if (window <= 0) return share(from_value, to_value, f.count, k);
-        var done: u32 = f.arrivals(age - window);
+        // An arrival has finished counting when its `t` reaches 1: the same test `fraction` makes, so the sum cannot
+        // fall short of a share by a rounding step.
+        var done: u32 = @min(f.arrivals(age - window), k);
+        while (done < k and (age - arriveAt(c, done)) / window >= 1) done += 1;
+        while (done > 0 and (age - arriveAt(c, done - 1)) / window < 1) done -= 1;
         if (k - done > counting) done = k - counting;
-        var value = share(from_value, to_value, f.count, done);
+        var value: i128 = share(from_value, to_value, f.count, done);
         for (done..k) |i| {
-            const step = share(from_value, to_value, f.count, @intCast(i + 1)) - share(from_value, to_value, f.count, @intCast(i));
-            value += count_up.countUp(0, step, (age - arriveAt(c, i)) / window, c.count_ease);
+            const step = @as(i128, share(from_value, to_value, f.count, @intCast(i + 1))) - share(from_value, to_value, f.count, @intCast(i));
+            value += count_up.fraction(step, (age - arriveAt(c, i)) / window, c.count_ease);
         }
-        return value;
+        return @intCast(value);
     }
 
-    /// The scale of the target at `age`: 1 at rest, kicked by the latest arrival and ringing back. Each arrival
-    /// restarts the ring from rest, as a retriggered punch does. Exactly 1 before the first arrival, after the ring
-    /// has died down, and under `reduced_motion`.
+    /// The scale of the target at `age`: 1 at rest, kicked by each arrival and ringing back. The kicks of the latest
+    /// arrivals add up, so the scale never jumps when the next icon lands, and the sum is held to 1.5 kicks. Exactly 1
+    /// before the first arrival, once settled, and under `reduced_motion`.
     pub fn ring(f: Flight, age: f32) f32 {
         const c = f.eff();
         const strength = time(c.ring_strength);
         if (strength == 0 or f.skipped()) return 1;
         const k = f.arrivals(age);
-        if (k == 0) return 1;
-        const since = age - arriveAt(c, k - 1);
-        if (k == f.count and age >= f.settledAt()) return 1;
-        return 1 + strength * pose.wobble(since, c.ring_hz, c.ring_decay);
+        if (k == 0 or age >= f.settledAt()) return 1;
+        const reach = 5 * time(c.ring_decay);
+        var sum: f32 = 0;
+        var i: usize = k;
+        while (i > 0 and k - i < ringing) {
+            i -= 1;
+            const since = age - arriveAt(c, i);
+            if (since > reach) break;
+            sum += pose.wobble(since, c.ring_hz, c.ring_decay);
+        }
+        return 1 + strength * std.math.clamp(sum, -1.5, 1.5);
     }
 };
 
@@ -419,4 +436,113 @@ test "the same age gives the same bits" {
     try testing.expectEqual(bits(a.pos[0]), bits(b.pos[0]));
     try testing.expectEqual(bits(a.pos[1]), bits(b.pos[1]));
     try testing.expectEqual(bits(f.ring(0.7)), bits(f.ring(0.7)));
+}
+
+test "the counter is exactly the total at settledAt, even where f32 rounds the window" {
+    const f: Flight = .{ .count = 5, .to = .{ 0, 0 }, .config = .{ .count_time = 0.18, .ring_strength = 0, .count_ease = .linear } };
+    try testing.expectEqual(@as(i64, 10_000_000), f.counter(f.settledAt(), 0, 10_000_000));
+    // Every age from just before the end of the last count: never short, and never past the total.
+    var age = f.settledAt() - 0.01;
+    var n: u32 = 0;
+    while (n < 2000) : (n += 1) {
+        const v = f.counter(age, 0, 10_000_000);
+        try testing.expect(v <= 10_000_000);
+        if (age >= f.duration() + 0.18 + 1e-3) try testing.expectEqual(@as(i64, 10_000_000), v);
+        age = std.math.nextAfter(f32, age, 1e9);
+        age += 1e-5;
+    }
+    // Other counts and windows end on the total at their settle age.
+    inline for (.{ 3, 7, 11, 33 }) |count| inline for (.{ 0.05, 0.18, 0.33 }) |window| {
+        const g: Flight = .{ .count = count, .to = .{ 0, 0 }, .config = .{ .count_time = window, .ring_strength = 0, .count_ease = .linear } };
+        try testing.expectEqual(@as(i64, 123_456_789), g.counter(g.settledAt(), 0, 123_456_789));
+    };
+}
+
+test "more icons than can count at once, and icons that all land together" {
+    inline for (.{ .{ 40, 0.01 }, .{ 100, 0.0 }, .{ 300, 0.002 } }) |case| {
+        const f: Flight = .{ .count = case[0], .to = .{ 0, 0 }, .config = .{ .stagger = case[1] } };
+        var last: i64 = 5;
+        var n: u32 = 0;
+        while (n < 600) : (n += 1) {
+            const v = f.counter(@as(f32, @floatFromInt(n)) / 300, 5, 1_000_005);
+            try testing.expect(v >= last and v <= 1_000_005);
+            last = v;
+        }
+        try testing.expectEqual(@as(i64, 1_000_005), last);
+        try testing.expectEqual(@as(i64, 1_000_005), f.counter(f.settledAt(), 5, 1_000_005));
+    }
+}
+
+test "the extremes of i64 go through the counter" {
+    const lo = std.math.minInt(i64);
+    const hi = std.math.maxInt(i64);
+    inline for (.{ 1, 2, 3 }) |count| {
+        const f: Flight = .{ .count = count, .to = .{ 0, 0 } };
+        try testing.expectEqual(@as(i64, lo), f.counter(0, lo, hi));
+        try testing.expectEqual(@as(i64, hi), f.counter(f.settledAt(), lo, hi));
+        var last: i64 = lo;
+        var t: f32 = 0;
+        while (t < f.settledAt()) : (t += 0.01) {
+            const v = f.counter(t, lo, hi);
+            try testing.expect(v >= last);
+            last = v;
+        }
+        try testing.expectEqual(@as(i64, lo), f.counter(1e9 - 1e9 - 1, lo, hi));
+    }
+}
+
+test "a total smaller than the number of icons still adds up" {
+    const f: Flight = .{ .count = 5, .to = .{ 0, 0 } };
+    var last: i64 = 10;
+    var t: f32 = 0;
+    while (t < 2) : (t += 0.005) {
+        const v = f.counter(t, 10, 13);
+        try testing.expect(v >= last and v <= 13);
+        last = v;
+    }
+    try testing.expectEqual(@as(i64, 13), last);
+    try testing.expectEqual(@as(i64, 10), f.counter(f.arrivesAt(0) + 0.001, 10, 10));
+}
+
+test "counting down with a count time moves only down and ends on the final value" {
+    const f: Flight = .{ .count = 6, .to = .{ 0, 0 }, .config = .{ .ring_strength = 0 } };
+    var last: i64 = 1000;
+    var t: f32 = 0;
+    while (t < 2) : (t += 0.004) {
+        const v = f.counter(t, 1000, 100);
+        try testing.expect(v <= last and v >= 100);
+        last = v;
+    }
+    try testing.expectEqual(@as(i64, 100), last);
+    try testing.expectEqual(@as(i64, 100), f.counter(f.settledAt(), 1000, 100));
+}
+
+test "a negative or NaN age is the start for the counter, the icons and the ring" {
+    const f: Flight = .{ .count = 4, .to = .{ 90, 9 } };
+    const from: [2]f32 = .{ 10, 50 };
+    inline for (.{ -1.0, -1e-9, -1e30, std.math.nan(f32) }) |age| {
+        try testing.expectEqual(@as(i64, 7), f.counter(age, 7, 700));
+        try testing.expectEqual(@as(f32, 1), f.ring(age));
+        for (0..4) |i| {
+            const s = f.icon(i, age, from);
+            try testing.expectEqual(Phase.waiting, s.phase);
+            try testing.expect(!s.visible);
+            try testing.expectEqual(from, s.pos);
+        }
+    }
+}
+
+test "the ring follows the arrivals without snapping, and stays bounded" {
+    const f: Flight = .{ .count = 12, .to = .{ 0, 0 } };
+    var last = f.ring(0);
+    var peak: f32 = 0;
+    var t: f32 = 0;
+    while (t < f.settledAt() + 0.1) : (t += 1.0 / 2000.0) {
+        const r = f.ring(t);
+        try testing.expect(@abs(r - last) < 0.01);
+        peak = @max(peak, @abs(r - 1));
+        last = r;
+    }
+    try testing.expect(peak > 0.05 and peak <= 0.3 * 1.5 + 1e-5);
+    try testing.expectEqual(@as(f32, 1), last);
 }

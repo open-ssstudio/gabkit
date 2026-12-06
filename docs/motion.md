@@ -279,38 +279,43 @@ its Archero and Clash Royale like feel): `stagger` 0.07 between icons, `hop_time
 from `start_scale` 0.4 with `out_back`, opaque from its first frame), `hold` 0, `flight_time` 0.34 with `flight_ease` `in_quad`
 (the standard's wipe and fold values: it accelerates into the counter), `end_scale` 0.55, `count_time` 0.18, and a ring
 of `ring_strength` 0.3 at `ring_hz` 3 with `ring_decay` 0.12 (the standard's 0.12 s beat). A negative or non-finite time
-counts as 0. A flight of 5 icons is over in 0.28 + 0.56 = 0.84 s, and settled about 0.2 s later. Shorter or longer flights
-keep the ratios, as the standard says.
+counts as 0. The last icon lands at `delay + hop_time + hold + flight_time + stagger * (count - 1)`: 0.84 s for 5 icons.
+The flight is settled (`settledAt()`) `count_time` later, plus 5 `ring_decay` while the ring is on: the last landing + 0.18 + 0.6 = 1.62 s,
+which is about 0.78 s after the last arrival. Shorter or longer flights keep the ratios, as the standard says.
 
-**The arc.** `arc.point(kind, from, to, bend, t)` is a quadratic or cubic Bezier. `bend` is the height of the bulge as a
-fraction of the distance (0.25 puts the middle of the path an eighth of the distance off the line, same for both kinds; positive bends to the left
+**The arc.** `arc.point(kind, from, to, bend, t)` is a quadratic or cubic Bezier. The middle of the path sits `bend / 2` of the distance off the straight line
+(0.25 puts it an eighth of the distance off, the same for both kinds; positive bends to the left
 of travel on screen, so up when flying right, negative to the right, 0 is a straight line). The cubic has a flatter top and steeper ends.
 `bend_spread` (0.4) varies the bend per icon with a fixed sequence, so icons fan out and the same icon always takes the same
 path. The path is a plain function: use it alone for any lob or pickup.
 
 **The counter.** `countUp(from, to, t, ease)` (also public) counts whole numbers in integer arithmetic: `to` exactly at `t >= 1`,
-never past it (an `out_back` ease is held between the ends), never backward. A `Motions` `.int` tween rounds in f32, which
+never past it (an `out_back` ease is held between the ends). The number only moves toward `to` for an ease that does not turn
+back between 0 and 1, which is every ease except the elastic and bounce families (those make the number swing). The ease runs in f32, so
+mid-count steps are about `|to - from| * 2^-24` and the ends are exact. A `Motions` `.int` tween rounds in f32, which
 cannot show every whole number above 16 777 216; use `countUp` for big totals. `Flight.counter` splits the total in
 `count` exact shares (`from + total * k / count` in 128-bit integers), so the shares always add up to the total, and counts
-each arrival's share over `count_time`. Arrivals closer together than `count_time` count at the same time; only the 32
+each arrival's share over `count_time`; it is exactly the total from `settledAt()` on. Arrivals closer together than `count_time` count at the same time; only the 32
 newest arrivals count at once, older ones show as finished.
 
-**Ring.** Each arrival restarts the swing from rest, as a retriggered punch does. Apply `ring` to the counter node's scale
+**Ring.** Each arrival adds its own damped kick, and the kicks of the last 16 arrivals are summed (held to 1.5 kicks), so the scale never
+snaps when the next icon lands. Apply `ring` to the counter node's scale
 (`setPaintChannels(.{ .scale = true }, ...)`).
 
 **Reduced motion.** `Config.reduced_motion` follows the player's setting. With `reduced = .skip` (the default) no icon is shown, the
 counter is on its final value from age 0 and the ring stays 1. With `.straight` the icons fly in a straight line without a hop, in
 at most 0.2 s and 0.03 s apart, the counter steps on each arrival and does not ring. Either way the final number is exact.
 
-**UI.** `NodeHandle.placeFlightIcon(icon, rest)` (`ui/src/host.zig`) writes the paint offset, scale and tint of a node so that
-it sits where the flight says, with no relayout. `rest` is the node's own centre (`screen.read(id).rect`), the same value you
-gave `Flight.icon` as `from`. A node that is not `visible` gets a transparent paint tint, so give each icon its own node (or
-list item) and let the flight own those three paint channels. The counter text is your own `set(.text, ...)`; set it when the number
+**UI.** `NodeHandle.placeFlightIcon(icon, rest)` (`ui/src/host.zig`) writes the paint offset and scale of a node so that
+it sits where the flight says, with no relayout, and its `visible` flag: an icon that is not visible is hidden for real (no draw, no taps) and
+rests at offset 0 and scale 1. The flag is written only when it changes, which relayouts twice per icon, never per frame. `rest` is the node's own layout centre, the same value you
+gave `Flight.icon` as `from`. Read it once with `screen.read(id).rect` while the node is shown (a hidden node has no rect) and keep it. Give each icon its own node (or
+list item): the flight owns its paint offset, paint scale and `visible`. A visible icon takes taps like any node, so give it no button behaviour. The counter text is your own `set(.text, ...)`; set it when the number
 changes. Start a flight from the node that was tapped by passing that node's centre as `from` for every icon, or give each icon
 its own origin (a broken crate, a card).
 
 Demo: `host/tools/motion-demo.zig` has a Claim button with five coins flying to a counter at the top (a scripted claim at 2.0 s and a
-second one at 5.2 s under reduced motion; `--shot` writes `coins-hop`, `coins-fly`, `coins-fly2` and `coins-ring` frames).
+second one at 5.2 s under reduced motion; in a window, click the button; `--shot` writes `coins-hop`, `coins-fly`, `coins-fly2` and `coins-ring` frames).
 Not a bank motion, so `Motions` capacity and events are untouched.
 
 ## Choosing between motions, transitions and springs
