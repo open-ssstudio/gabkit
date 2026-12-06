@@ -146,36 +146,41 @@ const Walk = struct {
 pub fn emit(effect: *const Effect, o: Options, now: f64, out: []Instance) usize {
     const f = effect;
     if (!std.math.isFinite(now) or out.len == 0) return 0;
-    const t = @min(now, max_time) - f.start_delay;
-    if (!(t >= 0)) return 0;
     const life_max: f64 = maxLife(f.lifetime);
     const d: f64 = f.duration;
+    // Hold t/d below 2^52 so a cycle index is an exact float and a u64 (a tiny `duration` with a huge time).
+    const t = @min(@min(now, max_time) - f.start_delay, d * 4.0e15);
+    if (!(t >= 0)) return 0;
 
     var w: Walk = .{ .f = f, .o = o, .t = t, .out = out, .clip = sys.resolveClip(o.sprites, f) };
 
-    var last_cycle: f64 = 0;
-    var first_cycle: f64 = 0;
+    var last_cycle: u64 = 0;
+    var first_cycle: u64 = 0;
     if (f.looping) {
-        last_cycle = @floor(t / d);
-        first_cycle = @max(@floor((t - life_max) / d), last_cycle - (max_cycles - 1), 0);
+        last_cycle = index(@floor(t / d));
+        first_cycle = @max(index(@floor((t - life_max) / d)), last_cycle -| (max_cycles - 1));
     }
-    const cycles: u64 = index(last_cycle - first_cycle) + 1;
 
-    cycle: for (0..cycles) |back| {
-        const cycle_f = last_cycle - @as(f64, @floatFromInt(back));
-        const base = cycle_f * d;
-        const ci = index(cycle_f);
+    cycle: for (0..last_cycle - first_cycle + 1) |back| {
+        const ci = last_cycle - back;
+        const base = @as(f64, @floatFromInt(ci)) * d;
         // The window of emission times within this cycle whose particles can still be alive.
         const lo = @max(t - life_max - base, 0);
         const hi = @min(t - base, d);
+        // Counters are integers: a float counter stops moving by 1 above 2^53.
         if (f.emission.rate > 0) {
             const rate: f64 = f.emission.rate;
             const count = @ceil(rate * d - 1e-9);
             const k_start = @max(@ceil(lo * rate - 1e-9), 0);
-            var k = @min(@floor(hi * rate + 1e-9), count - 1);
-            while (k >= k_start) : (k -= 1) {
-                w.put(mix(mix(mix(o.seed, 0), ci), index(k)), base + k / rate, base);
-                if (w.full) break :cycle;
+            const k_end = @min(@floor(hi * rate + 1e-9), count - 1);
+            if (k_end >= k_start) {
+                const first = index(k_start);
+                const last = index(k_end);
+                for (0..last - first + 1) |i| {
+                    const k = last - i;
+                    w.put(mix(mix(mix(o.seed, 0), ci), k), base + @as(f64, @floatFromInt(k)) / rate, base);
+                    if (w.full) break :cycle;
+                }
             }
         }
         for (f.emission.bursts, 0..) |b, bi| {
@@ -188,12 +193,15 @@ pub fn emit(effect: *const Effect, o: Options, now: f64, out: []Instance) usize 
                 if (b.cycles != 0) j_end = @min(j_end, @as(f64, @floatFromInt(b.cycles)) - 1);
                 j_end = @min(j_end, j_start + 1023);
             }
-            var j = j_end;
-            while (j >= j_start) : (j -= 1) {
-                const at: f64 = @as(f64, b.time) + j * @as(f64, if (b.cycles == 1) 0 else b.interval);
+            if (j_end < j_start) continue;
+            const first = index(j_start);
+            const last = index(j_end);
+            for (0..@as(u64, @min(last - first, 1023)) + 1) |i| {
+                const j = last - i;
+                const at: f64 = @as(f64, b.time) + @as(f64, @floatFromInt(j)) * @as(f64, if (b.cycles == 1) 0 else b.interval);
                 // A repeating burst only fires inside the cycle, like the stateful emitter's window.
                 if (at < lo or at > hi or at >= d) continue;
-                const fire = mix(mix(mix(mix(o.seed, 1 + bi), ci), index(j)), 0);
+                const fire = mix(mix(mix(mix(o.seed, 1 + bi), ci), j), 0);
                 var count: u64 = b.count;
                 if (b.count_max > b.count) {
                     var r = Rng.init(fire);

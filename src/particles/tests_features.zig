@@ -322,3 +322,22 @@ test "an infinite time scale or step pauses the system" {
     _ = s.emit(&out);
     try near(1, out[0].x, 1e-3);
 }
+
+test "burst and rate counters above 2^53 end, including the zero-count burst that hung" {
+    var out: [8]Instance = undefined;
+    // 2e4 s into a 3e4 s cycle with a burst every 1e-12 s: the fire index is about 2e16, past what a float counter can step.
+    const burst: Effect = .{ .duration = 3e4, .lifetime = .{ .constant = 1 }, .emission = .{ .bursts = &.{.{ .count = 0, .cycles = 0, .interval = 1e-12 }} } };
+    try testing.expectEqual(@as(usize, 0), p.stateless.emit(&burst, .{}, 2e4, &out));
+    // The same with particles: it ends and is repeatable.
+    var live = burst;
+    live.emission = .{ .bursts = &.{.{ .count = 2, .cycles = 0, .interval = 1e-12 }} };
+    const n = p.stateless.emit(&live, .{}, 2e4, &out);
+    try testing.expectEqual(n, p.stateless.emit(&live, .{}, 2e4, &out));
+    // A rate stream whose emission index passes 2^53.
+    const rate: Effect = .{ .duration = 1e12, .lifetime = .{ .constant = 1 }, .emission = .{ .rate = 1e5 } };
+    _ = p.stateless.emit(&rate, .{}, 9.9e11, &out);
+    // A tiny duration with a time past 2^53 cycles.
+    const tiny: Effect = .{ .looping = true, .duration = 1e-6, .lifetime = .{ .constant = 1 }, .emission = .{ .rate = 10, .bursts = &.{.{ .count = 1 }} } };
+    _ = p.stateless.emit(&tiny, .{}, 1e12, &out);
+    _ = p.stateless.emit(&tiny, .{}, 1e12, &out);
+}

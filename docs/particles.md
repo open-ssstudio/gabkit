@@ -297,13 +297,17 @@ point) and modifiers, `max_particles`, `setPosition` (the effect does not move) 
 
 - **Order and a full buffer.** The size of `out` is the cap. The walk goes newest cycle first, and inside a cycle the rate stream and
   then each burst, each newest first. When `out` is full it stops, so the oldest particles are the ones left out. The instances are
-  written oldest first, or newest first with `renderer.sort = .youngest_first`. The rate stream and the bursts of one cycle are
+  written oldest first (inside a cycle that is the last burst first, then the earlier bursts, then the rate stream), or newest
+  first with `renderer.sort = .youngest_first` (the rate stream first, then the bursts). The rate stream and the bursts of one cycle are
   runs of their own, not merged by birth time, so across them the oldest-first order is by run, not exact.
 - **Cost.** A particle costs one fixed step per 1/60 s of age, so it suits tens to a few hundred particles per effect, not the
   2,000 of a stress effect. A call is bounded: it starts at most `stateless.max_candidates` (65,536) particles, shares
   `stateless.step_budget` (about a million) integration steps between them, and looks back at most `stateless.max_cycles` (4,096)
-  cycles of a looping effect. Past the step budget the older particles integrate in coarser steps (the result is still a pure
-  function of the inputs); past the other two the oldest particles are left out. Times above 10^12 seconds are held at it.
+  cycles of a looping effect. Every particle takes at least 16 steps, so the real bound is about `step_budget` plus 16 times
+  `max_candidates` (about two million steps). Past the step budget the older particles integrate in coarser steps. The result is
+  still a pure function of the inputs, but it is not continuous in time there: an old particle can jump between two frames when
+  the budget pressure changes. Past the other two limits the oldest particles are left out. Times above 10^12 seconds are held at
+  it, and a time beyond 4e15 cycles of a tiny `duration` is held at that.
 
 ### Hooks
 
