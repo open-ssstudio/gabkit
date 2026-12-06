@@ -441,3 +441,57 @@ test "touch pad: the same events give the same state twice" {
     try std.testing.expectEqualDeep(a, b);
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&a.sticks), std.mem.asBytes(&b.sticks));
 }
+
+test "touch pad: a restored World image gives back the old fingers and viewport until restored() runs" {
+    var p = pad();
+    down(&p, 0, 100, 700); // stick
+    move(&p, 0, 130, 700);
+    down(&p, 1, 340, 740); // button 0
+    down(&p, 2, 340, 640); // an aim button, denied (no charges): armed false, still owned
+    _ = p.sample(&layout, dt);
+    const image = p;
+
+    // Live: the fingers left, and the window changed.
+    up(&p, 0, 130, 700);
+    up(&p, 1, 340, 740);
+    up(&p, 2, 340, 640);
+    _ = p.sample(&layout, dt);
+    p = image; // the restore: the World's bytes come back whole
+    try expect(p.sample(&layout, dt).sticks[0].active);
+    try expect(p.sample(&layout, dt).buttons[0].held);
+
+    var now_vp = viewport;
+    now_vp.size_px = .{ 800, 400 };
+    now_vp.unit_px = 2;
+    try p.setRuntimeExclusions(&.{.{ .x = 0, .y = 0, .w = 10, .h = 10 }});
+    p.restored(now_vp);
+
+    const s = p.sample(&layout, dt);
+    try expect(!s.sticks[0].active);
+    try expectEqual(@as(f32, 0), s.sticks[0].value.x);
+    try expect(s.sticks[0].flick == null);
+    try expect(!s.buttons[0].held);
+    // The held button paired its press with one release; nothing else fires.
+    try expectEqual(@as(u16, 1), s.buttons[0].releases);
+    try expect(s.buttons[1].aim_released == null);
+    try expectEqual(@as(u16, 0), s.buttons[1].presses);
+    for (p.owners) |o| try expectEqual(touch.OwnerKind.none, o.kind);
+    try expect(std.meta.eql(p.viewport, now_vp));
+    try expectEqual(@as(u8, 0), p.runtime_exclusion_count);
+
+    // The stale fingers' later events are strays, and a new touch works against the new viewport.
+    move(&p, 0, 200, 300);
+    up(&p, 0, 200, 300);
+    try expect(!p.sample(&layout, dt).sticks[0].active);
+    down(&p, 0, 100, 300); // in the new viewport's stick zone (units are 2 px now); (100, 700) is off screen
+    try expect(p.sample(&layout, dt).sticks[0].active);
+}
+
+test "touch pad: restored with the same viewport still releases, and keeps the runtime exclusions" {
+    var p = pad();
+    try p.setRuntimeExclusions(&.{.{ .x = 0, .y = 0, .w = 10, .h = 10 }});
+    down(&p, 0, 100, 700);
+    p.restored(viewport);
+    try expect(!p.sample(&layout, dt).sticks[0].active);
+    try expectEqual(@as(u8, 1), p.runtime_exclusion_count);
+}

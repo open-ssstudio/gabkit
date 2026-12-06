@@ -324,8 +324,39 @@ pub fn Loop(comptime Game: type) type {
             try self.core.restoreWith(image, report, options);
             self.app.ticks = self.core.tick_count;
             self.app.seed = self.core.seed;
-            // A loaded World is not in the log: a cut.
-            if (comptime history_mod.enabled) History.cut(self);
+            // The hook runs before the cut, so the image holds what it did. In history, `cut` branches first, and the
+            // branch runs the hook and cuts.
+            if (comptime history_mod.enabled) {
+                if (!self.hist.in_history) _ = self.notifyRestored();
+                // A loaded World is not in the log: a cut.
+                History.cut(self);
+            } else _ = self.notifyRestored();
+        }
+
+        /// After a live restart or `--gk-restore` (`Config` `options.restore`) restored the World: runs the game's
+        /// `restored` hook once, after the plugins' `ready` hooks and after the history started and took its carry
+        /// (`Callbacks.init` does it; a headless caller calls it after `startHistory`), so what the hook changes sits
+        /// behind a cut record and a repro saved in history still replays. A carried history that is in history skips it:
+        /// Play's branch runs it. A failure is the launch's. Does nothing when the World was not restored.
+        pub fn finishRestart(self: *Self) !void {
+            if (comptime !(live_mod.enabled and @hasDecl(Game, "restored"))) return;
+            if (!self.live.restored or self.live.finished) return;
+            self.live.finished = true;
+            if (comptime history_mod.enabled) if (self.hist.on and self.hist.in_history) return;
+            var ctx = self.core.context();
+            const before = gk_world.snapshot.hash(self.core.world);
+            try self.app.require(.restored, "game", Game.restored(self.core.world, &ctx));
+            if (comptime history_mod.enabled) if (self.hist.on and gk_world.snapshot.hash(self.core.world) != before) History.cutNow(self);
+        }
+
+        /// Runs the game's optional `restored` hook: its World was just replaced from an image (or the rewind history
+        /// went live), so state that mirrors the outside world (held fingers, the window) is stale. A failure is the
+        /// hook's. True when the game has the hook: the World may have changed, and the history needs a cut.
+        pub fn notifyRestored(self: *Self) bool {
+            if (comptime !@hasDecl(Game, "restored")) return false;
+            var ctx = self.core.context();
+            self.app.check(.restored, "game", Game.restored(self.core.world, &ctx)) catch {};
+            return true;
         }
 
         /// The hook that failed, when it is `hook` of plugin `id` (null: the game): a held failure is not retried every
@@ -488,6 +519,7 @@ pub fn Loop(comptime Game: type) type {
                 self.live.announce(sdl.SDL_GetTicksNS());
             }
             if (comptime history_mod.enabled) self.initHistory(hc);
+            try self.finishRestart();
         }
 
         /// History is on under the `zig build dev` watcher or with `--gk-listen`, never for a script, unless
