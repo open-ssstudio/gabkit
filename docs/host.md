@@ -4012,10 +4012,10 @@ and waits for its callback before releasing memory.
 `play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch), an optional `loop` flag and a
 `pan` (see [Voice pan](#voice-pan)). It returns a voice handle on enqueue, including while paused or before the
 first resume. `setVoice` changes volume, pitch and pan (every `VoiceParams` field is optional: a null one keeps the voice's current
-value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip (`ClipOptions.max_voices`). At the clip cap the mixer replaces the oldest voice
-of that clip, or with `ClipOptions.at_limit = .drop_new` skips the new play.
-A cap that spans several clips is a voice group, and replaces the clip cap for plays in it (see [Sound cues](#sound-cues)). At the global cap only non-looping voices are eligible, and the mixer steals the oldest
-eligible voice that respects the clip cap (or the least important one, see [Voice priorities](#voice-priorities)). If no voice is eligible, the callback drops the play and
+value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip (`ClipOptions.max_voices`). At the clip cap the mixer replaces the least important voice (the oldest of equals, see [Voice priorities](#voice-priorities))
+of that clip, skipping a less important new play, or with `ClipOptions.at_limit = .drop_new` skips the new play.
+A cap that spans several clips is a voice group, and replaces the clip cap for plays in it (see [Sound cues](#sound-cues)). At the global cap only non-looping voices are eligible, and the mixer steals the least important
+eligible voice (the oldest of equals) that respects the clip cap. If no voice is eligible, the callback drops the play and
 increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
 the voice's gain at the time of the command. A replacement voice fades in over the same interval.
 `setMasterDb` and `setBusDb` take gains in dB (0 dB is unity, −80 dB is mute). Changes to voice volume, voice pan,
@@ -4237,8 +4237,8 @@ The copy limit is a `VoiceGroup`: `Mixer.voiceGroup(max, mode)` returns one and 
 with plain clips too (for example one limit for all boss sounds). A cue with several clips or a `max_voices` makes its own
 group; `Options.groups` (default 128) sets how many a mixer can hand out. For a play in a group with a limit, the group's
 limit replaces its clip's own `max_voices` and `at_limit`; plays outside the group keep the clip's limit. The audio thread
-counts the live voices of the group at each play. At the limit, `.steal_oldest` fades out the group's oldest voice (3 ms, or
-its least important one, see [Voice priorities](#voice-priorities)) and starts the new one, `.drop_new` skips the new play. A skip is a normal outcome, so `droppedCommands()` does not count
+counts the live voices of the group at each play. At the limit, `.steal_oldest` fades out the group's least important voice, the oldest of equals (3 ms fade, see
+[Voice priorities](#voice-priorities)), and starts the new one, `.drop_new` skips the new play. A skip is a normal outcome, so `droppedCommands()` does not count
 it, and `play` still returns a handle for it (the handle does nothing). As with the clip cap, a full voice pool never gives
 up a looping voice.
 

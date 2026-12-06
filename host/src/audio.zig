@@ -67,7 +67,8 @@ pub const InsertOptions = struct {
 };
 /// What a play does when a copy limit is reached (`ClipOptions.max_voices`, `VoiceGroup.max_voices`).
 pub const LimitMode = enum {
-    /// The oldest copy fades out over 3 ms and the new one starts. The newest sound always plays.
+    /// The least important copy fades out over 3 ms (the oldest of equals) and the new one starts. A new play less important
+    /// than that copy is skipped instead (`ClipOptions.priority`); with equal priorities the newest sound always plays.
     steal_oldest,
     /// The new play is skipped and the copies already playing run on. A skip is a normal outcome, not a lost command, so
     /// `Mixer.droppedCommands` does not count it.
@@ -97,7 +98,8 @@ pub const VoiceGroup = struct {
     /// `ClipOptions.max_voices` and `at_limit`; plays outside the group keep theirs. 0 sets no limit: the clip's own
     /// limit applies and the group only records what started (`Mixer.groupProgress`).
     max_voices: u16 = 0,
-    /// What a play past `max_voices` does: fade out the oldest voice of the group, or skip the new play.
+    /// What a play past `max_voices` does: fade out the group's least important voice (the oldest of equals), skip a new play that is less important
+    /// than it, or, with `drop_new`, skip the new play.
     at_limit: LimitMode = .steal_oldest,
 };
 /// See `Mixer.groupProgress`.
@@ -2288,6 +2290,42 @@ test "without priorities a full pool and a copy limit steal the oldest, as befor
     try std.testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, voiceHandles(&core, &buffer));
 }
 
+test "a full pool of loops and urgent one-shots skips a less important play and leaves the loop alone" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 3, .clips = 2 });
+    defer core.deinit(allocator);
+    const bed = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{});
+    const clip = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 100 });
+    var buffer: [3]u64 = undefined;
+    testPlay(&core, 0, bed, .{ .loop = true, .priority = 255 });
+    testPlay(&core, 1, clip, .{ .priority = 0 });
+    testPlay(&core, 2, clip, .{ .priority = 0 });
+    // Only the two one-shots can give way and both are more important than 128.
+    try std.testing.expect(core.play(.{
+        .handle = @fromBackingInt(3),
+        .clip = clip,
+        .pitch = 1,
+        .gain = Gain.init(1),
+        .loop = false,
+        .priority = 128,
+    }));
+    try std.testing.expectEqualSlices(u64, &.{ 0, 1, 2 }, voiceHandles(&core, &buffer));
+}
+
+test "a full pool never takes a matched loop for a copy limit, whatever its priority" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 3, .clips = 2 });
+    defer core.deinit(allocator);
+    const clip = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 2 });
+    const other = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 8 });
+    var buffer: [3]u64 = undefined;
+    testPlay(&core, 0, clip, .{ .loop = true, .priority = 255 });
+    testPlay(&core, 1, clip, .{ .priority = 50 });
+    testPlay(&core, 2, other, .{ .priority = 10 });
+    testPlay(&core, 3, clip, .{ .priority = 40 });
+    try std.testing.expectEqualSlices(u64, &.{ 0, 2, 3 }, voiceHandles(&core, &buffer));
+}
+
 test "a copy limit gives up the least important copy and skips a less important play" {
     const allocator = std.testing.allocator;
     var core = try Core.init(allocator, .{ .voices = 8, .clips = 2 });
@@ -2378,13 +2416,22 @@ test "stealing and skipping by priority allocate nothing" {
     const clip = try mixer.loadPcm(spec_, std.mem.sliceAsBytes(&frames), .{ .max_voices = 100 });
     const before = counting.allocations;
     var out: [512]Frame = undefined;
+    var stole = false;
+    var skipped = false;
     for (0..64) |i| {
         _ = try mixer.play(clip, .{ .priority = @intCast((i * 37) % 256) });
-        if (i % 8 == 0) {
-            mixer.drainForTests();
-            mixer.renderOffline(&out);
+        const live = mixer.core.voices.items.len;
+        const newest = if (live > 0) @backingInt(mixer.core.voices.items[live - 1].handle) else 0;
+        mixer.drainForTests();
+        const items = mixer.core.voices.items;
+        const started = items.len > 0 and @backingInt(items[items.len - 1].handle) != newest;
+        // A full pool that did not start the play skipped it; one that started it while full gave a voice up.
+        if (live == 4) {
+            if (started) stole = true else skipped = true;
         }
+        if (i % 8 == 0) mixer.renderOffline(&out);
     }
+    try std.testing.expect(stole and skipped);
     mixer.drainForTests();
     mixer.renderOffline(&out);
     try std.testing.expectEqual(before, counting.allocations);

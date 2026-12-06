@@ -48,8 +48,8 @@ pub const CueOptions = struct {
     /// `ClipOptions.max_voices` and `at_limit` for plays of this cue (other plays of those clips keep theirs). 0 means no
     /// limit on the cue: each clip's own limit applies.
     max_voices: u16 = 0,
-    /// What a play past `max_voices` does: fade out the oldest copy, or skip the new play (not counted in
-    /// `Mixer.droppedCommands`). Ignored when `max_voices` is 0.
+    /// What a play past `max_voices` does: fade out the least important copy (the oldest of equals), or skip the new play (not counted in
+    /// `Mixer.droppedCommands`). A play less important than every copy is skipped too. Ignored when `max_voices` is 0.
     at_limit: audio.LimitMode = .steal_oldest,
     /// How much the cue matters when voices run out: 0 is the most important, 255 the least (`audio.ClipOptions.priority`).
     /// Null keeps each clip's own priority. When a limit or a full voice pool needs room, the least important voice
