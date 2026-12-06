@@ -798,3 +798,270 @@ test "shapes allocate nothing once warm" {
     try std.testing.expectEqual(allocations, counter.allocations);
     try std.testing.expectEqual(resizes, counter.resize_index);
 }
+
+// Beams, bolts, aim lines and polylines (gpu.beam2d): helpers that fill a slice with the shapes above.
+
+fn expectNear(want: f32, got: f32) !void {
+    try std.testing.expectApproxEqAbs(want, got, 1e-3);
+}
+
+fn samePoints(a: []const [2]f32, b: []const [2]f32) bool {
+    return std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+}
+
+test "a bolt is the same for the same seed and step, and differs for another" {
+    const bolt: gpu.Bolt = .{ .from = .{ 10, 20 }, .to = .{ 200, 90 }, .width = 3, .core = white, .glow = gold, .seed = 7, .time = 1.01, .rate = 20, .detail = 4 };
+    var a: [gpu.Bolt.max_vertices][2]f32 = undefined;
+    var b: [gpu.Bolt.max_vertices][2]f32 = undefined;
+    const pa = bolt.points(&a);
+    // Time 1.04 is in the same step (floor(t * 20) = 20): the same bolt.
+    var later = bolt;
+    later.time = 1.04;
+    try std.testing.expectEqualSlices([2]f32, pa, later.points(&b));
+    // The next step, another seed: a different one.
+    later.time = 1.06;
+    try std.testing.expect(!samePoints(pa, later.points(&b)));
+    var other = bolt;
+    other.seed = 8;
+    try std.testing.expect(!samePoints(pa, other.points(&b)));
+    // With no rate the shape never changes.
+    var still = bolt;
+    still.rate = 0;
+    const p0 = still.points(&a);
+    var held: [gpu.Bolt.max_vertices][2]f32 = undefined;
+    still.time = 99;
+    try std.testing.expectEqualSlices([2]f32, p0, still.points(&held));
+}
+
+test "a bolt keeps its ends, never doubles back and stays within twice the jitter" {
+    for (0..40) |seed| {
+        const bolt: gpu.Bolt = .{ .from = .{ 30, 100 }, .to = .{ 230, 40 }, .width = 3, .core = white, .glow = gold, .seed = @intCast(seed), .detail = 5, .jitter = 0.1 };
+        var buf: [gpu.Bolt.max_vertices][2]f32 = undefined;
+        const pts = bolt.points(&buf);
+        try std.testing.expectEqual(@as(usize, 33), pts.len);
+        try std.testing.expectEqual([2]f32{ 30, 100 }, pts[0]);
+        try std.testing.expectEqual([2]f32{ 230, 40 }, pts[32]);
+        const len = @sqrt(200.0 * 200.0 + 60.0 * 60.0);
+        const ux = 200.0 / len;
+        const uy = -60.0 / len;
+        var last: f32 = -1;
+        for (pts) |p| {
+            const along = (p[0] - 30) * ux + (p[1] - 100) * uy;
+            const across = -(p[0] - 30) * uy + (p[1] - 100) * ux;
+            try std.testing.expect(along > last - 1e-3);
+            last = along;
+            try std.testing.expect(@abs(across) <= 2 * 0.1 * len + 1e-3);
+        }
+    }
+}
+
+test "a bolt fills at most max_shapes, and a bolt with no length is one dot" {
+    var all: [gpu.Bolt.max_shapes]Shape = undefined;
+    const bolt: gpu.Bolt = .{ .from = .{ 10, 10 }, .to = .{ 220, 120 }, .width = 4, .core = white, .glow = gold, .detail = 9, .taper = 0.3 };
+    const made = bolt.emit(&all);
+    try std.testing.expectEqual(@as(usize, gpu.Bolt.max_shapes), made.len);
+    for (made) |s| try std.testing.expect(s.quad() != null);
+    // Both ends at one point: the glow has no direction, and the core is the one round dot of its cap.
+    var dot = bolt;
+    dot.to = dot.from;
+    const one = dot.emit(&all);
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqual(gpu.shape2d.Kind.disc, one[0].kind);
+}
+
+test "a bolt stays finite for any time, and a detail of zero is one round of splitting" {
+    var buf: [gpu.Bolt.max_vertices][2]f32 = undefined;
+    const inf = std.math.inf(f32);
+    for ([_]f32{ inf, -inf, std.math.nan(f32), 1e30, -1e30, -3.5 }) |time| {
+        var bolt: gpu.Bolt = .{ .from = .{ 10, 20 }, .to = .{ 200, 90 }, .width = 3, .core = white, .glow = gold, .seed = 3, .time = time, .detail = 4 };
+        for (bolt.points(&buf)) |p| try std.testing.expect(std.math.isFinite(p[0]) and std.math.isFinite(p[1]));
+        bolt.rate = inf;
+        for (bolt.points(&buf)) |p| try std.testing.expect(std.math.isFinite(p[0]) and std.math.isFinite(p[1]));
+    }
+    // A time before zero is a step of its own, not a frozen one: -0.06 and -0.11 are steps -2 and -3.
+    var before: gpu.Bolt = .{ .from = .{ 10, 20 }, .to = .{ 200, 90 }, .width = 3, .core = white, .glow = gold, .seed = 3, .time = -0.06, .rate = 20, .detail = 4 };
+    var first: [gpu.Bolt.max_vertices][2]f32 = undefined;
+    const a = before.points(&first);
+    before.time = -0.11;
+    try std.testing.expect(!samePoints(a, before.points(&buf)));
+    const zero: gpu.Bolt = .{ .from = .{ 0, 0 }, .to = .{ 100, 0 }, .width = 3, .core = white, .glow = gold, .detail = 0 };
+    try std.testing.expectEqual(@as(usize, 3), zero.points(&buf).len);
+    var all: [gpu.Bolt.max_shapes]Shape = undefined;
+    try std.testing.expect(zero.emit(&all).len > 0);
+}
+
+test "a polyline has a capsule per segment, or flat lines with discs" {
+    const pts = [_][2]f32{ .{ 10, 10 }, .{ 60, 10 }, .{ 60, 60 } };
+    var out: [gpu.Polyline.max_shapes]Shape = undefined;
+    const round = (gpu.Polyline{ .points = &pts, .width = 6, .color = white }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 2), round.len);
+    for (round) |s| try std.testing.expect(s.round_caps);
+    // Flat ends with round joins: two lines and a disc on the corner.
+    const flat = (gpu.Polyline{ .points = &pts, .width = 6, .color = white, .round_caps = false }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 3), flat.len);
+    try std.testing.expectEqual(gpu.shape2d.Kind.disc, flat[2].kind);
+    try std.testing.expectEqual([2]f32{ 60, 10 }, flat[2].at);
+    // A square corner with a miter: each segment reaches half a width past it.
+    const miter = (gpu.Polyline{ .points = &pts, .width = 6, .color = white, .round_caps = false, .join = .miter }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 2), miter.len);
+    try expectNear(63, miter[0].to[0]);
+    try expectNear(7, miter[1].at[1]);
+    // Without joins the segments just meet.
+    const none = (gpu.Polyline{ .points = &pts, .width = 6, .color = white, .round_caps = false, .join = .none }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 2), none.len);
+    try expectNear(60, none[0].to[0]);
+}
+
+test "a miter that is too sharp falls back to a round corner" {
+    // A turn of 160 degrees: the point would be 5.7 half widths long, past the limit of 2.
+    const pts = [_][2]f32{ .{ 10, 10 }, .{ 100, 10 }, .{ 10, 40 } };
+    var out: [gpu.Polyline.max_shapes]Shape = undefined;
+    const made = (gpu.Polyline{ .points = &pts, .width = 6, .color = white, .round_caps = false, .join = .miter }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 3), made.len);
+    try std.testing.expectEqual(gpu.shape2d.Kind.disc, made[2].kind);
+    try expectNear(100, made[0].to[0]);
+    // A generous limit takes the point.
+    const wide = (gpu.Polyline{ .points = &pts, .width = 6, .color = white, .round_caps = false, .join = .miter, .miter_limit = 10 }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 2), wide.len);
+    try std.testing.expect(wide[0].to[0] > 100);
+}
+
+test "a polyline skips repeats and bad points, caps its points, and changes width and colour along its length" {
+    const nan = std.math.nan(f32);
+    const pts = [_][2]f32{ .{ 0, 0 }, .{ 0, 0 }, .{ nan, 3 }, .{ 100, 0 }, .{ 200, 0 } };
+    var out: [gpu.Polyline.max_shapes]Shape = undefined;
+    const made = (gpu.Polyline{ .points = &pts, .width = 10, .width_end = 2, .color = rgba(0, 0, 0, 255), .color_end = rgba(200, 100, 50, 255), .round_caps = false, .join = .none }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 2), made.len);
+    // Segment middles are at a quarter and three quarters of the way.
+    try expectNear(10 - 0.25 * 8, made[0].half[1] * 2);
+    try expectNear(10 - 0.75 * 8, made[1].half[1] * 2);
+    try std.testing.expectEqual(@as(u8, 50), made[0].color.r);
+    try std.testing.expectEqual(@as(u8, 150), made[1].color.r);
+    // More points than the cap: only the first are used.
+    var many: [gpu.Polyline.max_points + 10][2]f32 = undefined;
+    for (&many, 0..) |*p, i| p.* = .{ @floatFromInt(i * 3), @floatFromInt((i % 2) * 5) };
+    const capped = (gpu.Polyline{ .points = &many, .width = 2, .color = white, .join = .none, .round_caps = false }).emit(&out);
+    try std.testing.expectEqual(@as(usize, gpu.Polyline.max_points - 1), capped.len);
+    // One point: a dot when the caps are round, nothing when they are flat.
+    const one = [_][2]f32{.{ 5, 5 }};
+    try std.testing.expectEqual(@as(usize, 1), (gpu.Polyline{ .points = &one, .width = 4, .color = white }).emit(&out).len);
+    try std.testing.expectEqual(@as(usize, 0), (gpu.Polyline{ .points = &one, .width = 4, .color = white, .round_caps = false }).emit(&out).len);
+    try std.testing.expectEqual(@as(usize, 0), (gpu.Polyline{ .points = &.{}, .width = 4, .color = white }).emit(&out).len);
+}
+
+test "a miter on a straight run adds no disc and no reach, and a reversal is round" {
+    var out: [gpu.Polyline.max_shapes]Shape = undefined;
+    const straight = [_][2]f32{ .{ 10, 10 }, .{ 60, 10 }, .{ 120, 10 } };
+    const made = (gpu.Polyline{ .points = &straight, .width = 6, .color = white, .round_caps = false, .join = .miter }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 2), made.len);
+    try expectNear(60, made[0].to[0]);
+    try expectNear(60, made[1].at[0]);
+    // Turning back on itself, or by almost 180 degrees: round, even with a huge limit for the first.
+    const back = [_][2]f32{ .{ 10, 10 }, .{ 100, 10 }, .{ 10, 10 } };
+    const reverse = (gpu.Polyline{ .points = &back, .width = 6, .color = white, .round_caps = false, .join = .miter, .miter_limit = 1000 }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 3), reverse.len);
+    try std.testing.expectEqual(gpu.shape2d.Kind.disc, reverse[2].kind);
+    for (reverse) |s| try std.testing.expect(std.math.isFinite(s.at[0]) and std.math.isFinite(s.to[0]));
+    const near = [_][2]f32{ .{ 10, 10 }, .{ 100, 10 }, .{ 10, 10.2 } };
+    const hairpin = (gpu.Polyline{ .points = &near, .width = 6, .color = white, .round_caps = false, .join = .miter }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 3), hairpin.len);
+    try std.testing.expectEqual(gpu.shape2d.Kind.disc, hairpin[2].kind);
+}
+
+test "a miter limit of zero, below zero or NaN makes every corner round" {
+    var out: [gpu.Polyline.max_shapes]Shape = undefined;
+    const square = [_][2]f32{ .{ 10, 10 }, .{ 60, 10 }, .{ 60, 60 } };
+    for ([_]f32{ 0, -2, std.math.nan(f32) }) |limit| {
+        const made = (gpu.Polyline{ .points = &square, .width = 6, .color = white, .round_caps = false, .join = .miter, .miter_limit = limit }).emit(&out);
+        try std.testing.expectEqual(@as(usize, 3), made.len);
+        try std.testing.expectEqual(gpu.shape2d.Kind.disc, made[2].kind);
+        try expectNear(60, made[0].to[0]);
+    }
+}
+
+test "a round corner of a tapered polyline is as wide as the wider segment" {
+    var out: [gpu.Polyline.max_shapes]Shape = undefined;
+    const pts = [_][2]f32{ .{ 0, 0 }, .{ 100, 0 }, .{ 0, 5 } };
+    const made = (gpu.Polyline{ .points = &pts, .width = 20, .width_end = 2, .color = white, .round_caps = false, .join = .miter }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 3), made.len);
+    // The first segment's middle is at a quarter of the length or so, where the width is above the width at the corner.
+    try std.testing.expectApproxEqAbs(made[0].half[1], made[2].half[0], 1e-4);
+    try std.testing.expect(made[2].half[0] > made[1].half[1]);
+}
+
+test "points closer than a ten-thousandth of a unit are one point" {
+    var out: [gpu.Polyline.max_shapes]Shape = undefined;
+    const close = [_][2]f32{ .{ 0, 0 }, .{ 0.00005, 0 }, .{ 100, 0 } };
+    const made = (gpu.Polyline{ .points = &close, .width = 4, .color = white }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 1), made.len);
+    try expectNear(0, made[0].at[0]);
+    try expectNear(100, made[0].to[0]);
+    // Only close points left: a dot. A little farther apart than the threshold is a segment.
+    const dot = [_][2]f32{ .{ 5, 5 }, .{ 5.00005, 5 } };
+    const one = (gpu.Polyline{ .points = &dot, .width = 4, .color = white }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 1), one.len);
+    try std.testing.expectEqual(gpu.shape2d.Kind.disc, one[0].kind);
+    const apart = [_][2]f32{ .{ 5, 5 }, .{ 5.0002, 5 } };
+    const two = (gpu.Polyline{ .points = &apart, .width = 4, .color = white }).emit(&out);
+    try std.testing.expectEqual(@as(usize, 1), two.len);
+    try std.testing.expectEqual(gpu.shape2d.Kind.line, two[0].kind);
+}
+
+test "a beam is a glow, a core and optional pulses, and the pulses run with the clock" {
+    var out: [gpu.Beam.max_shapes]Shape = undefined;
+    var beam: gpu.Beam = .{ .from = .{ 20, 64 }, .to = .{ 100, 64 }, .width = 6, .core = white, .glow = gold };
+    const plain = beam.emit(&out);
+    // Two bands, two end discs and the core.
+    try std.testing.expectEqual(@as(usize, 5), plain.len);
+    try std.testing.expect(plain[0].additive and plain[1].additive and plain[2].additive);
+    try std.testing.expect(!plain[4].additive and plain[4].round_caps);
+    beam.scroll = .{ .color = white, .on = 6, .off = 10, .speed = 40 };
+    beam.time = 0.5;
+    const pulsing = beam.emit(&out);
+    try std.testing.expectEqual(@as(usize, 6), pulsing.len);
+    try expectNear(20, pulsing[4].dash.?.shift);
+    // A flat band at half strength in the pixel look, and no end discs.
+    beam.pixel = 2;
+    const blocks = beam.emit(&out);
+    try std.testing.expectEqual(@as(usize, 3), blocks.len);
+    try std.testing.expectEqual(@as(u8, 128), blocks[0].color.a);
+}
+
+test "an aim line's dashes march with the clock" {
+    var out: [gpu.AimLine.max_shapes]Shape = undefined;
+    const aim: gpu.AimLine = .{ .from = .{ 10, 10 }, .to = .{ 110, 10 }, .width = 3, .color = white, .on = 8, .off = 8, .speed = 30, .time = 2, .start_gap = 10, .end_gap = 20, .target_radius = 12 };
+    const made = aim.emit(&out);
+    try std.testing.expectEqual(@as(usize, 2), made.len);
+    try expectNear(20, made[0].at[0]);
+    try expectNear(90, made[0].to[0]);
+    try expectNear(60, made[0].dash.?.shift);
+    try std.testing.expectEqual([2]f32{ 110, 10 }, made[1].at);
+    // Too short for its gaps: only the ring.
+    var short = aim;
+    short.end_gap = 95;
+    try std.testing.expectEqual(@as(usize, 1), short.emit(&out).len);
+}
+
+test "a beam draws a bright core in a glow that fades linearly to its edge" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const glow = rgba(255, 100, 0, 200);
+    const beam: gpu.Beam = .{ .from = .{ 20, 64 }, .to = .{ 100, 64 }, .width = 6, .core = rgba(240, 240, 255, 255), .glow = glow };
+    var shapes: [gpu.Beam.max_shapes]Shape = undefined;
+    var got: Image = undefined;
+    try f.render(beam.emit(&shapes), black, &got);
+    // The core is at full colour.
+    try std.testing.expectEqual([3]u8{ 240, 240, 255 }, got[(64 * size + 60) * 4 ..][0..3].*);
+    // In the glow (half width 9), the strength is the colour's alpha times one minus the distance over 9, on both sides.
+    for ([_]usize{ 58, 60, 67, 69, 70, 72 }) |row| {
+        const d: f32 = @abs(@as(f32, @floatFromInt(row)) + 0.5 - 64);
+        const k = 200.0 / 255.0 * (1 - d / 9);
+        const px = got[(row * size + 60) * 4 ..][0..3];
+        try std.testing.expectApproxEqAbs(255 * k, @as(f32, @floatFromInt(px[0])), 4);
+        try std.testing.expectApproxEqAbs(100 * k, @as(f32, @floatFromInt(px[1])), 4);
+        try std.testing.expectEqual(@as(u8, 0), px[2]);
+    }
+    // Past the glow: the background.
+    try std.testing.expectEqual([3]u8{ 0, 0, 0 }, got[(76 * size + 60) * 4 ..][0..3].*);
+}
