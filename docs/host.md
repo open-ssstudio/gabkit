@@ -4012,10 +4012,10 @@ and waits for its callback before releasing memory.
 `play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch), an optional `loop` flag and a
 `pan` (see [Voice pan](#voice-pan)). It returns a voice handle on enqueue, including while paused or before the
 first resume. `setVoice` changes volume, pitch and pan (every `VoiceParams` field is optional: a null one keeps the voice's current
-value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip (`ClipOptions.max_voices`). At the clip cap the mixer replaces the oldest voice
-of that clip, or with `ClipOptions.at_limit = .drop_new` skips the new play.
-A cap that spans several clips is a voice group, and replaces the clip cap for plays in it (see [Sound cues](#sound-cues)). At the global cap only non-looping voices are eligible, and the mixer steals the oldest
-eligible voice that respects the clip cap. If no voice is eligible, the callback drops the play and
+value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip (`ClipOptions.max_voices`). At the clip cap the mixer replaces the least important voice (the oldest of equals, see [Voice priorities](#voice-priorities))
+of that clip, skipping a less important new play, or with `ClipOptions.at_limit = .drop_new` skips the new play.
+A cap that spans several clips is a voice group, and replaces the clip cap for plays in it (see [Sound cues](#sound-cues)). At the global cap only non-looping voices are eligible, and the mixer steals the least important
+eligible voice (the oldest of equals) that respects the clip cap. If no voice is eligible, the callback drops the play and
 increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
 the voice's gain at the time of the command. A replacement voice fades in over the same interval.
 `setMasterDb` and `setBusDb` take gains in dB (0 dB is unity, −80 dB is mute). Changes to voice volume, voice pan,
@@ -4222,6 +4222,7 @@ const hit = try bank.add(&.{ hit_a, hit_b, hit_c }, .{
     .volume = .{ .min = 0.8, .max = 1.0 },  // multiplier picked per play
     .max_voices = 6,                        // copies of the whole cue at once
     .at_limit = .drop_new,                  // or .steal_oldest (the default)
+    .priority = 10,                         // 0 is the most important; null keeps the clips' own
 });
 _ = try bank.play(hit, .{ .pitch = 1.0 + 0.05 * combo }); // PlayOptions also has volume, pan, loop
 ```
@@ -4236,8 +4237,8 @@ The copy limit is a `VoiceGroup`: `Mixer.voiceGroup(max, mode)` returns one and 
 with plain clips too (for example one limit for all boss sounds). A cue with several clips or a `max_voices` makes its own
 group; `Options.groups` (default 128) sets how many a mixer can hand out. For a play in a group with a limit, the group's
 limit replaces its clip's own `max_voices` and `at_limit`; plays outside the group keep the clip's limit. The audio thread
-counts the live voices of the group at each play. At the limit, `.steal_oldest` fades out the group's oldest voice (3 ms)
-and starts the new one, `.drop_new` skips the new play. A skip is a normal outcome, so `droppedCommands()` does not count
+counts the live voices of the group at each play. At the limit, `.steal_oldest` fades out the group's least important voice, the oldest of equals (3 ms fade, see
+[Voice priorities](#voice-priorities)), and starts the new one, `.drop_new` skips the new play. A skip is a normal outcome, so `droppedCommands()` does not count
 it, and `play` still returns a handle for it (the handle does nothing). As with the clip cap, a full voice pool never gives
 up a looping voice.
 
@@ -4248,6 +4249,37 @@ ends picks B, not A. Plays of one cue that are still waiting for the audio threa
 
 Tests build a bank on `Mixer.initHeadless` and run the audio thread with `drainForTests` and `renderOffline`
 (`audio/cues.zig`).
+
+### Voice priorities
+
+When a limit needs room, `ClipOptions.priority` says which sound gives way. It works like Unity's `AudioSource.priority` and
+FMOD's channel priority: 0 is the most important and 255 the least, and the default is `audio.default_priority` (128).
+The tiers of a game map straight onto it, for example 0 for what changes the fight, 100 for confirmations and 200 for texture.
+`PlayOptions.priority` overrides the clip's value for one play, and `cues.CueOptions.priority` sets it for every play of a cue.
+
+```zig
+const tick = try mixer.loadWav(tick_bytes, .{ .priority = 200 });
+const strike = try mixer.loadWav(strike_bytes, .{ .priority = 10 });
+```
+
+The rules, which apply wherever the mixer fades out a voice to start another (the clip or group copy limit, and the global
+voice pool):
+
+- The voice that goes is the one with the largest priority number. Among voices with the same number it is the oldest.
+- A new play that is less important than that voice (a larger number) is skipped. A tie favours the new play. A skip is a
+  normal outcome: `droppedCommands()` does not count it and `play` still returns a handle that does nothing.
+- A stolen voice fades out over 3 ms and the new one fades in, as for any steal, so there is no click, and nothing is
+  allocated on the audio thread.
+- `LimitMode.drop_new` keeps its meaning and ignores priority: at the copy limit the new play is skipped even when it is
+  more important. Use `.steal_oldest` where a more important sound must be able to cut in.
+- A full pool still never gives up a looping voice, whatever its priority.
+- When every priority is the default, the oldest eligible voice goes and the new play always starts, exactly as before
+  priorities existed.
+
+Why this tie rule: Wwise gives way to the older sound by default and offers "discard oldest" or "newest"; FMOD steals the lowest
+priority first and weighs audibility inside it. GabKit takes oldest because it needs no per-voice loudness measure on the audio
+thread (a measure shifts with ramps and pans, and so with timing), keeps the old behaviour as the default, and makes the outcome
+the same for the same plays. A game that wants the quietest to go can give its quieter sounds a larger number.
 
 ### Voice pan
 
