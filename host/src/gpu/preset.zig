@@ -107,6 +107,8 @@ pub const Preset = struct {
     outline: bool,
     /// False switches `Instance3d.silhouette` off. It stays on at every level: a character behind a wall must stay readable.
     silhouette: bool,
+    /// The most the wet surfaces of rain may cost (`Preset.wet`).
+    wet_quality: s3.WetQuality3d = .full,
     /// The share of a particle budget a game keeps, in percent.
     particle_percent: u8,
     /// The tallest world render target in pixels for a game in pixel-art mode (`PostConfig.pixel_height`); 0 is no ceiling.
@@ -127,6 +129,7 @@ pub const Preset = struct {
                 .ground_fog_limit = null,
                 .outline = false,
                 .silhouette = true,
+                .wet_quality = .cheap,
                 .particle_percent = 25,
                 .pixel_height = 360,
             },
@@ -142,6 +145,7 @@ pub const Preset = struct {
                 .ground_fog_limit = .{ .resolution = 128, .light_shadows = 0 },
                 .outline = true,
                 .silhouette = true,
+                .wet_quality = .cheap,
                 .particle_percent = 50,
                 .pixel_height = 0,
             },
@@ -157,6 +161,7 @@ pub const Preset = struct {
                 .ground_fog_limit = .{ .resolution = 512, .light_shadows = 4 },
                 .outline = true,
                 .silhouette = true,
+                .wet_quality = .full,
                 .particle_percent = 100,
                 .pixel_height = 0,
             },
@@ -247,6 +252,14 @@ pub const Preset = struct {
     /// The game's see-through silhouette for `Instance3d.silhouette`: null when the preset has none, otherwise as the game asked.
     pub fn silhouetteOf(preset: Preset, game: ?s3.Silhouette) ?s3.Silhouette {
         return if (preset.silhouette) game else null;
+    }
+
+    /// The game's wet surfaces for `Scene3d.wet`: `quality` is at most the preset's, so `low` and `medium` shade the wetness cheaply
+    /// (no puddles, ripples or glints) and `high` hands the settings back.
+    pub fn wet(preset: Preset, game: ?s3.Wet3d) ?s3.Wet3d {
+        var out = game orelse return null;
+        out.quality = lowerOf(s3.WetQuality3d, out.quality, preset.wet_quality);
+        return out;
     }
 
     /// Whether `Scene3d.soft_particles` may stay on.
@@ -421,6 +434,20 @@ test "graphics preset: the levels only get cheaper from high to low" {
     try std.testing.expect(@intFromEnum(medium.ao_limit.?.quality) <= @intFromEnum(high.ao_limit.?.quality));
     try std.testing.expect(@intFromEnum(medium.dof_limit.?.quality) <= @intFromEnum(high.dof_limit.?.quality));
     try std.testing.expect(low.particle_percent < medium.particle_percent and medium.particle_percent < high.particle_percent);
+}
+
+test "graphics preset: wet surfaces are cheap below high and the game's settings stay" {
+    const game: s3.Wet3d = .{ .wetness = 0.8, .puddles = .{ .cover = 0.3 } };
+    try std.testing.expectEqual(@as(?s3.Wet3d, null), Preset.of(.low).wet(null));
+    try std.testing.expectEqual(s3.WetQuality3d.full, Preset.of(.high).wet(game).?.quality);
+    inline for (.{ .low, .medium }) |level| {
+        const out = Preset.of(level).wet(game).?;
+        try std.testing.expectEqual(s3.WetQuality3d.cheap, out.quality);
+        try std.testing.expectEqual(@as(f32, 0.8), out.wetness);
+        try std.testing.expectEqual(@as(f32, 0.3), out.puddles.cover);
+    }
+    // A game that asked for the cheap look keeps it at high.
+    try std.testing.expectEqual(s3.WetQuality3d.cheap, Preset.of(.high).wet(.{ .quality = .cheap }).?.quality);
 }
 
 test "graphics preset: particle budgets scale and keep one" {

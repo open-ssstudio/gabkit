@@ -231,6 +231,44 @@ test "the occlusion map refreshes on its schedule, on demand, when the camera mo
     try testing.expectEqual(@as(u32, 0), draws(rig));
 }
 
+test "the cheap wetness darkens the ground like the full one and ignores puddles, ripples, pools and stamps" {
+    const a = testing.allocator;
+    const rig = try base.Rig.init(a);
+    defer rig.deinit(a);
+    var list: [2]gpu.Instance3d = undefined;
+    // Dim, so the ground does not saturate and the darkening shows.
+    var scene = gpuScene(rig, &list, null);
+    scene.lighting = .{ .sun = .{ .direction = .{ 0.2, -1, -0.3 }, .intensity = 0.4 }, .ambient = .{ .flat = .{ 0.1, 0.1, 0.1 } } };
+    try shoot(rig, scene);
+    const dry = rig.px(size / 2, size / 2);
+    const busy: gpu.Wet3d = .{ .quality = .cheap, .puddles = .{ .cover = 1, .reflect = 8 }, .ripples = 2, .light_size = 3, .stamps = &.{.{ .position = .{ 0, 0 } }}, .pools = &.{.{ .position = .{ 0, 0 }, .radius = 20 }} };
+    scene.wet = .{ .quality = .cheap, .puddles = .{ .cover = 0 }, .ripples = 0 };
+    try shoot(rig, scene);
+    try skipIfNoWet(rig);
+    const plain = rig.pixels;
+    try testing.expect(sum(rig.px(size / 2, size / 2)) + 8 < sum(dry));
+    // The settings the cheap wetness does not read change nothing, not one byte.
+    scene.wet = busy;
+    try shoot(rig, scene);
+    try testing.expectEqualSlices(u8, &plain, &rig.pixels);
+    // The full wetness with the same puddles and a pool does show them.
+    scene.wet.?.quality = .full;
+    try shoot(rig, scene);
+    try testing.expect(!std.mem.eql(u8, &plain, &rig.pixels));
+}
+
+test "the cheap wetness is a flag of the wet uniform and the preset sets it" {
+    const a = testing.allocator;
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    try r.prepare(r.scene(.{ .quality = .cheap }));
+    var sd = r.h.inner.scene.scenes.items[0];
+    try testing.expectEqual(@as(f32, 1), r.h.inner.scene.wetUniform(&sd.wet.?, sd.occ).cheap[0]);
+    try r.prepare(r.scene(.{}));
+    sd = r.h.inner.scene.scenes.items[0];
+    try testing.expectEqual(@as(f32, 0), r.h.inner.scene.wetUniform(&sd.wet.?, sd.occ).cheap[0]);
+}
+
 fn sum(p: [3]u8) u32 {
     return @as(u32, p[0]) + p[1] + p[2];
 }

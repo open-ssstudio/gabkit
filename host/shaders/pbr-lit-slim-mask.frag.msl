@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 06f6eeb09c691356fb1111f57dde249e3cee78c101173d6e046304f8107ae1d3
+// GabKit source SHA-256: c82f59ac50d251a09f152d2c265022b63e2734def41cf99c54ab3ae55a58ddb6
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -46,6 +46,7 @@ struct Scene
     float4 wet_map2;
     float4 wet_stamp[8];
     float4 wet_pool[4];
+    float4 wet3;
     ClassicFog_1 cfog;
 };
 

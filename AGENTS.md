@@ -190,6 +190,7 @@ git-tracked files; `test` (and `pack --allow-dirty`) warns instead. The template
 
 - Remote `origin` is `open-ssstudio/gabkit`. Features merge into the current `release-<version>` branch; only a verified
   release merges into `main` (stages above). The main checkout `~/ws/gabkit` stays on `main`. Commit or push only when asked.
-- **resss04 maintains the rain** (`host/src/env3d/rain.zig`, `host/src/gpu/wet3d.zig` and the wet-ground code in `pbr.frag`;
-  `docs/3d.md` "Rain") through pull requests into the current `release-<version>` branch. GabKit reviews and merges them.
+- **GabKit owns the rain** (`host/src/env3d/rain.zig`, `host/src/gpu/wet3d.zig` and the wet-ground code in `pbr.frag`;
+  `docs/3d.md` "Rain", owner decision GKIT-D221). Rain changes go into the current `release-<version>` branch like any other
+  feature, and resss04 reviews the desktop look. A pull request from resss04 into that branch is still reviewed and merged by GabKit.
 - One-line commit messages. Never stage `artifacts/`, `zig-out/`, `.zig-cache/` or anything secret.

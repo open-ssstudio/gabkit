@@ -92,6 +92,16 @@ fn game(
         .scale = 0.8,
         .emission = true,
     });
+    // gk_env3d over the same host: the live phone scene's rain.
+    const env3d = b.createModule(.{
+        .root_source_file = dep.path("env3d.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gk_host", .module = modules.gk_host },
+            .{ .name = "gk_rng", .module = modules.gk_host.import_table.get("gk_rng").? },
+        },
+    });
     const options = b.addOptions();
     options.addOption(f32, "surface_scale", surface_scale);
     const root = b.createModule(.{
@@ -102,6 +112,7 @@ fn game(
             .{ .name = "gk_assets", .module = modules.gk_host.import_table.get("gk_assets").? },
             .{ .name = "gk_mesh", .module = modules.gk_host.import_table.get("gk_mesh").? },
             .{ .name = "gk_impostor", .module = impostor },
+            .{ .name = "gk_env3d", .module = env3d },
             .{ .name = "devrun_imp", .module = set.zig_module },
         },
     });

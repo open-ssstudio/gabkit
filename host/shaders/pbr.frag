@@ -65,6 +65,7 @@ layout(set=3,binding=0,std140) uniform Scene {
     vec4 wet_map2;   // x: the map's top (the world y of stored depth 1), y: its depth range (m), z: footstep ripples used
     vec4 wet_stamp[8]; // xy: a footstep ripple's place (x, z), z: its age (s), w: its strength
     vec4 wet_pool[4];  // xy: a pool the game placed (x, z), z: its radius (m); used up to wet_map2.w
+    vec4 wet3;       // x: 1 for the cheap wetness (darker and glossier only: no map lookup, puddles, ripples or glints), 0 for the full one
 #endif
     ClassicFog cfog; // last, so its offset follows the lit fields (docs/3d.md "Distance fog")
 };
@@ -455,6 +456,14 @@ void main() {
             ng = normalize(v_normal);
             if (!gl_FrontFacing) ng = -ng;
         }
+        if (wet3.x > 0.5) {
+            // The cheap wetness (Wet3d.quality = .cheap, the low and medium presets): the same darkening, gloss and specular as the full path
+            // on an unsheltered surface, and nothing else, so the phone pays no noise, ripples, map lookups or lights' glint widening.
+            float wc = wet.x * mix(0.5, 1.0, clamp(ng.y, 0.0, 1.0));
+            base.rgb *= 1.0 - 0.5 * wc * wet_params.x;
+            roughness = mix(roughness, max(roughness * 0.4, 0.07), wc * 0.9);
+            spec_boost = 1.0 + 0.6 * wc;
+        } else {
         float expo = rainExposure(v_world, ng);
         float w = wet.x * expo * mix(0.5, 1.0, clamp(ng.y, 0.0, 1.0));
         // Wet: darker albedo (by the material's porosity), a glossier surface and a stronger specular.
@@ -481,6 +490,7 @@ void main() {
             roughness = mix(roughness, 0.05, puddle_w);
             metallic = mix(metallic, 0.0, puddle_w);
             spec_boost = mix(spec_boost, wet2.x * (1.0 + 1.5 * rim + 5.0 * min(length(slope), 1.0)), puddle_w);
+        }
         }
     }
 #endif
