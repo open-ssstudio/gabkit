@@ -491,14 +491,18 @@ orphan cleanup or parent-death handling. The Windows path is cross-compiled but 
 A GPU that has nothing to do between frames lowers its clock. Under a 60 Hz cap an RTX 3060 idled at 210 MHz of 2100 and every GPU pass in
 `gk-ctl gpu` read about 8.5 times too slow (GKIT-99). So while a GPU measurement is on, the host presents uncapped:
 
-- **When.** `gk-ctl profile gpu-sync-on` (the overlay's GPU sync switch, and the benches that set `profiler.global.gpu_sync`) or
+- **When.** `gk-ctl profile gpu-sync-on` (also the overlay's GPU sync switch) or
   `gk-ctl profile uncap-on`. Use `uncap-on` alone when you read the pass list of a normal run and want its clock up without the fence
   waits of GPU sync. `uncap-off` and `gpu-sync-off` end it.
 - **What changes.** The swapchain switches from vsync to IMMEDIATE, or MAILBOX when the window cannot do that, and the pacing hint of
-  `Config.frame_cap_hz` is cleared (`host.power.setUncapped`). The old mode returns when the measurement ends. With no measurement on,
+  `Config.frame_cap_hz` is cleared (`host.power.setUncapped`). The game's own mode returns when the measurement ends, and a switch that fails is tried again once a second. With no measurement on,
   nothing differs. `gk-ctl profile` reports `uncap` and `present_mode`. Immediate present can tear, so look at pictures with the
   measurement off.
 - **Off switch.** `Config.uncap_when_measuring = false` keeps the game's present mode.
+- **A game's own present mode.** SDL cannot be asked which mode or composition is set, so a game that calls
+  `SDL_SetGPUSwapchainParameters` itself tells `host.gpu.gpu_clock.noteGamePresent(mode, composition)` after each change. The host restores
+  that mode, keeps that composition, and does not switch a game that already presents uncapped. A game that does not tell is assumed to use
+  vsync and SDR.
 - **Where.** Profiler builds on Linux and Windows (Debug by default). A release build without `-Dprofiler=true` compiles it out, and
   Android, iOS and macOS keep their present mode.
 
@@ -506,14 +510,14 @@ A GPU that has nothing to do between frames lowers its clock. Under a 60 Hz cap 
 span over it: a `busy` well under 0.5 means the GPU sat idle and may have downclocked. Two members are new:
 
 ```text
-"present":{"mode":"immediate","uncapped":true,"uncap_enabled":true,"measuring":true},
+"present":{"mode":"immediate","uncapped":true,"uncap_enabled":true,"measuring":true,"active":true},
 "clock":{"source":"nvml","state":"ok","mhz":1950,"max_mhz":2100,"lowest_mhz":210,"age_ms":420,"samples":14}
 ```
 
-`clock` is the NVIDIA graphics clock from NVML (`libnvidia-ml.so.1`, `nvml.dll`), loaded with `dlopen` on a thread that reads it once
+`measuring` is the profiler's request and `active` says the host has switched for it. `clock` is the NVIDIA graphics clock from NVML (`libnvidia-ml.so.1`, `nvml.dll`), loaded with `dlopen` on a thread, started with the first measurement or the first `get gpu`, that reads it once
 a second (it needs no root, and the frame never waits for it). It reads the first NVIDIA device. With another GPU, no NVIDIA driver
 or no library, `source` is `none`, `state` says why (`library_missing`, `no_device`, ...) and `mhz` is null; nothing else changes. The clock
-is a once-a-second sample, so read it after a few seconds of measuring. `lowest_mhz` is the lowest value since the first sample: a
+is a once-a-second sample, so read it after a few seconds of measuring. `lowest_mhz` is the lowest value since the measurement began: a
 number far under `max_mhz` there, with `busy` low, is the downclock this section is about.
 
 Nsight Graphics and NVIDIA's SetStablePowerState lock the clock to base, which needs the vendor tool or root. This host keeps the clock up

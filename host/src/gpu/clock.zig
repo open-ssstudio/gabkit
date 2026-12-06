@@ -25,16 +25,53 @@ pub const PresentMode = enum(u8) { vsync, immediate, mailbox };
 /// `Config.uncap_when_measuring`: false keeps the present mode as the game set it even while measuring.
 pub var enabled: bool = true;
 
-var mode: PresentMode = .vsync;
-var last_measuring = false;
-var switch_failed = false;
+/// What the swapchain is set to and what the host last decided. SDL has no getter, so a game that sets its own present mode or
+/// composition tells `noteGamePresent`; the host then restores that mode, not vsync, when a measurement ends.
+const State = struct {
+    /// The mode the swapchain is in now.
+    mode: PresentMode = .vsync,
+    /// The game's own mode and composition, the ones restored after a measurement and kept while one runs.
+    game_mode: PresentMode = .vsync,
+    composition: sdl.SDL_GPUSwapchainComposition = sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+    /// The `want` the swapchain and the pacing hint were last settled for.
+    settled: bool = false,
+    /// A switch failed: try again at `retry_ms`, at most once a second, unless `want` changed.
+    failed: bool = false,
+    retry_ms: u64 = 0,
+    failed_want: bool = false,
+    logged: bool = false,
+    /// `power.setUncapped(true)` is in force.
+    hint: bool = false,
+};
+var state: State = .{};
 
-/// The mode a measurement wants: IMMEDIATE, else MAILBOX, else the plain vsync (the window cannot do either).
-pub fn pick(measuring: bool, immediate_ok: bool, mailbox_ok: bool) PresentMode {
-    if (!measuring) return .vsync;
+/// Whether `sync` has work this frame: `want` changed, or a failed switch is due for its retry.
+fn due(s: State, want: bool, now_ms: u64) bool {
+    if (s.failed) return want != s.failed_want or now_ms >= s.retry_ms;
+    return want != s.settled;
+}
+
+/// The mode to be in: while measuring the best uncapped one the window supports, else the game's own. A game that already
+/// presents uncapped keeps its mode.
+fn targetMode(s: State, want: bool, immediate_ok: bool, mailbox_ok: bool) PresentMode {
+    if (!want or s.game_mode != .vsync) return s.game_mode;
     if (immediate_ok) return .immediate;
     if (mailbox_ok) return .mailbox;
-    return .vsync;
+    return s.game_mode;
+}
+
+/// Records the outcome of settling for `want` into `target`: `ok` false is a failed switch that retries in a second.
+fn settle(s: *State, want: bool, target: PresentMode, ok: bool, now_ms: u64) void {
+    if (!ok) {
+        s.failed = true;
+        s.failed_want = want;
+        s.retry_ms = now_ms + 1000;
+        return;
+    }
+    s.mode = target;
+    s.settled = want;
+    s.failed = false;
+    s.logged = false;
 }
 
 fn sdlMode(m: PresentMode) sdl.SDL_GPUPresentMode {
@@ -45,30 +82,48 @@ fn sdlMode(m: PresentMode) sdl.SDL_GPUPresentMode {
     };
 }
 
-/// Called once a frame on the main thread, between frames, with whether a measurement is on. Does work only when that changes.
+/// A game that sets its own swapchain parameters (`SDL_SetGPUSwapchainParameters`) calls this after each change, because SDL has
+/// no getter. A measurement then restores these, and keeps the composition while it presents uncapped. Main thread.
+pub fn noteGamePresent(present: sdl.SDL_GPUPresentMode, composition: sdl.SDL_GPUSwapchainComposition) void {
+    const m: PresentMode = if (present == sdl.SDL_GPU_PRESENTMODE_IMMEDIATE) .immediate else if (present == sdl.SDL_GPU_PRESENTMODE_MAILBOX) .mailbox else .vsync;
+    state.game_mode = m;
+    state.composition = composition;
+    if (!state.settled) state.mode = m;
+}
+
+/// Called once a frame on the main thread, between frames, with whether a measurement is on. Does work only when that changes,
+/// and not at all once the device is lost.
 pub fn sync(device: *sdl.SDL_GPUDevice, window: *sdl.SDL_Window, measuring: bool) void {
     if (!available) return;
+    if (@import("device.zig").Health.lost()) return;
     const want = measuring and enabled;
-    if (want == last_measuring) return;
-    last_measuring = want;
-    if (want) startSampler();
-    const target = pick(
+    const now = sdl.SDL_GetTicks();
+    if (!due(state, want, now)) return;
+    if (want) {
+        startSampler();
+        if (!state.settled) clock_min_seen.store(0, .release);
+    }
+    const target = targetMode(
+        state,
         want,
         sdl.SDL_WindowSupportsGPUPresentMode(device, window, sdl.SDL_GPU_PRESENTMODE_IMMEDIATE),
         sdl.SDL_WindowSupportsGPUPresentMode(device, window, sdl.SDL_GPU_PRESENTMODE_MAILBOX),
     );
-    if (target == mode) return;
-    if (!sdl.SDL_SetGPUSwapchainParameters(device, window, sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR, sdlMode(target))) {
-        if (!switch_failed) hostlog.line(.warn, "GabKit present mode switch failed: %s", .{sdl.SDL_GetError()});
-        switch_failed = true;
-        return;
+    var ok = true;
+    if (target != state.mode and !sdl.SDL_SetGPUSwapchainParameters(device, window, state.composition, sdlMode(target))) {
+        ok = false;
+        if (!state.logged) hostlog.line(.warn, "GabKit present mode switch failed: %s", .{sdl.SDL_GetError()});
+        state.logged = true;
     }
-    mode = target;
-    host.power.setUncapped(target != .vsync);
+    settle(&state, want, target, ok, now);
+    if (ok) {
+        state.hint = want;
+        host.power.setUncapped(want);
+    }
 }
 
 pub fn presentMode() PresentMode {
-    return mode;
+    return state.mode;
 }
 
 // The sampler.
@@ -171,12 +226,12 @@ pub fn startSampler() void {
     sampler.?.setName(std.Io.Threaded.global_single_threaded.io(), "gk-gpuclock") catch {};
 }
 
-/// Stops and joins the sampler and returns the present mode bookkeeping to its start. Safe without `startSampler`.
+/// Stops and joins the sampler and returns the bookkeeping to its start. Safe without `startSampler`, and nothing at all in a build
+/// without the profiler or off the desktop.
 pub fn stop() void {
-    mode = .vsync;
-    last_measuring = false;
-    switch_failed = false;
-    host.power.setUncapped(false);
+    if (!available) return;
+    if (state.hint) host.power.setUncapped(false);
+    state = .{};
     const t = sampler orelse return;
     stopping.store(true, .release);
     sdl.SDL_SignalSemaphore(stop_signal);
@@ -192,7 +247,7 @@ pub fn stop() void {
 /// `"present":{...},"clock":{...}`: the members `gk-ctl get gpu` appends (no braces, no leading comma).
 pub fn writeJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
     if (available and sampler == null and reason.load(.acquire) == @intFromEnum(Reason.not_started)) startSampler();
-    try w.print("\"present\":{{\"mode\":\"{s}\",\"uncapped\":{},\"uncap_enabled\":{},\"measuring\":{}}},", .{ @tagName(mode), mode != .vsync, enabled, last_measuring });
+    try w.print("\"present\":{{\"mode\":\"{s}\",\"uncapped\":{},\"uncap_enabled\":{},\"measuring\":{},\"active\":{}}},", .{ @tagName(state.mode), state.mode != .vsync, enabled, host.profiler.global.measuring(), state.settled });
     const r: Reason = std.enums.fromInt(Reason, reason.load(.acquire)) orelse .not_started;
     try w.print("\"clock\":{{\"source\":\"{s}\",\"state\":\"{s}\"", .{ if (r == .ok) "nvml" else "none", @tagName(r) });
     const samples = clock_samples.load(.acquire);
@@ -203,11 +258,53 @@ pub fn writeJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll("}");
 }
 
-test "a measurement picks immediate, then mailbox, then stays on vsync" {
-    try std.testing.expectEqual(PresentMode.vsync, pick(false, true, true));
-    try std.testing.expectEqual(PresentMode.immediate, pick(true, true, true));
-    try std.testing.expectEqual(PresentMode.mailbox, pick(true, false, true));
-    try std.testing.expectEqual(PresentMode.vsync, pick(true, false, false));
+test "a measurement picks immediate, then mailbox, then the game's own mode" {
+    const s: State = .{};
+    try std.testing.expectEqual(PresentMode.vsync, targetMode(s, false, true, true));
+    try std.testing.expectEqual(PresentMode.immediate, targetMode(s, true, true, true));
+    try std.testing.expectEqual(PresentMode.mailbox, targetMode(s, true, false, true));
+    try std.testing.expectEqual(PresentMode.vsync, targetMode(s, true, false, false));
+}
+
+test "a game's own mode comes back after a measurement, and an uncapped game keeps its mode" {
+    var s: State = .{ .game_mode = .mailbox, .mode = .mailbox };
+    try std.testing.expectEqual(PresentMode.mailbox, targetMode(s, true, true, true));
+    try std.testing.expectEqual(PresentMode.mailbox, targetMode(s, false, true, true));
+    s = .{};
+    // on, then off: the switch back goes to the game's vsync.
+    try std.testing.expect(due(s, true, 0));
+    settle(&s, true, targetMode(s, true, true, true), true, 0);
+    try std.testing.expectEqual(PresentMode.immediate, s.mode);
+    try std.testing.expect(!due(s, true, 1));
+    try std.testing.expect(due(s, false, 2));
+    settle(&s, false, targetMode(s, false, true, true), true, 2);
+    try std.testing.expectEqual(PresentMode.vsync, s.mode);
+    try std.testing.expect(!due(s, false, 3));
+}
+
+test "a failed switch retries once a second, at once when the want changes, and clears on success" {
+    var s: State = .{};
+    settle(&s, true, .immediate, true, 0);
+    // The switch back fails: the mode stays, the next try is a second away.
+    settle(&s, false, .vsync, false, 100);
+    try std.testing.expectEqual(PresentMode.immediate, s.mode);
+    try std.testing.expect(s.failed);
+    try std.testing.expect(!due(s, false, 600));
+    try std.testing.expect(due(s, false, 1100));
+    try std.testing.expect(due(s, true, 600));
+    settle(&s, false, .vsync, true, 1100);
+    try std.testing.expectEqual(PresentMode.vsync, s.mode);
+    try std.testing.expect(!s.failed and !s.logged);
+    try std.testing.expect(!due(s, false, 1200));
+}
+
+test "disabled and stopped: nothing is due and stop without start is harmless" {
+    // `sync` passes want = measuring and enabled, so a disabled host never wants.
+    const s: State = .{};
+    try std.testing.expect(!due(s, false, 0));
+    stop();
+    stop();
+    try std.testing.expectEqual(PresentMode.vsync, presentMode());
 }
 
 test "a missing NVML library is a reason, not an error" {

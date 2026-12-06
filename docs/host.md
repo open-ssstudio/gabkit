@@ -1566,7 +1566,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   stop and resume recording; `profile` shows `gpu_passes` and `gpu_passes_split`. Off for good: Metal (iOS, macOS: the patch is not linked and the code
   is dead at compile time), a headless video driver (`offscreen`, `dummy`; tests that want it pass `.gpu_timing = true`) and a GPU
   that cannot take timestamps.
-- **`gk-ctl gpu` / `get gpu`.** `{"pipeline_cache":{...},"gpu_timing":{"enabled","state","reason","scene_split","frames","window","lost","dropped_passes","period_ns","valid_bits","frame_ms":{"median","p90"},"passes_ms":{...},"gap_ms":{...},"interval_ms","busy"},"passes":[{"label","median_ms","p90_ms","count","frames"},...],"present":{"mode","uncapped","uncap_enabled","measuring"},"clock":{"source","state","mhz","max_mhz",...}}`,
+- **`gk-ctl gpu` / `get gpu`.** `{"pipeline_cache":{...},"gpu_timing":{"enabled","state","reason","scene_split","frames","window","lost","dropped_passes","period_ns","valid_bits","frame_ms":{"median","p90"},"passes_ms":{...},"gap_ms":{...},"interval_ms","busy"},"passes":[{"label","median_ms","p90_ms","count","frames"},...],"present":{"mode","uncapped","uncap_enabled","measuring","active"},"clock":{"source","state","mhz","max_mhz",...}}`,
   `passes` slowest first. For a phone, `gk-ctl --adb PACKAGE gpu`; in a game `host.gpu.gpu_timing.stats()` gives the same numbers (`row`,
   `ranked`, `frameSummary`).
 - **Desktop sample.** `zig build crowd-demo -- --fog --ao --bench --gpu-passes` (or `--ground-fog`) renders the scene headless with timing on and prints the `get gpu` reply.

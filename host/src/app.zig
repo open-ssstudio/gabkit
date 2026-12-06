@@ -74,7 +74,8 @@ pub const Config = struct {
     frame_cap_hz: ?u16 = null,
     /// While a GPU measurement is on (`gk-ctl profile gpu-sync-on` or `uncap-on`, docs/dev-loop.md "Measuring GPU time") present with
     /// IMMEDIATE or MAILBOX instead of vsync, so the GPU does not clock down between frames and the pass times stay honest. Profiler builds on a
-    /// desktop only; nothing changes while no measurement is on. False keeps the game's present mode.
+    /// desktop only; nothing changes while no measurement is on. False keeps the game's present mode. A game that sets its own present
+    /// mode or composition with `SDL_SetGPUSwapchainParameters` tells `host.gpu.gpu_clock.noteGamePresent`, so the host restores that.
     uncap_when_measuring: bool = true,
     /// The engine App's `gpu.Drawer` options (`engine.render` passes them to `Drawer.init`), for example
     /// `.render = .{ .linear = true }`. Ignored by `host.app.Callbacks` games, which make their own Drawer.
@@ -1010,7 +1011,6 @@ pub fn Callbacks(comptime Game: type) type {
             device.window_format = sdl.SDL_GetGPUSwapchainTextureFormat(device.handle, window);
             host.power.setWindow(window);
             host.gpu.gpu_clock.enabled = config.uncap_when_measuring;
-            if (comptime host.gpu.gpu_clock.available) host.gpu.gpu_clock.startSampler();
             const frame_cap = host.power.resolveFrameCap(config.frame_cap_hz);
             if (frame_cap != 0) host.power.setFrameCap(frame_cap);
 
@@ -1835,7 +1835,7 @@ pub fn Callbacks(comptime Game: type) type {
                     state.game.quit(ctx);
                 }
                 host.haptics.stop();
-                host.gpu.gpu_clock.stop();
+                if (comptime host.gpu.gpu_clock.available) host.gpu.gpu_clock.stop();
                 host.power.stop();
                 if (devtools.enabled) ctx.dev_mixers.detachAll();
                 ctx.agent.finishRecording();

@@ -464,6 +464,19 @@ test "power setFrameCap sets the callback rate hint and 0 clears it" {
     try std.testing.expect(sdl.SDL_GetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE) == null);
 }
 
+test "power setUncapped clears the callback rate hint and brings it back" {
+    const saved = cap_hz;
+    defer {
+        setUncapped(false);
+        setFrameCap(saved);
+    }
+    setFrameCap(30);
+    setUncapped(true);
+    try std.testing.expect(sdl.SDL_GetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE) == null);
+    setUncapped(false);
+    try std.testing.expectEqualStrings("30", std.mem.span(sdl.SDL_GetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE)));
+}
+
 test "power default frame cap is 60 on mobile and the display rate on desktop" {
     try std.testing.expectEqual(@as(u16, 60), defaultFrameCap(true));
     try std.testing.expectEqual(@as(u16, 0), defaultFrameCap(false));
