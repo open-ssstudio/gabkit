@@ -6,6 +6,7 @@ const gpu = host.gpu;
 // The adapter reads instances structurally; this is the shape of `particles.Instance` (the preview tool, which builds
 // against the real module, fails to compile if the two drift apart).
 const Blend = enum { alpha, premultiplied, additive };
+const Builtin = enum { none, glow, disc, ring, pill, comet };
 const Instance = struct {
     x: f32,
     y: f32,
@@ -15,6 +16,9 @@ const Instance = struct {
     region: u16,
     blend: Blend,
     layer: i8,
+    scale_y: f32 = 1,
+    builtin: Builtin = .none,
+    stroke: f32 = 0,
 
     pub const no_region: u16 = 0xffff;
 };
@@ -342,4 +346,110 @@ test "what the particle system's modifier cleaning leaves (size 0, zero position
     }
     // The world path draws the zero-size one as an empty quad: the same two visible particles as the particle layer.
     try std.testing.expectEqual(n, drawn);
+}
+
+fn builtinInstance(kind: Builtin, w: f32, scale_y: f32, rotation: f32) Instance {
+    var i = instance(Instance.no_region, 100, 50, w, rotation);
+    i.builtin = kind;
+    i.scale_y = scale_y;
+    i.stroke = 0.25;
+    return i;
+}
+
+test "built-in shapes become gpu shapes of the right kind, size and turn" {
+    var out: [8]gpu.Shape = undefined;
+    const list = [_]Instance{
+        builtinInstance(.disc, 20, 1, 0),
+        builtinInstance(.ring, 20, 0.5, 0.5),
+        builtinInstance(.pill, 30, 0.4, 1),
+        builtinInstance(.glow, 40, 1, 0),
+        builtinInstance(.comet, 60, 0.2, 0),
+    };
+    const n = adapter.shapes(&out, &list, .{ .origin = .{ 10, 0 }, .scale = 2 });
+    try std.testing.expectEqual(@as(usize, 1 + 1 + 1 + 2 + 2), n);
+    // Disc: an ellipse of radius 20 (size 20 at scale 2, halved) at the scaled position.
+    try std.testing.expectEqual(gpu.shape2d.Kind.ellipse, out[0].kind);
+    try near(210, out[0].at[0]);
+    try near(100, out[0].at[1]);
+    try near(20, out[0].half[0]);
+    try near(20, out[0].half[1]);
+    // Ring: radii 20 by 10, the stroke a quarter of the smaller radius, turned.
+    try near(10, out[1].half[1]);
+    try near(2.5, out[1].stroke);
+    try near(0.5, out[1].rotation);
+    // Pill: a rounded rectangle with half-round ends.
+    try std.testing.expectEqual(gpu.shape2d.Kind.rect, out[2].kind);
+    try near(30, out[2].half[0]);
+    try near(12, out[2].half[1]);
+    try near(12, out[2].corner);
+    // Glow: two radial discs that fade to clear.
+    try std.testing.expect(out[3].gradient == .radial and out[4].gradient == .radial);
+    try near(40, out[3].half[0]);
+    try near(20, out[4].half[0]);
+    try std.testing.expectEqual(@as(u8, 0), out[3].gradient.radial.a);
+    // Comet: a tail that is clear at the back, and a head the height of the particle.
+    try std.testing.expectEqual(@as(u8, 0), out[5].color.a);
+    try std.testing.expect(out[5].gradient == .horizontal);
+    try near(12, out[6].half[0]);
+    try near(210 + 48, out[6].at[0]);
+    try near(100, out[6].at[1]);
+}
+
+test "built-ins are skipped by the layers and solids, counted, and kept in place by world" {
+    const list = [_]Instance{
+        instance(0, 0, 0, 8, 0),
+        builtinInstance(.glow, 10, 1, 0),
+        instance(Instance.no_region, 5, 5, 4, 0),
+        builtinInstance(.disc, 10, 1, 0),
+    };
+    var diag: adapter.Diag = .{};
+    var records: [4]gpu.ParticleInstance = undefined;
+    const set = fakeSet(premultiplied);
+    try std.testing.expectEqual(@as(usize, 1), adapter.particleInstances(&records, &list, set, &diag, .premultiplied_alpha));
+    try std.testing.expectEqual(@as(u32, 2), diag.shapes);
+    try std.testing.expectEqual(@as(u32, 1), diag.solids);
+    var squares: [4]gpu.World = undefined;
+    try std.testing.expectEqual(@as(usize, 1), adapter.solids(&squares, &list, .{}));
+
+    var cmds: [8]gpu.World = undefined;
+    const n = adapter.world(&cmds, &list, set, texture, .{});
+    try std.testing.expectEqual(@as(usize, 1 + 2 + 1 + 1), n);
+    try std.testing.expect(cmds[0] == .sprite);
+    try std.testing.expect(cmds[1] == .shape and cmds[2] == .shape);
+    try std.testing.expect(cmds[3] == .solid);
+    try std.testing.expect(cmds[4] == .shape);
+    // A glow needs room for both of its shapes, or it is left out whole.
+    try std.testing.expectEqual(@as(usize, 1), adapter.world(cmds[0..2], &list, set, texture, .{}));
+    var few: [1]gpu.Shape = undefined;
+    try std.testing.expectEqual(@as(usize, 0), adapter.shapes(&few, list[1..2], .{}));
+}
+
+test "a built-in's additive blend and straight colour reach the shape" {
+    var i = builtinInstance(.disc, 10, 1, 0);
+    i.blend = .additive;
+    i.color = .{ 1, 0.5, 0, 0.5 };
+    var out: [2]gpu.Shape = undefined;
+    try std.testing.expectEqual(@as(usize, 1), adapter.shapes(&out, &[_]Instance{i}, .{}));
+    try std.testing.expect(out[0].additive);
+    try std.testing.expectEqual(@as(u8, 255), out[0].color.r);
+    try std.testing.expectEqual(@as(u8, 128), out[0].color.g);
+    try std.testing.expectEqual(@as(u8, 128), out[0].color.a);
+    // No size, no shape.
+    i.size = 0;
+    try std.testing.expectEqual(@as(usize, 0), adapter.shapes(&out, &[_]Instance{i}, .{}));
+}
+
+test "the height scale reaches the particle record and the world sprite" {
+    const set = fakeSet(premultiplied);
+    var i = instance(1, 10, 20, 8, 0);
+    i.scale_y = 0.5;
+    var rec: [1]gpu.ParticleInstance = undefined;
+    try std.testing.expectEqual(@as(usize, 1), adapter.particleInstances(&rec, &[_]Instance{i}, set, null, .premultiplied_alpha));
+    try near(1, rec[0].scale);
+    try near(0.5, rec[0].scale_y);
+    var cmd: [1]gpu.World = undefined;
+    try std.testing.expectEqual(@as(usize, 1), adapter.world(&cmd, &[_]Instance{i}, set, texture, .{}));
+    // Region 1 is a 2x2 tile: scaled by 1 across and 0.5 down.
+    try near(2, cmd[0].sprite.dst.w);
+    try near(1, cmd[0].sprite.dst.h);
 }

@@ -1,0 +1,22 @@
+// Soft glowing embers rising from a point: the built-in glow, no art.
+.{
+    .duration = 2,
+    .looping = true,
+    .lifetime = .{ .range = .{ 1, 1.8 } },
+    .speed = .{ .range = .{ 30, 90 } },
+    .size = .{ .range = .{ 30, 70 } },
+    .color = .{ .gradient = .{
+        .{ 0, 1, 0.7, 0.25, 1 },
+        .{ 1, 1, 0.35, 0.1, 1 },
+    } },
+    .gravity = .{ 0, -40 },
+    .emission = .{ .rate = 22 },
+    .shape = .{ .kind = .rectangle, .size = .{ 160, 10 }, .angle = -90, .spread = 40 },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 0.5 }, .{ 0.3, 1 }, .{ 1, 0.2 } } },
+        .alpha = .{ .curve = .{ .{ 0, 0 }, .{ 0.2, 0.9 }, .{ 1, 0 } } },
+    },
+    .texture = .{ .builtin = .glow },
+    .renderer = .{ .blend = .additive },
+    .max_particles = 64,
+}

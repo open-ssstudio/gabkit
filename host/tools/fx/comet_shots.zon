@@ -1,0 +1,19 @@
+// Comets with a bright head and a fading tail, flying along their velocity: a built-in shape plus a stretch.
+.{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .constant = 1.2 },
+    .speed = .{ .range = .{ 260, 420 } },
+    .size = .{ .range = .{ 10, 16 } },
+    .color = .{ .gradient = .{
+        .{ 0, 0.4, 0.8, 1, 1 },
+        .{ 1, 1, 0.5, 0.9, 1 },
+    } },
+    .gravity = .{ 0, 180 },
+    .emission = .{ .rate = 9 },
+    .shape = .{ .angle = -60, .spread = 70 },
+    .over_lifetime = .{ .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 0.8, 1 }, .{ 1, 0 } } } },
+    .texture = .{ .builtin = .comet },
+    .renderer = .{ .blend = .additive, .stretch = .{ .length = 1.5, .speed = 0.16 } },
+    .max_particles = 32,
+}
