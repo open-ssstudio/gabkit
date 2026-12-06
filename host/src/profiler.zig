@@ -341,7 +341,7 @@ pub fn init(options: Config) !void {
     if (new_overlay) |state| overlay_state = state;
     hwc.open();
     std.heap.page_allocator.free(global.ring);
-    global = .{ .ring = ring, .overlay = global.overlay, .gpu_sync = global.gpu_sync, .gpu_split = global.gpu_split };
+    global = .{ .ring = ring, .overlay = global.overlay, .gpu_sync = global.gpu_sync, .gpu_split = global.gpu_split, .uncap = global.uncap };
     config = options;
 }
 
@@ -655,6 +655,14 @@ pub const Profiler = struct {
     gpu_sync: bool = false,
     /// Experimental pass group timings. Requires gpu_sync.
     gpu_split: bool = false,
+    /// Present without a frame cap (immediate or mailbox) so the GPU keeps its clock up: set by `gk-ctl profile uncap-on`, and implied by
+    /// `gpu_sync`. See `measuring` and docs/dev-loop.md "Measuring GPU time".
+    uncap: bool = false,
+
+    /// A GPU measurement is on, so the host should present uncapped (`gpu.clock.sync`).
+    pub fn measuring(p: *const Profiler) bool {
+        return enabled and (p.gpu_sync or p.uncap);
+    }
 
     pub fn deinit(p: *Profiler) void {
         if (!enabled) return;

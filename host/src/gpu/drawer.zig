@@ -26,6 +26,8 @@ const hostlog = @import("../log.zig");
 
 pub const Device = dev.Device;
 pub const gpu_timing = dev.gpu_timing;
+/// Present mode and NVIDIA clock while a GPU measurement is on (`gk-ctl get gpu` `present` and `clock`; docs/dev-loop.md "Measuring GPU time").
+pub const gpu_clock = dev.clock;
 /// The compose-window guard and the GPU counters (docs/host.md "No GPU work mid-frame").
 pub const Guard = dev.Guard;
 /// Failed GPU calls and device loss (docs/host.md "GPU failures and device loss").

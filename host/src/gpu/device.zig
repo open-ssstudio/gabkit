@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const sdl = @import("../../root.zig").sdl;
 pub const pipeline_cache = @import("pipeline_cache.zig");
 pub const gpu_timing = @import("gpu_timing.zig");
+pub const clock = @import("clock.zig");
 const hostlog = @import("../log.zig");
 
 const VulkanDevices = opaque {};
@@ -323,6 +324,8 @@ pub const Device = struct {
         try pipeline_cache.writeJson(w);
         try w.writeAll(",");
         try gpu_timing.writeJson(w);
+        try w.writeAll(",");
+        try clock.writeJson(w);
         try w.writeAll("}");
     }
 
