@@ -1,16 +1,15 @@
 //! Beams, lightning, aim lines and polylines (docs/host.md, "Beams, lightning and polylines"). Each one is a helper that
 //! fills a caller's slice with ordinary 2D shapes (`gpu.Shape`), so it adds no `gpu.World` variant: the game puts the shapes
 //! in the world list like any other. Nothing here allocates, keeps state or reads a clock. The shape counts have fixed
-//! caps (`max_points`, `Bolt.max_detail`), and a slice that is too small just holds the first shapes that fit.
+//! caps (`Polyline.max_points`, `Bolt.max_detail`). Give `emit` a slice of at least the type's `max_shapes`: a shorter one is
+//! a mistake and fails an assertion in debug builds, and in release builds it keeps the first shapes that fit. The glow of a
+//! beam or bolt is written before its core, so a short slice loses the core.
 const std = @import("std");
 const shape2d = @import("shape2d.zig");
 
 pub const Shape = shape2d.Shape;
 pub const Color = shape2d.Color;
 const Vec = [2]f32;
-
-/// The most points of a `Polyline`. Further points are ignored.
-pub const max_points = 64;
 
 fn sub(a: Vec, b: Vec) Vec {
     return .{ a[0] - b[0], a[1] - b[1] };
@@ -83,7 +82,8 @@ pub const Polyline = struct {
     /// The width at the last point, or null for the same width. It changes along the length.
     width_end: ?f32 = null,
     join: Join = .round,
-    /// For `.miter`: the longest point of a corner as a multiple of half the width. Godot's default is 2.
+    /// For `.miter`: the longest point of a corner as a multiple of half the width. Godot's default is 2. Zero, a negative
+    /// number or NaN makes every corner round.
     miter_limit: f32 = 2,
     /// Round ends. Otherwise the ends are flat.
     round_caps: bool = true,
@@ -91,18 +91,26 @@ pub const Polyline = struct {
     /// The `pixel` of every shape (see `gpu.Shape.pixel`).
     pixel: f32 = 0,
 
+    /// The most points. Further points are ignored.
+    pub const max_points = 64;
     /// The most shapes `emit` can write.
     pub const max_shapes = 2 * max_points;
 
-    /// Writes the shapes into `out` and returns the part that is used.
+    /// Writes the shapes into `out`, which should hold `max_shapes`, and returns the part that is used.
     pub fn emit(p: Polyline, out: []Shape) []Shape {
+        std.debug.assert(out.len >= max_shapes);
         var sink: Sink = .{ .out = out, .pixel = p.pixel, .additive = p.additive };
+        p.write(&sink);
+        return sink.done();
+    }
+
+    fn write(p: Polyline, sink: *Sink) void {
         const path = Path.of(p.points);
-        if (path.n == 0) return sink.done();
+        if (path.n == 0) return;
         const end_width = p.width_end orelse p.width;
         if (path.n == 1) {
             if (p.round_caps) sink.add(.disc(path.pts[0], p.width * 0.5, p.color));
-            return sink.done();
+            return;
         }
         const capsules = p.join == .round and p.round_caps;
         for (0..path.n - 1) |i| {
@@ -129,10 +137,13 @@ pub const Polyline = struct {
             else
                 p.round_caps and p.join != .round;
             if (!disc) continue;
+            // The disc is as wide as the wider of the segments that meet there, so a taper never shows a step.
+            var half: f32 = 0;
+            if (i > 0) half = @max(half, lerp(p.width, end_width, path.midArc(i - 1)) * 0.5);
+            if (i + 1 < path.n) half = @max(half, lerp(p.width, end_width, path.midArc(i)) * 0.5);
             const s = path.arc(i);
-            sink.add(.disc(path.pts[i], lerp(p.width, end_width, s) * 0.5, if (p.color_end) |e| mixColor(p.color, e, s) else p.color));
+            sink.add(.disc(path.pts[i], half, if (p.color_end) |e| mixColor(p.color, e, s) else p.color));
         }
-        return sink.done();
     }
 };
 
@@ -142,11 +153,11 @@ fn scaleVec(a: Vec, k: f32) Vec {
 
 /// A polyline cleaned for drawing: no repeated or non-finite points, and each segment's direction and length.
 const Path = struct {
-    pts: [max_points]Vec = undefined,
+    pts: [Polyline.max_points]Vec = undefined,
     /// The unit direction of segment `i`, from point `i` to point `i + 1`.
-    dir: [max_points]Vec = undefined,
+    dir: [Polyline.max_points]Vec = undefined,
     /// The length along the path up to point `i`.
-    at: [max_points]f32 = undefined,
+    at: [Polyline.max_points]f32 = undefined,
     n: usize = 0,
 
     fn of(points: []const Vec) Path {
@@ -164,7 +175,7 @@ const Path = struct {
             }
             path.pts[path.n] = p;
             path.n += 1;
-            if (path.n == max_points) break;
+            if (path.n == Polyline.max_points) break;
         }
         return path;
     }
@@ -194,6 +205,7 @@ const Path = struct {
     /// corner is too sharp for `limit` and is drawn round. The reach is tan(turn / 2): both segments extend to the point
     /// where their outer edges meet.
     fn miter(path: Path, i: usize, limit: f32) ?f32 {
+        if (!(limit > 0)) return null;
         const a = path.dir[i - 1];
         const b = path.dir[i];
         const c = a[0] * b[0] + a[1] * b[1];
@@ -239,8 +251,10 @@ pub const Beam = struct {
     /// The most shapes `emit` can write.
     pub const max_shapes = 6;
 
-    /// Writes the shapes into `out` and returns the part that is used.
+    /// Writes the shapes into `out`, which should hold `max_shapes`, and returns the part that is used. The glow comes
+    /// first and the core last, so a slice that is too short loses the core.
     pub fn emit(b: Beam, out: []Shape) []Shape {
+        std.debug.assert(out.len >= max_shapes);
         var sink: Sink = .{ .out = out, .pixel = b.pixel };
         const glow_half = b.width * 0.5 * b.glow_scale;
         glowSegment(&sink, b.from, b.to, glow_half, b.glow);
@@ -373,8 +387,10 @@ pub const Bolt = struct {
         return out[0 .. n + 1];
     }
 
-    /// Writes the shapes into `out` and returns the part that is used.
+    /// Writes the shapes into `out`, which should hold `max_shapes`, and returns the part that is used. The glow comes
+    /// first and the core last, so a slice that is too short loses the core.
     pub fn emit(b: Bolt, out: []Shape) []Shape {
+        std.debug.assert(out.len >= max_shapes);
         var buf: [max_vertices]Vec = undefined;
         const pts = b.points(&buf);
         var sink: Sink = .{ .out = out, .pixel = b.pixel };
@@ -395,16 +411,19 @@ pub const Bolt = struct {
                 glowDisc(&sink, path.pts[i], half, faded(b.glow, 0.6));
             }
         };
-        const core: Polyline = .{ .points = pts, .width = b.width, .color = b.core, .width_end = end_width, .pixel = b.pixel };
-        sink.n += core.emit(out[sink.n..]).len;
+        const core: Polyline = .{ .points = pts, .width = b.width, .color = b.core, .width_end = end_width };
+        core.write(&sink);
         return sink.done();
     }
 };
 
+/// The time step as the bits of a signed number, so negative times change the bolt too. NaN is step 0, and a huge step is held
+/// at a billion.
 fn stepOf(time: f32, rate: f32) u32 {
     const k = @floor(time * rate);
-    if (!(k >= 0)) return 0;
-    return if (k >= 1e9) 1_000_000_000 else @intFromFloat(k);
+    if (std.math.isNan(k)) return 0;
+    const step: i64 = @intFromFloat(std.math.clamp(k, -1e9, 1e9));
+    return @truncate(@as(u64, @bitCast(step)));
 }
 
 /// A 32-bit hash of three numbers (the finalizer of MurmurHash3 over a mix of them).
@@ -449,8 +468,9 @@ pub const AimLine = struct {
     /// The most shapes `emit` can write.
     pub const max_shapes = 2;
 
-    /// Writes the shapes into `out` and returns the part that is used.
+    /// Writes the shapes into `out`, which should hold `max_shapes`, and returns the part that is used.
     pub fn emit(l: AimLine, out: []Shape) []Shape {
+        std.debug.assert(out.len >= max_shapes);
         var sink: Sink = .{ .out = out, .pixel = l.pixel };
         const d = sub(l.to, l.from);
         const len = @sqrt(d[0] * d[0] + d[1] * d[1]);

@@ -3,7 +3,7 @@
 //!
 //!   0 orange beam, 1 cyan beam with pulses, 2 thin beam, 3 slanted wide beam, 4 bolt, 5 the same bolt one step later,
 //!   6 tapered fine bolt, 7 aim line with a ring, 8 dotted aim line, 9 round polyline, 10 mitred polyline with a gradient
-//!   and a taper, 11 sharp zigzag that falls back to round corners.
+//!   and a taper, 11 two hairpin turns that fall back to round corners and one mild turn that stays mitred.
 const std = @import("std");
 const host = @import("gk_host");
 const gpu = host.gpu;
@@ -106,11 +106,13 @@ fn draw(c: *Canvas, look: Look) void {
     var mitred = zig;
     for (&mitred) |*p| p[1] += 48 * u;
     c.add((gpu.Polyline{ .points = &mitred, .width = 8 * u, .width_end = 2 * u, .color = rgba(60, 230, 160, 255), .color_end = rgba(60, 120, 255, 255), .join = .miter, .round_caps = false, .pixel = art }).emit(&buf));
+    // Two turns of about 160 degrees (past the miter limit, so round) and a mild one (mitred).
     const sharp = [_][2]f32{
-        .{ left, rowY(look, 11) - 14 * u },
-        .{ left + look.w * 0.35, rowY(look, 11) + 14 * u },
-        .{ left + look.w * 0.45, rowY(look, 11) - 14 * u },
-        .{ left + look.w * 0.8, rowY(look, 11) + 14 * u },
+        .{ left, rowY(look, 11) - 16 * u },
+        .{ left + look.w * 0.6, rowY(look, 11) - 4 * u },
+        .{ left + look.w * 0.15, rowY(look, 11) + 6 * u },
+        .{ left + look.w * 0.7, rowY(look, 11) + 16 * u },
+        .{ right, rowY(look, 11) + 6 * u },
     };
     c.add((gpu.Polyline{ .points = &sharp, .width = 6 * u, .color = rgba(230, 90, 200, 255), .join = .miter, .round_caps = false, .pixel = art }).emit(&buf));
 }

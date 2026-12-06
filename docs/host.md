@@ -1720,7 +1720,7 @@ the frame fails with `error.ShapesNotEnabled`. Find call sites with
 `gpu.Beam`, `gpu.Bolt`, `gpu.AimLine` and `gpu.Polyline` (`src/gpu/beam2d.zig`) are helpers, not a new `gpu.World` variant. Each
 one fills a slice you give it with ordinary `gpu.Shape`s, and you put those in the world list. Nothing is stored between
 frames, nothing allocates, and an exhaustive `switch` over `gpu.World` keeps compiling. `enableShapes()` is needed, as for any shape.
-Each type has a `max_shapes` constant for the slice size; a slice that is too small keeps the first shapes that fit.
+Each type has a `max_shapes` constant, and `emit` expects a slice that long. A shorter one is a mistake: debug builds fail an assertion, and release builds keep the first shapes that fit. The glow is written before the core, so a short slice loses the core.
 
 ```zig
 var buf: [gpu.Bolt.max_shapes]gpu.Shape = undefined; // the biggest of the four
@@ -1749,16 +1749,16 @@ the push each round (`detail` rounds, 1 to 5, so up to 32 segments). Every push 
 same bolt, and the shape holds for `1 / rate` seconds between changes (`rate = 0` holds one shape). Points never move along the
 line, so a bolt never doubles back, and none is farther from the straight line than twice `jitter` times the length. `taper` is
 the width at `to` over the width at `from`. `Bolt.points` gives the points, for sparks or a hit mark at the end. Give each
-bolt its own `seed` (an entity id) so two bolts in one frame differ. A bolt is at most `Bolt.max_shapes` (129) shapes; the
+bolt its own `seed` (an entity id) so two bolts in one frame differ. A bolt is at most `Bolt.max_shapes` (129) shapes; a time before zero gives bolts of its own, and a NaN or huge time is held to a step limit; the
 default `detail = 3` is about 33.
 
 **AimLine.** A dashed line (or dots with `dots = true`) whose dashes slide by `time * speed`, so the game owns the clock and the
 line is the same on a replay. The gap adjusts so whole dashes fit (see `Dash`), so the dashes stretch a little while the line's length changes.
 `start_gap` and `end_gap` keep the line off the shooter and the target. The ring's dashes slide with the line's.
 
-**Polyline.** One shape per segment, plus a disc at each round corner or cap, at most 64 points (`Polyline.max_shapes` = 128).
+**Polyline.** One shape per segment, plus a disc at each round corner or cap, at most `Polyline.max_points` = 64 points (`Polyline.max_shapes` = 128).
 Joins: `.round` (the default; with round caps it is a chain of capsules, one shape per segment), `.miter` (a sharp outer
-corner, round when the turn is sharper than `miter_limit`, default 2 as in Godot's `Line2D`) and `.none` (the segments just
+corner, round when the turn is sharper than `miter_limit`, default 2 as in Godot's `Line2D`; zero, negative or NaN makes every corner round) and `.none` (the segments just
 meet). Width and colour change along the length in whole steps per segment, so a taper needs enough points to look smooth.
 The shapes are separate, so a translucent or additive polyline is brighter where they overlap at a corner. Use an opaque
 colour for lines with corners. The beam and bolt glow is additive by design and its bands overlap only a little at a bend.
