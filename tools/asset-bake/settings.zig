@@ -60,6 +60,10 @@ pub const Mesh = struct {
     /// skin alone (a faceted model needs about a fifth of the vertices) and marks the primitive `flat normals` (docs/formats/mesh.md,
     /// GKMS version 3). A primitive whose material has a normal map stays as it is, with a warning. Off keeps the source normals.
     flat: bool = false,
+    /// Bake a coarser triangle list for the shadow passes (GKMS version 4, docs/formats/mesh.md "Shadow casters"): vertices with the
+    /// same position (and skin weights) are merged and the mesh is simplified to about this share of its triangles (meshoptimizer).
+    /// 0 is off and keeps the output unchanged; 0.25 is a good start for a crowd. An alpha-masked primitive keeps its full list.
+    shadow_ratio: f32 = 0,
     /// Skeletal animation bake (docs/formats/anim3d.md), used when the glTF has skins. ozz's optimiser thins the keys: a
     /// joint's rotation, translation and scale may move by at most `anim_tolerance` meters measured at `anim_distance` meters
     /// from the joint (ozz's defaults: 1 mm at 10 cm). Off keeps every key.

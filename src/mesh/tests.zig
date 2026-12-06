@@ -143,7 +143,7 @@ test "bad headers and entries name their error" {
     defer a.free(blob);
     const m = try Mesh.parse(blob);
     try expectParseError(blob, 0, u32, 0, error.CorruptData);
-    try expectParseError(blob, 4, u16, 4, error.VersionMismatch);
+    try expectParseError(blob, 4, u16, 5, error.VersionMismatch);
     try expectParseError(blob, 4, u16, 0, error.VersionMismatch);
     try expectParseError(blob, 6, u16, 1, error.BadFlags);
     try expectParseError(blob, 8, u32, @intCast(blob.len + 16), error.BadSize);
@@ -198,6 +198,9 @@ test "no byte flip can crash the parser or an accessor" {
     const skinned = try skinnedSample(a, 3);
     defer a.free(skinned);
     try flipEverything(a, skinned);
+    const caster = try casterSample(a, false, true);
+    defer a.free(caster);
+    try flipEverything(a, caster);
 }
 
 fn flipEverything(a: std.mem.Allocator, blob: []const u8) !void {
@@ -219,6 +222,7 @@ fn flipEverything(a: std.mem.Allocator, blob: []const u8) !void {
                     _ = m.vertexBytes(k);
                     _ = m.indexBytes(k);
                     _ = m.skinVertexBytes(k);
+                    _ = m.casterIndexBytes(k);
                 }
                 k = 0;
                 while (k < m.skin_count) : (k += 1) {
@@ -479,5 +483,118 @@ test "an older version does not know the flat flag" {
     try expectParseError(skinned, 4, u16, 2, error.BadFlags);
     const static = try flatSample(a, false);
     defer a.free(static);
-    try expectParseError(static, 4, u16, 4, error.VersionMismatch);
+    try expectParseError(static, 4, u16, 5, error.VersionMismatch);
+}
+
+/// A 16-vertex strip of 14 triangles with a 2-triangle caster over its four corner vertices, static or skinned (version 4).
+fn casterSample(a: std.mem.Allocator, wide: bool, skinned: bool) ![]u8 {
+    var verts: [16 * f.vertex_stride]u8 = @splat(0);
+    for (0..16) |i| putVertex(&verts, i, .{ @floatFromInt(i / 2), @floatFromInt(i % 2), 0 }, .{ 0, 0 });
+    var sv: [16 * 8]u8 = @splat(0);
+    for (0..16) |v| sv[v * 8 + 4] = 255;
+    var tris16: [14 * 3]u16 = undefined;
+    var tris32: [14 * 3]u32 = undefined;
+    for (0..14) |t| {
+        const q: [3]u16 = if (t % 2 == 0) .{ @intCast(t), @intCast(t + 1), @intCast(t + 2) } else .{ @intCast(t + 1), @intCast(t), @intCast(t + 2) };
+        for (q, 0..) |x, k| {
+            tris16[t * 3 + k] = x;
+            tris32[t * 3 + k] = x;
+        }
+    }
+    const caster16 = [_]u16{ 0, 1, 14, 1, 15, 14 };
+    const caster32 = [_]u32{ 0, 1, 14, 1, 15, 14 };
+    const joints: [1]w.SkinJointIn = .{.{ .node = 1, .name = "bone", .ibm = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } }};
+    return w.build(a, .{
+        .nodes = &.{ .{ .name = "n", .mesh = 0, .skin = if (skinned) 0 else null }, .{ .name = "b0" } },
+        .meshes = &.{.{ .name = "strip", .first_primitive = 0, .primitive_count = 1 }},
+        .primitives = &.{.{
+            .vertices = &verts,
+            .indices = if (wide) .{ .u32 = &tris32 } else .{ .u16 = &tris16 },
+            .caster_indices = if (wide) .{ .u32 = &caster32 } else .{ .u16 = &caster16 },
+            .skin = if (skinned) 0 else null,
+            .skin_vertices = if (skinned) &sv else &.{},
+        }},
+        .skins = if (skinned) &.{.{ .name = "rig", .joints = &joints }} else &.{},
+    });
+}
+
+test "a caster array makes the mesh version 4 and round trips, 16 or 32 bit, static or skinned" {
+    const a = std.testing.allocator;
+    for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ false, true } }) |c| {
+        const blob = try casterSample(a, c[0], c[1]);
+        defer a.free(blob);
+        const m = try Mesh.parse(blob);
+        try std.testing.expectEqual(@as(u16, 4), m.version);
+        const p = m.primitive(0);
+        try std.testing.expectEqual(@as(u32, 6), p.caster_index_count);
+        try std.testing.expectEqual(c[0], p.index32());
+        try std.testing.expectEqual(c[1], p.skin != null);
+        const bytes = m.casterIndexBytes(0);
+        try std.testing.expectEqual(@as(usize, 6 * (if (c[0]) @as(usize, 4) else 2)), bytes.len);
+        const last: u32 = if (c[0]) std.mem.readInt(u32, bytes[20..24], .little) else std.mem.readInt(u16, bytes[10..12], .little);
+        try std.testing.expectEqual(@as(u32, 14), last);
+        // The full triangle list is untouched.
+        try std.testing.expectEqual(@as(u32, 42), p.index_count);
+    }
+}
+
+test "a mesh without a caster keeps its version and bytes, and reads no caster" {
+    const a = std.testing.allocator;
+    for ([_][]u8{ try sample(a), try skinnedSample(a, 3), try flatSample(a, false) }, [_]u16{ 1, 2, 3 }) |blob, version| {
+        defer a.free(blob);
+        const m = try Mesh.parse(blob);
+        try std.testing.expectEqual(version, m.version);
+        try std.testing.expectEqual(@as(u32, 0), m.primitive(0).caster_index_count);
+        try std.testing.expectEqual(@as(usize, 0), m.casterIndexBytes(0).len);
+    }
+}
+
+test "the caster section is rejected where it does not belong or is malformed" {
+    const a = std.testing.allocator;
+    const blob = try casterSample(a, false, false);
+    defer a.free(blob);
+    const m = try Mesh.parse(blob);
+    const e = m.primitives_off;
+    // Version 3 knows neither the flag nor the offsets.
+    try expectParseError(blob, 4, u16, 3, error.BadFlags);
+    // An index outside the primitive's vertices.
+    const off = std.mem.readInt(u32, blob[e + 56 ..][0..4], .little);
+    try expectParseError(blob, off, u16, 16, error.BadIndex);
+    // Not a whole number of triangles, a misaligned or missing array, the flag without one.
+    try expectParseError(blob, e + 60, u32, 4, error.BadPrimitive);
+    try expectParseError(blob, e + 60, u32, 0, error.BadPrimitive);
+    try expectParseError(blob, e + 56, u32, off + 2, error.BadOffset);
+    try expectParseError(blob, e + 56, u32, f.none, error.BadPrimitive);
+    try expectParseError(blob, e + 20, u32, m.primitive(0).flags & ~f.prim_has_caster, error.BadPrimitive);
+    // A version 4 blob with no caster is a version 1 to 3 blob.
+    const plain = try a.dupe(u8, blob);
+    defer a.free(plain);
+    std.mem.writeInt(u32, plain[e + 56 ..][0..4], f.none, .little);
+    std.mem.writeInt(u32, plain[e + 60 ..][0..4], 0, .little);
+    std.mem.writeInt(u32, plain[e + 20 ..][0..4], m.primitive(0).flags & ~f.prim_has_caster, .little);
+    try std.testing.expectError(error.BadPrimitive, Mesh.parse(plain));
+}
+
+test "the writer rejects a caster the primitive cannot use" {
+    const a = std.testing.allocator;
+    var verts: [3 * f.vertex_stride]u8 = @splat(0);
+    for (0..3) |i| putVertex(&verts, i, .{ @floatFromInt(i), 0, 0 }, .{ 0, 0 });
+    const idx = [_]u16{ 0, 1, 2 };
+    const idx32 = [_]u32{ 0, 1, 2 };
+    const two = [_]u16{ 0, 1 };
+    for ([_]w.Indices{ .{ .u32 = &idx32 }, .{ .u16 = &two } }) |bad| {
+        try std.testing.expectError(error.InvalidDescription, w.build(a, .{
+            .meshes = &.{.{ .first_primitive = 0, .primitive_count = 1 }},
+            .primitives = &.{.{ .vertices = &verts, .indices = .{ .u16 = &idx }, .caster_indices = bad }},
+        }));
+    }
+}
+
+test "the caster blob is the same bytes every time" {
+    const a = std.testing.allocator;
+    const x = try casterSample(a, false, true);
+    defer a.free(x);
+    const y = try casterSample(a, false, true);
+    defer a.free(y);
+    try std.testing.expectEqualSlices(u8, x, y);
 }

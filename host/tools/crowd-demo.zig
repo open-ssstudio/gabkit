@@ -2562,6 +2562,7 @@ fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo
         "  lights: {d} submitted, {d} visible, {d} cluster overflows; shadows: {d} views, {d} draws, casters per cascade {d}/{d}/{d}, {d} over budget; light buffer {d} bytes, caster pool {d} bytes, caster indices {d} bytes\n",
         .{ scene.lights_submitted, scene.lights_visible, scene.cluster_overflows, scene.shadow_views, scene.shadow_draws, scene.shadow_casters_cascade[0], scene.shadow_casters_cascade[1], scene.shadow_casters_cascade[2], scene.shadow_lights_over_budget, staged.lit, scene.shadow_record_bytes, staged.caster_indices },
     );
+    if (demo.night) std.debug.print("  shadow draws submit {d} triangles and {d} vertex references a frame ({d} triangles from simplified caster lists)\n", .{ scene.shadow_triangles, scene.shadow_vertices, scene.shadow_triangles_simple });
     if (demo.fog) {
         const info = drawer.fogInfo();
         std.debug.print("  fog: grid {d} x {d} x {d} ({s}), volumes {d} bytes ({d:.2} MiB: 2 scatter + 1 integrated, RGBA16F), {d} fog scenes, {d} refused, {d} unsupported\n", .{

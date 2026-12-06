@@ -56,6 +56,9 @@ pub const ShadowLimit = struct {
     spots: u8,
     /// Point lights that cast shadows.
     points: u8,
+    /// Force `Shadows.simple_casters` on: models baked with `shadow_ratio` draw their simplified caster list into every map, whatever
+    /// the game asked for. False leaves the game's choice.
+    simple_casters: bool = false,
 };
 
 /// The most ambient occlusion may cost (`Preset.ao`).
@@ -131,7 +134,7 @@ pub const Preset = struct {
                 .level = .medium,
                 .post_quality = .medium,
                 .light_quality = .medium,
-                .shadow_limit = .{ .cascades = 2, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 0 },
+                .shadow_limit = .{ .cascades = 2, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 0, .simple_casters = true },
                 .ao_limit = .{ .quality = .low, .force_half_resolution = true },
                 .dof_limit = .{ .quality = .low, .near_spread = false },
                 .fog_quality = .medium,
@@ -207,6 +210,7 @@ pub const Preset = struct {
         out.light_resolution = @min(out.light_resolution, limit.light_resolution);
         out.spots = @min(out.spots, limit.spots);
         out.points = @min(out.points, limit.points);
+        out.simple_casters = out.simple_casters or limit.simple_casters;
         return out;
     }
 
@@ -343,6 +347,12 @@ test "graphics preset: medium lowers the levels and keeps the cheap forms" {
     try std.testing.expectEqual(@as(u32, 512), shadows.light_resolution);
     try std.testing.expectEqual(@as(u8, 1), shadows.spots);
     try std.testing.expectEqual(@as(u8, 0), shadows.points);
+    // Medium forces the simplified casters even when the game switched them off; high leaves the game's choice.
+    try std.testing.expect(shadows.simple_casters);
+    try std.testing.expect(p.shadows(.{ .simple_casters = false }).?.simple_casters);
+    const high_preset = Preset.of(.high);
+    try std.testing.expect(!high_preset.shadows(.{ .simple_casters = false }).?.simple_casters);
+    try std.testing.expect(high_preset.shadows(.{ .simple_casters = true }).?.simple_casters);
     const ao = p.ao(game.ao).?;
     try std.testing.expectEqual(s3.AoQuality.low, ao.quality);
     try std.testing.expect(ao.half_resolution);

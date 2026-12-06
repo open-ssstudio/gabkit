@@ -164,6 +164,14 @@ the nearest f32, from adding a frame.) Which clips loop is the setting `vat_once
 other VAT clip loops. Sampling is `gk_anim3d` `Instance.evaluate` (the clip played with `loop = false` at `t_i`), so the
 texture shows what the runtime produces: ozz's key optimisation and the clip's own interpolation apply.
 
+## Shadow caster lists
+
+A mesh baked with `shadow_ratio` (GKMS version 4, [mesh.md](mesh.md#shadow-casters-version-4)) has a coarser triangle list for the shadow passes. It indexes the
+primitive's own vertices, so the VAT has **no extra rows and no remap**: the shadow vertex stage fetches the texel of the same vertex id
+as the colour pass does. A separate caster vertex set would need either a second set of texels (the texture grows with the vertex count
+times the frame count) or an id table read per vertex; reusing the original ids costs neither. The VAT only changes because it binds to
+the mesh by hash, so it is rebaked with the mesh.
+
 ## Skinning rule
 
 The VAT and the GPU skin vertex shader (`pbr-skin`) use the same rule; `tools/asset-bake/vat_bake.zig` `skinVertex` is the

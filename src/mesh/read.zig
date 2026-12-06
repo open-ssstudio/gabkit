@@ -68,6 +68,8 @@ pub const Primitive = struct {
     aabb_max: [3]f32,
     /// The skin the primitive's skin vertices index into; null when the primitive is static.
     skin: ?u32 = null,
+    /// Version 4: indices in the primitive's caster triangle list (`Mesh.casterIndexBytes`); 0 when it has none.
+    caster_index_count: u32 = 0,
 
     pub fn index32(p: Primitive) bool {
         return p.flags & f.prim_index32 != 0;
@@ -138,7 +140,7 @@ pub const Image = struct {
 
 pub const Mesh = struct {
     bytes: []const u8,
-    /// Format version, 1 to 3.
+    /// Format version, 1 to 4.
     version: u16,
     node_count: u32,
     mesh_count: u32,
@@ -153,7 +155,7 @@ pub const Mesh = struct {
     strings_off: u32,
     strings_len: u32,
     data_off: u32,
-    /// Versions 2 and 3; zero in version 1.
+    /// Versions 2 to 4; zero in version 1.
     skin_count: u32 = 0,
     skins_off: u32 = 0,
     skin_joint_count: u32 = 0,
@@ -168,7 +170,7 @@ pub const Mesh = struct {
         const version = std.mem.readInt(u16, bytes[4..6], .little);
         const header_len: u32 = switch (version) {
             f.format_version => f.header_size,
-            f.format_version_skin, f.format_version_flat => f.header_size_v2,
+            f.format_version_skin, f.format_version_flat, f.format_version_caster => f.header_size_v2,
             else => return error.VersionMismatch,
         };
         if (bytes.len < header_len) return error.CorruptData;
@@ -228,6 +230,12 @@ pub const Mesh = struct {
         // The skins first: a primitive's skin vertices are checked against its skin.
         if (version != f.format_version) try m.validateSkins();
         try m.validatePrimitives();
+        if (version == f.format_version_caster) {
+            // A version 4 blob exists to carry caster arrays; one with none is a version 1 to 3 blob.
+            var any = false;
+            for (0..m.primitive_count) |q| any = any or m.primitive(@intCast(q)).caster_index_count != 0;
+            if (!any) return error.BadPrimitive;
+        }
         try m.validateMaterials();
         try m.validateImages();
         try m.validateSkinUse();
@@ -303,7 +311,8 @@ pub const Mesh = struct {
             const known = switch (m.version) {
                 f.format_version => f.prim_known_flags,
                 f.format_version_skin => f.prim_known_flags_v2,
-                else => f.prim_known_flags_v3,
+                f.format_version_flat => f.prim_known_flags_v3,
+                else => f.prim_known_flags_v4,
             };
             if (flags & ~known != 0) return error.BadFlags;
             if (vertex_count == 0 or index_count == 0 or index_count % 3 != 0) return error.BadPrimitive;
@@ -314,7 +323,7 @@ pub const Mesh = struct {
             if (m.version == f.format_version) {
                 if (!allZero(e[48..64])) return error.BadReserved;
             } else {
-                if (!allZero(e[56..64])) return error.BadReserved;
+                if (m.version != f.format_version_caster and !allZero(e[56..64])) return error.BadReserved;
                 try m.validateSkinVertices(e, vertex_count, flags);
             }
             const index_size: u64 = if (wide) 4 else 2;
@@ -329,6 +338,30 @@ pub const Mesh = struct {
                 const v: u32 = if (wide) std.mem.readInt(u32, ix[k * 4 ..][0..4], .little) else std.mem.readInt(u16, ix[k * 2 ..][0..2], .little);
                 if (v >= vertex_count) return error.BadIndex;
             }
+            if (m.version == f.format_version_caster) try m.validateCaster(e, vertex_count, flags);
+        }
+    }
+
+    /// A version 4 primitive's caster fields: either absent (flag clear, offset none, count 0) or a triangle list inside the data
+    /// section, 16-aligned, in the primitive's index width, over its own vertices.
+    fn validateCaster(m: Mesh, e: []const u8, vertex_count: u32, flags: u32) Error!void {
+        const off = u32At(e, 56);
+        const count = u32At(e, 60);
+        if (flags & f.prim_has_caster == 0) {
+            if (off != f.none or count != 0) return error.BadPrimitive;
+            return;
+        }
+        if (count == 0 or count % 3 != 0 or off == f.none) return error.BadPrimitive;
+        const wide = flags & f.prim_index32 != 0;
+        const size: u64 = if (wide) 4 else 2;
+        const end = @as(u64, off) + @as(u64, count) * size;
+        if (off % f.alignment != 0 or off < m.data_off) return error.BadOffset;
+        if (end > m.bytes.len) return error.BadRange;
+        const ix = m.bytes[off..@intCast(end)];
+        var k: usize = 0;
+        while (k < count) : (k += 1) {
+            const v: u32 = if (wide) std.mem.readInt(u32, ix[k * 4 ..][0..4], .little) else std.mem.readInt(u16, ix[k * 2 ..][0..2], .little);
+            if (v >= vertex_count) return error.BadIndex;
         }
     }
 
@@ -489,7 +522,18 @@ pub const Mesh = struct {
             .aabb_min = vec3At(e, 24),
             .aabb_max = vec3At(e, 36),
             .skin = if (m.version != f.format_version and u32At(e, 52) != f.none) u32At(e, 52) else null,
+            .caster_index_count = if (m.version == f.format_version_caster) u32At(e, 60) else 0,
         };
+    }
+
+    /// Version 4: the shadow caster triangle list of primitive `i`, `Primitive.caster_index_count` little-endian u16 or u32 indices
+    /// (`Primitive.index32`) into the primitive's own vertices, counter-clockwise like `indexBytes`. Empty when it has none.
+    pub fn casterIndexBytes(m: Mesh, i: u32) []const u8 {
+        const p = m.primitive(i);
+        if (p.caster_index_count == 0) return &.{};
+        const e = m.entry(m.primitives_off, f.primitive_size, i);
+        const size: usize = if (p.index32()) 4 else 2;
+        return m.bytes[u32At(e, 56)..][0 .. @as(usize, p.caster_index_count) * size];
     }
 
     /// The skin vertices of primitive `i`: `vertex_count * skin.vertexStride()` bytes, per vertex four joint indices then

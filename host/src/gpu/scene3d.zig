@@ -553,6 +553,9 @@ pub const Shadows = struct {
     /// `depth_bias` texels before the lookup.
     normal_bias: f32 = 1.5,
     depth_bias: f32 = 1.0,
+    /// Draw the simplified caster list of a model baked with `shadow_ratio` (GKMS version 4) in the shadow maps, instead of its full
+    /// list. Models without one are unaffected. The graphics preset turns it on at `medium` and leaves it to the game at `high`.
+    simple_casters: bool = true,
     /// The most texels either side of the shadow atlas may have (512 to 16384). Settings whose atlas would be larger have
     /// their resolutions halved until it fits, counted in `Stats.shadow_resolution_clamped`.
     max_atlas_side: u32 = lights3d.atlas_side_default,
@@ -1175,6 +1178,11 @@ const PrimRec = struct {
     skin_vertices: ?*sdl.SDL_GPUBuffer = null,
     index_count: u32,
     vertex_count: u32 = 0,
+    /// The shadow caster list (GKMS version 4): indices into the same vertices, drawn by the shadow views instead of `indices`.
+    /// `caster_index_count` is 0 when the primitive has none; `caster_vertex_count` is how many vertices it uses.
+    caster_indices: ?*sdl.SDL_GPUBuffer = null,
+    caster_index_count: u32 = 0,
+    caster_vertex_count: u32 = 0,
     wide: bool,
     /// The primitive's index in the GKMS file (a VAT names its primitives so).
     gk_index: u32 = 0,
@@ -1404,6 +1412,8 @@ const Draw = struct {
     count: u32,
     /// VAT draws: the VAT slot.
     aux: u32 = 0,
+    /// A shadow draw of the primitive's caster list (`PrimRec.caster_indices`) instead of its full one.
+    caster: bool = false,
 };
 
 /// Which vertex stage and pipeline family an outline or silhouette draw uses.
@@ -1681,6 +1691,11 @@ pub const Stats = struct {
     /// Instances left out by their `cast` mask: per cascade map, and per shadowed point or spot light (once for all its maps).
     shadow_casters_masked: u32 = 0,
     shadow_draws: u32 = 0,
+    /// Triangles and vertex references the shadow draws submit (per instance, every view), and how many of those triangles come
+    /// from a simplified caster list (`Shadows.simple_casters`). With no caster list in use, the first two are the full meshes'.
+    shadow_triangles: u64 = 0,
+    shadow_vertices: u64 = 0,
+    shadow_triangles_simple: u64 = 0,
     /// Bytes of pooled caster records and per-view indices, including a refreshed occlusion map.
     shadow_record_bytes: u64 = 0,
     shadow_index_bytes: u64 = 0,
@@ -2438,11 +2453,11 @@ pub const State = struct {
         var total: usize = 0;
         for (0..mesh.primitive_count) |p| {
             const prim = mesh.primitive(@intCast(p));
-            total += mesh.vertexBytes(@intCast(p)).len + mesh.skinVertexBytes(@intCast(p)).len + if (prim.index32()) prim.index_count * 4 else prim.index_count * 2;
+            total += mesh.vertexBytes(@intCast(p)).len + mesh.skinVertexBytes(@intCast(p)).len + mesh.casterIndexBytes(@intCast(p)).len + if (prim.index32()) prim.index_count * 4 else prim.index_count * 2;
         }
         const staging = if (s.headless) null else try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, std.math.cast(u32, total) orelse return error.TooLarge);
         defer if (staging) |t| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, t);
-        const Upload = struct { vertex: ?*sdl.SDL_GPUBuffer, index: ?*sdl.SDL_GPUBuffer, skin: ?*sdl.SDL_GPUBuffer = null, vbytes: u32, ibytes: u32, sbytes: u32 = 0, voff: u32, ioff: u32, soff: u32 = 0 };
+        const Upload = struct { vertex: ?*sdl.SDL_GPUBuffer, index: ?*sdl.SDL_GPUBuffer, skin: ?*sdl.SDL_GPUBuffer = null, caster: ?*sdl.SDL_GPUBuffer = null, vbytes: u32, ibytes: u32, sbytes: u32 = 0, cbytes: u32 = 0, voff: u32, ioff: u32, soff: u32 = 0, coff: u32 = 0 };
         const uploads = try s.a.alloc(Upload, mesh.primitive_count);
         defer s.a.free(uploads);
         const claimed = try s.a.alloc(bool, mesh.primitive_count);
@@ -2453,9 +2468,11 @@ pub const State = struct {
             if (u.vertex) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (u.index) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (u.skin) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+            if (u.caster) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             u.vertex = null;
             u.index = null;
             u.skin = null;
+            u.caster = null;
         };
         @memset(uploads, .{ .vertex = null, .index = null, .vbytes = 0, .ibytes = 0, .voff = 0, .ioff = 0 });
         if (staging) |t| {
@@ -2478,12 +2495,18 @@ pub const State = struct {
                 u.soff = @intCast(at);
                 u.sbytes = @intCast(sv.len);
                 at += sv.len;
+                const cv = mesh.casterIndexBytes(@intCast(p));
+                @memcpy(memory[at..][0..cv.len], cv);
+                u.coff = @intCast(at);
+                u.cbytes = @intCast(cv.len);
+                at += cv.len;
             }
             sdl.SDL_UnmapGPUTransferBuffer(device.handle, t);
             for (uploads) |*u| {
                 u.vertex = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_VERTEX, .size = u.vbytes }) orelse return error.BufferCreation;
                 u.index = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_INDEX, .size = u.ibytes }) orelse return error.BufferCreation;
                 if (u.sbytes != 0) u.skin = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_VERTEX, .size = u.sbytes }) orelse return error.BufferCreation;
+                if (u.cbytes != 0) u.caster = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_INDEX, .size = u.cbytes }) orelse return error.BufferCreation;
             }
             const cmd = try device.command();
             const copy = sdl.SDL_BeginGPUCopyPass(cmd);
@@ -2491,6 +2514,7 @@ pub const State = struct {
                 sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = t, .offset = u.voff }, &.{ .buffer = u.vertex, .size = u.vbytes }, false);
                 sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = t, .offset = u.ioff }, &.{ .buffer = u.index, .size = u.ibytes }, false);
                 if (u.sbytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = t, .offset = u.soff }, &.{ .buffer = u.skin, .size = u.sbytes }, false);
+                if (u.cbytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = t, .offset = u.coff }, &.{ .buffer = u.caster, .size = u.cbytes }, false);
             }
             sdl.SDL_EndGPUCopyPass(copy);
             if (!device.submit(cmd)) return error.GpuSubmit;
@@ -2518,6 +2542,9 @@ pub const State = struct {
                     .vertices = uploads[index].vertex,
                     .indices = uploads[index].index,
                     .skin_vertices = uploads[index].skin,
+                    .caster_indices = uploads[index].caster,
+                    .caster_index_count = prim.caster_index_count,
+                    .caster_vertex_count = try s.casterVertexCount(mesh, index),
                     .owner = !claimed[index],
                     .index_count = prim.index_count,
                     .vertex_count = prim.vertex_count,
@@ -2583,9 +2610,11 @@ pub const State = struct {
             if (u.vertex) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (u.index) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             if (u.skin) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+            if (u.caster) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
             u.vertex = null;
             u.index = null;
             u.skin = null;
+            u.caster = null;
         };
         const box: g3.Aabb = .{ .min = bounds_min, .max = bounds_max };
         const owned = try list.toOwnedSlice(s.a);
@@ -2700,6 +2729,24 @@ pub const State = struct {
         if (p.vertices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
         if (p.indices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
         if (p.skin_vertices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+        if (p.caster_indices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+    }
+
+    /// How many of primitive `index`'s vertices its caster list uses (0 without one), for `Stats.shadow_vertices`.
+    fn casterVertexCount(s: *State, mesh: gk_mesh.Mesh, index: u32) !u32 {
+        const prim = mesh.primitive(index);
+        if (prim.caster_index_count == 0) return 0;
+        const seen = try s.a.alloc(bool, prim.vertex_count);
+        defer s.a.free(seen);
+        @memset(seen, false);
+        const bytes = mesh.casterIndexBytes(index);
+        var used: u32 = 0;
+        for (0..prim.caster_index_count) |k| {
+            const v: usize = if (prim.index32()) std.mem.readInt(u32, bytes[k * 4 ..][0..4], .little) else std.mem.readInt(u16, bytes[k * 2 ..][0..2], .little);
+            used += @intFromBool(!seen[v]);
+            seen[v] = true;
+        }
+        return used;
     }
 
     fn releaseMesh(s: *State, rec: MeshRec) void {
@@ -5767,6 +5814,7 @@ pub const State = struct {
             g.fill += 1;
         }
         const begin: u32 = @intCast(s.shadow_draws.items.len);
+        const simple = !occluders_only and if (scene.shadows) |sh| sh.simple_casters else false;
         for (s.sh_groups.items) |*g| {
             const mask = g.variant >> 1 == 1;
             const kind: u32 = switch (g.kind) {
@@ -5776,7 +5824,15 @@ pub const State = struct {
                 .billboard => unreachable,
             };
             s.shadow_mask |= shadowBit(kind, mask);
-            s.shadow_draws.appendAssumeCapacity(.{ .kind = g.kind, .mesh = g.mesh, .prim = g.prim, .variant = g.variant, .first = first + g.base, .count = g.count, .aux = g.aux });
+            const prim = &s.meshes.items[g.mesh].rec.?.prims[g.prim];
+            const caster = simple and prim.caster_index_count != 0;
+            s.shadow_draws.appendAssumeCapacity(.{ .kind = g.kind, .mesh = g.mesh, .prim = g.prim, .variant = g.variant, .first = first + g.base, .count = g.count, .aux = g.aux, .caster = caster });
+            if (!occluders_only) {
+                const tris: u64 = (if (caster) prim.caster_index_count else prim.index_count) / 3;
+                s.stats.shadow_triangles += tris * g.count;
+                s.stats.shadow_vertices += @as(u64, if (caster) prim.caster_vertex_count else prim.vertex_count) * g.count;
+                if (caster) s.stats.shadow_triangles_simple += tris * g.count;
+            }
         }
         // The occlusion map's groups are counted as `occlusion_draws` when drawn, not as shadow draws.
         if (!occluders_only) s.stats.shadow_draws += @intCast(s.sh_groups.items.len);
@@ -6782,8 +6838,9 @@ pub const State = struct {
             const casters: sdl.SDL_GPUBufferBinding = .{ .buffer = bufs.caster_indices.buffer, .offset = d.first * @sizeOf(u32) };
             sdl.SDL_BindGPUVertexBuffers(pass, if (d.kind == .skin) 2 else 1, &casters, 1);
         }
-        sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
-        sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
+        const index_buffer = if (d.caster) prim.caster_indices else prim.indices;
+        sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = index_buffer }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+        sdl.SDL_DrawGPUIndexedPrimitives(pass, if (d.caster) prim.caster_index_count else prim.index_count, d.count, 0, 0, 0);
     }
 
     /// `m` (column-major view-projection) followed by the clip-space map that takes the full viewport `vp` (x, y, w, h)
