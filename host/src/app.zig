@@ -926,6 +926,7 @@ pub fn Callbacks(comptime Game: type) type {
             errdefer host.profiler.deinit();
             host.power.start(config.power) catch |failure| hostlog.line(.warn, "GabKit power sampler off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.power.stop();
+            host.exit_info.start();
             host.haptics.start(config.haptics) catch |failure| hostlog.line(.warn, "GabKit haptics off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.haptics.stop();
             try host.assets.init(config.asset_root);
@@ -1044,6 +1045,7 @@ pub fn Callbacks(comptime Game: type) type {
             };
             state.ctx.agent = control.*;
             try state.ctx.agent.registerQuery("power", null, host.power.query);
+            try state.ctx.agent.registerQuery("exit", null, host.exit_info.query);
             try state.ctx.agent.registerQuery("gpu", null, host.gpu.Device.query);
             try state.ctx.agent.registerQuery("haptics", null, host.haptics.query);
             try state.ctx.agent.registerQuery("gestures", null, host.gestures.query);
