@@ -5194,6 +5194,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
         .identity = true,                    // Play Games v2 22.1.0 + GkIdentity
         .credentials = true,                 // Android Keystore credential store, GkCredentials
         .connectivity = true,                // online and metered state, GkConnectivity (adds ACCESS_NETWORK_STATE)
+        .notifications = true,               // local notifications, GkNotifications (adds POST_NOTIFICATIONS; "Local notifications")
         .play_games_app_id = "123456789012", // required with .identity; from the build option, never a literal in the repo
         .admob_app_id = "ca-app-pub-...~...", // required with .ads: Google UMP shows this AdMob app's GDPR message
     },
@@ -5203,7 +5204,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
 
 The flags add Java source roots (`host/android/glue/common` plus one per flag), the Maven dependencies, R8 keep rules
 (`host/android/glue/rules/<flag>.pro`: the `public static` methods of the glue classes, which only native code reaches),
-manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; `ACCESS_NETWORK_STATE` for connectivity; the Play Games
+manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; `ACCESS_NETWORK_STATE` for connectivity; `POST_NOTIFICATIONS` (and with `notifications_boot` `RECEIVE_BOOT_COMPLETED`) for notifications; the Play Games
 `com.google.android.gms.games.APP_ID` and the AdMob `com.google.android.gms.ads.APPLICATION_ID` meta-data) and their
 string resources. `.admob_app_id` is validated (`ca-app-pub-` + 16 digits + `~` + 10 digits). They go through the same
 `.maven` validation as the game's own entries, so a duplicate class or a mismatched manifest attribute fails the build.
@@ -5854,6 +5855,74 @@ const now = net.state();                                 // the last state, any 
   `fake.set(false, false)` makes the next `poll` return offline.
 - **Not an `app.Event`.** `Event` is switched over exhaustively by the host's own history codec and tools and by games; a new tag
   would break all of them and put a device reading into the rewind log. The poll model keeps device state out of the World.
+
+### Local notifications
+
+`host.notifications` schedules notifications on the device, with no server (owner decision GKIT-D221: local only, no push). The game
+decides when to ask for permission, and learns which notification opened the app. `host.openUrl(url)` opens a web page, for the Privacy,
+Terms and Support links.
+
+```zig
+var fake: host.notifications.Fake = .{};                 // desktop and tests; unused on a device
+var notes = host.notifications.Notifications.init(host.notifications.nativeBackend(&fake));
+notes.start();                                           // once, before the first poll (required): Android resets the glue and arms stored notifications
+if (notes.launchedFrom()) |id| openScreenFor(id);        // after the first poll: the notification that opened the app
+// each frame, in frame or draw (never in tick):
+while (notes.poll()) |event| switch (event) {            // each change once
+    .permission => |p| updateSettingsRow(p),             // .unknown, .granted, .denied
+    .tapped => |id| openScreenFor(id),
+};
+// when the player has a reason to say yes (after the first chapter clear), never at launch:
+notes.requestPermission();                               // shows the system dialog where there is one
+try notes.defineChannel("daily", "Daily rewards", .default);   // Android channel; iOS ignores it
+try notes.schedule(.{ .id = 3, .title = "Your chest is ready", .body = "Open it now.",
+    .when = .{ .after_seconds = 8 * 3600 }, .channel = "daily" });   // or .{ .at_unix = seconds }
+notes.cancel(3);                                         // a pending notification, and the shown one
+notes.cancelAll();
+host.openUrl("https://example.com/privacy") catch |err| ...;   // error.InvalidUrl, error.Unavailable
+```
+
+- **`start` is required.** The Java glue keeps its state in statics that outlive the Zig object, so a game started again in a cached process would read `unknown` forever without it. On Android `start` also arms every stored notification again, which covers a force stop and a game built without `notifications_boot`.
+- **Poll model.** Like `host.connectivity`, device state never enters the World: read it in `frame` or `draw`, and keep it out of `tick`, or a
+  replay and a rewind diverge. `poll` allocates nothing (one JNI call a frame on Android; the glue looks at the permission once a second, as each look is a binder call). The permission is reported when it changes,
+  so a request that was already decided gives no event: read `permission()`. `launchedFrom()` is the id of the latest tap, whether it started the app
+  or returned to it. A game that handles taps through `poll` ignores it later.
+- **Ids and times.** An id is the game's own `u32`; scheduling a pending id replaces it. `.at_unix` is seconds since 1970 (UTC) and is turned into a delay
+  with the device clock; a time in the past shows at once. Title up to 128 bytes, body 1024, channel id 64, all UTF-8 with no control character except a newline (`error.InvalidRequest`; U+001F separates the fields of the glue's records). `schedule`
+  works before the player has answered. On Android, a notification that comes due while notifications are off is kept and shown once they are on and the game runs (at the next start, or when the permission turns granted),
+  unless it is then more than 24 hours late: it is dropped after that. iOS drops it at once.
+- **Android.** Set `Glue.notifications = true` in `.maven.glue` (the Java glue needs the Gradle path). The flag adds one permission,
+  `POST_NOTIFICATIONS`, and no dependency. A notification is an `AlarmManager.setAndAllowWhileIdle` alarm: inexact on purpose, because exact alarms
+  need `SCHEDULE_EXACT_ALARM` (Google Play restricts it to alarm and calendar apps). It fires within minutes of its time, also in Doze, and
+  survives the app being closed; a force stop clears it, as for every app. The pending notifications are kept in `SharedPreferences`
+  (`gabkit_notifications`), and `GkNotificationReceiver` posts the notification with no game running. The small icon is the drawable `gk_notification_icon` of the game's
+  resources, else the launcher icon (which Android draws as a flat shape: ship a white-on-transparent drawable for a clean look).
+- **Tap.** A broadcast receiver cannot start an activity from a notification (Android 12), so the notification opens `GkNotificationTapActivity`, an invisible
+  activity that queues the tap and brings the game forward and finishes. It works on a cold start and with the game running.
+- **Permission.** On Android 13 and later `requestPermission` calls `SDL_RequestAndroidPermission("android.permission.POST_NOTIFICATIONS")`. Before 13 nothing is asked and
+  `permission()` is `granted` unless the player turned the app's notifications off. GabKit apps target Android 14 or later, where the dialog shows only when the game asks (an app that targets 12 or lower gets it
+  on its own after making a channel; that does not apply here), so `defineChannel` makes the channel at once. Calling it again updates the channel: the name changes, the importance can only go down, and not after the player changed it. The state is `denied` once the dialog was answered no, or
+  the player switched notifications off in the system settings; after two refusals Android shows no dialog and the game points the player to the settings.
+- **After a reboot.** A reboot and a force stop clear alarms, and an app update may. `Glue.notifications_boot = true` adds `RECEIVE_BOOT_COMPLETED` and a receiver for it and for
+  `MY_PACKAGE_REPLACED` (it ignores every other action) that sets the stored alarms again. One that is overdue is shown at once, unless it is more than 24 hours late: then it is dropped. It is a separate flag because it is a second permission:
+  a game that needs only a reminder some hours away may leave it off. Not set, a notification scheduled before a reboot is armed again when the game next starts (and shown then if it is less than 24 hours late).
+- **iOS (unverified).** `ios_bridge.m` uses `UNUserNotificationCenter`: `requestAuthorizationWithOptions` (alert and sound, no badge) for the dialog, a `UNTimeIntervalNotificationTrigger` (at least
+  one second) for the schedule, the identifier is `gk.<id>`, and a delegate reports taps and shows banners while the game is in the foreground (as Android does). Notifications whose identifier does not start with `gk.`
+  are not the game's: the delegate hands them to the delegate that was set before it, and `cancelAll` leaves them alone. The delegate is set from a library constructor that observes `UIApplicationDidFinishLaunchingNotification`,
+  so a tap that launched the app is caught; `start` only reads the permission. Only a game that uses `host.notifications` gets the delegate: the file exports the symbol `gk_ios_notifications_enabled`, which the bridge looks for (weak) at launch, so an app without notifications keeps its own delegate. A delegate that an SDK or the game sets after launch replaces ours: whoever sets it later wins and must hand `gk.` notifications to the game (or call the previous delegate). `schedule`, `cancel` and `cancelAll` run in order on one serial queue, so a `schedule` right after a `cancelAll` is not removed by it. iOS has no channels.
+  The code was written without a Mac (GKIT-116.12) and has not been compiled or run: the first iPhone build and the device check below are its test (check that a launch tap reaches `launchedFrom`).
+- **Elsewhere.** Without a backend (an Android build without the glue, an unsupported OS) `schedule` and `defineChannel` return `error.Unavailable`, and the rest does nothing. On desktop a `Fake` records
+  up to 32 calls (`fake.recorded()`), answers `requestPermission` with `fake.answer` at the next `poll`, and `fake.tap(id)` makes the next `poll` report a tap.
+- **Open a web page.** `host.openUrl` opens only `http://` and `https://` URLs with a host, ASCII only (percent-encode the rest), up to 2048 bytes, through `SDL_OpenURL`. Anything else is
+  `error.InvalidUrl`, because a URL read from a file or a server must not start other apps (`intent:`, `file:`, `javascript:`). The browser comes forward and the game goes to the background as for any app switch.
+
+**Device check** (`dev.gabkit.devrun`, `cd host/tests/devrun && zig build -Dnotifications=true`, then `adb install -r`, `adb shell setprop debug.gabkit.devrun.mode live`, start the app; `CTL` is `gk-ctl --adb dev.gabkit.devrun`):
+
+1. `$CTL get notify`: `permission` is `unknown` on Android 13 or later.
+2. `$CTL call notify.request`, tap Allow in the dialog. `get notify` reports `granted` and `events` 1. The app, not the channel, caused the dialog.
+3. `$CTL call notify.schedule 30 7`, press Home, swipe the app away. In about 30 seconds the notification shows (inexact: up to a few minutes in Doze).
+4. Tap it. The app opens; `$CTL get notify` reports `launched_from` 7 and `taps` 1.
+5. `$CTL call notify.schedule 600`, then `$CTL call notify.cancel_all`: no notification arrives.
 
 ### Audio focus
 

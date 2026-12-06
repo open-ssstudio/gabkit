@@ -18,8 +18,10 @@ const icons: @FieldType(Identity, "icons") = &.{
 var impostor_sources: std.Build.LazyPath = undefined;
 var core_dep: *std.Build.Dependency = undefined;
 var surface_scale: f32 = 1;
+var notifications = false;
 
 pub fn build(b: *std.Build) void {
+    notifications = b.option(bool, "notifications", "Build with Glue.notifications (the local notification check of the live scenes: get notify, call notify.*)") orelse false;
     surface_scale = b.option(f32, "surface-scale", "Config.android.surface_scale of the app (0.5 to 1, default 1 = off)") orelse 1;
     const dep = b.dependency("gabkit_host", .{ .target = b.graph.host, .optimize = .fast });
     // The pack: the generator writes the glTF and its import settings, the baker turns them into main.gkpack (a mesh and a vertex-animation texture).
@@ -57,6 +59,9 @@ pub fn build(b: *std.Build) void {
             .vibrate = true,
             .icons = icons,
         },
+        // The local notification check (docs/host.md "Local notifications"): the glue through Gradle, with POST_NOTIFICATIONS as its one
+        // permission. Off by default, so the timing builds keep their Gradle-free packaging.
+        .maven = .{ .glue = .{ .notifications = notifications } },
     });
     b.getInstallStep().dependOn(&b.addInstallFile(apk, app_id ++ ".apk").step);
 }

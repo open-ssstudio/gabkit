@@ -150,6 +150,8 @@ pub fn build(b: *std.Build) void {
     b.step("test-sharp", "Run the sharp sprite filter tests: reference maths, shader model pixels, atlas edge and fallbacks").dependOn(&b.addRunArtifact(sharp_tests).step);
     const view2d_tests = b.addTest(.{ .name = "view2d-tests", .root_module = debug.host, .filters = &.{"view2d.test."} });
     b.step("test-view2d", "Run the 2D camera and world view tests").dependOn(&b.addRunArtifact(view2d_tests).step);
+    const notifications_tests = b.addTest(.{ .name = "notifications-tests", .root_module = debug.host, .filters = &.{ "notifications.test.", "open_url.test.", "glue_wire.test.notification" } });
+    b.step("test-notifications", "Run the local notification, open-URL and glue record tests").dependOn(&b.addRunArtifact(notifications_tests).step);
     const world_text_tests = b.addTest(.{ .name = "world-text-tests", .root_module = debug.host, .filters = &.{"world_text.test."} });
     b.step("test-world-text", "Run the world text tests").dependOn(&b.addRunArtifact(world_text_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });

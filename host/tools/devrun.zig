@@ -663,6 +663,7 @@ const Live = struct {
     pad_rumbles: u32 = 0,
     touch_downs: u32 = 0,
     trigger_high: bool = false,
+    notify: Notify = .{},
 
     fn create(gpa: std.mem.Allocator, ctx: *host.app.Context, night: bool) !*Live {
         const l = try gpa.create(Live);
@@ -673,6 +674,7 @@ const Live = struct {
         liveCtx = ctx;
         try ctx.agent.registerQuery("live", l, query);
         try ctx.agent.registerAction("live.set", l, set_spec, setAction);
+        try l.notify.register(ctx);
         return l;
     }
 
@@ -690,6 +692,7 @@ const Live = struct {
     }
 
     fn frame(l: *Live, ctx: *host.app.Context) !void {
+        l.notify.poll();
         const c = l.c;
         const px = ctx.metrics.pixels;
         l.last_window = px;
@@ -908,6 +911,89 @@ const Live = struct {
 
     fn fail(w: *std.Io.Writer, code: []const u8, hint: []const u8) !void {
         try Agent.writeFailure(w, code, "bad live.set", hint);
+    }
+};
+
+/// The local notification check (GKIT-116.12, docs/host.md "Local notifications"): `get notify` reports the permission, the launch id and
+/// the events heard; `call notify.request`, `call notify.schedule SECONDS [ID]` and `call notify.cancel_all` drive `host.notifications`.
+const Notify = struct {
+    var fake: host.notifications.Fake = .{};
+    n: host.notifications.Notifications = host.notifications.Notifications.init(.none),
+    events: u32 = 0,
+    taps: u32 = 0,
+    scheduled: u32 = 0,
+    last_error: [32]u8 = @splat(0),
+
+    fn register(self: *Notify, ctx: *host.app.Context) !void {
+        self.n = host.notifications.Notifications.init(host.notifications.nativeBackend(&fake));
+        self.n.start();
+        try ctx.agent.registerQuery("notify", self, query);
+        try ctx.agent.registerAction("notify.request", self, .{
+            .description = "Show the system notification permission dialog (Android 13, iOS).",
+            .example = "gk-ctl call notify.request",
+        }, requestAction);
+        try ctx.agent.registerAction("notify.schedule", self, .{
+            .description = "Schedule one notification SECONDS from now with the id ID (default 1), then close the app and wait for it.",
+            .args = &.{
+                .{ .name = "seconds", .type = "number", .required = true, .doc = "1 to 86400." },
+                .{ .name = "id", .type = "number", .doc = "The notification id; `get notify` reports it as launched_from after a tap." },
+            },
+            .example = "gk-ctl call notify.schedule 30 7",
+        }, scheduleAction);
+        try ctx.agent.registerAction("notify.cancel_all", self, .{
+            .description = "Cancel every pending notification and clear the shade.",
+            .example = "gk-ctl call notify.cancel_all",
+        }, cancelAction);
+    }
+
+    fn poll(self: *Notify) void {
+        while (self.n.poll()) |event| {
+            self.events += 1;
+            switch (event) {
+                .permission => |p| log("NOTIFY permission {s}", .{@tagName(p)}),
+                .tapped => |id| {
+                    self.taps += 1;
+                    log("NOTIFY tapped id={d}", .{id});
+                },
+            }
+        }
+    }
+
+    fn query(userdata: ?*anyopaque, w: *std.Io.Writer) anyerror!void {
+        const self: *Notify = @ptrCast(@alignCast(userdata.?));
+        try w.print("{{\"permission\":\"{s}\",\"launched_from\":", .{@tagName(self.n.permission())});
+        if (self.n.launchedFrom()) |id| try w.print("{d}", .{id}) else try w.writeAll("null");
+        try w.print(",\"events\":{d},\"taps\":{d},\"scheduled\":{d},\"last_error\":\"{s}\"}}", .{ self.events, self.taps, self.scheduled, std.mem.sliceTo(&self.last_error, 0) });
+    }
+
+    fn requestAction(userdata: ?*anyopaque, _: []const u8, w: *std.Io.Writer) anyerror!void {
+        const self: *Notify = @ptrCast(@alignCast(userdata.?));
+        self.n.requestPermission();
+        try w.writeAll("{\"ok\":true}");
+    }
+
+    fn scheduleAction(userdata: ?*anyopaque, args: []const u8, w: *std.Io.Writer) anyerror!void {
+        const self: *Notify = @ptrCast(@alignCast(userdata.?));
+        var it = std.mem.tokenizeAny(u8, args, " ,\t\r\n");
+        const seconds = std.fmt.parseInt(u32, it.next() orelse "", 10) catch return Agent.writeFailure(w, "bad_args", "bad notify.schedule", "Use: notify.schedule SECONDS [ID].");
+        const id = if (it.next()) |text| std.fmt.parseInt(u32, text, 10) catch return Agent.writeFailure(w, "bad_args", "bad notify.schedule", "ID is a number.") else 1;
+        if (seconds == 0 or seconds > 86400) return Agent.writeFailure(w, "bad_args", "bad notify.schedule", "SECONDS is 1 to 86400.");
+        self.n.defineChannel("devrun", "Device run", .default) catch {};
+        self.n.schedule(.{ .id = id, .title = "GabKit device run", .body = "A local notification from host.notifications.", .when = .{ .after_seconds = seconds }, .channel = "devrun" }) catch |err| {
+            const name = @errorName(err);
+            const len = @min(name.len, self.last_error.len - 1);
+            @memcpy(self.last_error[0..len], name[0..len]);
+            return Agent.writeFailure(w, "schedule_failed", "the notification was not scheduled", @errorName(err));
+        };
+        self.scheduled += 1;
+        log("NOTIFY scheduled id={d} in {d} s", .{ id, seconds });
+        try w.writeAll("{\"ok\":true}");
+    }
+
+    fn cancelAction(userdata: ?*anyopaque, _: []const u8, w: *std.Io.Writer) anyerror!void {
+        const self: *Notify = @ptrCast(@alignCast(userdata.?));
+        self.n.cancelAll();
+        try w.writeAll("{\"ok\":true}");
     }
 };
 

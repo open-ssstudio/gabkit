@@ -230,6 +230,23 @@ pub fn parseConnectivity(record: []const u8) ?ConnectivityEvent {
     return .{ .online = online, .metered = metered };
 }
 
+/// What `GkNotifications` reports: the permission state (0 not asked yet, 1 granted, 2 denied) or the id of a tapped notification.
+pub const NotificationEvent = union(enum) { permission: u8, tapped: u32 };
+
+/// Reads one record of `GkNotifications`, or null when it is malformed. A tapped id is the Java `int` of the game's `u32`.
+pub fn parseNotification(record: []const u8) ?NotificationEvent {
+    var f = Fields.init(record);
+    const tag = f.next() orelse return null;
+    const value = f.next() orelse return null;
+    if (f.next() != null) return null;
+    if (std.mem.eql(u8, tag, "perm")) {
+        const state = int(u8, value) orelse return null;
+        return if (state <= 2) .{ .permission = state } else null;
+    }
+    if (std.mem.eql(u8, tag, "tap")) return .{ .tapped = @bitCast(int(i32, value) orelse return null) };
+    return null;
+}
+
 test "store records parse into the coordinator's types" {
     const rec = "result\x1fpurchased\x1fpurchase\x1fgems_100\x1fGPA.1\x1ftoken\x1funknown\x1f0\x1f0";
     const ev = parseStore(rec).?;
@@ -309,4 +326,15 @@ test "connectivity records" {
     try std.testing.expect(parseConnectivity("state\x1f2\x1f0") == null);
     try std.testing.expect(parseConnectivity("lost\x1f1\x1f0") == null);
     try std.testing.expect(parseConnectivity("") == null);
+}
+
+test "notification records" {
+    try std.testing.expectEqual(NotificationEvent{ .permission = 1 }, parseNotification("perm\x1f1").?);
+    try std.testing.expectEqual(NotificationEvent{ .tapped = 42 }, parseNotification("tap\x1f42").?);
+    // The Java int is signed: a game id above 2^31 comes back as it went in.
+    try std.testing.expectEqual(NotificationEvent{ .tapped = 0xFFFF_FFFE }, parseNotification("tap\x1f-2").?);
+    try std.testing.expect(parseNotification("perm\x1f3") == null);
+    try std.testing.expect(parseNotification("perm") == null);
+    try std.testing.expect(parseNotification("tap\x1f1\x1f2") == null);
+    try std.testing.expect(parseNotification("move\x1f1") == null);
 }

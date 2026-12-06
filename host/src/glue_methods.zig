@@ -57,3 +57,14 @@ pub const connectivity = struct {
     pub const stop: Method = .{ .class = "dev/gabkit/glue/GkConnectivity", .name = "stop", .sig = "()V" };
     pub const poll: Method = .{ .class = "dev/gabkit/glue/GkConnectivity", .name = "poll", .sig = "()[B" };
 };
+
+pub const notifications = struct {
+    pub const reset: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "reset", .sig = "()V" };
+    pub const request_needed: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "requestNeeded", .sig = "()Z" };
+    pub const asked: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "asked", .sig = "()V" };
+    pub const define_channel: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "defineChannel", .sig = "(Ljava/lang/String;Ljava/lang/String;I)V" };
+    pub const schedule: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "schedule", .sig = "(IJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z" };
+    pub const cancel: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "cancel", .sig = "(I)V" };
+    pub const cancel_all: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "cancelAll", .sig = "()V" };
+    pub const poll: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "poll", .sig = "()[B" };
+};
