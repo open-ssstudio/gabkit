@@ -22,6 +22,8 @@ pub const SubEmitters = effect.SubEmitters;
 pub const Space = effect.Space;
 pub const Blend = effect.Blend;
 pub const Sort = effect.Sort;
+pub const Builtin = effect.Builtin;
+pub const Stretch = effect.Stretch;
 pub const max_sub_depth = effect.max_sub_depth;
 pub const max_rate = effect.max_rate;
 pub const max_burst_count = effect.max_burst_count;
@@ -36,6 +38,9 @@ pub const GradientKey = value.GradientKey;
 pub const hooks = @import("hooks.zig");
 pub const examples = @import("examples.zig");
 pub const max_hook_name = effect.max_hook_name;
+
+/// The seeded stateless mode: instances from `(seed, time)` alone (docs/particles.md "Stateless mode").
+pub const stateless = @import("stateless.zig");
 
 pub const System = sys.System;
 pub const Handle = sys.Handle;
@@ -58,4 +63,5 @@ pub const max_nesting = loader.max_nesting;
 
 test {
     _ = @import("tests.zig");
+    _ = @import("tests_features.zig");
 }

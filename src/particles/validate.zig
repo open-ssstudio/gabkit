@@ -125,6 +125,7 @@ fn validateAt(effect: *const Effect, c: Ctx, depth: usize) Error!void {
     }
     try c.scalar("speed", f.speed, -std.math.floatMax(f32));
     try c.scalar("size", f.size, 0);
+    try c.optScalar("size_y", f.size_y, 0);
     try c.scalar("rotation", f.rotation, -std.math.floatMax(f32));
     try c.colorValue("color", f.color);
     try c.finite("gravity", f.gravity[0]);
@@ -168,6 +169,8 @@ fn validateAt(effect: *const Effect, c: Ctx, depth: usize) Error!void {
     try c.optScalar("over_lifetime.velocity_y", ol.velocity_y, -std.math.floatMax(f32));
     try c.optScalar("over_lifetime.radial", ol.radial, -std.math.floatMax(f32));
     try c.optScalar("over_lifetime.size", ol.size, 0);
+    try c.optScalar("over_lifetime.size_x", ol.size_x, 0);
+    try c.optScalar("over_lifetime.size_y", ol.size_y, 0);
     if (ol.color) |v| try c.colorValue("over_lifetime.color", v);
     try c.optScalar("over_lifetime.alpha", ol.alpha, 0);
     try c.optScalar("over_lifetime.angular_velocity", ol.angular_velocity, -std.math.floatMax(f32));
@@ -177,6 +180,12 @@ fn validateAt(effect: *const Effect, c: Ctx, depth: usize) Error!void {
     const tx = f.texture;
     if (tx.clip != null and tx.frames.len != 0) return c.fail("texture", "set either frames or clip, not both");
     if (tx.play == .fps and !(tx.fps > 0 and std.math.isFinite(tx.fps))) return c.fail("texture.fps", "must be positive");
+    if (tx.builtin != .none and (tx.clip != null or tx.frames.len != 0)) return c.fail("texture", "a built-in shape takes no frames or clip");
+    if (!(tx.stroke >= 0 and tx.stroke <= 1)) return c.fail("texture.stroke", "must be in 0..1");
+    if (f.renderer.stretch) |st| {
+        try c.min("renderer.stretch.length", st.length, 0);
+        try c.min("renderer.stretch.speed", st.speed, 0);
+    }
     if (c.opts.sprites) |set| {
         for (tx.frames) |id| if (id >= set.regions.len) return c.fail("texture.frames", "region id is not in the sprite set");
         if (tx.clip) |name| {
