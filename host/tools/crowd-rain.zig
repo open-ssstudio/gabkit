@@ -61,6 +61,10 @@ pub const Look = struct {
     off: bool = false,
 };
 
+fn limitWet(preset: ?gpu.GraphicsPreset, wet: gpu.Wet3d) ?gpu.Wet3d {
+    return if (preset) |p| p.wet(wet) else wet;
+}
+
 pub const Rain = struct {
     iso: bool,
     night: bool,
@@ -74,6 +78,8 @@ pub const Rain = struct {
     pools: [2]gpu.WetPool3d = undefined,
     layers: [3]gpu.Layer = undefined,
     look: Look = .{},
+    /// `--preset`: the graphics preset the wet surfaces go through (`Preset.wet`; null: as the look says).
+    preset: ?gpu.GraphicsPreset = null,
     /// The effect object (one per game), the frame's settings it points at and the effect list of the scene.
     fx: env3d.RainEffect = env3d.RainEffect.init(),
     settings: env3d.Rain3d = .{},
@@ -254,13 +260,13 @@ pub const Rain = struct {
                 .vat_instances = crowd,
                 .lights = &r.lights,
 
-                .wet = if (lk.off) null else r.settings.wetFor(.{
+                .wet = if (lk.off) null else limitWet(r.preset, r.settings.wetFor(.{
                     .wetness = lk.wet,
                     .puddles = .{ .cover = lk.puddles, .scale = 0.4, .reflect = 1.8 },
                     .pools = if (lk.puddles > 0) &r.pools else &.{},
                     .stamps = r.stamps[0..ns],
                     .occlusion = null,
-                }),
+                })),
                 .effects = r.effects[0..ne],
             } },
             .{ .post = if (r.night) .{ .bloom = .{ .threshold = 0.9, .intensity = 0.55 } } else .{} },

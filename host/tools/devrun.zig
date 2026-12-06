@@ -36,6 +36,7 @@ const host = @import("gk_host");
 const assets = @import("gk_assets");
 const gk_mesh = @import("gk_mesh");
 const impostor = @import("gk_impostor");
+const env3d = @import("gk_env3d");
 const imp_set = @import("devrun_imp");
 const options = @import("devrun_options");
 const lighting = @import("lighting-demo.zig");
@@ -281,6 +282,9 @@ fn ground(u: f32, v: f32) [2]f32 {
 /// preset; `phone` is the impostor test's: lights and bloom only, so the enemies are what changes between frames.
 const Scene = enum { classic, rich, phone };
 
+/// What of the rain a live frame draws: the wet surfaces (`Scene3d.wet`), the streaks and splashes (`RainEffect`), both, or neither.
+const RainMode = enum { off, wet, streaks, both };
+
 const Look = struct {
     bloom: @FieldType(gpu.PostParams, "bloom") = .{ .threshold = 0.9, .intensity = 0.55 },
     dof: bool = false,
@@ -295,6 +299,10 @@ const Look = struct {
     lights: u32 = light_total,
     light_range: f32 = 1,
     fog: ?gpu.DistanceFog3d = null,
+    /// The rain of the live phone scene (`Live` `rain=`): what of it is drawn.
+    rain: RainMode = .off,
+    /// The graphics level the rain's wet surfaces go through (`Preset.wet`).
+    rain_level: gpu.GraphicsLevel = .high,
     /// 2D world commands drawn over the post (the live scenes' finger marks and edge frame).
     overlay: []const gpu.World = &.{},
 };
@@ -373,6 +381,11 @@ const Crowd3d = struct {
     imp_settings: impostor.Impostors3d = .{ .instances = &.{} },
     imp_effects: [1]gpu.SceneEffect3d = undefined,
     imp_glow: bool = true,
+    /// The rain of the live phone scene (resss04's phone tier: no occlusion map): the effect object, the frame's settings and the scene's effects.
+    rain_fx: env3d.RainEffect = env3d.RainEffect.init(),
+    rain_settings: env3d.Rain3d = .{},
+    rain_effects: [2]gpu.SceneEffect3d = undefined,
+    rain_ready: bool = false,
 
     const max_units = counts[counts.len - 1];
 
@@ -411,7 +424,12 @@ const Crowd3d = struct {
         if (c.preset) |preset| try c.prepareRich(preset);
         if (setup.phone) {
             // No shadow maps: the slim lit shader (docs/3d.md "Slim lit variants").
-            try c.drawer.prepareLights(.{ .shadows = null, .vat = true });
+            try c.drawer.prepareLights(.{ .shadows = null, .vat = true, .wet = setup.live });
+            if (setup.live) {
+                try c.rain_fx.prepare(&c.drawer, .{ .resolution = 0 });
+                try c.rain_fx.listenFormats();
+                c.rain_ready = true;
+            }
             c.imp_sprites = try a.alloc(impostor.Impostor, max_units);
             errdefer a.free(c.imp_sprites);
             const plain_images = [_]impostor.Image{
@@ -444,6 +462,7 @@ const Crowd3d = struct {
 
     fn destroy(c: *Crowd3d) void {
         c.drawer.wait() catch {};
+        if (c.rain_ready) c.rain_fx.deinit();
         if (c.imp) |*imp| imp.deinit();
         if (c.imp_plain) |*imp| imp.deinit();
         c.a.free(c.imp_sprites);
@@ -592,6 +611,29 @@ const Crowd3d = struct {
                 ao = null;
             },
         }
+        // The rain at resss04's phone-tier settings (its `Rain` defaults and 25 m by 13 m volume, no occlusion map), over the crowd's ground.
+        const raining = look.rain != .off and c.rain_ready;
+        var effects: []const gpu.SceneEffect3d = if (imp_on) &c.imp_effects else &.{};
+        var wet: ?gpu.Wet3d = null;
+        if (raining) {
+            c.rain_settings = .{
+                .intensity = 0.68,
+                .time = t,
+                .volume = .{ .half_extent = .{ 25, 25 }, .height = 13, .center = .{ 0, 0 } },
+                .occlusion = null,
+                .drops = .{ .density = 0.1, .opacity = 0.38, .glow = 0.055, .drop_length = 1.13, .color = .{ 0.67, 0.51, 0.43 } },
+            };
+            if (look.rain != .wet) {
+                var n: usize = 0;
+                if (imp_on) {
+                    c.rain_effects[0] = c.imp_effects[0];
+                    n = 1;
+                }
+                c.rain_effects[n] = c.rain_fx.effect(&c.rain_settings);
+                effects = c.rain_effects[0 .. n + 1];
+            }
+            if (look.rain != .streaks) wet = gpu.GraphicsPreset.of(look.rain_level).wet(c.rain_settings.wetFor(.{}));
+        }
         c.layers = .{
             .post_world,
             .{ .scene3d = .{
@@ -603,7 +645,8 @@ const Crowd3d = struct {
                 },
                 .instances = &c.list,
                 .vat_instances = if (imp_on) &.{} else c.units[0..c.count],
-                .effects = if (imp_on) &c.imp_effects else &.{},
+                .effects = effects,
+                .wet = wet,
                 .ao = ao,
                 .dof = dof,
                 .fog = fog,
@@ -635,6 +678,13 @@ const LiveOpts = struct {
     fog_end: f32 = 36,
     /// Turn the crowd about the vertical axis, so facings change (the blend and the glow show).
     spin: bool = false,
+    /// The rain (resss04's phone tier): off, the wet surfaces alone, the streaks alone, or both.
+    rain: RainMode = .off,
+    /// The graphics level of the rain's wet surfaces: high (the full wetness), medium or low (the cheap one).
+    preset: gpu.GraphicsLevel = .high,
+    /// The world's height in pixels (`PostConfig.pixel_height`; 0: the surface's) and whether it is HDR: resss04's phone tier is 360 and no HDR.
+    px: u32 = 0,
+    hdr: bool = true,
 };
 
 /// A scene that presents to the real window, so `Config.android.surface_scale` and a phone's touch are in play. Drawn through `gk-ctl`:
@@ -727,6 +777,8 @@ const Live = struct {
             .glow = o.glow,
             .lights = o.lights,
             .light_range = o.light_range,
+            .rain = o.rain,
+            .rain_level = o.preset,
             .fog = switch (o.fog) {
                 .off => null,
                 .point => .{ .color = .{ 0.03, 0.04, 0.10 }, .start = o.fog_start, .end = o.fog_end, .distance = .around_point, .point = .{ lamp[0], 0, lamp[1] } },
@@ -839,8 +891,8 @@ const Live = struct {
             host.surface.active(),
         });
         const stats = l.c.drawer.scene3dStats();
-        try w.print("\"opts\":{{\"units\":{d},\"lights\":{d},\"light_range\":{d:.2},\"cards\":{},\"blend\":{},\"glow\":{},\"fog\":\"{s}\",\"fog_start\":{d:.1},\"fog_end\":{d:.1},\"spin\":{}}},", .{
-            o.units, o.lights, o.light_range, o.cards, o.blend, o.glow, @tagName(o.fog), o.fog_start, o.fog_end, o.spin,
+        try w.print("\"opts\":{{\"units\":{d},\"lights\":{d},\"light_range\":{d:.2},\"cards\":{},\"blend\":{},\"glow\":{},\"fog\":\"{s}\",\"fog_start\":{d:.1},\"fog_end\":{d:.1},\"spin\":{},\"rain\":\"{s}\",\"preset\":\"{s}\",\"px\":{d},\"hdr\":{}}},", .{
+            o.units, o.lights, o.light_range, o.cards, o.blend, o.glow, @tagName(o.fog), o.fog_start, o.fog_end, o.spin, @tagName(o.rain), @tagName(o.preset), o.px, o.hdr,
         });
         try w.print("\"draws\":{d},\"vat\":{d},\"lights_visible\":{d},\"lights_submitted\":{d},\"cluster_overflows\":{d},\"lights_dropped\":{d},\"fingers\":{d},", .{ stats.draws, stats.vat, stats.lights_visible, stats.lights_submitted, stats.cluster_overflows, stats.lights_dropped, if (liveCtx) |ctx| ctx.fingers.active().len else 0 });
         const hs = host.haptics.stats();
@@ -851,7 +903,7 @@ const Live = struct {
     }
 
     const set_spec: Agent.Spec = .{
-        .description = "Change the live scene: KEY=VALUE pairs, all or none. scale (0.5 to 1, host.app.setSurfaceScale), units, lights (3 to 700), light_range, cards, blend, glow, spin (0 or 1), fog (off, point, depth, radial), fog_start, fog_end.",
+        .description = "Change the live scene: KEY=VALUE pairs, all or none. scale (0.5 to 1, host.app.setSurfaceScale), units, lights (3 to 700), light_range, cards, blend, glow, spin (0 or 1), fog (off, point, depth, radial), fog_start, fog_end, rain (off, wet, streaks, both), preset (low, medium, high: the rain's wet surfaces), px (world height, 0 = the surface's), hdr (0 or 1).",
         .args = &.{.{ .name = "pairs", .type = "string", .required = true, .doc = "For example: scale=0.8 fog=point." }},
         .example = "gk-ctl call live.set scale=0.8 cards=1",
     };
@@ -868,6 +920,14 @@ const Live = struct {
             const value = pair[eq + 1 ..];
             if (eql(key, "fog")) {
                 next.fog = std.meta.stringToEnum(@TypeOf(next.fog), value) orelse return fail(w, "bad_args", "fog is off, point, depth or radial.");
+                continue;
+            }
+            if (eql(key, "rain")) {
+                next.rain = std.meta.stringToEnum(RainMode, value) orelse return fail(w, "bad_args", "rain is off, wet, streaks or both.");
+                continue;
+            }
+            if (eql(key, "preset")) {
+                next.preset = std.meta.stringToEnum(gpu.GraphicsLevel, value) orelse return fail(w, "bad_args", "preset is low, medium or high.");
                 continue;
             }
             const num = std.fmt.parseFloat(f32, value) catch return fail(w, "bad_args", "The value must be a number.");
@@ -889,11 +949,18 @@ const Live = struct {
                 next.glow = num != 0;
             } else if (eql(key, "spin")) {
                 next.spin = num != 0;
+            } else if (eql(key, "px")) {
+                next.px = @intFromFloat(std.math.clamp(num, 0, 4096));
+            } else if (eql(key, "hdr")) {
+                next.hdr = num != 0;
             } else if (eql(key, "fog_start")) {
                 next.fog_start = num;
             } else if (eql(key, "fog_end")) {
                 next.fog_end = num;
             } else return fail(w, "bad_args", "Unknown key.");
+        }
+        if (next.px != l.opts.px or next.hdr != l.opts.hdr) {
+            l.c.drawer.setPostConfig(.{ .quality = .medium, .hdr = next.hdr, .pixel_height = next.px }) catch return fail(w, "failed", "the post config was not applied");
         }
         l.opts = next;
         if (scale) |value| host.app.setSurfaceScale(value);
