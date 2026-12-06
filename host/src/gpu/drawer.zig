@@ -90,6 +90,12 @@ pub const World = batch.World;
 pub const shape2d = @import("shape2d.zig");
 /// A 2D shape for `World.shape`.
 pub const Shape = shape2d.Shape;
+/// Beams, lightning bolts, aim lines and polylines: helpers that fill a slice with `Shape`s (docs/host.md, "Beams, lightning and polylines").
+pub const beam2d = @import("beam2d.zig");
+pub const Beam = beam2d.Beam;
+pub const Bolt = beam2d.Bolt;
+pub const AimLine = beam2d.AimLine;
+pub const Polyline = beam2d.Polyline;
 /// 3D scenes (docs/3d.md "Renderer"): `Layer.scene3d`, `Drawer.loadMesh`, billboards and UI 3D views.
 pub const Scene3d = s3.Scene3d;
 pub const MeshId = s3.MeshId;
