@@ -1010,6 +1010,7 @@ pub fn Callbacks(comptime Game: type) type {
             device.window_format = sdl.SDL_GetGPUSwapchainTextureFormat(device.handle, window);
             host.power.setWindow(window);
             host.gpu.gpu_clock.enabled = config.uncap_when_measuring;
+            if (comptime host.gpu.gpu_clock.available) host.gpu.gpu_clock.startSampler();
             const frame_cap = host.power.resolveFrameCap(config.frame_cap_hz);
             if (frame_cap != 0) host.power.setFrameCap(frame_cap);
 
