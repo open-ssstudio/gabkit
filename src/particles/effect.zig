@@ -141,7 +141,9 @@ pub const Texture = struct {
 
 /// Stretches a particle along its direction of motion, like Unity's Stretched Billboard. The particle's x axis turns to
 /// its velocity, and its rotation is added on top. Its length is `size_x * length + speed_seconds * speed`: a fast
-/// particle leaves a streak, and a particle at rest is only as long as `length` says.
+/// particle leaves a streak, and a particle at rest is only as long as `length` says. The direction is the velocity the
+/// built-in motion gave the particle (the start velocity, gravity, drag and the `over_lifetime` terms). A custom modifier
+/// that moves x and y directly does not turn it.
 pub const Stretch = struct {
     /// Length as a multiple of the particle's width (its size after `over_lifetime`). 1 keeps it as long as it is wide.
     length: f32 = 1,

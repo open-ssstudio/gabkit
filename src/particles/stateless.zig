@@ -6,8 +6,15 @@
 //! t by any route show exactly the same pixels, and rewinding, scrubbing and jumping are free. Nothing allocates.
 //!
 //! What it leaves out, because it needs state or a system: sub-emitters, custom shapes and modifiers (a custom shape spawns like a
-//! point), `max_particles` (the size of `out` is the cap), a moving emitter, and `renderer.sort` (the order is emission order, newest
-//! first with `youngest_first`). The cost grows with the number of live particles and their age, one fixed step each.
+//! point), `max_particles` (the size of `out` is the cap), a moving emitter, and `renderer.sort`.
+//!
+//! Order and truncation: cycles are walked newest first, and inside a cycle the rate stream and then each burst, each newest first.
+//! When `out` is full the walk stops, so the oldest particles are the ones left out. The result is written oldest first (the walk
+//! reversed), or newest first with `renderer.sort = .youngest_first`. The rate stream and the bursts of one cycle are runs of their
+//! own, not merged by birth time.
+//!
+//! Cost is bounded per call: at most `max_candidates` particles are started, and the motion of all of them shares `step_budget` steps
+//! (see `emit`).
 
 const std = @import("std");
 const anim = @import("gk_anim");
@@ -22,10 +29,16 @@ const Instance = sys.Instance;
 /// The fixed step a particle's motion is integrated with, in seconds (60 Hz, like a game's tick).
 pub const step_seconds: f32 = 1.0 / 60.0;
 
-/// Most steps one particle is integrated for: a longer life takes larger steps, so the cost stays bounded.
-const max_steps = 16384;
-/// A looping effect is walked over at most this many cycles back from `now`.
-const max_cycles = 256;
+/// The most integration steps one call spends on all its particles together. When the live particles are old and many enough to
+/// need more, the older ones take coarser steps (`h = age / allowed`), so the cost stays bounded and the result stays a pure
+/// function of the inputs. A typical scene (a few hundred particles of a second or two) uses a small part of it.
+pub const step_budget: u32 = 1 << 20;
+/// The most particles one call starts, alive or not (a dead candidate still costs its random draws). The oldest are left out.
+pub const max_candidates: u32 = 1 << 16;
+/// A looping effect is walked over at most this many cycles back from `now`: particles older than that many cycles are left out.
+pub const max_cycles: u32 = 4096;
+/// Times above this many seconds are held at it, so cycle and particle indices stay in range.
+const max_time: f64 = 1e12;
 
 pub const Options = struct {
     /// Seeds every particle. Two effects in one frame use two seeds (an entity id).
@@ -45,6 +58,11 @@ fn mix(h: u64, v: u64) u64 {
     return Rng.splitMix64(&s);
 }
 
+/// A non-negative index from a float, held below 2^63 so the conversion cannot overflow.
+fn index(x: f64) u64 {
+    return @intFromFloat(std.math.clamp(x, 0, 9.0e18));
+}
+
 /// The longest a particle of this lifetime value can live, in seconds.
 fn maxLife(l: value.Scalar) f32 {
     const v = switch (l) {
@@ -62,100 +80,135 @@ fn curveMax(keys: []const value.Key) f32 {
     return m;
 }
 
-/// Writes the instances of `effect` at `now` seconds after it started into `out` and returns how many it wrote. Particles that do
-/// not fit are left out (the oldest are written first). The same `(effect, options, now)` always gives the same instances,
-/// whatever was asked before.
+/// One call's working state.
+const Walk = struct {
+    f: *const Effect,
+    o: Options,
+    t: f64,
+    out: []Instance,
+    n: usize = 0,
+    clip: ?u16,
+    visited: u32 = 0,
+    spent: u32 = 0,
+    full: bool = false,
+
+    /// Starts the particle `seed` born at `born` and, when it is alive at `t`, appends its instance. Sets `full` when it has no room
+    /// for a live particle or the candidate budget is gone.
+    fn put(w: *Walk, seed: u64, born: f64, base: f64) void {
+        if (w.visited == max_candidates or w.n == w.out.len) {
+            w.full = true;
+            return;
+        }
+        w.visited += 1;
+        const f = w.f;
+        const o = w.o;
+        var em: sys.Emitter = .{
+            .effect = f,
+            .rng = Rng.init(seed),
+            .x = o.at[0],
+            .y = o.at[1],
+            .scale = o.scale,
+            .tint = o.tint,
+            .seq = 0,
+            .born_step = 0,
+            .owner = 0,
+            .depth = 0,
+            .clip = w.clip,
+        };
+        const tn: f32 = @floatCast((born - base) / f.duration);
+        var p = sys.initParticle(null, &em, 0, tn);
+        const age: f32 = @floatCast(w.t - born);
+        if (!(age < p.life) or age < 0) return;
+        // Steps this particle may take: its own need, within a share of what the call has left. The later (older) ones get less.
+        const need: u32 = @intFromFloat(@min(@ceil(age / step_seconds), @as(f32, step_budget)));
+        const allowed = @min(need, @max(16, (step_budget -| w.spent) / 32));
+        const h = if (need <= allowed) step_seconds else age / @as(f32, @floatFromInt(@max(allowed, 1)));
+        w.spent += @min(allowed, need);
+        var left = age;
+        while (left > 0) {
+            const dt = @min(left, h);
+            sys.integrate(f, o.scale, dt, .{ .x = &p.x, .y = &p.y, .vx = &p.vx, .vy = &p.vy, .age = &p.age, .rot = &p.rot, .evx = &p.evx, .evy = &p.evy }, p.ox, p.oy, p.life, p.rnd);
+            left -= dt;
+        }
+        p.age = age;
+        const local = f.space == .local;
+        w.out[w.n] = sys.buildInstance(f, if (local) o.at else .{ 0, 0 }, p, sys.regionOf(o.sprites, w.clip, f, p));
+        w.n += 1;
+    }
+};
+
+/// Writes the instances of `effect` at `now` seconds after it started into `out` and returns how many it wrote. The same
+/// `(effect, options, now)` always gives the same instances, whatever was asked before. A `now` that is not finite, or before the
+/// effect starts, gives none; one above 10^12 seconds is held at it.
+///
+/// When `out` is full the oldest particles are left out (see the order rules at the top of the file). Large scenes are bounded by
+/// `max_candidates`, `max_cycles` and `step_budget`: past them the oldest particles are dropped or move in coarser steps.
 pub fn emit(effect: *const Effect, o: Options, now: f64, out: []Instance) usize {
     const f = effect;
-    const t = now - f.start_delay;
-    if (!(t >= 0) or out.len == 0) return 0;
+    if (!std.math.isFinite(now) or out.len == 0) return 0;
+    const t = @min(now, max_time) - f.start_delay;
+    if (!(t >= 0)) return 0;
     const life_max: f64 = maxLife(f.lifetime);
     const d: f64 = f.duration;
 
-    var first_cycle: f64 = 0;
+    var w: Walk = .{ .f = f, .o = o, .t = t, .out = out, .clip = sys.resolveClip(o.sprites, f) };
+
     var last_cycle: f64 = 0;
+    var first_cycle: f64 = 0;
     if (f.looping) {
         last_cycle = @floor(t / d);
         first_cycle = @max(@floor((t - life_max) / d), last_cycle - (max_cycles - 1), 0);
     }
+    const cycles: u64 = index(last_cycle - first_cycle) + 1;
 
-    var n: usize = 0;
-    var cycle = first_cycle;
-    while (cycle <= last_cycle) : (cycle += 1) {
-        const base = cycle * d;
-        const ci: u64 = @intFromFloat(cycle);
+    cycle: for (0..cycles) |back| {
+        const cycle_f = last_cycle - @as(f64, @floatFromInt(back));
+        const base = cycle_f * d;
+        const ci = index(cycle_f);
         // The window of emission times within this cycle whose particles can still be alive.
         const lo = @max(t - life_max - base, 0);
         const hi = @min(t - base, d);
         if (f.emission.rate > 0) {
             const rate: f64 = f.emission.rate;
             const count = @ceil(rate * d - 1e-9);
-            var k = @max(@ceil(lo * rate - 1e-9), 0);
-            const k_end = @min(@floor(hi * rate + 1e-9), count - 1);
-            while (k <= k_end) : (k += 1) {
-                const seed = mix(mix(mix(o.seed, 0), ci), @intFromFloat(k));
-                n = put(f, o, seed, base + k / rate, base, t, out, n) orelse return n;
+            const k_start = @max(@ceil(lo * rate - 1e-9), 0);
+            var k = @min(@floor(hi * rate + 1e-9), count - 1);
+            while (k >= k_start) : (k -= 1) {
+                w.put(mix(mix(mix(o.seed, 0), ci), index(k)), base + k / rate, base);
+                if (w.full) break :cycle;
             }
         }
         for (f.emission.bursts, 0..) |b, bi| {
-            var j: f64 = 0;
+            var j_start: f64 = 0;
             var j_end: f64 = 0;
             if (b.cycles != 1) {
                 const interval: f64 = b.interval;
-                j = @max(@ceil((lo - b.time) / interval), 0);
+                j_start = @max(@ceil((lo - b.time) / interval), 0);
                 j_end = @floor((hi - b.time) / interval + 1e-9);
                 if (b.cycles != 0) j_end = @min(j_end, @as(f64, @floatFromInt(b.cycles)) - 1);
-                j_end = @min(j_end, j + 1023);
+                j_end = @min(j_end, j_start + 1023);
             }
-            while (j <= j_end) : (j += 1) {
+            var j = j_end;
+            while (j >= j_start) : (j -= 1) {
                 const at: f64 = @as(f64, b.time) + j * @as(f64, if (b.cycles == 1) 0 else b.interval);
                 // A repeating burst only fires inside the cycle, like the stateful emitter's window.
                 if (at < lo or at > hi or at >= d) continue;
-                const fire = mix(mix(mix(mix(o.seed, 1 + bi), ci), @intFromFloat(j)), 0);
+                const fire = mix(mix(mix(mix(o.seed, 1 + bi), ci), index(j)), 0);
                 var count: u64 = b.count;
                 if (b.count_max > b.count) {
                     var r = Rng.init(fire);
                     count += r.below(@intCast(@min(@as(u64, b.count_max) - b.count + 1, std.math.maxInt(u32))));
                 }
-                for (0..count) |m| {
-                    n = put(f, o, mix(fire, 1 + m), base + at, base, t, out, n) orelse return n;
+                var m = count;
+                while (m > 0) {
+                    m -= 1;
+                    w.put(mix(fire, 1 + m), base + at, base);
+                    if (w.full) break :cycle;
                 }
             }
         }
     }
-    if (f.renderer.sort == .youngest_first) std.mem.reverse(Instance, out[0..n]);
-    return n;
-}
-
-/// Starts the particle `seed` at `born` and, when it is alive at `t`, appends its instance. Null when `out` is full.
-fn put(f: *const Effect, o: Options, seed: u64, born: f64, base: f64, t: f64, out: []Instance, n: usize) ?usize {
-    var em: sys.Emitter = .{
-        .effect = f,
-        .rng = Rng.init(seed),
-        .x = o.at[0],
-        .y = o.at[1],
-        .scale = o.scale,
-        .tint = o.tint,
-        .seq = 0,
-        .born_step = 0,
-        .owner = 0,
-        .depth = 0,
-        .clip = sys.resolveClip(o.sprites, f),
-    };
-    const tn: f32 = @floatCast((born - base) / f.duration);
-    var p = sys.System.initParticle(null, &em, 0, tn);
-    const age: f32 = @floatCast(t - born);
-    if (!(age < p.life) or age < 0) return n;
-    if (n == out.len) return null;
-    const h = @max(step_seconds, age / max_steps);
-    var left = age;
-    while (left > 0) {
-        const dt = @min(left, h);
-        sys.integrate(f, o.scale, dt, .{ .x = &p.x, .y = &p.y, .vx = &p.vx, .vy = &p.vy, .age = &p.age, .rot = &p.rot, .evx = &p.evx, .evy = &p.evy }, p.ox, p.oy, p.life, p.rnd);
-        left -= dt;
-    }
-    p.age = age;
-    const local = f.space == .local;
-    out[n] = sys.buildInstance(f, if (local) o.at else .{ 0, 0 }, p, sys.regionOf(o.sprites, em.clip, f, p));
-    return n + 1;
+    // The walk went newest first; write oldest first unless the effect draws the youngest first.
+    if (f.renderer.sort != .youngest_first) std.mem.reverse(Instance, out[0..w.n]);
+    return w.n;
 }

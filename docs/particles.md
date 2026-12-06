@@ -193,7 +193,8 @@ the draws that come after it; an effect without `size_y` keeps its stream.
 the direction it moves (`rotation` is added on top) and becomes `width * length + speed_in_pixels_per_second * speed` long, so a
 fast particle leaves a streak and a slow one shrinks back to `width * length`. `speed` is in seconds of travel: 0.05 draws the
 distance covered in 50 ms. The height stays the thickness across the motion. A particle at rest has no direction, so it keeps its
-own rotation. Godot's "align Y to velocity" is the same idea with the other axis, so draw art that points right.
+own rotation. The direction is the velocity the built-in motion gave the particle (start velocity, gravity, drag and the
+`over_lifetime` terms); a custom modifier that moves x and y directly does not turn it. Godot's "align Y to velocity" is the same idea with the other axis, so draw art that points right.
 
 **Built-in shapes.** `texture.builtin` draws a particle from the host's shape distance field instead of a sprite, so a glow, a
 ball or a streak needs no art and no atlas. Each is `size` wide by `size * scale_y` high, with the x axis along the rotation
@@ -286,16 +287,23 @@ is stored. Each particle has an id (its emission index in its cycle, or for a bu
 draws come from GabKit's `Rng` seeded by a hash of `(seed, id)`, and its place at `now` is that start state moved forward in fixed
 steps of `stateless.step_seconds` (1/60) from its birth time with the same integration a `System` uses. So the same
 `(effect, options, now)` always gives the same instances, in any order of calls, at any frame rate, forward or backward, and it
-allocates nothing. Rate emission starts its first particle at time 0 and then every `1 / rate` seconds; a burst fires at its
+allocates nothing. A `now` that is not finite, or before the effect starts, gives no instances. Rate emission starts its first particle at time 0 and then every `1 / rate` seconds; a burst fires at its
 `time` (plus `interval` for repeats); a looping effect starts a new cycle every `duration`.
 
 Options: `seed` (use an entity id so two effects in one frame differ), `at`, `scale`, `tint` and `sprites`, as for `play`. The
 result is not the same particles a `System` would make from the same seed (the draws are keyed by id there, by order here), but
 it looks the same kind of effect. It leaves out what needs state or a system: sub-emitters, custom spawn shapes (they spawn like a
-point) and modifiers, `max_particles` (the size of `out` is the cap, and the oldest particles are written first), `setPosition`
-(the effect does not move) and `renderer.sort` (the order is emission order, reversed for `youngest_first`). The cost is the number
-of live particles times their age in steps, so it suits tens to a few hundred particles per effect, not the 2,000 of a stress
-effect.
+point) and modifiers, `max_particles`, `setPosition` (the effect does not move) and `renderer.sort`.
+
+- **Order and a full buffer.** The size of `out` is the cap. The walk goes newest cycle first, and inside a cycle the rate stream and
+  then each burst, each newest first. When `out` is full it stops, so the oldest particles are the ones left out. The instances are
+  written oldest first, or newest first with `renderer.sort = .youngest_first`. The rate stream and the bursts of one cycle are
+  runs of their own, not merged by birth time, so across them the oldest-first order is by run, not exact.
+- **Cost.** A particle costs one fixed step per 1/60 s of age, so it suits tens to a few hundred particles per effect, not the
+  2,000 of a stress effect. A call is bounded: it starts at most `stateless.max_candidates` (65,536) particles, shares
+  `stateless.step_budget` (about a million) integration steps between them, and looks back at most `stateless.max_cycles` (4,096)
+  cycles of a looping effect. Past the step budget the older particles integrate in coarser steps (the result is still a pure
+  function of the inputs); past the other two the oldest particles are left out. Times above 10^12 seconds are held at it.
 
 ### Hooks
 
@@ -388,7 +396,7 @@ const used = host.particles.particleLayers(&layers, &records, instances[0..n], s
   use `world`, which draws one command per instance in emit order.
 - An instance without a region is a solid square, which the particle layer cannot draw: `particleInstances` skips it and
   counts it in `diag.solids`. `host.particles.solids(&squares, instances[0..n], view)` writes those as `gpu.World` solid
-  squares (the same ones `world` draws, without rotation) to submit as a `.world` layer after the particle layers, so
+  squares (the same ones `world` draws, without rotation, `size * scale_y` high) to submit as a `.world` layer after the particle layers, so
   they sit on top rather than in emit order. `fx-preview` does this, so an effect without a `.texture` draws fully in
   both modes.
 - Built-in shapes (`Instance.builtin`) have no region and no sprite. The particle layer skips them and counts them in
@@ -405,6 +413,9 @@ const used = host.particles.particleLayers(&layers, &records, instances[0..n], s
 - The army sprite layer (`Layer.sprites`) has no rotation, per-sprite tint or per-sprite blend, so it cannot draw
   fading, spinning particles. `spriteInstances` fills its 16-byte records anyway for the cases it fits (a crowd of upright,
   uniformly coloured particles; the layer carries one tint and blend); it drops rotation, colour and the height scale, and skips built-ins.
+- A sprite instance whose height scale is zero, negative or not finite draws nothing in the particle layer and UI nodes (a
+  `scale_y` of 0 in a record would mean "same as the width"). A solid square cannot follow `renderer.stretch`, so a stretched
+  effect needs a sprite or a built-in shape.
 - UI particle nodes (`uiParticles`) draw sprites only for now: built-in shapes in a UI effect are skipped and counted in `diag.shapes`.
 - On the 2,000-particle `stress.zon` (additive, one blend) the particle layer draws in 1 draw with about 63 KB uploaded
   per frame against 634 KB for `world`, and the drawer's prepare plus staging drops from about 0.077 ms to 0.0024 ms

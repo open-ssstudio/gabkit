@@ -453,3 +453,34 @@ test "the height scale reaches the particle record and the world sprite" {
     try near(2, cmd[0].sprite.dst.w);
     try near(1, cmd[0].sprite.dst.h);
 }
+
+test "a flattened particle (height 0, negative or NaN) is skipped, never drawn as a full square" {
+    const set = fakeSet(premultiplied);
+    var flat = instance(1, 10, 20, 8, 0);
+    var square = instance(1, 10, 20, 8, 0);
+    square.scale_y = 1;
+    var rec: [4]gpu.ParticleInstance = undefined;
+    for ([_]f32{ 0, -0.5, std.math.nan(f32), std.math.inf(f32) }) |y| {
+        flat.scale_y = y;
+        const list = [_]Instance{ flat, square };
+        try std.testing.expectEqual(@as(usize, 1), adapter.particleInstances(&rec, &list, set, null, .premultiplied_alpha));
+        try std.testing.expectEqual(@as(f32, 0), rec[0].scale_y);
+        const batches = [_]FakeBatch{.{ .node = 1, .instances = &list }};
+        var out: [4]gpu.UiParticles = undefined;
+        var scratch: [4]gpu.ParticleInstance = undefined;
+        const sheet: gpu.SpriteSheet = .{ .texture = texture, .regions = @ptrFromInt(16), .region_count = 2 };
+        const lists = adapter.uiParticles(&out, &scratch, &batches, set, sheet, null);
+        try std.testing.expectEqual(@as(usize, 1), lists.len);
+        try std.testing.expectEqual(@as(usize, 1), lists[0].instances.len);
+    }
+}
+
+test "a solid square keeps its height from scale_y" {
+    var i = instance(Instance.no_region, 10, 20, 8, 0);
+    i.scale_y = 0.25;
+    var out: [1]gpu.World = undefined;
+    try std.testing.expectEqual(@as(usize, 1), adapter.solids(&out, &[_]Instance{i}, .{ .scale = 2 }));
+    try near(16, out[0].solid.dst.w);
+    try near(4, out[0].solid.dst.h);
+    try near(40 - 2, out[0].solid.dst.y);
+}

@@ -43,6 +43,13 @@ fn yScale(i: anytype) f32 {
     return if (@hasField(@TypeOf(i), "scale_y")) i.scale_y else 1;
 }
 
+/// Whether a sprite instance has something to draw: a size and a height above zero. A zero height must be skipped, because a
+/// `ParticleInstance.scale_y` of 0 means "same as the width" and would pop the flattened particle to a full square.
+fn drawable(i: anytype) bool {
+    const y = yScale(i);
+    return i.size > 0 and y > 0 and std.math.isFinite(y);
+}
+
 fn badRegion(diag: ?*Diag) void {
     if (diag) |d| d.unknown_regions +|= 1;
 }
@@ -89,11 +96,12 @@ fn byte(v: f32) u8 {
 
 fn solidSquare(i: anytype, view: View) gpu.World {
     const size = i.size * view.scale;
+    const height = size * yScale(i);
     const cx = view.origin[0] + i.x * view.scale;
     const cy = view.origin[1] + i.y * view.scale;
     const blend = hostBlend(i.blend, false);
     return .{ .solid = .{
-        .dst = .{ .x = cx - size / 2, .y = cy - size / 2, .w = size, .h = size },
+        .dst = .{ .x = cx - size / 2, .y = cy - height / 2, .w = size, .h = height },
         .tint = tint(i.color, blend),
         .blend = blend,
     } };
@@ -101,7 +109,8 @@ fn solidSquare(i: anytype, view: View) gpu.World {
 
 /// Writes one solid square `gpu.World` per region-less instance (`no_region`), in order, and returns how many fit in
 /// `out`: the particles `particleInstances` skips. Submit them as a `.world` layer after the particle layers; they do
-/// not interleave with the sprites by emit order, and they do not rotate.
+/// not interleave with the sprites by emit order, and they do not rotate: a solid square cannot follow `renderer.stretch`, so a
+/// stretched effect needs a sprite or a built-in shape (it keeps the height from `scale_y`).
 pub fn solids(out: []gpu.World, instances: anytype, view: View) usize {
     const list: []const std.meta.Elem(@TypeOf(instances)) = instances;
     var n: usize = 0;
@@ -262,7 +271,7 @@ pub fn particleInstances(out: []gpu.ParticleInstance, instances: anytype, set: a
             if (diag) |d| d.solids +|= 1;
             continue;
         }
-        if (i.region >= set.regions.len or i.size <= 0) continue;
+        if (i.region >= set.regions.len or !drawable(i)) continue;
         const r = set.regions[i.region];
         if (hostBlend(i.blend, set.pages[r.page].alpha == alpha_premultiplied) != blend) continue;
         if (n == out.len) break;
@@ -349,7 +358,7 @@ pub fn uiParticles(out: []gpu.UiParticles, scratch: []gpu.ParticleInstance, batc
                 if (diag) |d| d.solids +|= 1;
                 continue;
             }
-            if (i.region >= set.regions.len or i.size <= 0) continue;
+            if (i.region >= set.regions.len or !drawable(i)) continue;
             const r = set.regions[i.region];
             counts[blendIndex(hostBlend(i.blend, set.pages[r.page].alpha == alpha_premultiplied))] += 1;
         }
@@ -362,7 +371,7 @@ pub fn uiParticles(out: []gpu.UiParticles, scratch: []gpu.ParticleInstance, batc
             at += count;
         }
         for (list) |i| {
-            if (isBuiltin(i) or i.region == @TypeOf(i).no_region or i.region >= set.regions.len or i.size <= 0) continue;
+            if (isBuiltin(i) or i.region == @TypeOf(i).no_region or i.region >= set.regions.len or !drawable(i)) continue;
             const r = set.regions[i.region];
             const bi = blendIndex(hostBlend(i.blend, set.pages[r.page].alpha == alpha_premultiplied));
             const slot = starts[bi] + fill[bi];

@@ -232,7 +232,7 @@ test "a stateless particle follows the documented integration" {
     try near(60, out[0].x, 1e-2);
 }
 
-test "stateless honours scale, tint, local space and youngest_first, and fills only what fits" {
+test "stateless honours tint and youngest_first, and a full buffer keeps the youngest" {
     var fx = stream;
     fx.renderer.sort = .youngest_first;
     var a: [256]Instance = undefined;
@@ -240,13 +240,85 @@ test "stateless honours scale, tint, local space and youngest_first, and fills o
     const n = p.stateless.emit(&stream, .{ .seed = 5 }, 1.9, &a);
     const m = p.stateless.emit(&fx, .{ .seed = 5 }, 1.9, &b);
     try testing.expectEqual(n, m);
-    for (a[0..n], 0..) |inst, i| try testing.expectEqualDeep(&inst, &b[n - 1 - i]);
+    for (a[0..n], 0..) |inst, i| try testing.expectEqualDeep(inst, b[n - 1 - i]);
 
     const tinted = p.stateless.emit(&stream, .{ .seed = 5, .tint = .{ 0.5, 1, 1, 1 } }, 1.9, &b);
     try testing.expectEqual(n, tinted);
     try near(a[0].color[0] * 0.5, b[0].color[0], 1e-6);
 
+    // Three slots: the three youngest, oldest first (and newest first for youngest_first).
     var few: [3]Instance = undefined;
     try testing.expectEqual(@as(usize, 3), p.stateless.emit(&stream, .{ .seed = 5 }, 1.9, &few));
-    try testing.expectEqualDeep(&a[0], &few[0]);
+    try testing.expectEqualDeep(a[n - 3 .. n], few[0..3]);
+    var few_young: [3]Instance = undefined;
+    try testing.expectEqual(@as(usize, 3), p.stateless.emit(&fx, .{ .seed = 5 }, 1.9, &few_young));
+    for (few_young, 0..) |inst, i| try testing.expectEqualDeep(a[n - 1 - i], inst);
+}
+
+test "a full buffer drops the oldest particles of a rate stream" {
+    // Speed 100 to the right, ten a second, a second of life: at 3.55 the youngest three were born at 3.5, 3.4 and 3.3.
+    const fx: Effect = .{ .looping = true, .duration = 1, .lifetime = .{ .constant = 1 }, .speed = .{ .constant = 100 }, .shape = .{ .angle = 0 }, .emission = .{ .rate = 10 } };
+    var out: [3]Instance = undefined;
+    try testing.expectEqual(@as(usize, 3), p.stateless.emit(&fx, .{}, 3.55, &out));
+    try near(25, out[0].x, 0.05);
+    try near(15, out[1].x, 0.05);
+    try near(5, out[2].x, 0.05);
+    var young = fx;
+    young.renderer.sort = .youngest_first;
+    try testing.expectEqual(@as(usize, 3), p.stateless.emit(&young, .{}, 3.55, &out));
+    try near(5, out[0].x, 0.05);
+    try near(25, out[2].x, 0.05);
+}
+
+test "a time that is not finite gives nothing, and a huge one neither panics nor loops" {
+    var out: [8]Instance = undefined;
+    const looping: Effect = .{ .looping = true, .duration = 0.5, .lifetime = .{ .constant = 1 }, .emission = .{ .rate = 4, .bursts = &.{.{ .time = 0.1, .count = 2, .cycles = 0, .interval = 0.05 }} } };
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64), -1 }) |t| try testing.expectEqual(@as(usize, 0), p.stateless.emit(&looping, .{}, t, &out));
+    for ([_]f64{ 1e15, 1e300, std.math.floatMax(f64), 9.007199254740993e15 }) |t| _ = p.stateless.emit(&looping, .{}, t, &out);
+    // A tiny cycle and interval with a huge time still end.
+    const tiny: Effect = .{ .looping = true, .duration = 1e-9, .lifetime = .{ .constant = 1 }, .emission = .{ .rate = 1e5, .bursts = &.{.{ .count = 1, .cycles = 0, .interval = 1e-12 }} } };
+    _ = p.stateless.emit(&tiny, .{}, 1e300, &out);
+    _ = p.stateless.emit(&tiny, .{}, 5, &out);
+}
+
+test "a heavy call is bounded and still a pure function of its inputs" {
+    const heavy: Effect = .{ .looping = true, .duration = 1, .lifetime = .{ .constant = 100 }, .speed = .{ .constant = 50 }, .gravity = .{ 0, 10 }, .emission = .{ .rate = 100_000 } };
+    const out = try testing.allocator.alloc(Instance, 70_000);
+    defer testing.allocator.free(out);
+    const again = try testing.allocator.alloc(Instance, 70_000);
+    defer testing.allocator.free(again);
+    const n = p.stateless.emit(&heavy, .{ .seed = 9 }, 50, out);
+    try testing.expect(n > 0 and n <= p.stateless.max_candidates);
+    try testing.expectEqual(n, p.stateless.emit(&heavy, .{ .seed = 9 }, 50, again));
+    try testing.expectEqualDeep(out[0..n], again[0..n]);
+    // A looping effect whose particles outlive thousands of cycles walks a bounded number of them.
+    const cycles: Effect = .{ .looping = true, .duration = 0.01, .lifetime = .{ .constant = 100 }, .emission = .{ .rate = 100 } };
+    _ = p.stateless.emit(&cycles, .{}, 50, out);
+}
+
+test "a start height draws once from the stream, whatever the sampled size" {
+    const base: Effect = .{ .emission = burst_one, .lifetime = .{ .constant = 2 }, .rotation = .{ .range = .{ 0, 360 } }, .size_y = .{ .constant = 5 } };
+    var zero = base;
+    zero.size = .{ .constant = 0 };
+    var ten = base;
+    ten.size = .{ .constant = 10 };
+    const a = try one(&zero, 0.25);
+    const b = try one(&ten, 0.25);
+    try near(a.rotation, b.rotation, 1e-6);
+    try near(0.5, b.scale_y, 1e-5);
+}
+
+test "an infinite time scale or step pauses the system" {
+    const fx: Effect = .{ .emission = burst_one, .lifetime = .{ .constant = 4 }, .speed = .{ .constant = 64 }, .shape = .{ .angle = 0 } };
+    var s = try System.init(testing.allocator, .{ .max_particles = 8, .max_emitters = 2 });
+    defer s.deinit();
+    _ = s.play(&fx, .{ 0, 0 }, .{ .seed = 3 });
+    var out: [8]Instance = undefined;
+    s.step(1.0 / 64.0);
+    s.time_scale = std.math.inf(f32);
+    s.step(1);
+    s.time_scale = 1;
+    s.step(std.math.inf(f32));
+    _ = s.emit(&out);
+    try near(1, out[0].x, 1e-3);
 }

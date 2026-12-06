@@ -166,8 +166,8 @@ pub const System = struct {
     rng: Rng,
     sprites: ?anim.SpriteSet,
     max_emitters: u32,
-    /// Multiplies the `dt` of every `step`: 0.5 is slow motion, 0 pauses the system (nothing is emitted, nothing moves). Negative
-    /// and NaN values pause it too. Set it any time; it changes how fast the particles live, not how they look.
+    /// Multiplies the `dt` of every `step`: 0.5 is slow motion, 0 pauses the system (nothing is emitted, nothing moves). Negative,
+    /// NaN and infinite values pause it too. Set it any time; it changes how fast the particles live, not how they look.
     time_scale: f32 = 1,
     step_id: u32 = 0,
     next_emitter_seq: u32 = 0,
@@ -323,7 +323,7 @@ pub const System = struct {
     pub fn step(s: *System, frame_dt: f32) void {
         if (s.reentered("step")) return;
         const dt = frame_dt * s.time_scale;
-        if (!(dt > 0)) return;
+        if (!(dt > 0 and std.math.isFinite(dt))) return;
         s.step_id +%= 1;
         var i: u32 = 0;
         // Emitters played during this loop (sub-emitters) carry `born_step == step_id` and wait for the next step.
@@ -444,102 +444,6 @@ pub const System = struct {
         s.stats.spawned += 1;
         const world = f.space == .world;
         for (f.sub_emitters.on_birth) |*sub| s.spawnChild(ei, sub, (if (world) 0 else em.x) + p.x, (if (world) 0 else em.y) + p.y, p.color);
-    }
-
-    /// A new particle of `em`'s effect, drawn from `em.rng` at normalized cycle time `tn`. Without a system (`null`, the stateless
-    /// path) a custom spawn shape spawns like a point.
-    pub fn initParticle(s: ?*System, em: *Emitter, ei: u32, tn: f32) Particle {
-        const f = em.effect;
-        const r = &em.rng;
-        const sc = em.scale;
-        const life = @max(f.lifetime.sample(tn, r.float01()), 0.001);
-        const speed = f.speed.sample(tn, r.float01()) * sc;
-        const size = @max(f.size.sample(tn, r.float01()), 0) * sc;
-        // A height draws from the stream only when the effect sets one, so effects without it keep their random sequence.
-        const aspect: f32 = if (f.size_y) |sy| (if (size > 0) @max(sy.sample(tn, r.float01()), 0) * sc / size else 1) else 1;
-        const rot = f.rotation.sample(tn, r.float01());
-        const cu = r.float01();
-        var color = f.color.sample(cu, cu);
-        for (&color, em.tint) |*c, t| c.* *= t;
-
-        const sh = f.shape;
-        const ua = r.float01();
-        const ub = r.float01();
-        const jitter = (r.float01() - 0.5) * sh.spread;
-        var px: f32 = 0;
-        var py: f32 = 0;
-        var dir = sh.angle + jitter;
-        switch (sh.kind) {
-            .point => {},
-            .circle => {
-                const a = sh.angle + (ua - 0.5) * sh.arc;
-                const rad = if (sh.edge) sh.radius else sh.radius * @sqrt(ub);
-                px = rad * @cos(a * deg_to_rad);
-                py = rad * @sin(a * deg_to_rad);
-                dir = a + jitter;
-            },
-            .rectangle => if (sh.edge) {
-                // The outline, walked clockwise from the top-left corner by `ua`; `ub` is drawn and unused so the
-                // stream of random draws does not depend on `edge`.
-                const w = sh.size[0];
-                const h = sh.size[1];
-                const d = ua * 2 * (w + h);
-                if (d < w) {
-                    px = d - w / 2;
-                    py = -h / 2;
-                } else if (d < w + h) {
-                    px = w / 2;
-                    py = d - w - h / 2;
-                } else if (d < 2 * w + h) {
-                    px = w / 2 - (d - w - h);
-                    py = h / 2;
-                } else {
-                    px = -w / 2;
-                    py = h / 2 - (d - 2 * w - h);
-                }
-            } else {
-                px = (ua - 0.5) * sh.size[0];
-                py = (ub - 0.5) * sh.size[1];
-            },
-            .line => px = (ua - 0.5) * sh.length,
-            .custom => if (em.shape_hook != 0) if (s) |sys| {
-                const hook = sys.shapes.hooks[em.shape_hook - 1];
-                sys.in_hook = true;
-                const out = hook.vtable.sample(hook.owner, &.{ .rng = r, .scale = sc, .shape = &sh, .time = tn, .u = .{ ua, ub }, .jitter = jitter });
-                sys.in_hook = false;
-                px = if (std.math.isFinite(out.x)) out.x else 0;
-                py = if (std.math.isFinite(out.y)) out.y else 0;
-                if (out.dir) |d| dir = if (std.math.isFinite(d)) d else dir;
-            },
-        }
-        if (sh.random_direction) dir = r.float01() * 360;
-        const dx = @cos(dir * deg_to_rad);
-        const dy = @sin(dir * deg_to_rad);
-
-        const world = f.space == .world;
-        const x = (if (world) em.x else 0) + px * sc;
-        const y = (if (world) em.y else 0) + py * sc;
-        const start_frame: u16 = if (f.texture.random_start) @truncate(r.next() >> 48) else 0;
-        return .{
-            .emitter = ei,
-            .seq = 0,
-            .x = x,
-            .y = y,
-            .vx = dx * speed,
-            .vy = dy * speed,
-            .ox = if (world) em.x else 0,
-            .oy = if (world) em.y else 0,
-            .age = 0,
-            .life = life,
-            .size = size,
-            .rot = rot,
-            .color = color,
-            .rnd = @truncate(r.next() >> 32),
-            .start_frame = start_frame,
-            .aspect = aspect,
-            .evx = dx * speed,
-            .evy = dy * speed,
-        };
     }
 
     fn spawnChild(s: *System, parent: u32, sub: *const fx.SubEmitter, x: f32, y: f32, color: value.Color) void {
@@ -872,6 +776,105 @@ pub fn resolveClip(sprites: ?anim.SpriteSet, effect: *const Effect) ?u16 {
         if (std.mem.eql(u8, set.nameText(n), name)) return @intCast(i);
     }
     return null;
+}
+
+/// A new particle of `em`'s effect, drawn from `em.rng` at normalized cycle time `tn`. Without a system (`null`, the stateless
+/// path) a custom spawn shape spawns like a point.
+pub fn initParticle(s: ?*System, em: *Emitter, ei: u32, tn: f32) Particle {
+    const f = em.effect;
+    const r = &em.rng;
+    const sc = em.scale;
+    const life = @max(f.lifetime.sample(tn, r.float01()), 0.001);
+    const speed = f.speed.sample(tn, r.float01()) * sc;
+    const size = @max(f.size.sample(tn, r.float01()), 0) * sc;
+    // A height draws once from the stream when the effect sets one, whatever the sampled size, so effects without it keep their random sequence.
+    const aspect: f32 = if (f.size_y) |sy| blk: {
+        const height = @max(sy.sample(tn, r.float01()), 0) * sc;
+        break :blk if (size > 0) height / size else 1;
+    } else 1;
+    const rot = f.rotation.sample(tn, r.float01());
+    const cu = r.float01();
+    var color = f.color.sample(cu, cu);
+    for (&color, em.tint) |*c, t| c.* *= t;
+
+    const sh = f.shape;
+    const ua = r.float01();
+    const ub = r.float01();
+    const jitter = (r.float01() - 0.5) * sh.spread;
+    var px: f32 = 0;
+    var py: f32 = 0;
+    var dir = sh.angle + jitter;
+    switch (sh.kind) {
+        .point => {},
+        .circle => {
+            const a = sh.angle + (ua - 0.5) * sh.arc;
+            const rad = if (sh.edge) sh.radius else sh.radius * @sqrt(ub);
+            px = rad * @cos(a * deg_to_rad);
+            py = rad * @sin(a * deg_to_rad);
+            dir = a + jitter;
+        },
+        .rectangle => if (sh.edge) {
+            // The outline, walked clockwise from the top-left corner by `ua`; `ub` is drawn and unused so the
+            // stream of random draws does not depend on `edge`.
+            const w = sh.size[0];
+            const h = sh.size[1];
+            const d = ua * 2 * (w + h);
+            if (d < w) {
+                px = d - w / 2;
+                py = -h / 2;
+            } else if (d < w + h) {
+                px = w / 2;
+                py = d - w - h / 2;
+            } else if (d < 2 * w + h) {
+                px = w / 2 - (d - w - h);
+                py = h / 2;
+            } else {
+                px = -w / 2;
+                py = h / 2 - (d - 2 * w - h);
+            }
+        } else {
+            px = (ua - 0.5) * sh.size[0];
+            py = (ub - 0.5) * sh.size[1];
+        },
+        .line => px = (ua - 0.5) * sh.length,
+        .custom => if (em.shape_hook != 0) if (s) |sys| {
+            const hook = sys.shapes.hooks[em.shape_hook - 1];
+            sys.in_hook = true;
+            const out = hook.vtable.sample(hook.owner, &.{ .rng = r, .scale = sc, .shape = &sh, .time = tn, .u = .{ ua, ub }, .jitter = jitter });
+            sys.in_hook = false;
+            px = if (std.math.isFinite(out.x)) out.x else 0;
+            py = if (std.math.isFinite(out.y)) out.y else 0;
+            if (out.dir) |d| dir = if (std.math.isFinite(d)) d else dir;
+        },
+    }
+    if (sh.random_direction) dir = r.float01() * 360;
+    const dx = @cos(dir * deg_to_rad);
+    const dy = @sin(dir * deg_to_rad);
+
+    const world = f.space == .world;
+    const x = (if (world) em.x else 0) + px * sc;
+    const y = (if (world) em.y else 0) + py * sc;
+    const start_frame: u16 = if (f.texture.random_start) @truncate(r.next() >> 48) else 0;
+    return .{
+        .emitter = ei,
+        .seq = 0,
+        .x = x,
+        .y = y,
+        .vx = dx * speed,
+        .vy = dy * speed,
+        .ox = if (world) em.x else 0,
+        .oy = if (world) em.y else 0,
+        .age = 0,
+        .life = life,
+        .size = size,
+        .rot = rot,
+        .color = color,
+        .rnd = @truncate(r.next() >> 32),
+        .start_frame = start_frame,
+        .aspect = aspect,
+        .evx = dx * speed,
+        .evy = dy * speed,
+    };
 }
 
 /// The fields of one particle that a step changes.
