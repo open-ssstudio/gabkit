@@ -1534,7 +1534,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   median start-to-start time of consecutive timed frames (every frame the drawer renders has a sequence number, and an interval is taken only between two
   consecutive ones: a frame that was not collected, was read late or fell in a switch off and on never stretches it) and `busy` is `frame_ms` over it: with a frame cap or vsync, a `busy` well under about 0.5 means the GPU
   sat idle most of the time and may have downclocked, so every row is inflated (an RTX measured at 210 MHz under a 60 Hz cap read about 8.5 times high): quote
-  uncapped runs. The labels:
+  uncapped runs (`gk-ctl profile gpu-sync-on` or `uncap-on` presents uncapped and `clock` shows the NVIDIA clock: [dev-loop.md](dev-loop.md) "Measuring GPU time"). The labels:
 
   | Label | Pass |
   |---|---|
@@ -1566,7 +1566,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   stop and resume recording; `profile` shows `gpu_passes` and `gpu_passes_split`. Off for good: Metal (iOS, macOS: the patch is not linked and the code
   is dead at compile time), a headless video driver (`offscreen`, `dummy`; tests that want it pass `.gpu_timing = true`) and a GPU
   that cannot take timestamps.
-- **`gk-ctl gpu` / `get gpu`.** `{"pipeline_cache":{...},"gpu_timing":{"enabled","state","reason","scene_split","frames","window","lost","dropped_passes","period_ns","valid_bits","frame_ms":{"median","p90"},"passes_ms":{...},"gap_ms":{...},"interval_ms","busy"},"passes":[{"label","median_ms","p90_ms","count","frames"},...]}`,
+- **`gk-ctl gpu` / `get gpu`.** `{"pipeline_cache":{...},"gpu_timing":{"enabled","state","reason","scene_split","frames","window","lost","dropped_passes","period_ns","valid_bits","frame_ms":{"median","p90"},"passes_ms":{...},"gap_ms":{...},"interval_ms","busy"},"passes":[{"label","median_ms","p90_ms","count","frames"},...],"present":{"mode","uncapped","uncap_enabled","measuring","active"},"clock":{"source","state","mhz","max_mhz",...}}`,
   `passes` slowest first. For a phone, `gk-ctl --adb PACKAGE gpu`; in a game `host.gpu.gpu_timing.stats()` gives the same numbers (`row`,
   `ranked`, `frameSummary`).
 - **Desktop sample.** `zig build crowd-demo -- --fog --ao --bench --gpu-passes` (or `--ground-fog`) renders the scene headless with timing on and prints the `get gpu` reply.

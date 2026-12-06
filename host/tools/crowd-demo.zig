@@ -1771,6 +1771,7 @@ const Mode = union(enum) { shot: [:0]const u8, video: []const u8, bench, check }
 
 pub fn main(init: std.process.Init) !void {
     defer sdl.SDL_Quit();
+    defer if (comptime gpu.gpu_clock.available) gpu.gpu_clock.stop();
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     run(init, args[1..]) catch |failure| {
         std.debug.print("crowd-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });

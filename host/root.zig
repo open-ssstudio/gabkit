@@ -303,6 +303,7 @@ test {
     _ = @import("tests/fog3d.zig");
     _ = @import("tests/gpu_timing.zig");
     _ = @import("src/gpu/gpu_timing.zig");
+    _ = @import("src/gpu/clock.zig");
     _ = @import("tests/classic_fog3d.zig");
     _ = @import("tests/ao3d.zig");
     _ = @import("tests/flat3d.zig");

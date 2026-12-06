@@ -424,7 +424,7 @@ const Demo = struct {
         // The pack holds exactly the pages this build expects.
         if (pack.find(gk_assets.pageId(horde_id, page_count, false)) != null) return error.UnexpectedSpritePage;
         d.set = try anim.SpriteSet.load(blob);
-        d.drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
+        d.drawer = try gpu.Drawer.init(a, device, .{ .linear = true, .gpu_timing = host.profiler.enabled and !gpu.Device.videoIsHeadless() });
         errdefer d.drawer.deinit();
         // Pipelines for every material are built here, never mid-frame.
         if (mode.materials and !mode.legacy) try d.drawer.enableMaterials();

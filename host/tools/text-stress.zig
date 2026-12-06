@@ -164,6 +164,7 @@ const Window = struct {
         if (!no_vsync) {
             if (!sdl.SDL_SetGPUSwapchainParameters(device, window, sdr, sdl.SDL_GPU_PRESENTMODE_VSYNC))
                 return error.VsyncUnavailable;
+            host.gpu.gpu_clock.noteGamePresent(sdl.SDL_GPU_PRESENTMODE_VSYNC, sdr);
             return;
         }
         const choices = .{
@@ -175,6 +176,7 @@ const Window = struct {
                 sdl.SDL_SetGPUSwapchainParameters(device, window, sdr, choice[0]))
             {
                 std.debug.print("Present mode: {s}\n", .{choice[1]});
+                host.gpu.gpu_clock.noteGamePresent(choice[0], sdr);
                 return;
             }
         }

@@ -13,6 +13,7 @@ const Code = wire.Code;
 const protocol = @import("protocol.zig");
 const profiler = @import("../profiler.zig");
 const gpu_timing = @import("../gpu/gpu_timing.zig");
+const gpu_clock = @import("../gpu/clock.zig");
 const net = @import("net.zig");
 const Json = protocol.Json;
 const Writer = std.Io.Writer;
@@ -895,9 +896,9 @@ pub const Control = struct {
             if (std.mem.eql(u8, action, "show")) p.overlay = true else if (std.mem.eql(u8, action, "hide")) p.overlay = false else if (std.mem.eql(u8, action, "toggle")) p.overlay = !p.overlay else if (std.mem.eql(u8, action, "gpu_sync_on")) p.gpu_sync = true else if (std.mem.eql(u8, action, "gpu_sync_off")) p.gpu_sync = false else if (std.mem.eql(u8, action, "gpu_split_on")) {
                 p.gpu_sync = true;
                 p.gpu_split = true;
-            } else if (std.mem.eql(u8, action, "gpu_split_off")) p.gpu_split = false else if (std.mem.eql(u8, action, "gpu_passes_on")) gpu_timing.enabled = true else if (std.mem.eql(u8, action, "gpu_passes_off")) gpu_timing.enabled = false else if (std.mem.eql(u8, action, "gpu_passes_split_on")) gpu_timing.scene_split = true else if (std.mem.eql(u8, action, "gpu_passes_split_off")) gpu_timing.scene_split = false else if (std.mem.eql(u8, action, "read") or std.mem.eql(u8, action, "top") or std.mem.eql(u8, action, "zones") or std.mem.eql(u8, action, "spikes") or std.mem.eql(u8, action, "capture")) {} else return c.failStructured(
+            } else if (std.mem.eql(u8, action, "gpu_split_off")) p.gpu_split = false else if (std.mem.eql(u8, action, "uncap_on")) p.uncap = true else if (std.mem.eql(u8, action, "uncap_off")) p.uncap = false else if (std.mem.eql(u8, action, "gpu_passes_on")) gpu_timing.enabled = true else if (std.mem.eql(u8, action, "gpu_passes_off")) gpu_timing.enabled = false else if (std.mem.eql(u8, action, "gpu_passes_split_on")) gpu_timing.scene_split = true else if (std.mem.eql(u8, action, "gpu_passes_split_off")) gpu_timing.scene_split = false else if (std.mem.eql(u8, action, "read") or std.mem.eql(u8, action, "top") or std.mem.eql(u8, action, "zones") or std.mem.eql(u8, action, "spikes") or std.mem.eql(u8, action, "capture")) {} else return c.failStructured(
                 .invalid_arg,
-                "profile action must be read, top, show, hide, toggle, gpu_sync_on, gpu_sync_off, gpu_split_on, gpu_split_off, gpu_passes_on, gpu_passes_off, gpu_passes_split_on, gpu_passes_split_off, zones, spikes or capture",
+                "profile action must be read, top, show, hide, toggle, gpu_sync_on, gpu_sync_off, gpu_split_on, gpu_split_off, uncap_on, uncap_off, gpu_passes_on, gpu_passes_off, gpu_passes_split_on, gpu_passes_split_off, zones, spikes or capture",
                 "See the profile commands in gk-ctl --help.",
             );
         }
@@ -929,7 +930,7 @@ pub const Control = struct {
         }
         var r = c.reply(true);
         r.overflow_hint = "Try fewer frames or use a capture with gk-prof.";
-        r.print(",\"overlay\":{},\"gpu_passes\":{},\"gpu_passes_split\":{},", .{ p.overlay, gpu_timing.enabled, gpu_timing.scene_split });
+        r.print(",\"overlay\":{},\"gpu_passes\":{},\"gpu_passes_split\":{},\"uncap\":{},\"present_mode\":\"{s}\",", .{ p.overlay, gpu_timing.enabled, gpu_timing.scene_split, p.uncap, @tagName(gpu_clock.presentMode()) });
         p.writeJson(&r.w, @min(req.frames orelse req.n orelse 30, max_profile_frames)) catch {
             r.failed = true;
         };
@@ -1561,6 +1562,11 @@ test "live control answers over a real socket, in order, with the scripted steps
             gpu_timing.enabled = old_passes;
             gpu_timing.scene_split = old_passes_split;
         }
+        const old_uncap = p.uncap;
+        defer p.uncap = old_uncap;
+        try r.expectReply("{\"cmd\":\"profile\",\"action\":\"uncap_on\"}", &.{ "\"uncap\":true", "\"present_mode\":\"vsync\"" });
+        try std.testing.expect(p.uncap and p.measuring());
+        try r.expectReply("{\"cmd\":\"profile\",\"action\":\"uncap_off\"}", &.{ "\"uncap\":false" });
         try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_passes_off\"}", &.{ "\"gpu_passes\":false" });
         try std.testing.expect(!gpu_timing.enabled);
         try r.expectReply("{\"cmd\":\"profile\",\"action\":\"gpu_passes_on\"}", &.{ "\"gpu_passes\":true" });

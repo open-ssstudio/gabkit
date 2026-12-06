@@ -162,7 +162,7 @@ pub fn build(b: *std.Build) void {
     b.step("test-classic-fog", "Run the classic distance fog tests: the CPU maths and the pixels of every metric").dependOn(&b.addRunArtifact(classic_fog_tests).step);
     const pipeline_cache_tests = b.addTest(.{ .name = "pipeline-cache-tests", .root_module = debug.host, .filters = &.{ "pipeline_cache.test.", "the pipeline cache is saved" } });
     b.step("test-pipeline-cache", "Run the Vulkan pipeline cache tests: blob check, atomic write, save and load on a real device").dependOn(&b.addRunArtifact(pipeline_cache_tests).step);
-    const gpu_timing_tests = b.addTest(.{ .name = "gpu-timing-tests", .root_module = debug.host, .filters = &.{ "gpu_timing.test.", "GPU pass timing", "live control answers over a real socket" } });
+    const gpu_timing_tests = b.addTest(.{ .name = "gpu-timing-tests", .root_module = debug.host, .filters = &.{ "gpu_timing.test.", "gpu.clock.test.", "GPU pass timing", "live control answers over a real socket" } });
     b.step("test-gpu-timing", "Run the per-pass GPU timing tests: the rolling store, timestamps on a real Vulkan device, and the live-control test (its gpu_passes actions)").dependOn(&b.addRunArtifact(gpu_timing_tests).step);
     const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "hw_counters.test", "cache_topology.test", "allocations in an event handler", "profiler budget fails", "window present records", "power.test", "thermal.test", "haptics.test" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
