@@ -73,12 +73,20 @@ pub const LimitMode = enum {
     /// `Mixer.droppedCommands` does not count it.
     drop_new,
 };
+/// The priority a clip or play has when none is set: in the middle of the `u8` range, so there is room on both sides.
+pub const default_priority: u8 = 128;
 pub const ClipOptions = struct {
     bus: usize = 0,
     /// The most copies of this clip that play at once.
     max_voices: usize = 4,
     /// What a play does when `max_voices` copies are already playing.
     at_limit: LimitMode = .steal_oldest,
+    /// How much the sound matters when voices run out, as in Unity and FMOD: 0 is the most important and 255 the least.
+    /// When a limit makes room by fading out a voice, the voice with the largest number goes first, and the oldest of
+    /// those if several tie. A new play that is less important than that voice is skipped instead. Equal priorities
+    /// favour the new play, so with the default on every clip the mixer steals the oldest voice, as it always did.
+    /// `PlayOptions.priority` overrides it per play.
+    priority: u8 = default_priority,
 };
 /// A copy limit shared by every play that names it, whatever clip it plays: all the variations of a sound cue, or a
 /// class of sounds such as "boss sounds". Make one with `Mixer.voiceGroup`.
@@ -127,6 +135,8 @@ pub const PlayOptions = struct {
     pan: f32 = 0,
     /// Counts this play against a shared copy limit, which replaces its clip's own (`Mixer.voiceGroup`).
     group: VoiceGroup = .{},
+    /// Overrides the clip's `ClipOptions.priority` for this play (0 is the most important, 255 the least).
+    priority: ?u8 = null,
 };
 
 /// Left and right gains for a pan in [-1, 1]: with theta = (pan + 1) pi / 4, L = sqrt(2) cos(theta) and R = sqrt(2)
@@ -242,6 +252,7 @@ const Voice = struct {
     /// Pan position ramped like the gain. A voice whose pan is 0 and settled takes the unpanned mix path.
     pan: Gain = .{ .current = 0, .target = 0 },
     group: VoiceGroup = .{},
+    priority: u8 = default_priority,
 
     /// Whether the voice needs the panned mix path: a non-zero pan, or a ramp still running.
     fn panned(self: Voice) bool {
@@ -1082,7 +1093,9 @@ const Core = struct {
     }
 
     /// Applies the play's copy limit, then the pool limit. A grouped play with a group limit is counted against the group
-    /// only; any other play against its clip. At most one voice fades out.
+    /// only; any other play against its clip. At most one voice fades out. The voice to give way is the least important
+    /// one (largest `priority`), the oldest of equal ones; the new play is skipped when it is less important than that
+    /// voice. `drop_new` skips at the copy limit whatever the priorities.
     fn place(self: *Core, voice: Voice) Placed {
         const clip_options = self.clips[@backingInt(voice.clip)].options;
         const limited = voice.group.id != 0 and voice.group.max_voices != 0;
@@ -1090,22 +1103,26 @@ const Core = struct {
         const at_limit = if (limited) voice.group.at_limit else clip_options.at_limit;
         const pool_full = self.voices.items.len == self.voices.capacity;
         var matches: usize = 0;
-        var oldest_match: ?usize = null;
-        var oldest_one_shot: ?usize = null;
+        var weakest_match: ?usize = null;
+        var weakest_one_shot: ?usize = null;
         for (self.voices.items, 0..) |live, i| {
-            if (!live.loop and oldest_one_shot == null) oldest_one_shot = i;
+            // Strictly greater, so among equals the first (oldest) stays.
+            if (!live.loop and (weakest_one_shot == null or live.priority > self.voices.items[weakest_one_shot.?].priority))
+                weakest_one_shot = i;
             if (if (limited) live.group.id != voice.group.id else live.clip != voice.clip) continue;
             matches += 1;
             // A full pool never gives up a loop (music, beds) to a copy limit.
-            if (oldest_match == null and (!pool_full or !live.loop)) oldest_match = i;
+            if ((!pool_full or !live.loop) and (weakest_match == null or live.priority > self.voices.items[weakest_match.?].priority))
+                weakest_match = i;
         }
         const steal: ?usize = if (matches >= max_voices) blk: {
             if (at_limit == .drop_new) return .skipped;
-            break :blk oldest_match orelse return .lost;
+            break :blk weakest_match orelse return .lost;
         } else if (pool_full)
-            oldest_one_shot orelse return .lost
+            weakest_one_shot orelse return .lost
         else
             null;
+        if (steal) |index| if (self.voices.items[index].priority < voice.priority) return .skipped;
 
         var incoming = voice;
         if (steal) |index| {
@@ -1878,7 +1895,8 @@ pub const Mixer = struct {
 
     /// Returns null if enqueueing would use a slot reserved for control commands.
     /// The callback can also drop an enqueued play if no voice is eligible for replacement (`droppedCommands` counts
-    /// those). A play skipped by a `drop_new` limit is not counted.
+    /// those). A play skipped by a `drop_new` limit, or because every voice that could give way is more important
+    /// (`ClipOptions.priority`), is not counted.
     pub fn play(self: *Mixer, clip: ClipId, options: PlayOptions) error{ UnknownClip, InvalidVoice }!?VoiceHandle {
         if (@backingInt(clip) >= self.clipCount()) return error.UnknownClip;
         const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch, .pan = options.pan }).validate();
@@ -1891,6 +1909,7 @@ pub const Mixer = struct {
             .loop = options.loop,
             .pan = Gain.init(params.pan.?),
             .group = options.group,
+            .priority = options.priority orelse self.core.clips[@backingInt(clip)].options.priority,
         } }))
             return null;
         self.next_handle +%= 1;
@@ -2150,6 +2169,7 @@ fn testPlay(core: *Core, handle: u64, clip: ClipId, options: PlayOptions) void {
         .gain = Gain.init(options.volume),
         .loop = options.loop,
         .pan = Gain.init(std.math.clamp(options.pan, -1, 1)),
+        .priority = options.priority orelse core.clips[@backingInt(clip)].options.priority,
     }));
 }
 
@@ -2205,6 +2225,170 @@ test "mixer steals the oldest eligible voice at the clip and pool caps" {
     var output: [1]Frame = undefined;
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 0.5, 0.5 }, output[0]);
+}
+
+fn voiceHandles(core: *const Core, out: []u64) []u64 {
+    for (core.voices.items, 0..) |voice, i| out[i] = @backingInt(voice.handle);
+    return out[0..core.voices.items.len];
+}
+
+test "a full pool fades out the least important voice, the oldest of equals, and skips a less important play" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 3, .clips = 1 });
+    defer core.deinit(allocator);
+    const clip = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 100 });
+    var buffer: [3]u64 = undefined;
+    testPlay(&core, 0, clip, .{ .priority = 10 });
+    testPlay(&core, 1, clip, .{ .priority = 200 });
+    testPlay(&core, 2, clip, .{ .priority = 50 });
+    // 100 is less important than 50 and 10 but more than 200: the 200 voice goes.
+    testPlay(&core, 3, clip, .{ .priority = 100 });
+    try std.testing.expectEqualSlices(u64, &.{ 0, 2, 3 }, voiceHandles(&core, &buffer));
+    // 100 is the least important now and 255 is less important still: skipped, nothing changes.
+    testPlay(&core, 4, clip, .{ .priority = 255 });
+    try std.testing.expectEqualSlices(u64, &.{ 0, 2, 3 }, voiceHandles(&core, &buffer));
+    // A tie with the weakest voice favours the new play.
+    testPlay(&core, 5, clip, .{ .priority = 100 });
+    try std.testing.expectEqualSlices(u64, &.{ 0, 2, 5 }, voiceHandles(&core, &buffer));
+    // The most important play always finds room.
+    testPlay(&core, 6, clip, .{ .priority = 0 });
+    try std.testing.expectEqualSlices(u64, &.{ 0, 2, 6 }, voiceHandles(&core, &buffer));
+}
+
+test "equal weakest voices give way oldest first" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 3, .clips = 1 });
+    defer core.deinit(allocator);
+    const clip = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 100 });
+    var buffer: [3]u64 = undefined;
+    testPlay(&core, 0, clip, .{ .priority = 5 });
+    testPlay(&core, 1, clip, .{ .priority = 100 });
+    testPlay(&core, 2, clip, .{ .priority = 100 });
+    testPlay(&core, 3, clip, .{ .priority = 100 });
+    try std.testing.expectEqualSlices(u64, &.{ 0, 2, 3 }, voiceHandles(&core, &buffer));
+    testPlay(&core, 4, clip, .{ .priority = 100 });
+    try std.testing.expectEqualSlices(u64, &.{ 0, 3, 4 }, voiceHandles(&core, &buffer));
+}
+
+test "without priorities a full pool and a copy limit steal the oldest, as before" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 3, .clips = 2 });
+    defer core.deinit(allocator);
+    const a = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 2 });
+    const b = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 100 });
+    var buffer: [3]u64 = undefined;
+    testPlay(&core, 0, a, .{});
+    testPlay(&core, 1, b, .{ .loop = true });
+    testPlay(&core, 2, a, .{});
+    // Copy limit of `a`: its oldest copy goes.
+    testPlay(&core, 3, a, .{});
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, voiceHandles(&core, &buffer));
+    // Pool limit: the oldest voice that is not a loop goes, and a loop is never taken.
+    testPlay(&core, 4, b, .{});
+    try std.testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, voiceHandles(&core, &buffer));
+}
+
+test "a copy limit gives up the least important copy and skips a less important play" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 8, .clips = 2 });
+    defer core.deinit(allocator);
+    const clip = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 2 });
+    const other = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 2 });
+    var buffer: [8]u64 = undefined;
+    testPlay(&core, 0, clip, .{ .priority = 50 });
+    testPlay(&core, 1, clip, .{ .priority = 20 });
+    testPlay(&core, 2, other, .{ .priority = 250 });
+    testPlay(&core, 3, clip, .{ .priority = 30 });
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, voiceHandles(&core, &buffer));
+    // Less important than both copies of `clip`: skipped, although `other`'s voice is weaker.
+    testPlay(&core, 4, clip, .{ .priority = 60 });
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, voiceHandles(&core, &buffer));
+}
+
+test "drop_new skips whatever the priorities, and a group limit counts its own plays" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 8, .clips = 2, .groups = 2 });
+    defer core.deinit(allocator);
+    const keep = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 1, .at_limit = .drop_new });
+    const clip = try testClip(&core, allocator, &.{.{ 0.1, 0.1 }}, .{ .max_voices = 8 });
+    var buffer: [8]u64 = undefined;
+    testPlay(&core, 0, keep, .{ .priority = 200 });
+    testPlay(&core, 1, keep, .{ .priority = 0 });
+    try std.testing.expectEqualSlices(u64, &.{0}, voiceHandles(&core, &buffer));
+
+    const group: VoiceGroup = .{ .id = 1, .max_voices = 2, .at_limit = .steal_oldest };
+    for ([_]struct { u64, u8 }{ .{ 10, 40 }, .{ 11, 90 }, .{ 12, 90 }, .{ 13, 200 } }) |play| {
+        std.debug.assert(core.play(.{
+            .handle = @fromBackingInt(play[0]),
+            .clip = clip,
+            .pitch = 1,
+            .gain = Gain.init(1),
+            .loop = false,
+            .group = group,
+            .priority = play[1],
+        }));
+    }
+    // 12 replaced 11 (equal priority, older goes); 13 is less important than both and is skipped.
+    try std.testing.expectEqualSlices(u64, &.{ 0, 10, 12 }, voiceHandles(&core, &buffer));
+}
+
+test "a stolen voice fades out over 3 ms while the new one fades in" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 1, .clips = 2 });
+    defer core.deinit(allocator);
+    const input: [fade_frames * 3]Frame = @splat(.{ 0.5, 0.5 });
+    const quiet = try testClip(&core, allocator, &input, .{ .priority = 200 });
+    const loud = try testClip(&core, allocator, &(constFrames(fade_frames * 3, .{ 0.25, 0.25 })), .{ .priority = 10 });
+    testPlay(&core, 0, quiet, .{});
+    var warm: [4]Frame = undefined;
+    core.mix(&warm);
+    testPlay(&core, 1, loud, .{});
+    var output: [fade_frames + 1]Frame = undefined;
+    core.mix(&output);
+    // The old voice's gain carries on into the tail, so the sum starts near 0.5 and has no step.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), output[0][0], 1e-3);
+    for (output[0 .. output.len - 1], output[1..]) |a, b| try std.testing.expect(@abs(a[0] - b[0]) < 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), output[fade_frames][0], 1e-3);
+}
+
+test "play takes the clip's priority unless the play sets one" {
+    var mixer = try Mixer.initHeadless(std.testing.allocator, .{ .clips = 2, .voices = 4 });
+    defer mixer.deinitHeadless();
+    const frames: [64]Frame = @splat(.{ 0.1, 0.1 });
+    const bytes = std.mem.sliceAsBytes(&frames);
+    const spec_: sdl.SDL_AudioSpec = .{ .format = sdl.SDL_AUDIO_F32, .channels = 2, .freq = sample_rate };
+    const plain = try mixer.loadPcm(spec_, bytes, .{});
+    const urgent = try mixer.loadPcm(spec_, bytes, .{ .priority = 3 });
+    _ = try mixer.play(plain, .{});
+    _ = try mixer.play(urgent, .{});
+    _ = try mixer.play(urgent, .{ .priority = 77 });
+    mixer.drainForTests();
+    const live = mixer.core.voices.items;
+    try std.testing.expectEqual(default_priority, live[0].priority);
+    try std.testing.expectEqual(@as(u8, 3), live[1].priority);
+    try std.testing.expectEqual(@as(u8, 77), live[2].priority);
+}
+
+test "stealing and skipping by priority allocate nothing" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var mixer = try Mixer.initHeadless(counting.allocator(), .{ .clips = 1, .voices = 4 });
+    defer mixer.deinitHeadless();
+    const frames: [4800]Frame = @splat(.{ 0.1, 0.1 });
+    const spec_: sdl.SDL_AudioSpec = .{ .format = sdl.SDL_AUDIO_F32, .channels = 2, .freq = sample_rate };
+    const clip = try mixer.loadPcm(spec_, std.mem.sliceAsBytes(&frames), .{ .max_voices = 100 });
+    const before = counting.allocations;
+    var out: [512]Frame = undefined;
+    for (0..64) |i| {
+        _ = try mixer.play(clip, .{ .priority = @intCast((i * 37) % 256) });
+        if (i % 8 == 0) {
+            mixer.drainForTests();
+            mixer.renderOffline(&out);
+        }
+    }
+    mixer.drainForTests();
+    mixer.renderOffline(&out);
+    try std.testing.expectEqual(before, counting.allocations);
+    try std.testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
 }
 
 test "callback counts and drops plays when the full pool contains only looping voices" {
