@@ -87,7 +87,8 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
 - Soft masks: `.mask = true` on a node masks its descendants by its sprite (depth 2, no off-screen pass). Demo:
   `cd host && zig build mask-demo -- --check`.
 - Tooltips: `controls.setTooltipCards(&cards, .{ .fill, .links }, .{})` and `setTooltipSource(node, .{ .subject,
-  .strategy })`; GabKit owns triggers, placement and nesting. Recipe: `host/tools/tooltip-demo.zig`.
+  .strategy })`; GabKit owns triggers, placement and nesting. Recipe: `host/tools/tooltip-demo.zig`. Keyword tooltips from a
+  table: the optional [gabkit-tooltips](https://github.com/open-ssstudio/gabkit-tooltips) extension.
 
 ## Hot reload and the editor
 

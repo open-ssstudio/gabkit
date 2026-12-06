@@ -35,3 +35,14 @@ cd suite && zig build test-all # every package's tests (core, ui, host) in one b
 | [docs/numeric-dmath.md](docs/numeric-dmath.md) | Deterministic simulation math and bit vectors |
 | [docs/formats/](docs/formats/) | On-disk formats: config blob, save, recording, `.uib`, sprite set, locale blob, store order table |
 | [AGENTS.md](AGENTS.md) | Rules for agents changing GabKit; games use the skill in [.agents/skills/gabkit](.agents/skills/gabkit/SKILL.md) |
+
+## Extensions
+
+Optional packages that sit next to GabKit, each in its own repository. A game adds the ones it needs; GabKit itself never
+depends on them.
+
+| Repository | What |
+|---|---|
+| [gabkit-tooltips](https://github.com/open-ssstudio/gabkit-tooltips) | Keyword tooltips: a table of keywords in Zig, links from any text, cards built on the UI tooltip session (needs GabKit 0.2.0) |
+| [gabkit-localize-editor](https://github.com/open-ssstudio/gabkit-localize-editor) | GabKit Localize Editor (formerly Lokate): the desktop app and `lokate` CLI that write the files `gk-loc-bake` reads |
+| [gabkit-f2p-extension](https://github.com/open-ssstudio/gabkit-f2p-extension) | Free-to-play meta systems shared by games: economy, banners, gear, idle income, store offers, quests, passes, events |

@@ -4,6 +4,8 @@
 CSV and JSON files; `gk-loc-bake` validates it and writes one blob per language plus a Zig module of typed keys; the
 runtime reads a blob with no allocation per lookup. The module is headless: it imports only `std` and `gk_hash`.
 
+Lokate is now [GabKit Localize Editor](https://github.com/open-ssstudio/gabkit-localize-editor) (its CLI is still `lokate`).
+
 Game rules emit string ids, never text. The UI shows the text.
 
 ## The source directory
