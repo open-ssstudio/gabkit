@@ -103,6 +103,25 @@ test "a blob is an ellipse of its two radii, turned by its yaw, and softness fea
     try testing.expect(near_rim > 150 and near_rim < 225);
 }
 
+test "an instance's blob turns with the instance's heading, and its yaw adds to it" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const sc = Scene.init(rig);
+    // A small cube turned a quarter turn about Y; the blob (radius in the instance's units, scaled by 0.05) is 2.5 m long on its own x axis.
+    const turned = Mat4.fromTrs(.{ .rotation = g3.Quat.fromAxisAngle(Vec3.unit_y, std.math.pi / 2.0), .scale = Vec3.splat(0.05) });
+    for ([_]f32{ 0, std.math.pi / 2.0 }) |yaw| {
+        const list = [_]gpu.Instance3d{ sc.ground[0], .{ .mesh = rig.cube, .world = turned, .blob = .{ .radius = .{ 50, 10 }, .yaw = yaw, .opacity = 1, .softness = 0.05 } } };
+        const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } }, .instances = &list } }};
+        try rig.render(.{ .layers = &layers });
+        // The turn alone points the long side along z; with the quarter turn of yaw it is back along x.
+        const along_x = rig.px(64 + 30, 64)[0] < 40;
+        const along_z = rig.px(64, 64 + 18)[0] < 40;
+        try testing.expectEqual(yaw != 0, along_x);
+        try testing.expectEqual(yaw == 0, along_z);
+    }
+}
+
 test "blobs that overlap darken each other, and two at half opacity make a quarter of the light" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
