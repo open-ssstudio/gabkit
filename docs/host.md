@@ -5881,7 +5881,7 @@ host.openUrl("https://example.com/privacy") catch |err| ...;   // error.InvalidU
 ```
 
 - **Poll model.** Like `host.connectivity`, device state never enters the World: read it in `frame` or `draw`, and keep it out of `tick`, or a
-  replay and a rewind diverge. `poll` allocates nothing (one JNI call a frame on Android). The permission is reported when it changes,
+  replay and a rewind diverge. `poll` allocates nothing (one JNI call a frame on Android; the glue looks at the permission once a second, as each look is a binder call). The permission is reported when it changes,
   so a request that was already decided gives no event: read `permission()`. `launchedFrom()` is the id of the latest tap, whether it started the app
   or returned to it. A game that handles taps through `poll` ignores it later.
 - **Ids and times.** An id is the game's own `u32`; scheduling a pending id replaces it. `.at_unix` is seconds since 1970 (UTC) and is turned into a delay

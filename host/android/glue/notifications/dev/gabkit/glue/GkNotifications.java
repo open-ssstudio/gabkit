@@ -30,6 +30,7 @@ public final class GkNotifications {
     static final String EXTRA_ID = "gk_notification_id";
     private static final GkQueue QUEUE = new GkQueue();
     private static int published = -1;
+    private static long checked;
 
     private GkNotifications() {}
 
@@ -66,6 +67,7 @@ public final class GkNotifications {
     public static void asked() {
         try {
             prefs(app()).edit().putBoolean("asked", true).apply();
+            checked = 0;
         } catch (RuntimeException failure) {
             Log.w(TAG, "Notification permission answer not stored", failure);
         }
@@ -161,6 +163,16 @@ public final class GkNotifications {
 
     /** The next record: "perm" with 0, 1 or 2, or "tap" with a notification id; null when none. */
     public static byte[] poll() {
+        // The permission checks are binder calls: look once a second, not every frame.
+        long now = System.nanoTime();
+        if (checked == 0 || now - checked > 1_000_000_000L) {
+            checked = now == 0 ? 1 : now;
+            publishPermission();
+        }
+        return QUEUE.poll();
+    }
+
+    private static void publishPermission() {
         try {
             Context context = app();
             int state = permission(context);
@@ -175,9 +187,9 @@ public final class GkNotifications {
                 QUEUE.push("perm", Integer.toString(state));
             }
         } catch (RuntimeException failure) {
-            // No activity yet: the next frame tries again.
+            // No activity yet: the next poll tries again.
+            checked = 0;
         }
-        return QUEUE.poll();
     }
 
     static void tapped(int id) {
