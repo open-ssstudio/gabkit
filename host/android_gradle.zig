@@ -181,7 +181,7 @@ pub fn withGlue(b: *Build, dep: *Build.Dependency, maven: apk.Maven) apk.Maven {
 }
 
 /// The notifications glue's manifest (docs/host.md "Local notifications"): the one permission every app needs, the alarm receiver and the
-/// tap activity. `boot` adds `RECEIVE_BOOT_COMPLETED` and the receiver that sets the alarms again after a reboot or an update.
+/// tap activity. `boot` adds `RECEIVE_BOOT_COMPLETED` and the receiver that sets the alarms again after a reboot or an update (a reboot clears alarms, an update may).
 fn notificationsManifest(gpa: std.mem.Allocator, boot: bool) error{OutOfMemory}![]const u8 {
     return std.fmt.allocPrint(gpa,
         \\<?xml version="1.0" encoding="utf-8"?>

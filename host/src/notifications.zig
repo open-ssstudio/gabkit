@@ -19,7 +19,8 @@ const is_ios = builtin.os.tag == .ios;
 
 const log = hostlog.scoped(.gk_notifications);
 
-/// Longest title, body and channel id in bytes. A longer one is `error.InvalidRequest`.
+/// Longest title, body and channel id in bytes. A longer one is `error.InvalidRequest`. So is text that is not UTF-8 or holds a
+/// control character other than a newline (U+001F separates the fields of the glue's records).
 pub const max_title = 128;
 pub const max_body = 1024;
 pub const max_channel = 64;
@@ -29,7 +30,8 @@ pub const Permission = enum {
     /// The game has not asked yet, or the platform has not answered yet.
     unknown,
     granted,
-    /// The player said no, or turned notifications off in the system settings. The game cannot ask again on Android 13 and iOS.
+    /// The player said no, or turned notifications off in the system settings. iOS shows its dialog once and Android 13 or later
+    /// at most twice; after that the game can only point the player to the settings.
     denied,
 };
 
@@ -62,7 +64,7 @@ pub const Event = union(enum) {
 };
 
 pub const Error = error{
-    /// The title is empty, or a string is too long or not UTF-8.
+    /// The title is empty, or a string is too long, not UTF-8 or holds a control character other than a newline.
     InvalidRequest,
     /// No backend here, or the app was built without `Glue.notifications`.
     Unavailable,
@@ -160,12 +162,17 @@ pub const Notifications = struct {
         return .{ .backend = backend };
     }
 
-    /// iOS: takes over the notification center's delegate, which taps and foreground notifications need. Call it once, as early as
-    /// the game can: a tap that launched the app is delivered once the delegate is set. Android needs nothing.
+    /// Call it once, before `poll`. Android: resets the glue's state (a cached process can start the game again, and without this the
+    /// permission would read `unknown`) and sets every stored notification again, which also covers a force stop. iOS: reads the
+    /// permission and watches for the app coming back from the settings; the notification delegate itself is set at launch.
     pub fn start(self: *Notifications) void {
         switch (self.backend) {
+            .android => if (comptime is_android) {
+                const jni = @import("jni.zig");
+                jni.callVoid(@import("glue_methods.zig").notifications.reset, .{}) catch |e| self.unavailable(e);
+            },
             .ios => if (comptime is_ios) gk_ios_notif_start(),
-            .none, .fake, .android => {},
+            .none, .fake => {},
         }
     }
 
@@ -203,9 +210,9 @@ pub const Notifications = struct {
         }
     }
 
-    /// Declares an Android channel: the name the player sees in the system settings and how loudly it interrupts. Call it once per
-    /// channel, before `schedule` uses it. Android 13 shows the permission dialog by itself when an app makes a channel, so the
-    /// channel is made once the permission is granted. iOS has no channels: the call does nothing.
+    /// Declares an Android channel: the name the player sees in the system settings and how loudly it interrupts. Call it before
+    /// `schedule` uses the channel; calling it again renames the channel, the system keeps its importance. iOS has no channels:
+    /// the call does nothing.
     pub fn defineChannel(self: *Notifications, id: []const u8, name: []const u8, importance: Importance) Error!void {
         if (id.len == 0 or id.len > max_channel or name.len == 0 or name.len > max_title or !validText(id) or !validText(name)) return error.InvalidRequest;
         switch (self.backend) {
@@ -220,8 +227,9 @@ pub const Notifications = struct {
     }
 
     /// Schedules a notification, replacing a pending one with the same id. It is delivered when the app is closed. It works before
-    /// the player has answered the permission, but shows only once the permission is granted. Android delivers within minutes of
-    /// the time, not on the second.
+    /// the player has answered the permission. On Android a notification that comes due while notifications are off is kept and
+    /// shown when they are on and the game runs, unless it is then more than a day late; iOS drops it. Android delivers within
+    /// minutes of the time, not on the second.
     pub fn schedule(self: *Notifications, request: Request) Error!void {
         if (request.title.len == 0 or request.title.len > max_title or request.body.len > max_body or request.channel.len > max_channel) return error.InvalidRequest;
         if (!validText(request.title) or !validText(request.body) or !validText(request.channel)) return error.InvalidRequest;
@@ -344,6 +352,7 @@ pub const Notifications = struct {
 };
 
 fn validText(s: []const u8) bool {
+    for (s) |c| if (c < 0x20 and c != '\n') return false;
     return std.unicode.utf8ValidateSlice(s);
 }
 
@@ -383,7 +392,7 @@ extern fn gk_ios_notif_cancel(id: u32) void;
 extern fn gk_ios_notif_cancel_all() void;
 extern fn gk_ios_notif_take_tap(id: *u32) c_int;
 
-test "desktop without a fake has no backend, with one it records" {
+test "no backend refuses to schedule and reports nothing" {
     var n = Notifications.init(.none);
     try std.testing.expectError(error.Unavailable, n.schedule(.{ .id = 1, .title = "T", .body = "B", .when = .{ .after_seconds = 5 } }));
     try std.testing.expect(n.poll() == null);
@@ -440,7 +449,12 @@ test "a bad request is refused before any backend sees it" {
     try std.testing.expectError(error.InvalidRequest, n.schedule(.{ .id = 1, .title = "t", .body = "\xff", .when = when }));
     try std.testing.expectError(error.InvalidRequest, n.schedule(.{ .id = 1, .title = "t", .body = &@as([max_body + 1]u8, @splat('b')), .when = when }));
     try std.testing.expectError(error.InvalidRequest, n.defineChannel("", "Name", .low));
-    try std.testing.expectEqual(@as(usize, 0), fake.count);
+    // U+001F separates the fields of the glue's records, so no field may hold it; a newline is fine.
+    try std.testing.expectError(error.InvalidRequest, n.schedule(.{ .id = 1, .title = "a\x1fb", .body = "b", .when = when }));
+    try std.testing.expectError(error.InvalidRequest, n.schedule(.{ .id = 1, .title = "t", .body = "b\x1f", .when = when }));
+    try std.testing.expectError(error.InvalidRequest, n.schedule(.{ .id = 1, .title = "t", .body = "b", .when = when, .channel = "c\x00" }));
+    try n.schedule(.{ .id = 1, .title = "t", .body = "two\nlines", .when = when });
+    try std.testing.expectEqual(@as(usize, 1), fake.count);
 }
 
 test "the fake keeps the first calls and counts the rest" {

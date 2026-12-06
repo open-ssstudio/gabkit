@@ -147,7 +147,7 @@ pub const Glue = struct {
     /// `AlarmManager` (inexact, so no exact-alarm permission), the tap activity and the receivers. Adds the `POST_NOTIFICATIONS`
     /// permission, and nothing else. A game without the flag asks for no notification permission.
     notifications: bool = false,
-    /// With `notifications`: set the scheduled notifications again after a reboot or an app update, which clear every alarm. Adds
+    /// With `notifications`: set the scheduled notifications again after a reboot or an app update (a reboot clears every alarm; an update may). Adds
     /// the `RECEIVE_BOOT_COMPLETED` permission, so it is a separate choice.
     notifications_boot: bool = false,
     /// The Play Games project id from the Play Console (digits). From the game's build config, never a literal in

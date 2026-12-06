@@ -685,7 +685,6 @@ const Live = struct {
 
     fn tick(l: *Live, dt: f32) void {
         l.t += dt;
-        l.notify.poll();
     }
 
     fn square(x: f32, y: f32, w: f32, h: f32, c: host.ui.draw.Color) gpu.World {
@@ -693,6 +692,7 @@ const Live = struct {
     }
 
     fn frame(l: *Live, ctx: *host.app.Context) !void {
+        l.notify.poll();
         const c = l.c;
         const px = ctx.metrics.pixels;
         l.last_window = px;

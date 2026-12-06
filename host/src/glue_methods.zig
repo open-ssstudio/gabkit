@@ -59,6 +59,7 @@ pub const connectivity = struct {
 };
 
 pub const notifications = struct {
+    pub const reset: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "reset", .sig = "()V" };
     pub const request_needed: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "requestNeeded", .sig = "()Z" };
     pub const asked: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "asked", .sig = "()V" };
     pub const define_channel: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "defineChannel", .sig = "(Ljava/lang/String;Ljava/lang/String;I)V" };

@@ -161,13 +161,23 @@ void gk_ios_haptic(int kind, float intensity) {
 //
 // The permission is 0 until the player was asked, 1 when notifications may show (authorized, provisional or ephemeral), 2 when
 // denied. It is written on a UserNotifications queue and read from any thread by notifications.zig each frame. A tap is a notification
-// id the player opened the app from; the latest one waits for `gk_ios_notif_take_tap`.
+// id the player opened the app from; the latest one waits for `gk_ios_notif_take_tap`. The game's notifications carry the identifier
+// "gk.<id>"; everything else in the center belongs to someone else and is passed on to the delegate that was there before.
 static _Atomic(int) gk_notif_permission = 0;
 static _Atomic(bool) gk_notif_tap_waiting = false;
 static _Atomic(uint32_t) gk_notif_tap_id = 0;
 
-static uint32_t gk_notif_id_of(NSString *identifier) {
-    return (uint32_t)strtoul(identifier.UTF8String, NULL, 10);
+static NSString *const gk_notif_prefix = @"gk.";
+
+static NSString *gk_notif_identifier(uint32_t id) {
+    return [NSString stringWithFormat:@"%@%u", gk_notif_prefix, id];
+}
+
+// True and the id when the identifier is one of the game's.
+static bool gk_notif_id_of(NSString *identifier, uint32_t *id) {
+    if (![identifier hasPrefix:gk_notif_prefix]) return false;
+    *id = (uint32_t)strtoul([identifier substringFromIndex:gk_notif_prefix.length].UTF8String, NULL, 10);
+    return true;
 }
 
 static void gk_notif_refresh(void) {
@@ -183,17 +193,36 @@ static void gk_notif_refresh(void) {
 }
 
 // Taps and foreground delivery. The game is on screen when a notification arrives in the foreground, and Android shows it too, so it
-// shows as a banner.
+// shows as a banner. A notification that is not the game's goes to the delegate that was set before this one, when there was one.
 @interface GKNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
+@property(nonatomic, weak) id<UNUserNotificationCenterDelegate> previous;
 @end
 
 @implementation GKNotificationDelegate
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    uint32_t id;
+    if (!gk_notif_id_of(notification.request.identifier, &id)) {
+        if ([self.previous respondsToSelector:@selector(userNotificationCenter:willPresentNotification:withCompletionHandler:)]) {
+            [self.previous userNotificationCenter:center willPresentNotification:notification withCompletionHandler:completionHandler];
+        } else {
+            completionHandler(UNNotificationPresentationOptionNone);
+        }
+        return;
+    }
     completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
 }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(UNNotificationResponse *)response withCompletionHandler:(void (^)(void))completionHandler {
+    uint32_t id;
+    if (!gk_notif_id_of(response.notification.request.identifier, &id)) {
+        if ([self.previous respondsToSelector:@selector(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:)]) {
+            [self.previous userNotificationCenter:center didReceiveNotificationResponse:response withCompletionHandler:completionHandler];
+        } else {
+            completionHandler();
+        }
+        return;
+    }
     if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
-        atomic_store(&gk_notif_tap_id, gk_notif_id_of(response.notification.request.identifier));
+        atomic_store(&gk_notif_tap_id, id);
         atomic_store(&gk_notif_tap_waiting, true);
     }
     completionHandler();
@@ -202,12 +231,23 @@ static void gk_notif_refresh(void) {
 
 static GKNotificationDelegate *gk_notif_delegate; // the center keeps only a weak reference
 
-/// Takes over the notification center's delegate and keeps the permission up to date when the app returns from the settings. Call once.
+// A tap that launched the app is delivered once the delegate is set, and the delegate must be set before launch finishes. The game's
+// own start comes later (SDL runs it after UIKit launched), so the delegate is set here: the notification is posted as launch ends.
+__attribute__((constructor)) static void gk_notif_observe(void) {
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+        gk_notif_delegate = [GKNotificationDelegate new];
+        gk_notif_delegate.previous = center.delegate;
+        center.delegate = gk_notif_delegate;
+    }];
+}
+
+/// Reads the permission and keeps it up to date when the app returns from the settings. Call once.
 void gk_ios_notif_start(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gk_notif_delegate != nil) return;
-        gk_notif_delegate = [GKNotificationDelegate new];
-        UNUserNotificationCenter.currentNotificationCenter.delegate = gk_notif_delegate;
+        static bool started = false;
+        if (started) return;
+        started = true;
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *note) { gk_notif_refresh(); }];
         gk_notif_refresh();
     });
@@ -220,7 +260,7 @@ int gk_ios_notif_permission(void) {
 
 /// Shows the system dialog when the player was not asked yet; afterwards the permission changes to the answer.
 void gk_ios_notif_request(void) {
-    [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge)
+    [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
                                                                        completionHandler:^(BOOL granted, NSError *error) { gk_notif_refresh(); }];
 }
 
@@ -236,21 +276,31 @@ int gk_ios_notif_schedule(uint32_t id, double delay_seconds, const char *title, 
     content.sound = UNNotificationSound.defaultSound;
     // A time-interval trigger must be at least one second.
     UNTimeIntervalNotificationTrigger *trigger = [UNTimeIntervalNotificationTrigger triggerWithTimeInterval:MAX(delay_seconds, 1.0) repeats:NO];
-    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSString stringWithFormat:@"%u", id] content:content trigger:trigger];
+    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:gk_notif_identifier(id) content:content trigger:trigger];
     [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:nil];
     return 1;
 }
 
 /// Removes the pending request and the delivered notification with this id.
 void gk_ios_notif_cancel(uint32_t id) {
-    NSArray<NSString *> *identifiers = @[ [NSString stringWithFormat:@"%u", id] ];
+    NSArray<NSString *> *identifiers = @[ gk_notif_identifier(id) ];
     [UNUserNotificationCenter.currentNotificationCenter removePendingNotificationRequestsWithIdentifiers:identifiers];
     [UNUserNotificationCenter.currentNotificationCenter removeDeliveredNotificationsWithIdentifiers:identifiers];
 }
 
+/// Removes every pending and delivered notification of the game (identifier "gk.<id>"), and no one else's.
 void gk_ios_notif_cancel_all(void) {
-    [UNUserNotificationCenter.currentNotificationCenter removeAllPendingNotificationRequests];
-    [UNUserNotificationCenter.currentNotificationCenter removeAllDeliveredNotifications];
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center getPendingNotificationRequestsWithCompletionHandler:^(NSArray<UNNotificationRequest *> *requests) {
+        NSMutableArray<NSString *> *identifiers = [NSMutableArray new];
+        for (UNNotificationRequest *request in requests) if ([request.identifier hasPrefix:gk_notif_prefix]) [identifiers addObject:request.identifier];
+        [center removePendingNotificationRequestsWithIdentifiers:identifiers];
+    }];
+    [center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *notifications) {
+        NSMutableArray<NSString *> *identifiers = [NSMutableArray new];
+        for (UNNotification *note in notifications) if ([note.request.identifier hasPrefix:gk_notif_prefix]) [identifiers addObject:note.request.identifier];
+        [center removeDeliveredNotificationsWithIdentifiers:identifiers];
+    }];
 }
 
 /// Returns 1 and the id of the latest tap the game has not taken yet, else 0.

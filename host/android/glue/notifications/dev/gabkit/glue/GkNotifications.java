@@ -17,9 +17,10 @@ import java.util.Map;
 /**
  * Local notifications for host.notifications (docs/host.md "Local notifications"). A scheduled notification is an
  * inexact {@link AlarmManager#setAndAllowWhileIdle} alarm that needs no permission beyond POST_NOTIFICATIONS; it
- * survives the app being closed, and with the boot flag it is set again after a reboot or an update. The pending
- * notifications live in SharedPreferences ("n&lt;id&gt;" = time, title, body, channel), so the receiver and the boot
- * receiver need no running game. Native code calls the public static methods from the SDL thread; the receivers run on
+ * survives the app being closed. A reboot and a force stop clear alarms, so every stored notification is set again when
+ * the game starts ({@link #reset()}), when the permission turns granted, and, with the boot flag, after a reboot or an
+ * update. The pending notifications live in SharedPreferences ("n&lt;id&gt;" = time, title, body, channel), so the
+ * receiver and the boot receiver need no running game. Native code calls the public static methods from the SDL thread; the receivers run on
  * the main thread and only push records to the queue that {@link #poll()} drains.
  */
 public final class GkNotifications {
@@ -28,6 +29,8 @@ public final class GkNotifications {
     private static final String DEFAULT_CHANNEL = "gk_default";
     private static final String POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS";
     static final String EXTRA_ID = "gk_notification_id";
+    /** How late a notification may still show: one that could not be posted (notifications off, device off) is dropped after this. */
+    private static final long MAX_LATE_MS = 24L * 60 * 60 * 1000;
     private static final GkQueue QUEUE = new GkQueue();
     private static int published = -1;
     private static long checked;
@@ -53,6 +56,21 @@ public final class GkNotifications {
         return enabled ? 1 : 2;
     }
 
+    /**
+     * Called by Notifications.start. The statics outlive the game's Zig object (a cached process can start the game again), so
+     * the permission is reported afresh, and every stored notification is armed again: that covers a force stop, and a game
+     * built without the boot flag. A tap queued before this call stays queued.
+     */
+    public static void reset() {
+        published = -1;
+        checked = 0;
+        try {
+            restore(app());
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "Notifications not restored", failure);
+        }
+    }
+
     /** True when the system dialog can still show: Android 13 or later, and the permission is not granted. */
     public static boolean requestNeeded() {
         try {
@@ -74,25 +92,32 @@ public final class GkNotifications {
     }
 
     /**
-     * Declares a channel. Android 13 shows the permission dialog on its own when an app creates a channel, so the
-     * system channel is only made once the permission is granted (here, when the state turns granted, and when a
-     * notification is posted); until then the definition waits in the preferences. importance: 0 low, 1 default, 2 high.
+     * Declares a channel, and renames it when it exists (the system keeps its importance, the player owns that). The definition is
+     * also kept in the preferences, so a channel the player deleted is made again with its name. The game targets Android 14 or
+     * later, where the permission dialog shows only when the game asks, so a channel can be made at once.
+     * importance: 0 low, 1 default, 2 high.
      */
     public static void defineChannel(String id, String name, int importance) {
         try {
             Context context = app();
             prefs(context).edit().putString("c" + id, importance + "\u001f" + name).apply();
-            if (permission(context) == 1) ensureChannel(context, id);
+            makeChannel(context, id);
         } catch (RuntimeException failure) {
             Log.w(TAG, "Notification channel not defined", failure);
         }
     }
 
+    /** The channel of a notification about to post: made when it is missing (never defined, or deleted by the player). */
     static void ensureChannel(Context context, String id) {
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (manager == null) return;
+        if (manager.getNotificationChannel(id.isEmpty() ? DEFAULT_CHANNEL : id) == null) makeChannel(context, id);
+    }
+
+    private static void makeChannel(Context context, String id) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return;
         if (id.isEmpty()) id = DEFAULT_CHANNEL;
-        if (manager.getNotificationChannel(id) != null) return;
         String saved = prefs(context).getString("c" + id, null);
         int importance = 1;
         String name = id.equals(DEFAULT_CHANNEL) ? "Notifications" : id;
@@ -178,12 +203,8 @@ public final class GkNotifications {
             int state = permission(context);
             if (state != published) {
                 published = state;
-                if (state == 1) {
-                    // The dialog is answered: make the channels the game defined while it waited.
-                    for (String key : prefs(context).getAll().keySet()) {
-                        if (key.startsWith("c")) ensureChannel(context, key.substring(1));
-                    }
-                }
+                // Notifications that came due while they were off are kept: show them now.
+                if (state == 1) restore(context);
                 QUEUE.push("perm", Integer.toString(state));
             }
         } catch (RuntimeException failure) {
@@ -214,7 +235,11 @@ public final class GkNotifications {
         if (alarms != null) alarms.cancel(alarmIntent(context, id));
     }
 
-    /** Sets every stored alarm again after a reboot or an update (alarms do not survive either); overdue ones are dropped. */
+    /**
+     * Arms every stored alarm again, and posts the ones that are overdue (an alarm lost to a reboot or a force stop, or a
+     * notification kept while notifications were off). Overdue by more than a day is dropped, not shown. Safe to repeat: an
+     * alarm for the same id replaces the old one.
+     */
     static void restore(Context context) {
         SharedPreferences prefs = prefs(context);
         SharedPreferences.Editor edit = prefs.edit();
@@ -227,7 +252,8 @@ public final class GkNotifications {
                 String value = (String) entry.getValue();
                 long at = Long.parseLong(value.substring(0, value.indexOf('\u001f')));
                 if (at > now) setAlarm(context, id, at);
-                else edit.remove(key);
+                else if (now - at > MAX_LATE_MS) edit.remove(key);
+                else post(context, id);
             } catch (RuntimeException failure) {
                 edit.remove(key);
             }
@@ -235,14 +261,19 @@ public final class GkNotifications {
         edit.apply();
     }
 
-    /** Posts the stored notification of an alarm, once. */
+    /**
+     * Posts the stored notification of an alarm, once. When notifications are off it stays stored: the next restore (the game
+     * starting, or the permission turning granted) shows it, unless it is then more than a day late.
+     */
     static void post(Context context, int id) {
         SharedPreferences prefs = prefs(context);
         String stored = prefs.getString("n" + id, null);
         if (stored == null) return;
-        prefs.edit().remove("n" + id).apply();
         String[] parts = stored.split("\u001f", 4);
-        if (parts.length < 4) return;
+        if (parts.length < 4) {
+            prefs.edit().remove("n" + id).apply();
+            return;
+        }
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (manager == null || !manager.areNotificationsEnabled()) return;
         String channel = parts[3].isEmpty() ? DEFAULT_CHANNEL : parts[3];
@@ -260,5 +291,6 @@ public final class GkNotifications {
             .setContentIntent(open)
             .build();
         manager.notify(id, note);
+        prefs.edit().remove("n" + id).apply();
     }
 }

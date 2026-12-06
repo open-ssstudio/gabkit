@@ -41,6 +41,7 @@ comptime {
         _ = &connectivity.Connectivity.start;
         _ = &connectivity.Connectivity.stop;
         _ = &connectivity.Connectivity.poll;
+        _ = &notifications.Notifications.start;
         _ = &notifications.Notifications.requestPermission;
         _ = &notifications.Notifications.defineChannel;
         _ = &notifications.Notifications.schedule;
