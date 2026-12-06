@@ -769,17 +769,34 @@ test "engine headless: a logged background is past when the replay delivers it a
 /// A game with the optional `restored` hook, which changes the World (as the touch pad's does).
 const Restoring = struct {
     pub const config: engine.Config = .{ .title = "restoring", .hz = 10 };
-    pub const World = struct { steps: u32 = 0, restored: u32 = 0 };
+    pub const World = struct {
+        steps: u32 = 0,
+        restored: u32 = 0,
+        rows: gk_world.TableOf(struct { v: u32 = 0 }, .runtime, .{ .warn = false }) = .{},
+    };
     var fail = false;
+    /// The hook changes nothing (a pad with no finger down).
+    var idempotent = false;
+    var calls: u32 = 0;
+    /// The `frame` hook fails (a failure in the last records of a replay).
+    var frame_fails = false;
 
-    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn frame(_: *World, _: *engine.Ctx) !void {
+        if (frame_fails) return error.Boom;
+    }
+
+    pub fn start(world: *World, ctx: *engine.Ctx) !void {
+        try world.rows.start(engine.appOf(ctx).gpa, 64);
+    }
 
     pub fn tick(world: *World, _: *engine.Ctx) !void {
         world.steps += 1;
     }
 
     pub fn restored(world: *World, _: *engine.Ctx) !void {
+        calls += 1;
         if (fail) return error.Boom;
+        if (idempotent) return;
         world.restored += 1;
     }
 };
@@ -800,6 +817,14 @@ fn freeRestoring(gpa: std.mem.Allocator, loop: *R) void {
 }
 
 /// How many cut images the history holds at `tick`: two means a cut that was taken twice.
+fn cutCount(loop: *R) usize {
+    var n: usize = 0;
+    for (0..loop.hist.count) |i| {
+        if (loop.hist.slot(i).cut) n += 1;
+    }
+    return n;
+}
+
 fn cutsAt(loop: *R, tick: u64) usize {
     var n: usize = 0;
     for (0..loop.hist.count) |i| {
@@ -947,4 +972,94 @@ test "engine headless: a failing restored hook is held, swallowed or fails the r
     loop.live.restored = true;
     loop.live.finished = false;
     try testing.expectError(error.Boom, loop.finishRestart());
+}
+
+test "engine headless: an edit made in history is logged before the hook and its cut, so it replays once" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    Restoring.fail = false;
+    Restoring.idempotent = false;
+    const gpa = testing.allocator;
+    const loop = try newRestoring(gpa, .{ .seed = 9, .hz = 10 });
+    defer freeRestoring(gpa, loop);
+    try loop.tickN(20);
+    _ = try R.History.rewind(loop, 12);
+    try testing.expect(loop.hist.in_history);
+
+    var out_buf: [128]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var diag: gk_world.path.Diag = .{};
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try gk_world.path.spawn(loop.core.world, "rows", "{\"v\":7}", arena.allocator(), &out, &diag);
+    R.History.onEdit(loop, .spawn, "rows", "{\"v\":7}");
+    try testing.expect(!loop.hist.in_history);
+    try testing.expectEqual(@as(usize, 1), loop.core.world.rows.count());
+    try testing.expectEqual(@as(u32, 1), loop.core.world.restored);
+
+    try loop.tickN(5);
+    _ = try R.History.rewind(loop, 13);
+    const res = try R.History.replayTo(loop, null, true, false);
+    try testing.expect(res.stopped == null);
+    try testing.expect(!res.diverged);
+    try testing.expectEqual(@as(usize, 1), loop.core.world.rows.count());
+}
+
+test "engine headless: a replay that ends live with a failure held waits for the resume to run the hook" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    Restoring.fail = false;
+    Restoring.idempotent = false;
+    const gpa = testing.allocator;
+    const loop = try newRestoring(gpa, .{ .seed = 9, .hz = 10 });
+    defer freeRestoring(gpa, loop);
+    try loop.tickN(10);
+    try loop.frameOnce(.{ 100, 100 }, 0.5, 0.016);
+    _ = try R.History.rewind(loop, 10);
+    try testing.expect(loop.hist.in_history);
+    const before = loop.core.world.restored;
+
+    // The last record, a frame, fails in the replay: the run is held, and the replay still ends live.
+    loop.app.pause_on_error = true;
+    Restoring.frame_fails = true;
+    _ = try R.History.replay(loop, .{ .pos = loop.hist.log.end }, false, false);
+    Restoring.frame_fails = false;
+    try testing.expect(loop.app.failure != null);
+    try testing.expect(!loop.hist.in_history);
+    try testing.expectEqual(before, loop.core.world.restored);
+    try testing.expect(loop.hist.restored_pending);
+
+    // The resume (`syncHold`) drops the failure and cuts: the deferred hook runs before that cut.
+    loop.app.resumeRun();
+    R.History.cut(loop);
+    try testing.expectEqual(before + 1, loop.core.world.restored);
+    try testing.expect(!loop.hist.restored_pending);
+    try testing.expectEqual(@as(usize, 1), cutsAt(loop, 10));
+}
+
+test "engine headless: a hook that changes nothing takes no image, so Back and Live do not push the window out" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    Restoring.fail = false;
+    Restoring.idempotent = true;
+    defer Restoring.idempotent = false;
+    const gpa = testing.allocator;
+    const loop = try newRestoring(gpa, .{ .seed = 9, .hz = 10 });
+    defer freeRestoring(gpa, loop);
+    try loop.tickN(35);
+    const cuts = cutCount(loop);
+    const images = loop.hist.count;
+    Restoring.calls = 0;
+
+    for (0..4) |_| {
+        _ = try R.History.rewind(loop, 15);
+        _ = try R.History.replayTo(loop, null, false, false);
+        try testing.expect(!loop.hist.in_history);
+    }
+    try testing.expectEqual(@as(u32, 4), Restoring.calls);
+    try testing.expectEqual(cuts, cutCount(loop));
+    try testing.expectEqual(images, loop.hist.count);
+
+    // A branch too.
+    _ = try R.History.rewind(loop, 15);
+    try loop.tickN(1);
+    try testing.expectEqual(@as(u32, 5), Restoring.calls);
+    try testing.expectEqual(cuts, cutCount(loop));
 }

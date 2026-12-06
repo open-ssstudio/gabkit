@@ -407,6 +407,8 @@ pub fn History(comptime World: type) type {
         pause_pending: bool = false,
         /// A history command (rewind, replay) ran inside a dev-tools command: its "the World was written" is no cut.
         no_cut: bool = false,
+        /// A replay went live while a failure was held: the game's `restored` hook waits for the resume (`Ops.cut`).
+        restored_pending: bool = false,
         /// The latest `resized` and `background`/`foreground` seen in history (the game did not get them): delivered,
         /// and logged, once the run is live again.
         held_resize: ?Event = null,

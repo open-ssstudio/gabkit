@@ -178,7 +178,10 @@ pub fn Ops(comptime Loop: type) type {
         pub fn onEdit(self: *Loop, op: history.EditOp, path: []const u8, value: []const u8) void {
             const h = &self.hist;
             if (!h.on or h.replaying) return;
-            if (h.in_history) _ = branch(self);
+            // The edit is in the World already: the new future starts with its record, and only then the `restored`
+            // hook and its cut, so a replay applies the edit once.
+            const from_history = h.in_history;
+            if (from_history) _ = branchRaw(self);
             if (recording(self)) {
                 h.seed = self.core.seed;
                 if (history.encodeEdit(&h.encode_buf, op, path, value)) |payload|
@@ -186,6 +189,7 @@ pub fn Ops(comptime Loop: type) type {
                 else
                     h.cut(self.core.world, self.core.tick_count);
             }
+            if (from_history) _ = wentLive(self);
             // Inside a dev-tools command (a console `set`): the logged edit is not an unlogged write, but what the
             // command writes after it is.
             if (h.dev_hash != null) h.dev_hash = gk_world.snapshot.hash(self.core.world);
@@ -197,6 +201,10 @@ pub fn Ops(comptime Loop: type) type {
             const h = &self.hist;
             if (!h.on or h.replaying) return;
             if (h.in_history and branchCut(self).cut) return;
+            if (h.restored_pending and self.app.failure == null) {
+                h.restored_pending = false;
+                _ = self.notifyRestored();
+            }
             cutNow(self);
         }
 
@@ -248,21 +256,40 @@ pub fn Ops(comptime Loop: type) type {
         /// `branch`, and whether it already cut the log: the game's `restored` hook ran (the World is live again, with
         /// what the hook changed), so the caller needs no cut of its own.
         pub fn branchCut(self: *Loop) struct { at: u64, cut: bool } {
+            const at = branchRaw(self);
+            return .{ .at = at, .cut = wentLive(self) };
+        }
+
+        /// The branch itself, without the going-live hook.
+        fn branchRaw(self: *Loop) u64 {
             const h = &self.hist;
             const at = h.cursor_tick;
             const dropped = h.log.end - h.cursor;
             h.branch();
             log(self, "history: branched at tick {d}; the future after it is dropped ({d} log bytes)", .{ at, dropped });
-            return .{ .at = at, .cut = wentLive(self) };
+            return at;
         }
 
         /// The World is live again after a stay in history (a branch, or a replay that reached the head): the game's
-        /// `restored` hook runs, since the real fingers and window moved on meanwhile, and what it changed is not in
-        /// the log, so a cut follows. True when it cut.
+        /// `restored` hook runs, since the real fingers and window moved on meanwhile. What it changed is not in the
+        /// log, so a cut follows, but only when it changed something: a Back and Live toggle must not push the
+        /// window's images out. While a failure is held the World is half done, so the hook waits for the resume
+        /// (`cut`). True when it cut.
         pub fn wentLive(self: *Loop) bool {
-            if (!self.notifyRestored()) return false;
+            if (self.app.failure != null) {
+                self.hist.restored_pending = true;
+                return false;
+            }
+            if (!runRestored(self)) return false;
             cutNow(self);
             return true;
+        }
+
+        /// Runs the hook; true when the World is not what it was.
+        pub fn runRestored(self: *Loop) bool {
+            const before = gk_world.snapshot.hash(self.core.world);
+            if (!self.notifyRestored()) return false;
+            return gk_world.snapshot.hash(self.core.world) != before;
         }
 
         /// Each frame and tick: a pending pause, and Play (or `gk-ctl resume`) in history branches.

@@ -344,8 +344,9 @@ pub fn Loop(comptime Game: type) type {
             self.live.finished = true;
             if (comptime history_mod.enabled) if (self.hist.on and self.hist.in_history) return;
             var ctx = self.core.context();
+            const before = gk_world.snapshot.hash(self.core.world);
             try self.app.require(.restored, "game", Game.restored(self.core.world, &ctx));
-            if (comptime history_mod.enabled) if (self.hist.on) History.cutNow(self);
+            if (comptime history_mod.enabled) if (self.hist.on and gk_world.snapshot.hash(self.core.world) != before) History.cutNow(self);
         }
 
         /// Runs the game's optional `restored` hook: its World was just replaced from an image (or the rewind history
