@@ -101,6 +101,7 @@ Where a value is read:
 | `lifetime` | `.{ .constant = 1 }` | Seconds a particle lives. Must be positive |
 | `speed` | `.{ .constant = 0 }` | Initial speed |
 | `size` | `.{ .constant = 16 }` | Start size in pixels: the longer edge of the sprite (the side of the square without one) |
+| `size_y` | `null` | Start height in pixels, for a particle that is not square. Without it the height follows `size`. For a sprite it multiplies the sprite's own height by `size_y / size` |
 | `rotation` | `.{ .constant = 0 }` | Start rotation, degrees |
 | `color` | `.{ .constant = .{ 1, 1, 1, 1 } }` | Start colour |
 | `gravity` | `.{ 0, 0 }` | Acceleration, pixels per second squared |
@@ -148,7 +149,8 @@ Every field is optional (`null` skips it). Scalars are read at the particle's li
 |---|---|
 | `velocity_x`, `velocity_y` | Pixels per second added to the motion (not integrated into the base velocity) |
 | `radial` | Pixels per second away from the spawn centre |
-| `size` | Multiplies the start size |
+| `size` | Multiplies the start size, width and height |
+| `size_x`, `size_y` | Multiply the width, or the height, on top of `size`. A disc that is tall while it rises and flat when it lands uses one curve each |
 | `color` | Colour multiplied into the start colour |
 | `alpha` | Multiplies the colour's alpha |
 | `angular_velocity` | Degrees per second added to the rotation |
@@ -164,6 +166,8 @@ Every field is optional (`null` skips it). Scalars are read at the particle's li
 | `fps` | `12` | For `.fps` |
 | `loop` | `true` | For `.fps`: wrap, or hold the last frame |
 | `random_start` | `false` | Start on a random frame (a random variant for `.still`, a phase offset otherwise) |
+| `builtin` | `.none` | A built-in shape instead of a sprite ([Built-in shapes](#built-in-shapes)). Setting it with `frames` or `clip` is an error |
+| `stroke` | `0.2` | For `.ring`: the band's thickness as a fraction of the radius, 0 to 1 |
 
 ### `renderer`
 
@@ -172,6 +176,42 @@ Every field is optional (`null` skips it). Scalars are read at the particle's li
 | `blend` | `.alpha` | `.alpha`, `.additive`, `.premultiplied`. The host adapter maps `.alpha` and `.additive` to the premultiplied or straight host blend that matches the sprite page's alpha mode; `.premultiplied` always means premultiplied-over, so use it only with premultiplied art |
 | `sort` | `.none` | Draw order of this instance's particles: `.oldest_first` draws the oldest first (youngest on top), `.youngest_first` the reverse |
 | `layer` | `0` | Draw-order hint (`i8`). `emit` sorts by it, lowest first |
+| `stretch` | `null` | Turns each particle to its velocity and lengthens it ([Stretch, size axes and built-in shapes](#stretch-size-axes-and-built-in-shapes)) |
+
+### Stretch, size axes and built-in shapes
+
+These four fields were added in 0.2.1. They are all optional, and an effect that does not set them draws exactly as before.
+
+**Width and height.** A particle has a width (`size`) and a height. By default the height equals the width. `size_y` gives a
+different start height, and `over_lifetime.size_x` and `over_lifetime.size_y` scale each axis over the particle's life, on top
+of `over_lifetime.size`. This is Unity's 3D Start Size and per-axis Size over Lifetime. The draw instance carries the result as
+`size` (the width) and `scale_y` (the height over the width). A sprite is scaled by `size` across and by `size * scale_y` down.
+A particle with `size_y` draws one more value from its random stream when it spawns, so an effect that adds `size_y` changes
+the draws that come after it; an effect without `size_y` keeps its stream.
+
+**Stretch.** `renderer.stretch = .{ .length = 1, .speed = 0 }` is Unity's Stretched Billboard. Each particle turns its x axis to
+the direction it moves (`rotation` is added on top) and becomes `width * length + speed_in_pixels_per_second * speed` long, so a
+fast particle leaves a streak and a slow one shrinks back to `width * length`. `speed` is in seconds of travel: 0.05 draws the
+distance covered in 50 ms. The height stays the thickness across the motion. A particle at rest has no direction, so it keeps its
+own rotation. The direction is the velocity the built-in motion gave the particle (start velocity, gravity, drag and the
+`over_lifetime` terms); a custom modifier that moves x and y directly does not turn it. Godot's "align Y to velocity" is the same idea with the other axis, so draw art that points right.
+
+**Built-in shapes.** `texture.builtin` draws a particle from the host's shape distance field instead of a sprite, so a glow, a
+ball or a streak needs no art and no atlas. Each is `size` wide by `size * scale_y` high, with the x axis along the rotation
+(or along the motion with `stretch`). Colour, alpha and `blend` work as for sprites; `.additive` adds, anything else draws
+over.
+
+| `builtin` | Looks like |
+|---|---|
+| `.glow` | A soft round light that falls off to nothing at its edge (two stacked radial discs, close to a squared falloff) |
+| `.disc` | A filled circle, an ellipse when the width and height differ |
+| `.ring` | A circle outline, `texture.stroke` of the radius thick |
+| `.pill` | A bar with half-round ends |
+| `.comet` | A round head on the +x side as high as the particle, and a tail of the full width that narrows and fades toward -x |
+
+A `.pill` or `.comet` with `stretch` is a spark or a shooting star. The host draws built-ins as `gpu.Shape`s, so the drawer needs
+`enableShapes()` once, and the built-in particles are drawn by `host.particles.shapes` or `world` ([Drawing](#drawing-host-adapter)).
+They are not drawn in UI particle nodes yet.
 
 ### `sub_emitters`
 
@@ -199,7 +239,8 @@ const n = system.emit(&buf);            // draw instances, sorted
 
 | Call | Meaning |
 |---|---|
-| `System.init(gpa, .{ .max_particles, .max_emitters, .seed = 0, .sprites = null })` | Preallocates the pools. `sprites` (an `anim.SpriteSet`) resolves `texture.clip` names |
+| `System.init(gpa, .{ .max_particles, .max_emitters, .seed = 0, .sprites = null, .time_scale = 1 })` | Preallocates the pools. `sprites` (an `anim.SpriteSet`) resolves `texture.clip` names |
+| `time_scale` (a field) | Multiplies the `dt` of every `step`. 0.5 is slow motion; 0, a negative number or NaN pauses the system. Set it at any time, for a hit stop or a pause menu. It scales the whole system: every effect in it runs slower, emission included |
 | `play(effect: *const Effect, at: [2]f32, opts) Handle` | Starts an effect; returns `Handle.none` when the emitter pool is full. Options: `seed` (default: drawn from the system's stream), `scale` (sizes, speeds, shape dimensions, gravity, over-lifetime velocities), `tint` (RGBA multiplier), `owner` (an opaque tag) |
 | `stop(h, .{ .clear = false })` | Stop emitting; particles finish, or vanish with `.clear = true`. A stale handle is ignored |
 | `setPosition(h, at)` | New particles spawn there; in local space the live ones move with it |
@@ -211,9 +252,12 @@ const n = system.emit(&buf);            // draw instances, sorted
 | `clear()` | Remove everything |
 | `ownerAlive(tag)` | Whether any emitter carries `tag` |
 
-An `Instance` is `{ x, y, size, rotation, color, region, blend, layer }`: the centre in the effect's space, pixels
-(longer sprite edge), radians clockwise, straight RGBA with the tint and over-lifetime multipliers applied, the sprite
-set's region id (`Instance.no_region` for a solid square), and the renderer's blend and layer.
+An `Instance` is `{ x, y, size, rotation, color, region, blend, layer, scale_y, builtin, stroke }`: the centre in the effect's
+space, pixels (the width: the longer sprite edge, or the length along the motion with `stretch`), radians clockwise, straight
+RGBA with the tint and over-lifetime multipliers applied, the sprite set's region id (`Instance.no_region` for a solid square
+or a built-in shape), the renderer's blend and layer, the height over the width (1 for a square particle), the built-in shape
+(`.none` for sprites and solid squares) and its ring `stroke`. The last three are new in 0.2.1 and have defaults, so code that
+builds or reads instances by field keeps compiling.
 
 - **Handles** are generation-checked (`collections.Handle`): a reused slot never answers to an old handle.
 - **Pools:** a full emitter pool refuses a `play`; a full particle pool, or an effect at its `max_particles`, drops the
@@ -226,6 +270,44 @@ set's region id (`Instance.no_region` for a solid square), and the renderer's bl
 - **Determinism:** every draw is GabKit's `Rng`, one stream per emitter seeded from the play seed. The same seed, play
   sequence and `dt` sequence give identical instances. Presentation float math is otherwise ordinary.
 - **Lifetime of definitions:** an effect, and the effects nested in its sub-emitters, must outlive its emitters.
+
+### Stateless mode
+
+`System` keeps its particles between steps, so a picture depends on every `dt` that led to it. When the picture must be a pure
+function of time (a still frame for a shot or a rewind bar, a replay that has to match a recording, an effect placed from a game
+clock) use the stateless mode:
+
+```zig
+var buf: [256]particles.Instance = undefined;
+const n = particles.stateless.emit(&effect, .{ .seed = entity_id, .at = .{ x, y }, .sprites = set }, now_seconds, &buf);
+```
+
+`emit(effect, options, now, out)` writes the instances of `effect` at `now` seconds after it started and returns the count. Nothing
+is stored. Each particle has an id (its emission index in its cycle, or for a burst the fire and the index in it), its random
+draws come from GabKit's `Rng` seeded by a hash of `(seed, id)`, and its place at `now` is that start state moved forward in fixed
+steps of `stateless.step_seconds` (1/60) from its birth time with the same integration a `System` uses. So the same
+`(effect, options, now)` always gives the same instances, in any order of calls, at any frame rate, forward or backward, and it
+allocates nothing. A `now` that is not finite, or before the effect starts, gives no instances. Rate emission starts its first particle at time 0 and then every `1 / rate` seconds; a burst fires at its
+`time` (plus `interval` for repeats); a looping effect starts a new cycle every `duration`.
+
+Options: `seed` (use an entity id so two effects in one frame differ), `at`, `scale`, `tint` and `sprites`, as for `play`. The
+result is not the same particles a `System` would make from the same seed (the draws are keyed by id there, by order here), but
+it looks the same kind of effect. It leaves out what needs state or a system: sub-emitters, custom spawn shapes (they spawn like a
+point) and modifiers, `max_particles`, `setPosition` (the effect does not move) and `renderer.sort`.
+
+- **Order and a full buffer.** The size of `out` is the cap. The walk goes newest cycle first, and inside a cycle the rate stream and
+  then each burst, each newest first. When `out` is full it stops, so the oldest particles are the ones left out. The instances are
+  written oldest first (inside a cycle that is the last burst first, then the earlier bursts, then the rate stream), or newest
+  first with `renderer.sort = .youngest_first` (the rate stream first, then the bursts). The rate stream and the bursts of one cycle are
+  runs of their own, not merged by birth time, so across them the oldest-first order is by run, not exact.
+- **Cost.** A particle costs one fixed step per 1/60 s of age, so it suits tens to a few hundred particles per effect, not the
+  2,000 of a stress effect. A call is bounded: it starts at most `stateless.max_candidates` (65,536) particles, shares
+  `stateless.step_budget` (about a million) integration steps between them, and looks back at most `stateless.max_cycles` (4,096)
+  cycles of a looping effect. Every particle takes at least 16 steps, so the real bound is about `step_budget` plus 16 times
+  `max_candidates` (about two million steps). Past the step budget the older particles integrate in coarser steps. The result is
+  still a pure function of the inputs, but it is not continuous in time there: an old particle can jump between two frames when
+  the budget pressure changes. Past the other two limits the oldest particles are left out. Times above 10^12 seconds are held at
+  it, and a time beyond 4e15 cycles of a tiny `duration` is held at that.
 
 ### Hooks
 
@@ -310,24 +392,35 @@ const used = host.particles.particleLayers(&layers, &records, instances[0..n], s
   blend follows the instance's effect blend and its page's alpha mode (`hostBlend`), so a set with several pages of
   different alpha modes can need up to four. `particleInstances(out, instances, set, diag, blend)` is the single-blend
   building block. The record's anchor is the pivot's position after turning the frame about its centre, `scale` is the
-  size over the frame's longer edge, `scale_y` stays 0 (uniform), `rotation` is the instance's, and `tint` is the
+  size over the frame's longer edge, `scale_y` is the vertical scale (0, meaning the same, when the instance is square),
+  `rotation` is the instance's, and `tint` is the
   straight colour and alpha (the shader premultiplies for premultiplied blends).
 - Draw order is blend by blend (the order of `layer_blends`), not the emit order, so particles of different blends do
   not interleave by `renderer.layer` or emitter. Within a blend the emit order holds. When exact interleaving matters,
   use `world`, which draws one command per instance in emit order.
 - An instance without a region is a solid square, which the particle layer cannot draw: `particleInstances` skips it and
   counts it in `diag.solids`. `host.particles.solids(&squares, instances[0..n], view)` writes those as `gpu.World` solid
-  squares (the same ones `world` draws, without rotation) to submit as a `.world` layer after the particle layers, so
+  squares (the same ones `world` draws, without rotation, `size * scale_y` high) to submit as a `.world` layer after the particle layers, so
   they sit on top rather than in emit order. `fx-preview` does this, so an effect without a `.texture` draws fully in
   both modes.
-- `world` writes one `gpu.World` per instance: a sprite with the region's page, rotation, a per-particle tint
+- Built-in shapes (`Instance.builtin`) have no region and no sprite. The particle layer skips them and counts them in
+  `diag.shapes`. `host.particles.shapes(&out, instances[0..n], view)` writes them as `gpu.Shape`s (`max_shapes_per_instance`
+  = 2 each: a glow is two discs, a comet a tail and a head) to submit as `.shape` commands of a `.world` layer, after the
+  particle layers. `Drawer.enableShapes()` must have been called, or the frame fails with `error.ShapesNotEnabled`. `world`
+  puts them into its list in place, so they interleave with sprites in emit order. Zero-size built-ins draw nothing.
+- `world` writes one `gpu.World` per instance (or per shape of a built-in, so it can write more commands than instances; its
+  result is the number of commands): a sprite with the region's page, rotation, a per-particle tint
   (premultiplied for the premultiplied blends) and the blend mapped from the effect and the page's alpha mode. An
   instance without a region becomes a solid square (which does not rotate); so does one naming a region the set lacks,
-  which is also counted in the caller-owned `diag.unknown_regions` (the adapter keeps no global state). Sprites rotate and scale about the centre of
+  which is also counted in the caller-owned `diag.unknown_regions` (the adapter keeps no global state). A sprite is `size * scale_y` high. Sprites rotate and scale about the centre of
   the **untrimmed** frame, so trimmed and off-centre-pivot art behaves.
 - The army sprite layer (`Layer.sprites`) has no rotation, per-sprite tint or per-sprite blend, so it cannot draw
   fading, spinning particles. `spriteInstances` fills its 16-byte records anyway for the cases it fits (a crowd of upright,
-  uniformly coloured particles; the layer carries one tint and blend); it drops rotation and colour.
+  uniformly coloured particles; the layer carries one tint and blend); it drops rotation, colour and the height scale, and skips built-ins.
+- A sprite instance whose height scale is zero, negative or not finite draws nothing in the particle layer and UI nodes (a
+  `scale_y` of 0 in a record would mean "same as the width"). A solid square cannot follow `renderer.stretch`, so a stretched
+  effect needs a sprite or a built-in shape.
+- UI particle nodes (`uiParticles`) draw sprites only for now: built-in shapes in a UI effect are skipped and counted in `diag.shapes`.
 - On the 2,000-particle `stress.zon` (additive, one blend) the particle layer draws in 1 draw with about 63 KB uploaded
   per frame against 634 KB for `world`, and the drawer's prepare plus staging drops from about 0.077 ms to 0.0024 ms
   (ReleaseFast, llvmpipe; `fx-preview --check` against `--check --world`). The adapter fill is about equal (0.08 ms, mostly
@@ -381,7 +474,7 @@ watcher.collect(&system);
 
 ```sh
 cd host
-zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check] [--world]
+zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check] [--world] [--stateless] [--time-scale K]
 ```
 
 Run from the repository root by the build step, so paths are relative to it. It opens a window with a dark background and
@@ -392,12 +485,18 @@ comparison. `--watch` reloads the file when it changes. Without `--sprites` it d
 prefix names `<prefix>.gkss` and `<prefix>-0.png`, ... from `zig build sprite-bake`.
 
 - `--shot out.png --seconds S` simulates S seconds (default 0.4) of a fresh play offscreen and writes one frame.
+- `--stateless` draws with `particles.stateless` at a clock that runs from 0 (in a window) or at `--seconds` (with `--shot`). With
+  `--shot` it renders the still twice, with other times drawn in between, compares the two images and fails unless they are
+  identical. It is not combined with `--check`.
+- `--time-scale K` sets the system's `time_scale`.
 - `--check` is headless (`host/tools/fx/stress.zon` is its high-volume case). It plays the effect for 480 fixed steps, with offscreen rendering when a GPU device exists, and
   prints particles peak, emitted, dropped, instances drawn, draws, the median step time, the median adapter fill time
   (drain plus records), the median drawer prepare time (prepare plus staging), the median upload bytes per frame, and the
   allocation bytes and calls through a counting allocator over the 300 measured frames. It fails on any warm allocation.
 
-`cd host && zig build test` runs `--check` for each example and the adapter's unit tests.
+`cd host && zig build test` runs `--check` for each example and the adapter's unit tests; `zig build test-particles-adapter`
+runs only the adapter's. The 0.2.1 examples are `sparks_stretched` (pills, stretched), `comet_shots` (comets, stretched),
+`glow_embers` (glows), `shockwave_rings` (rings, separate axes) and `blobs_squash` (discs, separate axes), all without art.
 
 ## Benchmark vs Effekseer
 
@@ -552,6 +651,11 @@ Recipes:
 - **Chained effects:** `.sub_emitters` with `.on_death` for a final puff or `.on_birth` for a trail of something. Write the
   child inline.
 - **Variants without animation:** `.frames = .{ 3, 4, 5 }`, `.play = .still`, `.random_start = true`.
+- **Streaks and shots with no art:** `.texture = .{ .builtin = .pill }` (or `.comet`), `.renderer = .{ .blend = .additive, .stretch =
+  .{ .speed = 0.07 } }`, a small `size` (the thickness) and a fast `speed`.
+- **Glowing orbs and embers with no art:** `.builtin = .glow`, additive, a larger `size`, an alpha curve 0, 1, 0.
+- **Squash and stretch:** `.builtin = .disc` with `over_lifetime.size_x` and `size_y` curves that move in opposite directions.
+- **A still frame that a replay must match:** `particles.stateless.emit` with an entity id as the seed ([Stateless mode](#stateless-mode)).
 - **Heat, fire, energy:** `.additive`. **Smoke, dust, blood, leaves:** `.alpha`.
 
 Pitfalls: `lifetime` and `duration` are different (a particle's life versus the emission cycle); a looping effect needs
@@ -560,7 +664,8 @@ check this); a `range` needs its ends in order; curve key times must ascend with
 
 ## Limits
 
-- 2D only. Particles do not face their velocity, collide, or emit trails; spawns are not spread inside a step; a
+- 2D only. Particles do not collide or emit trails (`renderer.stretch` turns a particle to its velocity but draws one streak,
+  not a trail of past positions); built-in shapes are not drawn by UI particle nodes; spawns are not spread inside a step; a
   step longer than many emission cycles walks each cycle. Per-segment easing is one easing per curve.
 - Sub-emitter effects are inline; there is no by-name reference between effect files. Hooks are by name: at most 16 shapes
   and 16 modifiers per system, names up to 32 bytes, one custom shape and one modifier per effect, and a modifier runs

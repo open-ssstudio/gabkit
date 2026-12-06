@@ -1,0 +1,19 @@
+// Discs that stretch tall as they rise and squash flat as they fall: width and height follow their own curves.
+.{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .constant = 1.4 },
+    .speed = .{ .range = .{ 260, 340 } },
+    .size = .{ .range = .{ 22, 32 } },
+    .color = .{ .range = .{ .{ 0.4, 1, 0.5, 1 }, .{ 1, 0.8, 0.3, 1 } } },
+    .gravity = .{ 0, 420 },
+    .emission = .{ .rate = 5 },
+    .shape = .{ .angle = -90, .spread = 50 },
+    .over_lifetime = .{
+        .size_x = .{ .curve = .{ .{ 0, 0.7 }, .{ 0.5, 1 }, .{ 1, 1.5 } } },
+        .size_y = .{ .curve = .{ .{ 0, 1.5 }, .{ 0.5, 1 }, .{ 1, 0.6 } } },
+        .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 0.8, 1 }, .{ 1, 0 } } },
+    },
+    .texture = .{ .builtin = .disc },
+    .max_particles = 32,
+}
