@@ -143,6 +143,13 @@ pub const Glue = struct {
     /// Online and metered state of the default network behind `gk_host.connectivity` (no dependencies). Adds the
     /// `ACCESS_NETWORK_STATE` permission; a game without the flag asks for none.
     connectivity: bool = false,
+    /// Local notifications behind `gk_host.notifications` (no dependencies; docs/host.md "Local notifications"): alarms through
+    /// `AlarmManager` (inexact, so no exact-alarm permission), the tap activity and the receivers. Adds the `POST_NOTIFICATIONS`
+    /// permission, and nothing else. A game without the flag asks for no notification permission.
+    notifications: bool = false,
+    /// With `notifications`: set the scheduled notifications again after a reboot or an app update, which clear every alarm. Adds
+    /// the `RECEIVE_BOOT_COMPLETED` permission, so it is a separate choice.
+    notifications_boot: bool = false,
     /// The Play Games project id from the Play Console (digits). From the game's build config, never a literal in
     /// source; written to the manifest as `com.google.android.gms.games.APP_ID` through a string resource.
     play_games_app_id: ?[]const u8 = null,
@@ -154,7 +161,7 @@ pub const Glue = struct {
     firebase: ?Firebase = null,
 
     pub fn any(g: Glue) bool {
-        return g.billing or g.ads or g.identity or g.credentials or g.connectivity or g.firebase != null;
+        return g.billing or g.ads or g.identity or g.credentials or g.connectivity or g.notifications or g.firebase != null;
     }
 };
 

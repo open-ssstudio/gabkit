@@ -49,6 +49,7 @@ pub fn validateGlue(b: *Build, glue: apk.Glue) ?[]const u8 {
     if (glue.firebase) |firebase| {
         if (!firebase.analytics and !firebase.crashlytics) return "Glue.firebase needs analytics or crashlytics (or leave firebase null)";
     }
+    if (glue.notifications_boot and !glue.notifications) return "Glue.notifications_boot needs Glue.notifications";
     if (glue.ads) {
         const id = glue.admob_app_id orelse return "Glue.ads needs admob_app_id (ca-app-pub-<16 digits>~<10 digits>): Google UMP shows the GDPR message of that AdMob app (docs/ads.md)";
         if (!validAdmobAppId(id)) return b.fmt("Glue.admob_app_id must look like ca-app-pub-1234567890123456~1234567890: {s}", .{id});
@@ -105,6 +106,7 @@ pub fn withGlue(b: *Build, dep: *Build.Dependency, maven: apk.Maven) apk.Maven {
         .{ "identity", &[_][]const u8{play_games_dependency}, false },
         .{ "credentials", &[_][]const u8{}, false },
         .{ "connectivity", &[_][]const u8{}, true },
+        .{ "notifications", &[_][]const u8{}, false },
     }) |entry| {
         if (@field(glue, entry[0])) {
             sources.append(b.allocator, dep.path("android/glue/" ++ entry[0])) catch @panic("out of memory");
@@ -112,6 +114,9 @@ pub fn withGlue(b: *Build, dep: *Build.Dependency, maven: apk.Maven) apk.Maven {
             rules.append(b.allocator, dep.path("android/glue/rules/" ++ entry[0] ++ ".pro")) catch @panic("out of memory");
             if (entry[2]) fragments.append(b.allocator, dep.path("android/glue/manifests/" ++ entry[0] ++ ".xml")) catch @panic("out of memory");
         }
+    }
+    if (glue.notifications) {
+        fragments.append(b.allocator, b.addWriteFiles().add("notifications.xml", notificationsManifest(b.allocator, glue.notifications_boot) catch @panic("out of memory"))) catch @panic("out of memory");
     }
     if (glue.ads) {
         // GkAds hands each impression's revenue to GkAdsRevenue: Firebase's `ad_impression`, or nothing.
@@ -173,6 +178,50 @@ pub fn withGlue(b: *Build, dep: *Build.Dependency, maven: apk.Maven) apk.Maven {
     out.manifests = fragments.items;
     out.resources = resources.items;
     return out;
+}
+
+/// The notifications glue's manifest (docs/host.md "Local notifications"): the one permission every app needs, the alarm receiver and the
+/// tap activity. `boot` adds `RECEIVE_BOOT_COMPLETED` and the receiver that sets the alarms again after a reboot or an update.
+fn notificationsManifest(gpa: std.mem.Allocator, boot: bool) error{OutOfMemory}![]const u8 {
+    return std.fmt.allocPrint(gpa,
+        \\<?xml version="1.0" encoding="utf-8"?>
+        \\<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+        \\    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+        \\{s}    <application>
+        \\        <receiver android:name="dev.gabkit.glue.GkNotificationReceiver" android:exported="false" />
+        \\{s}        <activity android:name="dev.gabkit.glue.GkNotificationTapActivity" android:exported="false"
+        \\            android:theme="@android:style/Theme.NoDisplay" android:excludeFromRecents="true" android:taskAffinity="" />
+        \\    </application>
+        \\</manifest>
+        \\
+    , .{
+        if (boot) "    <uses-permission android:name=\"android.permission.RECEIVE_BOOT_COMPLETED\" />\n" else "",
+        if (boot)
+            \\        <receiver android:name="dev.gabkit.glue.GkNotificationBootReceiver" android:exported="true">
+            \\            <intent-filter>
+            \\                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            \\                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            \\            </intent-filter>
+            \\        </receiver>
+            \\
+        else
+            "",
+    });
+}
+
+test "notifications manifest: the boot receiver and its permission only with boot" {
+    const gpa = std.testing.allocator;
+    const plain = try notificationsManifest(gpa, false);
+    defer gpa.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "POST_NOTIFICATIONS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "GkNotificationReceiver") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "RECEIVE_BOOT_COMPLETED") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "GkNotificationBootReceiver") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "SCHEDULE_EXACT_ALARM") == null);
+    const boot = try notificationsManifest(gpa, true);
+    defer gpa.free(boot);
+    try std.testing.expect(std.mem.indexOf(u8, boot, "RECEIVE_BOOT_COMPLETED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, boot, "GkNotificationBootReceiver") != null);
 }
 
 /// The collection defaults as manifest meta-data (docs/host.md "Firebase"): nothing reaches Analytics before the game

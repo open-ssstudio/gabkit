@@ -21,6 +21,10 @@ pub const surface = @import("src/surface.zig");
 pub const haptics = @import("src/haptics.zig");
 /// Online and metered state of the default network, as a hint (docs/host.md "Connectivity").
 pub const connectivity = @import("src/connectivity.zig");
+/// Local notifications: permission, scheduling and which notification opened the app (docs/host.md "Local notifications").
+pub const notifications = @import("src/notifications.zig");
+/// `host.openUrl(url)` opens an http or https page in the browser (docs/host.md "Local notifications", "Open a web page").
+pub const openUrl = @import("src/open_url.zig").open;
 /// Whether the player's own music is playing (docs/host.md "Audio focus").
 pub const music = @import("src/music.zig");
 /// The 2D camera and world view: `View2d` maps a canvas or a world to window pixels, `Camera2d` pans, zooms, shakes and punches it
@@ -37,6 +41,12 @@ comptime {
         _ = &connectivity.Connectivity.start;
         _ = &connectivity.Connectivity.stop;
         _ = &connectivity.Connectivity.poll;
+        _ = &notifications.Notifications.requestPermission;
+        _ = &notifications.Notifications.defineChannel;
+        _ = &notifications.Notifications.schedule;
+        _ = &notifications.Notifications.cancel;
+        _ = &notifications.Notifications.cancelAll;
+        _ = &notifications.Notifications.poll;
         _ = &music.noteWillEnterForeground;
     }
 }
@@ -274,6 +284,8 @@ test {
     _ = gestures;
     _ = haptics;
     _ = connectivity;
+    _ = notifications;
+    _ = @import("src/open_url.zig");
     _ = music;
     _ = view2d;
     _ = WorldText;

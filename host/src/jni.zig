@@ -140,7 +140,7 @@ const Context = struct {
     }
 };
 
-const ParamKind = enum { string, int, boolean, bytes };
+const ParamKind = enum { string, int, long, boolean, bytes };
 
 fn params(comptime sig: []const u8) []const ParamKind {
     comptime {
@@ -156,6 +156,10 @@ fn params(comptime sig: []const u8) []const ParamKind {
                 },
                 'I' => {
                     out = out ++ &[_]ParamKind{.int};
+                    i += 1;
+                },
+                'J' => {
+                    out = out ++ &[_]ParamKind{.long};
                     i += 1;
                 },
                 'Z' => {
@@ -190,6 +194,7 @@ fn build(comptime m: Method, ctx: Context, args: anytype, out: []ndk.jvalue, loc
                 out[i] = .{ .l = s };
             },
             .int => out[i] = .{ .i = @as(i32, args[i]) },
+            .long => out[i] = .{ .j = @as(i64, args[i]) },
             .boolean => out[i] = .{ .z = @intFromBool(@as(bool, args[i])) },
             .bytes => {
                 const bytes: Bytes = args[i];
@@ -202,7 +207,7 @@ fn build(comptime m: Method, ctx: Context, args: anytype, out: []ndk.jvalue, loc
     }
 }
 
-const max_args = 4;
+const max_args = 5;
 
 fn invoke(comptime m: Method, args: anytype, comptime Result: type, out: []u8) Error!Result {
     const ctx = try Context.current();
