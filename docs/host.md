@@ -4162,6 +4162,7 @@ silent, until started. Slots are fixed at `Options.streams`; `error.StreamCapaci
 | `reclaimStreams()` | free the memory of finished streams; `openStream` and `deinit` do it too |
 | `fadeStreamVolume(id, target, seconds)` | like `setStreamVolume`, but ramps over `seconds` (at least 3 ms) instead of 3 ms; the target and the length are stored in one atomic, so it takes no command slot either |
 | `linkStreams(leader, followers)` | lock layers to a leader (see "Layered music"); `error.InvalidStream` unless they match |
+| `crossfadeAt(from, to, when, seconds)` | a `crossfade` that waits for the next beat, the next bar or the end of `from` (see "Music on the beat"); `error.NoBeatGrid` for a beat or bar when `from` has no `beat` |
 
 `StreamOptions` has `bus`, `volume`, `loop` and `loop_start`, the source frame (at the file's rate) a loop returns to;
 the loop runs from the end of the file back to `loop_start`, and a loop point that cannot be sought is refused at open
@@ -4199,6 +4200,43 @@ _ = try mixer.fadeStreamVolume(drums, 0.0, 2.0); // and go out again
   four layers cost about four streams of mixing time (about 22 us each per 1,024-frame block on the desktop) and about
   200 KiB each. The mixer allocates nothing per block.
 - A fade asked for before the layer plays applies at once.
+
+#### Music on the beat
+
+A piece that changes in the middle of a bar sounds wrong. Give each piece its tempo when you open it, and ask for the
+change at the next beat or bar. The mixer works out the exact sample on the audio thread, so the change lands on the beat
+whatever the frame rate or the size of the audio blocks.
+
+```zig
+const home = try mixer.openStream(home_ogg, .{ .bus = music, .loop = true, .beat = .{ .bpm = 96, .beats_per_bar = 4 } });
+const zone = try mixer.openStream(zone_ogg, .{ .bus = music, .loop = true, .beat = .{ .bpm = 112, .offset = 0.25 } });
+_ = try mixer.playStream(home, 0.5);
+// ... later, the player enters the zone: home carries on to the end of its bar, then crossfades over half a second.
+_ = try mixer.crossfadeAt(home, zone, .bar, 0.5);
+```
+
+- `StreamOptions.beat` is a `BeatGrid`: `bpm` (1 to 1000), `beats_per_bar` (1 to 64, default 4) and `offset`, the seconds
+  from the start of the file to the first beat (default 0). A bad grid is `error.InvalidStream` at open. A loop should be a
+  whole number of beats, or the beats slip after the wrap. `BeatGrid.nextFrame` gives the output frame of the next beat or bar.
+- `when` is `.now` (the next audio block, the same as `crossfade`), `.beat`, `.bar` (the next one of the playing piece,
+  and one that is right now counts) or `.end` (the end of the file, or the end of the loop for a looping piece). Only
+  `.beat` and `.bar` need a grid.
+- At the boundary the old piece fades out and finishes, and the new piece starts from its first frame and fades in, both over
+  `seconds` (at least 3 ms) with the constant-power curve of `crossfade`. The fade starts at the boundary, so the new
+  piece should start on a downbeat. A new piece that needs a lead-in before its downbeat is not covered: trim it in the file.
+- Linked layers move together. `from` and `to` can each be the leader of a set, and every layer of the new set starts on
+  the same sample.
+- The boundary is counted in frames played by `from`, so a paused piece does not advance. When `from` is not playing (not
+  started, paused or ended), or the boundary is the next block, the crossfade starts at once.
+- A second `crossfadeAt` for the same `from` replaces the waiting one; the replaced `to` stays unplayed, so stop it with
+  `stopStream`. `stopStream` on `from` or `to` before the boundary cancels the switch. Up to eight switches can wait; one past
+  that is dropped and counted by `droppedCommands()`.
+- It takes one command slot and nothing on the audio thread allocates: the waiting switches are a fixed table, and the
+  audio thread splits the block at the boundary frame. For a file at a rate other than 48 kHz the end of the file is found
+  to within a frame.
+- The new piece always starts from its start. To carry a version on from the same position, open it with
+  `StreamOptions.start_frame` at the position you expect, or keep the versions as linked stems of one piece and fade them
+  with `fadeStreamVolume`.
 
 Ownership: the Ogg bytes stay in memory and are decoded in place. By default the caller owns them and must keep them
 unchanged until the stream is reclaimed or the mixer is deinitialized (right for memory-mapped or packed assets);
