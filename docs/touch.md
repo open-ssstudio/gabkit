@@ -141,7 +141,8 @@ pub fn restored(world: *World, ctx: *engine.Ctx) !void {
 
 - Every finger is forgotten: their later moves and ups are strays and ignored. The next down starts clean.
 - A held button counts one `release`, so presses and releases pair in the game's rules (its World came back from the same
-  image, in which the press was already counted). A stick reads zero. There is **no** `on_release` press, no `aim_released` and
+  image, in which the press was already counted). A button with `fire = .on_release` has not pressed yet, so it counts a
+  release with no press, as for a `.cancel` phase. A stick reads zero. There is **no** `on_release` press, no `aim_released` and
   no `flick`: a restore is a cancel, not a finger lift, so nothing fires.
 - Button edges (`presses`, `releases`, `denied`) that built up before the image was taken stay: the rules in the same
   image have not read them yet. The charges and cooldown the game mirrors with `setCharges` stay too; the next tick sets

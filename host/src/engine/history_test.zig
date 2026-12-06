@@ -770,6 +770,7 @@ test "engine headless: a logged background is past when the replay delivers it a
 const Restoring = struct {
     pub const config: engine.Config = .{ .title = "restoring", .hz = 10 };
     pub const World = struct { steps: u32 = 0, restored: u32 = 0 };
+    var fail = false;
 
     pub fn start(_: *World, _: *engine.Ctx) !void {}
 
@@ -778,29 +779,53 @@ const Restoring = struct {
     }
 
     pub fn restored(world: *World, _: *engine.Ctx) !void {
+        if (fail) return error.Boom;
         world.restored += 1;
     }
 };
+const R = Loop(Restoring);
 
-test "engine headless: the game's restored hook runs after a restore and when the history goes live, and the log stays exact" {
-    if (comptime !history.enabled) return error.SkipZigTest;
-    const R = Loop(Restoring);
-    const gpa = testing.allocator;
+fn newRestoring(gpa: std.mem.Allocator, options: loop_mod.SetupOptions) !*R {
     const loop = try gpa.create(R);
-    defer gpa.destroy(loop);
-    try loop.setup(gpa, null, &.{}, .{ .seed = 9, .hz = 10 });
-    defer loop.teardown();
+    errdefer gpa.destroy(loop);
+    try loop.setup(gpa, null, &.{}, options);
+    errdefer loop.teardown();
     try loop.startHistory(30, 256 << 20, 1 << 20);
+    return loop;
+}
+
+fn freeRestoring(gpa: std.mem.Allocator, loop: *R) void {
+    loop.teardown();
+    gpa.destroy(loop);
+}
+
+/// How many cut images the history holds at `tick`: two means a cut that was taken twice.
+fn cutsAt(loop: *R, tick: u64) usize {
+    var n: usize = 0;
+    for (0..loop.hist.count) |i| {
+        const slot = loop.hist.slot(i);
+        if (slot.cut and slot.tick == tick) n += 1;
+    }
+    return n;
+}
+
+test "engine headless: the game's restored hook runs after a restore and when the history goes live, and each run is cut" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    Restoring.fail = false;
+    const gpa = testing.allocator;
+    const loop = try newRestoring(gpa, .{ .seed = 9, .hz = 10 });
+    defer freeRestoring(gpa, loop);
     try loop.tickN(20);
     try testing.expectEqual(@as(u32, 0), loop.core.world.restored);
 
-    // An image put back: the hook runs once.
+    // An image put back: the hook runs once, and one image holds what it did.
     const image = try loop.writeSnapshotAlloc(gpa);
     defer gpa.free(image);
     try loop.tickN(5);
     var report: gk_world.RestoreReport = .{};
     try loop.restore(image, &report);
     try testing.expectEqual(@as(u32, 1), loop.core.world.restored);
+    try testing.expectEqual(@as(usize, 1), cutsAt(loop, 20));
     try loop.tickN(10);
 
     // A rewind is the log's own past: no hook. Replaying to the head makes the World live again: the hook runs.
@@ -810,14 +835,116 @@ test "engine headless: the game's restored hook runs after a restore and when th
     try testing.expect(!loop.hist.in_history);
     try testing.expectEqual(@as(u32, 2), loop.core.world.restored);
 
-    // Play in history branches (the future with the hook above is dropped): the hook runs, and the cut puts an image at
-    // the branch, so a later rewind there has what the hook did.
-    _ = try R.History.rewind(loop, 28);
+    // Stepping across the head does the same.
+    _ = try R.History.rewind(loop, 29);
+    try R.History.stepTick(loop);
     try testing.expectEqual(@as(u32, 1), loop.core.world.restored);
+    try R.History.stepTick(loop);
+    try testing.expect(!loop.hist.in_history);
+    // (The cut record at the head carries the World the last time it went live, 2; the hook adds one.)
+    try testing.expectEqual(@as(u32, 3), loop.core.world.restored);
+
+    // So does a rewind to the head itself.
+    _ = try R.History.rewind(loop, 25);
+    _ = try R.History.rewind(loop, loop.hist.head_tick);
+    try testing.expect(!loop.hist.in_history);
+    try testing.expectEqual(@as(u32, 4), loop.core.world.restored);
+
+    // Play in history branches: the hook runs, and the cut puts one image at the branch.
+    _ = try R.History.rewind(loop, 28);
+    const before = loop.core.world.restored;
     try loop.tickN(1);
-    try testing.expectEqual(@as(u32, 2), loop.core.world.restored);
+    try testing.expectEqual(before + 1, loop.core.world.restored);
+    try testing.expectEqual(@as(usize, 1), cutsAt(loop, 28));
     try loop.tickN(4);
     const r = try R.History.rewind(loop, 28);
     try testing.expectEqual(@as(u64, 28), r.image_tick);
+    try testing.expectEqual(before + 1, loop.core.world.restored);
+}
+
+test "engine headless: restore and cut while in history take one image, not two" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    Restoring.fail = false;
+    const gpa = testing.allocator;
+    const loop = try newRestoring(gpa, .{ .seed = 9, .hz = 10 });
+    defer freeRestoring(gpa, loop);
+    try loop.tickN(30);
+    const image = try loop.writeSnapshotAlloc(gpa);
+    defer gpa.free(image);
+    var report: gk_world.RestoreReport = .{};
+
+    _ = try R.History.rewind(loop, 25);
+    try loop.restore(image, &report);
+    try testing.expect(!loop.hist.in_history);
+    try testing.expectEqual(@as(u32, 1), loop.core.world.restored);
+    try testing.expectEqual(@as(usize, 1), cutsAt(loop, 30));
+
+    try loop.tickN(10);
+    _ = try R.History.rewind(loop, 35);
+    try testing.expect(loop.hist.in_history);
+    R.History.cut(loop);
+    try testing.expect(!loop.hist.in_history);
     try testing.expectEqual(@as(u32, 2), loop.core.world.restored);
+    try testing.expectEqual(@as(usize, 1), cutsAt(loop, 35));
+}
+
+test "engine headless: a live restart runs the hook once, after the history started, and replays through the cut" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    Restoring.fail = false;
+    const gpa = testing.allocator;
+    const first = try newRestoring(gpa, .{ .seed = 9, .hz = 10 });
+    try first.tickN(20);
+    const image = try first.writeSnapshotAlloc(gpa);
+    defer gpa.free(image);
+    freeRestoring(gpa, first);
+
+    const loop = try gpa.create(R);
+    defer gpa.destroy(loop);
+    try loop.setup(gpa, null, &.{}, .{ .seed = 9, .hz = 10, .restore = .{ .image = image, .seed = 9, .ticks = 20 } });
+    defer loop.teardown();
+    loop.core.tick_count = 20;
+    try loop.startHistory(30, 256 << 20, 1 << 20);
+    try testing.expectEqual(@as(u32, 0), loop.core.world.restored);
+    try loop.finishRestart();
+    try testing.expectEqual(@as(u32, 1), loop.core.world.restored);
+    try loop.finishRestart(); // once
+    try testing.expectEqual(@as(u32, 1), loop.core.world.restored);
+    try testing.expectEqual(@as(usize, 1), cutsAt(loop, 20));
+    try loop.tickN(15);
+
+    // The same build replays through the cut record without a difference, and the hook runs where the World goes live.
+    _ = try R.History.rewind(loop, 22);
+    const res = try R.History.replayTo(loop, null, true, false);
+    try testing.expect(!res.diverged);
+    try testing.expect(res.stopped == null);
+    try testing.expectEqual(@as(u32, 2), loop.core.world.restored);
+}
+
+test "engine headless: a failing restored hook is held, swallowed or fails the restart" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newRestoring(gpa, .{ .seed = 9, .hz = 10 });
+    defer freeRestoring(gpa, loop);
+    try loop.tickN(10);
+    const image = try loop.writeSnapshotAlloc(gpa);
+    defer gpa.free(image);
+    var report: gk_world.RestoreReport = .{};
+    Restoring.fail = true;
+    defer Restoring.fail = false;
+
+    // Not held (no agent control): logged and swallowed, saves off.
+    try loop.restore(image, &report);
+    try testing.expect(loop.app.failure == null);
+    try testing.expect(loop.app.aborted);
+
+    // Held (a live agent without a script): the run stops and says which hook.
+    loop.app.pause_on_error = true;
+    try loop.restore(image, &report);
+    try testing.expectEqual(engine.Hook.restored, loop.app.failure.?.hook);
+    loop.app.resumeRun();
+
+    // A live restart: the launch fails.
+    loop.live.restored = true;
+    loop.live.finished = false;
+    try testing.expectError(error.Boom, loop.finishRestart());
 }

@@ -136,10 +136,6 @@ pub fn Loop(comptime Game: type) type {
                     try app.require(.start, "game", Game.start(world, ctx));
                 }
                 restoreAfterStart(app, world, ctx);
-                if (comptime live_mod.enabled and @hasDecl(Game, "restored")) {
-                    const self: *Self = @alignCast(@fieldParentPtr("app", app));
-                    if (self.live.restored) try app.require(.restored, "game", Game.restored(world, ctx));
-                }
                 for (app.plugins()) |*entry| {
                     const ready = entry.hooks.ready orelse continue;
                     try app.require(.ready, entry.name, ready(ctx, entry.state));
@@ -328,15 +324,28 @@ pub fn Loop(comptime Game: type) type {
             try self.core.restoreWith(image, report, options);
             self.app.ticks = self.core.tick_count;
             self.app.seed = self.core.seed;
-            // Before the cut, so the image holds what the hook did. In history, the branch runs the hook.
-            var notified = false;
-            if (comptime history_mod.enabled) if (self.hist.in_history) {
-                _ = History.branch(self);
-                notified = true;
-            };
-            if (!notified) _ = self.notifyRestored();
-            // A loaded World is not in the log: a cut.
-            if (comptime history_mod.enabled) History.cut(self);
+            // The hook runs before the cut, so the image holds what it did. In history, `cut` branches first, and the
+            // branch runs the hook and cuts.
+            if (comptime history_mod.enabled) {
+                if (!self.hist.in_history) _ = self.notifyRestored();
+                // A loaded World is not in the log: a cut.
+                History.cut(self);
+            } else _ = self.notifyRestored();
+        }
+
+        /// After a live restart or `--gk-restore` (`Config` `options.restore`) restored the World: runs the game's
+        /// `restored` hook once, after the plugins' `ready` hooks and after the history started and took its carry
+        /// (`Callbacks.init` does it; a headless caller calls it after `startHistory`), so what the hook changes sits
+        /// behind a cut record and a repro saved in history still replays. A carried history that is in history skips it:
+        /// Play's branch runs it. A failure is the launch's. Does nothing when the World was not restored.
+        pub fn finishRestart(self: *Self) !void {
+            if (comptime !(live_mod.enabled and @hasDecl(Game, "restored"))) return;
+            if (!self.live.restored or self.live.finished) return;
+            self.live.finished = true;
+            if (comptime history_mod.enabled) if (self.hist.on and self.hist.in_history) return;
+            var ctx = self.core.context();
+            try self.app.require(.restored, "game", Game.restored(self.core.world, &ctx));
+            if (comptime history_mod.enabled) if (self.hist.on) History.cutNow(self);
         }
 
         /// Runs the game's optional `restored` hook: its World was just replaced from an image (or the rewind history
@@ -509,6 +518,7 @@ pub fn Loop(comptime Game: type) type {
                 self.live.announce(sdl.SDL_GetTicksNS());
             }
             if (comptime history_mod.enabled) self.initHistory(hc);
+            try self.finishRestart();
         }
 
         /// History is on under the `zig build dev` watcher or with `--gk-listen`, never for a script, unless

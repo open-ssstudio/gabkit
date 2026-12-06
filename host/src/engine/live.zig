@@ -129,6 +129,8 @@ pub const Live = struct {
     restore: ?Restore = null,
     /// The image restored (`report` says what migration did), or it failed and the game started fresh.
     restored: bool = false,
+    /// The game's `restored` hook ran for it (or was skipped in history): `Loop.finishRestart` is once.
+    finished: bool = false,
     report: host.engine.world.RestoreReport = .{},
     /// The build this game was launched for (`GK_DEV_BUILD`); a `.restart` above it asks for a restart.
     build: u64 = 0,

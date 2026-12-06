@@ -142,10 +142,11 @@ pub fn Pad(comptime n_sticks: usize, comptime n_buttons: usize) type {
 
         /// Call when the World was put back from an image (the game's `restored` hook, docs/engine.md). The image holds
         /// the fingers and the viewport of its moment, not of now. This does `releaseAll`, then takes `viewport`, the
-        /// current frame's (`host.metrics`): a held button counts one release (so presses and releases pair), a stick
-        /// reads zero, and there is no `on_release` press, no `aim_released` and no flick. Button edges that built up
-        /// before the image was taken stay, since the rules in the same image have not read them yet. The runtime
-        /// exclusions go too when the size differs from the image's.
+        /// current frame's (`host.metrics`): a held button counts one release (so presses and releases pair; an
+        /// `on_release` button has not pressed yet, so it gets a release with no press, as for a cancel), a stick reads
+        /// zero, and there is no `on_release` press, no `aim_released` and no flick. Button edges that built up before
+        /// the image was taken stay, since the rules in the same image have not read them yet. The runtime exclusions go
+        /// too when the size differs from the image's.
         pub fn restored(self: *Self, viewport: Viewport) void {
             self.releaseAll();
             self.setViewport(viewport);

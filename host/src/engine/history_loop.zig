@@ -196,12 +196,12 @@ pub fn Ops(comptime Loop: type) type {
         pub fn cut(self: *Loop) void {
             const h = &self.hist;
             if (!h.on or h.replaying) return;
-            if (h.in_history) _ = branch(self);
+            if (h.in_history and branchCut(self).cut) return;
             cutNow(self);
         }
 
         /// A cut at the head: the World changed outside the log (the game's `restored` hook), so the log restarts from an image.
-        fn cutNow(self: *Loop) void {
+        pub fn cutNow(self: *Loop) void {
             self.hist.seed = self.core.seed;
             self.hist.cut(self.core.world, self.core.tick_count);
         }
@@ -217,7 +217,7 @@ pub fn Ops(comptime Loop: type) type {
             h.cursor = s.pos;
             h.cursor_tick = s.tick;
             h.in_history = true;
-            const r = try replay(self, .{ .pos = target }, false, false);
+            const r = try replayRaw(self, .{ .pos = target }, false, false);
             return r.stopped;
         }
 
@@ -242,13 +242,27 @@ pub fn Ops(comptime Loop: type) type {
 
         /// Drops the future after the cursor and goes live (Q5). Returns the tick it branched at.
         pub fn branch(self: *Loop) u64 {
+            return branchCut(self).at;
+        }
+
+        /// `branch`, and whether it already cut the log: the game's `restored` hook ran (the World is live again, with
+        /// what the hook changed), so the caller needs no cut of its own.
+        pub fn branchCut(self: *Loop) struct { at: u64, cut: bool } {
             const h = &self.hist;
             const at = h.cursor_tick;
             const dropped = h.log.end - h.cursor;
             h.branch();
             log(self, "history: branched at tick {d}; the future after it is dropped ({d} log bytes)", .{ at, dropped });
-            if (self.notifyRestored()) cutNow(self);
-            return at;
+            return .{ .at = at, .cut = wentLive(self) };
+        }
+
+        /// The World is live again after a stay in history (a branch, or a replay that reached the head): the game's
+        /// `restored` hook runs, since the real fingers and window moved on meanwhile, and what it changed is not in
+        /// the log, so a cut follows. True when it cut.
+        pub fn wentLive(self: *Loop) bool {
+            if (!self.notifyRestored()) return false;
+            cutNow(self);
+            return true;
         }
 
         /// Each frame and tick: a pending pause, and Play (or `gk-ctl resume`) in history branches.
@@ -307,8 +321,19 @@ pub fn Ops(comptime Loop: type) type {
         }
 
         /// Runs the log from the cursor until `stop`. `check` compares the World with each image passed (same build)
-        /// or each carried hash (changed code). Ends in history while records are left.
+        /// or each carried hash (changed code). Ends in history while records are left. A replay that starts in history
+        /// and reaches the head makes the World live: the game's `restored` hook runs (`wentLive`). Every way to the
+        /// head (`replay-to`, a step across it, a rewind to it) comes through here.
         pub fn replay(self: *Loop, stop: Stop, check: bool, stop_on_diverge: bool) !Result {
+            const was_in_history = self.hist.in_history;
+            const r = try replayRaw(self, stop, check, stop_on_diverge);
+            if (was_in_history and !self.hist.in_history) _ = wentLive(self);
+            return r;
+        }
+
+        /// `replay` without the going-live hook: verify, the undo of a World change in history and the rebuild before a
+        /// failed tick put the World back to what it was, they do not make it live.
+        fn replayRaw(self: *Loop, stop: Stop, check: bool, stop_on_diverge: bool) !Result {
             const h = &self.hist;
             var res: Result = .{};
             const t0 = now();
@@ -484,14 +509,11 @@ pub fn Ops(comptime Loop: type) type {
                     h.cursor_tick = s.tick;
                 };
             }
-            const was_in_history = h.in_history;
             var r = replay(self, if (target) |t| .{ .tick = t } else .{ .pos = h.log.end }, check, stop_on_diverge) catch |err| {
                 log(self, "history: replay failed ({s})", .{@errorName(err)});
                 return error.Held;
             };
             pause(self);
-            // The replay reached the head: the World is live again, but the real fingers and window moved on meanwhile.
-            if (was_in_history and !h.in_history and self.notifyRestored()) cutNow(self);
             r.ns = now() - t0;
             return r;
         }
@@ -557,7 +579,7 @@ pub fn Ops(comptime Loop: type) type {
                 try put(self, a);
                 h.cursor = a.pos;
                 h.cursor_tick = a.tick;
-                const r = replay(self, .{ .pos = b.pos }, false, false) catch |err| {
+                const r = replayRaw(self, .{ .pos = b.pos }, false, false) catch |err| {
                     out.stopped = @errorName(err);
                     break;
                 };
@@ -670,7 +692,7 @@ pub fn Ops(comptime Loop: type) type {
             h.cursor = s.pos;
             h.cursor_tick = s.tick;
             h.in_history = true;
-            const r = replay(self, .{ .pos = h.log.end }, false, false) catch |err| return .{ .stopped = @errorName(err) };
+            const r = replayRaw(self, .{ .pos = h.log.end }, false, false) catch |err| return .{ .stopped = @errorName(err) };
             if (h.in_history) h.branch();
             if (self.app.failure != null) self.app.resumeRun();
             return if (r.stopped) |why| .{ .stopped = why } else .rebuilt;

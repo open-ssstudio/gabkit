@@ -126,11 +126,26 @@ slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 `ready`, `present` and `after_event`, and the game's `quit` and `restored`, are additions to the spec's hook list; see `Hook` in `app.zig`.
 
 The game's optional `restored(world, ctx)` runs when its World was just put back from an image, so state that mirrors the outside
-world (fingers that are held, the window size) is stale: after a live-restart restore (before the plugins' `ready`; `engine.host(ctx)`
-has the current metrics), after `Loop.restore` and `restoreWith`, and when the rewind history goes live again (Play in history
-branches, or a replay reaches the head). It does not run for a rewind or a replay inside history: that World is the log's own past,
-and the logged events bring the state back exactly. Plugins have no such hook. It may change the World; in the history it is followed
-by a cut (an image at the head), so the log stays exact. A failure is held like any other hook's (`restored hook of game failed`).
+world (fingers that are held, the window size) is stale. It runs:
+
+- after a live restart or `--gk-restore`, once, after the plugins' `ready` hooks and after the rewind history started and took the
+  image's carried history (`engine.host(ctx)` has the current metrics). What it changes sits behind a cut record, so a repro saved in
+  history still replays. If the carried history is in history, it does not run then: Play's branch runs it. A headless run with
+  `options.restore` calls `Loop.finishRestart` after `startHistory` for the same effect;
+- after `Loop.restore` and `restoreWith`;
+- when the rewind history goes live again: Play in history (the branch), or any replay that starts in history and reaches the head
+  (`replay-to`, stepping across the head, a rewind to the head).
+
+It does not run for a rewind or a replay that stays in history: that World is the log's own past, and the logged events bring the
+state back exactly. Plugins have no such hook. It may change the World; in the history every run of it is followed by a cut (an
+image at the head), so the log stays exact. A failure depends on where it ran:
+
+- in a live restart it ends the launch (the error is logged, like a failed `ready`);
+- under live agent control (`--gk-listen`, no script) it is held like any other hook's failure (`restored hook of game failed`,
+  `gk-ctl resume` clears it);
+- everywhere else after a restore, a branch or a replay it is logged and swallowed, since those calls have no error to return (and a
+  held run with nobody to resume it would hang a script). It still sets `App.aborted`, so saves stay off.
+
 `pad.restored(viewport)` of `gk_touch` is its use ([touch.md](touch.md#after-a-restore)).
 `engine.appOf(ctx).past` is true only while a logged event is being replayed (rewind history, below): a plugin that acts on the
 outside world (audio, saves, a network call) does nothing then, because the event already happened once. `engine.appOf(ctx).inHistory()`
