@@ -100,6 +100,10 @@ pub const Preset = struct {
     soft_particles: bool,
     /// Null switches the ground fog off.
     ground_fog_limit: ?GroundFogLimit,
+    /// False switches `Instance3d.outline` off (the hull draw of every outlined primitive).
+    outline: bool,
+    /// False switches `Instance3d.silhouette` off. It stays on at every level: a character behind a wall must stay readable.
+    silhouette: bool,
     /// The share of a particle budget a game keeps, in percent.
     particle_percent: u8,
     /// The tallest world render target in pixels for a game in pixel-art mode (`PostConfig.pixel_height`); 0 is no ceiling.
@@ -118,6 +122,8 @@ pub const Preset = struct {
                 .fog_quality = .low,
                 .soft_particles = false,
                 .ground_fog_limit = null,
+                .outline = false,
+                .silhouette = true,
                 .particle_percent = 25,
                 .pixel_height = 360,
             },
@@ -131,6 +137,8 @@ pub const Preset = struct {
                 .fog_quality = .medium,
                 .soft_particles = true,
                 .ground_fog_limit = .{ .resolution = 128, .light_shadows = 0 },
+                .outline = true,
+                .silhouette = true,
                 .particle_percent = 50,
                 .pixel_height = 0,
             },
@@ -144,6 +152,8 @@ pub const Preset = struct {
                 .fog_quality = .high,
                 .soft_particles = true,
                 .ground_fog_limit = .{ .resolution = 512, .light_shadows = 4 },
+                .outline = true,
+                .silhouette = true,
                 .particle_percent = 100,
                 .pixel_height = 0,
             },
@@ -225,6 +235,16 @@ pub const Preset = struct {
         return out;
     }
 
+    /// The game's outline for `Instance3d.outline` (or `VatInstance3d.outline`): null at `low`, otherwise as the game asked.
+    pub fn outlineOf(preset: Preset, game: ?s3.Outline) ?s3.Outline {
+        return if (preset.outline) game else null;
+    }
+
+    /// The game's see-through silhouette for `Instance3d.silhouette`: null when the preset has none, otherwise as the game asked.
+    pub fn silhouetteOf(preset: Preset, game: ?s3.Silhouette) ?s3.Silhouette {
+        return if (preset.silhouette) game else null;
+    }
+
     /// Whether `Scene3d.soft_particles` may stay on.
     pub fn softParticles(preset: Preset, game: bool) bool {
         return game and preset.soft_particles;
@@ -297,6 +317,21 @@ test "graphics preset: low switches the expensive effects off" {
     try std.testing.expectEqual(post.Quality.low, config.quality);
     try std.testing.expectEqual(@as(u32, 360), config.pixel_height);
     try std.testing.expect(!config.resolve().hdr);
+}
+
+test "graphics preset: low keeps the silhouette and drops the outline" {
+    const outline: s3.Outline = .{ .width = 3 };
+    const silhouette: s3.Silhouette = .{};
+    try std.testing.expectEqual(@as(?s3.Outline, null), Preset.of(.low).outlineOf(outline));
+    try std.testing.expectEqual(@as(?s3.Silhouette, silhouette), Preset.of(.low).silhouetteOf(silhouette));
+    for ([_]Level{ .medium, .high }) |level| {
+        try std.testing.expectEqual(@as(?s3.Outline, outline), Preset.of(level).outlineOf(outline));
+        try std.testing.expectEqual(@as(?s3.Silhouette, silhouette), Preset.of(level).silhouetteOf(silhouette));
+    }
+    for ([_]Level{ .low, .medium, .high }) |level| {
+        try std.testing.expectEqual(@as(?s3.Outline, null), Preset.of(level).outlineOf(null));
+        try std.testing.expectEqual(@as(?s3.Silhouette, null), Preset.of(level).silhouetteOf(null));
+    }
 }
 
 test "graphics preset: medium lowers the levels and keeps the cheap forms" {

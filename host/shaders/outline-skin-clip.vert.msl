@@ -1,0 +1,111 @@
+// GabKit source SHA-256: d7a8bca9ab7aaf691ae8c48364f50223e522687455c36f79589848b00e2b7971
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Scene
+{
+    float4x4 view_proj;
+    uint4 draw;
+    float4 pixel;
+};
+
+struct Instances
+{
+    float4 inst[1];
+};
+
+struct Palette
+{
+    float4x4 palette[1];
+};
+
+struct main0_out
+{
+    float4 v_color [[user(locn0)]];
+    float3 v_world [[user(locn1)]];
+    float4 gl_Position [[position]];
+    float gl_ClipDistance [[clip_distance]] [1];
+};
+
+struct main0_in
+{
+    float3 a_position [[attribute(0)]];
+    float4 a_normal [[attribute(1)]];
+    uint4 a_joints [[attribute(5)]];
+    float4 a_weights [[attribute(6)]];
+};
+
+static inline __attribute__((always_inline))
+float4 outlineClip(thread const float4x4& view_proj, thread const float3& world, thread const float3& world_normal, thread const float& width, thread const float4& pixel)
+{
+    float4 clip = view_proj * float4(world, 1.0);
+    if (width <= 0.0)
+    {
+        return clip;
+    }
+    float4 nc = view_proj * float4(world_normal, 0.0);
+    float2 d = ((nc.xy * clip.w) - (clip.xy * nc.w)) * pixel.zw;
+    d *= rsqrt(fast::max(dot(d, d), 9.9999996826552253889678874634872e-21));
+    float w = abs(clip.w);
+    float4 _86 = clip;
+    float2 _88 = _86.xy + ((d * (pixel.xy * width)) * w);
+    clip.x = _88.x;
+    clip.y = _88.y;
+    float push = 9.9999997473787516355514526367188e-05 * fast::max(w, 10.0);
+    float3 grad_z = float3(view_proj[0].z, view_proj[1].z, view_proj[2].z);
+    float3 grad_w = float3(view_proj[0].w, view_proj[1].w, view_proj[2].w);
+    clip.z -= (push * (length(grad_z) + ((clip.z / clip.w) * length(grad_w))));
+    return clip;
+}
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _147 [[buffer(0)]], const device Instances& _162 [[buffer(1)]], const device Palette& _224 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    uint at = (_147.draw.x + uint(int(gl_InstanceIndex))) * 6u;
+    float4 w0 = _162.inst[at];
+    float4 w1 = _162.inst[at + 1u];
+    float4 w2 = _162.inst[at + 2u];
+    float4 w3 = _162.inst[at + 3u];
+    float4 w4 = _162.inst[at + 4u];
+    float4 w5 = _162.inst[at + 5u];
+    float3 c0 = w0.xyz;
+    float3 c1 = float3(w0.w, w1.xy);
+    float3 c2 = float3(w1.zw, w2.x);
+    float3 t = w2.yzw;
+    uint base = uint(w5.y);
+    float4x4 _240 = _224.palette[base + in.a_joints.x] * in.a_weights.x;
+    float4x4 _249 = _224.palette[base + in.a_joints.y] * in.a_weights.y;
+    float4x4 _262 = float4x4(_240[0] + _249[0], _240[1] + _249[1], _240[2] + _249[2], _240[3] + _249[3]);
+    float4x4 _271 = _224.palette[base + in.a_joints.z] * in.a_weights.z;
+    float4x4 _284 = float4x4(_262[0] + _271[0], _262[1] + _271[1], _262[2] + _271[2], _262[3] + _271[3]);
+    float4x4 _293 = _224.palette[base + in.a_joints.w] * in.a_weights.w;
+    float4x4 skin = float4x4(_284[0] + _293[0], _284[1] + _293[1], _284[2] + _293[2], _284[3] + _293[3]);
+    float3 world = (float3x3(float3(c0), float3(c1), float3(c2)) * (skin * float4(in.a_position, 1.0)).xyz) + t;
+    float3 n0 = cross(c1, c2);
+    float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
+    float3 normal = (float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip) * (float3x3(skin[0].xyz, skin[1].xyz, skin[2].xyz) * in.a_normal.xyz);
+    out.v_color = w3;
+    out.v_world = world;
+    float4x4 param = _147.view_proj;
+    float3 param_1 = world;
+    float3 param_2 = normal;
+    float param_3 = w4.x;
+    float4 param_4 = _147.pixel;
+    out.gl_Position = outlineClip(param, param_1, param_2, param_3, param_4);
+    bool wade = (as_type<uint>(w5.z) >> 31u) != 0u;
+    float _419;
+    if (wade)
+    {
+        _419 = world.y - as_type<float>(_147.draw.y);
+    }
+    else
+    {
+        _419 = 1.0;
+    }
+    out.gl_ClipDistance[0] = _419;
+    return out;
+}

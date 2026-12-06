@@ -105,11 +105,14 @@ pub const Instance3d = s3.Instance;
 pub const VatId = s3.VatId;
 pub const VatInstance3d = s3.VatInstance;
 pub const CastMask3d = s3.CastMask;
+pub const Outline3d = s3.Outline;
+pub const Silhouette3d = s3.Silhouette;
 pub const Billboard3d = s3.Billboard;
 pub const Light3d = s3.Light;
 pub const LightKind3d = s3.LightKind;
 pub const Shadows3d = s3.Shadows;
 pub const LightsHint3d = s3.LightsHint;
+pub const OutlineHint3d = s3.OutlineHint;
 pub const Fog3d = s3.Fog3d;
 pub const FogNoise3d = s3.FogNoise;
 pub const FogModulation3d = s3.FogModulation;
@@ -5610,6 +5613,19 @@ pub const Drawer = struct {
         if (drawer.headless) return;
         const window = if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.swapchain_format else drawer.device.window_format;
         try drawer.buildScene3d(if (window != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) window else null);
+    }
+
+    /// Builds the pipelines of `Instance3d.outline` and `Instance3d.silhouette` now (the kinds `hint` names, for static meshes always), so the first
+    /// frame that draws an outline creates nothing (docs/3d.md "Outline and see-through silhouette"). It calls `prepare3d` first; call it again
+    /// after the swapchain format is known if the first call ran before the window's first frame. Frame boundary only
+    /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer.
+    pub fn prepareOutline(drawer: *Drawer, hint: OutlineHint3d) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.prepare3d();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.prepareFx(drawer.device, hint);
     }
 
     /// Builds what scenes with lights and shadows need, now: the lit pipelines (static meshes, and skinned and VAT geometry when

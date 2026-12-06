@@ -167,6 +167,15 @@ pub const shaders = struct {
     pub const pbr_vertex_clip = .{ @embedFile("shaders/pbr-clip.vert.spv"), @embedFile("shaders/pbr-clip.vert.msl") };
     pub const pbr_skin_vertex_clip = .{ @embedFile("shaders/pbr-skin-clip.vert.spv"), @embedFile("shaders/pbr-skin-clip.vert.msl") };
     pub const pbr_vat_vertex_clip = .{ @embedFile("shaders/pbr-vat-clip.vert.spv"), @embedFile("shaders/pbr-vat-clip.vert.msl") };
+    /// The outline and see-through silhouette passes (docs/3d.md "Outline and see-through silhouette"): one flat fragment shader, and a vertex stage for each of
+    /// the static, skinned and VAT geometry, each with its wading-clip twin.
+    pub const outline_vertex = .{ @embedFile("shaders/outline.vert.spv"), @embedFile("shaders/outline.vert.msl") };
+    pub const outline_skin_vertex = .{ @embedFile("shaders/outline-skin.vert.spv"), @embedFile("shaders/outline-skin.vert.msl") };
+    pub const outline_vat_vertex = .{ @embedFile("shaders/outline-vat.vert.spv"), @embedFile("shaders/outline-vat.vert.msl") };
+    pub const outline_vertex_clip = .{ @embedFile("shaders/outline-clip.vert.spv"), @embedFile("shaders/outline-clip.vert.msl") };
+    pub const outline_skin_vertex_clip = .{ @embedFile("shaders/outline-skin-clip.vert.spv"), @embedFile("shaders/outline-skin-clip.vert.msl") };
+    pub const outline_vat_vertex_clip = .{ @embedFile("shaders/outline-vat-clip.vert.spv"), @embedFile("shaders/outline-vat-clip.vert.msl") };
+    pub const outline = .{ @embedFile("shaders/outline.frag.spv"), @embedFile("shaders/outline.frag.msl") };
     /// Depth-only variants read the caster pool index from the instanced vertex stream.
     pub const shadow_vertex = .{ @embedFile("shaders/pbr-shadow.vert.spv"), @embedFile("shaders/pbr-shadow.vert.msl") };
     pub const shadow_vertex_clip = .{ @embedFile("shaders/pbr-shadow-clip.vert.spv"), @embedFile("shaders/pbr-shadow-clip.vert.msl") };
@@ -309,6 +318,7 @@ test {
     _ = @import("tests/flat3d.zig");
     _ = @import("tests/wet3d.zig");
     _ = @import("tests/wade3d.zig");
+    _ = @import("tests/outline3d.zig");
     _ = @import("src/gpu/scene3d.zig");
     _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/wet3d.zig");
