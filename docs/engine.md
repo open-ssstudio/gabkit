@@ -201,8 +201,8 @@ thermal status or worse and restores the game's cap at `.light` or better (`.mod
 
 `engine.gallery` (dev builds; in any other build it is `add` and nothing else) is the effect preview program: a game adds scenes in
 `start` and the plugin runs one at a time on a clock the developer can pause, scrub and step, with keys, `gk-ctl gallery` commands and
-a still per scene for the shot gate. It does not touch the World, and its frame and event hooks do nothing while the rewind history replays a logged
-frame or event. Add it with `try app.add(engine.gallery)` (docs/dev-loop.md "Effect gallery").
+a still per scene for the shot gate. It never writes the World (a scene that keeps state keeps it in its own `userdata`), so the rewind history and `history verify` see
+the same World with or without it, and its frame and event hooks do nothing while the history replays a logged frame or event. Add it with `try app.add(engine.gallery)` (docs/dev-loop.md "Effect gallery").
 
 **Saves (`engine.saves`).** A game opts in by declaring `pub const Save = engine.save.WorldModule(World, .{ .version = 1 })` in its
 module (docs/world.md "Saves"; a `Save` that is not that module for the game's `World` is a compile error); the Loop then wires the

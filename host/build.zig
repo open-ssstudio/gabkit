@@ -3592,7 +3592,7 @@ pub fn galleryShotScenes(b: *std.Build, names: []const []const u8) []const ShotS
     const scenes = b.allocator.alloc(ShotScene, names.len) catch @panic("OOM");
     for (names, scenes) |name, *scene| {
         if (!isPathComponent(name) or std.mem.indexOfScalar(u8, name, '"') != null) std.debug.panic("gallery shot scene \"{s}\" must be one path component with no quote", .{name});
-        const script = b.fmt(".{{ .seed = 1, .steps = .{{ .{{ .call = .{{ .name = \"gallery.show\", .args = \"{{\\\"scene\\\":\\\"{s}\\\"}}\" }} }}, .{{ .wait_frames = 1 }}, .{{ .shot = \"{s}.png\" }}, .quit }} }}\n", .{ name, name });
+        const script = b.fmt(".{{ .seed = 1, .steps = .{{ .{{ .call = .{{ .name = \"gallery.show\", .args = \"{{\\\"scene\\\":\\\"{s}\\\"}}\" }} }}, .{{ .wait_frames = 1 }}, .{{ .wait_until = .{{ .query = \"gallery.idle\", .timeout_frames = 4000 }} }}, .{{ .shot = \"{s}.png\" }}, .quit }} }}\n", .{ name, name });
         scene.* = .{ .name = name, .script = files.add(b.fmt("gallery-{s}.zon", .{name}), script) };
     }
     return scenes;

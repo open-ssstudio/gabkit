@@ -170,7 +170,7 @@ _ = host.addShotGate(b, host_dep, .{
 ```
 
 `galleryShotScenes` makes one script scene for each name: the script calls `gallery.show` (the scene at its `still` time, paused,
-no HUD), waits a frame and takes the shot `<name>.png`. A name the game did not add fails its render with `not_found`. With
+no HUD), waits a frame, waits for the query `gallery.idle` (a scene with a `tick` may still be catching up) and takes the shot `<name>.png`. A name the game did not add fails its render with `not_found`. With
 `.name` set the steps are `check-shots-NAME` and `approve-shots-NAME` and the current renders and diffs go under
 `<install prefix>/NAME/shots/`, so the gate cannot clean another gate's files; leave it empty when the gallery is the game's only
 gate. A new scene list has no approved shots, so its first `check-shots-gallery` fails until the owner approves it

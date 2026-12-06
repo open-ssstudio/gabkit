@@ -260,7 +260,8 @@ Preview an effect at one moment of its life: `try app.add(engine.gallery)`, then
 `try ctx.get(engine.gallery).?.add(.{ .name = "sparks", .length = 1.6, .still = 0.35, .userdata = &fx, .draw = drawFx })`. `draw(userdata, f, t)`
 draws the scene at the gallery's clock time `t` into the frame; with `particles.stateless.emit(..., t, ...)` and `gpu.Beam` or
 `gpu.Bolt` with `.time = t` it is a pure function of `t`, so a still is exact. A scene that keeps state gives `init` and `tick` too
-(the plugin rebuilds it for any time). No `length` wraps at 600 s, which suits a looping effect. The plugin is compiled out of release
+(the plugin rebuilds it for any time; keep its state in `userdata`, the plugin never writes the World, and `init(userdata)` and
+`tick(userdata, t)` take no `Ctx`). No `length` wraps at 600 s, which suits a looping effect; `still` is inside `length`. The plugin is compiled out of release
 builds (`add` stays, so no guard). A scene name has no `/` or `..`: it is the file name of its still.
 
 - Window keys: Left and Right (scene), Space (pause), `,` and `.` (step a frame), Down and Up (scrub), Home (restart), H (hide the text).

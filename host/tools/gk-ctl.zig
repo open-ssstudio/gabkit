@@ -319,7 +319,7 @@ fn galleryCall(arena: std.mem.Allocator, argv: []const []const u8, w: *Io.Writer
         var script: Io.Writer.Allocating = .init(arena);
         try script.writer.writeAll(".{ .steps = .{ .{ .call = .{ .name = \"gallery.shots\", .args = ");
         try jsonString(&script.writer, out.written());
-        try script.writer.writeAll(" } }, .{ .wait_until = .{ .query = \"gallery.idle\", .timeout_frames = 1000000 } }, .{ .expect = .{ .query = \"gallery.shots_ok\" } } } }");
+        try script.writer.writeAll(" } }, .{ .wait_until = .{ .query = \"gallery.idle\", .timeout_frames = 20000 } }, .{ .expect = .{ .query = \"gallery.shots_ok\" } } } }");
         try w.writeAll("{\"cmd\":\"run\",\"name\":\"gallery shots\",\"source\":");
         try jsonString(w, script.written());
         try w.writeByte('}');
