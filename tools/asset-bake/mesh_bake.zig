@@ -160,7 +160,9 @@ pub fn casterIndices(a: std.mem.Allocator, idx: []const u32, verts: []const u8, 
     const tris: f32 = @floatFromInt(n / 3);
     const target: usize = @max(1, @as(usize, @intFromFloat(@round(tris * ratio)))) * 3;
     const out = try a.alloc(u32, n);
-    const got = mo.meshopt_simplify(out.ptr, merged.ptr, n, @ptrCast(@alignCast(verts.ptr)), vcount, fmt_.vertex_stride, target, 1.0, 0, null);
+    // Sparse: the merged list leaves the duplicate corners unreferenced; without it the simplifier reads them as seams and locks the
+    // vertices they share a position with, which stops most collapses.
+    const got = mo.meshopt_simplify(out.ptr, merged.ptr, n, @ptrCast(@alignCast(verts.ptr)), vcount, fmt_.vertex_stride, target, 1.0, mo.meshopt_SimplifySparse, null);
     if (got < 3) return null;
     if (optimize) mo.meshopt_optimizeVertexCache(out.ptr, out.ptr, got, vcount);
     const used = try a.alloc(bool, vcount);

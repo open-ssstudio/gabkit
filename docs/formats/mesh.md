@@ -193,7 +193,7 @@ triangle list than the colour pass. A primitive may carry a **caster list** besi
 
 - **What it is.** A triangle list of indices into the **primitive's own vertices**. It adds no vertex data: the baker merges the corners
   that share a position (and a skin weight set, for a skinned primitive) into one index, then simplifies with meshoptimizer's
-  quadric simplifier to about `shadow_ratio` of the triangles, with no error limit so the count decides (a mesh whose topology stops
+  quadric simplifier to about `shadow_ratio` of the triangles (`meshopt_SimplifySparse`, so the unused duplicate corners do not count as seams), with no error limit so the count decides (a mesh whose topology stops
   collapses early keeps more triangles than the ratio asks for). The simplifier only deletes vertices, so every index in
   the list is a vertex of the full mesh with its skin weights and its VAT texel. A skinned draw or a VAT draw of the caster list reads the
   same animation data as the full draw, which is why the VAT and the skin streams are unchanged (see [vat.md](vat.md)). The list uses the primitive's
