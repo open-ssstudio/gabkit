@@ -35,6 +35,8 @@ pub const PrimitiveIn = struct {
     /// vertex four joint indices (u8 or u16) then four weights (unorm8 or unorm16, summing to 255 or 65535).
     skin: ?u32 = null,
     skin_vertices: []const u8 = &.{},
+    /// A shadow caster triangle list over this primitive's vertices (version 4); the same index width as `indices`.
+    caster_indices: ?Indices = null,
 };
 
 pub const TextureIn = struct {
@@ -80,7 +82,7 @@ pub const Description = struct {
     primitives: []const PrimitiveIn = &.{},
     materials: []const MaterialIn = &.{},
     images: []const ImageIn = &.{},
-    /// Any skin makes the blob version 2; none keeps version 1. A primitive with `format.prim_flat_normals` makes it version 3.
+    /// Any skin makes the blob version 2; none keeps version 1. A primitive with `format.prim_flat_normals` makes it version 3, and one with `caster_indices` version 4.
     skins: []const SkinIn = &.{},
 };
 
@@ -162,8 +164,10 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
     }
     var flat = false;
     for (d.primitives) |p| flat = flat or p.flags & f.prim_flat_normals != 0;
-    const v2 = d.skins.len != 0 or flat;
-    const version: u16 = if (flat) f.format_version_flat else if (v2) f.format_version_skin else f.format_version;
+    var caster = false;
+    for (d.primitives) |p| caster = caster or p.caster_indices != null;
+    const v2 = d.skins.len != 0 or flat or caster;
+    const version: u16 = if (caster) f.format_version_caster else if (flat) f.format_version_flat else if (v2) f.format_version_skin else f.format_version;
     try checkSkins(d);
 
     var at: u64 = if (v2) f.header_size_v2 else f.header_size;
@@ -188,7 +192,7 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
     const data_off = f.alignUp(at);
     at = data_off;
     // Per primitive: vertices then indices, each 16-aligned.
-    const offsets = try a.alloc([3]u64, d.primitives.len);
+    const offsets = try a.alloc([4]u64, d.primitives.len);
     defer a.free(offsets);
     for (d.primitives, offsets) |p, *o| {
         if (p.vertices.len == 0 or p.vertices.len % f.vertex_stride != 0) return error.InvalidDescription;
@@ -207,6 +211,16 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
         }
         o[1] = at;
         at = f.alignUp(try checkedAdd(at, index_bytes));
+        o[3] = f.none;
+        if (p.caster_indices) |c| {
+            if (std.meta.activeTag(c) != std.meta.activeTag(p.indices)) return error.InvalidDescription;
+            const n = switch (c) {
+                inline else => |x| x.len,
+            };
+            if (n == 0 or n % 3 != 0) return error.InvalidDescription;
+            o[3] = at;
+            at = f.alignUp(try checkedAdd(at, @as(u64, n) * (if (c == .u32) @as(u64, 4) else 2)));
+        }
     }
     const total = try checkedAdd(at, 0);
     const buf = try a.alloc(u8, @intCast(total));
@@ -299,7 +313,7 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
         o.u32w(e + 8, @intCast(off[0]));
         o.u32w(e + 12, @intCast(off[1]));
         o.u32w(e + 16, p.material orelse f.none);
-        o.u32w(e + 20, (p.flags & ~(f.prim_index32 | f.prim_skinned)) | (if (wide) f.prim_index32 else 0) | (if (p.skin != null) f.prim_skinned else 0));
+        o.u32w(e + 20, (p.flags & ~(f.prim_index32 | f.prim_skinned | f.prim_has_caster)) | (if (wide) f.prim_index32 else 0) | (if (p.skin != null) f.prim_skinned else 0) | (if (p.caster_indices != null) f.prim_has_caster else 0));
         const b = primitiveBounds(p);
         o.vec(e + 24, b.min);
         o.vec(e + 36, b.max);
@@ -307,12 +321,22 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
             o.u32w(e + 48, if (p.skin != null) @intCast(off[2]) else f.none);
             o.u32w(e + 52, p.skin orelse f.none);
         }
+        if (caster) {
+            o.u32w(e + 56, if (p.caster_indices != null) @intCast(off[3]) else f.none);
+            o.u32w(e + 60, if (p.caster_indices) |c| switch (c) {
+                inline else => |x| @intCast(x.len),
+            } else 0);
+        }
         @memcpy(buf[@intCast(off[0])..][0..p.vertices.len], p.vertices);
         if (p.skin != null) @memcpy(buf[@intCast(off[2])..][0..p.skin_vertices.len], p.skin_vertices);
         switch (p.indices) {
             .u16 => |x| for (x, 0..) |v, k| std.mem.writeInt(u16, buf[@intCast(off[1] + k * 2)..][0..2], v, .little),
             .u32 => |x| for (x, 0..) |v, k| std.mem.writeInt(u32, buf[@intCast(off[1] + k * 4)..][0..4], v, .little),
         }
+        if (p.caster_indices) |c| switch (c) {
+            .u16 => |x| for (x, 0..) |v, k| std.mem.writeInt(u16, buf[@intCast(off[3] + k * 2)..][0..2], v, .little),
+            .u32 => |x| for (x, 0..) |v, k| std.mem.writeInt(u32, buf[@intCast(off[3] + k * 4)..][0..4], v, .little),
+        };
     }
 
     for (d.materials, 0..) |m, i| {

@@ -1,4 +1,4 @@
-# Mesh (`GKMS`, versions 1 to 3)
+# Mesh (`GKMS`, versions 1 to 4)
 
 One little-endian blob per glTF file, written by `gk-asset-bake` (kind `mesh`, pack kind 14, see
 [asset-pack.md](asset-pack.md) and [`docs/assets.md`](../assets.md)). The reader is `gk_mesh` ([`src/mesh/read.zig`](../../src/mesh/read.zig),
@@ -31,7 +31,7 @@ little-endian. A reference of `0xFFFFFFFF` means none.
 | Offset | Type | Field |
 |---|---|---|
 | 0 | `[4]u8` | magic `GKMS` |
-| 4 | u16 | version (1; 2 when the mesh has skins, see [Skins](#skins-version-2); 3 when a primitive is flat, see [Flat primitives](#flat-primitives-version-3)) |
+| 4 | u16 | version (1; 2 when the mesh has skins, see [Skins](#skins-version-2); 3 when a primitive is flat, see [Flat primitives](#flat-primitives-version-3); 4 when a primitive has a shadow caster list, see [Shadow casters](#shadow-casters-version-4)) |
 | 6 | u16 | flags (0) |
 | 8 | u32 | file size |
 | 12, 16, 20, 24, 28 | u32 | node, mesh, primitive, material, image counts |
@@ -76,7 +76,7 @@ node uses are written, in first-use order, and meshes used by several nodes are 
 | 0, 4 | u32 | vertex count, index count (a multiple of 3, triangle list) |
 | 8, 12 | u32 | byte offsets of the vertex and index arrays (16-byte aligned, inside the data section) |
 | 16 | u32 | material index, or none |
-| 20 | u32 | flags: bit 0 32-bit indices (else 16-bit; only when more than 65535 vertices), bit 1 has vertex colour, bit 2 normals were generated (flat), bit 3 tangents were generated, bit 4 has UV0, bit 5 skinned (version 2), bit 6 flat normals (version 3) |
+| 20 | u32 | flags: bit 0 32-bit indices (else 16-bit; only when more than 65535 vertices), bit 1 has vertex colour, bit 2 normals were generated (flat), bit 3 tangents were generated, bit 4 has UV0, bit 5 skinned (version 2), bit 6 flat normals (version 3), bit 7 has a caster list (version 4) |
 | 24, 36 | f32 x3 | local AABB min, max |
 | 48 | 16 bytes | zero |
 
@@ -185,8 +185,33 @@ map, so the baker leaves a primitive whose material has one unflattened. The fla
 `flat` ([assets.md](../assets.md)). A version 3 blob has the version 2 layout (header of 80 bytes) and its skin tables may be empty,
 so a static flat mesh is a version 3 blob with no skins.
 
+## Shadow casters (version 4)
+
+A shadow map only needs a silhouette, so a model drawn many times into it (a crowd, seen from every cascade and light) can use a coarser
+triangle list than the colour pass. A primitive may carry a **caster list** beside its normal index list. The mesh setting `shadow_ratio`
+([assets.md](../assets.md)) asks the baker for it; 0 (the default) bakes none and leaves the output unchanged.
+
+- **What it is.** A triangle list of indices into the **primitive's own vertices**. It adds no vertex data: the baker merges the corners
+  that share a position (and a skin weight set, for a skinned primitive) into one index, then simplifies with meshoptimizer's
+  quadric simplifier to about `shadow_ratio` of the triangles, with no error limit so the count decides (a mesh whose topology stops
+  collapses early keeps more triangles than the ratio asks for). The simplifier only deletes vertices, so every index in
+  the list is a vertex of the full mesh with its skin weights and its VAT texel. A skinned draw or a VAT draw of the caster list reads the
+  same animation data as the full draw, which is why the VAT and the skin streams are unchanged (see [vat.md](vat.md)). The list uses the primitive's
+  index width, little-endian, counter-clockwise, and is reordered for the vertex cache (when `optimize` is on).
+- **Which primitives.** Every primitive of the file except an alpha-masked one (its silhouette depends on the texture), and only when
+  the result is smaller than the full list in triangles or in vertices used.
+- **Header.** A version 4 blob has the version 2 layout (header of 80 bytes), so a static mesh with a caster list has an empty skin table.
+- **Primitive.** Flag bit 7 `has caster`; offset 56 u32 byte offset of the caster list (16-aligned, inside the data section), offset 60 u32
+  index count (a positive multiple of 3). Both are `none` and 0 when the flag is clear. In versions 1 to 3 these 8 bytes are zero.
+- **The reader** checks the flag against the fields, the offset, the range and that every index is below the primitive's vertex count.
+  `Mesh.primitive(i).caster_index_count` and `Mesh.casterIndexBytes(i)` read it (empty and 0 without one).
+- **Compatibility.** Only a mesh with at least one caster list is written as version 4; every other mesh keeps the version it had, byte for
+  byte, and every older file loads and draws as before. A version 4 blob with no caster list is an error (it would be a version 1 to 3 blob).
+  A VAT binds to the mesh by its hash, so a mesh baked with a caster list needs its VAT baked with it (the baker does both together).
+
 ## Versioning
 
-Versions 1 to 3. A reader rejects any other version, nonzero reserved bits and flag bits its version does not know
-(version 2 adds primitive flag bit 5 and skin flag bit 0, version 3 adds primitive flag bit 6). Additive changes bump the version; a mesh that does not use
+Versions 1 to 4. A reader rejects any other version, nonzero reserved bits and flag bits its version does not know
+(version 2 adds primitive flag bit 5 and skin flag bit 0, version 3 adds primitive flag bit 6, version 4 adds primitive flag bit 7 and the
+two caster fields). Additive changes bump the version; a mesh that does not use
 a newer feature is still written in the oldest version that can hold it.

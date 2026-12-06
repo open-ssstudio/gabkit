@@ -209,6 +209,57 @@ test "static, skinned and VAT casters all shadow the ground" {
     }
 }
 
+const CasterRun = struct { ratio: f32, triangles: u64, simple: u64 };
+
+/// The strip with a caster list of `caster` (indices into its vertices), shadowing the ground a metre behind it from half a metre up.
+fn casterStrip(rig: *Rig, comptime variant: @TypeOf(.static), caster: []const u16, simple: bool) !CasterRun {
+    const a = testing.allocator;
+    const skinned_bytes = try fixture.casterSkinnedBlob(a, strip_color, caster);
+    defer a.free(skinned_bytes);
+    const model = try rig.drawer.loadMesh(skinned_bytes, null);
+    defer rig.drawer.unloadMesh(model);
+    const identity = Mat4.identity.m;
+    const poses = [_]fixture.Pose{ fixture.pose(&.{ identity, fixture.bend(0, 0) }), fixture.pose(&.{ identity, fixture.bend(0, 0) }) };
+    const vat_bytes = try fixture.vatBlob(a, skinned_bytes, &.{.{ .name = "still", .fps = 2, .loop = true, .poses = &poses }});
+    defer a.free(vat_bytes);
+    const vat = try rig.drawer.loadVat(model, vat_bytes);
+    defer rig.drawer.unloadVat(vat);
+    const pal = try fixture.palette(a, false, 0, 0);
+    defer a.free(pal);
+    const instances = [_]gpu.Instance3d{ ground(rig), .{ .mesh = model, .skin = if (variant == .skinned) pal else null } };
+    const crowd = [_]gpu.VatInstance3d{.{ .vat = vat }};
+    const lighting: gpu.Lighting3d = .{ .sun = .{ .direction = .{ 0, -1, -1 }, .intensity = 1 }, .ambient = .{ .flat = .{ 0.05, 0.05, 0.05 } } };
+    const cam = lookCamera(Vec3.init(8, 8, 3), Vec3.init(0, 0, -1));
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = lighting, .instances = instances[0..if (variant == .vat) 1 else 2], .vat_instances = if (variant == .vat) &crowd else &.{} };
+    try shoot(rig, scene);
+    const open = lumAt(rig, cam, Vec3.init(0, 0, -1));
+    scene.shadows = .{ .cascades = 1, .sun_resolution = 1024, .light_resolution = 256, .max_distance = 30, .simple_casters = simple };
+    try shoot(rig, scene);
+    const stats = rig.drawer.scene3dStats();
+    return .{ .ratio = lumAt(rig, cam, Vec3.init(0, 0, -1)) / open, .triangles = stats.shadow_triangles, .simple = stats.shadow_triangles_simple };
+}
+
+test "a caster list replaces the full list in the shadow views only, for static, skinned and VAT casters" {
+    const rig = try Rig.init(testing.allocator);
+    defer rig.deinit(testing.allocator);
+    const all = fixture.indices();
+    // Quads 6 and 7, the top half metre: the point a metre behind the strip, shadowed from y = 1, is not under them.
+    const top = all[6 * 6 ..][0..12].*;
+    inline for (.{ .static, .skinned, .vat }) |variant| {
+        const full = try casterStrip(rig, variant, &all, true);
+        const off = try casterStrip(rig, variant, &top, false);
+        const on = try casterStrip(rig, variant, &top, true);
+        // A caster list that is the whole list shadows as the plain model does.
+        try testing.expect(full.ratio < 0.4);
+        try testing.expectEqual(@as(u64, 0), off.simple);
+        try testing.expect(off.ratio < 0.4);
+        // The coarse list is drawn instead of the full one: 12 of the strip's 16 triangles are gone, and the shadow lost their part.
+        try testing.expectEqual(on.triangles + 12, off.triangles);
+        try testing.expectEqual(@as(u64, 4), on.simple);
+        try testing.expect(on.ratio > 0.8);
+    }
+}
+
 /// A scene with lights and shadows over static, skinned and VAT geometry, for the steady-state tests.
 fn crowdScene(cube: gpu.MeshId, skinned: gpu.MeshId, vat: gpu.VatId, pal: []const [16]f32, instances: []gpu.Instance3d, crowd: []gpu.VatInstance3d, lights: []gpu.Light3d, tick: usize) gpu.Scene3d {
     instances[0] = .{ .mesh = cube, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, -0.05, 0), .scale = Vec3.init(30, 0.1, 30) }) };

@@ -8,6 +8,7 @@ const a3 = @import("gk_anim3d");
 const lib = @import("lib.zig");
 const fx = @import("fixture_gltf.zig");
 const vat_bake = @import("vat_bake.zig");
+const mesh_bake = @import("mesh_bake.zig");
 const at = @import("anim_test.zig");
 const Env = at.Env;
 const has = at.has;
@@ -654,4 +655,169 @@ test "flat off bakes exactly as before, and flat bakes twice to the same bytes" 
     const two = (try assets.Pack.parse((try bakeHero(e, ".{ .flat = true }")).pack_bytes)).findKind(id, .mesh).?.payload;
     try std.testing.expectEqualSlices(u8, one, two);
     try std.testing.expect(!std.mem.eql(u8, plain_mesh, one));
+}
+
+fn casterIndex(m: mesh.Mesh, k: usize) u32 {
+    const ix = m.casterIndexBytes(0);
+    return if (m.primitive(0).index32()) std.mem.readInt(u32, ix[k * 4 ..][0..4], .little) else std.mem.readInt(u16, ix[k * 2 ..][0..2], .little);
+}
+
+const shadow_on = ".{ .vat = true, .vat_once = .{\"attack\"}, .shadow_ratio = 0.25 }";
+
+test "shadow_ratio bakes a coarser caster list over the same vertices and leaves the rest of the mesh and the VAT alone" {
+    const a = std.testing.allocator;
+    const e = try Env.init();
+    defer e.deinit();
+    const full = try parseHero(try bakeHero(e, on));
+    const cast = try parseHero(try bakeHero(e, shadow_on));
+    try std.testing.expectEqual(@as(u16, 2), full.m.version);
+    try std.testing.expectEqual(@as(u16, 4), cast.m.version);
+    const pf = full.m.primitive(0);
+    const pc = cast.m.primitive(0);
+    // The full geometry is the same, byte for byte: vertices, skin stream and index list.
+    try std.testing.expectEqual(pf.vertex_count, pc.vertex_count);
+    try std.testing.expectEqualSlices(u8, full.m.vertexBytes(0), cast.m.vertexBytes(0));
+    try std.testing.expectEqualSlices(u8, full.m.skinVertexBytes(0), cast.m.skinVertexBytes(0));
+    try std.testing.expectEqualSlices(u8, full.m.indexBytes(0), cast.m.indexBytes(0));
+    // The caster is a smaller triangle list that uses fewer of the vertices, merged by position.
+    try std.testing.expect(pc.caster_index_count >= 3 and pc.caster_index_count % 3 == 0);
+    try std.testing.expect(pc.caster_index_count <= pc.index_count);
+    var used = try a.alloc(bool, pc.vertex_count);
+    defer a.free(used);
+    @memset(used, false);
+    var unique: u32 = 0;
+    var lo: [3]f32 = @splat(std.math.inf(f32));
+    var hi: [3]f32 = @splat(-std.math.inf(f32));
+    const vx = cast.m.vertexBytes(0);
+    for (0..pc.caster_index_count) |k| {
+        const i = casterIndex(cast.m, k);
+        try std.testing.expect(i < pc.vertex_count);
+        if (!used[i]) unique += 1;
+        used[i] = true;
+        for (0..3) |q| {
+            const x: f32 = @bitCast(std.mem.readInt(u32, vx[i * mesh.format.vertex_stride + q * 4 ..][0..4], .little));
+            lo[q] = @min(lo[q], x);
+            hi[q] = @max(hi[q], x);
+        }
+    }
+    try std.testing.expect(unique < pc.vertex_count / 2);
+    // No two used vertices share a position (the merge picked one of each).
+    for (0..pc.vertex_count) |i| if (used[i]) for (i + 1..pc.vertex_count) |j| if (used[j]) {
+        try std.testing.expect(!std.mem.eql(u8, vx[i * mesh.format.vertex_stride ..][0..12], vx[j * mesh.format.vertex_stride ..][0..12]));
+    };
+    // The silhouette keeps its size: the caster spans most of the full mesh's box.
+    for (0..3) |q| {
+        const span = pf.aabb_max[q] - pf.aabb_min[q];
+        if (hi[q] - lo[q] < 0.7 * span) std.debug.print("axis {d}: caster {d}..{d}, full {d}..{d}; {d} of {d} indices, {d} of {d} vertices\n", .{ q, lo[q], hi[q], pf.aabb_min[q], pf.aabb_max[q], pc.caster_index_count, pc.index_count, unique, pc.vertex_count });
+        try std.testing.expect(hi[q] - lo[q] >= 0.7 * span);
+    }
+    // The VAT is baked per vertex of the mesh as before, bound to the new mesh by hash.
+    try std.testing.expectEqual(full.v.vertex_count, cast.v.vertex_count);
+    try std.testing.expectEqual(full.v.frame_count, cast.v.frame_count);
+    try std.testing.expectEqualSlices(u8, full.v.texels(), cast.v.texels());
+    try std.testing.expectEqual(std.hash.XxHash3.hash(0, cast.m.bytes), cast.v.mesh_hash);
+    try std.testing.expect(cast.v.matches(cast.m));
+}
+
+test "shadow_ratio off bakes exactly as before, on bakes twice to the same bytes, and a bad ratio is an error" {
+    const a = std.testing.allocator;
+    const e = try Env.init();
+    defer e.deinit();
+    const id = assets.idOfPath(path);
+    const plain = try bakeHero(e, "");
+    const plain_mesh = try a.dupe(u8, (try assets.Pack.parse(plain.pack_bytes)).findKind(id, .mesh).?.payload);
+    defer a.free(plain_mesh);
+    const off = try bakeHero(e, ".{ .shadow_ratio = 0 }");
+    try std.testing.expectEqualSlices(u8, plain_mesh, (try assets.Pack.parse(off.pack_bytes)).findKind(id, .mesh).?.payload);
+    const one = try a.dupe(u8, (try assets.Pack.parse((try bakeHero(e, ".{ .shadow_ratio = 0.25 }")).pack_bytes)).findKind(id, .mesh).?.payload);
+    defer a.free(one);
+    const two = (try assets.Pack.parse((try bakeHero(e, ".{ .shadow_ratio = 0.25 }")).pack_bytes)).findKind(id, .mesh).?.payload;
+    try std.testing.expectEqualSlices(u8, one, two);
+    try std.testing.expect(!std.mem.eql(u8, plain_mesh, one));
+    for ([_][]const u8{ ".{ .shadow_ratio = 1.5 }", ".{ .shadow_ratio = -0.1 }" }) |sidecar| {
+        const r = try bakeHero(e, sidecar);
+        try std.testing.expect(r.status != .ok);
+        try std.testing.expect(has(r.err, "shadow_ratio must be 0 (off) to 1"));
+    }
+}
+
+/// A flat n x n grid of quads (2 n^2 triangles) with a duplicated vertex row along the middle, as a texture or normal seam makes: the
+/// two copies share a position. `skin` stripes the skin stream so the copies can differ.
+fn gridCorners(a: std.mem.Allocator, n: usize, split_skin: bool) !struct { verts: []align(4) u8, skin: []u8, idx: []u32 } {
+    const stride = mesh.format.vertex_stride;
+    const row = n + 1;
+    const count = row * row + row; // one extra row: the seam copy
+    const verts = try a.alignedAlloc(u8, .@"4", count * stride);
+    @memset(verts, 0);
+    const skin = try a.alloc(u8, count * 8);
+    @memset(skin, 0);
+    for (0..row + 1) |y| for (0..row) |x| {
+        const v = y * row + x;
+        const gy = if (y > n / 2) y - 1 else y; // rows n/2 and n/2 + 1 are the same grid row
+        const px: f32 = @floatFromInt(x);
+        const py: f32 = @floatFromInt(gy);
+        const pz: f32 = @sin(px * 0.3) * @cos(py * 0.3);
+        for ([_]f32{ px, py, pz }, 0..) |c, k| std.mem.writeInt(u32, verts[v * stride + k * 4 ..][0..4], @bitCast(c), .little);
+        skin[v * 8 + 4] = 255;
+        if (split_skin and y > n / 2 and x % 2 == 0) skin[v * 8] = 1; // the copy below the seam binds to joint 1
+    };
+    var idx: std.ArrayList(u32) = .empty;
+    for (0..n) |y| for (0..n) |x| {
+        const yy = if (y >= n / 2) y + 1 else y; // upper rows use the copy below the seam
+        const a0: u32 = @intCast(yy * row + x);
+        const b0: u32 = a0 + 1;
+        const c0: u32 = a0 + @as(u32, @intCast(row));
+        const d0: u32 = c0 + 1;
+        try idx.appendSlice(a, &.{ a0, b0, c0, b0, d0, c0 });
+    };
+    return .{ .verts = verts, .skin = skin, .idx = idx.items };
+}
+
+fn casterStats(list: mesh.write.Indices, vcount: usize, a: std.mem.Allocator) !struct { tris: usize, unique: usize } {
+    const seen = try a.alloc(bool, vcount);
+    @memset(seen, false);
+    var unique: usize = 0;
+    const n = switch (list) {
+        inline else => |x| x.len,
+    };
+    for (0..n) |k| {
+        const v: usize = switch (list) {
+            inline else => |x| x[k],
+        };
+        try std.testing.expect(v < vcount);
+        if (!seen[v]) unique += 1;
+        seen[v] = true;
+    }
+    return .{ .tris = n / 3, .unique = unique };
+}
+
+test "the caster simplifier merges seam copies, keeps different skin weights apart and reaches the ratio" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n = 24;
+    const g = try gridCorners(a, n, false);
+    const vcount = g.verts.len / mesh.format.vertex_stride;
+    const full = try casterStats(.{ .u32 = g.idx }, vcount, a);
+    const rigid = (try mesh_bake.casterIndices(a, g.idx, g.verts, vcount, g.skin, 8, 0.25, true)).?;
+    const s = try casterStats(rigid, vcount, a);
+    try std.testing.expect(s.tris <= full.tris / 3);
+    try std.testing.expect(s.tris >= full.tris / 8);
+    try std.testing.expect(s.unique < full.unique / 3);
+    // ratio 1 only merges: the same triangles, fewer vertices.
+    const merged = (try mesh_bake.casterIndices(a, g.idx, g.verts, vcount, g.skin, 8, 1.0, true)).?;
+    const m = try casterStats(merged, vcount, a);
+    try std.testing.expectEqual(full.tris, m.tris);
+    try std.testing.expect(m.unique < full.unique);
+    // A seam copy with another skin weight set is not the same vertex: more survive than with one skin.
+    const g2 = try gridCorners(a, n, true);
+    const merged2 = (try mesh_bake.casterIndices(a, g2.idx, g2.verts, vcount, g2.skin, 8, 1.0, true)).?;
+    const m2 = try casterStats(merged2, vcount, a);
+    try std.testing.expect(m2.unique > m.unique);
+    // Same input, same list.
+    const again = (try mesh_bake.casterIndices(a, g.idx, g.verts, vcount, g.skin, 8, 0.25, true)).?;
+    try std.testing.expectEqualSlices(u16, rigid.u16, again.u16);
+    // A mesh the merge and the simplifier cannot shrink has no caster list.
+    const quad_idx = [_]u32{ 0, 1, 2 };
+    try std.testing.expectEqual(@as(?mesh.write.Indices, null), try mesh_bake.casterIndices(a, &quad_idx, g.verts, vcount, g.skin, 8, 0.25, true));
 }
