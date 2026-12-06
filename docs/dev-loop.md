@@ -486,6 +486,39 @@ Only Linux x86_64 was measured. The watcher starts every build from its own copy
 on Windows that is what lets the install replace a running exe. It ends the game with TerminateProcess (no SIGTERM grace period) and has no
 orphan cleanup or parent-death handling. The Windows path is cross-compiled but has not been run.
 
+## Measuring GPU time
+
+A GPU that has nothing to do between frames lowers its clock. Under a 60 Hz cap an RTX 3060 idled at 210 MHz of 2100 and every GPU pass in
+`gk-ctl gpu` read about 8.5 times too slow (GKIT-99). So while a GPU measurement is on, the host presents uncapped:
+
+- **When.** `gk-ctl profile gpu-sync-on` (the overlay's GPU sync switch, and the benches that set `profiler.global.gpu_sync`) or
+  `gk-ctl profile uncap-on`. Use `uncap-on` alone when you read the pass list of a normal run and want its clock up without the fence
+  waits of GPU sync. `uncap-off` and `gpu-sync-off` end it.
+- **What changes.** The swapchain switches from vsync to IMMEDIATE, or MAILBOX when the window cannot do that, and the pacing hint of
+  `Config.frame_cap_hz` is cleared (`host.power.setUncapped`). The old mode returns when the measurement ends. With no measurement on,
+  nothing differs. `gk-ctl profile` reports `uncap` and `present_mode`. Immediate present can tear, so look at pictures with the
+  measurement off.
+- **Off switch.** `Config.uncap_when_measuring = false` keeps the game's present mode.
+- **Where.** Profiler builds on Linux and Windows (Debug by default). A release build without `-Dprofiler=true` compiles it out, and
+  Android, iOS and macOS keep their present mode.
+
+`gk-ctl gpu` (`get gpu`) says how it went. `gpu_timing.interval_ms` is the frame-to-frame time and `gpu_timing.busy` is the GPU's frame
+span over it: a `busy` well under 0.5 means the GPU sat idle and may have downclocked. Two members are new:
+
+```text
+"present":{"mode":"immediate","uncapped":true,"uncap_enabled":true,"measuring":true},
+"clock":{"source":"nvml","state":"ok","mhz":1950,"max_mhz":2100,"lowest_mhz":210,"age_ms":420,"samples":14}
+```
+
+`clock` is the NVIDIA graphics clock from NVML (`libnvidia-ml.so.1`, `nvml.dll`), loaded with `dlopen` on a thread that reads it once
+a second (it needs no root, and the frame never waits for it). It reads the first NVIDIA device. With another GPU, no NVIDIA driver
+or no library, `source` is `none`, `state` says why (`library_missing`, `no_device`, ...) and `mhz` is null; nothing else changes. The clock
+is a once-a-second sample, so read it after a few seconds of measuring. `lowest_mhz` is the lowest value since the first sample: a
+number far under `max_mhz` there, with `busy` low, is the downclock this section is about.
+
+Nsight Graphics and NVIDIA's SetStablePowerState lock the clock to base, which needs the vendor tool or root. This host keeps the clock up
+by never letting the GPU idle, and shows the clock so a reader sees whether it worked.
+
 ## Live shaders
 
 A dev build reloads edited shaders without a restart: a game's materials and post effects and GabKit's own post, 3D and UI
