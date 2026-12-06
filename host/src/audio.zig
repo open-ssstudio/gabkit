@@ -375,7 +375,7 @@ const Command = union(enum) {
     /// (earlier commands, a pending start for one, have been applied by then): playing crossfades, fading out to stop
     /// retires both, pausing or paused leaves `to` paused and retires `from`, not yet started leaves `to` unplayed and
     /// retires `from`, finished or gone retires `to`.
-    stream_reload: struct { from: StreamRef, to: StreamRef, frames: u32 },
+    stream_reload: struct { from: StreamRef, to: StreamRef, frames: u32, played: u64 },
     /// `Mixer.crossfadeAt`: a crossfade that starts at a beat, a bar or the end of `from`. The audio thread turns it into a
     /// sample position in `Core.switches` when it arrives.
     stream_switch: struct { from: StreamRef, to: StreamRef, frames: u32, when: SwitchWhen },
@@ -944,7 +944,7 @@ const Core = struct {
             },
             .stream_switch => |sw| return self.scheduleSwitch(sw.from, sw.to, sw.frames, sw.when),
             .stream_reload => |re| {
-                self.moveSwitches(re.from, re.to);
+                self.moveSwitches(re.from, re.to, re.played);
                 self.reloadStreams(re.from, re.to, re.frames);
             },
         }
@@ -998,12 +998,21 @@ const Core = struct {
     /// piece takes its place there and starts at that boundary. False when the table is full.
     fn scheduleSwitch(self: *Core, from: StreamRef, to: StreamRef, frames: u32, when: SwitchWhen) bool {
         if (self.streamAt(to) == null) return true;
-        for (self.switches[0..self.switch_count]) |*waiting| {
+        for (self.switches[0..self.switch_count], 0..) |*waiting, index| {
             if (!std.meta.eql(waiting.to, from)) continue;
-            waiting.to = to;
             var buffer: StreamSet = undefined;
-            for (self.setOf(from, &buffer)) |s| {
-                if (s.mode == .ready) s.retire();
+            const set = self.setOf(from, &buffer);
+            var unplayed = true;
+            for (set) |s| unplayed = unplayed and s.mode == .ready;
+            if (!unplayed) continue;
+            // Nothing of `from` has sounded: the new piece takes its place, or, when that is the playing piece, the
+            // switch is called off.
+            for (set) |s| s.retire();
+            if (std.meta.eql(waiting.from, to)) {
+                self.switch_count -= 1;
+                std.mem.copyForwards(PendingSwitch, self.switches[index..self.switch_count], self.switches[index + 1 ..][0 .. self.switch_count - index]);
+            } else {
+                waiting.to = to;
             }
             return true;
         }
@@ -1052,11 +1061,11 @@ const Core = struct {
     }
 
     /// Audio thread. A reload of `old` into `new` moves the waiting switches that name it. The new stream counts its frames
-    /// from zero, so a switch of the playing piece keeps only what is left to play. A stream that is gone takes its
-    /// switches with it.
-    fn moveSwitches(self: *Core, old: StreamRef, new: StreamRef) void {
+    /// from zero and starts where `old` had played `played` frames when the game thread read it (not where `old` is by the
+    /// time the command arrives), so a switch of the playing piece keeps what is left to play after that. A stream that is
+    /// gone takes its switches with it.
+    fn moveSwitches(self: *Core, old: StreamRef, new: StreamRef, played: u64) void {
         const gone = self.streamAt(old) == null;
-        const played = if (self.streamAt(old)) |s| s.played.load(.monotonic) else 0;
         var kept: usize = 0;
         for (self.switches[0..self.switch_count]) |sw| {
             var moved = sw;
@@ -1168,6 +1177,11 @@ const Core = struct {
 
     /// Opens an Ogg stream into a free slot, ready to play. Game thread only.
     fn openStream(self: *Core, allocator: Allocator, bytes: []const u8, options: StreamOptions) !StreamId {
+        return self.openStreamChecked(allocator, bytes, options, true);
+    }
+
+    /// `check_beat` is false for a reload, which keeps the old stream's grid whatever the new file's length.
+    fn openStreamChecked(self: *Core, allocator: Allocator, bytes: []const u8, options: StreamOptions, check_beat: bool) !StreamId {
         if (options.bus >= self.buses.len) return error.InvalidStream;
         if (options.beat) |grid| try grid.check();
         const volume = try streamVolume(options.volume);
@@ -1193,9 +1207,9 @@ const Core = struct {
             if (!decoder.rewind(options.start_frame)) return error.AudioOgg;
         }
         const ratio = @as(f64, @floatFromInt(decoder.rate)) / sample_rate;
-        if (options.beat) |grid| {
+        if (check_beat and options.beat != null) {
             // A first beat past the end of the piece is a grid that cannot belong to this file.
-            if (@as(f64, grid.offset) * sample_rate >= @as(f64, @floatFromInt(decoder.frames)) / ratio) return error.InvalidStream;
+            if (@as(f64, options.beat.?.offset) * sample_rate >= @as(f64, @floatFromInt(decoder.frames)) / ratio) return error.InvalidStream;
         }
         const capacity: usize = @intFromFloat(@ceil(chunk_frames * ratio) + 8);
         const buffer = try allocator.alloc(Frame, capacity);
@@ -1501,7 +1515,8 @@ const Core = struct {
         var best: ?NextSwitch = null;
         for (self.switches[0..self.switch_count], 0..) |sw, i| {
             const lead: u64 = if (self.streamAt(sw.from)) |s| blk: {
-                if (s.mode != .playing) continue;
+                // A piece fading out to a pause is as good as paused: it holds the switch.
+                if (s.mode != .playing or s.fade_end == .pause) continue;
                 break :blk sw.target -| s.played.load(.monotonic);
             } else 0;
             if (lead >= len) continue;
@@ -1912,8 +1927,12 @@ pub const Mixer = struct {
     pub fn streamSourceFrame(self: *const Mixer, id: StreamId) ?u32 {
         const ref = self.core.streamRef(id) catch return null;
         const s = &self.core.streams[ref.slot];
-        const played: f64 = @floatFromInt(s.played.load(.monotonic));
-        var frame: f64 = @as(f64, @floatFromInt(s.start_frame)) + played * s.ratio;
+        return sourceFrameAt(s, s.played.load(.monotonic));
+    }
+
+    /// The source frame of `s` after it has played `played` output frames, loops included.
+    fn sourceFrameAt(s: *const Stream, played: u64) u32 {
+        var frame: f64 = @as(f64, @floatFromInt(s.start_frame)) + @as(f64, @floatFromInt(played)) * s.ratio;
         const total: f64 = @floatFromInt(s.total_frames);
         if (frame >= total) {
             const loop_start: f64 = @floatFromInt(s.loop_start);
@@ -1942,7 +1961,8 @@ pub const Mixer = struct {
         if (prior.linked_to != 0 or prior.linked_followers != 0) return error.InvalidStream;
         prior.requested = true;
         const volume = prior.requestedVolume();
-        const position = self.streamSourceFrame(old) orelse return null;
+        const played = prior.played.load(.monotonic);
+        const position = sourceFrameAt(prior, played);
         var options: StreamOptions = .{
             .bus = prior.bus,
             .volume = volume,
@@ -1952,18 +1972,18 @@ pub const Mixer = struct {
             .copy = true,
             .start_frame = position,
         };
-        const id = self.core.openStream(self.allocator, bytes, options) catch |err| switch (err) {
+        const id = self.core.openStreamChecked(self.allocator, bytes, options, false) catch |err| switch (err) {
             // A shorter file (the position or the loop point lies beyond its end): start it over instead of failing.
             error.InvalidStream => blk: {
                 options.start_frame = 0;
                 options.loop_start = loop_start orelse 0;
-                break :blk try self.core.openStream(self.allocator, bytes, options);
+                break :blk try self.core.openStreamChecked(self.allocator, bytes, options, false);
             },
             else => |e| return e,
         };
         const new_ref = self.core.streamRef(id) catch unreachable;
         // Space was checked, and only this thread pushes: this cannot fail. The audio thread decides what the swap does.
-        _ = self.commands.push(.{ .stream_reload = .{ .from = ref, .to = new_ref, .frames = frames } });
+        _ = self.commands.push(.{ .stream_reload = .{ .from = ref, .to = new_ref, .frames = frames, .played = played } });
         return id;
     }
 
@@ -2097,7 +2117,8 @@ pub const Mixer = struct {
     /// `.beat` and `.bar` need `StreamOptions.beat` on `from`, or this returns `error.NoBeatGrid`. `.now` is `crossfade`.
     /// A piece that does not loop never waits past its end: a beat or bar beyond it counts as the end.
     ///
-    /// The boundary is counted in frames `from` plays, so pausing `from` holds the switch until it plays on. When `from`
+    /// The boundary is counted in frames `from` plays, so pausing `from` holds the switch until it plays on (then it
+    /// starts at once if the boundary has passed in the 3 ms the pause took to fade). When `from`
     /// is not playing (not started, paused or ended), or the boundary is right now, the crossfade starts at once.
     /// Only a `to` that has not played starts from its first frame: a paused one resumes and a playing one carries on.
     ///
@@ -2105,7 +2126,8 @@ pub const Mixer = struct {
     /// - A second `crossfadeAt` for the same `from`, immediate or not, replaces the waiting one. The replaced `to` stays
     ///   unplayed (stop it with `stopStream`).
     /// - A `crossfadeAt` whose `from` is the waiting `to` of another switch (a to b at the bar, then b to c) makes `c` take
-    ///   b's place: a to c at the same boundary, and b is finished.
+    ///   b's place: a to c at the same boundary, and b is finished. This only holds while b has not played; otherwise b
+    ///   crossfades to c as usual. When `c` is `a` (a to b, then b back to a), the waiting switch is called off.
     /// - `stopStream` on `from` or `to`, and a plain `crossfade` of `from`, cancel the waiting switch.
     /// - `reloadStream` of `from` or `to` moves the switch to the new stream.
     ///
@@ -5417,7 +5439,7 @@ test "two switches in one block each start on their own sample" {
     defer allocator.free(out);
     // The second piece has its first beat at frame 5,000, so its beats are at 17,000 and 29,000.
     const a1 = try mixer.openStream(fixtures.mono48, .{ .loop = true, .beat = music_grid });
-    const a2 = try mixer.openStream(fixtures.mono48, .{ .loop = true, .beat = .{ .bpm = 240, .offset = 5000.0 / 48000.0 } });
+    const a2 = try mixer.openStream(fixtures.stereo44, .{ .loop = true, .beat = .{ .bpm = 240, .offset = 5000.0 / 48000.0 } });
     const b1 = try mixer.openStream(fixtures.mono48, .{ .loop = true });
     const b2 = try mixer.openStream(fixtures.mono48, .{ .loop = true });
     var renderer: Renderer = .{ .mixer = &mixer, .out = out };
@@ -5586,6 +5608,104 @@ test "a piece that does not loop switches at its end when the beat or bar is pas
     try std.testing.expectError(error.InvalidStream, mixer.openStream(fixtures.mono48, .{ .beat = .{ .bpm = 120, .offset = 0.5 } }));
     const inside = try mixer.openStream(fixtures.mono48, .{ .beat = .{ .bpm = 120, .offset = 0.49 } });
     _ = inside;
+}
+
+test "a pause just before the bar holds the switch, and a resume past it starts it at once" {
+    const allocator = std.testing.allocator;
+    var mixer = try linkedMixer(2);
+    defer mixer.deinitHeadless();
+    const out = try allocator.alloc(Frame, 70_000);
+    defer allocator.free(out);
+    const a = try mixer.openStream(fixtures.mono48, .{ .loop = true, .beat = music_grid });
+    const b = try mixer.openStream(fixtures.mono48, .{ .loop = true });
+    var renderer: Renderer = .{ .mixer = &mixer, .out = out };
+    _ = try mixer.playStream(a, 0);
+    renderer.run(5001);
+    _ = try mixer.crossfadeAt(a, b, .bar, 0.02);
+    // 1 ms before the bar at 52,800: the pause takes 3 ms to fade, so it runs past the boundary.
+    renderer.run(52_800 - 48 - 5001);
+    _ = try mixer.pauseStream(a);
+    renderer.run(5000);
+    try std.testing.expectEqual(StreamState.ready, mixer.streamStatus(b).?.state);
+    try std.testing.expectEqual(StreamState.paused, mixer.streamStatus(a).?.state);
+    _ = try mixer.resumeStream(a);
+    renderer.run(1000);
+    try std.testing.expectEqual(@as(u64, 1000), mixer.streamStatus(b).?.played_frames);
+}
+
+test "a switch from a piece that has played is not handed over, and one back to the playing piece is called off" {
+    const allocator = std.testing.allocator;
+    const out = try allocator.alloc(Frame, 70_000);
+    defer allocator.free(out);
+    // b has been started by the game: it is a piece of its own, and b to c is a switch like any other.
+    {
+        var mixer = try linkedMixer(3);
+        defer mixer.deinitHeadless();
+        const a = try mixer.openStream(fixtures.mono48, .{ .loop = true, .beat = music_grid });
+        const b = try mixer.openStream(fixtures.mono48, .{ .loop = true });
+        const c = try mixer.openStream(fixtures.mono48, .{ .loop = true });
+        var renderer: Renderer = .{ .mixer = &mixer, .out = out };
+        _ = try mixer.playStream(a, 0);
+        renderer.run(5001);
+        _ = try mixer.crossfadeAt(a, b, .bar, 0.02);
+        _ = try mixer.playStream(b, 0);
+        renderer.run(100);
+        _ = try mixer.crossfadeAt(b, c, .now, 0.02);
+        renderer.run(60_000);
+        try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(c).?.state);
+        try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(b).?.state);
+        // The switch to b lapsed with b, so a plays on.
+        try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(a).?.state);
+    }
+    // a to b at the bar, then b back to a: nothing changes and b never sounds.
+    var mixer = try linkedMixer(2);
+    defer mixer.deinitHeadless();
+    const a = try mixer.openStream(fixtures.mono48, .{ .loop = true, .beat = music_grid });
+    const b = try mixer.openStream(fixtures.mono48, .{ .loop = true });
+    var renderer: Renderer = .{ .mixer = &mixer, .out = out };
+    _ = try mixer.playStream(a, 0);
+    renderer.run(5001);
+    _ = try mixer.crossfadeAt(a, b, .bar, 0.02);
+    renderer.run(100);
+    _ = try mixer.crossfadeAt(b, a, .now, 0.02);
+    renderer.run(60_000);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(a).?.state);
+    try std.testing.expectEqual(@as(u64, 65_101), mixer.streamStatus(a).?.played_frames);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(b).?.state);
+    try std.testing.expectEqual(@as(u64, 0), mixer.streamStatus(b).?.played_frames);
+    try std.testing.expectEqual(@as(usize, 0), mixer.core.switch_count);
+}
+
+test "a reload of the playing piece moves its switch by where the reload started, not when it arrived" {
+    const allocator = std.testing.allocator;
+    var core = try testCore(3);
+    defer core.deinit(allocator);
+    const a = try core.openStream(allocator, fixtures.mono48, .{ .loop = true, .beat = music_grid });
+    const b = try core.openStream(allocator, fixtures.mono48, .{ .loop = true });
+    startStream(&core, a);
+    const out = try allocator.alloc(Frame, 20_000);
+    defer allocator.free(out);
+    mixAll(&core, out[0..5001]);
+    try std.testing.expect(core.apply(.{ .stream_switch = .{ .from = try core.streamRef(a), .to = try core.streamRef(b), .frames = 960, .when = .beat } }, 0));
+    mixAll(&core, out[0..3000]);
+    // The game thread read 7,000 played frames and opened the new stream from there; the command arrives 1,001 frames
+    // later, with the old one at 8,001. The new stream plays its frame 9,800 (the beat at 16,800 of the file) 9,800 frames
+    // after it started, which is 17,801 on the mixer's clock, not 16,800.
+    const c = try core.openStream(allocator, fixtures.mono48, .{ .loop = true, .beat = music_grid, .start_frame = 7000 });
+    try std.testing.expect(core.apply(.{ .stream_reload = .{ .from = try core.streamRef(a), .to = try core.streamRef(c), .frames = 960, .played = 7000 } }, 0));
+    mixAll(&core, out[0..20_000]);
+    try std.testing.expectEqual(@as(u64, 28_001 - 17_801), core.streams[1].played.load(.monotonic));
+}
+
+test "a reload into a file shorter than the grid's first beat keeps the grid" {
+    var mixer = try linkedMixer(2);
+    defer mixer.deinitHeadless();
+    // A 1 s piece with its first beat at 0.7 s, reloaded as a 0.5 s file: a reload does not recheck the grid.
+    const a = try mixer.openStream(fixtures.multipage44, .{ .loop = true, .beat = .{ .bpm = 120, .offset = 0.7 } });
+    _ = try mixer.playStream(a, 0);
+    var out: [1000]Frame = undefined;
+    mixer.renderOffline(&out);
+    try std.testing.expect(try mixer.reloadStream(a, fixtures.mono48, null, 0.02) != null);
 }
 
 test {

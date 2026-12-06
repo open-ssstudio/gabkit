@@ -4229,17 +4229,18 @@ _ = try mixer.crossfadeAt(home, zone, .bar, 0.5);
 - Linked layers move together. `from` and `to` can each be the leader of a set, and every layer of the new set starts on
   the same sample.
 - The boundary is counted in frames played by `from`, so a paused piece does not advance and pausing holds the switch until
-  the piece plays on. When `from` is not playing (not started, paused or ended) when you ask, or the boundary is right now,
+  the piece plays on (at once, if the boundary passed while the pause faded out). When `from` is not playing (not started, paused or ended) when you ask, or the boundary is right now,
   the crossfade starts at once.
 - A second `crossfadeAt` for the same `from`, one that starts at once included, replaces the waiting one; the replaced `to`
-  stays unplayed, so stop it with `stopStream`. If `from` is the waiting `to` of another switch (a to b at the bar, then b
-  to c), `c` takes b's place: a to c at the same boundary, and b finishes without sounding.
+  stays unplayed, so stop it with `stopStream`. If `from` is the waiting `to` of another switch and has not played (a to b
+  at the bar, then b to c), `c` takes b's place: a to c at the same boundary, and b finishes without sounding. A b that
+  has played crossfades to c as usual. A switch from b back to a calls the waiting one off.
 - `stopStream` on `from` or `to` and a plain `crossfade` of `from` cancel the waiting switch. `reloadStream` of `from` or
-  `to` moves it to the new stream. Up to eight switches can wait; one past that is dropped and counted by `droppedCommands()`.
+  `to` moves it to the new stream, which keeps the old grid whatever the new file's length. Up to eight switches can wait; one past that is dropped and counted by `droppedCommands()`.
 - It takes one command slot and nothing on the audio thread allocates: the waiting switches are a fixed table, and the
   audio thread splits the block at the boundary frame. For a file at a rate other than 48 kHz each end of the file is
   worked out from its own lap, to the nearest frame, with no drift over laps.
-- The new piece always starts from its start. To carry a version on from the same position, open it with
+- A new piece that has not played starts from its start. To carry a version on from the same position, open it with
   `StreamOptions.start_frame` at the position you expect, or keep the versions as linked stems of one piece and fade them
   with `fadeStreamVolume`.
 
