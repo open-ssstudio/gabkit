@@ -16,6 +16,9 @@
 //!   zig build crowd-demo -- --ground-fog --iso --fog-radius R --fog-res N --fog-view H [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--no-cull]   the fog's disc radius, grid resolution, the isometric camera's height (m) and
 //!                                                              the HDR world's height (px), and `--no-cull` to draw every tile; `--fog-radius 43 --fog-res 288 --fog-view 20.5 --fog-px 360` is resss04's phone tier
 //!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
+//!   zig build crowd-demo -- --outline [--preset low|medium|high] [--zoom H --focus X,Z --units N] [--shot FILE.png | --bench --gpu-passes | --check]
+//!                                                              every hero and unit has an outline and a see-through silhouette (docs/3d.md "Outline and see-through silhouette");
+//!                                                              a wall stands in front of the third hero so half of it shows the silhouette. `--preset low` keeps the silhouette only
 //!   zig build crowd-demo -- --night --fog --ao --dof-plane --ao-quality high --dof-quality high --preset low|medium|high|auto ...
 //!                                                              the graphics preset (docs/host.md "Graphics presets") as a ceiling on the shadows, fog, AO, depth of field and post tier
 //!                                                              of the scene: `high` is the scene as asked, `auto` is this GPU's level. With the flag the scene asks for post tier `high`; also acts on `--ground-fog --iso`'s shadows and fog. Not with `--check`.
@@ -66,7 +69,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-blend] [--imp-glow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso [--around]]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-blend] [--imp-glow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso [--around]]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--outline] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -462,6 +465,9 @@ const Demo = struct {
     hide_crowd: bool = false,
     /// `--wade`: every unit opts into the wading clip and the day scene names a water level (docs/3d.md "Wading clip").
     wade: bool = false,
+    /// `--outline`: every hero and unit has an outline and a silhouette, and a wall stands in front of a hero (the preset's ceiling applies).
+    outline: bool = false,
+    wall: gpu.MeshId = undefined,
     /// `--cast near|none`: the shadow maps the marching crowd casts into (`VatInstance3d.cast`, GKIT-56); heroes and props keep `.all`.
     cast: gpu.CastMask3d = .all,
     /// The pixel-art height the post chain runs at (0: full resolution), for the bench's report.
@@ -904,6 +910,29 @@ const Demo = struct {
         }
     }
 
+    /// `--outline`: the outline of a hero or a unit, 2.5 px, through the preset's ceiling.
+    fn outlineOf(d: *const Demo, hero: bool) ?gpu.Outline3d {
+        if (!d.outline) return null;
+        const asked: gpu.Outline3d = .{ .color = if (hero) .{ 1, 0.55, 0.1, 1 } else .{ 0.02, 0.02, 0.02, 1 }, .width = 2.5 };
+        return if (d.preset) |p| p.outlineOf(asked) else asked;
+    }
+
+    /// `--outline`: the see-through silhouette, a translucent cool colour that stays on at every preset.
+    fn silhouetteOf(d: *const Demo, hero: bool) ?gpu.Silhouette3d {
+        if (!d.outline) return null;
+        const asked: gpu.Silhouette3d = .{ .color = if (hero) .{ 0.2, 0.5, 1, 0.55 } else .{ 1, 0.6, 0.2, 0.45 } };
+        return if (d.preset) |p| p.silhouetteOf(asked) else asked;
+    }
+
+    /// `--outline`: a low wall just in front of the third hero (toward the camera), covering its right half on screen.
+    fn wallWorld(d: *const Demo) Mat4 {
+        const home = d.heroes[2].home;
+        const yaw: f32 = 45.0 * std.math.pi / 180.0;
+        // Toward the camera is (sin yaw, cos yaw) on x and z; the screen's right is (cos yaw, -sin yaw).
+        const at = Vec3.init(home[0] + 1.6 * @sin(yaw) + 0.9 * @cos(yaw), 1.2, home[1] + 1.6 * @cos(yaw) - 0.9 * @sin(yaw));
+        return Mat4.fromTrs(.{ .translation = at, .rotation = g3.Quat.fromAxisAngle(Vec3.unit_y, yaw), .scale = Vec3.init(1.8, 2.4, 0.5) });
+    }
+
     /// Poses everything for `t` seconds and returns the frame's layers.
     fn frame(d: *Demo, t: f32) !gpu.Frame {
         d.time = t;
@@ -936,6 +965,8 @@ const Demo = struct {
                 .time = clip_time,
                 .wade = d.wade,
                 .cast = d.cast,
+                .outline = d.outlineOf(false),
+                .silhouette = d.silhouetteOf(false),
             };
             // A tenth of the marchers swing as they walk: the walk blended with the attack.
             if (!attacker and kind / 4 % 10 == 0) {
@@ -966,9 +997,12 @@ const Demo = struct {
                 .tint = .{ 0.35, 0.55, 0.95, 1 },
                 .skin = h.inst.skinMatrices(),
                 .wade = d.wade,
+                .outline = d.outlineOf(true),
+                .silhouette = d.silhouetteOf(true),
             };
         }
         if (d.classic != .retro or d.iso) d.list[hero_count] = .{ .mesh = d.ground };
+        if (d.outline) d.list[hero_count + 1] = .{ .mesh = d.wall, .world = d.wallWorld() };
         if (d.rain) |*r| {
             if (d.gf_rain) {
                 // `--rain --ground-fog`: the fog's disc on the street's middle, after the rain in the scene's effect list.
@@ -993,7 +1027,7 @@ const Demo = struct {
                     .sun = .{ .direction = .{ -0.5, -1, -0.35 }, .intensity = 1.15 },
                     .ambient = .{ .hemisphere = .{ .sky = .{ 0.22, 0.26, 0.34 }, .ground = .{ 0.1, 0.09, 0.08 } } },
                 },
-                .instances = d.list[0 .. hero_count + 1],
+                .instances = d.list[0 .. hero_count + 1 + @as(usize, @intFromBool(d.outline))],
                 .vat_instances = if (d.impActive()) &.{} else d.crowd,
                 .effects = d.impEffects(),
                 .ao = d.aoSettings(),
@@ -1839,6 +1873,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var effects_off = false;
     var fog_pair = false;
     var wade = false;
+    var outline = false;
     var cast: gpu.CastMask3d = .all;
     var alternate = false;
     var imp = false;
@@ -2090,6 +2125,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             model_scale = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, arg, "--wade")) {
             wade = true;
+        } else if (std.mem.eql(u8, arg, "--outline")) {
+            outline = true;
         } else if (std.mem.eql(u8, arg, "--off")) {
             effects_off = true;
         } else if (std.mem.eql(u8, arg, "--ab")) {
@@ -2146,6 +2183,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         return error.InvalidArguments;
     }
     if (wade and (classic or ground or rain or thick or night or fog or field_on or ao or dof != .none or showcase)) {
+        std.debug.print("{s}", .{usage});
+        return error.InvalidArguments;
+    }
+    if (outline and (classic or ground or rain or thick or night or fog or field_on or ao or dof != .none or showcase or wade or imp or water)) {
         std.debug.print("{s}", .{usage});
         return error.InvalidArguments;
     }
@@ -2292,6 +2333,12 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.pan = pan;
     demo.effects_off = effects_off;
     demo.wade = wade;
+    demo.outline = outline;
+    if (outline) {
+        const wall = try host.shapes.cube(a, 1, .{ .base_color = .{ 0.42, 0.4, 0.38, 1 }, .metallic = 0, .roughness = 0.9 }, &.{});
+        defer a.free(wall);
+        demo.wall = try drawer.loadMesh(wall, null);
+    }
     demo.cast = cast;
     demo.alternate = alternate;
     demo.spin = spin;
@@ -2346,7 +2393,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             if (passes > 1) return benchPasses(a, &drawer, &target, demo, frames, passes);
             try bench(a, &drawer, &target, demo, frames, w, h);
         },
-        .check => if (water) try crowd_water.check(a, &drawer, &target, demo.soldier_vat, loaded.soldier_idle) else if (shafts) try checkShafts(a, &drawer, &target, demo) else if (thick) try checkThick(a, &drawer, &target, demo) else if (rain) try checkRain(a, &drawer, &target, demo) else if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else if (wade) try checkWade(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+        .check => if (water) try crowd_water.check(a, &drawer, &target, demo.soldier_vat, loaded.soldier_idle) else if (shafts) try checkShafts(a, &drawer, &target, demo) else if (thick) try checkThick(a, &drawer, &target, demo) else if (rain) try checkRain(a, &drawer, &target, demo) else if (ground) try checkGround(a, &drawer, &target, demo) else if (look != .none) try checkClassic(a, &drawer, &target, demo) else if (ao or dof != .none) try checkEffects(a, &drawer, &target, demo) else if (field_on) try checkField(a, &drawer, &target, demo) else if (fog) try checkFog(a, &drawer, &target, demo) else if (night) try checkNight(a, &drawer, &target, demo) else if (wade) try checkWade(a, &drawer, &target, demo) else if (outline) try checkOutline(a, &drawer, &target, demo) else try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
     }
 }
 
@@ -2991,6 +3038,35 @@ fn checkWade(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, 
     try expect(drawer.scene3dStats().wade == 0, "with no level no unit is clipped");
     try expect(std.mem.eql(u8, px, dry), "flagged units with no level draw the dry frame");
     std.debug.print("crowd-demo --wade check: passed ({d} units clipped at {d} m)\n", .{ stats.wade, wade_level });
+}
+
+/// `--outline --check`: the outline and the silhouette are one draw each per group (one for the heroes, one for the crowd), the hull
+/// adds pixels around the units, the silhouette shows through the wall, and a preset of `low` keeps the silhouette only.
+fn checkOutline(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo) !void {
+    const px = try a.alloc(u8, @as(usize, target.width) * target.height * 4);
+    defer a.free(px);
+    const plain = try a.alloc(u8, px.len);
+    defer a.free(plain);
+    // The same frame without the outline or the silhouette.
+    demo.outline = false;
+    var frame = try demo.frame(1.5);
+    _ = try drawer.render(target.*, frame);
+    try drawer.wait();
+    try target.readRgba(plain);
+    const plain_draws = drawer.scene3dStats().draws;
+    try expect(drawer.scene3dStats().fx_draws == 0, "nothing is drawn extra without the settings");
+    demo.outline = true;
+    frame = try demo.frame(1.5);
+    _ = try drawer.render(target.*, frame);
+    try drawer.wait();
+    try target.readRgba(px);
+    const stats = drawer.scene3dStats();
+    const asked = stats.vat + stats.skinned;
+    try expect(asked >= 1000 and stats.outlines >= asked and stats.silhouettes == stats.outlines, "every drawn hero and unit is outlined and has a silhouette");
+    try expect(stats.fx_draws <= 8, "the passes are a few batched draws, not one per unit");
+    try expect(stats.draws == plain_draws + 1 + stats.fx_draws, "the wall and the fx draws are the only draws added");
+    try expect(!std.mem.eql(u8, px, plain), "the outline and the silhouette change the picture");
+    std.debug.print("crowd-demo --outline check: passed ({d} outlined, {d} fx draws over {d} base draws)\n", .{ stats.outlines, stats.fx_draws, plain_draws });
 }
 
 /// The night scene: the light list, the shadow budgets and the pixels, deterministic and cheap enough for a software rasteriser.
