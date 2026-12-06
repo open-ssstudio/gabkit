@@ -14,14 +14,19 @@ pub const Win = enum(u8) { tunables, profiler, world, console };
 /// The built-in windows. A game's windows follow them in the set, in the order the game registered them.
 pub const count = std.enums.values(Win).len;
 /// The most windows the shell can hold: the built-in ones and the game's.
-pub const max_total = count + game_window.max_windows;
+pub const max_windows = count + game_window.max_windows;
 comptime {
-    std.debug.assert(max_total <= kit.window.max_windows);
+    std.debug.assert(max_windows <= kit.window.max_windows);
 }
 /// The most bytes a layout file takes when written.
-pub const max_file_bytes = kit.window.Set.writeBound(max_total);
+pub const max_write_bytes = kit.window.Set.writeBound(max_windows);
 /// What the dev tools read of a layout file: a larger or truncated file fails to parse and the defaults apply.
 pub const max_read_bytes = kit.window.Set.max_file_bytes;
+
+/// Deprecated: use `max_windows`; removed in 0.3.0.
+pub const max_total = max_windows;
+/// Deprecated: use `max_write_bytes`; removed in 0.3.0.
+pub const max_file_bytes = max_write_bytes;
 
 /// The menu bar and the toolbar above the windows, the status bar below them: canvas pixels.
 pub const strip_top: f32 = 52;

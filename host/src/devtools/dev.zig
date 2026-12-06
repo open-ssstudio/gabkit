@@ -347,7 +347,7 @@ pub const Dev = if (enabled) struct {
     fn saveLayout(dev: *Dev, panel: *Panel) void {
         var path: [std.fs.max_path_bytes]u8 = undefined;
         const name = dev.layoutPath(&path) orelse return;
-        var bytes: [windows.max_file_bytes]u8 = undefined;
+        var bytes: [windows.max_write_bytes]u8 = undefined;
         var w: std.Io.Writer = .fixed(&bytes);
         panel.set.write(&w) catch return;
         // Atomic, so a crash or a concurrent reader never sees half a layout.

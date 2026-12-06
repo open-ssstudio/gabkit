@@ -4364,7 +4364,7 @@ pub const State = struct {
             try s.l_scores.ensureTotalCapacity(s.a, n_cells * lights3d.max_per_cluster);
             s.l_scores.items.len = n_cells * lights3d.max_per_cluster;
         }
-        s.stats.cluster_overflows += try lights3d.assign(grid, proj, s.froxels.items, s.l_spheres.items, s.l_lamps.items, s.l_counts.items, s.l_cells.items, &s.l_indices, s.l_scores.items, s.a);
+        s.stats.cluster_overflows += try lights3d.assignLights(.{ .grid = grid, .proj = proj, .bounds = s.froxels.items, .spheres = s.l_spheres.items, .lamps = s.l_lamps.items, .counts = s.l_counts.items, .cells = s.l_cells.items, .indices = &s.l_indices, .scores = s.l_scores.items, .allocator = s.a });
 
         // The scene's chunk of the light buffer, in vec4s: lights, shadow slices, cluster cells, light indices.
         const n_lights: u32 = @intCast(s.l_vis.items.len);
