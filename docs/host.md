@@ -2117,7 +2117,7 @@ world[i] = .{ .sprite = .{ .texture = t, .src = s, .dst = d, .material = &frozen
 |---|---|---|
 | `flash(color, amount)` | mixes toward `color.rgb`, coverage kept | `amount + weight`, clamped; the classic hit flash |
 | `tint(color, .multiply \| .add)` | multiplies by `color` (rgb and alpha), or adds `color.rgb * color.a` clamped to coverage | fully applied at 1; `weight` mixes it in on top of that |
-| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring, `max_outline`); the quad grows by `ceil(width)` texels |
+| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring, `max_outline`, only for pixels the sprite does not fully cover); the quad grows by `ceil(width)` texels |
 | `dissolve(threshold, edge, edge_width, cell)` | hides pixels whose noise is below the threshold; those within `edge_width` above it take `edge` | `threshold + weight`, clamped: 0 shows all, 1 none; noise is a blocky integer hash of `cell` texels (same on every GPU) |
 | `palette(lut, row)` | looks the pixel's red channel up in row `row` of the LUT texture, coverage kept | the LUT is the material's second texture |
 | `grayscale(amount)` | mixes toward Rec. 709 luma | `amount + weight` |
@@ -2722,6 +2722,60 @@ frame is drawn after the composite, so it cannot be the cached head-UI prefix an
 
 **Not done.** Automatic tier switching; MSL outputs are
 generated and **unverified on Metal**; the head-UI prefix after the composite.
+
+### 2D effects on a phone
+
+`devrun` mode `fx2d` (GKIT-116.19, source `host/tools/devrun/fx2d.zig`) is the worst case of a 2D effects game made only from GabKit's own pieces, so a phone
+pass has something real to measure. One frame holds 63 blocks (33 wear a material: cracks, an outline, and two custom shaders in `host/tools/devrun/fx2d/`, an
+ember edge `heat.frag` and a ward shell `ward.frag`), 30 shots with stretched additive comet trails, 30 critical hits (stretched pill sparks, a ring and a glow, all
+`host.particles.shapes`), 3 beams, 4 lightning bolts, 2 aim lines and 2 polylines, 63 block counts and 30 damage numbers as `host.WorldText` labels with an age,
+a reward flight of 8 icons with its counter, and 128 sprite debris pieces on the instanced `ParticleLayer`. Every part is a pure function of the clock, so
+a frame is the same on any run. The material alternation is on purpose: the blocks are drawn in painter order, so each material block is its own run.
+
+`fx2d` is a timed job (offscreen, one row per variant). `fx2d-live` presents to the real window in portrait, and `gk-ctl --adb dev.gabkit.devrun call fx2d.set KEY=VALUE ...` changes
+`blocks`, `trails`, `crits`, `debris`, `materials`, `beams`, `text`, `reward` (0 or 1), `kinds` (materials allowed: 1 heat, 2 cracks, 4 outline, 8 ward) and `scale`. `get fx2d` reports the
+counts and the scene's own build time. The profiler scopes `fx2d.build`, `fx2d.particles`, `fx2d.beams`, `fx2d.text` and `fx2d.blocks` split the scene's CPU.
+
+**Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, the host presents uncapped while measuring,
+[dev-loop.md](dev-loop.md#measuring-gpu-time)). `CPU` is the profiled frame CPU (build, prepare, staging, encode); `submit` is another 2.0 ms on this phone for any frame, an empty one
+included, so it is not a cost of the scene. The GPU `busy` ratio is 0.3 to 0.4, so the clock is down: read a difference under 0.5 ms as noise.
+
+| Variant | GPU (ms) | CPU (ms) | Draws | Vertices | Copied (KB) |
+|---|---:|---:|---:|---:|---:|
+| the full scene | 6.3 | 4.9 | 59 | 5,500 | 436 |
+| materials off (every block default) | 6.4 | 4.3 | 4 | 5,500 | 434 |
+| no particles, shapes or beams (blocks, text, debris) | 4.6 | 2.2 | 58 | 1,000 | 82 |
+| no text | 6.5 | 4.1 | 58 | 4,200 | 335 |
+| no debris | 6.1 | 4.5 | 58 | 5,400 | 423 |
+| 63 blocks, default material | 2.5 | 0.7 | 1 | 250 | 20 |
+| 63 blocks, the four materials | 4.0 | 1.6 | 56 | 280 | 22 |
+| 63 blocks, heat only (9 blocks) | 3.0 | 1.0 | 19 | 250 | 20 |
+| 63 blocks, cracks only (10 blocks) | 2.9 | 1.1 | 21 | 250 | 20 |
+| 63 blocks, outline only (13 blocks) | 3.3 | 1.1 | 26 | 250 | 20 |
+| 63 blocks, ward only (6 blocks) | 2.7 | 0.9 | 13 | 280 | 22 |
+| 30 trails alone | 1.8 | 2.2 | 1 | 2,540 | 199 |
+| 30 crits alone | 3.1 | 1.6 | 1 | 720 | 57 |
+| beams alone | 3.0 | 1.1 | 1 | 690 | 54 |
+| 128 debris alone (instanced) | 1.2 | 0.7 | 1 | 0 | 4 |
+| reward flight, or the text alone | 0.6 to 0.7 | 0.5 | 0 | 0 | 0 |
+| an empty frame (clear only) | 0.6 | 0.5 | 0 | 0 | 0 |
+
+Rows are not additive: the GPU floor of a busy frame is above an empty one. **Desktop** (RTX 3060, offscreen 720 x 1600, under `gk-bench-lock`): the full scene is 0.08 ms GPU,
+0.21 ms wall p50, 0.05 ms prepare, 0.02 ms encode and 0.11 ms to build, 59 draws, 5,488 vertices, 433 KB copied.
+
+What the scene says:
+
+- **It fits a 60 Hz frame.** 6.3 ms GPU and 4.9 + 2.1 ms CPU leave about 9 ms of a 16.7 ms frame, so a game with this load has room at 60 Hz on this phone (a hotter phone clocks lower).
+- **The CPU is build and prepare, in about equal parts.** The scene's own build is 2.4 ms (particles 1.0, text 1.1, beams 0.15, blocks 0.02), prepare 1.1 ms for 1,500 quads, encode 1.0 ms. A shape costs
+  one 80-byte vertex (320 bytes a quad, 436 KB a frame); one stateless particle costs about 2 us and one world-text label about 10 us. None of them is waste to remove.
+- **A material run costs one draw and one uniform push.** The 55 extra draws of the block materials cost 0.67 ms of encode (about 12 us each) and 1.5 ms of GPU against plain blocks.
+  Blocks that do not overlap can be drawn grouped by material, which brings 56 draws down to a handful: a game choice, since GabKit keeps painter order.
+- **Shapes and beams are fill bound, not vertex bound.** 30 crits (a glow and a ring each, about 720 vertices) cost 3.1 ms GPU, more than 30 trails with three times the vertices.
+  The quads are tight and oriented, so the overdraw is the glow and ring areas themselves.
+- **The outline material read its taps under opaque pixels.** `sprite-material.frag` ran 8 taps per ring for every pixel of the sprite, where a covered pixel gets no ring. It now skips them when
+  the pixel is opaque (the glow already did). Pixels are identical (every scene shot and the drawer tests match byte for byte). On the phone, 63 blocks with the outline on 13 of them went from 4.6 to 3.1 ms GPU
+  in the outline-only variant of an interleaved A, B, A, B install run (4.5, 4.7 before and 3.1, 3.1 after), all four materials from 5.0 to 4.0 ms, and the full scene from 6.6 to 6.3 ms (6.59, 6.55 before and 6.24, 6.29 after).
+  CPU did not change.
 
 ### HDR post
 
@@ -5681,6 +5735,7 @@ capture and the profiler on, arm64) that bakes its mesh, vertex animation and im
 
 - **Timed runs** (`new` the default, `presets`, `impostor`, `sharp`, `all`, `crowd[:N]`, `post`, `x5` to `x8`): each renders offscreen and logs a table to logcat under the tag `GabKitDevRun`,
   with the frame's GPU time from the per-pass timing. `scripts/devrun.sh APK [MODE]` installs, runs and collects it. `zig build devrun-smoke -- --mode M` is the same on the desktop GPU.
+- **2D effects** (`fx2d` timed, `fx2d-live` on the window): the worst case of a 2D effects game, described in [2D effects on a phone](#2d-effects-on-a-phone).
 - **Live scenes** (`live`, `live-night`): the scene presents to the real window, so the swapchain, touch and rotation are in play, and a person or `gk-ctl --adb dev.gabkit.devrun` drives it.
   `live` is the phone scene (1,000 enemies, lights, bloom, vertex-animated models or impostor cards). `live-night` is the classic night scene with sun cascades, a shadowed lantern and
   spot, AO and the crowd's lights. `gk-ctl get live` reports the window and swapchain sizes, the scene's counters, the pad probe and the haptics. `gk-ctl call live.set KEY=VALUE ...` changes

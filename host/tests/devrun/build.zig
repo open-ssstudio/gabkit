@@ -102,6 +102,9 @@ fn game(
             .{ .name = "gk_rng", .module = modules.gk_host.import_table.get("gk_rng").? },
         },
     });
+    // The 2D effects scene: stateless particles and the reward flight, over the host's own `gk_motion`, `gk_rng` and `gk_collections` (one copy of each module).
+    const gabkit = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const motion = modules.gk_host.import_table.get("gk_ui").?.import_table.get("gk_motion").?;
     const options = b.addOptions();
     options.addOption(f32, "surface_scale", surface_scale);
     const root = b.createModule(.{
@@ -114,6 +117,8 @@ fn game(
             .{ .name = "gk_impostor", .module = impostor },
             .{ .name = "gk_env3d", .module = env3d },
             .{ .name = "devrun_imp", .module = set.zig_module },
+            .{ .name = "gk_particles", .module = addParticles(b, gabkit, modules.gk_host, motion) },
+            .{ .name = "gk_motion", .module = motion },
         },
     });
     root.addAnonymousImport("devrun-imp-color.png", .{ .root_source_file = set.color });
@@ -121,4 +126,19 @@ fn game(
     root.addAnonymousImport("devrun-imp-emission.png", .{ .root_source_file = set.emission.? });
     root.addOptions("devrun_options", options);
     return root;
+}
+
+/// `gk_particles` over the host's own `gk_rng`, `gk_collections` (through `gk_world`) and the given `gk_motion`: one file may belong to only one module of a build.
+fn addParticles(b: *std.Build, gabkit: *std.Build.Dependency, gk_host: *std.Build.Module, motion: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = gabkit.path("src/particles/root.zig"),
+        .target = gk_host.resolved_target.?,
+        .optimize = gk_host.optimize.?,
+        .imports = &.{
+            .{ .name = "gk_anim", .module = gabkit.module("gk_anim") },
+            .{ .name = "gk_collections", .module = gk_host.import_table.get("gk_world").?.import_table.get("gk_collections").? },
+            .{ .name = "gk_rng", .module = gk_host.import_table.get("gk_rng").? },
+            .{ .name = "gk_motion", .module = motion },
+        },
+    });
 }

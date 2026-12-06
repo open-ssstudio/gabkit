@@ -4,8 +4,8 @@
 #        scripts/devrun.sh --no-install [MODE] [RESULTS_DIR]   (the APK is already installed, e.g. by hand when adb install
 #                                                               is blocked; only checks that dev.gabkit.devrun is installed)
 #   MODE: new (default: presets, impostor and sharp) | presets | impostor | sharp | all (new, then the older scenes)
-#         | crowd | crowd:N | post | x8 | x7 | x6 | x5 | text
-#   The live modes (live, live-night) are driven by hand with gk-ctl, not by this script (docs/host.md "Device runs").
+#         | crowd | crowd:N | post | x8 | x7 | x6 | x5 | text | fx2d
+#   The live modes (live, live-night, fx2d-live) are driven by hand with gk-ctl, not by this script (docs/host.md "Device runs").
 #   RESULTS_DIR: default artifacts/devrun/<UTC timestamp>
 # Env: ANDROID_SERIAL picks the device, DEVRUN_TIMEOUT is the wait for the end marker in seconds (default 600).
 # Touches only the package dev.gabkit.devrun (install -r, force-stop, launch) plus the property debug.gabkit.devrun.mode
@@ -28,7 +28,7 @@ TIMEOUT=${DEVRUN_TIMEOUT:-600}
 SHOTS=/sdcard/Android/data/$PKG/files/shots
 
 if ((INSTALL)); then [[ -f $APK ]] || { echo "devrun: no such APK: $APK" >&2; exit 2; }; fi
-[[ $MODE =~ ^(new|presets|impostor|sharp|all|crowd|crowd:[0-9]+|post|x8|x7|x6|x5|text)$ ]] || { echo "devrun: bad mode: $MODE" >&2; exit 2; }
+[[ $MODE =~ ^(new|presets|impostor|sharp|all|crowd|crowd:[0-9]+|post|x8|x7|x6|x5|text|fx2d)$ ]] || { echo "devrun: bad mode: $MODE" >&2; exit 2; }
 mkdir -p "$OUT"
 
 adb get-state >/dev/null

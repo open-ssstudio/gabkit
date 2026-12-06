@@ -36,6 +36,7 @@ const groups = [_]Group{
     .{ .artifacts = "shaders/impostor", .sources = "shaders/impostor", .sums = "shaders/impostor" },
     .{ .artifacts = "shaders/effekseer", .sources = "shaders/effekseer", .sums = "shaders", .prefix = "effekseer/" },
     .{ .artifacts = "tests/consumer/materials/compiled", .sources = "tests/consumer/materials", .sums = "tests/consumer/materials/compiled" },
+    .{ .artifacts = "tools/devrun/fx2d", .sources = "tools/devrun/fx2d", .sums = "tools/devrun/fx2d" },
     .{ .artifacts = "tools/scene-edit/shaders", .sources = "tools/scene-edit/shaders", .sums = "tools/scene-edit/shaders", .stamped = false },
 };
 

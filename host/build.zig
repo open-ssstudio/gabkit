@@ -1077,6 +1077,9 @@ pub fn build(b: *std.Build) void {
     devrun_exe.root_module.addImport("gk_mesh", crowd_native.host.import_table.get("gk_mesh").?);
     devrun_exe.root_module.addImport("gk_impostor", devrun_impostor);
     devrun_exe.root_module.addImport("gk_env3d", addEnv3d(b, crowd_native));
+    const devrun_motion = crowd_native.host.import_table.get("gk_ui").?.import_table.get("gk_motion").?;
+    devrun_exe.root_module.addImport("gk_motion", devrun_motion);
+    devrun_exe.root_module.addImport("gk_particles", addParticles(b, anim_gabkit, crowd_native.host, devrun_motion));
     devrun_exe.root_module.addImport("devrun_imp", devrun_imp_set.zig_module);
     devrun_exe.root_module.addAnonymousImport("devrun-imp-color.png", .{ .root_source_file = devrun_imp_set.color });
     devrun_exe.root_module.addAnonymousImport("devrun-imp-normal.png", .{ .root_source_file = devrun_imp_set.normal.? });
@@ -1089,7 +1092,7 @@ pub fn build(b: *std.Build) void {
     devrun_run.addPassthruArgs();
     devrun_run.stdio = .inherit;
     devrun_run.setCwd(b.path("."));
-    b.step("devrun-smoke", "Run the device-run sequence on this machine's GPU: devrun-smoke -- [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5|text]").dependOn(&devrun_run.step);
+    b.step("devrun-smoke", "Run the device-run sequence on this machine's GPU: devrun-smoke -- [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5|text|fx2d]").dependOn(&devrun_run.step);
     test_step.dependOn(&devrun_exe.step);
     const devrun_build = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
     devrun_build.setCwd(b.path("tests/devrun"));
@@ -3338,6 +3341,22 @@ fn addEnv3d(b: *std.Build, m: Modules) *std.Build.Module {
         .imports = &.{
             .{ .name = "gk_host", .module = m.host },
             .{ .name = "gk_rng", .module = m.rng },
+        },
+    });
+}
+
+/// `gk_particles` over host `host`'s own `gk_rng`, `gk_collections` (through `gk_world`) and the given `gk_motion`: the host and the UI package
+/// already hold those modules, and one file may belong to only one module of a build. `gabkit` is the dependency the host was made with.
+fn addParticles(b: *std.Build, gabkit: *std.Build.Dependency, host: *std.Build.Module, motion: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = gabkit.path("src/particles/root.zig"),
+        .target = host.resolved_target.?,
+        .optimize = host.optimize.?,
+        .imports = &.{
+            .{ .name = "gk_anim", .module = gabkit.module("gk_anim") },
+            .{ .name = "gk_collections", .module = host.import_table.get("gk_world").?.import_table.get("gk_collections").? },
+            .{ .name = "gk_rng", .module = host.import_table.get("gk_rng").? },
+            .{ .name = "gk_motion", .module = motion },
         },
     });
 }
