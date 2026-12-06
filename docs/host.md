@@ -3672,7 +3672,13 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   so a larger value does not become infinite on fp16 hardware. Pixels can move: most by 1 or 2 of 255, but a specular highlight
   on a glossy surface by more (109 of 255 on one pixel of the scene3d demo on desktop), because of the per-vertex normalize.
   Interpolation on a non-uniformly scaled instance also changes, since a longer normal no longer outweighs the others. On fp16
-  hardware a large, smooth, very glossy surface near the roughness floor may show stepped highlights (not yet checked on a device).
+  hardware a large, smooth, very glossy surface near the roughness floor may show stepped highlights. **Checked on a Mali-G57 (GKIT-89.1,
+  2026-12-06): not reproduced.** Phone frames of `live.set gloss=1 | 2 | 3` (a 200 m plane and a 6 m sphere at the roughness floor, a low sun, three point
+  lights; 1600 x 720; `3` is a 6 degree lens, so a highlight is about 4 pixels) show smooth, round highlights with no steps, even with the contrast stretched.
+  A build with the normal varying `highp` renders the same frame with the plane identical and the sphere differing only at the highlight cores
+  (at most 53 of 255 on a pixel, a sub-pixel shift: half-float normals are 0.03 degrees apart, and the roughness floor's highlight is about 0.2 degrees wide). The `highp`
+  normal also cost nothing on the 1,000-enemy `live` scene (four interleaved A B pairs, `scene3d` median 15.6 to 15.7 ms with it against 15.8 to 16.0 ms without, whole
+  frame 31.2 to 31.6 ms against 31.5 to 31.8 ms, battery 35.6 to 36.2 C), so it is the change to make if a game ever shows steps on its own surface. Frames and numbers: `artifacts/b4/` of the `r3-mali` worktree.
   SPIRV-Cross keeps `float` on the Metal interface, so the MSL differs only by the added code.
   `pbr.frag` reads `flags.x` bits 3, 4 and 5 (metal-roughness, occlusion and emissive map resolved, set by
   `fillMaterial` like bit 0 for the normal map) and skips the tap of a missing map under a uniform branch, with the white
@@ -5740,7 +5746,7 @@ capture and the profiler on, arm64) that bakes its mesh, vertex animation and im
 - **Live scenes** (`live`, `live-night`): the scene presents to the real window, so the swapchain, touch and rotation are in play, and a person or `gk-ctl --adb dev.gabkit.devrun` drives it.
   `live` is the phone scene (1,000 enemies, lights, bloom, vertex-animated models or impostor cards). `live-night` is the classic night scene with sun cascades, a shadowed lantern and
   spot, AO and the crowd's lights. `gk-ctl get live` reports the window and swapchain sizes, the scene's counters, the pad probe and the haptics. `gk-ctl call live.set KEY=VALUE ...` changes
-  `scale` (0.5 to 1, calls `setSurfaceScale`), `units`, `lights` (3 to 700), `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`, `rain` (off, wet, streaks, both: resss04's phone-tier rain, with no occlusion map), `preset` (low, medium, high: the level the rain's wet surfaces go through), `px` (the world's height in pixels, 0 for the surface's) and `hdr` (0 or 1). The pairs apply together: one bad key or a value that is not a number fails the call and changes nothing. `gk-ctl gpu` gives the GPU
+  `scale` (0.5 to 1, calls `setSurfaceScale`), `units`, `lights` (3 to 700), `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`, `rain` (off, wet, streaks, both: resss04's phone-tier rain, with no occlusion map), `preset` (low, medium, high: the level the rain's wet surfaces go through), `px` (the world's height in pixels, 0 for the surface's), `hdr` (0 or 1), `gloss` (0 off; 1, 2 and 3 replace the crowd with a large glossy plane and sphere at the roughness floor under their own camera and lights: a dielectric, a metal, and a dielectric through a 6 degree lens, to look at highlights with `gk-ctl shot`) and `freeze` (seconds, 0 to 120: the next frame stops the game thread that long, to check the freeze watchdog and what the system does with a stuck app). The pairs apply together: one bad key or a value that is not a number fails the call and changes nothing. `gk-ctl gpu` gives the GPU
   frame span: wait for 120 frames after a change, then read it. A red frame marks the window's edges and each held finger is a white square, so a shot shows where a touch landed. The app
   also opens a gamepad and rumbles on its buttons, the right trigger and a touch (`pad` and `haptics` in `get live`).
 
