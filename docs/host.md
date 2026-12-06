@@ -4216,24 +4216,29 @@ _ = try mixer.crossfadeAt(home, zone, .bar, 0.5);
 ```
 
 - `StreamOptions.beat` is a `BeatGrid`: `bpm` (1 to 1000), `beats_per_bar` (1 to 64, default 4) and `offset`, the seconds
-  from the start of the file to the first beat (default 0). A bad grid is `error.InvalidStream` at open. A loop should be a
-  whole number of beats, or the beats slip after the wrap. `BeatGrid.nextFrame` gives the output frame of the next beat or bar.
-- `when` is `.now` (the next audio block, the same as `crossfade`), `.beat`, `.bar` (the next one of the playing piece,
-  and one that is right now counts) or `.end` (the end of the file, or the end of the loop for a looping piece). Only
-  `.beat` and `.bar` need a grid.
-- At the boundary the old piece fades out and finishes, and the new piece starts from its first frame and fades in, both over
-  `seconds` (at least 3 ms) with the constant-power curve of `crossfade`. The fade starts at the boundary, so the new
+  from the start of the file to the first beat (default 0). A bad grid, or a first beat past the end of the file, is
+  `error.InvalidStream` at open. A looping piece must be a whole number of beats long for `.beat` and a whole number of bars
+  for `.bar`, or the grid slips after the wrap. `BeatGrid.nextFrame` gives the output frame of the next beat or bar.
+- `when` is `.now` (the next audio block, the same as `crossfade`), `.beat`, `.bar` (the next one of the playing piece)
+  or `.end` (the end of the file, or the end of the loop for a looping piece). A boundary that is right now counts. Only
+  `.beat` and `.bar` need a grid. A piece that does not loop never waits past its end: a beat or bar beyond it is the end.
+- At the boundary the old piece fades out and finishes, and the new piece fades in, both over `seconds` (at least 3 ms)
+  with the constant-power curve of `crossfade`. A new piece that has not played starts from its first frame; a paused one
+  resumes where it was and a playing one carries on. The fade starts at the boundary, so the new
   piece should start on a downbeat. A new piece that needs a lead-in before its downbeat is not covered: trim it in the file.
 - Linked layers move together. `from` and `to` can each be the leader of a set, and every layer of the new set starts on
   the same sample.
-- The boundary is counted in frames played by `from`, so a paused piece does not advance. When `from` is not playing (not
-  started, paused or ended), or the boundary is the next block, the crossfade starts at once.
-- A second `crossfadeAt` for the same `from` replaces the waiting one; the replaced `to` stays unplayed, so stop it with
-  `stopStream`. `stopStream` on `from` or `to` before the boundary cancels the switch. Up to eight switches can wait; one past
-  that is dropped and counted by `droppedCommands()`.
+- The boundary is counted in frames played by `from`, so a paused piece does not advance and pausing holds the switch until
+  the piece plays on. When `from` is not playing (not started, paused or ended) when you ask, or the boundary is right now,
+  the crossfade starts at once.
+- A second `crossfadeAt` for the same `from`, one that starts at once included, replaces the waiting one; the replaced `to`
+  stays unplayed, so stop it with `stopStream`. If `from` is the waiting `to` of another switch (a to b at the bar, then b
+  to c), `c` takes b's place: a to c at the same boundary, and b finishes without sounding.
+- `stopStream` on `from` or `to` and a plain `crossfade` of `from` cancel the waiting switch. `reloadStream` of `from` or
+  `to` moves it to the new stream. Up to eight switches can wait; one past that is dropped and counted by `droppedCommands()`.
 - It takes one command slot and nothing on the audio thread allocates: the waiting switches are a fixed table, and the
-  audio thread splits the block at the boundary frame. For a file at a rate other than 48 kHz the end of the file is found
-  to within a frame.
+  audio thread splits the block at the boundary frame. For a file at a rate other than 48 kHz each end of the file is
+  worked out from its own lap, to the nearest frame, with no drift over laps.
 - The new piece always starts from its start. To carry a version on from the same position, open it with
   `StreamOptions.start_frame` at the position you expect, or keep the versions as linked stems of one piece and fade them
   with `fadeStreamVolume`.
