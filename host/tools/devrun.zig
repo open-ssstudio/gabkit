@@ -832,9 +832,9 @@ const Live = struct {
             .impostors = o.cards and !l.night,
             .blend = o.blend,
             .glow = o.glow,
-            .lights = if (o.gloss != 0) 3 else o.lights,
+            .lights = if (o.gloss != 0 and !l.night) 3 else o.lights,
             .light_range = o.light_range,
-            .rain = if (o.gloss != 0) .off else o.rain,
+            .rain = if (o.gloss != 0 and !l.night) .off else o.rain,
             .gloss = if (l.night) 0 else o.gloss,
             .rain_level = o.preset,
             .fog = switch (o.fog) {

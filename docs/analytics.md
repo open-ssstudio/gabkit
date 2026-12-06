@@ -139,11 +139,11 @@ What the next launch can read:
 | Where | What |
 |---|---|
 | Firebase glue (`Glue.firebase` with Crashlytics) | A non-fatal `GkExit: reason status=N importance=N description=... during_freeze=true or false` for ANR, SIGNALED, OTHER, FREEZER and EXCESSIVE_RESOURCE_USAGE when the app was visible or a reported freeze had not ended. Every other exit is a Crashlytics log line (docs/host.md "Freeze watchdog" and "Firebase") |
-| Any Android build, no glue (`host.exit_info`) | At start the host reads the newest `ApplicationExitInfo` with raw JNI (`getHistoricalProcessExitReasons`, API 30), logs one line (`GabKit last exit: reason status importance at description`), and keeps it. `host.exit_info.last()` returns it and `gk-ctl get exit` shows it. A game with its own analytics can send those fields; there is nothing to upload by default |
+| Any Android build, no glue (`host.exit_info`, `Config.exit_info`, on by default) | At start the host reads the newest `ApplicationExitInfo` of the main process (`getProcessName` equals the package) that the system recorded after the one it reported last time, with raw JNI (`getHistoricalProcessExitReasons`, API 30; older devices are skipped by `android_get_device_api_level`). It logs one line (`GabKit last exit: reason status importance at description`) and keeps it. The timestamp of the last one reported is kept in `gk_exit_seen` in the app's internal storage, so a launch reports an exit once. `host.exit_info.last()` returns it and `gk-ctl get exit` shows it. A game with its own analytics can send those fields; there is nothing to upload by default |
 
 Both read the reason, status, importance, time and the system's one-line description. Neither reads the ANR trace (`getTraceInputStream`), which can hold
 more than GabKit should keep. The device check, on `dev.gabkit.devrun` (it has no Firebase): after an install `get exit` says `package_updated`, after
-`adb shell am force-stop` it says `user_requested` with `[FORCE STOP]` in the description, and after `adb shell am crash` during a freeze it says `crash`.
+`adb shell am force-stop` it says `user_requested` with `[FORCE STOP]` in the description, and after `adb shell am crash` during a freeze it says `crash`. A second launch with no new exit says `null`.
 
 ## Ad revenue
 

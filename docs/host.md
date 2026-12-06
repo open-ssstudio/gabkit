@@ -340,6 +340,10 @@ Windows and macOS report panics and callback errors. The reporter cannot capture
 running frames is the freeze watchdog's (below); an ANR of Android's UI thread is Crashlytics' (Android 11 and newer; see
 "Firebase (Analytics and Crashlytics)"), and the way a run ended reaches Crashlytics on the next launch (`GkExit`).
 
+Without Firebase, `host.exit_info` (`Config.exit_info`, on by default) reads the newest exit of the main process since the last launch from
+`ApplicationExitInfo` at start (Android 11 and newer), logs it, and answers `gk-ctl get exit`; docs/analytics.md "Vendor kills and ANRs". It is one binder call on
+the main thread before the first frame. Measured on a Mali-G57 phone (Xiaomi, Android 16, `dev.gabkit.devrun`, 2026-12-07, six launches, the log line `GabKit exit info read`): 2.9 to 5.6 ms, median about 4.1 ms, once per launch and never per frame. `Config.exit_info = false` skips it.
+
 `host.crash.forward` (`?*const fn (kind, message, lines) void`) is called after a panic or callback-error report is on
 disk, with the failure kind, the message and the log ring. It is never called from a signal handler. With the Firebase
 glue, `host.firebase` sets it to put the message in the Crashlytics key `gk_panic` and the ring in the Crashlytics logs;

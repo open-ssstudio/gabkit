@@ -1,10 +1,11 @@
-//! How the previous run of this app ended (docs/analytics.md "Vendor kills and ANRs"). On Android 11 and newer the system keeps an
-//! `ApplicationExitInfo` for each process that ended, and the app can read it on the next launch. `start` reads the newest one,
-//! logs it and keeps it for `last` and `gk-ctl get exit`. It needs no Firebase, no glue and no permission. A build with the
+//! How the app's main process ended since the last launch (docs/analytics.md "Vendor kills and ANRs"). On Android 11 and newer the system keeps an
+//! `ApplicationExitInfo` for each process that ended, and the app can read it on the next launch. `start` reads the newest main-process exit
+//! the system recorded after the one it reported last time (kept in a small file), logs it and keeps it for `last` and `gk-ctl get exit`. It needs no Firebase, no glue and no permission. A build with the
 //! Firebase glue also forwards the exits to Crashlytics (`GkExit`, docs/host.md "Firebase"); this is the same fact without it.
 //!
 //! Only the reason, status, importance, time and the system's one-line description are kept. The trace of an ANR is never read.
 const std = @import("std");
+const sdl = @import("sdl");
 const hostlog = @import("log.zig");
 const android = @import("exit_info_android.zig");
 
@@ -56,7 +57,7 @@ pub const Exit = struct {
 };
 
 /// The reason as a lowercase name (`anr`, `signaled`, `user_requested`), or `reason_N` for a code this list lacks.
-pub fn reasonName(reason: i32, buf: *[16]u8) []const u8 {
+pub fn reasonName(reason: i32, buf: *[24]u8) []const u8 {
     const named = std.enums.fromInt(Reason, reason) orelse return std.fmt.bufPrint(buf, "reason_{d}", .{reason}) catch "reason";
     return switch (named) {
         _ => std.fmt.bufPrint(buf, "reason_{d}", .{reason}) catch "reason",
@@ -67,19 +68,31 @@ pub fn reasonName(reason: i32, buf: *[16]u8) []const u8 {
 var newest: ?Exit = null;
 var started = false;
 
-/// Reads the newest exit once and logs it. Main thread, after SDL is up (it needs the activity). Does nothing where there is nothing to read.
+/// The log line of an exit, in `buf` (cut when it does not fit).
+fn describe(e: *const Exit, buf: []u8) []const u8 {
+    var name: [24]u8 = undefined;
+    return std.fmt.bufPrint(buf, "GabKit last exit: {s} status={d} importance={d} at={d} description={s}", .{ reasonName(e.reason, &name), e.status, e.importance, e.timestamp_ms, e.descriptionText() }) catch buf;
+}
+
+/// Reads the newest exit since the last launch once and logs it, and logs how long the read took. Main thread, after SDL is up (it needs the
+/// activity). `Config.exit_info` false never calls it. Does nothing where there is nothing to read.
 pub fn start() void {
     if (started) return;
     started = true;
+    const t0 = sdl.SDL_GetPerformanceCounter();
     newest = android.newest();
+    if (!android.supported) return;
+    const us = (sdl.SDL_GetPerformanceCounter() - t0) * std.time.us_per_s / sdl.SDL_GetPerformanceFrequency();
     if (newest) |*e| {
-        var buf: [16]u8 = undefined;
-        const text = e.descriptionText();
-        hostlog.line(.info, "GabKit last exit: %s status=%d importance=%d at=%lld description=%.*s", .{ reasonName(e.reason, &buf).ptr, e.status, e.importance, e.timestamp_ms, @as(c_int, @intCast(text.len)), text.ptr });
+        var buf: [320]u8 = undefined;
+        const line = describe(e, &buf);
+        hostlog.line(.info, "%.*s", .{ @as(c_int, @intCast(line.len)), line.ptr });
     }
+    hostlog.line(.info, "GabKit exit info read: %llu us", .{us});
 }
 
-/// The exit `start` found: how the run before this one ended. Null on a first run, on desktop, before Android 11, or before `start`.
+/// The exit `start` found: how the main process ended since the last launch. Null when there is none (a first run, a clean relaunch), on desktop,
+/// before Android 11, or before `start`.
 pub fn last() ?Exit {
     return newest;
 }
@@ -92,7 +105,7 @@ pub fn query(_: ?*anyopaque, w: *std.Io.Writer) !void {
 fn writeJson(w: *std.Io.Writer, exit: ?Exit, supported: bool) !void {
     try w.print("{{\"supported\":{}", .{supported});
     if (exit) |*e| {
-        var buf: [16]u8 = undefined;
+        var buf: [24]u8 = undefined;
         try w.print(",\"reason\":\"{s}\",\"reason_code\":{d},\"status\":{d},\"importance\":{d},\"timestamp_ms\":{d},\"description\":", .{ reasonName(e.reason, &buf), e.reason, e.status, e.importance, e.timestamp_ms });
         try std.json.Stringify.encodeJsonString(e.descriptionText(), .{}, w);
     } else try w.writeAll(",\"reason\":null");
@@ -100,7 +113,7 @@ fn writeJson(w: *std.Io.Writer, exit: ?Exit, supported: bool) !void {
 }
 
 test "exit.test: reasons have names, descriptions are cleaned and cut" {
-    var buf: [16]u8 = undefined;
+    var buf: [24]u8 = undefined;
     try std.testing.expectEqualStrings("anr", reasonName(6, &buf));
     try std.testing.expectEqualStrings("user_requested", reasonName(10, &buf));
     try std.testing.expectEqualStrings("reason_99", reasonName(99, &buf));
@@ -109,6 +122,15 @@ test "exit.test: reasons have names, descriptions are cleaned and cut" {
     try std.testing.expectEqualStrings("a?b ??", e.descriptionText());
     e.setDescription(&@as([400]u8, @splat('x')));
     try std.testing.expectEqual(@as(usize, Exit.description_max), e.descriptionText().len);
+}
+
+test "exit.test: the log line names a code the enum lacks and keeps the description whole" {
+    var e: Exit = .{ .reason = 99, .status = 3, .importance = 400, .timestamp_ms = 7 };
+    e.setDescription("stop it");
+    var buf: [320]u8 = undefined;
+    try std.testing.expectEqualStrings("GabKit last exit: reason_99 status=3 importance=400 at=7 description=stop it", describe(&e, &buf));
+    e.reason = -5;
+    try std.testing.expect(std.mem.startsWith(u8, describe(&e, &buf), "GabKit last exit: reason_-5 status=3"));
 }
 
 test "exit.test: the query writes valid JSON with and without an exit" {
