@@ -3516,6 +3516,7 @@ The per-frame half is compiled by a test (`ground_fog.zig`, "the graphics preset
 | `GraphicsPreset.of(level)`, `.init(setting, gpu_name)`, `Drawer.graphicsPreset(setting)` | The ceilings of a level, as public fields (`post_quality`, `light_quality`, `shadow_limit`, `ao_limit`, `dof_limit`, `fog_quality`, `soft_particles`, `ground_fog_limit`, `particle_percent`, `pixel_height`). A game may read or adjust them |
 | `preset.postConfig(PostConfig)`, `lightConfig(LightConfig)` | The config with its tier no higher than the preset's (an `off` tier stays off) and each explicit override (`bloom_mips`, `effects`, `scale`; `scale`, `max_lights`, `normal_maps` for lights) no higher than the preset's tier gives; a null override stays null and `high` changes nothing. `postConfig` also caps `pixel_height` when the game is in pixel-art mode |
 | `preset.shadows(?Shadows)`, `ao(?Ao3d)`, `dof(?Dof3d)`, `fog(?Fog3d)` | The scene's value with its level, counts and sizes no higher than the preset's. A null goes in, a null comes out; the preset can also return null (shadows, AO and DOF at `low`) |
+| `preset.outlineOf(?Outline3d)`, `silhouetteOf(?Silhouette3d)` | The game's character outline and see-through silhouette ([3d.md](3d.md#outline-and-see-through-silhouette-gkit-11610)); null at `low` for the outline, a null in is a null out. Fields `outline` and `silhouette` |
 | `preset.softParticles(bool)`, `preset.particleBudget(u32)` | Soft particles stay off when the preset has them off. A particle budget (`max_particles`, an emit count) is scaled by `particle_percent`, never below 1 for a budget above 0 |
 | `GroundFog3d.limited(preset)` (`gk_env3d`) | `?GroundFog3d`: null at `low`, so the game leaves the effect out of `Scene3d.effects`; otherwise the same fog with its grid and light marches capped |
 
@@ -3545,6 +3546,7 @@ sun shadows, AO, depth of field and volumetric fog all asked for. `auto` picks `
 | Soft particles | off | on | on | The kept scene depth costs a store and a read |
 | Ground fog | off | grid at most 128 quads a side, no light marches | the game's | About 97 ms of a 259 ms frame on a Mali-G57 ([GKIT-102](3d.md#ground-fog-on-a-tiler-gkit-102)), mostly fragment work |
 | Particle budget | 25 % | 50 % | 100 % | Fewer particles to simulate and draw |
+| Character outline, see-through silhouette | silhouette only | both | both | The silhouette is gameplay and the cheaper of the two (0.07 ms against 0.16 ms for 1,000 characters on an RTX 3060); the ring is a look |
 
 **Not in a preset.** Choices that change the game itself stay the game's: the pixel height of a game that is not in
 pixel-art mode, the interaction field, the rain occlusion map, effect counts that the simulation depends on. A game reads
