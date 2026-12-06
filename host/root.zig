@@ -207,6 +207,9 @@ pub const shaders = struct {
     pub const pbr_lit_fog_blend = .{ @embedFile("shaders/pbr-lit-fog-blend.frag.spv"), @embedFile("shaders/pbr-lit-fog-blend.frag.msl") };
     pub const billboard_fog = .{ @embedFile("shaders/billboard-fog.frag.spv"), @embedFile("shaders/billboard-fog.frag.msl") };
     pub const billboard_fog_blend = .{ @embedFile("shaders/billboard-fog-blend.frag.spv"), @embedFile("shaders/billboard-fog-blend.frag.msl") };
+    pub const blob_shadow_vertex = .{ @embedFile("shaders/blob-shadow.vert.spv"), @embedFile("shaders/blob-shadow.vert.msl") };
+    pub const blob_shadow = .{ @embedFile("shaders/blob-shadow.frag.spv"), @embedFile("shaders/blob-shadow.frag.msl") };
+    pub const blob_shadow_fog = .{ @embedFile("shaders/blob-shadow-fog.frag.spv"), @embedFile("shaders/blob-shadow-fog.frag.msl") };
     pub const fog_inject = .{ @embedFile("shaders/fog-inject.comp.spv"), @embedFile("shaders/fog-inject.comp.msl") };
     pub const fog_integrate = .{ @embedFile("shaders/fog-integrate.comp.spv"), @embedFile("shaders/fog-integrate.comp.msl") };
     pub const pbr_ao = .{ @embedFile("shaders/pbr-ao.frag.spv"), @embedFile("shaders/pbr-ao.frag.msl") };
@@ -332,6 +335,7 @@ test {
     _ = @import("tests/wet3d.zig");
     _ = @import("tests/wade3d.zig");
     _ = @import("tests/outline3d.zig");
+    _ = @import("tests/blob3d.zig");
     _ = @import("src/gpu/scene3d.zig");
     _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/wet3d.zig");

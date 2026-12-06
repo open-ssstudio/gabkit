@@ -83,6 +83,13 @@ pub const GroundFogLimit = struct {
     light_shadows: u8,
 };
 
+/// The result of `Preset.shadowsAndBlobs`.
+pub const ShadowsAndBlobs = struct { shadows: ?s3.Shadows, crowd_blobs: ?s3.Blob };
+
+/// The blob `Preset.shadowsAndBlobs` gives a crowd at `low`: a soft ellipse of 0.45 m (in the unit's own scale), dark enough to ground a character and light enough
+/// that a dense crowd does not turn the ground black where the blobs overlap.
+pub const default_crowd_blob: s3.Blob = .{ .radius = .{ 0.45, 0.45 }, .opacity = 0.35, .softness = 0.7 };
+
 /// The ceilings of one level. Get one with `of(level)` or `init(setting, gpu_name)`, or from `Drawer.graphicsPreset`. The fields are
 /// public so a game can read or adjust them, for example to keep the fog at `low` on a build that shows its menu over the 3D scene.
 pub const Preset = struct {
@@ -262,6 +269,17 @@ pub const Preset = struct {
         return out;
     }
 
+    /// The shadow maps and the crowd's blob shadows of a scene, decided together, because a level without shadow maps is what puts the blobs in.
+    /// `shadows` is for `Scene3d.shadows` (as `Preset.shadows`) and `crowd_blobs` for `Scene3d.crowd_blobs`. Pass the shadows the game asked for, before
+    /// any preset lowered them, and the blob it wants under its crowd or null. A level without shadow maps (`low`) gives a game that asked for
+    /// shadows a blob under every crowd unit instead: `game_blob`, else `default_crowd_blob`. At `medium` and `high` the real shadows stand
+    /// and `crowd_blobs` is `game_blob` as it was. A game that asked for no shadows gets none. Pass `crowd_blobs` to a hero's `Instance3d.blob`
+    /// too when the heroes should look the same; the preset does not touch an instance's own blob.
+    pub fn shadowsAndBlobs(preset: Preset, game_shadows: ?s3.Shadows, game_blob: ?s3.Blob) ShadowsAndBlobs {
+        const swap = preset.shadow_limit == null and game_shadows != null;
+        return .{ .shadows = preset.shadows(game_shadows), .crowd_blobs = if (swap) game_blob orelse default_crowd_blob else game_blob };
+    }
+
     /// Whether `Scene3d.soft_particles` may stay on.
     pub fn softParticles(preset: Preset, game: bool) bool {
         return game and preset.soft_particles;
@@ -334,6 +352,24 @@ test "graphics preset: low switches the expensive effects off" {
     try std.testing.expectEqual(post.Quality.low, config.quality);
     try std.testing.expectEqual(@as(u32, 360), config.pixel_height);
     try std.testing.expect(!config.resolve().hdr);
+}
+
+test "graphics preset: low swaps the crowd's shadow maps for blobs" {
+    const asked: s3.Shadows = .{};
+    const own: s3.Blob = .{ .radius = .{ 1, 1 }, .opacity = 0.2 };
+    const low = Preset.of(.low).shadowsAndBlobs(asked, null);
+    try std.testing.expectEqual(@as(?s3.Shadows, null), low.shadows);
+    try std.testing.expectEqual(@as(?s3.Blob, default_crowd_blob), low.crowd_blobs);
+    try std.testing.expectEqual(@as(?s3.Blob, own), Preset.of(.low).shadowsAndBlobs(asked, own).crowd_blobs);
+    // A game with no shadows is not given any, and a game's own blob stays its own at every level.
+    try std.testing.expectEqual(@as(?s3.Blob, null), Preset.of(.low).shadowsAndBlobs(null, null).crowd_blobs);
+    try std.testing.expectEqual(@as(?s3.Blob, own), Preset.of(.low).shadowsAndBlobs(null, own).crowd_blobs);
+    for ([_]Level{ .medium, .high }) |level| {
+        const p = Preset.of(level);
+        try std.testing.expect(p.shadowsAndBlobs(asked, null).shadows != null);
+        try std.testing.expectEqual(@as(?s3.Blob, null), p.shadowsAndBlobs(asked, null).crowd_blobs);
+        try std.testing.expectEqual(@as(?s3.Blob, own), p.shadowsAndBlobs(asked, own).crowd_blobs);
+    }
 }
 
 test "graphics preset: low keeps the silhouette and drops the outline" {

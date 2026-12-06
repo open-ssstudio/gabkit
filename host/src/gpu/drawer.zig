@@ -51,6 +51,7 @@ pub const post_max_mips = postfx.max_mips;
 pub const GraphicsLevel = preset.Level;
 pub const GraphicsSetting = preset.Setting;
 pub const GraphicsPreset = preset.Preset;
+pub const ShadowsAndBlobs = preset.ShadowsAndBlobs;
 /// 2D lighting (docs/host.md "2D lighting").
 pub const LightQuality = lighting.Quality;
 pub const LightConfig = lighting.Config;
@@ -107,6 +108,8 @@ pub const VatInstance3d = s3.VatInstance;
 pub const CastMask3d = s3.CastMask;
 pub const Outline3d = s3.Outline;
 pub const Silhouette3d = s3.Silhouette;
+pub const Blob3d = s3.Blob;
+pub const BlobShadow3d = s3.BlobShadow;
 pub const Billboard3d = s3.Billboard;
 pub const Light3d = s3.Light;
 pub const LightKind3d = s3.LightKind;
@@ -6894,6 +6897,12 @@ pub const Drawer = struct {
                 digest.add(scene.draws_end - scene.draws_begin);
                 // Only a scene that keeps its depth for its post effects adds to the digest, so every other frame keeps its golden.
                 if (scene.keep) digest.add(0x6b656570);
+                // Only a scene with blob shadows adds to the digest, so every other frame keeps its golden.
+                if (scene.blob_count != 0) {
+                    digest.add(0x626c6f62);
+                    digest.add(scene.blob_count);
+                    for (drawer.scene.vertices.items[scene.blob_first..][0 .. scene.blob_count * 4]) |v| digest.value(.{ v.pos, v.uv, v.color }, 1024);
+                }
             }
             // Hash the draws and records as if every caster reference still had an inline record.
             // This keeps the digest independent of record sharing and GPU buffer offsets.

@@ -133,6 +133,31 @@ pub const Silhouette = struct {
     color: [4]f32 = .{ 1, 1, 1, 0.5 },
 };
 
+/// A soft dark ellipse on the ground under a character or a card (docs/3d.md "Blob shadows"): a cheap stand-in for a shadow map. Every
+/// blob of a scene is drawn in one draw, after the opaque draws and before the blended ones. It is a flat quad at the ground height, so it is for
+/// flat ground. A blob darkens what is under it (the ground and anything else that passes the depth test), the fog thins it with the distance,
+/// and where blobs overlap they darken each other (they multiply, like two shadows would).
+pub const Blob = struct {
+    /// Half sizes along the blob's own x and z axes. For `Instance.blob` and `VatInstance.blob` they are in the instance's own units (they grow with
+    /// the instance's horizontal scale); for `Billboard.blob` and `BlobShadow` they are metres.
+    radius: [2]f32 = .{ 0.5, 0.5 },
+    /// A turn about the world Y axis in radians, positive from +x toward +z. It points a stretched blob along the way a unit moves.
+    yaw: f32 = 0,
+    /// How dark the centre is, from 0 (nothing) to 1 (black).
+    opacity: f32 = 0.4,
+    /// How much of the radius is a soft edge: 0 is a hard edge, 1 fades from the centre.
+    softness: f32 = 0.6,
+};
+
+/// A blob shadow of `Scene3d.blob_shadows`: `Blob` at a world point. The point is on the ground: its y is the ground height there.
+pub const BlobShadow = struct {
+    position: [3]f32,
+    radius: [2]f32 = .{ 0.5, 0.5 },
+    yaw: f32 = 0,
+    opacity: f32 = 0.4,
+    softness: f32 = 0.6,
+};
+
 pub const Instance = struct {
     mesh: MeshId,
     world: Mat4 = Mat4.identity,
@@ -176,6 +201,8 @@ pub const Instance = struct {
     /// Null, the default, draws neither and costs nothing. Alpha-tested and blended primitives are left out of both.
     outline: ?Outline = null,
     silhouette: ?Silhouette = null,
+    /// A blob shadow on the ground under the instance's origin, at `Scene3d.blob_ground` (docs/3d.md "Blob shadows"). Null draws none.
+    blob: ?Blob = null,
 };
 
 /// A loaded vertex-animation texture (`Drawer.loadVat`): the baked clips of one skinned model. Like `MeshId`, the low 16 bits
@@ -204,6 +231,8 @@ pub const VatInstance = struct {
     /// An outline and a see-through silhouette, as `Instance.outline` and `Instance.silhouette`.
     outline: ?Outline = null,
     silhouette: ?Silhouette = null,
+    /// A blob shadow under the unit, as `Instance.blob`. Null takes `Scene3d.crowd_blobs`, unless `cast` is `.none` (then none).
+    blob: ?Blob = null,
 };
 
 pub const BillboardMode = enum {
@@ -239,6 +268,8 @@ pub const Billboard = struct {
     /// `.card` only: the lean in radians (positive tilts the top away from the eye) in place of the camera's pitch. Null, or a
     /// non-finite value: the camera's.
     pitch: ?f32 = null,
+    /// A blob shadow on the ground under `position`, at `Scene3d.blob_ground` (docs/3d.md "Blob shadows"). Null draws none.
+    blob: ?Blob = null,
     /// A colour flash (docs/3d.md "Colour flash"), as `tint` and the 2D `Sprite` flash are: rgb is the colour and alpha the weight. After
     /// the texture, the tint and the alpha test, the sprite's display colour is mixed toward `rgb` by `a / 255` (display colour
     /// space, not linear), before the fog. The sprite's own alpha is untouched. Alpha 0 (the default) changes nothing.
@@ -964,6 +995,16 @@ pub const Scene3d = struct {
     /// depth texture with `dof` and `soft_particles`, so one scene per frame keeps its depth (`Stats.keep_depth_refused`). Outside a
     /// `post_world` bracket it does nothing. In the digest.
     keep_depth: bool = false,
+    /// Blob shadows (docs/3d.md "Blob shadows"): soft dark ellipses on the ground, all drawn in one draw after the opaque draws and before the blended
+    /// ones, in the colour pass. The list is the game's own blobs (a card's, a prop's); `Instance.blob`, `VatInstance.blob` and `Billboard.blob` add
+    /// more from the lists the scene already has. Empty and no blob options: the scene is drawn as it was, byte for byte. A scene that draws
+    /// only blobs and nothing else draws nothing, as for impostors: keep the ground in the scene.
+    blob_shadows: []const BlobShadow = &.{},
+    /// The ground height of the blobs that `Instance.blob`, `VatInstance.blob`, `Billboard.blob` and `crowd_blobs` make (world y, metres).
+    blob_ground: f32 = 0,
+    /// A blob for every `VatInstance` that has no `blob` of its own and does not opt out with `cast = .none`: the crowd's shadow without a shadow map.
+    /// `Preset.crowdBlobs` turns it on at `low`, where there are no shadow maps. Null: none.
+    crowd_blobs: ?Blob = null,
 };
 
 /// A view a UI node can show (`ui.draw.Command.view3d`): called once per frame with the node's size in pixels.
@@ -1269,6 +1310,8 @@ const no_base = std.math.maxInt(u32);
 const Pipes = struct {
     mesh: [variant_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     billboard: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    /// The blob shadow pipeline (`State.ensureBlob`), built when a scene first has a blob.
+    blob: ?*sdl.SDL_GPUGraphicsPipeline = null,
     /// Built when a frame first draws one (`State.ensureAnim`): skinned by variant * 2 + wide, VAT by variant.
     skin: [variant_count * 2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     vat: [variant_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
@@ -1281,6 +1324,7 @@ const Pipes = struct {
         for (p.vat) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
         for (p.mesh) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
         for (p.billboard) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+        if (p.blob) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
     }
 };
 
@@ -1449,6 +1493,9 @@ pub const SceneDraw = struct {
     fx_begin: u32 = 0,
     fx_outline: u32 = 0,
     fx_end: u32 = 0,
+    /// The scene's blob shadows: `blob_count` quads from vertex `blob_first` of the frame's billboard vertex buffer.
+    blob_first: u32 = 0,
+    blob_count: u32 = 0,
     /// The scene is lit: the lit pipelines draw it and `lit_extra` feeds them. Its shadow maps are the views
     /// `shadow_begin..shadow_end` of the state's `shadow_views`.
     lit: bool = false,
@@ -1562,6 +1609,18 @@ fn sortItems(items: []SortItem, tmp: []SortItem) void {
 
 fn validViewport(x: f32, y: f32, w: f32, h: f32) bool {
     return std.math.isFinite(x) and std.math.isFinite(y) and std.math.isFinite(w) and std.math.isFinite(h) and w >= 1 and h >= 1;
+}
+
+/// How far above the ground a blob quad floats, in metres, so it wins the depth test against the ground at any distance.
+const blob_lift: f32 = 0.01;
+/// The bits of `State.blob_mask`: the pipeline without fog, and the one with it.
+const blob_plain: u8 = 1;
+const blob_fog: u8 = 2;
+
+/// A number from 0 to 1 as an unorm byte; a number that is not finite is 0.
+fn unorm8(v: f32) u8 {
+    if (!std.math.isFinite(v)) return 0;
+    return @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
 }
 
 fn depthBits(d: f32) u64 {
@@ -1678,6 +1737,9 @@ pub const Stats = struct {
     culled: u32 = 0,
     draws: u32 = 0,
     billboards: u32 = 0,
+    /// Blob shadows drawn (not culled) and the draw calls they took (one, up to the drawer's `max_quads` blobs a draw; also counted in `draws`).
+    blobs: u32 = 0,
+    blob_draws: u32 = 0,
     /// Skinned instances and VAT instances drawn (not culled, with a usable palette or clip), and the palette bytes staged.
     skinned: u32 = 0,
     vat: u32 = 0,
@@ -1990,6 +2052,10 @@ pub const State = struct {
     fx_failed: u32 = 0,
     /// Tests: the next `ensureFx` fails as if the driver refused the pipelines.
     fail_fx_build: bool = false,
+    /// The blob pipelines some frame has needed (`blob_plain`, `blob_fog`); `ensureBlob` builds them at the frame boundary.
+    blob_mask: u8 = 0,
+    /// A blob pipeline failed to build: never asked for again, and the blobs are skipped.
+    blob_failed: bool = false,
     records: std.ArrayList(Record) = .empty,
     vertices: std.ArrayList(BillboardVertex) = .empty,
     /// The frame's skin palettes: each skinned instance drawn appends its joints' matrices once.
@@ -3566,6 +3632,52 @@ pub const State = struct {
         return createPipeline(device, vs, fs, format, blend, sdl.SDL_GPU_CULLMODE_NONE, &streams, &attrs);
     }
 
+    /// The blob shadow pipeline: the billboard vertex format without the flash, blended, depth tested, no depth write.
+    fn createBlobPipeline(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
+        const streams = [_]sdl.SDL_GPUVertexBufferDescription{.{ .slot = 0, .pitch = @sizeOf(BillboardVertex), .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX }};
+        const attrs = [_]sdl.SDL_GPUVertexAttribute{
+            .{ .location = 0, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = @offsetOf(BillboardVertex, "pos") },
+            .{ .location = 1, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = @offsetOf(BillboardVertex, "uv") },
+            .{ .location = 2, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, .offset = @offsetOf(BillboardVertex, "color") },
+        };
+        return createPipeline(device, vs, fs, format, true, sdl.SDL_GPU_CULLMODE_NONE, &streams, &attrs);
+    }
+
+    /// Builds the blob shadow pipelines the scenes asked for (`blob_mask`) in every target format that lacks them. Frame boundary only (`stage`). A
+    /// failure is logged once and the blobs are skipped from then on.
+    fn ensureBlob(s: *State, device: dev.Device) void {
+        if (s.blob_mask == 0 or s.blob_failed) return;
+        for (&s.pipes) |*set| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            const plain = s.blob_mask & blob_plain != 0 and set.pipes.blob == null;
+            const fogged = s.blob_mask & blob_fog != 0 and set.fog.blob == null;
+            if (!plain and !fogged) continue;
+            dev.Guard.pipelineCreation();
+            makeBlobPipes(device, set, plain, fogged) catch |err| {
+                dev.Health.report("blob shadow pipeline could not be created ({s}); blob shadows are not drawn", .{hostlog.errorText(err)});
+                s.blob_failed = true;
+                return;
+            };
+        }
+    }
+
+    fn makeBlobPipes(device: dev.Device, set: *PipeSet, plain: bool, fogged: bool) !void {
+        const vs = try pipeline.shader(device, host.builtinShader("blob_shadow_vertex"), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        if (plain) {
+            // The classic fog's block is the only fragment uniform.
+            const fs = try pipeline.shader(device, host.builtinShader("blob_shadow"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            set.pipes.blob = try createBlobPipeline(device, vs, fs, set.format);
+        }
+        if (fogged) {
+            // The fog volume; the classic fog's block (binding 0) and FogApply (binding 1).
+            const fs = try pipeline.shader(device, host.builtinShader("blob_shadow_fog"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 2, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            set.fog.blob = try createBlobPipeline(device, vs, fs, set.format);
+        }
+    }
+
     fn createPipeline(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: ?sdl.SDL_GPUTextureFormat, blend: bool, cull: sdl.SDL_GPUCullMode, streams: []const sdl.SDL_GPUVertexBufferDescription, attrs: []const sdl.SDL_GPUVertexAttribute) !*sdl.SDL_GPUGraphicsPipeline {
         return createPipelineWith(device, vs, fs, format, blend, cull, depthState(!blend), streams, attrs);
     }
@@ -3596,7 +3708,7 @@ pub const State = struct {
     // -- the CPU draw list --------------------------------------------------------------------------------------------
 
     /// Reserves capacity for `n` instances' worth of items and records so `addScene` allocates nothing once warm.
-    fn reserve(s: *State, instances: usize, vat_instances: usize, prims: usize, palette: usize, billboards: usize, fx: usize) !void {
+    fn reserve(s: *State, instances: usize, vat_instances: usize, prims: usize, palette: usize, billboards: usize, fx: usize, blobs: usize) !void {
         if (palette != 0) {
             try s.palette.ensureUnusedCapacity(s.a, palette);
             try s.skin_base.ensureTotalCapacity(s.a, instances);
@@ -3615,7 +3727,7 @@ pub const State = struct {
         }
         try s.bb_textures.ensureTotalCapacity(s.a, billboards);
         try s.records.ensureUnusedCapacity(s.a, prims + fx);
-        try s.vertices.ensureUnusedCapacity(s.a, billboards * 4);
+        try s.vertices.ensureUnusedCapacity(s.a, (billboards + blobs) * 4);
         try s.draws.ensureUnusedCapacity(s.a, prims + billboards);
         try s.scenes.ensureUnusedCapacity(s.a, 1);
     }
@@ -3638,6 +3750,8 @@ pub const State = struct {
             scene.instances = &.{};
             scene.vat_instances = &.{};
             scene.billboards = &.{};
+            scene.blob_shadows = &.{};
+            scene.crowd_blobs = null;
             scene.lights = &.{};
             scene.fog = null;
         }
@@ -3653,7 +3767,10 @@ pub const State = struct {
         var prim_bound: usize = 0;
         var palette_bound: usize = 0;
         var fx_bound: usize = 0;
+        var blob_bound: usize = scene.blob_shadows.len;
+        for (scene.billboards) |*bb| blob_bound += @intFromBool(bb.blob != null);
         for (scene.instances) |*inst| {
+            blob_bound += @intFromBool(inst.blob != null);
             const rec = s.meshRec(inst.mesh) orelse continue;
             prim_bound += rec.prims.len;
             fx_bound += rec.prims.len * fxPasses(inst.outline, inst.silhouette);
@@ -3665,6 +3782,7 @@ pub const State = struct {
             var have = false;
             var last_prims: usize = 0;
             for (scene.vat_instances) |*inst| {
+                blob_bound += @intFromBool(inst.blob != null or scene.crowd_blobs != null);
                 if (!have or last_id != inst.vat) {
                     have = true;
                     last_id = inst.vat;
@@ -3677,7 +3795,7 @@ pub const State = struct {
                 fx_bound += last_prims * fxPasses(inst.outline, inst.silhouette);
             }
         }
-        try s.reserve(scene.instances.len, scene.vat_instances.len, prim_bound, palette_bound, scene.billboards.len, fx_bound);
+        try s.reserve(scene.instances.len, scene.vat_instances.len, prim_bound, palette_bound, scene.billboards.len, fx_bound, blob_bound);
         const cam = drawCamera(scene.camera, vp);
         const view = cam.viewMatrix();
         const vproj = cam.viewProjection();
@@ -3904,6 +4022,8 @@ pub const State = struct {
                 draws_late = @intCast(s.draws.items.len);
             }
         }
+        const blob_first: u32 = @intCast(s.vertices.items.len);
+        const blob_count = s.addBlobs(&scene, &frustum);
         const draws_blended: u32 = @intCast(s.draws.items.len);
         sortItems(s.blend_items.items, s.sort_tmp.allocatedSlice());
         for (s.blend_items.items) |item| {
@@ -4036,6 +4156,13 @@ pub const State = struct {
             };
         }
         s.stats.draws += draws_end - draws_begin + (fx_end - fx_begin);
+        if (blob_count != 0) {
+            const blob_draws = (blob_count + s.quad_cap - 1) / s.quad_cap;
+            s.stats.blobs += blob_count;
+            s.stats.blob_draws += blob_draws;
+            s.stats.draws += blob_draws;
+            if (!s.blob_failed) s.blob_mask |= if (fog_on) blob_plain | blob_fog else blob_plain;
+        }
         s.stats.fx_draws += fx_end - fx_begin;
         // The environment effects: each module reads the scene's numbers and writes its record (CPU only).
         const proj_m = cam.projectionMatrix().m;
@@ -4125,6 +4252,8 @@ pub const State = struct {
             .fx_begin = fx_begin,
             .fx_outline = fx_outline,
             .fx_end = fx_end,
+            .blob_first = blob_first,
+            .blob_count = blob_count,
             .lit = lit_surface,
             .slim = slim_kind,
             .lit_extra = if (lit) |l| l.extra else std.mem.zeroes(LitExtra),
@@ -5842,6 +5971,71 @@ pub const State = struct {
         return .{ .begin = begin, .end = @intCast(s.shadow_draws.items.len), .count = casters };
     }
 
+    /// Appends the ground quads of the scene's blob shadows (the list, then the instances, the crowd and the billboards that have one) to the vertex list,
+    /// the ones inside the frustum, and returns how many. Each quad is the blob's bounding square: the fragment shader cuts the ellipse out of it from
+    /// `uv` (-1 to 1 across the quad) and reads the opacity and softness from `color`.
+    fn addBlobs(s: *State, scene: *const Scene3d, frustum: *const g3.Frustum) u32 {
+        const before = s.vertices.items.len;
+        const ground = if (std.math.isFinite(scene.blob_ground)) scene.blob_ground else 0;
+        for (scene.blob_shadows) |b| s.addBlob(frustum, b.position, b.radius, b.yaw, b.opacity, b.softness);
+        for (scene.instances) |*inst| {
+            const b = inst.blob orelse continue;
+            s.addInstanceBlob(frustum, &inst.world, b, ground);
+        }
+        const crowd = scene.crowd_blobs;
+        var last_id: VatId = undefined;
+        var live = false;
+        var have = false;
+        for (scene.vat_instances) |*inst| {
+            const b = inst.blob orelse (if (inst.cast == CastMask.none) null else crowd) orelse continue;
+            if (!have or last_id != inst.vat) {
+                have = true;
+                last_id = inst.vat;
+                live = s.vatRec(inst.vat) != null;
+            }
+            if (live) s.addInstanceBlob(frustum, &inst.world, b, ground);
+        }
+        for (scene.billboards) |*bb| {
+            const b = bb.blob orelse continue;
+            s.addBlob(frustum, .{ bb.position[0], ground, bb.position[2] }, b.radius, b.yaw, b.opacity, b.softness);
+        }
+        return @intCast((s.vertices.items.len - before) / 4);
+    }
+
+    /// A blob under an instance's origin, its radius grown with the instance's horizontal scale.
+    fn addInstanceBlob(s: *State, frustum: *const g3.Frustum, world: *const Mat4, b: Blob, ground: f32) void {
+        const origin = world.transformPoint(Vec3.zero);
+        const sx = Vec3.init(world.m[0], world.m[1], world.m[2]).length();
+        const sz = Vec3.init(world.m[8], world.m[9], world.m[10]).length();
+        s.addBlob(frustum, .{ origin.x, ground, origin.z }, .{ b.radius[0] * sx, b.radius[1] * sz }, b.yaw, b.opacity, b.softness);
+    }
+
+    /// One blob quad, lifted off the ground by `blob_lift` so it passes the depth test against the ground it covers. A blob with a radius that is
+    /// not above zero or a number that is not finite is left out, and so is one outside the view.
+    fn addBlob(s: *State, frustum: *const g3.Frustum, position: [3]f32, radius: [2]f32, yaw: f32, opacity: f32, softness: f32) void {
+        const rx = radius[0];
+        const rz = radius[1];
+        if (!(rx > 0 and rz > 0 and std.math.isFinite(rx) and std.math.isFinite(rz))) return;
+        for (position) |c| if (!std.math.isFinite(c)) return;
+        const p = Vec3.init(position[0], position[1] + blob_lift, position[2]);
+        if (frustum.cullSphere(.{ .center = p, .radius = @max(rx, rz) * 1.4143 }) == .outside) return;
+        const turn = if (std.math.isFinite(yaw)) yaw else 0;
+        const c = @cos(turn);
+        const n = @sin(turn);
+        const color = [4]u8{ unorm8(opacity), unorm8(softness), 0, 0 };
+        const corners = [4][2]f32{ .{ -1, 1 }, .{ 1, 1 }, .{ -1, -1 }, .{ 1, -1 } };
+        for (corners) |k| {
+            const x = k[0] * rx;
+            const z = k[1] * rz;
+            s.vertices.appendAssumeCapacity(.{
+                .pos = .{ p.x + x * c - z * n, p.y, p.z + x * n + z * c },
+                .uv = k,
+                .color = color,
+                .flash = .{ 0, 0, 0, 0 },
+            });
+        }
+    }
+
     /// The farthest a billboard's corner can be from its position, whatever way it turns: the larger side on each axis
     /// (the pivot decides which), as the hypotenuse.
     fn billboardRadius(bb: Billboard) f32 {
@@ -6230,6 +6424,7 @@ pub const State = struct {
         try s.ensureFog(device);
         try s.ensureAnim(device);
         try s.ensureFx(device, true);
+        s.ensureBlob(device);
         // After `prepareLights` nothing slim is built in play: the full pipelines draw until a slim one exists.
         try s.ensureLitSets(device, if (s.lit_prepared) 0 else slim_per_frame);
         try s.ensureShadow(device);
@@ -6448,6 +6643,30 @@ pub const State = struct {
         // Opaque draws, then the silhouettes, then the opaque draws of the instances that have one, then the outlines; then the blended draws.
         const phases = [_][]const Draw{ s.draws.items[scene.draws_begin..scene.draws_late], s.draws.items[scene.draws_late..split], s.draws.items[split..scene.draws_end] };
         for (phases, 0..) |phase, phase_index| {
+            // The blob shadows: one draw after every opaque draw and the outlines, before the blended draws, depth tested against all of them.
+            if (phase_index == 2 and scene.blob_count != 0) blobs: {
+                const p = (if (fog_on) pipe_set.blob else base_pipes.?.blob) orelse break :blobs;
+                sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &cfog, @sizeOf(ClassicFogUniform));
+                if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &fog_apply, @sizeOf(FogApply));
+                const uniform: VertexUniform = .{ .view_proj = view_proj, .draw = .{ 0, 0, 0, 0 }, .cfog = vertex_cfog };
+                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
+                if (fog_texture) |volume| {
+                    const volume_binding: sdl.SDL_GPUTextureSamplerBinding = .{ .texture = volume, .sampler = s.fog_sampler };
+                    sdl.SDL_BindGPUFragmentSamplers(pass, 0, &volume_binding, 1);
+                }
+                sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = bufs.vertices.buffer }, 1);
+                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = quad_indices }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                var done: u32 = 0;
+                while (done < scene.blob_count) {
+                    const n = @min(scene.blob_count - done, s.quad_cap);
+                    sdl.SDL_DrawGPUIndexedPrimitives(pass, n * 6, 1, 0, @intCast(scene.blob_first + done * 4), 0);
+                    done += n;
+                    draws += 1;
+                }
+                active = null;
+                slot0_billboard = true;
+            }
             if (phase_index == 2 and has_opaque) {
                 if (pass) |rp| {
                     const zone = profiler.zone("host.scene3d.hooks.opaque");
