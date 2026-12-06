@@ -5833,7 +5833,7 @@ const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics 
 
 ```zig
 var fake: host.connectivity.Fake = .{};                  // desktop and tests; unused on a device
-var net = host.connectivity.Connectivity.init(host.connectivity.nativeBackend(&fake));
+var net = host.connectivity.Tracker.init(host.connectivity.nativeBackend(&fake));
 net.start();                                             // once; Android registers the callback
 // each frame, in frame or draw (never in tick):
 while (net.poll()) |change| {                            // each change once: .online, .metered, .known
@@ -5845,7 +5845,7 @@ const now = net.state();                                 // the last state, any 
 - **Android.** Set `Glue.connectivity = true` in `.maven.glue` (the Java glue needs the Gradle path, like the other glue). `GkConnectivity`
   registers `ConnectivityManager.registerDefaultNetworkCallback`. The callback thread only pushes a record (`state`, online, metered) onto
   `GkQueue` when the state changed; the frame thread drains it in `poll` (the same hand-over as the store and identity glue, so
-  `Connectivity` needs no lock). Online is `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; metered is the absence of
+  `Tracker` needs no lock). Online is `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; metered is the absence of
   `NET_CAPABILITY_NOT_METERED`. When the default network is lost the state goes to offline, not metered; a late loss of the previous
   network after a switch (Wi-Fi to mobile data) is ignored. The first non-null `poll` after `start` is the current state, offline included (a game launched with no network is told).
 - **Permission.** The flag adds `ACCESS_NETWORK_STATE` through the glue's manifest fragment. A game without the flag has neither the

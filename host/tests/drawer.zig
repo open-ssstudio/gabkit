@@ -6150,7 +6150,7 @@ test "a UI fill of 1 draws the unfilled sprite, and a smaller amount cuts a bar 
     try std.testing.expectEqual(node_out * node_out, litPixels(&plain, 0, 0, node_out, node_out));
     var q = nodeQuad();
     var got: NodePixels = undefined;
-    for ([_]ui.schema.Fill.Mode{ .radial, .from_start, .from_end, .from_top, .from_bottom }) |kind| {
+    for ([_]ui.schema.Fill.Shape{ .radial, .from_start, .from_end, .from_top, .from_bottom }) |kind| {
         q.fill = .{ .amount = 1, .kind = kind };
         try renderNode(&drawer, &target, tex, .{ .quad = q }, &.{}, &got);
         try std.testing.expectEqualSlices(u8, &plain, &got);

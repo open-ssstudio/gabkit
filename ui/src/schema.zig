@@ -513,13 +513,13 @@ pub const Fill = struct {
     /// Fraction drawn. Clamped to 0..1 when drawn, so a spring may overshoot.
     amount: f32 = 1,
     /// A radial sweep, or the edge a bar grows from.
-    kind: Mode = .radial,
+    kind: Shape = .radial,
     /// Radial only: degrees counterclockwise from the top, the same sign as `Node.rotation`.
     start_angle: f32 = 0,
     /// Radial only.
     clockwise: bool = true,
 
-    pub const Mode = enum {
+    pub const Shape = enum {
         /// A sweep around the node centre.
         radial,
         /// A bar that grows from the inline start. Mirrors in RTL.
@@ -531,6 +531,9 @@ pub const Fill = struct {
         /// A bar that grows from the bottom edge.
         from_bottom,
     };
+
+    /// Deprecated: use `Shape`; removed in 0.3.0.
+    pub const Mode = Shape;
 };
 
 /// Repeats a whole sprite texture across the node.

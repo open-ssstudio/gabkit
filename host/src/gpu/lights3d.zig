@@ -243,14 +243,42 @@ fn heapOffer(sc: []f32, idx: []u32, count: u32, light: u32, score: f32) u32 {
 
 const overflow_flag: u32 = 1 << 31;
 
-/// Assigns each sphere (a light's view-space bound; sphere `n` is light index `n`, and `lamps[n]` its importance) to the cells it
-/// touches. `bounds` is `froxels`' output, `counts` a scratch of `g.cells()` entries, `cells` receives one word per cell
-/// (`first index << 8 | count`, count at most `max_per_cluster`) and `indices` the light indices they point into, appended
-/// (the caller reserved nothing: it grows here, only when the list has never been this long). A cell with more lights than the cap
-/// keeps the most important ones (`importance`), whatever the order of the lights. `scores` is a scratch the caller sizes to
-/// `g.cells() * max_per_cluster` (it is only read when there are more than `max_per_cluster` lights: a cell cannot overflow
-/// before), so that a frame that first overflows allocates nothing. Returns the number of cells that lost a light to the cap.
-pub fn assign(g: Grid, proj: Mat4, bounds: []const Aabb, spheres: []const g3.Sphere, lamps: []const Lamp, counts: []u32, cells: []u32, indices: *std.ArrayList(u32), scores: []f32, a: std.mem.Allocator) !u32 {
+/// The inputs and scratch of `assignLights`, named so a call reads without counting arguments.
+pub const AssignOptions = struct {
+    grid: Grid,
+    proj: Mat4,
+    /// `froxels`' output.
+    bounds: []const Aabb,
+    /// Each light's view-space bound. Sphere `n` is light index `n`.
+    spheres: []const g3.Sphere,
+    /// `lamps[n]` is the importance of sphere `n`.
+    lamps: []const Lamp,
+    /// A scratch of `grid.cells()` entries.
+    counts: []u32,
+    /// Receives one word per cell (`first index << 8 | count`, count at most `max_per_cluster`).
+    cells: []u32,
+    /// Receives the light indices the cells point into, appended (the caller reserved nothing: it grows here, only when the
+    /// list has never been this long).
+    indices: *std.ArrayList(u32),
+    /// A scratch the caller sizes to `grid.cells() * max_per_cluster` (it is only read when there are more than `max_per_cluster`
+    /// lights: a cell cannot overflow before), so that a frame that first overflows allocates nothing.
+    scores: []f32,
+    allocator: std.mem.Allocator,
+};
+
+/// Assigns each sphere to the cells it touches (see `AssignOptions`). A cell with more lights than the cap keeps the most
+/// important ones (`importance`), whatever the order of the lights. Returns the number of cells that lost a light to the cap.
+pub fn assignLights(o: AssignOptions) !u32 {
+    const g = o.grid;
+    const proj = o.proj;
+    const bounds = o.bounds;
+    const spheres = o.spheres;
+    const lamps = o.lamps;
+    const counts = o.counts;
+    const cells = o.cells;
+    const indices = o.indices;
+    const scores = o.scores;
+    const a = o.allocator;
     const n = g.cells();
     std.debug.assert(bounds.len == n and counts.len >= n and cells.len >= n and lamps.len == spheres.len);
     std.debug.assert(spheres.len <= max_per_cluster or scores.len >= n * max_per_cluster);
@@ -317,6 +345,11 @@ pub fn assign(g: Grid, proj: Mat4, bounds: []const Aabb, spheres: []const g3.Sph
     }
     for (0..n) |c| cells[c] = (((cells[c] & ~overflow_flag) + @as(u32, @intCast(start))) << 8) | (counts[c] & 255);
     return overflow;
+}
+
+/// Deprecated: use `assignLights`; removed in 0.3.0.
+pub fn assign(g: Grid, proj: Mat4, bounds: []const Aabb, spheres: []const g3.Sphere, lamps: []const Lamp, counts: []u32, cells: []u32, indices: *std.ArrayList(u32), scores: []f32, a: std.mem.Allocator) !u32 {
+    return assignLights(.{ .grid = g, .proj = proj, .bounds = bounds, .spheres = spheres, .lamps = lamps, .counts = counts, .cells = cells, .indices = indices, .scores = scores, .allocator = a });
 }
 
 /// The bounding sphere of a spot light's cone (apex `position`, axis `dir` unit, half angle `outer`, length `range`): the
@@ -761,7 +794,7 @@ fn testLamps(comptime n: usize, spheres: *const [n]g3.Sphere, weights: ?*const [
     return out;
 }
 
-/// `assign` on the scratch it asks for, kept for the checks.
+/// `assignLights` on the scratch it asks for, kept for the checks.
 const Run = struct {
     a: std.mem.Allocator,
     bounds: []const Aabb,
@@ -779,7 +812,7 @@ const Run = struct {
         r.scores = try a.alloc(f32, grid.cells() * max_per_cluster);
         errdefer a.free(r.scores);
         errdefer r.indices.deinit(a);
-        r.overflow = try assign(grid, proj, bounds, spheres, lamps, r.counts, r.cells, &r.indices, r.scores, a);
+        r.overflow = try assignLights(.{ .grid = grid, .proj = proj, .bounds = bounds, .spheres = spheres, .lamps = lamps, .counts = r.counts, .cells = r.cells, .indices = &r.indices, .scores = r.scores, .allocator = a });
         return r;
     }
 
@@ -924,6 +957,32 @@ test "lights of equal weight at different distances: a crowded cell keeps the ne
     try expectLineKeepsNearest(&order);
     for (&order, 0..) |*o, i| o.* = @intCast((i * 37 + 11) % 80);
     try expectLineKeepsNearest(&order);
+}
+
+test "the deprecated positional assign gives what assignLights gives" {
+    const a = testing.allocator;
+    const g = try crowdGrid(a);
+    defer a.free(g.bounds);
+    var spheres: [80]g3.Sphere = undefined;
+    var lamps: [80]Lamp = undefined;
+    for (&spheres, &lamps, 0..) |*s, *l, i| {
+        s.* = .{ .center = Vec3.init(-4 + 0.1 * @as(f32, @floatFromInt(i)), 0, -10), .radius = 5 };
+        l.* = .{ .position = s.center, .range = 5, .weight = 1 };
+    }
+    var run = try Run.init(a, g.grid, g.proj, g.bounds, &spheres, &lamps);
+    defer run.deinit();
+    const counts = try a.alloc(u32, g.grid.cells());
+    defer a.free(counts);
+    const cells = try a.alloc(u32, g.grid.cells());
+    defer a.free(cells);
+    const scores = try a.alloc(f32, g.grid.cells() * max_per_cluster);
+    defer a.free(scores);
+    var indices: std.ArrayList(u32) = .empty;
+    defer indices.deinit(a);
+    const overflow = try assign(g.grid, g.proj, g.bounds, &spheres, &lamps, counts, cells, &indices, scores, a);
+    try testing.expectEqual(run.overflow, overflow);
+    try testing.expectEqualSlices(u32, run.cells, cells);
+    try testing.expectEqualSlices(u32, run.indices.items, indices.items);
 }
 
 test "a light matters more the nearer and the stronger it is, and not at all beyond its range" {
