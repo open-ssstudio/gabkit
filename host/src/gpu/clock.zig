@@ -157,7 +157,7 @@ fn run() void {
     }
 }
 
-/// Starts the once-a-second NVML sampler. Idempotent; the first measurement or the first `get gpu` starts it.
+/// Starts the once-a-second NVML sampler. Idempotent. The host app starts it at launch in a profiler build; a measurement or `get gpu` starts it otherwise.
 pub fn startSampler() void {
     if (!nvml_available) return setReason(.unsupported_platform);
     if (sampler != null) return;
