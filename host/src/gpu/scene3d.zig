@@ -141,7 +141,7 @@ pub const Blob = struct {
     /// Half sizes along the blob's own x and z axes. For `Instance.blob` and `VatInstance.blob` they are in the instance's own units (they grow with
     /// the instance's horizontal scale); for `Billboard.blob` and `BlobShadow` they are metres.
     radius: [2]f32 = .{ 0.5, 0.5 },
-    /// A turn about the world Y axis in radians, positive from +x toward +z. For `Instance.blob` and `VatInstance.blob` it is added to the instance's
+    /// A right-handed turn about the world +Y axis in radians, the engine's own (`Quat.fromAxisAngle(unit_y, yaw)` sends +x toward -z). For `Instance.blob` and `VatInstance.blob` it is added to the instance's
     /// heading (the world direction of its x axis), so a stretched blob follows the way the unit faces; for `Billboard.blob` and `BlobShadow` it is
     /// the world yaw.
     yaw: f32 = 0,
@@ -6021,7 +6021,7 @@ pub const State = struct {
         const sx = Vec3.init(world.m[0], world.m[1], world.m[2]).length();
         const sz = Vec3.init(world.m[8], world.m[9], world.m[10]).length();
         // The blob turns with the instance: its heading is the world direction of the instance's x axis.
-        const heading = std.math.atan2(world.m[2], world.m[0]);
+        const heading = std.math.atan2(-world.m[2], world.m[0]);
         s.addBlob(frustum, .{ origin.x, ground, origin.z }, .{ b.radius[0] * sx, b.radius[1] * sz }, heading + b.yaw, b.opacity, b.softness);
     }
 
@@ -6036,7 +6036,7 @@ pub const State = struct {
         if (frustum.cullSphere(.{ .center = p, .radius = @max(rx, rz) * 1.4143 }) == .outside) return;
         const turn = if (std.math.isFinite(yaw)) yaw else 0;
         const c = @cos(turn);
-        const n = @sin(turn);
+        const n = -@sin(turn);
         const color = [4]u8{ unorm8(opacity), unorm8(softness), 0, 0 };
         const corners = [4][2]f32{ .{ -1, 1 }, .{ 1, 1 }, .{ -1, -1 }, .{ 1, -1 } };
         for (corners) |k| {

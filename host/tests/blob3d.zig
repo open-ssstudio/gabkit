@@ -122,6 +122,41 @@ test "an instance's blob turns with the instance's heading, and its yaw adds to 
     }
 }
 
+test "a blob's yaw is the right-handed turn about +Y: an instance turned by Quat.fromAxisAngle and a BlobShadow with the same yaw lie along one axis" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const sc = Scene.init(rig);
+    const quarter = std.math.pi / 4.0;
+    const turned = Mat4.fromTrs(.{ .rotation = g3.Quat.fromAxisAngle(Vec3.unit_y, quarter), .scale = Vec3.splat(0.05) });
+    const list = [_]gpu.Instance3d{ sc.ground[0], .{ .mesh = rig.cube, .world = turned, .blob = .{ .radius = .{ 50, 10 }, .opacity = 1, .softness = 0.05 } } };
+    var frames: [3][base.size * base.size * 4]u8 = undefined;
+    for ([_]?f32{ null, quarter, -quarter }, &frames) |yaw, *out| {
+        const blobs = [_]gpu.BlobShadow3d{.{ .position = .{ 0, 0, 0 }, .radius = .{ 2.5, 0.5 }, .yaw = yaw orelse 0, .opacity = 1, .softness = 0.05 }};
+        const layers = [_]gpu.Layer{.{ .scene3d = .{
+            .camera = camera(),
+            .clear = .{ .color_depth = grey },
+            .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } },
+            // The first frame is the instance's blob, the others the explicit ones.
+            .instances = if (yaw == null) &list else list[0..1],
+            .blob_shadows = if (yaw == null) &.{} else &blobs,
+        } }};
+        try rig.render(.{ .layers = &layers });
+        out.* = rig.pixels;
+    }
+    var same: usize = 0;
+    var opposite: usize = 0;
+    for (0..base.size * base.size) |i| {
+        const x = i % base.size;
+        const y = i / base.size;
+        if (@abs(@as(i32, @intCast(x)) - 64) < 6 and @abs(@as(i32, @intCast(y)) - 64) < 6) continue;
+        if (@abs(@as(i32, frames[0][i * 4]) - frames[1][i * 4]) > 16) same += 1;
+        if (@abs(@as(i32, frames[0][i * 4]) - frames[2][i * 4]) > 16) opposite += 1;
+    }
+    try testing.expect(same < 30);
+    try testing.expect(opposite > 150);
+}
+
 test "blobs that overlap darken each other, and two at half opacity make a quarter of the light" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
