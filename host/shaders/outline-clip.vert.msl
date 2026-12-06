@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 1eb83643e7000b466e17e6cac94e02996071c95ed7d64477977978e93bb4b5e5
+// GabKit source SHA-256: a4efdf4088e4d70508525d1a526ec20d57f3dc6001fc1482c8dcc621f7d01dd9
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -21,6 +21,7 @@ struct Instances
 struct main0_out
 {
     float4 v_color [[user(locn0)]];
+    float3 v_world [[user(locn1)]];
     float4 gl_Position [[position]];
     float gl_ClipDistance [[clip_distance]] [1];
 };
@@ -37,30 +38,31 @@ float4 outlineClip(thread const float4x4& view_proj, thread const float3& world,
     float4 clip = view_proj * float4(world, 1.0);
     if (width <= 0.0)
     {
-        clip.z *= 1.00010001659393310546875;
         return clip;
     }
-    float2 d = (view_proj * float4(world_normal, 0.0)).xy * pixel.zw;
-    d *= rsqrt(fast::max(dot(d, d), 9.9999999600419720025001879548654e-13));
-    float _76 = clip.w;
-    float4 _78 = clip;
-    float2 _80 = _78.xy + ((d * (pixel.xy * width)) * _76);
-    clip.x = _80.x;
-    clip.y = _80.y;
-    clip.z *= 0.99989998340606689453125;
+    float4 nc = view_proj * float4(world_normal, 0.0);
+    float2 d = ((nc.xy * clip.w) - (clip.xy * nc.w)) * pixel.zw;
+    d *= rsqrt(fast::max(dot(d, d), 9.9999996826552253889678874634872e-21));
+    float w = abs(clip.w);
+    float4 _86 = clip;
+    float2 _88 = _86.xy + ((d * (pixel.xy * width)) * w);
+    clip.x = _88.x;
+    clip.y = _88.y;
+    float push = 9.9999997473787516355514526367188e-05 * fast::max(w, 10.0);
+    clip.z -= (push * length(float3(view_proj[0].z, view_proj[1].z, view_proj[2].z)));
     return clip;
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _100 [[buffer(0)]], const device Instances& _117 [[buffer(1)]], uint gl_InstanceIndex [[instance_id]])
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _128 [[buffer(0)]], const device Instances& _143 [[buffer(1)]], uint gl_InstanceIndex [[instance_id]])
 {
     main0_out out = {};
-    uint at = (_100.draw.x + uint(int(gl_InstanceIndex))) * 6u;
-    float4 w0 = _117.inst[at];
-    float4 w1 = _117.inst[at + 1u];
-    float4 w2 = _117.inst[at + 2u];
-    float4 w3 = _117.inst[at + 3u];
-    float4 w4 = _117.inst[at + 4u];
-    float4 w5 = _117.inst[at + 5u];
+    uint at = (_128.draw.x + uint(int(gl_InstanceIndex))) * 6u;
+    float4 w0 = _143.inst[at];
+    float4 w1 = _143.inst[at + 1u];
+    float4 w2 = _143.inst[at + 2u];
+    float4 w3 = _143.inst[at + 3u];
+    float4 w4 = _143.inst[at + 4u];
+    float4 w5 = _143.inst[at + 5u];
     float3 c0 = w0.xyz;
     float3 c1 = float3(w0.w, w1.xy);
     float3 c2 = float3(w1.zw, w2.x);
@@ -70,22 +72,23 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _100 [[buffer(0
     float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
     float3 normal = (float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip) * in.a_normal.xyz;
     out.v_color = w3;
-    float4x4 param = _100.view_proj;
+    out.v_world = world;
+    float4x4 param = _128.view_proj;
     float3 param_1 = world;
     float3 param_2 = normal;
     float param_3 = w4.x;
-    float4 param_4 = _100.pixel;
+    float4 param_4 = _128.pixel;
     out.gl_Position = outlineClip(param, param_1, param_2, param_3, param_4);
     bool wade = (as_type<uint>(w5.z) >> 31u) != 0u;
-    float _268;
+    float _295;
     if (wade)
     {
-        _268 = world.y - as_type<float>(_100.draw.y);
+        _295 = world.y - as_type<float>(_128.draw.y);
     }
     else
     {
-        _268 = 1.0;
+        _295 = 1.0;
     }
-    out.gl_ClipDistance[0] = _268;
+    out.gl_ClipDistance[0] = _295;
     return out;
 }

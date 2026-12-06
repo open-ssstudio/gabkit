@@ -667,6 +667,26 @@ test "no outline, a width of zero, a colour with no alpha or a non-finite width 
     try testing.expectEqual(@as(usize, 6 + 1), rig.h.scene3dCounts().records);
 }
 
+test "the instances with a silhouette draw after the others, so the silhouette never sees their own parts" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    const list = [_]gpu.Instance3d{
+        .{ .mesh = rig.cube },
+        .{ .mesh = rig.cube, .silhouette = .{} },
+        .{ .mesh = rig.cube },
+        .{ .mesh = rig.cube, .silhouette = .{} },
+    };
+    _ = try rig.prepare(.{ .camera = Rig.camera(), .instances = &list });
+    // Two groups of one mesh (the two plain cubes, then the two with a silhouette), then the silhouette's own draw.
+    const stats = rig.h.scene3dStats();
+    try testing.expectEqual(@as(u32, 1), stats.fx_draws);
+    try testing.expectEqual(@as(u32, 3), stats.draws);
+    const scene = rig.h.inner.scene.scenes.items[0];
+    try testing.expectEqual(@as(u32, 1), scene.draws_late - scene.draws_begin);
+    try testing.expectEqual(@as(u32, 2), scene.draws_blended - scene.draws_begin);
+    try testing.expectEqual(scene.fx_outline, scene.fx_end);
+}
+
 test "a warm frame with outlines and silhouettes is steady-state allocation free" {
     var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
     const a = counter.allocator();

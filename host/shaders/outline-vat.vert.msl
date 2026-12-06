@@ -1,4 +1,4 @@
-// GabKit source SHA-256: b0e3d1b50d975cdf7ace1b70b7a5ea5ca99c621c1933e154aefc9c172f186509
+// GabKit source SHA-256: 4fc26f43b4232c25aed8834cfd031f885e46273bd4a267d3214cfbff7faa010d
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -28,6 +28,7 @@ struct Instances
 struct main0_out
 {
     float4 v_color [[user(locn0)]];
+    float3 v_world [[user(locn1)]];
     float4 gl_Position [[position]];
 };
 
@@ -43,50 +44,50 @@ float3 oct_decode(thread const uint& v)
     float3 n = float3(p, (1.0 - abs(p.x)) - abs(p.y));
     if (n.z < 0.0)
     {
-        float3 _148 = n;
-        float _154 = n.x;
-        float _159 = n.y;
-        float2 _163 = (float2(1.0) - abs(_148.yx)) * float2((_154 >= 0.0) ? 1.0 : (-1.0), (_159 >= 0.0) ? 1.0 : (-1.0));
-        n.x = _163.x;
-        n.y = _163.y;
+        float3 _176 = n;
+        float _182 = n.x;
+        float _187 = n.y;
+        float2 _191 = (float2(1.0) - abs(_176.yx)) * float2((_182 >= 0.0) ? 1.0 : (-1.0), (_187 >= 0.0) ? 1.0 : (-1.0));
+        n.x = _191.x;
+        n.y = _191.y;
     }
     return fast::normalize(n);
 }
 
 static inline __attribute__((always_inline))
-void fetch(thread const uint& frame, thread const uint& vertex0, thread float3& pos, thread float3& nrm, const device Atlas& _178, constant Scene& _185, thread float4& a_normal)
+void fetch(thread const uint& frame, thread const uint& vertex0, thread float3& pos, thread float3& nrm, const device Atlas& _206, constant Scene& _211, thread float4& a_normal)
 {
-    uint2 t = _178.texel[(frame * _185.draw.z) + vertex0];
+    uint2 t = _206.texel[(frame * _211.draw.z) + vertex0];
     uint3 q = uint3(t.x & 65535u, t.x >> 16u, t.y & 65535u);
-    pos = _185.bound_min.xyz + ((float3(q) * 1.525902189314365386962890625e-05) * _185.bound_size.xyz);
-    float3 _231;
-    if (_185.bound_min.w > 0.5)
+    pos = _211.bound_min.xyz + ((float3(q) * 1.525902189314365386962890625e-05) * _211.bound_size.xyz);
+    float3 _255;
+    if (_211.bound_min.w > 0.5)
     {
-        _231 = a_normal.xyz;
+        _255 = a_normal.xyz;
     }
     else
     {
         uint param = t.y >> 16u;
-        _231 = oct_decode(param);
+        _255 = oct_decode(param);
     }
-    nrm = _231;
+    nrm = _255;
 }
 
 static inline __attribute__((always_inline))
-void sample_clip(thread const uint& f0, thread const uint& f1, thread const float& frac, thread const uint& vertex0, thread float3& pos, thread float3& nrm, const device Atlas& _178, constant Scene& _185, thread float4& a_normal)
+void sample_clip(thread const uint& f0, thread const uint& f1, thread const float& frac, thread const uint& vertex0, thread float3& pos, thread float3& nrm, const device Atlas& _206, constant Scene& _211, thread float4& a_normal)
 {
     uint param = f0;
     uint param_1 = vertex0;
     float3 param_2;
     float3 param_3;
-    fetch(param, param_1, param_2, param_3, _178, _185, a_normal);
+    fetch(param, param_1, param_2, param_3, _206, _211, a_normal);
     float3 p0 = param_2;
     float3 n0 = param_3;
     uint param_4 = f1;
     uint param_5 = vertex0;
     float3 param_6;
     float3 param_7;
-    fetch(param_4, param_5, param_6, param_7, _178, _185, a_normal);
+    fetch(param_4, param_5, param_6, param_7, _206, _211, a_normal);
     float3 p1 = param_6;
     float3 n1 = param_7;
     pos = mix(p0, p1, float3(frac));
@@ -99,42 +100,43 @@ float4 outlineClip(thread const float4x4& view_proj, thread const float3& world,
     float4 clip = view_proj * float4(world, 1.0);
     if (width <= 0.0)
     {
-        clip.z *= 1.00010001659393310546875;
         return clip;
     }
-    float2 d = (view_proj * float4(world_normal, 0.0)).xy * pixel.zw;
-    d *= rsqrt(fast::max(dot(d, d), 9.9999999600419720025001879548654e-13));
-    float _97 = clip.w;
-    float4 _99 = clip;
-    float2 _101 = _99.xy + ((d * (pixel.xy * width)) * _97);
-    clip.x = _101.x;
-    clip.y = _101.y;
-    clip.z *= 0.99989998340606689453125;
+    float4 nc = view_proj * float4(world_normal, 0.0);
+    float2 d = ((nc.xy * clip.w) - (clip.xy * nc.w)) * pixel.zw;
+    d *= rsqrt(fast::max(dot(d, d), 9.9999996826552253889678874634872e-21));
+    float w = abs(clip.w);
+    float4 _107 = clip;
+    float2 _109 = _107.xy + ((d * (pixel.xy * width)) * w);
+    clip.x = _109.x;
+    clip.y = _109.y;
+    float push = 9.9999997473787516355514526367188e-05 * fast::max(w, 10.0);
+    clip.z -= (push * length(float3(view_proj[0].z, view_proj[1].z, view_proj[2].z)));
     return clip;
 }
 
-vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _185 [[buffer(0)]], const device Instances& _292 [[buffer(1)]], const device Atlas& _178 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _211 [[buffer(0)]], const device Instances& _316 [[buffer(1)]], const device Atlas& _206 [[buffer(2)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
 {
     main0_out out = {};
-    uint at = (_185.draw.x + uint(int(gl_InstanceIndex))) * 6u;
-    uint4 w0 = _292.inst[at];
-    uint4 w1 = _292.inst[at + 1u];
-    uint4 w2 = _292.inst[at + 2u];
-    uint4 w3 = _292.inst[at + 3u];
-    uint4 w4 = _292.inst[at + 4u];
-    uint4 w5 = _292.inst[at + 5u];
+    uint at = (_211.draw.x + uint(int(gl_InstanceIndex))) * 6u;
+    uint4 w0 = _316.inst[at];
+    uint4 w1 = _316.inst[at + 1u];
+    uint4 w2 = _316.inst[at + 2u];
+    uint4 w3 = _316.inst[at + 3u];
+    uint4 w4 = _316.inst[at + 4u];
+    uint4 w5 = _316.inst[at + 5u];
     float3 c0 = as_type<float3>(w0.xyz);
     float3 c1 = as_type<float3>(uint3(w0.w, w1.xy));
     float3 c2 = as_type<float3>(uint3(w1.zw, w2.x));
     float3 t = as_type<float3>(w2.yzw);
-    uint vertex0 = _185.draw.w + uint(int(gl_VertexIndex));
+    uint vertex0 = _211.draw.w + uint(int(gl_VertexIndex));
     uint param = w4.x & 1048575u;
     uint param_1 = w4.y & 1048575u;
     float param_2 = as_type<float>(w4.z);
     uint param_3 = vertex0;
     float3 param_4;
     float3 param_5;
-    sample_clip(param, param_1, param_2, param_3, param_4, param_5, _178, _185, in.a_normal);
+    sample_clip(param, param_1, param_2, param_3, param_4, param_5, _206, _211, in.a_normal);
     float3 pos = param_4;
     float3 nrm = param_5;
     float blend = as_type<float>(w5.z);
@@ -146,7 +148,7 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _185 [[buffer(0
         uint param_9 = vertex0;
         float3 param_10;
         float3 param_11;
-        sample_clip(param_6, param_7, param_8, param_9, param_10, param_11, _178, _185, in.a_normal);
+        sample_clip(param_6, param_7, param_8, param_9, param_10, param_11, _206, _211, in.a_normal);
         float3 pos2 = param_10;
         float3 nrm2 = param_11;
         pos = mix(pos, pos2, float3(blend));
@@ -157,11 +159,12 @@ vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _185 [[buffer(0
     float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
     float3 normal = (float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip) * nrm;
     out.v_color = as_type<float4>(w3);
-    float4x4 param_12 = _185.view_proj;
+    out.v_world = world;
+    float4x4 param_12 = _211.view_proj;
     float3 param_13 = world;
     float3 param_14 = normal;
     float param_15 = as_type<float>(w5.w & 2147483647u);
-    float4 param_16 = _185.pixel;
+    float4 param_16 = _211.pixel;
     out.gl_Position = outlineClip(param_12, param_13, param_14, param_15, param_16);
     return out;
 }

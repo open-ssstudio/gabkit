@@ -2,21 +2,22 @@
 // see-through silhouette"). `pixel` is the vertex uniform's last vec4: xy the clip-space size of one logical pixel of the scene's
 // viewport (2 * render scale / cropped box size), zw the cropped box in target pixels.
 // The vertex moves `width` logical pixels sideways on the screen, along the screen direction of its normal, whatever its depth
-// and the camera's field of view: the offset is made in clip space and scaled by w, and the hull is pushed back by a ten-thousandth of its distance,
-// so the surface it hides (a double sided sheet has no back faces to cull) wins the depth test. Width 0 leaves the
-// vertex where it is (the silhouette pass), moved a hair toward the camera: the scene's depth is reversed (near is 1), so a bigger z is
-// nearer, and the character's own surface, which this pass would otherwise tie with, fails the "less" test even when the two vertex
-// stages round differently. Anything in front by more than a ten-thousandth of the distance still hides it.
+// and the camera's field of view: the offset is made in clip space and scaled by w. The direction is the screen motion of the point as
+// it moves along its normal, so it is right off the centre of a perspective view too. The hull is also pushed back a millimetre, or a
+// ten-thousandth of its distance when that is more, along the view axis: a double sided sheet has no back faces to cull, and its hull must
+// lose the depth test against the sheet itself. clip.z is linear in the view depth for both projections, so the push is a distance
+// (the gradient of clip.z is the same everywhere), and it does not grow with the far plane of an orthographic camera.
+// Width 0 (the silhouette pass) leaves the vertex where it is.
 vec4 outlineClip(mat4 view_proj, vec3 world, vec3 world_normal, float width, vec4 pixel) {
     vec4 clip = view_proj * vec4(world, 1.0);
-    if (width <= 0.0) {
-        clip.z *= 1.0 + 1e-4;
-        return clip;
-    }
-    // The normal's direction in pixels, so a wide viewport does not stretch the outline.
-    vec2 d = (view_proj * vec4(world_normal, 0.0)).xy * pixel.zw;
-    d *= inversesqrt(max(dot(d, d), 1e-12));
-    clip.xy += d * (width * pixel.xy) * clip.w;
-    clip.z *= 1.0 - 1e-4;
+    if (width <= 0.0) return clip;
+    vec4 nc = view_proj * vec4(world_normal, 0.0);
+    // d(clip.xy / clip.w) along the normal, in pixels, so a wide viewport does not stretch the outline.
+    vec2 d = (nc.xy * clip.w - clip.xy * nc.w) * pixel.zw;
+    d *= inversesqrt(max(dot(d, d), 1e-20));
+    float w = abs(clip.w);
+    clip.xy += d * (width * pixel.xy) * w;
+    float push = 1e-4 * max(w, 10.0);
+    clip.z -= push * length(vec3(view_proj[0][2], view_proj[1][2], view_proj[2][2]));
     return clip;
 }

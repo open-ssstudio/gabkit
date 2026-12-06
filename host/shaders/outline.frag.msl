@@ -1,10 +1,28 @@
-// GabKit source SHA-256: e82fce5f70d8f77dbc0e7a7859ec98e62f467ac73685ced4f4f9cadc98c8c6cd
+// GabKit source SHA-256: 7efe1658aa058ed4c12ad978380f445642a8bf1587b6c728359adf9a5fcd4d90
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
 #include <simd/simd.h>
 
 using namespace metal;
+
+struct ClassicFog
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct ClassicFog_1
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
 
 struct Scene
 {
@@ -14,6 +32,7 @@ struct Scene
     float4 ground;
     float4 camera;
     float4 misc;
+    ClassicFog_1 cfog;
 };
 
 struct main0_out
@@ -24,7 +43,47 @@ struct main0_out
 struct main0_in
 {
     float4 v_color [[user(locn0), flat]];
+    float3 v_world [[user(locn1)]];
 };
+
+static inline __attribute__((always_inline))
+float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
+{
+    float d;
+    if (f.mode.x > 1.5)
+    {
+        d = length(world.xz - f.eye.xz);
+    }
+    else
+    {
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
+    }
+    float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
+    if (t >= 1.0)
+    {
+        return f.color.w;
+    }
+    if (f.curve.z > 1.5)
+    {
+        float u = f.curve.w * t;
+        t = (1.0 - exp((-u) * u)) * f.mode.w;
+    }
+    else
+    {
+        if (f.curve.z > 0.5)
+        {
+            t = (1.0 - exp((-f.curve.w) * t)) * f.mode.w;
+        }
+    }
+    return fast::min(t, 1.0) * f.color.w;
+}
 
 static inline __attribute__((always_inline))
 float3 linearToSrgb(thread float3& c)
@@ -33,21 +92,32 @@ float3 linearToSrgb(thread float3& c)
     return mix(c * 12.9200000762939453125, (powr(c, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), c));
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _46 [[buffer(0)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Scene& _162 [[buffer(0)]])
 {
     main0_out out = {};
     float3 color = in.v_color.xyz;
-    if (_46.misc.x > 1.5)
+    if (_162.cfog.color.w > 0.0)
+    {
+        ClassicFog param;
+        param.color = _162.cfog.color;
+        param.curve = _162.cfog.curve;
+        param.mode = _162.cfog.mode;
+        param.view_z = _162.cfog.view_z;
+        param.eye = _162.cfog.eye;
+        float3 param_1 = in.v_world;
+        color = mix(color, _162.cfog.color.xyz, float3(classicFogFactor(param, param_1)));
+    }
+    if (_162.misc.x > 1.5)
     {
         color = powr(fast::max(color, float3(0.0)), float3(0.4545454680919647216796875));
     }
     else
     {
-        if (_46.misc.x > 0.5)
+        if (_162.misc.x > 0.5)
         {
-            float3 param = color;
-            float3 _74 = linearToSrgb(param);
-            color = _74;
+            float3 param_2 = color;
+            float3 _216 = linearToSrgb(param_2);
+            color = _216;
         }
     }
     out.out_color = float4(color, in.v_color.w);

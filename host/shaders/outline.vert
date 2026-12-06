@@ -7,6 +7,7 @@
 layout(location=0) in vec3 a_position;
 layout(location=1) in vec4 a_normal;
 layout(location=0) flat out mediump vec4 v_color;
+layout(location=1) out vec3 v_world;
 #ifdef CLIP
 // Wading clip, as pbr-clip.vert.
 out gl_PerVertex {
@@ -38,6 +39,7 @@ void main() {
     float flip = dot(c0, n0) < 0.0 ? -1.0 : 1.0;
     vec3 normal = mat3(n0, cross(c2, c0), cross(c0, c1)) * flip * a_normal.xyz;
     v_color = w3;
+    v_world = world;
     gl_Position = outlineClip(view_proj, world, normal, w4.x, pixel);
 #ifdef CLIP
     bool wade = (floatBitsToUint(w5.z) >> 31u) != 0u;

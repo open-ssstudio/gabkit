@@ -1429,8 +1429,12 @@ pub const SceneDraw = struct {
     draws_begin: u32,
     draws_blended: u32,
     draws_end: u32,
-    /// The scene's outline and silhouette draws, `fx_begin..fx_end` of `State.fx_draws`; drawn after the opaque ones.
+    /// The opaque draws from here to `draws_blended` belong to instances with a silhouette: they come after the silhouette pass.
+    draws_late: u32 = 0,
+    /// The scene's outline and silhouette draws, `fx_begin..fx_end` of `State.fx_draws`: the silhouettes (`fx_begin..fx_outline`) go between the
+    /// two opaque groups, the outlines (`fx_outline..fx_end`) after them.
     fx_begin: u32 = 0,
+    fx_outline: u32 = 0,
     fx_end: u32 = 0,
     /// The scene is lit: the lit pipelines draw it and `lit_extra` feeds them. Its shadow maps are the views
     /// `shadow_begin..shadow_end` of the state's `shadow_views`.
@@ -1571,6 +1575,11 @@ fn outlineFx(o: ?Outline) ?Fx {
     return .{ .color = fxColor(v.color) orelse return null, .width = @min(v.width, outline_max_width) };
 }
 
+/// Whether a primitive of this variant draws after its instance's silhouette: one that has a silhouette (`addFxItems` takes only opaque variants).
+fn lateGroup(variant: u8, silhouette: ?Silhouette) bool {
+    return variant < 2 and silhouetteFx(silhouette) != null;
+}
+
 fn silhouetteFx(o: ?Silhouette) ?Fx {
     const v = o orelse return null;
     return .{ .color = fxColor(v.color) orelse return null, .width = 0 };
@@ -1593,6 +1602,34 @@ fn fxIndex(geo: FxGeo, outline: bool, double: bool, wide: bool) usize {
 }
 
 const FxKey = struct { geo: FxGeo, kind: u8, wide: bool };
+
+/// What `Drawer.prepareOutline` builds: the pipelines of the outline and the silhouette for static meshes, and for the kinds of geometry named.
+/// The pipelines of a scene's instances that are not named are still built, at the first frame that uses them.
+pub const OutlineHint = struct {
+    outline: bool = true,
+    silhouette: bool = true,
+    /// GPU skinned models, with the usual narrow joint indices.
+    skinned: bool = true,
+    /// Skinned models of more than 255 joints.
+    wide_skin: bool = false,
+    /// VAT crowds.
+    vat: bool = true,
+    /// Double sided materials (thin sheets such as leaves and cloth).
+    double_sided: bool = false,
+
+    fn mask(h: OutlineHint) u32 {
+        var m: u32 = 0;
+        for (0..fx_count) |i| {
+            const k = fxKey(i);
+            if (if (k.kind >= 2) !h.outline else !h.silhouette) continue;
+            if (k.kind & 1 == 1 and !h.double_sided) continue;
+            if (k.geo == .skin and !(h.skinned and (h.wide_skin or !k.wide))) continue;
+            if (k.geo == .vat and !h.vat) continue;
+            m |= @as(u32, 1) << @intCast(i);
+        }
+        return m;
+    }
+};
 
 /// `fxIndex` backwards: `kind` is 0 and 1 for the silhouette of a single and a double sided primitive, 2 and 3 for the outline.
 fn fxKey(i: usize) FxKey {
@@ -1930,6 +1967,10 @@ pub const State = struct {
     fx_items: std.ArrayList(SortItem) = .empty,
     /// The outline pipelines some frame has needed (bits of `fxIndex`); `ensureFx` builds them at the frame boundary.
     fx_mask: u32 = 0,
+    /// The outline pipelines that failed to build (bits of `fxIndex`): never asked for again, and their draws are skipped.
+    fx_failed: u32 = 0,
+    /// Tests: the next `ensureFx` fails as if the driver refused the pipelines.
+    fail_fx_build: bool = false,
     records: std.ArrayList(Record) = .empty,
     vertices: std.ArrayList(BillboardVertex) = .empty,
     /// The frame's skin palettes: each skinned instance drawn appends its joints' matrices once.
@@ -1939,6 +1980,7 @@ pub const State = struct {
     /// The most bytes of atlas `loadVat` takes (`default_max_vat_bytes`; a test lowers it to trip the error with a small blob).
     max_vat_bytes: usize = default_max_vat_bytes,
     items: std.ArrayList(SortItem) = .empty,
+    bb_items: std.ArrayList(SortItem) = .empty,
     skin_items: std.ArrayList(SortItem) = .empty,
     vat_items: std.ArrayList(SortItem) = .empty,
     blend_items: std.ArrayList(SortItem) = .empty,
@@ -2176,6 +2218,7 @@ pub const State = struct {
         s.records.deinit(s.a);
         s.vertices.deinit(s.a);
         s.items.deinit(s.a);
+        s.bb_items.deinit(s.a);
         s.blend_items.deinit(s.a);
         s.sort_tmp.deinit(s.a);
         s.bb_textures.deinit(s.a);
@@ -2910,8 +2953,9 @@ pub const State = struct {
     }
 
     /// Makes the draws of `fx_items`: one record per item, in group order, so the items of one group become one instanced draw.
-    fn buildFx(s: *State, scene: *const Scene3d, clip_on: bool) void {
-        if (s.fx_items.items.len == 0) return;
+    /// Returns the index in `fx_draws` where the outlines begin (the silhouettes sort first).
+    fn buildFx(s: *State, scene: *const Scene3d, clip_on: bool) u32 {
+        if (s.fx_items.items.len == 0) return @intCast(s.fx_draws.items.len);
         sortItems(s.fx_items.items, s.sort_tmp.allocatedSlice());
         const begin = s.fx_draws.items.len;
         var last: u64 = std.math.maxInt(u64);
@@ -2940,7 +2984,8 @@ pub const State = struct {
                 },
             }
             const prim = &s.meshRec(mesh).?.prims[item.b];
-            s.fx_mask |= @as(u32, 1) << @intCast(fxIndex(geo, outline, prim.variant & 1 == 1, prim.skin_wide));
+            const bit = @as(u32, 1) << @intCast(fxIndex(geo, outline, prim.variant & 1 == 1, prim.skin_wide));
+            if (s.fx_failed & bit == 0) s.fx_mask |= bit;
             if (outline) s.stats.outlines += 1 else s.stats.silhouettes += 1;
             const first: u32 = @intCast(s.records.items.len);
             s.records.appendAssumeCapacity(fxRecord(base, fx, geo == .vat));
@@ -2951,6 +2996,12 @@ pub const State = struct {
             }
             last = group;
         }
+        var first_outline = s.fx_draws.items.len;
+        for (s.fx_draws.items[begin..], begin..) |d, i| if (d.outline) {
+            first_outline = i;
+            break;
+        };
+        return @intCast(first_outline);
     }
 
     /// The vertex stage of the outline and silhouette pass for a kind of geometry: the one that writes the clip distance where the device has it.
@@ -2966,6 +3017,7 @@ pub const State = struct {
     /// Builds the outline and silhouette pipelines a frame has asked for (`fx_mask`) and a target format lacks. Frame boundary only (`stage`).
     fn ensureFx(s: *State, device: dev.Device) !void {
         if (s.fx_mask == 0) return;
+        if (s.fail_fx_build) return error.FxBuildFailed;
         for (&s.pipes) |*set| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
             var missing = false;
@@ -2984,6 +3036,29 @@ pub const State = struct {
                 slot.* = try createFx(device, vertex[g].?, fs, set.format, key.kind, if (key.geo == .skin) key.wide else null);
             }
         }
+    }
+
+    /// A failed outline pipeline must not fail every frame: logs it once, remembers the missing ones so nothing asks for them again, and goes
+    /// on without them (`encodeFx` skips a null pipeline, so the instance is drawn without its outline or silhouette).
+    fn failFx(s: *State, err: anyerror) void {
+        var missing: u32 = 0;
+        for (&s.pipes) |*set| {
+            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
+            for (set.fx, 0..) |p, k| {
+                if (p == null and s.fx_mask & (@as(u32, 1) << @intCast(k)) != 0) missing |= @as(u32, 1) << @intCast(k);
+            }
+        }
+        if (missing == 0) return;
+        dev.Health.report("outline pipelines {x} could not be created ({s}); those instances draw without their outline or silhouette", .{ missing, hostlog.errorText(err) });
+        s.fx_failed |= missing;
+        s.fx_mask &= ~missing;
+    }
+
+    /// Builds the outline and silhouette pipelines `hint` names for every target format now, so a loading screen pays for them.
+    /// Frame boundary only. A failure is returned, and nothing is marked failed.
+    pub fn prepareFx(s: *State, device: dev.Device, hint: OutlineHint) !void {
+        s.fx_mask |= hint.mask() & ~s.fx_failed;
+        try s.ensureFx(device);
     }
 
     /// An outline (`kind` 2 and 3) or silhouette (0 and 1) pipeline for a single (even kinds) or double sided primitive. Both blend their colour's
@@ -3463,7 +3538,8 @@ pub const State = struct {
         try s.vat_items.ensureTotalCapacity(s.a, prims);
         try s.vat_cache.ensureTotalCapacity(s.a, vat_instances);
         try s.vat_cached.ensureTotalCapacity(s.a, vat_instances);
-        try s.items.ensureTotalCapacity(s.a, prims + billboards);
+        try s.items.ensureTotalCapacity(s.a, prims);
+        try s.bb_items.ensureTotalCapacity(s.a, billboards);
         try s.blend_items.ensureTotalCapacity(s.a, prims + billboards);
         try s.sort_tmp.ensureTotalCapacity(s.a, @max(prims + billboards, fx));
         if (fx != 0) {
@@ -3602,7 +3678,7 @@ pub const State = struct {
                 } else {
                     // Group (variant 3 bits, mesh slot 16, primitive 13) in the high 32 bits, so equal ones sit together;
                     // then front to back. `loadMesh` keeps a model's primitives under `max_prims`.
-                    const group: u64 = (@as(u64, prim.variant) << 29) | (@as(u64, @intCast(s.slotOf(inst.mesh).?)) << 13) | @as(u64, @intCast(pi));
+                    const group: u64 = (@as(u64, prim.variant) << 29) | (@as(u64, @intFromBool(lateGroup(prim.variant, inst.silhouette))) << 31) | (@as(u64, @intCast(s.slotOf(inst.mesh).?)) << 13) | @as(u64, @intCast(pi));
                     const list = if (skinned) &s.skin_items else &s.items;
                     list.appendAssumeCapacity(.{ .key = (group << 32) | depthBits(distance), .a = @intCast(n), .b = @intCast(pi) });
                 }
@@ -3658,98 +3734,109 @@ pub const State = struct {
                 if (prim.variant >= 4) {
                     s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = vat_marker | @as(u32, @intCast(pi)) });
                 } else {
-                    const group: u64 = (@as(u64, prim.variant) << 29) | (vat_slot << 13) | @as(u64, @intCast(pi));
+                    const group: u64 = (@as(u64, prim.variant) << 29) | (@as(u64, @intFromBool(lateGroup(prim.variant, inst.silhouette))) << 31) | (vat_slot << 13) | @as(u64, @intCast(pi));
                     s.vat_items.appendAssumeCapacity(.{ .key = (group << 32) | depthBits(distance), .a = @intCast(n), .b = @intCast(pi) });
                 }
             }
         }
         vat_counted.end();
         // Opaque and masked draws, the crowd first, then skinned ones, then the static meshes, each grouped.
-        var last_key: u64 = std.math.maxInt(u64);
         sortItems(s.vat_items.items, s.sort_tmp.allocatedSlice());
-        // The group (variant, VAT slot, primitive) is the key's high half: an item of the previous item's group only appends
-        // its cached record, without touching the instance.
-        for (s.vat_items.items) |item| {
-            const group = item.key >> 32;
-            const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(s.vat_cache.items[item.a]);
-            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .vat) {
-                s.draws.items[s.draws.items.len - 1].count += 1;
-            } else {
-                const inst = &scene.vat_instances[item.a];
-                const vat = s.vatRec(inst.vat).?;
-                const prim = &s.meshRec(vat.mesh).?.prims[item.b];
-                s.anim_mask |= vatBit(prim.variant);
-                s.draws.appendAssumeCapacity(.{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
-            }
-            last_key = group;
-        }
-        last_key = std.math.maxInt(u64);
         sortItems(s.skin_items.items, s.sort_tmp.allocatedSlice());
-        for (s.skin_items.items) |item| {
-            const inst = &scene.instances[item.a];
-            const rec = s.meshRec(inst.mesh).?;
-            const prim = &rec.prims[item.b];
-            const group = item.key >> 32;
-            const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(skinRecord(inst, s.skin_base.items[item.a], clip_on and inst.wade));
-            s.anim_mask |= skinBit(prim.variant, prim.skin_wide);
-            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .skin) {
-                s.draws.items[s.draws.items.len - 1].count += 1;
-            } else {
-                s.draws.appendAssumeCapacity(.{ .kind = .skin, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
-            }
-            last_key = group;
-        }
         sortItems(s.items.items, s.sort_tmp.allocatedSlice());
-        // The static meshes come last: they are mostly the ground and the walls behind the characters, and what the characters
-        // already cover fails the depth test before it is shaded (a tiler shades what the early depth test lets through).
-        last_key = std.math.maxInt(u64);
-        for (s.items.items) |item| {
-            const inst = &scene.instances[item.a];
-            const rec = s.meshRec(inst.mesh).?;
-            const prim = &rec.prims[item.b];
-            const group = item.key >> 32;
-            const record_index: u32 = @intCast(s.records.items.len);
-            s.records.appendAssumeCapacity(recordOf(inst, prim, clip_on and inst.wade));
-            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .mesh) {
-                s.draws.items[s.draws.items.len - 1].count += 1;
-            } else {
-                s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
-            }
-            last_key = group;
-        }
-        // Billboards: alpha-tested ones now, blended ones with the blended meshes.
+        // The instances with a silhouette draw last (bit 31 of the group): the silhouette is drawn after everything else and before them, so
+        // the depth it tests holds the scene and not the character's own parts. The billboards sit between the two passes.
+        var draws_late: u32 = 0;
         const toward = BillboardBasis.of(&cam).withPixels(&cam, vp, s.pixel_grid);
-        s.items.clearRetainingCapacity();
-        s.bb_textures.clearRetainingCapacity();
-        for (scene.billboards, 0..) |bb, n| {
-            const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
-            const distance = -view.transformPoint(p).z;
-            var radius: f32 = undefined;
-            if (bb.pixel_scale == null) {
-                radius = billboardRadius(bb);
-            } else {
-                var placed = bb;
-                toward.resolvePixels(&placed);
-                radius = billboardRadius(placed);
+        for (0..2) |late_pass| {
+            var last_key: u64 = std.math.maxInt(u64);
+            // The group (variant, VAT slot, primitive) is the key's high half: an item of the previous item's group only appends
+            // its cached record, without touching the instance.
+            for (s.vat_items.items) |item| {
+                const group = item.key >> 32;
+                if ((group >> 31) != late_pass) continue;
+                const record_index: u32 = @intCast(s.records.items.len);
+                s.records.appendAssumeCapacity(s.vat_cache.items[item.a]);
+                if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .vat) {
+                    s.draws.items[s.draws.items.len - 1].count += 1;
+                } else {
+                    const inst = &scene.vat_instances[item.a];
+                    const vat = s.vatRec(inst.vat).?;
+                    const prim = &s.meshRec(vat.mesh).?.prims[item.b];
+                    s.anim_mask |= vatBit(prim.variant);
+                    s.draws.appendAssumeCapacity(.{ .kind = .vat, .mesh = @intCast(s.slotOf(vat.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1, .aux = @intCast(s.vatSlotOf(inst.vat).?) });
+                }
+                last_key = group;
             }
-            if (!frustum.containsPoint(p) and frustum.cullSphere(.{ .center = p, .radius = radius }) == .outside) continue;
-            s.stats.billboards += 1;
-            if (bb.blend) {
-                s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = 0xFFFF_FFFF });
-            } else {
-                const tex: u64 = for (s.bb_textures.items, 0..) |seen, i| {
-                    if (seen == bb.texture.handle) break i;
-                } else blk: {
-                    s.bb_textures.appendAssumeCapacity(bb.texture.handle);
-                    break :blk s.bb_textures.items.len - 1;
-                };
-                s.items.appendAssumeCapacity(.{ .key = (tex << 32) | (depthBits(distance) & 0xFFFF_FFFF), .a = @intCast(n), .b = 0 });
+            last_key = std.math.maxInt(u64);
+            for (s.skin_items.items) |item| {
+                const inst = &scene.instances[item.a];
+                const rec = s.meshRec(inst.mesh).?;
+                const prim = &rec.prims[item.b];
+                const group = item.key >> 32;
+                if ((group >> 31) != late_pass) continue;
+                const record_index: u32 = @intCast(s.records.items.len);
+                s.records.appendAssumeCapacity(skinRecord(inst, s.skin_base.items[item.a], clip_on and inst.wade));
+                s.anim_mask |= skinBit(prim.variant, prim.skin_wide);
+                if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .skin) {
+                    s.draws.items[s.draws.items.len - 1].count += 1;
+                } else {
+                    s.draws.appendAssumeCapacity(.{ .kind = .skin, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+                }
+                last_key = group;
+            }
+            // The static meshes come last: they are mostly the ground and the walls behind the characters, and what the characters
+            // already cover fails the depth test before it is shaded (a tiler shades what the early depth test lets through).
+            last_key = std.math.maxInt(u64);
+            for (s.items.items) |item| {
+                const inst = &scene.instances[item.a];
+                const rec = s.meshRec(inst.mesh).?;
+                const prim = &rec.prims[item.b];
+                const group = item.key >> 32;
+                if ((group >> 31) != late_pass) continue;
+                const record_index: u32 = @intCast(s.records.items.len);
+                s.records.appendAssumeCapacity(recordOf(inst, prim, clip_on and inst.wade));
+                if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .mesh) {
+                    s.draws.items[s.draws.items.len - 1].count += 1;
+                } else {
+                    s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+                }
+                last_key = group;
+            }
+            if (late_pass == 0) {
+            // Billboards: alpha-tested ones now, blended ones with the blended meshes.
+            s.bb_items.clearRetainingCapacity();
+            s.bb_textures.clearRetainingCapacity();
+            for (scene.billboards, 0..) |bb, n| {
+                const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
+                const distance = -view.transformPoint(p).z;
+                var radius: f32 = undefined;
+                if (bb.pixel_scale == null) {
+                    radius = billboardRadius(bb);
+                } else {
+                    var placed = bb;
+                    toward.resolvePixels(&placed);
+                    radius = billboardRadius(placed);
+                }
+                if (!frustum.containsPoint(p) and frustum.cullSphere(.{ .center = p, .radius = radius }) == .outside) continue;
+                s.stats.billboards += 1;
+                if (bb.blend) {
+                    s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = 0xFFFF_FFFF });
+                } else {
+                    const tex: u64 = for (s.bb_textures.items, 0..) |seen, i| {
+                        if (seen == bb.texture.handle) break i;
+                    } else blk: {
+                        s.bb_textures.appendAssumeCapacity(bb.texture.handle);
+                        break :blk s.bb_textures.items.len - 1;
+                    };
+                    s.bb_items.appendAssumeCapacity(.{ .key = (tex << 32) | (depthBits(distance) & 0xFFFF_FFFF), .a = @intCast(n), .b = 0 });
+                }
+            }
+            sortItems(s.bb_items.items, s.sort_tmp.allocatedSlice());
+            for (s.bb_items.items) |item| s.addBillboard(&scene.billboards[item.a], toward, draws_begin);
+                draws_late = @intCast(s.draws.items.len);
             }
         }
-        sortItems(s.items.items, s.sort_tmp.allocatedSlice());
-        for (s.items.items) |item| s.addBillboard(&scene.billboards[item.a], toward, draws_begin);
         const draws_blended: u32 = @intCast(s.draws.items.len);
         sortItems(s.blend_items.items, s.sort_tmp.allocatedSlice());
         for (s.blend_items.items) |item| {
@@ -3842,7 +3929,7 @@ pub const State = struct {
         }
         const draws_end: u32 = @intCast(s.draws.items.len);
         const fx_begin: u32 = @intCast(s.fx_draws.items.len);
-        s.buildFx(&scene, clip_on);
+        const fx_outline = s.buildFx(&scene, clip_on);
         const fx_end: u32 = @intCast(s.fx_draws.items.len);
         const caster_draws_begin: u32 = @intCast(s.shadow_draws.items.len);
         // Lights and shadows: the cluster grid, the shadow maps and their casters; null leaves the scene as it always was.
@@ -3967,7 +4054,9 @@ pub const State = struct {
             .draws_begin = draws_begin,
             .draws_blended = draws_blended,
             .draws_end = draws_end,
+            .draws_late = draws_late,
             .fx_begin = fx_begin,
+            .fx_outline = fx_outline,
             .fx_end = fx_end,
             .lit = lit_surface,
             .slim = slim_kind,
@@ -6063,7 +6152,7 @@ pub const State = struct {
         s.sizeFog();
         try s.ensureFog(device);
         try s.ensureAnim(device);
-        try s.ensureFx(device);
+        s.ensureFx(device) catch |err| s.failFx(err);
         // After `prepareLights` nothing slim is built in play: the full pipelines draw until a slim one exists.
         try s.ensureLitSets(device, if (s.lit_prepared) 0 else slim_per_frame);
         try s.ensureShadow(device);
@@ -6258,6 +6347,9 @@ pub const State = struct {
             sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
         }
         const bufs = s.bufs[slot];
+        const fx_pipes = &s.pipes[pipeIndex(format)].fx;
+        // One logical pixel in clip space, and the box in target pixels: the outline's width unit.
+        const fx_pixel: [4]f32 = .{ 2 * sx / @as(f32, @floatFromInt(box[2])), 2 * sy / @as(f32, @floatFromInt(box[3])), @floatFromInt(box[2]), @floatFromInt(box[3]) };
         const pipe_set = pipes.?;
         // A scene with no shadow maps draws its lit geometry through the slim twin of each full pipeline once that exists.
         const slim_set: ?*const SlimPipes = if (s.slim and scene.slim != .none and lit) blk: {
@@ -6276,9 +6368,10 @@ pub const State = struct {
             if (e.vtable.draw_in_pass_opaque != null) break true;
         } else false;
         const split = scene.draws_blended;
-        const phases = [_][]const Draw{ s.draws.items[scene.draws_begin..split], s.draws.items[split..scene.draws_end] };
+        // Opaque draws, then the silhouettes, then the opaque draws of the instances that have one, then the outlines; then the blended draws.
+        const phases = [_][]const Draw{ s.draws.items[scene.draws_begin..scene.draws_late], s.draws.items[scene.draws_late..split], s.draws.items[split..scene.draws_end] };
         for (phases, 0..) |phase, phase_index| {
-            if (phase_index != 0 and has_opaque) {
+            if (phase_index == 2 and has_opaque) {
                 if (pass) |rp| {
                     const zone = profiler.zone("host.scene3d.hooks.opaque");
                     defer zone.end();
@@ -6292,7 +6385,7 @@ pub const State = struct {
                     if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
                 }
             }
-            if (phase_index != 0 and split_pass and phase.len != 0) {
+            if (phase_index == 2 and split_pass and phase.len != 0) {
                 // Debug split: the second pass loads what the first stored, so a tiler times the two groups apart (at the cost of that store and load).
                 sdl.SDL_EndGPURenderPass(pass);
                 _ = gpu_timing.label(cmd, .scene3d_blended);
@@ -6317,7 +6410,12 @@ pub const State = struct {
                 pushScene(cmd, lit, &lit_full, &scene_full);
                 if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
             }
-            const phase_zone = if (phase_index == 0) profiler.zone("host.scene3d.opaque") else profiler.zone("host.scene3d.blended");
+            if (phase_index == 1 and scene.fx_begin != scene.fx_outline) {
+                // The silhouettes: against the opaque scene without the instances that have one, so they never show through their own parts.
+                draws += s.encodeFx(cmd, pass, &bufs, scene_full, fx_pipes, &scene, scene.fx_begin, scene.fx_outline, view_proj, fx_pixel, &slot0_billboard);
+                active = null;
+            }
+            const phase_zone = if (phase_index != 2) profiler.zone("host.scene3d.opaque") else profiler.zone("host.scene3d.blended");
             defer phase_zone.end();
             for (phase) |*d| switch (d.kind) {
                 .mesh => {
@@ -6439,15 +6537,9 @@ pub const State = struct {
                     draws += 1;
                 },
             };
-            if (phase_index == 0 and scene.fx_end != scene.fx_begin) {
-                // The silhouettes and outlines come after the opaque draws, so the depth they test is the whole opaque scene's.
-                if (slot0_billboard) {
-                    pushScene(cmd, lit, &lit_full, &scene_full);
-                    slot0_billboard = false;
-                }
-                const set = &s.pipes[pipeIndex(format)];
-                const pixel: [4]f32 = .{ 2 * sx / @as(f32, @floatFromInt(box[2])), 2 * sy / @as(f32, @floatFromInt(box[3])), @floatFromInt(box[2]), @floatFromInt(box[3]) };
-                draws += s.encodeFx(cmd, pass, &bufs, &set.fx, &scene, view_proj, pixel);
+            if (phase_index == 1 and scene.fx_end != scene.fx_outline) {
+                // The outlines come after every opaque draw, so they test the depth of the scene and the characters.
+                draws += s.encodeFx(cmd, pass, &bufs, scene_full, fx_pipes, &scene, scene.fx_outline, scene.fx_end, view_proj, fx_pixel, &slot0_billboard);
                 active = null;
             }
         }
@@ -6473,12 +6565,15 @@ pub const State = struct {
     }
 
     /// The scene's silhouette and outline draws (docs/3d.md "Outline and see-through silhouette"), into the colour pass. Returns the draw calls made.
-    fn encodeFx(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, pass: ?*sdl.SDL_GPURenderPass, bufs: *const SlotBuffers, pipes: *const [fx_count]?*sdl.SDL_GPUGraphicsPipeline, scene: *const SceneDraw, view_proj: [16]f32, pixel: [4]f32) usize {
+    fn encodeFx(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, pass: ?*sdl.SDL_GPURenderPass, bufs: *const SlotBuffers, scene_full: SceneFull, pipes: *const [fx_count]?*sdl.SDL_GPUGraphicsPipeline, scene: *const SceneDraw, from: u32, to: u32, view_proj: [16]f32, pixel: [4]f32, slot0_billboard: *bool) usize {
         const zone = profiler.zone("host.scene3d.fx");
         defer zone.end();
         var made: usize = 0;
         var active: ?*sdl.SDL_GPUGraphicsPipeline = null;
-        for (s.fx_draws.items[scene.fx_begin..scene.fx_end]) |*d| {
+        // The fragment stage reads the unlit scene block (the encoding and the classic fog). A lit scene's draws push theirs again when they bind.
+        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &scene_full, @sizeOf(SceneFull));
+        slot0_billboard.* = true;
+        for (s.fx_draws.items[from..to]) |*d| {
             const rec = &s.meshes.items[d.mesh].rec.?;
             const prim = &rec.prims[d.prim];
             const p = pipes[fxIndex(d.geo, d.outline, prim.variant & 1 == 1, prim.skin_wide)] orelse continue;

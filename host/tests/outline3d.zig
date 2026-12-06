@@ -53,7 +53,9 @@ fn count(shot: *const Shot, x0: usize, x1: usize, comptime test_fn: fn ([3]u8) b
     return n;
 }
 
-/// A closed cube of 1 m, with smooth corner normals (diagonal, so a vertex moves `width` pixels along the diagonal and its edge by about 0.7 of it), as a skinned model (one joint), as its VAT (a still clip, a second frame the same) and plain.
+/// Two closed cubes of 1 m, the second 1.2 m behind the first and 0.3 m to the right, so the model is not convex: seen from the front the first cube hides a
+/// part of the second. Smooth corner normals (diagonal, so a vertex moves `width` pixels along the diagonal and its edge by about 0.7 of it). It is a skinned model
+/// (one joint), its VAT (a still clip, a second frame the same) and plain.
 /// The animation fixture's strip is a flat sheet, which an outline cannot grow: its normals face the camera.
 const Strip = struct {
     mesh: gpu.MeshId,
@@ -62,15 +64,16 @@ const Strip = struct {
     bytes: []u8,
     vat_bytes: []u8,
 
-    const corner_count = 8;
+    const corner_count = 16;
 
     fn corner(i: usize) [3]f32 {
-        return .{ if (i & 1 != 0) 0.5 else -0.5, if (i & 2 != 0) 0.5 else -0.5, if (i & 4 != 0) 0.5 else -0.5 };
+        const back: f32 = if (i >= 8) 1 else 0;
+        return .{ (if (i & 1 != 0) @as(f32, 0.5) else -0.5) + 0.3 * back, if (i & 2 != 0) 0.5 else -0.5, (if (i & 4 != 0) @as(f32, 0.5) else -0.5) - 1.2 * back };
     }
 
     fn normal(i: usize) [3]f32 {
-        const c = corner(i);
-        return .{ c[0] * 1.7320508, c[1] * 1.7320508, c[2] * 1.7320508 };
+        const k = i % 8;
+        return .{ if (k & 1 != 0) 0.57735026 else -0.57735026, if (k & 2 != 0) 0.57735026 else -0.57735026, if (k & 4 != 0) 0.57735026 else -0.57735026 };
     }
 
     fn snorm(v: f32) i16 {
@@ -78,10 +81,13 @@ const Strip = struct {
     }
 
     /// The 12 triangles, wound counter-clockwise seen from outside.
-    fn indices() [36]u16 {
+    fn indices() [72]u16 {
         const faces = [6][4]u16{ .{ 1, 3, 7, 5 }, .{ 0, 4, 6, 2 }, .{ 2, 6, 7, 3 }, .{ 0, 1, 5, 4 }, .{ 4, 5, 7, 6 }, .{ 0, 2, 3, 1 } };
-        var out: [36]u16 = undefined;
-        for (faces, 0..) |f, k| out[k * 6 ..][0..6].* = .{ f[0], f[1], f[2], f[0], f[2], f[3] };
+        var out: [72]u16 = undefined;
+        for (0..2) |cube| for (faces, 0..) |f, k| {
+            const b: u16 = @intCast(cube * 8);
+            out[cube * 36 + k * 6 ..][0..6].* = .{ b + f[0], b + f[1], b + f[2], b + f[0], b + f[2], b + f[3] };
+        };
         return out;
     }
 
@@ -91,7 +97,7 @@ const Strip = struct {
             const b = out[i * format.vertex_stride ..][0..format.vertex_stride];
             for (corner(i), 0..) |x, k| std.mem.writeInt(u32, b[k * 4 ..][0..4], @bitCast(x), .little);
             const n = normal(i);
-            const n4 = [4]i16{ snorm(n[0] / 1.7320508), snorm(n[1] / 1.7320508), snorm(n[2] / 1.7320508), 0 };
+            const n4 = [4]i16{ snorm(n[0]), snorm(n[1]), snorm(n[2]), 0 };
             const t4 = [4]i16{ 32767, 0, 0, 32767 };
             for (n4, 0..) |x, k| std.mem.writeInt(i16, b[format.vertex_normal_offset + k * 2 ..][0..2], x, .little);
             for (t4, 0..) |x, k| std.mem.writeInt(i16, b[format.vertex_tangent_offset + k * 2 ..][0..2], x, .little);
@@ -117,8 +123,8 @@ const Strip = struct {
         errdefer a.free(bytes);
         const mesh = try drawer.loadMesh(bytes, null);
         var texels: [2 * corner_count][4]u16 = undefined;
-        const lo = [3]f32{ -0.5, -0.5, -0.5 };
-        const hi = [3]f32{ 0.5, 0.5, 0.5 };
+        const lo = [3]f32{ -0.5, -0.5, -1.7 };
+        const hi = [3]f32{ 0.8, 0.5, 0.5 };
         for (0..2) |f| for (0..corner_count) |i| {
             const q = vat.quantizePosition(lo, hi, corner(i));
             texels[f * corner_count + i] = .{ q[0], q[1], q[2], vat.encodeNormal(normal(i)) };
@@ -168,8 +174,12 @@ const Setup = struct {
     }
 
     fn scene(l: *const Setup, eye: Vec3) gpu.Scene3d {
+        return l.sceneWith(lookCamera(eye));
+    }
+
+    fn sceneWith(l: *const Setup, camera: g3.Camera) gpu.Scene3d {
         return .{
-            .camera = lookCamera(eye),
+            .camera = camera,
             .clear = .{ .color_depth = grey },
             .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } },
             .instances = l.inst[0..l.n_inst],
@@ -186,12 +196,26 @@ fn shoot(rig: *Rig, scene: gpu.Scene3d) !Shot {
 
 /// The width in pixels of the red run left of the subject on the middle row: from the first red pixel to the first one that is not red.
 fn ringWidth(shot: *const Shot) usize {
+    return ringWith(shot, isRed);
+}
+
+fn ringWith(shot: *const Shot, comptime red: fn ([3]u8) bool) usize {
     const y = size / 2;
     var x: usize = 0;
-    while (x < size and !isRed(pixel(shot, x, y))) x += 1;
+    while (x < size and !red(pixel(shot, x, y))) x += 1;
     var n: usize = 0;
-    while (x + n < size and isRed(pixel(shot, x + n, y))) n += 1;
+    while (x + n < size and red(pixel(shot, x + n, y))) n += 1;
     return n;
+}
+
+fn isRedish(c: [3]u8) bool {
+    return c[0] > 140 and c[1] < 100 and c[2] < 100;
+}
+
+fn orthoCamera(eye: Vec3) g3.Camera {
+    var cam = g3.Camera.ortho(4, 1.0, 0.1, 1000, .metal);
+    cam.lookAt(eye, Vec3.zero, Vec3.unit_y);
+    return cam;
 }
 
 const strip_world = Mat4.identity;
@@ -213,8 +237,8 @@ test "an outline is a ring of its width in pixels on every kind of subject, and 
         // The ring is about 4 pixels (the strip is narrow, so its own pixels are the part that is not red).
         const w = ringWidth(&outlined);
         try testing.expect(w >= 3 and w <= 5);
-        // The outline adds pixels only where the plain frame was background.
-        for (0..size) |y| for (0..size) |x| {
+        // The outline adds pixels only where the plain frame was background (on the left, where the first cube hides the second).
+        for (0..size) |y| for (0..size / 2) |x| {
             if (!isGrey(pixel(&plain, x, y))) try testing.expectEqual(pixel(&plain, x, y), pixel(&outlined, x, y));
         };
     }
@@ -362,4 +386,157 @@ test "an outline grows a closed mesh on every side by its width" {
     var ring: usize = 0;
     while (isRed(pixel(&small, xs + ring, ym))) ring += 1;
     try testing.expect(ring >= 3 and ring <= 5);
+}
+
+test "a silhouette never shows through the subject's own parts, but a character behind a silhouetted one shows none there" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const strip = try Strip.init(a, &rig.drawer);
+    defer strip.deinit(a);
+    var l: Setup = .{};
+    // Open view of the two cubes, the first hiding a part of the second: not one silhouette pixel.
+    inline for (.{ .static, .skinned, .vat }) |subject| {
+        l.set(rig, strip, subject, strip_world, null, .{ .color = .{ 0, 1, 0, 1 } }, false);
+        const open = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
+        try testing.expectEqual(@as(usize, 0), count(&open, 0, size, isGreen));
+        // The same with an opaque outline too.
+        l.set(rig, strip, subject, strip_world, red_outline, .{ .color = .{ 0, 1, 0, 1 } }, false);
+        const both = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
+        try testing.expectEqual(@as(usize, 0), count(&both, 0, size, isGreen));
+        try testing.expect(count(&both, 0, size, isRed) > 50);
+    }
+    // A second silhouetted subject behind the first is hidden by it only, so it shows none there: the documented trade for the draw order.
+    l.set(rig, strip, .static, strip_world, null, .{ .color = .{ 0, 1, 0, 1 } }, false);
+    l.inst[1] = .{ .mesh = strip.mesh, .world = Mat4.translation(Vec3.init(0, 0, -4)), .silhouette = .{ .color = .{ 0, 1, 0, 1 } } };
+    l.n_inst = 2;
+    const stacked = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
+    try testing.expectEqual(@as(usize, 0), count(&stacked, 0, size, isGreen));
+}
+
+test "the outline and the silhouette work with an orthographic camera and a far plane of 1000" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const strip = try Strip.init(a, &rig.drawer);
+    defer strip.deinit(a);
+    var l: Setup = .{};
+    inline for (.{ .static, .skinned, .vat }) |subject| {
+        l.set(rig, strip, subject, strip_world, red_outline, null, false);
+        const ring = ringWidth(&(try shoot(rig, l.sceneWith(orthoCamera(Vec3.init(0, 0, 30))))));
+        try testing.expect(ring >= 2 and ring <= 5);
+        l.set(rig, strip, subject, strip_world, null, green_silhouette, true);
+        const hidden = try shoot(rig, l.sceneWith(orthoCamera(Vec3.init(0, 0, 30))));
+        try testing.expect(count(&hidden, size / 2, size, isGreen) > 100);
+        try testing.expectEqual(@as(usize, 0), count(&hidden, 0, size / 2 - 2, isGreen));
+    }
+}
+
+test "the outline keeps its width next to the near plane and next to the far plane" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const strip = try Strip.init(a, &rig.drawer);
+    defer strip.deinit(a);
+    var l: Setup = .{};
+    inline for (.{ .static, .skinned, .vat }) |subject| {
+        // A 10 cm model 0.4 m from a camera whose near plane is 0.1 m.
+        var near_cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+        near_cam.lookAt(Vec3.init(0, 0, 0.45), Vec3.zero, Vec3.unit_y);
+        l.set(rig, strip, subject, Mat4.fromTrs(.{ .scale = Vec3.init(0.1, 0.1, 0.1) }), red_outline, null, false);
+        const near = ringWidth(&(try shoot(rig, l.sceneWith(near_cam))));
+        try testing.expect(near >= 2 and near <= 5);
+        // A 20 m model 50 to 70 m from the camera, the far plane at 72 m.
+        var far_cam = g3.Camera.perspective(0.9, 1.0, 0.1, 72, .metal);
+        far_cam.lookAt(Vec3.init(0, 0, 60), Vec3.zero, Vec3.unit_y);
+        l.set(rig, strip, subject, Mat4.fromTrs(.{ .scale = Vec3.init(20, 20, 20) }), red_outline, null, false);
+        const far = ringWidth(&(try shoot(rig, l.sceneWith(far_cam))));
+        try testing.expect(far >= 2 and far <= 5);
+    }
+}
+
+test "the outline width is in pixels of the viewport at a render scale of one half" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const strip = try Strip.init(a, &rig.drawer);
+    defer strip.deinit(a);
+    try rig.drawer.enablePost(.{ .quality = .low, .scale = 0.5 });
+    var l: Setup = .{};
+    l.set(rig, strip, .skinned, strip_world, red_outline, null, false);
+    const layers = [_]gpu.Layer{ .post_world, .{ .scene3d = l.scene(Vec3.init(0, 0, 3.5)) }, .{ .post = .{} } };
+    try rig.renderComposed(.{ .layers = &layers, .clear = grey });
+    const shot = rig.pixels;
+    // The world target is 64 pixels wide, so its 2 pixel ring is 4 on the 128 pixel target: the same as at full scale (about 3 pixels).
+    const ring = ringWith(&shot, isRedish);
+    try testing.expect(ring >= 2 and ring <= 6);
+}
+
+test "prepareOutline builds the pipelines ahead, so the first outlined frame creates none" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const strip = try Strip.init(a, &rig.drawer);
+    defer strip.deinit(a);
+    var l: Setup = .{};
+    l.set(rig, strip, .skinned, strip_world, null, null, false);
+    _ = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
+    l.set(rig, strip, .vat, strip_world, null, null, false);
+    _ = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
+    try rig.drawer.prepareOutline(.{});
+    const created = gpu.gpu_counters.pipelines_created;
+    inline for (.{ .static, .skinned, .vat }) |subject| {
+        l.set(rig, strip, subject, strip_world, red_outline, green_silhouette, true);
+        _ = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
+        try testing.expectEqual(created, gpu.gpu_counters.pipelines_created);
+        try testing.expect(rig.drawer.scene3dStats().fx_draws >= 2);
+    }
+}
+
+test "a failed outline pipeline build is logged and skipped, and the frame draws without it" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const strip = try Strip.init(a, &rig.drawer);
+    defer strip.deinit(a);
+    var l: Setup = .{};
+    gpu.Health.quiet = true;
+    defer gpu.Health.quiet = false;
+    l.set(rig, strip, .skinned, strip_world, null, null, false);
+    const plain = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
+    rig.drawer.scene.fail_fx_build = true;
+    l.set(rig, strip, .skinned, strip_world, red_outline, null, false);
+    const failed = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
+    try testing.expectEqualSlices(u8, &plain, &failed);
+    // The next frame does not ask again (the flag is off now and still nothing is drawn), and the other kinds still work.
+    rig.drawer.scene.fail_fx_build = false;
+    const again = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
+    try testing.expectEqualSlices(u8, &plain, &again);
+    l.set(rig, strip, .vat, strip_world, red_outline, null, false);
+    try testing.expect(count(&(try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)))), 0, size, isRed) > 50);
+}
+
+test "the classic distance fog mixes into an outline and a silhouette like into the scene" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const strip = try Strip.init(a, &rig.drawer);
+    defer strip.deinit(a);
+    var l: Setup = .{};
+    inline for (.{ false, true }) |per_vertex| {
+        l.set(rig, strip, .skinned, strip_world, red_outline, green_silhouette, true);
+        var scene = l.scene(Vec3.init(0, 0, 3.5));
+        const clear = try shoot(rig, scene);
+        try testing.expect(count(&clear, size / 2, size, isGreen) > 100);
+        // A red fog, about a third of the way to complete at the subject's distance: the green gets red in it, and the red outline stays red.
+        scene.distance_fog = .{ .color = .{ 1, 0, 0 }, .start = 0, .end = 10, .per_vertex = per_vertex };
+        const fogged = try shoot(rig, scene);
+        try testing.expectEqual(@as(usize, 0), count(&fogged, 0, size, isGreen));
+        var mixed: usize = 0;
+        for (0..size) |y| for (size / 2..size) |x| {
+            const c = pixel(&fogged, x, y);
+            if (c[0] > 60 and c[1] > 100 and c[2] < 60) mixed += 1;
+        };
+        try testing.expect(mixed > 100);
+    }
 }
