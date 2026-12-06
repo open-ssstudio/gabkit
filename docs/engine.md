@@ -137,8 +137,9 @@ world (fingers that are held, the window size) is stale. It runs:
   (`replay-to`, stepping across the head, a rewind to the head).
 
 It does not run for a rewind or a replay that stays in history: that World is the log's own past, and the logged events bring the
-state back exactly. Plugins have no such hook. It may change the World; in the history every run of it is followed by a cut (an
-image at the head), so the log stays exact. A failure depends on where it ran:
+state back exactly. Plugins have no such hook. It may change the World; in the history a run that changed the World is followed by a cut (an
+image at the head), so the log stays exact; one that changed nothing takes no image. A replay that goes live while a failure is held
+waits: the hook runs at the resume, before its cut. An edit made in history is logged first, then the hook. A failure depends on where it ran:
 
 - in a live restart it ends the launch (the error is logged, like a failed `ready`);
 - under live agent control (`--gk-listen`, no script) it is held like any other hook's failure (`restored hook of game failed`,
