@@ -22,6 +22,8 @@
 //!   zig build crowd-demo -- --night --fog --ao --dof-plane --ao-quality high --dof-quality high --preset low|medium|high|auto ...
 //!                                                              the graphics preset (docs/host.md "Graphics presets") as a ceiling on the shadows, fog, AO, depth of field and post tier
 //!                                                              of the scene: `high` is the scene as asked, `auto` is this GPU's level. With the flag the scene asks for post tier `high`; also acts on `--ground-fog --iso`'s shadows and fog. Not with `--check`.
+//!   zig build crowd-demo -- --night [--blobs] [--no-shadows]  `--blobs` puts a blob shadow under every hero and unit (docs/3d.md "Blob shadows"), beside the shadow maps; `--no-shadows` drops the
+//!                                                              shadow maps, so both together show the blobs in their place. `--preset low` has no shadow maps and puts the crowd's blobs on by itself (`Preset.shadowsAndBlobs`)
 //!   zig build crowd-demo -- --impostors [--night]             the crowd as impostors (GKIT-107, docs/impostors.md); `--imp-ab` alternates 3D and impostors every two seconds
 //!                                                              `--imp-blend` blends the two nearest facings (use it with `--spin`); `--imp-glow` gives the soldier emissive eyes, baked to an emission map
 //!                                                              (the switch is only what the scene lists: `vat_instances` or the effect); `--imp-bake DIR` bakes the atlas, writes its PNGs and exits;
@@ -69,7 +71,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-blend] [--imp-glow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso [--around]]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--outline] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-blend] [--imp-glow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--blobs] [--no-shadows] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso [--around]]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--outline] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -468,6 +470,10 @@ const Demo = struct {
     /// `--outline`: every hero and unit has an outline and a silhouette, and a wall stands in front of a hero (the preset's ceiling applies).
     outline: bool = false,
     wall: gpu.MeshId = undefined,
+    /// `--blobs`: a blob shadow under every hero and unit (docs/3d.md "Blob shadows"), with the shadow maps kept; `--no-shadows` drops the shadow maps (the preset's `low` does it too and
+    /// then adds the crowd's blobs by itself).
+    blobs: bool = false,
+    no_shadows: bool = false,
     /// `--cast near|none`: the shadow maps the marching crowd casts into (`VatInstance3d.cast`, GKIT-56); heroes and props keep `.all`.
     cast: gpu.CastMask3d = .all,
     /// The pixel-art height the post chain runs at (0: full resolution), for the bench's report.
@@ -967,6 +973,7 @@ const Demo = struct {
                 .cast = d.cast,
                 .outline = d.outlineOf(false),
                 .silhouette = d.silhouetteOf(false),
+                .blob = if (d.blobs) crowd_blob else null,
             };
             // A tenth of the marchers swing as they walk: the walk blended with the attack.
             if (!attacker and kind / 4 % 10 == 0) {
@@ -999,6 +1006,7 @@ const Demo = struct {
                 .wade = d.wade,
                 .outline = d.outlineOf(true),
                 .silhouette = d.silhouetteOf(true),
+                .blob = if (d.blobs) hero_blob else null,
             };
         }
         if (d.classic != .retro or d.iso) d.list[hero_count] = .{ .mesh = d.ground };
@@ -1180,7 +1188,15 @@ const Demo = struct {
     }
 
     fn limitShadows(d: *const Demo, asked: gpu.Shadows3d) ?gpu.Shadows3d {
+        if (d.no_shadows) return null;
         return if (d.preset) |p| p.shadows(asked) else asked;
+    }
+
+    /// The night scene's shadow maps and crowd blob: the preset's (`low` gives a blob in place of the shadow maps) or the game's own with `--blobs`.
+    fn shadowsAndBlobs(d: *const Demo, asked: gpu.Shadows3d) gpu.ShadowsAndBlobs {
+        const own: ?gpu.Blob3d = if (d.blobs) crowd_blob else null;
+        const game: ?gpu.Shadows3d = if (d.no_shadows) null else asked;
+        return if (d.preset) |p| p.shadowsAndBlobs(game, own) else .{ .shadows = game, .crowd_blobs = own };
     }
 
     /// The frame's ground fog effect: the settings at time `t`, held by the demo until the frame has been rendered.
@@ -1741,6 +1757,7 @@ const Demo = struct {
                 .intensity = (if (spark) @as(f32, 6) else 3.5) * flicker,
             };
         }
+        const sb = d.shadowsAndBlobs(night_shadows);
         d.layers = .{
             .post_world,
             .{ .scene3d = .{
@@ -1758,13 +1775,19 @@ const Demo = struct {
                 .ao = d.aoSettings(),
                 .dof = d.dofSettings(),
                 .lights = &d.lights,
-                .shadows = d.limitShadows(.{ .cascades = 3, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 1 }),
+                .shadows = sb.shadows,
+                .crowd_blobs = sb.crowd_blobs,
             } },
             .{ .post = .{ .bloom = .{ .threshold = 0.9, .intensity = 0.55 } } },
         };
         return .{ .layers = &d.layers, .clear = night_sky };
     }
 };
+
+/// The night scene's shadow settings, the blob of a unit and of a hero under `--blobs`.
+const night_shadows: gpu.Shadows3d = .{ .cascades = 3, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 1 };
+const crowd_blob: gpu.Blob3d = .{ .radius = .{ 0.5, 0.5 }, .opacity = 0.4, .softness = 0.7 };
+const hero_blob: gpu.Blob3d = .{ .radius = .{ 0.55, 0.55 }, .opacity = 0.45, .softness = 0.7 };
 
 /// `--no-hw`: the bench turns the host profiler's hardware counters off (the stage scopes then cost their off path).
 var bench_no_hw = false;
@@ -1874,6 +1897,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var fog_pair = false;
     var wade = false;
     var outline = false;
+    var blobs = false;
+    var no_shadows = false;
     var cast: gpu.CastMask3d = .all;
     var alternate = false;
     var imp = false;
@@ -1938,6 +1963,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, arg, "--work") and has_value) {
             i += 1;
             work = args[i];
+        } else if (std.mem.eql(u8, arg, "--blobs")) {
+            blobs = true;
+        } else if (std.mem.eql(u8, arg, "--no-shadows")) {
+            no_shadows = true;
         } else if (std.mem.eql(u8, arg, "--night")) {
             night = true;
         } else if (std.mem.eql(u8, arg, "--fog")) {
@@ -2334,6 +2363,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.effects_off = effects_off;
     demo.wade = wade;
     demo.outline = outline;
+    demo.blobs = blobs;
+    demo.no_shadows = no_shadows;
     if (outline) {
         const wall = try host.shapes.cube(a, 1, .{ .base_color = .{ 0.42, 0.4, 0.38, 1 }, .metallic = 0, .roughness = 0.9 }, &.{});
         defer a.free(wall);

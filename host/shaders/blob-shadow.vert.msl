@@ -1,0 +1,114 @@
+// GabKit source SHA-256: 6efdeb5b543a78a2315741028b2b57f763868d83d9acc0617ecb9d823aebd9de
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct ClassicFog
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct ClassicFog_1
+{
+    float4 color;
+    float4 curve;
+    float4 mode;
+    float4 view_z;
+    float4 eye;
+};
+
+struct Scene
+{
+    float4x4 view_proj;
+    uint4 draw;
+    ClassicFog_1 cfog;
+};
+
+struct main0_out
+{
+    float2 v_uv [[user(locn0)]];
+    float2 v_shape [[user(locn1)]];
+    float3 v_world [[user(locn2)]];
+    float v_cfog [[user(locn3)]];
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float3 a_position [[attribute(0)]];
+    float2 a_uv [[attribute(1)]];
+    float4 a_color [[attribute(2)]];
+};
+
+static inline __attribute__((always_inline))
+float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
+{
+    float d;
+    if (f.mode.x > 1.5)
+    {
+        d = length(world.xz - f.eye.xz);
+    }
+    else
+    {
+        if (f.mode.x > 0.5)
+        {
+            d = distance(world, f.eye.xyz);
+        }
+        else
+        {
+            d = dot(f.view_z.xyz, world) + f.view_z.w;
+        }
+    }
+    float t = fast::clamp((d - f.curve.x) * f.curve.y, 0.0, 1.0);
+    if (t >= 1.0)
+    {
+        return f.color.w;
+    }
+    if (f.curve.z > 1.5)
+    {
+        float u = f.curve.w * t;
+        t = (1.0 - exp((-u) * u)) * f.mode.w;
+    }
+    else
+    {
+        if (f.curve.z > 0.5)
+        {
+            t = (1.0 - exp((-f.curve.w) * t)) * f.mode.w;
+        }
+    }
+    return fast::min(t, 1.0) * f.color.w;
+}
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _149 [[buffer(0)]])
+{
+    main0_out out = {};
+    out.v_uv = in.a_uv;
+    out.v_shape = in.a_color.xy;
+    out.v_world = in.a_position;
+    float _154;
+    if (_149.cfog.mode.y > 0.5)
+    {
+        ClassicFog param;
+        param.color = _149.cfog.color;
+        param.curve = _149.cfog.curve;
+        param.mode = _149.cfog.mode;
+        param.view_z = _149.cfog.view_z;
+        param.eye = _149.cfog.eye;
+        float3 param_1 = in.a_position;
+        _154 = classicFogFactor(param, param_1);
+    }
+    else
+    {
+        _154 = 0.0;
+    }
+    out.v_cfog = _154;
+    out.gl_Position = _149.view_proj * float4(in.a_position, 1.0);
+    return out;
+}

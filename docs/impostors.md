@@ -163,7 +163,7 @@ main pass, in two instanced draws however many enemies there are: the ground sha
 - **Flash and tint.** `Impostor.flash` mixes the lit enemy toward a colour after lighting, as the mesh shaders do. `tint` multiplies the albedo.
 - **Fog.** The scene's classic distance fog (`Scene3d.distance_fog`) applies per enemy, at the card's centre, with the same curves and
   encoding as the meshes. The shadow fades with it. Volumetric fog is not applied.
-- **Shadow.** A soft dark disc under each enemy (`shadow`, `shadow_strength`, `shadow_radius`), blended on the ground, no shadow map.
+- **Shadow.** A soft dark disc under each enemy (`shadow`, `shadow_strength`, `shadow_radius`), blended on the ground, no shadow map. The same idea for meshes and cards is `Scene3d.blob_shadows` and `crowd_blobs` ([3d.md](3d.md#blob-shadows)); an impostor crowd keeps its own disc and needs neither. In a crowd that is meshes near and impostors far, set `crowd_blobs` to `.{ .radius = .{ shadow_radius, shadow_radius }, .opacity = shadow_strength, .softness = 0.7 }` so the two discs match across the change.
 
 To see it: `zig build crowd-demo -- --impostors` from `host/` (also `--imp-ab`, `--imp-haze`, `--imp-states`, `--model FILE.glb`). The checks are
 `zig build test-impostor` in `host/` (pixels) and `zig build test-impostor-bake` (the baker).
