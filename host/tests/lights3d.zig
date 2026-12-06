@@ -209,7 +209,7 @@ test "static, skinned and VAT casters all shadow the ground" {
     }
 }
 
-const CasterRun = struct { ratio: f32, triangles: u64, simple: u64 };
+const CasterRun = struct { ratio: f32, triangles: u64, simple: u64, strip: [3]u8 };
 
 /// The strip with a caster list of `caster` (indices into its vertices), shadowing the ground a metre behind it from half a metre up.
 fn casterStrip(rig: *Rig, comptime variant: @TypeOf(.static), caster: []const u16, simple: bool) !CasterRun {
@@ -236,7 +236,8 @@ fn casterStrip(rig: *Rig, comptime variant: @TypeOf(.static), caster: []const u1
     scene.shadows = .{ .cascades = 1, .sun_resolution = 1024, .light_resolution = 256, .max_distance = 30, .simple_casters = simple };
     try shoot(rig, scene);
     const stats = rig.drawer.scene3dStats();
-    return .{ .ratio = lumAt(rig, cam, Vec3.init(0, 0, -1)) / open, .triangles = stats.shadow_triangles, .simple = stats.shadow_triangles_simple };
+    const at = pixelOf(cam, Vec3.init(0, 0.5, 0)); // on the strip itself, facing the sun
+    return .{ .ratio = lumAt(rig, cam, Vec3.init(0, 0, -1)) / open, .triangles = stats.shadow_triangles, .simple = stats.shadow_triangles_simple, .strip = rig.px(at[0], at[1]) };
 }
 
 test "a caster list replaces the full list in the shadow views only, for static, skinned and VAT casters" {
@@ -257,7 +258,40 @@ test "a caster list replaces the full list in the shadow views only, for static,
         try testing.expectEqual(on.triangles + 12, off.triangles);
         try testing.expectEqual(@as(u64, 4), on.simple);
         try testing.expect(on.ratio > 0.8);
+        // The colour pass still draws the full strip: a lit pixel on it is the same with and without the caster list.
+        try testing.expectEqualSlices(u8, &off.strip, &on.strip);
     }
+}
+
+test "the rain occlusion map draws the full list of a model with a caster list, while the shadow views draw the caster list" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const all = fixture.indices();
+    const top = all[6 * 6 ..][0..12].*;
+    const bytes = try fixture.casterSkinnedBlob(a, strip_color, &top);
+    defer a.free(bytes);
+    const model = try rig.drawer.loadMesh(bytes, null);
+    defer rig.drawer.unloadMesh(model);
+    const instances = [_]gpu.Instance3d{ ground(rig), .{ .mesh = model, .occluder = true } };
+    const scene: gpu.Scene3d = .{
+        .camera = lookCamera(Vec3.init(8, 8, 3), Vec3.init(0, 0, -1)),
+        .clear = .{ .color_depth = grey },
+        .lighting = .{ .sun = .{ .direction = .{ 0, -1, -1 }, .intensity = 1 }, .ambient = .{ .flat = .{ 0.05, 0.05, 0.05 } } },
+        .instances = &instances,
+        .shadows = .{ .cascades = 1, .sun_resolution = 512, .light_resolution = 256, .max_distance = 30, .simple_casters = true },
+        .wet = .{ .occlusion = .{ .refresh = .{ .every = 1 } } },
+    };
+    try shoot(rig, scene);
+    // A device without what the wet variants need draws no wet scene.
+    if (rig.drawer.scene3dStats().wet_scenes == 0) return error.SkipZigTest;
+    const frame = rig.drawer.scene.scenes.items[0];
+    const od = frame.occ.?;
+    try testing.expect(od.refresh and od.map_end > od.map_begin);
+    for (rig.drawer.scene.shadow_draws.items[od.map_begin..od.map_end]) |d| try testing.expect(!d.caster);
+    var casters: usize = 0;
+    for (rig.drawer.scene.shadow_draws.items[frame.caster_draws_begin..frame.caster_draws_end]) |d| casters += @intFromBool(d.caster);
+    try testing.expect(casters > 0);
 }
 
 /// A scene with lights and shadows over static, skinned and VAT geometry, for the steady-state tests.

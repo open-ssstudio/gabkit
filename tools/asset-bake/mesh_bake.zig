@@ -148,7 +148,7 @@ fn cstr(p: [*c]const u8) []const u8 {
 /// The shadow caster triangle list of one primitive (docs/formats/mesh.md "Shadow casters"): corners at one position (and one skin weight
 /// set) share an index, then meshoptimizer simplifies to about `ratio` of the triangles, error unbounded so the count decides. The result
 /// indexes the primitive's own vertices, so a skinned or VAT draw reads the same animation data. Null when it would be no smaller than the
-/// full list in triangles and in vertices used (a tiny mesh).
+/// full list in triangles and in vertices used (a tiny mesh). `a` is an arena: the scratch lists are not freed.
 pub fn casterIndices(a: std.mem.Allocator, idx: []const u32, verts: []const u8, vcount: usize, skin: []const u8, skin_stride: usize, ratio: f32, optimize: bool) !?write.Indices {
     const n = idx.len;
     var streams: [2]mo.meshopt_Stream = .{
