@@ -92,19 +92,13 @@ const Strip = struct {
     }
 
     fn vertices(a: std.mem.Allocator) ![]u8 {
-        const out = try a.alloc(u8, corner_count * format.vertex_stride);
+        var pos: [corner_count][3]f32 = undefined;
+        var nrm: [corner_count][3]f32 = undefined;
         for (0..corner_count) |i| {
-            const b = out[i * format.vertex_stride ..][0..format.vertex_stride];
-            for (corner(i), 0..) |x, k| std.mem.writeInt(u32, b[k * 4 ..][0..4], @bitCast(x), .little);
-            const n = normal(i);
-            const n4 = [4]i16{ snorm(n[0]), snorm(n[1]), snorm(n[2]), 0 };
-            const t4 = [4]i16{ 32767, 0, 0, 32767 };
-            for (n4, 0..) |x, k| std.mem.writeInt(i16, b[format.vertex_normal_offset + k * 2 ..][0..2], x, .little);
-            for (t4, 0..) |x, k| std.mem.writeInt(i16, b[format.vertex_tangent_offset + k * 2 ..][0..2], x, .little);
-            for ([2]f32{ 0, 0 }, 0..) |x, k| std.mem.writeInt(u32, b[format.vertex_uv_offset + k * 4 ..][0..4], @bitCast(x), .little);
-            b[format.vertex_color_offset..][0..4].* = .{ 255, 255, 255, 255 };
+            pos[i] = corner(i);
+            nrm[i] = normal(i);
         }
-        return out;
+        return vertexBytes(a, &pos, &nrm);
     }
 
     fn init(a: std.mem.Allocator, drawer: *gpu.Drawer) !Strip {
@@ -150,6 +144,69 @@ const Strip = struct {
         a.free(s.bytes);
     }
 };
+
+fn vertexBytes(a: std.mem.Allocator, pos: []const [3]f32, nrm: []const [3]f32) ![]u8 {
+    const out = try a.alloc(u8, pos.len * format.vertex_stride);
+    for (pos, nrm, 0..) |p, n, i| {
+        const b = out[i * format.vertex_stride ..][0..format.vertex_stride];
+        for (p, 0..) |x, k| std.mem.writeInt(u32, b[k * 4 ..][0..4], @bitCast(x), .little);
+        const n4 = [4]i16{ Strip.snorm(n[0]), Strip.snorm(n[1]), Strip.snorm(n[2]), 0 };
+        const t4 = [4]i16{ 32767, 0, 0, 32767 };
+        for (n4, 0..) |x, k| std.mem.writeInt(i16, b[format.vertex_normal_offset + k * 2 ..][0..2], x, .little);
+        for (t4, 0..) |x, k| std.mem.writeInt(i16, b[format.vertex_tangent_offset + k * 2 ..][0..2], x, .little);
+        for ([2]f32{ 0, 0 }, 0..) |x, k| std.mem.writeInt(u32, b[format.vertex_uv_offset + k * 4 ..][0..4], @bitCast(x), .little);
+        b[format.vertex_color_offset..][0..4].* = .{ 255, 255, 255, 255 };
+    }
+    return out;
+}
+
+/// A static model of the back cube of `Strip` (opaque) and the front cube (alpha tested, fully opaque pixels), as two primitives of one mesh.
+fn maskedPair(a: std.mem.Allocator, drawer: *gpu.Drawer) !gpu.MeshId {
+    var pos: [2][8][3]f32 = undefined;
+    var nrm: [2][8][3]f32 = undefined;
+    for (0..8) |i| {
+        pos[0][i] = Strip.corner(8 + i);
+        pos[1][i] = Strip.corner(i);
+        nrm[0][i] = Strip.normal(i);
+        nrm[1][i] = Strip.normal(i);
+    }
+    const back = try vertexBytes(a, &pos[0], &nrm[0]);
+    defer a.free(back);
+    const front = try vertexBytes(a, &pos[1], &nrm[1]);
+    defer a.free(front);
+    const idx = Strip.indices()[0..36].*;
+    const bytes = try write.build(a, .{
+        .nodes = &.{.{ .mesh = 0 }},
+        .meshes = &.{.{ .first_primitive = 0, .primitive_count = 2 }},
+        .primitives = &.{
+            .{ .material = 0, .flags = format.prim_has_uv, .vertices = back, .indices = .{ .u16 = &idx } },
+            .{ .material = 1, .flags = format.prim_has_uv, .vertices = front, .indices = .{ .u16 = &idx } },
+        },
+        .materials = &.{
+            .{ .base_color = .{ 0.3, 0.4, 0.9, 1 }, .metallic = 0, .roughness = 0.6 },
+            .{ .base_color = .{ 0.9, 0.4, 0.3, 1 }, .metallic = 0, .roughness = 0.6, .alpha_mode = .mask },
+        },
+    });
+    defer a.free(bytes);
+    return drawer.loadMesh(bytes, null);
+}
+
+/// A double sided blue square of 1 m in the XY plane whose normals lean to +x, so an outline moves it to the right on the screen.
+fn leaningSheet(a: std.mem.Allocator, drawer: *gpu.Drawer) !gpu.MeshId {
+    const pos = [4][3]f32{ .{ -0.5, -0.5, 0 }, .{ 0.5, -0.5, 0 }, .{ 0.5, 0.5, 0 }, .{ -0.5, 0.5, 0 } };
+    const nrm = [4][3]f32{ .{ 0.6, 0, 0.8 }, .{ 0.6, 0, 0.8 }, .{ 0.6, 0, 0.8 }, .{ 0.6, 0, 0.8 } };
+    const v = try vertexBytes(a, &pos, &nrm);
+    defer a.free(v);
+    const idx = [6]u16{ 0, 1, 2, 0, 2, 3 };
+    const bytes = try write.build(a, .{
+        .nodes = &.{.{ .mesh = 0 }},
+        .meshes = &.{.{ .first_primitive = 0, .primitive_count = 1 }},
+        .primitives = &.{.{ .material = 0, .flags = format.prim_has_uv, .vertices = v, .indices = .{ .u16 = &idx } }},
+        .materials = &.{.{ .base_color = .{ 0, 0, 1, 1 }, .metallic = 0, .roughness = 0.6, .double_sided = true }},
+    });
+    defer a.free(bytes);
+    return drawer.loadMesh(bytes, null);
+}
 
 const Setup = struct {
     inst: [2]gpu.Instance3d = undefined,
@@ -508,6 +565,8 @@ test "a failed outline pipeline build is logged and skipped, and the frame draws
     l.set(rig, strip, .skinned, strip_world, red_outline, null, false);
     const failed = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
     try testing.expectEqualSlices(u8, &plain, &failed);
+    // Only the one kind that was asked for is marked, not every kind.
+    try testing.expectEqual(@as(u32, 1), @popCount(rig.drawer.scene.fx_failed));
     // The next frame does not ask again (the flag is off now and still nothing is drawn), and the other kinds still work.
     rig.drawer.scene.fail_fx_build = false;
     const again = try shoot(rig, l.scene(Vec3.init(0, 0, 3.5)));
@@ -539,4 +598,53 @@ test "the classic distance fog mixes into an outline and a silhouette like into 
         };
         try testing.expect(mixed > 100);
     }
+}
+
+test "a silhouette does not show through the alpha-tested parts of its own instance" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const pair = try maskedPair(a, &rig.drawer);
+    const list = [_]gpu.Instance3d{.{ .mesh = pair, .silhouette = green_silhouette }};
+    const scene: gpu.Scene3d = .{
+        .camera = lookCamera(Vec3.init(0, 0, 3.5)),
+        .clear = .{ .color_depth = grey },
+        .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } },
+        .instances = &list,
+    };
+    // In the open the front (alpha-tested) cube hides a part of the back cube: no silhouette there.
+    const open = try shoot(rig, scene);
+    try testing.expect(count(&open, 0, size, isGrey) < size * size - 2000);
+    try testing.expectEqual(@as(usize, 0), count(&open, 0, size, isGreen));
+    try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().silhouettes);
+}
+
+test "an outline hull loses the depth test against a double sided sheet with a perspective camera and a far plane of 10000" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const sheet = try leaningSheet(a, &rig.drawer);
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 10000, .metal);
+    cam.lookAt(Vec3.init(0, 0, 3.5), Vec3.zero, Vec3.unit_y);
+    const list = [_]gpu.Instance3d{.{ .mesh = sheet, .outline = .{ .color = .{ 1, 0, 0, 1 }, .width = 6 } }};
+    const scene: gpu.Scene3d = .{
+        .camera = cam,
+        .clear = .{ .color_depth = grey },
+        .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } },
+        .instances = &list,
+    };
+    const shot = try shoot(rig, scene);
+    // The sheet covers about columns 45 to 83 and rows 45 to 83. Inside it nothing is red (the hull is behind the sheet), and the halo to its right is.
+    var inside: usize = 0;
+    var halo: usize = 0;
+    for (50..78) |y| {
+        for (48..80) |x| {
+            if (isRed(pixel(&shot, x, y))) inside += 1;
+        }
+        for (85..89) |x| {
+            if (isRed(pixel(&shot, x, y))) halo += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), inside);
+    try testing.expect(halo > 100);
 }

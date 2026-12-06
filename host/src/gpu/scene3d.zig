@@ -1575,9 +1575,10 @@ fn outlineFx(o: ?Outline) ?Fx {
     return .{ .color = fxColor(v.color) orelse return null, .width = @min(v.width, outline_max_width) };
 }
 
-/// Whether a primitive of this variant draws after its instance's silhouette: one that has a silhouette (`addFxItems` takes only opaque variants).
+/// Whether a primitive of this variant draws after its instance's silhouette: every opaque or alpha-tested primitive of an instance that has one, so a
+/// cape or a hair card in front of the body does not let the body's silhouette show through (only the opaque primitives get a silhouette themselves).
 fn lateGroup(variant: u8, silhouette: ?Silhouette) bool {
-    return variant < 2 and silhouetteFx(silhouette) != null;
+    return variant < 4 and silhouetteFx(silhouette) != null;
 }
 
 fn silhouetteFx(o: ?Silhouette) ?Fx {
@@ -2912,8 +2913,11 @@ pub const State = struct {
         s.ao_depth_pipes = @splat(null);
         s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = .{ null, null, null, null };
         const was_slim = s.slim;
+        const was_fx_failed = s.fx_failed;
         errdefer {
             s.slim = was_slim;
+            s.fx_failed = was_fx_failed;
+            s.fx_mask &= ~was_fx_failed;
             const partial: Held = .{ .sets = s.pipes, .shadow = s.shadow_pipes, .ao_depth = s.ao_depth_pipes, .ao = .{ s.ao_view, s.ao_gen, s.ao_blur, s.ao_up } };
             partial.release(device);
             s.pipes = old.sets;
@@ -2925,7 +2929,10 @@ pub const State = struct {
             if (set.format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) try s.build(device, set.format);
         }
         try s.ensureAnim(device);
-        try s.ensureFx(device);
+        // A reload is a second chance for the kinds that failed: ask for them again, and keep a failing reload all or nothing.
+        s.fx_mask |= s.fx_failed;
+        s.fx_failed = 0;
+        try s.ensureFx(device, false);
         try s.ensureLitSets(device, std.math.maxInt(u32));
         // `ensureSlim` turns the slim path off when a pipeline fails; a reload that fails keeps the old ones, slim path included.
         if (was_slim and !s.slim) return error.SlimBuildFailed;
@@ -3015,50 +3022,60 @@ pub const State = struct {
     }
 
     /// Builds the outline and silhouette pipelines a frame has asked for (`fx_mask`) and a target format lacks. Frame boundary only (`stage`).
-    fn ensureFx(s: *State, device: dev.Device) !void {
+    /// With `soft` a pipeline or shader that fails is logged once, its kind is remembered in `fx_failed` so nothing asks for it again, and the
+    /// rest are still built (`encodeFx` skips a null pipeline, so the instance draws without its outline or silhouette). Without it the first
+    /// error is returned and nothing is marked, for a reload that must keep the old pipelines and a prepare call that reports.
+    fn ensureFx(s: *State, device: dev.Device, soft: bool) !void {
         if (s.fx_mask == 0) return;
-        if (s.fail_fx_build) return error.FxBuildFailed;
+        var failed: u32 = 0;
+        var failure: anyerror = error.FxBuildFailed;
         for (&s.pipes) |*set| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
-            var missing = false;
-            for (set.fx, 0..) |p, k| missing = missing or (p == null and s.fx_mask & (@as(u32, 1) << @intCast(k)) != 0);
-            if (!missing) continue;
+            var wanted: u32 = 0;
+            for (set.fx, 0..) |p, k| {
+                if (p == null and s.fx_mask & (@as(u32, 1) << @intCast(k)) != 0) wanted |= @as(u32, 1) << @intCast(k);
+            }
+            if (wanted == 0) continue;
             dev.Guard.pipelineCreation();
-            const fs = try pipeline.shader(device, host.builtinShader("outline"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 1, 0);
+            const fs = pipeline.shader(device, host.builtinShader("outline"), sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 1, 0) catch |err| {
+                if (!soft) return err;
+                failed |= wanted;
+                failure = err;
+                continue;
+            };
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             var vertex: [3]?*sdl.SDL_GPUShader = @splat(null);
             defer for (vertex) |h| if (h) |x| sdl.SDL_ReleaseGPUShader(device.handle, x);
             for (&set.fx, 0..) |*slot, k| {
-                if (slot.* != null or s.fx_mask & (@as(u32, 1) << @intCast(k)) == 0) continue;
+                const bit = @as(u32, 1) << @intCast(k);
+                if (wanted & bit == 0) continue;
                 const key = fxKey(k);
                 const g = @intFromEnum(key.geo);
-                if (vertex[g] == null) vertex[g] = try pipeline.shader(device, fxVertex(device, key.geo), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, if (key.geo == .mesh) 1 else 2);
-                slot.* = try createFx(device, vertex[g].?, fs, set.format, key.kind, if (key.geo == .skin) key.wide else null);
+                const made: anyerror!*sdl.SDL_GPUGraphicsPipeline = blk: {
+                    if (s.fail_fx_build) break :blk error.FxBuildFailed;
+                    if (vertex[g] == null) vertex[g] = pipeline.shader(device, fxVertex(device, key.geo), sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, if (key.geo == .mesh) 1 else 2) catch |err| break :blk err;
+                    break :blk createFx(device, vertex[g].?, fs, set.format, key.kind, if (key.geo == .skin) key.wide else null);
+                };
+                slot.* = made catch |err| {
+                    if (!soft) return err;
+                    failed |= bit;
+                    failure = err;
+                    continue;
+                };
             }
         }
-    }
-
-    /// A failed outline pipeline must not fail every frame: logs it once, remembers the missing ones so nothing asks for them again, and goes
-    /// on without them (`encodeFx` skips a null pipeline, so the instance is drawn without its outline or silhouette).
-    fn failFx(s: *State, err: anyerror) void {
-        var missing: u32 = 0;
-        for (&s.pipes) |*set| {
-            if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
-            for (set.fx, 0..) |p, k| {
-                if (p == null and s.fx_mask & (@as(u32, 1) << @intCast(k)) != 0) missing |= @as(u32, 1) << @intCast(k);
-            }
+        if (failed != 0) {
+            dev.Health.report("outline pipelines {x} could not be created ({s}); those instances draw without their outline or silhouette", .{ failed, hostlog.errorText(failure) });
+            s.fx_failed |= failed;
+            s.fx_mask &= ~failed;
         }
-        if (missing == 0) return;
-        dev.Health.report("outline pipelines {x} could not be created ({s}); those instances draw without their outline or silhouette", .{ missing, hostlog.errorText(err) });
-        s.fx_failed |= missing;
-        s.fx_mask &= ~missing;
     }
 
     /// Builds the outline and silhouette pipelines `hint` names for every target format now, so a loading screen pays for them.
     /// Frame boundary only. A failure is returned, and nothing is marked failed.
     pub fn prepareFx(s: *State, device: dev.Device, hint: OutlineHint) !void {
         s.fx_mask |= hint.mask() & ~s.fx_failed;
-        try s.ensureFx(device);
+        try s.ensureFx(device, false);
     }
 
     /// An outline (`kind` 2 and 3) or silhouette (0 and 1) pipeline for a single (even kinds) or double sided primitive. Both blend their colour's
@@ -6152,7 +6169,7 @@ pub const State = struct {
         s.sizeFog();
         try s.ensureFog(device);
         try s.ensureAnim(device);
-        s.ensureFx(device) catch |err| s.failFx(err);
+        try s.ensureFx(device, true);
         // After `prepareLights` nothing slim is built in play: the full pipelines draw until a slim one exists.
         try s.ensureLitSets(device, if (s.lit_prepared) 0 else slim_per_frame);
         try s.ensureShadow(device);
