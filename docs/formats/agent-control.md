@@ -279,6 +279,23 @@ the input steps (`tap`, `long_press`, `drag`, `hover`, `wheel`, `finger_down`, `
 `args` (an array of `name`, `type`, `required`, `default` and `doc`), and `example`. A non-null `default`
 is JSON literal text encoded as a string so clients can interpret it using the declared `type`. Specs are optional.
 
+### Gallery actions
+
+A game with the engine's `gallery` plugin (docs/dev-loop.md "Effect gallery"; dev builds) registers these actions, the query `gallery`
+and the World conditions `gallery.idle` and `gallery.shots_ok`. `gk-ctl gallery SUB` is the short form of each. The scene and clock
+changes land at the next frame. A change while a `gallery.shots` run is in progress is `wrong_state`; an unknown scene is `not_found`.
+
+| Action | Args | Reply |
+|---|---|---|
+| `gallery.list` | none | `scene`, `index`, `time`, `length`, `paused`, `scenes` `[{name, length, still}]` |
+| `gallery.scene` | `name`, or `next` or `prev` (bool) | `scene`, `index` |
+| `gallery.time` | `t` seconds | `time` |
+| `gallery.step` | `frames` (default 1, negative goes back) | `ok` |
+| `gallery.pause`, `gallery.resume` | none | `ok` |
+| `gallery.show` | `scene`, `time` (default the scene's still time) | `scene`, `time`. Paused, no HUD |
+| `gallery.shot` | `path` (default `gallery/SCENE.png`) | `path` (resolved). The file is written by the end of the next frame |
+| `gallery.shots` | `dir` (default `gallery`) | `scenes`, `dir`. Runs over the next frames; wait for `gallery.idle`, then expect `gallery.shots_ok` (no two stills of a scene differed) |
+
 ### Push
 
 Uploads a file in pieces, for asset hot reload on a device ([assets.md](../assets.md#hot-reload-a3)). Only a game built with

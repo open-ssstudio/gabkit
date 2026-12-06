@@ -905,13 +905,10 @@ pub const Agent = struct {
                 return a.done();
             },
             .shot => |path| {
-                const written = a.outPath(a.shot_buf[0..a.shot_buf.len], path) orelse {
+                _ = a.requestShot(path) orelse {
                     a.fail("the shot path is too long", .{});
                     return false;
                 };
-                a.shot_buf[written.len] = 0;
-                a.shot_len = written.len;
-                a.shot_pending = true;
             },
             .media_start => |m| {
                 if (comptime !capture_on) {
@@ -1031,6 +1028,17 @@ pub const Agent = struct {
         }
         a.current = null;
         return false;
+    }
+
+    /// Asks for a PNG of the frame drawn next (what a script's `shot` step does), written when the game calls `captureFrame` for
+    /// it. `path` is absolute or under `--gk-out`. Returns the resolved path, valid until the next shot request, or null when it
+    /// does not fit. A second request in the same frame replaces the first. The engine's `gallery` plugin uses it.
+    pub fn requestShot(a: *Agent, path: []const u8) ?[:0]const u8 {
+        const written = a.outPath(a.shot_buf[0..a.shot_buf.len], path) orelse return null;
+        a.shot_buf[written.len] = 0;
+        a.shot_len = written.len;
+        a.shot_pending = true;
+        return a.shot_buf[0..written.len :0];
     }
 
     /// `path` as a shot would resolve it: absolute, or under `--gk-out`.

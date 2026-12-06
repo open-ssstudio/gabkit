@@ -305,7 +305,7 @@ pub fn build(b: *std.Build) void {
     b.step("engine-smoke", "Drive the engine example headless with its script; a failed step exits with code 2").dependOn(&engine_smoke.step);
     b.step("engine-example", "Build the engine example").dependOn(&b.addInstallArtifact(engine_exe, .{}).step);
     const engine_tests = b.step("test-engine", "Test the engine App, its plugin contract and the example World headless");
-    const engine_unit = b.addRunArtifact(b.addTest(.{ .root_module = debug.host, .filters = &.{ "engine plugins", "engine ctx", "engine check", "engine headless", "engine frame", "engine ui", "engine saves" } }));
+    const engine_unit = b.addRunArtifact(b.addTest(.{ .root_module = debug.host, .filters = &.{ "engine plugins", "engine ctx", "engine check", "engine headless", "engine frame", "engine ui", "engine saves", "engine gallery" } }));
     const engine_example = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("example/engine/game.zig"),
         .target = debug.host.resolved_target.?,
@@ -1527,6 +1527,22 @@ pub fn build(b: *std.Build) void {
         fx_bench_step.dependOn(&b.addFail("Effekseer is disabled; run zig build fx-bench -Deffekseer=true").step);
     }
     const debug_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .debug });
+    // The effect gallery example (docs/dev-loop.md "Effect gallery"): the engine's `gallery` plugin over the 0.2.1 particle examples, a beam
+    // and bolts. The plugin needs dev tools, so it is a debug build. Its stills are a second shot gate: `check-shots-gallery` and
+    // `approve-shots-gallery` (the owner approves; `shots/approved/gallery/`).
+    const gallery_demo = addGalleryDemo(b, debug, debug_gabkit);
+    const gallery_run = b.addRunArtifact(gallery_demo);
+    gallery_run.addPassthruArgs();
+    gallery_run.stdio = .inherit;
+    gallery_run.setCwd(b.path("."));
+    b.step("gallery-demo", "Run the effect gallery example: gallery-demo -- [--gallery-scene NAME] [--gallery-time T] [--gallery-paused]").dependOn(&gallery_run.step);
+    _ = addShotGateWith(b, shot_diff, .{
+        .exe = gallery_demo,
+        .name = "gallery",
+        .scenes = galleryShotScenes(b, &.{ "sparks", "comets", "embers", "rings", "blobs", "beam", "bolt" }),
+        .tiers = &.{.{ .name = "gallery" }},
+        .downscale = 2,
+    });
     // Asset hot reload: the example keeps a texture, a sprite sheet, a clip, music, a config value and a loc string
     // current from one baked pack (tests/hot_reload.zig edits the sources and pushes packs). It also uses UI hot reload
     // and pushes over agent control, so it builds only when all three are on.
@@ -3491,6 +3507,13 @@ fn addResultDemo(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, set: 
     return exe;
 }
 
+/// The gallery example: the 0.2.1 particle effects of `tools/fx/` as comptime values. `gabkit` must be the dependency built like `m`.
+fn addGalleryDemo(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency) *std.Build.Step.Compile {
+    const exe = executable(b, m, "gallery-demo", "tools/gallery-demo.zig");
+    exe.root_module.addImport("gk_particles", gabkit.module("gk_particles"));
+    return exe;
+}
+
 /// The particle preview tool, with the baked `fx` set embedded. `gabkit` must be the dependency built like `m`.
 fn addFxPreview(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, set: gabkit_build.BakedSpriteSet) *std.Build.Step.Compile {
     const exe = executable(b, m, "fx-preview", "tools/fx-preview.zig");
@@ -3561,6 +3584,20 @@ pub const ShotScene = struct {
     script: ?std.Build.LazyPath = null,
 };
 
+/// The shot gate scenes of an engine gallery (docs/shot-gate.md "Gallery stills"): one per scene name, each a generated script that
+/// shows the scene at its still time (`gallery.show`) and takes the shot, so `<name>.png` is the scene's still. The names must be the
+/// ones the game added to `engine.gallery`; a name it does not know fails its render with `not_found`.
+pub fn galleryShotScenes(b: *std.Build, names: []const []const u8) []const ShotScene {
+    const files = b.addWriteFiles();
+    const scenes = b.allocator.alloc(ShotScene, names.len) catch @panic("OOM");
+    for (names, scenes) |name, *scene| {
+        if (!isPathComponent(name) or std.mem.indexOfScalar(u8, name, '"') != null) std.debug.panic("gallery shot scene \"{s}\" must be one path component with no quote", .{name});
+        const script = b.fmt(".{{ .seed = 1, .steps = .{{ .{{ .call = .{{ .name = \"gallery.show\", .args = \"{{\\\"scene\\\":\\\"{s}\\\"}}\" }} }}, .{{ .wait_frames = 1 }}, .{{ .shot = \"{s}.png\" }}, .quit }} }}\n", .{ name, name });
+        scene.* = .{ .name = name, .script = files.add(b.fmt("gallery-{s}.zon", .{name}), script) };
+    }
+    return scenes;
+}
+
 /// A quality tier: the arguments that select it (for example `--post low`). One approved set exists per tier.
 pub const ShotTier = struct {
     name: []const u8,
@@ -3576,6 +3613,10 @@ pub const ShotAsset = struct {
 
 pub const ShotGateOptions = struct {
     exe: *std.Build.Step.Compile,
+    /// Empty for the usual `check-shots` and `approve-shots`. A name (one path component) makes a second gate in the same build:
+    /// the steps are `check-shots-NAME` and `approve-shots-NAME`, and its renders and diffs go under `NAME/shots/` of the install
+    /// prefix, so the two gates never clean each other's output.
+    name: []const u8 = "",
     scenes: []const ShotScene,
     tiers: []const ShotTier = &.{.{ .name = "default" }},
     /// Relative to the build root; holds `<tier>/<scene>.png`. Committed.
@@ -3625,8 +3666,11 @@ fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: S
     for (options.tiers) |tier| if (!isPathComponent(tier.name)) std.debug.panic("shot gate: tier name \"{s}\" must be a single path component (no empty name, '/', '\\' or '..')", .{tier.name});
     for (options.scenes) |scene| if (!isPathComponent(scene.name)) std.debug.panic("shot gate: scene name \"{s}\" must be a single path component (no empty name, '/', '\\' or '..')", .{scene.name});
     if (options.downscale == 0) @panic("shot gate: .downscale must be 1 or more (1 keeps full resolution)");
-    const check = b.step("check-shots", "Render the key scenes at every tier and compare them with the approved shots (docs/shot-gate.md)");
-    const approve = b.step("approve-shots", "Copy the current renders over the approved shots (the owner runs this after looking at the diff)");
+    if (options.name.len != 0 and !isPathComponent(options.name)) std.debug.panic("shot gate: name \"{s}\" must be a single path component (no '/', '\\' or '..')", .{options.name});
+    const dash = if (options.name.len == 0) "" else "-";
+    const shots_root = if (options.name.len == 0) "shots" else b.fmt("{s}/shots", .{options.name});
+    const check = b.step(b.fmt("check-shots{s}{s}", .{ dash, options.name }), "Render the key scenes at every tier and compare them with the approved shots (docs/shot-gate.md)");
+    const approve = b.step(b.fmt("approve-shots{s}{s}", .{ dash, options.name }), "Copy the current renders over the approved shots (the owner runs this after looking at the diff)");
     const exe_target = options.exe.rootModuleTarget();
     if (exe_target.os.tag != b.graph.host.result.os.tag or exe_target.cpu.arch != b.graph.host.result.cpu.arch) {
         const foreign = b.addFail(b.fmt("shot gate: {s} is built for {s}-{s}, which cannot run on this {s}-{s} machine; run the gate with a native target", .{
@@ -3659,8 +3703,8 @@ fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: S
     }
     // Stale images never survive a run: a crashed render or a missing approved shot leaves nothing that looks current.
     // Whole `shots/current` and `shots/diff` under the install prefix go, so a dropped tier or scene leaves nothing either.
-    const current_dir: std.Build.LazyPath = .{ .relative = .{ .base = .install_prefix, .sub_path = "shots/current" } };
-    const diff_dir: std.Build.LazyPath = .{ .relative = .{ .base = .install_prefix, .sub_path = "shots/diff" } };
+    const current_dir: std.Build.LazyPath = .{ .relative = .{ .base = .install_prefix, .sub_path = b.fmt("{s}/current", .{shots_root}) } };
+    const diff_dir: std.Build.LazyPath = .{ .relative = .{ .base = .install_prefix, .sub_path = b.fmt("{s}/diff", .{shots_root}) } };
     const clean = b.addRunArtifact(diff_tool);
     clean.has_side_effects = true;
     clean.addArg("clean");
@@ -3733,7 +3777,7 @@ fn addShotGateWith(b: *std.Build, diff_tool: *std.Build.Step.Compile, options: S
             "--name",       label,
         });
         check.dependOn(&compare.step);
-        check.dependOn(&b.addInstallFileWithDir(shot, .prefix, b.pathJoin(&.{ "shots", "current", tier.name, file })).step);
+        check.dependOn(&b.addInstallFileWithDir(shot, .prefix, b.pathJoin(&.{ shots_root, "current", tier.name, file })).step);
         update.addCopyFileToSource(shot, b.pathJoin(&.{ options.approved_dir, tier.name, file }));
     };
     return .{ .check = check, .approve = approve };

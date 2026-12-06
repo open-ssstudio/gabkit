@@ -309,6 +309,9 @@ point) and modifiers, `max_particles`, `setPosition` (the effect does not move) 
   the budget pressure changes. Past the other two limits the oldest particles are left out. Times above 10^12 seconds are held at
   it, and a time beyond 4e15 cycles of a tiny `duration` is held at that.
 
+The engine's `gallery` plugin drives this mode from a clock you can pause and scrub, and takes a still per scene
+(docs/dev-loop.md "Effect gallery").
+
 ### Hooks
 
 Two extension points keep the module small and let a game add behaviour on the same data path: a **custom spawn shape**

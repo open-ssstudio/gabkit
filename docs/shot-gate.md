@@ -151,6 +151,36 @@ come from the preset:
 The flags are kept in release builds, which the gate renders. A script scene's own `--gk-window` still wins over the preset's
 size. A new tier has no approved shots, so the first `check-shots` fails until the owner approves.
 
+## Gallery stills
+
+A game that has an engine `gallery` ([dev-loop.md](dev-loop.md#effect-gallery)) gets one still per scene from the gate, so an
+effect that changes pixels fails `check-shots` like any other regression. A still is a pure function of the scene's clock time
+(`particles.stateless`, `gpu.Beam` and `gpu.Bolt` with `.time`), so it is the same on every run.
+
+```zig
+const host = @import("gabkit_host");
+
+_ = host.addShotGate(b, host_dep, .{
+    .exe = game_exe,                      // a dev build: the gallery needs agent control
+    .name = "gallery",                    // a second gate beside the game's own: check-shots-gallery, approve-shots-gallery
+    .scenes = host.galleryShotScenes(b, &.{ "sparks", "embers", "bolt" }),   // the names the game gave engine.gallery
+    .tiers = &.{.{ .name = "gallery" }},
+    .downscale = 2,
+});
+```
+
+`galleryShotScenes` makes one script scene for each name: the script calls `gallery.show` (the scene at its `still` time, paused,
+no HUD), waits a frame and takes the shot `<name>.png`. A name the game did not add fails its render with `not_found`. With
+`.name` set the steps are `check-shots-NAME` and `approve-shots-NAME` and the current renders and diffs go under
+`<install prefix>/NAME/shots/`, so the gate cannot clean another gate's files; leave it empty when the gallery is the game's only
+gate. A new scene list has no approved shots, so its first `check-shots-gallery` fails until the owner approves it
+(`approve-shots-gallery`); agents never run it.
+
+Two other ways to look. `gk-ctl gallery shots` writes every scene's still to a folder while the game runs and checks that
+each scene comes back to the same pixels at the same time (a determinism check, with no approved set to compare to).
+`gk-ctl gallery show NAME T` then `gk-ctl shot FILE` takes a still at any other time. The example gate is
+`zig build check-shots-gallery` in `host/` (the seven scenes of `gallery-demo`).
+
 ## Repository size
 
 Every tier multiplies the committed PNGs by the scene count. Keep few tiers (only those that differ in the pixels a
