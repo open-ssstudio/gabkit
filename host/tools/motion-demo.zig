@@ -1,7 +1,9 @@
 //! Motion demo (U10): `gk_motion` motions bound to UI nodes (`tools/motion/Motion.ui.zon`). A panel slides in, a square
-//! pulses (yoyo, infinite), a button punches when pressed, a swatch loops its colour.
+//! pulses (yoyo, infinite), a button punches when pressed, a swatch loops its colour, and five coins fly from a button
+//! to a counter (`RewardFlight`, scripted at 2.0 s; a second claim at 5.2 s runs with reduced motion). In a window, the
+//! Claim reward button starts a flight on click.
 //!
-//!   zig build motion-demo                              a window: click the button to punch it
+//!   zig build motion-demo                              a window: click Punch to punch it, Claim reward to fly the coins
 //!   zig build motion-demo -- --shot FILE.png           three frames offscreen: FILE.png (slide), FILE-punch.png, FILE-late.png
 //!   zig build motion-demo -- --video FILE.mp4 --seconds S   a fixed 60 fps timeline rendered offscreen and piped to ffmpeg
 //!   zig build motion-demo -- --check                   headless run with asserts and a zero-allocation check
@@ -24,6 +26,10 @@ const bg: ui.draw.Color = .{ .r = 20, .g = 22, .b = 28, .a = 255 };
 
 /// Times of the scripted button presses, seconds; the window presses on click instead.
 const press_times = [_]f64{ 1.6, 3.0, 4.4 };
+/// Scripted reward claims: the second one runs with reduced motion.
+const claim_times = [_]f64{ 2.0, 5.2 };
+const coin_count = 5;
+const claim_amount: i64 = 1250;
 const slide_user: u64 = 1;
 const punch_user: u64 = 2;
 
@@ -71,6 +77,20 @@ const Demo = struct {
     pulse: ui.host.Id,
     button: ui.host.Id,
     swatch: ui.host.Id,
+    coins: [coin_count]ui.host.Id,
+    coin_rest: [coin_count][2]f32 = @splat(.{ 0, 0 }),
+    claim_button: ui.host.Id,
+    bank_node: ui.host.Id,
+    bank_count: ui.host.Id,
+    flight: mb.motion_module.RewardFlight = .{ .count = coin_count, .to = .{ 0, 0 } },
+    claim_at: ?f64 = null,
+    /// What the counter held before the running claim, and what it holds when it ends.
+    held_before: i64 = 0,
+    held: i64 = 0,
+    shown: i64 = 0,
+    next_claim: usize = 0,
+    peak_visible: u32 = 0,
+    peak_ring: f32 = 1,
     time: f64 = 0,
     next_press: usize = 0,
     slide_done: u32 = 0,
@@ -83,6 +103,15 @@ const Demo = struct {
         d.a = a;
         d.time = 0;
         d.next_press = 0;
+        d.next_claim = 0;
+        d.claim_at = null;
+        d.held_before = 0;
+        d.held = 0;
+        d.shown = 0;
+        d.peak_visible = 0;
+        d.peak_ring = 1;
+        d.coin_rest = @splat(.{ 0, 0 });
+        d.flight = .{ .count = coin_count, .to = .{ 0, 0 } };
         d.slide_done = 0;
         d.punches_done = 0;
         d.engine = try a.create(host.text.Engine);
@@ -98,8 +127,16 @@ const Demo = struct {
         d.pulse = d.find("Pulse");
         d.button = d.find("Button");
         d.swatch = d.find("Swatch");
+        d.bank_node = d.find("Bank");
+        d.claim_button = d.find("Claim");
+        d.bank_count = d.find("Bank/BankCount");
+        inline for (&d.coins, 1..) |*coin, n| coin.* = d.find(std.fmt.comptimePrint("Coin{d}", .{n}));
+        try d.screen.node(d.bank_count).reserveText(32, null);
         // The bind table: one entry per property or paint channel in flight at once (x, alpha, 2 scales, tint).
         try d.screen.reserveMotionBinds(8);
+        // A hidden node has no rect: read where each coin rests now, then hide them until the first claim.
+        for (d.coins, &d.coin_rest) |coin, *rest| rest.* = try d.center(coin);
+        try d.placeCoins(-1);
         d.bank = try mb.Motions.init(a, .{ .capacity = 16, .event_capacity = 16 });
         errdefer d.bank.deinit(a);
         try d.start();
@@ -138,8 +175,46 @@ const Demo = struct {
         _ = try d.screen.node(d.button).punchFrom(&d.bank, .scale_uniform, 1.0, 0.3, .{ .duration = 0.45, .frequency = 3, .damping = 1, .user = punch_user });
     }
 
+    fn center(d: *Demo, id: ui.host.Id) ![2]f32 {
+        const r = (try d.screen.read(id)).rect;
+        return .{ r.x + r.w / 2, r.y + r.h / 2 };
+    }
+
+    /// Starts a flight of the coins to the bank. The rest places were read once at the start, while the coins were shown.
+    fn claim(d: *Demo, reduced: bool) !void {
+        d.held_before = d.held;
+        d.held += claim_amount;
+        d.flight = .{ .count = coin_count, .to = try d.center(d.bank_node), .config = .{ .reduced_motion = reduced, .reduced = .skip } };
+        d.claim_at = d.time;
+    }
+
+    /// Puts the coins, the counter and the bank's ring where the flight says they are `age` seconds in.
+    fn placeCoins(d: *Demo, age: f32) !void {
+        var visible: u32 = 0;
+        for (d.coins, d.coin_rest, 0..) |coin, rest, i| {
+            const icon = d.flight.icon(i, age, rest);
+            try d.screen.node(coin).placeFlightIcon(icon, rest);
+            visible += @intFromBool(icon.visible);
+        }
+        d.peak_visible = @max(d.peak_visible, visible);
+        const ring = d.flight.ring(age);
+        if (@abs(ring - 1) > @abs(d.peak_ring - 1)) d.peak_ring = ring;
+        try d.screen.node(d.bank_node).setPaintChannels(.{ .scale = true }, .{ .sx = ring, .sy = ring });
+        const value = if (d.claim_at != null) d.flight.counter(age, d.held_before, d.held) else d.held;
+        if (value != d.shown) {
+            d.shown = value;
+            var buf: [24]u8 = undefined;
+            try d.screen.node(d.bank_count).set(.text, .{ .literal = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable });
+        }
+    }
+
     /// One fixed step: scripted presses, motions, then their writes into the tree.
     fn tick(d: *Demo, scripted: bool) !void {
+        if (scripted and d.next_claim < claim_times.len and d.time >= claim_times[d.next_claim]) {
+            try d.claim(d.next_claim == 1);
+            d.next_claim += 1;
+        }
+        if (d.claim_at) |at| try d.placeCoins(@floatCast(d.time - at));
         if (scripted and d.next_press < press_times.len and d.time >= press_times[d.next_press]) {
             try d.press();
             d.next_press += 1;
@@ -255,7 +330,17 @@ fn runShot(init: std.process.Init, path: []const u8) !void {
     var gfx = try Gfx.init(init.gpa, demo);
     defer gfx.deinit(&drawer);
     // The slide half way, a punch just after the first press, and a late frame with the panel at rest.
-    const stages = [_]struct { f64, []const u8 }{ .{ 0.3, "" }, .{ 1.6 + 0.1, "punch" }, .{ 4.0, "late" } };
+    // Then the coins: hopping, in flight, the last ones arriving while the counter rings, and settled.
+    const stages = [_]struct { f64, []const u8 }{
+        .{ 0.3, "" },
+        .{ 1.6 + 0.1, "punch" },
+        .{ 2.0 + 0.30, "coins-hop" },
+        .{ 2.0 + 0.50, "coins-fly" },
+        .{ 2.0 + 0.66, "coins-fly2" },
+        .{ 2.0 + 0.80, "coins-ring" },
+        .{ 2.0 + 0.95, "coins-ring2" },
+        .{ 4.0, "late" },
+    };
     for (stages) |stage| {
         while (demo.time + dt / 2 < stage[0]) try demo.tick(true);
         const display = try gfx.frame(&drawer, demo);
@@ -377,12 +462,35 @@ const Check = struct {
         // Colour loop: always between the two colours; the swatch's tint stays a valid colour.
         const tint = d.tint();
         c.expect(tint.len == 7 and tint[0] == '#', "swatch tint {s}", .{tint});
+        try c.rewards();
+    }
+
+    /// The scripted claims: the first flew at 2.0 s (already over), the second runs with reduced motion at 5.2 s.
+    fn rewards(c: *Check) !void {
+        const d = c.demo;
+        c.expect(d.peak_visible >= 3, "up to {d} coins were in the air", .{d.peak_visible});
+        c.expect(d.peak_ring > 1.05, "the bank rang to {d}", .{d.peak_ring});
+        c.expect(d.shown == claim_amount, "the counter shows {d} after the first claim", .{d.shown});
+        for (d.coins, d.coin_rest) |coin, rest| {
+            c.expect(!d.screen.runtime.nodes[coin].p.visible, "a coin is hidden after it landed", .{});
+            c.expect(rest[0] > 0, "coin rest {d}", .{rest[0]});
+        }
+        c.expect(d.paint(d.bank_node).sx == 1, "the bank rests at {d}", .{d.paint(d.bank_node).sx});
+        // Reduced motion: no coin in the air at any frame, the counter is on the final value at once.
+        const before = d.peak_visible;
+        d.peak_visible = 0;
+        try c.until(claim_times[1] + 2 * dt);
+        c.expect(d.shown == 2 * claim_amount, "the counter jumped to {d}", .{d.shown});
+        c.expect(d.peak_visible == 0, "{d} coins showed under reduced motion", .{d.peak_visible});
+        c.expect(d.paint(d.bank_node).sx == 1, "the bank did not ring under reduced motion", .{});
+        d.peak_visible = before;
     }
 
     /// One counted second: the loop, retriggered punches and paint collection allocate nothing.
     fn churn(c: *Check) !void {
         for (0..fps) |i| {
             if (i % 20 == 0) try c.demo.press();
+            if (i % 30 == 0) try c.demo.claim(false);
             try c.demo.tick(false);
             _ = try c.demo.screen.collectPaint(true);
         }
@@ -439,6 +547,8 @@ const Window = struct {
             .pointer_down => |p| {
                 const rect = (try w.demo.screen.read(w.demo.button)).rect;
                 if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h) try w.demo.press();
+                const claim = (try w.demo.screen.read(w.demo.claim_button)).rect;
+                if (p.x >= claim.x and p.x < claim.x + claim.w and p.y >= claim.y and p.y < claim.y + claim.h) try w.demo.claim(false);
             },
             else => {},
         }

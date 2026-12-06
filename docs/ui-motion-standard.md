@@ -49,6 +49,7 @@ draws these elements in its own visual style. The reference implementation is `h
 | Settled ambient | header decoration drifts +-40 px over 4 s, yoyo; a few twinkles |
 | Staggered pop | 0.2 apart; frame 0.7 -> 1.1 -> 1.0 over 0.18; a white flash 1 -> 0 over 0.2 reveals the content |
 | Call to action | after the content (about 4.0 in a result screen); scale 0.5 -> 1.0, `out_back`; then alpha 1 -> 0.4 on a 1.2 s yoyo |
+| Reward flight | icons 0.07 apart; pop in 0.4 -> 1.0 with a 48 px hop over 0.22, `out_back`; fly to the counter in 0.34, `in_quad`, along an arc, shrinking to 0.55; each arrival steps the counter (0.18, `out_cubic`) and rings it 0.3 at 3 Hz decaying in 0.12 ([RewardFlight](motion.md#rewards-flying-to-a-counter)); under reduced motion the icons are skipped or fly straight |
 | Close | fade the screen root over 0.25, `in_out_quad` |
 
 The values scale with the screen: shorter sequences keep the ratios and the easing names, not the absolute times.
