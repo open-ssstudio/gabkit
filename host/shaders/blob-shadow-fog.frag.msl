@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 67b8198e183f186275c2a4bc6bdcf088d3a950cc431188f49b6794feef0e6f8d
+// GabKit source SHA-256: a3c20ac6f97cc388b9895dfa57fef36a9020c797c5724dad1c7aa545c26771b7
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -50,7 +50,7 @@ struct main0_in
 };
 
 static inline __attribute__((always_inline))
-float fogTransmittance(thread float4& gl_FragCoord, constant FogApply& _139, texture3d<float> t_fog, sampler t_fogSmplr)
+float3 fogInScatter(thread float4& gl_FragCoord, constant FogApply& _139, texture3d<float> t_fog, sampler t_fogSmplr)
 {
     float z = gl_FragCoord.z;
     float d = (_139.fog_depth.x - (_139.fog_depth.y * z)) / ((_139.fog_depth.z * z) - _139.fog_depth.w);
@@ -66,7 +66,7 @@ float fogTransmittance(thread float4& gl_FragCoord, constant FogApply& _139, tex
     float s = _160;
     float2 uv = (gl_FragCoord.xy - _139.fog_screen.xy) * _139.fog_screen.zw;
     float4 v = t_fog.sample(t_fogSmplr, float3(uv, fast::clamp(s / _139.fog_slice.w, 0.0, 1.0)), level(0.0));
-    return mix(1.0, v.w, fast::clamp(s * 2.0, 0.0, 1.0));
+    return v.xyz * fast::clamp(s * 2.0, 0.0, 1.0);
 }
 
 static inline __attribute__((always_inline))
@@ -114,13 +114,14 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _254 [[buff
     float d = length(in.v_uv);
     float t = fast::clamp((1.0 - d) / fast::max(in.v_shape.y, 0.0199999995529651641845703125), 0.0, 1.0);
     float a = ((in.v_shape.x * t) * t) * (3.0 - (2.0 * t));
-    a *= fogTransmittance(gl_FragCoord, _139, t_fog, t_fogSmplr);
+    float3 fogLight = float3(0.0);
+    fogLight = fogInScatter(gl_FragCoord, _139, t_fog, t_fogSmplr);
     if (_254.cfog.color.w > 0.0)
     {
-        float _263;
+        float _264;
         if (_254.cfog.mode.y > 0.5)
         {
-            _263 = in.v_cfog;
+            _264 = in.v_cfog;
         }
         else
         {
@@ -131,10 +132,23 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _254 [[buff
             param.view_z = _254.cfog.view_z;
             param.eye = _254.cfog.eye;
             float3 param_1 = in.v_world;
-            _263 = classicFogFactor(param, param_1);
+            _264 = classicFogFactor(param, param_1);
         }
-        a *= (1.0 - _263);
+        float cf = _264;
+        fogLight = mix(fogLight, _254.cfog.color.xyz, float3(cf));
     }
-    out.out_color = float4(0.0, 0.0, 0.0, a);
+    if (_254.cfog.mode.z > 1.5)
+    {
+        fogLight = powr(fast::max(fogLight, float3(0.0)), float3(0.4545454680919647216796875));
+    }
+    else
+    {
+        if (_254.cfog.mode.z > 0.5)
+        {
+            float3 l = fast::clamp(fogLight, float3(0.0), float3(1.0));
+            fogLight = mix(l * 12.9200000762939453125, (powr(l, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), l));
+        }
+    }
+    out.out_color = float4(fogLight, a);
     return out;
 }

@@ -141,7 +141,9 @@ pub const Blob = struct {
     /// Half sizes along the blob's own x and z axes. For `Instance.blob` and `VatInstance.blob` they are in the instance's own units (they grow with
     /// the instance's horizontal scale); for `Billboard.blob` and `BlobShadow` they are metres.
     radius: [2]f32 = .{ 0.5, 0.5 },
-    /// A turn about the world Y axis in radians, positive from +x toward +z. It points a stretched blob along the way a unit moves.
+    /// A turn about the world Y axis in radians, positive from +x toward +z. For `Instance.blob` and `VatInstance.blob` it is added to the instance's
+    /// heading (the world direction of its x axis), so a stretched blob follows the way the unit faces; for `Billboard.blob` and `BlobShadow` it is
+    /// the world yaw.
     yaw: f32 = 0,
     /// How dark the centre is, from 0 (nothing) to 1 (black).
     opacity: f32 = 0.4,
@@ -1003,7 +1005,7 @@ pub const Scene3d = struct {
     /// The ground height of the blobs that `Instance.blob`, `VatInstance.blob`, `Billboard.blob` and `crowd_blobs` make (world y, metres).
     blob_ground: f32 = 0,
     /// A blob for every `VatInstance` that has no `blob` of its own and does not opt out with `cast = .none`: the crowd's shadow without a shadow map.
-    /// `Preset.crowdBlobs` turns it on at `low`, where there are no shadow maps. Null: none.
+    /// `Preset.shadowsAndBlobs` turns it on at `low`, where there are no shadow maps. Null: none.
     crowd_blobs: ?Blob = null,
 };
 
@@ -2054,8 +2056,10 @@ pub const State = struct {
     fail_fx_build: bool = false,
     /// The blob pipelines some frame has needed (`blob_plain`, `blob_fog`); `ensureBlob` builds them at the frame boundary.
     blob_mask: u8 = 0,
-    /// A blob pipeline failed to build: never asked for again, and the blobs are skipped.
+    /// A blob pipeline failed to build: never asked for again, and the blobs are skipped. A live reload tries again.
     blob_failed: bool = false,
+    /// Tests: the next blob pipeline build fails as if the driver refused it.
+    fail_blob_build: bool = false,
     records: std.ArrayList(Record) = .empty,
     vertices: std.ArrayList(BillboardVertex) = .empty,
     /// The frame's skin palettes: each skinned instance drawn appends its joints' matrices once.
@@ -3030,8 +3034,10 @@ pub const State = struct {
         s.ao_view, s.ao_gen, s.ao_blur, s.ao_up = .{ null, null, null, null };
         const was_slim = s.slim;
         const was_fx_failed = s.fx_failed;
+        const was_blob_failed = s.blob_failed;
         errdefer {
             s.slim = was_slim;
+            s.blob_failed = was_blob_failed;
             s.fx_failed = was_fx_failed;
             s.fx_mask &= ~was_fx_failed;
             const partial: Held = .{ .sets = s.pipes, .shadow = s.shadow_pipes, .ao_depth = s.ao_depth_pipes, .ao = .{ s.ao_view, s.ao_gen, s.ao_blur, s.ao_up } };
@@ -3049,6 +3055,9 @@ pub const State = struct {
         s.fx_mask |= s.fx_failed;
         s.fx_failed = 0;
         try s.ensureFx(device, false);
+        // The same for the blobs: the sets the frames asked for (`blob_mask`) are built again, and a failure fails the reload.
+        s.blob_failed = false;
+        try s.buildBlob(device);
         try s.ensureLitSets(device, std.math.maxInt(u32));
         // `ensureSlim` turns the slim path off when a pipeline fails; a reload that fails keeps the old ones, slim path included.
         if (was_slim and !s.slim) return error.SlimBuildFailed;
@@ -3644,20 +3653,24 @@ pub const State = struct {
     }
 
     /// Builds the blob shadow pipelines the scenes asked for (`blob_mask`) in every target format that lacks them. Frame boundary only (`stage`). A
-    /// failure is logged once and the blobs are skipped from then on.
+    /// failure is logged once and the blobs are skipped from then on (`blob_failed`; a live reload gives them another chance).
     fn ensureBlob(s: *State, device: dev.Device) void {
         if (s.blob_mask == 0 or s.blob_failed) return;
+        s.buildBlob(device) catch |err| {
+            dev.Health.report("blob shadow pipeline could not be created ({s}); blob shadows are not drawn", .{hostlog.errorText(err)});
+            s.blob_failed = true;
+        };
+    }
+
+    fn buildBlob(s: *State, device: dev.Device) !void {
         for (&s.pipes) |*set| {
             if (set.format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) continue;
             const plain = s.blob_mask & blob_plain != 0 and set.pipes.blob == null;
             const fogged = s.blob_mask & blob_fog != 0 and set.fog.blob == null;
             if (!plain and !fogged) continue;
             dev.Guard.pipelineCreation();
-            makeBlobPipes(device, set, plain, fogged) catch |err| {
-                dev.Health.report("blob shadow pipeline could not be created ({s}); blob shadows are not drawn", .{hostlog.errorText(err)});
-                s.blob_failed = true;
-                return;
-            };
+            if (s.fail_blob_build) return error.BlobBuildFailed;
+            try makeBlobPipes(device, set, plain, fogged);
         }
     }
 
@@ -6002,12 +6015,14 @@ pub const State = struct {
         return @intCast((s.vertices.items.len - before) / 4);
     }
 
-    /// A blob under an instance's origin, its radius grown with the instance's horizontal scale.
+    /// A blob under an instance's origin, its radius grown with the instance's horizontal scale and turned with the instance's heading.
     fn addInstanceBlob(s: *State, frustum: *const g3.Frustum, world: *const Mat4, b: Blob, ground: f32) void {
         const origin = world.transformPoint(Vec3.zero);
         const sx = Vec3.init(world.m[0], world.m[1], world.m[2]).length();
         const sz = Vec3.init(world.m[8], world.m[9], world.m[10]).length();
-        s.addBlob(frustum, .{ origin.x, ground, origin.z }, .{ b.radius[0] * sx, b.radius[1] * sz }, b.yaw, b.opacity, b.softness);
+        // The blob turns with the instance: its heading is the world direction of the instance's x axis.
+        const heading = std.math.atan2(world.m[2], world.m[0]);
+        s.addBlob(frustum, .{ origin.x, ground, origin.z }, .{ b.radius[0] * sx, b.radius[1] * sz }, heading + b.yaw, b.opacity, b.softness);
     }
 
     /// One blob quad, lifted off the ground by `blob_lift` so it passes the depth test against the ground it covers. A blob with a radius that is
@@ -6643,7 +6658,22 @@ pub const State = struct {
         // Opaque draws, then the silhouettes, then the opaque draws of the instances that have one, then the outlines; then the blended draws.
         const phases = [_][]const Draw{ s.draws.items[scene.draws_begin..scene.draws_late], s.draws.items[scene.draws_late..split], s.draws.items[split..scene.draws_end] };
         for (phases, 0..) |phase, phase_index| {
-            // The blob shadows: one draw after every opaque draw and the outlines, before the blended draws, depth tested against all of them.
+            if (phase_index == 2 and has_opaque) {
+                if (pass) |rp| {
+                    const zone = profiler.zone("host.scene3d.hooks.opaque");
+                    defer zone.end();
+                    for (effects) |e| if (e.vtable.draw_in_pass_opaque) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), &effect_params.?, rp);
+                }
+                if (phase.len != 0) {
+                    // Effects own their bindings. Reestablish the scene uniforms and force the next draw to bind its pipeline.
+                    active = null;
+                    slot0_billboard = false;
+                    pushScene(cmd, lit, &lit_full, &scene_full);
+                    if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
+                }
+            }
+            // The blob shadows: one draw after every opaque draw, the outlines and the opaque hooks (so water and terrain drawn by a hook get blobs on top),
+            // before the blended draws, depth tested against all of them.
             if (phase_index == 2 and scene.blob_count != 0) blobs: {
                 const p = (if (fog_on) pipe_set.blob else base_pipes.?.blob) orelse break :blobs;
                 sdl.SDL_BindGPUGraphicsPipeline(pass, p);
@@ -6666,20 +6696,6 @@ pub const State = struct {
                 }
                 active = null;
                 slot0_billboard = true;
-            }
-            if (phase_index == 2 and has_opaque) {
-                if (pass) |rp| {
-                    const zone = profiler.zone("host.scene3d.hooks.opaque");
-                    defer zone.end();
-                    for (effects) |e| if (e.vtable.draw_in_pass_opaque) |f| f(e.owner, @alignCast(s.effect_bytes.items[e.at..][0..e.len]), &effect_params.?, rp);
-                }
-                if (phase.len != 0) {
-                    // Effects own their bindings. Reestablish the scene uniforms and force the next draw to bind its pipeline.
-                    active = null;
-                    slot0_billboard = false;
-                    pushScene(cmd, lit, &lit_full, &scene_full);
-                    if (fog_on) sdl.SDL_PushGPUFragmentUniformData(cmd, 2, &fog_apply, @sizeOf(FogApply));
-                }
             }
             if (phase_index == 2 and split_pass and phase.len != 0) {
                 // Debug split: the second pass loads what the first stored, so a tiler times the two groups apart (at the cost of that store and load).

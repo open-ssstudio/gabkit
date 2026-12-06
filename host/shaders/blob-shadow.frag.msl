@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 67b8198e183f186275c2a4bc6bdcf088d3a950cc431188f49b6794feef0e6f8d
+// GabKit source SHA-256: a3c20ac6f97cc388b9895dfa57fef36a9020c797c5724dad1c7aa545c26771b7
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -81,32 +81,46 @@ float classicFogFactor(thread const ClassicFog& f, thread const float3& world)
     return fast::min(t, 1.0) * f.color.w;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _159 [[buffer(0)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Classic& _161 [[buffer(0)]])
 {
     main0_out out = {};
     float d = length(in.v_uv);
     float t = fast::clamp((1.0 - d) / fast::max(in.v_shape.y, 0.0199999995529651641845703125), 0.0, 1.0);
     float a = ((in.v_shape.x * t) * t) * (3.0 - (2.0 * t));
-    if (_159.cfog.color.w > 0.0)
+    float3 fogLight = float3(0.0);
+    if (_161.cfog.color.w > 0.0)
     {
-        float _169;
-        if (_159.cfog.mode.y > 0.5)
+        float _172;
+        if (_161.cfog.mode.y > 0.5)
         {
-            _169 = in.v_cfog;
+            _172 = in.v_cfog;
         }
         else
         {
             ClassicFog param;
-            param.color = _159.cfog.color;
-            param.curve = _159.cfog.curve;
-            param.mode = _159.cfog.mode;
-            param.view_z = _159.cfog.view_z;
-            param.eye = _159.cfog.eye;
+            param.color = _161.cfog.color;
+            param.curve = _161.cfog.curve;
+            param.mode = _161.cfog.mode;
+            param.view_z = _161.cfog.view_z;
+            param.eye = _161.cfog.eye;
             float3 param_1 = in.v_world;
-            _169 = classicFogFactor(param, param_1);
+            _172 = classicFogFactor(param, param_1);
         }
-        a *= (1.0 - _169);
+        float cf = _172;
+        fogLight = mix(fogLight, _161.cfog.color.xyz, float3(cf));
     }
-    out.out_color = float4(0.0, 0.0, 0.0, a);
+    if (_161.cfog.mode.z > 1.5)
+    {
+        fogLight = powr(fast::max(fogLight, float3(0.0)), float3(0.4545454680919647216796875));
+    }
+    else
+    {
+        if (_161.cfog.mode.z > 0.5)
+        {
+            float3 l = fast::clamp(fogLight, float3(0.0), float3(1.0));
+            fogLight = mix(l * 12.9200000762939453125, (powr(l, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), l));
+        }
+    }
+    out.out_color = float4(fogLight, a);
     return out;
 }

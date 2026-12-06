@@ -792,11 +792,12 @@ test "the low preset puts a blob under every crowd unit of a game that asked for
     const asked: gpu.Shadows3d = .{};
     for ([_]gpu.GraphicsLevel{ .low, .medium, .high }) |level| {
         const preset = gpu.GraphicsPreset.of(level);
+        const sb = preset.shadowsAndBlobs(asked, null);
         const stats = try sceneStats(&c, .{
             .camera = cameraAt10(),
             .vat_instances = &crowd,
-            .shadows = preset.shadows(asked),
-            .crowd_blobs = preset.crowdBlobs(asked, null),
+            .shadows = sb.shadows,
+            .crowd_blobs = sb.crowd_blobs,
         });
         try testing.expectEqual(@as(u32, if (level == .low) 12 else 0), stats.blobs);
         try testing.expectEqual(@as(u32, if (level == .low) 1 else 0), stats.blob_draws);

@@ -131,6 +131,85 @@ test "a blob fades with the classic distance fog, as the ground it lies on does"
     try testing.expect(rig.px(64, 64)[0] < rig.px(8, 100)[0] - 20);
 }
 
+test "a blob keeps the fog's own light: a black fog at half strength still makes a fully dark blob, and a white fog leaves the fog colour in the blob" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const sc = Scene.init(rig);
+    const blob: gpu.BlobShadow3d = .{ .position = .{ 0, 0, 0 }, .radius = .{ 1.5, 1.5 }, .opacity = 1, .softness = 0.1 };
+    // Fog complete at the blob's distance but at half its largest amount.
+    for ([_][3]f32{ .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ 0.2, 0.5, 1 } }) |color| {
+        const fog: gpu.DistanceFog3d = .{ .color = color, .start = 0, .end = 4, .max_opacity = 0.5 };
+        try sc.render(rig, &.{blob}, fog);
+        const shadowed = rig.px(64, 64);
+        const beside = rig.px(8, 100);
+        // The fog's light stays in the blob at full strength: nothing for a black fog, half the colour for the others (the target's encoding
+        // brightens it, so only the order of the channels and a floor are checked).
+        if (color[0] == 0 and color[1] == 0) {
+            try testing.expect(shadowed[0] < 4 and shadowed[1] < 4 and shadowed[2] < 4);
+            try testing.expect(beside[0] > 40);
+        } else if (color[0] == 1) {
+            for (shadowed) |c| try testing.expect(c > 170 and c < 205);
+        } else {
+            try testing.expect(shadowed[0] > 40);
+            try testing.expect(shadowed[2] > shadowed[1] and shadowed[1] > shadowed[0]);
+        }
+    }
+}
+
+test "blobs sit under a blended billboard and a lit blended mesh, and are not drawn over them" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const sc = Scene.init(rig);
+    const white: [64]u8 = @splat(255);
+    const tex = try rig.drawer.loadRgba(&white, 4, 4, 16);
+    const cube = try host.shapes.cube(a, 1, .{ .metallic = 0, .roughness = 1, .alpha_mode = .blend, .base_color = .{ 1, 0, 0, 0.5 } }, &.{});
+    defer a.free(cube);
+    const glass = try rig.drawer.loadMesh(cube, null);
+    const list = [_]gpu.Instance3d{
+        sc.ground[0],
+        .{ .mesh = glass, .world = Mat4.fromTrs(.{ .translation = Vec3.init(1, 0.6, 0), .scale = Vec3.splat(1.2) }) },
+    };
+    const bills = [_]gpu.Billboard3d{.{ .texture = tex, .src = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .position = .{ -1, 0, 0 }, .size = .{ 1.2, 1.2 }, .pivot = .{ 0.5, 0.5 }, .blend = true, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 128 } }};
+    var frames: [2][base.size * base.size * 4]u8 = undefined;
+    const blob: gpu.BlobShadow3d = .{ .position = .{ 0, 0, 0 }, .radius = .{ 1.5, 1.5 }, .opacity = 1, .softness = 0.1 };
+    for ([_][]const gpu.BlobShadow3d{ &.{}, &.{blob} }, &frames) |blobs, *out| {
+        const layers = [_]gpu.Layer{.{ .scene3d = .{
+            .camera = camera(),
+            .clear = .{ .color_depth = grey },
+            .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } },
+            .instances = &list,
+            .billboards = &bills,
+            .blob_shadows = blobs,
+        } }};
+        try rig.render(.{ .layers = &layers });
+        out.* = rig.pixels;
+    }
+    const at = struct {
+        fn px(f: *const [base.size * base.size * 4]u8, x: usize, y: usize) [3]u8 {
+            return f[(y * base.size + x) * 4 ..][0..3].*;
+        }
+    }.px;
+    // The billboard (half white) over the dark blob is half white, not darkened by a blob drawn after it; over the bare ground it is lighter still.
+    const over_blob = at(&frames[1], 49, 61);
+    const over_ground = at(&frames[0], 49, 61);
+    try testing.expect(over_blob[0] > 100 and over_blob[0] < 160);
+    try testing.expect(over_blob[0] < over_ground[0]);
+    // The glass over the blob is half its own red over the dark ground (little green, none of it darkened again by a blob drawn after it); over the bare ground it is much paler.
+    var red_only: usize = 0;
+    var red_bare: usize = 0;
+    for (0..base.size * base.size) |i| {
+        const p = frames[1][i * 4 ..][0..3];
+        if (p[0] > 100 and p[1] < 40 and p[2] < 40) red_only += 1;
+        const q = frames[0][i * 4 ..][0..3];
+        if (q[0] > 100 and q[1] < 40 and q[2] < 40) red_bare += 1;
+    }
+    try testing.expect(red_only > 20);
+    try testing.expectEqual(@as(usize, 0), red_bare);
+    try testing.expectEqual(@as(u32, 1), rig.drawer.scene3dStats().blob_draws);
+}
+
 test "a scene without blobs builds no blob pipeline, and one with them builds it once" {
     const a = testing.allocator;
     const rig = try Rig.init(a);
