@@ -69,7 +69,8 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
         return c.fail("anim_tolerance and anim_distance must be positive finite numbers", .{});
     }
     if (s.vat) try vat_bake.checkSettings(c, s);
-    var b: Baker = .{ .c = c, .data = &parsed.*, .optimize = s.optimize, .flat = s.flat, .notes = .init(c.a) };
+    if (!(s.shadow_ratio >= 0 and s.shadow_ratio <= 1)) return c.fail("shadow_ratio must be 0 (off) to 1, not {d}", .{s.shadow_ratio});
+    var b: Baker = .{ .c = c, .data = &parsed.*, .optimize = s.optimize, .flat = s.flat, .shadow_ratio = s.shadow_ratio, .notes = .init(c.a) };
     try b.checkExtensions();
     try b.loadBuffers();
     // cgltf reads accessors through typed pointers and its validation does not check alignment: check it first.
@@ -144,11 +145,54 @@ fn cstr(p: [*c]const u8) []const u8 {
     return if (p == null) "" else std.mem.span(p);
 }
 
+/// The shadow caster triangle list of one primitive (docs/formats/mesh.md "Shadow casters"): corners at one position (and one skin weight
+/// set) share an index, then meshoptimizer simplifies to about `ratio` of the triangles, error unbounded so the count decides. The result
+/// indexes the primitive's own vertices, so a skinned or VAT draw reads the same animation data. Null when it would be no smaller than the
+/// full list in triangles and in vertices used (a tiny mesh). `a` is an arena: the scratch lists are not freed.
+pub fn casterIndices(a: std.mem.Allocator, idx: []const u32, verts: []const u8, vcount: usize, skin: []const u8, skin_stride: usize, ratio: f32, optimize: bool) !?write.Indices {
+    const n = idx.len;
+    var streams: [2]mo.meshopt_Stream = .{
+        .{ .data = verts.ptr, .size = 12, .stride = fmt_.vertex_stride },
+        .{ .data = skin.ptr, .size = skin_stride, .stride = skin_stride },
+    };
+    const merged = try a.alloc(u32, n);
+    mo.meshopt_generateShadowIndexBufferMulti(merged.ptr, idx.ptr, n, vcount, &streams, if (skin_stride != 0) 2 else 1);
+    const tris: f32 = @floatFromInt(n / 3);
+    const target: usize = @max(1, @as(usize, @intFromFloat(@round(tris * ratio)))) * 3;
+    const out = try a.alloc(u32, n);
+    // Sparse: the merged list leaves the duplicate corners unreferenced; without it the simplifier reads them as seams and locks the
+    // vertices they share a position with, which stops most collapses.
+    const got = mo.meshopt_simplify(out.ptr, merged.ptr, n, @ptrCast(@alignCast(verts.ptr)), vcount, fmt_.vertex_stride, target, 1.0, mo.meshopt_SimplifySparse, null);
+    if (got < 3) return null;
+    if (optimize) mo.meshopt_optimizeVertexCache(out.ptr, out.ptr, got, vcount);
+    const used = try a.alloc(bool, vcount);
+    @memset(used, false);
+    var unique: usize = 0;
+    for (out[0..got]) |v| {
+        if (!used[v]) unique += 1;
+        used[v] = true;
+    }
+    @memset(used, false);
+    var full: usize = 0;
+    for (idx) |v| {
+        if (!used[v]) full += 1;
+        used[v] = true;
+    }
+    if (got >= n and unique >= full) return null;
+    if (vcount <= 65535) {
+        const small = try a.alloc(u16, got);
+        for (small, out[0..got]) |*d, s| d.* = @intCast(s);
+        return .{ .u16 = small };
+    }
+    return .{ .u32 = out[0..got] };
+}
+
 const Baker = struct {
     c: *Context,
     data: *gltf.cgltf_data,
     optimize: bool,
     flat: bool,
+    shadow_ratio: f32,
     warned_flat_normal_map: bool = false,
     notes: std.Io.Writer.Allocating,
     deps: std.ArrayList([]const u8) = .empty,
@@ -829,6 +873,8 @@ const Baker = struct {
             for (small, idx) |*d, s| d.* = @intCast(s);
             out.indices = .{ .u16 = small };
         } else out.indices = .{ .u32 = idx };
+        const masked = p.material != null and p.material.*.alpha_mode == gltf.cgltf_alpha_mode_mask;
+        if (b.shadow_ratio > 0 and !masked) out.caster_indices = try casterIndices(a, idx, verts, vcount_out, split_skin, skin_stride, b.shadow_ratio, b.optimize);
         if (p.material != null) {
             const mi = (@intFromPtr(p.material) - @intFromPtr(b.data.materials)) / @sizeOf(gltf.cgltf_material);
             if (b.material_map[mi] == no_index) {

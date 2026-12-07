@@ -105,7 +105,7 @@ fn vertices(a: std.mem.Allocator, p: ?Pose) ![]u8 {
     return out;
 }
 
-fn indices() [(rows - 1) * 6]u16 {
+pub fn indices() [(rows - 1) * 6]u16 {
     var out: [(rows - 1) * 6]u16 = undefined;
     for (0..rows - 1) |r| {
         const v: u16 = @intCast(r * 2);
@@ -152,15 +152,20 @@ pub const Armature = struct {
 };
 
 pub fn armatureBlob(a: std.mem.Allocator, wide: bool, color: [4]f32, armature: Armature) ![]u8 {
-    return armatureBlobFlags(a, wide, color, armature, 0);
+    return armatureBlobFlags(a, wide, color, armature, 0, null);
+}
+
+/// The strip with a shadow caster list (GKMS version 4): the triangles in `caster`, indices into the strip's own vertices.
+pub fn casterSkinnedBlob(a: std.mem.Allocator, color: [4]f32, caster: []const u16) ![]u8 {
+    return armatureBlobFlags(a, false, color, .{}, 0, caster);
 }
 
 /// The strip marked flat (GKMS version 3): it lies in one plane, so its facet normal is its stored normal in the bind pose.
 pub fn flatSkinnedBlob(a: std.mem.Allocator, wide: bool, color: [4]f32) ![]u8 {
-    return armatureBlobFlags(a, wide, color, .{}, format.prim_flat_normals);
+    return armatureBlobFlags(a, wide, color, .{}, format.prim_flat_normals, null);
 }
 
-fn armatureBlobFlags(a: std.mem.Allocator, wide: bool, color: [4]f32, armature: Armature, extra_flags: u32) ![]u8 {
+fn armatureBlobFlags(a: std.mem.Allocator, wide: bool, color: [4]f32, armature: Armature, extra_flags: u32, caster: ?[]const u16) ![]u8 {
     const n = jointCount(wide);
     const nodes = try a.alloc(write.NodeIn, n + 2);
     defer a.free(nodes);
@@ -178,7 +183,7 @@ fn armatureBlobFlags(a: std.mem.Allocator, wide: bool, color: [4]f32, armature: 
     return write.build(a, .{
         .nodes = nodes,
         .meshes = &.{.{ .first_primitive = 0, .primitive_count = 1 }},
-        .primitives = &.{.{ .material = 0, .flags = format.prim_has_uv | extra_flags, .vertices = v, .indices = .{ .u16 = &idx }, .skin = 0, .skin_vertices = sv }},
+        .primitives = &.{.{ .material = 0, .flags = format.prim_has_uv | extra_flags, .vertices = v, .indices = .{ .u16 = &idx }, .caster_indices = if (caster) |c| .{ .u16 = c } else null, .skin = 0, .skin_vertices = sv }},
         .materials = &.{material(color)},
         .skins = &.{.{ .joints = joints }},
     });

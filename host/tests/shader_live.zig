@@ -222,3 +222,69 @@ test "rebuilding the built-in pipelines draws the same 3D frames, and a replaced
     try rig.render(.{ .clear = black, .layers = &post });
     try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0 }, rig.pixels[(base.size / 2 * base.size + base.size / 2) * 4 ..][0..3]);
 }
+
+test "a live reload gives the outline pipelines that failed a second chance" {
+    if (comptime !builtin_shaders.live) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const rig = try base.Rig.init(a);
+    defer rig.deinit(a);
+    gpu.Health.quiet = true;
+    defer gpu.Health.quiet = false;
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(g3.Vec3.init(0, 0, 3.5), g3.Vec3.zero, g3.Vec3.unit_y);
+    const list = [_]gpu.Instance3d{.{ .mesh = rig.cube, .outline = .{ .color = .{ 1, 0, 0, 1 }, .width = 4 } }};
+    const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = cam, .clear = .{ .color_depth = .{ .r = 60, .g = 60, .b = 60, .a = 255 } }, .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } }, .instances = &list } }};
+    const red = struct {
+        fn count(pixels: []const u8) usize {
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < pixels.len) : (i += 4) {
+                if (pixels[i] > 200 and pixels[i + 1] < 60 and pixels[i + 2] < 60) n += 1;
+            }
+            return n;
+        }
+    }.count;
+    rig.drawer.scene.fail_fx_build = true;
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expectEqual(@as(usize, 0), red(&rig.pixels));
+    try std.testing.expect(rig.drawer.scene.fx_failed != 0);
+    rig.drawer.scene.fail_fx_build = false;
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expectEqual(@as(usize, 0), red(&rig.pixels));
+    try rig.drawer.reloadBuiltins();
+    try std.testing.expectEqual(@as(u32, 0), rig.drawer.scene.fx_failed);
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expect(red(&rig.pixels) > 50);
+}
+
+test "a live reload gives the blob pipelines that failed a second chance, and a failing reload keeps the working ones" {
+    if (comptime !builtin_shaders.live) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const rig = try base.Rig.init(a);
+    defer rig.deinit(a);
+    gpu.Health.quiet = true;
+    defer gpu.Health.quiet = false;
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(g3.Vec3.init(0, 6, 6), g3.Vec3.zero, g3.Vec3.unit_y);
+    const list = [_]gpu.Instance3d{.{ .mesh = rig.cube, .world = g3.Mat4.fromTrs(.{ .translation = g3.Vec3.init(0, -0.5, 0), .scale = g3.Vec3.init(30, 1, 30) }), .tint = .{ 0.8, 0.8, 0.8, 1 } }};
+    const blobs = [_]gpu.BlobShadow3d{.{ .position = .{ 0, 0, 0 }, .radius = .{ 1.5, 1.5 }, .opacity = 1, .softness = 0.1 }};
+    const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = cam, .clear = .{ .color_depth = .{ .r = 60, .g = 60, .b = 60, .a = 255 } }, .lighting = .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } }, .instances = &list, .blob_shadows = &blobs } }};
+    rig.drawer.scene.fail_blob_build = true;
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expect(rig.drawer.scene.blob_failed);
+    try std.testing.expect(rig.px(64, 64)[0] > 150);
+    rig.drawer.scene.fail_blob_build = false;
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expect(rig.px(64, 64)[0] > 150);
+    try rig.drawer.reloadBuiltins();
+    try std.testing.expect(!rig.drawer.scene.blob_failed);
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expect(rig.px(64, 64)[0] < 8);
+    // A reload whose blob build fails changes nothing: the old pipelines still draw, and the failure is not remembered.
+    rig.drawer.scene.fail_blob_build = true;
+    try std.testing.expectError(error.BlobBuildFailed, rig.drawer.reloadBuiltins());
+    rig.drawer.scene.fail_blob_build = false;
+    try std.testing.expect(!rig.drawer.scene.blob_failed);
+    try rig.render(.{ .layers = &layers });
+    try std.testing.expect(rig.px(64, 64)[0] < 8);
+}

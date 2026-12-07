@@ -76,8 +76,12 @@ pub const OverLifetime = struct {
     velocity_y: ?Scalar = null,
     /// Pixels per second away from the spawn centre.
     radial: ?Scalar = null,
-    /// Multiplies the start size.
+    /// Multiplies the start size, both axes.
     size: ?Scalar = null,
+    /// Multiplies the width on top of `size`. Together with `size_y` it gives a particle that grows or shrinks on one axis.
+    size_x: ?Scalar = null,
+    /// Multiplies the height on top of `size`.
+    size_y: ?Scalar = null,
     /// Multiplies the start colour.
     color: ?ColorValue = null,
     /// Multiplies the colour's alpha.
@@ -100,6 +104,24 @@ pub const Play = enum {
     still,
 };
 
+/// Shapes the host draws from its shape distance field, so an effect needs no art for glows, balls, rings and streaks.
+/// Each is one frame of `width` by `height` pixels (`Effect.size` and `size_y`) whose x axis is the direction the particle
+/// points: its rotation, or the direction of motion with `Renderer.stretch`.
+pub const Builtin = enum {
+    /// Draw sprites (`frames` or `clip`), or a solid square when there are none.
+    none,
+    /// A soft round light that fades out toward its edge.
+    glow,
+    /// A filled circle (an ellipse when the width and height differ).
+    disc,
+    /// A circle outline; `Texture.stroke` sets the thickness.
+    ring,
+    /// A rounded bar with half-round ends.
+    pill,
+    /// A bright round head on the +x side and a tail that narrows and fades toward -x.
+    comet,
+};
+
 pub const Texture = struct {
     /// Region ids of the sprite set. Empty with no `clip`: the host draws a solid square.
     frames: []const u16 = &.{},
@@ -111,6 +133,22 @@ pub const Texture = struct {
     loop: bool = true,
     /// Start on a random frame.
     random_start: bool = false,
+    /// A built-in shape instead of a sprite. Not with `frames` or `clip`.
+    builtin: Builtin = .none,
+    /// ring: the band's thickness as a fraction of the radius, in 0..1.
+    stroke: f32 = 0.2,
+};
+
+/// Stretches a particle along its direction of motion, like Unity's Stretched Billboard. The particle's x axis turns to
+/// its velocity, and its rotation is added on top. Its length is `size_x * length + speed_seconds * speed`: a fast
+/// particle leaves a streak, and a particle at rest is only as long as `length` says. The direction is the velocity the
+/// built-in motion gave the particle (the start velocity, gravity, drag and the `over_lifetime` terms). A custom modifier
+/// that moves x and y directly does not turn it.
+pub const Stretch = struct {
+    /// Length as a multiple of the particle's width (its size after `over_lifetime`). 1 keeps it as long as it is wide.
+    length: f32 = 1,
+    /// Extra length in seconds of travel: the particle's speed in pixels per second times this is added in pixels.
+    speed: f32 = 0,
 };
 
 pub const Renderer = struct {
@@ -118,6 +156,8 @@ pub const Renderer = struct {
     sort: Sort = .none,
     /// Draw-order hint for the caller; instances come out sorted by it, lowest first.
     layer: i8 = 0,
+    /// Align particles to their velocity and stretch them along it. Off by default.
+    stretch: ?Stretch = null,
 };
 
 /// Plays another effect where a particle is born or dies. It runs on its own emitter slot and its own particle
@@ -149,6 +189,8 @@ pub const Effect = struct {
     speed: Scalar = .{ .constant = 0 },
     /// Start size in pixels: the longer edge of the sprite.
     size: Scalar = .{ .constant = 16 },
+    /// Start height in pixels, for a particle that is not square. Without it the height follows `size`.
+    size_y: ?Scalar = null,
     /// Start rotation in degrees.
     rotation: Scalar = .{ .constant = 0 },
     color: ColorValue = .{ .constant = .{ 1, 1, 1, 1 } },

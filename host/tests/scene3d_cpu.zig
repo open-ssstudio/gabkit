@@ -598,6 +598,231 @@ test "warm skinned and VAT frames are steady-state allocation free on the headle
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Outline and see-through silhouette (GKIT-116.10): `Instance3d.outline`, `Instance3d.silhouette` and the same on `VatInstance3d`.
+
+test "an outline and a silhouette are one more draw each, batched across instances, for static, skinned and VAT instances" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var list: [7]gpu.Instance3d = undefined;
+    for (&list, 0..) |*inst, i| {
+        inst.* = .{ .mesh = c.strip, .world = Rig.at(@as(f32, @floatFromInt(i)) - 3, 0, 0), .outline = .{ .width = 3 }, .silhouette = .{} };
+        if (i < 4) inst.skin = c.pal; // four skinned, three through the static pipeline
+    }
+    var crowd: [6]gpu.VatInstance3d = undefined;
+    for (&crowd, 0..) |*u, i| u.* = .{ .vat = c.vat, .world = Rig.at(@as(f32, @floatFromInt(i)) - 3, -2, 0), .outline = .{}, .silhouette = .{} };
+    _ = try c.prepare(.{ .camera = cameraAt10(), .instances = &list, .vat_instances = &crowd });
+    const stats = c.h.scene3dStats();
+    // Three groups, each with one silhouette draw and one outline draw.
+    try testing.expectEqual(@as(u32, 6), stats.fx_draws);
+    try testing.expectEqual(@as(u32, 13), stats.outlines);
+    try testing.expectEqual(@as(u32, 13), stats.silhouettes);
+    try testing.expectEqual(@as(u32, 3 + 6), stats.draws);
+    try testing.expectEqual(@as(usize, 13 * 3), c.h.scene3dCounts().records);
+}
+
+test "an outline record carries the colour, the width and the wading flag, and the silhouette the same with width 0" {
+    const a = testing.allocator;
+    var c = try Crowd.initWith(a, .{ .wading_clip = true });
+    defer c.deinit(a);
+    const list = [_]gpu.Instance3d{.{ .mesh = c.strip, .world = Rig.at(0, 0, 0), .skin = c.pal, .wade = true, .flash = .{ 1, 0, 0, 1 }, .emissive = .{ 1, 1, 1 }, .outline = .{ .color = .{ 0.1, 0.2, 0.3, 0.4 }, .width = 5 }, .silhouette = .{ .color = .{ 1, 0, 0, 0.5 } } }};
+    const crowd = [_]gpu.VatInstance3d{.{ .vat = c.vat, .world = Rig.at(0, -2, 0), .wade = true, .flash = .{ 0, 1, 0, 1 }, .outline = .{ .width = 7 } }};
+    _ = try c.prepare(.{ .camera = cameraAt10(), .instances = &list, .vat_instances = &crowd, .clip_height = 0 });
+    const records = c.h.inner.scene.records.items;
+    // Submission order: the VAT record, the skinned one, then the silhouette, the skinned outline and the VAT outline.
+    try testing.expectEqual(@as(usize, 5), records.len);
+    const sil = records[2].v;
+    try testing.expectEqualSlices(f32, &.{ 1, 0, 0, 0.5 }, sil[12..16]);
+    try testing.expectEqual(@as(f32, 0), sil[16]);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 0 }, sil[18..21]);
+    try testing.expectEqual(@as(u32, 0x8000_0000), @as(u32, @bitCast(sil[22]))); // wading survives
+    try testing.expectEqual(@as(f32, 0), sil[23]);
+    const out = records[3].v;
+    try testing.expectEqualSlices(f32, &.{ 0.1, 0.2, 0.3, 0.4 }, out[12..16]);
+    try testing.expectEqual(@as(f32, 5), out[16]);
+    try testing.expectEqual(records[1].v[21], out[21]); // the palette base
+    const vat = records[4].v;
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 0, 1 }, vat[12..16]);
+    try testing.expectEqual(@as(u32, 0x8000_0000) | @as(u32, @bitCast(@as(f32, 7))), @as(u32, @bitCast(vat[23])));
+    try testing.expectEqual(records[0].v[16], vat[16]); // the animation words stay
+}
+
+test "no outline, a width of zero, a colour with no alpha or a non-finite width draw nothing extra; a blended primitive is left out" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    const nan = std.math.nan(f32);
+    const list = [_]gpu.Instance3d{
+        .{ .mesh = rig.cube },
+        .{ .mesh = rig.cube, .outline = .{ .width = 0 } },
+        .{ .mesh = rig.cube, .outline = .{ .width = nan } },
+        .{ .mesh = rig.cube, .outline = .{ .color = .{ 1, 1, 1, 0 } }, .silhouette = .{ .color = .{ 1, 1, 1, 0 } } },
+        .{ .mesh = rig.cube, .silhouette = .{ .color = .{ nan, 1, 1, 1 } } }, // a bad component is 0, the silhouette stays
+        .{ .mesh = rig.glass, .outline = .{}, .silhouette = .{} },
+    };
+    _ = try rig.prepare(.{ .camera = Rig.camera(), .instances = &list });
+    const stats = rig.h.scene3dStats();
+    try testing.expectEqual(@as(u32, 1), stats.fx_draws);
+    try testing.expectEqual(@as(u32, 0), stats.outlines);
+    try testing.expectEqual(@as(u32, 1), stats.silhouettes);
+    try testing.expectEqual(@as(usize, 6 + 1), rig.h.scene3dCounts().records);
+}
+
+test "the instances with a silhouette draw after the others, so the silhouette never sees their own parts" {
+    var rig = try Rig.init(testing.allocator);
+    defer rig.deinit();
+    const list = [_]gpu.Instance3d{
+        .{ .mesh = rig.cube },
+        .{ .mesh = rig.cube, .silhouette = .{} },
+        .{ .mesh = rig.cube },
+        .{ .mesh = rig.cube, .silhouette = .{} },
+    };
+    _ = try rig.prepare(.{ .camera = Rig.camera(), .instances = &list });
+    // Two groups of one mesh (the two plain cubes, then the two with a silhouette), then the silhouette's own draw.
+    const stats = rig.h.scene3dStats();
+    try testing.expectEqual(@as(u32, 1), stats.fx_draws);
+    try testing.expectEqual(@as(u32, 3), stats.draws);
+    const scene = rig.h.inner.scene.scenes.items[0];
+    try testing.expectEqual(@as(u32, 1), scene.draws_late - scene.draws_begin);
+    try testing.expectEqual(@as(u32, 2), scene.draws_blended - scene.draws_begin);
+    try testing.expectEqual(scene.fx_outline, scene.fx_end);
+}
+
+test "a warm frame with outlines and silhouettes is steady-state allocation free" {
+    var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const a = counter.allocator();
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var skinned: [8]gpu.Instance3d = undefined;
+    for (&skinned, 0..) |*inst, i| inst.* = .{ .mesh = c.strip, .world = Rig.at(@as(f32, @floatFromInt(i)) - 4, 0, 0), .skin = c.pal, .outline = .{}, .silhouette = .{} };
+    var crowd: [300]gpu.VatInstance3d = undefined;
+    for (&crowd, 0..) |*u, i| {
+        const f: f32 = @floatFromInt(i);
+        u.* = .{ .vat = c.vat, .world = Rig.at(@mod(f, 40) * 0.2 - 4, 0, -@mod(f, 13)), .clip = @intCast(i % 2), .outline = if (i % 3 == 0) .{} else null, .silhouette = if (i % 2 == 0) .{} else null };
+    }
+    const scene: gpu.Scene3d = .{ .camera = cameraAt10(), .instances = &skinned, .vat_instances = &crowd };
+    for (0..3) |_| _ = try c.prepare(scene);
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    for (0..20) |_| _ = try c.prepare(scene);
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(resizes, counter.resize_index);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Blob shadows (docs/3d.md "Blob shadows").
+
+/// The 3D stats of one prepared frame.
+fn sceneStats(c: *Crowd, scene: gpu.Scene3d) !gpu.Scene3dStats {
+    _ = try c.prepare(scene);
+    return c.h.scene3dStats();
+}
+
+fn blobCrowd(c: *const Crowd, units: []gpu.VatInstance3d) void {
+    for (units, 0..) |*u, i| {
+        const f: f32 = @floatFromInt(i);
+        u.* = .{ .vat = c.vat, .world = Rig.at(@mod(f, 25) * 0.3 - 4, 0, -@mod(f, 7)), .clip = @intCast(i % 2) };
+    }
+}
+
+test "every blob shadow of a scene is one draw, up to the quad capacity, and a scene without them is as it was" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var crowd: [10]gpu.VatInstance3d = undefined;
+    blobCrowd(&c, &crowd);
+    const plain = try sceneStats(&c, .{ .camera = cameraAt10(), .vat_instances = &crowd });
+    try testing.expectEqual(@as(u32, 0), plain.blobs);
+    try testing.expectEqual(@as(u32, 0), plain.blob_draws);
+    try testing.expectEqual(@as(u32, 1), plain.draws);
+    const plain_vertices = c.h.scene3dCounts().billboard_vertices;
+
+    // A blob for each of the crowd's units, a list of the game's own, an instance's and a billboard's: one draw for all.
+    const tex = c.h.texture(16, 16);
+    const own = [_]gpu.BlobShadow3d{
+        .{ .position = .{ 0, 0, 1 } },
+        .{ .position = .{ 1, 0, 1 }, .radius = .{ 1, 0.4 }, .yaw = 0.5, .opacity = 0.6, .softness = 1 },
+        .{ .position = .{ 900, 0, 0 } }, // outside the view
+        .{ .position = .{ 0, 0, 0 }, .radius = .{ 0, 1 } }, // no size
+        .{ .position = .{ std.math.nan(f32), 0, 0 } },
+    };
+    const mesh = [_]gpu.Instance3d{.{ .mesh = c.strip, .world = Rig.at(-1, 0, 0), .blob = .{} }};
+    const bills = [_]gpu.Billboard3d{.{ .texture = tex, .src = .{ .x = 0, .y = 0, .w = 16, .h = 16 }, .position = .{ 2, 0, 0 }, .size = .{ 1, 1 }, .blob = .{ .radius = .{ 0.3, 0.3 } } }};
+    const stats = try sceneStats(&c, .{ .camera = cameraAt10(), .vat_instances = &crowd, .instances = &mesh, .billboards = &bills, .blob_shadows = &own, .crowd_blobs = .{} });
+    try testing.expectEqual(@as(u32, 10 + 2 + 1 + 1), stats.blobs);
+    try testing.expectEqual(@as(u32, 1), stats.blob_draws);
+    // The crowd's draw, the strip's, the billboard's and the one for all the blobs.
+    try testing.expectEqual(@as(u32, 4), stats.draws);
+    try testing.expectEqual(plain_vertices + 4 + 14 * 4, c.h.scene3dCounts().billboard_vertices);
+}
+
+test "more blob shadows than the quad capacity take one draw per capacity" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var list: [40]gpu.BlobShadow3d = undefined;
+    for (&list, 0..) |*b, i| b.* = .{ .position = .{ @as(f32, @floatFromInt(i % 10)) * 0.5 - 2, 0, -@as(f32, @floatFromInt(i / 10)) } };
+    const ground = [_]gpu.Instance3d{.{ .mesh = c.strip, .world = Rig.at(0, 0, 0) }};
+    const stats = try sceneStats(&c, .{ .camera = cameraAt10(), .instances = &ground, .blob_shadows = &list });
+    try testing.expectEqual(@as(u32, 40), stats.blobs);
+    // The drawer's quad capacity in this rig is 16.
+    try testing.expectEqual(@as(u32, 3), stats.blob_draws);
+}
+
+test "a unit that casts no shadow gets no crowd blob, and its own blob wins over the crowd's" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var crowd: [6]gpu.VatInstance3d = undefined;
+    blobCrowd(&c, &crowd);
+    crowd[0].cast = .none;
+    crowd[1].blob = .{ .radius = .{ 2, 2 } };
+    const stats = try sceneStats(&c, .{ .camera = cameraAt10(), .vat_instances = &crowd, .crowd_blobs = .{} });
+    try testing.expectEqual(@as(u32, 5), stats.blobs);
+    // An own blob without a crowd default still draws, and a crowd without either draws none.
+    const own_only = try sceneStats(&c, .{ .camera = cameraAt10(), .vat_instances = &crowd });
+    try testing.expectEqual(@as(u32, 1), own_only.blobs);
+}
+
+test "the low preset puts a blob under every crowd unit of a game that asked for shadows, and the others keep their shadow maps" {
+    const a = testing.allocator;
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var crowd: [12]gpu.VatInstance3d = undefined;
+    blobCrowd(&c, &crowd);
+    const asked: gpu.Shadows3d = .{};
+    for ([_]gpu.GraphicsLevel{ .low, .medium, .high }) |level| {
+        const preset = gpu.GraphicsPreset.of(level);
+        const sb = preset.shadowsAndBlobs(asked, null);
+        const stats = try sceneStats(&c, .{
+            .camera = cameraAt10(),
+            .vat_instances = &crowd,
+            .shadows = sb.shadows,
+            .crowd_blobs = sb.crowd_blobs,
+        });
+        try testing.expectEqual(@as(u32, if (level == .low) 12 else 0), stats.blobs);
+        try testing.expectEqual(@as(u32, if (level == .low) 1 else 0), stats.blob_draws);
+    }
+}
+
+test "a warm frame with blob shadows is steady-state allocation free" {
+    var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const a = counter.allocator();
+    var c = try Crowd.init(a);
+    defer c.deinit(a);
+    var crowd: [1200]gpu.VatInstance3d = undefined;
+    blobCrowd(&c, &crowd);
+    var list: [50]gpu.BlobShadow3d = undefined;
+    for (&list, 0..) |*b, i| b.* = .{ .position = .{ @as(f32, @floatFromInt(i % 10)) - 5, 0, 0 } };
+    const scene: gpu.Scene3d = .{ .camera = cameraAt10(), .vat_instances = &crowd, .blob_shadows = &list, .crowd_blobs = .{} };
+    for (0..3) |_| _ = try c.prepare(scene);
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    for (0..20) |_| _ = try c.prepare(scene);
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(resizes, counter.resize_index);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Shadow casters per instance (GKIT-56): `Instance3d.cast` and `VatInstance3d.cast`.
 
 const SceneState = @FieldType(gpu.Drawer, "scene");

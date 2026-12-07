@@ -26,6 +26,8 @@ const hostlog = @import("../log.zig");
 
 pub const Device = dev.Device;
 pub const gpu_timing = dev.gpu_timing;
+/// Present mode and NVIDIA clock while a GPU measurement is on (`gk-ctl get gpu` `present` and `clock`; docs/dev-loop.md "Measuring GPU time").
+pub const gpu_clock = dev.clock;
 /// The compose-window guard and the GPU counters (docs/host.md "No GPU work mid-frame").
 pub const Guard = dev.Guard;
 /// Failed GPU calls and device loss (docs/host.md "GPU failures and device loss").
@@ -49,6 +51,8 @@ pub const post_max_mips = postfx.max_mips;
 pub const GraphicsLevel = preset.Level;
 pub const GraphicsSetting = preset.Setting;
 pub const GraphicsPreset = preset.Preset;
+/// What a preset does with shadow maps and blob shadows.
+pub const ShadowsAndBlobs = preset.ShadowsAndBlobs;
 /// 2D lighting (docs/host.md "2D lighting").
 pub const LightQuality = lighting.Quality;
 pub const LightConfig = lighting.Config;
@@ -90,6 +94,16 @@ pub const World = batch.World;
 pub const shape2d = @import("shape2d.zig");
 /// A 2D shape for `World.shape`.
 pub const Shape = shape2d.Shape;
+/// Beams, lightning bolts, aim lines and polylines: helpers that fill a slice with `Shape`s (docs/host.md, "Beams, lightning and polylines").
+pub const beam2d = @import("beam2d.zig");
+/// A glowing beam with running pulses.
+pub const Beam = beam2d.Beam;
+/// A lightning bolt that changes shape at a set rate.
+pub const Bolt = beam2d.Bolt;
+/// A dashed aim line with an optional target ring.
+pub const AimLine = beam2d.AimLine;
+/// A line through several points, with joins and a taper.
+pub const Polyline = beam2d.Polyline;
 /// 3D scenes (docs/3d.md "Renderer"): `Layer.scene3d`, `Drawer.loadMesh`, billboards and UI 3D views.
 pub const Scene3d = s3.Scene3d;
 pub const MeshId = s3.MeshId;
@@ -97,11 +111,21 @@ pub const Instance3d = s3.Instance;
 pub const VatId = s3.VatId;
 pub const VatInstance3d = s3.VatInstance;
 pub const CastMask3d = s3.CastMask;
+/// A coloured outline around an instance.
+pub const Outline3d = s3.Outline;
+/// A flat colour where an instance is hidden behind geometry.
+pub const Silhouette3d = s3.Silhouette;
+/// A soft ground ellipse under an instance.
+pub const Blob3d = s3.Blob;
+/// A soft ground ellipse at a world point (`Scene3d.blob_shadows`).
+pub const BlobShadow3d = s3.BlobShadow;
 pub const Billboard3d = s3.Billboard;
 pub const Light3d = s3.Light;
 pub const LightKind3d = s3.LightKind;
 pub const Shadows3d = s3.Shadows;
 pub const LightsHint3d = s3.LightsHint;
+/// What `prepareOutline` builds ahead of the first frame.
+pub const OutlineHint3d = s3.OutlineHint;
 pub const Fog3d = s3.Fog3d;
 pub const FogNoise3d = s3.FogNoise;
 pub const FogModulation3d = s3.FogModulation;
@@ -126,6 +150,8 @@ pub const SoftHint3d = s3.SoftHint;
 /// `Drawer.prepareOcclusion`, `Drawer.setMeshPorosity`. The streaks, splashes and lightning are `gk_env3d`'s `RainEffect`.
 pub const Wet3d = s3.Wet3d;
 pub const WetOcclusion3d = s3.WetOcclusion3d;
+/// How much of the wet look a preset draws: `full` or `cheap` (`Wet3d.quality`).
+pub const WetQuality3d = s3.WetQuality3d;
 pub const OcclusionRefresh3d = s3.OcclusionRefresh3d;
 pub const WetPuddles3d = s3.WetPuddles3d;
 pub const WetStamp3d = s3.WetStamp3d;
@@ -5604,6 +5630,19 @@ pub const Drawer = struct {
         try drawer.buildScene3d(if (window != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) window else null);
     }
 
+    /// Builds the pipelines of `Instance3d.outline` and `Instance3d.silhouette` now (the kinds `hint` names, for static meshes always), so the first
+    /// frame that draws an outline creates nothing (docs/3d.md "Outline and see-through silhouette"). It calls `prepare3d` first; call it again
+    /// after the swapchain format is known if the first call ran before the window's first frame. Frame boundary only
+    /// (`error.Scene3dPreparedWhileComposing`); idempotent; a no-op on a headless drawer.
+    pub fn prepareOutline(drawer: *Drawer, hint: OutlineHint3d) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.prepare3d();
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.prepareFx(drawer.device, hint);
+    }
+
     /// Builds what scenes with lights and shadows need, now: the lit pipelines (static meshes, and skinned and VAT geometry when
     /// `hint` says so), the shadow caster pipelines, and the shadow atlas sized for `hint.shadows`, so a loading screen pays for
     /// them and the first lit frame creates nothing (docs/3d.md "Lights and shadows"). It calls `prepare3d` first; call it
@@ -6869,6 +6908,12 @@ pub const Drawer = struct {
                 digest.add(scene.draws_end - scene.draws_begin);
                 // Only a scene that keeps its depth for its post effects adds to the digest, so every other frame keeps its golden.
                 if (scene.keep) digest.add(0x6b656570);
+                // Only a scene with blob shadows adds to the digest, so every other frame keeps its golden.
+                if (scene.blob_count != 0) {
+                    digest.add(0x626c6f62);
+                    digest.add(scene.blob_count);
+                    for (drawer.scene.vertices.items[scene.blob_first..][0 .. scene.blob_count * 4]) |v| digest.value(.{ v.pos, v.uv, v.color }, 1024);
+                }
             }
             // Hash the draws and records as if every caster reference still had an inline record.
             // This keeps the digest independent of record sharing and GPU buffer offsets.

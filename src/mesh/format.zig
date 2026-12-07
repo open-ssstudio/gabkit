@@ -12,6 +12,10 @@ pub const format_version_skin: u16 = 2;
 /// Version 3 adds the primitive flag `prim_flat_normals` (docs/formats/mesh.md "Flat primitives"). It has the version 2 layout, with the
 /// skin tables allowed to be empty. A mesh with no flat primitive is still written as version 1 or 2, byte-identical to before.
 pub const format_version_flat: u16 = 3;
+/// Version 4 adds a caster index array to primitives (docs/formats/mesh.md "Shadow casters"): a coarser triangle list over the primitive's
+/// own vertices that the shadow passes draw instead of the full one. It has the version 3 layout. Only a mesh with at least one caster
+/// is written as version 4; every other mesh keeps the version it had, byte-identical.
+pub const format_version_caster: u16 = 4;
 pub const alignment = 16;
 
 pub const header_size = 64;
@@ -59,9 +63,13 @@ pub const prim_skinned: u32 = 1 << 5;
 /// Version 3: the primitive is shaded with the facet normal the pixel stage derives from the world position, so its stored normals
 /// and tangents are placeholders and its corners are shared between faces.
 pub const prim_flat_normals: u32 = 1 << 6;
+/// Version 4: the primitive has a caster index array (`caster_index_off`, `caster_index_count` at offsets 56 and 60 of its record).
+pub const prim_has_caster: u32 = 1 << 7;
 pub const prim_known_flags: u32 = prim_index32 | prim_has_color | prim_generated_normals | prim_generated_tangents | prim_has_uv;
 pub const prim_known_flags_v2: u32 = prim_known_flags | prim_skinned;
 pub const prim_known_flags_v3: u32 = prim_known_flags_v2 | prim_flat_normals;
+/// The flags a version 4 primitive may set.
+pub const prim_known_flags_v4: u32 = prim_known_flags_v3 | prim_has_caster;
 
 pub const AlphaMode = enum(u2) { @"opaque" = 0, mask = 1, blend = 2 };
 pub const material_double_sided: u32 = 1 << 2;

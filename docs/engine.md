@@ -21,6 +21,7 @@ pub fn tick(world: *World, ctx: *engine.Ctx) !void { ... }                  // f
 pub fn frame(world: *World, ctx: *engine.Ctx) !void { ... }                 // optional, once per frame
 pub fn draw(world: *const World, f: *engine.Frame) !void { ... }            // optional; const World
 pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void { ... } // optional
+pub fn restored(world: *World, ctx: *engine.Ctx) !void { ... }              // optional, after the World was put back from an image
 pub fn quit(world: *World, ctx: *engine.Ctx) void { ... }                   // optional, before plugins deinit
 
 pub fn main(init: std.process.Init) !void { return engine.main(@This(), init); }
@@ -122,7 +123,31 @@ slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 | `after_event` | `(*State, *Ctx, Event) !void` | The same event after the game's `event`, plugins in reverse order: a plugin acts on what the game's handler just did (`engine.audio` pauses after a game that paused itself, `engine.saves` writes what the handler put in the World). A failure is the event's failure (see Errors) |
 | `deinit` | `(*State, *Ctx) void` | At shutdown, after the game's `quit`, in reverse order, for every plugin whose `start` passed or that has none (so a plugin with only a `deinit` is torn down); after a failed launch, for the plugins that had started |
 
-`ready`, `present` and `after_event`, and the game's `quit`, are additions to the spec's hook list; see `Hook` in `app.zig`.
+`ready`, `present` and `after_event`, and the game's `quit` and `restored`, are additions to the spec's hook list; see `Hook` in `app.zig`.
+
+The game's optional `restored(world, ctx)` runs when its World was just put back from an image, so state that mirrors the outside
+world (fingers that are held, the window size) is stale. It runs:
+
+- after a live restart or `--gk-restore`, once, after the plugins' `ready` hooks and after the rewind history started and took the
+  image's carried history (`engine.host(ctx)` has the current metrics). What it changes sits behind a cut record, so a repro saved in
+  history still replays. If the carried history is in history, it does not run then: Play's branch runs it. A headless run with
+  `options.restore` calls `Loop.finishRestart` after `startHistory` for the same effect;
+- after `Loop.restore` and `restoreWith`;
+- when the rewind history goes live again: Play in history (the branch), or any replay that starts in history and reaches the head
+  (`replay-to`, stepping across the head, a rewind to the head).
+
+It does not run for a rewind or a replay that stays in history: that World is the log's own past, and the logged events bring the
+state back exactly. Plugins have no such hook. It may change the World; in the history a run that changed the World is followed by a cut (an
+image at the head), so the log stays exact; one that changed nothing takes no image. A replay that goes live while a failure is held
+waits: the hook runs at the resume, before its cut. An edit made in history is logged first, then the hook. A failure depends on where it ran:
+
+- in a live restart it ends the launch (the error is logged, like a failed `ready`);
+- under live agent control (`--gk-listen`, no script) it is held like any other hook's failure (`restored hook of game failed`,
+  `gk-ctl resume` clears it);
+- everywhere else after a restore, a branch or a replay it is logged and swallowed, since those calls have no error to return (and a
+  held run with nobody to resume it would hang a script). It still sets `App.aborted`, so saves stay off.
+
+`pad.restored(viewport)` of `gk_touch` is its use ([touch.md](touch.md#after-a-restore)).
 `engine.appOf(ctx).past` is true only while a logged event is being replayed (rewind history, below): a plugin that acts on the
 outside world (audio, saves, a network call) does nothing then, because the event already happened once. `engine.appOf(ctx).inHistory()`
 is true while the World is held in the past at the history cursor. A live lifecycle event arriving then is real (audio pauses, caches
@@ -173,6 +198,11 @@ without a host (tests set it) and `app.resumeRun()` clears a held failure. Every
 Not in `engine.defaults`, add with `try app.add(engine.thermal)`: `engine.thermal` caps the frame rate to 30 fps at `.severe`
 thermal status or worse and restores the game's cap at `.light` or better (`.moderate` holds). It reads `host.power.status()` in
 `frame` only, never `tick`, and writes nothing to the World (docs/host.md "Device power and thermal").
+
+`engine.gallery` (dev builds; in any other build it is `add` and nothing else) is the effect preview program: a game adds scenes in
+`start` and the plugin runs one at a time on a clock the developer can pause, scrub and step, with keys, `gk-ctl gallery` commands and
+a still per scene for the shot gate. It never writes the World (a scene that keeps state keeps it in its own `userdata`), so the rewind history and `history verify` see
+the same World with or without it, and its frame and event hooks do nothing while the history replays a logged frame or event. Add it with `try app.add(engine.gallery)` (docs/dev-loop.md "Effect gallery").
 
 **Saves (`engine.saves`).** A game opts in by declaring `pub const Save = engine.save.WorldModule(World, .{ .version = 1 })` in its
 module (docs/world.md "Saves"; a `Save` that is not that module for the game's `World` is a compile error); the Loop then wires the

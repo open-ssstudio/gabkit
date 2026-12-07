@@ -90,7 +90,7 @@ so a game sets them again on `.resized`.
 - **Aim** buttons: `aim` is the finger's offset from the centre over `aim_radius`, dead zone removed, while held;
   `aim_released` is the same at the release (zero when released in the dead zone: the game's "cancel"), once. `fire =
   .on_release` makes the press come with the release.
-- **Cancel** (a `.cancel` phase, `releaseAll`, a changed viewport, disabling a control): the stick reads zero with no
+- **Cancel** (a `.cancel` phase, `releaseAll`, `restored`, a changed viewport, disabling a control): the stick reads zero with no
   flick, a button's `held` drops and counts a `release` (so presses and releases pair), and there is no `on_release`
   press and no `aim_released`.
 
@@ -122,13 +122,38 @@ pad until then. The pad draws nothing.
   that needs it, the lower 200 dp, where the thumb rests. Never more than 8 regions (`TooManyRects`). See
   [host.md](host.md#system-bars-cutout-and-gesture-exclusion).
 
-## Limits
+## After a restore
 
-- **A restored World image brings back old pad state.** A rewind then branch, a live restart with state and `--gk-restore`
-  put the World's `Pad` back with it: the owners of fingers that are no longer down, held controls and the viewport of
-  that moment. The game gets no hook after a restore, so the pad cannot clear itself. Until the engine sends one, after a
-  restore call `world.pad.releaseAll()` and `setViewport` from the current metrics yourself (for example from a `frame`
-  hook that sees the metrics change), or accept a stuck control until the next real touch ends it.
+A restored World image puts the `Pad` back with it: the owners of fingers that are no longer down, held controls and the
+viewport of that moment. A live restart with state, `--gk-restore`, and Play after a rewind (the history goes live) all do
+this, and so does `Loop.restore`. Left alone, a stick or button stays held until the next touch of the same finger id, and
+the controls sit where the old window had them.
+
+The game's `restored` hook (docs/engine.md) runs right after, and the pad clears itself from it:
+
+```zig
+pub fn restored(world: *World, ctx: *engine.Ctx) !void {
+    world.pad.restored(if (engine.host(ctx)) |hc| viewportOf(hc.metrics.pixels, hc.metrics.safe) else default_viewport);
+}
+```
+
+`Pad.restored(viewport)` is `releaseAll()` followed by `setViewport(viewport)`, with the viewport of the current frame:
+
+- Every finger is forgotten: their later moves and ups are strays and ignored. The next down starts clean.
+- A held button counts one `release`, so presses and releases pair in the game's rules (its World came back from the same
+  image, in which the press was already counted). A button with `fire = .on_release` has not pressed yet, so it counts a
+  release with no press, as for a `.cancel` phase. A stick reads zero. There is **no** `on_release` press, no `aim_released` and
+  no `flick`: a restore is a cancel, not a finger lift, so nothing fires.
+- Button edges (`presses`, `releases`, `denied`) that built up before the image was taken stay: the rules in the same
+  image have not read them yet. The charges and cooldown the game mirrors with `setCharges` stay too; the next tick sets
+  them again.
+- The runtime exclusions are cleared when the drawable size differs from the image's (set them again on the next
+  `.resized`, or call `setRuntimeExclusions` from `restored`). `touch_seen` stays.
+
+A rewind or a replay inside the history needs nothing: its World is the log's own past, and the logged `Event.finger`s
+bring the pad to exactly the state it had.
+
+## Limits
 
 - Counts are fixed by the type: `layout.sticks.len` and `layout.buttons.len` must equal the `Pad`'s (asserted).
 - A stick's flick ring keeps `max_flick_ticks` (8) samples.

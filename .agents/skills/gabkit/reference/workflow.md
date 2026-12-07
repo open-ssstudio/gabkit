@@ -251,6 +251,29 @@ zig build check-shots     # render each scene headless, compare with shots/appro
 - A script scene's `shot` step must be named `<scene>.png`. Files the game reads at run time go in `.assets` or `.inputs`,
   or the render is not re-run when they change.
 
+- A game with effects (particles, beams, bolts) adds the engine's `gallery` plugin (dev builds only) and a gate for its stills:
+  see "Effect gallery" below.
+
+## Effect gallery
+
+Preview an effect at one moment of its life: `try app.add(engine.gallery)`, then in `start`
+`try ctx.get(engine.gallery).?.add(.{ .name = "sparks", .length = 1.6, .still = 0.35, .userdata = &fx, .draw = drawFx })`. `draw(userdata, f, t)`
+draws the scene at the gallery's clock time `t` into the frame; with `particles.stateless.emit(..., t, ...)` and `gpu.Beam` or
+`gpu.Bolt` with `.time = t` it is a pure function of `t`, so a still is exact. A scene that keeps state gives `init` and `tick` too
+(the plugin rebuilds it for any time; keep its state in `userdata`, the plugin never writes the World, and `init(userdata)` and
+`tick(userdata, t)` take no `Ctx`). No `length` wraps at 600 s, which suits a looping effect; `still` is inside `length`. The plugin is compiled out of release
+builds (`add` stays, so no guard). A scene name has no `/` or `..`: it is the file name of its still.
+
+- Window keys: Left and Right (scene), Space (pause), `,` and `.` (step a frame), Down and Up (scrub), Home (restart), H (hide the text).
+  `--gallery-scene NAME --gallery-time T --gallery-paused` start on a scene.
+- `gk-ctl gallery list | scene NAME|next|prev | time T | step [N] | pause | resume | show NAME [T] | shot [PATH] | shots [DIR]`
+  (a game started with `--gk-listen`). `gallery shots` shows every scene at its `still` time twice, with another time between, writes
+  `DIR/SCENE.png` and fails (exit 2) when the two stills of a scene differ.
+- Gate: `host.addShotGate(b, dep, .{ .exe = dev_exe, .name = "gallery", .scenes = host.galleryShotScenes(b, &.{ "sparks", "bolt" }),
+  .tiers = &.{.{ .name = "gallery" }} })` adds `check-shots-gallery`; the owner approves a new scene list with `approve-shots-gallery`,
+  an agent never does. Details: `docs/dev-loop.md` "Effect gallery", `docs/shot-gate.md` "Gallery stills".
+- Example: `cd host && zig build gallery-demo` (seven scenes, source `host/tools/gallery-demo.zig`).
+
 ## Live shader reload
 
 For a sprite material (custom ones from `host.addMaterialShader`, and the built-in one), a post effect's `FullscreenPipes` or

@@ -1263,6 +1263,9 @@ gaps, the padded hit and that input, step and poll allocate nothing).
 
 ### Global tooltip (U12)
 
+Keyword tooltips from a table (a keyword list in Zig, links in loc text, ready-made cards) are the optional
+[gabkit-tooltips](https://github.com/open-ssstudio/gabkit-tooltips) extension, built on this session.
+
 One **session** per `Controls`: at most one chain of cards (`max_cards` 4, `Config.max_depth` 3 by default), each card a
 hidden node the game owns, filled by a callback. The policy is headless in `ui_policy.tooltip_session`
 (`src/ui_policy/tooltip_session.zig`: `Session`, `Resolver`, `place`, `corridor`); `ui/src/controls/tooltips.zig` maps it

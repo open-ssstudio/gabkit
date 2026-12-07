@@ -29,7 +29,7 @@ const usage =
     \\  expect METRIC OP VALUE [--frames N] [--agg avg|max|p95|last]   a performance budget: expect frame_ms '<' 16.6, expect draws '<=' 100
     \\  profile [N | --frames N] | profile top [--frames N] | profile zones | profile spikes [--frames N] [--ms T]
     \\  profile capture N [--out FILE] | profile capture-spike --ms T [--before K] [--out FILE]
-    \\  profile show|hide|toggle|gpu-sync-on|gpu-sync-off|gpu-split-on|gpu-split-off
+    \\  profile show|hide|toggle|gpu-sync-on|gpu-sync-off|gpu-split-on|gpu-split-off|uncap-on|uncap-off
     \\  profile gpu-passes-on|gpu-passes-off|gpu-passes-split-on|gpu-passes-split-off   per-pass GPU timing (read it with `gpu`)
     \\  gpu                 the GPU passes of the last 120 frames, slowest first, and the pipeline cache (same as `get gpu`)
     \\  zones | spikes | capture N [--out FILE] | capture spike --ms T [--before K] [--out FILE]
@@ -39,6 +39,7 @@ const usage =
     \\  history [--hashes] | history verify [FROM TO] | history diff T | history save NAME    the rewind history (dev builds)
     \\  rewind T            T is a tick or -N ticks back; paused in history (resume branches, dropping the future)
     \\  replay-to T|head [--check] [--stop-on-diverge]   runs the logged inputs forward, on new code after a restart
+    \\  gallery list | scene NAME|next|prev | time T | step [N] | pause | resume | show NAME [T] | shot [PATH] | shots [DIR]   the effect gallery (engine.gallery, dev builds)
     \\  shot [FILE]         saves the PNG to FILE (here); --remote PATH has the game write it instead
     \\  raw '{JSON}'        wait-ready [--timeout SECONDS]
     \\  push PACK [--name FILE]   uploads a baked asset pack in chunks; the game (built with -Dasset-hot-reload) reloads what changed
@@ -257,6 +258,77 @@ fn conditionJson(w: *Io.Writer, s: []const u8) !void {
     return jsonString(w, s);
 }
 
+/// `gallery ...` as the gallery plugin's actions (docs/dev-loop.md "Effect gallery"). `gallery shots` is not one call: it writes a
+/// `run` request whose script starts the run, waits for the plugin to be idle and fails when two stills of a scene differ, and returns
+/// null with the request already written.
+fn galleryCall(arena: std.mem.Allocator, argv: []const []const u8, w: *Io.Writer, wait: *Wait) !?struct { action: []const u8, json: []const u8 } {
+    const eql = std.mem.eql;
+    if (argv.len == 0) return error.Usage;
+    const sub = argv[0];
+    const rest = argv[1..];
+    var out: Io.Writer.Allocating = .init(arena);
+    const j = &out.writer;
+    if (eql(u8, sub, "list") or eql(u8, sub, "pause") or eql(u8, sub, "resume")) {
+        if (rest.len != 0) return error.Usage;
+        return .{ .action = try std.fmt.allocPrint(arena, "gallery.{s}", .{sub}), .json = "{}" };
+    }
+    if (eql(u8, sub, "next") or eql(u8, sub, "prev")) {
+        if (rest.len != 0) return error.Usage;
+        return .{ .action = "gallery.scene", .json = if (eql(u8, sub, "next")) "{\"next\":true}" else "{\"prev\":true}" };
+    }
+    if (eql(u8, sub, "scene")) {
+        if (rest.len != 1) return error.Usage;
+        try j.writeAll("{\"name\":");
+        try jsonString(j, rest[0]);
+        try j.writeByte('}');
+        return .{ .action = "gallery.scene", .json = out.written() };
+    }
+    if (eql(u8, sub, "time")) {
+        if (rest.len != 1) return error.Usage;
+        try j.print("{{\"t\":{d}}}", .{try number(rest[0])});
+        return .{ .action = "gallery.time", .json = out.written() };
+    }
+    if (eql(u8, sub, "step")) {
+        if (rest.len > 1) return error.Usage;
+        try j.print("{{\"frames\":{d}}}", .{if (rest.len == 1) std.fmt.parseInt(i32, rest[0], 10) catch return error.Usage else 1});
+        return .{ .action = "gallery.step", .json = out.written() };
+    }
+    if (eql(u8, sub, "show")) {
+        if (rest.len < 1 or rest.len > 2) return error.Usage;
+        try j.writeAll("{\"scene\":");
+        try jsonString(j, rest[0]);
+        if (rest.len == 2) try j.print(",\"time\":{d}", .{try number(rest[1])});
+        try j.writeByte('}');
+        return .{ .action = "gallery.show", .json = out.written() };
+    }
+    if (eql(u8, sub, "shot")) {
+        if (rest.len > 1) return error.Usage;
+        if (rest.len == 1) {
+            try j.writeAll("{\"path\":");
+            try jsonString(j, rest[0]);
+            try j.writeByte('}');
+        } else try j.writeAll("{}");
+        return .{ .action = "gallery.shot", .json = out.written() };
+    }
+    if (eql(u8, sub, "shots")) {
+        if (rest.len > 1) return error.Usage;
+        try j.writeAll("{\"dir\":");
+        try jsonString(j, if (rest.len == 1) rest[0] else "gallery");
+        try j.writeByte('}');
+        // The script text is ZON, where a string escapes like JSON's; the action's JSON is a string inside it.
+        var script: Io.Writer.Allocating = .init(arena);
+        try script.writer.writeAll(".{ .steps = .{ .{ .call = .{ .name = \"gallery.shots\", .args = ");
+        try jsonString(&script.writer, out.written());
+        try script.writer.writeAll(" } }, .{ .wait_until = .{ .query = \"gallery.idle\", .timeout_frames = 20000 } }, .{ .expect = .{ .query = \"gallery.shots_ok\" } } } }");
+        try w.writeAll("{\"cmd\":\"run\",\"name\":\"gallery shots\",\"source\":");
+        try jsonString(w, script.written());
+        try w.writeByte('}');
+        wait.unbounded = true;
+        return null;
+    }
+    return error.Usage;
+}
+
 /// `history ...`, `rewind T` and `replay-to T|head` as the engine's history actions (docs/dev-loop.md "Rewind").
 fn historyCall(arena: std.mem.Allocator, name: []const u8, argv: []const []const u8) !?struct { action: []const u8, json: []const u8 } {
     const eql = std.mem.eql;
@@ -455,6 +527,13 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         var args: [1][]const u8 = .{"engine.fresh"};
         return buildRequest(arena, io, "call", &args, w, save_to, wait);
     }
+    if (std.mem.eql(u8, name, "gallery")) {
+        if (try galleryCall(arena, argv, w, wait)) |call| {
+            var args: [3][]const u8 = .{ call.action, "--json", call.json };
+            return buildRequest(arena, io, "call", &args, w, save_to, wait);
+        }
+        return;
+    }
     if (try historyCall(arena, name, argv)) |call| {
         var args: [3][]const u8 = .{ call.action, "--json", call.json };
         return buildRequest(arena, io, "call", &args, w, save_to, wait);
@@ -578,8 +657,8 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
             if (std.fmt.parseUnsigned(u32, arg, 10)) |n| {
                 try w.print(",\"n\":{d}", .{n});
             } else |_| {
-                const action: []const u8 = if (eql(u8, arg, "gpu-sync-on")) "gpu_sync_on" else if (eql(u8, arg, "gpu-sync-off")) "gpu_sync_off" else if (eql(u8, arg, "gpu-split-on")) "gpu_split_on" else if (eql(u8, arg, "gpu-split-off")) "gpu_split_off" else if (eql(u8, arg, "gpu-passes-on")) "gpu_passes_on" else if (eql(u8, arg, "gpu-passes-off")) "gpu_passes_off" else if (eql(u8, arg, "gpu-passes-split-on")) "gpu_passes_split_on" else if (eql(u8, arg, "gpu-passes-split-off")) "gpu_passes_split_off" else arg;
-                if (!(eql(u8, action, "show") or eql(u8, action, "hide") or eql(u8, action, "toggle") or eql(u8, action, "gpu_sync_on") or eql(u8, action, "gpu_sync_off") or eql(u8, action, "gpu_split_on") or eql(u8, action, "gpu_split_off") or eql(u8, action, "gpu_passes_on") or eql(u8, action, "gpu_passes_off") or eql(u8, action, "gpu_passes_split_on") or eql(u8, action, "gpu_passes_split_off"))) return error.Usage;
+                const action: []const u8 = if (eql(u8, arg, "gpu-sync-on")) "gpu_sync_on" else if (eql(u8, arg, "gpu-sync-off")) "gpu_sync_off" else if (eql(u8, arg, "gpu-split-on")) "gpu_split_on" else if (eql(u8, arg, "gpu-split-off")) "gpu_split_off" else if (eql(u8, arg, "uncap-on")) "uncap_on" else if (eql(u8, arg, "uncap-off")) "uncap_off" else if (eql(u8, arg, "gpu-passes-on")) "gpu_passes_on" else if (eql(u8, arg, "gpu-passes-off")) "gpu_passes_off" else if (eql(u8, arg, "gpu-passes-split-on")) "gpu_passes_split_on" else if (eql(u8, arg, "gpu-passes-split-off")) "gpu_passes_split_off" else arg;
+                if (!(eql(u8, action, "show") or eql(u8, action, "hide") or eql(u8, action, "toggle") or eql(u8, action, "gpu_sync_on") or eql(u8, action, "gpu_sync_off") or eql(u8, action, "gpu_split_on") or eql(u8, action, "gpu_split_off") or eql(u8, action, "uncap_on") or eql(u8, action, "uncap_off") or eql(u8, action, "gpu_passes_on") or eql(u8, action, "gpu_passes_off") or eql(u8, action, "gpu_passes_split_on") or eql(u8, action, "gpu_passes_split_off"))) return error.Usage;
                 try w.print(",\"action\":\"{s}\"", .{action});
             }
         }
@@ -1511,6 +1590,39 @@ test "fresh is the engine's fresh command" {
     try buildRequest(arena.allocator(), std.testing.io, "fresh", &.{}, &request, &destination, &wait);
     try std.testing.expectEqualStrings("{\"cmd\":\"call\",\"name\":\"engine.fresh\"}", request.buffered());
     try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "fresh", &.{"x"}, &request, &destination, &wait));
+}
+
+test "gallery is the gallery plugin's actions, and gallery shots a run script" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { argv: []const []const u8, want: []const u8 }{
+        .{ .argv = &.{"list"}, .want = "{\"cmd\":\"call\",\"name\":\"gallery.list\",\"args\":\"{}\"}" },
+        .{ .argv = &.{"pause"}, .want = "{\"cmd\":\"call\",\"name\":\"gallery.pause\",\"args\":\"{}\"}" },
+        .{ .argv = &.{ "scene", "sparks" }, .want = "{\"cmd\":\"call\",\"name\":\"gallery.scene\",\"args\":\"{\\\"name\\\":\\\"sparks\\\"}\"}" },
+        .{ .argv = &.{"next"}, .want = "{\"cmd\":\"call\",\"name\":\"gallery.scene\",\"args\":\"{\\\"next\\\":true}\"}" },
+        .{ .argv = &.{ "time", "0.8" }, .want = "{\"cmd\":\"call\",\"name\":\"gallery.time\",\"args\":\"{\\\"t\\\":0.8}\"}" },
+        .{ .argv = &.{ "step", "-2" }, .want = "{\"cmd\":\"call\",\"name\":\"gallery.step\",\"args\":\"{\\\"frames\\\":-2}\"}" },
+        .{ .argv = &.{ "show", "bolt", "1.5" }, .want = "{\"cmd\":\"call\",\"name\":\"gallery.show\",\"args\":\"{\\\"scene\\\":\\\"bolt\\\",\\\"time\\\":1.5}\"}" },
+        .{ .argv = &.{"shot"}, .want = "{\"cmd\":\"call\",\"name\":\"gallery.shot\",\"args\":\"{}\"}" },
+    };
+    var buffer: [512]u8 = undefined;
+    var destination: ?[]const u8 = null;
+    for (cases) |case| {
+        var request: Io.Writer = .fixed(&buffer);
+        var wait: Wait = .{};
+        try buildRequest(arena.allocator(), std.testing.io, "gallery", case.argv, &request, &destination, &wait);
+        try std.testing.expectEqualStrings(case.want, request.buffered());
+    }
+    var request: Io.Writer = .fixed(&buffer);
+    var wait: Wait = .{};
+    try buildRequest(arena.allocator(), std.testing.io, "gallery", &.{ "shots", "out" }, &request, &destination, &wait);
+    try std.testing.expect(wait.unbounded);
+    try std.testing.expect(std.mem.startsWith(u8, request.buffered(), "{\"cmd\":\"run\",\"name\":\"gallery shots\",\"source\":\".{ .steps"));
+    try std.testing.expect(std.mem.indexOf(u8, request.buffered(), "gallery.shots_ok") != null);
+    request = .fixed(&buffer);
+    try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "gallery", &.{}, &request, &destination, &wait));
+    try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "gallery", &.{ "time", "x" }, &request, &destination, &wait));
+    try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "gallery", &.{ "scene" }, &request, &destination, &wait));
 }
 
 test "history, rewind and replay-to are the engine's history actions" {

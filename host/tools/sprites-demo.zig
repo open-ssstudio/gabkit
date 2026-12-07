@@ -275,7 +275,7 @@ const Rig = struct {
             commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = Cell.at(i, 0), .tint = white, .fill = f } };
             n += 1;
         }
-        for ([_]ui.schema.Fill.Mode{ .from_start, .from_end, .from_top, .from_bottom }, 0..) |kind, i| {
+        for ([_]ui.schema.Fill.Shape{ .from_start, .from_end, .from_top, .from_bottom }, 0..) |kind, i| {
             commands[n] = .{ .quad = .{ .texture = 0, .src = whole, .dst = Cell.at(i, 1), .tint = white, .fill = .{ .amount = 0.6, .kind = kind } } };
             n += 1;
         }

@@ -56,6 +56,9 @@ pub const ShadowLimit = struct {
     spots: u8,
     /// Point lights that cast shadows.
     points: u8,
+    /// Force `Shadows.simple_casters` on: models baked with `shadow_ratio` draw their simplified caster list into every map, whatever
+    /// the game asked for. False leaves the game's choice.
+    simple_casters: bool = false,
 };
 
 /// The most ambient occlusion may cost (`Preset.ao`).
@@ -80,6 +83,13 @@ pub const GroundFogLimit = struct {
     light_shadows: u8,
 };
 
+/// The result of `Preset.shadowsAndBlobs`.
+pub const ShadowsAndBlobs = struct { shadows: ?s3.Shadows, crowd_blobs: ?s3.Blob };
+
+/// The blob `Preset.shadowsAndBlobs` gives a crowd at `low`: a soft ellipse of 0.45 m (in the unit's own scale), dark enough to ground a character and light enough
+/// that a dense crowd does not turn the ground black where the blobs overlap.
+pub const default_crowd_blob: s3.Blob = .{ .radius = .{ 0.45, 0.45 }, .opacity = 0.35, .softness = 0.7 };
+
 /// The ceilings of one level. Get one with `of(level)` or `init(setting, gpu_name)`, or from `Drawer.graphicsPreset`. The fields are
 /// public so a game can read or adjust them, for example to keep the fog at `low` on a build that shows its menu over the 3D scene.
 pub const Preset = struct {
@@ -100,6 +110,12 @@ pub const Preset = struct {
     soft_particles: bool,
     /// Null switches the ground fog off.
     ground_fog_limit: ?GroundFogLimit,
+    /// False switches `Instance3d.outline` off (the hull draw of every outlined primitive).
+    outline: bool,
+    /// False switches `Instance3d.silhouette` off. It stays on at every level: a character behind a wall must stay readable.
+    silhouette: bool,
+    /// The most the wet surfaces of rain may cost (`Preset.wet`).
+    wet_quality: s3.WetQuality3d = .full,
     /// The share of a particle budget a game keeps, in percent.
     particle_percent: u8,
     /// The tallest world render target in pixels for a game in pixel-art mode (`PostConfig.pixel_height`); 0 is no ceiling.
@@ -118,6 +134,9 @@ pub const Preset = struct {
                 .fog_quality = .low,
                 .soft_particles = false,
                 .ground_fog_limit = null,
+                .outline = false,
+                .silhouette = true,
+                .wet_quality = .cheap,
                 .particle_percent = 25,
                 .pixel_height = 360,
             },
@@ -125,12 +144,15 @@ pub const Preset = struct {
                 .level = .medium,
                 .post_quality = .medium,
                 .light_quality = .medium,
-                .shadow_limit = .{ .cascades = 2, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 0 },
+                .shadow_limit = .{ .cascades = 2, .sun_resolution = 1024, .light_resolution = 512, .spots = 1, .points = 0, .simple_casters = true },
                 .ao_limit = .{ .quality = .low, .force_half_resolution = true },
                 .dof_limit = .{ .quality = .low, .near_spread = false },
                 .fog_quality = .medium,
                 .soft_particles = true,
                 .ground_fog_limit = .{ .resolution = 128, .light_shadows = 0 },
+                .outline = true,
+                .silhouette = true,
+                .wet_quality = .cheap,
                 .particle_percent = 50,
                 .pixel_height = 0,
             },
@@ -144,6 +166,9 @@ pub const Preset = struct {
                 .fog_quality = .high,
                 .soft_particles = true,
                 .ground_fog_limit = .{ .resolution = 512, .light_shadows = 4 },
+                .outline = true,
+                .silhouette = true,
+                .wet_quality = .full,
                 .particle_percent = 100,
                 .pixel_height = 0,
             },
@@ -197,6 +222,7 @@ pub const Preset = struct {
         out.light_resolution = @min(out.light_resolution, limit.light_resolution);
         out.spots = @min(out.spots, limit.spots);
         out.points = @min(out.points, limit.points);
+        out.simple_casters = out.simple_casters or limit.simple_casters;
         return out;
     }
 
@@ -223,6 +249,35 @@ pub const Preset = struct {
         var out = game orelse return null;
         out.quality = lowerOf(s3.FogQuality, out.quality, preset.fog_quality);
         return out;
+    }
+
+    /// The game's outline for `Instance3d.outline` (or `VatInstance3d.outline`): null at `low`, otherwise as the game asked.
+    pub fn outlineOf(preset: Preset, game: ?s3.Outline) ?s3.Outline {
+        return if (preset.outline) game else null;
+    }
+
+    /// The game's see-through silhouette for `Instance3d.silhouette`: null when the preset has none, otherwise as the game asked.
+    pub fn silhouetteOf(preset: Preset, game: ?s3.Silhouette) ?s3.Silhouette {
+        return if (preset.silhouette) game else null;
+    }
+
+    /// The game's wet surfaces for `Scene3d.wet`: `quality` is at most the preset's, so `low` and `medium` shade the wetness cheaply
+    /// (no puddles, ripples or glints) and `high` hands the settings back.
+    pub fn wet(preset: Preset, game: ?s3.Wet3d) ?s3.Wet3d {
+        var out = game orelse return null;
+        out.quality = lowerOf(s3.WetQuality3d, out.quality, preset.wet_quality);
+        return out;
+    }
+
+    /// The shadow maps and the crowd's blob shadows of a scene, decided together, because a level without shadow maps is what puts the blobs in.
+    /// `shadows` is for `Scene3d.shadows` (as `Preset.shadows`) and `crowd_blobs` for `Scene3d.crowd_blobs`. Pass the shadows the game asked for, before
+    /// any preset lowered them, and the blob it wants under its crowd or null. A level without shadow maps (`low`) gives a game that asked for
+    /// shadows a blob under every crowd unit instead: `game_blob`, else `default_crowd_blob`. At `medium` and `high` the real shadows stand
+    /// and `crowd_blobs` is `game_blob` as it was. A game that asked for no shadows gets none. Pass `crowd_blobs` to a hero's `Instance3d.blob`
+    /// too when the heroes should look the same; the preset does not touch an instance's own blob.
+    pub fn shadowsAndBlobs(preset: Preset, game_shadows: ?s3.Shadows, game_blob: ?s3.Blob) ShadowsAndBlobs {
+        const swap = preset.shadow_limit == null and game_shadows != null;
+        return .{ .shadows = preset.shadows(game_shadows), .crowd_blobs = if (swap) game_blob orelse default_crowd_blob else game_blob };
     }
 
     /// Whether `Scene3d.soft_particles` may stay on.
@@ -299,6 +354,39 @@ test "graphics preset: low switches the expensive effects off" {
     try std.testing.expect(!config.resolve().hdr);
 }
 
+test "graphics preset: low swaps the crowd's shadow maps for blobs" {
+    const asked: s3.Shadows = .{};
+    const own: s3.Blob = .{ .radius = .{ 1, 1 }, .opacity = 0.2 };
+    const low = Preset.of(.low).shadowsAndBlobs(asked, null);
+    try std.testing.expectEqual(@as(?s3.Shadows, null), low.shadows);
+    try std.testing.expectEqual(@as(?s3.Blob, default_crowd_blob), low.crowd_blobs);
+    try std.testing.expectEqual(@as(?s3.Blob, own), Preset.of(.low).shadowsAndBlobs(asked, own).crowd_blobs);
+    // A game with no shadows is not given any, and a game's own blob stays its own at every level.
+    try std.testing.expectEqual(@as(?s3.Blob, null), Preset.of(.low).shadowsAndBlobs(null, null).crowd_blobs);
+    try std.testing.expectEqual(@as(?s3.Blob, own), Preset.of(.low).shadowsAndBlobs(null, own).crowd_blobs);
+    for ([_]Level{ .medium, .high }) |level| {
+        const p = Preset.of(level);
+        try std.testing.expect(p.shadowsAndBlobs(asked, null).shadows != null);
+        try std.testing.expectEqual(@as(?s3.Blob, null), p.shadowsAndBlobs(asked, null).crowd_blobs);
+        try std.testing.expectEqual(@as(?s3.Blob, own), p.shadowsAndBlobs(asked, own).crowd_blobs);
+    }
+}
+
+test "graphics preset: low keeps the silhouette and drops the outline" {
+    const outline: s3.Outline = .{ .width = 3 };
+    const silhouette: s3.Silhouette = .{};
+    try std.testing.expectEqual(@as(?s3.Outline, null), Preset.of(.low).outlineOf(outline));
+    try std.testing.expectEqual(@as(?s3.Silhouette, silhouette), Preset.of(.low).silhouetteOf(silhouette));
+    for ([_]Level{ .medium, .high }) |level| {
+        try std.testing.expectEqual(@as(?s3.Outline, outline), Preset.of(level).outlineOf(outline));
+        try std.testing.expectEqual(@as(?s3.Silhouette, silhouette), Preset.of(level).silhouetteOf(silhouette));
+    }
+    for ([_]Level{ .low, .medium, .high }) |level| {
+        try std.testing.expectEqual(@as(?s3.Outline, null), Preset.of(level).outlineOf(null));
+        try std.testing.expectEqual(@as(?s3.Silhouette, null), Preset.of(level).silhouetteOf(null));
+    }
+}
+
 test "graphics preset: medium lowers the levels and keeps the cheap forms" {
     const p = Preset.of(.medium);
     const game = maximal();
@@ -308,6 +396,12 @@ test "graphics preset: medium lowers the levels and keeps the cheap forms" {
     try std.testing.expectEqual(@as(u32, 512), shadows.light_resolution);
     try std.testing.expectEqual(@as(u8, 1), shadows.spots);
     try std.testing.expectEqual(@as(u8, 0), shadows.points);
+    // Medium forces the simplified casters even when the game switched them off; high leaves the game's choice.
+    try std.testing.expect(shadows.simple_casters);
+    try std.testing.expect(p.shadows(.{ .simple_casters = false }).?.simple_casters);
+    const high_preset = Preset.of(.high);
+    try std.testing.expect(!high_preset.shadows(.{ .simple_casters = false }).?.simple_casters);
+    try std.testing.expect(high_preset.shadows(.{ .simple_casters = true }).?.simple_casters);
     const ao = p.ao(game.ao).?;
     try std.testing.expectEqual(s3.AoQuality.low, ao.quality);
     try std.testing.expect(ao.half_resolution);
@@ -376,6 +470,20 @@ test "graphics preset: the levels only get cheaper from high to low" {
     try std.testing.expect(@intFromEnum(medium.ao_limit.?.quality) <= @intFromEnum(high.ao_limit.?.quality));
     try std.testing.expect(@intFromEnum(medium.dof_limit.?.quality) <= @intFromEnum(high.dof_limit.?.quality));
     try std.testing.expect(low.particle_percent < medium.particle_percent and medium.particle_percent < high.particle_percent);
+}
+
+test "graphics preset: wet surfaces are cheap below high and the game's settings stay" {
+    const game: s3.Wet3d = .{ .wetness = 0.8, .puddles = .{ .cover = 0.3 } };
+    try std.testing.expectEqual(@as(?s3.Wet3d, null), Preset.of(.low).wet(null));
+    try std.testing.expectEqual(s3.WetQuality3d.full, Preset.of(.high).wet(game).?.quality);
+    inline for (.{ .low, .medium }) |level| {
+        const out = Preset.of(level).wet(game).?;
+        try std.testing.expectEqual(s3.WetQuality3d.cheap, out.quality);
+        try std.testing.expectEqual(@as(f32, 0.8), out.wetness);
+        try std.testing.expectEqual(@as(f32, 0.3), out.puddles.cover);
+    }
+    // A game that asked for the cheap look keeps it at high.
+    try std.testing.expectEqual(s3.WetQuality3d.cheap, Preset.of(.high).wet(.{ .quality = .cheap }).?.quality);
 }
 
 test "graphics preset: particle budgets scale and keep one" {

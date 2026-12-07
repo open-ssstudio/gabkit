@@ -51,7 +51,7 @@ test "fill, tile and filter reach the commands, resolved through the ancestors" 
 
     const bar = commandOf(list, &t, "Group/Bar").nine_slice;
     try testing.expectEqual(@as(?draw.Filter, .linear), bar.filter);
-    try testing.expectEqual(schema.Fill.Mode.from_start, bar.fill.?.kind);
+    try testing.expectEqual(schema.Fill.Shape.from_start, bar.fill.?.kind);
 
     const sky = commandOf(list, &t, "Group/Sky").quad;
     try testing.expect(sky.repeat);
@@ -75,8 +75,8 @@ test "from_start and from_end mirror in RTL and a radial fill does not" {
     v.rtl = true;
     _ = try layout.ensure(&t, v);
     const list = (try cache.get(&t)).list;
-    try testing.expectEqual(schema.Fill.Mode.from_end, commandOf(list, &t, "Group/Bar").nine_slice.fill.?.kind);
-    try testing.expectEqual(schema.Fill.Mode.radial, commandOf(list, &t, "Group/Ring").quad.fill.?.kind);
+    try testing.expectEqual(schema.Fill.Shape.from_end, commandOf(list, &t, "Group/Bar").nine_slice.fill.?.kind);
+    try testing.expectEqual(schema.Fill.Shape.radial, commandOf(list, &t, "Group/Ring").quad.fill.?.kind);
 }
 
 test "the tile offset wraps, so a scroll of whole tiles is the same window" {
@@ -207,4 +207,8 @@ test "a state patch writes the fill amount and the tile offset" {
     try t.setState(0, "meter", "full");
     try testing.expectEqual(@as(f32, 0.8), t.nodes[t.find("Group/Ring").?].p.fill.?.amount);
     try testing.expectEqual([2]f32{ 2.5, 1 }, t.nodes[t.find("Group/Sky").?].p.tile.?.offset);
+}
+
+test "the deprecated Fill.Mode name is the same type as Fill.Shape" {
+    try testing.expect(schema.Fill.Mode == schema.Fill.Shape);
 }

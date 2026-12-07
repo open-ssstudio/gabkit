@@ -195,7 +195,7 @@ test "a radial fill of a square keeps its amount of the area in both directions"
 
 test "a bar fill keeps its amount of the area from each edge" {
     const node: draw.Rect = .{ .x = 0, .y = 0, .w = 30, .h = 10 };
-    for ([_]schema.Fill.Mode{ .from_start, .from_end, .from_top, .from_bottom }) |kind| for ([_]f32{ 0, 0.25, 0.5, 0.75, 1 }) |amount| {
+    for ([_]schema.Fill.Shape{ .from_start, .from_end, .from_top, .from_bottom }) |kind| for ([_]f32{ 0, 0.25, 0.5, 0.75, 1 }) |amount| {
         var out: [1]Piece = undefined;
         run(.{ .amount = amount, .kind = kind }, node, node, &out);
         try std.testing.expectApproxEqAbs(@as(f64, amount) * 300, area(&out), 0.001);
@@ -214,7 +214,7 @@ test "the amount is clamped, so a spring may overshoot" {
 test "at an amount of one the first piece is the cell and its source exactly" {
     const dst: draw.Rect = .{ .x = 3.3, .y = 4.7, .w = 17.1, .h = 9.9 };
     const src: draw.Rect = .{ .x = 5, .y = 6, .w = 12.3, .h = 7.7 };
-    for ([_]schema.Fill.Mode{ .radial, .from_start, .from_bottom }) |kind| {
+    for ([_]schema.Fill.Shape{ .radial, .from_start, .from_bottom }) |kind| {
         var out: [4]Piece = undefined;
         cell(.{ .kind = kind }, dst, dst, src, out[0..piecesPerCell(.{ .kind = kind })]);
         try std.testing.expectEqual([4][2]f32{

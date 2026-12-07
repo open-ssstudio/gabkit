@@ -1,0 +1,17 @@
+// A ground shockwave: rings that grow wider than they are tall (separate x and y size over life) and thin out as they go.
+.{
+    .duration = 1.2,
+    .lifetime = .{ .constant = 0.8 },
+    .size = .{ .constant = 40 },
+    .size_y = .{ .constant = 14 },
+    .color = .{ .constant = .{ 0.55, 0.9, 1, 1 } },
+    .emission = .{ .bursts = .{ .{ .time = 0, .count = 1 }, .{ .time = 0.2, .count = 1 }, .{ .time = 0.4, .count = 1 } } },
+    .over_lifetime = .{
+        .size_x = .{ .eased = .{ .ease = .out_cubic, .keys = .{ .{ 0, 1 }, .{ 1, 14 } } } },
+        .size_y = .{ .eased = .{ .ease = .out_cubic, .keys = .{ .{ 0, 1 }, .{ 1, 14 } } } },
+        .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 0.5, 0.7 }, .{ 1, 0 } } },
+    },
+    .texture = .{ .builtin = .ring, .stroke = 0.12 },
+    .renderer = .{ .blend = .additive },
+    .max_particles = 8,
+}

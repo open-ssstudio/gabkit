@@ -340,6 +340,10 @@ Windows and macOS report panics and callback errors. The reporter cannot capture
 running frames is the freeze watchdog's (below); an ANR of Android's UI thread is Crashlytics' (Android 11 and newer; see
 "Firebase (Analytics and Crashlytics)"), and the way a run ended reaches Crashlytics on the next launch (`GkExit`).
 
+Without Firebase, `host.exit_info` (`Config.exit_info`, on by default) reads the newest exit of the main process since the last launch from
+`ApplicationExitInfo` at start (Android 11 and newer), logs it, and answers `gk-ctl get exit`; docs/analytics.md "Vendor kills and ANRs". It is one binder call on
+the main thread before the first frame. Measured on a Mali-G57 phone (Xiaomi, Android 16, `dev.gabkit.devrun`, 2026-12-07, six launches, the log line `GabKit exit info read`): 2.9 to 5.6 ms, median about 4.1 ms, once per launch and never per frame. `Config.exit_info = false` skips it.
+
 `host.crash.forward` (`?*const fn (kind, message, lines) void`) is called after a panic or callback-error report is on
 disk, with the failure kind, the message and the log ring. It is never called from a signal handler. With the Firebase
 glue, `host.firebase` sets it to put the message in the Crashlytics key `gk_panic` and the ring in the Crashlytics logs;
@@ -533,7 +537,7 @@ An unknown `--gk-*` flag exits with code 2.
 | `--gk-device <NAME>[:landscape]` | A phone preset: window size, safe insets, gesture insets and screen DPI. An explicit `--gk-window` or `--gk-safe-area` wins over the preset's. An unknown name exits 2 and lists the valid names. Android and iOS log and ignore it. Kept in release builds. See [Fake safe area and device presets](#fake-safe-area-and-device-presets). |
 | `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). Needs `-Dcapture` (on in Debug, off in release): without it the flag exits 2 with `capture is not compiled into this build; -Dcapture or HostOptions.capture`. |
 | `--gk-capture <dir>` | Write every drawn frame as a PNG and the mixer's output as a WAV into `<dir>` (relative to `--gk-out`) for the whole run, warm-up frame included. Implies a fixed step. Needs `-Dcapture` (on in Debug, off in release): without it the flag exits 2 with the same message as `--gk-record`. See [Capture video and audio](#capture-video-and-audio). |
-| `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
+| `--gk-out <dir>` | Where shots land (default `.`; a shot path is relative with no `..` component), and where the live-control discovery file goes (`artifacts` by default). |
 | `--gk-listen[=port]` | Listen for `gk-ctl` on `127.0.0.1` (see [live control](#agent-control-live-gk-ctl)). |
 | `--gk-history <seconds>` | The rewind history's depth for this run, on or off whatever the default (0 turns it off). Engine games, builds with agent control only; a release build rejects it (exit 2). The default is on under `zig build dev` or with `--gk-listen` and off for scripts, at `HostOptions.history_seconds` (30) within `history_mb` (256); see [dev-loop.md](dev-loop.md#rewind). |
 | `--tune-file PATH` | In a development build, use this file for startup overrides, hot reload and saving. See [Dev tools](devtools.md). |
@@ -1534,7 +1538,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   median start-to-start time of consecutive timed frames (every frame the drawer renders has a sequence number, and an interval is taken only between two
   consecutive ones: a frame that was not collected, was read late or fell in a switch off and on never stretches it) and `busy` is `frame_ms` over it: with a frame cap or vsync, a `busy` well under about 0.5 means the GPU
   sat idle most of the time and may have downclocked, so every row is inflated (an RTX measured at 210 MHz under a 60 Hz cap read about 8.5 times high): quote
-  uncapped runs. The labels:
+  uncapped runs (`gk-ctl profile gpu-sync-on` or `uncap-on` presents uncapped and `clock` shows the NVIDIA clock: [dev-loop.md](dev-loop.md) "Measuring GPU time"). The labels:
 
   | Label | Pass |
   |---|---|
@@ -1566,7 +1570,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   stop and resume recording; `profile` shows `gpu_passes` and `gpu_passes_split`. Off for good: Metal (iOS, macOS: the patch is not linked and the code
   is dead at compile time), a headless video driver (`offscreen`, `dummy`; tests that want it pass `.gpu_timing = true`) and a GPU
   that cannot take timestamps.
-- **`gk-ctl gpu` / `get gpu`.** `{"pipeline_cache":{...},"gpu_timing":{"enabled","state","reason","scene_split","frames","window","lost","dropped_passes","period_ns","valid_bits","frame_ms":{"median","p90"},"passes_ms":{...},"gap_ms":{...},"interval_ms","busy"},"passes":[{"label","median_ms","p90_ms","count","frames"},...]}`,
+- **`gk-ctl gpu` / `get gpu`.** `{"pipeline_cache":{...},"gpu_timing":{"enabled","state","reason","scene_split","frames","window","lost","dropped_passes","period_ns","valid_bits","frame_ms":{"median","p90"},"passes_ms":{...},"gap_ms":{...},"interval_ms","busy"},"passes":[{"label","median_ms","p90_ms","count","frames"},...],"present":{"mode","uncapped","uncap_enabled","measuring","active"},"clock":{"source","state","mhz","max_mhz",...}}`,
   `passes` slowest first. For a phone, `gk-ctl --adb PACKAGE gpu`; in a game `host.gpu.gpu_timing.stats()` gives the same numbers (`row`,
   `ranked`, `frameSummary`).
 - **Desktop sample.** `zig build crowd-demo -- --fog --ao --bench --gpu-passes` (or `--ground-fog`) renders the scene headless with timing on and prints the `get gpu` reply.
@@ -1714,6 +1718,58 @@ generated by `scripts/shaders.sh` from the same source and has not been run.
 `else` stops compiling: add a `.shape` prong, or an `else`. Drawing a shape needs `Drawer.enableShapes()` once at boot, otherwise
 the frame fails with `error.ShapesNotEnabled`. Find call sites with
 `grep -rn 'gpu\.World\|\.solid =>' --include=*.zig . | grep -v zig-pkg`.
+
+### Beams, lightning and polylines
+
+`gpu.Beam`, `gpu.Bolt`, `gpu.AimLine` and `gpu.Polyline` (`src/gpu/beam2d.zig`) are helpers, not a new `gpu.World` variant. Each
+one fills a slice you give it with ordinary `gpu.Shape`s, and you put those in the world list. Nothing is stored between
+frames, nothing allocates, and an exhaustive `switch` over `gpu.World` keeps compiling. `enableShapes()` is needed, as for any shape.
+Each type has a `max_shapes` constant, and `emit` expects a slice that long. A shorter one is a mistake: debug builds fail an assertion, and release builds keep the first shapes that fit. The glow is written before the core, so a short slice loses the core.
+
+```zig
+var buf: [gpu.Bolt.max_shapes]gpu.Shape = undefined; // the biggest of the four
+// A glowing beam: a core with round ends over a soft additive glow. `glow_scale` is the glow's width over the core's.
+const beam: gpu.Beam = .{ .from = a, .to = b, .width = 4, .core = white, .glow = orange, .time = now,
+    .scroll = .{ .color = white, .on = 6, .off = 10, .speed = 40 } }; // pulses run from a to b; leave `scroll` out for none
+for (beam.emit(&buf)) |s| try f.world(.{ .shape = s });
+// Lightning. The shape follows from `seed` and `time` alone: the same inputs give the same bolt on every frame and every replay.
+const bolt: gpu.Bolt = .{ .from = a, .to = b, .width = 3, .core = white, .glow = blue, .seed = entity_id, .time = now, .rate = 20 };
+for (bolt.emit(&buf)) |s| try f.world(.{ .shape = s });
+// An aim line: dashes that march toward the target, and a ring around it.
+const aim: gpu.AimLine = .{ .from = a, .to = b, .width = 3, .color = red, .on = 8, .off = 8, .speed = 26, .time = now,
+    .start_gap = 12, .end_gap = 22, .target_radius = 16 };
+// A polyline through points, with joins, a width taper and a colour change along it.
+const path: gpu.Polyline = .{ .points = pts, .width = 8, .width_end = 2, .color = green, .color_end = blue, .join = .miter, .round_caps = false };
+```
+
+**Beam.** Three kinds of shape. The glow is two additive bands that fade out toward their outer edges (the strength is a tent
+across the width, with the glow colour's alpha as the peak), plus a dimmer soft disc just past each end that rounds the glow off (`glow_caps = false` turns them off).
+`scroll` adds dashes in a band 1.8 times the core's width, running with `time`. A beam is at most 6 shapes. With `pixel` set the
+glow is one flat band at half strength and the end discs are left out.
+
+**Bolt.** Recursive midpoint displacement: the middle of the line is pushed to the side, then the middle of each half, with half
+the push each round (`detail` rounds, 1 to 5, so up to 32 segments). Every push is a hash of `seed`, the time step
+(`floor(time * rate)`) and the point index. There is no random generator and no state, so a still frame and a replay show the
+same bolt, and the shape holds for `1 / rate` seconds between changes (`rate = 0` holds one shape). Points never move along the
+line, so a bolt never doubles back, and none is farther from the straight line than twice `jitter` times the length. `taper` is
+the width at `to` over the width at `from`. `Bolt.points` gives the points, for sparks or a hit mark at the end. Give each
+bolt its own `seed` (an entity id) so two bolts in one frame differ. A bolt is at most `Bolt.max_shapes` (129) shapes; a time before zero gives bolts of its own, and a NaN or huge time is held to a step limit; the
+default `detail = 3` is about 33.
+
+**AimLine.** A dashed line (or dots with `dots = true`) whose dashes slide by `time * speed`, so the game owns the clock and the
+line is the same on a replay. The gap adjusts so whole dashes fit (see `Dash`), so the dashes stretch a little while the line's length changes.
+`start_gap` and `end_gap` keep the line off the shooter and the target. The ring's dashes slide with the line's.
+
+**Polyline.** One shape per segment, plus a disc at each round corner or cap, at most `Polyline.max_points` = 64 points (`Polyline.max_shapes` = 128).
+Joins: `.round` (the default; with round caps it is a chain of capsules, one shape per segment), `.miter` (a sharp outer
+corner, round when the turn is sharper than `miter_limit`, default 2 as in Godot's `Line2D`; zero, negative or NaN makes every corner round) and `.none` (the segments just
+meet). Width and colour change along the length in whole steps per segment, so a taper needs enough points to look smooth.
+The shapes are separate, so a translucent or additive polyline is brighter where they overlap at a corner. Use an opaque
+colour for lines with corners. The beam and bolt glow is additive by design and its bands overlap only a little at a bend.
+
+**Verifying.** `zig build test-drawer` runs the helper tests in `tests/shape2d.zig` (determinism, bounds, joins, caps, a pixel
+check of the beam's glow, zero allocation). `zig build world2d-demo` renders the `beams` scene, smooth and pixel at 1x and 2.5x,
+into `artifacts/world2d/beams-*.png`; `--check` asserts that every row drew.
 
 ### Tiled sprites
 
@@ -2065,7 +2121,7 @@ world[i] = .{ .sprite = .{ .texture = t, .src = s, .dst = d, .material = &frozen
 |---|---|---|
 | `flash(color, amount)` | mixes toward `color.rgb`, coverage kept | `amount + weight`, clamped; the classic hit flash |
 | `tint(color, .multiply \| .add)` | multiplies by `color` (rgb and alpha), or adds `color.rgb * color.a` clamped to coverage | fully applied at 1; `weight` mixes it in on top of that |
-| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring, `max_outline`); the quad grows by `ceil(width)` texels |
+| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring, `max_outline`, only for pixels the sprite does not fully cover); the quad grows by `ceil(width)` texels |
 | `dissolve(threshold, edge, edge_width, cell)` | hides pixels whose noise is below the threshold; those within `edge_width` above it take `edge` | `threshold + weight`, clamped: 0 shows all, 1 none; noise is a blocky integer hash of `cell` texels (same on every GPU) |
 | `palette(lut, row)` | looks the pixel's red channel up in row `row` of the LUT texture, coverage kept | the LUT is the material's second texture |
 | `grayscale(amount)` | mixes toward Rec. 709 luma | `amount + weight` |
@@ -2670,6 +2726,60 @@ frame is drawn after the composite, so it cannot be the cached head-UI prefix an
 
 **Not done.** Automatic tier switching; MSL outputs are
 generated and **unverified on Metal**; the head-UI prefix after the composite.
+
+### 2D effects on a phone
+
+`devrun` mode `fx2d` (GKIT-116.19, source `host/tools/devrun/fx2d.zig`) is the worst case of a 2D effects game made only from GabKit's own pieces, so a phone
+pass has something real to measure. One frame holds 63 blocks (33 wear a material: cracks, an outline, and two custom shaders in `host/tools/devrun/fx2d/`, an
+ember edge `heat.frag` and a ward shell `ward.frag`), 30 shots with stretched additive comet trails, 30 critical hits (stretched pill sparks, a ring and a glow, all
+`host.particles.shapes`), 3 beams, 4 lightning bolts, 2 aim lines and 2 polylines, 63 block counts and 30 damage numbers as `host.WorldText` labels with an age,
+a reward flight of 8 icons with its counter, and 128 sprite debris pieces on the instanced `ParticleLayer`. Every part is a pure function of the clock, so
+a frame is the same on any run. The material alternation is on purpose: the blocks are drawn in painter order, so each material block is its own run.
+
+`fx2d` is a timed job (offscreen, one row per variant). `fx2d-live` presents to the real window in portrait, and `gk-ctl --adb dev.gabkit.devrun call fx2d.set KEY=VALUE ...` changes
+`blocks`, `trails`, `crits`, `debris`, `materials`, `beams`, `text`, `reward` (0 or 1), `kinds` (materials allowed: 1 heat, 2 cracks, 4 outline, 8 ward) and `scale`. `get fx2d` reports the
+counts and the scene's own build time. The profiler scopes `fx2d.build`, `fx2d.particles`, `fx2d.beams`, `fx2d.text` and `fx2d.blocks` split the scene's CPU.
+
+**Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, presented with vsync, since Android keeps its present mode while measuring:
+[dev-loop.md](dev-loop.md#measuring-gpu-time)). `CPU` is the profiled frame CPU (build, prepare, staging, encode); `submit` is another 2.0 ms on this phone for any frame, an empty one
+included, so it is not a cost of the scene. The GPU `busy` ratio is 0.3 to 0.4, so the clock is down: read a difference under 0.5 ms as noise.
+
+| Variant | GPU (ms) | CPU (ms) | Draws | Vertices | Copied (KB) |
+|---|---:|---:|---:|---:|---:|
+| the full scene | 6.3 | 4.9 | 59 | 5,500 | 436 |
+| materials off (every block default) | 6.4 | 4.3 | 4 | 5,500 | 434 |
+| no particles, shapes or beams (blocks, text, debris) | 4.6 | 2.2 | 58 | 1,000 | 82 |
+| no text | 6.5 | 4.1 | 58 | 4,200 | 335 |
+| no debris | 6.1 | 4.5 | 58 | 5,400 | 423 |
+| 63 blocks, default material | 2.5 | 0.7 | 1 | 250 | 20 |
+| 63 blocks, the four materials | 4.0 | 1.6 | 56 | 280 | 22 |
+| 63 blocks, heat only (9 blocks) | 3.0 | 1.0 | 19 | 250 | 20 |
+| 63 blocks, cracks only (10 blocks) | 2.9 | 1.1 | 21 | 250 | 20 |
+| 63 blocks, outline only (13 blocks) | 3.3 | 1.1 | 26 | 250 | 20 |
+| 63 blocks, ward only (6 blocks) | 2.7 | 0.9 | 13 | 280 | 22 |
+| 30 trails alone | 1.8 | 2.2 | 1 | 2,540 | 199 |
+| 30 crits alone | 3.1 | 1.6 | 1 | 720 | 57 |
+| beams alone | 3.0 | 1.1 | 1 | 690 | 54 |
+| 128 debris alone (instanced) | 1.2 | 0.7 | 1 | 0 | 4 |
+| reward flight, or the text alone | 0.6 to 0.7 | 0.5 | 0 | 0 | 0 |
+| an empty frame (clear only) | 0.6 | 0.5 | 0 | 0 | 0 |
+
+Rows are not additive: the GPU floor of a busy frame is above an empty one. **Desktop** (RTX 3060, offscreen 720 x 1600, under `gk-bench-lock`): the full scene is 0.08 ms GPU,
+0.21 ms wall p50, 0.05 ms prepare, 0.02 ms encode and 0.11 ms to build, 59 draws, 5,488 vertices, 433 KB copied.
+
+What the scene says:
+
+- **It fits a 60 Hz frame.** 6.3 ms GPU and 4.9 + 2.1 ms CPU leave about 9 ms of a 16.7 ms frame, so a game with this load has room at 60 Hz on this phone (a hotter phone clocks lower).
+- **The CPU is build and prepare, in about equal parts.** The scene's own build is 2.4 ms (particles 1.0, text 1.1, beams 0.15, blocks 0.02), prepare 1.1 ms for 1,500 quads, encode 1.0 ms. A shape costs
+  one 80-byte vertex (320 bytes a quad, 436 KB a frame); one stateless particle costs about 2 us and one world-text label about 10 us. None of them is waste to remove.
+- **A material run costs one draw and one uniform push.** The 55 extra draws of the block materials cost 0.67 ms of encode (about 12 us each) and 1.5 ms of GPU against plain blocks.
+  Blocks that do not overlap can be drawn grouped by material, which brings 56 draws down to a handful: a game choice, since GabKit keeps painter order.
+- **Shapes and beams are fill bound, not vertex bound.** 30 crits (a glow and a ring each, about 720 vertices) cost 3.1 ms GPU, more than 30 trails with three times the vertices.
+  The quads are tight and oriented, so the overdraw is the glow and ring areas themselves.
+- **The outline material read its taps under opaque pixels.** `sprite-material.frag` ran 8 taps per ring for every pixel of the sprite, where a covered pixel gets no ring. It now skips them when
+  the pixel is opaque (the glow already did). Pixels are identical (every scene shot and the drawer tests match byte for byte). On the phone, 63 blocks with the outline on 13 of them went from 4.6 to 3.1 ms GPU
+  in the outline-only variant of an interleaved A, B, A, B install run (4.5, 4.7 before and 3.1, 3.1 after), all four materials from 5.0 to 4.0 ms, and the full scene from 6.6 to 6.3 ms (6.59, 6.55 before and 6.24, 6.29 after).
+  CPU did not change.
 
 ### HDR post
 
@@ -3461,10 +3571,13 @@ The per-frame half is compiled by a test (`ground_fog.zig`, "the graphics preset
 |---|---|
 | `GraphicsLevel` | `low`, `medium`, `high` |
 | `GraphicsSetting` | What the player chose: `auto`, `low`, `medium` or `high`. **The game stores it in its own settings**; GabKit writes no file. `setting.level(gpu_name)` gives the level: `auto` is the device's guess (`post.pickQuality`, with `off` read as `low`; one GPU table, nothing timed at startup or changed during a run), anything else is forced on any device, so a developer can profile at `high` on a phone |
-| `GraphicsPreset.of(level)`, `.init(setting, gpu_name)`, `Drawer.graphicsPreset(setting)` | The ceilings of a level, as public fields (`post_quality`, `light_quality`, `shadow_limit`, `ao_limit`, `dof_limit`, `fog_quality`, `soft_particles`, `ground_fog_limit`, `particle_percent`, `pixel_height`). A game may read or adjust them |
+| `GraphicsPreset.of(level)`, `.init(setting, gpu_name)`, `Drawer.graphicsPreset(setting)` | The ceilings of a level, as public fields (`post_quality`, `light_quality`, `shadow_limit`, `ao_limit`, `dof_limit`, `fog_quality`, `soft_particles`, `ground_fog_limit`, `wet_quality`, `particle_percent`, `pixel_height`). A game may read or adjust them |
 | `preset.postConfig(PostConfig)`, `lightConfig(LightConfig)` | The config with its tier no higher than the preset's (an `off` tier stays off) and each explicit override (`bloom_mips`, `effects`, `scale`; `scale`, `max_lights`, `normal_maps` for lights) no higher than the preset's tier gives; a null override stays null and `high` changes nothing. `postConfig` also caps `pixel_height` when the game is in pixel-art mode |
-| `preset.shadows(?Shadows)`, `ao(?Ao3d)`, `dof(?Dof3d)`, `fog(?Fog3d)` | The scene's value with its level, counts and sizes no higher than the preset's. A null goes in, a null comes out; the preset can also return null (shadows, AO and DOF at `low`) |
+| `preset.shadows(?Shadows)`, `ao(?Ao3d)`, `dof(?Dof3d)`, `fog(?Fog3d)` | The scene's value with its level, counts and sizes no higher than the preset's. A null goes in, a null comes out; the preset can also return null (shadows, AO and DOF at `low`). `shadows` also switches `Shadows.simple_casters` on at `medium` (the simplified caster lists of models baked with `shadow_ratio`, [3d.md](3d.md#shadow-caster-meshes)) and keeps the game's value at `high` |
+| `preset.outlineOf(?Outline3d)`, `silhouetteOf(?Silhouette3d)` | The game's character outline and see-through silhouette ([3d.md](3d.md#outline-and-see-through-silhouette-gkit-11610)); null at `low` for the outline, a null in is a null out. Fields `outline` and `silhouette` |
+| `preset.shadowsAndBlobs(?Shadows, ?Blob3d)` | The scene's `shadows` and the crowd's blob shadows for `Scene3d.crowd_blobs` ([3d.md](3d.md#blob-shadows)), decided together: a `ShadowsAndBlobs{ shadows, crowd_blobs }`. Pass the game's own `Shadows` (before the preset lowers them, or null for none) and its crowd blob. `shadows` is `preset.shadows(...)`. At `low`, which has no shadow maps, a game that asked for shadows gets `default_crowd_blob` under every crowd unit, or its own blob if it passed one. At `medium` and `high` `crowd_blobs` is the game's blob unchanged. A game that asked for no shadows gets none. A hero's `Instance3d.blob` stays the game's choice: give it `crowd_blobs` to match |
 | `preset.softParticles(bool)`, `preset.particleBudget(u32)` | Soft particles stay off when the preset has them off. A particle budget (`max_particles`, an emit count) is scaled by `particle_percent`, never below 1 for a budget above 0 |
+| `preset.wet(?Wet3d)` | The rain's wet surfaces for `Scene3d.wet`: `quality` at most the preset's, `.cheap` at `low` and `medium` (darker and glossier only, no puddles, ripples or map; [3d.md](3d.md#rain-g3-5b)), `.full` at `high`. A null in is a null out |
 | `GroundFog3d.limited(preset)` (`gk_env3d`) | `?GroundFog3d`: null at `low`, so the game leaves the effect out of `Scene3d.effects`; otherwise the same fog with its grid and light marches capped |
 
 **Measured on a phone.** One run on a Mali-G57 (720x1600, 2026-12-04): a night crowd of 1,000 vertex-animated enemies with 26 lights,
@@ -3493,6 +3606,7 @@ sun shadows, AO, depth of field and volumetric fog all asked for. `auto` picks `
 | Soft particles | off | on | on | The kept scene depth costs a store and a read |
 | Ground fog | off | grid at most 128 quads a side, no light marches | the game's | About 97 ms of a 259 ms frame on a Mali-G57 ([GKIT-102](3d.md#ground-fog-on-a-tiler-gkit-102)), mostly fragment work |
 | Particle budget | 25 % | 50 % | 100 % | Fewer particles to simulate and draw |
+| Character outline, see-through silhouette | silhouette only | both | both | The silhouette is gameplay and the cheaper of the two (0.07 ms against 0.16 ms for 1,000 characters on an RTX 3060); the ring is a look |
 
 **Not in a preset.** Choices that change the game itself stay the game's: the pixel height of a game that is not in
 pixel-art mode, the interaction field, the rain occlusion map, effect counts that the simulation depends on. A game reads
@@ -3562,7 +3676,13 @@ culling and sorting, billboards, UI 3D views, limits) is [3d.md](3d.md#renderer)
   so a larger value does not become infinite on fp16 hardware. Pixels can move: most by 1 or 2 of 255, but a specular highlight
   on a glossy surface by more (109 of 255 on one pixel of the scene3d demo on desktop), because of the per-vertex normalize.
   Interpolation on a non-uniformly scaled instance also changes, since a longer normal no longer outweighs the others. On fp16
-  hardware a large, smooth, very glossy surface near the roughness floor may show stepped highlights (not yet checked on a device).
+  hardware a large, smooth, very glossy surface near the roughness floor may show stepped highlights. **Checked on a Mali-G57 (GKIT-89.1,
+  2026-12-06): not reproduced.** Phone frames of `live.set gloss=1 | 2 | 3` (a 200 m plane and a 6 m sphere at the roughness floor, a low sun, three point
+  lights; 1600 x 720; `3` is a 6 degree lens, so a highlight is about 4 pixels) show smooth, round highlights with no steps, even with the contrast stretched.
+  A build with the normal varying `highp` renders the same frame with the plane identical and the sphere differing only at the highlight cores
+  (at most 53 of 255 on a pixel, a sub-pixel shift: half-float normals are 0.03 degrees apart, and the roughness floor's highlight is about 0.2 degrees wide). The `highp`
+  normal also cost nothing on the 1,000-enemy `live` scene (four interleaved A B pairs, `scene3d` median 15.6 to 15.7 ms with it against 15.8 to 16.0 ms without, whole
+  frame 31.2 to 31.6 ms against 31.5 to 31.8 ms, battery 35.6 to 36.2 C), so it is the change to make if a game ever shows steps on its own surface. Frames and numbers: `artifacts/b4/` of the `r3-mali` worktree.
   SPIRV-Cross keeps `float` on the Metal interface, so the MSL differs only by the added code.
   `pbr.frag` reads `flags.x` bits 3, 4 and 5 (metal-roughness, occlusion and emissive map resolved, set by
   `fillMaterial` like bit 0 for the normal map) and skips the tap of a missing map under a uniform branch, with the white
@@ -4012,10 +4132,10 @@ and waits for its callback before releasing memory.
 `play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch), an optional `loop` flag and a
 `pan` (see [Voice pan](#voice-pan)). It returns a voice handle on enqueue, including while paused or before the
 first resume. `setVoice` changes volume, pitch and pan (every `VoiceParams` field is optional: a null one keeps the voice's current
-value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip (`ClipOptions.max_voices`). At the clip cap the mixer replaces the oldest voice
-of that clip, or with `ClipOptions.at_limit = .drop_new` skips the new play.
-A cap that spans several clips is a voice group, and replaces the clip cap for plays in it (see [Sound cues](#sound-cues)). At the global cap only non-looping voices are eligible, and the mixer steals the oldest
-eligible voice that respects the clip cap. If no voice is eligible, the callback drops the play and
+value), `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle is ignored. The default cap is four voices per clip (`ClipOptions.max_voices`). At the clip cap the mixer replaces the least important voice (the oldest of equals, see [Voice priorities](#voice-priorities))
+of that clip, skipping a less important new play, or with `ClipOptions.at_limit = .drop_new` skips the new play.
+A cap that spans several clips is a voice group, and replaces the clip cap for plays in it (see [Sound cues](#sound-cues)). At the global cap only non-looping voices are eligible, and the mixer steals the least important
+eligible voice (the oldest of equals) that respects the clip cap. If no voice is eligible, the callback drops the play and
 increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
 the voice's gain at the time of the command. A replacement voice fades in over the same interval.
 `setMasterDb` and `setBusDb` take gains in dB (0 dB is unity, −80 dB is mute). Changes to voice volume, voice pan,
@@ -4110,6 +4230,7 @@ silent, until started. Slots are fixed at `Options.streams`; `error.StreamCapaci
 | `reclaimStreams()` | free the memory of finished streams; `openStream` and `deinit` do it too |
 | `fadeStreamVolume(id, target, seconds)` | like `setStreamVolume`, but ramps over `seconds` (at least 3 ms) instead of 3 ms; the target and the length are stored in one atomic, so it takes no command slot either |
 | `linkStreams(leader, followers)` | lock layers to a leader (see "Layered music"); `error.InvalidStream` unless they match |
+| `crossfadeAt(from, to, when, seconds)` | a `crossfade` that waits for the next beat, the next bar or the end of `from` (see "Music on the beat"); `error.NoBeatGrid` for a beat or bar when `from` has no `beat` |
 
 `StreamOptions` has `bus`, `volume`, `loop` and `loop_start`, the source frame (at the file's rate) a loop returns to;
 the loop runs from the end of the file back to `loop_start`, and a loop point that cannot be sought is refused at open
@@ -4147,6 +4268,49 @@ _ = try mixer.fadeStreamVolume(drums, 0.0, 2.0); // and go out again
   four layers cost about four streams of mixing time (about 22 us each per 1,024-frame block on the desktop) and about
   200 KiB each. The mixer allocates nothing per block.
 - A fade asked for before the layer plays applies at once.
+
+#### Music on the beat
+
+A piece that changes in the middle of a bar sounds wrong. Give each piece its tempo when you open it, and ask for the
+change at the next beat or bar. The mixer works out the exact sample on the audio thread, so the change lands on the beat
+whatever the frame rate or the size of the audio blocks.
+
+```zig
+const home = try mixer.openStream(home_ogg, .{ .bus = music, .loop = true, .beat = .{ .bpm = 96, .beats_per_bar = 4 } });
+const zone = try mixer.openStream(zone_ogg, .{ .bus = music, .loop = true, .beat = .{ .bpm = 112, .offset = 0.25 } });
+_ = try mixer.playStream(home, 0.5);
+// ... later, the player enters the zone: home carries on to the end of its bar, then crossfades over half a second.
+_ = try mixer.crossfadeAt(home, zone, .bar, 0.5);
+```
+
+- `StreamOptions.beat` is a `BeatGrid`: `bpm` (1 to 1000), `beats_per_bar` (1 to 64, default 4) and `offset`, the seconds
+  from the start of the file to the first beat (default 0). A bad grid, or a first beat past the end of the file, is
+  `error.InvalidStream` at open. A looping piece must be a whole number of beats long for `.beat` and a whole number of bars
+  for `.bar`, or the grid slips after the wrap. `BeatGrid.nextFrame` gives the output frame of the next beat or bar.
+- `when` is `.now` (the next audio block, the same as `crossfade`), `.beat`, `.bar` (the next one of the playing piece)
+  or `.end` (the end of the file, or the end of the loop for a looping piece). A boundary that is right now counts. Only
+  `.beat` and `.bar` need a grid. A piece that does not loop never waits past its end: a beat or bar beyond it is the end.
+- At the boundary the old piece fades out and finishes, and the new piece fades in, both over `seconds` (at least 3 ms)
+  with the constant-power curve of `crossfade`. A new piece that has not played starts from its first frame; a paused one
+  resumes where it was and a playing one carries on. The fade starts at the boundary, so the new
+  piece should start on a downbeat. A new piece that needs a lead-in before its downbeat is not covered: trim it in the file.
+- Linked layers move together. `from` and `to` can each be the leader of a set, and every layer of the new set starts on
+  the same sample.
+- The boundary is counted in frames played by `from`, so a paused piece does not advance and pausing holds the switch until
+  the piece plays on (at once, if the boundary passed while the pause faded out). When `from` is not playing (not started, paused or ended) when you ask, or the boundary is right now,
+  the crossfade starts at once.
+- A second `crossfadeAt` for the same `from`, one that starts at once included, replaces the waiting one; the replaced `to`
+  stays unplayed, so stop it with `stopStream`. If `from` is the waiting `to` of another switch and has not played (a to b
+  at the bar, then b to c), `c` takes b's place: a to c at the same boundary, and b finishes without sounding. A b that
+  has played crossfades to c as usual. A switch from b back to a calls the waiting one off.
+- `stopStream` on `from` or `to` and a plain `crossfade` of `from` cancel the waiting switch. `reloadStream` of `from` or
+  `to` moves it to the new stream, which keeps the old grid whatever the new file's length. Up to eight switches can wait; one past that is dropped and counted by `droppedCommands()`.
+- It takes one command slot and nothing on the audio thread allocates: the waiting switches are a fixed table, and the
+  audio thread splits the block at the boundary frame. For a file at a rate other than 48 kHz each end of the file is
+  worked out from its own lap, to the nearest frame, with no drift over laps.
+- A new piece that has not played starts from its start. To carry a version on from the same position, open it with
+  `StreamOptions.start_frame` at the position you expect, or keep the versions as linked stems of one piece and fade them
+  with `fadeStreamVolume`.
 
 Ownership: the Ogg bytes stay in memory and are decoded in place. By default the caller owns them and must keep them
 unchanged until the stream is reclaimed or the mixer is deinitialized (right for memory-mapped or packed assets);
@@ -4222,6 +4386,7 @@ const hit = try bank.add(&.{ hit_a, hit_b, hit_c }, .{
     .volume = .{ .min = 0.8, .max = 1.0 },  // multiplier picked per play
     .max_voices = 6,                        // copies of the whole cue at once
     .at_limit = .drop_new,                  // or .steal_oldest (the default)
+    .priority = 10,                         // 0 is the most important; null keeps the clips' own
 });
 _ = try bank.play(hit, .{ .pitch = 1.0 + 0.05 * combo }); // PlayOptions also has volume, pan, loop
 ```
@@ -4236,8 +4401,8 @@ The copy limit is a `VoiceGroup`: `Mixer.voiceGroup(max, mode)` returns one and 
 with plain clips too (for example one limit for all boss sounds). A cue with several clips or a `max_voices` makes its own
 group; `Options.groups` (default 128) sets how many a mixer can hand out. For a play in a group with a limit, the group's
 limit replaces its clip's own `max_voices` and `at_limit`; plays outside the group keep the clip's limit. The audio thread
-counts the live voices of the group at each play. At the limit, `.steal_oldest` fades out the group's oldest voice (3 ms)
-and starts the new one, `.drop_new` skips the new play. A skip is a normal outcome, so `droppedCommands()` does not count
+counts the live voices of the group at each play. At the limit, `.steal_oldest` fades out the group's least important voice, the oldest of equals (3 ms fade, see
+[Voice priorities](#voice-priorities)), and starts the new one, `.drop_new` skips the new play. A skip is a normal outcome, so `droppedCommands()` does not count
 it, and `play` still returns a handle for it (the handle does nothing). As with the clip cap, a full voice pool never gives
 up a looping voice.
 
@@ -4248,6 +4413,37 @@ ends picks B, not A. Plays of one cue that are still waiting for the audio threa
 
 Tests build a bank on `Mixer.initHeadless` and run the audio thread with `drainForTests` and `renderOffline`
 (`audio/cues.zig`).
+
+### Voice priorities
+
+When a limit needs room, `ClipOptions.priority` says which sound gives way. It works like Unity's `AudioSource.priority` and
+FMOD's channel priority: 0 is the most important and 255 the least, and the default is `audio.default_priority` (128).
+The tiers of a game map straight onto it, for example 0 for what changes the fight, 100 for confirmations and 200 for texture.
+`PlayOptions.priority` overrides the clip's value for one play, and `cues.CueOptions.priority` sets it for every play of a cue.
+
+```zig
+const tick = try mixer.loadWav(tick_bytes, .{ .priority = 200 });
+const strike = try mixer.loadWav(strike_bytes, .{ .priority = 10 });
+```
+
+The rules, which apply wherever the mixer fades out a voice to start another (the clip or group copy limit, and the global
+voice pool):
+
+- The voice that goes is the one with the largest priority number. Among voices with the same number it is the oldest.
+- A new play that is less important than that voice (a larger number) is skipped. A tie favours the new play. A skip is a
+  normal outcome: `droppedCommands()` does not count it and `play` still returns a handle that does nothing.
+- A stolen voice fades out over 3 ms and the new one fades in, as for any steal, so there is no click, and nothing is
+  allocated on the audio thread.
+- `LimitMode.drop_new` keeps its meaning and ignores priority: at the copy limit the new play is skipped even when it is
+  more important. Use `.steal_oldest` where a more important sound must be able to cut in.
+- A full pool still never gives up a looping voice, whatever its priority.
+- When every priority is the default, the oldest eligible voice goes and the new play always starts, exactly as before
+  priorities existed.
+
+Why this tie rule: Wwise gives way to the older sound by default and offers "discard oldest" or "newest"; FMOD steals the lowest
+priority first and weighs audibility inside it. GabKit takes oldest because it needs no per-voice loudness measure on the audio
+thread (a measure shifts with ramps and pans, and so with timing), keeps the old behaviour as the default, and makes the outcome
+the same for the same plays. A game that wants the quietest to go can give its quieter sounds a larger number.
 
 ### Voice pan
 
@@ -5064,6 +5260,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
         .identity = true,                    // Play Games v2 22.1.0 + GkIdentity
         .credentials = true,                 // Android Keystore credential store, GkCredentials
         .connectivity = true,                // online and metered state, GkConnectivity (adds ACCESS_NETWORK_STATE)
+        .notifications = true,               // local notifications, GkNotifications (adds POST_NOTIFICATIONS; "Local notifications")
         .play_games_app_id = "123456789012", // required with .identity; from the build option, never a literal in the repo
         .admob_app_id = "ca-app-pub-...~...", // required with .ads: Google UMP shows this AdMob app's GDPR message
     },
@@ -5073,7 +5270,7 @@ before (the Gradle-free APK is unchanged byte for byte in its entries, and `.mav
 
 The flags add Java source roots (`host/android/glue/common` plus one per flag), the Maven dependencies, R8 keep rules
 (`host/android/glue/rules/<flag>.pro`: the `public static` methods of the glue classes, which only native code reaches),
-manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; `ACCESS_NETWORK_STATE` for connectivity; the Play Games
+manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; `ACCESS_NETWORK_STATE` for connectivity; `POST_NOTIFICATIONS` (and with `notifications_boot` `RECEIVE_BOOT_COMPLETED`) for notifications; the Play Games
 `com.google.android.gms.games.APP_ID` and the AdMob `com.google.android.gms.ads.APPLICATION_ID` meta-data) and their
 string resources. `.admob_app_id` is validated (`ca-app-pub-` + 16 digits + `~` + 10 digits). They go through the same
 `.maven` validation as the game's own entries, so a duplicate class or a mismatched manifest attribute fails the build.
@@ -5549,10 +5746,11 @@ capture and the profiler on, arm64) that bakes its mesh, vertex animation and im
 
 - **Timed runs** (`new` the default, `presets`, `impostor`, `sharp`, `all`, `crowd[:N]`, `post`, `x5` to `x8`): each renders offscreen and logs a table to logcat under the tag `GabKitDevRun`,
   with the frame's GPU time from the per-pass timing. `scripts/devrun.sh APK [MODE]` installs, runs and collects it. `zig build devrun-smoke -- --mode M` is the same on the desktop GPU.
+- **2D effects** (`fx2d` timed, `fx2d-live` on the window): the worst case of a 2D effects game, described in [2D effects on a phone](#2d-effects-on-a-phone).
 - **Live scenes** (`live`, `live-night`): the scene presents to the real window, so the swapchain, touch and rotation are in play, and a person or `gk-ctl --adb dev.gabkit.devrun` drives it.
   `live` is the phone scene (1,000 enemies, lights, bloom, vertex-animated models or impostor cards). `live-night` is the classic night scene with sun cascades, a shadowed lantern and
   spot, AO and the crowd's lights. `gk-ctl get live` reports the window and swapchain sizes, the scene's counters, the pad probe and the haptics. `gk-ctl call live.set KEY=VALUE ...` changes
-  `scale` (0.5 to 1, calls `setSurfaceScale`), `units`, `lights` (3 to 700), `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`. The pairs apply together: one bad key or a value that is not a number fails the call and changes nothing. `gk-ctl gpu` gives the GPU
+  `scale` (0.5 to 1, calls `setSurfaceScale`), `units`, `lights` (3 to 700), `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`, `rain` (off, wet, streaks, both: resss04's phone-tier rain, with no occlusion map), `preset` (low, medium, high: the level the rain's wet surfaces go through), `px` (the world's height in pixels, 0 for the surface's), `hdr` (0 or 1), `gloss` (0 off; 1, 2 and 3 replace the crowd with a large glossy plane and sphere at the roughness floor under their own camera and lights: a dielectric, a metal, and a dielectric through a 6 degree lens, to look at highlights with `gk-ctl shot`) and `freeze` (seconds, 0 to 120: the next frame stops the game thread that long, to check the freeze watchdog and what the system does with a stuck app). The pairs apply together: one bad key or a value that is not a number fails the call and changes nothing. `gk-ctl gpu` gives the GPU
   frame span: wait for 120 frames after a change, then read it. A red frame marks the window's edges and each held finger is a white square, so a shot shows where a touch landed. The app
   also opens a gamepad and rumbles on its buttons, the right trigger and a touch (`pad` and `haptics` in `get live`).
 
@@ -5702,7 +5900,7 @@ const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics 
 
 ```zig
 var fake: host.connectivity.Fake = .{};                  // desktop and tests; unused on a device
-var net = host.connectivity.Connectivity.init(host.connectivity.nativeBackend(&fake));
+var net = host.connectivity.Tracker.init(host.connectivity.nativeBackend(&fake));
 net.start();                                             // once; Android registers the callback
 // each frame, in frame or draw (never in tick):
 while (net.poll()) |change| {                            // each change once: .online, .metered, .known
@@ -5714,7 +5912,7 @@ const now = net.state();                                 // the last state, any 
 - **Android.** Set `Glue.connectivity = true` in `.maven.glue` (the Java glue needs the Gradle path, like the other glue). `GkConnectivity`
   registers `ConnectivityManager.registerDefaultNetworkCallback`. The callback thread only pushes a record (`state`, online, metered) onto
   `GkQueue` when the state changed; the frame thread drains it in `poll` (the same hand-over as the store and identity glue, so
-  `Connectivity` needs no lock). Online is `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; metered is the absence of
+  `Tracker` needs no lock). Online is `NET_CAPABILITY_INTERNET` and `NET_CAPABILITY_VALIDATED`; metered is the absence of
   `NET_CAPABILITY_NOT_METERED`. When the default network is lost the state goes to offline, not metered; a late loss of the previous
   network after a switch (Wi-Fi to mobile data) is ignored. The first non-null `poll` after `start` is the current state, offline included (a game launched with no network is told).
 - **Permission.** The flag adds `ACCESS_NETWORK_STATE` through the glue's manifest fragment. A game without the flag has neither the
@@ -5724,6 +5922,74 @@ const now = net.state();                                 // the last state, any 
   `fake.set(false, false)` makes the next `poll` return offline.
 - **Not an `app.Event`.** `Event` is switched over exhaustively by the host's own history codec and tools and by games; a new tag
   would break all of them and put a device reading into the rewind log. The poll model keeps device state out of the World.
+
+### Local notifications
+
+`host.notifications` schedules notifications on the device, with no server (owner decision GKIT-D221: local only, no push). The game
+decides when to ask for permission, and learns which notification opened the app. `host.openUrl(url)` opens a web page, for the Privacy,
+Terms and Support links.
+
+```zig
+var fake: host.notifications.Fake = .{};                 // desktop and tests; unused on a device
+var notes = host.notifications.Notifications.init(host.notifications.nativeBackend(&fake));
+notes.start();                                           // once, before the first poll (required): Android resets the glue and arms stored notifications
+if (notes.launchedFrom()) |id| openScreenFor(id);        // after the first poll: the notification that opened the app
+// each frame, in frame or draw (never in tick):
+while (notes.poll()) |event| switch (event) {            // each change once
+    .permission => |p| updateSettingsRow(p),             // .unknown, .granted, .denied
+    .tapped => |id| openScreenFor(id),
+};
+// when the player has a reason to say yes (after the first chapter clear), never at launch:
+notes.requestPermission();                               // shows the system dialog where there is one
+try notes.defineChannel("daily", "Daily rewards", .default);   // Android channel; iOS ignores it
+try notes.schedule(.{ .id = 3, .title = "Your chest is ready", .body = "Open it now.",
+    .when = .{ .after_seconds = 8 * 3600 }, .channel = "daily" });   // or .{ .at_unix = seconds }
+notes.cancel(3);                                         // a pending notification, and the shown one
+notes.cancelAll();
+host.openUrl("https://example.com/privacy") catch |err| ...;   // error.InvalidUrl, error.Unavailable
+```
+
+- **`start` is required.** The Java glue keeps its state in statics that outlive the Zig object, so a game started again in a cached process would read `unknown` forever without it. On Android `start` also arms every stored notification again, which covers a force stop and a game built without `notifications_boot`.
+- **Poll model.** Like `host.connectivity`, device state never enters the World: read it in `frame` or `draw`, and keep it out of `tick`, or a
+  replay and a rewind diverge. `poll` allocates nothing (one JNI call a frame on Android; the glue looks at the permission once a second, as each look is a binder call). The permission is reported when it changes,
+  so a request that was already decided gives no event: read `permission()`. `launchedFrom()` is the id of the latest tap, whether it started the app
+  or returned to it. A game that handles taps through `poll` ignores it later.
+- **Ids and times.** An id is the game's own `u32`; scheduling a pending id replaces it. `.at_unix` is seconds since 1970 (UTC) and is turned into a delay
+  with the device clock; a time in the past shows at once. Title up to 128 bytes, body 1024, channel id 64, all UTF-8 with no control character except a newline (`error.InvalidRequest`; U+001F separates the fields of the glue's records). `schedule`
+  works before the player has answered. On Android, a notification that comes due while notifications are off is kept and shown once they are on and the game runs (at the next start, or when the permission turns granted),
+  unless it is then more than 24 hours late: it is dropped after that. iOS drops it at once.
+- **Android.** Set `Glue.notifications = true` in `.maven.glue` (the Java glue needs the Gradle path). The flag adds one permission,
+  `POST_NOTIFICATIONS`, and no dependency. A notification is an `AlarmManager.setAndAllowWhileIdle` alarm: inexact on purpose, because exact alarms
+  need `SCHEDULE_EXACT_ALARM` (Google Play restricts it to alarm and calendar apps). It fires within minutes of its time, also in Doze, and
+  survives the app being closed; a force stop clears it, as for every app. The pending notifications are kept in `SharedPreferences`
+  (`gabkit_notifications`), and `GkNotificationReceiver` posts the notification with no game running. The small icon is the drawable `gk_notification_icon` of the game's
+  resources, else the launcher icon (which Android draws as a flat shape: ship a white-on-transparent drawable for a clean look).
+- **Tap.** A broadcast receiver cannot start an activity from a notification (Android 12), so the notification opens `GkNotificationTapActivity`, an invisible
+  activity that queues the tap and brings the game forward and finishes. It works on a cold start and with the game running.
+- **Permission.** On Android 13 and later `requestPermission` calls `SDL_RequestAndroidPermission("android.permission.POST_NOTIFICATIONS")`. Before 13 nothing is asked and
+  `permission()` is `granted` unless the player turned the app's notifications off. GabKit apps target Android 14 or later, where the dialog shows only when the game asks (an app that targets 12 or lower gets it
+  on its own after making a channel; that does not apply here), so `defineChannel` makes the channel at once. Calling it again updates the channel: the name changes, the importance can only go down, and not after the player changed it. The state is `denied` once the dialog was answered no, or
+  the player switched notifications off in the system settings; after two refusals Android shows no dialog and the game points the player to the settings.
+- **After a reboot.** A reboot and a force stop clear alarms, and an app update may. `Glue.notifications_boot = true` adds `RECEIVE_BOOT_COMPLETED` and a receiver for it and for
+  `MY_PACKAGE_REPLACED` (it ignores every other action) that sets the stored alarms again. One that is overdue is shown at once, unless it is more than 24 hours late: then it is dropped. It is a separate flag because it is a second permission:
+  a game that needs only a reminder some hours away may leave it off. Not set, a notification scheduled before a reboot is armed again when the game next starts (and shown then if it is less than 24 hours late).
+- **iOS (unverified).** `ios_bridge.m` uses `UNUserNotificationCenter`: `requestAuthorizationWithOptions` (alert and sound, no badge) for the dialog, a `UNTimeIntervalNotificationTrigger` (at least
+  one second) for the schedule, the identifier is `gk.<id>`, and a delegate reports taps and shows banners while the game is in the foreground (as Android does). Notifications whose identifier does not start with `gk.`
+  are not the game's: the delegate hands them to the delegate that was set before it, and `cancelAll` leaves them alone. The delegate is set from a library constructor that observes `UIApplicationDidFinishLaunchingNotification`,
+  so a tap that launched the app is caught; `start` only reads the permission. Only a game that uses `host.notifications` gets the delegate: the file exports the symbol `gk_ios_notifications_enabled`, which the bridge looks for (weak) at launch, so an app without notifications keeps its own delegate. A delegate that an SDK or the game sets after launch replaces ours: whoever sets it later wins and must hand `gk.` notifications to the game (or call the previous delegate). `schedule`, `cancel` and `cancelAll` run in order on one serial queue, so a `schedule` right after a `cancelAll` is not removed by it. iOS has no channels.
+  The code was written without a Mac (GKIT-116.12) and has not been compiled or run: the first iPhone build and the device check below are its test (check that a launch tap reaches `launchedFrom`).
+- **Elsewhere.** Without a backend (an Android build without the glue, an unsupported OS) `schedule` and `defineChannel` return `error.Unavailable`, and the rest does nothing. On desktop a `Fake` records
+  up to 32 calls (`fake.recorded()`), answers `requestPermission` with `fake.answer` at the next `poll`, and `fake.tap(id)` makes the next `poll` report a tap.
+- **Open a web page.** `host.openUrl` opens only `http://` and `https://` URLs with a host, ASCII only (percent-encode the rest), up to 2048 bytes, through `SDL_OpenURL`. Anything else is
+  `error.InvalidUrl`, because a URL read from a file or a server must not start other apps (`intent:`, `file:`, `javascript:`). The browser comes forward and the game goes to the background as for any app switch.
+
+**Device check** (`dev.gabkit.devrun`, `cd host/tests/devrun && zig build -Dnotifications=true`, then `adb install -r`, `adb shell setprop debug.gabkit.devrun.mode live`, start the app; `CTL` is `gk-ctl --adb dev.gabkit.devrun`):
+
+1. `$CTL get notify`: `permission` is `unknown` on Android 13 or later.
+2. `$CTL call notify.request`, tap Allow in the dialog. `get notify` reports `granted` and `events` 1. The app, not the channel, caused the dialog.
+3. `$CTL call notify.schedule 30 7`, press Home, swipe the app away. In about 30 seconds the notification shows (inexact: up to a few minutes in Doze).
+4. Tap it. The app opens; `$CTL get notify` reports `launched_from` 7 and `taps` 1.
+5. `$CTL call notify.schedule 600`, then `$CTL call notify.cancel_all`: no notification arrives.
 
 ### Audio focus
 

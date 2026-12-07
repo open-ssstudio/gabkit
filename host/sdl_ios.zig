@@ -18,7 +18,7 @@ const disabled_defines = blk: {
 const frameworks = [_][]const u8{
     "Foundation",  "UIKit",       "QuartzCore",   "CoreGraphics", "Metal",      "CoreVideo",
     "AudioToolbox", "AVFAudio",   "AVFoundation", "CoreAudio",    "CoreMotion", "GameController",
-    "CoreHaptics", "CoreFoundation", "UniformTypeIdentifiers",
+    "CoreHaptics", "CoreFoundation", "UniformTypeIdentifiers", "UserNotifications",
 };
 
 /// The SDK paths found so far, one per destination (`xcrun` runs once for each): iPhoneOS, then iPhoneSimulator.

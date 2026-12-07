@@ -13,6 +13,8 @@
 //!   zig build scene3d-demo -- --bench                                    CPU ms per frame to build and cull 5,000 instances
 //!   zig build scene3d-demo -- --check                                    asserts and pixel probes (part of `zig build test`)
 //!   zig build scene3d-demo -- --cards [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --check]   sprite cards (G3-1c), 360 x 800
+//!   zig build scene3d-demo -- --cards --battle [--shadows none|disc|blob|blob-hard] --shot FILE.png   a field of 44 cards on the same camera, with no ground shadow, one ellipse
+//!                                                              mesh a card (what resss03 does today), or a blob shadow a card (docs/3d.md "Blob shadows")
 //!
 //! `--cards` (docs/3d.md "Sprite cards"): the portrait game camera (45 degrees down, 28 degrees of vertical field of view) over a
 //! checker ground, six pixel-art cards in `BillboardMode.card` (one opaque magenta probe, two faded and blended, one flashing white, one
@@ -30,7 +32,7 @@ const g3 = host.scene3d;
 const Vec3 = g3.Vec3;
 const Mat4 = g3.Mat4;
 
-const usage = "usage: zig build scene3d-demo -- [--shot FILE.png [--ortho] [--t S] | --video FILE.mp4 --seconds S | --bench | --check | --cards [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --check]]\n";
+const usage = "usage: zig build scene3d-demo -- [--shot FILE.png [--ortho] [--t S] | --video FILE.mp4 --seconds S | --bench | --check | --cards [--battle [--shadows none|disc|blob|blob-hard]] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --check]]\n";
 const width = 960;
 const height = 540;
 const canvas: [2]f32 = .{ 480, 270 };
@@ -517,6 +519,8 @@ pub fn run(init: demo_common.Env, args: []const [:0]const u8) !void {
     var mode: ?Mode = null;
     var ortho = false;
     var cards = false;
+    var battle = false;
+    var shadows: CardShadow = .none;
     var at: f32 = 1.5;
     var at_given = false;
     var seconds: f32 = 6;
@@ -542,6 +546,14 @@ pub fn run(init: demo_common.Env, args: []const [:0]const u8) !void {
             ortho = true;
         } else if (std.mem.eql(u8, arg, "--cards")) {
             cards = true;
+        } else if (std.mem.eql(u8, arg, "--battle")) {
+            battle = true;
+        } else if (std.mem.eql(u8, arg, "--shadows") and i + 1 < args.len) {
+            i += 1;
+            shadows = std.meta.stringToEnum(CardShadow, args[i]) orelse {
+                std.debug.print("{s}", .{usage});
+                return error.InvalidArguments;
+            };
         } else if (std.mem.eql(u8, arg, "--bench")) {
             mode = .bench;
         } else if (std.mem.eql(u8, arg, "--check")) {
@@ -557,7 +569,7 @@ pub fn run(init: demo_common.Env, args: []const [:0]const u8) !void {
     };
     const a = init.gpa;
     if (cards) return switch (chosen) {
-        .shot, .check, .video => runCards(init, chosen, if (at_given) at else null, seconds),
+        .shot, .check, .video => runCards(init, chosen, if (at_given) at else null, seconds, battle, shadows),
         else => error.InvalidArguments,
     };
     if (chosen == .bench) return bench(a);
@@ -844,7 +856,58 @@ const Cards = struct {
     }
 };
 
-fn runCards(init: demo_common.Env, mode: Mode, t: ?f32, seconds: f32) !void {
+/// `--cards --battle --shadows`: what stands under each card. `disc` is one flat ellipse mesh a card, as resss03 draws its shadows today.
+const CardShadow = enum { none, disc, blob, @"blob-hard" };
+
+const battle_cards = 44;
+
+/// A field of cards in rows with a little jitter, the last row larger and tinted blue (the heroes): the look of resss03's battle.
+fn battleList(c: *const Cards, out: []gpu.Billboard3d) []gpu.Billboard3d {
+    const src: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 16, .h = 16 };
+    for (out[0..battle_cards], 0..) |*bb, i| {
+        const col: f32 = @floatFromInt(i % 4);
+        const row: f32 = @floatFromInt(i / 4);
+        const jitter_x = @sin(@as(f32, @floatFromInt(i)) * 12.9898) * 0.16;
+        const jitter_z = @cos(@as(f32, @floatFromInt(i)) * 78.233) * 0.14;
+        const hero = i >= battle_cards - 4;
+        bb.* = .{
+            .texture = c.cat,
+            .src = src,
+            .position = .{ (col - 1.5) * 0.85 + jitter_x, 0, 2.2 - row * 0.8 + jitter_z },
+            .size = if (hero) .{ 0.95, 0.95 } else .{ 0.62, 0.62 },
+            .tint = if (hero) .{ .r = 150, .g = 190, .b = 255, .a = 255 } else .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+            .mode = .card,
+            .flip_x = i % 3 == 0,
+        };
+    }
+    return out[0..battle_cards];
+}
+
+/// The ellipse mesh of `--shadows disc`: a sphere flattened by the instance's scale, a translucent dark green like resss03's.
+fn discShadows(list: []const gpu.Billboard3d, disc: gpu.MeshId, out: []gpu.Instance3d) []const gpu.Instance3d {
+    for (list, out) |bb, *inst| {
+        const w = bb.size[0] * 0.8;
+        inst.* = .{
+            .mesh = disc,
+            .world = Mat4.fromTrs(.{ .translation = Vec3.init(bb.position[0], 0.008, bb.position[2]), .scale = Vec3.init(w, 0.001, w * 0.35) }),
+            .tint = .{ 1, 1, 1, 0.3 },
+            .emissive = .{ 0.013, 0.023, 0.01 },
+        };
+    }
+    return out[0..list.len];
+}
+
+fn discShadowsAfter(list: []const gpu.Billboard3d, disc: gpu.MeshId, inst: []gpu.Instance3d) []const gpu.Instance3d {
+    _ = discShadows(list, disc, inst[1..]);
+    return inst[0 .. list.len + 1];
+}
+
+/// `--shadows blob`: the same ellipse as a blob shadow of the card, soft or with the hard edge of resss03's art.
+fn cardBlobs(list: []gpu.Billboard3d, softness: f32) void {
+    for (list) |*bb| bb.blob = .{ .radius = .{ bb.size[0] * 0.4, bb.size[0] * 0.175 }, .opacity = 0.45, .softness = softness };
+}
+
+fn runCards(init: demo_common.Env, mode: Mode, t: ?f32, seconds: f32, battle: bool, shadows: CardShadow) !void {
     const a = init.gpa;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
@@ -857,6 +920,34 @@ fn runCards(init: demo_common.Env, mode: Mode, t: ?f32, seconds: f32) !void {
     const cards = try Cards.init(a, &drawer);
     defer cards.deinit(a, &drawer);
     const instances = [_]gpu.Instance3d{.{ .mesh = cards.ground }};
+    if (battle) {
+        const path = switch (mode) {
+            .shot => |p| p,
+            else => return error.InvalidArguments,
+        };
+        var storage: [battle_cards]gpu.Billboard3d = undefined;
+        const list = battleList(cards, &storage);
+        var inst: [battle_cards + 1]gpu.Instance3d = undefined;
+        inst[0] = instances[0];
+        var scene_instances: []const gpu.Instance3d = inst[0..1];
+        switch (shadows) {
+            .none => {},
+            .disc => {
+                const bytes = try host.shapes.sphere(a, 0.5, 20, 8, .{ .base_color = .{ 0, 0, 0, 1 }, .alpha_mode = .blend, .metallic = 0, .roughness = 1 }, &.{});
+                defer a.free(bytes);
+                const disc = try drawer.loadMesh(bytes, null);
+                scene_instances = discShadowsAfter(list, disc, &inst);
+            },
+            .blob => cardBlobs(list, 0.5),
+            .@"blob-hard" => cardBlobs(list, 0.12),
+        }
+        const layers = [_]gpu.Layer{.{ .scene3d = Cards.scene(list, scene_instances) }};
+        _ = try drawer.render(target, .{ .layers = &layers, .clear = sky });
+        try demo_common.ensureParent(init.io, path);
+        try target.writePng(a, path);
+        std.debug.print("scene3d-demo --cards --battle: {d} cards, shadows {s}, {d} blobs in {d} draws, {d} draws in all\n", .{ list.len, @tagName(shadows), drawer.scene3dStats().blobs, drawer.scene3dStats().blob_draws, drawer.scene3dStats().draws });
+        return;
+    }
     switch (mode) {
         .shot => |path| {
             var list = cards.list;

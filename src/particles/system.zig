@@ -41,6 +41,13 @@ pub const Instance = struct {
     region: u16,
     blend: fx.Blend,
     layer: i8,
+    /// The height over the width: `size` is the width (the longer edge of a sprite), `size * scale_y` the height. 1 for a square
+    /// particle. With `Renderer.stretch` the width is the length along the rotation and the height the thickness.
+    scale_y: f32 = 1,
+    /// Not `none`: draw this built-in shape (`region` is `no_region`) at `size` by `size * scale_y`.
+    builtin: fx.Builtin = .none,
+    /// `Texture.stroke`, for a ring.
+    stroke: f32 = 0,
 
     pub const no_region: u16 = 0xffff;
 };
@@ -52,6 +59,8 @@ pub const Options = struct {
     seed: u64 = 0,
     /// Needed to resolve `texture.clip` names and clip frames.
     sprites: ?anim.SpriteSet = null,
+    /// The starting `System.time_scale`.
+    time_scale: f32 = 1,
 };
 
 pub const PlayOptions = struct {
@@ -85,7 +94,8 @@ pub const Stats = struct {
     unknown_hooks: u64 = 0,
 };
 
-const Emitter = struct {
+/// One playing effect: its own random stream, position, clock and live particle count.
+pub const Emitter = struct {
     effect: *const Effect,
     rng: Rng,
     x: f32,
@@ -108,7 +118,8 @@ const Emitter = struct {
     modifier_hook: u8 = 0,
 };
 
-const Particle = struct {
+/// One live particle. `System` keeps these in lists, one list per field.
+pub const Particle = struct {
     emitter: u32,
     seq: u32,
     x: f32,
@@ -126,6 +137,12 @@ const Particle = struct {
     color: value.Color,
     rnd: u32,
     start_frame: u16,
+    /// The start height over the start width (`Effect.size_y`); 1 when the effect has none.
+    aspect: f32,
+    /// The velocity the particle moved with in its last step, for `Renderer.stretch`.
+    evx: f32,
+    /// The same for the y axis.
+    evy: f32,
 };
 
 const salt = struct {
@@ -136,6 +153,8 @@ const salt = struct {
     const alpha = 5;
     const spin = 6;
     const color = 7;
+    const size_x = 8;
+    const size_y = 9;
 };
 
 pub const System = struct {
@@ -150,6 +169,9 @@ pub const System = struct {
     rng: Rng,
     sprites: ?anim.SpriteSet,
     max_emitters: u32,
+    /// Multiplies the `dt` of every `step`: 0.5 is slow motion, 0 pauses the system (nothing is emitted, nothing moves). Negative,
+    /// NaN and infinite values pause it too. Set it any time; it changes how fast the particles live, not how they look.
+    time_scale: f32 = 1,
     step_id: u32 = 0,
     next_emitter_seq: u32 = 0,
     next_particle_seq: u32 = 0,
@@ -177,7 +199,7 @@ pub const System = struct {
     pub var test_release_reentry: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
     pub fn init(gpa: Allocator, o: Options) Allocator.Error!System {
-        var s: System = .{ .gpa = gpa, .rng = Rng.init(o.seed), .sprites = o.sprites, .max_emitters = o.max_emitters };
+        var s: System = .{ .gpa = gpa, .rng = Rng.init(o.seed), .sprites = o.sprites, .max_emitters = o.max_emitters, .time_scale = o.time_scale };
         errdefer s.deinit();
         try s.emitters.ensureCapacity(gpa, o.max_emitters);
         try s.particles.setCapacity(gpa, o.max_particles);
@@ -241,7 +263,7 @@ pub const System = struct {
             .born_step = s.step_id,
             .owner = o.owner,
             .depth = depth,
-            .clip = s.resolveClip(effect),
+            .clip = resolveClip(s.sprites, effect),
             .shape_hook = shape_hook,
             .modifier_hook = modifier_hook,
         }) catch {
@@ -250,15 +272,6 @@ pub const System = struct {
         };
         s.next_emitter_seq +%= 1;
         return handle;
-    }
-
-    fn resolveClip(s: *const System, effect: *const Effect) ?u16 {
-        const name = effect.texture.clip orelse return null;
-        const set = s.sprites orelse return null;
-        for (set.clip_names, 0..) |n, i| {
-            if (std.mem.eql(u8, set.nameText(n), name)) return @intCast(i);
-        }
-        return null;
     }
 
     /// Stops emitting. The effect's particles finish, or vanish with `.clear`. A stale handle is ignored.
@@ -299,6 +312,7 @@ pub const System = struct {
         return s.particles.len;
     }
 
+    /// Playing emitters, sub-emitters included.
     pub fn emitterCount(s: *const System) u32 {
         return s.emitters.count();
     }
@@ -310,9 +324,11 @@ pub const System = struct {
         s.emitters.clear();
     }
 
-    pub fn step(s: *System, dt: f32) void {
+    /// Moves the system on by `frame_dt` seconds, scaled by `time_scale`. A step of zero, a negative or a non-finite time does nothing.
+    pub fn step(s: *System, frame_dt: f32) void {
         if (s.reentered("step")) return;
-        if (!(dt > 0)) return;
+        const dt = frame_dt * s.time_scale;
+        if (!(dt > 0 and std.math.isFinite(dt))) return;
         s.step_id +%= 1;
         var i: u32 = 0;
         // Emitters played during this loop (sub-emitters) carry `born_step == step_id` and wait for the next step.
@@ -425,95 +441,14 @@ pub const System = struct {
             s.stats.dropped += 1;
             return;
         }
-        const r = &em.rng;
-        const sc = em.scale;
-        const life = @max(f.lifetime.sample(tn, r.float01()), 0.001);
-        const speed = f.speed.sample(tn, r.float01()) * sc;
-        const size = @max(f.size.sample(tn, r.float01()), 0) * sc;
-        const rot = f.rotation.sample(tn, r.float01());
-        const cu = r.float01();
-        var color = f.color.sample(cu, cu);
-        for (&color, em.tint) |*c, t| c.* *= t;
-
-        const sh = f.shape;
-        const ua = r.float01();
-        const ub = r.float01();
-        const jitter = (r.float01() - 0.5) * sh.spread;
-        var px: f32 = 0;
-        var py: f32 = 0;
-        var dir = sh.angle + jitter;
-        switch (sh.kind) {
-            .point => {},
-            .circle => {
-                const a = sh.angle + (ua - 0.5) * sh.arc;
-                const rad = if (sh.edge) sh.radius else sh.radius * @sqrt(ub);
-                px = rad * @cos(a * deg_to_rad);
-                py = rad * @sin(a * deg_to_rad);
-                dir = a + jitter;
-            },
-            .rectangle => if (sh.edge) {
-                // The outline, walked clockwise from the top-left corner by `ua`; `ub` is drawn and unused so the
-                // stream of random draws does not depend on `edge`.
-                const w = sh.size[0];
-                const h = sh.size[1];
-                const d = ua * 2 * (w + h);
-                if (d < w) {
-                    px = d - w / 2;
-                    py = -h / 2;
-                } else if (d < w + h) {
-                    px = w / 2;
-                    py = d - w - h / 2;
-                } else if (d < 2 * w + h) {
-                    px = w / 2 - (d - w - h);
-                    py = h / 2;
-                } else {
-                    px = -w / 2;
-                    py = h / 2 - (d - 2 * w - h);
-                }
-            } else {
-                px = (ua - 0.5) * sh.size[0];
-                py = (ub - 0.5) * sh.size[1];
-            },
-            .line => px = (ua - 0.5) * sh.length,
-            .custom => if (em.shape_hook != 0) {
-                const hook = s.shapes.hooks[em.shape_hook - 1];
-                s.in_hook = true;
-                const out = hook.vtable.sample(hook.owner, &.{ .rng = r, .scale = sc, .shape = &sh, .time = tn, .u = .{ ua, ub }, .jitter = jitter });
-                s.in_hook = false;
-                px = if (std.math.isFinite(out.x)) out.x else 0;
-                py = if (std.math.isFinite(out.y)) out.y else 0;
-                if (out.dir) |d| dir = if (std.math.isFinite(d)) d else dir;
-            },
-        }
-        if (sh.random_direction) dir = r.float01() * 360;
-        const dx = @cos(dir * deg_to_rad);
-        const dy = @sin(dir * deg_to_rad);
-
-        const world = f.space == .world;
-        const x = (if (world) em.x else 0) + px * sc;
-        const y = (if (world) em.y else 0) + py * sc;
-        const start_frame: u16 = if (f.texture.random_start) @truncate(r.next() >> 48) else 0;
-        s.particles.appendAssumeCapacity(.{
-            .emitter = ei,
-            .seq = s.next_particle_seq,
-            .x = x,
-            .y = y,
-            .vx = dx * speed,
-            .vy = dy * speed,
-            .ox = if (world) em.x else 0,
-            .oy = if (world) em.y else 0,
-            .age = 0,
-            .life = life,
-            .size = size,
-            .rot = rot,
-            .color = color,
-            .rnd = @truncate(r.next() >> 32),
-            .start_frame = start_frame,
-        });
+        var p = initParticle(s, em, ei, tn);
+        p.seq = s.next_particle_seq;
+        s.particles.appendAssumeCapacity(p);
         s.next_particle_seq +%= 1;
         em.live += 1;
         s.stats.spawned += 1;
-        for (f.sub_emitters.on_birth) |*sub| s.spawnChild(ei, sub, (if (world) 0 else em.x) + x, (if (world) 0 else em.y) + y, color);
+        const world = f.space == .world;
+        for (f.sub_emitters.on_birth) |*sub| s.spawnChild(ei, sub, (if (world) 0 else em.x) + p.x, (if (world) 0 else em.y) + p.y, p.color);
     }
 
     fn spawnChild(s: *System, parent: u32, sub: *const fx.SubEmitter, x: f32, y: f32, color: value.Color) void {
@@ -532,52 +467,18 @@ pub const System = struct {
     fn simulate(s: *System, dt: f32) void {
         const sl = s.particles.slice();
         const emitter = sl.items(.emitter);
-        const xs = sl.items(.x);
-        const ys = sl.items(.y);
-        const vxs = sl.items(.vx);
-        const vys = sl.items(.vy);
-        const ages = sl.items(.age);
-        const rots = sl.items(.rot);
         for (0..sl.len) |i| {
             const em = s.emitterAt(emitter[i]);
-            const f = em.effect;
-            const sc = em.scale;
-            const life = sl.items(.life)[i];
-            const rnd = sl.items(.rnd)[i];
-            ages[i] += dt;
-            const t = @min(ages[i] / life, 1);
-
-            vxs[i] += f.gravity[0] * sc * dt;
-            vys[i] += f.gravity[1] * sc * dt;
-            if (f.drag > 0) {
-                const k = @exp(-f.drag * dt);
-                vxs[i] *= k;
-                vys[i] *= k;
-            }
-            var mx = vxs[i];
-            var my = vys[i];
-            const ol = f.over_lifetime;
-            if (ol.velocity_x) |v| mx += v.sample(t, value.hash01(rnd, salt.vel_x)) * sc;
-            if (ol.velocity_y) |v| my += v.sample(t, value.hash01(rnd, salt.vel_y)) * sc;
-            if (ol.radial) |v| {
-                const speed = v.sample(t, value.hash01(rnd, salt.radial)) * sc;
-                var rx = xs[i] - sl.items(.ox)[i];
-                var ry = ys[i] - sl.items(.oy)[i];
-                var len = @sqrt(rx * rx + ry * ry);
-                if (len < 1e-4) {
-                    // Still on the centre: leave the way the particle was launched.
-                    rx = vxs[i];
-                    ry = vys[i];
-                    len = @sqrt(rx * rx + ry * ry);
-                }
-                if (len > 1e-4) {
-                    mx += rx / len * speed;
-                    my += ry / len * speed;
-                }
-            }
-            xs[i] += mx * dt;
-            ys[i] += my * dt;
-            if (ol.angular_velocity) |v| rots[i] += v.sample(t, value.hash01(rnd, salt.spin)) * dt;
+            integrate(em.effect, em.scale, dt, .{
+                .x = &sl.items(.x)[i],
+                .y = &sl.items(.y)[i],
+                .vx = &sl.items(.vx)[i],
+                .vy = &sl.items(.vy)[i],
+                .age = &sl.items(.age)[i],
+                .rot = &sl.items(.rot)[i],
+                .evx = &sl.items(.evx)[i],
+                .evy = &sl.items(.evy)[i],
+            }, sl.items(.ox)[i], sl.items(.oy)[i], sl.items(.life)[i], sl.items(.rnd)[i]);
         }
 
         if (s.modifiers_active) s.runModifiers(dt);
@@ -806,47 +707,235 @@ pub const System = struct {
     fn instance(s: *const System, i: usize) Instance {
         const p = s.particles.get(i);
         const em = &s.emitters.slots.items[p.emitter].value;
-        const f = em.effect;
-        const t = @min(p.age / p.life, 1);
-        var size = p.size;
-        if (f.over_lifetime.size) |v| size *= v.sample(t, value.hash01(p.rnd, salt.size));
-        const local = f.space == .local;
-        return .{
-            .x = (if (local) em.x else 0) + p.x,
-            .y = (if (local) em.y else 0) + p.y,
-            .size = size,
-            .rotation = p.rot * deg_to_rad,
-            .color = particleColor(f, p.color, t, p.rnd),
-            .region = s.frameRegion(em, p),
-            .blend = f.renderer.blend,
-            .layer = f.renderer.layer,
-        };
+        return buildInstance(em.effect, if (em.effect.space == .local) .{ em.x, em.y } else .{ 0, 0 }, p, regionOf(s.sprites, em.clip, em.effect, p));
     }
 
-    fn frameRegion(s: *const System, em: *const Emitter, p: Particle) u16 {
-        const tx = em.effect.texture;
-        const set = s.sprites;
-        var clip: anim.Clip = undefined;
-        const n: usize = if (tx.clip != null) blk: {
-            const cid = em.clip orelse return Instance.no_region;
-            clip = set.?.clips[cid];
-            break :blk clip.frame_count;
-        } else tx.frames.len;
-        if (n == 0) return Instance.no_region;
-        const t = @min(p.age / p.life, 1);
-        const start: usize = p.start_frame;
-        const index: usize = switch (tx.play) {
-            .still => start % n,
-            .over_lifetime => (@min(@as(usize, @intFromFloat(t * @as(f32, @floatFromInt(n)))), n - 1) + start) % n,
-            .fps => blk: {
-                const k = @as(usize, @intFromFloat(std.math.clamp(p.age * tx.fps, 0, 1e9))) + start;
-                break :blk if (tx.loop) k % n else @min(k, n - 1);
-            },
-        };
-        if (tx.clip != null) return set.?.frames[clip.first_frame + index].region;
-        return tx.frames[index];
-    }
 };
+
+/// The draw instance of particle `p` of effect `f`, with `origin` (the emitter's position in local space, else zero) added.
+pub fn buildInstance(f: *const Effect, origin: [2]f32, p: Particle, region: u16) Instance {
+    const t = @min(p.age / p.life, 1);
+    const ol = f.over_lifetime;
+    var sx = p.size;
+    var sy = p.size * p.aspect;
+    if (ol.size) |v| {
+        const m = v.sample(t, value.hash01(p.rnd, salt.size));
+        sx *= m;
+        sy *= m;
+    }
+    if (ol.size_x) |v| sx *= v.sample(t, value.hash01(p.rnd, salt.size_x));
+    if (ol.size_y) |v| sy *= v.sample(t, value.hash01(p.rnd, salt.size_y));
+    var rotation = p.rot * deg_to_rad;
+    if (f.renderer.stretch) |st| {
+        const speed = @sqrt(p.evx * p.evx + p.evy * p.evy);
+        if (speed > 1e-4) rotation += std.math.atan2(p.evy, p.evx);
+        sx = sx * st.length + speed * st.speed;
+    }
+    const tx = f.texture;
+    return .{
+        .x = origin[0] + p.x,
+        .y = origin[1] + p.y,
+        .size = sx,
+        .rotation = rotation,
+        .color = particleColor(f, p.color, t, p.rnd),
+        .region = region,
+        .blend = f.renderer.blend,
+        .layer = f.renderer.layer,
+        .scale_y = if (sx > 0) sy / sx else 1,
+        .builtin = tx.builtin,
+        .stroke = tx.stroke,
+    };
+}
+
+/// The sprite region of `p`'s current frame: from `Texture.frames` or its clip. `no_region` for built-in shapes and when
+/// there are no frames.
+pub fn regionOf(sprites: ?anim.SpriteSet, clip_id: ?u16, f: *const Effect, p: Particle) u16 {
+    const tx = f.texture;
+    if (tx.builtin != .none) return Instance.no_region;
+    const set = sprites;
+    var clip: anim.Clip = undefined;
+    const n: usize = if (tx.clip != null) blk: {
+        const cid = clip_id orelse return Instance.no_region;
+        clip = set.?.clips[cid];
+        break :blk clip.frame_count;
+    } else tx.frames.len;
+    if (n == 0) return Instance.no_region;
+    const t = @min(p.age / p.life, 1);
+    const start: usize = p.start_frame;
+    const index: usize = switch (tx.play) {
+        .still => start % n,
+        .over_lifetime => (@min(@as(usize, @intFromFloat(t * @as(f32, @floatFromInt(n)))), n - 1) + start) % n,
+        .fps => blk: {
+            const k = @as(usize, @intFromFloat(std.math.clamp(p.age * tx.fps, 0, 1e9))) + start;
+            break :blk if (tx.loop) k % n else @min(k, n - 1);
+        },
+    };
+    if (tx.clip != null) return set.?.frames[clip.first_frame + index].region;
+    return tx.frames[index];
+}
+
+/// The index of the clip an effect names in `texture.clip`, or null when it names none or the sprite set lacks it.
+pub fn resolveClip(sprites: ?anim.SpriteSet, effect: *const Effect) ?u16 {
+    const name = effect.texture.clip orelse return null;
+    const set = sprites orelse return null;
+    for (set.clip_names, 0..) |n, i| {
+        if (std.mem.eql(u8, set.nameText(n), name)) return @intCast(i);
+    }
+    return null;
+}
+
+/// A new particle of `em`'s effect, drawn from `em.rng` at normalized cycle time `tn`. Without a system (`null`, the stateless
+/// path) a custom spawn shape spawns like a point.
+pub fn initParticle(s: ?*System, em: *Emitter, ei: u32, tn: f32) Particle {
+    const f = em.effect;
+    const r = &em.rng;
+    const sc = em.scale;
+    const life = @max(f.lifetime.sample(tn, r.float01()), 0.001);
+    const speed = f.speed.sample(tn, r.float01()) * sc;
+    const size = @max(f.size.sample(tn, r.float01()), 0) * sc;
+    // A height draws once from the stream when the effect sets one, whatever the sampled size, so effects without it keep their random sequence.
+    const aspect: f32 = if (f.size_y) |sy| blk: {
+        const height = @max(sy.sample(tn, r.float01()), 0) * sc;
+        break :blk if (size > 0) height / size else 1;
+    } else 1;
+    const rot = f.rotation.sample(tn, r.float01());
+    const cu = r.float01();
+    var color = f.color.sample(cu, cu);
+    for (&color, em.tint) |*c, t| c.* *= t;
+
+    const sh = f.shape;
+    const ua = r.float01();
+    const ub = r.float01();
+    const jitter = (r.float01() - 0.5) * sh.spread;
+    var px: f32 = 0;
+    var py: f32 = 0;
+    var dir = sh.angle + jitter;
+    switch (sh.kind) {
+        .point => {},
+        .circle => {
+            const a = sh.angle + (ua - 0.5) * sh.arc;
+            const rad = if (sh.edge) sh.radius else sh.radius * @sqrt(ub);
+            px = rad * @cos(a * deg_to_rad);
+            py = rad * @sin(a * deg_to_rad);
+            dir = a + jitter;
+        },
+        .rectangle => if (sh.edge) {
+            // The outline, walked clockwise from the top-left corner by `ua`; `ub` is drawn and unused so the
+            // stream of random draws does not depend on `edge`.
+            const w = sh.size[0];
+            const h = sh.size[1];
+            const d = ua * 2 * (w + h);
+            if (d < w) {
+                px = d - w / 2;
+                py = -h / 2;
+            } else if (d < w + h) {
+                px = w / 2;
+                py = d - w - h / 2;
+            } else if (d < 2 * w + h) {
+                px = w / 2 - (d - w - h);
+                py = h / 2;
+            } else {
+                px = -w / 2;
+                py = h / 2 - (d - 2 * w - h);
+            }
+        } else {
+            px = (ua - 0.5) * sh.size[0];
+            py = (ub - 0.5) * sh.size[1];
+        },
+        .line => px = (ua - 0.5) * sh.length,
+        .custom => if (em.shape_hook != 0) if (s) |sys| {
+            const hook = sys.shapes.hooks[em.shape_hook - 1];
+            sys.in_hook = true;
+            const out = hook.vtable.sample(hook.owner, &.{ .rng = r, .scale = sc, .shape = &sh, .time = tn, .u = .{ ua, ub }, .jitter = jitter });
+            sys.in_hook = false;
+            px = if (std.math.isFinite(out.x)) out.x else 0;
+            py = if (std.math.isFinite(out.y)) out.y else 0;
+            if (out.dir) |d| dir = if (std.math.isFinite(d)) d else dir;
+        },
+    }
+    if (sh.random_direction) dir = r.float01() * 360;
+    const dx = @cos(dir * deg_to_rad);
+    const dy = @sin(dir * deg_to_rad);
+
+    const world = f.space == .world;
+    const x = (if (world) em.x else 0) + px * sc;
+    const y = (if (world) em.y else 0) + py * sc;
+    const start_frame: u16 = if (f.texture.random_start) @truncate(r.next() >> 48) else 0;
+    return .{
+        .emitter = ei,
+        .seq = 0,
+        .x = x,
+        .y = y,
+        .vx = dx * speed,
+        .vy = dy * speed,
+        .ox = if (world) em.x else 0,
+        .oy = if (world) em.y else 0,
+        .age = 0,
+        .life = life,
+        .size = size,
+        .rot = rot,
+        .color = color,
+        .rnd = @truncate(r.next() >> 32),
+        .start_frame = start_frame,
+        .aspect = aspect,
+        .evx = dx * speed,
+        .evy = dy * speed,
+    };
+}
+
+/// The fields of one particle that a step changes.
+pub const Cursor = struct {
+    /// Pointers to the fields of the particle being moved.
+    x: *f32,
+    y: *f32,
+    vx: *f32,
+    vy: *f32,
+    age: *f32,
+    rot: *f32,
+    evx: *f32,
+    evy: *f32,
+};
+
+/// Moves one particle by `dt`: gravity, drag, the over-lifetime velocity terms and spin. `ox` and `oy` are the spawn centre
+/// radial velocity moves away from.
+pub inline fn integrate(f: *const Effect, sc: f32, dt: f32, c: Cursor, ox: f32, oy: f32, life: f32, rnd: u32) void {
+    c.age.* += dt;
+    const t = @min(c.age.* / life, 1);
+
+    c.vx.* += f.gravity[0] * sc * dt;
+    c.vy.* += f.gravity[1] * sc * dt;
+    if (f.drag > 0) {
+        const k = @exp(-f.drag * dt);
+        c.vx.* *= k;
+        c.vy.* *= k;
+    }
+    var mx = c.vx.*;
+    var my = c.vy.*;
+    const ol = f.over_lifetime;
+    if (ol.velocity_x) |v| mx += v.sample(t, value.hash01(rnd, salt.vel_x)) * sc;
+    if (ol.velocity_y) |v| my += v.sample(t, value.hash01(rnd, salt.vel_y)) * sc;
+    if (ol.radial) |v| {
+        const speed = v.sample(t, value.hash01(rnd, salt.radial)) * sc;
+        var rx = c.x.* - ox;
+        var ry = c.y.* - oy;
+        var len = @sqrt(rx * rx + ry * ry);
+        if (len < 1e-4) {
+            // Still on the centre: leave the way the particle was launched.
+            rx = c.vx.*;
+            ry = c.vy.*;
+            len = @sqrt(rx * rx + ry * ry);
+        }
+        if (len > 1e-4) {
+            mx += rx / len * speed;
+            my += ry / len * speed;
+        }
+    }
+    c.x.* += mx * dt;
+    c.y.* += my * dt;
+    c.evx.* = mx;
+    c.evy.* = my;
+    if (ol.angular_velocity) |v| c.rot.* += v.sample(t, value.hash01(rnd, salt.spin)) * dt;
+}
 
 fn particleColor(f: *const Effect, start: value.Color, t: f32, rnd: u32) value.Color {
     var c = start;

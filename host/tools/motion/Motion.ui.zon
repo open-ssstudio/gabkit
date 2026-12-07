@@ -62,6 +62,34 @@
                 .offset = .{ 90, 640 },
                 .text = .{ .style = "ui", .str = "Colour loop (tint, yoyo)", .halign = .center, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
             },
+            // Rewards: five coins hop out of the button, fly to the bank and the counter steps up (RewardFlight).
+            .{
+                .name = "Bank",
+                .size = .{ .w = 130, .h = 40 },
+                .offset = .{ 340, 8 },
+                .sprite = .{ .tex = "white.png", .tint = "#2B3A55" },
+                .children = .{.{
+                    .name = "BankCount",
+                    .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                    .text = .{ .style = "ui", .str = "0", .halign = .center, .valign = .center, .wrap = .none, .tint = "#F2C230" },
+                }},
+            },
+            .{
+                .name = "Claim",
+                .size = .{ .w = 200, .h = 56 },
+                .offset = .{ 140, 690 },
+                .sprite = .{ .tex = "white.png", .tint = "#6B3FA0" },
+                .children = .{.{
+                    .name = "Label",
+                    .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                    .text = .{ .style = "ui", .str = "Claim reward", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+                }},
+            },
+            .{ .name = "Coin1", .size = .{ .w = 28, .h = 28 }, .offset = .{ 226, 704 }, .sprite = .{ .tex = "white.png", .tint = "#FFF3A0" } },
+            .{ .name = "Coin2", .size = .{ .w = 28, .h = 28 }, .offset = .{ 226, 704 }, .sprite = .{ .tex = "white.png", .tint = "#FFF3A0" } },
+            .{ .name = "Coin3", .size = .{ .w = 28, .h = 28 }, .offset = .{ 226, 704 }, .sprite = .{ .tex = "white.png", .tint = "#FFF3A0" } },
+            .{ .name = "Coin4", .size = .{ .w = 28, .h = 28 }, .offset = .{ 226, 704 }, .sprite = .{ .tex = "white.png", .tint = "#FFF3A0" } },
+            .{ .name = "Coin5", .size = .{ .w = 28, .h = 28 }, .offset = .{ 226, 704 }, .sprite = .{ .tex = "white.png", .tint = "#FFF3A0" } },
         },
     },
 }

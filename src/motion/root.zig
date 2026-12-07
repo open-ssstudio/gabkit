@@ -23,6 +23,14 @@ pub const eased = pose.eased;
 pub const wobble = pose.wobble;
 /// A single hump that starts and ends at 0.
 pub const bump = pose.bump;
+/// Arc paths between two points (`docs/motion.md` "Rewards flying to a counter").
+pub const arc = @import("arc.zig");
+/// A whole number counting to its final value, with no float drift.
+pub const countUp = @import("count.zig").countUp;
+/// Rewards that hop and fly along an arc to a counter, as a pure function of an age.
+pub const reward_flight = @import("reward_flight.zig");
+/// One group of icons that fly to a counter (`reward_flight.Flight`).
+pub const RewardFlight = reward_flight.Flight;
 
 // ---- easing ----------------------------------------------------------------------------------------------------
 
@@ -504,4 +512,7 @@ test {
     _ = motions;
     _ = curves;
     _ = pose;
+    _ = arc;
+    _ = @import("count.zig");
+    _ = reward_flight;
 }

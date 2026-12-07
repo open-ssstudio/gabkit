@@ -15,12 +15,18 @@ pub const keyboard = @import("src/keyboard.zig");
 pub const gestures = @import("src/gestures.zig");
 /// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
 pub const power = @import("src/power.zig");
+/// How the main process ended since the last launch, from `ApplicationExitInfo` on Android 11 and newer (docs/analytics.md "Vendor kills and ANRs").
+pub const exit_info = @import("src/exit_info.zig");
 /// Android surface scale: smaller window buffers that the display scales up (docs/host.md "Surface scale").
 pub const surface = @import("src/surface.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
 pub const haptics = @import("src/haptics.zig");
 /// Online and metered state of the default network, as a hint (docs/host.md "Connectivity").
 pub const connectivity = @import("src/connectivity.zig");
+/// Local notifications: permission, scheduling and which notification opened the app (docs/host.md "Local notifications").
+pub const notifications = @import("src/notifications.zig");
+/// `host.openUrl(url)` opens an http or https page in the browser (docs/host.md "Local notifications", "Open a web page").
+pub const openUrl = @import("src/open_url.zig").open;
 /// Whether the player's own music is playing (docs/host.md "Audio focus").
 pub const music = @import("src/music.zig");
 /// The 2D camera and world view: `View2d` maps a canvas or a world to window pixels, `Camera2d` pans, zooms, shakes and punches it
@@ -37,6 +43,13 @@ comptime {
         _ = &connectivity.Connectivity.start;
         _ = &connectivity.Connectivity.stop;
         _ = &connectivity.Connectivity.poll;
+        _ = &notifications.Notifications.start;
+        _ = &notifications.Notifications.requestPermission;
+        _ = &notifications.Notifications.defineChannel;
+        _ = &notifications.Notifications.schedule;
+        _ = &notifications.Notifications.cancel;
+        _ = &notifications.Notifications.cancelAll;
+        _ = &notifications.Notifications.poll;
         _ = &music.noteWillEnterForeground;
     }
 }
@@ -167,6 +180,15 @@ pub const shaders = struct {
     pub const pbr_vertex_clip = .{ @embedFile("shaders/pbr-clip.vert.spv"), @embedFile("shaders/pbr-clip.vert.msl") };
     pub const pbr_skin_vertex_clip = .{ @embedFile("shaders/pbr-skin-clip.vert.spv"), @embedFile("shaders/pbr-skin-clip.vert.msl") };
     pub const pbr_vat_vertex_clip = .{ @embedFile("shaders/pbr-vat-clip.vert.spv"), @embedFile("shaders/pbr-vat-clip.vert.msl") };
+    /// The outline and see-through silhouette passes (docs/3d.md "Outline and see-through silhouette"): one flat fragment shader, and a vertex stage for each of
+    /// the static, skinned and VAT geometry, each with its wading-clip twin.
+    pub const outline_vertex = .{ @embedFile("shaders/outline.vert.spv"), @embedFile("shaders/outline.vert.msl") };
+    pub const outline_skin_vertex = .{ @embedFile("shaders/outline-skin.vert.spv"), @embedFile("shaders/outline-skin.vert.msl") };
+    pub const outline_vat_vertex = .{ @embedFile("shaders/outline-vat.vert.spv"), @embedFile("shaders/outline-vat.vert.msl") };
+    pub const outline_vertex_clip = .{ @embedFile("shaders/outline-clip.vert.spv"), @embedFile("shaders/outline-clip.vert.msl") };
+    pub const outline_skin_vertex_clip = .{ @embedFile("shaders/outline-skin-clip.vert.spv"), @embedFile("shaders/outline-skin-clip.vert.msl") };
+    pub const outline_vat_vertex_clip = .{ @embedFile("shaders/outline-vat-clip.vert.spv"), @embedFile("shaders/outline-vat-clip.vert.msl") };
+    pub const outline = .{ @embedFile("shaders/outline.frag.spv"), @embedFile("shaders/outline.frag.msl") };
     /// Depth-only variants read the caster pool index from the instanced vertex stream.
     pub const shadow_vertex = .{ @embedFile("shaders/pbr-shadow.vert.spv"), @embedFile("shaders/pbr-shadow.vert.msl") };
     pub const shadow_vertex_clip = .{ @embedFile("shaders/pbr-shadow-clip.vert.spv"), @embedFile("shaders/pbr-shadow-clip.vert.msl") };
@@ -187,6 +209,9 @@ pub const shaders = struct {
     pub const pbr_lit_fog_blend = .{ @embedFile("shaders/pbr-lit-fog-blend.frag.spv"), @embedFile("shaders/pbr-lit-fog-blend.frag.msl") };
     pub const billboard_fog = .{ @embedFile("shaders/billboard-fog.frag.spv"), @embedFile("shaders/billboard-fog.frag.msl") };
     pub const billboard_fog_blend = .{ @embedFile("shaders/billboard-fog-blend.frag.spv"), @embedFile("shaders/billboard-fog-blend.frag.msl") };
+    pub const blob_shadow_vertex = .{ @embedFile("shaders/blob-shadow.vert.spv"), @embedFile("shaders/blob-shadow.vert.msl") };
+    pub const blob_shadow = .{ @embedFile("shaders/blob-shadow.frag.spv"), @embedFile("shaders/blob-shadow.frag.msl") };
+    pub const blob_shadow_fog = .{ @embedFile("shaders/blob-shadow-fog.frag.spv"), @embedFile("shaders/blob-shadow-fog.frag.msl") };
     pub const fog_inject = .{ @embedFile("shaders/fog-inject.comp.spv"), @embedFile("shaders/fog-inject.comp.msl") };
     pub const fog_integrate = .{ @embedFile("shaders/fog-integrate.comp.spv"), @embedFile("shaders/fog-integrate.comp.msl") };
     pub const pbr_ao = .{ @embedFile("shaders/pbr-ao.frag.spv"), @embedFile("shaders/pbr-ao.frag.msl") };
@@ -270,10 +295,13 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
+    _ = exit_info;
     _ = surface;
     _ = gestures;
     _ = haptics;
     _ = connectivity;
+    _ = notifications;
+    _ = @import("src/open_url.zig");
     _ = music;
     _ = view2d;
     _ = WorldText;
@@ -303,11 +331,14 @@ test {
     _ = @import("tests/fog3d.zig");
     _ = @import("tests/gpu_timing.zig");
     _ = @import("src/gpu/gpu_timing.zig");
+    _ = @import("src/gpu/clock.zig");
     _ = @import("tests/classic_fog3d.zig");
     _ = @import("tests/ao3d.zig");
     _ = @import("tests/flat3d.zig");
     _ = @import("tests/wet3d.zig");
     _ = @import("tests/wade3d.zig");
+    _ = @import("tests/outline3d.zig");
+    _ = @import("tests/blob3d.zig");
     _ = @import("src/gpu/scene3d.zig");
     _ = @import("src/gpu/lights3d.zig");
     _ = @import("src/gpu/wet3d.zig");

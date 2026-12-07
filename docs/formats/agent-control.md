@@ -172,7 +172,7 @@ When an action exceeds the 56 KiB reply buffer, live control returns `code: "rep
 A live `call` of a name that is neither a registered action nor a registered command fails with `not_found`.
 
 `shot` without `path` renders to a temporary `<out>/gk-ctl/shot-<pid>.png` (removed again) and returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
-for PNGs up to 64 MiB (the reply buffer grows to the shot; an error beyond that: give a path). With `path` the host writes the file (relative paths land in
+for PNGs up to 64 MiB (the reply buffer grows to the shot; an error beyond that: give a path). With `path` the host writes the file (the path is relative with no `..`, anything else is refused; it lands in
 `--gk-out`, parent directories are created) and replies `{"ok":true,"path":"<resolved path>"}`.
 
 ### Dev tools `log` action and `log.recent` query
@@ -255,6 +255,8 @@ failure exit that names the hook, the plugin and the error.
 `no_battery`, `charging` or `charged`; `samples` counts power samples and `headroom_nan` the headroom readings the platform
 answered NaN to (the last good value is kept). On desktop `thermal` is `unknown` and `headroom` null.
 
+`get exit` is registered the same way (`host.exit_info`, docs/analytics.md "Vendor kills and ANRs"): how the app's main process ended since the last launch, read once at start from `ApplicationExitInfo` (Android 11 and newer; only the main process, and only an exit recorded after the one reported before, so a relaunch with nothing new says `null`): `{"supported":true,"reason":"anr","reason_code":6,"status":0,"importance":100,"timestamp_ms":1796575504139,"description":"..."}`. `reason` is the lowercase name of `ApplicationExitInfo.REASON_*` (`reason_N` for a code the list lacks), `importance` 100 means the app was in the foreground, `timestamp_ms` is the wall clock, and `description` is the system's one line, cut to 160 printable ASCII characters. `{"supported":false,"reason":null}` on desktop and iOS. `{"supported":true,"reason":null}` means Android but no exit to report: nothing new since the last launch, a device before Android 11, a failed read, or `Config.exit_info` false.
+
 `get haptics` is registered the same way: `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,"dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`. `device` is `unknown` (not asked yet), `ready`, `no_vibrator`, `permission_denied` (the APK lacks `Identity.vibrate`) or `unsupported` (desktop, iOS); the `dropped_*` counters and `failed` count since start (docs/host.md "Haptics").
 
 ### Rewind history actions
@@ -278,6 +280,31 @@ the input steps (`tap`, `long_press`, `drag`, `hover`, `wheel`, `finger_down`, `
 `specs` is a JSON object keyed by registered command, action or query name. Each value has `description`,
 `args` (an array of `name`, `type`, `required`, `default` and `doc`), and `example`. A non-null `default`
 is JSON literal text encoded as a string so clients can interpret it using the declared `type`. Specs are optional.
+
+### Gallery actions
+
+A game with the engine's `gallery` plugin (docs/dev-loop.md "Effect gallery"; dev builds) registers these actions, the query `gallery`
+and the World conditions `gallery.idle` and `gallery.shots_ok`. `gk-ctl gallery SUB` is the short form of each. The scene and clock
+changes land at the next frame. A change while a `gallery.shots` run is in progress is `wrong_state`; an unknown scene is `not_found`.
+
+| Action | Args | Reply |
+|---|---|---|
+| `gallery.list` | none | `scene`, `index`, `time`, `length`, `paused`, `scenes` `[{name, length, still}]` |
+| `gallery.scene` | `name`, or `next` or `prev` (bool) | `scene`, `index` |
+| `gallery.time` | `t` seconds | `time` |
+| `gallery.step` | `frames` (default 1, negative goes back) | `ok` |
+| `gallery.pause`, `gallery.resume` | none | `ok` |
+| `gallery.show` | `scene`, `time` (default the scene's still time) | `scene`, `time`. Paused, no HUD |
+| `gallery.shot` | `path` (default `gallery/SCENE.png`) | `path` (resolved). The file is written by the end of the next frame. `wrong_state` while a scene is catching up |
+| `gallery.shots` | `dir` (default `gallery`) | `scenes`, `dir`. Runs over the next frames; wait for `gallery.idle`, then expect `gallery.shots_ok` (no still failed and no two stills of a scene differed) |
+
+`path` and `dir` follow the rule of every shot: relative with no `..`, landing under `--gk-out`; anything else is `invalid_arg`.
+
+`get gallery` replies `{"scene","index","time","length","paused","scene_count","catching_up","shots":{"active","done","differ","failed"}}`:
+the scene on screen, its clock, whether the gallery clock is paused, the number of scenes, whether a scene with a `tick` still has steps to run
+to reach its time, and the last `gallery.shots` run (`done` is the scene it is at, `differ` and `failed` count scenes). The condition
+`gallery.idle` is true when no shots run is active and no scene is catching up; `gallery.shots_ok` is true after a finished run with no
+`differ` and no `failed`.
 
 ### Push
 

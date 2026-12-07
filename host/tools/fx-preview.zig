@@ -2,6 +2,11 @@
 //! with optional hot reload, a screenshot mode and a headless check.
 //!
 //!   zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check] [--world]
+//!                           [--stateless] [--time-scale K]
+//!
+//! `--stateless` draws the effect with `particles.stateless` at the clock's time instead of a `System`; with `--shot` it renders the
+//! still at `--seconds` twice, with other times drawn in between, and fails unless both images are identical. `--time-scale` sets the
+//! system's `time_scale`.
 //!
 //! Without `--sprites` the effect draws with the built-in `fx` set (see tools/fx-gen.zig). A baked set prefix names
 //! `<prefix>.gkss` and `<prefix>-0.png`, `<prefix>-1.png`, ... as `zig build sprite-bake` writes them.
@@ -32,7 +37,7 @@ const bg: ui.draw.Color = .{ .r = 10, .g = 14, .b = 24, .a = 255 };
 const centre: [2]f32 = .{ @as(f32, width) / 2, @as(f32, height) / 2 };
 const max_particles = 4096;
 const max_emitters = 256;
-const usage = "usage: zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check] [--world]\n";
+const usage = "usage: zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check] [--world] [--stateless] [--time-scale K]\n";
 
 const Options = struct {
     path: []const u8,
@@ -42,6 +47,8 @@ const Options = struct {
     seconds: f32 = 0.4,
     check: bool = false,
     world: bool = false,
+    stateless: bool = false,
+    time_scale: f32 = 1,
 
     fn parse(args: []const [:0]const u8) !Options {
         var o: Options = .{ .path = "" };
@@ -54,17 +61,20 @@ const Options = struct {
                 o.check = true;
             } else if (std.mem.eql(u8, arg, "--world")) {
                 o.world = true;
-            } else if (std.mem.eql(u8, arg, "--sprites") or std.mem.eql(u8, arg, "--shot") or std.mem.eql(u8, arg, "--seconds")) {
+            } else if (std.mem.eql(u8, arg, "--stateless")) {
+                o.stateless = true;
+            } else if (std.mem.eql(u8, arg, "--sprites") or std.mem.eql(u8, arg, "--shot") or std.mem.eql(u8, arg, "--seconds") or std.mem.eql(u8, arg, "--time-scale")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
                 if (std.mem.eql(u8, arg, "--sprites")) o.sprites = args[i];
                 if (std.mem.eql(u8, arg, "--shot")) o.shot = args[i];
                 if (std.mem.eql(u8, arg, "--seconds")) o.seconds = try std.fmt.parseFloat(f32, args[i]);
+                if (std.mem.eql(u8, arg, "--time-scale")) o.time_scale = try std.fmt.parseFloat(f32, args[i]);
             } else if (arg.len > 0 and arg[0] != '-' and o.path.len == 0) {
                 o.path = arg;
             } else return error.InvalidArguments;
         }
-        if (o.path.len == 0 or !std.math.isFinite(o.seconds) or o.seconds < 0) return error.InvalidArguments;
+        if (o.path.len == 0 or !std.math.isFinite(o.seconds) or o.seconds < 0 or o.check and o.stateless) return error.InvalidArguments;
         return o;
     }
 };
@@ -117,6 +127,8 @@ const Sim = struct {
     watch: bool,
     centre_handle: particles.Handle = particles.Handle.none,
     idle: f32 = 0,
+    /// Set with `--stateless`: the effect is drawn from this time by `particles.stateless`, and the system plays nothing.
+    stateless_time: ?f64 = null,
 
     fn init(a: std.mem.Allocator, io: std.Io, o: Options) !Sim {
         var s: Sim = .{ .a = a, .sprites = try Sprites.load(a, io, o.sprites), .watcher = undefined, .sys = undefined, .watch = o.watch };
@@ -128,8 +140,15 @@ const Sim = struct {
             return err;
         };
         errdefer s.watcher.deinit();
-        s.sys = try particles.System.init(a, .{ .max_particles = max_particles, .max_emitters = max_emitters, .sprites = s.sprites.set });
+        s.sys = try particles.System.init(a, .{ .max_particles = max_particles, .max_emitters = max_emitters, .sprites = s.sprites.set, .time_scale = o.time_scale });
+        if (o.stateless) s.stateless_time = 0;
         return s;
+    }
+
+    /// This frame's draw instances: from the system, or the stateless still at `stateless_time`.
+    fn emit(s: *Sim, out: []particles.Instance) usize {
+        const t = s.stateless_time orelse return s.sys.emit(out);
+        return particles.stateless.emit(s.watcher.effect(), .{ .seed = 1, .at = centre, .sprites = s.sprites.set }, t, out);
     }
 
     /// Registers the sample hooks. Called once the Sim sits at its final address (the hooks point at its fields).
@@ -146,11 +165,16 @@ const Sim = struct {
     }
 
     fn playAt(s: *Sim, at: [2]f32) particles.Handle {
+        if (s.stateless_time != null) return particles.Handle.none;
         return s.watcher.play(&s.sys, at, .{});
     }
 
     /// One fixed step: reload on change, replay the centre effect once it has finished and its particles are gone.
     fn update(s: *Sim, step_dt: f32) void {
+        if (s.stateless_time) |*t| {
+            t.* += @as(f64, step_dt) * s.sys.time_scale;
+            return;
+        }
         if (s.watch) {
             var report: std.Io.Writer.Allocating = .init(s.a);
             defer report.deinit();
@@ -182,6 +206,7 @@ const Gfx = struct {
     sheet: gpu.SpriteSheet,
     instances: []particles.Instance,
     world: []gpu.World,
+    shapes: []gpu.Shape,
     particle_records: []gpu.ParticleInstance,
     /// One particle layer per blend, then the solid squares the particle layer cannot draw.
     layers: [host.particles.layer_blends.len + 1]gpu.Layer = undefined,
@@ -199,22 +224,28 @@ const Gfx = struct {
             .sheet = undefined,
             .instances = &.{},
             .world = &.{},
+            .shapes = &.{},
             .particle_records = &.{},
             .use_world = use_world,
         };
         errdefer g.drawer.deinit();
+        try g.drawer.enableShapes();
         g.sheet = try g.drawer.loadSpriteSheet(sprites.set, sprites.pages, .{});
         errdefer g.drawer.releaseSpriteSheet(g.sheet);
         g.instances = try a.alloc(particles.Instance, max_particles);
         errdefer a.free(g.instances);
-        g.world = try a.alloc(gpu.World, max_particles);
+        // A particle is a solid square or up to `max_shapes_per_instance` shapes.
+        g.world = try a.alloc(gpu.World, max_particles * host.particles.max_shapes_per_instance);
         errdefer a.free(g.world);
+        g.shapes = try a.alloc(gpu.Shape, max_particles * host.particles.max_shapes_per_instance);
+        errdefer a.free(g.shapes);
         g.particle_records = try a.alloc(gpu.ParticleInstance, if (use_world) 0 else max_particles);
         return g;
     }
 
     fn deinit(g: *Gfx) void {
         g.a.free(g.particle_records);
+        g.a.free(g.shapes);
         g.a.free(g.world);
         g.a.free(g.instances);
         g.drawer.releaseSpriteSheet(g.sheet);
@@ -222,10 +253,10 @@ const Gfx = struct {
     }
 
     /// The layers for this frame: one world layer, or one particle layer per blend that has particles plus a world
-    /// layer for any solid squares (region-less particles), drawn after them.
+    /// layer for any solid squares (region-less particles) and built-in shapes, drawn after them.
     fn frameLayers(g: *Gfx, sim: *Sim) []const gpu.Layer {
         const t0 = common.cpuTime();
-        const n = sim.sys.emit(g.instances);
+        const n = sim.emit(g.instances);
         const view: host.particles.View = .{ .diag = &g.diag };
         const used: []const gpu.Layer = if (g.use_world) used: {
             const w = host.particles.world(g.world, g.instances[0..n], sim.sprites.set, g.sheet.texture, view);
@@ -233,7 +264,12 @@ const Gfx = struct {
             break :used g.layers[0..1];
         } else used: {
             const sprites = host.particles.particleLayers(g.layers[0..host.particles.layer_blends.len], g.particle_records, g.instances[0..n], sim.sprites.set, g.sheet, view);
-            const squares = host.particles.solids(g.world, g.instances[0..n], view);
+            var squares = host.particles.solids(g.world, g.instances[0..n], view);
+            const ns = host.particles.shapes(g.shapes, g.instances[0..n], view);
+            for (g.shapes[0..ns]) |sh| {
+                g.world[squares] = .{ .shape = sh };
+                squares += 1;
+            }
             if (squares == 0) break :used sprites;
             g.layers[sprites.len] = .{ .world = g.world[0..squares] };
             break :used g.layers[0 .. sprites.len + 1];
@@ -276,8 +312,31 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
     defer gfx.deinit();
     sim.centre_handle = sim.playAt(centre);
     const steps: usize = @intFromFloat(@round(o.seconds / dt));
-    for (0..steps) |_| sim.sys.step(dt);
-    _ = try gfx.renderOffscreen(&sim, target);
+    if (sim.stateless_time != null) {
+        // The still at `--seconds`, rendered twice with other moments drawn in between: nothing may carry over.
+        const bytes = try init.gpa.alloc(u8, 2 * @as(usize, width) * height * 4);
+        defer init.gpa.free(bytes);
+        const half = bytes.len / 2;
+        sim.stateless_time = o.seconds;
+        _ = try gfx.renderOffscreen(&sim, target);
+        try target.readRgba(bytes[0..half]);
+        for ([_]f64{ 0.05, o.seconds + 1.3, 0, o.seconds * 0.5 }) |other| {
+            sim.stateless_time = other;
+            _ = try gfx.renderOffscreen(&sim, target);
+        }
+        sim.stateless_time = o.seconds;
+        _ = try gfx.renderOffscreen(&sim, target);
+        try target.readRgba(bytes[half..]);
+        var differ: usize = 0;
+        for (bytes[0..half], bytes[half..]) |x, y| differ += @intFromBool(x != y);
+        var lit: usize = 0;
+        for (bytes[0..half], 0..) |x, k| lit += @intFromBool(k % 4 != 3 and x > 60);
+        std.debug.print("stateless still at {d:.3} s: two renders, {d} bytes compared, {d} differ ({s}); {d} bytes lit\n", .{ o.seconds, half, differ, if (differ == 0) "identical" else "DIFFERENT", lit });
+        if (differ != 0) return error.StatelessStillDiffers;
+    } else {
+        for (0..steps) |_| sim.sys.step(dt);
+        _ = try gfx.renderOffscreen(&sim, target);
+    }
     try common.ensureParent(init.io, path);
     const path_z = try init.arena.allocator().allocSentinel(u8, path.len, 0);
     @memcpy(path_z, path);

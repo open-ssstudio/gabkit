@@ -196,6 +196,7 @@ pub fn start(cfg: Config) !void {
 /// defaults, after SDL has dropped its hints. Safe to call without `start`.
 pub fn stop() void {
     cap_hz = 0;
+    uncapped = false;
     cap_window = null;
     const t = thread orelse return;
     stopping.store(true, .release);
@@ -229,6 +230,8 @@ pub fn plotFrame() void {
 }
 
 var cap_hz: u16 = 0;
+/// A GPU measurement runs uncapped (`gpu.clock`): the pacing hint stays cleared whatever the cap.
+var uncapped = false;
 var cap_window: ?*sdl.SDL_Window = null;
 var set_frame_rate: ?*const fn (?*anyopaque, f32, i8) callconv(.c) i32 = null;
 var frame_rate_resolved = false;
@@ -262,6 +265,12 @@ fn windowRefreshHz() f32 {
     return mode.*.refresh_rate;
 }
 
+/// While true the frame cap's pacing hint is cleared, so the loop runs as fast as the present allows. Main thread.
+pub fn setUncapped(on: bool) void {
+    uncapped = on;
+    reapplyFrameCap();
+}
+
 /// Caps the frame rate to `hz`, 0 for the display rate. Main thread; applies at once. On Android the display itself
 /// is asked for `hz` (API 30, `ANativeWindow_setFrameRate`), so a 120 Hz panel runs at 60 Hz. The pacing hint
 /// (`SDL_HINT_MAIN_CALLBACK_RATE`) is set only while the display still refreshes faster than `hz` (`callbackRateHint`),
@@ -276,7 +285,7 @@ pub fn setFrameCap(hz: u16) void {
 pub fn reapplyFrameCap() void {
     applyDisplayRate();
     var buf: [8]u8 = undefined;
-    const hint = callbackRateHint(windowRefreshHz(), cap_hz) orelse {
+    const hint = (if (uncapped) null else callbackRateHint(windowRefreshHz(), cap_hz)) orelse {
         _ = sdl.SDL_SetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE, null);
         return;
     };
@@ -453,6 +462,19 @@ test "power setFrameCap sets the callback rate hint and 0 clears it" {
     try std.testing.expectEqual(@as(u16, 30), frameCap());
     setFrameCap(0);
     try std.testing.expect(sdl.SDL_GetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE) == null);
+}
+
+test "power setUncapped clears the callback rate hint and brings it back" {
+    const saved = cap_hz;
+    defer {
+        setUncapped(false);
+        setFrameCap(saved);
+    }
+    setFrameCap(30);
+    setUncapped(true);
+    try std.testing.expect(sdl.SDL_GetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE) == null);
+    setUncapped(false);
+    try std.testing.expectEqualStrings("30", std.mem.span(sdl.SDL_GetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE)));
 }
 
 test "power default frame cap is 60 on mobile and the display rate on desktop" {

@@ -33,7 +33,7 @@ const game_cmd_base: u32 = 100;
 /// The name column of a game window's grid, canvas pixels.
 const game_name_w: f32 = 110;
 /// The most tabs a title bar has nodes for: one per window of the set.
-const max_tabs = windows.max_total;
+const max_tabs = windows.max_windows;
 
 const max_text = console.line_bytes;
 const menu_height = 24;
@@ -188,7 +188,7 @@ const GameView = struct {
 
 const Ids = struct {
     /// The window frames: the built-in ones in `Win` order, then the game's.
-    win: [windows.max_total]Id,
+    win: [windows.max_windows]Id,
     game_edit: Id,
     drop_preview: Id,
     tunables_body: Id,
@@ -285,7 +285,7 @@ pub const Panel = struct {
 
     /// The floating windows. `set.items` points into `set_items`, which is stable because the panel lives on the heap.
     set: kit.window.Set,
-    set_items: [windows.max_total]kit.window.Window = undefined,
+    set_items: [windows.max_windows]kit.window.Window = undefined,
     /// The game's windows (`Dev.game_windows`, which outlives the panel) and what their grids show.
     games: []game_window.Window,
     game_views: [game_window.max_windows]GameView = undefined,
@@ -299,17 +299,17 @@ pub const Panel = struct {
     /// The `Dev` that owns this panel, set at each entry (events and the boundary), for edits staged outside them.
     dev_ref: ?*Dev = null,
     /// The tab nodes of each window's title bar, and what they were last written for.
-    tabs_root: [windows.max_total]Id = undefined,
-    tab_nodes: [windows.max_total][max_tabs]Id = undefined,
-    tab_label: [windows.max_total][max_tabs]Id = undefined,
-    tab_sig: [windows.max_total]u64 = @splat(0),
-    tab_valid: [windows.max_total]bool = @splat(false),
+    tabs_root: [windows.max_windows]Id = undefined,
+    tab_nodes: [windows.max_windows][max_tabs]Id = undefined,
+    tab_label: [windows.max_windows][max_tabs]Id = undefined,
+    tab_sig: [windows.max_windows]u64 = @splat(0),
+    tab_valid: [windows.max_windows]bool = @splat(false),
     /// The drop highlight last written.
     drop_shown: ?Rect = null,
     /// The body rectangles last placed, and whether each window was open and unfolded last frame.
-    body_rects: [windows.max_total]Rect = undefined,
-    body_valid: [windows.max_total]bool = @splat(false),
-    shown_prev: [windows.max_total]bool = @splat(false),
+    body_rects: [windows.max_windows]Rect = undefined,
+    body_valid: [windows.max_windows]bool = @splat(false),
+    shown_prev: [windows.max_windows]bool = @splat(false),
     quick_prev: bool = false,
     focus_request: FocusRequest = .none,
     strips_shown: bool = false,
@@ -528,7 +528,7 @@ pub const Panel = struct {
 
     fn bindIds(p: *Panel) !void {
         const win_names = [windows.count][]const u8{ "WinTunables", "WinProfiler", "WinWorld", "WinConsole" };
-        var frames: [windows.max_total]Id = undefined;
+        var frames: [windows.max_windows]Id = undefined;
         for (frames[0..windows.count], win_names) |*id, name| id.* = p.find(name);
         for (0..p.games.len) |k| {
             var name: [16]u8 = undefined;
@@ -589,8 +589,8 @@ pub const Panel = struct {
     }
 
     /// The first-run state of every window for a canvas: the built-in ones, then the game's.
-    fn layoutDefaults(p: *const Panel, w: f32, h: f32) [windows.max_total]kit.window.State {
-        var list: [windows.max_total]kit.window.State = undefined;
+    fn layoutDefaults(p: *const Panel, w: f32, h: f32) [windows.max_windows]kit.window.State {
+        var list: [windows.max_windows]kit.window.State = undefined;
         list[0..windows.count].* = windows.defaults(w, h);
         for (p.games, 0..) |*g, k| list[windows.count + k] = windows.gameDefault(g, k, w, h);
         return list;
@@ -598,7 +598,7 @@ pub const Panel = struct {
 
     /// Binds the window frames, gives them the first-run layout for this canvas and then the saved one.
     fn setupWindows(p: *Panel, canvas: [2]f32, saved: []const u8) !void {
-        var configs: [windows.max_total]kit.window.Config = undefined;
+        var configs: [windows.max_windows]kit.window.Config = undefined;
         configs[0..windows.count].* = windows.configs;
         for (p.games, 0..) |*g, k| configs[windows.count + k] = windows.gameConfig(g);
         p.set = try .init(&p.set_items, configs[0 .. windows.count + p.games.len]);

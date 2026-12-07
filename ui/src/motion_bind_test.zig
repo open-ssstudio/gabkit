@@ -907,3 +907,33 @@ test "a motion bound to a mask node moves or fades the mask: property writes pat
     };
     try testing.expectEqual(slot, leaf_slot);
 }
+
+test "placeFlightIcon puts the node on the flight's icon and hides it for real when it is not visible" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    _ = try r.screen.frame();
+    const flight: mb.motion_module.RewardFlight = .{ .count = 2, .to = .{ 150, 20 } };
+    const rest: [2]f32 = .{ 40, 120 };
+    // Waiting: hidden, at rest.
+    try r.node().placeFlightIcon(flight.icon(1, 0, rest), rest);
+    try testing.expect(!r.p().visible);
+    try testing.expectEqual(@as(f32, 1), r.screen.runtime.nodes[r.id].paint.sx);
+    try testing.expectEqual(@as(f32, 0), r.screen.runtime.nodes[r.id].paint.dx);
+    // Flying: shown, moved off its rest place and scaled, and painting costs no relayout.
+    const age = flight.arrivesAt(0) - 0.05;
+    const icon = flight.icon(0, age, rest);
+    try testing.expect(icon.visible);
+    try r.node().placeFlightIcon(icon, rest);
+    _ = try r.screen.frame();
+    const paint = r.screen.runtime.nodes[r.id].paint;
+    try testing.expect(r.p().visible);
+    try testing.expectEqual(icon.pos[0] - rest[0], paint.dx);
+    try testing.expectEqual(icon.pos[1] - rest[1], paint.dy);
+    try testing.expectEqual(icon.scale, paint.sx);
+    try r.node().placeFlightIcon(flight.icon(0, age + 0.01, rest), rest);
+    try testing.expect(!(try r.screen.frame()).relayout);
+    // Landed: hidden again, back at rest.
+    try r.node().placeFlightIcon(flight.icon(0, flight.duration(), rest), rest);
+    try testing.expect(!r.p().visible);
+    try testing.expectEqual(@as(f32, 0), r.screen.runtime.nodes[r.id].paint.dy);
+}

@@ -143,6 +143,7 @@ pub fn build(b: *std.Build) void {
             .identity = true,
             .credentials = true,
             .connectivity = true,
+            .notifications = true,
             // A placeholder: the real Play Games project id goes in with -Dplay-games-app-id (docs/host.md owner steps).
             // Placeholder too: the AdMob app id whose GDPR message UMP shows (-Dadmob-app-id, docs/ads.md "Consent").
             .admob_app_id = b.option([]const u8, "admob-app-id", "AdMob app id (ca-app-pub-...~...) for Google UMP in the SDK variant") orelse "ca-app-pub-0000000000000000~0000000000",
@@ -343,7 +344,7 @@ pub fn build(b: *std.Build) void {
             .application_id = sdk_app_id,
             .label = "GabKit Check",
             .version_code = check_version_code,
-            .version_name = "0.2.0-check",
+            .version_name = "0.2.1-check",
             .orientation = .portrait,
             .icons = icons,
             .vibrate = true,

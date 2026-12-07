@@ -48,9 +48,13 @@ pub const CueOptions = struct {
     /// `ClipOptions.max_voices` and `at_limit` for plays of this cue (other plays of those clips keep theirs). 0 means no
     /// limit on the cue: each clip's own limit applies.
     max_voices: u16 = 0,
-    /// What a play past `max_voices` does: fade out the oldest copy, or skip the new play (not counted in
-    /// `Mixer.droppedCommands`). Ignored when `max_voices` is 0.
+    /// What a play past `max_voices` does: fade out the least important copy (the oldest of equals), or skip the new play (not counted in
+    /// `Mixer.droppedCommands`). A play less important than every copy is skipped too. Ignored when `max_voices` is 0.
     at_limit: audio.LimitMode = .steal_oldest,
+    /// How much the cue matters when voices run out: 0 is the most important, 255 the least (`audio.ClipOptions.priority`).
+    /// Null keeps each clip's own priority. When a limit or a full voice pool needs room, the least important voice
+    /// fades out first, and a new play less important than every voice that could give way is skipped.
+    priority: ?u8 = null,
 };
 
 /// What one play changes about the cue's own choices.
@@ -74,6 +78,7 @@ const Cue = struct {
     pitch: Range,
     volume: Range,
     group: audio.VoiceGroup,
+    priority: ?u8,
 
     const no_last = std.math.maxInt(u8);
 };
@@ -129,6 +134,7 @@ pub const Bank = struct {
             .pitch = options.pitch,
             .volume = options.volume,
             .group = group,
+            .priority = options.priority,
         };
         @memcpy(cue.clips[0..clips.len], clips);
         self.cues[self.count] = cue;
@@ -150,6 +156,7 @@ pub const Bank = struct {
             .pan = options.pan,
             .loop = options.loop,
             .group = cue.group,
+            .priority = cue.priority,
         });
         if (handle) |h| {
             cue.last = variant;
@@ -408,4 +415,29 @@ test "plays waiting for the audio thread do not repeat a clip either" {
     mixer.drainForTests();
     const voices = mixer.core.voices.items;
     for (voices[1..], voices[0 .. voices.len - 1]) |next, previous| try testing.expect(next.clip != previous.clip);
+}
+
+test "a cue's priority decides what a full pool gives up" {
+    var mixer = try audio.Mixer.initHeadless(testing.allocator, .{ .clips = 2, .voices = 2 });
+    defer mixer.deinitHeadless();
+    const a = try loadClip(&mixer, 0.1, .{ .max_voices = 8 });
+    const b = try loadClip(&mixer, 0.1, .{ .max_voices = 8 });
+    var bank = try Bank.init(testing.allocator, &mixer, 3, 5);
+    defer bank.deinit(testing.allocator);
+    const texture = try bank.add(&.{a}, .{ .priority = 200 });
+    const strike = try bank.add(&.{b}, .{ .priority = 10 });
+    const tick = try bank.add(&.{a}, .{ .priority = 250 });
+
+    const first = (try bank.play(texture, .{})).?;
+    const second = (try bank.play(strike, .{})).?;
+    // Both voices busy: a less important cue is skipped, a more important one replaces the texture.
+    _ = try bank.play(tick, .{});
+    mixer.drainForTests();
+    try testing.expectEqual(@as(usize, 2), liveCount(&mixer));
+    try testing.expectEqual(first, mixer.core.voices.items[0].handle);
+    const third = (try bank.play(strike, .{})).?;
+    mixer.drainForTests();
+    try testing.expectEqual(second, mixer.core.voices.items[0].handle);
+    try testing.expectEqual(third, mixer.core.voices.items[1].handle);
+    try testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
 }

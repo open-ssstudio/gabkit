@@ -1,0 +1,21 @@
+// Sparks that streak along their flight: pill shapes, no art, stretched by speed. They slow down and shorten as they fall.
+.{
+    .duration = 0.25,
+    .lifetime = .{ .range = .{ 0.5, 0.9 } },
+    .speed = .{ .range = .{ 300, 620 } },
+    .size = .{ .range = .{ 3, 5 } },
+    .color = .{ .gradient = .{
+        .{ 0, 1, 0.95, 0.7, 1 },
+        .{ 1, 1, 0.5, 0.15, 1 },
+    } },
+    .gravity = .{ 0, 520 },
+    .drag = 1.5,
+    .emission = .{ .bursts = .{.{ .count = 36, .count_max = 48 }} },
+    .shape = .{ .angle = -90, .spread = 110 },
+    .over_lifetime = .{
+        .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 0.6, 1 }, .{ 1, 0 } } },
+    },
+    .texture = .{ .builtin = .pill },
+    .renderer = .{ .blend = .additive, .stretch = .{ .length = 1, .speed = 0.07 } },
+    .max_particles = 128,
+}

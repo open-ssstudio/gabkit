@@ -514,6 +514,24 @@ pub const NodeHandle = struct {
         try n.screen.runtime.setPaintChannels(n.id, channels, transform);
     }
 
+    /// Puts this node where a `gk_motion.RewardFlight` icon is (docs/motion.md "Rewards flying to a counter"). `rest` is
+    /// the node's own layout centre in canvas pixels, the `from` you gave `Flight.icon`. Read it once with `screen.read(id).rect` while the
+    /// node is shown (a hidden node has no rect) and keep it.
+    /// It writes the paint offset and the paint scale, and the node's `visible` flag: an icon that is not `visible` is
+    /// hidden for real (it neither draws nor takes taps) and rests at offset 0 and scale 1. The flag is written only when it
+    /// changes, so a flight costs two relayouts per icon and nothing per frame. Call it once a frame for each icon after
+    /// reading the flight at the same age. It allocates nothing in steady state. The flight owns those two paint channels
+    /// and the `visible` property of the node, and a visible icon takes taps like any node, so give it no button behaviour.
+    pub fn placeFlightIcon(n: NodeHandle, icon: motion_bind.motion_module.reward_flight.Icon, rest: [2]f32) tree.Error!void {
+        if (n.screen.runtime.nodes[n.id].p.visible != icon.visible) try n.set(.visible, icon.visible);
+        try n.setPaintChannels(.{ .scale = true, .offset = true }, if (icon.visible) .{
+            .sx = icon.scale,
+            .sy = icon.scale,
+            .dx = icon.pos[0] - rest[0],
+            .dy = icon.pos[1] - rest[1],
+        } else .{});
+    }
+
     // ---- motions bound to this node (docs/motion.md "UI binding") ---------------------------------------------------
 
     pub const MotionError = tree.Error || motion_bind.motion_module.motions.Error;

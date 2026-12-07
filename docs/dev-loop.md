@@ -486,6 +486,43 @@ Only Linux x86_64 was measured. The watcher starts every build from its own copy
 on Windows that is what lets the install replace a running exe. It ends the game with TerminateProcess (no SIGTERM grace period) and has no
 orphan cleanup or parent-death handling. The Windows path is cross-compiled but has not been run.
 
+## Measuring GPU time
+
+A GPU that has nothing to do between frames lowers its clock. Under a 60 Hz cap an RTX 3060 idled at 210 MHz of 2100 and every GPU pass in
+`gk-ctl gpu` read about 8.5 times too slow (GKIT-99). So while a GPU measurement is on, the host presents uncapped:
+
+- **When.** `gk-ctl profile gpu-sync-on` (also the overlay's GPU sync switch) or
+  `gk-ctl profile uncap-on`. Use `uncap-on` alone when you read the pass list of a normal run and want its clock up without the fence
+  waits of GPU sync. `uncap-off` and `gpu-sync-off` end it.
+- **What changes.** The swapchain switches from vsync to IMMEDIATE, or MAILBOX when the window cannot do that, and the pacing hint of
+  `Config.frame_cap_hz` is cleared (`host.power.setUncapped`). The game's own mode returns when the measurement ends, and a switch that fails is tried again once a second. With no measurement on,
+  nothing differs. `gk-ctl profile` reports `uncap` and `present_mode`. Immediate present can tear, so look at pictures with the
+  measurement off.
+- **Off switch.** `Config.uncap_when_measuring = false` keeps the game's present mode.
+- **A game's own present mode.** SDL cannot be asked which mode or composition is set, so a game that calls
+  `SDL_SetGPUSwapchainParameters` itself tells `host.gpu.gpu_clock.noteGamePresent(mode, composition)` after each change. The host restores
+  that mode, keeps that composition, and does not switch a game that already presents uncapped. A game that does not tell is assumed to use
+  vsync and SDR.
+- **Where.** Profiler builds on Linux and Windows (Debug by default). A release build without `-Dprofiler=true` compiles it out, and
+  Android, iOS and macOS keep their present mode.
+
+`gk-ctl gpu` (`get gpu`) says how it went. `gpu_timing.interval_ms` is the frame-to-frame time and `gpu_timing.busy` is the GPU's frame
+span over it: a `busy` well under 0.5 means the GPU sat idle and may have downclocked. Two members are new:
+
+```text
+"present":{"mode":"immediate","uncapped":true,"uncap_enabled":true,"measuring":true,"active":true},
+"clock":{"source":"nvml","state":"ok","mhz":1950,"max_mhz":2100,"lowest_mhz":210,"age_ms":420,"samples":14}
+```
+
+`measuring` is the profiler's request and `active` says the host has switched for it. `clock` is the NVIDIA graphics clock from NVML (`libnvidia-ml.so.1`, `nvml.dll`), loaded with `dlopen` on a thread, started with the first measurement or the first `get gpu`, that reads it once
+a second (it needs no root, and the frame never waits for it). It reads the first NVIDIA device. With another GPU, no NVIDIA driver
+or no library, `source` is `none`, `state` says why (`library_missing`, `no_device`, ...) and `mhz` is null; nothing else changes. The clock
+is a once-a-second sample, so read it after a few seconds of measuring. `lowest_mhz` is the lowest value since the measurement began: a
+number far under `max_mhz` there, with `busy` low, is the downclock this section is about.
+
+Nsight Graphics and NVIDIA's SetStablePowerState lock the clock to base, which needs the vendor tool or root. This host keeps the clock up
+by never letting the GPU idle, and shows the clock so a reader sees whether it worked.
+
 ## Live shaders
 
 A dev build reloads edited shaders without a restart: a game's materials and post effects and GabKit's own post, 3D and UI
@@ -609,6 +646,104 @@ What is left is mostly not the engine's. The game's own Debug code is half of `s
 make its map and World setup cheaper, or skip them when a restore follows (GKIT-79 would give that to games that adopt its
 hook, about 0.5 s of the 1.0 s). A cold page cache for the binary and pack changed nothing measurable, and neither did an empty
 GabKit pipeline cache file (the driver's own cache answers).
+
+## Effect gallery
+
+An effect is judged by looking at it, again and again, at one moment of its life. The engine's `gallery` plugin is a preview
+program inside the game: one looping scene at a time, a clock you can pause, scrub and step, and a still of every scene.
+It is the Unity VFX Graph preview window, Godot's "run this scene" and a Storybook story for effects, and it is in a dev
+build only (`-Dagent-control`, like the dev tools). In any other build `engine.gallery` is `add` and nothing else, so a game
+needs no guard and ships nothing. Code: `host/src/engine/gallery.zig`; example: `host/tools/gallery-demo.zig`.
+
+The game owns the scenes. A scene is a name and up to three functions, and it keeps any state of its own in `userdata`: the plugin
+never writes the World, so the rewind history and `history verify` see the same World with or without a gallery.
+
+```zig
+pub fn plugins(app: *engine.App) !void {
+    try app.add(engine.defaults);
+    try app.add(engine.gallery);
+}
+
+pub fn start(world: *World, ctx: *engine.Ctx) !void {
+    const g = ctx.get(engine.gallery).?;
+    try g.add(.{ .name = "sparks", .length = 1.6, .still = 0.35, .userdata = &sparks, .draw = drawSparks });
+    try g.add(.{ .name = "embers", .still = 2, .userdata = &embers, .draw = drawFx });   // no length: it loops with no seam
+}
+
+fn drawSparks(userdata: ?*anyopaque, f: *engine.Frame, t: f64) !void {
+    f.clear = bg;
+    const n = particles.stateless.emit(&effect, .{ .seed = 1, .at = centre }, t, &instances);
+    ...                                                  // then push the shapes with f.world(.{ .shape = shape })
+}
+```
+
+| Scene field | Meaning |
+|---|---|
+| `name` | What `gallery scene NAME` takes, and the file name of its still. Unique, no `/`, `\` or `..` |
+| `length` | Seconds in one loop; the clock wraps at it. Zero wraps at 600 s, which suits a looping effect |
+| `still` | The time of the scene's still (`gallery shots`, the shot gate). Less than `length` when there is one |
+| `draw(userdata, f, t)` | Draws the scene at clock time `t` into the frame. Read the World with `f.readWorld`. Null: the game's own `draw` draws it |
+| `init(userdata)` | Resets `userdata`. Runs when the scene starts (and again when a scene with a `tick` goes back to time 0) |
+| `tick(userdata, t)` | For a scene that keeps state: advances `userdata` by one fixed step of 1/60 s; `t` is the time at the start of the step |
+
+A name is at most 128 bytes. `add` refuses a bad name, a duplicate, a `still` that is not inside the `length`, and more than 64 scenes.
+A scene whose `init`, `tick` or `draw` returns an error is logged once and draws nothing until it is started again; the text line
+says `failed`, and a shots run counts it as failed and goes on.
+
+**A still at `t` is exact.** `particles.stateless.emit` ([particles.md](particles.md#stateless-mode)) and the beams and bolts
+(`gpu.Beam`, `gpu.Bolt` with `.time = t`, [host.md](host.md)) are pure functions of time, so a `draw` that passes them `t`
+shows the same pixels however the clock got there: playing, scrubbing, stepping or jumping. A scene that keeps state gives a `tick`:
+the plugin then builds the state for any time from `init` and fixed steps, going back to `init` when the time goes back, so
+its stills are exact too. The cost is the steps replayed (36,000 for a jump to 600 s of a scene with no length), so keep a
+stateful scene short or give it a `length`. A frame runs at most 2000 steps: a longer jump finishes over the next frames, the text line
+says `catching up`, the query `gallery.idle` is false and `gallery.shot` is refused until it is done. A held Down or `,` key does
+not repeat in a stateful scene, because each step back restarts it from `init`.
+
+**Keys in the window.** Left and Right change the scene, Space pauses, `,` and `.` step one frame back and forward (they
+pause), Down and Up scrub a quarter second, Home restarts the scene, H hides the line of text (scene, number, time, paused)
+in the corner. The keys are handled before the game's `event`, so a game that wants them for itself can see them too. They do
+nothing while a text field has the keyboard (`SDL_TextInputActive`).
+`--gallery-scene NAME`, `--gallery-time T` and `--gallery-paused` start the program on a scene, as "run the current scene".
+
+**`gk-ctl gallery`.** Each is the call of a `gallery.*` action ([agent-control.md](formats/agent-control.md)); a change lands at
+the next frame.
+
+| Command | Action | What it does |
+|---|---|---|
+| `gallery list` | `gallery.list` | The scenes (name, length, still), the scene on screen, its time and whether it is paused |
+| `gallery scene NAME` / `next` / `prev` | `gallery.scene` | Shows a scene from time 0 |
+| `gallery time T` | `gallery.time` | Sets the clock (wrapped into the length) |
+| `gallery step [N]` | `gallery.step` | Pauses and moves N frames of 1/60 s, negative goes back (default 1) |
+| `gallery pause` / `resume` | `gallery.pause`, `gallery.resume` | Stops and runs the clock. They are the gallery's, not the game's `pause` |
+| `gallery show NAME [T]` | `gallery.show` | A still setup: the scene at T (default its `still`), paused, with no HUD |
+| `gallery shot [PATH]` | `gallery.shot` | A PNG of the next frame without the HUD, default `gallery/SCENE.png` under `--gk-out` |
+| `gallery shots [DIR]` | `gallery.shots` | Every scene at its `still` time into `DIR/SCENE.png` (default `gallery`), see below |
+
+`get gallery` answers the scene, time, whether it is paused, the scene count and the state of a shots run
+([agent-control.md](formats/agent-control.md#gallery-actions)).
+
+**`gallery shots`** runs over the next frames: for each scene it shows the still time, takes the shot, shows another
+time, comes back to the still time and takes a second shot. It then compares the two files byte for byte, logs one line per
+scene (`gallery: sparks: identical at t=0.350`), deletes the second file when they match and keeps it as `SCENE.again.png` when
+they do not. A scene that does not come back to the same pixels is not a function of its clock: that is the bug to fix. The
+gallery goes back to the scene, time and pause it had. `gk-ctl gallery shots` sends a script that starts the run, waits for the
+query `gallery.idle` and expects `gallery.shots_ok`, so its exit code is 2 when a scene differs, fails or does not finish in 20000
+frames. The run moves one step per frame and waits for the scene to catch up and for each shot to be written before it moves on, so a
+still is always of the frame it asked for. The same query pair works in a script of your own. A shot or `DIR` is relative with no `..`
+and lands under `--gk-out`. Shots allocate (like every shot); the clock, the keys and the draws do not.
+
+`gk-ctl` needs a game started with `--gk-listen` (or under `zig build dev`). Run the example:
+
+```bash
+cd host
+zig build gk-ctl                                         # once: zig-out/bin/gk-ctl
+zig build gallery-demo                                   # a window; Left and Right change the scene
+zig build gallery-demo -- --gk-listen --gk-out artifacts/gallery &    # then, from another shell:
+zig-out/bin/gk-ctl --dir artifacts/gallery gallery shots
+```
+
+The stills feed the shot gate ([shot-gate.md](shot-gate.md#gallery-stills)). A scene is not saved by a live restart: after one
+the gallery starts on the first scene again (use `--gallery-scene`, or `gallery scene NAME`).
 
 ## Rewind
 

@@ -1,7 +1,7 @@
 //! Online and metered state of the device's default network, as a hint for games that need a server (docs/host.md
 //! "Connectivity"). Android reports changes from a `ConnectivityManager.NetworkCallback` in the GabKit glue
 //! (`Glue.connectivity`, host/android/glue/connectivity); the callback thread only queues a record, and the frame thread
-//! drains it with `poll`, so a `Connectivity` is single threaded and needs no lock. Where the platform says nothing
+//! drains it with `poll`, so a `Tracker` is single threaded and needs no lock. Where the platform says nothing
 //! (desktop, iOS, an Android build without the glue) `state()` stays at its constant: online, not metered, not known.
 //!
 //! This is device state, not game state: read it in `frame` or `draw`, never in `tick`, and never write it into the
@@ -57,20 +57,20 @@ pub fn nativeBackend(fake: *Fake) Backend {
 }
 
 /// Tracks the network state. Call `start` once, then `poll` each frame for changes.
-pub const Connectivity = struct {
+pub const Tracker = struct {
     backend: Backend,
     current: State = .{},
     record: [64]u8 = undefined,
     dropped_records: u32 = 0,
 
     /// Makes a tracker. It reports nothing until `start`.
-    pub fn init(backend: Backend) Connectivity {
+    pub fn init(backend: Backend) Tracker {
         return .{ .backend = backend };
     }
 
     /// Android: registers the callback. The current state, offline included, is the first non-null `poll` result. Call it once, from the frame
     /// thread. A build without `Glue.connectivity` logs once and keeps the constant state.
-    pub fn start(self: *Connectivity) void {
+    pub fn start(self: *Tracker) void {
         switch (self.backend) {
             .android => if (comptime is_android) {
                 const jni = @import("jni.zig");
@@ -81,7 +81,7 @@ pub const Connectivity = struct {
     }
 
     /// Android: unregisters the callback; `state()` keeps its last value.
-    pub fn stop(self: *Connectivity) void {
+    pub fn stop(self: *Tracker) void {
         switch (self.backend) {
             .android => if (comptime is_android) {
                 const jni = @import("jni.zig");
@@ -92,12 +92,12 @@ pub const Connectivity = struct {
     }
 
     /// The last state `poll` returned (the constant before the first).
-    pub fn state(self: *const Connectivity) State {
+    pub fn state(self: *const Tracker) State {
         return self.current;
     }
 
     /// The next change, or null. Call it each frame until it returns null.
-    pub fn poll(self: *Connectivity) ?State {
+    pub fn poll(self: *Tracker) ?State {
         switch (self.backend) {
             .none => return null,
             .fake => |f| {
@@ -122,13 +122,13 @@ pub const Connectivity = struct {
         return null;
     }
 
-    fn apply(self: *Connectivity, next: State) State {
+    fn apply(self: *Tracker, next: State) State {
         self.current = next;
         return next;
     }
 
     /// A missing glue class stays missing, so the backend is dropped rather than asked again every frame.
-    fn unavailable(self: *Connectivity, e: anyerror) void {
+    fn unavailable(self: *Tracker, e: anyerror) void {
         switch (e) {
             error.ClassNotFound, error.MethodNotFound => {
                 log.warn("connectivity glue not in the app (set Glue.connectivity): {s}", .{hostlog.errorText(e)});
@@ -142,17 +142,24 @@ pub const Connectivity = struct {
     }
 };
 
+/// Deprecated: use `Tracker`; removed in 0.3.0.
+pub const Connectivity = Tracker;
+
 test "desktop constant until the platform reports" {
     var fake: Fake = .{};
-    var c = Connectivity.init(nativeBackend(&fake));
+    var c = Tracker.init(nativeBackend(&fake));
     c.start();
     try std.testing.expectEqual(State{ .online = true, .metered = false, .known = false }, c.state());
     try std.testing.expect(c.poll() == null);
 }
 
+test "the deprecated Connectivity name is the same type" {
+    try std.testing.expect(Connectivity == Tracker);
+}
+
 test "a change is delivered once and then read as the state" {
     var fake: Fake = .{};
-    var c = Connectivity.init(.{ .fake = &fake });
+    var c = Tracker.init(.{ .fake = &fake });
     fake.set(false, false);
     const lost = c.poll().?;
     try std.testing.expect(!lost.online and lost.known);
