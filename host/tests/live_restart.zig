@@ -261,9 +261,11 @@ pub fn main(init: std.process.Init) !void {
     // the run first differs from build 2's (the hash of each image after the cursor).
     try h.waitTicks(220);
     try h.expectCtl(&.{ "rewind", "-130" }, "\"in_history\":true");
+    // Either wording: within the start window the image is current, past it maybe a few ticks stale; both reuse it.
+    const reuse_msg = "build 4: the game restored from the image has not announced";
     const mark2 = h.log().len;
     try cwd.writeFile(io, .{ .sub_path = trigger2, .data = "" });
-    const announced = try h.waitFor("build 4: the game restored from the image has not announced yet", mark2, 60);
+    const announced = try h.waitFor(reuse_msg, mark2, 60);
     _ = try h.waitFor("history: carried", announced, 60);
     _ = try h.waitFor("live v2 first frame build=4", announced, 60);
     try h.expectCtl(&.{ "replay-to", "head" }, "\"diverged\":{\"from\":");
@@ -271,7 +273,7 @@ pub fn main(init: std.process.Init) !void {
     try h.expectCtl(&.{"resume"}, "\"paused\":false");
     const log2 = h.log();
     const last_line = lineAt(log2, last_at);
-    const reused = std.mem.indexOfPos(u8, log2, mark2, "build 4: the game restored from the image has not announced yet") != null;
+    const reused = std.mem.indexOfPos(u8, log2, mark2, reuse_msg) != null;
     const probed = std.mem.indexOfPos(u8, log2, mark2, "live v2 probe ready build=4 kept=42") != null;
     if (!reused or !probed or try number(last_line, "kept=") != 42 or try number(last_line, "counter=") != try number(last_line, "ticks=") or
         try number(last_line, "ticks=") < ticks or !std.mem.eql(u8, field(last_line, "push=") orelse "", "ok"))

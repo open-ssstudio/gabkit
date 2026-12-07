@@ -78,8 +78,9 @@ pub fn start(world: *World, ctx: *engine.Ctx) !void {
         world.added = 11; // not the default 9: a restore that gave added fields their default would show 9
         try world.drops.start(engine.appOf(ctx).gpa, 64);
         _ = try world.drops.push(.{ .id = 7 });
-        // A build that lands while this game starts, before it announces (tests/live_restart.zig, build 3).
-        if (std.mem.eql(u8, build, "3")) std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(300), .awake) catch {};
+        // A build that lands while this game starts, before it announces (tests/live_restart.zig, build 3): it never
+        // announces, so build 4 always finds it starting, however slow the machine. The watcher stops it.
+        if (std.mem.eql(u8, build, "3")) std.Io.Threaded.global_single_threaded.io().sleep(.fromSeconds(60), .awake) catch {};
     }
     for (&world.units, 0..) |*u, i| u.* = .{ .x = @intCast(i), .y = @intCast(i * 2) };
 }
