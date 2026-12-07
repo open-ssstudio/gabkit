@@ -59,7 +59,7 @@ pub const options_v1_size = 8;
 /// The library version, packed by `gk_version` as `major << 16 | minor << 8 | patch`.
 pub const version_major: u8 = 0;
 pub const version_minor: u8 = 2;
-pub const version_patch: u8 = 0;
+pub const version_patch: u8 = 1;
 
 /// What a ticket's result bytes are. Typed readers refuse tickets of another kind with `invalid_argument`.
 pub const TicketKind = enum(u8) {
@@ -491,5 +491,5 @@ test "every live runtime has its own tag, and foreign handles never resolve" {
 }
 
 test "version packs" {
-    try std.testing.expectEqual(@as(u32, 0x000200), gk_version());
+    try std.testing.expectEqual(@as(u32, 0x000201), gk_version());
 }
