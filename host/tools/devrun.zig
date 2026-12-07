@@ -307,6 +307,8 @@ const Look = struct {
     rain: RainMode = .off,
     /// The graphics level the rain's wet surfaces go through (`Preset.wet`).
     rain_level: gpu.GraphicsLevel = .high,
+    /// The glossy-surface scene of the live phone scene (`live.set gloss=`): 0 off, 1 a dielectric, 2 a metal, 3 a dielectric through a narrow lens, each a large plane and a large sphere at the roughness floor.
+    gloss: u8 = 0,
     /// 2D world commands drawn over the post (the live scenes' finger marks and edge frame).
     overlay: []const gpu.World = &.{},
 };
@@ -361,8 +363,11 @@ const Crowd3d = struct {
     mesh: gpu.MeshId,
     vat: gpu.VatId,
     ground_mesh: gpu.MeshId,
+    /// The glossy scene's plane and sphere (live scenes only).
+    gloss_plane: gpu.MeshId = undefined,
+    gloss_sphere: gpu.MeshId = undefined,
     units: []gpu.VatInstance3d,
-    list: [1]gpu.Instance3d = undefined,
+    list: [3]gpu.Instance3d = undefined,
     lights: [live_max_lights]gpu.Light3d = undefined,
     layers: [4]gpu.Layer = undefined,
     aspect: f32 = @as(f32, view_w) / view_h,
@@ -421,6 +426,15 @@ const Crowd3d = struct {
         const plane = try host.shapes.plane(a, 240, 240, .{ .base_color = .{ 0.08, 0.09, 0.085, 1 }, .metallic = 0, .roughness = 0.95 }, &.{});
         defer a.free(plane);
         c.ground_mesh = try c.drawer.loadMesh(plane, null);
+        if (setup.live) {
+            const gloss_plane = try host.shapes.plane(a, 200, 1, .{ .base_color = .{ 0.35, 0.37, 0.42, 1 }, .metallic = 0, .roughness = 0.045 }, &.{});
+            defer a.free(gloss_plane);
+            c.gloss_plane = try c.drawer.loadMesh(gloss_plane, null);
+            // 32 by 16 segments: big flat triangles, so what the vertex stage hands the fragment stage shows.
+            const gloss_sphere = try host.shapes.sphere(a, 6, 32, 16, .{ .base_color = .{ 0.62, 0.16, 0.1, 1 }, .metallic = 0, .roughness = 0.045 }, &.{});
+            defer a.free(gloss_sphere);
+            c.gloss_sphere = try c.drawer.loadMesh(gloss_sphere, null);
+        }
         c.units = try a.alloc(gpu.VatInstance3d, max_units);
         errdefer a.free(c.units);
         // The post hook's example effects are built at the boundary, before any frame lists them.
@@ -529,6 +543,19 @@ const Crowd3d = struct {
         c.imp_effects[0] = if (!c.imp_glow and c.imp_plain != null) c.imp_plain.?.effect(&c.imp_settings) else c.imp.?.effect(&c.imp_settings);
     }
 
+    /// The glossy scene's view: a perspective camera 22 m from a 6 m sphere and low over a plane that runs to the horizon.
+    /// `zoom` (gloss 3) looks through a 6 degree lens from 166 m, so a highlight of the roughness floor spans some 20 pixels and each step of the normal shows.
+    fn glossCamera(c: *const Crowd3d, zoom: bool) g3.Camera {
+        if (zoom) {
+            var cam = g3.Camera.perspective(6.0 * std.math.pi / 180.0, c.aspect, 100, 300, .metal);
+            cam.lookAt(Vec3.init(0, 6, 166), Vec3.init(0, 6, 0), Vec3.unit_y);
+            return cam;
+        }
+        var cam = g3.Camera.perspective(50.0 * std.math.pi / 180.0, c.aspect, 0.5, 250, .metal);
+        cam.lookAt(Vec3.init(0, 4, 22), Vec3.init(0, 4, 0), Vec3.unit_y);
+        return cam;
+    }
+
     fn camera(c: *const Crowd3d) g3.Camera {
         // 35 degrees down, 45 around: the horde game's isometric view, sized to a portrait slice of ground.
         var cam = g3.Camera.ortho(c.cam_height, c.aspect, 60, 180, .metal);
@@ -573,7 +600,7 @@ const Crowd3d = struct {
         };
         const light_count = std.math.clamp(look.lights, 3, live_max_lights);
         const stride = @max(c.count / (light_count - 2), 1);
-        for (c.lights[2..light_count], 0..) |*l, k| {
+        for (c.lights[2..if (c.count == 0) 2 else light_count], 0..) |*l, k| {
             const n = @min(k * stride, c.count - 1);
             const w = c.units[n].world.m;
             const spark = k % 7 == 0;
@@ -586,7 +613,19 @@ const Crowd3d = struct {
             };
         }
         c.list[0] = .{ .mesh = c.ground_mesh };
-        var post: gpu.PostParams = .{ .bloom = look.bloom };
+        var instances: []const gpu.Instance3d = c.list[0..1];
+        const gloss = look.gloss != 0 and c.count == 0;
+        if (gloss) {
+            // A low sun behind the camera, whose highlight on the sphere is near its centre, and three point lights.
+            const metal: f32 = if (look.gloss == 2) 1 else 0;
+            c.list[0] = .{ .mesh = c.gloss_plane, .metallic = metal, .roughness = 0.045 };
+            c.list[1] = .{ .mesh = c.gloss_sphere, .world = Mat4.fromTrs(.{ .translation = Vec3.init(0, 6, 0), .rotation = g3.Quat.identity, .scale = Vec3.splat(1) }), .metallic = metal, .roughness = 0.045 };
+            instances = c.list[0..2];
+            c.lights[0] = .{ .position = .{ -9, 12, 12 }, .range = 60, .color = .{ 1, 0.95, 0.85 }, .intensity = 400 };
+            c.lights[1] = .{ .position = .{ 10, 9, 14 }, .range = 60, .color = .{ 0.8, 0.9, 1 }, .intensity = 300 };
+            c.lights[2] = .{ .position = .{ 0, 2, 6 }, .range = 30, .color = .{ 1, 1, 1 }, .intensity = 60 };
+        }
+        var post: gpu.PostParams = .{ .bloom = if (gloss) .{ .threshold = 0.9, .intensity = 0 } else look.bloom };
         if (look.fx) {
             const phase = @mod(t, 2.0) / 2.0;
             c.shock_settings = .{ .center = .{ 0.5, 0.45 }, .radius = 0.05 + 0.4 * phase, .width = 0.05, .strength = 0.05 * (1 - phase) };
@@ -641,13 +680,16 @@ const Crowd3d = struct {
         c.layers = .{
             .post_world,
             .{ .scene3d = .{
-                .camera = c.camera(),
+                .camera = if (gloss) c.glossCamera(look.gloss == 3) else c.camera(),
                 .clear = .{ .color_depth = night_sky },
                 .lighting = .{
-                    .sun = .{ .direction = .{ -0.5, -0.7, -0.35 }, .color = .{ 0.55, 0.65, 1 }, .intensity = 0.22 },
+                    .sun = if (gloss)
+                        .{ .direction = .{ 0.02, -0.16, -0.987 }, .color = .{ 1, 0.96, 0.9 }, .intensity = 2.5 }
+                    else
+                        .{ .direction = .{ -0.5, -0.7, -0.35 }, .color = .{ 0.55, 0.65, 1 }, .intensity = 0.22 },
                     .ambient = .{ .hemisphere = .{ .sky = .{ 0.16, 0.22, 0.45 }, .ground = .{ 0.06, 0.07, 0.1 } } },
                 },
-                .instances = &c.list,
+                .instances = instances,
                 .vat_instances = if (imp_on) &.{} else c.units[0..c.count],
                 .effects = effects,
                 .wet = wet,
@@ -689,6 +731,8 @@ const LiveOpts = struct {
     /// The world's height in pixels (`PostConfig.pixel_height`; 0: the surface's) and whether it is HDR: resss04's phone tier is 360 and no HDR.
     px: u32 = 0,
     hdr: bool = true,
+    /// The glossy plane and sphere (`gloss=`): 0 off, 1 a dielectric, 2 a metal, 3 a dielectric through a narrow lens.
+    gloss: u8 = 0,
 };
 
 /// A scene that presents to the real window, so `Config.android.surface_scale` and a phone's touch are in play. Drawn through `gk-ctl`:
@@ -718,6 +762,8 @@ const Live = struct {
     touch_downs: u32 = 0,
     trigger_high: bool = false,
     notify: Notify = .{},
+    /// Seconds the next frame stops the game thread for (`live.set freeze=`): the ANR check of docs/analytics.md "Vendor kills and ANRs".
+    freeze_s: f32 = 0,
 
     fn create(gpa: std.mem.Allocator, ctx: *host.app.Context, night: bool) !*Live {
         const l = try gpa.create(Live);
@@ -747,6 +793,13 @@ const Live = struct {
 
     fn frame(l: *Live, ctx: *host.app.Context) !void {
         l.notify.poll();
+        if (l.freeze_s > 0) {
+            const stop_ms: u32 = @intFromFloat(l.freeze_s * 1000);
+            l.freeze_s = 0;
+            log("FREEZE {d} ms start", .{stop_ms});
+            sdl.SDL_Delay(stop_ms);
+            log("FREEZE end", .{});
+        }
         const c = l.c;
         const px = ctx.metrics.pixels;
         l.last_window = px;
@@ -768,7 +821,7 @@ const Live = struct {
             n += 1;
         }
         const o = l.opts;
-        c.pose(o.units, l.t);
+        c.pose(if (o.gloss != 0 and !l.night) 0 else o.units, l.t);
         if (o.spin) for (c.units[0..c.count], 0..) |*u, i| {
             const turn = l.t * 1.2 + @as(f32, @floatFromInt(i)) * 0.7;
             u.world = trsTurn(u.world, turn);
@@ -779,9 +832,10 @@ const Live = struct {
             .impostors = o.cards and !l.night,
             .blend = o.blend,
             .glow = o.glow,
-            .lights = o.lights,
+            .lights = if (o.gloss != 0 and !l.night) 3 else o.lights,
             .light_range = o.light_range,
-            .rain = o.rain,
+            .rain = if (o.gloss != 0 and !l.night) .off else o.rain,
+            .gloss = if (l.night) 0 else o.gloss,
             .rain_level = o.preset,
             .fog = switch (o.fog) {
                 .off => null,
@@ -895,8 +949,8 @@ const Live = struct {
             host.surface.active(),
         });
         const stats = l.c.drawer.scene3dStats();
-        try w.print("\"opts\":{{\"units\":{d},\"lights\":{d},\"light_range\":{d:.2},\"cards\":{},\"blend\":{},\"glow\":{},\"fog\":\"{s}\",\"fog_start\":{d:.1},\"fog_end\":{d:.1},\"spin\":{},\"rain\":\"{s}\",\"preset\":\"{s}\",\"px\":{d},\"hdr\":{}}},", .{
-            o.units, o.lights, o.light_range, o.cards, o.blend, o.glow, @tagName(o.fog), o.fog_start, o.fog_end, o.spin, @tagName(o.rain), @tagName(o.preset), o.px, o.hdr,
+        try w.print("\"opts\":{{\"units\":{d},\"lights\":{d},\"light_range\":{d:.2},\"cards\":{},\"blend\":{},\"glow\":{},\"fog\":\"{s}\",\"fog_start\":{d:.1},\"fog_end\":{d:.1},\"spin\":{},\"rain\":\"{s}\",\"preset\":\"{s}\",\"px\":{d},\"hdr\":{},\"gloss\":{d}}},", .{
+            o.units, o.lights, o.light_range, o.cards, o.blend, o.glow, @tagName(o.fog), o.fog_start, o.fog_end, o.spin, @tagName(o.rain), @tagName(o.preset), o.px, o.hdr, o.gloss,
         });
         try w.print("\"draws\":{d},\"vat\":{d},\"lights_visible\":{d},\"lights_submitted\":{d},\"cluster_overflows\":{d},\"lights_dropped\":{d},\"fingers\":{d},", .{ stats.draws, stats.vat, stats.lights_visible, stats.lights_submitted, stats.cluster_overflows, stats.lights_dropped, if (liveCtx) |ctx| ctx.fingers.active().len else 0 });
         const hs = host.haptics.stats();
@@ -907,7 +961,7 @@ const Live = struct {
     }
 
     const set_spec: Agent.Spec = .{
-        .description = "Change the live scene: KEY=VALUE pairs, all or none. scale (0.5 to 1, host.app.setSurfaceScale), units, lights (3 to 700), light_range, cards, blend, glow, spin (0 or 1), fog (off, point, depth, radial), fog_start, fog_end, rain (off, wet, streaks, both), preset (low, medium, high: the rain's wet surfaces), px (world height, 0 = the surface's), hdr (0 or 1).",
+        .description = "Change the live scene: KEY=VALUE pairs, all or none. scale (0.5 to 1, host.app.setSurfaceScale), units, lights (3 to 700), light_range, cards, blend, glow, spin (0 or 1), fog (off, point, depth, radial), fog_start, fog_end, rain (off, wet, streaks, both), preset (low, medium, high: the rain's wet surfaces), px (world height, 0 = the surface's), hdr (0 or 1), gloss (0 off, 1 a glossy dielectric plane and sphere, 2 metal, 3 dielectric through a 6 degree lens; the camera and lights are the scene's own), freeze (seconds the next frame stops the game thread, 0 to 120).",
         .args = &.{.{ .name = "pairs", .type = "string", .required = true, .doc = "For example: scale=0.8 fog=point." }},
         .example = "gk-ctl call live.set scale=0.8 cards=1",
     };
@@ -917,6 +971,7 @@ const Live = struct {
         const l: *Live = @ptrCast(@alignCast(userdata.?));
         var next = l.opts;
         var scale: ?f32 = null;
+        var freeze: f32 = 0;
         var it = std.mem.tokenizeAny(u8, args, " ,\t\r\n");
         while (it.next()) |pair| {
             const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return fail(w, "bad_args", "Use KEY=VALUE pairs: live.set scale=0.8.");
@@ -957,6 +1012,10 @@ const Live = struct {
                 next.px = @intFromFloat(std.math.clamp(num, 0, 4096));
             } else if (eql(key, "hdr")) {
                 next.hdr = num != 0;
+            } else if (eql(key, "gloss")) {
+                next.gloss = @intFromFloat(std.math.clamp(num, 0, 3));
+            } else if (eql(key, "freeze")) {
+                freeze = std.math.clamp(num, 0, 120);
             } else if (eql(key, "fog_start")) {
                 next.fog_start = num;
             } else if (eql(key, "fog_end")) {
@@ -968,6 +1027,7 @@ const Live = struct {
         }
         l.opts = next;
         if (scale) |value| host.app.setSurfaceScale(value);
+        l.freeze_s = freeze;
         l.scene_missed = 0;
         try w.writeAll("{\"ok\":true}");
     }

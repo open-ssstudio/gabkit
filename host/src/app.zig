@@ -67,6 +67,8 @@ pub const Config = struct {
     power: host.power.Config = .{},
     /// Vibration (`host.haptics.play`, `gk-ctl get haptics`); docs/host.md "Haptics". Android needs `Identity.vibrate`.
     haptics: host.haptics.Config = .{},
+    /// Read how the app's main process ended since the last launch (`host.exit_info`, `gk-ctl get exit`) and log it, Android 11 and newer; docs/analytics.md "Vendor kills and ANRs". False skips the one binder call at start.
+    exit_info: bool = true,
     /// Settings that only an Android build reads, such as the surface scale (docs/host.md "Surface scale").
     android: AndroidConfig = .{},
     /// Frame cap in Hz (`host.power.setFrameCap`); 0 is the display rate. Null: 60 on Android and iOS, the display rate
@@ -926,6 +928,7 @@ pub fn Callbacks(comptime Game: type) type {
             errdefer host.profiler.deinit();
             host.power.start(config.power) catch |failure| hostlog.line(.warn, "GabKit power sampler off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.power.stop();
+            if (config.exit_info) host.exit_info.start();
             host.haptics.start(config.haptics) catch |failure| hostlog.line(.warn, "GabKit haptics off: %s", .{hostlog.errorText(failure).ptr});
             errdefer host.haptics.stop();
             try host.assets.init(config.asset_root);
@@ -1044,6 +1047,7 @@ pub fn Callbacks(comptime Game: type) type {
             };
             state.ctx.agent = control.*;
             try state.ctx.agent.registerQuery("power", null, host.power.query);
+            try state.ctx.agent.registerQuery("exit", null, host.exit_info.query);
             try state.ctx.agent.registerQuery("gpu", null, host.gpu.Device.query);
             try state.ctx.agent.registerQuery("haptics", null, host.haptics.query);
             try state.ctx.agent.registerQuery("gestures", null, host.gestures.query);

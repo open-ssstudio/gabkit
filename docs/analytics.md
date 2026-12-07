@@ -124,6 +124,27 @@ de-duplicate a manual `purchase` event, so GabKit never sends one. A game that w
 
 These count among GabKit's 5 events (with `ad_impression`, which the Java glue logs).
 
+## Vendor kills and ANRs
+
+A frozen game thread is not an ANR. SDL runs the game on its own thread and Android's ANR watch looks at the UI thread, so a game that stops
+drawing gets no ANR dialog and no `REASON_ANR` exit from the system (`host.watchdog` is what notices it, docs/host.md "Freeze watchdog"). Checked on a
+Xiaomi with a Mali-G57 (HyperOS, Android 16, 2026-12-06, GKIT-76): `live.set freeze=40` in `dev.gabkit.devrun` stopped the game thread for 40 s with no
+touch. The watchdog reported the freeze after 5 s, the system showed no dialog, killed nothing, wrote no `am_anr` event and no `ApplicationExitInfo`, and the app
+went on at frame 836 when the freeze ended. What was not checked: repeated taps during the freeze (the phone refuses injected input and nobody was at it), which is
+what the first report had (the app killed, no dialog, no Crashlytics ANR event). A vendor may end a stuck app by its own rule, and then the reason the app
+reads on the next launch is whatever the system recorded (`signaled`, `other`, `freezer` or `user_requested`, rarely `anr`). So read it, do not expect `anr`.
+
+What the next launch can read:
+
+| Where | What |
+|---|---|
+| Firebase glue (`Glue.firebase` with Crashlytics) | A non-fatal `GkExit: reason status=N importance=N description=... during_freeze=true or false` for ANR, SIGNALED, OTHER, FREEZER and EXCESSIVE_RESOURCE_USAGE when the app was visible or a reported freeze had not ended. Every other exit is a Crashlytics log line (docs/host.md "Freeze watchdog" and "Firebase") |
+| Any Android build, no glue (`host.exit_info`, `Config.exit_info`, on by default) | At start the host reads the newest `ApplicationExitInfo` of the main process (`getProcessName` equals the package) that the system recorded after the one it reported last time, with raw JNI (`getHistoricalProcessExitReasons`, API 30; older devices are skipped by `android_get_device_api_level`). It logs one line (`GabKit last exit: reason status importance at description`) and keeps it. The timestamp of the last one reported is kept in `gk_exit_seen` in the app's internal storage, so a launch reports an exit once. `host.exit_info.last()` returns it and `gk-ctl get exit` shows it. A game with its own analytics can send those fields; there is nothing to upload by default |
+
+Both read the reason, status, importance, time and the system's one-line description. Neither reads the ANR trace (`getTraceInputStream`), which can hold
+more than GabKit should keep. The device check, on `dev.gabkit.devrun` (it has no Firebase): after an install `get exit` says `package_updated`, after
+`adb shell am force-stop` it says `user_requested` with `[FORCE STOP]` in the description, and after `adb shell am crash` during a freeze it says `crash`. A second launch with no new exit says `null`.
+
 ## Ad revenue
 
 With the ads glue, every paid MAX impression arrives as `ads.Event.revenue` (format, network, ad unit, placement,

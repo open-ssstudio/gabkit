@@ -15,6 +15,8 @@ pub const keyboard = @import("src/keyboard.zig");
 pub const gestures = @import("src/gestures.zig");
 /// Battery, thermal status and the frame cap (docs/host.md "Device power and thermal").
 pub const power = @import("src/power.zig");
+/// How the main process ended since the last launch, from `ApplicationExitInfo` on Android 11 and newer (docs/analytics.md "Vendor kills and ANRs").
+pub const exit_info = @import("src/exit_info.zig");
 /// Android surface scale: smaller window buffers that the display scales up (docs/host.md "Surface scale").
 pub const surface = @import("src/surface.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
@@ -293,6 +295,7 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
+    _ = exit_info;
     _ = surface;
     _ = gestures;
     _ = haptics;
