@@ -31,6 +31,7 @@ Zig on GabKit; a host only renders, plays audio, samples input and binds platfor
 | In-app purchase order coordinator (`gk_store`): wire contract, what the server must verify, fake store | `docs/store.md` |
 | Account auth protocol core (`gk_auth`): session machine, PKCE, identity linking, wire contract | `docs/auth.md` |
 | Motion: tween, punch, shake, sequences, UI binding (`gk_motion.Motions`, `Screen.applyMotions`) | `docs/motion.md` |
+| CI on GitHub Actions: triggers, jobs (`test-all`, `cross`, `test-package` on tags), what it skips, pinned Zig, NDK and action SHAs, cache | `docs/ci.md` |
 | Dev loop: build profiles (dev, release), `zig build dev` watcher, `.gk-dev/status.zon`, `--clean`, platform notes | `docs/dev-loop.md` |
 | Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox | `docs/parts.md` |
 | Touch controls (`gk_touch`): sticks and buttons from `Event.finger`, layout, ownership, edges, exclusion regions | `docs/touch.md` |
@@ -93,7 +94,7 @@ cache, so a tool shared by several packages compiles once):
 ```bash
 cd suite && zig build test-all -j10 --summary all   # every package's tests: core modules, bakers, abi, 3d, ui, text, assets, host, anim-edit, Android Gradle checks
 cd suite && zig build cross -j10 --summary all      # compile checks (Debug) for Android arm64 and x86_64 and iOS: libgabkit, the text engine, the SDL host with agent control
-zig build test-package --summary all             # the packed release tarball, from the repo root (until CI runs it, GKIT-98)
+zig build test-package --summary all             # the packed release tarball, from the repo root (CI runs it on tags, GKIT-98; this is the local fallback)
 ```
 
 Run both through `gk-build-gate --wide`. `-j10` keeps a cold cache (a fresh `suite/.zig-cache`) under 11G (measured when that was the wide lane's cap): the default 20 jobs was killed twice at start.
@@ -128,8 +129,12 @@ cd host && zig build test-android-gradle     # Android app builders (Gradle proj
 Profile (stage 4): `cd tools/combat-bench && zig build check` (headless replays, goldens, zero allocation, caps; no GPU)
 and `zig build bench` (GPU timing on the RTX 3060 against `baselines/`, `VK_DRIVER_FILES` unset).
 
+CI (`.github/workflows/ci.yml`, `docs/ci.md`) runs `test-all`, `cross` and, on a `v*` tag, `test-package` on GitHub-hosted runners
+after a push to a `release-*` branch or a tag. It skips the Android Gradle checks that need an SDK, so those stay a local stage 3
+step. The commands above remain the way to run stage 3 on this machine.
+
 `test-package` (the release tarball, `scripts/package.py`, built from `file://` in an empty cache: templates/minimal desktop
-in release and `dev-build`) stays in stage 3 until CI exists; it moves to CI on tags with GKIT-98. It checks that the shipped
+in release and `dev-build`) runs in CI on tags (GKIT-98) and stays here as the local fallback. It checks that the shipped
 `.paths` are complete, which `test-android-gradle` (a path checkout) does not. Run it from the root of a committed tree: it
 needs network (every lazy dependency is fetched into an empty cache) and about 1.3 GB under `zig-out/test-package/` while it
 runs; on success the script deletes `cache`, `global-cache` and `stage` there and keeps the tarball and the log.

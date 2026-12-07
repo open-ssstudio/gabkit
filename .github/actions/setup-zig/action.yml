@@ -1,0 +1,43 @@
+name: Set up Zig
+description: Installs the pinned Zig toolchain (SHA256 checked) and restores the Zig package and global caches.
+inputs:
+  version:
+    description: Zig version, as in the ziglang.org download URL.
+    required: true
+  sha256:
+    description: SHA256 of zig-x86_64-linux-<version>.tar.xz, from https://ziglang.org/download/index.json.
+    required: true
+  cache-name:
+    description: Names the cache (one per job, because each job fills it with different packages). Empty means no cache.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install Zig ${{ inputs.version }}
+      shell: bash
+      env:
+        ZIG_VERSION: ${{ inputs.version }}
+        ZIG_SHA256: ${{ inputs.sha256 }}
+      run: |
+        set -euo pipefail
+        tarball="$RUNNER_TEMP/zig.tar.xz"
+        curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+          --output "$tarball" "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+        echo "${ZIG_SHA256}  ${tarball}" | sha256sum --check --strict -
+        mkdir -p "$HOME/zig"
+        tar -xJf "$tarball" -C "$HOME/zig" --strip-components=1
+        rm "$tarball"
+        echo "$HOME/zig" >> "$GITHUB_PATH"
+        "$HOME/zig/zig" version
+    - name: Restore Zig caches
+      if: inputs.cache-name != ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/zig
+          zig-pkg
+          suite/zig-pkg
+        key: zig-${{ inputs.cache-name }}-${{ runner.os }}-${{ inputs.version }}-${{ hashFiles('build.zig.zon', 'host/build.zig.zon', 'ui/build.zig.zon', 'suite/build.zig.zon', 'host/tests/*/build.zig.zon', 'ui/tests/*/build.zig.zon', 'templates/*/build.zig.zon') }}
+        restore-keys: |
+          zig-${{ inputs.cache-name }}-${{ runner.os }}-${{ inputs.version }}-
