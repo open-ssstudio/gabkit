@@ -7,7 +7,9 @@
 const std = @import("std");
 const shape2d = @import("shape2d.zig");
 
+/// The 2D shape the helpers write (`gpu.Shape`).
 pub const Shape = shape2d.Shape;
+/// The colour type of a shape (`gpu.Shape.color`).
 pub const Color = shape2d.Color;
 const Vec = [2]f32;
 
@@ -81,12 +83,14 @@ pub const Polyline = struct {
     color_end: ?Color = null,
     /// The width at the last point, or null for the same width. It changes along the length.
     width_end: ?f32 = null,
+    /// The look of the corners. Round by default.
     join: Join = .round,
     /// For `.miter`: the longest point of a corner as a multiple of half the width. Godot's default is 2. Zero, a negative
     /// number or NaN makes every corner round.
     miter_limit: f32 = 2,
     /// Round ends. Otherwise the ends are flat.
     round_caps: bool = true,
+    /// Draws every shape additively, so overlaps get brighter.
     additive: bool = false,
     /// The `pixel` of every shape (see `gpu.Shape.pixel`).
     pixel: f32 = 0,
@@ -220,10 +224,13 @@ const Path = struct {
 /// One glowing beam: a bright core in a soft glow, with optional pulses that run along it. At most `max_shapes` shapes.
 /// The glow is additive. In `pixel` mode it is one flat band at half strength, since a soft falloff would not match the art.
 pub const Beam = struct {
+    /// Where the beam starts.
     from: Vec,
+    /// Where the beam ends.
     to: Vec,
     /// The width of the core, with round ends.
     width: f32,
+    /// The colour of the bright core.
     core: Color,
     /// The glow's colour at its brightest. Its alpha is the strength.
     glow: Color,
@@ -235,16 +242,20 @@ pub const Beam = struct {
     time: f32 = 0,
     /// A glow disc at each end. Turn it off for a beam that leaves a sprite.
     glow_caps: bool = true,
+    /// The `pixel` of every shape (see `gpu.Shape.pixel`).
     pixel: f32 = 0,
 
     /// Pulses that run along a beam: dashes of `color` in a band `scale` times as wide as the core, added over the glow.
     pub const Scroll = struct {
+        /// The colour of the pulses.
         color: Color,
         /// The length of a pulse and the wanted gap (the gap adjusts so whole pulses fit, see `gpu.Dash`).
         on: f32,
+        /// The wanted gap between pulses.
         off: f32,
         /// How fast the pulses run from `from` to `to`, in units per second. Negative runs the other way.
         speed: f32,
+        /// How wide the pulse band is, as a multiple of the core width.
         scale: f32 = 1.8,
     };
 
@@ -326,12 +337,17 @@ fn glowDisc(sink: *Sink, at: Vec, radius: f32, glow: Color) void {
 /// bolt: no random generator is kept, and a still frame and a replay match. The shape changes `rate` times a second and
 /// holds between changes. At most `max_shapes` shapes.
 pub const Bolt = struct {
+    /// Where the bolt starts.
     from: Vec,
+    /// Where the bolt ends.
     to: Vec,
     /// The width of the core at `from`.
     width: f32,
+    /// The colour of the bright core.
     core: Color,
+    /// The colour of the glow around the core. Its alpha is the strength.
     glow: Color,
+    /// The width of the glow as a multiple of `width`.
     glow_scale: f32 = 3,
     /// Tells one bolt from another. Give each bolt its own, such as its entity id.
     seed: u32 = 0,
@@ -347,11 +363,16 @@ pub const Bolt = struct {
     jitter: f32 = 0.12,
     /// The width at `to` as a fraction of `width`.
     taper: f32 = 1,
+    /// A glow disc at each end. Turn it off for a bolt that leaves a sprite.
     glow_caps: bool = true,
+    /// The `pixel` of every shape (see `gpu.Shape.pixel`).
     pixel: f32 = 0,
 
+    /// The largest `detail`.
     pub const max_detail = 5;
+    /// The most segments a bolt has: `2^max_detail`.
     pub const max_segments = 1 << max_detail;
+    /// The most points `points` writes.
     pub const max_vertices = max_segments + 1;
     /// The most shapes `emit` can write: a glow band pair per segment, a glow disc per point, a core capsule per segment.
     pub const max_shapes = 2 * max_segments + max_vertices + max_segments;
@@ -445,12 +466,17 @@ fn unit(h: u32) f32 {
 /// An aim line: dashes that march from `from` toward `to`, with an optional ring around the target. At most `max_shapes`
 /// shapes. The dash gap adjusts so whole dashes fit, so the dashes stretch a little as the line changes length.
 pub const AimLine = struct {
+    /// Where the line starts.
     from: Vec,
+    /// The target, where the dashes march to.
     to: Vec,
+    /// The width of the dashes and of the ring stroke.
     width: f32,
+    /// The colour of the dashes and the ring.
     color: Color,
     /// The length of a dash and the wanted gap.
     on: f32,
+    /// The wanted gap between dashes.
     off: f32,
     /// How fast the dashes march toward `to`, in units per second. Negative marches back.
     speed: f32 = 0,
@@ -460,9 +486,11 @@ pub const AimLine = struct {
     dots: bool = false,
     /// Space left clear at the start and before the target.
     start_gap: f32 = 0,
+    /// Space left clear before the target.
     end_gap: f32 = 0,
     /// The outer radius of a ring around `to` whose dashes turn with the line's, or zero for none. Its stroke is `width`.
     target_radius: f32 = 0,
+    /// The `pixel` of every shape (see `gpu.Shape.pixel`).
     pixel: f32 = 0,
 
     /// The most shapes `emit` can write.

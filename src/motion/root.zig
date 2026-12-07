@@ -29,6 +29,7 @@ pub const arc = @import("arc.zig");
 pub const countUp = @import("count.zig").countUp;
 /// Rewards that hop and fly along an arc to a counter, as a pure function of an age.
 pub const reward_flight = @import("reward_flight.zig");
+/// One group of icons that fly to a counter (`reward_flight.Flight`).
 pub const RewardFlight = reward_flight.Flight;
 
 // ---- easing ----------------------------------------------------------------------------------------------------

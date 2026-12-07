@@ -94,6 +94,7 @@ pub const Stats = struct {
     unknown_hooks: u64 = 0,
 };
 
+/// One playing effect: its own random stream, position, clock and live particle count.
 pub const Emitter = struct {
     effect: *const Effect,
     rng: Rng,
@@ -117,6 +118,7 @@ pub const Emitter = struct {
     modifier_hook: u8 = 0,
 };
 
+/// One live particle. `System` keeps these in lists, one list per field.
 pub const Particle = struct {
     emitter: u32,
     seq: u32,
@@ -139,6 +141,7 @@ pub const Particle = struct {
     aspect: f32,
     /// The velocity the particle moved with in its last step, for `Renderer.stretch`.
     evx: f32,
+    /// The same for the y axis.
     evy: f32,
 };
 
@@ -309,6 +312,7 @@ pub const System = struct {
         return s.particles.len;
     }
 
+    /// Playing emitters, sub-emitters included.
     pub fn emitterCount(s: *const System) u32 {
         return s.emitters.count();
     }
@@ -320,6 +324,7 @@ pub const System = struct {
         s.emitters.clear();
     }
 
+    /// Moves the system on by `frame_dt` seconds, scaled by `time_scale`. A step of zero, a negative or a non-finite time does nothing.
     pub fn step(s: *System, frame_dt: f32) void {
         if (s.reentered("step")) return;
         const dt = frame_dt * s.time_scale;
@@ -769,6 +774,7 @@ pub fn regionOf(sprites: ?anim.SpriteSet, clip_id: ?u16, f: *const Effect, p: Pa
     return tx.frames[index];
 }
 
+/// The index of the clip an effect names in `texture.clip`, or null when it names none or the sprite set lacks it.
 pub fn resolveClip(sprites: ?anim.SpriteSet, effect: *const Effect) ?u16 {
     const name = effect.texture.clip orelse return null;
     const set = sprites orelse return null;
@@ -879,6 +885,7 @@ pub fn initParticle(s: ?*System, em: *Emitter, ei: u32, tn: f32) Particle {
 
 /// The fields of one particle that a step changes.
 pub const Cursor = struct {
+    /// Pointers to the fields of the particle being moved.
     x: *f32,
     y: *f32,
     vx: *f32,

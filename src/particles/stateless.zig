@@ -40,6 +40,7 @@ pub const max_cycles: u32 = 4096;
 /// Times above this many seconds are held at it, so cycle and particle indices stay in range.
 const max_time: f64 = 1e12;
 
+/// What `emit` needs besides the effect and the time.
 pub const Options = struct {
     /// Seeds every particle. Two effects in one frame use two seeds (an entity id).
     seed: u64 = 0,

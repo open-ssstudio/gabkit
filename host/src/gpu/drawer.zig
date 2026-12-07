@@ -51,6 +51,7 @@ pub const post_max_mips = postfx.max_mips;
 pub const GraphicsLevel = preset.Level;
 pub const GraphicsSetting = preset.Setting;
 pub const GraphicsPreset = preset.Preset;
+/// What a preset does with shadow maps and blob shadows.
 pub const ShadowsAndBlobs = preset.ShadowsAndBlobs;
 /// 2D lighting (docs/host.md "2D lighting").
 pub const LightQuality = lighting.Quality;
@@ -95,9 +96,13 @@ pub const shape2d = @import("shape2d.zig");
 pub const Shape = shape2d.Shape;
 /// Beams, lightning bolts, aim lines and polylines: helpers that fill a slice with `Shape`s (docs/host.md, "Beams, lightning and polylines").
 pub const beam2d = @import("beam2d.zig");
+/// A glowing beam with running pulses.
 pub const Beam = beam2d.Beam;
+/// A lightning bolt that changes shape at a set rate.
 pub const Bolt = beam2d.Bolt;
+/// A dashed aim line with an optional target ring.
 pub const AimLine = beam2d.AimLine;
+/// A line through several points, with joins and a taper.
 pub const Polyline = beam2d.Polyline;
 /// 3D scenes (docs/3d.md "Renderer"): `Layer.scene3d`, `Drawer.loadMesh`, billboards and UI 3D views.
 pub const Scene3d = s3.Scene3d;
@@ -106,15 +111,20 @@ pub const Instance3d = s3.Instance;
 pub const VatId = s3.VatId;
 pub const VatInstance3d = s3.VatInstance;
 pub const CastMask3d = s3.CastMask;
+/// A coloured outline around an instance.
 pub const Outline3d = s3.Outline;
+/// A flat colour where an instance is hidden behind geometry.
 pub const Silhouette3d = s3.Silhouette;
+/// A soft ground ellipse under an instance.
 pub const Blob3d = s3.Blob;
+/// A soft ground ellipse at a world point (`Scene3d.blob_shadows`).
 pub const BlobShadow3d = s3.BlobShadow;
 pub const Billboard3d = s3.Billboard;
 pub const Light3d = s3.Light;
 pub const LightKind3d = s3.LightKind;
 pub const Shadows3d = s3.Shadows;
 pub const LightsHint3d = s3.LightsHint;
+/// What `prepareOutline` builds ahead of the first frame.
 pub const OutlineHint3d = s3.OutlineHint;
 pub const Fog3d = s3.Fog3d;
 pub const FogNoise3d = s3.FogNoise;
@@ -140,6 +150,7 @@ pub const SoftHint3d = s3.SoftHint;
 /// `Drawer.prepareOcclusion`, `Drawer.setMeshPorosity`. The streaks, splashes and lightning are `gk_env3d`'s `RainEffect`.
 pub const Wet3d = s3.Wet3d;
 pub const WetOcclusion3d = s3.WetOcclusion3d;
+/// How much of the wet look a preset draws: `full` or `cheap` (`Wet3d.quality`).
 pub const WetQuality3d = s3.WetQuality3d;
 pub const OcclusionRefresh3d = s3.OcclusionRefresh3d;
 pub const WetPuddles3d = s3.WetPuddles3d;

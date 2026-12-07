@@ -68,6 +68,7 @@ pub const prim_has_caster: u32 = 1 << 7;
 pub const prim_known_flags: u32 = prim_index32 | prim_has_color | prim_generated_normals | prim_generated_tangents | prim_has_uv;
 pub const prim_known_flags_v2: u32 = prim_known_flags | prim_skinned;
 pub const prim_known_flags_v3: u32 = prim_known_flags_v2 | prim_flat_normals;
+/// The flags a version 4 primitive may set.
 pub const prim_known_flags_v4: u32 = prim_known_flags_v3 | prim_has_caster;
 
 pub const AlphaMode = enum(u2) { @"opaque" = 0, mask = 1, blend = 2 };

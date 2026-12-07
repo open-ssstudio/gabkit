@@ -245,7 +245,9 @@ const overflow_flag: u32 = 1 << 31;
 
 /// The inputs and scratch of `assignLights`, named so a call reads without counting arguments.
 pub const AssignOptions = struct {
+    /// The cluster grid.
     grid: Grid,
+    /// The projection matrix of the view.
     proj: Mat4,
     /// `froxels`' output.
     bounds: []const Aabb,
@@ -263,6 +265,7 @@ pub const AssignOptions = struct {
     /// A scratch the caller sizes to `grid.cells() * max_per_cluster` (it is only read when there are more than `max_per_cluster`
     /// lights: a cell cannot overflow before), so that a frame that first overflows allocates nothing.
     scores: []f32,
+    /// Grows `indices` when it has never been this long.
     allocator: std.mem.Allocator,
 };
 

@@ -3,6 +3,7 @@ const std = @import("std");
 /// The longest URL `open` takes, in bytes.
 pub const max_len = 2048;
 
+/// What `open` can refuse.
 pub const Error = error{
     /// Not an `http://` or `https://` URL with a host, too long, or holding a space, a control character or a byte outside ASCII.
     InvalidUrl,

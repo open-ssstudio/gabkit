@@ -22,7 +22,9 @@ pub const SubEmitters = effect.SubEmitters;
 pub const Space = effect.Space;
 pub const Blend = effect.Blend;
 pub const Sort = effect.Sort;
+/// The art-free shapes a particle can use as its texture (`texture.builtin`).
 pub const Builtin = effect.Builtin;
+/// How particles stretch along their velocity (`renderer.stretch`).
 pub const Stretch = effect.Stretch;
 pub const max_sub_depth = effect.max_sub_depth;
 pub const max_rate = effect.max_rate;

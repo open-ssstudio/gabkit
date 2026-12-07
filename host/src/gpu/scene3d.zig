@@ -28,6 +28,7 @@ pub const Vec3 = g3.Vec3;
 pub const Camera = g3.Camera;
 pub const Wet3d = wet3d.Wet3d;
 pub const WetOcclusion3d = wet3d.Occlusion;
+/// How much of the wet look is drawn: `full` has puddles, ripples and the rain map, `cheap` only darkens and glosses the surfaces.
 pub const WetQuality3d = wet3d.Quality;
 pub const OcclusionRefresh3d = wet3d.Refresh;
 pub const WetPuddles3d = wet3d.Puddles;
@@ -123,13 +124,16 @@ pub const CastMask = packed struct(u8) {
 /// the screen, behind itself. The width is in logical pixels of the scene's viewport, so it looks the same at any render scale, any distance
 /// and any field of view. The colour is linear, with alpha. A width of 0 or less, or a colour with no alpha, draws nothing.
 pub const Outline = struct {
+    /// Linear colour with alpha.
     color: [4]f32 = .{ 0, 0, 0, 1 },
+    /// Thickness in logical pixels.
     width: f32 = 2,
 };
 
 /// A flat colour where the instance is hidden behind other geometry (docs/3d.md "Outline and see-through silhouette"): the part of the
 /// instance that fails the depth test is drawn in `color` (linear, with alpha). A colour with no alpha draws nothing.
 pub const Silhouette = struct {
+    /// Linear colour with alpha.
     color: [4]f32 = .{ 1, 1, 1, 0.5 },
 };
 
@@ -153,10 +157,15 @@ pub const Blob = struct {
 
 /// A blob shadow of `Scene3d.blob_shadows`: `Blob` at a world point. The point is on the ground: its y is the ground height there.
 pub const BlobShadow = struct {
+    /// A point on the ground: its y is the ground height there.
     position: [3]f32,
+    /// The half size along x and z, before `yaw`.
     radius: [2]f32 = .{ 0.5, 0.5 },
+    /// The right-handed turn about +Y, in radians.
     yaw: f32 = 0,
+    /// The strength at the centre, from 0 to 1.
     opacity: f32 = 0.4,
+    /// How much of the radius is a soft edge: 0 is hard, 1 fades from the centre.
     softness: f32 = 0.6,
 };
 
@@ -202,6 +211,7 @@ pub const Instance = struct {
     /// An outline and a see-through silhouette, each one more draw per opaque primitive (docs/3d.md "Outline and see-through silhouette").
     /// Null, the default, draws neither and costs nothing. Alpha-tested and blended primitives are left out of both.
     outline: ?Outline = null,
+    /// A flat colour where the instance is hidden behind geometry. Null draws none.
     silhouette: ?Silhouette = null,
     /// A blob shadow on the ground under the instance's origin, at `Scene3d.blob_ground` (docs/3d.md "Blob shadows"). Null draws none.
     blob: ?Blob = null,
@@ -232,6 +242,7 @@ pub const VatInstance = struct {
     cast: CastMask = .all,
     /// An outline and a see-through silhouette, as `Instance.outline` and `Instance.silhouette`.
     outline: ?Outline = null,
+    /// A flat colour where the instance is hidden behind geometry. Null draws none.
     silhouette: ?Silhouette = null,
     /// A blob shadow under the unit, as `Instance.blob`. Null takes `Scene3d.crowd_blobs`, unless `cast` is `.none` (then none).
     blob: ?Blob = null,
@@ -1681,7 +1692,9 @@ const FxKey = struct { geo: FxGeo, kind: u8, wide: bool };
 /// What `Drawer.prepareOutline` builds: the pipelines of the outline and the silhouette for static meshes, and for the kinds of geometry named.
 /// The pipelines of a scene's instances that are not named are still built, at the first frame that uses them.
 pub const OutlineHint = struct {
+    /// Build the outline pipelines.
     outline: bool = true,
+    /// Build the silhouette pipelines.
     silhouette: bool = true,
     /// GPU skinned models, with the usual narrow joint indices.
     skinned: bool = true,
@@ -1741,6 +1754,7 @@ pub const Stats = struct {
     billboards: u32 = 0,
     /// Blob shadows drawn (not culled) and the draw calls they took (one, up to the drawer's `max_quads` blobs a draw; also counted in `draws`).
     blobs: u32 = 0,
+    /// Draw calls the blob shadows took.
     blob_draws: u32 = 0,
     /// Skinned instances and VAT instances drawn (not culled, with a usable palette or clip), and the palette bytes staged.
     skinned: u32 = 0,
@@ -1761,7 +1775,9 @@ pub const Stats = struct {
     /// Triangles and vertex references the shadow draws submit (per instance, every view), and how many of those triangles come
     /// from a simplified caster list (`Shadows.simple_casters`). With no caster list in use, the first two are the full meshes'.
     shadow_triangles: u64 = 0,
+    /// Vertex references the shadow draws submit.
     shadow_vertices: u64 = 0,
+    /// Triangles of those that come from a simplified caster list.
     shadow_triangles_simple: u64 = 0,
     /// Bytes of pooled caster records and per-view indices, including a refreshed occlusion map.
     shadow_record_bytes: u64 = 0,
@@ -1783,7 +1799,9 @@ pub const Stats = struct {
     /// Outline and silhouette (docs/3d.md "Outline and see-through silhouette"): primitives drawn with each, and the draw calls of both
     /// (also counted in `draws`).
     outlines: u32 = 0,
+    /// Primitives drawn with a silhouette.
     silhouettes: u32 = 0,
+    /// Draw calls of the outlines and silhouettes together.
     fx_draws: u32 = 0,
     /// Instances flagged `wade` that were drawn (not culled) in a scene with `clip_height`, and those whose flag was ignored because the device
     /// was not opted in or the device cannot clip (`Device.clip_distance`, which needs `Device.Options.wading_clip`).
