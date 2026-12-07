@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.2.1 (unreleased)
+
+Opt-in features, two phone performance wins and a few quality-of-life changes. Nothing breaks: a 0.2.0 game compiles and draws as before. Five names are deprecated and stay until 0.3.0, shot paths must now be relative, and the first bake after the upgrade rebakes every mesh once. All of it is in [migrations/0.2.1.md](docs/migrations/0.2.1.md). The iOS notifications bridge has not been run on a device. GKMS v4 is written only when a mesh has a shadow caster list, so a project that does not use `shadow_ratio` keeps its meshes byte for byte.
+
+### Added
+
+- 2D effects. `gpu.Beam`, `gpu.Bolt`, `gpu.AimLine` and `gpu.Polyline` fill a caller's slice with `gpu.Shape` values: a glowing beam with running pulses, a lightning bolt that is the same for the same seed and time, a dashed aim line, and polylines with round, miter or no joins, width taper and colour change. They add no `gpu.World` variant and allocate nothing (GKIT-116.3). Particles gain velocity-stretched particles (`renderer.stretch`), separate width and height over life (`size_y`, `over_lifetime.size_x` and `size_y`), art-free shapes (`texture.builtin`: glow, disc, ring, pill, comet; `host.particles.shapes`), `System.time_scale` and a seeded stateless mode (`particles.stateless.emit`). `Instance` gains `scale_y`, `builtin` and `stroke` (GKIT-116.6).
+- 3D. `Instance3d` and `VatInstance3d` take an optional `outline` (colour and width in pixels, one inverted-hull draw) and `silhouette` (a flat colour where the model is hidden behind geometry), for static, skinned and VAT models. The low preset keeps only the silhouette (`Drawer.prepareOutline`, GKIT-116.10). Blob shadows: `Scene3d.blob_shadows`, `Instance3d.blob`, `VatInstance3d.blob`, `Billboard3d.blob` and `Scene3d.crowd_blobs` draw soft ground ellipses in one draw, after the opaque hooks and with fog. `Preset.shadowsAndBlobs` gives a crowd blobs at low, where there are no shadow maps (GKIT-116.18).
+- Motion. `gk_motion.RewardFlight`: icons hop and fly along an arc to a counter with an exact integer count-up, a ring on each arrival and reduced-motion modes. With it come `motion.arc.point`, `motion.countUp`, `motion.count.fraction` and `NodeHandle.placeFlightIcon` (GKIT-116.7).
+- Audio. Sound priorities: `ClipOptions.priority`, `audio.PlayOptions.priority` and `cues.CueOptions.priority` (0 is the most important, 255 the least, 128 by default). When a copy limit or the voice pool is full, the least important voice fades out and a less important new play is skipped. Without priorities nothing changes (GKIT-116.2). `Mixer.crossfadeAt` switches music at the next beat, bar or end of the playing piece, on the exact sample, and `StreamOptions.beat` takes the tempo (GKIT-116.8).
+- Mobile. `host.notifications`: local notifications with the permission asked when the game chooses, `schedule`, `cancel`, channels, `launchedFrom` and tapped events, on Android through `Glue.notifications` and the optional `Glue.notifications_boot`. The iOS bridge is opt in and unverified: it was written without a Mac and has not run on a device. `host.openUrl` opens an http or https link in the browser (GKIT-116.12).
+- Engine. The game's optional `restored` hook runs after a World image is put back and when the rewind history goes live, and `touch.Pad.restored(viewport)` releases stale fingers and takes the current viewport. This fixes touch controls that stuck after a live restart or Play in history (GKIT-116.4).
+- Dev loop and tools. The `engine.gallery` dev plugin: game-owned scenes on a clock you can pause, scrub and step, with `gk-ctl gallery list|scene|time|step|pause|resume|show|shot|shots`, per-scene stills for the shot gate (`host.galleryShotScenes`, named gates through `ShotGateOptions.name`), `Agent.requestShot` and the `gallery-demo` with `check-shots-gallery` (GKIT-116.13). `gk-ctl profile uncap-on|uncap-off` and `gpu-sync-on` present uncapped while measuring (`Config.uncap_when_measuring`, `noteGamePresent`), and `gk-ctl get gpu` reports the present mode and the NVIDIA clock. GPU pass times no longer read 5 to 8 times too high on a downclocked desktop GPU (GKIT-116.1, GKIT-99). `host.exit_info` reads why the last run ended on Android 11 and newer, and `gk-ctl get exit` shows it (GKIT-116.21). `devrun fx2d` and `fx2d-live` are a 2D effects worst case for the phone (`docs/host.md` "2D effects on a phone", GKIT-116.19). GitHub Actions runs `test-all` and `cross` on `release-*` pushes and `v*` tags, and `test-package` on tags and by hand (`docs/ci.md`, GKIT-98).
+- Assets. The mesh setting `shadow_ratio` bakes a simplified shadow caster list. It is GKMS version 4 and is written only when a mesh has such a list, and `Shadows.simple_casters` draws it in the shadow views (forced on at preset medium, GKIT-116.14).
+
+### Changed
+
+- **Shot paths must be relative with no `..`.** A script `shot` step, the live `shot` command and `Agent.requestShot` refuse an absolute path or one with a `..` component, so a shot always lands under `--gk-out` (or the working directory).
+- **`Config.exit_info` is on by default.** On Android 11 and newer the host makes one binder call at start (about 4 ms) and logs why the last run ended. Set `.exit_info = false` to skip it.
+- **The first bake after the upgrade rebakes every mesh once.** `shadow_ratio` is part of the baker's cache key. The output is unchanged for a mesh without it.
+- **Low and medium draw wet surfaces cheaply.** `Wet3d.quality` (`.full`, `.cheap`) is set through `Preset.wet`: low and medium show darker, glossier surfaces with no puddles, ripples or rain map. High is unchanged byte for byte. GabKit now owns the rain code (`AGENTS.md`, GKIT-116.17).
+
+### Fixed
+
+- Touch controls stuck after a live restart or Play in history (GKIT-116.4, GKIT-68.1).
+- The outline sprite material no longer samples its ring under opaque pixels (GKIT-116.19).
+- Gallery shots stay under `--gk-out`, and a failed scene or an uncaptured shot no longer stalls a run (GKIT-116.13).
+
+### Deprecated
+
+Removed in 0.3.0. The old names work as before. See [migrations/0.2.1.md](docs/migrations/0.2.1.md).
+
+- `host.connectivity.Connectivity`: use `Tracker`.
+- `ui.schema.Fill.Mode`: use `Fill.Shape`.
+- `lights3d.assign`: use `assignLights` with `AssignOptions`.
+- `devtools.windows.max_total` and `max_file_bytes`: use `max_windows` and `max_write_bytes`.
+
+### Performance
+
+Measured on a Mali-G57 phone at 720x1600 unless noted.
+
+- Low and medium wet surfaces cost 0.2 ms instead of 6.6 ms (GKIT-116.17).
+- The outline sprite material takes about 1.5 ms less GPU for 63 outlined blocks (GKIT-116.19).
+- The shadow pass of the crowd on an RTX 3060 went from 1.32 to 0.32 ms with a simplified shadow caster list (GKIT-116.14).
+- Measured and not changed: the Mali gloss bug did not reproduce (GKIT-116.21).
+
 ## 0.2.0 (2026-12-06)
 
 A large release with four angles: features (2D drawing, UI, audio, mobile, tools), performance, quality of life and bug fixes. Almost everything is opt-in. Five changes can stop code from compiling (`gpu.World` and `DistanceFogMetric` gain a value, some `ui` enums and structs grow, some error sets widen, and `Material.custom` refuses an anonymous parameter literal), and a few change a look (crowded light cells, lit 2D frames with post off, impostor emission). They are listed with before and after code in [migrations/0.2.0.md](docs/migrations/0.2.0.md). Format versions: UI blob v12 (only a screen that uses the new node fields), save envelope v2 (only with signing on), asset pack v2 (only with a sealed entry) and window layout v3 (v2 still reads).
