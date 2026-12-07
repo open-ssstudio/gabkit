@@ -22,7 +22,9 @@ const log = hostlog.scoped(.gk_notifications);
 /// Longest title, body and channel id in bytes. A longer one is `error.InvalidRequest`. So is text that is not UTF-8 or holds a
 /// control character other than a newline (U+001F separates the fields of the glue's records).
 pub const max_title = 128;
+/// The longest body, in bytes.
 pub const max_body = 1024;
+/// The longest channel id, in bytes.
 pub const max_channel = 64;
 
 /// Whether the player lets the game show notifications.
@@ -46,11 +48,15 @@ pub const When = union(enum) {
     after_seconds: u32,
 };
 
+/// One notification to schedule.
 pub const Request = struct {
     /// The game's own number. Scheduling an id that is pending replaces it; `cancel` takes the same id.
     id: u32,
+    /// The headline. It cannot be empty.
     title: []const u8,
+    /// The text under the headline. It can be empty.
     body: []const u8,
+    /// When to show it.
     when: When,
     /// An Android channel id, as given to `defineChannel`. Empty is the channel "Notifications". iOS ignores it.
     channel: []const u8 = "",
@@ -58,11 +64,13 @@ pub const Request = struct {
 
 /// A change the platform reported.
 pub const Event = union(enum) {
+    /// The player answered the permission question, or the platform reported the current answer.
     permission: Permission,
     /// The player tapped the notification with this id.
     tapped: u32,
 };
 
+/// What the calls can refuse.
 pub const Error = error{
     /// The title is empty, or a string is too long, not UTF-8 or holds a control character other than a newline.
     InvalidRequest,
@@ -80,6 +88,7 @@ pub const Fake = struct {
     /// Calls past `max_calls` that were not recorded.
     dropped: usize = 0,
 
+    /// The most calls a `Fake` records.
     pub const max_calls = 32;
 
     /// A string of a recorded call, cut at 128 bytes.
@@ -94,11 +103,13 @@ pub const Fake = struct {
             return t;
         }
 
+        /// The recorded text.
         pub fn slice(t: *const Text) []const u8 {
             return t.buf[0..t.len];
         }
     };
 
+    /// One call a `Fake` recorded, with its arguments.
     pub const Call = union(enum) {
         request_permission,
         define_channel: struct { id: Text, name: Text, importance: Importance },
@@ -112,6 +123,7 @@ pub const Fake = struct {
         f.owed = .{ .tapped = id };
     }
 
+    /// The calls recorded so far, oldest first.
     pub fn recorded(f: *const Fake) []const Call {
         return f.calls[0..f.count];
     }
@@ -129,8 +141,11 @@ pub const Fake = struct {
 /// Where notifications go: nothing, a `Fake` for desktop and tests, the Android glue or the iOS bridge.
 pub const Backend = union(enum) {
     none,
+    /// A `Fake` that records the calls (desktop and tests).
     fake: *Fake,
+    /// The Android glue (`Glue.notifications`).
     android: if (is_android) struct {} else void,
+    /// The iOS bridge. It has not been checked on a device yet.
     ios: if (is_ios) struct {} else void,
 };
 

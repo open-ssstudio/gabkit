@@ -81,6 +81,7 @@ pub const Phase = enum {
 
 /// One icon at one moment.
 pub const Icon = struct {
+    /// Where the icon is: hopping, flying or landed.
     phase: Phase,
     /// The centre of the icon in the units of the positions you passed.
     pos: [2]f32,
@@ -100,6 +101,7 @@ pub const Flight = struct {
     count: u16,
     /// Where they fly to: the centre of the counter, in the same units as the `from` you pass to `icon`.
     to: [2]f32,
+    /// How the flight looks and how long it takes.
     config: Config = .{},
 
     /// The config with `reduced_motion` applied.

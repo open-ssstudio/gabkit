@@ -47,6 +47,7 @@ pub const Scene = struct {
     length: f32 = 0,
     /// The time of the still that `gallery shots` and the shot gate take. Less than `length` when there is one.
     still: f32 = 0,
+    /// The game's state for this scene, passed to `init`, `tick` and `draw`. The plugin never reads it.
     userdata: ?*anyopaque = null,
     /// Resets `userdata`. Runs when the scene starts, and again whenever a scene with a `tick` has to go back to time 0.
     init: ?*const fn (userdata: ?*anyopaque) anyerror!void = null,
@@ -57,6 +58,7 @@ pub const Scene = struct {
     draw: ?*const fn (userdata: ?*anyopaque, f: *Frame, t: f64) anyerror!void = null,
 };
 
+/// What `add` can refuse: the gallery is full, the name is taken, or the scene is not valid (a bad name, a negative or non-finite time, or a `still` past the end of the loop).
 pub const AddError = error{ TooManyScenes, DuplicateScene, BadScene };
 
 fn validName(n: []const u8) bool {
@@ -139,6 +141,7 @@ const On = struct {
             s.count += 1;
         }
 
+        /// The index of the scene with this name, or null.
         pub fn find(s: *const State, scene_name: []const u8) ?usize {
             for (s.scenes[0..s.count], 0..) |sc, i| if (std.mem.eql(u8, sc.name, scene_name)) return i;
             return null;
@@ -338,6 +341,7 @@ const On = struct {
         }
     };
 
+    /// Plugin hook, called by the engine once the game is ready. It reads `--gallery-scene NAME`, `--gallery-time SECONDS` and `--gallery-paused`, starts the first scene and registers the `gk-ctl gallery` commands.
     pub fn ready(s: *State, ctx: *Ctx) !void {
         if (s.count == 0) return;
         const argv = app_mod.args(ctx);
@@ -363,6 +367,7 @@ const On = struct {
         }
     }
 
+    /// Plugin hook, called by the engine each frame. It applies what `gk-ctl` asked for, then moves the clock of the scene on, unless it is paused.
     pub fn frame(s: *State, ctx: *Ctx) !void {
         if (s.count == 0 or appOf(ctx).past) return;
         s.applyWant();
@@ -370,6 +375,7 @@ const On = struct {
         s.catchUp();
     }
 
+    /// Plugin hook, called by the engine each frame. It draws the current scene and the small text line with its name and time.
     pub fn draw(s: *State, f: *Frame) !void {
         if (s.count == 0) return;
         const sc = s.scenes[s.current];
@@ -391,6 +397,7 @@ const On = struct {
         try f.above.pushAll(s.overlay.quads[0..s.overlay.len]);
     }
 
+    /// Plugin hook, called by the engine for each event. Keys step through the scenes and the clock while a dev build runs.
     pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) !void {
         if (s.count == 0 or s.job.active or appOf(ctx).past) return;
         const e = switch (ev) {

@@ -58,6 +58,7 @@ pub const connectivity = struct {
     pub const poll: Method = .{ .class = "dev/gabkit/glue/GkConnectivity", .name = "poll", .sig = "()[B" };
 };
 
+/// The Java methods of `dev.gabkit.glue.GkNotifications`, called by `host.notifications` on Android.
 pub const notifications = struct {
     pub const reset: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "reset", .sig = "()V" };
     pub const request_needed: Method = .{ .class = "dev/gabkit/glue/GkNotifications", .name = "requestNeeded", .sig = "()Z" };

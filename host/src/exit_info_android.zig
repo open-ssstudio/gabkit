@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const exit_info = @import("exit_info.zig");
 
+/// Whether this build can read exit records: true on Android, false everywhere else.
 pub const supported = builtin.abi.isAndroid();
 
 /// The newest main-process exit recorded after the one reported last time, or null on an older device, when there is none, or on a failed call.

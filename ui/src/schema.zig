@@ -519,6 +519,7 @@ pub const Fill = struct {
     /// Radial only.
     clockwise: bool = true,
 
+    /// The kind of fill: a sweep around the node or a bar that grows from an edge.
     pub const Shape = enum {
         /// A sweep around the node centre.
         radial,

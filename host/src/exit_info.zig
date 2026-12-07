@@ -31,9 +31,11 @@ pub const Reason = enum(i32) {
     _,
 };
 
+/// One process exit, as the system recorded it. `description` is cut and cleaned, read it with `descriptionText`.
 pub const Exit = struct {
     /// `ApplicationExitInfo.getReason()`; `reasonName` names it.
     reason: i32,
+    /// `ApplicationExitInfo.getStatus()`: the exit code for `exit_self`, the signal number for `signaled`.
     status: i32,
     /// `RunningAppProcessInfo.IMPORTANCE_*` when the process ended: 100 was in the foreground, 400 in the background.
     importance: i32,
@@ -42,6 +44,7 @@ pub const Exit = struct {
     description: [description_max]u8 = undefined,
     description_len: u8 = 0,
 
+    /// The longest description kept, in bytes.
     pub const description_max = 160;
 
     /// The system's description, cut to `description_max` and cleaned to printable ASCII (anything else becomes `?`), so it is safe in a log line and in JSON.
@@ -51,6 +54,7 @@ pub const Exit = struct {
         e.description_len = @intCast(n);
     }
 
+    /// The description the system gave, as printable ASCII.
     pub fn descriptionText(e: *const Exit) []const u8 {
         return e.description[0..e.description_len];
     }

@@ -20,6 +20,7 @@ const desktop = !(builtin.abi.isAndroid() or builtin.os.tag == .ios or builtin.o
 pub const available = host.profiler.enabled and desktop;
 const nvml_available = available and (builtin.os.tag == .linux or builtin.os.tag == .windows);
 
+/// How the swapchain presents: waiting for the display (`vsync`), at once (`immediate`), or replacing the queued frame (`mailbox`).
 pub const PresentMode = enum(u8) { vsync, immediate, mailbox };
 
 /// `Config.uncap_when_measuring`: false keeps the present mode as the game set it even while measuring.
@@ -132,12 +133,14 @@ pub fn sync(device: *sdl.SDL_GPUDevice, window: *sdl.SDL_Window, measuring: bool
     }
 }
 
+/// The present mode the swapchain is in now.
 pub fn presentMode() PresentMode {
     return state.mode;
 }
 
 // The sampler.
 
+/// Why the NVIDIA clock is unknown or known: `ok` means a reading exists.
 pub const Reason = enum(u8) { not_started, ok, unsupported_platform, library_missing, symbol_missing, init_failed, no_device, read_failed };
 
 const Api = struct {
