@@ -2740,7 +2740,7 @@ a frame is the same on any run. The material alternation is on purpose: the bloc
 `blocks`, `trails`, `crits`, `debris`, `materials`, `beams`, `text`, `reward` (0 or 1), `kinds` (materials allowed: 1 heat, 2 cracks, 4 outline, 8 ward) and `scale`. `get fx2d` reports the
 counts and the scene's own build time. The profiler scopes `fx2d.build`, `fx2d.particles`, `fx2d.beams`, `fx2d.text` and `fx2d.blocks` split the scene's CPU.
 
-**Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, the host presents uncapped while measuring,
+**Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, presented with vsync, since Android keeps its present mode while measuring:
 [dev-loop.md](dev-loop.md#measuring-gpu-time)). `CPU` is the profiled frame CPU (build, prepare, staging, encode); `submit` is another 2.0 ms on this phone for any frame, an empty one
 included, so it is not a cost of the scene. The GPU `busy` ratio is 0.3 to 0.4, so the clock is down: read a difference under 0.5 ms as noise.
 
