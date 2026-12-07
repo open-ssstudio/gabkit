@@ -21,8 +21,8 @@ run in progress. A tag run is never cancelled.
 | Job | Command | Notes |
 |---|---|---|
 | `test-all` | `cd suite && zig build test-all -j4 --summary all` | Every package's tests, on Mesa lavapipe (software Vulkan). |
-| `cross` | `cd suite && zig build cross -j4 --summary all` | Compile checks for Android arm64 and x86_64, Windows and the consumer builds. iOS is skipped without `IOS_SDKROOT` (macOS only). |
-| `test-package` | `zig build test-package --summary all` | Tags only. Packs the release tarball and builds `templates/minimal` from it in an empty cache, so it uses the network and no cache. |
+| `cross` | `cd suite && zig build cross -j4 --summary all` | Compile checks for Android arm64 and x86_64, Windows and the consumer builds. libgabkit and the text engine also compile for iOS; the SDL host for iOS and the ozz probe need `IOS_SDKROOT` (macOS only) and are skipped. |
+| `test-package` | `zig build test-package --summary all` | On `v*` tags and by hand (Run workflow). Start it on the release branch before tagging, or run it locally. Packs the release tarball and builds `templates/minimal` from it in an empty cache, so it uses the network and no cache. |
 
 `-j4` matches the four cores of a standard runner. The local `-j10` figure (cold cache under 11 GB) is the upper bound, so
 the 16 GB runner has room.
@@ -41,7 +41,8 @@ the 16 GB runner has room.
 
 ## Pins
 
-Change a pin by editing the `env` block of `ci.yml`, never with a floating tag.
+Change a pin, never to a floating tag: Zig and the NDK in the `env` block of `ci.yml`, the action SHAs in the `uses:`
+lines of `ci.yml` and `.github/actions/setup-zig/action.yml`.
 
 | What | Pin | Where it comes from |
 |---|---|---|
@@ -56,13 +57,19 @@ committing.
 
 ## Cache
 
-`test-all` and `cross` each restore `~/.cache/zig` (the Zig global cache) and the fetched `zig-pkg` folders, keyed by
+`test-all` and `cross` each restore `~/.cache/zig` (the Zig global cache; the `zig-pkg` folders are re-extracted from it), keyed by
 the Zig version and a hash of every `build.zig.zon` under the repository root, `host`, `ui`, `suite`, the consumers and
 the templates. A changed dependency makes a new key and falls back to the newest older one. The project's own
 `.zig-cache` is not cached: a cache entry is never overwritten, so one saved from an old commit would only get staler.
 
+GitHub restores a cache only from the same ref or the default branch, and CI never runs on `main`. So the cache helps
+repeated pushes to one release branch; a new `release-*` branch or a tag starts cold and saves an entry of its own. Old
+entries age out after seven days unused, within the 10 GB repository quota.
+
 ## Using lavapipe locally
 
 The suite already picks lavapipe for headless runs when its ICD is installed and `VK_DRIVER_FILES` is unset
-([host.md](host.md), `--gk-headless`). CI installs `mesa-vulkan-drivers` and `libvulkan1`. The X11 and Wayland headers SDL
-needs come from Zig packages, so no `-dev` package is installed.
+([host.md](host.md), `--gk-headless`). CI installs `mesa-vulkan-drivers` and `libvulkan1`. SDL's X11 and Wayland headers come from
+Zig packages. The ui raylib renderer, which the suite turns on, needs `wayland-scanner` while the build is configured and
+links Wayland, xkbcommon and GL, so both jobs install `libwayland-dev libxkbcommon-dev libgl-dev libegl-dev`. `test-all`
+also installs Mesa's EGL (`libegl1 libegl-mesa0 libgl1-mesa-dri`), or the renderer tests skip.

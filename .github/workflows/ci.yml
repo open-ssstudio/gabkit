@@ -44,12 +44,14 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
-      # lavapipe is the software Vulkan driver the GPU tests and shots run on. SDL loads libvulkan at run time. The X11 and
-      # Wayland headers SDL builds against come from Zig packages, so no -dev packages are needed.
-      - name: Install Vulkan loader and Mesa lavapipe
+      # lavapipe is the software Vulkan driver the GPU tests and shots run on; SDL loads libvulkan at run time and builds
+      # against headers from Zig packages. The ui raylib renderer (on inside the suite) needs wayland-scanner while the build
+      # is configured and links Wayland, xkbcommon and GL; its tests open a surfaceless EGL context through Mesa.
+      - name: Install Vulkan, Mesa and the raylib build packages
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-tools
+          sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-tools \
+            libwayland-dev libxkbcommon-dev libgl-dev libegl-dev libegl1 libegl-mesa0 libgl1-mesa-dri
           ls /usr/share/vulkan/icd.d
           vulkaninfo --summary
 
@@ -94,6 +96,12 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
+      # The suite graph configures the ui raylib renderer, which needs wayland-scanner and the Wayland and GL dev files.
+      - name: Install the raylib build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libwayland-dev libxkbcommon-dev libgl-dev libegl-dev
+
       # The Android compile checks link against the NDK sysroot. The pinned NDK replaces the runner's own, which is a
       # different version.
       - name: Install Android NDK ${{ env.NDK_VERSION }}
@@ -133,10 +141,11 @@ jobs:
         run: zig build cross -j4 --summary all
 
   # Packs the release tarball and builds templates/minimal from it in an empty cache (scripts/package.py). It fetches every
-  # lazy dependency from the network, so it gets no cache of its own. Tags only: a release is the commit a tag names.
+  # lazy dependency from the network, so it gets no cache of its own. It runs on tags and by hand: start it on the release
+  # branch before tagging (Actions, CI, Run workflow), or run it locally, so a broken tarball never reaches a public tag.
   test-package:
     name: test-package
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -153,6 +162,16 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
           sha256: ${{ env.ZIG_SHA256 }}
+
+      # Configuring the root build fetches its lazy dependencies; retry a dropped connection like the other jobs.
+      - name: Fetch dependencies
+        run: |
+          fetched=no
+          for attempt in 1 2 3; do
+            if zig build --fetch=all; then fetched=yes; break; fi
+            echo "fetch attempt $attempt failed"; sleep 20
+          done
+          test "$fetched" = yes
 
       - name: zig build test-package
         run: zig build test-package --summary all

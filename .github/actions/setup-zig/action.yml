@@ -34,10 +34,8 @@ runs:
       if: inputs.cache-name != ''
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: |
-          ~/.cache/zig
-          zig-pkg
-          suite/zig-pkg
+        # Only the global cache: zig-pkg directories are re-extracted from the packages in ~/.cache/zig/p without network.
+        path: ~/.cache/zig
         key: zig-${{ inputs.cache-name }}-${{ runner.os }}-${{ inputs.version }}-${{ hashFiles('build.zig.zon', 'host/build.zig.zon', 'ui/build.zig.zon', 'suite/build.zig.zon', 'host/tests/*/build.zig.zon', 'ui/tests/*/build.zig.zon', 'templates/*/build.zig.zon') }}
         restore-keys: |
           zig-${{ inputs.cache-name }}-${{ runner.os }}-${{ inputs.version }}-

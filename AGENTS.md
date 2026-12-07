@@ -94,7 +94,7 @@ cache, so a tool shared by several packages compiles once):
 ```bash
 cd suite && zig build test-all -j10 --summary all   # every package's tests: core modules, bakers, abi, 3d, ui, text, assets, host, anim-edit, Android Gradle checks
 cd suite && zig build cross -j10 --summary all      # compile checks (Debug) for Android arm64 and x86_64 and iOS: libgabkit, the text engine, the SDL host with agent control
-zig build test-package --summary all             # the packed release tarball, from the repo root (CI runs it on tags, GKIT-98; this is the local fallback)
+zig build test-package --summary all             # the packed release tarball, from the repo root (required before the tag: here, or CI's test-package started by hand on the release branch; GKIT-98)
 ```
 
 Run both through `gk-build-gate --wide`. `-j10` keeps a cold cache (a fresh `suite/.zig-cache`) under 11G (measured when that was the wide lane's cap): the default 20 jobs was killed twice at start.
@@ -134,7 +134,7 @@ after a push to a `release-*` branch or a tag. It skips the Android Gradle check
 step. The commands above remain the way to run stage 3 on this machine.
 
 `test-package` (the release tarball, `scripts/package.py`, built from `file://` in an empty cache: templates/minimal desktop
-in release and `dev-build`) runs in CI on tags (GKIT-98) and stays here as the local fallback. It checks that the shipped
+in release and `dev-build`) runs in CI on tags (GKIT-98), but a tag is public, so stage 3 still runs it before tagging: locally, or by starting CI's job by hand on the release branch. It checks that the shipped
 `.paths` are complete, which `test-android-gradle` (a path checkout) does not. Run it from the root of a committed tree: it
 needs network (every lazy dependency is fetched into an empty cache) and about 1.3 GB under `zig-out/test-package/` while it
 runs; on success the script deletes `cache`, `global-cache` and `stage` there and keeps the tarball and the log.
