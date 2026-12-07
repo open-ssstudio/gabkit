@@ -59,7 +59,7 @@ done
 
 adb logcat -d >"$OUT/logcat-full.txt"
 adb logcat -d -v raw -s "$TAG:I" >"$OUT/devrun.log"
-grep "^|" "$OUT/devrun.log" >"$OUT/summary.md"
+grep "^|" "$OUT/devrun.log" >"$OUT/summary.md" || true
 grep "shots directory" "$OUT/devrun.log" || true
 adb pull "$SHOTS" "$OUT/" >"$OUT/pull.txt" 2>&1 || echo "devrun: no shots pulled (see $OUT/pull.txt)" >&2
 
