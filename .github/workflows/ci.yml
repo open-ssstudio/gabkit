@@ -1,0 +1,177 @@
+# Stage 3 of AGENTS.md "Build and verify", on GitHub-hosted runners (GKIT-98, owner decision GKIT-D221).
+#
+# Runs on pushes to `release-*` branches and on `v*` tags, never on pull requests, and by hand. It needs no secrets.
+# docs/ci.md says what each job covers, what it leaves out and how to change a pin.
+name: CI
+
+on:
+  push:
+    branches: ["release-*"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  # From https://ziglang.org/download/index.json, entry 0.17.1, x86_64-linux.
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+  # The NDK that host/sdl_android.zig and the `ndk` option of host/build.zig default to (r27b). The SHA1 is the one Google
+  # publishes in repository2-3.xml; the SHA256 was computed from the same file.
+  NDK_VERSION: "27.1.12297006"
+  NDK_SHA256: "33e16af1a6bbabe12cad54b2117085c07eab7e4fa67cdd831805f0e94fd826c1"
+  NDK_SHA1: "6fc476b2e57d7c01ac0c95817746b927035b9749"
+
+jobs:
+  test-all:
+    name: test-all
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner image ships .NET, GHC, CodeQL and an Android SDK (about 20 GB) that nothing here uses; a cold build cache
+      # needs the room.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # lavapipe is the software Vulkan driver the GPU tests and shots run on; SDL loads libvulkan at run time and builds
+      # against headers from Zig packages. The ui raylib renderer (on inside the suite) needs wayland-scanner while the build
+      # is configured and links Wayland, xkbcommon and GL; its tests open a surfaceless EGL context through Mesa.
+      - name: Install Vulkan, Mesa and the raylib build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-tools \
+            libwayland-dev libxkbcommon-dev libgl-dev libegl-dev libegl1 libegl-mesa0 libgl1-mesa-dri
+          ls /usr/share/vulkan/icd.d
+          vulkaninfo --summary
+
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          sha256: ${{ env.ZIG_SHA256 }}
+          cache-name: test-all
+
+      # Zig fetches git dependencies over HTTPS and a dropped connection fails the build (seen once). Fetch them first, with retries.
+      - name: Fetch dependencies
+        working-directory: suite
+        run: |
+          fetched=no
+          for attempt in 1 2 3; do
+            if zig build --fetch=all; then fetched=yes; break; fi
+            echo "fetch attempt $attempt failed"; sleep 20
+          done
+          test "$fetched" = yes
+
+      # No Android SDK here: `test-android-gradle` inside test-all runs its JDK-only checks (manifest merge, GkFirebase) and
+      # skips the three that build an APK through Gradle (profiles, distribute, firebase). The variables are unset so the checks
+      # skip the same way on every runner image.
+      - name: zig build test-all
+        working-directory: suite
+        run: |
+          java -version
+          env -u ANDROID_HOME -u ANDROID_SDK_ROOT -u ANDROID_NDK_HOME \
+            zig build test-all -j4 --summary all
+
+  cross:
+    name: cross
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # The suite graph configures the ui raylib renderer, which needs wayland-scanner and the Wayland and GL dev files.
+      - name: Install the raylib build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libwayland-dev libxkbcommon-dev libgl-dev libegl-dev
+
+      # The Android compile checks link against the NDK sysroot. The pinned NDK replaces the runner's own, which is a
+      # different version.
+      - name: Install Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/ndk.zip"
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+            --output "$zip" https://dl.google.com/android/repository/android-ndk-r27b-linux.zip
+          echo "${NDK_SHA256}  ${zip}" | sha256sum --check --strict -
+          echo "${NDK_SHA1}  ${zip}" | sha1sum --check --strict -
+          mkdir -p "$HOME/Android/Sdk/ndk"
+          unzip -q "$zip" -d "$RUNNER_TEMP/ndk"
+          mv "$RUNNER_TEMP"/ndk/android-ndk-r27b "$HOME/Android/Sdk/ndk/${NDK_VERSION}"
+          rm -rf "$zip" "$RUNNER_TEMP/ndk"
+          echo "ANDROID_NDK_HOME=$HOME/Android/Sdk/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          grep -E '^Pkg.(Desc|Revision)' "$HOME/Android/Sdk/ndk/${NDK_VERSION}/source.properties"
+
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          sha256: ${{ env.ZIG_SHA256 }}
+          cache-name: cross
+
+      # Zig fetches git dependencies over HTTPS and a dropped connection fails the build (seen once). Fetch them first, with retries.
+      - name: Fetch dependencies
+        working-directory: suite
+        run: |
+          fetched=no
+          for attempt in 1 2 3; do
+            if zig build --fetch=all; then fetched=yes; break; fi
+            echo "fetch attempt $attempt failed"; sleep 20
+          done
+          test "$fetched" = yes
+
+      - name: zig build cross
+        working-directory: suite
+        run: zig build cross -j4 --summary all
+
+  # Packs the release tarball and builds templates/minimal from it in an empty cache (scripts/package.py). It fetches every
+  # lazy dependency from the network, so it gets no cache of its own. It runs on tags and by hand: start it on the release
+  # branch before tagging (Actions, CI, Run workflow), or run it locally, so a broken tarball never reaches a public tag.
+  test-package:
+    name: test-package
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: ./.github/actions/setup-zig
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          sha256: ${{ env.ZIG_SHA256 }}
+
+      # Configuring the root build fetches its lazy dependencies; retry a dropped connection like the other jobs.
+      - name: Fetch dependencies
+        run: |
+          fetched=no
+          for attempt in 1 2 3; do
+            if zig build --fetch=all; then fetched=yes; break; fi
+            echo "fetch attempt $attempt failed"; sleep 20
+          done
+          test "$fetched" = yes
+
+      - name: zig build test-package
+        run: zig build test-package --summary all
