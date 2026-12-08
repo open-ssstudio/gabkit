@@ -909,11 +909,13 @@ pub const Motions = struct {
         const real = sanitize(dt_real);
         var running: u32 = 0;
         var n: usize = 0;
+        // Nothing in a step adds slots.
+        const high = m.high;
         // With fewer than three plain tweens in four, most groups would be stepped slot by slot anyway.
-        if (m.fast_count * 4 >= m.high * 3) {
-            while (n + W <= m.high) : (n += W) running += m.stepChunk(n, game, real);
+        if (m.fast_count * 4 >= high * 3) {
+            while (n + W <= high) : (n += W) running += m.stepChunk(n, game, real);
         }
-        while (n < m.high) : (n += 1) {
+        while (n < high) : (n += 1) {
             running += m.stepOne(&m.col, n, game, real);
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
