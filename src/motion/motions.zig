@@ -218,13 +218,51 @@ pub fn fromLanes(comptime T: type, l: [4]f32) T {
         else => @compileError("unsupported motion value type"),
     };
 }
+const State = enum(u2) { free, active, done };
 
-const State = enum(u8) { free, active, done };
+/// How `step` treats a slot. `fast`: a plain root tween (no curve) that `step` evaluates from the hot record alone.
+/// `general`: any other root (a sequence, a punch, a shake, a tween on a curve). `item`: a member of a sequence, which
+/// its root evaluates.
+const Mode = enum(u2) { general, fast, item };
 
-const Slot = struct {
-    spec: Spec = .{},
-    generation: u32 = 1,
+/// `LoopType` in two bits.
+const LoopBits = enum(u2) { restart, yoyo, incremental };
+
+const Flags = packed struct(u8) {
     state: State = .free,
+    mode: Mode = .general,
+    real_clock: bool = false,
+    loop_events: bool = false,
+    loop_type: LoopBits = .restart,
+};
+
+/// The hot record of a slot: everything `step` reads and writes for a plain tween, in 80 bytes so a sweep over a large
+/// bank touches little memory. The rest of a slot (the spec, the sequence tree, the derived flags of items) is in `Cold`,
+/// which a plain tween never reads while it runs. `delay`, `duration`, `loops`, `ease`, `kind` and the flags are copies
+/// of the spec, which is immutable once a slot is armed.
+const Slot = struct {
+    elapsed: f64 = 0,
+    /// A tween's start and `to - from` (fast mode only).
+    from: [4]f32 = @splat(0),
+    delta: [4]f32 = @splat(0),
+    value: [4]f32 = @splat(0),
+    delay: f32 = 0,
+    duration: f32 = 0,
+    /// Loop count; 0 for endless (a count is never 0).
+    loops: u32 = 1,
+    loop_index: u32 = 0,
+    generation: u32 = 1,
+    flags: Flags = .{},
+    kind: Kind = .f32,
+    ease: Ease = .linear,
+
+    comptime {
+        std.debug.assert(@sizeOf(Slot) == 80);
+    }
+};
+
+const Cold = struct {
+    spec: Spec = .{},
     is_seq: bool = false,
     seed: u64 = 0,
     // Sequence tree: the item list of a sequence, and this slot's place in its parent's list.
@@ -238,28 +276,26 @@ const Slot = struct {
     length: f64 = 0,
     /// Sequence: start time of the item added last (where `join` places the next one).
     cursor: f64 = 0,
-    elapsed: f64 = 0,
-    loop_index: u32 = 0,
     /// Whether the timeline has reached this slot: its own pass has started, or a loop of an enclosing sequence later
     /// than the first is running. Derived from the position on every evaluation, so it does not depend on step sizes.
+    /// A fast slot does not store it: it is the same as `reached`.
     started: bool = false,
     /// Whether the position in the current pass is at or past this slot's start (own delay included).
     reached: bool = false,
-    /// `Reading.start`, derived on every evaluation.
+    /// `Reading.start`, derived on every evaluation (a fast slot: its delay).
     start: f64 = 0,
     /// Roots: holders (`hold`) that need the finished value to stay readable.
     holds: u16 = 0,
-    value: [4]f32 = @splat(0),
 
-    fn passLength(s: *const Slot) f64 {
-        return if (s.is_seq) s.length else s.spec.opt.duration;
+    fn passLength(c: *const Cold) f64 {
+        return if (c.is_seq) c.length else c.spec.opt.duration;
     }
 
     /// Delay plus all loops, seconds; infinite for infinite loops.
-    fn total(s: *const Slot) f64 {
-        const o = s.spec.opt;
+    fn total(c: *const Cold) f64 {
+        const o = c.spec.opt;
         return switch (o.loops) {
-            .count => |n| @as(f64, o.delay) + @as(f64, @floatFromInt(n)) * s.passLength(),
+            .count => |n| @as(f64, o.delay) + @as(f64, @floatFromInt(n)) * c.passLength(),
             .infinite => std.math.inf(f64),
         };
     }
@@ -275,43 +311,44 @@ const Pass = struct {
     time: f64,
 };
 
-fn passOf(s: *const Slot, elapsed: f64) Pass {
-    const o = s.spec.opt;
-    const local = elapsed - @as(f64, o.delay);
+/// `loops` is 0 for endless.
+inline fn passOf(delay: f32, duration: f64, loops: u32, yoyo: bool, elapsed: f64) Pass {
+    const local = elapsed - @as(f64, delay);
     if (local < 0) return .{ .started = false, .finished = false, .index = 0, .t = 0, .time = 0 };
-    const duration = s.passLength();
-    const count: ?u32 = switch (o.loops) {
-        .count => |n| n,
-        .infinite => null,
-    };
     var index: f64 = 0;
     var frac: f64 = 1;
     var finished = false;
     if (!(duration > 0)) {
         // One instantaneous pass.
         finished = true;
-        if (count) |n| index = @floatFromInt(n - 1);
+        if (loops != 0) index = @floatFromInt(loops - 1);
     } else {
         const x = local / duration;
         index = @floor(x);
         frac = x - index;
-        if (count) |n| if (x >= @as(f64, @floatFromInt(n))) {
+        if (loops != 0 and x >= @as(f64, @floatFromInt(loops))) {
             finished = true;
-            index = @floatFromInt(n - 1);
+            index = @floatFromInt(loops - 1);
             frac = 1;
-        };
+        }
     }
     const idx: u32 = @intFromFloat(@min(index, @as(f64, std.math.maxInt(u32))));
     var t = frac;
-    if (o.loop_type == .yoyo and idx & 1 == 1) t = 1 - t;
+    if (yoyo and idx & 1 == 1) t = 1 - t;
     return .{ .started = true, .finished = finished, .index = idx, .t = t, .time = t * duration };
+}
+
+inline fn easeProgress(ease: Ease, t: f32) f32 {
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    // `evaluate(.linear, t)` is `t`; skipping the call keeps the common case short.
+    if (ease == .linear) return t;
+    return motion.evaluate(ease, t);
 }
 
 fn progress(o: Options, t: f32) f32 {
     if (o.curve) |c| return c.evaluate(t);
-    if (t <= 0) return 0;
-    if (t >= 1) return 1;
-    return motion.evaluate(o.ease, t);
+    return easeProgress(o.ease, t);
 }
 
 /// Linear fade to zero at the end of a loop, times the optional exponential damping.
@@ -321,10 +358,26 @@ fn envelope(t: f32, damping: f32) f32 {
     return if (damping > 0) fade * @as(f32, @floatCast(dmath.pow64(std.math.e, -@as(f64, damping) * t))) else fade;
 }
 
-fn evalLeaf(s: *Slot, p: Pass) void {
-    const sp = &s.spec;
+/// Evaluates a fast slot at its `elapsed`; touches nothing but the hot record.
+inline fn evalFast(h: *Slot) Pass {
+    const p = passOf(h.delay, h.duration, h.loops, h.flags.loop_type == .yoyo, h.elapsed);
+    const V = @Vector(4, f32);
     if (!p.started) {
-        s.value = sp.from;
+        h.value = h.from;
+        return p;
+    }
+    const e = easeProgress(h.ease, @floatCast(p.t));
+    const k: f32 = if (h.flags.loop_type == .incremental) @floatFromInt(p.index) else 0;
+    const from: V = h.from;
+    const delta: V = h.delta;
+    h.value = from + delta * @as(V, @splat(e + k));
+    return p;
+}
+
+fn evalLeaf(h: *Slot, c: *const Cold, p: Pass) void {
+    const sp = &c.spec;
+    if (!p.started) {
+        h.value = sp.from;
         return;
     }
     const t: f32 = @floatCast(p.t);
@@ -332,17 +385,17 @@ fn evalLeaf(s: *Slot, p: Pass) void {
         .tween => {
             const e = progress(sp.opt, t);
             const k: f32 = if (sp.opt.loop_type == .incremental) @floatFromInt(p.index) else 0;
-            for (&s.value, sp.from, sp.to) |*v, a, b| v.* = a + (b - a) * (e + k);
+            for (&h.value, sp.from, sp.to) |*v, a, b| v.* = a + (b - a) * (e + k);
         },
         .punch => {
             const w = dmath.sin(std.math.tau * sp.opt.frequency * t) * envelope(t, sp.opt.damping);
-            for (&s.value, sp.from, sp.to) |*v, a, b| v.* = a + b * w;
+            for (&h.value, sp.from, sp.to) |*v, a, b| v.* = a + b * w;
         },
         .shake => {
             const env = envelope(t, sp.opt.damping);
             const sample: u64 = @intFromFloat(@min(@floor(p.time * @as(f64, sp.opt.frequency)), 1e18));
-            var rng = Rng.init(s.seed ^ (sample *% 0x9e3779b97f4a7c15));
-            for (&s.value, sp.from, sp.to) |*v, a, b| {
+            var rng = Rng.init(c.seed ^ (sample *% 0x9e3779b97f4a7c15));
+            for (&h.value, sp.from, sp.to) |*v, a, b| {
                 const noise = rng.float01() * 2 - 1;
                 v.* = a + b * noise * env;
             }
@@ -351,9 +404,14 @@ fn evalLeaf(s: *Slot, p: Pass) void {
 }
 
 pub const Motions = struct {
+    /// Hot records (see `Slot`), one per slot.
     slots: []Slot,
+    /// Everything else of a slot, same indices.
+    cold: []Cold,
     free: []u32,
     free_len: u32,
+    /// Slots at and above this index have never been in use since the last time `step` saw them free: `step` stops there.
+    high: u32 = 0,
     events: []Event,
     event_head: u32 = 0,
     event_len: u32 = 0,
@@ -366,24 +424,29 @@ pub const Motions = struct {
     pub fn init(gpa: std.mem.Allocator, config: Config) std.mem.Allocator.Error!Motions {
         const slots = try gpa.alloc(Slot, config.capacity);
         errdefer gpa.free(slots);
+        const cold = try gpa.alloc(Cold, config.capacity);
+        errdefer gpa.free(cold);
         const free = try gpa.alloc(u32, config.capacity);
         errdefer gpa.free(free);
         const events = try gpa.alloc(Event, config.event_capacity);
         @memset(slots, .{});
+        @memset(cold, .{});
         // The lowest index is handed out first.
         for (free, 0..) |*f, i| f.* = @intCast(config.capacity - 1 - i);
-        return .{ .slots = slots, .free = free, .free_len = config.capacity, .events = events, .rng = Rng.init(config.seed) };
+        return .{ .slots = slots, .cold = cold, .free = free, .free_len = config.capacity, .events = events, .rng = Rng.init(config.seed) };
     }
 
     pub fn deinit(m: *Motions, gpa: std.mem.Allocator) void {
         gpa.free(m.slots);
+        gpa.free(m.cold);
         gpa.free(m.free);
         gpa.free(m.events);
         m.* = undefined;
     }
 
-    /// Bytes of one slot, for the benchmark.
-    pub const slot_size = @sizeOf(Slot);
+    /// Bytes of one slot (hot and cold parts), and of its hot part alone: the benchmark prints them.
+    pub const slot_size = @sizeOf(Slot) + @sizeOf(Cold);
+    pub const hot_size = @sizeOf(Slot);
 
     pub fn capacity(m: *const Motions) u32 {
         return @intCast(m.slots.len);
@@ -400,7 +463,7 @@ pub const Motions = struct {
     pub fn start(m: *Motions, spec: Spec) Error!Handle {
         try validate(spec, false);
         const i = try m.alloc();
-        m.arm(i, spec, false);
+        m.arm(i, spec, false, false);
         return m.handleOf(i);
     }
 
@@ -411,7 +474,7 @@ pub const Motions = struct {
         try validate(spec, true);
         if (opt.loop_type == .incremental) return error.InvalidArgument;
         const i = try m.alloc();
-        m.arm(i, spec, true);
+        m.arm(i, spec, true, false);
         return m.handleOf(i);
     }
 
@@ -423,7 +486,7 @@ pub const Motions = struct {
         if (spec.opt.loops == .infinite or !plainItem(spec.opt)) return error.InvalidArgument;
         const start_time = try m.placement(parent, at);
         const i = try m.alloc();
-        m.arm(i, spec, false);
+        m.arm(i, spec, false, true);
         m.adopt(parent, i, start_time);
         return m.handleOf(i);
     }
@@ -446,16 +509,16 @@ pub const Motions = struct {
     pub fn addSequence(m: *Motions, seq: Handle, at: Placement, child: Handle) Error!void {
         const parent = try m.openSequence(seq);
         const c = m.slotIndex(child) orelse return error.InvalidHandle;
-        const cs = &m.slots[c];
-        if (!cs.is_seq or cs.state != .active or cs.parent != none or c == parent) return error.InvalidHandle;
-        if (cs.started or cs.elapsed != 0) return error.SequenceStarted;
+        const cs = &m.cold[c];
+        if (!cs.is_seq or m.slots[c].flags.state != .active or cs.parent != none or c == parent) return error.InvalidHandle;
+        if (cs.started or m.slots[c].elapsed != 0) return error.SequenceStarted;
         if (cs.spec.opt.loops == .infinite or !plainItem(cs.spec.opt)) return error.InvalidArgument;
         var up: u32 = parent;
-        while (up != none) : (up = m.slots[up].parent) if (up == c) return error.InvalidArgument;
+        while (up != none) : (up = m.cold[up].parent) if (up == c) return error.InvalidArgument;
         const start_time = try m.placement(parent, at);
         // The child's holders (bound items) now hold the timeline it became part of.
-        const holds = std.math.add(u16, m.slots[parent].holds, cs.holds) catch return error.InvalidArgument;
-        m.slots[parent].holds = holds;
+        const holds = std.math.add(u16, m.cold[parent].holds, cs.holds) catch return error.InvalidArgument;
+        m.cold[parent].holds = holds;
         cs.holds = 0;
         m.adopt(parent, c, start_time);
     }
@@ -465,15 +528,14 @@ pub const Motions = struct {
     /// Whether the motion or sequence (or the sequence that owns this item) is still running.
     pub fn isActive(m: *const Motions, h: Handle) bool {
         const i = m.slotIndex(h) orelse return false;
-        return m.slots[m.rootOf(i)].state == .active;
+        return m.slots[m.rootOf(i)].flags.state == .active;
     }
 
     /// Stops a running motion or sequence without finishing it; its handle goes stale at once and a `cancelled` event
     /// is queued. Returns false for a stale handle, a finished motion or an item inside a sequence.
     pub fn cancel(m: *Motions, h: Handle) bool {
         const i = m.slotIndex(h) orelse return false;
-        const s = &m.slots[i];
-        if (s.state != .active or s.parent != none) return false;
+        if (m.slots[i].flags.state != .active or m.cold[i].parent != none) return false;
         m.push(.cancelled, i);
         m.release(i);
         return true;
@@ -483,9 +545,9 @@ pub const Motions = struct {
     /// next step. Returns false for a stale or finished handle, an item inside a sequence, or infinite loops.
     pub fn complete(m: *Motions, h: Handle) bool {
         const i = m.slotIndex(h) orelse return false;
-        const s = &m.slots[i];
-        if (s.state != .active or s.parent != none or s.spec.opt.loops == .infinite) return false;
-        s.elapsed = s.total();
+        const c = &m.cold[i];
+        if (m.slots[i].flags.state != .active or c.parent != none or c.spec.opt.loops == .infinite) return false;
+        m.slots[i].elapsed = c.total();
         m.settle(i);
         return true;
     }
@@ -510,7 +572,7 @@ pub const Motions = struct {
         std.debug.assert(m.anchor == null or m.anchor == m); // a bank that has holders must not move
         m.anchor = m;
         const i = m.slotIndex(h) orelse return false;
-        const root = &m.slots[m.rootOf(i)];
+        const root = &m.cold[m.rootOf(i)];
         if (root.holds == std.math.maxInt(u16)) return false;
         root.holds += 1;
         return true;
@@ -532,7 +594,7 @@ pub const Motions = struct {
     /// Drops one hold and returns how many are left; null for a stale handle.
     fn unholdCount(m: *Motions, h: Handle) ?u16 {
         const i = m.slotIndex(h) orelse return null;
-        const root = &m.slots[m.rootOf(i)];
+        const root = &m.cold[m.rootOf(i)];
         std.debug.assert(root.holds != 0); // every unhold pairs with a hold
         if (root.holds != 0) root.holds -= 1;
         return root.holds;
@@ -543,7 +605,7 @@ pub const Motions = struct {
         const ia = m.slotIndex(a) orelse return false;
         const ib = m.slotIndex(b) orelse return false;
         const ra = m.rootOf(ia);
-        return ra == m.rootOf(ib) and m.slots[ra].is_seq and ia != ra and ib != ra;
+        return ra == m.rootOf(ib) and m.cold[ra].is_seq and ia != ra and ib != ra;
     }
 
     /// Seconds in one pass from the start of the root timeline to the place of `h` in it: the offsets along the way plus
@@ -552,7 +614,7 @@ pub const Motions = struct {
     pub fn timelineOffset(m: *const Motions, h: Handle) ?f64 {
         var at = m.slotIndex(h) orelse return null;
         var sum: f64 = 0;
-        while (m.slots[at].parent != none) : (at = m.slots[at].parent) sum += m.slots[at].offset + m.slots[m.slots[at].parent].spec.opt.delay;
+        while (m.cold[at].parent != none) : (at = m.cold[at].parent) sum += m.cold[at].offset + m.cold[m.cold[at].parent].spec.opt.delay;
         return sum;
     }
 
@@ -560,17 +622,24 @@ pub const Motions = struct {
     /// move. `Reading.start` is the same time for the current loops.
     pub fn timelineStart(m: *const Motions, h: Handle) ?f64 {
         const i = m.slotIndex(h) orelse return null;
-        return (m.timelineOffset(h) orelse return null) + @as(f64, m.slots[i].spec.opt.delay);
+        return (m.timelineOffset(h) orelse return null) + @as(f64, m.cold[i].spec.opt.delay);
     }
 
     /// Current reading of a motion or of an item inside a sequence; null for a stale handle or a sequence itself.
     pub fn read(m: *const Motions, h: Handle) ?Reading {
         const i = m.slotIndex(h) orelse return null;
         const s = &m.slots[i];
-        if (s.is_seq) return null;
+        if (s.flags.mode == .fast) {
+            // A root tween keeps no derived state: it is reached once its delay is over, and starts at its delay.
+            const reached = !(s.elapsed - @as(f64, s.delay) < 0);
+            const phase: Phase = if (s.flags.state == .done) .settled else if (!reached) .pending else .running;
+            return .{ .kind = s.kind, .phase = phase, .reached = reached, .start = s.delay, .lanes = s.value };
+        }
+        const c = &m.cold[i];
+        if (c.is_seq) return null;
         const root = &m.slots[m.rootOf(i)];
-        const phase: Phase = if (root.state == .done) .settled else if (!s.started) .pending else .running;
-        return .{ .kind = s.spec.kind, .phase = phase, .reached = s.reached, .start = s.start, .lanes = s.value };
+        const phase: Phase = if (root.flags.state == .done) .settled else if (!c.started) .pending else .running;
+        return .{ .kind = c.spec.kind, .phase = phase, .reached = c.reached, .start = c.start, .lanes = s.value };
     }
 
     /// The value a motion or an item of a sequence ends on, computed from its spec: a tween's value at the end of its last
@@ -579,7 +648,7 @@ pub const Motions = struct {
     /// an item of a sequence that loops (it has no single end value).
     pub fn endLanes(m: *const Motions, h: Handle) ?[4]f32 {
         const i = m.slotIndex(h) orelse return null;
-        const s = &m.slots[i];
+        const s = &m.cold[i];
         if (s.is_seq) return null;
         const o = s.spec.opt;
         const count: u32 = switch (o.loops) {
@@ -587,7 +656,7 @@ pub const Motions = struct {
             .infinite => return null,
         };
         var up = s.parent;
-        while (up != none) : (up = m.slots[up].parent) switch (m.slots[up].spec.opt.loops) {
+        while (up != none) : (up = m.cold[up].parent) switch (m.cold[up].spec.opt.loops) {
             .infinite => return null,
             .count => |n| if (n != 1) return null,
         };
@@ -609,7 +678,7 @@ pub const Motions = struct {
     pub fn endTime(m: *const Motions, h: Handle) ?f64 {
         _ = m.endLanes(h) orelse return null;
         const i = m.slotIndex(h) orelse return null;
-        const s = &m.slots[i];
+        const s = &m.cold[i];
         const passes: f64 = switch (s.spec.opt.loops) {
             .count => |n| @floatFromInt(@max(n, 1)),
             .infinite => unreachable,
@@ -619,6 +688,11 @@ pub const Motions = struct {
 
     /// The current value as `T` (see `Spec.tween`); null for a stale handle, a sequence or a different kind.
     pub fn get(m: *const Motions, comptime T: type, h: Handle) ?T {
+        // A plain tween has its value in the hot record: no need to build a full `Reading`.
+        if (m.slotIndex(h)) |i| {
+            const s = &m.slots[i];
+            if (s.flags.mode == .fast) return if (s.kind == kindOf(T)) fromLanes(T, s.value) else null;
+        }
         const r = m.read(h) orelse return null;
         if (r.kind != kindOf(T)) return null;
         return fromLanes(T, r.lanes);
@@ -633,39 +707,49 @@ pub const Motions = struct {
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
         var running: u32 = 0;
-        for (m.slots, 0..) |*s, n| {
+        for (m.slots[0..m.high], 0..) |*h, n| {
             const i: u32 = @intCast(n);
-            switch (s.state) {
+            switch (h.flags.state) {
                 .free => continue,
                 .done => {
-                    if (s.parent == none and s.holds == 0) m.release(i);
+                    const c = &m.cold[n];
+                    if (c.parent == none and c.holds == 0) m.release(i);
                     continue;
                 },
                 .active => {},
             }
-            if (s.parent != none) continue;
-            // An endless sequence without an item, or with only zero-length ones, has nothing to repeat: it ends here as cancelled.
-            if (s.is_seq and s.spec.opt.loops == .infinite and !(s.length > 0)) {
-                m.push(.cancelled, i);
-                m.release(i);
-                continue;
-            }
-            s.elapsed += switch (s.spec.opt.clock) {
-                .game => game,
-                .real => real,
+            const dt = if (h.flags.real_clock) real else game;
+            const p: Pass = switch (h.flags.mode) {
+                .item => continue,
+                .fast => blk: {
+                    h.elapsed += dt;
+                    break :blk evalFast(h);
+                },
+                .general => blk: {
+                    const c = &m.cold[n];
+                    // An endless sequence without an item, or with only zero-length ones, has nothing to repeat: it ends here as cancelled.
+                    if (c.is_seq and c.spec.opt.loops == .infinite and !(c.length > 0)) {
+                        m.push(.cancelled, i);
+                        m.release(i);
+                        continue;
+                    }
+                    h.elapsed += dt;
+                    break :blk m.evalAt(i, h.elapsed, false, 0);
+                },
             };
-            const finished = m.evalAt(i, s.elapsed, false, 0);
-            if (finished) {
-                m.settle(i);
+            if (p.finished) {
+                // The values are already written by the evaluation above; the slot lingers until the next step.
+                h.flags.state = .done;
+                m.push(.completed, i);
                 continue;
             }
             running += 1;
-            const p = passOf(s, s.elapsed);
-            if (p.index > s.loop_index) {
-                s.loop_index = p.index;
-                if (s.spec.opt.loop_events) m.push(.loop, i);
+            if (p.index > h.loop_index) {
+                h.loop_index = p.index;
+                if (h.flags.loop_events) m.push(.loop, i);
             }
         }
+        while (m.high > 0 and m.slots[m.high - 1].flags.state == .free) m.high -= 1;
         return running;
     }
 
@@ -725,19 +809,44 @@ pub const Motions = struct {
         if (m.free_len == 0) m.reap();
         if (m.free_len == 0) return error.CapacityExceeded;
         m.free_len -= 1;
-        return m.free[m.free_len];
+        const i = m.free[m.free_len];
+        m.high = @max(m.high, i + 1);
+        return i;
     }
 
     /// Frees finished motions nobody has stepped past yet, to make room. Held ones stay.
     fn reap(m: *Motions) void {
-        for (m.slots, 0..) |*s, n| if (s.state == .done and s.parent == none and s.holds == 0) m.release(@intCast(n));
+        for (m.slots[0..m.high], m.cold[0..m.high], 0..) |*s, *c, n| if (s.flags.state == .done and c.parent == none and c.holds == 0) m.release(@intCast(n));
     }
 
-    fn arm(m: *Motions, i: u32, spec: Spec, is_seq: bool) void {
-        const s = &m.slots[i];
-        const generation = s.generation;
-        s.* = .{ .spec = spec, .generation = generation, .state = .active, .is_seq = is_seq };
-        s.seed = if (spec.shape == .shake) (if (spec.opt.seed != 0) spec.opt.seed else m.rng.next()) else 0;
+    fn arm(m: *Motions, i: u32, spec: Spec, is_seq: bool, item: bool) void {
+        const o = spec.opt;
+        const fast = !item and !is_seq and spec.shape == .tween and o.curve == null;
+        const h = &m.slots[i];
+        h.* = .{
+            .generation = h.generation,
+            .delay = o.delay,
+            .duration = o.duration,
+            .loops = switch (o.loops) {
+                .count => |n| n,
+                .infinite => 0,
+            },
+            .flags = .{
+                .state = .active,
+                .mode = if (item) .item else if (fast) .fast else .general,
+                .real_clock = o.clock == .real,
+                .loop_events = o.loop_events,
+                .loop_type = @fromBackingInt(@intCast(@backingInt(o.loop_type))),
+            },
+            .kind = spec.kind,
+            .ease = o.ease,
+        };
+        if (fast) {
+            h.from = spec.from;
+            for (&h.delta, spec.from, spec.to) |*d, a, b| d.* = b - a;
+        }
+        m.cold[i] = .{ .spec = spec, .is_seq = is_seq };
+        m.cold[i].seed = if (spec.shape == .shake) (if (spec.opt.seed != 0) spec.opt.seed else m.rng.next()) else 0;
         if (!is_seq) _ = m.evalAt(i, 0, false, 0);
     }
 
@@ -748,26 +857,26 @@ pub const Motions = struct {
     fn slotIndex(m: *const Motions, h: Handle) ?u32 {
         if (h.index >= m.slots.len) return null;
         const s = &m.slots[h.index];
-        if (s.state == .free or s.generation != h.generation) return null;
+        if (s.flags.state == .free or s.generation != h.generation) return null;
         return h.index;
     }
 
     fn rootOf(m: *const Motions, i: u32) u32 {
         var at = i;
-        while (m.slots[at].parent != none) at = m.slots[at].parent;
+        while (m.slots[at].flags.mode == .item) at = m.cold[at].parent;
         return at;
     }
 
     /// Frees a slot and, for a sequence, all of its items.
     fn release(m: *Motions, i: u32) void {
         const s = &m.slots[i];
-        var c = s.first;
+        var c = m.cold[i].first;
         while (c != none) {
-            const next = m.slots[c].next;
+            const next = m.cold[c].next;
             m.release(c);
             c = next;
         }
-        s.state = .free;
+        s.flags.state = .free;
         s.generation +%= 1;
         if (s.generation == 0) s.generation = 1;
         m.free[m.free_len] = i;
@@ -780,60 +889,64 @@ pub const Motions = struct {
             return;
         }
         const tail = (m.event_head + m.event_len) % @as(u32, @intCast(m.events.len));
-        m.events[tail] = .{ .kind = kind, .handle = m.handleOf(i), .user = m.slots[i].spec.opt.user };
+        m.events[tail] = .{ .kind = kind, .handle = m.handleOf(i), .user = m.cold[i].spec.opt.user };
         m.event_len += 1;
     }
 
-    /// Marks a root finished: final values are already written by `evalAt`; the slot lingers until the next step.
+    /// Marks a root finished (`complete`): evaluates it at its `elapsed` and queues `completed`. The slot lingers until the
+    /// next step.
     fn settle(m: *Motions, i: u32) void {
         _ = m.evalAt(i, m.slots[i].elapsed, false, 0);
-        m.slots[i].state = .done;
+        m.slots[i].flags.state = .done;
         m.push(.completed, i);
     }
 
-    /// Evaluates slot `i` (and its items) `elapsed` seconds after its own start. Returns whether it has finished.
+    /// Evaluates slot `i` (and its items) `elapsed` seconds after its own start and returns the pass it is in.
     /// `later` is true inside a loop of an enclosing sequence after its first: every item was reached in the first one.
     /// `base` is the root-timeline time at which the enclosing sequence's current pass began (0 for a root).
-    fn evalAt(m: *Motions, i: u32, elapsed: f64, later: bool, base: f64) bool {
-        const s = &m.slots[i];
-        s.elapsed = elapsed;
-        const p = passOf(s, elapsed);
-        s.started = p.started or later;
-        s.reached = p.started;
-        s.start = base + s.offset + @as(f64, s.spec.opt.delay);
-        if (s.is_seq) {
-            var c = s.first;
+    fn evalAt(m: *Motions, i: u32, elapsed: f64, later: bool, base: f64) Pass {
+        const h = &m.slots[i];
+        h.elapsed = elapsed;
+        if (h.flags.mode == .fast) return evalFast(h);
+        const c = &m.cold[i];
+        const p = passOf(h.delay, c.passLength(), h.loops, h.flags.loop_type == .yoyo, elapsed);
+        c.started = p.started or later;
+        c.reached = p.started;
+        c.start = base + c.offset + @as(f64, h.delay);
+        if (c.is_seq) {
+            var ch = c.first;
             const inner = later or (p.started and p.index > 0);
-            const origin = s.start + @as(f64, @floatFromInt(p.index)) * s.length;
+            const origin = c.start + @as(f64, @floatFromInt(p.index)) * c.length;
             // A sequence that has not started shows every item before its start.
-            while (c != none) : (c = m.slots[c].next) _ = m.evalAt(c, if (p.started) p.time - m.slots[c].offset else -1, inner, origin);
-        } else evalLeaf(s, p);
-        return p.finished;
+            while (ch != none) : (ch = m.cold[ch].next) _ = m.evalAt(ch, if (p.started) p.time - m.cold[ch].offset else -1, inner, origin);
+        } else evalLeaf(h, c, p);
+        return p;
     }
 
     fn openSequence(m: *Motions, seq: Handle) Error!u32 {
         const i = m.slotIndex(seq) orelse return error.InvalidHandle;
-        const s = &m.slots[i];
-        if (!s.is_seq or s.state != .active or s.parent != none) return error.InvalidHandle;
-        if (s.started or s.elapsed != 0) return error.SequenceStarted;
+        const c = &m.cold[i];
+        if (!c.is_seq or m.slots[i].flags.state != .active or c.parent != none) return error.InvalidHandle;
+        if (c.started or m.slots[i].elapsed != 0) return error.SequenceStarted;
         return i;
     }
 
     fn placement(m: *const Motions, parent: u32, at: Placement) Error!f64 {
         return switch (at) {
-            .append => m.slots[parent].length,
-            .join => m.slots[parent].cursor,
+            .append => m.cold[parent].length,
+            .join => m.cold[parent].cursor,
             .insert => |t| if (std.math.isFinite(t) and t >= 0) t else error.InvalidArgument,
         };
     }
 
     fn adopt(m: *Motions, parent: u32, c: u32, start_time: f64) void {
-        const p = &m.slots[parent];
-        const cs = &m.slots[c];
+        const p = &m.cold[parent];
+        const cs = &m.cold[c];
+        m.slots[c].flags.mode = .item;
         cs.parent = parent;
         cs.offset = start_time;
         cs.next = none;
-        if (p.last == none) p.first = c else m.slots[p.last].next = c;
+        if (p.last == none) p.first = c else m.cold[p.last].next = c;
         p.last = c;
         p.cursor = start_time;
         p.length = @max(p.length, start_time + cs.total());

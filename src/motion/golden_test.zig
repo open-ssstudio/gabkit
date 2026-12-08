@@ -22,7 +22,7 @@ const Hasher = struct {
         switch (@typeInfo(T)) {
             .float => s.put(@as(if (T == f32) u32 else u64, @bitCast(v))),
             .bool => s.put(@as(u8, @intFromBool(v))),
-            .@"enum" => s.put(@intFromEnum(v)),
+            .@"enum" => s.put(@backingInt(v)),
             .optional => if (v) |x| {
                 s.put(@as(u8, 1));
                 s.put(x);
@@ -176,6 +176,11 @@ test "mixed scenario hash" {
         for (log[0..@min(log_n, log.len)]) |h| {
             hs.put(b.isActive(h));
             hs.put(b.read(h));
+            // `get` is a shortcut for `read`: same answer.
+            const via_read: ?f32 = if (b.read(h)) |r| (if (r.kind == .f32) r.lanes[0] else null) else null;
+            try std.testing.expectEqual(via_read, b.get(f32, h));
+            const via_read_rgba: ?m.Rgba = if (b.read(h)) |r| (if (r.kind == .color) m.fromLanes(m.Rgba, r.lanes) else null) else null;
+            try std.testing.expectEqual(via_read_rgba, b.get(m.Rgba, h));
             hs.put(b.endLanes(h));
             hs.put(b.endTime(h));
         }
