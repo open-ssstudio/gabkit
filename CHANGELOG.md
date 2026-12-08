@@ -2,12 +2,11 @@
 
 ## 0.2.2 (unreleased)
 
-Nothing breaks except `Camera2d.punching`, a field that was marked "do not touch" (renamed, see below). All of it is in [migrations/0.2.2.md](docs/migrations/0.2.2.md).
+Nothing breaks. Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).
 
 ### Changed
 
 - iOS is experimental. The iOS host still compiles in every release, but a release no longer waits for an iPhone run; features added since the last iPhone check are named as unverified in `docs/host.md` "iOS" (GKIT-D226).
-- `Camera2d.punching` is renamed `punch_spring`. The field was documented as "do not touch", and Zig cannot alias a field, so there is no old name.
 
 ### Deprecated
 
