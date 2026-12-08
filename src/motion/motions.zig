@@ -213,7 +213,12 @@ pub fn fromLanes(comptime T: type, l: [4]f32) T {
         [2]f32 => .{ l[0], l[1] },
         [3]f32 => .{ l[0], l[1], l[2] },
         [4]f32 => l,
-        Rgba => .{ .r = channel(l[0]), .g = channel(l[1]), .b = channel(l[2]), .a = channel(l[3]) },
+        Rgba => blk: {
+            // The four channels at once, whatever the code around it looks like.
+            const v: @Vector(4, f32) = .{ l[0], l[1], l[2], l[3] };
+            const ch: @Vector(4, u8) = @intFromFloat(std.math.clamp(@round(v), @as(@Vector(4, f32), @splat(0)), @as(@Vector(4, f32), @splat(255))));
+            break :blk .{ .r = ch[0], .g = ch[1], .b = ch[2], .a = ch[3] };
+        },
         i32 => @intFromFloat(std.math.clamp(@round(l[0]), -2147483648.0, 2147483520.0)),
         else => @compileError("unsupported motion value type"),
     };
@@ -240,6 +245,23 @@ const Flags = packed struct(u8) {
     real_clock: bool = false,
     loop_events: bool = false,
     loop_type: LoopBits = .restart,
+};
+
+/// The plain tweens that are running, packed: `step` advances them whole vectors at a time, whatever the order of their
+/// slots. A slot's own arrays keep the constants (and the value after the tween stops); while a tween runs, its elapsed time,
+/// loop index and value live here. The names are those of `Columns`, so `evalFast` serves both.
+const Dense = struct {
+    slot_of: []u32,
+    elapsed: []f64,
+    delay: []f32,
+    duration: []f32,
+    loops: []u32,
+    loop_index: []u32,
+    flags: []Flags,
+    ease: []Ease,
+    from: [4][]f32,
+    delta: [4][]f32,
+    value: [4][]f32,
 };
 
 /// Every field of a slot in its own array (a structure of arrays), allocated once in `init`. `step` over a plain tween
@@ -297,20 +319,26 @@ const Columns = struct {
     reached: []bool,
     /// Roots: holders (`hold`) that need the finished value to stay readable.
     holds: []u16,
+    /// Position of a running plain tween in `dn`, else `none`.
+    dense_of: []u32,
+    dn: Dense,
 
     /// Bytes of every array together, per slot.
-    const slot_bytes = blk: {
+    const slot_bytes = bytesOf(Columns);
+
+    fn bytesOf(comptime S: type) usize {
         var sum: usize = 0;
-        for (@typeInfo(Columns).@"struct".field_types) |ft| switch (@typeInfo(ft)) {
+        for (@typeInfo(S).@"struct".field_types) |ft| switch (@typeInfo(ft)) {
             .array => |a| sum += a.len * @sizeOf(@typeInfo(a.child).pointer.child),
             .pointer => |p| sum += @sizeOf(p.child),
+            .@"struct" => sum += bytesOf(ft),
             else => unreachable,
         };
-        break :blk sum;
-    };
+        return sum;
+    }
 
     comptime {
-        std.debug.assert(slot_bytes == 182);
+        std.debug.assert(slot_bytes == 264);
     }
 
     fn take(comptime S: type, off: *usize, n: usize, base: ?[*]u8) S {
@@ -322,16 +350,22 @@ const Columns = struct {
         return p[0..n];
     }
 
+    fn carveFields(comptime S: type, n: usize, off: *usize, base: ?[*]u8) S {
+        var out: S = undefined;
+        inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |name, ft| switch (@typeInfo(ft)) {
+            .array => |a| for (&@field(out, name)) |*s| {
+                s.* = take(a.child, off, n, base);
+            },
+            .@"struct" => @field(out, name) = carveFields(ft, n, off, base),
+            else => @field(out, name) = take(ft, off, n, base),
+        };
+        return out;
+    }
+
     /// Carves `n` slots out of `base`; with no base it only measures.
     fn carve(n: usize, base: ?[*]u8) struct { cols: Columns, bytes: usize } {
-        var cols: Columns = undefined;
         var off: usize = 0;
-        inline for (@typeInfo(Columns).@"struct".field_names, @typeInfo(Columns).@"struct".field_types) |name, ft| switch (@typeInfo(ft)) {
-            .array => |a| for (&@field(cols, name)) |*s| {
-                s.* = take(a.child, &off, n, base);
-            },
-            else => @field(cols, name) = take(ft, &off, n, base),
-        };
+        const cols = carveFields(Columns, n, &off, base);
         return .{ .cols = cols, .bytes = off };
     }
 
@@ -369,6 +403,7 @@ const Columns = struct {
         c.started[i] = false;
         c.reached[i] = false;
         c.holds[i] = 0;
+        c.dense_of[i] = none;
     }
 
     fn lanes(noalias c: *const Columns, i: usize) [4]f32 {
@@ -439,9 +474,9 @@ fn envelope(t: f32, damping: f32) f32 {
 }
 
 /// Evaluates a fast slot at `elapsed` (`fl` is its flags); touches only its own columns, and lanes 1 to 3 only when the
-/// slot is wide. The chunked step in `stepChunk` does the same arithmetic for several slots at once and must give the
+/// slot is wide. `c` is `Columns` or `Dense`. The vector step in `passDense` does the same arithmetic for several slots at once and must give the
 /// same bits.
-inline fn evalFast(noalias c: *const Columns, i: usize, fl: Flags, elapsed: f64) Pass {
+inline fn evalFast(noalias c: anytype, i: usize, fl: Flags, elapsed: f64) Pass {
     const p = passOf(c.delay[i], c.duration[i], c.loops[i], fl.loop_type == .yoyo, elapsed);
     const wide = fl.mode == .fast_wide;
     if (!p.started) {
@@ -505,8 +540,6 @@ const VB = @Vector(W, bool);
 const V8 = @Vector(W, u8);
 const Bits = @Int(.unsigned, W);
 const all_lanes: Bits = std.math.maxInt(Bits);
-/// A chunk with fewer plain tweens than this is stepped slot by slot: the vector maths costs the same for one lane as for all.
-const min_vector_lanes = W - 2;
 
 // Bit patterns of `Flags`, for testing a chunk's flag bytes without unpacking them.
 const state_mask: u8 = 3 << @bitOffsetOf(Flags, "state");
@@ -621,6 +654,10 @@ const Walk = struct {
     }
 };
 
+inline fn denseLanes(d: *const Dense, k: usize) [4]f32 {
+    return .{ d.value[0][k], d.value[1][k], d.value[2][k], d.value[3][k] };
+}
+
 pub const Motions = struct {
     /// One array per field of a slot (see `Columns`), carved out of `mem`.
     col: Columns,
@@ -630,9 +667,11 @@ pub const Motions = struct {
     free_len: u32,
     /// Slots at and above this index have never been in use since the last time `step` saw them free: `step` stops there.
     high: u32 = 0,
-    /// Slots in the plain-tween modes (finished ones that are not freed yet included): `step` takes the vector path only
-    /// in a bank where most slots are plain tweens.
-    fast_count: u32 = 0,
+    /// Running plain tweens, packed in `col.dn`.
+    dense_len: u32 = 0,
+    /// One bit per slot, four sets (`gen_off` and so on): active general roots, finished slots to free, and, inside a step
+    /// only, plain tweens that finished or started a later loop with events.
+    bits: []u64,
     events: []Event,
     event_head: u32 = 0,
     event_len: u32 = 0,
@@ -648,18 +687,22 @@ pub const Motions = struct {
         errdefer gpa.free(mem);
         const free = try gpa.alloc(u32, n);
         errdefer gpa.free(free);
+        const bits = try gpa.alloc(u64, 4 * ((n + 63) / 64));
+        errdefer gpa.free(bits);
+        @memset(bits, 0);
         const events = try gpa.alloc(Event, config.event_capacity);
         const col = Columns.carve(n, mem.ptr).cols;
         @memset(col.generation, 1);
         for (0..n) |i| col.reset(i);
         // The lowest index is handed out first.
         for (free, 0..) |*f, i| f.* = @intCast(config.capacity - 1 - i);
-        return .{ .col = col, .mem = mem, .free = free, .free_len = config.capacity, .events = events, .rng = Rng.init(config.seed) };
+        return .{ .col = col, .mem = mem, .free = free, .free_len = config.capacity, .bits = bits, .events = events, .rng = Rng.init(config.seed) };
     }
 
     pub fn deinit(m: *Motions, gpa: std.mem.Allocator) void {
         gpa.free(m.mem);
         gpa.free(m.free);
+        gpa.free(m.bits);
         gpa.free(m.events);
         m.* = undefined;
     }
@@ -764,6 +807,7 @@ pub const Motions = struct {
         const i = m.slotIndex(h) orelse return false;
         const c = &m.col;
         if (c.flags[i].state != .active or c.parent[i] != none or c.loops[i] == 0) return false;
+        if (c.dense_of[i] != none) m.denseRemove(i, true);
         c.elapsed[i] = c.total(i);
         m.settle(i);
         return true;
@@ -853,9 +897,11 @@ pub const Motions = struct {
             // A root tween keeps no derived state: it is reached once its delay is over, and starts at its delay. The `0.0 +`
             // is the root's base and offset in `evalAt`: it turns a delay of -0.0 into +0.0, as for every other slot.
             const delay: f64 = c.delay[i];
-            const reached = !(c.elapsed[i] - delay < 0);
+            const k = c.dense_of[i];
+            const elapsed = if (k != none) c.dn.elapsed[k] else c.elapsed[i];
+            const reached = !(elapsed - delay < 0);
             const phase: Phase = if (fl.state == .done) .settled else if (!reached) .pending else .running;
-            return .{ .kind = c.kind[i], .phase = phase, .reached = reached, .start = 0.0 + delay, .lanes = c.lanes(i) };
+            return .{ .kind = c.kind[i], .phase = phase, .reached = reached, .start = 0.0 + delay, .lanes = if (k != none) denseLanes(&c.dn, k) else c.lanes(i) };
         }
         const phase: Phase = if (c.flags[m.rootOf(i)].state == .done) .settled else if (!c.started[i]) .pending else .running;
         return .{ .kind = c.kind[i], .phase = phase, .reached = c.reached[i], .start = c.start[i], .lanes = c.lanes(i) };
@@ -901,7 +947,10 @@ pub const Motions = struct {
     pub fn get(m: *const Motions, comptime T: type, h: Handle) ?T {
         // A plain tween keeps its value in the arrays of its own: no need to build a full `Reading`.
         if (m.slotIndex(h)) |i| {
-            if (isFast(m.col.flags[i].mode)) return if (m.col.kind[i] == kindOf(T)) fromLanes(T, m.col.lanes(i)) else null;
+            const c = &m.col;
+            const k = c.dense_of[i];
+            if (k != none) return if (c.kind[i] == kindOf(T)) fromLanes(T, denseLanes(&c.dn, k)) else null;
+            if (isFast(c.flags[i].mode)) return if (c.kind[i] == kindOf(T)) fromLanes(T, c.lanes(i)) else null;
         }
         const r = m.read(h) orelse return null;
         if (r.kind != kindOf(T)) return null;
@@ -914,22 +963,47 @@ pub const Motions = struct {
     /// events, and frees the motions that finished in an earlier step (unless held, see `hold`). Returns how many are
     /// still running. Events of one step are in slot order, not in the order the motions finished.
     ///
-    /// Plain tweens are advanced `W` slots at a time with vector arithmetic; the result is bit for bit what one slot at
-    /// a time gives. Everything else, and every state change and event, is handled slot by slot in index order.
+    /// The plain tweens are advanced `W` at a time with vector arithmetic, bit for bit what one at a time gives. Then the
+    /// slots with something to do (plain tweens that finished or looped, running general roots, finished slots to free) are
+    /// walked in index order, so events and frees come out in slot order. A general root reads and writes only its own
+    /// tree and a plain tween only itself, so doing the plain ones first changes no value.
     pub fn step(m: *Motions, dt_game: f32, dt_real: f32) u32 {
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
-        var running: u32 = 0;
+        var running = m.stepPlain(game, real);
         const w: Walk = .of(&m.col);
-        var n: usize = 0;
         // Nothing in a step adds slots.
         const high = m.high;
-        // With fewer than three plain tweens in four, most groups would be stepped slot by slot anyway.
-        if (m.fast_count * 4 >= high * 3) {
-            while (n + W <= high) : (n += W) running += m.stepChunk(n, game, real);
-        }
-        while (n < high) : (n += 1) {
-            running += m.stepOne(&m.col, w, n, game, real);
+        const words = m.bits.len >> 2;
+        const gen = m.bits[gen_set * words ..][0..words];
+        const done = m.bits[done_set * words ..][0..words];
+        const fin = m.bits[fin_set * words ..][0..words];
+        const loops = m.bits[loop_set * words ..][0..words];
+        for (0..(high + 63) / 64) |wi| {
+            var todo = gen[wi] | done[wi] | fin[wi] | loops[wi];
+            const fin_w = fin[wi];
+            const loop_w = loops[wi];
+            fin[wi] = 0;
+            loops[wi] = 0;
+            if (fin_w | loop_w == 0) {
+                // Every slot with a bit is a running general root, or finished.
+                const done_w = done[wi];
+                while (todo != 0) : (todo &= todo - 1) {
+                    const slot = wi * 64 + @ctz(todo);
+                    if (done_w >> @intCast(@ctz(todo)) & 1 != 0) m.stepDone(&m.col, slot) else running += m.stepGeneral(&m.col, w, slot, game, real);
+                }
+                continue;
+            }
+            while (todo != 0) : (todo &= todo - 1) {
+                const b: u6 = @intCast(@ctz(todo));
+                const slot = wi * 64 + b;
+                const bit = @as(u64, 1) << b;
+                if (fin_w & bit != 0) {
+                    m.finishPlain(slot);
+                } else if (loop_w & bit != 0) {
+                    m.push(.loop, @intCast(slot));
+                } else running += m.stepOther(&m.col, w, slot, game, real);
+            }
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
         return running;
@@ -941,40 +1015,86 @@ pub const Motions = struct {
         const real = sanitize(dt_real);
         var running: u32 = 0;
         for (0..m.high) |n| {
-            running += m.stepOne(&m.col, .of(&m.col), n, game, real);
+            const k = m.col.dense_of[n];
+            if (k == none) {
+                running += m.stepOther(&m.col, .of(&m.col), n, game, real);
+                continue;
+            }
+            running += m.stepDense(k, game, real);
+            if (m.takeBit(fin_set, n)) {
+                m.finishPlain(n);
+            } else if (m.takeBit(loop_set, n)) m.push(.loop, @intCast(n));
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
         return running;
     }
 
-    /// One slot of `step`, whatever its state: 1 if it is still running afterwards, else 0.
-    inline fn stepOne(m: *Motions, noalias c: *const Columns, w: Walk, n: usize, game: f64, real: f64) u32 {
+    const gen_set = 0;
+    const done_set = 1;
+    const fin_set = 2;
+    const loop_set = 3;
+
+    inline fn setBit(m: *Motions, set: usize, i: usize) void {
+        m.bits[set * (m.bits.len >> 2) + i / 64] |= @as(u64, 1) << @intCast(i % 64);
+    }
+
+    inline fn clearBit(m: *Motions, set: usize, i: usize) void {
+        m.bits[set * (m.bits.len >> 2) + i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+    }
+
+    fn takeBit(m: *Motions, set: usize, i: usize) bool {
+        const word = &m.bits[set * (m.bits.len >> 2) + i / 64];
+        const bit = @as(u64, 1) << @intCast(i % 64);
+        const was = word.* & bit != 0;
+        word.* &= ~bit;
+        return was;
+    }
+
+    /// Slot `i` just became `done` (it keeps its value until it is freed in a later step).
+    fn markDone(m: *Motions, i: usize) void {
+        m.col.flags[i].state = .done;
+        m.clearBit(gen_set, i);
+        m.setBit(done_set, i);
+    }
+
+    /// A plain tween finished: its values go back to its slot, which lingers until the next step.
+    fn finishPlain(m: *Motions, i: usize) void {
+        m.denseRemove(@intCast(i), true);
+        m.markDone(i);
+        m.push(.completed, @intCast(i));
+    }
+
+    /// One slot of `step` that is not a running plain tween: 1 if it is still running afterwards, else 0.
+    inline fn stepOther(m: *Motions, noalias c: *const Columns, w: Walk, n: usize, game: f64, real: f64) u32 {
+        const fl = w.flags[n];
+        switch (fl.state) {
+            .free => return 0,
+            .done => m.stepDone(c, n),
+            .active => if (fl.mode != .item) return m.stepGeneral(c, w, n, game, real),
+        }
+        return 0;
+    }
+
+    /// A finished slot: freed unless it belongs to a sequence or is held.
+    inline fn stepDone(m: *Motions, noalias c: *const Columns, n: usize) void {
+        if (c.parent[n] == none and c.holds[n] == 0) m.release(@intCast(n));
+    }
+
+    /// A running general root (a sequence, a punch, a shake, a tween on a curve).
+    inline fn stepGeneral(m: *Motions, noalias c: *const Columns, w: Walk, n: usize, game: f64, real: f64) u32 {
         const i: u32 = @intCast(n);
         const fl = w.flags[n];
-        const p: Pass = if (@as(u8, @bitCast(fl)) & fast_mask == fast_active_bits) blk: {
-            const el = w.elapsed[n] + (if (fl.real_clock) real else game);
-            w.elapsed[n] = el;
-            break :blk evalFast(c, n, fl, el);
-        } else switch (fl.state) {
-            .free => return 0,
-            .done => {
-                if (c.parent[n] == none and c.holds[n] == 0) m.release(i);
-                return 0;
-            },
-            .active => if (fl.mode == .item) return 0 else blk: {
-                // An endless sequence without an item, or with only zero-length ones, has nothing to repeat: it ends here as cancelled.
-                if (w.loops[n] == 0 and w.is_seq[n] and !(w.length[n] > 0)) {
-                    m.push(.cancelled, i);
-                    m.release(i);
-                    return 0;
-                }
-                w.elapsed[n] += if (fl.real_clock) real else game;
-                break :blk evalAt(c, i, w.elapsed[n], false, 0);
-            },
-        };
+        // An endless sequence without an item, or with only zero-length ones, has nothing to repeat: it ends here as cancelled.
+        if (w.loops[n] == 0 and w.is_seq[n] and !(w.length[n] > 0)) {
+            m.push(.cancelled, i);
+            m.release(i);
+            return 0;
+        }
+        w.elapsed[n] += if (fl.real_clock) real else game;
+        const p = evalAt(c, i, w.elapsed[n], false, 0);
         if (p.finished) {
             // The values are already written by the evaluation above; the slot lingers until the next step.
-            w.flags[n].state = .done;
+            m.markDone(n);
             m.push(.completed, i);
             return 0;
         }
@@ -985,28 +1105,52 @@ pub const Motions = struct {
         return 1;
     }
 
-    /// `W` consecutive slots from `base`. The plain tweens among them (running, `fast` or `fast_wide`) are advanced and
-    /// evaluated by one set of vector operations; the lanes of every other slot are masked out and stepped by `stepOne`.
-    /// Then the slots are walked in index order for their state changes and events, so events come out in slot order
-    /// whichever path advanced a slot.
-    fn stepChunk(m: *Motions, base: usize, game: f64, real: f64) u32 {
-        const c = m.col;
-        const fl: V8 = load(u8, std.mem.sliceAsBytes(c.flags), base);
-        const am: VB = (fl & splat(u8, fast_mask)) == splat(u8, fast_active_bits);
-        const am_bits = bitsOf(am);
+    /// Advances plain tween `k` (a position in `dn`) by one step. Returns 1 if it is still running; a finished one, and one
+    /// that started a later loop with events, set their slot's bit for the walk in `step`.
+    inline fn stepDense(m: *Motions, k: usize, game: f64, real: f64) u32 {
+        const d = &m.col.dn;
+        const fl = d.flags[k];
+        const el = d.elapsed[k] + (if (fl.real_clock) real else game);
+        d.elapsed[k] = el;
+        const p = evalFast(d, k, fl, el);
+        if (p.finished) {
+            m.setBit(fin_set, d.slot_of[k]);
+            return 0;
+        }
+        if (p.index > d.loop_index[k]) {
+            d.loop_index[k] = p.index;
+            if (fl.loop_events) m.setBit(loop_set, d.slot_of[k]);
+        }
+        return 1;
+    }
+
+    /// Advances all running plain tweens; returns how many still run.
+    fn stepPlain(m: *Motions, game: f64, real: f64) u32 {
+        const len = m.dense_len;
+        var running: u32 = 0;
+        var k: usize = 0;
+        while (k + W <= len) : (k += W) running += m.passDense(k, game, real);
+        while (k < len) : (k += 1) running += m.stepDense(k, game, real);
+        return running;
+    }
+
+    /// The vector pass over `W` plain tweens from `base` in `dn`: the same arithmetic as `stepDense` for each, in one set
+    /// of vector operations. Returns how many still run.
+    fn passDense(m: *Motions, base: usize, game: f64, real: f64) u32 {
+        const c = &m.col.dn;
         const dur32 = load(f32, c.duration, base);
-        // A zero-length tween ends on its first step and never returns: the chunk takes the slot by slot path.
-        if (@popCount(am_bits) < min_vector_lanes or bitsOf(am & ~(dur32 > splat(f32, 0))) != 0) {
+        // A zero-length tween ends on its first step and never returns: the group goes one by one.
+        if (@reduce(.Or, !(dur32 > splat(f32, 0)))) {
             var running: u32 = 0;
-            for (0..W) |l| running += m.stepOne(&m.col, .of(&m.col), base + l, game, real);
+            for (0..W) |l| running += m.stepDense(base + l, game, real);
             return running;
         }
-        const full = am_bits == all_lanes;
+        const fl: V8 = load(u8, std.mem.sliceAsBytes(c.flags), base);
 
-        // The pass: `passOf`, per lane. Lanes outside `am` compute on whatever their slot holds and are never stored.
+        // The pass: `passOf`, per lane.
         const zero: VD = @splat(0);
-        const real_bits = bitsOf(am & ((fl & splat(u8, real_bit)) != splat(u8, 0)));
-        const dt: VD = if (real_bits == 0) @splat(game) else if (real_bits == am_bits) @splat(real) else @select(f64, @as(VB, @bitCast(real_bits)), @as(VD, @splat(real)), @as(VD, @splat(game)));
+        const real_bits = bitsOf((fl & splat(u8, real_bit)) != splat(u8, 0));
+        const dt: VD = if (real_bits == 0) @splat(game) else if (real_bits == all_lanes) @splat(real) else @select(f64, @as(VB, @bitCast(real_bits)), @as(VD, @splat(real)), @as(VD, @splat(game)));
         const el = load(f64, c.elapsed, base) + dt;
         const delay: VD = @floatCast(load(f32, c.delay, base));
         const dur: VD = @floatCast(dur32);
@@ -1030,27 +1174,31 @@ pub const Motions = struct {
         // no-ops), the scalar function otherwise.
         var e: VF = @floatCast(t);
         const ease_v: V8 = load(u8, std.mem.sliceAsBytes(c.ease), base);
-        const shaped_mask = am & (ease_v != splat(u8, @backingInt(Ease.linear)));
-        const shaped = bitsOf(shaped_mask);
-        if (shaped != 0) {
-            // Lanes that share one polynomial ease are evaluated together; any other mix goes lane by lane.
-            const first = c.ease[base + @ctz(shaped)];
-            var done = false;
-            if (bitsOf(shaped_mask & (ease_v == splat(u8, @backingInt(first)))) == shaped) {
-                inline for (poly_eases) |pe| {
-                    if (first == pe) {
-                        done = true;
+        const shaped_mask = ease_v != splat(u8, @backingInt(Ease.linear));
+        if (bitsOf(shaped_mask) != 0) {
+            // Lanes that share a polynomial ease are evaluated together, whatever the other lanes do; the rest go one by one.
+            var rest = shaped_mask;
+            var lone: Bits = 0;
+            while (bitsOf(rest) != 0) {
+                const first = c.ease[base + @ctz(bitsOf(rest))];
+                const same = rest & (ease_v == splat(u8, @backingInt(first)));
+                rest = rest & ~same;
+                switch (first) {
+                    inline .unset, .in_quad, .out_quad, .in_out_quad, .in_cubic, .out_cubic, .in_out_cubic, .in_quart, .out_quart, .in_out_quart, .in_quint, .out_quint, .in_out_quint => |pe| {
                         const zero_f: VF = @splat(0);
                         const one_f: VF = @splat(1);
                         const y = @select(f32, e <= zero_f, zero_f, @select(f32, e >= one_f, one_f, polyEase(pe, e)));
-                        e = @select(f32, shaped_mask, y, e);
-                    }
+                        e = @select(f32, same, y, e);
+                    },
+                    else => lone |= bitsOf(same),
                 }
             }
-            if (!done) {
+            if (lone != 0) {
                 var e_arr: [W]f32 = e;
-                for (0..W) |l| {
-                    if (shaped & (@as(Bits, 1) << @intCast(l)) != 0) e_arr[l] = easeProgress(c.ease[base + l], e_arr[l]);
+                var lb = lone;
+                while (lb != 0) : (lb &= lb - 1) {
+                    const l = @ctz(lb);
+                    e_arr[l] = easeProgress(c.ease[base + l], e_arr[l]);
                 }
                 e = e_arr;
             }
@@ -1060,10 +1208,10 @@ pub const Motions = struct {
         const ek = e + k;
 
         // Values: lane 0 for every plain tween, lanes 1 to 3 for the wide ones.
-        storeMasked(f64, c.elapsed, base, am, full, el);
+        c.elapsed[base..][0..W].* = el;
         const f0 = load(f32, c.from[0], base);
-        storeMasked(f32, c.value[0], base, am, full, f0 + load(f32, c.delta[0], base) * ek);
-        const wide = am & ((fl & splat(u8, mode_mask)) == splat(u8, wide_bits));
+        c.value[0][base..][0..W].* = f0 + load(f32, c.delta[0], base) * ek;
+        const wide = (fl & splat(u8, mode_mask)) == splat(u8, wide_bits);
         if (@reduce(.Or, wide)) {
             const wide_full = bitsOf(wide) == all_lanes;
             inline for (1..4) |l| {
@@ -1072,7 +1220,7 @@ pub const Motions = struct {
             }
         }
         // A tween still in its delay shows `from`.
-        const waiting = bitsOf(am & (local < zero));
+        const waiting = bitsOf(local < zero);
         if (waiting != 0) {
             for (0..W) |l| {
                 if (waiting & (@as(Bits, 1) << @intCast(l)) != 0) {
@@ -1085,29 +1233,77 @@ pub const Motions = struct {
             }
         }
 
-        // State changes and events of the plain tweens, and everything about the other slots, in slot order.
-        const fin_bits = bitsOf(am & over);
-        const loop_bits = bitsOf(am & (idx > load(u32, c.loop_index, base))) & ~fin_bits;
-        if (full and (fin_bits | loop_bits) == 0) return W;
-        const idx_arr: [W]u32 = idx;
-        var running: u32 = 0;
-        for (0..W) |l| {
-            const bit = @as(Bits, 1) << @intCast(l);
-            const n = base + l;
-            if (am_bits & bit != 0) {
-                if (fin_bits & bit != 0) {
-                    c.flags[n].state = .done;
-                    m.push(.completed, @intCast(n));
-                } else {
-                    running += 1;
-                    if (loop_bits & bit != 0) {
-                        c.loop_index[n] = idx_arr[l];
-                        if (c.flags[n].loop_events) m.push(.loop, @intCast(n));
-                    }
-                }
-            } else running += m.stepOne(&m.col, .of(&m.col), n, game, real);
+        // The tweens that finished or started a later loop.
+        const fin_bits = bitsOf(over);
+        const loop_bits = bitsOf(idx > load(u32, c.loop_index, base)) & ~fin_bits;
+        if ((fin_bits | loop_bits) != 0) {
+            const idx_arr: [W]u32 = idx;
+            var fb = fin_bits;
+            while (fb != 0) : (fb &= fb - 1) m.setBit(fin_set, c.slot_of[base + @ctz(fb)]);
+            var lb = loop_bits;
+            while (lb != 0) : (lb &= lb - 1) {
+                const l = @ctz(lb);
+                c.loop_index[base + l] = idx_arr[l];
+                if (c.flags[base + l].loop_events) m.setBit(loop_set, c.slot_of[base + l]);
+            }
         }
-        return running;
+        return W - @popCount(fin_bits);
+    }
+
+    // ---- the packed plain tweens ---------------------------------------------------------------------------------
+
+    /// Puts slot `i`, a plain tween that has just been armed, into `dn`.
+    fn denseInsert(m: *Motions, i: u32) void {
+        const c = &m.col;
+        const d = &c.dn;
+        const k = m.dense_len;
+        m.dense_len += 1;
+        c.dense_of[i] = k;
+        d.slot_of[k] = i;
+        d.elapsed[k] = c.elapsed[i];
+        d.delay[k] = c.delay[i];
+        d.duration[k] = c.duration[i];
+        d.loops[k] = c.loops[i];
+        d.loop_index[k] = c.loop_index[i];
+        d.flags[k] = c.flags[i];
+        d.ease[k] = c.ease[i];
+        for (0..4) |l| {
+            d.from[l][k] = c.from[l][i];
+            d.delta[l][k] = c.delta[l][i];
+            d.value[l][k] = c.value[l][i];
+        }
+    }
+
+    /// Takes slot `i` out of `dn` (the last tween takes its place). With `keep` its elapsed time, loop index and value go
+    /// back to the slot, which then reads and evaluates on its own arrays.
+    fn denseRemove(m: *Motions, i: u32, keep: bool) void {
+        const c = &m.col;
+        const d = &c.dn;
+        const k = c.dense_of[i];
+        if (keep) {
+            c.elapsed[i] = d.elapsed[k];
+            c.loop_index[i] = d.loop_index[k];
+            for (0..4) |l| c.value[l][i] = d.value[l][k];
+        }
+        c.dense_of[i] = none;
+        m.dense_len -= 1;
+        const last = m.dense_len;
+        if (k == last) return;
+        const moved = d.slot_of[last];
+        c.dense_of[moved] = k;
+        d.slot_of[k] = moved;
+        d.elapsed[k] = d.elapsed[last];
+        d.delay[k] = d.delay[last];
+        d.duration[k] = d.duration[last];
+        d.loops[k] = d.loops[last];
+        d.loop_index[k] = d.loop_index[last];
+        d.flags[k] = d.flags[last];
+        d.ease[k] = d.ease[last];
+        for (0..4) |l| {
+            d.from[l][k] = d.from[l][last];
+            d.delta[l][k] = d.delta[l][last];
+            d.value[l][k] = d.value[l][last];
+        }
     }
 
     // ---- events --------------------------------------------------------------------------------------------------
@@ -1212,7 +1408,6 @@ pub const Motions = struct {
                 .incremental => .incremental,
             },
         };
-        if (fast) m.fast_count += 1;
         c.kind[i] = spec.kind;
         c.ease[i] = o.ease;
         c.user[i] = o.user;
@@ -1223,6 +1418,7 @@ pub const Motions = struct {
         c.damping[i] = o.damping;
         c.seed[i] = if (spec.shape == .shake) (if (o.seed != 0) o.seed else m.rng.next()) else 0;
         if (!is_seq) _ = evalAt(&m.col, i, 0, false, 0);
+        if (fast) m.denseInsert(i) else if (!item) m.setBit(gen_set, i);
     }
 
     fn handleOf(m: *const Motions, i: u32) Handle {
@@ -1250,7 +1446,9 @@ pub const Motions = struct {
             m.release(ch);
             ch = next;
         }
-        if (isFast(c.flags[i].mode)) m.fast_count -= 1;
+        if (c.dense_of[i] != none) m.denseRemove(i, false);
+        m.clearBit(gen_set, i);
+        m.clearBit(done_set, i);
         c.flags[i].state = .free;
         c.generation[i] +%= 1;
         if (c.generation[i] == 0) c.generation[i] = 1;
@@ -1258,7 +1456,7 @@ pub const Motions = struct {
         m.free_len += 1;
     }
 
-    fn push(m: *Motions, kind: EventKind, i: u32) void {
+    noinline fn push(m: *Motions, kind: EventKind, i: u32) void {
         if (m.event_len == m.events.len) {
             m.events_dropped += 1;
             return;
@@ -1272,7 +1470,7 @@ pub const Motions = struct {
     /// next step.
     fn settle(m: *Motions, i: u32) void {
         _ = evalAt(&m.col, i, m.col.elapsed[i], false, 0);
-        m.col.flags[i].state = .done;
+        m.markDone(i);
         m.push(.completed, i);
     }
 
@@ -1295,6 +1493,7 @@ pub const Motions = struct {
     fn adopt(m: *Motions, parent: u32, ch: u32, start_time: f64) void {
         const c = &m.col;
         c.flags[ch].mode = .item;
+        m.clearBit(gen_set, ch);
         c.parent[ch] = parent;
         c.offset[ch] = start_time;
         c.next[ch] = none;
@@ -1310,12 +1509,54 @@ pub const Motions = struct {
 // Banks full of plain tweens, so most chunks are full, stepped by `step` and by `stepScalar`: every value, reading,
 // event and count must be the same bits.
 test "the vector step gives the slot by slot results" {
-    try equalSteps(&.{ .linear, .linear, .linear, .out_quad, .in_out_sine, .out_back, .in_cubic });
+    try equalSteps(&.{ .linear, .linear, .linear, .out_quad, .in_out_sine, .out_back, .in_cubic }, false);
     // One polynomial ease next to linear ones: the vector ease.
-    inline for (poly_eases) |pe| try equalSteps(&.{ .linear, pe, pe });
+    inline for (poly_eases) |pe| try equalSteps(&.{ .linear, pe, pe }, false);
 }
 
-fn equalSteps(eases: []const Ease) !void {
+// Plain tweens among shakes, punches, curves and sequences, with cancels, early completions and holds: the plain ones
+// come and go in the packed array while the general roots and the frees keep slot order.
+test "the vector step gives the slot by slot results in a mixed bank with churn" {
+    try equalSteps(&.{ .linear, .linear, .out_quad, .in_out_quad, .in_out_sine, .out_back, .in_cubic, .out_quint }, true);
+    try equalSteps(&.{.linear}, true);
+    try equalSteps(&.{ .out_cubic, .in_out_cubic, .in_quart }, true);
+}
+
+const test_keys = [_]curve_mod.Key{ curve_mod.Key.linear(0, 0), curve_mod.Key.linear(0.4, 2), curve_mod.Key.linear(1, 1) };
+
+/// Starts the same general motion in both banks: a shake, a punch, a curve tween, or a sequence with items. Returns how many
+/// handles it wrote to each array.
+fn startGeneralPair(a: *Motions, b: *Motions, ha: []Handle, hb: []Handle, rng: *Rng) !usize {
+    const dur: f32 = 0.125 * @as(f32, @floatFromInt(1 + rng.below(8)));
+    const loops: Loops = if (rng.below(3) == 0) .{ .count = 1 + rng.below(3) } else .once;
+    switch (rng.below(4)) {
+        0, 1, 2 => {
+            const spec: Spec = switch (rng.below(3)) {
+                0 => Spec.shake([2]f32, .{ 0, 1 }, .{ 3, 3 }, .{ .duration = dur, .frequency = 8, .loops = loops, .seed = rng.next() | 1, .user = rng.next(), .loop_events = rng.below(2) == 0 }),
+                1 => Spec.punch(f32, 0, 5, .{ .duration = dur, .frequency = 4, .damping = 1, .loops = loops, .user = rng.next() }),
+                else => Spec.tween(f32, 0, 10, .{ .duration = dur, .curve = .{ .keys = &test_keys }, .loops = loops, .loop_events = rng.below(2) == 0 }),
+            };
+            ha[0] = try a.start(spec);
+            hb[0] = try b.start(spec);
+            return 1;
+        },
+        else => {
+            const opt: Options = .{ .loops = loops, .loop_events = rng.below(2) == 0, .user = rng.next() };
+            ha[0] = try a.sequence(opt);
+            hb[0] = try b.sequence(opt);
+            var n: usize = 1;
+            for (0..1 + rng.below(3)) |_| {
+                const spec = Spec.tween(f32, 0, 1, .{ .duration = 0.125 * @as(f32, @floatFromInt(1 + rng.below(4))), .ease = .in_out_quad });
+                ha[n] = try a.append(ha[0], spec);
+                hb[n] = try b.append(hb[0], spec);
+                n += 1;
+            }
+            return n;
+        },
+    }
+}
+
+fn equalSteps(eases: []const Ease, mixed: bool) !void {
     const gpa = std.testing.allocator;
     var a = try Motions.init(gpa, .{ .capacity = 203, .event_capacity = 40 });
     defer a.deinit(gpa);
@@ -1325,10 +1566,15 @@ fn equalSteps(eases: []const Ease) !void {
     var ha: [203]Handle = undefined;
     var hb: [203]Handle = undefined;
     var live: usize = 0;
+    var holds: [203]u8 = @splat(0);
     for (0..150) |round| {
         // Start a few more now and then: reuses freed slots, and mixes kinds, delays, loops and clocks.
         for (0..if (round == 0) 190 else rng.below(4)) |_| {
             if (live == ha.len) break;
+            if (mixed and live + 5 <= ha.len and rng.below(3) == 0) {
+                live += try startGeneralPair(&a, &b, ha[live..], hb[live..], &rng);
+                continue;
+            }
             var spec: Spec = switch (rng.below(5)) {
                 0 => Spec.tween([2]f32, .{ 0, 1 }, .{ 5, -3 }, .{}),
                 1 => Spec.tween(Rgba, .{ .r = 0, .g = 40, .b = 0 }, .{ .r = 255, .g = 100, .b = 9 }, .{}),
@@ -1366,9 +1612,32 @@ fn equalSteps(eases: []const Ease) !void {
             else => 0.03 * rng.float01(),
         };
         const dr: f32 = if (rng.below(2) == 0) 0.0625 else 0.02 * rng.float01();
+        if (mixed and live > 0) {
+            // Both banks get the same call on the same handle.
+            for (0..rng.below(4)) |_| {
+                const at = rng.below(@intCast(live));
+                switch (rng.below(6)) {
+                    0 => try std.testing.expectEqual(b.cancel(hb[at]), a.cancel(ha[at])),
+                    1 => try std.testing.expectEqual(b.complete(hb[at]), a.complete(ha[at])),
+                    2 => {
+                        const held = a.hold(ha[at]);
+                        try std.testing.expectEqual(b.hold(hb[at]), held);
+                        if (held) holds[at] += 1;
+                    },
+                    3 => if (holds[at] > 0) {
+                        holds[at] -= 1;
+                        a.unhold(ha[at]);
+                        b.unhold(hb[at]);
+                    },
+                    else => {},
+                }
+            }
+        }
         try std.testing.expectEqual(b.stepScalar(dt, dr), a.step(dt, dr));
         try std.testing.expectEqual(b.event_len, a.event_len);
-        while (a.pollEvent()) |ea| {
+        // The mixed runs let the ring fill up now and then, to compare what is dropped as well.
+        while (!(mixed and round % 3 != 0)) {
+            const ea = a.pollEvent() orelse break;
             const eb = b.pollEvent().?;
             try std.testing.expectEqual(eb, ea);
         }
@@ -1387,6 +1656,7 @@ fn equalSteps(eases: []const Ease) !void {
             }
         }
     }
+    if (mixed) try std.testing.expect(a.events_dropped > 0);
 }
 
 test {
