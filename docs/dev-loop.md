@@ -496,7 +496,7 @@ A GPU that has nothing to do between frames lowers its clock. Under a 60 Hz cap 
   waits of GPU sync. `uncap-off` and `gpu-sync-off` end it.
 - **What changes.** The swapchain switches from vsync to IMMEDIATE, or MAILBOX when the window cannot do that, and the pacing hint of
   `Config.frame_cap_hz` is cleared (`host.power.setUncapped`). On Android the display rate request (`ANativeWindow_setFrameRate`) is cleared too. Android's Vulkan offers MAILBOX and not
-  IMMEDIATE, so a phone measures with MAILBOX: the GPU renders back to back and the compositor shows the newest frame. The game's own mode returns when the measurement ends, and a switch that fails is tried again once a second. With no measurement on,
+  IMMEDIATE, so a phone measures with MAILBOX: the GPU should render back to back and the compositor show the newest frame. That is the expected result and has not been measured on the phone yet; an OEM compositor may still pace MAILBOX. The game's own mode returns when the measurement ends, and a switch that fails is tried again once a second. With no measurement on,
   nothing differs. `gk-ctl profile` reports `uncap` and `present_mode`. Immediate present can tear, so look at pictures with the
   measurement off.
 - **Off switch.** `Config.uncap_when_measuring = false` keeps the game's present mode.
@@ -516,17 +516,17 @@ span over it: a `busy` well under 0.5 means the GPU sat idle and may have downcl
 ```
 
 `measuring` is the profiler's request and `active` says the host has switched for it (`active` is true after a switch to the same mode too, so read `mode`).
-On a phone `mode` is `mailbox` and `interval_ms` is the real frame time: a compositor that still paces MAILBOX shows as an interval near 16.7 ms, and `busy` stays low.
+On a phone `mode` is `mailbox` and `interval_ms` is the real frame time: a compositor that still paces MAILBOX (some OEMs may) shows as an interval near 16.7 ms, and `busy` stays low.
 `clock` is the NVIDIA graphics clock from NVML (`libnvidia-ml.so.1`, `nvml.dll`), loaded with `dlopen` on a thread, started with the first measurement or the first `get gpu`, that reads it once
 a second (it needs no root, and the frame never waits for it). It reads the first NVIDIA device. With another GPU, no NVIDIA driver
 or no library, `source` is `none`, `state` says why (`library_missing`, `no_device`, ...) and `mhz` is null; nothing else changes. The clock
 is a once-a-second sample, so read it after a few seconds of measuring. `lowest_mhz` is the lowest value since the measurement began: a
 number far under `max_mhz` there, with `busy` low, is the downclock this section is about.
 
-**On a phone** `clock` reads the GPU's devfreq node (`/sys/class/devfreq/<name>/cur_freq`, with `max_freq`, in Hz, shown in MHz) with `source` `devfreq`. Most
+**On a phone** `clock` reads the GPU's devfreq node (`/sys/class/devfreq/<name>/cur_freq`, with `max_freq`, in Hz, shown in MHz) with `source` `devfreq`. The node is the one named `*.mali`, `*.gpu` or `*kgsl-3d0` (bus bandwidth nodes such as `qcom,gpubw` are skipped, as is any reading under 1 MHz), with `/sys/class/misc/mali0/device` as a fallback. Most
 phones' SELinux policy hides it from an app, and then `source` is `none` and `state` is `no_device` (no readable GPU node) or `read_failed`: the clock is unavailable
-from the app, and the number to trust is `busy`, which should reach 0.95 or more while uncapped. The same nodes can be read from the shell without root on some phones
-(`adb shell cat /sys/class/devfreq/*/cur_freq`). Uncapped rendering heats a phone fast, so keep rows short (about 240 frames) and log the thermal headroom. A phone that
+from the app, and the number to trust is `busy`, which is expected to reach 0.95 or more while uncapped (to be confirmed on the phone). The same nodes can be read from the shell without root on some phones
+(`adb shell cat /sys/class/devfreq/*/cur_freq`). Uncapped rendering heats a phone fast, so keep rows short (about 240 frames) and log the thermal headroom between rows: `host.power` refreshes it only every 10 s, so it cannot follow a short row. A phone that
 still throttles under uncap can be steadied with `adb shell cmd power set-fixed-performance-mode-enabled true` (API 30, no root; it fixes the CPU and GPU clocks at a
 sustainable point, not the peak), and `false` to end it.
 
