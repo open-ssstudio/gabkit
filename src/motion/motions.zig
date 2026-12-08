@@ -561,6 +561,63 @@ const poly_eases = [_]Ease{
     .in_out_quint,
 };
 
+/// `easeProgress` for a whole vector of one ease that is not linear and not one of the powers (`poly_eases`), bit for bit.
+fn vectorEase(comptime ease: Ease) *const fn (VF) VF {
+    return &struct {
+        noinline fn f(t: VF) VF {
+            return clampedVec(ease, t);
+        }
+    }.f;
+}
+
+inline fn clampedVec(comptime ease: Ease, t: VF) VF {
+    const zero: VF = @splat(0);
+    const one: VF = @splat(1);
+    // Lanes outside 0 to 1 are `easeProgress`'s clamps; the ease sees a harmless value there.
+    const inside = (t > zero) & (t < one);
+    const y = motion.evaluateVec(ease, W, @select(f32, inside, t, @as(VF, @splat(0.5))));
+    return @select(f32, t <= zero, zero, @select(f32, t >= one, one, y));
+}
+
+const EaseKind = enum(u8) {
+    /// Not linear: no vector version (a value that is not a named ease).
+    scalar,
+    /// The powers of `t`, in `poly_eases`: evaluated in place.
+    power,
+    /// Back, circ and bounce: evaluated in place.
+    cheap,
+    /// The sine, exponential and elastic eases: a vector of `dmath` work, through `ease_vector`.
+    costly,
+};
+
+/// By the value of an `Ease`.
+const ease_kind = blk: {
+    var table: [256]EaseKind = @splat(.scalar);
+    for (std.enums.values(Ease)) |ease| {
+        var power = false;
+        for (poly_eases) |pe| power = power or ease == pe;
+        table[@backingInt(ease)] = if (power) .power else switch (ease) {
+            .linear, .custom_curve => .scalar,
+            .in_back, .out_back, .in_out_back, .in_circ, .out_circ, .in_out_circ, .in_bounce, .out_bounce, .in_out_bounce => .cheap,
+            else => .costly,
+        };
+    }
+    break :blk table;
+};
+
+/// Fewer lanes than this of a costly ease are evaluated one by one.
+const min_costly_lanes: u32 = 3;
+
+/// By the value of an `Ease`: the vector function of a costly one.
+const ease_vector = blk: {
+    var table: [256]?*const fn (VF) VF = @splat(null);
+    @setEvalBranchQuota(10_000);
+    for (std.enums.values(Ease)) |ease| {
+        if (ease_kind[@backingInt(ease)] == .costly) table[@backingInt(ease)] = vectorEase(ease);
+    }
+    break :blk table;
+};
+
 inline fn polyVec(comptime n: comptime_int, t: VF) VF {
     var r: VF = @splat(1);
     inline for (0..n) |_| r *= t;
@@ -946,10 +1003,13 @@ pub const Motions = struct {
     /// The current value as `T` (see `Spec.tween`); null for a stale handle, a sequence or a different kind.
     pub fn get(m: *const Motions, comptime T: type, h: Handle) ?T {
         // A plain tween keeps its value in the arrays of its own: no need to build a full `Reading`.
+        const c = &m.col;
+        // A slot in `dn` is running, and its generation is that of the handle if the handle is not stale.
+        if (h.index < c.flags.len and c.generation[h.index] == h.generation) {
+            const k = c.dense_of[h.index];
+            if (k != none) return if (c.kind[h.index] == kindOf(T)) fromLanes(T, denseLanes(&c.dn, k)) else null;
+        }
         if (m.slotIndex(h)) |i| {
-            const c = &m.col;
-            const k = c.dense_of[i];
-            if (k != none) return if (c.kind[i] == kindOf(T)) fromLanes(T, denseLanes(&c.dn, k)) else null;
             if (isFast(c.flags[i].mode)) return if (c.kind[i] == kindOf(T)) fromLanes(T, c.lanes(i)) else null;
         }
         const r = m.read(h) orelse return null;
@@ -1175,32 +1235,36 @@ pub const Motions = struct {
         var e: VF = @floatCast(t);
         const ease_v: V8 = load(u8, std.mem.sliceAsBytes(c.ease), base);
         const shaped_mask = ease_v != splat(u8, @backingInt(Ease.linear));
+        var lone: Bits = 0;
         if (bitsOf(shaped_mask) != 0) {
-            // Lanes that share a polynomial ease are evaluated together, whatever the other lanes do; the rest go one by one.
+            // Lanes that share an ease are evaluated together, whatever the other lanes do; an ease no vector version
+            // exists for (a value outside the named ones) goes one by one.
             var rest = shaped_mask;
-            var lone: Bits = 0;
             while (bitsOf(rest) != 0) {
                 const first = c.ease[base + @ctz(bitsOf(rest))];
                 const same = rest & (ease_v == splat(u8, @backingInt(first)));
                 rest = rest & ~same;
-                switch (first) {
-                    inline .unset, .in_quad, .out_quad, .in_out_quad, .in_cubic, .out_cubic, .in_out_cubic, .in_quart, .out_quart, .in_out_quart, .in_quint, .out_quint, .in_out_quint => |pe| {
-                        const zero_f: VF = @splat(0);
-                        const one_f: VF = @splat(1);
-                        const y = @select(f32, e <= zero_f, zero_f, @select(f32, e >= one_f, one_f, polyEase(pe, e)));
-                        e = @select(f32, same, y, e);
+                switch (ease_kind[@backingInt(first)]) {
+                    .power => inline for (poly_eases) |pe| {
+                        if (first == pe) {
+                            const zero_f: VF = @splat(0);
+                            const one_f: VF = @splat(1);
+                            const y = @select(f32, e <= zero_f, zero_f, @select(f32, e >= one_f, one_f, polyEase(pe, e)));
+                            e = @select(f32, same, y, e);
+                        }
                     },
-                    else => lone |= bitsOf(same),
+                    .cheap => switch (first) {
+                        inline .in_back, .out_back, .in_out_back, .in_circ, .out_circ, .in_out_circ, .in_bounce, .out_bounce, .in_out_bounce => |pe| e = @select(f32, same, clampedVec(pe, e), e),
+                        else => unreachable,
+                    },
+                    // Evaluating a vector costs the same for one lane as for all: a few lanes are better done on their own.
+                    .costly => if (@popCount(bitsOf(same)) >= min_costly_lanes) {
+                        e = @select(f32, same, ease_vector[@backingInt(first)].?(e), e);
+                    } else {
+                        lone |= bitsOf(same);
+                    },
+                    .scalar => lone |= bitsOf(same),
                 }
-            }
-            if (lone != 0) {
-                var e_arr: [W]f32 = e;
-                var lb = lone;
-                while (lb != 0) : (lb &= lb - 1) {
-                    const l = @ctz(lb);
-                    e_arr[l] = easeProgress(c.ease[base + l], e_arr[l]);
-                }
-                e = e_arr;
             }
         }
         const incr = (fl & splat(u8, loop_mask)) == splat(u8, incr_bits);
@@ -1217,6 +1281,18 @@ pub const Motions = struct {
             inline for (1..4) |l| {
                 const f = load(f32, c.from[l], base);
                 storeMasked(f32, c.value[l], base, wide, wide_full, f + load(f32, c.delta[l], base) * ek);
+            }
+        }
+        // The lanes of an ease with no vector version (or too few lanes of it): `e` is not theirs yet.
+        if (lone != 0) {
+            const e_arr: [W]f32 = e;
+            const k_arr: [W]f32 = k;
+            var lb = lone;
+            while (lb != 0) : (lb &= lb - 1) {
+                const l = @ctz(lb);
+                const ep = easeProgress(c.ease[base + l], e_arr[l]);
+                const lanes: usize = if (c.flags[base + l].mode == .fast_wide) 4 else 1;
+                for (0..lanes) |j| c.value[j][base + l] = c.from[j][base + l] + c.delta[j][base + l] * (ep + k_arr[l]);
             }
         }
         // A tween still in its delay shows `from`.

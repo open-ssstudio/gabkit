@@ -136,6 +136,139 @@ pub fn cos(x: f32) f32 {
     return narrow(v);
 }
 
+// ---- the same functions for whole vectors --------------------------------------------------------------------------
+//
+// `sinV`, `cosV` and `exp2V` give, in every lane, the bits of `sin`, `cos` and `exp2` for that lane's argument: the same
+// binary64 operations in the same order (no fused multiply-add), with every branch turned into a selection between both
+// sides. Lanes whose argument the scalar function handles in a different way than the common one (NaN, infinity, a
+// magnitude above 2^20 for the trigonometric ones) are computed by the scalar function.
+
+fn hornerV(comptime n: usize, x: @Vector(n, f64), comptime coefficients: []const f64) @Vector(n, f64) {
+    var result: @Vector(n, f64) = @splat(coefficients[coefficients.len - 1]);
+    inline for (1..coefficients.len) |i| {
+        result = @as(@Vector(n, f64), @splat(coefficients[coefficients.len - 1 - i])) + x * result;
+    }
+    return result;
+}
+
+fn nearestIntV(comptime n: usize, x: @Vector(n, f64)) @Vector(n, i32) {
+    const integer: @Vector(n, i32) = @intFromFloat(x);
+    const fraction = x - @as(@Vector(n, f64), @floatFromInt(integer));
+    const odd = (integer & @as(@Vector(n, i32), @splat(1))) != @as(@Vector(n, i32), @splat(0));
+    const half: @Vector(n, f64) = @splat(0x1p-1);
+    const up = (fraction > half) | ((fraction == half) & odd);
+    const down = (fraction < -half) | ((fraction == -half) & odd);
+    const one: @Vector(n, i32) = @splat(1);
+    const zero: @Vector(n, i32) = @splat(0);
+    return integer + @select(i32, up, one, zero) - @select(i32, down, one, zero);
+}
+
+fn sinePolyV(comptime n: usize, r: @Vector(n, f64)) @Vector(n, f64) {
+    const r2 = r * r;
+    return r + (r * r2) * hornerV(n, r2, &.{
+        -0x1.5555555555555p-3, 0x1.1111111111111p-7,   -0x1.a01a01a01a01ap-13,
+        0x1.71de3a556c734p-19, -0x1.ae64567f544e4p-26, 0x1.6124613a86d09p-33,
+    });
+}
+
+fn cosinePolyV(comptime n: usize, r: @Vector(n, f64)) @Vector(n, f64) {
+    const r2 = r * r;
+    return @as(@Vector(n, f64), @splat(0x1p0)) + r2 * hornerV(n, r2, &.{
+        -0x1p-1,                0x1.5555555555555p-5,   -0x1.6c16c16c16c17p-10,
+        0x1.a01a01a01a01ap-16,  -0x1.27e4fb7789f5cp-22, 0x1.1eed8eff8d898p-29,
+        -0x1.93974a8c07c9dp-37,
+    });
+}
+
+fn narrowV(comptime n: usize, x: @Vector(n, f64)) @Vector(n, f32) {
+    return @select(f32, x != x, @as(@Vector(n, f32), @splat(nan32)), @as(@Vector(n, f32), @floatCast(x)));
+}
+
+/// The polynomials of the reduced argument of `x` (the magnitude, at most 2^20 and finite), and the quadrant.
+fn reduceV(comptime n: usize, x: @Vector(n, f64)) struct { quadrant: @Vector(n, u32), sine: @Vector(n, f64), cosine: @Vector(n, f64) } {
+    const Vd = @Vector(n, f64);
+    const small = x <= @as(Vd, @splat(quarter_pi));
+    const m = nearestIntV(n, x * @as(Vd, @splat(two_over_pi)));
+    const k: Vd = @floatFromInt(m);
+    const reduced = (x - k * @as(Vd, @splat(0x1.921fb544p0))) - k * @as(Vd, @splat(0x1.0b4611a626331p-34));
+    const angle = @select(f64, small, x, reduced);
+    const q: @Vector(n, u32) = @bitCast(@select(i32, small, @as(@Vector(n, i32), @splat(0)), m));
+    return .{ .quadrant = q & @as(@Vector(n, u32), @splat(3)), .sine = sinePolyV(n, angle), .cosine = cosinePolyV(n, angle) };
+}
+
+fn negateV(comptime n: usize, v: @Vector(n, f64), neg: @Vector(n, bool)) @Vector(n, f64) {
+    return @select(f64, neg, -v, v);
+}
+
+pub fn sinV(comptime n: usize, x: @Vector(n, f32)) @Vector(n, f32) {
+    const Vd = @Vector(n, f64);
+    const xd: Vd = x;
+    const abs_x = @abs(xd);
+    const special = (x != x) | (abs_x == @as(Vd, @splat(infinity)));
+    const big = abs_x > @as(Vd, @splat(0x1p20));
+    const odd = special | big;
+    const r = reduceV(n, @select(f64, odd, @as(Vd, @splat(0)), abs_x));
+    const q = r.quadrant;
+    const q0 = q == @as(@Vector(n, u32), @splat(0));
+    const q1 = q == @as(@Vector(n, u32), @splat(1));
+    const q2 = q == @as(@Vector(n, u32), @splat(2));
+    const v = @select(f64, q0, r.sine, @select(f64, q1, r.cosine, @select(f64, q2, -r.sine, -r.cosine)));
+    const sign: @Vector(n, u32) = @as(@Vector(n, u32), @bitCast(x)) >> @as(@Vector(n, u5), @splat(31));
+    var out = @select(f32, special, @as(@Vector(n, f32), @splat(nan32)), narrowV(n, negateV(n, v, sign != @as(@Vector(n, u32), @splat(0)))));
+    if (@reduce(.Or, big & !special)) {
+        var arr: [n]f32 = out;
+        const xs: [n]f32 = x;
+        const fix: [n]bool = big & !special;
+        for (0..n) |l| if (fix[l]) {
+            arr[l] = sin(xs[l]);
+        };
+        out = arr;
+    }
+    return out;
+}
+
+pub fn cosV(comptime n: usize, x: @Vector(n, f32)) @Vector(n, f32) {
+    const Vd = @Vector(n, f64);
+    const xd: Vd = x;
+    const abs_x = @abs(xd);
+    const special = (x != x) | (abs_x == @as(Vd, @splat(infinity)));
+    const big = abs_x > @as(Vd, @splat(0x1p20));
+    const odd = special | big;
+    const r = reduceV(n, @select(f64, odd, @as(Vd, @splat(0)), abs_x));
+    const q = r.quadrant;
+    const q0 = q == @as(@Vector(n, u32), @splat(0));
+    const q1 = q == @as(@Vector(n, u32), @splat(1));
+    const q2 = q == @as(@Vector(n, u32), @splat(2));
+    const v = @select(f64, q0, r.cosine, @select(f64, q1, -r.sine, @select(f64, q2, -r.cosine, r.sine)));
+    var out = @select(f32, special, @as(@Vector(n, f32), @splat(nan32)), narrowV(n, v));
+    if (@reduce(.Or, big & !special)) {
+        var arr: [n]f32 = out;
+        const xs: [n]f32 = x;
+        const fix: [n]bool = big & !special;
+        for (0..n) |l| if (fix[l]) {
+            arr[l] = cos(xs[l]);
+        };
+        out = arr;
+    }
+    return out;
+}
+
+pub fn exp2V(comptime n: usize, x: @Vector(n, f32)) @Vector(n, f32) {
+    const Vd = @Vector(n, f64);
+    const is_nan = x != x;
+    const high = x >= @as(@Vector(n, f32), @splat(128));
+    const low = x < @as(@Vector(n, f32), @splat(-150));
+    const common = !(is_nan | high | low);
+    const xd: Vd = @select(f32, common, x, @as(@Vector(n, f32), @splat(0)));
+    const m = nearestIntV(n, xd);
+    const r = (xd - @as(Vd, @floatFromInt(m))) * @as(Vd, @splat(ln2));
+    const e = hornerV(n, r, &exp_taylor);
+    const biased: @Vector(n, u64) = @intCast(m + @as(@Vector(n, i32), @splat(1023)));
+    const scale: Vd = @bitCast(biased << @as(@Vector(n, u6), @splat(52)));
+    const value = narrowV(n, e * scale);
+    return @select(f32, is_nan, @as(@Vector(n, f32), @splat(nan32)), @select(f32, high, @as(@Vector(n, f32), @splat(@floatCast(infinity))), @select(f32, low, @as(@Vector(n, f32), @splat(0)), value)));
+}
+
 pub fn sincos(x: f32) SinCos {
     const pair = trig(x);
     return .{ .sin = narrow(pair.sin), .cos = narrow(pair.cos) };

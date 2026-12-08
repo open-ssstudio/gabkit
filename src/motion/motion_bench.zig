@@ -2,7 +2,7 @@
 //! stepped at 60 Hz. Cases at 1,000, 10,000 and 64,000 slots:
 //!
 //! - `plain`: N linear f32 tweens from 0 to 10 over 100 s, none finishing. The setup of the LitMotion comparison.
-//! - `eased`: the plain case with `out_quad`, a non-linear ease, which the vector step finishes one tween at a time.
+//! - `eased`: the plain case with `out_quad`, a non-linear ease, which the vector step evaluates with vector arithmetic too.
 //! - `vec2` and `color`: N linear vec2 tweens, N linear colour tweens (four lanes), none finishing, read with `get`.
 //! - `sparse`: the plain case with only N of 64,000 slots in use, to see what a mostly empty bank costs.
 //! - `mixed`: tweens with eases, delays, endless yoyo loops, shakes, punches and four-slot sequences (about 45 percent of

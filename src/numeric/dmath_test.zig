@@ -228,3 +228,43 @@ test "dmath exp2 is exact on integers and stays within one ulp of pow(2, x)" {
     }
     try std.testing.expect(worst <= 1);
 }
+
+test "dmath vector sin, cos and exp2 give the bits of the scalar functions" {
+    const specials = [_]f32{
+        0,                           -0.0,                   1,                      -1,
+        0.5,                         std.math.pi,            std.math.pi / 2.0,      std.math.pi / 4.0,
+        0x1p20,                      0x1p20 + 2,             -0x1p20,                1e30,
+        -1e30,                       std.math.floatMax(f32), std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        -std.math.floatTrueMin(f32), 128,                    127.99999,              -150,
+        -150.00002,                  -149.99998,             std.math.inf(f32),      -std.math.inf(f32),
+        std.math.nan(f32),           0.99999994,             1.0000001,              22.6,
+    };
+    var rng = Rng.init(11);
+    inline for (.{ 4, 8 }) |n| {
+        var xs: [n]f32 = undefined;
+        var count: usize = 0;
+        var step: usize = 0;
+        while (step < 40_000) : (step += 1) {
+            for (&xs, 0..) |*x, l| {
+                x.* = switch (step % 4) {
+                    // Dense sweeps of the arguments the eases use and wider.
+                    0 => (@as(f32, @floatFromInt((step * n + l) % 40_000)) - 20_000) / 800.0,
+                    1 => @bitCast(@as(u32, @truncate(rng.next()))),
+                    2 => (rng.float01() - 0.5) * 64,
+                    else => specials[(step * n + l) % specials.len],
+                };
+            }
+            const v: @Vector(n, f32) = xs;
+            const s: [n]f32 = dm.sinV(n, v);
+            const c: [n]f32 = dm.cosV(n, v);
+            const e: [n]f32 = dm.exp2V(n, v);
+            for (xs, 0..) |x, l| {
+                try std.testing.expectEqual(@as(u32, @bitCast(dm.sin(x))), @as(u32, @bitCast(s[l])));
+                try std.testing.expectEqual(@as(u32, @bitCast(dm.cos(x))), @as(u32, @bitCast(c[l])));
+                try std.testing.expectEqual(@as(u32, @bitCast(dm.exp2(x))), @as(u32, @bitCast(e[l])));
+                count += 1;
+            }
+        }
+        try std.testing.expect(count > 0);
+    }
+}

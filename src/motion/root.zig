@@ -184,6 +184,117 @@ pub fn evaluate(ease: Ease, t: f32) f32 {
     };
 }
 
+fn splatV(comptime n: usize, x: f32) @Vector(n, f32) {
+    return @splat(x);
+}
+
+fn polyV(comptime n: comptime_int, comptime lanes: usize, t: @Vector(lanes, f32)) @Vector(lanes, f32) {
+    var r: @Vector(lanes, f32) = @splat(1);
+    inline for (0..n) |_| r *= t;
+    return r;
+}
+
+fn bounceOutV(comptime n: usize, t: @Vector(n, f32)) @Vector(n, f32) {
+    const n1: f32 = 7.5625;
+    const d1: f32 = 2.75;
+    const a = splatV(n, n1) * t * t;
+    const ua = t - splatV(n, 1.5 / d1);
+    const b = splatV(n, n1) * ua * ua + splatV(n, 0.75);
+    const ub = t - splatV(n, 2.25 / d1);
+    const c = splatV(n, n1) * ub * ub + splatV(n, 0.9375);
+    const uc = t - splatV(n, 2.625 / d1);
+    const d = splatV(n, n1) * uc * uc + splatV(n, 0.984375);
+    return @select(f32, t < splatV(n, 1 / d1), a, @select(f32, t < splatV(n, 2 / d1), b, @select(f32, t < splatV(n, 2.5 / d1), c, d)));
+}
+
+/// `evaluate(ease, t)` for every lane of `t`, bit for bit: the same operations in the same order, each branch as a
+/// selection between its two sides, and `dmath.sinV`, `cosV` and `exp2V` for the trigonometric and exponential eases.
+/// Lanes may be any finite value (and `evaluate` is what a non-finite lane gets as well, except where noted by `dmath`).
+pub fn evaluateVec(comptime ease: Ease, comptime n: usize, t: @Vector(n, f32)) @Vector(n, f32) {
+    const V = @Vector(n, f32);
+    const pi: f32 = math.pi;
+    const zero: V = @splat(0);
+    const one: V = @splat(1);
+    const half: V = @splat(0.5);
+    return switch (ease) {
+        .unset, .out_quad => one - polyV(2, n, one - t),
+        .linear, .custom_curve => t,
+        .in_sine => one - dmath.cosV(n, t * splatV(n, pi) / splatV(n, 2)),
+        .out_sine => dmath.sinV(n, t * splatV(n, pi) / splatV(n, 2)),
+        .in_out_sine => -(dmath.cosV(n, splatV(n, pi) * t) - one) / splatV(n, 2),
+        .in_quad => polyV(2, n, t),
+        .in_out_quad => inOutPolyV(2, n, t),
+        .in_cubic => polyV(3, n, t),
+        .out_cubic => one - polyV(3, n, one - t),
+        .in_out_cubic => inOutPolyV(3, n, t),
+        .in_quart => polyV(4, n, t),
+        .out_quart => one - polyV(4, n, one - t),
+        .in_out_quart => inOutPolyV(4, n, t),
+        .in_quint => polyV(5, n, t),
+        .out_quint => one - polyV(5, n, one - t),
+        .in_out_quint => inOutPolyV(5, n, t),
+        .in_expo => @select(f32, t == zero, zero, dmath.exp2V(n, splatV(n, 10) * t - splatV(n, 10))),
+        .out_expo => @select(f32, t == one, one, one - dmath.exp2V(n, splatV(n, -10) * t)),
+        .in_out_expo => blk: {
+            const low = t < half;
+            const arg = @select(f32, low, splatV(n, 20) * t - splatV(n, 10), splatV(n, -20) * t + splatV(n, 10));
+            const x = dmath.exp2V(n, arg);
+            const y = @select(f32, low, x / splatV(n, 2), (splatV(n, 2) - x) / splatV(n, 2));
+            break :blk @select(f32, t == zero, zero, @select(f32, t == one, one, y));
+        },
+        .in_circ => one - @sqrt(one - t * t),
+        .out_circ => @sqrt(one - polyV(2, n, t - one)),
+        .in_out_circ => @select(
+            f32,
+            t < half,
+            (one - @sqrt(one - polyV(2, n, splatV(n, 2) * t))) / splatV(n, 2),
+            (@sqrt(one - polyV(2, n, splatV(n, -2) * t + splatV(n, 2))) + one) / splatV(n, 2),
+        ),
+        .in_elastic => blk: {
+            const c4: f32 = 2 * pi / 3;
+            const y = -dmath.exp2V(n, splatV(n, 10) * t - splatV(n, 10)) * dmath.sinV(n, (t * splatV(n, 10) - splatV(n, 10.75)) * splatV(n, c4));
+            break :blk @select(f32, t == zero, zero, @select(f32, t == one, one, y));
+        },
+        .out_elastic => blk: {
+            const c4: f32 = 2 * pi / 3;
+            const y = dmath.exp2V(n, splatV(n, -10) * t) * dmath.sinV(n, (t * splatV(n, 10) - splatV(n, 0.75)) * splatV(n, c4)) + one;
+            break :blk @select(f32, t == zero, zero, @select(f32, t == one, one, y));
+        },
+        .in_out_elastic => blk: {
+            const c5: f32 = 2 * pi / 4.5;
+            const s = dmath.sinV(n, (splatV(n, 20) * t - splatV(n, 11.125)) * splatV(n, c5));
+            const low = t < half;
+            const e = dmath.exp2V(n, @select(f32, low, splatV(n, 20) * t - splatV(n, 10), splatV(n, -20) * t + splatV(n, 10)));
+            const y = @select(f32, low, -(e * s) / splatV(n, 2), (e * s) / splatV(n, 2) + one);
+            break :blk @select(f32, t == zero, zero, @select(f32, t == one, one, y));
+        },
+        .in_back => t * t * (splatV(n, default_overshoot + 1) * t - splatV(n, default_overshoot)),
+        .out_back => blk: {
+            const u = t - one;
+            break :blk u * u * (splatV(n, default_overshoot + 1) * u + splatV(n, default_overshoot)) + one;
+        },
+        .in_out_back => blk: {
+            const s: f32 = default_overshoot * 1.525;
+            // `dmath.pow(x, 2)` is the f32 product of x with itself.
+            const a = splatV(n, 2) * t;
+            const b = splatV(n, 2) * t - splatV(n, 2);
+            const lo = (a * a * ((splatV(n, s + 1) * splatV(n, 2)) * t - splatV(n, s))) / splatV(n, 2);
+            const hi = (b * b * (splatV(n, s + 1) * (t * splatV(n, 2) - splatV(n, 2)) + splatV(n, s)) + splatV(n, 2)) / splatV(n, 2);
+            break :blk @select(f32, t < half, lo, hi);
+        },
+        .in_bounce => one - bounceOutV(n, one - t),
+        .out_bounce => bounceOutV(n, t),
+        .in_out_bounce => @select(f32, t < half, (one - bounceOutV(n, one - splatV(n, 2) * t)) / splatV(n, 2), (one + bounceOutV(n, splatV(n, 2) * t - one)) / splatV(n, 2)),
+        _ => t,
+    };
+}
+
+fn inOutPolyV(comptime p: comptime_int, comptime n: usize, t: @Vector(n, f32)) @Vector(n, f32) {
+    const lo = splatV(n, 1 << (p - 1)) * polyV(p, n, t);
+    const hi = splatV(n, 1) - polyV(p, n, splatV(n, -2) * t + splatV(n, 2)) / splatV(n, 2);
+    return @select(f32, t < splatV(n, 0.5), lo, hi);
+}
+
 // ---- Catmull-Rom path ------------------------------------------------------------------------------------------
 
 pub const Vec3 = extern struct { x: f32, y: f32, z: f32 };
@@ -515,4 +626,74 @@ test {
     _ = arc;
     _ = @import("count.zig");
     _ = reward_flight;
+}
+
+fn nextDown(x: f32) f32 {
+    return @bitCast(@as(u32, @bitCast(x)) - 1);
+}
+
+fn nextUp(x: f32) f32 {
+    return @bitCast(@as(u32, @bitCast(x)) + 1);
+}
+
+test "every ease for a whole vector gives the bits of the scalar ease" {
+    var samples: std.ArrayList(f32) = .empty;
+    defer samples.deinit(std.testing.allocator);
+    const gpa = std.testing.allocator;
+    // A dense sweep, the ends, subnormals and values just under 1.
+    for (0..20_001) |i| try samples.append(gpa, @as(f32, @floatFromInt(i)) / 20_000);
+    var k: u32 = 1;
+    while (k <= 64) : (k += 1) {
+        try samples.append(gpa, @as(f32, @bitCast(k))); // subnormals
+        try samples.append(gpa, @as(f32, @bitCast(0x0080_0000 + k))); // just above the smallest normal
+        var x: f32 = 1;
+        for (0..k) |_| x = nextDown(x);
+        try samples.append(gpa, x);
+    }
+    // The piece boundaries of the bounce, the halves and the exponential cut-offs, with their neighbours.
+    const edges = [_]f32{ 1.0 / 2.75, 2.0 / 2.75, 2.5 / 2.75, 0.5, 0.25, 0.75, 0.1, 0.9, 1.0 / 3.0 };
+    for (edges) |e| {
+        var lo = e;
+        var hi = e;
+        for (0..8) |_| {
+            try samples.append(gpa, lo);
+            try samples.append(gpa, hi);
+            lo = nextDown(lo);
+            hi = nextUp(hi);
+        }
+        // The bounce evaluates at one minus these and at twice them minus one as well.
+        try samples.append(gpa, 1 - e);
+        try samples.append(gpa, 2 * e - 1);
+        try samples.append(gpa, (1 - e) / 2);
+    }
+    var rng = @import("gk_rng").Rng.init(5);
+    for (0..20_000) |_| try samples.append(gpa, rng.float01());
+    // The step clamps to 0 to 1 before an ease runs, so nothing else is evaluated (a NaN from a square root of a negative
+    // number has no fixed sign).
+    var kept: usize = 0;
+    for (samples.items) |x| {
+        if (x >= 0 and x <= 1) {
+            samples.items[kept] = x;
+            kept += 1;
+        }
+    }
+    samples.shrinkRetainingCapacity(kept);
+
+    inline for (std.enums.values(Ease)) |ease| {
+        inline for (.{ 4, 8 }) |n| {
+            var at: usize = 0;
+            while (at < samples.items.len) : (at += n) {
+                var t: [n]f32 = undefined;
+                for (&t, 0..) |*x, l| x.* = samples.items[(at + l) % samples.items.len];
+                const v: [n]f32 = evaluateVec(ease, n, t);
+                for (t, v) |x, y| {
+                    const expected = evaluate(ease, x);
+                    std.testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(y))) catch |err| {
+                        std.debug.print("ease {s}, t = {x}: scalar {x}, vector {x}\n", .{ @tagName(ease), x, expected, y });
+                        return err;
+                    };
+                }
+            }
+        }
+    }
 }
