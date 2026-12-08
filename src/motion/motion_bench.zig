@@ -2,10 +2,12 @@
 //! stepped at 60 Hz. Cases at 1,000, 10,000 and 64,000 slots:
 //!
 //! - `plain`: N linear f32 tweens from 0 to 10 over 100 s, none finishing. The setup of the LitMotion comparison.
+//! - `eased`: the plain case with `out_quad`, a non-linear ease, which the vector step evaluates with vector arithmetic too.
 //! - `vec2` and `color`: N linear vec2 tweens, N linear colour tweens (four lanes), none finishing, read with `get`.
 //! - `sparse`: the plain case with only N of 64,000 slots in use, to see what a mostly empty bank costs.
 //! - `mixed`: tweens with eases, delays, endless yoyo loops, shakes, punches and four-slot sequences (about 45 percent of
 //!   the slots are plain root tweens), so a fast path for the plain case cannot hide a slowdown of the general path.
+//! - `mixed-grouped`: the same tweens as `mixed`, started in runs of 16 of one kind, so plain tweens sit next to each other.
 //! - `general`: only shakes, punches, four-slot sequences and tweens on a curve, so no slot takes a fast path.
 //!
 //! Per case it prints the median wall time of `step`, and of `step` plus a read of every motion's value into a heap object
@@ -34,6 +36,11 @@ fn startPlainVec2(bank: *Motions, hs: []Handle, n: u32) !u32 {
 
 fn startPlainColor(bank: *Motions, hs: []Handle, n: u32) !u32 {
     for (hs[0..n]) |*h| h.* = try bank.start(Spec.tween(motion.motions.Rgba, .{ .r = 0, .g = 40, .b = 80, .a = 255 }, .{ .r = 255, .g = 200, .b = 10, .a = 0 }, .{ .duration = 100, .ease = .linear }));
+    return n;
+}
+
+fn startPlainEased(bank: *Motions, hs: []Handle, n: u32) !u32 {
+    for (hs[0..n]) |*h| h.* = try bank.start(Spec.tween(f32, 0, 10, .{ .duration = 100, .ease = .out_quad }));
     return n;
 }
 
@@ -73,13 +80,13 @@ fn startGeneral(bank: *Motions, hs: []Handle, n: u32) !u32 {
 }
 
 /// Starts motions until the bank has `n` slots in use. Returns the number of readable (non-sequence) handles in `hs`.
-fn startMixed(bank: *Motions, hs: []Handle, n: u32) !u32 {
+fn startMixed(bank: *Motions, hs: []Handle, n: u32, group: u32) !u32 {
     const eases = [_]motion.Ease{ .linear, .in_quad, .out_cubic, .in_out_sine, .out_back, .in_out_quad };
     var count: u32 = 0;
     var k: u32 = 0;
     while (bank.used() < n) : (k += 1) {
         const left = n - bank.used();
-        switch (k % 8) {
+        switch ((k / group) % 8) {
             0, 1, 2 => hs[count] = try bank.start(Spec.tween(f32, 0, 10, .{ .duration = 100, .ease = eases[k % eases.len] })),
             3 => hs[count] = try bank.start(Spec.tween([2]f32, .{ 0, 1 }, .{ 10, 5 }, .{ .duration = 90, .delay = 4, .ease = .out_cubic })),
             4 => hs[count] = try bank.start(Spec.tween(f32, 0, 1, .{ .duration = 1, .loops = .infinite, .loop_type = .yoyo, .ease = .in_out_sine })),
@@ -168,11 +175,11 @@ fn median(xs: []f64) f64 {
     return xs[xs.len / 2];
 }
 
-const Case = enum { plain, vec2, color, mixed, general, sparse };
+const Case = enum { plain, eased, vec2, color, mixed, @"mixed-grouped", general, sparse };
 
 /// A game reads a value as its own type with `get`; the mixed bank has several, so it reads the lanes.
 inline fn readValue(bank: *const Motions, comptime which: Case, h: Handle, old: f32) f32 {
-    if (which == .mixed or which == .general) return if (bank.read(h)) |r| r.lanes[0] else old;
+    if (which == .mixed or which == .@"mixed-grouped" or which == .general) return if (bank.read(h)) |r| r.lanes[0] else old;
     return switch (which) {
         .vec2 => if (bank.get([2]f32, h)) |v| v[0] + v[1] else old,
         .color => if (bank.get(motion.motions.Rgba, h)) |c| @floatFromInt(@as(u32, c.r) + c.g + c.b + c.a) else old,
@@ -188,9 +195,11 @@ fn run(io: std.Io, gpa: std.mem.Allocator, comptime which: Case, n: u32, counter
     defer gpa.free(hs);
     const readable = switch (which) {
         .plain, .sparse => try startPlain(&bank, hs, n),
+        .eased => try startPlainEased(&bank, hs, n),
         .vec2 => try startPlainVec2(&bank, hs, n),
         .color => try startPlainColor(&bank, hs, n),
-        .mixed => try startMixed(&bank, hs, n),
+        .mixed => try startMixed(&bank, hs, n, 1),
+        .@"mixed-grouped" => try startMixed(&bank, hs, n, 16),
         .general => try startGeneral(&bank, hs, n),
     };
     const used = bank.used();
@@ -229,7 +238,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, comptime which: Case, n: u32, counter
     const bm = median(&both_ms);
     const si: f64 = @as(f64, @floatFromInt(c1 - c0)) / samples;
     const bi: f64 = @as(f64, @floatFromInt(c2 - c1)) / samples;
-    std.debug.print("{s:<6} {d:>6} {d:>9.4} {d:>8.2} {d:>10.4} {d:>8.2} {d:>11.0} {d:>7.1} {d:>11.0} {d:>7.1}\n", .{
+    std.debug.print("{s:<13} {d:>6} {d:>9.4} {d:>8.2} {d:>10.4} {d:>8.2} {d:>11.0} {d:>7.1} {d:>11.0} {d:>7.1}\n", .{
         @tagName(which), used, sm, sm * 1e6 / nf, bm, bm * 1e6 / nf, si, si / nf, bi, bi / nf,
     });
 }
@@ -240,15 +249,17 @@ pub fn main(init: std.process.Init) !void {
     pin();
     const counter = Counter.open();
     if (counter.fd < 0) std.debug.print("(no instruction counter: perf_event_open denied, instruction columns read 0)\n", .{});
-    // `slots` is the array `step` walks; a bank that splits cold data off has a second array, `cold`.
-    const hot = @sizeOf(@typeInfo(@FieldType(Motions, "slots")).pointer.child);
-    const cold = if (@hasField(Motions, "cold")) @sizeOf(@typeInfo(@FieldType(Motions, "cold")).pointer.child) else 0;
-    std.debug.print("A slot is {d} bytes ({d} in the array `step` walks, {d} cold). Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{ hot + cold, hot, cold, samples });
-    std.debug.print("{s:<6} {s:>6} {s:>9} {s:>8} {s:>10} {s:>8} {s:>11} {s:>7} {s:>11} {s:>7}\n", .{ "case", "slots", "step ms", "ns/slot", "step+rd ms", "ns/slot", "instr/step", "per slot", "instr s+rd", "per slot" });
+    // The bytes of every array of a slot together, from the allocation behind a bank.
+    var probe = try Motions.init(gpa, .{ .capacity = 1024 });
+    const bytes = if (@hasField(Motions, "mem")) probe.mem.len / 1024 else 0;
+    probe.deinit(gpa);
+    std.debug.print("A slot is {d} bytes. Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{ bytes, samples });
+    std.debug.print("{s:<13} {s:>6} {s:>9} {s:>8} {s:>10} {s:>8} {s:>11} {s:>7} {s:>11} {s:>7}\n", .{ "case", "slots", "step ms", "ns/slot", "step+rd ms", "ns/slot", "instr/step", "per slot", "instr s+rd", "per slot" });
     var sink: f32 = 0;
-    inline for ([_]Case{ .plain, .vec2, .color, .mixed, .general }) |which| {
+    inline for ([_]Case{ .plain, .vec2, .color, .mixed, .@"mixed-grouped", .general }) |which| {
         for ([_]u32{ 1_000, 10_000, 64_000 }) |n| try run(io, gpa, which, n, counter, &sink);
     }
+    for ([_]u32{ 10_000, 64_000 }) |n| try run(io, gpa, .eased, n, counter, &sink);
     for ([_]u32{ 100, 1_000 }) |n| try run(io, gpa, .sparse, n, counter, &sink);
     std.debug.print("\n(checksum {d})\n", .{sink});
 }

@@ -212,6 +212,119 @@ fn scenarioHash(clean: bool) !u64 {
     return got;
 }
 
+/// A second scenario, packed with plain tweens (no curve): every ease in runs of several tweens of the same one, all six
+/// value kinds, endless yoyo and incremental loops, a step of 1e30 seconds, zero-length tweens with a delay, and churn. It
+/// pins what a bank of plain tweens does, so the vector step must give what a slot by slot step gave.
+const expected_dense_hash: u64 = 0x3fa8bc45304a67eb;
+
+fn denseValue(comptime T: type, rng: *Rng) T {
+    return switch (T) {
+        f32 => lane(rng) * 0.37,
+        i32 => rng.range(-60, 60),
+        [2]f32, [3]f32, [4]f32 => blk: {
+            var v: T = undefined;
+            for (&v) |*x| x.* = lane(rng) * 0.37;
+            break :blk v;
+        },
+        m.Rgba => .{ .r = @intCast(rng.below(256)), .g = @intCast(rng.below(256)), .b = @intCast(rng.below(256)), .a = @intCast(rng.below(256)) },
+        else => unreachable,
+    };
+}
+
+fn denseSpec(rng: *Rng, k: usize) Spec {
+    const eases = std.enums.values(m.Ease);
+    var o: Options = .{};
+    // Five tweens in a row share an ease: a vector of four or eight tweens has three or more of one.
+    o.ease = eases[(k / 5) % eases.len];
+    const zero_length = rng.chance(0.07);
+    o.duration = if (zero_length) 0 else @as(f32, @floatFromInt(rng.range(2, 60))) * 0.05;
+    o.delay = if (zero_length) @as(f32, @floatFromInt(rng.range(1, 8))) * 0.05 else if (rng.chance(0.3)) @as(f32, @floatFromInt(rng.range(1, 10))) * 0.05 else 0;
+    o.loop_type = pick(rng, m.LoopType);
+    o.loops = if (rng.chance(0.4)) .once else if (!zero_length and rng.chance(0.3)) .infinite else .{ .count = rng.below(4) + 1 };
+    o.clock = if (rng.chance(0.25)) .real else .game;
+    o.loop_events = rng.chance(0.4);
+    o.user = if (rng.chance(0.5)) rng.next() else 0;
+    return switch (k % 6) {
+        0 => Spec.tween(f32, denseValue(f32, rng), denseValue(f32, rng), o),
+        1 => Spec.tween([2]f32, denseValue([2]f32, rng), denseValue([2]f32, rng), o),
+        2 => Spec.tween([3]f32, denseValue([3]f32, rng), denseValue([3]f32, rng), o),
+        3 => Spec.tween([4]f32, denseValue([4]f32, rng), denseValue([4]f32, rng), o),
+        4 => Spec.tween(m.Rgba, denseValue(m.Rgba, rng), denseValue(m.Rgba, rng), o),
+        else => Spec.tween(i32, denseValue(i32, rng), denseValue(i32, rng), o),
+    };
+}
+
+fn putAll(hs: *Hasher, b: *const Motions, h: Handle) !void {
+    hs.put(b.isActive(h));
+    const r = b.read(h);
+    hs.put(r);
+    // `get` is a shortcut for `read`: the same answer for every kind, whether the tween is running or finished.
+    inline for (.{ f32, [2]f32, [3]f32, [4]f32, m.Rgba, i32 }) |T| {
+        const via_read: ?T = if (r) |x| (if (x.kind == m.kindOf(T)) m.fromLanes(T, x.lanes) else null) else null;
+        const got: ?T = b.get(T, h);
+        try std.testing.expectEqual(via_read, got);
+        hs.put(@as(u8, if (got) |_| 1 else 0));
+        if (got) |v| hs.put(m.lanesOf(T, v));
+    }
+}
+
+fn denseHash() !u64 {
+    const gpa = std.testing.allocator;
+    var b = try Motions.init(gpa, .{ .capacity = 520, .event_capacity = 24, .seed = 7 });
+    defer b.deinit(gpa);
+    var rng = Rng.init(0xd3a5e);
+    var hs: Hasher = .{};
+    var log: [520]Handle = @splat(Handle.invalid);
+    var log_n: usize = 0;
+    var started: usize = 0;
+    const dts = [_]f32{ 0, 1.0 / 60.0, 1.0 / 60.0, 1.0 / 60.0, 0.0071, 0.1, 0.5, 2.0, 1e30, std.math.nan(f32), -1 };
+    for (0..420) |step_n| {
+        var ops: u32 = if (step_n < 150) 5 else rng.below(3);
+        while (ops > 0) : (ops -= 1) {
+            switch (rng.below(10)) {
+                0, 1, 2, 3, 4, 5 => {
+                    const r = b.start(denseSpec(&rng, started));
+                    started += 1;
+                    hs.put(@as(u8, if (r) |_| 1 else |_| 0));
+                    if (r) |h| {
+                        log[log_n % log.len] = h;
+                        log_n += 1;
+                    } else |_| {}
+                },
+                6, 7 => if (log_n > 0) {
+                    const h = log[rng.below(@intCast(@min(log_n, log.len)))];
+                    switch (rng.below(4)) {
+                        0 => hs.put(b.cancel(h)),
+                        1 => hs.put(b.complete(h)),
+                        2 => hs.put(b.cancelRoot(h)),
+                        else => hs.put(b.completeRoot(h)),
+                    }
+                },
+                else => {},
+            }
+        }
+        // Three steps of 1e30 seconds, and ordinary frames otherwise.
+        const dt_game = if (step_n == 60 or step_n == 200 or step_n == 330) 1e30 else dts[rng.below(dts.len)];
+        const running = b.step(dt_game, dts[rng.below(dts.len)]);
+        hs.put(running);
+        hs.put(b.used());
+        hs.put(b.events_dropped);
+        hs.put(b.pendingEvents());
+        var polled: [8]m.Event = undefined;
+        const n = b.pollEvents(&polled);
+        hs.put(n);
+        for (polled[0..n]) |e| hs.put(e);
+        for (log[0..@min(log_n, log.len)]) |h| try putAll(&hs, &b, h);
+    }
+    const got = hs.h.final();
+    if (got != expected_dense_hash) std.debug.print("dense golden hash: 0x{x}\n", .{got});
+    return got;
+}
+
+test "dense scenario hash" {
+    try std.testing.expectEqual(expected_dense_hash, try denseHash());
+}
+
 test "a delay of -0.0 reads as +0.0 at start, as every other slot does" {
     var b = try Motions.init(std.testing.allocator, .{ .capacity = 4 });
     defer b.deinit(std.testing.allocator);
