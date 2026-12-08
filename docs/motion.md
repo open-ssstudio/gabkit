@@ -37,6 +37,17 @@ ReleaseFast) times every transcendental ease against the old platform formulas: 
 as before (`dmath.exp2` replaces `pow(2, x)`), the elastic ones about 20 percent faster, the sine eases about 2 ns
 slower per call (roughly 5 ns against 2.6 ns on the development machine).
 
+**Cost of `step`.** `zig build motion-bench` (Linux only, not part of `test`, ReleaseFast; wall time under `~/ws/bin/gk-bench-lock`) steps banks of 1,000, 10,000 and 64,000 motions and prints the median time, the
+user instructions per step (`perf_event_open`) and the time to read every value too. A slot takes 256 bytes: an 80-byte hot record
+(time, `from`, `to - from`, value, delay, duration, loops and flags) and a 176-byte cold part (the spec, sequence links, the derived
+state of sequence items). A plain tween that starts from code and has no curve runs in the *fast* mode, which `step`
+evaluates from the hot record alone; sequences, their items, punches, shakes and curves take the general path, which reads
+both parts. On the development machine (i5-13600KF) 64,000 linear f32 tweens cost 2.9 ns each to step (79 instructions)
+and 4.7 ns with a `get` each. The general path costs about 12.5 ns per slot to step and 17 ns with a read (`general` case), and the
+mixed case of the bench, about 45 percent plain tweens, 8.6 ns per slot to step. `step` stops at the highest slot that is in use, so a bank
+with few live motions at low indices (a fresh bank) costs only those; after a burst, a long-lived motion at a high
+index keeps the walk as wide as that index.
+
 ### Values
 
 | Type | Kind | Notes |
