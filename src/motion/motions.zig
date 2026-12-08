@@ -21,6 +21,8 @@
 //! value from the bank's own `Rng`, seeded at `init`.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const root = @import("root");
 const motion = @import("root.zig");
 const curve_mod = @import("curve.zig");
 const Rng = @import("gk_rng").Rng;
@@ -203,10 +205,6 @@ pub fn lanesOf(comptime T: type, v: T) [4]f32 {
     };
 }
 
-fn channel(v: f32) u8 {
-    return @intFromFloat(std.math.clamp(@round(v), 0, 255));
-}
-
 pub fn fromLanes(comptime T: type, l: [4]f32) T {
     return switch (T) {
         f32 => l[0],
@@ -214,7 +212,7 @@ pub fn fromLanes(comptime T: type, l: [4]f32) T {
         [3]f32 => .{ l[0], l[1], l[2] },
         [4]f32 => l,
         Rgba => blk: {
-            // The four channels at once, whatever the code around it looks like.
+            // One vector rounding for the four channels: `@round` on single lanes is a library call.
             const v: @Vector(4, f32) = .{ l[0], l[1], l[2], l[3] };
             const ch: @Vector(4, u8) = @intFromFloat(std.math.clamp(@round(v), @as(@Vector(4, f32), @splat(0)), @as(@Vector(4, f32), @splat(255))));
             break :blk .{ .r = ch[0], .g = ch[1], .b = ch[2], .a = ch[3] };
@@ -264,12 +262,13 @@ const Dense = struct {
     value: [4][]f32,
 };
 
-/// Every field of a slot in its own array (a structure of arrays), allocated once in `init`. `step` over a plain tween
-/// reads the arrays of the first block only, and for a scalar one only lane 0 of `from`, `delta` and `value`. The second
-/// block is what the general path, events and the sequence tree need. `delay`, `duration`, `loops`, `ease`, `kind` and the
-/// flags are copies of the spec, which is immutable once a slot is armed.
+/// Every field of a slot in its own array (a structure of arrays), allocated once in `init`. The first block is the
+/// timing and the value of a tween, which a running plain tween keeps in `dn` instead (its slot holds the constants, and
+/// the value again once the tween stops). The second block is what the general path, events and the sequence tree need.
+/// `delay`, `duration`, `loops`, `ease`, `kind` and the flags are copies of the spec, which is immutable once a slot is
+/// armed.
 const Columns = struct {
-    // ---- hot: what `step` reads and writes for a plain tween ----
+    // ---- timing and value ----
     elapsed: []f64,
     delay: []f32,
     duration: []f32,
@@ -528,11 +527,19 @@ inline fn evalLanes(comptime lanes: usize, noalias c: *const Columns, i: usize, 
     }
 }
 
-// ---- the chunked step --------------------------------------------------------------------------------------------
+// ---- the vector step ---------------------------------------------------------------------------------------------
 
-/// Slots `step` takes at a time on the fast path: one vector of f32 (4 on NEON and SSE, 8 on AVX2). The f64 pass maths
-/// then takes two registers on AVX2 and four on NEON.
-const W = std.math.clamp(std.simd.suggestVectorLength(f32) orelse 4, 4, 8);
+/// Tweens `step` takes at a time on the vector path: one vector of f32 (4 on NEON and SSE, 8 on AVX2). The f64 pass maths
+/// then takes two registers on AVX2 and four on NEON. A root file that declares `pub const gk_motion_lanes` sets it (the
+/// tests use 4 to run the narrow path on a wider machine).
+const W = if (@hasDecl(root, "gk_motion_lanes")) root.gk_motion_lanes else std.math.clamp(std.simd.suggestVectorLength(f32) orelse 4, 4, 8);
+
+/// Whether `step` uses vectors at all. 32-bit ARM does not: its NEON flushes subnormal f32 values to zero in vector
+/// arithmetic, so the vector pass would not give the bits of the scalar one.
+const use_vectors = switch (builtin.cpu.arch) {
+    .arm, .armeb, .thumb, .thumbeb => false,
+    else => true,
+};
 const VF = @Vector(W, f32);
 const VD = @Vector(W, f64);
 const VU = @Vector(W, u32);
@@ -541,11 +548,7 @@ const V8 = @Vector(W, u8);
 const Bits = @Int(.unsigned, W);
 const all_lanes: Bits = std.math.maxInt(Bits);
 
-// Bit patterns of `Flags`, for testing a chunk's flag bytes without unpacking them.
-const state_mask: u8 = 3 << @bitOffsetOf(Flags, "state");
-const active_bits: u8 = @as(u8, @backingInt(State.active)) << @bitOffsetOf(Flags, "state");
-const fast_mask: u8 = state_mask | (2 << @bitOffsetOf(Flags, "mode"));
-const fast_active_bits: u8 = active_bits | (2 << @bitOffsetOf(Flags, "mode"));
+// Bit patterns of `Flags`, for testing the flag bytes of a vector of tweens without unpacking them.
 const mode_mask: u8 = 3 << @bitOffsetOf(Flags, "mode");
 const wide_bits: u8 = @as(u8, @backingInt(Mode.fast_wide)) << @bitOffsetOf(Flags, "mode");
 const real_bit: u8 = 1 << @bitOffsetOf(Flags, "real_clock");
@@ -553,15 +556,14 @@ const loop_mask: u8 = 3 << @bitOffsetOf(Flags, "loop_type");
 const yoyo_bits: u8 = @as(u8, @backingInt(LoopBits.yoyo)) << @bitOffsetOf(Flags, "loop_type");
 const incr_bits: u8 = @as(u8, @backingInt(LoopBits.incremental)) << @bitOffsetOf(Flags, "loop_type");
 
-/// The eases that are a power of `t`: `motion.evaluate` for a whole vector, with the same operations in the same order.
-const poly_eases = [_]Ease{
-    .unset,        .in_quad,      .out_quad,     .in_out_quad,
-    .in_cubic,     .out_cubic,    .in_out_cubic, .in_quart,
-    .out_quart,    .in_out_quart, .in_quint,     .out_quint,
-    .in_out_quint,
-};
+/// `easeProgress` for a whole vector of one ease, bit for bit (`motion.evaluateVec`, with the clamps of `easeProgress`).
+/// Lanes that are not this ease's hold other values, some outside 0 to 1: their results are discarded by the caller.
+inline fn clampedVec(comptime ease: Ease, t: VF) VF {
+    const zero: VF = @splat(0);
+    const one: VF = @splat(1);
+    return @select(f32, t <= zero, zero, @select(f32, t >= one, one, motion.evaluateVec(ease, W, t)));
+}
 
-/// `easeProgress` for a whole vector of one ease that is not linear and not one of the powers (`poly_eases`), bit for bit.
 fn vectorEase(comptime ease: Ease) *const fn (VF) VF {
     return &struct {
         noinline fn f(t: VF) VF {
@@ -570,40 +572,45 @@ fn vectorEase(comptime ease: Ease) *const fn (VF) VF {
     }.f;
 }
 
-inline fn clampedVec(comptime ease: Ease, t: VF) VF {
-    const zero: VF = @splat(0);
-    const one: VF = @splat(1);
-    // Lanes outside 0 to 1 are `easeProgress`'s clamps; the ease sees a harmless value there.
-    const inside = (t > zero) & (t < one);
-    const y = motion.evaluateVec(ease, W, @select(f32, inside, t, @as(VF, @splat(0.5))));
-    return @select(f32, t <= zero, zero, @select(f32, t >= one, one, y));
-}
-
 const EaseKind = enum(u8) {
-    /// Not linear: no vector version (a value that is not a named ease).
+    /// Evaluated one tween at a time: the linear ease needs nothing, and `custom_curve` or a value that is not a named
+    /// ease goes through `easeProgress`.
     scalar,
-    /// The powers of `t`, in `poly_eases`: evaluated in place.
-    power,
-    /// Back, circ and bounce: evaluated in place.
+    /// Polynomials, circles, back and bounce: evaluated in place.
     cheap,
-    /// The sine, exponential and elastic eases: a vector of `dmath` work, through `ease_vector`.
+    /// The sine, exponential and elastic eases: a vector of `dmath` work, called as a function and only worth it from
+    /// `min_costly_lanes` lanes of the same ease.
     costly,
 };
+
+fn kindOfEase(ease: Ease) EaseKind {
+    return switch (ease) {
+        .linear, .custom_curve => .scalar,
+        .in_sine, .out_sine, .in_out_sine, .in_expo, .out_expo, .in_out_expo, .in_elastic, .out_elastic, .in_out_elastic => .costly,
+        else => .cheap,
+    };
+}
 
 /// By the value of an `Ease`.
 const ease_kind = blk: {
     var table: [256]EaseKind = @splat(.scalar);
-    for (std.enums.values(Ease)) |ease| {
-        var power = false;
-        for (poly_eases) |pe| power = power or ease == pe;
-        table[@backingInt(ease)] = if (power) .power else switch (ease) {
-            .linear, .custom_curve => .scalar,
-            .in_back, .out_back, .in_out_back, .in_circ, .out_circ, .in_out_circ, .in_bounce, .out_bounce, .in_out_bounce => .cheap,
-            else => .costly,
-        };
-    }
+    for (std.enums.values(Ease)) |ease| table[@backingInt(ease)] = kindOfEase(ease);
     break :blk table;
 };
+
+/// The named eases of a kind.
+fn easesOf(comptime kind: EaseKind) []const Ease {
+    comptime {
+        var list: [std.enums.values(Ease).len]Ease = undefined;
+        var n: usize = 0;
+        for (std.enums.values(Ease)) |ease| if (kindOfEase(ease) == kind) {
+            list[n] = ease;
+            n += 1;
+        };
+        const done = list[0..n].*;
+        return &done;
+    }
+}
 
 /// Fewer lanes than this of a costly ease are evaluated one by one.
 const min_costly_lanes: u32 = 3;
@@ -617,38 +624,6 @@ const ease_vector = blk: {
     }
     break :blk table;
 };
-
-inline fn polyVec(comptime n: comptime_int, t: VF) VF {
-    var r: VF = @splat(1);
-    inline for (0..n) |_| r *= t;
-    return r;
-}
-
-inline fn inOutPolyVec(comptime n: comptime_int, t: VF) VF {
-    const one: VF = @splat(1);
-    const lo = @as(VF, @splat(1 << (n - 1))) * polyVec(n, t);
-    const hi = one - polyVec(n, @as(VF, @splat(-2)) * t + @as(VF, @splat(2))) / @as(VF, @splat(2));
-    return @select(f32, t < @as(VF, @splat(0.5)), lo, hi);
-}
-
-inline fn polyEase(comptime ease: Ease, t: VF) VF {
-    const one: VF = @splat(1);
-    return switch (ease) {
-        .unset, .out_quad => one - polyVec(2, one - t),
-        .in_quad => polyVec(2, t),
-        .in_out_quad => inOutPolyVec(2, t),
-        .in_cubic => polyVec(3, t),
-        .out_cubic => one - polyVec(3, one - t),
-        .in_out_cubic => inOutPolyVec(3, t),
-        .in_quart => polyVec(4, t),
-        .out_quart => one - polyVec(4, one - t),
-        .in_out_quart => inOutPolyVec(4, t),
-        .in_quint => polyVec(5, t),
-        .out_quint => one - polyVec(5, one - t),
-        .in_out_quint => inOutPolyVec(5, t),
-        else => unreachable,
-    };
-}
 
 inline fn load(comptime T: type, s: []const T, base: usize) @Vector(W, T) {
     const a: [W]T = s[base..][0..W].*;
@@ -668,10 +643,6 @@ inline fn splat(comptime T: type, x: T) @Vector(W, T) {
 
 inline fn bitsOf(m: VB) Bits {
     return @bitCast(m);
-}
-
-comptime {
-    std.debug.assert(@backingInt(Ease.linear) == 1);
 }
 
 /// Evaluates slot `i` (and its items) `elapsed` seconds after its own start and returns the pass it is in.
@@ -1189,7 +1160,9 @@ pub const Motions = struct {
         const len = m.dense_len;
         var running: u32 = 0;
         var k: usize = 0;
-        while (k + W <= len) : (k += W) running += m.passDense(k, game, real);
+        if (use_vectors) while (k + W <= len) : (k += W) {
+            running += m.passDense(k, game, real);
+        };
         while (k < len) : (k += 1) running += m.stepDense(k, game, real);
         return running;
     }
@@ -1199,12 +1172,6 @@ pub const Motions = struct {
     fn passDense(m: *Motions, base: usize, game: f64, real: f64) u32 {
         const c = &m.col.dn;
         const dur32 = load(f32, c.duration, base);
-        // A zero-length tween ends on its first step and never returns: the group goes one by one.
-        if (@reduce(.Or, !(dur32 > splat(f32, 0)))) {
-            var running: u32 = 0;
-            for (0..W) |l| running += m.stepDense(base + l, game, real);
-            return running;
-        }
         const fl: V8 = load(u8, std.mem.sliceAsBytes(c.flags), base);
 
         // The pass: `passOf`, per lane.
@@ -1230,32 +1197,25 @@ pub const Motions = struct {
         const yoyo = (fl & splat(u8, loop_mask)) == splat(u8, yoyo_bits);
         if (@reduce(.Or, yoyo)) t = @select(f64, yoyo & ((idx & splat(u32, 1)) != splat(u32, 0)), @as(VD, @splat(1)) - t, t);
 
-        // The ease: `easeProgress` for every lane at once when it is linear (`t` is within 0 to 1, so the clamps are
-        // no-ops), the scalar function otherwise.
+        // The ease, `easeProgress` per lane. Linear is `t` itself (within 0 to 1, so the clamps are no-ops). Lanes that
+        // share another ease are evaluated together, whatever the other lanes do.
         var e: VF = @floatCast(t);
         const ease_v: V8 = load(u8, std.mem.sliceAsBytes(c.ease), base);
         const shaped_mask = ease_v != splat(u8, @backingInt(Ease.linear));
         var lone: Bits = 0;
         if (bitsOf(shaped_mask) != 0) {
-            // Lanes that share an ease are evaluated together, whatever the other lanes do; an ease no vector version
-            // exists for (a value outside the named ones) goes one by one.
+            // `lone` collects the lanes evaluated one by one afterwards (see `EaseKind`).
             var rest = shaped_mask;
             while (bitsOf(rest) != 0) {
                 const first = c.ease[base + @ctz(bitsOf(rest))];
                 const same = rest & (ease_v == splat(u8, @backingInt(first)));
                 rest = rest & ~same;
                 switch (ease_kind[@backingInt(first)]) {
-                    .power => inline for (poly_eases) |pe| {
-                        if (first == pe) {
-                            const zero_f: VF = @splat(0);
-                            const one_f: VF = @splat(1);
-                            const y = @select(f32, e <= zero_f, zero_f, @select(f32, e >= one_f, one_f, polyEase(pe, e)));
-                            e = @select(f32, same, y, e);
-                        }
-                    },
                     .cheap => switch (first) {
-                        inline .in_back, .out_back, .in_out_back, .in_circ, .out_circ, .in_out_circ, .in_bounce, .out_bounce, .in_out_bounce => |pe| e = @select(f32, same, clampedVec(pe, e), e),
-                        else => unreachable,
+                        inline else => |ease| if (comptime kindOfEase(ease) == .cheap) {
+                            e = @select(f32, same, clampedVec(ease, e), e);
+                        } else unreachable,
+                        _ => unreachable,
                     },
                     // Evaluating a vector costs the same for one lane as for all: a few lanes are better done on their own.
                     .costly => if (@popCount(bitsOf(same)) >= min_costly_lanes) {
@@ -1332,6 +1292,7 @@ pub const Motions = struct {
     fn denseInsert(m: *Motions, i: u32) void {
         const c = &m.col;
         const d = &c.dn;
+        std.debug.assert(c.duration[i] > 0);
         const k = m.dense_len;
         m.dense_len += 1;
         c.dense_of[i] = k;
@@ -1494,7 +1455,8 @@ pub const Motions = struct {
         c.damping[i] = o.damping;
         c.seed[i] = if (spec.shape == .shake) (if (o.seed != 0) o.seed else m.rng.next()) else 0;
         if (!is_seq) _ = evalAt(&m.col, i, 0, false, 0);
-        if (fast) m.denseInsert(i) else if (!item) m.setBit(gen_set, i);
+        // A zero-length tween has no pass to vectorize (`passOf`): it steps as a general root and ends on its first step.
+        if (fast and o.duration > 0) m.denseInsert(i) else if (!item) m.setBit(gen_set, i);
     }
 
     fn handleOf(m: *const Motions, i: u32) Handle {
@@ -1582,12 +1544,34 @@ pub const Motions = struct {
     }
 };
 
-// Banks full of plain tweens, so most chunks are full, stepped by `step` and by `stepScalar`: every value, reading,
+// Banks full of plain tweens, so most vectors are full, stepped by `step` and by `stepScalar`: every value, reading,
 // event and count must be the same bits.
 test "the vector step gives the slot by slot results" {
     try equalSteps(&.{ .linear, .linear, .linear, .out_quad, .in_out_sine, .out_back, .in_cubic }, false);
-    // One polynomial ease next to linear ones: the vector ease.
-    inline for (poly_eases) |pe| try equalSteps(&.{ .linear, pe, pe }, false);
+    // One ease next to linear ones, for every named ease: runs of the same ease in a vector.
+    inline for (std.enums.values(Ease)) |ease| try equalSteps(&.{ .linear, ease, ease, ease }, false);
+}
+
+test "the root file can set the vector width" {
+    if (@hasDecl(root, "gk_motion_lanes")) try std.testing.expectEqual(root.gk_motion_lanes, W);
+    try std.testing.expect(W >= 4 and W <= 8);
+}
+
+// A zero-length tween has no pass to vectorize: it steps as a general root and never sits among the packed tweens.
+test "a zero-length plain tween with a delay stays out of the packed array" {
+    const gpa = std.testing.allocator;
+    var b = try Motions.init(gpa, .{ .capacity = 32 });
+    defer b.deinit(gpa);
+    for (0..16) |_| _ = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 10, .ease = .in_out_sine }));
+    const z = try b.start(Spec.tween(f32, 3, 8, .{ .duration = 0, .delay = 0.5, .loops = .{ .count = 3 }, .loop_type = .incremental }));
+    try std.testing.expectEqual(@as(u32, 16), b.dense_len);
+    try std.testing.expectEqual(@as(?f32, 3), b.get(f32, z));
+    try std.testing.expectEqual(@as(u32, 17), b.step(0.25, 0.25));
+    try std.testing.expectEqual(@as(?f32, 3), b.get(f32, z));
+    try std.testing.expectEqual(@as(u32, 16), b.step(0.5, 0.5));
+    // The pass at the end of the delay is the last of three incremental ones: 3 + 5 * (1 + 2).
+    try std.testing.expectEqual(@as(?f32, 18), b.get(f32, z));
+    try std.testing.expectEqual(EventKind.completed, b.pollEvent().?.kind);
 }
 
 // Plain tweens among shakes, punches, curves and sequences, with cancels, early completions and holds: the plain ones

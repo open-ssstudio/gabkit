@@ -209,7 +209,8 @@ fn bounceOutV(comptime n: usize, t: @Vector(n, f32)) @Vector(n, f32) {
 
 /// `evaluate(ease, t)` for every lane of `t`, bit for bit: the same operations in the same order, each branch as a
 /// selection between its two sides, and `dmath.sinV`, `cosV` and `exp2V` for the trigonometric and exponential eases.
-/// Lanes may be any finite value (and `evaluate` is what a non-finite lane gets as well, except where noted by `dmath`).
+/// Every lane must be in 0 to 1, the range a tween gives `evaluate`: outside it the bits of a NaN (from the square root of a negative
+/// number) are not fixed.
 pub fn evaluateVec(comptime ease: Ease, comptime n: usize, t: @Vector(n, f32)) @Vector(n, f32) {
     const V = @Vector(n, f32);
     const pi: f32 = math.pi;

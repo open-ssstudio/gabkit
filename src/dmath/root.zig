@@ -140,8 +140,8 @@ pub fn cos(x: f32) f32 {
 //
 // `sinV`, `cosV` and `exp2V` give, in every lane, the bits of `sin`, `cos` and `exp2` for that lane's argument: the same
 // binary64 operations in the same order (no fused multiply-add), with every branch turned into a selection between both
-// sides. Lanes whose argument the scalar function handles in a different way than the common one (NaN, infinity, a
-// magnitude above 2^20 for the trigonometric ones) are computed by the scalar function.
+// sides. NaN and infinite lanes are selected as the canonical NaN (or the value of `exp2`), and the trigonometric
+// functions send lanes above 2^20 in magnitude, where the reduction needs big integers, to the scalar function.
 
 fn hornerV(comptime n: usize, x: @Vector(n, f64), comptime coefficients: []const f64) @Vector(n, f64) {
     var result: @Vector(n, f64) = @splat(coefficients[coefficients.len - 1]);
@@ -200,6 +200,7 @@ fn negateV(comptime n: usize, v: @Vector(n, f64), neg: @Vector(n, bool)) @Vector
     return @select(f64, neg, -v, v);
 }
 
+/// `sin` of every lane of `x`, bit for bit what `sin` gives for that lane.
 pub fn sinV(comptime n: usize, x: @Vector(n, f32)) @Vector(n, f32) {
     const Vd = @Vector(n, f64);
     const xd: Vd = x;
@@ -227,6 +228,7 @@ pub fn sinV(comptime n: usize, x: @Vector(n, f32)) @Vector(n, f32) {
     return out;
 }
 
+/// `cos` of every lane of `x`, bit for bit what `cos` gives for that lane.
 pub fn cosV(comptime n: usize, x: @Vector(n, f32)) @Vector(n, f32) {
     const Vd = @Vector(n, f64);
     const xd: Vd = x;
@@ -253,6 +255,7 @@ pub fn cosV(comptime n: usize, x: @Vector(n, f32)) @Vector(n, f32) {
     return out;
 }
 
+/// `exp2` of every lane of `x`, bit for bit what `exp2` gives for that lane.
 pub fn exp2V(comptime n: usize, x: @Vector(n, f32)) @Vector(n, f32) {
     const Vd = @Vector(n, f64);
     const is_nan = x != x;
