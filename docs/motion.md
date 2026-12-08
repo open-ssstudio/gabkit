@@ -28,7 +28,7 @@ const x = bank.get(f32, h) orelse 100; // null once the handle went stale after 
 while (bank.pollEvent()) |e| switch (e.kind) { .completed, .loop, .cancelled => {} }
 ```
 
-`Motions.init` is the only allocation (slots, free list, event ring). `capacity` is shared by motions and sequences and
+`Motions.init` is the only allocation (the slot columns, free list, event ring). `capacity` is shared by motions and sequences and
 is fixed: `start` returns `error.CapacityExceeded` when every slot is used, never grows. `step` and everything else
 allocate nothing. The same calls and dts always produce the same values on every platform: the eases (sine, expo,
 elastic, back) and punch use `dmath.sin`, `cos`, `exp2` and `pow` from `gk_numeric`, damping uses `dmath.pow64(e, x)`, never the
@@ -38,13 +38,7 @@ as before (`dmath.exp2` replaces `pow(2, x)`), the elastic ones about 20 percent
 slower per call (roughly 5 ns against 2.6 ns on the development machine).
 
 **Cost of `step`.** `zig build motion-bench` (Linux only, not part of `test`, ReleaseFast; wall time under `~/ws/bin/gk-bench-lock`) steps banks of 1,000, 10,000 and 64,000 motions and prints the median time, the
-user instructions per step (`perf_event_open`) and the time to read every value too. A slot takes 256 bytes: an 80-byte hot record
-(time, `from`, `to - from`, value, delay, duration, loops and flags) and a 176-byte cold part (the spec, sequence links, the derived
-state of sequence items). A plain tween that starts from code and has no curve runs in the *fast* mode, which `step`
-evaluates from the hot record alone; sequences, their items, punches, shakes and curves take the general path, which reads
-both parts. On the development machine (i5-13600KF) 64,000 linear f32 tweens cost 2.9 ns each to step (79 instructions)
-and 4.7 ns with a `get` each. The general path costs about 12.5 ns per slot to step and 17 ns with a read (`general` case), and the
-mixed case of the bench, about 45 percent plain tweens, 8.6 ns per slot to step. `step` stops at the highest slot that is in use, so a bank
+user instructions per step (`perf_event_open`) and the time to read every value too. The bank is a structure of arrays: every field of a slot, and every lane of the vector fields (`from`, `to - from`, the value), has an array of its own, all carved out of one allocation made in `init`. A slot takes 182 bytes (asserted at compile time: 79 for what a running plain tween uses, 103 for the spec, the sequence tree and the derived state of sequence items). A plain tween that starts from code and has no curve runs in the *fast* mode, which `step` evaluates from its own columns alone, and only from lane 0 when it is a scalar whose other lanes are zero; sequences, their items, punches, shakes and curves take the general path, which reads more columns. `step` takes consecutive slots eight at a time (four where the CPU has no 256-bit vectors, as on ARM NEON), finds the plain tweens among them with a mask and advances them with vector arithmetic: the pass maths in f64, the value in f32, linear ease and the powers of `t` (quad to quint, in, out and in-out) for all lanes at once, any other ease one tween at a time. The result is bit for bit what a slot by slot step gives (no fused multiply-add, same order of operations, a test compares the two paths and the golden hashes also run in ReleaseFast: `zig build test-motion-golden-fast`). State changes and events are done in slot order afterwards, so the event order is unchanged. A group with fewer than six plain tweens out of eight (two out of four) is stepped slot by slot, because the vector maths costs the same for one lane as for all. On the development machine (i5-13600KF) 64,000 linear f32 tweens cost 1.2 ns each to step (29 instructions) and 2.2 ns with a `get` each; with `out_quad` 1.6 ns to step; vec2 and colour tweens 1.4 ns. The general path costs about 14 ns per slot to step and 15 ns with a read (`general` case), and the mixed case of the bench, about 45 percent plain tweens, 10.4 ns per slot to step. A slot that is not a plain tween touches more arrays than it touched fields before, so the general path and the mixed bank step about 10 to 20 percent slower than with one record per slot. `step` stops at the highest slot that is in use, so a bank
 with few live motions at low indices (a fresh bank) costs only those; after a burst, a long-lived motion at a high
 index keeps the walk as wide as that index.
 
