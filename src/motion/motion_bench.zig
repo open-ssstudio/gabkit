@@ -2,6 +2,7 @@
 //! stepped at 60 Hz. Cases at 1,000, 10,000 and 64,000 slots:
 //!
 //! - `plain`: N linear f32 tweens from 0 to 10 over 100 s, none finishing. The setup of the LitMotion comparison.
+//! - `eased`: the plain case with `out_quad`, a non-linear ease, which the vector step finishes one tween at a time.
 //! - `vec2` and `color`: N linear vec2 tweens, N linear colour tweens (four lanes), none finishing, read with `get`.
 //! - `sparse`: the plain case with only N of 64,000 slots in use, to see what a mostly empty bank costs.
 //! - `mixed`: tweens with eases, delays, endless yoyo loops, shakes, punches and four-slot sequences (about 45 percent of
@@ -34,6 +35,11 @@ fn startPlainVec2(bank: *Motions, hs: []Handle, n: u32) !u32 {
 
 fn startPlainColor(bank: *Motions, hs: []Handle, n: u32) !u32 {
     for (hs[0..n]) |*h| h.* = try bank.start(Spec.tween(motion.motions.Rgba, .{ .r = 0, .g = 40, .b = 80, .a = 255 }, .{ .r = 255, .g = 200, .b = 10, .a = 0 }, .{ .duration = 100, .ease = .linear }));
+    return n;
+}
+
+fn startPlainEased(bank: *Motions, hs: []Handle, n: u32) !u32 {
+    for (hs[0..n]) |*h| h.* = try bank.start(Spec.tween(f32, 0, 10, .{ .duration = 100, .ease = .out_quad }));
     return n;
 }
 
@@ -168,7 +174,7 @@ fn median(xs: []f64) f64 {
     return xs[xs.len / 2];
 }
 
-const Case = enum { plain, vec2, color, mixed, general, sparse };
+const Case = enum { plain, eased, vec2, color, mixed, general, sparse };
 
 /// A game reads a value as its own type with `get`; the mixed bank has several, so it reads the lanes.
 inline fn readValue(bank: *const Motions, comptime which: Case, h: Handle, old: f32) f32 {
@@ -188,6 +194,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, comptime which: Case, n: u32, counter
     defer gpa.free(hs);
     const readable = switch (which) {
         .plain, .sparse => try startPlain(&bank, hs, n),
+        .eased => try startPlainEased(&bank, hs, n),
         .vec2 => try startPlainVec2(&bank, hs, n),
         .color => try startPlainColor(&bank, hs, n),
         .mixed => try startMixed(&bank, hs, n),
@@ -249,6 +256,7 @@ pub fn main(init: std.process.Init) !void {
     inline for ([_]Case{ .plain, .vec2, .color, .mixed, .general }) |which| {
         for ([_]u32{ 1_000, 10_000, 64_000 }) |n| try run(io, gpa, which, n, counter, &sink);
     }
+    for ([_]u32{ 10_000, 64_000 }) |n| try run(io, gpa, .eased, n, counter, &sink);
     for ([_]u32{ 100, 1_000 }) |n| try run(io, gpa, .sparse, n, counter, &sink);
     std.debug.print("\n(checksum {d})\n", .{sink});
 }

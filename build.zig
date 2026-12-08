@@ -352,6 +352,23 @@ pub fn build(b: *std.Build) void {
         const run_hash_tests = b.addRunArtifact(hash_tests);
         b.step("test-world-hash-fast", "Run the world hash pins and XXH3 equivalence tests in ReleaseFast").dependOn(&run_hash_tests.step);
         test_all.dependOn(&run_hash_tests.step);
+
+        // The tween bank's golden hashes in ReleaseFast, where `Motions.step` runs its vector path as shipped. Part of `test`.
+        const motion_golden = b.addTest(.{
+            .name = "motion-golden-fast",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/motion/golden_test.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .imports = &.{
+                    .{ .name = "gk_rng", .module = fast_chain[indexOf("gk_rng")] },
+                    .{ .name = "gk_numeric", .module = fast_chain[indexOf("gk_numeric")] },
+                },
+            }),
+        });
+        const run_motion_golden = b.addRunArtifact(motion_golden);
+        b.step("test-motion-golden-fast", "Run the Motions golden hashes in ReleaseFast").dependOn(&run_motion_golden.step);
+        test_all.dependOn(&run_motion_golden.step);
     }
 
     const stb = b.dependency("stb", .{});
