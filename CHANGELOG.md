@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- `GK_REQUIRE_SOFTWARE_GPU` and the `VK_DRIVER_FILES`/`VK_ICD_FILENAMES` check read the process environment with libc's `getenv`. `SDL_getenv` reads a copy SDL makes at its first call, so a variable set with plain `setenv` afterwards was invisible to both. Android keeps `SDL_getenv` (GKIT-30).
+- `GK_REQUIRE_SOFTWARE_GPU` and the `VK_DRIVER_FILES`/`VK_ICD_FILENAMES` check read the process environment with libc's `getenv`. `SDL_getenv` reads a copy SDL makes at its first call, so a variable set with plain `setenv` afterwards was invisible to both. Windows keeps `SDL_getenv`, because the C runtime's copy does not follow `SetEnvironmentVariable` (GKIT-30).
 
 ## 0.2.1 (2026-12-07)
 
