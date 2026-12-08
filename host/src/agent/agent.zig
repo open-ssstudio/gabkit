@@ -9,6 +9,7 @@ const ui = host.ui;
 const Vec2 = host.input.Vec2;
 const world_path = @import("gk_world").path;
 const hostlog = @import("../log.zig");
+const process_env = @import("../process_env.zig");
 pub const format = @import("script.zig");
 pub const flags = @import("flags.zig");
 pub const record = @import("record.zig");
@@ -1517,7 +1518,7 @@ pub fn applyHeadless() void {
     _ = sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, sdl.GK_HEADLESS_VIDEO_DRIVER, sdl.SDL_HINT_OVERRIDE);
     _ = sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE);
     if (@import("builtin").os.tag != .linux) return;
-    if (sdl.SDL_getenv("VK_DRIVER_FILES") != null or sdl.SDL_getenv("VK_ICD_FILENAMES") != null) return;
+    if (process_env.get("VK_DRIVER_FILES") != null or process_env.get("VK_ICD_FILENAMES") != null) return;
     const arch = @tagName(@import("builtin").cpu.arch);
     for ([_][]const u8{ "/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d" }) |dir| {
         var buf: [128:0]u8 = undefined;
