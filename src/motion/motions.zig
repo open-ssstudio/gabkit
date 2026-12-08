@@ -473,7 +473,7 @@ inline fn evalLanes(comptime lanes: usize, noalias c: *const Columns, i: usize, 
     const t: f32 = @floatCast(p.t);
     switch (c.shape[i]) {
         .tween => {
-            const e = if (c.curve[i]) |cv| cv.evaluate(t) else easeProgress(c.ease[i], t);
+            const e = if (c.curve[i]) |cv| @call(.always_inline, Curve.evaluate, .{ cv, t }) else easeProgress(c.ease[i], t);
             const k: f32 = if (c.flags[i].loop_type == .incremental) @floatFromInt(p.index) else 0;
             inline for (0..lanes) |l| c.value[l][i] = c.from[l][i] + c.delta[l][i] * (e + k);
         },
@@ -608,6 +608,18 @@ fn evalAt(noalias c: *const Columns, i: u32, elapsed: f64, later: bool, base: f6
     } else evalLeaf(c, i, p);
     return p;
 }
+
+const Walk = struct {
+    flags: []Flags,
+    elapsed: []f64,
+    loops: []u32,
+    loop_index: []u32,
+    is_seq: []bool,
+    length: []f64,
+    inline fn of(c: *const Columns) Walk {
+        return .{ .flags = c.flags, .elapsed = c.elapsed, .loops = c.loops, .loop_index = c.loop_index, .is_seq = c.is_seq, .length = c.length };
+    }
+};
 
 pub const Motions = struct {
     /// One array per field of a slot (see `Columns`), carved out of `mem`.
@@ -908,6 +920,7 @@ pub const Motions = struct {
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
         var running: u32 = 0;
+        const w: Walk = .of(&m.col);
         var n: usize = 0;
         // Nothing in a step adds slots.
         const high = m.high;
@@ -916,7 +929,7 @@ pub const Motions = struct {
             while (n + W <= high) : (n += W) running += m.stepChunk(n, game, real);
         }
         while (n < high) : (n += 1) {
-            running += m.stepOne(&m.col, n, game, real);
+            running += m.stepOne(&m.col, w, n, game, real);
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
         return running;
@@ -928,19 +941,19 @@ pub const Motions = struct {
         const real = sanitize(dt_real);
         var running: u32 = 0;
         for (0..m.high) |n| {
-            running += m.stepOne(&m.col, n, game, real);
+            running += m.stepOne(&m.col, .of(&m.col), n, game, real);
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
         return running;
     }
 
     /// One slot of `step`, whatever its state: 1 if it is still running afterwards, else 0.
-    inline fn stepOne(m: *Motions, noalias c: *const Columns, n: usize, game: f64, real: f64) u32 {
+    inline fn stepOne(m: *Motions, noalias c: *const Columns, w: Walk, n: usize, game: f64, real: f64) u32 {
         const i: u32 = @intCast(n);
-        const fl = c.flags[n];
+        const fl = w.flags[n];
         const p: Pass = if (@as(u8, @bitCast(fl)) & fast_mask == fast_active_bits) blk: {
-            const el = c.elapsed[n] + (if (fl.real_clock) real else game);
-            c.elapsed[n] = el;
+            const el = w.elapsed[n] + (if (fl.real_clock) real else game);
+            w.elapsed[n] = el;
             break :blk evalFast(c, n, fl, el);
         } else switch (fl.state) {
             .free => return 0,
@@ -950,23 +963,23 @@ pub const Motions = struct {
             },
             .active => if (fl.mode == .item) return 0 else blk: {
                 // An endless sequence without an item, or with only zero-length ones, has nothing to repeat: it ends here as cancelled.
-                if (c.loops[n] == 0 and c.is_seq[n] and !(c.length[n] > 0)) {
+                if (w.loops[n] == 0 and w.is_seq[n] and !(w.length[n] > 0)) {
                     m.push(.cancelled, i);
                     m.release(i);
                     return 0;
                 }
-                c.elapsed[n] += if (fl.real_clock) real else game;
-                break :blk evalAt(c, i, c.elapsed[n], false, 0);
+                w.elapsed[n] += if (fl.real_clock) real else game;
+                break :blk evalAt(c, i, w.elapsed[n], false, 0);
             },
         };
         if (p.finished) {
             // The values are already written by the evaluation above; the slot lingers until the next step.
-            c.flags[n].state = .done;
+            w.flags[n].state = .done;
             m.push(.completed, i);
             return 0;
         }
-        if (p.index > c.loop_index[n]) {
-            c.loop_index[n] = p.index;
+        if (p.index > w.loop_index[n]) {
+            w.loop_index[n] = p.index;
             if (fl.loop_events) m.push(.loop, i);
         }
         return 1;
@@ -985,7 +998,7 @@ pub const Motions = struct {
         // A zero-length tween ends on its first step and never returns: the chunk takes the slot by slot path.
         if (@popCount(am_bits) < min_vector_lanes or bitsOf(am & ~(dur32 > splat(f32, 0))) != 0) {
             var running: u32 = 0;
-            for (0..W) |l| running += m.stepOne(&m.col, base + l, game, real);
+            for (0..W) |l| running += m.stepOne(&m.col, .of(&m.col), base + l, game, real);
             return running;
         }
         const full = am_bits == all_lanes;
@@ -1092,7 +1105,7 @@ pub const Motions = struct {
                         if (c.flags[n].loop_events) m.push(.loop, @intCast(n));
                     }
                 }
-            } else running += m.stepOne(&m.col, n, game, real);
+            } else running += m.stepOne(&m.col, .of(&m.col), n, game, real);
         }
         return running;
     }
