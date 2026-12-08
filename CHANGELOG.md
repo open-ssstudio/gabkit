@@ -21,6 +21,10 @@ Removed in 0.3.0. The old names work as before. See [migrations/0.2.2.md](docs/m
 - `ui.draw.Quad.repeat`: use `Quad.tiled`. A quad is tiled if either is set; read it with `Quad.isTiled()`.
 - `host.surface.setScale`: use `host.app.setSurfaceScale`.
 
+### Performance
+
+- `gk_motion` `Motions.step` is about twice as fast for plain tweens (GKIT-118.1). A slot is split into an 80-byte hot record, which `step` reads and writes, and a cold part (the spec, the sequence tree) that a running tween never touches; a plain root tween (no curve) is evaluated from the hot record alone, and `step` no longer computes the loop pass twice or walks slots above the highest one in use. Linear f32 tweens over 100 s on the development machine (i5-13600KF, median of 600 steps, `zig build motion-bench`): 64,000 tweens `step` + `get` 9.9 ns per tween before, 4.7 after; `step` alone 6.2 ns before, 2.9 after, and 169 user instructions per tween before, 79 after. A bank with 1,000 tweens in 64,000 slots steps in 3 ns per tween instead of 90 to 126. The mixed bank (sequences, shakes, punches, yoyo loops, delays) takes the general path and is not slower (9.4 ns per slot before, 8.7 after). Values, events and their order are bit for bit what they were; a golden hash test pins a mixed scenario. The API is unchanged.
+
 ## 0.2.1 (2026-12-07)
 
 Opt-in features, two phone performance wins and a few quality-of-life changes. Nothing breaks: a 0.2.0 game compiles and draws as before. Five names are deprecated and stay until 0.3.0, shot paths must now be relative, and the first bake after the upgrade rebakes every mesh once. All of it is in [migrations/0.2.1.md](docs/migrations/0.2.1.md). The iOS notifications bridge has not been run on a device. GKMS v4 is written only when a mesh has a shadow caster list, so a project that does not use `shadow_ratio` keeps its meshes byte for byte.
