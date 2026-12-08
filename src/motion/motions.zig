@@ -493,6 +493,97 @@ inline fn evalLanes(comptime lanes: usize, noalias c: *const Columns, i: usize, 
     }
 }
 
+// ---- the chunked step --------------------------------------------------------------------------------------------
+
+/// Slots `step` takes at a time on the fast path: one vector of f32 (4 on NEON and SSE, 8 on AVX2). The f64 pass maths
+/// then takes two registers on AVX2 and four on NEON.
+const W = std.math.clamp(std.simd.suggestVectorLength(f32) orelse 4, 4, 8);
+const VF = @Vector(W, f32);
+const VD = @Vector(W, f64);
+const VU = @Vector(W, u32);
+const VB = @Vector(W, bool);
+const V8 = @Vector(W, u8);
+const Bits = @Int(.unsigned, W);
+const all_lanes: Bits = std.math.maxInt(Bits);
+/// A chunk with fewer plain tweens than this is stepped slot by slot: the vector maths costs the same for one lane as for all.
+const min_vector_lanes = W - 2;
+
+// Bit patterns of `Flags`, for testing a chunk's flag bytes without unpacking them.
+const state_mask: u8 = 3 << @bitOffsetOf(Flags, "state");
+const active_bits: u8 = @as(u8, @backingInt(State.active)) << @bitOffsetOf(Flags, "state");
+const fast_mask: u8 = state_mask | (2 << @bitOffsetOf(Flags, "mode"));
+const fast_active_bits: u8 = active_bits | (2 << @bitOffsetOf(Flags, "mode"));
+const mode_mask: u8 = 3 << @bitOffsetOf(Flags, "mode");
+const wide_bits: u8 = @as(u8, @backingInt(Mode.fast_wide)) << @bitOffsetOf(Flags, "mode");
+const real_bit: u8 = 1 << @bitOffsetOf(Flags, "real_clock");
+const loop_mask: u8 = 3 << @bitOffsetOf(Flags, "loop_type");
+const yoyo_bits: u8 = @as(u8, @backingInt(LoopBits.yoyo)) << @bitOffsetOf(Flags, "loop_type");
+const incr_bits: u8 = @as(u8, @backingInt(LoopBits.incremental)) << @bitOffsetOf(Flags, "loop_type");
+
+/// The eases that are a power of `t`: `motion.evaluate` for a whole vector, with the same operations in the same order.
+const poly_eases = [_]Ease{
+    .unset,        .in_quad,      .out_quad,     .in_out_quad,
+    .in_cubic,     .out_cubic,    .in_out_cubic, .in_quart,
+    .out_quart,    .in_out_quart, .in_quint,     .out_quint,
+    .in_out_quint,
+};
+
+inline fn polyVec(comptime n: comptime_int, t: VF) VF {
+    var r: VF = @splat(1);
+    inline for (0..n) |_| r *= t;
+    return r;
+}
+
+inline fn inOutPolyVec(comptime n: comptime_int, t: VF) VF {
+    const one: VF = @splat(1);
+    const lo = @as(VF, @splat(1 << (n - 1))) * polyVec(n, t);
+    const hi = one - polyVec(n, @as(VF, @splat(-2)) * t + @as(VF, @splat(2))) / @as(VF, @splat(2));
+    return @select(f32, t < @as(VF, @splat(0.5)), lo, hi);
+}
+
+inline fn polyEase(comptime ease: Ease, t: VF) VF {
+    const one: VF = @splat(1);
+    return switch (ease) {
+        .unset, .out_quad => one - polyVec(2, one - t),
+        .in_quad => polyVec(2, t),
+        .in_out_quad => inOutPolyVec(2, t),
+        .in_cubic => polyVec(3, t),
+        .out_cubic => one - polyVec(3, one - t),
+        .in_out_cubic => inOutPolyVec(3, t),
+        .in_quart => polyVec(4, t),
+        .out_quart => one - polyVec(4, one - t),
+        .in_out_quart => inOutPolyVec(4, t),
+        .in_quint => polyVec(5, t),
+        .out_quint => one - polyVec(5, one - t),
+        .in_out_quint => inOutPolyVec(5, t),
+        else => unreachable,
+    };
+}
+
+inline fn load(comptime T: type, s: []const T, base: usize) @Vector(W, T) {
+    const a: [W]T = s[base..][0..W].*;
+    return a;
+}
+
+inline fn storeMasked(comptime T: type, dst: []T, base: usize, mask: VB, full: bool, v: @Vector(W, T)) void {
+    if (!full) {
+        const old = load(T, dst, base);
+        dst[base..][0..W].* = @select(T, mask, v, old);
+    } else dst[base..][0..W].* = v;
+}
+
+inline fn splat(comptime T: type, x: T) @Vector(W, T) {
+    return @splat(x);
+}
+
+inline fn bitsOf(m: VB) Bits {
+    return @bitCast(m);
+}
+
+comptime {
+    std.debug.assert(@backingInt(Ease.linear) == 1);
+}
+
 /// Evaluates slot `i` (and its items) `elapsed` seconds after its own start and returns the pass it is in.
 /// `later` is true inside a loop of an enclosing sequence after its first: every item was reached in the first one.
 /// `base` is the root-timeline time at which the enclosing sequence's current pass began (0 for a root).
@@ -803,12 +894,28 @@ pub const Motions = struct {
     /// Advances every running motion by the dt of its clock (a non-finite or negative dt counts as zero), queues
     /// events, and frees the motions that finished in an earlier step (unless held, see `hold`). Returns how many are
     /// still running. Events of one step are in slot order, not in the order the motions finished.
+    ///
+    /// Plain tweens are advanced `W` slots at a time with vector arithmetic; the result is bit for bit what one slot at
+    /// a time gives. Everything else, and every state change and event, is handled slot by slot in index order.
     pub fn step(m: *Motions, dt_game: f32, dt_real: f32) u32 {
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
         var running: u32 = 0;
         var n: usize = 0;
+        while (n + W <= m.high) : (n += W) running += m.stepChunk(n, game, real);
         while (n < m.high) : (n += 1) {
+            if (!idle(m.col.flags[n])) running += m.stepOne(&m.col, n, game, real);
+        }
+        while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
+        return running;
+    }
+
+    /// `step` one slot at a time, the reference of the vector path (tests only).
+    fn stepScalar(m: *Motions, dt_game: f32, dt_real: f32) u32 {
+        const game = sanitize(dt_game);
+        const real = sanitize(dt_real);
+        var running: u32 = 0;
+        for (0..m.high) |n| {
             if (!idle(m.col.flags[n])) running += m.stepOne(&m.col, n, game, real);
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
@@ -862,6 +969,133 @@ pub const Motions = struct {
             if (fl.loop_events) m.push(.loop, i);
         }
         return 1;
+    }
+
+    /// `W` consecutive slots from `base`. The plain tweens among them (running, `fast` or `fast_wide`) are advanced and
+    /// evaluated by one set of vector operations; the lanes of every other slot are masked out and stepped by `stepOne`.
+    /// Then the slots are walked in index order for their state changes and events, so events come out in slot order
+    /// whichever path advanced a slot.
+    fn stepChunk(m: *Motions, base: usize, game: f64, real: f64) u32 {
+        const c = m.col;
+        const fl: V8 = load(u8, std.mem.sliceAsBytes(c.flags), base);
+        const am: VB = (fl & splat(u8, fast_mask)) == splat(u8, fast_active_bits);
+        const am_bits = bitsOf(am);
+        const dur32 = load(f32, c.duration, base);
+        // A zero-length tween ends on its first step and never returns: the chunk takes the slot by slot path.
+        if (@popCount(am_bits) < min_vector_lanes or bitsOf(am & ~(dur32 > splat(f32, 0))) != 0) {
+            var running: u32 = 0;
+            for (0..W) |l| {
+                if (!idle(c.flags[base + l])) running += m.stepOne(&m.col, base + l, game, real);
+            }
+            return running;
+        }
+        const full = am_bits == all_lanes;
+
+        // The pass: `passOf`, per lane. Lanes outside `am` compute on whatever their slot holds and are never stored.
+        const zero: VD = @splat(0);
+        const real_bits = bitsOf(am & ((fl & splat(u8, real_bit)) != splat(u8, 0)));
+        const dt: VD = if (real_bits == 0) @splat(game) else if (real_bits == am_bits) @splat(real) else @select(f64, @as(VB, @bitCast(real_bits)), @as(VD, @splat(real)), @as(VD, @splat(game)));
+        const el = load(f64, c.elapsed, base) + dt;
+        const delay: VD = @floatCast(load(f32, c.delay, base));
+        const dur: VD = @floatCast(dur32);
+        const loops = load(u32, c.loops, base);
+        const loops_f: VD = @floatFromInt(loops);
+        const local = el - delay;
+        const x = local / dur;
+        const fx = @floor(x);
+        // The last loop index is `loops - 1`; for endless loops (0) it wraps to the cap `passOf` puts on the index.
+        const last: VD = @floatFromInt(loops -% splat(u32, 1));
+        // Before the start `x` is negative: the index is 0 there.
+        const index = @max(@min(fx, last), zero);
+        // `index` is a whole number below 2^32: adding 2^52 leaves it in the low bits of the double.
+        const idx: VU = @truncate(@as(@Vector(W, u64), @bitCast(index + @as(VD, @splat(4503599627370496.0)))));
+        const over = x >= @select(f64, loops == splat(u32, 0), @as(VD, @splat(std.math.inf(f64))), loops_f);
+        var t = @select(f64, over, @as(VD, @splat(1)), x - fx);
+        const yoyo = (fl & splat(u8, loop_mask)) == splat(u8, yoyo_bits);
+        if (@reduce(.Or, yoyo)) t = @select(f64, yoyo & ((idx & splat(u32, 1)) != splat(u32, 0)), @as(VD, @splat(1)) - t, t);
+
+        // The ease: `easeProgress` for every lane at once when it is linear (`t` is within 0 to 1, so the clamps are
+        // no-ops), the scalar function otherwise.
+        var e: VF = @floatCast(t);
+        const ease_v: V8 = load(u8, std.mem.sliceAsBytes(c.ease), base);
+        const shaped_mask = am & (ease_v != splat(u8, @backingInt(Ease.linear)));
+        const shaped = bitsOf(shaped_mask);
+        if (shaped != 0) {
+            // Lanes that share one polynomial ease are evaluated together; any other mix goes lane by lane.
+            const first = c.ease[base + @ctz(shaped)];
+            var done = false;
+            if (bitsOf(shaped_mask & (ease_v == splat(u8, @backingInt(first)))) == shaped) {
+                inline for (poly_eases) |pe| {
+                    if (first == pe) {
+                        done = true;
+                        const zero_f: VF = @splat(0);
+                        const one_f: VF = @splat(1);
+                        const y = @select(f32, e <= zero_f, zero_f, @select(f32, e >= one_f, one_f, polyEase(pe, e)));
+                        e = @select(f32, shaped_mask, y, e);
+                    }
+                }
+            }
+            if (!done) {
+                var e_arr: [W]f32 = e;
+                for (0..W) |l| {
+                    if (shaped & (@as(Bits, 1) << @intCast(l)) != 0) e_arr[l] = easeProgress(c.ease[base + l], e_arr[l]);
+                }
+                e = e_arr;
+            }
+        }
+        const incr = (fl & splat(u8, loop_mask)) == splat(u8, incr_bits);
+        const k: VF = if (@reduce(.Or, incr)) @select(f32, incr, @as(VF, @floatFromInt(idx)), splat(f32, 0)) else splat(f32, 0);
+        const ek = e + k;
+
+        // Values: lane 0 for every plain tween, lanes 1 to 3 for the wide ones.
+        storeMasked(f64, c.elapsed, base, am, full, el);
+        const f0 = load(f32, c.from[0], base);
+        storeMasked(f32, c.value[0], base, am, full, f0 + load(f32, c.delta[0], base) * ek);
+        const wide = am & ((fl & splat(u8, mode_mask)) == splat(u8, wide_bits));
+        if (@reduce(.Or, wide)) {
+            const wide_full = bitsOf(wide) == all_lanes;
+            inline for (1..4) |l| {
+                const f = load(f32, c.from[l], base);
+                storeMasked(f32, c.value[l], base, wide, wide_full, f + load(f32, c.delta[l], base) * ek);
+            }
+        }
+        // A tween still in its delay shows `from`.
+        const waiting = bitsOf(am & (local < zero));
+        if (waiting != 0) {
+            for (0..W) |l| {
+                if (waiting & (@as(Bits, 1) << @intCast(l)) != 0) {
+                    const n = base + l;
+                    c.value[0][n] = c.from[0][n];
+                    if (c.flags[n].mode == .fast_wide) for (1..4) |j| {
+                        c.value[j][n] = c.from[j][n];
+                    };
+                }
+            }
+        }
+
+        // State changes and events of the plain tweens, and everything about the other slots, in slot order.
+        const fin_bits = bitsOf(am & over);
+        const loop_bits = bitsOf(am & (idx > load(u32, c.loop_index, base))) & ~fin_bits;
+        if (full and (fin_bits | loop_bits) == 0) return W;
+        const idx_arr: [W]u32 = idx;
+        var running: u32 = 0;
+        for (0..W) |l| {
+            const bit = @as(Bits, 1) << @intCast(l);
+            const n = base + l;
+            if (am_bits & bit != 0) {
+                if (fin_bits & bit != 0) {
+                    c.flags[n].state = .done;
+                    m.push(.completed, @intCast(n));
+                } else {
+                    running += 1;
+                    if (loop_bits & bit != 0) {
+                        c.loop_index[n] = idx_arr[l];
+                        if (c.flags[n].loop_events) m.push(.loop, @intCast(n));
+                    }
+                }
+            } else if (!idle(c.flags[n])) running += m.stepOne(&m.col, n, game, real);
+        }
+        return running;
     }
 
     // ---- events --------------------------------------------------------------------------------------------------
@@ -1058,6 +1292,88 @@ pub const Motions = struct {
         _ = evalAt(&m.col, ch, -1 - start_time, false, 0);
     }
 };
+
+// Banks full of plain tweens, so most chunks are full, stepped by `step` and by `stepScalar`: every value, reading,
+// event and count must be the same bits.
+test "the vector step gives the slot by slot results" {
+    try equalSteps(&.{ .linear, .linear, .linear, .out_quad, .in_out_sine, .out_back, .in_cubic });
+    // One polynomial ease next to linear ones: the vector ease.
+    inline for (poly_eases) |pe| try equalSteps(&.{ .linear, pe, pe });
+}
+
+fn equalSteps(eases: []const Ease) !void {
+    const gpa = std.testing.allocator;
+    var a = try Motions.init(gpa, .{ .capacity = 203, .event_capacity = 40 });
+    defer a.deinit(gpa);
+    var b = try Motions.init(gpa, .{ .capacity = 203, .event_capacity = 40 });
+    defer b.deinit(gpa);
+    var rng = Rng.init(7);
+    var ha: [203]Handle = undefined;
+    var hb: [203]Handle = undefined;
+    var live: usize = 0;
+    for (0..150) |round| {
+        // Start a few more now and then: reuses freed slots, and mixes kinds, delays, loops and clocks.
+        for (0..if (round == 0) 190 else rng.below(4)) |_| {
+            if (live == ha.len) break;
+            var spec: Spec = switch (rng.below(5)) {
+                0 => Spec.tween([2]f32, .{ 0, 1 }, .{ 5, -3 }, .{}),
+                1 => Spec.tween(Rgba, .{ .r = 0, .g = 40, .b = 0 }, .{ .r = 255, .g = 100, .b = 9 }, .{}),
+                2 => Spec.tween(i32, 0, 90, .{}),
+                else => Spec.tween(f32, @floatFromInt(rng.range(-9, 9)), @floatFromInt(rng.range(-9, 9)), .{}),
+            };
+            if (rng.below(40) == 0) spec.from[2] = 3; // a scalar with an extra lane
+            // Half of them in exact binary fractions, so that loops end exactly on a step.
+            const exact = rng.below(2) == 0;
+            spec.opt.duration = if (rng.below(50) == 0) 0 else if (exact) 0.125 * @as(f32, @floatFromInt(1 + rng.below(8))) else 0.05 + 0.5 * rng.float01();
+            spec.opt.delay = if (exact) 0.0625 * @as(f32, @floatFromInt(rng.below(5))) else if (rng.below(4) == 0) 0.4 * rng.float01() else 0;
+            spec.opt.ease = eases[rng.below(@intCast(eases.len))];
+            spec.opt.loops = switch (rng.below(4)) {
+                0 => .infinite,
+                1 => .{ .count = 1 + rng.below(3) },
+                else => .once,
+            };
+            if (spec.opt.loops == .infinite and !(spec.opt.duration > 0)) spec.opt.duration = 0.1;
+            spec.opt.loop_type = switch (rng.below(5)) {
+                0 => .yoyo,
+                1 => .incremental,
+                else => .restart,
+            };
+            spec.opt.clock = if (rng.below(5) == 0) .real else .game;
+            spec.opt.loop_events = rng.below(3) == 0;
+            spec.opt.user = rng.next();
+            ha[live] = try a.start(spec);
+            hb[live] = try b.start(spec);
+            live += 1;
+        }
+        const dt: f32 = switch (rng.below(12)) {
+            0 => 0,
+            1 => std.math.nan(f32),
+            2, 3, 4, 5 => 0.0625 * @as(f32, @floatFromInt(1 + rng.below(4))),
+            else => 0.03 * rng.float01(),
+        };
+        const dr: f32 = if (rng.below(2) == 0) 0.0625 else 0.02 * rng.float01();
+        try std.testing.expectEqual(b.stepScalar(dt, dr), a.step(dt, dr));
+        try std.testing.expectEqual(b.event_len, a.event_len);
+        while (a.pollEvent()) |ea| {
+            const eb = b.pollEvent().?;
+            try std.testing.expectEqual(eb, ea);
+        }
+        try std.testing.expectEqual(b.events_dropped, a.events_dropped);
+        try std.testing.expectEqual(b.free_len, a.free_len);
+        for (ha[0..live], hb[0..live]) |x, y| {
+            const rx = a.read(x);
+            const ry = b.read(y);
+            try std.testing.expectEqual(ry == null, rx == null);
+            if (rx) |r| {
+                const q = ry.?;
+                try std.testing.expectEqual(q.phase, r.phase);
+                try std.testing.expectEqual(q.reached, r.reached);
+                try std.testing.expectEqual(@as(u64, @bitCast(q.start)), @as(u64, @bitCast(r.start)));
+                try std.testing.expectEqual(@as([4]u32, @bitCast(q.lanes)), @as([4]u32, @bitCast(r.lanes)));
+            }
+        }
+    }
+}
 
 test {
     _ = @import("motions_test.zig");
