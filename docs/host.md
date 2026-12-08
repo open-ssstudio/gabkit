@@ -1538,7 +1538,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   median start-to-start time of consecutive timed frames (every frame the drawer renders has a sequence number, and an interval is taken only between two
   consecutive ones: a frame that was not collected, was read late or fell in a switch off and on never stretches it) and `busy` is `frame_ms` over it: with a frame cap or vsync, a `busy` well under about 0.5 means the GPU
   sat idle most of the time and may have downclocked, so every row is inflated (an RTX measured at 210 MHz under a 60 Hz cap read about 8.5 times high): quote
-  uncapped runs (`gk-ctl profile gpu-sync-on` or `uncap-on` presents uncapped and `clock` shows the NVIDIA clock: [dev-loop.md](dev-loop.md) "Measuring GPU time"). The labels:
+  uncapped runs (`gk-ctl profile gpu-sync-on` or `uncap-on` presents uncapped and `clock` shows the NVIDIA clock, or the phone GPU's devfreq clock when an app may read it: [dev-loop.md](dev-loop.md) "Measuring GPU time"). The labels:
 
   | Label | Pass |
   |---|---|
@@ -2740,9 +2740,10 @@ a frame is the same on any run. The material alternation is on purpose: the bloc
 `blocks`, `trails`, `crits`, `debris`, `materials`, `beams`, `text`, `reward` (0 or 1), `kinds` (materials allowed: 1 heat, 2 cracks, 4 outline, 8 ward) and `scale`. `get fx2d` reports the
 counts and the scene's own build time. The profiler scopes `fx2d.build`, `fx2d.particles`, `fx2d.beams`, `fx2d.text` and `fx2d.blocks` split the scene's CPU.
 
-**Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, presented with vsync, since Android keeps its present mode while measuring:
+**Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, presented with vsync, taken before `uncap-on` worked on the phone, so the clock was down:
 [dev-loop.md](dev-loop.md#measuring-gpu-time)). `CPU` is the profiled frame CPU (build, prepare, staging, encode); `submit` is another 2.0 ms on this phone for any frame, an empty one
-included, so it is not a cost of the scene. The GPU `busy` ratio is 0.3 to 0.4, so the clock is down: read a difference under 0.5 ms as noise.
+included, so it is not a cost of the scene. The GPU `busy` ratio is 0.3 to 0.4, so the clock is down: read a difference under 0.5 ms as noise. A profiler build now presents with MAILBOX
+after `gk-ctl profile uncap-on`, which keeps the Mali busy and its clock up (`busy` of 0.95 or more); new phone rows should say whether they ran with it.
 
 | Variant | GPU (ms) | CPU (ms) | Draws | Vertices | Copied (KB) |
 |---|---:|---:|---:|---:|---:|
