@@ -6137,6 +6137,10 @@ timed out. Arm64 devices and real-device Vulkan drivers remain unverified.
 
 ### iOS
 
+**Status: experimental** (GKIT-D226). The iOS host compiles in every release (`zig build cross`), but releases do not wait
+for an iPhone run: the stage-6 device check is Android only. What ran on an iPhone 15 is named below; anything added since, such as
+the notifications bridge, has not run on a device. Check a feature on an iPhone before a game relies on it.
+
 An iOS game is an app bundle (`.app`) built by `addIosApp`, the way `addAndroidApk` builds an APK. It runs in the simulator
 and links for an iPhone. The build must run on a Mac with Xcode, because Zig has no copy of Apple's SDK: it finds the iPhoneOS
 or iPhoneSimulator SDK with `xcrun` and never copies it. From Linux, only the compile check below runs.
