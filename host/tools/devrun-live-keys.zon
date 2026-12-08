@@ -1,0 +1,42 @@
+// The stage-1 check of the live measurement keys on the desktop (docs/host.md "Device runs"), from `host/`:
+//   zig build devrun-smoke -- --mode live --gk-headless --gk-script tools/devrun-live-keys.zon --gk-out artifacts/live-keys
+// Each `call live.report TAG` logs the flags, counters and the GPU time of the frames since the last change (120-frame window; the GPU time is
+// off on the desktop: the smoke's Fast build has no profiler and the headless driver has no timestamps, so read the counters and the shots).
+.{
+    .max_frames = 4000,
+    .steps = .{
+        .{ .call = .{ .name = "live.set", .args = "rain=wet preset=high" } },
+        .{ .wait_frames = 130 },
+        .{ .call = .{ .name = "live.report", .args = "wet" } },
+        .{ .call = .{ .name = "live.set", .args = "wet_cover=0" } },
+        .{ .wait_frames = 130 },
+        .{ .call = .{ .name = "live.report", .args = "wet_cover0" } },
+        .{ .shot = "wet_cover0.png" },
+        .{ .call = .{ .name = "live.set", .args = "wet_cover=1 wet_light=0" } },
+        .{ .wait_frames = 130 },
+        .{ .call = .{ .name = "live.report", .args = "wet_light0" } },
+        .{ .shot = "wet_light0.png" },
+        .{ .call = .{ .name = "live.set", .args = "wet_light=1" } },
+        .{ .wait_frames = 130 },
+        .{ .call = .{ .name = "live.report", .args = "wet_again" } },
+        .{ .shot = "wet.png" },
+        .{ .call = .{ .name = "live.set", .args = "ground=0" } },
+        .{ .wait_frames = 130 },
+        .{ .call = .{ .name = "live.report", .args = "ground0" } },
+        .{ .shot = "ground0.png" },
+        .{ .call = .{ .name = "live.set", .args = "ground=1 rain=off" } },
+        .{ .wait_frames = 130 },
+        .{ .call = .{ .name = "live.report", .args = "dry" } },
+        .{ .call = .{ .name = "live.set", .args = "bloom_mips=0" } },
+        .{ .wait_frames = 130 },
+        .{ .call = .{ .name = "live.report", .args = "bloom0" } },
+        .{ .shot = "bloom0.png" },
+        .{ .call = .{ .name = "live.set", .args = "bloom_mips=1" } },
+        .{ .wait_frames = 130 },
+        .{ .call = .{ .name = "live.report", .args = "bloom1" } },
+        .{ .call = .{ .name = "live.set", .args = "bloom_mips=3" } },
+        .{ .wait_frames = 130 },
+        .{ .call = .{ .name = "live.report", .args = "bloom3" } },
+        .quit,
+    },
+}
