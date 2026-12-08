@@ -17,7 +17,7 @@ const Handle = motion.motions.Handle;
 const linux = std.os.linux;
 const PERF = linux.PERF;
 
-const warmup = 20;
+const warmup = 600;
 const samples = 600;
 const dt: f32 = 1.0 / 60.0;
 
