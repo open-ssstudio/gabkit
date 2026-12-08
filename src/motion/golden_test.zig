@@ -13,6 +13,8 @@ const Handle = m.Handle;
 const Options = m.Options;
 
 const expected_hash: u64 = 0x7bcbbcbd18549e49;
+/// The same scenario with the unused lanes of f32 and i32 specs left at zero, as `Spec.tween` builds them.
+const expected_hash_clean: u64 = 0x10838d2ff22ead92;
 
 const Hasher = struct {
     h: std.hash.Wyhash = std.hash.Wyhash.init(0x6b6d),
@@ -57,7 +59,7 @@ fn lane(rng: *Rng) f32 {
     return @floatFromInt(rng.range(-40, 40));
 }
 
-fn randomSpec(rng: *Rng, in_seq: bool) Spec {
+fn randomSpec(rng: *Rng, in_seq: bool, clean: bool) Spec {
     var o: Options = .{};
     o.duration = if (rng.chance(0.08)) 0 else @as(f32, @floatFromInt(rng.range(1, 30))) * 0.05;
     o.delay = if (rng.chance(0.4)) @as(f32, @floatFromInt(rng.range(0, 12))) * 0.05 else 0;
@@ -82,10 +84,22 @@ fn randomSpec(rng: *Rng, in_seq: bool) Spec {
         a.* = lane(rng);
         b.* = lane(rng);
     }
+    if (clean and (kind == .f32 or kind == .int)) {
+        for (sp.from[1..]) |*a| a.* = 0;
+        for (sp.to[1..]) |*a| a.* = 0;
+    }
     return sp;
 }
 
 test "mixed scenario hash" {
+    try std.testing.expectEqual(expected_hash, try scenarioHash(false));
+}
+
+test "mixed scenario hash, scalar specs with zero extra lanes" {
+    try std.testing.expectEqual(expected_hash_clean, try scenarioHash(true));
+}
+
+fn scenarioHash(clean: bool) !u64 {
     const gpa = std.testing.allocator;
     var b = try Motions.init(gpa, .{ .capacity = 160, .event_capacity = 12, .seed = 99 });
     defer b.deinit(gpa);
@@ -103,7 +117,7 @@ test "mixed scenario hash" {
         while (ops > 0) : (ops -= 1) {
             switch (rng.below(10)) {
                 0, 1, 2, 3 => {
-                    const r = b.start(randomSpec(&rng, false));
+                    const r = b.start(randomSpec(&rng, false, clean));
                     hs.put(@as(u8, if (r) |_| 1 else |_| 0));
                     if (r) |h| {
                         log[log_n % log.len] = h;
@@ -118,7 +132,7 @@ test "mixed scenario hash" {
                     log_n += 1;
                     var items = rng.below(5) + 1;
                     while (items > 0) : (items -= 1) {
-                        const sp = randomSpec(&rng, true);
+                        const sp = randomSpec(&rng, true, clean);
                         const r = switch (rng.below(3)) {
                             0 => b.append(seq, sp),
                             1 => b.join(seq, sp),
@@ -131,7 +145,7 @@ test "mixed scenario hash" {
                     }
                     if (rng.chance(0.3)) {
                         const inner = b.sequence(.{ .loops = .{ .count = rng.below(2) + 1 } }) catch continue;
-                        if (b.append(inner, randomSpec(&rng, true))) |h| {
+                        if (b.append(inner, randomSpec(&rng, true, clean))) |h| {
                             log[log_n % log.len] = h;
                             log_n += 1;
                         } else |_| {}
@@ -194,8 +208,8 @@ test "mixed scenario hash" {
         }
     }
     const got = hs.h.final();
-    if (got != expected_hash) std.debug.print("golden hash: 0x{x}\n", .{got});
-    try std.testing.expectEqual(expected_hash, got);
+    if (got != (if (clean) expected_hash_clean else expected_hash)) std.debug.print("golden hash (clean={}): 0x{x}\n", .{ clean, got });
+    return got;
 }
 
 test "a delay of -0.0 reads as +0.0 at start, as every other slot does" {

@@ -2,6 +2,7 @@
 //! stepped at 60 Hz. Cases at 1,000, 10,000 and 64,000 slots:
 //!
 //! - `plain`: N linear f32 tweens from 0 to 10 over 100 s, none finishing. The setup of the LitMotion comparison.
+//! - `vec2` and `color`: N linear vec2 tweens, N linear colour tweens (four lanes), none finishing, read with `get`.
 //! - `sparse`: the plain case with only N of 64,000 slots in use, to see what a mostly empty bank costs.
 //! - `mixed`: tweens with eases, delays, endless yoyo loops, shakes, punches and four-slot sequences (about 45 percent of
 //!   the slots are plain root tweens), so a fast path for the plain case cannot hide a slowdown of the general path.
@@ -25,6 +26,16 @@ const dt: f32 = 1.0 / 60.0;
 
 /// A game object that receives one value. 32 bytes: the size of a small malloc chunk, so the targets are spread like heap objects.
 const Target = struct { value: f32 = 0, pad: [7]f32 = @splat(0) };
+
+fn startPlainVec2(bank: *Motions, hs: []Handle, n: u32) !u32 {
+    for (hs[0..n]) |*h| h.* = try bank.start(Spec.tween([2]f32, .{ 0, 1 }, .{ 10, 5 }, .{ .duration = 100, .ease = .linear }));
+    return n;
+}
+
+fn startPlainColor(bank: *Motions, hs: []Handle, n: u32) !u32 {
+    for (hs[0..n]) |*h| h.* = try bank.start(Spec.tween(motion.motions.Rgba, .{ .r = 0, .g = 40, .b = 80, .a = 255 }, .{ .r = 255, .g = 200, .b = 10, .a = 0 }, .{ .duration = 100, .ease = .linear }));
+    return n;
+}
 
 fn startPlain(bank: *Motions, hs: []Handle, n: u32) !u32 {
     for (hs[0..n]) |*h| h.* = try bank.start(Spec.tween(f32, 0, 10, .{ .duration = 100, .ease = .linear }));
@@ -157,15 +168,19 @@ fn median(xs: []f64) f64 {
     return xs[xs.len / 2];
 }
 
-const Case = enum { plain, mixed, general, sparse };
+const Case = enum { plain, vec2, color, mixed, general, sparse };
 
 /// A game reads a value as its own type with `get`; the mixed bank has several, so it reads the lanes.
-fn readValue(bank: *const Motions, which: Case, h: Handle, old: f32) f32 {
+inline fn readValue(bank: *const Motions, comptime which: Case, h: Handle, old: f32) f32 {
     if (which == .mixed or which == .general) return if (bank.read(h)) |r| r.lanes[0] else old;
-    return bank.get(f32, h) orelse old;
+    return switch (which) {
+        .vec2 => if (bank.get([2]f32, h)) |v| v[0] + v[1] else old,
+        .color => if (bank.get(motion.motions.Rgba, h)) |c| @floatFromInt(@as(u32, c.r) + c.g + c.b + c.a) else old,
+        else => bank.get(f32, h) orelse old,
+    };
 }
 
-fn run(io: std.Io, gpa: std.mem.Allocator, which: Case, n: u32, counter: Counter, sink: *f32) !void {
+fn run(io: std.Io, gpa: std.mem.Allocator, comptime which: Case, n: u32, counter: Counter, sink: *f32) !void {
     const capacity: u32 = if (which == .sparse) 64_000 else n;
     var bank = try Motions.init(gpa, .{ .capacity = capacity, .event_capacity = 64, .seed = 1 });
     defer bank.deinit(gpa);
@@ -173,6 +188,8 @@ fn run(io: std.Io, gpa: std.mem.Allocator, which: Case, n: u32, counter: Counter
     defer gpa.free(hs);
     const readable = switch (which) {
         .plain, .sparse => try startPlain(&bank, hs, n),
+        .vec2 => try startPlainVec2(&bank, hs, n),
+        .color => try startPlainColor(&bank, hs, n),
         .mixed => try startMixed(&bank, hs, n),
         .general => try startGeneral(&bank, hs, n),
     };
@@ -229,7 +246,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("A slot is {d} bytes ({d} in the array `step` walks, {d} cold). Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{ hot + cold, hot, cold, samples });
     std.debug.print("{s:<6} {s:>6} {s:>9} {s:>8} {s:>10} {s:>8} {s:>11} {s:>7} {s:>11} {s:>7}\n", .{ "case", "slots", "step ms", "ns/slot", "step+rd ms", "ns/slot", "instr/step", "per slot", "instr s+rd", "per slot" });
     var sink: f32 = 0;
-    for ([_]Case{ .plain, .mixed, .general }) |which| {
+    inline for ([_]Case{ .plain, .vec2, .color, .mixed, .general }) |which| {
         for ([_]u32{ 1_000, 10_000, 64_000 }) |n| try run(io, gpa, which, n, counter, &sink);
     }
     for ([_]u32{ 100, 1_000 }) |n| try run(io, gpa, .sparse, n, counter, &sink);
