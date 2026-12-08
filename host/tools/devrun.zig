@@ -29,7 +29,7 @@
 //!   live        the impostor test's phone scene: lights and bloom, cards (impostors) or models, blend, emission, distance fog, surface scale
 //!   live-night  the classic night scene with shadows and AO (no cards): units, `lights`, `light_range`, fog, surface scale
 //!   fx2d-live   the fx2d scene presented to the window: `call fx2d.set blocks=N trails=N crits=N debris=N materials=0|1 beams=0|1 text=0|1 reward=0|1 scale=S`
-//! The live modes exist on the phone only; the desktop smoke rejects them.
+//! The desktop smoke runs `live` and `live-night` through the host loop (`--gk-headless --gk-script FILE`, docs/host.md "Device runs"); `fx2d-live` is the phone's.
 //!
 //! Time is the frame number (`t = n / 60`) and every hash is fixed, so each run poses the same frames; only the clock differs. The
 //! GPU time is the wait for the fence after submit with nothing else queued: SDL's GPU API has no timestamp queries.
@@ -63,6 +63,18 @@ comptime {
 
 extern "log" fn __android_log_write(priority: c_int, tag: [*:0]const u8, message: [*:0]const u8) c_int;
 extern "c" fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
+
+/// The mode of a desktop live run (`devrun-smoke --mode live`), which the phone reads from `debug.gabkit.devrun.mode`.
+var desktop_mode: []const u8 = "";
+
+/// A system property of the phone; on the desktop only the mode exists, and it is what `--mode` gave.
+fn systemProperty(name: [:0]const u8, buf: []u8) usize {
+    if (android) return @intCast(@max(0, __system_property_get(name.ptr, buf.ptr)));
+    if (!std.mem.eql(u8, name, "debug.gabkit.devrun.mode")) return 0;
+    const n = @min(desktop_mode.len, buf.len);
+    @memcpy(buf[0..n], desktop_mode[0..n]);
+    return n;
+}
 
 const tag = "GabKitDevRun";
 
@@ -309,6 +321,11 @@ const Look = struct {
     rain_level: gpu.GraphicsLevel = .high,
     /// The glossy-surface scene of the live phone scene (`live.set gloss=`): 0 off, 1 a dielectric, 2 a metal, 3 a dielectric through a narrow lens, each a large plane and a large sphere at the roughness floor.
     gloss: u8 = 0,
+    /// Measurement switches of the live phone scene (`live.set ground= wet_cover= wet_light=`): the ground plane (the gloss scene's plane too), the wet ground's
+    /// puddle and coverage work, and the wet glints and puddle reflections. Each default draws the scene as before.
+    ground: bool = true,
+    wet_cover: bool = true,
+    wet_light: bool = true,
     /// 2D world commands drawn over the post (the live scenes' finger marks and edge frame).
     overlay: []const gpu.World = &.{},
 };
@@ -625,6 +642,7 @@ const Crowd3d = struct {
             c.lights[1] = .{ .position = .{ 10, 9, 14 }, .range = 60, .color = .{ 0.8, 0.9, 1 }, .intensity = 300 };
             c.lights[2] = .{ .position = .{ 0, 2, 6 }, .range = 30, .color = .{ 1, 1, 1 }, .intensity = 60 };
         }
+        if (!look.ground) instances = instances[1..];
         var post: gpu.PostParams = .{ .bloom = if (gloss) .{ .threshold = 0.9, .intensity = 0 } else look.bloom };
         if (look.fx) {
             const phase = @mod(t, 2.0) / 2.0;
@@ -675,7 +693,17 @@ const Crowd3d = struct {
                 c.rain_effects[n] = c.rain_fx.effect(&c.rain_settings);
                 effects = c.rain_effects[0 .. n + 1];
             }
-            if (look.rain != .streaks) wet = gpu.GraphicsPreset.of(look.rain_level).wet(c.rain_settings.wetFor(.{}));
+            if (look.rain != .streaks) {
+                var settings = c.rain_settings.wetFor(.{});
+                // Measurement switches, both through settings the shader already reads: no glint widening and no puddle sky reflection, and the cheap
+                // wetness (no puddle noise, ripples or map lookup), which is also what the `low` and `medium` levels give.
+                if (!look.wet_light) {
+                    settings.light_size = 0;
+                    settings.puddles.reflect = 0;
+                }
+                if (!look.wet_cover) settings.quality = .cheap;
+                wet = gpu.GraphicsPreset.of(look.rain_level).wet(settings);
+            }
         }
         c.layers = .{
             .post_world,
@@ -733,6 +761,11 @@ const LiveOpts = struct {
     hdr: bool = true,
     /// The glossy plane and sphere (`gloss=`): 0 off, 1 a dielectric, 2 a metal, 3 a dielectric through a narrow lens.
     gloss: u8 = 0,
+    ground: bool = true,
+    wet_cover: bool = true,
+    wet_light: bool = true,
+    /// The bloom levels of the post (`PostConfig.bloom_mips`; 0 turns bloom off); null keeps the medium tier's.
+    bloom_mips: ?u8 = null,
 };
 
 /// A scene that presents to the real window, so `Config.android.surface_scale` and a phone's touch are in play. Drawn through `gk-ctl`:
@@ -774,6 +807,7 @@ const Live = struct {
         liveCtx = ctx;
         try ctx.agent.registerQuery("live", l, query);
         try ctx.agent.registerAction("live.set", l, set_spec, setAction);
+        try ctx.agent.registerAction("live.report", l, report_spec, reportAction);
         try l.notify.register(ctx);
         return l;
     }
@@ -836,6 +870,9 @@ const Live = struct {
             .light_range = o.light_range,
             .rain = if (o.gloss != 0 and !l.night) .off else o.rain,
             .gloss = if (l.night) 0 else o.gloss,
+            .ground = o.ground,
+            .wet_cover = o.wet_cover,
+            .wet_light = o.wet_light,
             .rain_level = o.preset,
             .fog = switch (o.fog) {
                 .off => null,
@@ -949,9 +986,10 @@ const Live = struct {
             host.surface.active(),
         });
         const stats = l.c.drawer.scene3dStats();
-        try w.print("\"opts\":{{\"units\":{d},\"lights\":{d},\"light_range\":{d:.2},\"cards\":{},\"blend\":{},\"glow\":{},\"fog\":\"{s}\",\"fog_start\":{d:.1},\"fog_end\":{d:.1},\"spin\":{},\"rain\":\"{s}\",\"preset\":\"{s}\",\"px\":{d},\"hdr\":{},\"gloss\":{d}}},", .{
-            o.units, o.lights, o.light_range, o.cards, o.blend, o.glow, @tagName(o.fog), o.fog_start, o.fog_end, o.spin, @tagName(o.rain), @tagName(o.preset), o.px, o.hdr, o.gloss,
+        try w.print("\"opts\":{{\"units\":{d},\"lights\":{d},\"light_range\":{d:.2},\"cards\":{},\"blend\":{},\"glow\":{},\"fog\":\"{s}\",\"fog_start\":{d:.1},\"fog_end\":{d:.1},\"spin\":{},\"rain\":\"{s}\",\"preset\":\"{s}\",\"px\":{d},\"hdr\":{},\"gloss\":{d},\"ground\":{},\"wet_cover\":{},\"wet_light\":{},", .{
+            o.units, o.lights, o.light_range, o.cards, o.blend, o.glow, @tagName(o.fog), o.fog_start, o.fog_end, o.spin, @tagName(o.rain), @tagName(o.preset), o.px, o.hdr, o.gloss, o.ground, o.wet_cover, o.wet_light,
         });
+        if (o.bloom_mips) |mips| try w.print("\"bloom_mips\":{d}}},", .{mips}) else try w.writeAll("\"bloom_mips\":null},");
         try w.print("\"draws\":{d},\"vat\":{d},\"lights_visible\":{d},\"lights_submitted\":{d},\"cluster_overflows\":{d},\"lights_dropped\":{d},\"fingers\":{d},", .{ stats.draws, stats.vat, stats.lights_visible, stats.lights_submitted, stats.cluster_overflows, stats.lights_dropped, if (liveCtx) |ctx| ctx.fingers.active().len else 0 });
         const hs = host.haptics.stats();
         try w.print("\"pad\":{{\"open\":{},\"name\":\"{s}\",\"added\":{d},\"removed\":{d},\"last_button\":\"{s}\",\"presses\":{d},\"trigger\":{d},\"stick\":[{d},{d}],\"trigger_rumbles\":{d}}},", .{
@@ -961,10 +999,29 @@ const Live = struct {
     }
 
     const set_spec: Agent.Spec = .{
-        .description = "Change the live scene: KEY=VALUE pairs, all or none. scale (0.5 to 1, host.app.setSurfaceScale), units, lights (3 to 700), light_range, cards, blend, glow, spin (0 or 1), fog (off, point, depth, radial), fog_start, fog_end, rain (off, wet, streaks, both), preset (low, medium, high: the rain's wet surfaces), px (world height, 0 = the surface's), hdr (0 or 1), gloss (0 off, 1 a glossy dielectric plane and sphere, 2 metal, 3 dielectric through a 6 degree lens; the camera and lights are the scene's own), freeze (seconds the next frame stops the game thread, 0 to 120).",
+        .description = "Change the live scene: KEY=VALUE pairs, all or none. scale (0.5 to 1, host.app.setSurfaceScale), units, lights (3 to 700), light_range, cards, blend, glow, spin (0 or 1), fog (off, point, depth, radial), fog_start, fog_end, rain (off, wet, streaks, both), preset (low, medium, high: the rain's wet surfaces), px (world height, 0 = the surface's), hdr (0 or 1), gloss (0 off, 1 a glossy dielectric plane and sphere, 2 metal, 3 dielectric through a 6 degree lens; the camera and lights are the scene's own), ground (0 or 1: 0 skips the large ground plane), wet_cover (0 or 1: 0 shades the rain's wetness cheaply, with no puddle noise, ripples or map lookup), wet_light (0 or 1: 0 drops the lights' glint widening and the puddles' sky reflection), bloom_mips (0 to 6: the bloom levels, 0 turns bloom off), freeze (seconds the next frame stops the game thread, 0 to 120).",
         .args = &.{.{ .name = "pairs", .type = "string", .required = true, .doc = "For example: scale=0.8 fog=point." }},
         .example = "gk-ctl call live.set scale=0.8 cards=1",
     };
+
+    const report_spec: Agent.Spec = .{
+        .description = "Log the scene's counters and the frame's GPU time over the last 120 frames, tagged with the argument (a script has no `get`: `call live.report TAG` after `wait_frames`).",
+        .args = &.{.{ .name = "tag", .type = "string", .required = false, .doc = "A label for the line." }},
+        .example = "gk-ctl call live.report ground0",
+    };
+
+    fn reportAction(userdata: ?*anyopaque, args: []const u8, w: *std.Io.Writer) anyerror!void {
+        const l: *Live = @ptrCast(@alignCast(userdata.?));
+        const stats = l.c.drawer.scene3dStats();
+        const g = GpuSummary.read();
+        var top: [160]u8 = undefined;
+        const o = l.opts;
+        log("LIVE REPORT tag={s} rain={s} ground={} wet_cover={} wet_light={} bloom_mips={?d} frames={d} missed={d} draws={d} vat={d} lights_visible={d} gpu_ms={d:.3} passes_ms={d:.3} top=[{s}]", .{
+            args,         @tagName(o.rain), o.ground,       o.wet_cover,    o.wet_light, o.bloom_mips, l.frames, l.scene_missed, stats.draws, stats.vat, stats.lights_visible,
+            if (g.on()) g.spanP50() else -1.0, if (g.on()) ms(g.passes_p50_ns) else -1.0, g.topText(&top),
+        });
+        try w.writeAll("{\"ok\":true}");
+    }
 
     /// Parses every pair into a copy of the options first, so a bad pair changes nothing; only then are the options and the scale applied.
     fn setAction(userdata: ?*anyopaque, args: []const u8, w: *std.Io.Writer) anyerror!void {
@@ -1014,6 +1071,14 @@ const Live = struct {
                 next.hdr = num != 0;
             } else if (eql(key, "gloss")) {
                 next.gloss = @intFromFloat(std.math.clamp(num, 0, 3));
+            } else if (eql(key, "ground")) {
+                next.ground = num != 0;
+            } else if (eql(key, "wet_cover")) {
+                next.wet_cover = num != 0;
+            } else if (eql(key, "wet_light")) {
+                next.wet_light = num != 0;
+            } else if (eql(key, "bloom_mips")) {
+                next.bloom_mips = @intFromFloat(std.math.clamp(num, 0, @as(f32, gpu.post_max_mips)));
             } else if (eql(key, "freeze")) {
                 freeze = std.math.clamp(num, 0, 120);
             } else if (eql(key, "fog_start")) {
@@ -1022,8 +1087,8 @@ const Live = struct {
                 next.fog_end = num;
             } else return fail(w, "bad_args", "Unknown key.");
         }
-        if (next.px != l.opts.px or next.hdr != l.opts.hdr) {
-            l.c.drawer.setPostConfig(.{ .quality = .medium, .hdr = next.hdr, .pixel_height = next.px }) catch return fail(w, "failed", "the post config was not applied");
+        if (next.px != l.opts.px or next.hdr != l.opts.hdr or next.bloom_mips != l.opts.bloom_mips) {
+            l.c.drawer.setPostConfig(.{ .quality = .medium, .hdr = next.hdr, .pixel_height = next.px, .bloom_mips = next.bloom_mips }) catch return fail(w, "failed", "the post config was not applied");
         }
         l.opts = next;
         if (scale) |value| host.app.setSurfaceScale(value);
@@ -2200,7 +2265,8 @@ const Game = struct {
         .width = view_w,
         .height = view_h,
         .fixed_step = 60,
-        .asset_root = "devrun",
+        // The desktop run opens the baked directory itself in `init` (`--assets`), so the host's own open only needs a directory that exists.
+        .asset_root = if (android) "devrun" else ".",
         .pre_init = preInit,
         .fingers = .{},
         .init_flags = sdl.SDL_INIT_GAMEPAD,
@@ -2220,16 +2286,22 @@ const Game = struct {
     /// Portrait for the timed runs and the 2D effects scene; the other live scenes also turn with the phone, to check the surface after a rotation.
     fn preInit(_: *const host.app.PreInitContext) !void {
         var mode: [92]u8 = undefined;
-        const len: usize = @intCast(@max(0, __system_property_get("debug.gabkit.devrun.mode", &mode)));
+        const len = systemProperty("debug.gabkit.devrun.mode", &mode);
         const turns = isLiveMode(mode[0..len]) and !std.mem.eql(u8, mode[0..len], "fx2d-live");
         if (!sdl.SDL_SetHint(sdl.SDL_HINT_ORIENTATIONS, if (turns) "Portrait LandscapeLeft LandscapeRight" else "Portrait")) return error.PortraitUnavailable;
     }
 
     /// Every startup failure is logged with its step and path, then the end marker, so a run never ends silently.
-    pub fn init(g: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
+    pub fn init(g: *Game, ctx: *host.app.Context, args: [][*c]u8) !void {
         g.ready = false;
         var step: []const u8 = "start";
         var path: []const u8 = "";
+        if (!android) {
+            host.assets.deinit();
+            for (args, 0..) |arg, i| {
+                if (std.mem.eql(u8, std.mem.span(arg), "--assets") and i + 1 < args.len) try host.assets.init(std.mem.span(args[i + 1]));
+            }
+        }
         g.setup(ctx, &step, &path) catch |err| {
             log("startup failed at step '{s}' path '{s}': {s}", .{ step, path, @errorName(err) });
             log("{s} failures=1 seconds=0.0", .{end_marker});
@@ -2239,9 +2311,8 @@ const Game = struct {
 
     fn setup(g: *Game, ctx: *host.app.Context, step: *[]const u8, path: *[]const u8) !void {
         step.* = "read system properties";
-        const model_len: usize = @intCast(@max(0, __system_property_get("ro.product.model", &g.model)));
-        const mode_len: usize = @intCast(@max(0, __system_property_get("debug.gabkit.devrun.mode", &g.mode)));
-        const io = std.Io.Threaded.global_single_threaded.io();
+        const model_len = systemProperty("ro.product.model", &g.model);
+        const mode_len = systemProperty("debug.gabkit.devrun.mode", &g.mode);
 
         // The host initializes the asset root from Config.asset_root before this runs; a second init would fail with Io.
         step.* = "open asset pack";
@@ -2264,6 +2335,13 @@ const Game = struct {
             return;
         }
 
+        // The timed runs are the phone's: the desktop smoke runs them without a window in `main`.
+        if (!android) return error.NotLive;
+        return g.setupTimed(ctx, step, path, model_len, mode_len);
+    }
+
+    fn setupTimed(g: *Game, ctx: *host.app.Context, step: *[]const u8, path: *[]const u8, model_len: usize, mode_len: usize) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         step.* = "create shots directory";
         const roots = [_]?[*:0]const u8{ sdl.SDL_GetAndroidExternalStoragePath(), sdl.SDL_GetAndroidInternalStoragePath() };
         var out: ?[]const u8 = null;
@@ -2356,12 +2434,24 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--assets") and has_value) {
             i += 1;
             asset_root = args[i];
+        } else if (std.mem.startsWith(u8, args[i], "--gk-")) {
+            // The host's flags, for a live run: all but `--gk-headless` and `--gk-listen[=PORT]` take a value.
+            if (!std.mem.eql(u8, args[i], "--gk-headless") and !std.mem.startsWith(u8, args[i], "--gk-listen")) i += 1;
         } else {
             std.debug.print("usage: devrun-smoke --assets DIR [--mode new|presets|impostor|sharp|all|crowd|crowd:N|post|x8|x7|x6|x5|text|fx2d] [--out DIR]\n", .{});
             return error.InvalidArguments;
         }
     }
     if (asset_root.len == 0) return error.MissingAssets;
+    if (isLiveMode(mode) and !std.mem.eql(u8, mode, "fx2d-live")) {
+        // The live scene on the desktop, for the stage-1 check of `live.set`: the real host loop on the offscreen driver, driven by gk-ctl
+        // (`--gk-headless --gk-listen`; the `--gk-*` flags follow `--mode` and are the host's).
+        desktop_mode = mode;
+        const argv = try a.allocSentinel([*c]u8, args.len, null);
+        for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
+        if (host.app.Callbacks(Game).run(@intCast(argv.len), argv.ptr) != 0) return error.DevRunFailed;
+        return;
+    }
     if (!Runner.validMode(mode)) {
         std.debug.print("unknown mode '{s}'\n", .{mode});
         return error.InvalidArguments;
