@@ -12,7 +12,7 @@ const Spec = m.Spec;
 const Handle = m.Handle;
 const Options = m.Options;
 
-const expected_hash: u64 = 0x20dcb4bc23d44e17;
+const expected_hash: u64 = 0x7bcbbcbd18549e49;
 
 const Hasher = struct {
     h: std.hash.Wyhash = std.hash.Wyhash.init(0x6b6d),
@@ -183,9 +183,63 @@ test "mixed scenario hash" {
             try std.testing.expectEqual(via_read_rgba, b.get(m.Rgba, h));
             hs.put(b.endLanes(h));
             hs.put(b.endTime(h));
+            hs.put(b.timelineOffset(h));
+            hs.put(b.timelineStart(h));
+        }
+        const live = @min(log_n, log.len);
+        for (0..live) |j| {
+            // Neighbours in the log are mostly items of one sequence; the stride pairs mostly are not.
+            hs.put(b.sameSequence(log[j], log[(j + 1) % live]));
+            hs.put(b.sameSequence(log[j], log[(j + 5) % live]));
         }
     }
     const got = hs.h.final();
     if (got != expected_hash) std.debug.print("golden hash: 0x{x}\n", .{got});
     try std.testing.expectEqual(expected_hash, got);
+}
+
+test "a delay of -0.0 reads as +0.0 at start, as every other slot does" {
+    var b = try Motions.init(std.testing.allocator, .{ .capacity = 4 });
+    defer b.deinit(std.testing.allocator);
+    const h = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1, .delay = -0.0 }));
+    const r = b.read(h).?;
+    try std.testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(r.start)));
+    const seq = try b.sequence(.{});
+    const item = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1, .delay = -0.0 }));
+    _ = b.step(0.5, 0.5);
+    try std.testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(b.read(item).?.start)));
+    try std.testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(b.read(h).?.start)));
+}
+
+test "the high-water mark follows the used slots: freed top slots are trimmed and reused" {
+    const gpa = std.testing.allocator;
+    var b = try Motions.init(gpa, .{ .capacity = 8 });
+    defer b.deinit(gpa);
+    var a: [8]Handle = undefined;
+    for (&a) |*h| h.* = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 10 }));
+    _ = b.step(1, 1);
+    for (a) |h| try std.testing.expectEqual(@as(?f32, 1), b.get(f32, h));
+    for (a[4..]) |h| try std.testing.expect(b.cancel(h));
+    try std.testing.expectEqual(@as(u32, 3), b.step(1, 1) - 1);
+    for (a[0..4]) |h| try std.testing.expectEqual(@as(?f32, 2), b.get(f32, h));
+    for (a[4..]) |h| try std.testing.expectEqual(@as(?f32, null), b.get(f32, h));
+    // New motions land in the freed slots (above the trimmed mark) and advance with the old ones.
+    var n: [4]Handle = undefined;
+    for (&n) |*h| {
+        h.* = try b.start(Spec.tween(f32, 0, 100, .{ .duration = 10 }));
+        try std.testing.expect(h.index >= 4);
+    }
+    try std.testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{})));
+    try std.testing.expectEqual(@as(u32, 8), b.step(1, 1));
+    for (a[0..4]) |h| try std.testing.expectEqual(@as(?f32, 3), b.get(f32, h));
+    for (n) |h| try std.testing.expectEqual(@as(?f32, 10), b.get(f32, h));
+    // Everything ends; the mark falls to 0 and a later start still runs.
+    for (a[0..4]) |h| try std.testing.expect(b.complete(h));
+    for (n) |h| try std.testing.expect(b.complete(h));
+    _ = b.step(1, 1);
+    _ = b.step(1, 1);
+    try std.testing.expectEqual(@as(u32, 0), b.used());
+    const late = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 10 }));
+    _ = b.step(2, 2);
+    try std.testing.expectEqual(@as(?f32, 2), b.get(f32, late));
 }

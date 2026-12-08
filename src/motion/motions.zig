@@ -444,10 +444,6 @@ pub const Motions = struct {
         m.* = undefined;
     }
 
-    /// Bytes of one slot (hot and cold parts), and of its hot part alone: the benchmark prints them.
-    pub const slot_size = @sizeOf(Slot) + @sizeOf(Cold);
-    pub const hot_size = @sizeOf(Slot);
-
     pub fn capacity(m: *const Motions) u32 {
         return @intCast(m.slots.len);
     }
@@ -630,16 +626,17 @@ pub const Motions = struct {
         const i = m.slotIndex(h) orelse return null;
         const s = &m.slots[i];
         if (s.flags.mode == .fast) {
-            // A root tween keeps no derived state: it is reached once its delay is over, and starts at its delay.
+            // A root tween keeps no derived state: it is reached once its delay is over, and starts at its delay. The `0.0 +`
+            // is the root's base and offset in `evalAt`: it turns a delay of -0.0 into +0.0, as for every other slot.
             const reached = !(s.elapsed - @as(f64, s.delay) < 0);
             const phase: Phase = if (s.flags.state == .done) .settled else if (!reached) .pending else .running;
-            return .{ .kind = s.kind, .phase = phase, .reached = reached, .start = s.delay, .lanes = s.value };
+            return .{ .kind = s.kind, .phase = phase, .reached = reached, .start = 0.0 + @as(f64, s.delay), .lanes = s.value };
         }
         const c = &m.cold[i];
         if (c.is_seq) return null;
         const root = &m.slots[m.rootOf(i)];
         const phase: Phase = if (root.flags.state == .done) .settled else if (!c.started) .pending else .running;
-        return .{ .kind = c.spec.kind, .phase = phase, .reached = c.reached, .start = c.start, .lanes = s.value };
+        return .{ .kind = s.kind, .phase = phase, .reached = c.reached, .start = c.start, .lanes = s.value };
     }
 
     /// The value a motion or an item of a sequence ends on, computed from its spec: a tween's value at the end of its last
@@ -836,7 +833,11 @@ pub const Motions = struct {
                 .mode = if (item) .item else if (fast) .fast else .general,
                 .real_clock = o.clock == .real,
                 .loop_events = o.loop_events,
-                .loop_type = @fromBackingInt(@intCast(@backingInt(o.loop_type))),
+                .loop_type = switch (o.loop_type) {
+                    .restart => .restart,
+                    .yoyo => .yoyo,
+                    .incremental => .incremental,
+                },
             },
             .kind = spec.kind,
             .ease = o.ease,

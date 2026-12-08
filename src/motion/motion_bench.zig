@@ -3,8 +3,9 @@
 //!
 //! - `plain`: N linear f32 tweens from 0 to 10 over 100 s, none finishing. The setup of the LitMotion comparison.
 //! - `sparse`: the plain case with only N of 64,000 slots in use, to see what a mostly empty bank costs.
-//! - `mixed`: tweens with eases, delays, endless yoyo loops, shakes, punches and four-slot sequences, so a fast path for
-//!   the plain case cannot hide a slowdown of the general path.
+//! - `mixed`: tweens with eases, delays, endless yoyo loops, shakes, punches and four-slot sequences (about 45 percent of
+//!   the slots are plain root tweens), so a fast path for the plain case cannot hide a slowdown of the general path.
+//! - `general`: only shakes, punches, four-slot sequences and tweens on a curve, so no slot takes a fast path.
 //!
 //! Per case it prints the median wall time of `step`, and of `step` plus a read of every motion's value into a heap object
 //! of its own (the way a game uses the bank), in ms and ns per slot, and the user-space instructions per step (Linux
@@ -28,6 +29,36 @@ const Target = struct { value: f32 = 0, pad: [7]f32 = @splat(0) };
 fn startPlain(bank: *Motions, hs: []Handle, n: u32) !u32 {
     for (hs[0..n]) |*h| h.* = try bank.start(Spec.tween(f32, 0, 10, .{ .duration = 100, .ease = .linear }));
     return n;
+}
+
+const curve_keys = [_]motion.Key{ motion.Key.linear(0, 0), motion.Key.linear(0.5, 2), motion.Key.linear(1, 1) };
+
+/// Like `startMixed`, but nothing in it is a plain root tween.
+fn startGeneral(bank: *Motions, hs: []Handle, n: u32) !u32 {
+    var count: u32 = 0;
+    var k: u32 = 0;
+    while (bank.used() < n) : (k += 1) {
+        const left = n - bank.used();
+        switch (k % 4) {
+            0 => hs[count] = try bank.start(Spec.shake([2]f32, .{ 0, 0 }, .{ 3, 3 }, .{ .duration = 100, .frequency = 30, .seed = k + 1 })),
+            1 => hs[count] = try bank.start(Spec.punch(f32, 0, 5, .{ .duration = 100, .frequency = 8 })),
+            2 => hs[count] = try bank.start(Spec.tween(f32, 0, 10, .{ .duration = 100, .curve = .{ .keys = &curve_keys } })),
+            else => {
+                if (left < 4) {
+                    hs[count] = try bank.start(Spec.punch(f32, 0, 5, .{ .duration = 100 }));
+                } else {
+                    const seq = try bank.sequence(.{ .loops = .{ .count = 5 } });
+                    hs[count] = try bank.append(seq, Spec.punch(f32, 0, 1, .{ .duration = 30 }));
+                    count += 1;
+                    hs[count] = try bank.join(seq, Spec.tween([3]f32, @splat(0), @splat(1), .{ .duration = 25, .delay = 1, .curve = .{ .keys = &curve_keys } }));
+                    count += 1;
+                    hs[count] = try bank.insert(seq, 10, Spec.shake(f32, 5, 1, .{ .duration = 40, .seed = k + 1 }));
+                }
+            },
+        }
+        count += 1;
+    }
+    return count;
 }
 
 /// Starts motions until the bank has `n` slots in use. Returns the number of readable (non-sequence) handles in `hs`.
@@ -98,7 +129,9 @@ fn readNumber(path: [:0]const u8, buf: []u8) ?u64 {
     return std.fmt.parseUnsigned(u64, std.mem.trim(u8, buf[0..got], " \n"), 10) catch null;
 }
 
-/// Pins the thread to a core of the P-core PMU (a hybrid CPU's efficiency cores count differently and run slower).
+/// Pins the thread to a core of the P-core PMU (a hybrid CPU's efficiency cores count differently and run slower). The
+/// fifth CPU of the list (`first + 4`) is an arbitrary fixed choice away from CPU 0, which takes most of the interrupts:
+/// what matters is that every run uses the same P-core. Without the sysfs list (not a hybrid CPU) it does not pin.
 fn pin() void {
     var buf: [64]u8 = undefined;
     const rc = linux.open("/sys/bus/event_source/devices/cpu_core/cpus", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -124,11 +157,11 @@ fn median(xs: []f64) f64 {
     return xs[xs.len / 2];
 }
 
-const Case = enum { plain, mixed, sparse };
+const Case = enum { plain, mixed, general, sparse };
 
 /// A game reads a value as its own type with `get`; the mixed bank has several, so it reads the lanes.
 fn readValue(bank: *const Motions, which: Case, h: Handle, old: f32) f32 {
-    if (which == .mixed) return if (bank.read(h)) |r| r.lanes[0] else old;
+    if (which == .mixed or which == .general) return if (bank.read(h)) |r| r.lanes[0] else old;
     return bank.get(f32, h) orelse old;
 }
 
@@ -141,6 +174,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, which: Case, n: u32, counter: Counter
     const readable = switch (which) {
         .plain, .sparse => try startPlain(&bank, hs, n),
         .mixed => try startMixed(&bank, hs, n),
+        .general => try startGeneral(&bank, hs, n),
     };
     const used = bank.used();
     // One object per motion, as in a game that copies each value to its owner.
@@ -189,12 +223,13 @@ pub fn main(init: std.process.Init) !void {
     pin();
     const counter = Counter.open();
     if (counter.fd < 0) std.debug.print("(no instruction counter: perf_event_open denied, instruction columns read 0)\n", .{});
-    std.debug.print("A slot is {d} bytes, {d} of them the hot record `step` reads. Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{
-        Motions.slot_size, if (@hasDecl(Motions, "hot_size")) Motions.hot_size else Motions.slot_size, samples,
-    });
+    // `slots` is the array `step` walks; a bank that splits cold data off has a second array, `cold`.
+    const hot = @sizeOf(@typeInfo(@FieldType(Motions, "slots")).pointer.child);
+    const cold = if (@hasField(Motions, "cold")) @sizeOf(@typeInfo(@FieldType(Motions, "cold")).pointer.child) else 0;
+    std.debug.print("A slot is {d} bytes ({d} in the array `step` walks, {d} cold). Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{ hot + cold, hot, cold, samples });
     std.debug.print("{s:<6} {s:>6} {s:>9} {s:>8} {s:>10} {s:>8} {s:>11} {s:>7} {s:>11} {s:>7}\n", .{ "case", "slots", "step ms", "ns/slot", "step+rd ms", "ns/slot", "instr/step", "per slot", "instr s+rd", "per slot" });
     var sink: f32 = 0;
-    for ([_]Case{ .plain, .mixed }) |which| {
+    for ([_]Case{ .plain, .mixed, .general }) |which| {
         for ([_]u32{ 1_000, 10_000, 64_000 }) |n| try run(io, gpa, which, n, counter, &sink);
     }
     for ([_]u32{ 100, 1_000 }) |n| try run(io, gpa, .sparse, n, counter, &sink);
