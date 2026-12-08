@@ -6,6 +6,7 @@ pub const gpu_timing = @import("gpu_timing.zig");
 /// Present mode switching and the GPU clock sampler used while a measurement runs.
 pub const clock = @import("clock.zig");
 const hostlog = @import("../log.zig");
+const process_env = @import("../process_env.zig");
 
 const VulkanDevices = opaque {};
 extern fn gk_probe_vulkan() ?*VulkanDevices;
@@ -301,14 +302,14 @@ pub const Device = struct {
         }
         // The visual regression gate sets GK_REQUIRE_SOFTWARE_GPU=1 so a render on a real GPU (different pixels) fails
         // instead of being compared. Only the exact value "1" turns it on (docs/shot-gate.md).
-        if (sdl.SDL_getenv("GK_REQUIRE_SOFTWARE_GPU")) |required| if (std.mem.eql(u8, std.mem.span(required), "1")) {
+        if (process_env.is("GK_REQUIRE_SOFTWARE_GPU", "1")) {
             const gpu_name = std.mem.span(device.name());
             if (!isLlvmpipe(gpu_name)) {
                 _ = sdl.SDL_SetError("GK_REQUIRE_SOFTWARE_GPU=1 but the GPU is \"%s\", not llvmpipe (Mesa lavapipe)", gpu_name.ptr);
                 hostlog.line(.warn, "%s", .{sdl.SDL_GetError()});
                 return error.GpuUnavailable;
             }
-        };
+        }
         return device;
     }
 

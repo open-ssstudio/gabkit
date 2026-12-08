@@ -8,6 +8,10 @@ Nothing breaks. Two names are deprecated and stay until 0.3.0, listed in [migrat
 
 - iOS is experimental. The iOS host still compiles in every release, but a release no longer waits for an iPhone run; features added since the last iPhone check are named as unverified in `docs/host.md` "iOS" (GKIT-D226).
 
+### Fixed
+
+- `GK_REQUIRE_SOFTWARE_GPU` and the `VK_DRIVER_FILES`/`VK_ICD_FILENAMES` check read the process environment with libc's `getenv`. `SDL_getenv` reads a copy SDL makes at its first call, so a variable set with plain `setenv` afterwards was invisible to both. Windows keeps `SDL_getenv`, because the C runtime's copy does not follow `SetEnvironmentVariable` (GKIT-30).
+
 ### Deprecated
 
 Removed in 0.3.0. The old names work as before. See [migrations/0.2.2.md](docs/migrations/0.2.2.md).
