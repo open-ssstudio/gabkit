@@ -285,7 +285,7 @@ const Rig = struct {
         n += 1;
         const tiles = [_]struct { x: f32, filter: ?gpu.Filter }{ .{ .x = 0, .filter = null }, .{ .x = 4, .filter = null }, .{ .x = 0, .filter = .linear }, .{ .x = 4, .filter = .sharp } };
         for (tiles, 1..) |t, i| {
-            commands[n] = .{ .quad = .{ .texture = 0, .src = .{ .x = t.x, .y = 0, .w = 40, .h = 40 }, .dst = Cell.at(i, 2), .tint = white, .repeat = true, .filter = t.filter } };
+            commands[n] = .{ .quad = .{ .texture = 0, .src = .{ .x = t.x, .y = 0, .w = 40, .h = 40 }, .dst = Cell.at(i, 2), .tint = white, .tiled = true, .filter = t.filter } };
             n += 1;
         }
         const pixels = try r.a.alloc(u8, scene.width * scene.height * 4);
