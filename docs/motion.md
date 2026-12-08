@@ -37,10 +37,20 @@ ReleaseFast) times every transcendental ease against the old platform formulas: 
 as before (`dmath.exp2` replaces `pow(2, x)`), the elastic ones about 20 percent faster, the sine eases about 2 ns
 slower per call (roughly 5 ns against 2.6 ns on the development machine).
 
-**Cost of `step`.** `zig build motion-bench` (Linux only, not part of `test`, ReleaseFast; wall time under `~/ws/bin/gk-bench-lock`) steps banks of 1,000, 10,000 and 64,000 motions and prints the median time, the
-user instructions per step (`perf_event_open`) and the time to read every value too. The bank is a structure of arrays: every field of a slot, and every lane of the vector fields (`from`, `to - from`, the value), has an array of its own, all carved out of one allocation made in `init`. A slot takes 264 bytes (asserted at compile time; 8 more than with one record per slot, the P4 layout). A plain tween that starts from code and has no curve runs in the *fast* mode. While it runs, its elapsed time, loop index and value live in a second, packed set of arrays (`Dense`), whatever its slot, so `step` advances them whole vectors at a time with no gaps; the slot keeps the constants, and gets the values back when the tween finishes, is completed or is cancelled. `step` takes the packed tweens eight at a time (four where the CPU has no 256-bit vectors, as on ARM NEON): the pass maths in f64, the value in f32, linear ease and every named ease for all lanes at once (`motion.evaluateVec` gives, for a whole vector, the bits of `motion.evaluate`, with `dmath.sinV`, `cosV` and `exp2V` for the sine, exponential and elastic eases; a test compares them on a dense sweep of `t`), grouped by ease when a vector mixes several; an ease that has only one or two lanes in a vector (three for the sine, exponential and elastic ones), more than three different eases in one vector, and a value that is not a named ease (`custom_curve` takes the curve path anyway) are evaluated one tween at a time. The result is bit for bit what a slot by slot step gives (no fused multiply-add, same order of operations; a test compares the two on plain and on mixed banks with starts, cancels, completions, holds and a full event ring, and the golden hashes also run in ReleaseFast: `zig build test-motion-golden-fast`). Sequences, their items, punches, shakes and curves take the general path. Four bit sets, one bit per slot, tell `step` where to look: running general roots, finished slots to free, and (during a step) plain tweens that finished or looped. `step` then walks the set bits in index order, so events and frees come out in slot order whatever advanced a slot, and plain, item and free slots cost nothing there. A general root reads and writes only its own tree and a plain tween only itself, so advancing the plain ones first changes no value. On the development machine (i5-13600KF) 64,000 linear f32 tweens cost 1.06 ns each to step (21 instructions) and 2.0 ns with a `get` each; with `out_quad` 1.4 ns to step; vec2 and colour tweens 1.2 ns (2.3 and 3.8 ns with a `get`). The general path costs about 12.2 ns per slot to step and 13.0 ns with a read (`general` case); the mixed case of the bench, about 45 percent plain tweens scattered among the rest (several eases, sine and back among them), 9.1 ns per slot (142 instructions; 156 before the structure of arrays), and the same tweens started in runs of one kind 7.7 ns. A `get` of a running plain tween finds its value through the packed position of its slot, one more load than before. `step` stops at the highest slot that is in use, so a bank
-with few live motions at low indices (a fresh bank) costs only those; after a burst, a long-lived motion at a high
-index keeps the walk as wide as that index.
+**Cost of `step`.** `zig build motion-bench` (Linux only, not part of `test`, ReleaseFast; time it under `~/ws/bin/gk-bench-lock`) steps banks of 1,000, 10,000 and 64,000 motions and prints the time and user instructions per slot, with and without reading every value.
+
+A plain tween (started from code, no curve, a duration above zero) is the cheapest kind: `step` advances plain tweens several at a time, wherever their slots are, with the same results as one at a time. Sequences, their items, punches, shakes, curve tweens and zero-length tweens take the general path, one slot at a time. Free slots cost almost nothing.
+
+On the development machine (i5-13600KF), with 64,000 motions:
+
+| Kind | `step` per motion | `step` and a read |
+|---|---|---|
+| Linear f32 tween | 1.0 ns | 1.9 ns |
+| f32 tween with `out_quad` | 1.3 ns | 2.2 ns |
+| vec2 or colour tween | 1.2 ns | 2.3 ns (vec2), 3.8 ns (colour) |
+| Sequence, punch, shake or curve tween | 12.2 ns | 13.0 ns |
+
+A slot takes 264 bytes, all allocated in `init`.
 
 ### Values
 
