@@ -5719,7 +5719,7 @@ host.app.setSurfaceScale(0.8);   // at run time, for example from a graphics pre
   plan was wrong still draws: its post chain stretches into the texture, while its 3D scenes, frame effects and snapshot captures are skipped (and
   counted in the stats). The next frame plans right. `prepareSnapshot(slot, size)` takes the window's pixel size and makes the texture at the
   swapchain's size for it, so frame transitions work with the scale on.
-- **What the driver gave.** A driver may clamp the extent. `surface.setScale` logs the scale and the drawer logs "the swapchain is WxH for a WxH
+- **What the driver gave.** A driver may clamp the extent. `setSurfaceScale` logs the scale and the drawer logs "the swapchain is WxH for a WxH
   window" whenever the acquired size changes. If both are the window's size, the scale did nothing.
 - **Cost.** Measured on a Mali-G57 (720x1600, 2026-12-06, the [device run](#device-runs) `live` scenes, GPU frame span from `gk-ctl gpu`, medians of
   six alternating runs of 120 frames each at the same install): the phone scene (1,000 vertex-animated enemies, 26 lights, HDR post at `medium`, a full-size

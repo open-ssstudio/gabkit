@@ -47,15 +47,15 @@ pub fn active() bool {
     return builtin.abi.isAndroid() and scale() != 1;
 }
 
-/// The host gives its window once, so `setScale` can recreate its swapchain.
+/// The host gives its window once, so `applyScale` can recreate its swapchain.
 pub fn setWindow(window: *sdl.SDL_Window) void {
     window_ptr = window;
 }
 
 /// Stores the scale (cut to its range) and gives it to the Vulkan patch: a window that has a swapchain gets a new one at the next
 /// frame. Main thread. Call it before the window is claimed for the GPU, so the first swapchain is already the right size. Desktop
-/// and iOS keep the value and ignore it.
-pub fn setScale(value: f32) void {
+/// and iOS keep the value and ignore it. A game calls `host.app.setSurfaceScale`, which is this.
+pub fn applyScale(value: f32) void {
     const factor = clampScale(value);
     const previous = scale();
     scale_bits.store(@bitCast(factor), .monotonic);
@@ -63,6 +63,9 @@ pub fn setScale(value: f32) void {
     GK_SetVulkanSurfaceScale(window_ptr, factor);
     hostlog.line(.info, "GabKit surface scale %.2f: the next swapchain is made at %.0f%% of the window's pixels", .{ @as(f64, factor), @as(f64, factor) * 100 });
 }
+
+/// Deprecated: use `host.app.setSurfaceScale`; removed in 0.3.0.
+pub const setScale = @import("app.zig").setSurfaceScale;
 
 test "surface scale is cut to its range and a NaN is off" {
     try std.testing.expectEqual(@as(f32, 0.8), clampScale(0.8));
@@ -80,8 +83,14 @@ test "surface buffer size rounds and never reaches zero" {
 }
 
 test "surface scale is inactive off Android" {
-    setScale(0.8);
-    defer setScale(1);
+    applyScale(0.8);
+    defer applyScale(1);
     try std.testing.expectEqual(@as(f32, 0.8), scale());
     try std.testing.expectEqual(builtin.abi.isAndroid(), active());
+}
+
+test "the deprecated setScale still sets the scale" {
+    setScale(0.6);
+    defer applyScale(1);
+    try std.testing.expectEqual(@as(f32, 0.6), scale());
 }

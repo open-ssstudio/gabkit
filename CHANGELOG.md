@@ -2,9 +2,19 @@
 
 ## 0.2.2 (unreleased)
 
+Nothing breaks except `Camera2d.punching`, a field that was marked "do not touch" (renamed, see below). All of it is in [migrations/0.2.2.md](docs/migrations/0.2.2.md).
+
 ### Changed
 
 - iOS is experimental. The iOS host still compiles in every release, but a release no longer waits for an iPhone run; features added since the last iPhone check are named as unverified in `docs/host.md` "iOS" (GKIT-D226).
+- `Camera2d.punching` is renamed `punch_spring`. The field was documented as "do not touch", and Zig cannot alias a field, so there is no old name.
+
+### Deprecated
+
+Removed in 0.3.0. The old names work as before. See [migrations/0.2.2.md](docs/migrations/0.2.2.md).
+
+- `ui.draw.Quad.repeat`: use `Quad.tiled`. A quad is tiled if either is set; read it with `Quad.isTiled()`.
+- `host.surface.setScale`: use `host.app.setSurfaceScale`.
 
 ## 0.2.1 (2026-12-07)
 

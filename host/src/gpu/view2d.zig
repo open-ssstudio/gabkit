@@ -190,9 +190,9 @@ pub const Camera2d = struct {
     offset: [2]f32 = .{ 0, 0 },
     /// 0 to 1. Scales `offset`, shake and punch: 0 is a calm camera, 1 is full.
     comfort: f32 = 1,
-    /// Do not touch: the shake, the punch spring (value, velocity) and the generator that aims the shake.
+    /// Do not touch: the shake, the punch spring (value, velocity; named `punching` before 0.2.2) and the generator that aims the shake.
     shaking: Shake = .{},
-    punching: [2]f64 = .{ 0, 0 },
+    punch_spring: [2]f64 = .{ 0, 0 },
     rng: Rng = .{},
 
     /// A camera over `canvas` units, looking at the middle of it. `seed` aims the shake, so a replay shakes the same way.
@@ -221,18 +221,18 @@ pub const Camera2d = struct {
     /// Kicks the zoom: 0.05 grows the picture by 5 percent, then it springs back. Negative values shrink it first. The total
     /// kick stays between -10 and 10.
     pub fn punch(c: *Camera2d, amount: f32) void {
-        if (std.math.isFinite(amount)) c.punching[0] = std.math.clamp(c.punching[0] + amount, -max_punch, max_punch);
+        if (std.math.isFinite(amount)) c.punch_spring[0] = std.math.clamp(c.punch_spring[0] + amount, -max_punch, max_punch);
     }
 
     /// Advances the shake and the punch by `dt` seconds. Call it once per frame, on the clock the camera should follow.
     pub fn step(c: *Camera2d, dt: f32) void {
         c.shaking.step(dt, &c.rng);
-        spring.advance(&c.punching[0], &c.punching[1], 0, punch_tuning, dt);
+        spring.advance(&c.punch_spring[0], &c.punch_spring[1], 0, punch_tuning, dt);
     }
 
     /// True while a shake or a punch is still moving the picture.
     pub fn moving(c: *const Camera2d) bool {
-        return c.shaking.elapsed < c.shaking.duration or c.punching[0] != 0 or c.punching[1] != 0;
+        return c.shaking.elapsed < c.shaking.duration or c.punch_spring[0] != 0 or c.punch_spring[1] != 0;
     }
 
     /// The view for this frame, from the `screen` made by `View2d.fit` or `cover` for the same canvas. It also learns how much of
@@ -246,7 +246,7 @@ pub const Camera2d = struct {
             .{ (middle[1] - area.y) / screen.scale, (area.y + area.h - middle[1]) / screen.scale },
         };
         const comfort = std.math.clamp(c.comfort, 0, 1);
-        const zoom = @max(c.zoom * (1 + @as(f32, @floatCast(c.punching[0])) * comfort), c.zoom * min_punch_zoom);
+        const zoom = @max(c.zoom * (1 + @as(f32, @floatCast(c.punch_spring[0])) * comfort), c.zoom * min_punch_zoom);
         const center = clampCenter(c.center, c.reach, zoom, c.bounds);
         const scale = screen.scale * zoom;
         // The canvas middle is where the screen view puts it. The camera keeps its own world point there.
@@ -443,7 +443,7 @@ test "camera2d punch grows the picture about the canvas middle and comfort calms
     cam.step(0.1);
     try testing.expectEqual(screen, cam.view(screen));
     cam.comfort = 0.5;
-    cam.punching = .{ 0, 0 };
+    cam.punch_spring = .{ 0, 0 };
     cam.shaking = .{};
     try expectPoint(.{ 4.5, 4.5 }, cam.view(screen).toScreen(.{ 0, 0 }));
 }
@@ -486,7 +486,7 @@ test "camera2d ignores a point or distance that is not a number" {
     cam.move(.{ std.math.nan(f32), 0 });
     try expectPoint(.{ 240, 400 }, cam.center);
     cam.punch(1e30);
-    try testing.expectEqual(@as(f64, 10), cam.punching[0]);
+    try testing.expectEqual(@as(f64, 10), cam.punch_spring[0]);
 }
 
 test "view2d keeps the origin on a whole pixel and the bars contiguous" {
