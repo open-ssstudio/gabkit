@@ -5,10 +5,7 @@
 ### Changed
 
 - iOS is experimental. The iOS host still compiles in every release, but a release no longer waits for an iPhone run; features added since the last iPhone check are named as unverified in `docs/host.md` "iOS" (GKIT-D226).
-
-### Fixed
-
-- `host.power` asked Android for the thermal headroom every 1.1 s, and the platform answered NaN, so `host.power.status().headroom` stayed null and `engine.thermal` never saw headroom (11 of 21 samples NaN on the test phone). It now asks once at start and then once per 10 s, as Android's thermal guide says (`docs/host.md` "Device power and thermal").
+- `host.power` now asks Android for the thermal headroom once at start and then once per 10 s, as Android's thermal guide says, instead of every 2 s (a 1.1 s gate on a 1 s sampler). On the test phone every ask returned NaN, the first included, which by the guide means the device does not report headroom, so this may not change that phone: `get power` shows `headroom_asks` and `headroom_nan` to tell. The headroom value can now be 10 s old or more (`docs/host.md` "Device power and thermal").
 
 ## 0.2.1 (2026-12-07)
 

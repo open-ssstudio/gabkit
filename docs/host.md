@@ -5769,9 +5769,12 @@ const s = host.power.status();   // .thermal: Thermal, .headroom: ?f32, .battery
   critical emergency shutdown`; `.unknown`, -1, where the platform gives none: all of desktop, or a failed read).
 - **Headroom** (Android, API 30): `getThermalHeadroom(forecast)`; about 1.0 is where the platform starts to throttle. The
   platform rate-limits it and answers NaN when asked too often. Android's thermal guide says to ask no more than once every 10 s, so the sampler asks
-  once at start, so the first value comes with the first sample, and then once per 10 s (`headroom_gate_ms`). It keeps the last good value between asks, and a NaN keeps that value too (counted as
-  `headroom_nan`). The API reference is looser (it says only that calls much more often than once a second may return NaN), but a phone that answered every call at 1.1 s with NaN showed
-  that is not enough. If the very first answer is NaN the device may not support headroom at all, and `headroom` stays null. A device without the method is remembered as having none; null on desktop.
+  once at start, so the first value comes with the first sample, and then once per 10 s (`headroom_gate_ms`; before 0.2.2 the gate was 1.1 s, which on the 1 s sampler meant every 2 s). It keeps the
+  last good value between asks, and a NaN keeps that value too (counted as `headroom_nan`; `headroom_asks` counts the asks). The value can therefore be 10 s old or more, and `age_ms` is the age of the sample, not of the value.
+  The API reference is looser (it says only that calls much more often than once a second may return NaN). On the test phone (stage 6) all 11 asks in 21 samples returned NaN, the first included. By the guide a NaN on the
+  first ask means the device does not report headroom, so `headroom` stays null there, and a 10 s gate is not expected to change that: `headroom_asks` equal to `headroom_nan` shows it. A device without the method is
+  remembered as having none; null on desktop. With `headroom_forecast_s` above 0 the platform may answer with the current headroom instead of a forecast at this cadence, because a forecast needs a few recent temperature
+  samples and the platform may stop sampling between asks (not verified).
 - **Battery**: `SDL_GetPowerInfo` as `Battery` (`unknown on_battery no_battery charging charged`) and a percentage (null
   when unknown). Works on every platform SDL does.
 
@@ -5804,8 +5807,8 @@ pauses the mixer in `.background` and resumes it in `.foreground` (a game that p
 game does both itself). Saving in the background: `engine.saves` writes the game's declared `Save` (docs/engine.md "Saves").
 
 **Agent control.** `gk-ctl get power` answers
-`{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1}`
-(`null` for what is unknown; `samples` and `headroom_nan` count since start). Wire contract: `docs/formats/agent-control.md`.
+`{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1,"headroom_asks":91}`
+(`null` for what is unknown; `samples`, `headroom_nan` and `headroom_asks` count since start). Wire contract: `docs/formats/agent-control.md`.
 
 **Profiler.** The three `power.*` plots (see "Frame profiler") are recorded every frame in a profiler build, -1 when unknown.
 
