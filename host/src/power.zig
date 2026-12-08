@@ -45,8 +45,10 @@ pub fn resolveFrameCap(requested: ?u16) u16 {
     return requested orelse defaultFrameCap(is_mobile);
 }
 
-/// `getThermalHeadroom` is rate limited by the platform: asked more often than about once a second it answers NaN.
-pub const headroom_gate_ms = 1100;
+/// Android's thermal guide says to call `getThermalHeadroom` no more than once every 10 s, from one thread: asked more often it answers NaN
+/// (the API reference only says "significantly more" often than once a second, and a phone that answered NaN to every call at 1.1 s shows
+/// the reference is too loose). The first call is made at start, so the first value does not wait for the gate.
+pub const headroom_gate_ms = 10_000;
 
 /// Everything one published sample carries, in one atomic word.
 const Packed = packed struct(u64) {
@@ -342,26 +344,27 @@ test "power pack round trips, unknown and NaN included" {
     try std.testing.expectEqual(Battery.unknown, corrupt.status().battery);
 }
 
-test "power fold keeps the last good headroom on NaN and gates calls under 1100 ms" {
+test "power fold keeps the last good headroom on NaN and gates calls under 10 s" {
     var f: Fold = .{};
     try std.testing.expect(f.headroomDue(0));
     var r: Reading = .{ .thermal = .light, .battery = .on_battery, .battery_pct = 50, .headroom_raw = 0.6 };
     try std.testing.expectEqual(@as(?f32, 0.6), fold(&f, 1000, r).status().headroom);
     try std.testing.expect(!f.headroomDue(1000));
-    try std.testing.expect(!f.headroomDue(2099));
-    try std.testing.expect(f.headroomDue(2100));
+    try std.testing.expect(!f.headroomDue(10_999));
+    try std.testing.expect(f.headroomDue(11_000));
     r.headroom_raw = std.math.nan(f32);
-    const kept = fold(&f, 2100, r).status();
+    const kept = fold(&f, 11_000, r).status();
     try std.testing.expectEqual(@as(?f32, 0.6), kept.headroom);
     try std.testing.expectEqual(@as(u32, 1), f.nan);
     // The NaN call counted as asked: the gate restarts from it.
-    try std.testing.expect(!f.headroomDue(3199));
+    try std.testing.expect(!f.headroomDue(20_999));
+    try std.testing.expect(f.headroomDue(21_000));
     r.headroom_raw = std.math.inf(f32);
-    _ = fold(&f, 3200, r);
+    _ = fold(&f, 21_000, r);
     try std.testing.expectEqual(@as(u32, 2), f.nan);
     // Not asked this sample: nothing changes.
     r.headroom_raw = null;
-    try std.testing.expectEqual(@as(?f32, 0.6), fold(&f, 3300, r).status().headroom);
+    try std.testing.expectEqual(@as(?f32, 0.6), fold(&f, 21_100, r).status().headroom);
     try std.testing.expectEqual(@as(u32, 2), f.nan);
     // No good value yet and NaN: stays unknown.
     var fresh: Fold = .{};

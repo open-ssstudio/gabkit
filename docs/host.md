@@ -5768,8 +5768,10 @@ const s = host.power.status();   // .thermal: Thermal, .headroom: ?f32, .battery
 - **Thermal** (Android, API 29): `PowerManager.getCurrentThermalStatus()` as `Thermal` (`none light moderate severe
   critical emergency shutdown`; `.unknown`, -1, where the platform gives none: all of desktop, or a failed read).
 - **Headroom** (Android, API 30): `getThermalHeadroom(forecast)`; about 1.0 is where the platform starts to throttle. The
-  platform rate-limits it, so the sampler asks at most once per 1100 ms and a NaN keeps the last good value (counted as
-  `headroom_nan`). A device without the method is remembered as having none; null on desktop.
+  platform rate-limits it and answers NaN when asked too often. Android's thermal guide says to ask no more than once every 10 s, so the sampler asks
+  once at start, so the first value comes with the first sample, and then once per 10 s (`headroom_gate_ms`). It keeps the last good value between asks, and a NaN keeps that value too (counted as
+  `headroom_nan`). The API reference is looser (it says only that calls much more often than once a second may return NaN), but a phone that answered every call at 1.1 s with NaN showed
+  that is not enough. If the very first answer is NaN the device may not support headroom at all, and `headroom` stays null. A device without the method is remembered as having none; null on desktop.
 - **Battery**: `SDL_GetPowerInfo` as `Battery` (`unknown on_battery no_battery charging charged`) and a percentage (null
   when unknown). Works on every platform SDL does.
 

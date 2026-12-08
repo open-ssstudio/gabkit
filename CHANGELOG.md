@@ -6,6 +6,10 @@
 
 - iOS is experimental. The iOS host still compiles in every release, but a release no longer waits for an iPhone run; features added since the last iPhone check are named as unverified in `docs/host.md` "iOS" (GKIT-D226).
 
+### Fixed
+
+- `host.power` asked Android for the thermal headroom every 1.1 s, and the platform answered NaN, so `host.power.status().headroom` stayed null and `engine.thermal` never saw headroom (11 of 21 samples NaN on the test phone). It now asks once at start and then once per 10 s, as Android's thermal guide says (`docs/host.md` "Device power and thermal").
+
 ## 0.2.1 (2026-12-07)
 
 Opt-in features, two phone performance wins and a few quality-of-life changes. Nothing breaks: a 0.2.0 game compiles and draws as before. Five names are deprecated and stay until 0.3.0, shot paths must now be relative, and the first bake after the upgrade rebakes every mesh once. All of it is in [migrations/0.2.1.md](docs/migrations/0.2.1.md). The iOS notifications bridge has not been run on a device. GKMS v4 is written only when a mesh has a shadow caster list, so a project that does not use `shadow_ratio` keeps its meshes byte for byte.
