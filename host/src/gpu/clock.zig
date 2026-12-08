@@ -1,13 +1,14 @@
-//! Keeps a desktop GPU clocked up while it is measured (GKIT-99, docs/dev-loop.md "Measuring GPU time").
+//! Keeps a desktop or phone GPU clocked up while it is measured (GKIT-99, docs/dev-loop.md "Measuring GPU time").
 //!
 //! A GPU that is idle between frames drops its clock: an RTX 3060 under a 60 Hz cap sat at 210 MHz of 2100 and every GPU pass read about
 //! 8.5 times too slow. While a measurement is on (`profiler.measuring`: GPU sync, or `gk-ctl profile uncap-on`) the host presents with
 //! IMMEDIATE (else MAILBOX) instead of VSYNC and drops the callback rate pacing hint (`power.setUncapped`), so the GPU always has
-//! the next frame to chew on. The old mode returns when the measurement ends. Profiler builds only, desktop only: a release build
-//! compiles all of this out.
+//! the next frame to chew on. The old mode returns when the measurement ends. Profiler builds only, on desktop and Android (iOS and macOS keep
+//! their mode): a release build compiles all of this out. Android offers MAILBOX and not IMMEDIATE.
 //!
-//! The NVIDIA graphics clock comes from NVML (`libnvidia-ml.so.1`, `nvml.dll`), loaded at run time on a sampler thread that reads it once a
-//! second, so the frame never waits for the driver. Missing library, no NVIDIA device or any failed call leaves the clock unknown
+//! The graphics clock is read on a sampler thread once a second, so the frame never waits for the driver. On a desktop it comes from NVML
+//! (`libnvidia-ml.so.1`, `nvml.dll`, loaded at run time). On Android it comes from the GPU's devfreq node in sysfs, which most phones'
+//! SELinux policy hides from an app. Missing library, no device, an unreadable node or any failed call leaves the clock unknown
 //! (`gk-ctl get gpu` says why); nothing here is an error for the game.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -15,10 +16,14 @@ const host = @import("../../root.zig");
 const sdl = host.sdl;
 const hostlog = @import("../log.zig");
 
-const desktop = !(builtin.abi.isAndroid() or builtin.os.tag == .ios or builtin.os.tag == .macos);
-/// The present mode switch and the sampler exist only in profiler builds on a desktop other than macOS.
-pub const available = host.profiler.enabled and desktop;
-const nvml_available = available and (builtin.os.tag == .linux or builtin.os.tag == .windows);
+const android = builtin.abi.isAndroid();
+/// The present mode switch exists only in profiler builds, on Windows, Linux and Android: iOS and macOS keep their present mode.
+pub const available = host.profiler.enabled and !(builtin.os.tag == .ios or builtin.os.tag == .macos);
+const nvml_available = available and (builtin.os.tag == .linux or builtin.os.tag == .windows) and !android;
+const devfreq_available = available and android;
+const sampler_available = nvml_available or devfreq_available;
+/// What `clock.source` says when a reading exists.
+const source_name = if (devfreq_available) "devfreq" else "nvml";
 
 /// How the swapchain presents: waiting for the display (`vsync`), at once (`immediate`), or replacing the queued frame (`mailbox`).
 pub const PresentMode = enum(u8) { vsync, immediate, mailbox };
@@ -61,6 +66,12 @@ fn targetMode(s: State, want: bool, immediate_ok: bool, mailbox_ok: bool) Presen
     if (immediate_ok) return .immediate;
     if (mailbox_ok) return .mailbox;
     return s.game_mode;
+}
+
+/// Whether the swapchain call is due. A failed call may have left SDL holding the new mode (it stores the mode before it recreates the
+/// swapchain), so while `failed` is set the call is made even when the wanted mode equals the recorded one.
+fn needsSwitch(s: State, target: PresentMode) bool {
+    return target != s.mode or s.failed;
 }
 
 /// Records the outcome of settling for `want` into `target`: `ok` false is a failed switch that retries in a second.
@@ -121,7 +132,7 @@ pub fn sync(device: *sdl.SDL_GPUDevice, window: *sdl.SDL_Window, measuring: bool
         sdl.SDL_WindowSupportsGPUPresentMode(device, window, sdl.SDL_GPU_PRESENTMODE_MAILBOX),
     );
     var ok = true;
-    if (target != state.mode and !sdl.SDL_SetGPUSwapchainParameters(device, window, state.composition, sdlMode(target))) {
+    if (needsSwitch(state, target) and !sdl.SDL_SetGPUSwapchainParameters(device, window, state.composition, sdlMode(target))) {
         ok = false;
         if (!state.logged) hostlog.line(.warn, "GabKit present mode switch failed: %s", .{sdl.SDL_GetError()});
         state.logged = true;
@@ -140,7 +151,7 @@ pub fn presentMode() PresentMode {
 
 // The sampler.
 
-/// Why the NVIDIA clock is unknown or known: `ok` means a reading exists.
+/// Why the clock is unknown or known: `ok` means a reading exists.
 pub const Reason = enum(u8) { not_started, ok, unsupported_platform, library_missing, symbol_missing, init_failed, no_device, read_failed };
 
 const Api = struct {
@@ -199,7 +210,18 @@ fn setReason(r: Reason) void {
     reason.store(@intFromEnum(r), .release);
 }
 
+fn publish(now: u32, max: u32) void {
+    setReason(.ok);
+    clock_mhz.store(now, .release);
+    clock_max_mhz.store(max, .release);
+    const low = clock_min_seen.load(.acquire);
+    if (low == 0 or now < low) clock_min_seen.store(now, .release);
+    clock_at_ms.store(@truncate(sdl.SDL_GetTicks()), .release);
+    _ = clock_samples.fetchAdd(1, .release);
+}
+
 fn run() void {
+    if (devfreq_available) return runDevfreq();
     var why: Reason = .library_missing;
     const api = Api.open(library_name, &why) orelse return setReason(why);
     defer sdl.SDL_UnloadObject(api.lib);
@@ -212,22 +234,91 @@ fn run() void {
         var max: c_uint = 0;
         if (api.clock_info(device, Api.clock_graphics, &now) != 0 or api.max_clock_info(device, Api.clock_graphics, &max) != 0) {
             setReason(.read_failed);
-        } else {
-            setReason(.ok);
-            clock_mhz.store(now, .release);
-            clock_max_mhz.store(max, .release);
-            const low = clock_min_seen.load(.acquire);
-            if (low == 0 or now < low) clock_min_seen.store(now, .release);
-            clock_at_ms.store(@truncate(sdl.SDL_GetTicks()), .release);
-            _ = clock_samples.fetchAdd(1, .release);
-        }
+        } else publish(now, max);
         _ = sdl.SDL_WaitSemaphoreTimeout(stop_signal, 1000);
     }
 }
 
-/// Starts the once-a-second NVML sampler. Idempotent. The host app starts it at launch in a profiler build; a measurement or `get gpu` starts it otherwise.
+// The Android clock: a devfreq node of the GPU (`<dir>/cur_freq`, in Hz).
+
+const devfreq_root = "/sys/class/devfreq/";
+/// Tried when no devfreq node qualifies.
+const mali_fallback_dir = "/sys/class/misc/mali0/device";
+
+/// Whether a devfreq node name belongs to the GPU itself: `3d00000.qcom,kgsl-3d0` (Adreno), `13040000.mali`, `60000000.gpu`. The names of
+/// the GPU's bus bandwidth votes (`soc:qcom,gpubw`) carry the same words but are not a clock.
+fn isGpuNode(name: []const u8) bool {
+    const has = std.ascii.findIgnoreCase;
+    if (has(name, "bw") != null or has(name, "bus") != null) return false;
+    return has(name, "kgsl-3d0") != null or std.ascii.endsWithIgnoreCase(name, ".mali") or std.ascii.endsWithIgnoreCase(name, ".gpu");
+}
+
+fn hzToMhz(hz: u64) u32 {
+    return @intCast(@min(hz / 1_000_000, std.math.maxInt(u32)));
+}
+
+/// A reading under 1 MHz is not a GPU clock in Hz (a bandwidth in MB/s, a clock in kHz): the node is skipped.
+fn plausibleHz(hz: u64) bool {
+    return hz >= 1_000_000;
+}
+
+const Devfreq = struct {
+    dir: [128]u8 = undefined,
+    len: usize = 0,
+
+    fn setDir(self: *Devfreq, dir: []const u8) bool {
+        if (dir.len > self.dir.len) return false;
+        @memcpy(self.dir[0..dir.len], dir);
+        self.len = dir.len;
+        return true;
+    }
+
+    /// The value of a node file such as `cur_freq`, null when it cannot be opened (SELinux) or is not a number.
+    fn read(self: Devfreq, file: []const u8) ?u64 {
+        var path: [160]u8 = undefined;
+        const p = std.fmt.bufPrintSentinel(&path, "{s}/{s}", .{ self.dir[0..self.len], file }, 0) catch return null;
+        const io = sdl.SDL_IOFromFile(p.ptr, "r") orelse return null;
+        defer _ = sdl.SDL_CloseIO(io);
+        var buf: [32]u8 = undefined;
+        const n = sdl.SDL_ReadIO(io, &buf, buf.len);
+        return std.fmt.parseInt(u64, std.mem.trim(u8, buf[0..n], " \r\n\t"), 10) catch null;
+    }
+
+    /// Whether `cur_freq` reads as a clock in Hz.
+    fn usable(self: Devfreq) bool {
+        return if (self.read("cur_freq")) |hz| plausibleHz(hz) else false;
+    }
+
+    /// `SDL_EnumerateDirectory` callback: stops at the first GPU node whose `cur_freq` reads as a clock.
+    fn visit(userdata: ?*anyopaque, _: [*c]const u8, fname: [*c]const u8) callconv(.c) sdl.SDL_EnumerationResult {
+        const self: *Devfreq = @ptrCast(@alignCast(userdata.?));
+        const name = std.mem.span(fname);
+        if (!isGpuNode(name)) return sdl.SDL_ENUM_CONTINUE;
+        var dir: [128]u8 = undefined;
+        const d = std.fmt.bufPrint(&dir, "{s}{s}", .{ devfreq_root, name }) catch return sdl.SDL_ENUM_CONTINUE;
+        if (!self.setDir(d)) return sdl.SDL_ENUM_CONTINUE;
+        if (self.usable()) return sdl.SDL_ENUM_SUCCESS;
+        self.len = 0;
+        return sdl.SDL_ENUM_CONTINUE;
+    }
+};
+
+fn runDevfreq() void {
+    var node: Devfreq = .{};
+    _ = sdl.SDL_EnumerateDirectory(devfreq_root, Devfreq.visit, &node);
+    if (node.len == 0 and node.setDir(mali_fallback_dir) and !node.usable()) node.len = 0;
+    if (node.len == 0) return setReason(.no_device);
+    while (!stopping.load(.acquire)) {
+        if (node.read("cur_freq")) |hz| {
+            publish(hzToMhz(hz), hzToMhz(node.read("max_freq") orelse 0));
+        } else setReason(.read_failed);
+        _ = sdl.SDL_WaitSemaphoreTimeout(stop_signal, 1000);
+    }
+}
+
+/// Starts the once-a-second clock sampler. Idempotent. The first measurement or the first `get gpu` starts it.
 pub fn startSampler() void {
-    if (!nvml_available) return setReason(.unsupported_platform);
+    if (!sampler_available) return setReason(.unsupported_platform);
     if (sampler != null) return;
     stopping.store(false, .release);
     stop_signal = sdl.SDL_CreateSemaphore(0) orelse return setReason(.init_failed);
@@ -240,7 +331,7 @@ pub fn startSampler() void {
 }
 
 /// Stops and joins the sampler and returns the bookkeeping to its start. Safe without `startSampler`, and nothing at all in a build
-/// without the profiler or off the desktop.
+/// without the profiler or on iOS and macOS.
 pub fn stop() void {
     if (!available) return;
     if (state.hint) host.power.setUncapped(false);
@@ -262,11 +353,14 @@ pub fn writeJson(w: *std.Io.Writer) std.Io.Writer.Error!void {
     if (available and sampler == null and reason.load(.acquire) == @intFromEnum(Reason.not_started)) startSampler();
     try w.print("\"present\":{{\"mode\":\"{s}\",\"uncapped\":{},\"uncap_enabled\":{},\"measuring\":{},\"active\":{}}},", .{ @tagName(state.mode), state.mode != .vsync, enabled, host.profiler.global.measuring(), state.settled });
     const r: Reason = std.enums.fromInt(Reason, reason.load(.acquire)) orelse .not_started;
-    try w.print("\"clock\":{{\"source\":\"{s}\",\"state\":\"{s}\"", .{ if (r == .ok) "nvml" else "none", @tagName(r) });
+    try w.print("\"clock\":{{\"source\":\"{s}\",\"state\":\"{s}\"", .{ if (r == .ok) source_name else "none", @tagName(r) });
     const samples = clock_samples.load(.acquire);
     if (r == .ok and samples > 0) {
         const age: u32 = @as(u32, @truncate(sdl.SDL_GetTicks())) -% clock_at_ms.load(.acquire);
-        try w.print(",\"mhz\":{d},\"max_mhz\":{d},\"lowest_mhz\":{d},\"age_ms\":{d},\"samples\":{d}", .{ clock_mhz.load(.acquire), clock_max_mhz.load(.acquire), clock_min_seen.load(.acquire), age, samples });
+        try w.print(",\"mhz\":{d},\"max_mhz\":", .{clock_mhz.load(.acquire)});
+        const max = clock_max_mhz.load(.acquire);
+        if (max > 0) try w.print("{d}", .{max}) else try w.writeAll("null");
+        try w.print(",\"lowest_mhz\":{d},\"age_ms\":{d},\"samples\":{d}", .{ clock_min_seen.load(.acquire), age, samples });
     } else try w.writeAll(",\"mhz\":null,\"max_mhz\":null");
     try w.writeAll("}");
 }
@@ -293,6 +387,17 @@ test "a game's own mode comes back after a measurement, and an uncapped game kee
     settle(&s, false, targetMode(s, false, true, true), true, 2);
     try std.testing.expectEqual(PresentMode.vsync, s.mode);
     try std.testing.expect(!due(s, false, 3));
+}
+
+test "a failed switch is called again even when the wanted mode equals the recorded one" {
+    var s: State = .{};
+    try std.testing.expect(!needsSwitch(s, .vsync));
+    try std.testing.expect(needsSwitch(s, .mailbox));
+    // SDL may hold MAILBOX after a failed recreate while the host still records vsync: ending the measurement must call it again.
+    settle(&s, true, .mailbox, false, 0);
+    try std.testing.expect(needsSwitch(s, .vsync));
+    settle(&s, false, .vsync, true, 1000);
+    try std.testing.expect(!needsSwitch(s, .vsync));
 }
 
 test "a game that changes the swapchain during a measurement gets the uncapped mode put back" {
@@ -336,6 +441,21 @@ test "disabled and stopped: nothing is due and stop without start is harmless" {
     stop();
     stop();
     try std.testing.expectEqual(PresentMode.vsync, presentMode());
+}
+
+test "devfreq nodes: the GPU's are picked and Hz become MHz" {
+    try std.testing.expect(isGpuNode("60000000.gpu"));
+    try std.testing.expect(isGpuNode("13000000.Mali"));
+    try std.testing.expect(isGpuNode("3d00000.qcom,kgsl-3d0"));
+    try std.testing.expect(!isGpuNode("soc:qcom,gpubw"));
+    try std.testing.expect(!isGpuNode("soc:qcom,gpu-bus"));
+    try std.testing.expect(!isGpuNode("soc:dmc"));
+    try std.testing.expect(!isGpuNode("1d84000.ufshc"));
+    try std.testing.expect(plausibleHz(850_000_000));
+    try std.testing.expect(!plausibleHz(0));
+    try std.testing.expect(!plausibleHz(7_000));
+    try std.testing.expectEqual(@as(u32, 850), hzToMhz(850_000_000));
+    try std.testing.expectEqual(@as(u32, 0), hzToMhz(0));
 }
 
 test "a missing NVML library is a reason, not an error" {

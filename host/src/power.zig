@@ -265,7 +265,7 @@ fn windowRefreshHz() f32 {
     return mode.*.refresh_rate;
 }
 
-/// While true the frame cap's pacing hint is cleared, so the loop runs as fast as the present allows. Main thread.
+/// While true the frame cap's pacing hint and the display rate request are cleared, so the loop runs as fast as the present allows. Main thread.
 pub fn setUncapped(on: bool) void {
     uncapped = on;
     reapplyFrameCap();
@@ -304,8 +304,8 @@ fn applyDisplayRate() void {
     }
     const request = set_frame_rate orelse return;
     const native = sdl.SDL_GetPointerProperty(sdl.SDL_GetWindowProperties(window), sdl.SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, null) orelse return;
-    // Compatibility 0 is ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT; 0 Hz clears the request.
-    _ = request(native, @floatFromInt(cap_hz), 0);
+    // Compatibility 0 is ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT; 0 Hz clears the request, which a GPU measurement does.
+    _ = request(native, if (uncapped) 0 else @floatFromInt(cap_hz), 0);
 }
 
 fn resetForTest() void {

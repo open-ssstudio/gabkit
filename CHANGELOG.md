@@ -6,6 +6,7 @@ Nothing breaks. Two names are deprecated and stay until 0.3.0, listed in [migrat
 
 ### Changed
 
+- `gk-ctl profile uncap-on` and `gpu-sync-on` now work on the phone in a profiler build: the swapchain presents with MAILBOX and the display rate request is cleared while measuring, which should keep the Mali clock up and stop GPU times reading slow (expected, to be confirmed on the phone: some OEM compositors may still pace MAILBOX). `get gpu` reports the GPU's devfreq clock when the phone lets an app read it, and says why when it does not. iOS and macOS keep their present mode (`docs/dev-loop.md` "Measuring GPU time").
 - iOS is experimental. The iOS host still compiles in every release, but a release no longer waits for an iPhone run; features added since the last iPhone check are named as unverified in `docs/host.md` "iOS" (GKIT-D226).
 
 ### Fixed
