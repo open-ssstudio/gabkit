@@ -436,7 +436,7 @@ fn sameCommand(a: draw.Command, b: draw.Command) bool {
     if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
     return switch (a) {
         .quad => |q| q.texture == b.quad.texture and sameRect(q.src, b.quad.src) and sameRect(q.dst, b.quad.dst) and schema.equal(q.tint, b.quad.tint) and schema.equal(q.affine, b.quad.affine) and std.meta.eql(q.mask, b.quad.mask) and
-            q.filter == b.quad.filter and q.repeat == b.quad.repeat and schema.equal(q.fill, b.quad.fill),
+            q.filter == b.quad.filter and q.isTiled() == b.quad.isTiled() and schema.equal(q.fill, b.quad.fill),
         .solid => |q| sameRect(q.dst, b.solid.dst) and schema.equal(q.tint, b.solid.tint) and schema.equal(q.affine, b.solid.affine) and std.meta.eql(q.mask, b.solid.mask),
         .nine_slice => |q| q.texture == b.nine_slice.texture and sameRect(q.src, b.nine_slice.src) and sameRect(q.dst, b.nine_slice.dst) and schema.equal(q.tint, b.nine_slice.tint) and schema.equal(q.affine, b.nine_slice.affine) and std.meta.eql(q.mask, b.nine_slice.mask) and
             q.filter == b.nine_slice.filter and schema.equal(q.fill, b.nine_slice.fill) and

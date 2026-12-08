@@ -2,9 +2,18 @@
 
 ## 0.2.2 (unreleased)
 
+Nothing breaks. Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).
+
 ### Changed
 
 - iOS is experimental. The iOS host still compiles in every release, but a release no longer waits for an iPhone run; features added since the last iPhone check are named as unverified in `docs/host.md` "iOS" (GKIT-D226).
+
+### Deprecated
+
+Removed in 0.3.0. The old names work as before. See [migrations/0.2.2.md](docs/migrations/0.2.2.md).
+
+- `ui.draw.Quad.repeat`: use `Quad.tiled`. A quad is tiled if either is set; read it with `Quad.isTiled()`.
+- `host.surface.setScale`: use `host.app.setSurfaceScale`.
 
 ## 0.2.1 (2026-12-07)
 

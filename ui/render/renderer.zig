@@ -504,7 +504,7 @@ pub const Renderer = struct {
                 .quad => |q| {
                     if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
                     const tex = r.textures[q.texture];
-                    const sampler = r.samplerFor(q.texture, q.filter, q.repeat);
+                    const sampler = r.samplerFor(q.texture, q.filter, q.isTiled());
                     sampler.begin(tex);
                     drawCell(tex, q.dst, q.src, q.dst, tint(q.tint), q.affine, q.fill);
                     sampler.end(tex);

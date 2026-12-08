@@ -23,7 +23,7 @@ pub const AndroidConfig = struct {
 
 /// Changes `Config.android.surface_scale` while the game runs, for example from a graphics preset. Main thread. A no-op off Android.
 pub fn setSurfaceScale(scale: f32) void {
-    host.surface.setScale(scale);
+    host.surface.applyScale(scale);
 }
 
 pub const Config = struct {
@@ -1008,7 +1008,7 @@ pub fn Callbacks(comptime Game: type) type {
             host.crash.refreshModules();
             // Before the swapchain, so the first one is already the right size. A resume or a rotation makes SDL recreate it at the scale.
             host.surface.setWindow(window);
-            host.surface.setScale(config.android.surface_scale);
+            host.surface.applyScale(config.android.surface_scale);
             if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, window)) return error.SwapchainInit;
             errdefer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
             device.window_format = sdl.SDL_GetGPUSwapchainTextureFormat(device.handle, window);
