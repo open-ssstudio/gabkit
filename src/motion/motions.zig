@@ -592,10 +592,14 @@ fn evalAt(noalias c: *const Columns, i: u32, elapsed: f64, later: bool, base: f6
     const fl = c.flags[i];
     if (isFast(fl.mode)) return evalFast(c, i, fl, elapsed);
     const p = passOf(c.delay[i], c.passLength(i), c.loops[i], fl.loop_type == .yoyo, elapsed);
-    c.started[i] = p.started or later;
-    c.reached[i] = p.started;
-    c.start[i] = base + c.offset[i] + @as(f64, c.delay[i]);
-    if (c.is_seq[i]) {
+    const seq = c.is_seq[i];
+    // A root that is not a sequence derives these from its delay and time, like a fast slot (`read`).
+    if (seq or fl.mode == .item) {
+        c.started[i] = p.started or later;
+        c.reached[i] = p.started;
+        c.start[i] = base + c.offset[i] + @as(f64, c.delay[i]);
+    }
+    if (seq) {
         var ch = c.first[i];
         const inner = later or (p.started and p.index > 0);
         const origin = c.start[i] + @as(f64, @floatFromInt(p.index)) * c.length[i];
@@ -614,6 +618,9 @@ pub const Motions = struct {
     free_len: u32,
     /// Slots at and above this index have never been in use since the last time `step` saw them free: `step` stops there.
     high: u32 = 0,
+    /// Slots in the plain-tween modes (finished ones that are not freed yet included): `step` takes the vector path only
+    /// in a bank where most slots are plain tweens.
+    fast_count: u32 = 0,
     events: []Event,
     event_head: u32 = 0,
     event_len: u32 = 0,
@@ -829,7 +836,8 @@ pub const Motions = struct {
         const i = m.slotIndex(h) orelse return null;
         const c = &m.col;
         const fl = c.flags[i];
-        if (isFast(fl.mode)) {
+        if (fl.mode != .item) {
+            if (c.is_seq[i]) return null;
             // A root tween keeps no derived state: it is reached once its delay is over, and starts at its delay. The `0.0 +`
             // is the root's base and offset in `evalAt`: it turns a delay of -0.0 into +0.0, as for every other slot.
             const delay: f64 = c.delay[i];
@@ -837,7 +845,6 @@ pub const Motions = struct {
             const phase: Phase = if (fl.state == .done) .settled else if (!reached) .pending else .running;
             return .{ .kind = c.kind[i], .phase = phase, .reached = reached, .start = 0.0 + delay, .lanes = c.lanes(i) };
         }
-        if (c.is_seq[i]) return null;
         const phase: Phase = if (c.flags[m.rootOf(i)].state == .done) .settled else if (!c.started[i]) .pending else .running;
         return .{ .kind = c.kind[i], .phase = phase, .reached = c.reached[i], .start = c.start[i], .lanes = c.lanes(i) };
     }
@@ -902,9 +909,12 @@ pub const Motions = struct {
         const real = sanitize(dt_real);
         var running: u32 = 0;
         var n: usize = 0;
-        while (n + W <= m.high) : (n += W) running += m.stepChunk(n, game, real);
+        // With fewer than three plain tweens in four, most groups would be stepped slot by slot anyway.
+        if (m.fast_count * 4 >= m.high * 3) {
+            while (n + W <= m.high) : (n += W) running += m.stepChunk(n, game, real);
+        }
         while (n < m.high) : (n += 1) {
-            if (!idle(m.col.flags[n])) running += m.stepOne(&m.col, n, game, real);
+            running += m.stepOne(&m.col, n, game, real);
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
         return running;
@@ -916,45 +926,34 @@ pub const Motions = struct {
         const real = sanitize(dt_real);
         var running: u32 = 0;
         for (0..m.high) |n| {
-            if (!idle(m.col.flags[n])) running += m.stepOne(&m.col, n, game, real);
+            running += m.stepOne(&m.col, n, game, real);
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
         return running;
-    }
-
-    /// Slots `step` has nothing to do for: free ones, and the items of a sequence (their root evaluates them).
-    inline fn idle(fl: Flags) bool {
-        return fl.state == .free or (fl.state == .active and fl.mode == .item);
     }
 
     /// One slot of `step`, whatever its state: 1 if it is still running afterwards, else 0.
     inline fn stepOne(m: *Motions, noalias c: *const Columns, n: usize, game: f64, real: f64) u32 {
         const i: u32 = @intCast(n);
         const fl = c.flags[n];
-        switch (fl.state) {
+        const p: Pass = if (@as(u8, @bitCast(fl)) & fast_mask == fast_active_bits) blk: {
+            const el = c.elapsed[n] + (if (fl.real_clock) real else game);
+            c.elapsed[n] = el;
+            break :blk evalFast(c, n, fl, el);
+        } else switch (fl.state) {
             .free => return 0,
             .done => {
                 if (c.parent[n] == none and c.holds[n] == 0) m.release(i);
                 return 0;
             },
-            .active => {},
-        }
-        const dt = if (fl.real_clock) real else game;
-        const p: Pass = switch (fl.mode) {
-            .item => return 0,
-            .fast, .fast_wide => blk: {
-                const el = c.elapsed[n] + dt;
-                c.elapsed[n] = el;
-                break :blk evalFast(c, n, fl, el);
-            },
-            .general => blk: {
+            .active => if (fl.mode == .item) return 0 else blk: {
                 // An endless sequence without an item, or with only zero-length ones, has nothing to repeat: it ends here as cancelled.
-                if (c.is_seq[n] and c.loops[n] == 0 and !(c.length[n] > 0)) {
+                if (c.loops[n] == 0 and c.is_seq[n] and !(c.length[n] > 0)) {
                     m.push(.cancelled, i);
                     m.release(i);
                     return 0;
                 }
-                c.elapsed[n] += dt;
+                c.elapsed[n] += if (fl.real_clock) real else game;
                 break :blk evalAt(c, i, c.elapsed[n], false, 0);
             },
         };
@@ -984,9 +983,7 @@ pub const Motions = struct {
         // A zero-length tween ends on its first step and never returns: the chunk takes the slot by slot path.
         if (@popCount(am_bits) < min_vector_lanes or bitsOf(am & ~(dur32 > splat(f32, 0))) != 0) {
             var running: u32 = 0;
-            for (0..W) |l| {
-                if (!idle(c.flags[base + l])) running += m.stepOne(&m.col, base + l, game, real);
-            }
+            for (0..W) |l| running += m.stepOne(&m.col, base + l, game, real);
             return running;
         }
         const full = am_bits == all_lanes;
@@ -1093,7 +1090,7 @@ pub const Motions = struct {
                         if (c.flags[n].loop_events) m.push(.loop, @intCast(n));
                     }
                 }
-            } else if (!idle(c.flags[n])) running += m.stepOne(&m.col, n, game, real);
+            } else running += m.stepOne(&m.col, n, game, real);
         }
         return running;
     }
@@ -1200,6 +1197,7 @@ pub const Motions = struct {
                 .incremental => .incremental,
             },
         };
+        if (fast) m.fast_count += 1;
         c.kind[i] = spec.kind;
         c.ease[i] = o.ease;
         c.user[i] = o.user;
@@ -1237,6 +1235,7 @@ pub const Motions = struct {
             m.release(ch);
             ch = next;
         }
+        if (isFast(c.flags[i].mode)) m.fast_count -= 1;
         c.flags[i].state = .free;
         c.generation[i] +%= 1;
         if (c.generation[i] == 0) c.generation[i] = 1;
