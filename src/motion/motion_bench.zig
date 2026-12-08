@@ -1,7 +1,8 @@
 //! Benchmark for `Motions.step` (`zig build motion-bench`, not part of `test`, always ReleaseFast): a bank of N motions
-//! stepped at 60 Hz. Two cases at 1,000, 10,000 and 64,000 slots:
+//! stepped at 60 Hz. Cases at 1,000, 10,000 and 64,000 slots:
 //!
 //! - `plain`: N linear f32 tweens from 0 to 10 over 100 s, none finishing. The setup of the LitMotion comparison.
+//! - `sparse`: the plain case with only N of 64,000 slots in use, to see what a mostly empty bank costs.
 //! - `mixed`: tweens with eases, delays, endless yoyo loops, shakes, punches and four-slot sequences, so a fast path for
 //!   the plain case cannot hide a slowdown of the general path.
 //!
@@ -68,7 +69,7 @@ const Counter = struct {
         const type_id = readNumber("/sys/bus/event_source/devices/cpu_core/type", &buf) orelse 0;
         var attr: linux.perf_event_attr = .{
             .type = .HARDWARE,
-            .config = @intFromEnum(PERF.COUNT.HW.INSTRUCTIONS) | (type_id << 32),
+            .config = @backingInt(PERF.COUNT.HW.INSTRUCTIONS) | (type_id << 32),
         };
         attr.flags = .{ .disabled = true, .exclude_kernel = true, .exclude_hv = true };
         const rc = linux.perf_event_open(&attr, 0, -1, -1, PERF.FLAG.FD_CLOEXEC);
@@ -123,15 +124,22 @@ fn median(xs: []f64) f64 {
     return xs[xs.len / 2];
 }
 
-const Case = enum { plain, mixed };
+const Case = enum { plain, mixed, sparse };
+
+/// A game reads a value as its own type with `get`; the mixed bank has several, so it reads the lanes.
+fn readValue(bank: *const Motions, which: Case, h: Handle, old: f32) f32 {
+    if (which == .mixed) return if (bank.read(h)) |r| r.lanes[0] else old;
+    return bank.get(f32, h) orelse old;
+}
 
 fn run(io: std.Io, gpa: std.mem.Allocator, which: Case, n: u32, counter: Counter, sink: *f32) !void {
-    var bank = try Motions.init(gpa, .{ .capacity = n, .event_capacity = 64, .seed = 1 });
+    const capacity: u32 = if (which == .sparse) 64_000 else n;
+    var bank = try Motions.init(gpa, .{ .capacity = capacity, .event_capacity = 64, .seed = 1 });
     defer bank.deinit(gpa);
-    const hs = try gpa.alloc(Handle, n);
+    const hs = try gpa.alloc(Handle, capacity);
     defer gpa.free(hs);
     const readable = switch (which) {
-        .plain => try startPlain(&bank, hs, n),
+        .plain, .sparse => try startPlain(&bank, hs, n),
         .mixed => try startMixed(&bank, hs, n),
     };
     const used = bank.used();
@@ -151,7 +159,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, which: Case, n: u32, counter: Counter
     for (&both_ms) |*s| {
         const a = nowNs(io);
         _ = bank.step(dt, dt);
-        for (hs[0..readable], targets) |h, *t| t.value = if (bank.read(h)) |r| r.lanes[0] else t.value;
+        for (hs[0..readable], targets) |h, *t| t.value = readValue(&bank, which, h, t.value);
         s.* = @as(f64, @floatFromInt(nowNs(io) - a)) / 1e6;
     }
     // Instructions: one count over all steps, then one over steps with the reads.
@@ -160,7 +168,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, which: Case, n: u32, counter: Counter
     const c1 = counter.read();
     for (0..samples) |_| {
         _ = bank.step(dt, dt);
-        for (hs[0..readable], targets) |h, *t| t.value = if (bank.read(h)) |r| r.lanes[0] else t.value;
+        for (hs[0..readable], targets) |h, *t| t.value = readValue(&bank, which, h, t.value);
     }
     const c2 = counter.read();
     for (targets) |t| sink.* += t.value;
@@ -181,11 +189,14 @@ pub fn main(init: std.process.Init) !void {
     pin();
     const counter = Counter.open();
     if (counter.fd < 0) std.debug.print("(no instruction counter: perf_event_open denied, instruction columns read 0)\n", .{});
-    std.debug.print("@sizeOf(Slot) = {d} bytes. Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{ Motions.slot_size, samples });
+    std.debug.print("A slot is {d} bytes, {d} of them the hot record `step` reads. Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{
+        Motions.slot_size, if (@hasDecl(Motions, "hot_size")) Motions.hot_size else Motions.slot_size, samples,
+    });
     std.debug.print("{s:<6} {s:>6} {s:>9} {s:>8} {s:>10} {s:>8} {s:>11} {s:>7} {s:>11} {s:>7}\n", .{ "case", "slots", "step ms", "ns/slot", "step+rd ms", "ns/slot", "instr/step", "per slot", "instr s+rd", "per slot" });
     var sink: f32 = 0;
     for ([_]Case{ .plain, .mixed }) |which| {
         for ([_]u32{ 1_000, 10_000, 64_000 }) |n| try run(io, gpa, which, n, counter, &sink);
     }
+    for ([_]u32{ 100, 1_000 }) |n| try run(io, gpa, .sparse, n, counter, &sink);
     std.debug.print("\n(checksum {d})\n", .{sink});
 }
