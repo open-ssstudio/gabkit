@@ -247,10 +247,11 @@ pub fn main(init: std.process.Init) !void {
     pin();
     const counter = Counter.open();
     if (counter.fd < 0) std.debug.print("(no instruction counter: perf_event_open denied, instruction columns read 0)\n", .{});
-    // `slots` is the array `step` walks; a bank that splits cold data off has a second array, `cold`.
-    const hot = @sizeOf(@typeInfo(@FieldType(Motions, "slots")).pointer.child);
-    const cold = if (@hasField(Motions, "cold")) @sizeOf(@typeInfo(@FieldType(Motions, "cold")).pointer.child) else 0;
-    std.debug.print("A slot is {d} bytes ({d} in the array `step` walks, {d} cold). Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{ hot + cold, hot, cold, samples });
+    // The bytes of every array of a slot together, from the allocation behind a bank.
+    var probe = try Motions.init(gpa, .{ .capacity = 1024 });
+    const bytes = probe.mem.len / 1024;
+    probe.deinit(gpa);
+    std.debug.print("A slot is {d} bytes. Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{ bytes, samples });
     std.debug.print("{s:<6} {s:>6} {s:>9} {s:>8} {s:>10} {s:>8} {s:>11} {s:>7} {s:>11} {s:>7}\n", .{ "case", "slots", "step ms", "ns/slot", "step+rd ms", "ns/slot", "instr/step", "per slot", "instr s+rd", "per slot" });
     var sink: f32 = 0;
     inline for ([_]Case{ .plain, .vec2, .color, .mixed, .general }) |which| {
