@@ -286,6 +286,18 @@ pub fn build(b: *std.Build) void {
         });
         const ease_bench_run = b.addRunArtifact(ease_bench);
         b.step("ease-bench", "Time the easing functions: ns per call, deterministic maths against the platform's").dependOn(&ease_bench_run.step);
+
+        const motion_bench = b.addExecutable(.{
+            .name = "motion-bench",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/motion/motion_bench.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .imports = &.{.{ .name = "gk_motion", .module = fast_made[indexOf("gk_motion")] }},
+            }),
+        });
+        const motion_bench_run = b.addRunArtifact(motion_bench);
+        b.step("motion-bench", "Time Motions.step: ns per motion and user instructions per step, plain tweens and a mixed bank").dependOn(&motion_bench_run.step);
     }
 
     // Not part of `test`: times the World containers (`zig build world-bench` in ReleaseFast, `world-bench-debug` in Debug).

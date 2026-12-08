@@ -1,0 +1,186 @@
+//! A mixed scenario over many steps, hashed: every `read`, `endLanes`, `endTime`, `isActive`, the running count, the
+//! events and the counters. The hash was recorded on the first implementation of `Motions.step`; a faster `step` must
+//! reproduce it bit for bit (same values, same events in the same order).
+
+const std = @import("std");
+const m = @import("motions.zig");
+const Key = @import("curve.zig").Key;
+const Rng = @import("gk_rng").Rng;
+
+const Motions = m.Motions;
+const Spec = m.Spec;
+const Handle = m.Handle;
+const Options = m.Options;
+
+const expected_hash: u64 = 0x20dcb4bc23d44e17;
+
+const Hasher = struct {
+    h: std.hash.Wyhash = std.hash.Wyhash.init(0x6b6d),
+
+    fn put(s: *Hasher, v: anytype) void {
+        const T = @TypeOf(v);
+        switch (@typeInfo(T)) {
+            .float => s.put(@as(if (T == f32) u32 else u64, @bitCast(v))),
+            .bool => s.put(@as(u8, @intFromBool(v))),
+            .@"enum" => s.put(@intFromEnum(v)),
+            .optional => if (v) |x| {
+                s.put(@as(u8, 1));
+                s.put(x);
+            } else s.put(@as(u8, 0)),
+            .array => for (v) |x| s.put(x),
+            .@"struct" => if (T == m.Reading) {
+                s.put(v.kind);
+                s.put(v.phase);
+                s.put(v.reached);
+                s.put(v.start);
+                s.put(v.lanes);
+            } else if (T == m.Event) {
+                s.put(v.kind);
+                s.put(v.handle.index);
+                s.put(v.handle.generation);
+                s.put(v.user);
+            } else @compileError("hash: " ++ @typeName(T)),
+            else => s.h.update(std.mem.asBytes(&v)),
+        }
+    }
+};
+
+const keys_a = [_]Key{ Key.linear(0, 0), Key.linear(0.4, 1.5), Key.smooth(0.7, 0.2), Key.hold(0.9, 0.8), Key.linear(1, 1) };
+const keys_b = [_]Key{ .{ .time = 0, .value = 0, .out_tangent = 3 }, .{ .time = 1, .value = 1, .in_tangent = -1 } };
+
+fn pick(rng: *Rng, comptime T: type) T {
+    const all = std.enums.values(T);
+    return all[rng.below(@intCast(all.len))];
+}
+
+fn lane(rng: *Rng) f32 {
+    return @floatFromInt(rng.range(-40, 40));
+}
+
+fn randomSpec(rng: *Rng, in_seq: bool) Spec {
+    var o: Options = .{};
+    o.duration = if (rng.chance(0.08)) 0 else @as(f32, @floatFromInt(rng.range(1, 30))) * 0.05;
+    o.delay = if (rng.chance(0.4)) @as(f32, @floatFromInt(rng.range(0, 12))) * 0.05 else 0;
+    o.ease = pick(rng, m.Ease);
+    if (rng.chance(0.15)) o.curve = .{ .keys = if (rng.chance(0.5)) &keys_a else &keys_b };
+    o.loops = if (rng.chance(0.55)) .once else if (!in_seq and rng.chance(0.1)) .infinite else .{ .count = rng.below(4) + 1 };
+    if (o.loops == .infinite and !(o.duration > 0)) o.duration = 0.25;
+    o.loop_type = pick(rng, m.LoopType);
+    if (!in_seq) {
+        o.clock = pick(rng, m.Clock);
+        o.user = if (rng.chance(0.6)) rng.next() else 0;
+        o.loop_events = rng.chance(0.4);
+    }
+    o.frequency = @as(f32, @floatFromInt(rng.range(1, 24)));
+    o.damping = if (rng.chance(0.4)) @as(f32, @floatFromInt(rng.range(1, 8))) * 0.5 else 0;
+    o.seed = if (rng.chance(0.5)) rng.next() else 0;
+    const shape = pick(rng, m.Shape);
+    if (shape != .tween and o.loop_type == .incremental) o.loop_type = .yoyo;
+    const kind = pick(rng, m.Kind);
+    var sp: Spec = .{ .kind = kind, .shape = shape, .opt = o };
+    for (&sp.from, &sp.to) |*a, *b| {
+        a.* = lane(rng);
+        b.* = lane(rng);
+    }
+    return sp;
+}
+
+test "mixed scenario hash" {
+    const gpa = std.testing.allocator;
+    var b = try Motions.init(gpa, .{ .capacity = 160, .event_capacity = 12, .seed = 99 });
+    defer b.deinit(gpa);
+    var rng = Rng.init(0xfeed);
+    var hs: Hasher = .{};
+    var log: [320]Handle = @splat(Handle.invalid);
+    var log_n: usize = 0;
+    var held: [64]Handle = undefined;
+    var held_n: usize = 0;
+    const dts = [_]f32{ 0, 1.0 / 60.0, 1.0 / 30.0, 0.0071, 0.1, 0.5, 2.0, std.math.nan(f32), -1 };
+
+    for (0..900) |step_n| {
+        var ops = rng.below(4);
+        if (step_n < 40) ops += 4;
+        while (ops > 0) : (ops -= 1) {
+            switch (rng.below(10)) {
+                0, 1, 2, 3 => {
+                    const r = b.start(randomSpec(&rng, false));
+                    hs.put(@as(u8, if (r) |_| 1 else |_| 0));
+                    if (r) |h| {
+                        log[log_n % log.len] = h;
+                        log_n += 1;
+                    } else |_| {}
+                },
+                4, 5 => {
+                    var so: Options = .{ .delay = if (rng.chance(0.3)) 0.1 else 0, .loops = if (rng.chance(0.3)) .{ .count = rng.below(3) + 1 } else .once, .loop_events = rng.chance(0.5), .user = rng.below(5), .clock = pick(&rng, m.Clock) };
+                    so.loop_type = if (rng.chance(0.5)) .yoyo else .restart;
+                    const seq = b.sequence(so) catch continue;
+                    log[log_n % log.len] = seq;
+                    log_n += 1;
+                    var items = rng.below(5) + 1;
+                    while (items > 0) : (items -= 1) {
+                        const sp = randomSpec(&rng, true);
+                        const r = switch (rng.below(3)) {
+                            0 => b.append(seq, sp),
+                            1 => b.join(seq, sp),
+                            else => b.insert(seq, @as(f32, @floatFromInt(rng.below(8))) * 0.1, sp),
+                        };
+                        if (r) |h| {
+                            log[log_n % log.len] = h;
+                            log_n += 1;
+                        } else |_| {}
+                    }
+                    if (rng.chance(0.3)) {
+                        const inner = b.sequence(.{ .loops = .{ .count = rng.below(2) + 1 } }) catch continue;
+                        if (b.append(inner, randomSpec(&rng, true))) |h| {
+                            log[log_n % log.len] = h;
+                            log_n += 1;
+                        } else |_| {}
+                        b.addSequence(seq, .append, inner) catch {};
+                    }
+                    if (rng.chance(0.3) and held_n < held.len and b.hold(seq)) {
+                        held[held_n] = seq;
+                        held_n += 1;
+                    }
+                },
+                6 => if (log_n > 0) {
+                    const h = log[rng.below(@intCast(@min(log_n, log.len)))];
+                    switch (rng.below(5)) {
+                        0 => hs.put(b.cancel(h)),
+                        1 => hs.put(b.complete(h)),
+                        2 => hs.put(b.cancelRoot(h)),
+                        3 => hs.put(b.completeRoot(h)),
+                        else => if (held_n < held.len and b.hold(h)) {
+                            held[held_n] = h;
+                            held_n += 1;
+                        },
+                    }
+                },
+                7 => if (held_n > 0 and rng.chance(0.6)) {
+                    held_n -= 1;
+                    const h = held[held_n];
+                    // A held handle can be stale after a cancel; `unhold` is safe then, `releaseHold` too.
+                    if (rng.chance(0.5)) b.unhold(h) else hs.put(b.releaseHold(h));
+                },
+                else => {},
+            }
+        }
+        const running = b.step(dts[rng.below(dts.len)], dts[rng.below(dts.len)]);
+        hs.put(running);
+        hs.put(b.used());
+        hs.put(b.events_dropped);
+        hs.put(b.pendingEvents());
+        var polled: [4]m.Event = undefined;
+        const n = b.pollEvents(&polled);
+        hs.put(n);
+        for (polled[0..n]) |e| hs.put(e);
+        for (log[0..@min(log_n, log.len)]) |h| {
+            hs.put(b.isActive(h));
+            hs.put(b.read(h));
+            hs.put(b.endLanes(h));
+            hs.put(b.endTime(h));
+        }
+    }
+    const got = hs.h.final();
+    if (got != expected_hash) std.debug.print("golden hash: 0x{x}\n", .{got});
+    try std.testing.expectEqual(expected_hash, got);
+}

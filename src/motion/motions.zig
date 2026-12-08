@@ -382,6 +382,9 @@ pub const Motions = struct {
         m.* = undefined;
     }
 
+    /// Bytes of one slot, for the benchmark.
+    pub const slot_size = @sizeOf(Slot);
+
     pub fn capacity(m: *const Motions) u32 {
         return @intCast(m.slots.len);
     }
@@ -841,4 +844,5 @@ pub const Motions = struct {
 
 test {
     _ = @import("motions_test.zig");
+    _ = @import("golden_test.zig");
 }
