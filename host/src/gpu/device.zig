@@ -314,6 +314,7 @@ pub const Device = struct {
     }
 
     pub fn deinit(device: *Device) void {
+        pipeline_cache.shutdown();
         gpu_timing.detachDevice(device.handle);
         sdl.SDL_DestroyGPUDevice(device.handle);
         device.* = undefined;
@@ -332,9 +333,15 @@ pub const Device = struct {
     }
 
     /// Writes the Vulkan pipeline cache to its file when it grew since the last load or save; nothing when the cache is off.
-    /// Main thread: lifecycle background and quit.
+    /// Main thread: lifecycle background and quit. Waits for a warm save that is running.
     pub fn savePipelineCache(device: Device) void {
         pipeline_cache.save(device.handle);
+    }
+
+    /// Once per frame on the frame thread, after present: saves the pipeline cache on a worker thread once no new pipeline
+    /// has appeared for `pipeline_cache.warm_frames` frames. One atomic load per frame; nothing when the cache is off.
+    pub fn tickPipelineCache(device: Device) void {
+        pipeline_cache.tick(device.handle);
     }
 
     pub fn name(device: Device) [*:0]const u8 {

@@ -1247,6 +1247,7 @@ pub fn Callbacks(comptime Game: type) type {
                 ctx.last_frame_ns = now;
                 try state.game.frame(ctx, alpha);
             }
+            ctx.device.tickPipelineCache();
             if (ctx.agent.on) {
                 ctx.agent.endFrame();
                 if (ctx.agent.finished()) ctx.stop = true;

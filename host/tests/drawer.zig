@@ -3221,12 +3221,20 @@ test "SDL Vulkan patch: the pipeline cache is saved, loaded by the next device o
         const name = std.mem.span(device.name());
         saver_len = @min(name.len, saver_name.len);
         @memcpy(saver_name[0..saver_len], name[0..saver_len]);
-        device.savePipelineCache();
+        // Warm: frames with no new pipeline make the worker thread save, without a call from the test.
+        for (0..cache.warm_frames + 10) |_| device.tickPipelineCache();
+        var waited: u32 = 0;
+        while (cache.status().saves == 0 and waited < 5000) : (waited += 1) sdl.SDL_Delay(1);
         // A driver that keeps nothing in a VkPipelineCache (lavapipe) has no data to round trip.
-        if (cache.status().saves == 0) return error.SkipZigTest;
+        if (cache.status().saves == 0) {
+            device.savePipelineCache();
+            if (cache.status().saves == 0) return error.SkipZigTest;
+            return error.TestUnexpectedResult; // the cache has data but the warm save never ran
+        }
         try std.testing.expect(cache.status().saved_bytes > cache.driver_header_bytes);
-        // Unchanged since the save: no second write.
+        // Unchanged since the save: no second write, from the background path or from another warm period.
         device.savePipelineCache();
+        for (0..cache.warm_frames + 10) |_| device.tickPipelineCache();
         try std.testing.expectEqual(@as(u32, 1), cache.status().saves);
     }
     const saver = saver_name[0..saver_len];
