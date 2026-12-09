@@ -45,7 +45,7 @@ fn bootId() u64 {
     return id;
 }
 
-test "the device clock reads a plausible time" {
+test "engine headless: the device clock reads a plausible time" {
     const s = read() orelse return error.SkipZigTest;
     try std.testing.expect(s.unix_s > 1_700_000_000);
     if (builtin.os.tag == .linux) {

@@ -305,6 +305,7 @@ test {
     _ = notifications;
     _ = @import("src/open_url.zig");
     _ = @import("src/process_env.zig");
+    _ = @import("src/device_clock.zig");
     _ = music;
     _ = view2d;
     _ = WorldText;

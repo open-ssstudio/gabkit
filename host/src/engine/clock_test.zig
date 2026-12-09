@@ -49,7 +49,7 @@ fn sampleAt(unix_s: i64, boot_s: i64) engine.Event {
     return .{ .clock = .{ .unix_s = unix_s, .boot_s = boot_s, .boot_id = 5 } };
 }
 
-test "engine clock: Event.clock reaches the game, and a replay sees the same samples" {
+test "engine headless: clock, Event.clock reaches the game, and a replay sees the same samples" {
     if (comptime !history.enabled) return error.SkipZigTest;
     const gpa = testing.allocator;
     const loop = try gpa.create(L);
@@ -64,7 +64,7 @@ test "engine clock: Event.clock reaches the game, and a replay sees the same sam
     try loop.tickN(5);
     try loop.eventOnce(sampleAt(t0 - 86_400 * 9, 86_560)); // the clock is set back
     try loop.tickN(5);
-    const world = &loop.core.world;
+    const world = loop.core.world;
     try testing.expectEqual(@as(u32, 2), world.days_claimed);
     try testing.expectEqual(@as(u32, 1), world.set_backs);
     try testing.expectEqual(@as(i64, 86_460), world.offline_s);
@@ -83,6 +83,7 @@ const SettingsGame = struct {
     pub const World = struct { n: u8 = 0 };
     var root: []const u8 = "";
     pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
     pub fn plugins(app: *engine.App) !void {
         try app.add(engine.defaults);
         app.get(engine.saves).?.root = if (root.len == 0) null else root;
@@ -91,17 +92,17 @@ const SettingsGame = struct {
 
 var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
-test "engine settings: load and save through the saves root, nothing without one" {
+test "engine headless: settings, load and save through the saves root, nothing without one" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     SettingsGame.root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
     {
         var h = try engine.headless(SettingsGame, testing.allocator, .{ .seed = 1 });
         defer h.deinit();
-        const ctx = h.loop.core.context();
-        try testing.expectEqual(save.settings.Outcome.fresh, (try engine.settings.load(Prefs, ctx)).outcome);
-        try engine.settings.save(Prefs, ctx, .{ .master = 0.4, .haptics = false });
-        const back = try engine.settings.load(Prefs, ctx);
+        var ctx = h.loop.core.context();
+        try testing.expectEqual(save.settings.Outcome.fresh, (try engine.settings.load(Prefs, &ctx)).outcome);
+        try engine.settings.save(Prefs, &ctx, .{ .master = 0.4, .haptics = false });
+        const back = try engine.settings.load(Prefs, &ctx);
         try testing.expectEqual(save.settings.Outcome.loaded, back.outcome);
         try testing.expectEqual(@as(f32, 0.4), back.value.master);
         try testing.expect(!back.value.haptics);
@@ -110,7 +111,7 @@ test "engine settings: load and save through the saves root, nothing without one
     SettingsGame.root = "";
     var h = try engine.headless(SettingsGame, testing.allocator, .{ .seed = 1 });
     defer h.deinit();
-    const ctx = h.loop.core.context();
-    try engine.settings.save(Prefs, ctx, .{ .master = 0.9 });
-    try testing.expectEqual(save.settings.Outcome.fresh, (try engine.settings.load(Prefs, ctx)).outcome);
+    var ctx = h.loop.core.context();
+    try engine.settings.save(Prefs, &ctx, .{ .master = 0.9 });
+    try testing.expectEqual(save.settings.Outcome.fresh, (try engine.settings.load(Prefs, &ctx)).outcome);
 }
