@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- `PaintTransform.px` and `py`. `pivot` is the only paint pivot: scale and turn both happen about it. When it is null, scale is about the centre of the node as before ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
+- Names deprecated in 0.2.1 and 0.2.2: `host.connectivity.Connectivity` (use `Tracker`), `ui.schema.Fill.Mode` (use `Fill.Shape`), `host.gpu.lights3d.assign` (use `assignLights`), `host.devtools.windows.max_total` and `max_file_bytes` (use `max_windows` and `max_write_bytes`), `ui.draw.Quad.repeat` (use `tiled`; `ui.emit` no longer sets `repeat`) and `host.surface.setScale` (use `host.app.setSurfaceScale`).
+
+### Changed
+
+- `Camera2d.punching` is now `punch_spring`.
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).
