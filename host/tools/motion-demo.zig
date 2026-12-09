@@ -137,7 +137,7 @@ const Demo = struct {
         // A hidden node has no rect: read where each coin rests now, then hide them until the first claim.
         for (d.coins, &d.coin_rest) |coin, *rest| rest.* = try d.center(coin);
         try d.placeCoins(-1);
-        d.bank = try mb.Motions.init(a, .{ .capacity = 16, .event_capacity = 16 });
+        d.bank = try mb.Motions.init(a, .{ .capacity = 16, .general_capacity = 16, .event_capacity = 16 });
         errdefer d.bank.deinit(a);
         try d.start();
         return d;

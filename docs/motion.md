@@ -28,8 +28,12 @@ const x = bank.get(f32, h) orelse 100; // null once the handle went stale after 
 while (bank.pollEvent()) |e| switch (e.kind) { .completed, .loop, .cancelled => {} }
 ```
 
-`Motions.init` is the only allocation (the slot columns, free list, event ring). `capacity` is shared by motions and sequences and
-is fixed: `start` returns `error.CapacityExceeded` when every slot is used, never grows. `step` and everything else
+`Motions.init` is the only allocation (the slot columns, free lists, event ring). `capacity` is shared by motions and sequences and
+is fixed: `start` returns `error.CapacityExceeded` when every slot is used, never grows. Sequences and the motions on the
+general path (see below) also take a slot from a second, smaller pool, sized by `general_capacity`: a quarter of `capacity`,
+rounded up, unless you set it (a larger value counts as `capacity`). `start`, `sequence` and `append` return the same
+`error.CapacityExceeded` when that pool is full, even if `capacity` has room, and take nothing. Plain tweens never use it.
+`bank.generalCapacity()` and `bank.generalUsed()` report the pool like `capacity()` and `used()` do. `step` and everything else
 allocate nothing. The same calls and dts always produce the same values on every platform: the eases (sine, expo,
 elastic, back) and punch use `dmath.sin`, `cos`, `exp2` and `pow` from `gk_numeric`, damping uses `dmath.pow64(e, x)`, never the
 platform libm, and shake noise comes from GabKit `Rng`. Only `@sqrt` and plain arithmetic remain, which IEEE fixes. `zig build ease-bench` (not part of `test`, always
@@ -50,7 +54,10 @@ On the development machine (i5-13600KF), with 64,000 motions:
 | vec2 or colour tween | 1.2 ns | 2.3 ns (vec2), 3.8 ns (colour) |
 | Sequence, punch, shake or curve tween | 12.2 ns | 13.0 ns |
 
-A slot takes 264 bytes, all allocated in `init`.
+A plain tween takes about 180 bytes, all allocated in `init` (175 bytes of columns, 4 for the free list and half a byte for
+the bit sets). A general slot takes 97 bytes more, which is why only a quarter of the slots have one by default. A bank of
+64,000 slots with the default pool holds about 204 bytes per slot, and about 180 with `general_capacity = 0`. Give a bank that runs
+many sequences, punches or shakes a bigger `general_capacity`; a bank with `general_capacity = capacity` holds about 277 bytes per slot.
 
 ### Values
 
@@ -134,7 +141,7 @@ _ = try bank.insert(seq, 2.0, Spec.tween(f32, 0, 1, .{ .duration = 0.2 }));     
 `addSequence(seq, at, child)` nests a built, unstarted sequence with finite loops. `Options` on `sequence` (`delay`,
 `loops`, `loop_type`, `clock`, `user`, `loop_events`) apply to the whole timeline; one handle controls it and it emits
 one `completed` event. The items' own handles are for reading values (and for binding them to UI properties). A
-sequence takes items only before its first `step` (`error.SequenceStarted`). Items share the bank's capacity.
+sequence takes items only before its first `step` (`error.SequenceStarted`). Items share the bank's capacity, and the sequence and each item take a slot of the general pool.
 
 An item's `phase` follows the timeline, not the step sizes: `pending` until the timeline first reaches it (a later loop of
 the sequence counts as reached), `running` after, `settled` for every item once the sequence is done (also after
@@ -356,6 +363,7 @@ usual; the feel's completed events can be skipped by `user`.
 
 ## Limits
 
+- Sequences, their items, punches, shakes, curve tweens and zero-length tweens share the general pool (`Config.general_capacity`, a quarter of `capacity` by default). A full pool refuses them with `error.CapacityExceeded` while plain tweens still start.
 - Sequences are fixed once started: no insertion later, no pause or seek, no reversal.
 - Items inside a sequence are controlled only through the sequence, and take clock, user and loop events from it.
 - Events of one step come out in slot order, not finish order.

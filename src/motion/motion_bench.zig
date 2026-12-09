@@ -189,7 +189,7 @@ inline fn readValue(bank: *const Motions, comptime which: Case, h: Handle, old: 
 
 fn run(io: std.Io, gpa: std.mem.Allocator, comptime which: Case, n: u32, counter: Counter, sink: *f32) !void {
     const capacity: u32 = if (which == .sparse) 64_000 else n;
-    var bank = try Motions.init(gpa, .{ .capacity = capacity, .event_capacity = 64, .seed = 1 });
+    var bank = try Motions.init(gpa, .{ .capacity = capacity, .general_capacity = capacity, .event_capacity = 64, .seed = 1 });
     defer bank.deinit(gpa);
     const hs = try gpa.alloc(Handle, capacity);
     defer gpa.free(hs);
@@ -249,11 +249,16 @@ pub fn main(init: std.process.Init) !void {
     pin();
     const counter = Counter.open();
     if (counter.fd < 0) std.debug.print("(no instruction counter: perf_event_open denied, instruction columns read 0)\n", .{});
-    // The bytes of every array of a slot together, from the allocation behind a bank.
-    var probe = try Motions.init(gpa, .{ .capacity = 1024 });
-    const bytes = if (@hasField(Motions, "mem")) probe.mem.len / 1024 else 0;
-    probe.deinit(gpa);
-    std.debug.print("A slot is {d} bytes. Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{ bytes, samples });
+    // The bytes of every array of a plain slot and of a general slot, from the allocation behind a bank (a big one, so the
+    // padding of the cache-line aligned arrays rounds away).
+    const probe_n = 65536;
+    var plain_probe = try Motions.init(gpa, .{ .capacity = probe_n, .general_capacity = 0 });
+    var general_probe = try Motions.init(gpa, .{ .capacity = probe_n, .general_capacity = probe_n });
+    const plain_bytes = plain_probe.mem.len / probe_n;
+    const general_bytes = (general_probe.mem.len - plain_probe.mem.len) / probe_n;
+    plain_probe.deinit(gpa);
+    general_probe.deinit(gpa);
+    std.debug.print("A plain slot is {d} bytes and a general slot {d} more. Median of {d} steps at 60 Hz, ReleaseFast.\n\n", .{ plain_bytes, general_bytes, samples });
     std.debug.print("{s:<13} {s:>6} {s:>9} {s:>8} {s:>10} {s:>8} {s:>11} {s:>7} {s:>11} {s:>7}\n", .{ "case", "slots", "step ms", "ns/slot", "step+rd ms", "ns/slot", "instr/step", "per slot", "instr s+rd", "per slot" });
     var sink: f32 = 0;
     inline for ([_]Case{ .plain, .vec2, .color, .mixed, .@"mixed-grouped", .general }) |which| {

@@ -9,7 +9,7 @@ const Handle = m.Handle;
 const Rgba = m.Rgba;
 
 fn bank(capacity: u32) !Motions {
-    return Motions.init(testing.allocator, .{ .capacity = capacity, .event_capacity = 16, .seed = 7 });
+    return Motions.init(testing.allocator, .{ .capacity = capacity, .general_capacity = capacity, .event_capacity = 16, .seed = 7 });
 }
 
 fn near(want: f32, got: ?f32) !void {
@@ -214,11 +214,11 @@ test "shake is deterministic, seed-driven, dt-independent and fades out" {
     for (a[0..7], 1..) |v, i| try testing.expect(@abs(v) <= 1 - @as(f32, @floatFromInt(i)) / 8 + 1e-5);
     try testing.expectEqual(@as(f32, 0), a[7]);
     // A zero seed draws from the bank's Rng: two banks with the same seed agree, different seeds differ.
-    var b1 = try Motions.init(testing.allocator, .{ .capacity = 2, .seed = 1 });
+    var b1 = try Motions.init(testing.allocator, .{ .capacity = 2, .general_capacity = 2, .seed = 1 });
     defer b1.deinit(testing.allocator);
-    var b2 = try Motions.init(testing.allocator, .{ .capacity = 2, .seed = 1 });
+    var b2 = try Motions.init(testing.allocator, .{ .capacity = 2, .general_capacity = 2, .seed = 1 });
     defer b2.deinit(testing.allocator);
-    var b3 = try Motions.init(testing.allocator, .{ .capacity = 2, .seed = 2 });
+    var b3 = try Motions.init(testing.allocator, .{ .capacity = 2, .general_capacity = 2, .seed = 2 });
     defer b3.deinit(testing.allocator);
     const spec = Spec.shake([3]f32, .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ .duration = 1, .frequency = 4 });
     const h1 = try b1.start(spec);
@@ -298,7 +298,7 @@ test "invalid specs are refused" {
 }
 
 test "events come out in order and a full buffer drops and counts" {
-    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .event_capacity = 2 });
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 8, .event_capacity = 2 });
     defer b.deinit(testing.allocator);
     for (0..3) |i| _ = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 0.1, .user = i }));
     step(&b, 1);
@@ -434,7 +434,7 @@ test "sequence cycles are refused and cancel frees the whole timeline" {
 
 test "step allocates nothing" {
     var counter = testing.FailingAllocator.init(testing.allocator, .{});
-    var b = try Motions.init(counter.allocator(), .{ .capacity = 32, .event_capacity = 8 });
+    var b = try Motions.init(counter.allocator(), .{ .capacity = 32, .general_capacity = 32, .event_capacity = 8 });
     defer b.deinit(counter.allocator());
     const keys = [_]Key{ Key.linear(0, 0), Key.linear(1, 1) };
     const allocs = counter.alloc_index;
@@ -610,7 +610,7 @@ test "punch damping is deterministic through dmath" {
 }
 
 test "reached follows the position in the current pass; phase stays running through later loops" {
-    var b = try Motions.init(testing.allocator, .{ .capacity = 8 });
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 8 });
     defer b.deinit(testing.allocator);
     const seq = try b.sequence(.{ .loops = .{ .count = 2 } });
     const first = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
@@ -629,7 +629,7 @@ test "reached follows the position in the current pass; phase stays running thro
 }
 
 test "holds follow a child sequence into the sequence it is nested in; the last release cancels a running timeline" {
-    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .event_capacity = 8 });
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 8, .event_capacity = 8 });
     defer b.deinit(testing.allocator);
     const outer = try b.sequence(.{});
     const child = try b.sequence(.{});
@@ -720,4 +720,165 @@ test "endLanes: an endless motion, or an item of a looping sequence, has no end 
     const forever = try b.sequence(.{ .loops = .infinite });
     const d = try b.append(forever, Spec.tween(f32, 0, 1, .{ .duration = 0.5 }));
     try testing.expectEqual(@as(?[4]f32, null), b.endLanes(d));
+}
+
+test "the general pool is a quarter of the capacity, rounded up, unless set, and never above the capacity" {
+    const cases = [_]struct { capacity: u32, general: ?u32, want: u32 }{
+        .{ .capacity = 0, .general = null, .want = 0 },
+        .{ .capacity = 1, .general = null, .want = 1 },
+        .{ .capacity = 4, .general = null, .want = 1 },
+        .{ .capacity = 5, .general = null, .want = 2 },
+        .{ .capacity = 256, .general = null, .want = 64 },
+        .{ .capacity = 255, .general = null, .want = 64 },
+        .{ .capacity = 10, .general = 3, .want = 3 },
+        .{ .capacity = 10, .general = 10, .want = 10 },
+        .{ .capacity = 10, .general = 99, .want = 10 },
+        .{ .capacity = 10, .general = 0, .want = 0 },
+    };
+    for (cases) |cs| {
+        var b = try Motions.init(testing.allocator, .{ .capacity = cs.capacity, .general_capacity = cs.general });
+        defer b.deinit(testing.allocator);
+        try testing.expectEqual(cs.capacity, b.capacity());
+        try testing.expectEqual(cs.want, b.generalCapacity());
+        try testing.expectEqual(@as(u32, 0), b.generalUsed());
+    }
+}
+
+/// What a failed start must leave alone.
+const PoolState = struct {
+    used: u32,
+    general_used: u32,
+    free_len: u32,
+    gfree_len: u32,
+    free: [8]u32,
+    gfree: [8]u32,
+    bits: [4]u64,
+
+    fn of(b: *const Motions) PoolState {
+        var s: PoolState = .{ .used = b.used(), .general_used = b.generalUsed(), .free_len = b.free_len, .gfree_len = b.gfree_len, .free = @splat(0), .gfree = @splat(0), .bits = @splat(0) };
+        @memcpy(s.free[0..b.free_len], b.free[0..b.free_len]);
+        @memcpy(s.gfree[0..b.gfree_len], b.col.g.free[0..b.gfree_len]);
+        @memcpy(&s.bits, b.bits[0..4]);
+        return s;
+    }
+};
+
+test "a full general pool refuses sequences and general motions and changes nothing" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 2 });
+    defer b.deinit(testing.allocator);
+    const seq = try b.sequence(.{});
+    const item = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try testing.expectEqual(@as(u32, 2), b.generalUsed());
+    const before = PoolState.of(&b);
+    const curve = [_]Key{ Key.linear(0, 0), Key.linear(1, 1) };
+    try testing.expectError(error.CapacityExceeded, b.sequence(.{}));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.punch(f32, 0, 1, .{})));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.shake(f32, 0, 1, .{})));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{ .curve = .{ .keys = &curve } })));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{ .duration = 0 })));
+    try testing.expectError(error.CapacityExceeded, b.append(seq, Spec.tween(f32, 0, 1, .{})));
+    try testing.expectError(error.CapacityExceeded, b.join(seq, Spec.tween(f32, 0, 1, .{})));
+    try testing.expectError(error.CapacityExceeded, b.insert(seq, 1, Spec.tween(f32, 0, 1, .{})));
+    try testing.expectEqualDeep(before, PoolState.of(&b));
+    // The sequence still runs as it was built.
+    try testing.expectEqual(@as(?f64, 1), b.endTime(item));
+}
+
+test "a refused general start leaves a finished plain tween readable" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 1 });
+    defer b.deinit(testing.allocator);
+    _ = try b.start(Spec.punch(f32, 0, 1, .{ .duration = 5 }));
+    const plain = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 0.1 }));
+    _ = b.step(1, 1);
+    // Finished, and it lingers until the next step.
+    try testing.expectEqual(@as(?f32, 10), b.get(f32, plain));
+    const before = PoolState.of(&b);
+    const curve = [_]Key{ Key.linear(0, 0), Key.linear(1, 1) };
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.punch(f32, 0, 1, .{})));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{ .curve = .{ .keys = &curve } })));
+    try testing.expectError(error.CapacityExceeded, b.sequence(.{}));
+    try testing.expectEqualDeep(before, PoolState.of(&b));
+    try testing.expectEqual(@as(?f32, 10), b.get(f32, plain));
+}
+
+test "a refused general start with the main pool full too changes nothing" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 3, .general_capacity = 1 });
+    defer b.deinit(testing.allocator);
+    _ = try b.start(Spec.punch(f32, 0, 1, .{ .duration = 5 }));
+    const done = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 0.1 }));
+    _ = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 5 }));
+    _ = b.step(1, 1);
+    try testing.expectEqual(@as(u32, 3), b.used());
+    const before = PoolState.of(&b);
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.shake(f32, 0, 1, .{})));
+    try testing.expectEqualDeep(before, PoolState.of(&b));
+    try testing.expectEqual(@as(?f32, 10), b.get(f32, done));
+    // A plain tween still gets the room a finished one lingers in.
+    _ = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try testing.expectEqual(@as(?f32, null), b.get(f32, done));
+}
+
+test "plain tweens start while the general pool is full" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 1 });
+    defer b.deinit(testing.allocator);
+    _ = try b.start(Spec.punch(f32, 0, 1, .{}));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.shake(f32, 0, 1, .{})));
+    for (0..7) |_| _ = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try testing.expectEqual(@as(u32, 8), b.used());
+    try testing.expectEqual(@as(u32, 1), b.generalUsed());
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 })));
+}
+
+test "general slots are reused after a motion finishes and after one is cancelled" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 4, .general_capacity = 1 });
+    defer b.deinit(testing.allocator);
+    const first = try b.start(Spec.punch(f32, 0, 1, .{ .duration = 0.5 }));
+    try testing.expectError(error.CapacityExceeded, b.sequence(.{}));
+    // Finished: the slot lingers until the next step, then both of its slots are free.
+    _ = b.step(1, 1);
+    try testing.expectEqual(@as(u32, 1), b.generalUsed());
+    _ = b.step(0.1, 0.1);
+    try testing.expectEqual(@as(u32, 0), b.generalUsed());
+    try testing.expectEqual(@as(u32, 0), b.used());
+    const seq = try b.sequence(.{});
+    try testing.expect(b.get(f32, first) == null);
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.shake(f32, 0, 1, .{})));
+    // Cancelled: the general slot is free at once.
+    try testing.expect(b.cancel(seq));
+    try testing.expectEqual(@as(u32, 0), b.generalUsed());
+    _ = try b.start(Spec.shake(f32, 0, 1, .{}));
+    try testing.expectEqual(@as(u32, 1), b.generalUsed());
+    // A finished motion that nobody has stepped past yet is reaped to make room.
+    _ = b.step(10, 10);
+    try testing.expectEqual(@as(u32, 1), b.generalUsed());
+    _ = try b.sequence(.{});
+    try testing.expectEqual(@as(u32, 1), b.generalUsed());
+}
+
+test "a sequence frees the general slots of its items with its own" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 4 });
+    defer b.deinit(testing.allocator);
+    const seq = try b.sequence(.{});
+    for (0..3) |_| _ = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 0.25 }));
+    try testing.expectEqual(@as(u32, 4), b.generalUsed());
+    try testing.expectEqual(@as(u32, 4), b.used());
+    try testing.expect(b.cancel(seq));
+    try testing.expectEqual(@as(u32, 0), b.generalUsed());
+    try testing.expectEqual(@as(u32, 0), b.used());
+}
+
+test "capacity 1: one motion, and the general pool is that slot" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 1 });
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 1), b.generalCapacity());
+    const plain = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try testing.expectEqual(@as(u32, 0), b.generalUsed());
+    try testing.expectError(error.CapacityExceeded, b.sequence(.{}));
+    try testing.expect(b.cancel(plain));
+    const seq = try b.sequence(.{});
+    try testing.expectEqual(@as(u32, 1), b.generalUsed());
+    try testing.expectError(error.CapacityExceeded, b.append(seq, Spec.tween(f32, 0, 1, .{})));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{})));
+    try testing.expect(b.cancel(seq));
+    _ = try b.start(Spec.tween(f32, 0, 1, .{}));
 }
