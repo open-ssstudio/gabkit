@@ -42,6 +42,115 @@ pub const Document = struct {
     states: []const schema.Category,
     behaviors: []const []const u8,
     scaler: schema.CanvasScaler = .letterbox,
+    /// The names of this document's clips in id order: clip `i` is `Model.clips[first_clip + i]`. v13.
+    clip_names: []const []const u8 = &.{},
+    /// Index of the document's first clip in `Model.clips`. The documents' clips follow each other in document order.
+    first_clip: u32 = 0,
+    /// The names of the events its clip keys report, in id order. v13.
+    events: []const []const u8 = &.{},
+
+    /// This document's clips, indexed by clip id.
+    pub fn clips(d: Document, model: Model) []const Clip {
+        return model.clips[d.first_clip..][0..d.clip_names.len];
+    }
+};
+
+/// Marks an absent index in a clip record (`Clip.then`, `Clip.reduced`, `Block.curve`, `ClipKey.burst`).
+pub const no_index: u32 = std.math.maxInt(u32);
+
+/// A run of records in one of the model's flat arrays.
+pub const Range = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+
+    pub fn of(r: Range, comptime T: type, items: []const T) []const T {
+        return items[r.start..][0..r.len];
+    }
+
+    fn end(r: Range) u64 {
+        return @as(u64, r.start) + r.len;
+    }
+};
+
+/// A baked clip (docs/ui-stack.md, "Clips"): marks are resolved to seconds and `uses` are expanded into plain tracks.
+pub const Clip = struct {
+    /// Seconds.
+    length: f32,
+    loop: bool,
+    /// Index in `Model.clips` of the clip that starts when this one ends, or `no_index`. Always a clip of the same document.
+    then: u32,
+    /// Index in `Model.clips` of the clip played instead when reduced motion is on, or `no_index`.
+    reduced: u32,
+    /// In `Model.tracks`, sorted by node then target, one track per pair.
+    tracks: Range,
+    /// In `Model.clip_keys`, sorted by time.
+    keys: Range,
+    /// In `Model.pivots`, sorted by node.
+    pivots: Range,
+};
+
+/// What a track animates. The wire stores its number and the schema signature does not list the targets, so new targets
+/// (material parameters) can join v13; a reader rejects a number it does not know.
+pub const ClipTarget = schema.ClipTarget;
+
+pub const Track = struct {
+    /// The node's index in an instance of the document (the index the generated bindings use), 0 being its root.
+    node: u32,
+    target: ClipTarget,
+    /// Reserved for a material parameter's place and type. Zero for every target of this version.
+    param: u32 = 0,
+    /// In `Model.blocks`, sorted by start; at least one.
+    blocks: Range,
+};
+
+pub const BlockKind = enum { tween, ring, shake, wobble };
+
+/// One block of a track. Values use the target's lanes: one for a number, two for a pair, four for a colour (RGBA from 0
+/// to 1), and a flag as 0 or 1. Unused lanes and fields are zero.
+pub const Block = struct {
+    kind: BlockKind,
+    /// Seconds from the clip's start.
+    start: f32,
+    /// Seconds; zero for a step, which jumps to `to` at `start`.
+    duration: f32,
+    /// Tween: the value at `start`, unless `capture`.
+    from: [4]f32,
+    /// Tween: the value at the end, held afterwards. Ring, shake and wobble: the amount per lane.
+    to: [4]f32,
+    /// Tween: its ease; `custom_curve` when `curve` is set.
+    ease: motion.Ease,
+    /// Tween: index in `Model.curves`, or `no_index`.
+    curve: u32,
+    /// Tween: start from the node's value when the clip starts, not from `from`. Only the first tween of a track.
+    capture: bool,
+    /// Ring, shake, wobble: swings, samples or cycles per second.
+    hz: f32,
+    /// Ring: seconds for the swing to shrink to 1/e.
+    decay: f32,
+    /// Shake: the noise seed.
+    seed: u32,
+    /// Wobble: how its amount fades over the block.
+    fade: schema.ClipWobble.Fade,
+};
+
+pub const ClipKey = struct {
+    /// Seconds from the clip's start.
+    time: f32,
+    /// The event id: an index into the document's `events`.
+    event: u32,
+    /// The particle node to burst (an index like `Track.node`), or `no_index`.
+    burst: u32,
+};
+
+pub const Pivot = struct {
+    node: u32,
+    /// 0 to 1 from the left and top of the node.
+    pivot: [2]f32,
+};
+
+pub const Curve = struct {
+    /// In `Model.curve_keys`; a valid `gk_motion.Curve`.
+    keys: Range,
 };
 
 pub const Node = struct {
@@ -87,6 +196,14 @@ pub const Model = struct {
     documents: []const Document,
     nodes: []const Node,
     rich_catalog: RichCatalog = .{},
+    /// v13: every document's clips, in document order (`Document.first_clip`).
+    clips: []const Clip = &.{},
+    tracks: []const Track = &.{},
+    blocks: []const Block = &.{},
+    clip_keys: []const ClipKey = &.{},
+    pivots: []const Pivot = &.{},
+    curves: []const Curve = &.{},
+    curve_keys: []const motion.Key = &.{},
 };
 
 fn put(comptime Int: type, bytes: []u8, offset: usize, value: Int) void {
@@ -215,6 +332,9 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if (T == schema.Node and std.mem.eql(u8, name, "view3d")) return view3d_version;
     if (T == schema.Node and isFillField(name)) return fill_version;
     if (T == schema.Node and isFlipField(name)) return clip_version;
+    if (T == Model and isClipModelField(name)) return clip_version;
+    if (T == Document and (std.mem.eql(u8, name, "clip_names") or std.mem.eql(u8, name, "first_clip") or std.mem.eql(u8, name, "events")))
+        return clip_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
     return 1;
@@ -226,6 +346,13 @@ fn isMaskField(comptime name: []const u8) bool {
 
 fn isFillField(comptime name: []const u8) bool {
     return std.mem.eql(u8, name, "fill") or std.mem.eql(u8, name, "filter") or std.mem.eql(u8, name, "tile");
+}
+
+fn isClipModelField(comptime name: []const u8) bool {
+    for ([_][]const u8{ "clips", "tracks", "blocks", "clip_keys", "pivots", "curves", "curve_keys" }) |field| {
+        if (std.mem.eql(u8, name, field)) return true;
+    }
+    return false;
 }
 
 fn isFlipField(comptime name: []const u8) bool {
@@ -259,6 +386,8 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
     if (T == []const u8) return "string;";
     // The ease tag list grows with gk_motion. A blob stores the numeric value and the reader checks it is named.
     if (T == motion.Ease) return "u8;";
+    // Clip targets grow without a new version (material parameters); the reader rejects a number it does not know.
+    if (T == ClipTarget) return "clip_target;";
     return switch (@typeInfo(T)) {
         .void => "void;",
         .int => @typeName(T) ++ ";",
@@ -313,7 +442,7 @@ comptime {
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
 const fill_schema_id: u64 = 0x4e52df830a198fa3;
-const clip_schema_id: u64 = 0x3d33d5c204e212c8;
+const clip_schema_id: u64 = 0xa0329b2f0cf48934;
 comptime {
     if (version != clip_version) @compileError("pin the schema id of the new wire version");
 }
@@ -468,10 +597,12 @@ pub fn usesFill(model: Model) bool {
     return false;
 }
 
-/// True when the model needs v13: a node, override, exposure, state patch, state reset or authored-default bit uses
-/// `flip_x` or `flip_y`.
+/// True when the model needs v13: a document has clips, events or curves, or a node, override, exposure, state patch,
+/// state reset or authored-default bit uses `flip_x` or `flip_y`.
 pub fn usesClipVersion(model: Model) bool {
+    if (model.clips.len != 0 or model.curves.len != 0) return true;
     for (model.documents) |doc| {
+        if (doc.events.len != 0) return true;
         for (doc.exposes) |exposure| if (isFlipProperty(exposure.prop)) return true;
         for (doc.states) |category| for (category.states) |state| {
             for (state.set) |patch| if (isFlipProperty(patch.prop)) return true;
@@ -909,6 +1040,116 @@ fn validate(arena: Allocator, graph_allocator: Allocator, model: Model, strings:
     if (bad_edges.len != 0) return error.BadUiBinary;
     _ = try countInstances(graph_allocator, model, null, null);
     try checkGraph(graph_allocator, model, .{ .decoded = textures }, decoded_size, .{ .sink = null });
+    try validateClips(arena, graph_allocator, model);
+}
+
+/// The v13 clip records: every range in bounds and owned by one parent in order, indices pointing where they may, blocks
+/// and keys inside their clip and sorted, and the values each block kind needs.
+fn validateClips(arena: Allocator, graph_allocator: Allocator, model: Model) ReadError!void {
+    var names: StringMap(void) = .empty;
+    defer names.deinit(arena);
+    var next: Cursors = .{};
+    var first_clip: u64 = 0;
+    for (model.documents, 0..) |d, i| {
+        for ([_][]const []const u8{ d.clip_names, d.events }) |list| {
+            names.clearRetainingCapacity();
+            for (list) |name| {
+                if (name.len == 0 or (try names.getOrPut(arena, name.ptr)).found_existing) return error.BadUiBinary;
+            }
+        }
+        if (d.first_clip != first_clip) return error.BadUiBinary;
+        const end = first_clip + d.clip_names.len;
+        if (end > model.clips.len) return error.BadUiBinary;
+        const nodes = if (d.clip_names.len != 0) try countInstances(graph_allocator, model, @intCast(i), null) else 0;
+        const scope: ClipScope = .{ .first = d.first_clip, .end = @intCast(end), .nodes = nodes, .events = d.events.len };
+        for (model.clips[d.first_clip..@intCast(end)]) |clip| try validateClip(model, clip, scope, &next);
+        first_clip = end;
+    }
+    if (first_clip != model.clips.len or next.tracks != model.tracks.len or next.blocks != model.blocks.len or
+        next.keys != model.clip_keys.len or next.pivots != model.pivots.len) return error.BadUiBinary;
+    var curve_key: u64 = 0;
+    for (model.curves) |curve| {
+        if (curve.keys.start != curve_key or curve.keys.len == 0 or curve.keys.end() > model.curve_keys.len) return error.BadUiBinary;
+        curve_key = curve.keys.end();
+        (motion.Curve{ .keys = curve.keys.of(motion.Key, model.curve_keys) }).validate() catch return error.BadUiBinary;
+    }
+    if (curve_key != model.curve_keys.len) return error.BadUiBinary;
+}
+
+const Cursors = struct { tracks: u64 = 0, blocks: u64 = 0, keys: u64 = 0, pivots: u64 = 0 };
+const ClipScope = struct { first: u32, end: u32, nodes: usize, events: usize };
+
+/// A range that starts where the previous one of its kind ended and fits in `len` items.
+fn nextRange(cursor: *u64, r: Range, len: usize) ReadError!void {
+    if (r.start != cursor.* or r.end() > len) return error.BadUiBinary;
+    cursor.* = r.end();
+}
+
+fn validateClip(model: Model, clip: Clip, scope: ClipScope, next: *Cursors) ReadError!void {
+    if (!(clip.length > 0)) return error.BadUiBinary;
+    for ([_]u32{ clip.then, clip.reduced }) |ref| {
+        if (ref != no_index and (ref < scope.first or ref >= scope.end)) return error.BadUiBinary;
+    }
+    if (clip.loop and clip.then != no_index) return error.BadUiBinary;
+    try nextRange(&next.tracks, clip.tracks, model.tracks.len);
+    try nextRange(&next.keys, clip.keys, model.clip_keys.len);
+    try nextRange(&next.pivots, clip.pivots, model.pivots.len);
+    for (clip.tracks.of(Track, model.tracks), 0..) |track, i| {
+        if (track.node >= scope.nodes or track.param != 0 or track.blocks.len == 0) return error.BadUiBinary;
+        if (i != 0) {
+            const prev = model.tracks[clip.tracks.start + i - 1];
+            if (prev.node > track.node or (prev.node == track.node and @intFromEnum(prev.target) >= @intFromEnum(track.target)))
+                return error.BadUiBinary;
+        }
+        try nextRange(&next.blocks, track.blocks, model.blocks.len);
+        var last_tween: ?Block = null;
+        var start: f32 = 0;
+        for (track.blocks.of(Block, model.blocks)) |block| {
+            if (!(block.start >= start) or !(block.duration >= 0) or !(block.start + block.duration <= clip.length)) return error.BadUiBinary;
+            start = block.start;
+            try validateBlock(model, track.target, block, last_tween == null);
+            if (block.kind != .tween) continue;
+            if (last_tween) |prev| if (!(block.start > prev.start) or block.start < prev.start + prev.duration) return error.BadUiBinary;
+            last_tween = block;
+        }
+    }
+    var time: f32 = 0;
+    for (clip.keys.of(ClipKey, model.clip_keys)) |key| {
+        if (!(key.time >= time) or key.time > clip.length or key.event >= scope.events or
+            (key.burst != no_index and key.burst >= scope.nodes)) return error.BadUiBinary;
+        time = key.time;
+    }
+    for (clip.pivots.of(Pivot, model.pivots), 0..) |pivot, i| {
+        if (pivot.node >= scope.nodes or (i != 0 and model.pivots[clip.pivots.start + i - 1].node >= pivot.node)) return error.BadUiBinary;
+    }
+}
+
+fn validateBlock(model: Model, target: ClipTarget, block: Block, first_tween: bool) ReadError!void {
+    const lanes: usize = switch (target.valueKind()) {
+        .number, .boolean => 1,
+        .pair => 2,
+        .color => 4,
+    };
+    for (block.from[lanes..]) |v| if (v != 0) return error.BadUiBinary;
+    for (block.to[lanes..]) |v| if (v != 0) return error.BadUiBinary;
+    if (block.kind != .tween and (target == .tint or target == .visible)) return error.BadUiBinary;
+    switch (block.kind) {
+        .tween => {
+            if (std.enums.tagName(motion.Ease, block.ease) == null or block.ease == .unset) return error.BadUiBinary;
+            if ((block.ease == .custom_curve) != (block.curve != no_index) or (block.curve != no_index and block.curve >= model.curves.len))
+                return error.BadUiBinary;
+            if (block.capture and !first_tween) return error.BadUiBinary;
+            if (target == .visible and block.duration != 0) return error.BadUiBinary;
+            if (block.hz != 0 or block.decay != 0 or block.seed != 0 or block.fade != .none) return error.BadUiBinary;
+        },
+        .ring, .shake, .wobble => {
+            if (!(block.duration > 0) or !(block.hz > 0) or block.capture or block.curve != no_index or block.ease != .unset) return error.BadUiBinary;
+            for (block.from) |v| if (v != 0) return error.BadUiBinary;
+            if (if (block.kind == .ring) !(block.decay > 0) else block.decay != 0) return error.BadUiBinary;
+            if (block.kind != .shake and block.seed != 0) return error.BadUiBinary;
+            if (block.kind != .wobble and block.fade != .none) return error.BadUiBinary;
+        },
+    }
 }
 
 fn validateDocument(arena: Allocator, d: Document, textures: StringMap(Texture), strings: StringTable) ReadError!void {
