@@ -233,14 +233,14 @@ static GKNotificationDelegate *gk_notif_delegate; // the center keeps only a wea
 
 // A tap that launched the app is delivered once the delegate is set, and the delegate must be set before launch finishes. The game's
 // own start comes later (SDL runs it after UIKit launched), so the delegate is set here: the notification is posted as launch ends.
-// Only a game that uses notifications gets this: notifications.zig exports `gk_ios_notifications_enabled` when it is part of the build,
-// and the symbol is weak here, so an app without it keeps whatever delegate it or an SDK sets. A delegate that something else sets after
-// launch replaces this one; that code then owns the taps and must forward the game's ("gk.") notifications itself.
-extern const int gk_ios_notifications_enabled __attribute__((weak));
+// Only a game that uses notifications gets this: notifications.zig exports `gk_ios_notifications_enabled`, which ios_optin.c reads (and
+// defaults to 0 when it is absent). An app without notifications keeps whatever delegate it or an SDK sets. A delegate that something
+// else sets after launch replaces this one; that code then owns the taps and must forward the game's ("gk.") notifications itself.
+int gk_ios_notifications_opted_in(void);
 
 __attribute__((constructor)) static void gk_notif_observe(void) {
     @autoreleasepool {
-        if (&gk_ios_notifications_enabled == NULL) return;
+        if (!gk_ios_notifications_opted_in()) return;
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
             UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
             gk_notif_delegate = [GKNotificationDelegate new];
