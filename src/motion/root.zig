@@ -1,8 +1,9 @@
 //! Motion math (HostPolicies Motion/Math + Core/Motion ease table): easing functions, Catmull-Rom paths with
 //! constant-speed lookup tables, and projectile control points. Pure; the host owns playback.
 //!
-//! `Motions` (docs/motion.md) is the playback core for animation started from code: tweens, punches and shakes over
-//! f32, vectors, colours and integers, loops, sequences, polled events. Headless and allocation-free after `init`.
+//! `Motions` (docs/motion.md) is the playback core for animation started from code: tweens, punches, rings and shakes
+//! over f32, vectors, colours, integers, rotations and 64-bit values, loops, sequences, playback control, polled events
+//! and callbacks. Headless and allocation-free after `init`.
 
 const std = @import("std");
 const math = std.math;
@@ -13,6 +14,8 @@ pub const Curve = curves.Curve;
 pub const Key = curves.Key;
 pub const motions = @import("motions.zig");
 pub const Motions = motions.Motions;
+/// A fixed list of the motions an owner started, to cancel or complete them together.
+pub const Group = @import("group.zig").Group;
 /// Poses of a world sprite as a pure function of an age (`docs/motion.md` "Sprite poses").
 pub const pose = @import("pose.zig");
 /// Offset, scale, turn and flash of a sprite at one moment.
@@ -626,6 +629,7 @@ test {
     _ = pose;
     _ = arc;
     _ = @import("count.zig");
+    _ = @import("group.zig");
     _ = reward_flight;
 }
 
