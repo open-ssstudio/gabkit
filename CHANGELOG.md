@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Plural forms in `gk_loc`** (F1). A key can have a form per CLDR plural category (`zero`, `one`, `two`, `few`, `many`, `other`). In the Lokate sheet a plural key is rows named `key#one`, `key#other` and so on. The baker knows the CLDR cardinal rules of every language by its code (`"plural"` in a `languages.json` locale picks another language's), checks that each language has the rows it needs, and writes them into a locale blob version 2. `Catalog.format` and `textArgs` pick the form their count argument selects, with no allocation. New: `Catalog.pluralText`, `category`, `isPlural`, `countArg`, `pluralMarkup`, `pluralPlain`, `pluralRules` and the `gk_loc.plural` module. In `dynamic.json` a param can say `"plural": true`. The generated `text_args` of a plural key returns the form, which `NodeHandle.setTextArgsForm` passes on so rich text shows it, and `LocBridge` keeps one wire per form. See `docs/loc.md` "Plurals" and `docs/formats/loc.md`.
+
+### Changed
+
+- A locale blob without plural keys is unchanged: still version 1, the same bytes. A blob with them is version 2, which a reader from before this release refuses.
+- A key ending in `#zero`, `#one`, `#two`, `#few`, `#many` or `#other` is now a plural key. See `docs/migrations/0.3.0.md`.
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).

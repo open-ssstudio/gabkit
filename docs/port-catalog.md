@@ -562,7 +562,7 @@ commands, agent control and frame profiling.
 - **Built:** `src/loc/` (zero-copy `GKLC` locale blobs, `Catalog.text/format`, fallback baked per locale, missing keys
   logged once in dev builds), `tools/loc-bake` (`gabkit.addLocCatalog`, `zig build loc-bake`: validation, generated key
   enums and typed accessors, missing-cell report, pseudo-locale), `gk_ui.LocBridge` (the `Localize` hook). Guide:
-  [`docs/loc.md`](loc.md), format: [`docs/formats/loc.md`](formats/loc.md). Plurals and gender are reserved, not built.
+  [`docs/loc.md`](loc.md), format: [`docs/formats/loc.md`](formats/loc.md). Plurals (CLDR cardinal categories) are built in 0.3.0; gender is not.
 - **Game rules** emit string ids, never text.
 
 ### C13. CodeGeneration emitters — Drop
