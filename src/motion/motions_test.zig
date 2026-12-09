@@ -784,6 +784,40 @@ test "a full general pool refuses sequences and general motions and changes noth
     try testing.expectEqual(@as(?f64, 1), b.endTime(item));
 }
 
+test "a refused general start leaves a finished plain tween readable" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 1 });
+    defer b.deinit(testing.allocator);
+    _ = try b.start(Spec.punch(f32, 0, 1, .{ .duration = 5 }));
+    const plain = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 0.1 }));
+    _ = b.step(1, 1);
+    // Finished, and it lingers until the next step.
+    try testing.expectEqual(@as(?f32, 10), b.get(f32, plain));
+    const before = PoolState.of(&b);
+    const curve = [_]Key{ Key.linear(0, 0), Key.linear(1, 1) };
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.punch(f32, 0, 1, .{})));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{ .curve = .{ .keys = &curve } })));
+    try testing.expectError(error.CapacityExceeded, b.sequence(.{}));
+    try testing.expectEqualDeep(before, PoolState.of(&b));
+    try testing.expectEqual(@as(?f32, 10), b.get(f32, plain));
+}
+
+test "a refused general start with the main pool full too changes nothing" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 3, .general_capacity = 1 });
+    defer b.deinit(testing.allocator);
+    _ = try b.start(Spec.punch(f32, 0, 1, .{ .duration = 5 }));
+    const done = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 0.1 }));
+    _ = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 5 }));
+    _ = b.step(1, 1);
+    try testing.expectEqual(@as(u32, 3), b.used());
+    const before = PoolState.of(&b);
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.shake(f32, 0, 1, .{})));
+    try testing.expectEqualDeep(before, PoolState.of(&b));
+    try testing.expectEqual(@as(?f32, 10), b.get(f32, done));
+    // A plain tween still gets the room a finished one lingers in.
+    _ = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try testing.expectEqual(@as(?f32, null), b.get(f32, done));
+}
+
 test "plain tweens start while the general pool is full" {
     var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 1 });
     defer b.deinit(testing.allocator);

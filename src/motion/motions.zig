@@ -1483,7 +1483,8 @@ pub const Motions = struct {
     /// Takes a slot, and a general one when `general`. `error.CapacityExceeded` takes nothing.
     fn alloc(m: *Motions, general: bool) Error!Slots {
         if (general and m.gfree_len == 0) {
-            m.reap();
+            // Only slots that give a general one back: a refusal must not free plain tweens that happen to be finished.
+            m.reapGeneral();
             if (m.gfree_len == 0) return error.CapacityExceeded;
         }
         if (m.free_len == 0) m.reap();
@@ -1503,6 +1504,12 @@ pub const Motions = struct {
     fn reap(m: *Motions) void {
         const c = &m.col;
         for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.parentOf(n) == none and c.holds[n] == 0) m.release(@intCast(n));
+    }
+
+    /// `reap` for the finished roots that hold a general slot.
+    fn reapGeneral(m: *Motions) void {
+        const c = &m.col;
+        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.gen_of[n] != none and c.parentOf(n) == none and c.holds[n] == 0) m.release(@intCast(n));
     }
 
     fn arm(m: *Motions, s: Slots, spec: Spec, is_seq: bool, item: bool) void {
