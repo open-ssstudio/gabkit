@@ -179,9 +179,9 @@ pub const Config = struct {
     capacity: u32 = 256,
     /// Slots for sequences and for the motions that take the general path: the items of a sequence, punches, shakes,
     /// tweens on a `Curve` and tweens with a duration of zero. A plain tween (a root tween without a curve and with a
-    /// duration above zero) does not take one, and costs about a third less memory for it. `null` means a quarter of
-    /// `capacity`, rounded up. A larger value counts as `capacity`. When this pool is full, starting any of those
-    /// returns `error.CapacityExceeded` even if `capacity` has room, so raise it for a bank that runs many sequences.
+    /// duration above zero) does not take one. A general slot costs 97 bytes, a plain one about 180. `null` means a
+    /// quarter of `capacity`, rounded up. A larger value counts as `capacity`. When this pool is full, starting any of
+    /// those returns `error.CapacityExceeded` even if `capacity` has room, so raise it for a bank that runs many sequences.
     general_capacity: ?u32 = null,
     /// Pending events that fit before new ones are dropped.
     event_capacity: u32 = 64,
