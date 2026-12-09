@@ -62,6 +62,14 @@ fn body(a: Allocator, model: uib.Model) ![]const u8 {
                 \\        }
                 \\
             );
+            // Clip and event ids index the document's `clip_names` and `events`; left out when empty, so documents
+            // without clips keep their hash.
+            for ([_]struct { []const u8, []const []const u8 }{ .{ "Clip", doc.clip_names }, .{ "Event", doc.events } }) |list| {
+                if (list[1].len == 0) continue;
+                try w.print("        pub const {s} = enum(u32) {{", .{list[0]});
+                for (list[1]) |name| try w.print(" {f},", .{std.zig.fmtIdP(name)});
+                try w.writeAll(" };\n");
+            }
             try w.writeAll(
                 \\        pub const Nodes = struct {
                 \\            screen: *ui.Screen,

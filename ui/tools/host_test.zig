@@ -27,6 +27,8 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     const options: ui.host.Options = .{ .pixels = .{ 240, 180 }, .engine = engine.apiEngine(), .max_nodes = 23 };
     const list = bindings.screens.List;
     const row = bindings.components.Row;
+    comptime std.debug.assert(@intFromEnum(row.Clip.flash) == 0 and @intFromEnum(row.Event.shown) == 0);
+    try std.testing.expectEqual(@as(usize, 1), project.model.documents[project.model.documents.len - 1].clip_names.len);
     var changed = project.model;
     const docs = try arena.allocator().dupe(ui.uib.Document, changed.documents);
     docs[0].name = "Different";
