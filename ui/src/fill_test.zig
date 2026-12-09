@@ -47,14 +47,15 @@ test "fill, tile and filter reach the commands, resolved through the ancestors" 
     const ring = commandOf(list, &t, "Group/Ring").quad;
     try testing.expectEqual(@as(?draw.Filter, .point), ring.filter);
     try testing.expectEqual(@as(f32, 0.5), ring.fill.?.amount);
-    try testing.expect(!ring.repeat);
+    try testing.expect(!ring.isTiled());
 
     const bar = commandOf(list, &t, "Group/Bar").nine_slice;
     try testing.expectEqual(@as(?draw.Filter, .linear), bar.filter);
     try testing.expectEqual(schema.Fill.Shape.from_start, bar.fill.?.kind);
 
     const sky = commandOf(list, &t, "Group/Sky").quad;
-    try testing.expect(sky.repeat);
+    try testing.expect(sky.tiled);
+    try testing.expect(sky.isTiled());
     try testing.expectEqual(@as(?draw.Filter, .point), sky.filter);
     try testing.expectEqual(@as(?draw.Fill, null), sky.fill);
     // 60 by 40 canvas pixels at 2 canvas pixels per texel is a 30 by 20 texel window: one whole tile, moved by 0.25.
@@ -211,4 +212,16 @@ test "a state patch writes the fill amount and the tile offset" {
 
 test "the deprecated Fill.Mode name is the same type as Fill.Shape" {
     try testing.expect(schema.Fill.Mode == schema.Fill.Shape);
+}
+
+test "the deprecated Quad.repeat still tiles a quad" {
+    const zero: draw.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
+    const base: draw.Quad = .{ .texture = 0, .src = zero, .dst = zero, .tint = draw.Color.white };
+    try testing.expect(!base.isTiled());
+    var old = base;
+    old.repeat = true;
+    try testing.expect(old.isTiled());
+    var new = base;
+    new.tiled = true;
+    try testing.expect(new.isTiled());
 }

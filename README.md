@@ -6,6 +6,9 @@ input and binds platform SDKs. Modules are ported one at a time, as games need t
 
 **Status:** first implementation. Every module in the catalog is built (the services E1 and E2 as new designs, `gk_auth` and `gk_store`).
 
+**Platforms:** desktop and Android are checked on hardware every release. iOS is experimental: it compiles in every release but
+is not run on an iPhone for each one ([docs/host.md](docs/host.md#ios)).
+
 ```bash
 zig build test                 # every module of the core package
 zig build test-rng             # one module (test-<name>)

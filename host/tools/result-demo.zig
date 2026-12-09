@@ -257,7 +257,7 @@ const Demo = struct {
 
         // The motion bank first: the screen cancels its bound motions when it is freed, so on every path the bank is freed
         // after the screen (errdefers run in reverse order).
-        d.bank = try mb.Motions.init(a, .{ .capacity = 256, .event_capacity = 64 });
+        d.bank = try mb.Motions.init(a, .{ .capacity = 256, .general_capacity = 256, .event_capacity = 64 });
         errdefer d.bank.deinit(a);
 
         // Text: the title style uses the art's font when there is one, the bundled one otherwise.

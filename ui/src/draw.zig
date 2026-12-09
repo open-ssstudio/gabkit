@@ -66,7 +66,7 @@ pub const Fill = schema.Fill;
 
 pub const Solid = struct { dst: Rect, tint: Color, affine: ?Affine = null, paint_slot: u16 = 0, mask: MaskRefs = no_masks };
 /// A sprite. `filter` null takes the host default; the node's own value or the nearest ancestor's is already resolved.
-/// With `repeat` the host samples with a repeating sampler and `src` may run past the texture (a tiled sprite).
+/// With `tiled` the host samples with a repeating sampler and `src` may run past the texture (a tiled sprite).
 pub const Quad = struct {
     texture: TextureId,
     src: Rect,
@@ -76,11 +76,19 @@ pub const Quad = struct {
     paint_slot: u16 = 0,
     mask: MaskRefs = no_masks,
     filter: ?Filter = null,
+    tiled: bool = false,
+    /// Deprecated: use `tiled`; removed in 0.3.0. A quad is tiled if either is set, so code that still sets `repeat` works.
+    /// Read a quad's state with `isTiled`.
     repeat: bool = false,
     fill: ?Fill = null,
     /// One-based index into the host's material table for this layer (`UiLayer.materials`, set by `Tree.setMaterial`); zero
     /// is the plain sprite shader. Only sprites carry one: a nine-slice, a solid, a glyph and a mask's shape never do.
     material: u16 = 0,
+
+    /// True if the quad samples with the repeating sampler: `tiled`, or the deprecated `repeat`.
+    pub fn isTiled(q: Quad) bool {
+        return q.tiled or q.repeat;
+    }
 };
 pub const NineSlice = struct {
     texture: TextureId,

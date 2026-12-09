@@ -83,7 +83,7 @@ Verify cheapest first. A later stage never runs per feature; each runs once per 
 | 3. Integration | every planned feature merged | `test-all`, `cross` and `test-package` below, once, on the release branch, desktop; fixes batched, then only the steps covering them. Then the API and documentation pass (doctrine) over every public module the release changed: Zig doc comments written as public developer documentation |
 | 4. Profile | after 3 | Desktop profiling and the combat bench (`check`, then `bench`); fix what is clearly expensive |
 | 5. Emulator | after 4 | One Android build with x86_64 opted in, run on an x86_64 emulator: it starts, draws and takes input |
-| 6. Device | after 5 | The arm64 build on the owner's phone and the device check (`host/tests/consumer/CHECK.md`) |
+| 6. Device | after 5 | The Android arm64 build on the owner's phone and the device check (`host/tests/consumer/CHECK.md`). iOS is experimental (GKIT-D226): its compile check in `cross` is the release gate, and an iPhone run happens only when an iOS task asks for one |
 | Release | after 6 | Merge the release branch into `main`, tag `v<version>`, open the next `release-<version>` from it. `main` is always the last verified release |
 
 A task whose result is a measurement (an optimisation) runs the combat bench or its own bench as its stage-1 check.

@@ -1,6 +1,6 @@
 .{
     .name = .gabkit,
-    .version = "0.2.1",
+    .version = "0.2.2",
     .fingerprint = 0x369bbe3eab337b79,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{

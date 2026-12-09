@@ -286,6 +286,21 @@ pub fn build(b: *std.Build) void {
         });
         const ease_bench_run = b.addRunArtifact(ease_bench);
         b.step("ease-bench", "Time the easing functions: ns per call, deterministic maths against the platform's").dependOn(&ease_bench_run.step);
+
+        // perf_event_open and sched_setaffinity: Linux only.
+        if (target.result.os.tag == .linux) {
+            const motion_bench = b.addExecutable(.{
+                .name = "motion-bench",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/motion/motion_bench.zig"),
+                    .target = target,
+                    .optimize = .ReleaseFast,
+                    .imports = &.{.{ .name = "gk_motion", .module = fast_made[indexOf("gk_motion")] }},
+                }),
+            });
+            const motion_bench_run = b.addRunArtifact(motion_bench);
+            b.step("motion-bench", "Time Motions.step: ns per motion and user instructions per step, plain tweens, a mixed bank and a bank with no fast path").dependOn(&motion_bench_run.step);
+        }
     }
 
     // Not part of `test`: times the World containers (`zig build world-bench` in ReleaseFast, `world-bench-debug` in Debug).
@@ -337,6 +352,57 @@ pub fn build(b: *std.Build) void {
         const run_hash_tests = b.addRunArtifact(hash_tests);
         b.step("test-world-hash-fast", "Run the world hash pins and XXH3 equivalence tests in ReleaseFast").dependOn(&run_hash_tests.step);
         test_all.dependOn(&run_hash_tests.step);
+
+        // The tween bank's golden hashes in ReleaseFast, where `Motions.step` runs its vector path as shipped. Part of `test`.
+        const motion_golden = b.addTest(.{
+            .name = "motion-golden-fast",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/motion/golden_test.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .imports = &.{
+                    .{ .name = "gk_rng", .module = fast_chain[indexOf("gk_rng")] },
+                    .{ .name = "gk_numeric", .module = fast_chain[indexOf("gk_numeric")] },
+                },
+            }),
+        });
+        const run_motion_golden = b.addRunArtifact(motion_golden);
+        // The motion tests again with the four-tween vector step (`gk_motion_lanes` in the root file).
+        const motion_lanes4 = b.addTest(.{
+            .name = "motion-lanes4-fast",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/motion/lanes4_test.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .imports = &.{
+                    .{ .name = "gk_rng", .module = fast_chain[indexOf("gk_rng")] },
+                    .{ .name = "gk_numeric", .module = fast_chain[indexOf("gk_numeric")] },
+                },
+            }),
+        });
+        const run_motion_lanes4 = b.addRunArtifact(motion_lanes4);
+        const golden_step = b.step("test-motion-golden-fast", "Run the Motions golden hashes and tests in ReleaseFast, with the native and the four-lane vector step");
+        golden_step.dependOn(&run_motion_golden.step);
+        golden_step.dependOn(&run_motion_lanes4.step);
+        test_all.dependOn(&run_motion_golden.step);
+        test_all.dependOn(&run_motion_lanes4.step);
+
+        // The dmath tests in ReleaseFast: the vector functions as shipped, and the scalar fallback above 2^20.
+        const dmath_fast = b.addTest(.{
+            .name = "dmath-fast",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/numeric/dmath_test.zig"),
+                .target = target,
+                .optimize = .ReleaseFast,
+                .imports = &.{
+                    .{ .name = "gk_dmath", .module = fast_chain[indexOf("gk_dmath")] },
+                    .{ .name = "gk_rng", .module = fast_chain[indexOf("gk_rng")] },
+                },
+            }),
+        });
+        const run_dmath_fast = b.addRunArtifact(dmath_fast);
+        b.step("test-dmath-fast", "Run the dmath tests, vector functions included, in ReleaseFast").dependOn(&run_dmath_fast.step);
+        test_all.dependOn(&run_dmath_fast.step);
     }
 
     const stb = b.dependency("stb", .{});
@@ -709,7 +775,6 @@ fn abiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     for (mods, 0..) |m, i| abi.addImport(m.name, made[i]);
     return abi;
 }
-
 
 /// ASTC block footprints the baker can encode; all square.
 pub const AstcBlock = enum { @"4x4", @"5x5", @"6x6", @"8x8" };

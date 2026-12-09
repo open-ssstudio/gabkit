@@ -16,7 +16,10 @@ pub const Battery = enum(u8) { unknown, on_battery, no_battery, charging, charge
 
 pub const Status = struct {
     thermal: Thermal = .unknown,
-    /// `PowerManager.getThermalHeadroom`: about 1.0 is where the platform starts to throttle. Null when unavailable.
+    /// `PowerManager.getThermalHeadroom`: about 1.0 is where the platform starts to throttle. Null when unavailable. It is asked for
+    /// once at start and then once per `headroom_gate_ms`, so the value can be 10 s old or more (`age_ms` is the age of the sample, not
+    /// of this value; `get power` counts the asks in `headroom_asks`). With `Config.headroom_forecast_s` above 0 the platform may answer
+    /// with the current headroom instead of a forecast at that cadence.
     headroom: ?f32 = null,
     battery_pct: ?u8 = null,
     battery: Battery = .unknown,
@@ -28,7 +31,8 @@ pub const Config = struct {
     /// Off: no thread, every reading `.unknown`.
     enabled: bool = true,
     interval_ms: u32 = 1000,
-    /// The forecast `getThermalHeadroom` is asked for. 0 is the current headroom.
+    /// The forecast `getThermalHeadroom` is asked for. 0 is the current headroom. A forecast needs a few recent temperature samples, and at
+    /// one ask per 10 s the platform may have stopped sampling in between, so a value above 0 may get the current headroom instead.
     headroom_forecast_s: u8 = 0,
 };
 
@@ -45,8 +49,10 @@ pub fn resolveFrameCap(requested: ?u16) u16 {
     return requested orelse defaultFrameCap(is_mobile);
 }
 
-/// `getThermalHeadroom` is rate limited by the platform: asked more often than about once a second it answers NaN.
-pub const headroom_gate_ms = 1100;
+/// Android's thermal guide says to call `getThermalHeadroom` no more than once every 10 s, from one thread: asked more often it answers NaN
+/// (the API reference is looser, only "significantly more" often than once a second). The first call is made at start, so the first value
+/// does not wait for the gate. A NaN on that first call means the device does not report headroom.
+pub const headroom_gate_ms = 10_000;
 
 /// Everything one published sample carries, in one atomic word.
 const Packed = packed struct(u64) {
@@ -85,6 +91,8 @@ const Fold = struct {
     headroom: ?f32 = null,
     asked_ms: ?u64 = null,
     nan: u32 = 0,
+    /// How many times the platform was asked.
+    asks: u32 = 0,
 
     pub fn headroomDue(f: Fold, now_ms: u64) bool {
         const asked = f.asked_ms orelse return true;
@@ -104,6 +112,7 @@ const Reading = struct {
 fn fold(f: *Fold, now_ms: u64, r: Reading) Packed {
     if (r.headroom_raw) |raw| {
         f.asked_ms = now_ms;
+        f.asks +|= 1;
         if (std.math.isFinite(raw)) f.headroom = raw else f.nan +|= 1;
     }
     return .pack(r.thermal, r.battery, r.battery_pct, f.headroom);
@@ -113,15 +122,17 @@ var published: std.atomic.Value(u64) = .init(@bitCast(Packed{}));
 var sampled_at: std.atomic.Value(u32) = .init(0);
 var sample_count: std.atomic.Value(u32) = .init(0);
 var nan_count: std.atomic.Value(u32) = .init(0);
+var ask_count: std.atomic.Value(u32) = .init(0);
 
 fn nowMs() u64 {
     return sdl.SDL_GetTicks();
 }
 
-fn publish(p: Packed, now_ms: u64, nan: u32) void {
+fn publish(p: Packed, now_ms: u64, nan: u32, asks: u32) void {
     published.store(@bitCast(p), .release);
     sampled_at.store(@truncate(now_ms), .release);
     nan_count.store(nan, .release);
+    ask_count.store(asks, .release);
     _ = sample_count.fetchAdd(1, .release);
 }
 
@@ -159,7 +170,7 @@ fn sampleNow(f: *Fold, config: Config) void {
         .battery = batteryOf(state),
         .battery_pct = if (pct >= 0) @intCast(@min(pct, 100)) else null,
         .headroom_raw = raw,
-    }), now, f.nan);
+    }), now, f.nan, f.asks);
 }
 
 var active: Config = .{};
@@ -217,7 +228,7 @@ pub fn query(_: ?*anyopaque, w: *std.Io.Writer) !void {
     if (s.battery_pct) |p| try w.print("{d}", .{p}) else try w.writeAll("null");
     try w.print(",\"battery\":\"{s}\",\"age_ms\":", .{@tagName(s.battery)});
     if (s.age_ms) |a| try w.print("{d}", .{a}) else try w.writeAll("null");
-    try w.print(",\"samples\":{d},\"headroom_nan\":{d}}}", .{ sample_count.load(.acquire), nan_count.load(.acquire) });
+    try w.print(",\"samples\":{d},\"headroom_nan\":{d},\"headroom_asks\":{d}}}", .{ sample_count.load(.acquire), nan_count.load(.acquire), ask_count.load(.acquire) });
 }
 
 /// Plots the status on the profiler timeline, once a frame (-1 = unknown). Nothing without the profiler.
@@ -265,7 +276,7 @@ fn windowRefreshHz() f32 {
     return mode.*.refresh_rate;
 }
 
-/// While true the frame cap's pacing hint is cleared, so the loop runs as fast as the present allows. Main thread.
+/// While true the frame cap's pacing hint and the display rate request are cleared, so the loop runs as fast as the present allows. Main thread.
 pub fn setUncapped(on: bool) void {
     uncapped = on;
     reapplyFrameCap();
@@ -304,8 +315,8 @@ fn applyDisplayRate() void {
     }
     const request = set_frame_rate orelse return;
     const native = sdl.SDL_GetPointerProperty(sdl.SDL_GetWindowProperties(window), sdl.SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, null) orelse return;
-    // Compatibility 0 is ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT; 0 Hz clears the request.
-    _ = request(native, @floatFromInt(cap_hz), 0);
+    // Compatibility 0 is ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT; 0 Hz clears the request, which a GPU measurement does.
+    _ = request(native, if (uncapped) 0 else @floatFromInt(cap_hz), 0);
 }
 
 fn resetForTest() void {
@@ -313,6 +324,7 @@ fn resetForTest() void {
     sampled_at.store(0, .release);
     sample_count.store(0, .release);
     nan_count.store(0, .release);
+    ask_count.store(0, .release);
 }
 
 test "power pack round trips, unknown and NaN included" {
@@ -342,26 +354,28 @@ test "power pack round trips, unknown and NaN included" {
     try std.testing.expectEqual(Battery.unknown, corrupt.status().battery);
 }
 
-test "power fold keeps the last good headroom on NaN and gates calls under 1100 ms" {
+test "power fold keeps the last good headroom on NaN and gates calls under 10 s" {
     var f: Fold = .{};
     try std.testing.expect(f.headroomDue(0));
     var r: Reading = .{ .thermal = .light, .battery = .on_battery, .battery_pct = 50, .headroom_raw = 0.6 };
     try std.testing.expectEqual(@as(?f32, 0.6), fold(&f, 1000, r).status().headroom);
     try std.testing.expect(!f.headroomDue(1000));
-    try std.testing.expect(!f.headroomDue(2099));
-    try std.testing.expect(f.headroomDue(2100));
+    try std.testing.expect(!f.headroomDue(10_999));
+    try std.testing.expect(f.headroomDue(11_000));
     r.headroom_raw = std.math.nan(f32);
-    const kept = fold(&f, 2100, r).status();
+    const kept = fold(&f, 11_000, r).status();
     try std.testing.expectEqual(@as(?f32, 0.6), kept.headroom);
     try std.testing.expectEqual(@as(u32, 1), f.nan);
+    try std.testing.expectEqual(@as(u32, 2), f.asks);
     // The NaN call counted as asked: the gate restarts from it.
-    try std.testing.expect(!f.headroomDue(3199));
+    try std.testing.expect(!f.headroomDue(20_999));
+    try std.testing.expect(f.headroomDue(21_000));
     r.headroom_raw = std.math.inf(f32);
-    _ = fold(&f, 3200, r);
+    _ = fold(&f, 21_000, r);
     try std.testing.expectEqual(@as(u32, 2), f.nan);
     // Not asked this sample: nothing changes.
     r.headroom_raw = null;
-    try std.testing.expectEqual(@as(?f32, 0.6), fold(&f, 3300, r).status().headroom);
+    try std.testing.expectEqual(@as(?f32, 0.6), fold(&f, 21_100, r).status().headroom);
     try std.testing.expectEqual(@as(u32, 2), f.nan);
     // No good value yet and NaN: stays unknown.
     var fresh: Fold = .{};
@@ -395,6 +409,7 @@ test "power query is valid JSON and a desktop reads thermal unknown" {
     }
     try std.testing.expectEqual(@as(i64, 1), obj.get("samples").?.integer);
     try std.testing.expectEqual(@as(i64, 0), obj.get("headroom_nan").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), obj.get("headroom_asks").?.integer);
     try std.testing.expect(obj.get("battery") != null and obj.get("battery_pct") != null and obj.get("age_ms") != null);
 
     resetForTest();
@@ -440,7 +455,7 @@ test "power plotFrame records unknown and allocates nothing over 120 frames" {
     try std.testing.expectEqual(@as(f64, -1), host.profiler.global.aggregate("plot:power.headroom", .last, 1).?);
     try std.testing.expectEqual(@as(f64, -1), host.profiler.global.aggregate("plot:power.battery_pct", .last, 1).?);
 
-    publish(Packed.pack(.moderate, .on_battery, 83, 0.71), nowMs(), 0);
+    publish(Packed.pack(.moderate, .on_battery, 83, 0.71), nowMs(), 0, 0);
     host.profiler.global.beginFrame();
     plotFrame();
     host.profiler.global.endFrame();

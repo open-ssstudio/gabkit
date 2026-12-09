@@ -4125,7 +4125,7 @@ pub const Drawer = struct {
         const m = &display.materials[q.material - 1];
         if (m.id == .default) return uiQuad(geometry, q, texture, sample);
         std.debug.assert(geometry == &drawer.batch);
-        if (q.fill != null or q.repeat) return error.InvalidSpriteTile;
+        if (q.fill != null or q.isTiled()) return error.InvalidSpriteTile;
         const array = texture.layers != 0;
         try drawer.useMaterial(m, .straight_alpha, array);
         defer geometry.material = 0;
@@ -4134,16 +4134,16 @@ pub const Drawer = struct {
         geometry.quad(s, sample, .{}, q.affine);
     }
 
-    /// A UI quad. A tile (`q.repeat`) draws its source as a window onto the whole texture, which runs past it: the window's
+    /// A UI quad. A tile (`q.tiled`) draws its source as a window onto the whole texture, which runs past it: the window's
     /// size is the repeat count and its origin the scroll. It is always one piece with the repeating samplers, so a window
     /// of exactly one repeat is still a tile: the sampler, `sharp` fallback and run do not change with the scroll, and a
     /// scrolling tile patches in place. With a fill the pieces carry the window's texels the same way.
     fn uiQuad(geometry: *batch.Batch, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
         const s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
-        if (q.repeat) for ([_]f32{ q.src.x, q.src.y, q.src.w, q.src.h }) |v| if (!std.math.isFinite(v)) return error.InvalidSpriteTile;
-        if (q.fill) |f| return geometry.filled(s, sample, q.affine, f, q.dst, q.repeat);
+        if (q.isTiled()) for ([_]f32{ q.src.x, q.src.y, q.src.w, q.src.h }) |v| if (!std.math.isFinite(v)) return error.InvalidSpriteTile;
+        if (q.fill) |f| return geometry.filled(s, sample, q.affine, f, q.dst, q.isTiled());
         // A whole bar is the plain quad's one piece, and a tile needs the piece to carry its repeating run.
-        if (q.repeat) return geometry.filled(s, sample, q.affine, .{ .amount = 1, .kind = .from_start }, q.dst, true);
+        if (q.isTiled()) return geometry.filled(s, sample, q.affine, .{ .amount = 1, .kind = .from_start }, q.dst, true);
         geometry.quad(s, sample, .{}, q.affine);
     }
 

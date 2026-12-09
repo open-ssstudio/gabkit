@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.2 (2026-12-09)
+
+Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).
+
+### Changed
+
+- `gk-ctl profile uncap-on` and `gpu-sync-on` now work on the phone in a profiler build: the swapchain presents with MAILBOX and the display rate request is cleared while measuring, which keeps the Mali clock up and stops GPU times reading slow. On the test phone the light `fx2d-live` scene went from a GPU `busy` of 0.36 to 0.99, and its GPU frame read 5.5 ms instead of 6.0 (some other OEM compositors may still pace MAILBOX). `get gpu` reports the GPU's devfreq clock when the phone lets an app read it, and says why when it does not. iOS and macOS keep their present mode (`docs/dev-loop.md` "Measuring GPU time").
+- iOS is experimental. The iOS host still compiles in every release, but a release no longer waits for an iPhone run; features added since the last iPhone check are named as unverified in `docs/host.md` "iOS" (GKIT-D226).
+- **Sequences and general motions share a smaller pool.** `gk_motion.Motions` keeps the fields only sequences, items, punches, shakes, curve tweens and zero-length tweens need in a second pool, so a plain tween costs less memory. `Config.general_capacity` sizes it: by default a quarter of `capacity`, rounded up, and a larger value counts as `capacity`. When the pool is full, starting one of those returns `error.CapacityExceeded` even if `capacity` has room, and plain tweens still start. A bank that runs more sequences, punches or shakes than a quarter of its slots needs `.general_capacity = capacity` (or less) in its `Config`. `generalCapacity()` and `generalUsed()` report the pool (GKIT-118.4).
+- `host.power` now asks Android for the thermal headroom once at start and then once per 10 s, as Android's thermal guide says, instead of every 2 s (a 1.1 s gate on a 1 s sampler). On the test phone every ask returned NaN, the first included, which by the guide means the device does not report headroom, and that did not change at the new pace (7 asks in about 65 s, all NaN): `get power` shows `headroom_asks` and `headroom_nan` to tell. The headroom value can now be 10 s old or more (`docs/host.md` "Device power and thermal").
+
+### Fixed
+
+- `GK_REQUIRE_SOFTWARE_GPU` and the `VK_DRIVER_FILES`/`VK_ICD_FILENAMES` check read the process environment with libc's `getenv`. `SDL_getenv` reads a copy SDL makes at its first call, so a variable set with plain `setenv` afterwards was invisible to both. Windows keeps `SDL_getenv`, because the C runtime's copy does not follow `SetEnvironmentVariable` (GKIT-30).
+
+### Deprecated
+
+Removed in 0.3.0. The old names work as before. See [migrations/0.2.2.md](docs/migrations/0.2.2.md).
+
+- `ui.draw.Quad.repeat`: use `Quad.tiled`. A quad is tiled if either is set; read it with `Quad.isTiled()`.
+- `host.surface.setScale`: use `host.app.setSurfaceScale`.
+
+### Performance
+
+- `gk_motion` `Motions.step` is up to six times as fast for plain tweens (GKIT-118.1, GKIT-118.3). The bank is now a structure of arrays, running plain tweens are packed together and stepped several at a time with vector arithmetic, and `step` visits only the slots that need it. Values, events and their order are bit for bit what they were in 0.2.1. With 64,000 linear f32 tweens on the development machine (i5-13600KF, `zig build motion-bench`), `step` takes 1.0 ns per tween instead of 6.3, and `step` plus `get` 1.9 ns instead of 10.0 (169 user instructions per tween down to 21). With 1,000 tweens in a 64,000-slot bank, `step` takes 1.0 ns per tween instead of 91. Sequences, shakes, punches and curve tweens step in 12.2 ns instead of 12.5, and 13.0 ns instead of 15.7 with a read. A bank mixing both kinds steps in 9.0 ns per slot instead of 9.6. A plain tween takes about 180 bytes instead of 212 (175 bytes of columns plus the free list and bit sets; sizes counted at the allocator, per tween), and a general slot adds 97 more; a bank with the default general pool holds about 204 bytes per slot. `gk_numeric.dmath` gains `sinV`, `cosV` and `exp2V`, and `gk_motion` gains `evaluateVec`: vector forms that give the same bits as the scalar functions in every lane. New steps `test-motion-golden-fast` and `test-dmath-fast` run the golden and dmath tests in ReleaseFast.
+
 ## 0.2.1 (2026-12-07)
 
 Opt-in features, two phone performance wins and a few quality-of-life changes. Nothing breaks: a 0.2.0 game compiles and draws as before. Five names are deprecated and stay until 0.3.0, shot paths must now be relative, and the first bake after the upgrade rebakes every mesh once. All of it is in [migrations/0.2.1.md](docs/migrations/0.2.1.md). The iOS notifications bridge has not been run on a device. GKMS v4 is written only when a mesh has a shadow caster list, so a project that does not use `shadow_ratio` keeps its meshes byte for byte.

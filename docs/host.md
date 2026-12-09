@@ -1538,7 +1538,7 @@ pass by pass, like a CPU profile. It is written for a phone (Mali, Vulkan) and v
   median start-to-start time of consecutive timed frames (every frame the drawer renders has a sequence number, and an interval is taken only between two
   consecutive ones: a frame that was not collected, was read late or fell in a switch off and on never stretches it) and `busy` is `frame_ms` over it: with a frame cap or vsync, a `busy` well under about 0.5 means the GPU
   sat idle most of the time and may have downclocked, so every row is inflated (an RTX measured at 210 MHz under a 60 Hz cap read about 8.5 times high): quote
-  uncapped runs (`gk-ctl profile gpu-sync-on` or `uncap-on` presents uncapped and `clock` shows the NVIDIA clock: [dev-loop.md](dev-loop.md) "Measuring GPU time"). The labels:
+  uncapped runs (`gk-ctl profile gpu-sync-on` or `uncap-on` presents uncapped and `clock` shows the NVIDIA clock, or the phone GPU's devfreq clock when an app may read it: [dev-loop.md](dev-loop.md) "Measuring GPU time"). The labels:
 
   | Label | Pass |
   |---|---|
@@ -2740,9 +2740,10 @@ a frame is the same on any run. The material alternation is on purpose: the bloc
 `blocks`, `trails`, `crits`, `debris`, `materials`, `beams`, `text`, `reward` (0 or 1), `kinds` (materials allowed: 1 heat, 2 cracks, 4 outline, 8 ward) and `scale`. `get fx2d` reports the
 counts and the scene's own build time. The profiler scopes `fx2d.build`, `fx2d.particles`, `fx2d.beams`, `fx2d.text` and `fx2d.blocks` split the scene's CPU.
 
-**Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, presented with vsync, since Android keeps its present mode while measuring:
+**Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, presented with vsync, taken before `uncap-on` worked on the phone, so the clock was down:
 [dev-loop.md](dev-loop.md#measuring-gpu-time)). `CPU` is the profiled frame CPU (build, prepare, staging, encode); `submit` is another 2.0 ms on this phone for any frame, an empty one
-included, so it is not a cost of the scene. The GPU `busy` ratio is 0.3 to 0.4, so the clock is down: read a difference under 0.5 ms as noise.
+included, so it is not a cost of the scene. The GPU `busy` ratio is 0.3 to 0.4, so the clock is down: read a difference under 0.5 ms as noise. A profiler build now presents with MAILBOX
+after `gk-ctl profile uncap-on`, which keeps the Mali busy and its clock up (this scene: `busy` 0.99 and a GPU frame of 5.5 ms instead of 6.0 in 0.2.2 stage 6; another OEM compositor may still pace MAILBOX); new phone rows should say whether they ran with it.
 
 | Variant | GPU (ms) | CPU (ms) | Draws | Vertices | Copied (KB) |
 |---|---:|---:|---:|---:|---:|
@@ -5719,7 +5720,7 @@ host.app.setSurfaceScale(0.8);   // at run time, for example from a graphics pre
   plan was wrong still draws: its post chain stretches into the texture, while its 3D scenes, frame effects and snapshot captures are skipped (and
   counted in the stats). The next frame plans right. `prepareSnapshot(slot, size)` takes the window's pixel size and makes the texture at the
   swapchain's size for it, so frame transitions work with the scale on.
-- **What the driver gave.** A driver may clamp the extent. `surface.setScale` logs the scale and the drawer logs "the swapchain is WxH for a WxH
+- **What the driver gave.** A driver may clamp the extent. `setSurfaceScale` logs the scale and the drawer logs "the swapchain is WxH for a WxH
   window" whenever the acquired size changes. If both are the window's size, the scale did nothing.
 - **Cost.** Measured on a Mali-G57 (720x1600, 2026-12-06, the [device run](#device-runs) `live` scenes, GPU frame span from `gk-ctl gpu`, medians of
   six alternating runs of 120 frames each at the same install): the phone scene (1,000 vertex-animated enemies, 26 lights, HDR post at `medium`, a full-size
@@ -5750,9 +5751,20 @@ capture and the profiler on, arm64) that bakes its mesh, vertex animation and im
 - **Live scenes** (`live`, `live-night`): the scene presents to the real window, so the swapchain, touch and rotation are in play, and a person or `gk-ctl --adb dev.gabkit.devrun` drives it.
   `live` is the phone scene (1,000 enemies, lights, bloom, vertex-animated models or impostor cards). `live-night` is the classic night scene with sun cascades, a shadowed lantern and
   spot, AO and the crowd's lights. `gk-ctl get live` reports the window and swapchain sizes, the scene's counters, the pad probe and the haptics. `gk-ctl call live.set KEY=VALUE ...` changes
-  `scale` (0.5 to 1, calls `setSurfaceScale`), `units`, `lights` (3 to 700), `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`, `rain` (off, wet, streaks, both: resss04's phone-tier rain, with no occlusion map), `preset` (low, medium, high: the level the rain's wet surfaces go through), `px` (the world's height in pixels, 0 for the surface's), `hdr` (0 or 1), `gloss` (0 off; 1, 2 and 3 replace the crowd with a large glossy plane and sphere at the roughness floor under their own camera and lights: a dielectric, a metal, and a dielectric through a 6 degree lens, to look at highlights with `gk-ctl shot`) and `freeze` (seconds, 0 to 120: the next frame stops the game thread that long, to check the freeze watchdog and what the system does with a stuck app). The pairs apply together: one bad key or a value that is not a number fails the call and changes nothing. `gk-ctl gpu` gives the GPU
-  frame span: wait for 120 frames after a change, then read it. A red frame marks the window's edges and each held finger is a white square, so a shot shows where a touch landed. The app
-  also opens a gamepad and rumbles on its buttons, the right trigger and a touch (`pad` and `haptics` in `get live`).
+  `scale` (0.5 to 1, calls `setSurfaceScale`), `units`, `lights` (3 to 700), `light_range`, `cards`, `blend`, `glow`, `spin`, `fog` (off, point, depth, radial), `fog_start`, `fog_end`, `rain` (off, wet, streaks, both: resss04's phone-tier rain, with no occlusion map), `preset` (low, medium, high: the level the rain's wet surfaces go through), `px` (the world's height in pixels, 0 for the surface's), `hdr` (0 or 1), `gloss` (0 off; 1, 2 and 3 replace the crowd with a large glossy plane and sphere at the roughness floor under their own camera and lights: a dielectric, a metal, and a dielectric through a 6 degree lens, to look at highlights with `gk-ctl shot`) `ground` (0 skips the large ground plane, and the gloss scene's plane), `wet_cover`, `wet_light`, `bloom_mips` and `freeze` (seconds, 0 to 120: the next frame stops the game thread that long, to check the freeze watchdog and what the system does with a stuck app). The pairs apply together: one bad key or a value that is not a number fails the call and changes nothing. `gk-ctl gpu` gives the GPU
+  frame span: wait for 120 frames after a change, then read it. A red frame marks the window's edges and each held finger is a white square, so a shot shows where a touch landed.
+  `ground`, `wet_cover`, `wet_light` and `bloom_mips` are measurement switches, because on a Mali GPU a pass's time moves into the next pass and a part's cost is found by switching it
+  off and comparing `gk-ctl gpu` frame times. Their defaults draw the scene as before. `ground` 0 skips the ground plane, so the ground's shading is read against the crowd's.
+  `wet_cover` 0 gives the rain's wet surfaces the cheap wetness (`Wet3d.quality = .cheap`: no puddle noise, ripples or rain-map lookup, only the darker and glossier shading), whatever
+  `preset` says, so it equals `preset=low` and is the way to read the wet shader's lighting cost on its own. `wet_light` 0 keeps the puddles and sets `Wet3d.light_size` and
+  `Puddles.reflect` to 0: no glint widening in the light loop and no sky reflection boost in puddles (the wetness's own darkening and gloss stay, and the cheap wetness has neither, so it
+  does nothing there). `bloom_mips` sets `PostConfig.bloom_mips` (0 turns bloom off, 6 is the most; unset it is the medium tier's 3) through `setPostConfig`. Both wet keys need `rain` on
+  `wet` or `both`. `get live` reports all four under `opts`, and `call live.report TAG` logs the flags, the counters and the frame's GPU time over the last 120 frames as one `LIVE REPORT` line (for a
+  script, which has no `get`).
+  The desktop runs the same scene for the stage-1 check of `live.set`: from `host/`, `zig build devrun-smoke -- --mode live --gk-headless --gk-script tools/devrun-live-keys.zon --gk-out artifacts/live-keys`
+  sets each key, logs a `LIVE REPORT` and writes a shot. The smoke is a Fast build without the profiler, and its headless driver has no
+  GPU timestamps, so there the report shows the counters (`ground` 0 draws one call less) and the shots show the rest; the GPU time is read on the phone.
+  The app also opens a gamepad and rumbles on its buttons, the right trigger and a touch (`pad` and `haptics` in `get live`).
 
 ### Device power and thermal
 
@@ -5768,8 +5780,13 @@ const s = host.power.status();   // .thermal: Thermal, .headroom: ?f32, .battery
 - **Thermal** (Android, API 29): `PowerManager.getCurrentThermalStatus()` as `Thermal` (`none light moderate severe
   critical emergency shutdown`; `.unknown`, -1, where the platform gives none: all of desktop, or a failed read).
 - **Headroom** (Android, API 30): `getThermalHeadroom(forecast)`; about 1.0 is where the platform starts to throttle. The
-  platform rate-limits it, so the sampler asks at most once per 1100 ms and a NaN keeps the last good value (counted as
-  `headroom_nan`). A device without the method is remembered as having none; null on desktop.
+  platform rate-limits it and answers NaN when asked too often. Android's thermal guide says to ask no more than once every 10 s, so the sampler asks
+  once at start, so the first value comes with the first sample, and then once per 10 s (`headroom_gate_ms`; before 0.2.2 the gate was 1.1 s, which on the 1 s sampler meant every 2 s). It keeps the
+  last good value between asks, and a NaN keeps that value too (counted as `headroom_nan`; `headroom_asks` counts the asks). The value can therefore be 10 s old or more, and `age_ms` is the age of the sample, not of the value.
+  The API reference is looser (it says only that calls much more often than once a second may return NaN). On the test phone (stage 6) all 11 asks in 21 samples returned NaN, the first included. By the guide a NaN on the
+  first ask means the device does not report headroom, so `headroom` stays null there, and the 10 s gate did not change that (0.2.2 stage 6: 7 asks in about 65 s, all NaN): `headroom_asks` equal to `headroom_nan` shows it. A device without the method is
+  remembered as having none; null on desktop. With `headroom_forecast_s` above 0 the platform may answer with the current headroom instead of a forecast at this cadence, because a forecast needs a few recent temperature
+  samples and the platform may stop sampling between asks (not verified).
 - **Battery**: `SDL_GetPowerInfo` as `Battery` (`unknown on_battery no_battery charging charged`) and a percentage (null
   when unknown). Works on every platform SDL does.
 
@@ -5802,8 +5819,8 @@ pauses the mixer in `.background` and resumes it in `.foreground` (a game that p
 game does both itself). Saving in the background: `engine.saves` writes the game's declared `Save` (docs/engine.md "Saves").
 
 **Agent control.** `gk-ctl get power` answers
-`{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1}`
-(`null` for what is unknown; `samples` and `headroom_nan` count since start). Wire contract: `docs/formats/agent-control.md`.
+`{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1,"headroom_asks":91}`
+(`null` for what is unknown; `samples`, `headroom_nan` and `headroom_asks` count since start). Wire contract: `docs/formats/agent-control.md`.
 
 **Profiler.** The three `power.*` plots (see "Frame profiler") are recorded every frame in a profiler build, -1 when unknown.
 
@@ -6136,6 +6153,10 @@ the title and quad. The earlier `swiftshader_indirect` run stopped during boot a
 timed out. Arm64 devices and real-device Vulkan drivers remain unverified.
 
 ### iOS
+
+**Status: experimental** (GKIT-D226). The iOS host compiles in every release (`zig build cross`), but releases do not wait
+for an iPhone run: the stage-6 device check is Android only. What ran on an iPhone 15 is named below; anything added since, such as
+the notifications bridge, has not run on a device. Check a feature on an iPhone before a game relies on it.
 
 An iOS game is an app bundle (`.app`) built by `addIosApp`, the way `addAndroidApk` builds an APK. It runs in the simulator
 and links for an iPhone. The build must run on a Mac with Xcode, because Zig has no copy of Apple's SDK: it finds the iPhoneOS

@@ -330,7 +330,8 @@ fn decorate(t: *const Tree, n: *const Node, command: draw.Command, filters: bool
             q.fill = fill;
             q.material = n.material;
             if (n.p.tile) |tile| {
-                q.repeat = true;
+                q.tiled = true;
+                q.repeat = true; // for 0.2.1 renderers that read the old name; goes in 0.3.0
                 // The window onto the texture is the node's size in texels, moved by the wrapped offset in repeats.
                 const texels = tile.scale * @as(f32, @floatCast(t.sprite_unit_scale));
                 const whole = q.src;

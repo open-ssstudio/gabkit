@@ -9,13 +9,13 @@ from `host/tests/consumer`.
 ```sh
 KEY=/home/gabins/.config/gabkit/firebase/google-services.json    # by path; never print or copy it
 zig build apk-check -Dsdk-app-id=com.ssstudio.gabkit -Dfirebase-config=$KEY -Dcheck-version-code=N
-# -> zig-out/gabkit-check.apk (versionName 0.2.1-check; raise N for every upload)
+# -> zig-out/gabkit-check.apk (versionName 0.2.2-check; raise N for every upload)
 # Plan only: GABKIT_FIREBASE_DRY_RUN makes the Gradle step list its Crashlytics uploads and the CLI step print its commands, and a
 # placeholder token stands in for credentials.
 FIREBASE_TOKEN=placeholder GABKIT_FIREBASE_DRY_RUN=1 \
   zig build check-distribute -Dsdk-app-id=com.ssstudio.gabkit -Dfirebase-config=$KEY -Dcheck-version-code=N
 # Real: uploads the mapping and symbols to Crashlytics, then the APK to the group `all`
-zig build check-distribute -Dsdk-app-id=com.ssstudio.gabkit -Dfirebase-config=$KEY -Dcheck-version-code=N -Dcheck-release-notes="0.2.1 check"
+zig build check-distribute -Dsdk-app-id=com.ssstudio.gabkit -Dfirebase-config=$KEY -Dcheck-version-code=N -Dcheck-release-notes="0.2.2 check"
 ```
 
 `check-distribute` needs `GOOGLE_APPLICATION_CREDENTIALS` and the Firebase CLI, and sends to the group `all`. The release notes default to
