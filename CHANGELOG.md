@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- iOS: an app links without referencing `host.notifications`. The bridge no longer holds a weak reference to `gk_ios_notifications_enabled`, which Zig's Mach-O linker reports as undefined. It now reads a weak default of 0 (`host/src/ios_optin.c`) that a game's `host.notifications` replaces with 1, so a game no longer needs `_ = host.notifications` in a `comptime` block. New step `zig build test-ios-optin` links both cases on Linux. The iOS fix is unverified on a Mac (GKIT-D226).
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).
