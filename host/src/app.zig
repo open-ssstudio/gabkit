@@ -1050,6 +1050,7 @@ pub fn Callbacks(comptime Game: type) type {
             try state.ctx.agent.registerQuery("exit", null, host.exit_info.query);
             try state.ctx.agent.registerQuery("gpu", null, host.gpu.Device.query);
             try state.ctx.agent.registerQuery("haptics", null, host.haptics.query);
+            try state.ctx.agent.registerQuery("locale", null, host.locale.query);
             try state.ctx.agent.registerQuery("gestures", null, host.gestures.query);
             state.ctx.syncGestures();
             try registerFakeInsets(state);

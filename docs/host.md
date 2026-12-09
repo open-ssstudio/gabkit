@@ -992,7 +992,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
 | `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches; `profile gpu-passes-on\|gpu-passes-off\|gpu-passes-split-on\|gpu-passes-split-off` the per-pass GPU timing and its debug split ([GPU pass timing](#gpu-pass-timing)) |
-| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gpu` (also `gk-ctl gpu`) is the Vulkan pipeline cache's loaded and saved bytes ([Pipeline cache](#pipeline-cache)) and the per-pass GPU time list ([GPU pass timing](#gpu-pass-timing)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
+| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gpu` (also `gk-ctl gpu`) is the Vulkan pipeline cache's loaded and saved bytes ([Pipeline cache](#pipeline-cache)) and the per-pass GPU time list ([GPU pass timing](#gpu-pass-timing)); `get locale` is the device's preferred languages ([Device language](#device-language)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
 | `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line. The host registers `safe_area L,T,R,B` and `device NAME[:landscape]` on desktop ([Fake safe area](#fake-safe-area-and-device-presets)) |
 | `step N`, `speed X` | time (below) |
 | `shot [FILE]` | the PNG, decoded into `FILE` on your side; no `FILE` prints the base64 reply. `--remote PATH` has the game write `PATH` instead |
@@ -5939,6 +5939,13 @@ const now = net.state();                                 // the last state, any 
   `fake.set(false, false)` makes the next `poll` return offline.
 - **Not an `app.Event`.** `Event` is switched over exhaustively by the host's own history codec and tools and by games; a new tag
   would break all of them and put a device reading into the rewind log. The poll model keeps device state out of the World.
+
+### Device language
+
+`host.locale.preferred()` returns the languages the player set on the device, most preferred first (`SDL_GetPreferredLocales`;
+Android, iOS and Linux included), and `Preferred.pick(codes)` maps them to a game's language codes. It is for the first launch,
+before the profile holds a language: how a game uses it, the tag forms and the platform notes are in [loc.md](loc.md#choosing-the-first-language).
+`gk-ctl get locale` prints `{"preferred":["vi_VN","en_US"]}`. `zig build test-locale` runs its tests.
 
 ### Local notifications
 

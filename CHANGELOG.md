@@ -4,6 +4,7 @@
 
 ### Added
 
+- `host.locale`: `preferred()` reads the device's languages (SDL's `SDL_GetPreferredLocales`, on Android and iOS too) and `Preferred.pick(codes)` maps them to a game's language codes, so the first launch can pick the player's language. `gk-ctl get locale` prints the list. `docs/loc.md` "Choosing the first language" shows the mapping to a `Catalog`'s locales. Tested on the desktop only.
 - `addUiBake` takes `.rich_names`, the `names.zon` of `ui-bake --rich-names`, so a game can bake `<icon=name/>` texts without calling the tool itself. The `ui/tests/consumer` fixture bakes an icon through it.
 
 ## 0.2.2 (2026-12-09)
