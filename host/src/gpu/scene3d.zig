@@ -72,6 +72,9 @@ pub const Sun = struct {
     color: [3]f32 = .{ 1, 1, 1 },
     /// 1 lights a white diffuse surface facing the sun to exactly 1.
     intensity: f32 = 1,
+    /// How dark the sun's shadow is, 0 to 1 (clamped; docs/3d.md "Shadow strength"). 1 is the full shadow, 0.5 lights a shadowed
+    /// surface with half of the sun, 0 shows no sun shadow at all. Needs `Scene3d.shadows`.
+    shadow_strength: f32 = 1,
 };
 
 pub const Ambient = union(enum) {
@@ -575,7 +578,16 @@ pub const Light = struct {
     /// Casts a shadow when the scene's `Shadows` budget has room; an over-budget light draws unshadowed (and is counted in
     /// `Stats.shadow_lights_over_budget`).
     shadow: bool = false,
+    /// How dark this light's shadow is, 0 to 1 (clamped; docs/3d.md "Shadow strength"). 1 is the full shadow, 0 lets the
+    /// light through as if it cast none. Only used by a shadowed light.
+    shadow_strength: f32 = 1,
 };
+
+/// The shadow lift the shader reads for a strength: 0 (the full shadow, the default) up to 1 (no shadow). Stored as the lift so a
+/// scene that never sets a strength writes the zeros it always wrote.
+fn shadowLift(strength: f32) f32 {
+    return if (std.math.isFinite(strength)) 1 - std.math.clamp(strength, 0, 1) else 0;
+}
 
 /// Shadow settings of a scene. A scene with `shadows = null` renders no shadow map (and its sun and lights are unshadowed).
 /// The atlas holding every map is sized from these numbers, ahead of the frame (docs/3d.md "Shadow atlas").
@@ -4599,7 +4611,7 @@ pub const State = struct {
                 l.position[0],                   l.position[1],            l.position[2],            1 / l.range,
                 l.color[0] * l.intensity,        l.color[1] * l.intensity, l.color[2] * l.intensity, if (spot) 1 else 0,
                 dir.x,                           dir.y,                    dir.z,                    if (spot) scale else 0,
-                if (spot) -cos_o * scale else 0, first,                    0,                        0,
+                if (spot) -cos_o * scale else 0, first,                    shadowLift(l.shadow_strength), 0,
             };
             for (&vals, w) |v, *o| o.* = @bitCast(v);
         }
@@ -4625,7 +4637,7 @@ pub const State = struct {
                 .depth_map = .{ near, far, grid.scale(), @floatFromInt(n_lights) },
                 .view_z = .{ -view.m[2], -view.m[6], -view.m[10], -view.m[14] },
                 .screen = .{ 0, 0, 0, 0 },
-                .sun_shadow = .{ if (sun_on) @floatFromInt(cascades) else 0, max_depth - 0.1 * (max_depth - near), max_depth, 0 },
+                .sun_shadow = .{ if (sun_on) @floatFromInt(cascades) else 0, max_depth - 0.1 * (max_depth - near), max_depth, if (scene.lighting.sun) |sun| shadowLift(sun.shadow_strength) else 0 },
                 .splits = splits,
                 .shadow_bias = .{ settings.normal_bias, settings.depth_bias, 0, 0 },
             },
