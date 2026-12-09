@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Shadow strength.** `Sun.shadow_strength` and `Light3d.shadow_strength` (0 to 1, default 1) lighten the sun's and a shadowed light's shadow toward the lit pixel, so a game no longer has to raise the ambient light to fake it. The default renders the same pixels as before. `crowd-demo --night --shadow-strength S` shows it (`docs/3d.md` "Shadow strength").
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).
