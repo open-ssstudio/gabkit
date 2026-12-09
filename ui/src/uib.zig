@@ -1,4 +1,4 @@
-//! Little-endian GKUI v4 to v12. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4 to v13. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
@@ -14,8 +14,11 @@ pub const hit_padding_version: u16 = 10;
 pub const view3d_version: u16 = 11;
 /// The wire version that adds the node fields `fill`, `filter` and `tile` and the properties `fill_amount` and `tile_offset`.
 pub const fill_version: u16 = 12;
+/// The wire version that adds clips (`Model.clips` and the records they index, `Document.clip_names` and `events`) and the
+/// node fields and properties `flip_x` and `flip_y`.
+pub const clip_version: u16 = 13;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = fill_version;
+pub const version: u16 = clip_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
@@ -211,6 +214,7 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if (T == schema.Node and std.mem.eql(u8, name, "hit_padding")) return hit_padding_version;
     if (T == schema.Node and std.mem.eql(u8, name, "view3d")) return view3d_version;
     if (T == schema.Node and isFillField(name)) return fill_version;
+    if (T == schema.Node and isFlipField(name)) return clip_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
     return 1;
@@ -222,6 +226,18 @@ fn isMaskField(comptime name: []const u8) bool {
 
 fn isFillField(comptime name: []const u8) bool {
     return std.mem.eql(u8, name, "fill") or std.mem.eql(u8, name, "filter") or std.mem.eql(u8, name, "tile");
+}
+
+fn isFlipField(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "flip_x") or std.mem.eql(u8, name, "flip_y");
+}
+
+fn isFlipProperty(prop: schema.Property) bool {
+    return prop == .flip_x or prop == .flip_y;
+}
+
+fn flipBits() u64 {
+    return schema.propertyBit(.flip_x) | schema.propertyBit(.flip_y);
 }
 
 fn isFillProperty(prop: schema.Property) bool {
@@ -269,6 +285,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
                 if (wire_version < hit_padding_version and T == schema.Property and std.mem.eql(u8, name, "hit_padding")) continue;
                 if (wire_version < view3d_version and T == schema.Property and std.mem.eql(u8, name, "view3d")) continue;
                 if (wire_version < fill_version and T == schema.Property and (std.mem.eql(u8, name, "fill_amount") or std.mem.eql(u8, name, "tile_offset"))) continue;
+                if (wire_version < clip_version and T == schema.Property and isFlipField(name)) continue;
                 tags = tags ++ std.fmt.comptimePrint("{s}={d};", .{ name, @backingInt(@field(T, name)) });
             }
             break :blk tags ++ "}";
@@ -283,7 +300,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
 }
 
 fn schemaId(comptime wire_version: u16) u64 {
-    @setEvalBranchQuota(150_000);
+    @setEvalBranchQuota(250_000);
     return Hash.hash(0, signature(RichCatalog, wire_version) ++ signature(Model, wire_version));
 }
 
@@ -296,8 +313,14 @@ comptime {
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
 const fill_schema_id: u64 = 0x4e52df830a198fa3;
+const clip_schema_id: u64 = 0x3d33d5c204e212c8;
 comptime {
-    if (version != fill_version) @compileError("pin the schema id of the new wire version");
+    if (version != clip_version) @compileError("pin the schema id of the new wire version");
+}
+comptime {
+    @setEvalBranchQuota(400_000);
+    if (schemaId(clip_version) != clip_schema_id)
+        @compileError(std.fmt.comptimePrint("GKUI v13 schema changed: 0x{x}", .{schemaId(clip_version)}));
 }
 comptime {
     if (schemaId(fill_version) != fill_schema_id)
@@ -356,7 +379,7 @@ comptime {
 }
 
 fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
-    @setEvalBranchQuota(10_000);
+    @setEvalBranchQuota(20_000);
     if (T == []const u8) return 8;
     return switch (@typeInfo(T)) {
         .void => 0,
@@ -445,7 +468,26 @@ pub fn usesFill(model: Model) bool {
     return false;
 }
 
+/// True when the model needs v13: a node, override, exposure, state patch, state reset or authored-default bit uses
+/// `flip_x` or `flip_y`.
+pub fn usesClipVersion(model: Model) bool {
+    for (model.documents) |doc| {
+        for (doc.exposes) |exposure| if (isFlipProperty(exposure.prop)) return true;
+        for (doc.states) |category| for (category.states) |state| {
+            for (state.set) |patch| if (isFlipProperty(patch.prop)) return true;
+            for (state.reset) |reset| if (isFlipProperty(reset.prop)) return true;
+        };
+    }
+    for (model.nodes) |node| {
+        const local = node.local;
+        if (local.flip_x or local.flip_y or local.authored_defaults & flipBits() != 0) return true;
+        for (local.overrides) |patch| if (isFlipProperty(patch.prop)) return true;
+    }
+    return false;
+}
+
 fn wireVersion(model: Model) u16 {
+    if (usesClipVersion(model)) return clip_version;
     if (usesFill(model)) return fill_version;
     if (usesView3d(model)) return view3d_version;
     if (usesHitPadding(model)) return hit_padding_version;
@@ -507,6 +549,7 @@ fn writeAt(gpa: Allocator, model: Model, wire_version: u16) Encoder.Error![]alig
         hit_padding_version => hit_padding_schema_id,
         view3d_version => view3d_schema_id,
         fill_version => fill_schema_id,
+        clip_version => clip_schema_id,
         else => unreachable,
     });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
@@ -653,6 +696,7 @@ const Decoder = struct {
                 if (T == schema.Property and tag == .hit_padding and r.wire_version < hit_padding_version) return error.BadUiBinary;
                 if (T == schema.Property and tag == .view3d and r.wire_version < view3d_version) return error.BadUiBinary;
                 if (T == schema.Property and isFillProperty(tag) and r.wire_version < fill_version) return error.BadUiBinary;
+                if (T == schema.Property and isFlipProperty(tag) and r.wire_version < clip_version) return error.BadUiBinary;
                 break :blk tag;
             },
             .optional => |info| if (try r.flag()) try r.value(info.child) else null,
@@ -675,6 +719,7 @@ const Decoder = struct {
                     hit_padding_version => comptime minimumSize(info.child, hit_padding_version),
                     view3d_version => comptime minimumSize(info.child, view3d_version),
                     fill_version => comptime minimumSize(info.child, fill_version),
+                    clip_version => comptime minimumSize(info.child, clip_version),
                     else => unreachable,
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -715,6 +760,7 @@ const Decoder = struct {
                     return error.BadUiBinary;
                 if (T == schema.Node and r.wire_version < fill_version and
                     out.authored_defaults & (schema.propertyBit(.fill_amount) | schema.propertyBit(.tile_offset)) != 0) return error.BadUiBinary;
+                if (T == schema.Node and r.wire_version < clip_version and out.authored_defaults & flipBits() != 0) return error.BadUiBinary;
                 break :blk out;
             },
             .@"union" => |info| switch (try r.value(info.tag_type.?)) {
@@ -779,6 +825,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         hit_padding_version => hit_padding_schema_id,
         view3d_version => view3d_schema_id,
         fill_version => fill_schema_id,
+        clip_version => clip_schema_id,
         else => return error.BadUiBinary,
     };
     const pool_off = get(u32, bytes, 20);
@@ -964,6 +1011,8 @@ pub fn validateNode(n: schema.Node, inherits: bool, texture: ?Texture, wire: ?Wi
         if (particles.effect.len == 0 or !std.unicode.utf8ValidateSlice(particles.effect))
             try report.emit("particles.effect", null, "expected a nonempty effect id");
     }
+    if ((n.flip_x or n.flip_y) and n.sprite == null and n.nine == null)
+        try report.emit(if (n.flip_x) "flip_x" else "flip_y", null, "requires a sprite or nine-slice");
     if (n.fill) |fill| {
         if (n.sprite == null and n.nine == null) try report.emit("fill", null, "requires a sprite or nine-slice");
         if (!std.math.isFinite(fill.start_angle)) try report.emit("fill.start_angle", null, "expected a finite angle");
@@ -2770,4 +2819,40 @@ test "v12 validation: fill needs a sprite or nine-slice, tile a sprite, and a po
     try validateNode(bad[0], false, null, null, 0, null);
     // A tiled sprite repeats the whole texture, so a region is an error.
     try std.testing.expectError(error.BadUiBinary, validateNode(.{ .name = "R", .sprite = .{ .tex = "a.png", .region = .{ 0, 0, 4, 4 } }, .tile = .{} }, false, .{ .path = "a.png", .width = 8, .height = 8 }, null, 0, null));
+}
+
+test "v13 carries flip_x and flip_y; a model without them keeps its v12 bytes, and v12 cannot name them" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var nodes = [_]Node{
+        .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 3, .component = null, .local = .{ .name = "S", .sprite = .{ .tex = "" }, .tile = .{} } },
+        .{ .end = 3, .component = null, .local = .{ .name = "N", .nine = .{ .tex = "" } } },
+    };
+    const plain = try write(a, view3dModel(&nodes, &.{view3d_doc}));
+    defer a.free(plain);
+    try std.testing.expectEqual(fill_version, get(u16, plain, 4));
+    const same = try writeAt(a, view3dModel(&nodes, &.{view3d_doc}), fill_version);
+    defer a.free(same);
+    try std.testing.expectEqualSlices(u8, same, plain);
+
+    nodes[1].local.flip_x = true;
+    nodes[2].local.flip_y = true;
+    const flipped = try write(a, view3dModel(&nodes, &.{view3d_doc}));
+    defer a.free(flipped);
+    try std.testing.expectEqual(clip_version, get(u16, flipped, 4));
+    try std.testing.expectEqualDeep(view3dModel(&nodes, &.{view3d_doc}), try read(a, arena.allocator(), flipped));
+
+    nodes[1].local.flip_x = false;
+    nodes[2].local.flip_y = false;
+    var doc = view3d_doc;
+    doc.states = &.{.{ .name = "c", .states = &.{.{ .name = "s", .set = &.{.{ .node = "N", .prop = .flip_x, .value = .{ .boolean = true } }} }} }};
+    try std.testing.expectEqual(clip_version, wireVersion(view3dModel(&nodes, &.{doc})));
+    const forged = try writeAt(a, view3dModel(&nodes, &.{doc}), fill_version);
+    defer a.free(forged);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), forged));
+
+    // A flip needs something to mirror.
+    try std.testing.expectError(error.BadUiBinary, validateNode(.{ .name = "T", .text = .{ .style = "ui" }, .flip_x = true }, false, null, null, 0, null));
 }

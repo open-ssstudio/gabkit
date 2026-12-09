@@ -225,3 +225,27 @@ test "the deprecated Quad.repeat still tiles a quad" {
     new.tiled = true;
     try testing.expect(new.isTiled());
 }
+
+test "flip_x and flip_y mirror the source of a sprite, a nine-slice and a tile window, and not the fill" {
+    var t = try tree.Tree.init(a, model(nodes), "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    for ([_][]const u8{ "Plain", "Group/Bar", "Group/Sky" }) |path| {
+        try t.set(t.find(path).?, .flip_x, true);
+        try t.set(t.find(path).?, .flip_y, true);
+    }
+    _ = try layout.ensure(&t, view);
+    const list = (try cache.get(&t)).list;
+    try testing.expectEqual(draw.Rect{ .x = 30, .y = 20, .w = -30, .h = -20 }, commandOf(list, &t, "Plain").quad.src);
+    const bar = commandOf(list, &t, "Group/Bar").nine_slice;
+    try testing.expectEqual(draw.Rect{ .x = 30, .y = 20, .w = -30, .h = -20 }, bar.src);
+    try testing.expectEqual(schema.Fill.Shape.from_start, bar.fill.?.kind);
+    // The border is read from the far edge first.
+    try testing.expectEqual([2][4]f32{ .{ 30, 26, 4, 0 }, .{ 20, 16, 4, 0 } }, bar.sourceEdges());
+    // The same 30 by 20 window as unflipped, moved by the 0.25 scroll, read backwards.
+    try testing.expectEqual(draw.Rect{ .x = 37.5, .y = 20, .w = -30, .h = -20 }, commandOf(list, &t, "Group/Sky").quad.src);
+
+    // A node without a sprite or nine-slice has no flip.
+    try testing.expectError(error.InvalidProperty, t.set(t.find("Group").?, .flip_x, true));
+}

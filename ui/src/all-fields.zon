@@ -40,11 +40,13 @@
                 .view3d = 7,
                 .fill = .{ .amount = 0.5, .kind = .from_end, .start_angle = 90, .clockwise = false },
                 .filter = .sharp,
+                .flip_x = true,
             },
             .{
                 .name = "Meter",
                 .sprite = .{ .tex = "icon.png" },
                 .tile = .{ .scale = 2, .offset = .{ 0.25, -1 } },
+                .flip_y = true,
             },
             .{
                 .name = "Caption",

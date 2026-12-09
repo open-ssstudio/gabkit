@@ -2211,7 +2211,7 @@ fn isAtlasRegion(runtime: []const ?RuntimeTexture, baked: usize, id: ?draw.Textu
 }
 
 fn validateProperties(p: schema.Node, bounds: ?[4]u32, atlas_region: bool) Error!void {
-    if (p.fill != null and p.sprite == null and p.nine == null) return error.InvalidValue;
+    if ((p.fill != null or p.flip_x or p.flip_y) and p.sprite == null and p.nine == null) return error.InvalidValue;
     if (p.tile) |tile| {
         if (p.sprite == null or !std.math.isFinite(tile.scale) or tile.scale <= 0 or atlas_region) return error.InvalidValue;
     }
@@ -2276,6 +2276,12 @@ fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
         } else return false,
         .tile_offset => if (n.tile) |*tile| {
             tile.offset = v.pair;
+        } else return false,
+        .flip_x => if (n.sprite != null or n.nine != null) {
+            n.flip_x = v.boolean;
+        } else return false,
+        .flip_y => if (n.sprite != null or n.nine != null) {
+            n.flip_y = v.boolean;
         } else return false,
         .alpha => n.alpha = v.byte,
         .tex => if (n.sprite) |*s| {

@@ -251,6 +251,10 @@ pub const Property = enum {
     fill_amount,
     /// How far the tiled sprite is scrolled, in whole repeats (`Tile.offset`). Any finite number; 1 is one whole tile.
     tile_offset,
+    /// Mirrors the sprite or nine-slice left to right (`Node.flip_x`).
+    flip_x,
+    /// Mirrors the sprite or nine-slice top to bottom (`Node.flip_y`).
+    flip_y,
 };
 
 pub const Value = union(enum) {
@@ -488,6 +492,11 @@ pub const Node = struct {
     filter: ?Filter = null,
     /// Repeats the sprite across the node (docs/ui-stack.md, "Tile"). Wire v12.
     tile: ?Tile = null,
+    /// Draws the sprite or nine-slice mirrored left to right, as if the texture were flipped (docs/ui-stack.md, "Flip").
+    /// Layout, fill and hit testing do not change. Wire v13.
+    flip_x: bool = false,
+    /// Draws the sprite or nine-slice mirrored top to bottom. Wire v13.
+    flip_y: bool = false,
 };
 
 /// How a sprite, nine-slice or inline text icon samples its texture when it is not drawn at its source size. Never
@@ -656,7 +665,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
         .anchor => .anchor,
         .pivot, .padding, .hit_padding, .tile_offset => .pair,
         .layout => .layout,
-        .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert => .boolean,
+        .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert, .flip_x, .flip_y => .boolean,
         .alpha => .byte,
         .tex, .tint, .style => .string,
         .state => .state,
@@ -701,6 +710,8 @@ pub fn property(node: Node, prop: Property) ?Value {
         .view3d => .{ .count = node.view3d },
         .fill_amount => .{ .number = if (node.fill) |f| f.amount else return null },
         .tile_offset => .{ .pair = if (node.tile) |t| t.offset else return null },
+        .flip_x => .{ .boolean = if (node.sprite != null or node.nine != null) node.flip_x else return null },
+        .flip_y => .{ .boolean = if (node.sprite != null or node.nine != null) node.flip_y else return null },
         .alpha => .{ .byte = node.alpha },
         .tex => .{ .string = if (node.sprite) |s| s.tex else if (node.nine) |n| n.tex else return null },
         .region => .{ .region = if (node.sprite) |s| s.region else if (node.nine) |n| n.region else return null },

@@ -1434,6 +1434,7 @@ pub const Source = struct {
             .border, .border_scale => if (nine) two("nine", @tagName(prop)) else null,
             .fill_amount => if (s.getSet(node, "fill") != null) two("fill", "amount") else null,
             .tile_offset => if (s.getSet(node, "tile") != null) two("tile", "offset") else null,
+            .flip_x, .flip_y => if (sprite or nine) one(@tagName(prop)) else null,
             .tint => if (sprite) two("sprite", "tint") else if (nine) two("nine", "tint") else if (has_text) two("text", "tint") else null,
             .text => if (has_text) two("text", "str") else null,
             .style, .font_file, .halign, .valign, .wrap, .max_lines, .line_height, .outline, .shrink => if (has_text) two("text", @tagName(prop)) else null,

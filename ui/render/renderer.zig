@@ -569,13 +569,13 @@ fn setBitmapFilter(texture: rl.Texture2D, filter: c_int) void {
 }
 
 fn nineSlice(texture: rl.Texture2D, q: draw.NineSlice) void {
-    const sx = [4]f32{ q.src.x, q.src.x + q.border, q.src.x + q.src.w - q.border, q.src.x + q.src.w };
-    const sy = [4]f32{ q.src.y, q.src.y + q.border, q.src.y + q.src.h - q.border, q.src.y + q.src.h };
+    const sx, const sy = q.sourceEdges();
     const dx, const dy = q.destinationEdges();
     for (0..3) |y| for (0..3) |x| {
         const src: draw.Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
         const dst: draw.Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
-        if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
+        // A mirrored axis has negative source extents; an empty cell has none.
+        if (src.w == 0 or src.h == 0 or dst.w <= 0 or dst.h <= 0) continue;
         drawCell(texture, q.dst, src, dst, tint(q.tint), q.affine, q.fill);
     };
 }

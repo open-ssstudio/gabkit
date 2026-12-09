@@ -278,8 +278,8 @@ fn particlesCommand(t: *const Tree, n: *const Node, map: Paint) draw.Command {
 /// The sprite or nine-slice command of a textured node; null when its source is empty.
 fn shape(t: *const Tree, n: *const Node, map: Paint, affine: ?draw.Affine, tex: draw.TextureId) ?draw.Command {
     const r = t.textureSource(n).?;
-    const src: draw.Rect = .{ .x = fi(r[0]), .y = fi(r[1]), .w = fi(r[2]), .h = fi(r[3]) };
-    if (src.w == 0 or src.h == 0) return null;
+    if (r[2] == 0 or r[3] == 0) return null;
+    const src = mirrored(.{ .x = fi(r[0]), .y = fi(r[1]), .w = fi(r[2]), .h = fi(r[3]) }, n.p);
     const tint = draw.Color.parse(schema.property(n.p, .tint).?.string, n.p.alpha).?;
     var rect = n.rect;
     if (map.rotated) {
@@ -297,6 +297,20 @@ fn shape(t: *const Tree, n: *const Node, map: Paint, affine: ?draw.Affine, tex: 
         .affine = affine,
     } };
     return .{ .quad = .{ .texture = tex, .src = src, .dst = dst, .tint = tint, .affine = affine } };
+}
+
+/// `src` read backwards on each axis the node flips; applying it twice gives `src` back.
+fn mirrored(src: draw.Rect, p: schema.Node) draw.Rect {
+    var out = src;
+    if (p.flip_x) {
+        out.x += out.w;
+        out.w = -out.w;
+    }
+    if (p.flip_y) {
+        out.y += out.h;
+        out.h = -out.h;
+    }
+    return out;
 }
 
 /// A node's sampling filter: its own, or the nearest ancestor's.
@@ -334,13 +348,13 @@ fn decorate(t: *const Tree, n: *const Node, command: draw.Command, filters: bool
                 q.repeat = true; // for 0.2.1 renderers that read the old name; goes in 0.3.0
                 // The window onto the texture is the node's size in texels, moved by the wrapped offset in repeats.
                 const texels = tile.scale * @as(f32, @floatCast(t.sprite_unit_scale));
-                const whole = q.src;
-                q.src = .{
+                const whole = mirrored(q.src, n.p);
+                q.src = mirrored(.{
                     .x = whole.x + wrap(tile.offset[0]) * whole.w,
                     .y = whole.y + wrap(tile.offset[1]) * whole.h,
                     .w = n.rect.w / texels,
                     .h = n.rect.h / texels,
-                };
+                }, n.p);
             }
         },
         .nine_slice => |*q| {
@@ -375,10 +389,7 @@ fn maskEntry(t: *const Tree, n: *const Node, map: Paint, slot: u16) draw.MaskEnt
         .nine_slice => |q| {
             entry.texture = q.texture;
             entry.edges = q.destinationEdges();
-            entry.texels = .{
-                .{ q.src.x, q.src.x + q.border, q.src.x + q.src.w - q.border, q.src.x + q.src.w },
-                .{ q.src.y, q.src.y + q.border, q.src.y + q.src.h - q.border, q.src.y + q.src.h },
-            };
+            entry.texels = q.sourceEdges();
         },
         else => unreachable,
     } else {
