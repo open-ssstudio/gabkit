@@ -71,7 +71,7 @@ const Mat4 = g3.Mat4;
 // checker floor, a few boxes standing in it, a low sun from the side whose cascades shadow the fog, and a lantern bearer who carves
 // a hole in it. The perspective camera orbits and dips from a grazing view (dense) to near top-down (thin, the floor shows
 // through); `--iso` is resss04's orthographic camera (35 degrees down, pixel-art mode at 620 pixels).
-const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-blend] [--imp-glow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--blobs] [--no-shadows] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso [--around]]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--outline] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
+const usage = "usage: crowd-demo BAKER [--impostors | --imp-ab] [--imp-light vertex|normal] [--imp-no-shadow] [--imp-haze] [--imp-blend] [--imp-glow] [--imp-ppm N] [--imp-facings N] [--imp-bake DIR] [--spin] [--zoom H] [--focus X,Z] [--lantern-walk] [--px N] [--model FILE.glb [--model-scale S]] [--night | --fog] [--blobs] [--no-shadows] [--shadow-strength S] [--ao [--ao-quality low|medium|high|ultra] [--ao-radius R]] [--dof | --dof-plane | --dof-persp] [--dof-quality low|medium|high] [--fog-quality low|medium|high] [--pan] [--field [--field-debug] [--field-res N] | --field-showcase [--field-debug]] [--classic-fog [--forest | --retro | --iso [--around]]] [--ground-fog [--iso | --ref [--fog-preset dense [--fog-motion idle|push|wake|curls] [--fog-motion-before | --fog-motion-hills-only] [--fog-motion-close]]] [--no-cull] [--fog-radius R] [--fog-res N] [--fog-view H] [--fog-px N] [--fog-yaw DEG] [--fog-pitch DEG] [--seed N] | --thick [--iso] [--rain] [--no-fog-fx | --shafts [--shaft-lights 0-4]]] [--rain [--iso] [--night] [--ground-fog] [--wet N] [--puddles N] [--intensity N] [--flash N] [--no-drops]] [--water [--no-water]] [--off | --ab] [--wade] [--outline] [--cast all|near|none] [--horde MODEL.glb [--horde-flat] [--horde-height M] [--post-px N] [--zoom M] [--focus X,Z]] [--preset auto|low|medium|high] [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] [--passes P] [--no-hw] [--fog-pair] [--gpu-passes] [--bench-mix lights0|lights8|lights32|crowd|all|shafts0|shafts1|shafts2|shafts4|water] | --check] [--work DIR]\n";
 const full_w = 1920;
 const full_h = 1080;
 const pixel_height = 620;
@@ -474,6 +474,8 @@ const Demo = struct {
     /// then adds the crowd's blobs by itself).
     blobs: bool = false,
     no_shadows: bool = false,
+    /// `--shadow-strength S` (`--night`): `shadow_strength` of the sun and of the shadowed lantern and spot (docs/3d.md "Shadow strength").
+    shadow_strength: f32 = 1,
     /// `--cast near|none`: the shadow maps the marching crowd casts into (`VatInstance3d.cast`, GKIT-56); heroes and props keep `.all`.
     cast: gpu.CastMask3d = .all,
     /// The pixel-art height the post chain runs at (0: full resolution), for the bench's report.
@@ -1725,6 +1727,7 @@ const Demo = struct {
             .color = .{ 1, 0.68, 0.32 },
             .intensity = 40 + 4 * @sin(t * 9),
             .shadow = true,
+            .shadow_strength = d.shadow_strength,
         };
         // A cold spot from a tower, sweeping over the front of the crowd; it casts too.
         const sweep = 0.4 * @sin(t * 0.5);
@@ -1738,6 +1741,7 @@ const Demo = struct {
             .inner_angle = 0.16,
             .outer_angle = 0.3,
             .shadow = true,
+            .shadow_strength = d.shadow_strength,
         };
         // Torches and sparks on every few units, at most one a unit: they march with them.
         const stride = @max(d.units / crowd_lights, 1);
@@ -1766,7 +1770,7 @@ const Demo = struct {
                 .distance_fog = d.imp_haze,
                 .clear = .{ .color_depth = night_sky },
                 .lighting = .{
-                    .sun = .{ .direction = .{ -0.5, -0.7, -0.35 }, .color = .{ 0.55, 0.65, 1 }, .intensity = 0.22 },
+                    .sun = .{ .direction = .{ -0.5, -0.7, -0.35 }, .color = .{ 0.55, 0.65, 1 }, .intensity = 0.22, .shadow_strength = d.shadow_strength },
                     .ambient = .{ .hemisphere = if (d.ao) .{ .sky = .{ 0.16, 0.22, 0.45 }, .ground = .{ 0.06, 0.07, 0.1 } } else .{ .sky = .{ 0.016, 0.022, 0.045 }, .ground = .{ 0.01, 0.01, 0.014 } } },
                 },
                 .instances = &d.list,
@@ -1899,6 +1903,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var outline = false;
     var blobs = false;
     var no_shadows = false;
+    var shadow_strength: f32 = 1;
     var cast: gpu.CastMask3d = .all;
     var alternate = false;
     var imp = false;
@@ -1967,6 +1972,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             blobs = true;
         } else if (std.mem.eql(u8, arg, "--no-shadows")) {
             no_shadows = true;
+        } else if (std.mem.eql(u8, arg, "--shadow-strength") and has_value) {
+            i += 1;
+            shadow_strength = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, arg, "--night")) {
             night = true;
         } else if (std.mem.eql(u8, arg, "--fog")) {
@@ -2365,6 +2373,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     demo.outline = outline;
     demo.blobs = blobs;
     demo.no_shadows = no_shadows;
+    demo.shadow_strength = shadow_strength;
     if (outline) {
         const wall = try host.shapes.cube(a, 1, .{ .base_color = .{ 0.42, 0.4, 0.38, 1 }, .metallic = 0, .roughness = 0.9 }, &.{});
         defer a.free(wall);
