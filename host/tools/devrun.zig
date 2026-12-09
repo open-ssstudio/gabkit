@@ -28,7 +28,7 @@
 //! (`gk-ctl --adb dev.gabkit.devrun get live`, `call live.set KEY=VALUE ...`, all pairs or none; docs/host.md "Device runs"). They turn with the phone.
 //!   live        the impostor test's phone scene: lights and bloom, cards (impostors) or models, blend, emission, distance fog, surface scale
 //!   live-night  the classic night scene with shadows and AO (no cards): units, `lights`, `light_range`, fog, surface scale
-//!   fx2d-live   the fx2d scene presented to the window: `call fx2d.set blocks=N trails=N crits=N debris=N materials=0|1 beams=0|1 text=0|1 reward=0|1 scale=S`
+//!   fx2d-live   the fx2d scene presented to the window: `call fx2d.set blocks=N trails=N crits=N debris=N materials=0|1 beams=0|1 text=0|1 labels=N reward=0|1 scale=S`
 //! The desktop smoke runs `live` and `live-night` through the host loop (`--gk-headless --gk-script FILE`, docs/host.md "Device runs"); `fx2d-live` is the phone's.
 //!
 //! Time is the frame number (`t = n / 60`) and every hash is fixed, so each run poses the same frames; only the clock differs. The
@@ -1180,7 +1180,7 @@ const Fx2dLive = struct {
             if (Live.eql(key, "scale")) {
                 if (!(num >= 0.5 and num <= 1)) return Live.fail(w, "bad_args", "scale is 0.5 to 1.");
                 scale = num;
-            } else if (Live.eql(key, "blocks")) next.blocks = @min(count, fx2d.max_blocks) else if (Live.eql(key, "trails")) next.trails = @min(count, 30) else if (Live.eql(key, "crits")) next.crits = @min(count, 30) else if (Live.eql(key, "debris")) next.debris = @min(count, fx2d.max_debris) else if (Live.eql(key, "kinds")) next.kinds = @intCast(@min(count, 15)) else if (Live.eql(key, "materials")) next.materials = num != 0 else if (Live.eql(key, "beams")) next.beams = num != 0 else if (Live.eql(key, "text")) next.text = num != 0 else if (Live.eql(key, "reward")) next.reward = num != 0 else return Live.fail(w, "bad_args", "Unknown key.");
+            } else if (Live.eql(key, "blocks")) next.blocks = @min(count, fx2d.max_blocks) else if (Live.eql(key, "trails")) next.trails = @min(count, 30) else if (Live.eql(key, "crits")) next.crits = @min(count, 30) else if (Live.eql(key, "debris")) next.debris = @min(count, fx2d.max_debris) else if (Live.eql(key, "kinds")) next.kinds = @intCast(@min(count, 15)) else if (Live.eql(key, "materials")) next.materials = num != 0 else if (Live.eql(key, "beams")) next.beams = num != 0 else if (Live.eql(key, "text")) next.text = num != 0 else if (Live.eql(key, "labels")) next.labels = @min(count, fx2d.max_blocks) else if (Live.eql(key, "reward")) next.reward = num != 0 else return Live.fail(w, "bad_args", "Unknown key.");
         }
         l.opts = next;
         if (scale) |value| host.app.setSurfaceScale(value);
@@ -1823,7 +1823,7 @@ const Runner = struct {
         .{ .name = "blocks, outline", .options = .{ .kinds = fx2d.kind.outline, .trails = 0, .crits = 0, .beams = false, .reward = false, .text = false, .debris = 0 } },
         .{ .name = "blocks, ward", .options = .{ .kinds = fx2d.kind.ward, .trails = 0, .crits = 0, .beams = false, .reward = false, .text = false, .debris = 0 } },
         .{ .name = "shapes only", .options = .{ .blocks = 0, .text = false, .debris = 0 } },
-        .{ .name = "text only", .options = .{ .blocks = 0, .trails = 0, .crits = 0, .beams = false, .reward = false, .debris = 0 } },
+        .{ .name = "text only", .options = .{ .blocks = 0, .labels = fx2d.max_blocks, .trails = 0, .crits = 0, .beams = false, .reward = false, .debris = 0 } },
     };
 
     fn runFx2d(r: *Runner) !bool {

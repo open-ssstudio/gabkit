@@ -41,6 +41,9 @@ pub const Options = struct {
     crits: u32 = max_crits,
     beams: bool = true,
     text: bool = true,
+    /// How many block numbers `text` draws, over the first blocks' places even when `blocks` is 0. Null draws one per block.
+    /// It lets a variant measure the labels alone.
+    labels: ?u32 = null,
     reward: bool = true,
     debris: u32 = 128,
 };
@@ -547,11 +550,11 @@ pub const Fx2d = struct {
         return count;
     }
 
-    /// Block counts, a damage number over each critical hit and the reward counter.
+    /// Block numbers, a damage number over each critical hit and the reward counter.
     fn texts(f: *Fx2d, t: f32, o: Options) void {
         const ink: Color = .{ .r = 20, .g = 20, .b = 30, .a = 255 };
         const small: host.WorldText.Look = .{ .style = f.small_style, .color = .{ .r = 255, .g = 255, .b = 255, .a = 255 }, .outline = .{ .width = 1.5, .color = ink } };
-        for (0..@min(o.blocks, max_blocks)) |i| {
+        for (0..@min(o.labels orelse o.blocks, max_blocks)) |i| {
             const c = blockCentre(i);
             f.text.label(.{ .at = c, .value = @intCast(10 + hash(@intCast(i)) % 900), .look = small });
         }
