@@ -492,6 +492,12 @@ pub const NodeHandle = struct {
         try n.screen.runtime.setTextArgs(n.id, args);
     }
 
+    /// `setTextArgs` for a plural key. `form` is what the generated `text_args` accessor returns (a `loc.Category`);
+    /// pass `@intFromEnum(form)`. The text shows that form's template, and the localized one follows a language change.
+    pub fn setTextArgsForm(n: NodeHandle, args: ?*const rich.Arguments, form: u8) tree.Error!void {
+        try n.screen.runtime.setTextArgsForm(n.id, args, form);
+    }
+
     pub fn setState(n: NodeHandle, category: []const u8, name: []const u8) tree.Error!void {
         try n.screen.runtime.setState(n.id, category, name);
     }
@@ -659,6 +665,11 @@ pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnu
         /// Copies the argument table and its strings into retained storage for a rich template.
         pub fn setTextArgs(n: Self, args: ?*const rich.Arguments) tree.Error!void {
             try n.screen.node(n.id).setTextArgs(args);
+        }
+
+        /// `setTextArgs` for a plural key: `form` is the CLDR category index the count selected (see `NodeHandle.setTextArgsForm`).
+        pub fn setTextArgsForm(n: Self, args: ?*const rich.Arguments, form: u8) tree.Error!void {
+            try n.screen.node(n.id).setTextArgsForm(args, form);
         }
 
         pub fn setState(n: Self, comptime category: []const u8, state: @field(States, category)) tree.Error!void {

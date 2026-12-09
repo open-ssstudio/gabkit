@@ -46,12 +46,19 @@ pub const Constraint = struct {
     forced: [2]?f32 = .{ null, null },
 };
 
+/// The plural form a text shows when the game names none: `other`, the last of CLDR's six categories (zero, one, two,
+/// few, many, other).
+pub const default_text_form: u8 = 5;
+
 pub const Localize = struct {
     ptr: *anyopaque,
     lookup: *const fn (*anyopaque, []const u8) []const u8,
     /// Return a validated GKRT template that stays valid until the next locale change,
     /// or null to use the baked source.
     lookupRich: ?*const fn (*anyopaque, []const u8) ?[]const u8 = null,
+    /// Like `lookupRich` for a plural key: the template of one form (a CLDR category index, 0 to 5). Used for a text
+    /// whose arguments were set with a form other than `default_text_form`; without it every text uses `lookupRich`.
+    lookupRichForm: ?*const fn (*anyopaque, []const u8, u8) ?[]const u8 = null,
 };
 
 pub const Node = struct {
@@ -172,6 +179,8 @@ pub const Node = struct {
     const TextArgs = struct {
         table: text.rich.Arguments = @splat(null),
         bytes: std.ArrayList(u8) = .empty,
+        /// The plural form the key's template is looked up for.
+        form: u8 = default_text_form,
     };
 
     const TextEntry = struct { width: ?f32, layout: text.Layout, rich_wire: ?[]const u8 = null };
@@ -957,6 +966,13 @@ pub const Tree = struct {
 
     /// Copies arguments into retained node storage. Pass null to clear them.
     pub fn setTextArgs(t: *Tree, node_id: Id, args: ?*const text.rich.Arguments) Error!void {
+        return t.setTextArgsForm(node_id, args, default_text_form);
+    }
+
+    /// `setTextArgs` for a plural key: `form` is the CLDR category index (zero 0, one 1, two 2, few 3, many 4, other 5)
+    /// the count selected, so the text shows that form's template. A form the language does not have shows `other`.
+    pub fn setTextArgsForm(t: *Tree, node_id: Id, args: ?*const text.rich.Arguments, form: u8) Error!void {
+        if (form > default_text_form) return error.InvalidValue;
         const id = t.slot(node_id) orelse return error.UnknownNode;
         const n = &t.nodes[id];
         const style = n.p.text orelse return error.InvalidProperty;
@@ -983,9 +999,11 @@ pub const Tree = struct {
                     break :blk dest;
                 } else null;
             }
+            storage.form = form;
             n.text_args = storage;
         } else if (n.text_args) |storage| {
             storage.table = @splat(null);
+            storage.form = form;
         }
         t.invalidateText(n);
         t.markInk(id);
@@ -2065,8 +2083,10 @@ pub const Tree = struct {
 
     fn shapeRich(t: *Tree, n: *Node, style: schema.Text, width: ?f32, shrink: ?schema.Shrink, baked: schema.String.BakedRich) text.Error!?Node.TextEntry {
         const args = if (n.text_args) |storage| &storage.table else null;
+        const form = if (n.text_args) |storage| storage.form else default_text_form;
         if (baked.key) |key| if (t.localize) |loc| if (loc.lookupRich) |lookup| {
-            if (lookup(loc.ptr, key)) |wire| {
+            const found = if (form != default_text_form and loc.lookupRichForm != null) loc.lookupRichForm.?(loc.ptr, key, form) else lookup(loc.ptr, key);
+            if (found) |wire| {
                 if (t.shapeRichWire(n, style, width, shrink, wire, args, t.model.rich_catalog)) |result| {
                     return result;
                 } else |err| switch (err) {
