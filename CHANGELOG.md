@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `gk_motion` playback control on a root motion or sequence: `pause`, `unpause`, `isPaused`, `seek`, `setSpeed` (a negative speed plays backwards and completes at time zero, with no `loop` events on the way) and `speed`, plus the readings `time`, `duration`, `totalDuration` and `completedLoops`. A plain tween that is paused or given a speed moves to the general pool, so the packed plain tweens keep their size and speed (`docs/motion.md` "Playback control").
+- `gk_motion` loops: `LoopType.flip` (odd loops show `1 - ease(t)`) and `Options.delay_every_loop` (the delay before every loop). The loop arithmetic is public as `motions.passOf`, a pure function of time, for other timelines to loop the same way.
+- `Motions.appendInterval` adds an empty gap at the end of a sequence, and a sequence item may now loop endlessly.
+- `gk_motion` value kinds: `Quat` rotations (shorter way round, read normalised), `f64` and `i64` in double precision, and any extern struct of one to four `f32` in `Spec.tween`.
+- `Options.on_complete`, `on_loop` and `on_cancel` callbacks. They run at the end of `step`, after every motion has advanced, in event order. Polled events stay as they were. `Config.callback_capacity` sizes the table (16 by default).
+- `gk.motion.Group(n)`: a fixed list of handles an owner keeps, with `cancelAll`, `completeAll` and `isActive`, at no cost per motion (`docs/parts.md` has the entity note).
+- `Spec.ring` and `Options.decay`: the UI motion standard's ring, `strength * sin(2 pi f t) * e^(-t / decay)`, bit for bit `gk_motion.wobble`.
+
+### Changed
+
+- A `Motions` general slot costs 103 bytes instead of 97 (pause, speed and the loop delay flag). Plain tweens are unchanged at about 180 bytes.
+
+### Fixed
+
+- A punch did not follow the motion standard's ring, so games used their own formula (resss05 `docs/art/motion.md`). The punch keeps its shape; the standard's ring is now `Spec.ring`, and `docs/ui-motion-standard.md` says which to use.
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).

@@ -30,7 +30,7 @@ Zig on GabKit; a host only renders, plays audio, samples input and binds platfor
 | Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog`, generated key enums, `gk_ui.LocBridge`, pseudo-locale | `docs/loc.md` |
 | In-app purchase order coordinator (`gk_store`): wire contract, what the server must verify, fake store | `docs/store.md` |
 | Account auth protocol core (`gk_auth`): session machine, PKCE, identity linking, wire contract | `docs/auth.md` |
-| Motion: tween, punch, shake, sequences, UI binding (`gk_motion.Motions`, `Screen.applyMotions`) | `docs/motion.md` |
+| Motion: tween, punch, ring, shake, sequences, playback control, callbacks, groups, UI binding (`gk_motion.Motions`, `gk_motion.Group`, `Screen.applyMotions`) | `docs/motion.md` |
 | CI on GitHub Actions: triggers, jobs (`test-all`, `cross`, `test-package` on tags), what it skips, pinned Zig, NDK and action SHAs, cache | `docs/ci.md` |
 | Dev loop: build profiles (dev, release), `zig build dev` watcher, `.gk-dev/status.zon`, `--clean`, platform notes | `docs/dev-loop.md` |
 | Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox | `docs/parts.md` |

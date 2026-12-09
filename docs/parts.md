@@ -28,6 +28,7 @@ Notes:
 - **Separation is per neighbour.** `steering.separate(s, body, other, tie)` returns one neighbour's push; the game sums it over the neighbours it picks (for example from a spatial grid), then calls `steering.apply`. Two bodies at exactly the same point have no push direction, so the push is `tie * +x`: pass +1 for one body and -1 for the other, taken from slot or id order (for example `if (i < j) 1 else -1`), or they would move together forever.
 - **A touch stick drives steering.** `gk_touch` ([touch.md](touch.md)) gives a stick value in -1..1; `desired = value.scale(steer.max_speed)` and `steering.apply(steer, &body, desired.sub(body.vel).scale(gain), dt)` follow it.
 - **Slowed or stunned units** pass `status.speedScale(s) * dt` to `body.step`.
+- **Motions die with their entity.** Parts hold no motion handles. An entity that starts tweens, punches or shakes in a `gk_motion.Motions` bank (a hit flash, a squash) keeps them in a `gk.motion.Group(n)` field and calls `group.cancelAll(&bank)` when it dies or is removed, so its motions stop with it instead of running on into a recycled slot ([motion.md](motion.md) "Handles and lifetime"). The group costs the entity `n` handles of 8 bytes and the bank nothing.
 
 ## Example: a giant-struct unit
 
