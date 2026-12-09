@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .application_id = "dev.gabkit.minimal",
             .label = "GabKit Minimal",
             .version_code = 1,
-            .version_name = "0.2.1",
+            .version_name = "0.2.2",
             .icons = &.{.{ .density = .xxxhdpi, .path = "icons/icon.png" }},
         },
     });

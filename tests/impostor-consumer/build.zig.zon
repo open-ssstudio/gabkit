@@ -1,6 +1,6 @@
 .{
     .name = .impostor_consumer,
-    .version = "0.2.1",
+    .version = "0.2.2",
     .fingerprint = 0x9ed2f7b0e28796dd,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{ .gabkit = .{ .path = "../.." }, .gabkit_host = .{ .path = "../../host" } },
