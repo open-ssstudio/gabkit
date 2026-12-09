@@ -14,7 +14,8 @@
 //! - **Sequences:** a sequence is a motion whose content is a timeline of other motions and sequences. `append`
 //!   starts an item after everything so far, `join` runs it in parallel with the previous item, `insert` places it at a
 //!   time. One handle controls the whole timeline; the items' handles are for reading their values.
-//! - **Capacity:** fixed at `init` and shared by motions and sequences; `CapacityExceeded` is an explicit error.
+//! - **Capacity:** fixed at `init` and shared by motions and sequences; `CapacityExceeded` is an explicit error. Sequences
+//!   and the motions that are not plain tweens also take a slot from a smaller general pool (`Config.general_capacity`).
 //!
 //! Determinism: the same sequence of calls and dts produces the same values. Shake noise is a pure function of the
 //! seed and the sample index (GabKit `Rng`), so it does not depend on the step size. A shake seed of 0 takes the next
@@ -163,7 +164,8 @@ pub const Placement = union(enum) {
 };
 
 pub const Error = error{
-    /// No free slot: every motion and sequence slot is in use.
+    /// No free slot: every motion and sequence slot is in use, or, for a sequence or a motion that is not a plain tween,
+    /// every slot of the general pool (`Config.general_capacity`).
     CapacityExceeded,
     InvalidArgument,
     /// A stale or wrong kind of handle.
@@ -175,6 +177,12 @@ pub const Error = error{
 pub const Config = struct {
     /// Slots for motions and sequences together.
     capacity: u32 = 256,
+    /// Slots for sequences and for the motions that take the general path: the items of a sequence, punches, shakes,
+    /// tweens on a `Curve` and tweens with a duration of zero. A plain tween (a root tween without a curve and with a
+    /// duration above zero) does not take one, and costs about a third less memory for it. `null` means a quarter of
+    /// `capacity`, rounded up. A larger value counts as `capacity`. When this pool is full, starting any of those
+    /// returns `error.CapacityExceeded` even if `capacity` has room, so raise it for a bank that runs many sequences.
+    general_capacity: ?u32 = null,
     /// Pending events that fit before new ones are dropped.
     event_capacity: u32 = 64,
     /// Seeds the bank's `Rng` (shake seeds drawn when `Options.seed` is 0).
@@ -264,7 +272,8 @@ const Dense = struct {
 
 /// Every field of a slot in its own array (a structure of arrays), allocated once in `init`. The first block is the
 /// timing and the value of a tween, which a running plain tween keeps in `dn` instead (its slot holds the constants, and
-/// the value again once the tween stops). The second block is what the general path, events and the sequence tree need.
+/// the value again once the tween stops). The second block is what events and the packed tweens need. What only
+/// sequences and the other general motions use lives in `g`, a smaller pool that a slot reaches through `gen_of`.
 /// `delay`, `duration`, `loops`, `ease`, `kind` and the flags are copies of the spec, which is immutable once a slot is
 /// armed.
 const Columns = struct {
@@ -288,42 +297,18 @@ const Columns = struct {
     // ---- cold ----
     /// Returned in every event.
     user: []u64,
-    seed: []u64,
-    curve: []?Curve,
-    shape: []Shape,
-    is_seq: []bool,
-    /// Whether lanes 1 to 3 can be other than +0: a vector or colour kind, or a scalar whose spec has such lanes. When not,
-    /// evaluating lane 0 alone gives the same bits (`+0 + +0 * x` is `+0`).
-    wide: []bool,
-    frequency: []f32,
-    damping: []f32,
-    // Sequence tree: the item list of a sequence, and this slot's place in its parent's list.
-    parent: []u32,
-    first: []u32,
-    last: []u32,
-    next: []u32,
-    /// Start within the parent sequence, seconds.
-    offset: []f64,
-    /// Sequence: length of one pass, seconds.
-    length: []f64,
-    /// Sequence: start time of the item added last (where `join` places the next one).
-    cursor: []f64,
-    /// `Reading.start`, derived on every evaluation (a fast slot: its delay).
-    start: []f64,
-    /// Whether the timeline has reached this slot: its own pass has started, or a loop of an enclosing sequence later
-    /// than the first is running. Derived from the position on every evaluation, so it does not depend on step sizes.
-    /// A fast slot does not store it: it is the same as `reached`.
-    started: []bool,
-    /// Whether the position in the current pass is at or past this slot's start (own delay included).
-    reached: []bool,
     /// Roots: holders (`hold`) that need the finished value to stay readable.
     holds: []u16,
     /// Position of a running plain tween in `dn`, else `none`.
     dense_of: []u32,
+    /// The slot's place in `g`, else `none` (a plain tween has none).
+    gen_of: []u32,
     dn: Dense,
+    g: General,
 
-    /// Bytes of every array together, per slot.
-    const slot_bytes = bytesOf(Columns);
+    /// Bytes of every array of a plain slot together (`dn` included), and of a general one.
+    const slot_bytes = bytesOf(Columns) - general_slot_bytes;
+    const general_slot_bytes = bytesOf(General);
 
     fn bytesOf(comptime S: type) usize {
         var sum: usize = 0;
@@ -337,7 +322,8 @@ const Columns = struct {
     }
 
     comptime {
-        std.debug.assert(slot_bytes == 264);
+        std.debug.assert(slot_bytes == 175);
+        std.debug.assert(general_slot_bytes == 97);
     }
 
     fn take(comptime S: type, off: *usize, n: usize, base: ?[*]u8) S {
@@ -349,22 +335,23 @@ const Columns = struct {
         return p[0..n];
     }
 
-    fn carveFields(comptime S: type, n: usize, off: *usize, base: ?[*]u8) S {
+    /// `n` is the number of plain slots, `gn` that of general ones.
+    fn carveFields(comptime S: type, n: usize, gn: usize, off: *usize, base: ?[*]u8) S {
         var out: S = undefined;
         inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |name, ft| switch (@typeInfo(ft)) {
             .array => |a| for (&@field(out, name)) |*s| {
                 s.* = take(a.child, off, n, base);
             },
-            .@"struct" => @field(out, name) = carveFields(ft, n, off, base),
+            .@"struct" => @field(out, name) = carveFields(ft, if (ft == General) gn else n, gn, off, base),
             else => @field(out, name) = take(ft, off, n, base),
         };
         return out;
     }
 
-    /// Carves `n` slots out of `base`; with no base it only measures.
-    fn carve(n: usize, base: ?[*]u8) struct { cols: Columns, bytes: usize } {
+    /// Carves `n` slots, and `gn` general ones, out of `base`; with no base it only measures.
+    fn carve(n: usize, gn: usize, base: ?[*]u8) struct { cols: Columns, bytes: usize } {
         var off: usize = 0;
-        const cols = carveFields(Columns, n, &off, base);
+        const cols = carveFields(Columns, n, gn, &off, base);
         return .{ .cols = cols, .bytes = off };
     }
 
@@ -384,25 +371,53 @@ const Columns = struct {
             c.value[l][i] = 0;
         }
         c.user[i] = 0;
-        c.seed[i] = 0;
-        c.curve[i] = null;
-        c.shape[i] = .tween;
-        c.is_seq[i] = false;
-        c.wide[i] = false;
-        c.frequency[i] = 0;
-        c.damping[i] = 0;
-        c.parent[i] = none;
-        c.first[i] = none;
-        c.last[i] = none;
-        c.next[i] = none;
-        c.offset[i] = 0;
-        c.length[i] = 0;
-        c.cursor[i] = 0;
-        c.start[i] = 0;
-        c.started[i] = false;
-        c.reached[i] = false;
         c.holds[i] = 0;
         c.dense_of[i] = none;
+        c.gen_of[i] = none;
+    }
+
+    /// General slot `g` back to its idle value.
+    fn resetGeneral(noalias c: *const Columns, g: usize) void {
+        const x = &c.g;
+        x.seed[g] = 0;
+        x.curve[g] = null;
+        x.shape[g] = .tween;
+        x.is_seq[g] = false;
+        x.wide[g] = false;
+        x.frequency[g] = 0;
+        x.damping[g] = 0;
+        x.parent[g] = none;
+        x.first[g] = none;
+        x.last[g] = none;
+        x.next[g] = none;
+        x.offset[g] = 0;
+        x.length[g] = 0;
+        x.cursor[g] = 0;
+        x.start[g] = 0;
+        x.started[g] = false;
+        x.reached[g] = false;
+    }
+
+    // A plain slot has no general slot and reads as a root tween: no parent, no curve, not a sequence.
+
+    fn parentOf(noalias c: *const Columns, i: usize) u32 {
+        const g = c.gen_of[i];
+        return if (g == none) none else c.g.parent[g];
+    }
+
+    fn isSeq(noalias c: *const Columns, i: usize) bool {
+        const g = c.gen_of[i];
+        return g != none and c.g.is_seq[g];
+    }
+
+    fn shapeOf(noalias c: *const Columns, i: usize) Shape {
+        const g = c.gen_of[i];
+        return if (g == none) .tween else c.g.shape[g];
+    }
+
+    fn curveOf(noalias c: *const Columns, i: usize) ?Curve {
+        const g = c.gen_of[i];
+        return if (g == none) null else c.g.curve[g];
     }
 
     fn lanes(noalias c: *const Columns, i: usize) [4]f32 {
@@ -410,7 +425,7 @@ const Columns = struct {
     }
 
     fn passLength(noalias c: *const Columns, i: usize) f64 {
-        return if (c.is_seq[i]) c.length[i] else c.duration[i];
+        return if (c.isSeq(i)) c.g.length[c.gen_of[i]] else c.duration[i];
     }
 
     /// Delay plus all loops, seconds; infinite for infinite loops.
@@ -418,6 +433,40 @@ const Columns = struct {
         if (c.loops[i] == 0) return std.math.inf(f64);
         return @as(f64, c.delay[i]) + @as(f64, @floatFromInt(c.loops[i])) * c.passLength(i);
     }
+};
+
+/// What only the general path uses, one entry per general slot: sequences, the items of a sequence, punches, shakes,
+/// tweens on a curve and zero-length tweens (see `Config.general_capacity`).
+const General = struct {
+    /// The slots not in use, the lowest index last.
+    free: []u32,
+    seed: []u64,
+    curve: []?Curve,
+    shape: []Shape,
+    is_seq: []bool,
+    /// Whether lanes 1 to 3 can be other than +0: a vector or colour kind, or a scalar whose spec has such lanes. When not,
+    /// evaluating lane 0 alone gives the same bits (`+0 + +0 * x` is `+0`).
+    wide: []bool,
+    frequency: []f32,
+    damping: []f32,
+    // Sequence tree: the item list of a sequence, and this slot's place in its parent's list (slots of the main arrays).
+    parent: []u32,
+    first: []u32,
+    last: []u32,
+    next: []u32,
+    /// Start within the parent sequence, seconds.
+    offset: []f64,
+    /// Sequence: length of one pass, seconds.
+    length: []f64,
+    /// Sequence: start time of the item added last (where `join` places the next one).
+    cursor: []f64,
+    /// `Reading.start`, derived on every evaluation.
+    start: []f64,
+    /// Whether the timeline has reached this slot: its own pass has started, or a loop of an enclosing sequence later
+    /// than the first is running. Derived from the position on every evaluation, so it does not depend on step sizes.
+    started: []bool,
+    /// Whether the position in the current pass is at or past this slot's start (own delay included).
+    reached: []bool,
 };
 
 const Pass = struct {
@@ -494,31 +543,32 @@ inline fn evalFast(noalias c: anytype, i: usize, fl: Flags, elapsed: f64) Pass {
     return p;
 }
 
-fn evalLeaf(noalias c: *const Columns, i: usize, p: Pass) void {
-    if (c.wide[i]) evalLanes(4, c, i, p) else evalLanes(1, c, i, p);
+/// `g` is the general slot of `i`.
+fn evalLeaf(noalias c: *const Columns, i: usize, g: usize, p: Pass) void {
+    if (c.g.wide[g]) evalLanes(4, c, i, g, p) else evalLanes(1, c, i, g, p);
 }
 
 /// `lanes` is 4 or 1; one lane is enough while the other three are +0.
-inline fn evalLanes(comptime lanes: usize, noalias c: *const Columns, i: usize, p: Pass) void {
+inline fn evalLanes(comptime lanes: usize, noalias c: *const Columns, i: usize, g: usize, p: Pass) void {
     if (!p.started) {
         inline for (0..lanes) |l| c.value[l][i] = c.from[l][i];
         return;
     }
     const t: f32 = @floatCast(p.t);
-    switch (c.shape[i]) {
+    switch (c.g.shape[g]) {
         .tween => {
-            const e = if (c.curve[i]) |cv| @call(.always_inline, Curve.evaluate, .{ cv, t }) else easeProgress(c.ease[i], t);
+            const e = if (c.g.curve[g]) |cv| @call(.always_inline, Curve.evaluate, .{ cv, t }) else easeProgress(c.ease[i], t);
             const k: f32 = if (c.flags[i].loop_type == .incremental) @floatFromInt(p.index) else 0;
             inline for (0..lanes) |l| c.value[l][i] = c.from[l][i] + c.delta[l][i] * (e + k);
         },
         .punch => {
-            const w = dmath.sin(std.math.tau * c.frequency[i] * t) * envelope(t, c.damping[i]);
+            const w = dmath.sin(std.math.tau * c.g.frequency[g] * t) * envelope(t, c.g.damping[g]);
             inline for (0..lanes) |l| c.value[l][i] = c.from[l][i] + c.delta[l][i] * w;
         },
         .shake => {
-            const env = envelope(t, c.damping[i]);
-            const sample: u64 = @intFromFloat(@min(@floor(p.time * @as(f64, c.frequency[i])), 1e18));
-            var rng = Rng.init(c.seed[i] ^ (sample *% 0x9e3779b97f4a7c15));
+            const env = envelope(t, c.g.damping[g]);
+            const sample: u64 = @intFromFloat(@min(@floor(p.time * @as(f64, c.g.frequency[g])), 1e18));
+            var rng = Rng.init(c.g.seed[g] ^ (sample *% 0x9e3779b97f4a7c15));
             inline for (0..lanes) |l| {
                 const noise = rng.float01() * 2 - 1;
                 c.value[l][i] = c.from[l][i] + c.delta[l][i] * noise * env;
@@ -652,21 +702,25 @@ fn evalAt(noalias c: *const Columns, i: u32, elapsed: f64, later: bool, base: f6
     c.elapsed[i] = elapsed;
     const fl = c.flags[i];
     if (isFast(fl.mode)) return evalFast(c, i, fl, elapsed);
-    const p = passOf(c.delay[i], c.passLength(i), c.loops[i], fl.loop_type == .yoyo, elapsed);
-    const seq = c.is_seq[i];
+    // Every slot that is not fast has a general one.
+    const g = c.gen_of[i];
+    std.debug.assert(g != none);
+    const x = &c.g;
+    const seq = x.is_seq[g];
+    const p = passOf(c.delay[i], if (seq) x.length[g] else c.duration[i], c.loops[i], fl.loop_type == .yoyo, elapsed);
     // A root that is not a sequence derives these from its delay and time, like a fast slot (`read`).
     if (seq or fl.mode == .item) {
-        c.started[i] = p.started or later;
-        c.reached[i] = p.started;
-        c.start[i] = base + c.offset[i] + @as(f64, c.delay[i]);
+        x.started[g] = p.started or later;
+        x.reached[g] = p.started;
+        x.start[g] = base + x.offset[g] + @as(f64, c.delay[i]);
     }
     if (seq) {
-        var ch = c.first[i];
+        var ch = x.first[g];
         const inner = later or (p.started and p.index > 0);
-        const origin = c.start[i] + @as(f64, @floatFromInt(p.index)) * c.length[i];
+        const origin = x.start[g] + @as(f64, @floatFromInt(p.index)) * x.length[g];
         // A sequence that has not started shows every item before its start.
-        while (ch != none) : (ch = c.next[ch]) _ = evalAt(c, ch, if (p.started) p.time - c.offset[ch] else -1, inner, origin);
-    } else evalLeaf(c, i, p);
+        while (ch != none) : (ch = x.next[c.gen_of[ch]]) _ = evalAt(c, ch, if (p.started) p.time - x.offset[c.gen_of[ch]] else -1, inner, origin);
+    } else evalLeaf(c, i, g, p);
     return p;
 }
 
@@ -675,10 +729,12 @@ const Walk = struct {
     elapsed: []f64,
     loops: []u32,
     loop_index: []u32,
+    gen_of: []u32,
+    /// By general slot.
     is_seq: []bool,
     length: []f64,
     inline fn of(c: *const Columns) Walk {
-        return .{ .flags = c.flags, .elapsed = c.elapsed, .loops = c.loops, .loop_index = c.loop_index, .is_seq = c.is_seq, .length = c.length };
+        return .{ .flags = c.flags, .elapsed = c.elapsed, .loops = c.loops, .loop_index = c.loop_index, .gen_of = c.gen_of, .is_seq = c.g.is_seq, .length = c.g.length };
     }
 };
 
@@ -693,6 +749,8 @@ pub const Motions = struct {
     mem: []align(64) u8,
     free: []u32,
     free_len: u32,
+    /// Free general slots are `col.g.free[0..gfree_len]`.
+    gfree_len: u32,
     /// Slots at and above this index have never been in use since the last time `step` saw them free: `step` stops there.
     high: u32 = 0,
     /// Running plain tweens, packed in `col.dn`.
@@ -711,7 +769,9 @@ pub const Motions = struct {
 
     pub fn init(gpa: std.mem.Allocator, config: Config) std.mem.Allocator.Error!Motions {
         const n: usize = config.capacity;
-        const mem = try gpa.alignedAlloc(u8, .@"64", Columns.carve(n, null).bytes);
+        // A quarter of the capacity, rounded up, unless the caller says otherwise.
+        const gn: usize = @min(config.general_capacity orelse config.capacity / 4 + @intFromBool(config.capacity % 4 != 0), config.capacity);
+        const mem = try gpa.alignedAlloc(u8, .@"64", Columns.carve(n, gn, null).bytes);
         errdefer gpa.free(mem);
         const free = try gpa.alloc(u32, n);
         errdefer gpa.free(free);
@@ -719,12 +779,14 @@ pub const Motions = struct {
         errdefer gpa.free(bits);
         @memset(bits, 0);
         const events = try gpa.alloc(Event, config.event_capacity);
-        const col = Columns.carve(n, mem.ptr).cols;
+        const col = Columns.carve(n, gn, mem.ptr).cols;
         @memset(col.generation, 1);
         for (0..n) |i| col.reset(i);
+        for (0..gn) |g| col.resetGeneral(g);
         // The lowest index is handed out first.
         for (free, 0..) |*f, i| f.* = @intCast(config.capacity - 1 - i);
-        return .{ .col = col, .mem = mem, .free = free, .free_len = config.capacity, .bits = bits, .events = events, .rng = Rng.init(config.seed) };
+        for (col.g.free, 0..) |*f, g| f.* = @intCast(gn - 1 - g);
+        return .{ .col = col, .mem = mem, .free = free, .free_len = config.capacity, .gfree_len = @intCast(gn), .bits = bits, .events = events, .rng = Rng.init(config.seed) };
     }
 
     pub fn deinit(m: *Motions, gpa: std.mem.Allocator) void {
@@ -744,14 +806,25 @@ pub const Motions = struct {
         return m.capacity() - m.free_len;
     }
 
+    /// Slots of the general pool: the most sequences and general motions (see `Config.general_capacity`) that can run
+    /// at once.
+    pub fn generalCapacity(m: *const Motions) u32 {
+        return @intCast(m.col.g.free.len);
+    }
+
+    /// General slots in use, finished-but-unread ones included.
+    pub fn generalUsed(m: *const Motions) u32 {
+        return m.generalCapacity() - m.gfree_len;
+    }
+
     // ---- starting ------------------------------------------------------------------------------------------------
 
     /// Starts a motion; it first advances on the next `step`. `error.CapacityExceeded` when no slot is free.
     pub fn start(m: *Motions, spec: Spec) Error!Handle {
         try validate(spec, false);
-        const i = try m.alloc();
-        m.arm(i, spec, false, false);
-        return m.handleOf(i);
+        const s = try m.alloc(!plainTween(spec));
+        m.arm(s, spec, false, false);
+        return m.handleOf(s.i);
     }
 
     /// Starts an empty sequence. Fill it with `append`, `join` and `insert` before its first step. `Options.delay`,
@@ -760,9 +833,9 @@ pub const Motions = struct {
         const spec: Spec = .{ .opt = opt };
         try validate(spec, true);
         if (opt.loop_type == .incremental) return error.InvalidArgument;
-        const i = try m.alloc();
-        m.arm(i, spec, true, false);
-        return m.handleOf(i);
+        const s = try m.alloc(true);
+        m.arm(s, spec, true, false);
+        return m.handleOf(s.i);
     }
 
     /// Adds a motion to `seq` and returns its handle (read its value with `read` or `get`). An item takes its timing from
@@ -772,10 +845,10 @@ pub const Motions = struct {
         try validate(spec, false);
         if (spec.opt.loops == .infinite or !plainItem(spec.opt)) return error.InvalidArgument;
         const start_time = try m.placement(parent, at);
-        const i = try m.alloc();
-        m.arm(i, spec, false, true);
-        m.adopt(parent, i, start_time);
-        return m.handleOf(i);
+        const s = try m.alloc(true);
+        m.arm(s, spec, false, true);
+        m.adopt(parent, s.i, start_time);
+        return m.handleOf(s.i);
     }
 
     pub fn append(m: *Motions, seq: Handle, spec: Spec) Error!Handle {
@@ -797,12 +870,12 @@ pub const Motions = struct {
         const c = &m.col;
         const parent = try m.openSequence(seq);
         const ci = m.slotIndex(child) orelse return error.InvalidHandle;
-        if (!c.is_seq[ci] or c.flags[ci].state != .active or c.parent[ci] != none or ci == parent) return error.InvalidHandle;
-        if (c.started[ci] or c.elapsed[ci] != 0) return error.SequenceStarted;
+        if (!c.isSeq(ci) or c.flags[ci].state != .active or c.parentOf(ci) != none or ci == parent) return error.InvalidHandle;
+        if (c.g.started[c.gen_of[ci]] or c.elapsed[ci] != 0) return error.SequenceStarted;
         const fl = c.flags[ci];
         if (c.loops[ci] == 0 or fl.real_clock or c.user[ci] != 0 or fl.loop_events) return error.InvalidArgument;
         var up: u32 = parent;
-        while (up != none) : (up = c.parent[up]) if (up == ci) return error.InvalidArgument;
+        while (up != none) : (up = c.parentOf(up)) if (up == ci) return error.InvalidArgument;
         const start_time = try m.placement(parent, at);
         // The child's holders (bound items) now hold the timeline it became part of.
         const holds = std.math.add(u16, c.holds[parent], c.holds[ci]) catch return error.InvalidArgument;
@@ -823,7 +896,7 @@ pub const Motions = struct {
     /// is queued. Returns false for a stale handle, a finished motion or an item inside a sequence.
     pub fn cancel(m: *Motions, h: Handle) bool {
         const i = m.slotIndex(h) orelse return false;
-        if (m.col.flags[i].state != .active or m.col.parent[i] != none) return false;
+        if (m.col.flags[i].state != .active or m.col.parentOf(i) != none) return false;
         m.push(.cancelled, i);
         m.release(i);
         return true;
@@ -834,7 +907,7 @@ pub const Motions = struct {
     pub fn complete(m: *Motions, h: Handle) bool {
         const i = m.slotIndex(h) orelse return false;
         const c = &m.col;
-        if (c.flags[i].state != .active or c.parent[i] != none or c.loops[i] == 0) return false;
+        if (c.flags[i].state != .active or c.parentOf(i) != none or c.loops[i] == 0) return false;
         if (c.dense_of[i] != none) m.denseRemove(i, true);
         c.elapsed[i] = c.total(i);
         m.settle(i);
@@ -894,7 +967,7 @@ pub const Motions = struct {
         const ia = m.slotIndex(a) orelse return false;
         const ib = m.slotIndex(b) orelse return false;
         const ra = m.rootOf(ia);
-        return ra == m.rootOf(ib) and m.col.is_seq[ra] and ia != ra and ib != ra;
+        return ra == m.rootOf(ib) and m.col.isSeq(ra) and ia != ra and ib != ra;
     }
 
     /// Seconds in one pass from the start of the root timeline to the place of `h` in it: the offsets along the way plus
@@ -904,7 +977,7 @@ pub const Motions = struct {
         const c = &m.col;
         var at = m.slotIndex(h) orelse return null;
         var sum: f64 = 0;
-        while (c.parent[at] != none) : (at = c.parent[at]) sum += c.offset[at] + @as(f64, c.delay[c.parent[at]]);
+        while (c.parentOf(at) != none) : (at = c.parentOf(at)) sum += c.g.offset[c.gen_of[at]] + @as(f64, c.delay[c.parentOf(at)]);
         return sum;
     }
 
@@ -921,7 +994,7 @@ pub const Motions = struct {
         const c = &m.col;
         const fl = c.flags[i];
         if (fl.mode != .item) {
-            if (c.is_seq[i]) return null;
+            if (c.isSeq(i)) return null;
             // A root tween keeps no derived state: it is reached once its delay is over, and starts at its delay. The `0.0 +`
             // is the root's base and offset in `evalAt`: it turns a delay of -0.0 into +0.0, as for every other slot.
             const delay: f64 = c.delay[i];
@@ -931,8 +1004,9 @@ pub const Motions = struct {
             const phase: Phase = if (fl.state == .done) .settled else if (!reached) .pending else .running;
             return .{ .kind = c.kind[i], .phase = phase, .reached = reached, .start = 0.0 + delay, .lanes = if (k != none) denseLanes(&c.dn, k) else c.lanes(i) };
         }
-        const phase: Phase = if (c.flags[m.rootOf(i)].state == .done) .settled else if (!c.started[i]) .pending else .running;
-        return .{ .kind = c.kind[i], .phase = phase, .reached = c.reached[i], .start = c.start[i], .lanes = c.lanes(i) };
+        const g = c.gen_of[i];
+        const phase: Phase = if (c.flags[m.rootOf(i)].state == .done) .settled else if (!c.g.started[g]) .pending else .running;
+        return .{ .kind = c.kind[i], .phase = phase, .reached = c.g.reached[g], .start = c.g.start[g], .lanes = c.lanes(i) };
     }
 
     /// The value a motion or an item of a sequence ends on, computed from its spec: a tween's value at the end of its last
@@ -942,19 +1016,19 @@ pub const Motions = struct {
     pub fn endLanes(m: *const Motions, h: Handle) ?[4]f32 {
         const i = m.slotIndex(h) orelse return null;
         const c = &m.col;
-        if (c.is_seq[i]) return null;
+        if (c.isSeq(i)) return null;
         if (c.loops[i] == 0) return null;
         const count = c.loops[i];
-        var up = c.parent[i];
-        while (up != none) : (up = c.parent[up]) if (c.loops[up] != 1) return null;
+        var up = c.parentOf(i);
+        while (up != none) : (up = c.parentOf(up)) if (c.loops[up] != 1) return null;
         const from = [4]f32{ c.from[0][i], c.from[1][i], c.from[2][i], c.from[3][i] };
-        switch (c.shape[i]) {
+        switch (c.shapeOf(i)) {
             .punch, .shake => return from,
             .tween => {
                 const lt = c.flags[i].loop_type;
                 const odd_yoyo = lt == .yoyo and (count - 1) & 1 == 1;
                 const t: f32 = if (odd_yoyo) 0 else 1;
-                const e = if (c.curve[i]) |cv| cv.evaluate(t) else easeProgress(c.ease[i], t);
+                const e = if (c.curveOf(i)) |cv| cv.evaluate(t) else easeProgress(c.ease[i], t);
                 const k: f32 = if (lt == .incremental) @floatFromInt(count - 1) else 0;
                 var out: [4]f32 = undefined;
                 for (&out, 0..) |*v, l| v.* = c.from[l][i] + c.delta[l][i] * (e + k);
@@ -1108,7 +1182,7 @@ pub const Motions = struct {
 
     /// A finished slot: freed unless it belongs to a sequence or is held.
     inline fn stepDone(m: *Motions, noalias c: *const Columns, n: usize) void {
-        if (c.parent[n] == none and c.holds[n] == 0) m.release(@intCast(n));
+        if (c.parentOf(n) == none and c.holds[n] == 0) m.release(@intCast(n));
     }
 
     /// A running general root (a sequence, a punch, a shake, a tween on a curve).
@@ -1116,7 +1190,9 @@ pub const Motions = struct {
         const i: u32 = @intCast(n);
         const fl = w.flags[n];
         // An endless sequence without an item, or with only zero-length ones, has nothing to repeat: it ends here as cancelled.
-        if (w.loops[n] == 0 and w.is_seq[n] and !(w.length[n] > 0)) {
+        const g = w.gen_of[n];
+        std.debug.assert(g != none);
+        if (w.loops[n] == 0 and w.is_seq[g] and !(w.length[g] > 0)) {
             m.push(.cancelled, i);
             m.release(i);
             return 0;
@@ -1395,22 +1471,42 @@ pub const Motions = struct {
         }
     }
 
-    fn alloc(m: *Motions) Error!u32 {
+    /// A root tween without a curve and with a duration above zero: the only motion that runs among the packed tweens and
+    /// needs no general slot.
+    fn plainTween(spec: Spec) bool {
+        return spec.shape == .tween and spec.opt.curve == null and spec.opt.duration > 0;
+    }
+
+    /// A main slot and the slot in the general pool that goes with it (`none` for a plain tween).
+    const Slots = struct { i: u32, g: u32 };
+
+    /// Takes a slot, and a general one when `general`. `error.CapacityExceeded` takes nothing.
+    fn alloc(m: *Motions, general: bool) Error!Slots {
+        if (general and m.gfree_len == 0) {
+            m.reap();
+            if (m.gfree_len == 0) return error.CapacityExceeded;
+        }
         if (m.free_len == 0) m.reap();
         if (m.free_len == 0) return error.CapacityExceeded;
         m.free_len -= 1;
         const i = m.free[m.free_len];
         m.high = @max(m.high, i + 1);
-        return i;
+        var g: u32 = none;
+        if (general) {
+            m.gfree_len -= 1;
+            g = m.col.g.free[m.gfree_len];
+        }
+        return .{ .i = i, .g = g };
     }
 
     /// Frees finished motions nobody has stepped past yet, to make room. Held ones stay.
     fn reap(m: *Motions) void {
         const c = &m.col;
-        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.parent[n] == none and c.holds[n] == 0) m.release(@intCast(n));
+        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.parentOf(n) == none and c.holds[n] == 0) m.release(@intCast(n));
     }
 
-    fn arm(m: *Motions, i: u32, spec: Spec, is_seq: bool, item: bool) void {
+    fn arm(m: *Motions, s: Slots, spec: Spec, is_seq: bool, item: bool) void {
+        const i = s.i;
         const o = spec.opt;
         const c = &m.col;
         const tween = spec.shape == .tween;
@@ -1427,7 +1523,6 @@ pub const Motions = struct {
             } else false,
             else => true,
         };
-        c.wide[i] = wide;
         c.delay[i] = o.delay;
         c.duration[i] = o.duration;
         c.loops[i] = switch (o.loops) {
@@ -1448,12 +1543,21 @@ pub const Motions = struct {
         c.kind[i] = spec.kind;
         c.ease[i] = o.ease;
         c.user[i] = o.user;
-        c.curve[i] = o.curve;
-        c.shape[i] = spec.shape;
-        c.is_seq[i] = is_seq;
-        c.frequency[i] = o.frequency;
-        c.damping[i] = o.damping;
-        c.seed[i] = if (spec.shape == .shake) (if (o.seed != 0) o.seed else m.rng.next()) else 0;
+        // A plain tween (`plainTween`) has no general slot; every other motion has one.
+        std.debug.assert((s.g == none) == (fast and o.duration > 0));
+        if (s.g != none) {
+            const g = s.g;
+            c.resetGeneral(g);
+            c.gen_of[i] = g;
+            const x = &c.g;
+            x.wide[g] = wide;
+            x.curve[g] = o.curve;
+            x.shape[g] = spec.shape;
+            x.is_seq[g] = is_seq;
+            x.frequency[g] = o.frequency;
+            x.damping[g] = o.damping;
+            x.seed[g] = if (spec.shape == .shake) (if (o.seed != 0) o.seed else m.rng.next()) else 0;
+        }
         if (!is_seq) _ = evalAt(&m.col, i, 0, false, 0);
         // A zero-length tween has no pass to vectorize (`passOf`): it steps as a general root and ends on its first step.
         if (fast and o.duration > 0) m.denseInsert(i) else if (!item) m.setBit(gen_set, i);
@@ -1471,18 +1575,24 @@ pub const Motions = struct {
 
     fn rootOf(m: *const Motions, i: u32) u32 {
         var at = i;
-        while (m.col.flags[at].mode == .item) at = m.col.parent[at];
+        while (m.col.flags[at].mode == .item) at = m.col.g.parent[m.col.gen_of[at]];
         return at;
     }
 
-    /// Frees a slot and, for a sequence, all of its items.
+    /// Frees a slot, its general slot and, for a sequence, all of its items.
     fn release(m: *Motions, i: u32) void {
         const c = &m.col;
-        var ch = c.first[i];
-        while (ch != none) {
-            const next = c.next[ch];
-            m.release(ch);
-            ch = next;
+        const g = c.gen_of[i];
+        if (g != none) {
+            var ch = c.g.first[g];
+            while (ch != none) {
+                const next = c.g.next[c.gen_of[ch]];
+                m.release(ch);
+                ch = next;
+            }
+            c.gen_of[i] = none;
+            c.g.free[m.gfree_len] = g;
+            m.gfree_len += 1;
         }
         if (c.dense_of[i] != none) m.denseRemove(i, false);
         m.clearBit(gen_set, i);
@@ -1515,30 +1625,35 @@ pub const Motions = struct {
     fn openSequence(m: *Motions, seq: Handle) Error!u32 {
         const i = m.slotIndex(seq) orelse return error.InvalidHandle;
         const c = &m.col;
-        if (!c.is_seq[i] or c.flags[i].state != .active or c.parent[i] != none) return error.InvalidHandle;
-        if (c.started[i] or c.elapsed[i] != 0) return error.SequenceStarted;
+        if (!c.isSeq(i) or c.flags[i].state != .active or c.parentOf(i) != none) return error.InvalidHandle;
+        if (c.g.started[c.gen_of[i]] or c.elapsed[i] != 0) return error.SequenceStarted;
         return i;
     }
 
     fn placement(m: *const Motions, parent: u32, at: Placement) Error!f64 {
+        const x = &m.col.g;
+        const g = m.col.gen_of[parent];
         return switch (at) {
-            .append => m.col.length[parent],
-            .join => m.col.cursor[parent],
+            .append => x.length[g],
+            .join => x.cursor[g],
             .insert => |t| if (std.math.isFinite(t) and t >= 0) t else error.InvalidArgument,
         };
     }
 
     fn adopt(m: *Motions, parent: u32, ch: u32, start_time: f64) void {
         const c = &m.col;
+        const x = &c.g;
+        const gp = c.gen_of[parent];
+        const gc = c.gen_of[ch];
         c.flags[ch].mode = .item;
         m.clearBit(gen_set, ch);
-        c.parent[ch] = parent;
-        c.offset[ch] = start_time;
-        c.next[ch] = none;
-        if (c.last[parent] == none) c.first[parent] = ch else c.next[c.last[parent]] = ch;
-        c.last[parent] = ch;
-        c.cursor[parent] = start_time;
-        c.length[parent] = @max(c.length[parent], start_time + c.total(ch));
+        x.parent[gc] = parent;
+        x.offset[gc] = start_time;
+        x.next[gc] = none;
+        if (x.last[gp] == none) x.first[gp] = ch else x.next[c.gen_of[x.last[gp]]] = ch;
+        x.last[gp] = ch;
+        x.cursor[gp] = start_time;
+        x.length[gp] = @max(x.length[gp], start_time + c.total(ch));
         // The new item shows its start until the sequence reaches it.
         _ = evalAt(&m.col, ch, -1 - start_time, false, 0);
     }
@@ -1618,9 +1733,9 @@ fn startGeneralPair(a: *Motions, b: *Motions, ha: []Handle, hb: []Handle, rng: *
 
 fn equalSteps(eases: []const Ease, mixed: bool) !void {
     const gpa = std.testing.allocator;
-    var a = try Motions.init(gpa, .{ .capacity = 203, .event_capacity = 40 });
+    var a = try Motions.init(gpa, .{ .capacity = 203, .general_capacity = 203, .event_capacity = 40 });
     defer a.deinit(gpa);
-    var b = try Motions.init(gpa, .{ .capacity = 203, .event_capacity = 40 });
+    var b = try Motions.init(gpa, .{ .capacity = 203, .general_capacity = 203, .event_capacity = 40 });
     defer b.deinit(gpa);
     var rng = Rng.init(7);
     var ha: [203]Handle = undefined;

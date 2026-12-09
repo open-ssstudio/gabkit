@@ -189,7 +189,7 @@ inline fn readValue(bank: *const Motions, comptime which: Case, h: Handle, old: 
 
 fn run(io: std.Io, gpa: std.mem.Allocator, comptime which: Case, n: u32, counter: Counter, sink: *f32) !void {
     const capacity: u32 = if (which == .sparse) 64_000 else n;
-    var bank = try Motions.init(gpa, .{ .capacity = capacity, .event_capacity = 64, .seed = 1 });
+    var bank = try Motions.init(gpa, .{ .capacity = capacity, .general_capacity = capacity, .event_capacity = 64, .seed = 1 });
     defer bank.deinit(gpa);
     const hs = try gpa.alloc(Handle, capacity);
     defer gpa.free(hs);

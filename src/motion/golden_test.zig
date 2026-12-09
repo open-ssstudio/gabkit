@@ -101,7 +101,7 @@ test "mixed scenario hash, scalar specs with zero extra lanes" {
 
 fn scenarioHash(clean: bool) !u64 {
     const gpa = std.testing.allocator;
-    var b = try Motions.init(gpa, .{ .capacity = 160, .event_capacity = 12, .seed = 99 });
+    var b = try Motions.init(gpa, .{ .capacity = 160, .general_capacity = 160, .event_capacity = 12, .seed = 99 });
     defer b.deinit(gpa);
     var rng = Rng.init(0xfeed);
     var hs: Hasher = .{};
@@ -270,7 +270,7 @@ fn putAll(hs: *Hasher, b: *const Motions, h: Handle) !void {
 
 fn denseHash() !u64 {
     const gpa = std.testing.allocator;
-    var b = try Motions.init(gpa, .{ .capacity = 520, .event_capacity = 24, .seed = 7 });
+    var b = try Motions.init(gpa, .{ .capacity = 520, .general_capacity = 520, .event_capacity = 24, .seed = 7 });
     defer b.deinit(gpa);
     var rng = Rng.init(0xd3a5e);
     var hs: Hasher = .{};
@@ -326,7 +326,7 @@ test "dense scenario hash" {
 }
 
 test "a delay of -0.0 reads as +0.0 at start, as every other slot does" {
-    var b = try Motions.init(std.testing.allocator, .{ .capacity = 4 });
+    var b = try Motions.init(std.testing.allocator, .{ .capacity = 4, .general_capacity = 4 });
     defer b.deinit(std.testing.allocator);
     const h = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1, .delay = -0.0 }));
     const r = b.read(h).?;
@@ -340,7 +340,7 @@ test "a delay of -0.0 reads as +0.0 at start, as every other slot does" {
 
 test "the high-water mark follows the used slots: freed top slots are trimmed and reused" {
     const gpa = std.testing.allocator;
-    var b = try Motions.init(gpa, .{ .capacity = 8 });
+    var b = try Motions.init(gpa, .{ .capacity = 8, .general_capacity = 8 });
     defer b.deinit(gpa);
     var a: [8]Handle = undefined;
     for (&a) |*h| h.* = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 10 }));
