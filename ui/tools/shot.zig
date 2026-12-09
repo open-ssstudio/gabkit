@@ -119,7 +119,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         try renderer.setTexture(id, texture);
     }
     var pass: usize = 0;
-    var out_path: []const u8 = args[4];
+    var out_path: [:0]const u8 = args[4];
     while (true) : (pass += 1) {
         const frame = try screen.frame();
         try renderer.prepare(frame.list, assets);
@@ -140,7 +140,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         if (pass == 1) break;
         try screen.useFontSet(&engine, set);
         const stem = if (std.mem.endsWith(u8, args[4], ".png")) args[4][0 .. args[4].len - 4] else args[4];
-        out_path = try std.fmt.allocPrint(init.arena.allocator(), "{s}-{s}.png", .{ stem, set });
+        out_path = try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}-{s}.png", .{ stem, set }, 0);
     }
     if (rects_path) |path| {
         var json: Io.Writer.Allocating = .init(a);
