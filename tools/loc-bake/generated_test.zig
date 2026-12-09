@@ -107,3 +107,36 @@ test "tables and keys named like generated locals compile and resolve" {
     try clash.text_args.UI.catalog(&vi, &args, &buf, 0.5);
     try t.expectEqual(@as(?usize, 0), clash.localeIndex("en"));
 }
+
+const shop = @import("baked_plural");
+
+test "plural keys: one enum member, a typed accessor that picks the form, and the category" {
+    var en = try shop.load(@embedFile("blob_plural_en"));
+    var ru = try shop.load(@embedFile("blob_plural_ru"));
+    var ja = try shop.load(@embedFile("blob_plural_ja"));
+    var buf: [64]u8 = undefined;
+    // A plural key is one entry, whatever the number of rows in the sheet.
+    try t.expectEqual(@as(u32, 3), shop.entry_count);
+    try t.expectEqualStrings("{0} apples", en.text(shop.Shop.apples));
+    try t.expectEqualStrings("1 apple", try shop.fmt.Shop.apples(&en, &buf, 1));
+    try t.expectEqualStrings("0 apples", try shop.fmt.Shop.apples(&en, &buf, 0));
+    try t.expectEqualStrings("21 \u{44f}\u{431}\u{43b}\u{43e}\u{43a}\u{43e}", try shop.fmt.Shop.apples(&ru, &buf, 21));
+    try t.expectEqualStrings("3 \u{44f}\u{431}\u{43b}\u{43e}\u{43a}\u{430}", try shop.fmt.Shop.apples(&ru, &buf, 3));
+    try t.expectEqualStrings("5 \u{44f}\u{431}\u{43b}\u{43e}\u{43a}", try shop.fmt.Shop.apples(&ru, &buf, 5));
+    try t.expectEqualStrings("5\u{500b}\u{306e}\u{308a}\u{3093}\u{3054}", try shop.fmt.Shop.apples(&ja, &buf, 5));
+    // The count of `left` is argument 1, a float, and the `one` form leaves it out.
+    try t.expectEqualStrings("Last {0}", en.pluralPlain(en.find("Shop.left").?, .one));
+    try t.expectEqualStrings("2 sword left", try shop.fmt.Shop.left(&en, &buf, "sword", 2));
+    try t.expectEqualStrings("Last sword", try shop.fmt.Shop.left(&en, &buf, "sword", 1));
+    // `text_args` fills the arguments and returns the form for `setTextArgsForm`.
+    var args: loc.TextArgs = @splat(null);
+    try t.expectEqual(loc.Category.few, try shop.text_args.Shop.apples(&ru, &args, &buf, 23));
+    try t.expectEqualStrings("23", args[0].?);
+    try t.expectEqual(loc.Category.one, try shop.text_args.Shop.apples(&en, &args, &buf, 1));
+    try t.expectEqual(loc.Category.other, try shop.text_args.Shop.apples(&ja, &args, &buf, 1));
+    // The Russian `many` form of `left` has no translation: it shows the Russian `other`, and the entry is missing.
+    try t.expect(ru.isMissing(ru.find("Shop.left").?));
+    try t.expect(!ru.isMissing(ru.find("Shop.apples").?));
+    try t.expectEqualStrings(ru.pluralPlain(ru.find("Shop.left").?, .other), ru.pluralPlain(ru.find("Shop.left").?, .many));
+    try t.expect(ru.pluralRules().mask() & (1 << @intFromEnum(loc.Category.few)) != 0);
+}

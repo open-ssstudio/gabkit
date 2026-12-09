@@ -13,6 +13,8 @@ pub const Table = struct {
     docs: []const []const u8,
     /// Per key: the dynamic params, sorted by index.
     dynamic: []const ?[]const Param,
+    /// Per key: the count argument of a plural key, null for a plain one.
+    plural: []const ?u8,
 };
 pub const Locale = struct { code: []const u8, name: []const u8, file: []const u8, pseudo: bool };
 pub const Input = struct {
@@ -82,8 +84,9 @@ fn write(w: *std.Io.Writer, in: Input) std.Io.Writer.Error!void {
 
     for (in.tables) |t| {
         try w.print("/// Table `{f}`: {d} keys.\npub const {f} = enum(u32) {{\n", .{ std.zig.fmtString(t.name), t.keys.len, std.zig.fmtId(t.name) });
-        for (t.keys, t.docs) |key, text| {
+        for (t.keys, t.docs, t.plural) |key, text, count| {
             try doc(w, "    ", text);
+            if (count) |n| try w.print("    ///\n    /// A plural key: argument {{{d}}} picks the form. The text above is its `other` form.\n", .{n});
             try w.print("    {f},\n", .{std.zig.fmtId(key)});
         }
         try w.print("\n    /// The id of the first key; `Catalog.text` adds the key's ordinal.\n    pub const gk_loc_base: u32 = {d};\n}};\n\n", .{t.first});
@@ -107,9 +110,19 @@ fn write(w: *std.Io.Writer, in: Input) std.Io.Writer.Error!void {
         \\/// The same arguments for `NodeHandle.setTextArgs`: fills `out` (cleared first) with finished strings, each
         \\/// number formatted with its `{n:SPEC}` specifier and the catalog's number symbols. They live in `buf` or, for
         \\/// string arguments, in the caller's own bytes. `setTextArgs` copies them.
-        \\pub const text_args = struct {
         \\
     );
+    var plural_keys = false;
+    for (in.tables) |t| for (t.plural) |p| if (p != null) {
+        plural_keys = true;
+    };
+    if (plural_keys) try w.writeAll(
+        \\///
+        \\/// A plural key returns the form its count selects as a `gk_loc.Category`: pass it on with
+        \\/// `NodeHandle.setTextArgsForm(&out, @intFromEnum(form))`, so the rich text shows that form.
+        \\
+    );
+    try w.writeAll("pub const text_args = struct {\n");
     for (in.tables) |t| try writeDynamic(w, t, .args);
     try w.writeAll("};\n");
 }
@@ -121,7 +134,7 @@ fn writeDynamic(w: *std.Io.Writer, t: Table, comptime kind: enum { text, args })
     };
     if (!any) return;
     try w.print("    pub const {f} = struct {{\n", .{std.zig.fmtId(t.name)});
-    for (t.keys, t.dynamic, t.docs, 0..) |key, maybe, text, i| {
+    for (t.keys, t.dynamic, t.docs, t.plural, 0..) |key, maybe, text, count, i| {
         const params = maybe orelse continue;
         try doc(w, "        ", text);
         try w.print("        pub fn {f}(", .{std.zig.fmtId(key)});
@@ -132,7 +145,7 @@ fn writeDynamic(w: *std.Io.Writer, t: Table, comptime kind: enum { text, args })
         for (params) |p| try w.print(", gk_arg{d}: {s}", .{ p.index, zigType(p.type) });
         switch (kind) {
             .text => try w.writeAll(") gk_loc.FormatError![]u8 {\n"),
-            .args => try w.writeAll(") gk_loc.FormatError!void {\n"),
+            .args => try w.writeAll(if (count != null) ") gk_loc.FormatError!gk_loc.Category {\n" else ") gk_loc.FormatError!void {\n"),
         }
         const id = t.first + @as(u32, @intCast(i));
         switch (kind) {
@@ -142,9 +155,12 @@ fn writeDynamic(w: *std.Io.Writer, t: Table, comptime kind: enum { text, args })
                 try w.writeAll(" }, gk_buf);\n");
             },
             .args => {
-                try w.print("            return gk_catalog.textArgs(@as(gk_loc.Id, {d}), &.{{ ", .{id});
+                try w.print("            {s}gk_catalog.textArgs(@as(gk_loc.Id, {d}), &.{{ ", .{ if (count != null) "try " else "return ", id });
                 for (params, 0..) |p, n| try w.print("{s}.{{ .{s} = gk_arg{d} }}", .{ if (n == 0) "" else ", ", p.type, p.index });
                 try w.writeAll(" }, gk_out, gk_buf);\n");
+                if (count) |n| try w.print("            return gk_catalog.category(@as(gk_loc.Id, {d}), .{{ .{s} = gk_arg{d} }});\n", .{ id, for (params) |p| {
+                    if (p.index == n) break if (std.mem.eql(u8, p.type, "int")) "int" else "float";
+                } else "int", n });
             },
         }
         try w.writeAll("        }\n");

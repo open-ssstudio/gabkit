@@ -8,6 +8,7 @@ test {
     _ = @import("pseudo.zig");
     _ = @import("gen.zig");
     _ = @import("outputs.zig");
+    _ = @import("plurals.zig");
 }
 
 const fx = struct {
@@ -642,4 +643,203 @@ test "the fixture's vi-VN number symbols and its {0:P} entry" {
     try t.expectEqualStrings("Th\u{1b0}\u{1edf}ng 25,5% cho 12.345,6 v\u{e0}ng (h\u{1ea1}ng 007)", try vi.format(vi.find("Combat.bonus").?, &args, &buf));
     var ja = try loc.Catalog.load(blobOf(result, "ja"));
     try t.expect(ja.numberSymbols().isDefault());
+}
+
+// ---- plurals -----------------------------------------------------------------------------------------------
+
+const plural_header = "Key,en,ru,ja\n";
+const plural_languages =
+    \\{ "version": 1, "source": "en", "locales": [ { "code": "en", "name": "E" }, { "code": "ru", "name": "R" }, { "code": "ja", "name": "J" } ] }
+;
+const plural_dynamic =
+    \\{ "schemaVersion": 1, "tables": [ { "key": "ui", "output": "UI.csv", "entries": [
+    \\  { "key": "apples", "params": [ { "index": 0, "dataType": "int", "plural": true } ] }
+    \\] } ] }
+;
+
+fn bakePlural(a: std.mem.Allocator, rows: []const u8, dynamic: ?[]const u8) !bake.Result {
+    const csv = try std.fmt.allocPrint(a, "{s}{s}", .{ plural_header, rows });
+    return bake.bake(a, .{
+        .languages_json = plural_languages,
+        .dynamic_json = dynamic,
+        .tables = &.{.{ .name = "UI", .csv = csv }},
+    }, .{ .pseudo = true, .length = true });
+}
+
+const apples_rows =
+    \\title,Shop,Магазин,ショップ
+    \\apples#many,,{0} яблок,
+    \\apples#other,{0} apples,{0} яблока*,{0}個
+    \\apples#few,,{0} яблока,
+    \\apples#one,One apple,{0} яблоко,
+    \\after,After,После,後
+    \\
+;
+
+test "plural rows become one entry whose forms follow each language's rules" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakePlural(arena.allocator(), apples_rows, plural_dynamic);
+    try t.expectEqual(@as(u32, 0), r.errors);
+    var en = try loc.Catalog.load(blobOf(r, "en"));
+    var ru = try loc.Catalog.load(blobOf(r, "ru"));
+    var ja = try loc.Catalog.load(blobOf(r, "ja"));
+    // Keys keep the place of their `other` row, whatever the order of the form rows.
+    try t.expectEqual(@as(u32, 3), en.entryCount());
+    try t.expectEqual(@as(loc.Id, 1), en.find("UI.apples").?);
+    try t.expectEqual(@as(loc.Id, 2), en.find("UI.after").?);
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("One apple", try en.format(1, &.{.{ .int = 1 }}, &buf));
+    try t.expectEqualStrings("2 apples", try en.format(1, &.{.{ .int = 2 }}, &buf));
+    try t.expectEqualStrings("22 яблока", try ru.format(1, &.{.{ .int = 22 }}, &buf));
+    try t.expectEqualStrings("25 яблок", try ru.format(1, &.{.{ .int = 25 }}, &buf));
+    try t.expectEqualStrings("1.5 яблока*", try ru.format(1, &.{.{ .float = 1.5 }}, &buf));
+    try t.expectEqualStrings("7個", try ja.format(1, &.{.{ .int = 7 }}, &buf));
+    // English has no `few`, so the Russian row is not part of its blob; Japanese has only `other`.
+    try t.expectEqual(@as(u8, 0b100010), en.pluralRules().mask());
+    try t.expectEqual(@as(u8, 0b111010), ru.pluralRules().mask());
+    try t.expectEqual(@as(u8, 0b100000), ja.pluralRules().mask());
+    try t.expect(!en.isMissing(1) and !ru.isMissing(1) and !ja.isMissing(1));
+    // The schema is the same in every language, preview locales included, which keep the source's forms.
+    try t.expectEqual(en.schemaHash(), ru.schemaHash());
+    var pseudo = try loc.Catalog.load(blobOf(r, "pseudo"));
+    try t.expectEqual(en.schemaHash(), pseudo.schemaHash());
+    try t.expectEqual(en.pluralRules().mask(), pseudo.pluralRules().mask());
+    try t.expect(pseudo.pluralMarkup(1, .one).len > "One apple".len);
+    var length = try loc.Catalog.load(blobOf(r, "length"));
+    try t.expect(std.mem.startsWith(u8, length.pluralMarkup(1, .one), "One apple~"));
+    // A catalog with no plural row is still the version 1 format.
+    const plain = try bakeUi(arena.allocator(), "k,a,b,c\n");
+    try t.expectEqual(@as(u16, 1), loc.layout.rd16(blobOf(plain, "en"), loc.layout.h.version));
+}
+
+test "a language needs a row for each category it has, and every key an `other` row" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Russian needs `few` and `many`.
+    const lacking = try bakePlural(a, "k#one,One,Один,\nk#other,Many,Много,多\n", null);
+    try expectDiag(lacking, "UI", "k", "", 0, "needs a row 'k#few': ru has that form");
+    try expectDiag(lacking, "UI", "k", "", 0, "needs a row 'k#many': ru has that form");
+    const no_other = try bakePlural(a, "k#one,One,Один,\n", null);
+    try expectDiag(no_other, "UI", "k#one", "", 0, "no 'k#other' row");
+    const twice = try bakePlural(a, "k#other,A,B,C\nk#other,A,B,C\n", null);
+    try expectDiag(twice, "UI", "k#other", "", 0, "duplicate key");
+    const both = try bakePlural(a, "k,A,B,C\nk#other,A,B,C\n", null);
+    try expectDiag(both, "UI", "k", "", 0, "duplicate key");
+}
+
+test "a form may leave out the count but not any other argument or icon" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dynamic =
+        \\{ "schemaVersion": 1, "tables": [ { "key": "ui", "output": "UI.csv", "entries": [
+        \\  { "key": "k", "params": [ { "index": 0, "dataType": "string" }, { "index": 1, "dataType": "int", "plural": true } ] }
+        \\] } ] }
+    ;
+    const ok = try bakePlural(a,
+        \\k#one,Last {0},Один {0},
+        \\k#few,,{1} {0},
+        \\k#many,,{1} {0},
+        \\k#other,{1} {0},{1} {0},{1}{0}
+        \\
+    , dynamic);
+    try t.expectEqual(@as(u32, 0), ok.errors);
+    const bad = try bakePlural(a,
+        \\k#one,Last,Один {0},
+        \\k#few,,{1} {0},
+        \\k#many,,{1},
+        \\k#other,{1} {0},{1} {0},{1}{0}
+        \\
+    , dynamic);
+    try expectDiag(bad, "UI", "k#one", "en", 2, "missing argument");
+    try expectDiag(bad, "UI", "k#many", "ru", 3, "missing argument");
+}
+
+test "missing forms are reported by row and fall back to the language's own other" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakePlural(arena.allocator(),
+        \\k#one,One,Один,
+        \\k#few,,,
+        \\k#many,,Много,
+        \\k#other,Many,Другие,多
+        \\
+    , null);
+    try t.expectEqual(@as(u32, 0), r.errors);
+    try t.expectEqual(@as(u32, 1), r.missing_cells);
+    try t.expectEqualStrings("UI\tk#few\tru\n", r.report[std.mem.indexOf(u8, r.report, "UI\t").?..]);
+    var ru = try loc.Catalog.load(blobOf(r, "ru"));
+    try t.expect(ru.isMissing(0));
+    try t.expectEqualStrings("Другие", ru.pluralPlain(0, .few));
+    try t.expectEqualStrings("Один", ru.pluralPlain(0, .one));
+    // With the key as fallback, a missing form shows the row it is in.
+    const keyed = try bake.bake(arena.allocator(), .{
+        .languages_json = plural_languages,
+        .tables = &.{.{ .name = "UI", .csv = plural_header ++ "k#one,One,Один,\nk#few,,,\nk#many,,Много,\nk#other,Many,,多\n" }},
+    }, .{ .fallback = .key });
+    var ru_key = try loc.Catalog.load(blobOf(keyed, "ru"));
+    try t.expectEqualStrings("#UI.k", ru_key.pluralPlain(0, .other));
+    try t.expectEqualStrings("#UI.k#few", ru_key.pluralPlain(0, .few));
+}
+
+test "a language with no CLDR rules needs a plural field, and the field is checked" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = "k#one,One,Une\nk#other,Many,Des\n";
+    const unknown =
+        \\{ "version": 1, "source": "en", "locales": [ { "code": "en", "name": "E" }, { "code": "tlh", "name": "K" } ] }
+    ;
+    const sheet = "Key,en,tlh\n" ++ rows;
+    const r = try bake.bake(a, .{ .languages_json = unknown, .tables = &.{.{ .name = "UI", .csv = sheet }} }, .{});
+    try t.expect(r.errors != 0);
+    var found = false;
+    for (r.diags) |d| if (std.mem.eql(u8, d.locale, "tlh") and std.mem.indexOf(u8, d.message, "no plural rules") != null) {
+        found = true;
+    };
+    try t.expect(found);
+    // Without a plural key the language is fine.
+    const plain = try bake.bake(a, .{ .languages_json = unknown, .tables = &.{.{ .name = "UI", .csv = "Key,en,tlh\nk,One,Une\n" }} }, .{});
+    try t.expectEqual(@as(u32, 0), plain.errors);
+    // The field borrows another language's rules, so `tlh` reads like German: 1 is `one`, 0 is `other`.
+    const borrowed =
+        \\{ "version": 1, "source": "en", "locales": [ { "code": "en", "name": "E" }, { "code": "tlh", "name": "K", "plural": "de" } ] }
+    ;
+    const ok = try bake.bake(a, .{ .languages_json = borrowed, .tables = &.{.{ .name = "UI", .csv = sheet }} }, .{});
+    try t.expectEqual(@as(u32, 0), ok.errors);
+    var c = try loc.Catalog.load(blobOf(ok, "tlh"));
+    try t.expectEqualStrings("Une", c.pluralPlain(0, c.pluralRules().select(.fromInt(1))));
+    try t.expectEqualStrings("Des", c.pluralPlain(0, c.pluralRules().select(.fromInt(0))));
+    const bad =
+        \\{ "version": 1, "source": "en", "locales": [ { "code": "en", "name": "E" }, { "code": "tlh", "name": "K", "plural": "nope" } ] }
+    ;
+    const rejected = try bake.bake(a, .{ .languages_json = bad, .tables = &.{.{ .name = "UI", .csv = sheet }} }, .{});
+    try t.expect(rejected.errors != 0);
+}
+
+test "dynamic.json: the plural param is a number, there is one, and only a plural key has it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sheet = "k#one,One,Один,\nk#few,,Мало,\nk#many,,Много,\nk#other,Many,Другие,多\nplain,P,P,P\n";
+    const words =
+        \\{ "schemaVersion": 1, "tables": [ { "key": "ui", "output": "UI.csv", "entries": [
+        \\  { "key": "k", "params": [ { "index": 0, "dataType": "string", "plural": true } ] }
+        \\] } ] }
+    ;
+    try expectDiag(try bakePlural(a, sheet, words), "UI", "k", "", 0, "must be an int or a float");
+    const on_plain =
+        \\{ "schemaVersion": 1, "tables": [ { "key": "ui", "output": "UI.csv", "entries": [
+        \\  { "key": "plain", "params": [ { "index": 0, "dataType": "int", "plural": true } ] }
+        \\] } ] }
+    ;
+    try expectDiag(try bakePlural(a, sheet, on_plain), "UI", "plain", "", 0, "marked \"plural\"");
+    const two =
+        \\{ "schemaVersion": 1, "tables": [ { "key": "ui", "output": "UI.csv", "entries": [
+        \\  { "key": "k", "params": [ { "index": 0, "dataType": "int", "plural": true }, { "index": 1, "dataType": "int", "plural": true } ] }
+        \\] } ] }
+    ;
+    try expectDiag(try bakePlural(a, sheet, two), "UI", "k", "", 0, "only one param");
 }
