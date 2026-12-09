@@ -13,7 +13,7 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
 
 - Sources are `.ui.zon` files (components, screens, states). Never edit a generated `.ui.zon` (a game may generate them
   with its own generator): change the generator's spec.
-- `addUiBake(b, ui_dep, .{ .project, .out_name, .fonts, .palette, .verify })` returns `.uib`, `.bindings` (a module),
+- `addUiBake(b, ui_dep, .{ .project, .out_name, .fonts, .palette, .rich_names, .verify })` returns `.uib`, `.bindings` (a module),
   `.font_sidecar` and `.binding_source`. Take `ui_dep` from the host's builder with the host's arguments
   (`.renderer = false, .text = true`).
 - Load with `ui.Project.load(gpa, bytes)` or, with a font catalog, `ui.Project.loadWithCatalog(gpa, bytes, catalog)`.

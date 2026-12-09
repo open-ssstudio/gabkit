@@ -111,14 +111,15 @@ files, so put linked assets directly in the source tree. The cache tracks staged
 map and palette files. Editing an unrelated file such as a C# source leaves the staged inputs unchanged.
 
 `project` must hold native `.ui.zon` documents. `baked.binding_source` is the generated Zig file,
-and `baked.font_sidecar` is available when a font map is passed. `palette` and `verify` forward to the
-existing tools. Ship the texture and font files the outputs reference alongside the blob or in the
+and `baked.font_sidecar` is available when a font map is passed. `palette`, `rich_names` and `verify` forward to the
+existing tools. `rich_names` is the `names.zon` of `ui-bake --rich-names` (`<icon=name/>` textures, rich styles and
+text effects, [formats/rich-text.md](formats/rich-text.md)); an icon's `.value` is a PNG path relative to `project`. Ship the texture and font files the outputs reference alongside the blob or in the
 application's asset package. The font map's file paths are copied to the catalog and resolve relative to
 the game's chosen font asset root.
 
 The `test` step runs the dependent-build fixture as part of the UI test suite. To run the fixture on its
-own, use `cd ui && zig build test-consumer`. It bakes a native project, then loads the output through the
-generated bindings in a headless test.
+own, use `cd ui && zig build test-consumer`. It bakes a native project and a project with an icon (`rich_names`), then
+loads the output through the generated bindings in a headless test.
 
 ### Hot reload
 
