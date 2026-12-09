@@ -2743,7 +2743,7 @@ counts and the scene's own build time. The profiler scopes `fx2d.build`, `fx2d.p
 **Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, presented with vsync, taken before `uncap-on` worked on the phone, so the clock was down:
 [dev-loop.md](dev-loop.md#measuring-gpu-time)). `CPU` is the profiled frame CPU (build, prepare, staging, encode); `submit` is another 2.0 ms on this phone for any frame, an empty one
 included, so it is not a cost of the scene. The GPU `busy` ratio is 0.3 to 0.4, so the clock is down: read a difference under 0.5 ms as noise. A profiler build now presents with MAILBOX
-after `gk-ctl profile uncap-on`, which should keep the Mali busy and its clock up (expected `busy` of 0.95 or more, not yet measured on the phone, and an OEM compositor may still pace MAILBOX); new phone rows should say whether they ran with it.
+after `gk-ctl profile uncap-on`, which keeps the Mali busy and its clock up (this scene: `busy` 0.99 and a GPU frame of 5.5 ms instead of 6.0 in 0.2.2 stage 6; another OEM compositor may still pace MAILBOX); new phone rows should say whether they ran with it.
 
 | Variant | GPU (ms) | CPU (ms) | Draws | Vertices | Copied (KB) |
 |---|---:|---:|---:|---:|---:|
@@ -5784,7 +5784,7 @@ const s = host.power.status();   // .thermal: Thermal, .headroom: ?f32, .battery
   once at start, so the first value comes with the first sample, and then once per 10 s (`headroom_gate_ms`; before 0.2.2 the gate was 1.1 s, which on the 1 s sampler meant every 2 s). It keeps the
   last good value between asks, and a NaN keeps that value too (counted as `headroom_nan`; `headroom_asks` counts the asks). The value can therefore be 10 s old or more, and `age_ms` is the age of the sample, not of the value.
   The API reference is looser (it says only that calls much more often than once a second may return NaN). On the test phone (stage 6) all 11 asks in 21 samples returned NaN, the first included. By the guide a NaN on the
-  first ask means the device does not report headroom, so `headroom` stays null there, and a 10 s gate is not expected to change that: `headroom_asks` equal to `headroom_nan` shows it. A device without the method is
+  first ask means the device does not report headroom, so `headroom` stays null there, and the 10 s gate did not change that (0.2.2 stage 6: 7 asks in about 65 s, all NaN): `headroom_asks` equal to `headroom_nan` shows it. A device without the method is
   remembered as having none; null on desktop. With `headroom_forecast_s` above 0 the platform may answer with the current headroom instead of a forecast at this cadence, because a forecast needs a few recent temperature
   samples and the platform may stop sampling between asks (not verified).
 - **Battery**: `SDL_GetPowerInfo` as `Battery` (`unknown on_battery no_battery charging charged`) and a percentage (null
