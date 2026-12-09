@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The Vulkan pipeline cache is now also saved once it is warm: after 120 frames with no new pipeline, a worker thread writes `pipeline-cache.bin` (temporary file, then rename), so an app killed in the foreground keeps what it compiled. Before, only background and quit wrote it. The frame thread pays one atomic load per frame and nothing else. The log line reads `saved N bytes in T ms`. The patched SDL gains `GK_GetVulkanPipelinesCreated`; `docs/host.md` "Pipeline cache" has the rule and the prior art.
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).

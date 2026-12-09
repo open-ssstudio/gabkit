@@ -1439,10 +1439,10 @@ SDL 3.4.20's Vulkan backend creates every graphics and compute pipeline with `VK
 has no property or API to supply one, so a driver recompiles all of them on every launch (resss04 measured about a minute
 of CPU in the Mali-G57 `mali-compiler` thread). The [SDL Vulkan patch](#sdl-vulkan-patch) gives the renderer one
 `VkPipelineCache`, created right after the logical device, used for every `vkCreateGraphicsPipelines` and
-`vkCreateComputePipelines`, destroyed with the device. Three exports reach it: `GK_SetVulkanPipelineCacheSeed(data, size, driver_version)`
+`vkCreateComputePipelines`, destroyed with the device. Four exports reach it: `GK_SetVulkanPipelineCacheSeed(data, size, driver_version)`
 (the previous run's driver bytes, set before `SDL_CreateGPUDevice`), `GK_GetVulkanPipelineCacheLoadedBytes(device)` (the seed size
 the cache was created with, 0 when none or rejected) and `GK_GetVulkanPipelineCacheData(device, out, size, driver_version)`
-(`vkGetPipelineCacheData`). The patch checks the blob's header (`VkPipelineCacheHeaderVersionOne`: length, version 1, vendor
+(`vkGetPipelineCacheData`), and `GK_GetVulkanPipelinesCreated(device)` (an atomic count of the pipelines created, for the warm rule below). The patch checks the blob's header (`VkPipelineCacheHeaderVersionOne`: length, version 1, vendor
 id, device id, `pipelineCacheUUID`, and the seed's `driverVersion`) against the physical device and drops a mismatch, so a blob from another GPU or driver
 is never handed to Vulkan; if `vkCreatePipelineCache` fails the renderer runs uncached as before. File handling stays in
 the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
@@ -1461,18 +1461,35 @@ the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
 - **Load.** Before the device exists the file is read (payload cap 32 MB, inclusive on load and save) and the envelope
   verified; the patch then also checks vendor id, device id, `pipelineCacheUUID` and `driverVersion` against the GPU. Any
   mismatch is ignored with one log line and never fails startup.
-- **Save.** `Device.savePipelineCache()` on background (`DID_ENTER_BACKGROUND`, the last chance on Android), after the game's
-  own `.background` handler, and at quit under a 5 s watchdog grace (the watchdog is already suspended in the background).
-  Main thread. It skips the write when the size equals the last load or save: change detection is by size only. Otherwise
-  it writes through `gk_io.files.writeAtomic` (temporary file, fsync, rename). A failure, or `VK_INCOMPLETE` because the driver
-  grew the cache between the size query and the read, is logged and ignored. There is no per-frame work and no allocation
-  after startup beyond the buffer of a save. No save after warm-up: a game that is killed before it ever backgrounds loses
-  that run's pipelines.
+- **Save.** Three triggers, one writer. (1) **Warm:** once per frame, after the game's frame call, `Device.tickPipelineCache()` reads the
+  patch's pipeline counter (one atomic load) and compares it to the last frame. When it has not moved for `pipeline_cache.warm_frames`
+  (120, about 2 s at 60 Hz) frames and differs from the value at the last request, it wakes the `gk-pcache` worker thread, which
+  does the save; the frame thread does nothing else (no write, no fsync, no allocation after the first request starts the worker).
+  A save that is still running postpones the next request to the frame after it. After that the rule stays quiet until a new
+  pipeline appears and the counter settles for 120 frames again, so a session saves once after load, then once more after each
+  new scene's pipelines. 120 frames is long enough for a scene change to finish its compiles, and short enough that an app
+  killed in the foreground keeps what it compiled. A save that comes too early costs one extra write, never a wrong file. (2)
+  `Device.savePipelineCache()` on background (`DID_ENTER_BACKGROUND`, the last chance on Android), after the game's own
+  `.background` handler, and (3) at quit under a 5 s watchdog grace (the watchdog is already suspended in the background). Both
+  run on the main thread and wait for a warm save that is running (one mutex), then write if the cache grew. `Device.deinit` joins
+  the worker before the device is destroyed, so no `vkGetPipelineCacheData` races the destruction.
+  Every save skips the write when the size equals the last load or save: change detection is by size only (pipelines the loaded
+  cache already held bump the counter but not the size, so the first warm save after a load usually writes nothing). It writes
+  through `gk_io.files.writeAtomic` (temporary file, fsync, rename, directory sync), so a kill during the write leaves the
+  previous file whole. A failure, or `VK_INCOMPLETE` because the driver grew the cache between the size query and the read, is
+  logged and ignored. The buffer of a save is kept between saves, so a settled cache size allocates nothing. The Vulkan spec
+  makes a pipeline cache internally synchronized and lists no host-synchronization requirement for `vkGetPipelineCacheData`, so
+  reading it on the worker while the frame thread creates pipelines is legal.
+  Prior art: Godot saves on a worker after the cache grew by 3 MB (too coarse for this device's 0.2 to 1.4 MB caches); Unreal
+  saves after N new PSOs plus a debounce; Roblox saves at a steady state with a temporary file and rename; Unity leaves the timing
+  to the app; Android gives `onStop` as the last reliable hook. GabKit takes the worker, the debounce, the atomic file and the
+  final flush at quit.
 - **Off.** Metal (no patch exports are linked there), a headless video driver (`offscreen`, `dummy`: tests, tools, scripted
   runs, so a run never depends on an earlier one) and `Device.init()`.
-- **Evidence.** One log line each, `loaded N bytes` or `ignored ...` at startup and `saved N bytes`, as `gk pipeline cache: ...`; `gk-ctl get gpu` answers `{"pipeline_cache":{"enabled","loaded_bytes","saved_bytes","saves"}}`.
+- **Evidence.** One log line each, `loaded N bytes` or `ignored ...` at startup and `saved N bytes in T ms`, as `gk pipeline cache: ...`; `gk-ctl get gpu` answers `{"pipeline_cache":{"enabled","loaded_bytes","saved_bytes","saves"}}`.
   `loaded_bytes` 0 on a run that had a file means the driver or GPU changed.
-- **Tests.** `src/gpu/pipeline_cache.zig` (envelope round trip; truncated, padded, torn, wrong-version and other-build files;
+- **Tests.** `src/gpu/pipeline_cache.zig` (the warm rule as a pure function, `saveLocked` against a fake driver: write, skip, growth,
+  incomplete read, buffer reuse, no temporary file left, an old file readable beside a half-written temporary; envelope round trip; truncated, padded, torn, wrong-version and other-build files;
   the inclusive cap; atomic replace) and `tests/drawer.zig` ("the pipeline cache is saved, loaded by the next device, and a
   foreign or other-driver file is ignored") on a real Vulkan device: the first run saves, the next device on the same GPU loads
   the same byte count (a failure if that GPU cannot be created again; the test only skips on a driver such as lavapipe that
