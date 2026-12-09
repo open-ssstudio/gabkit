@@ -651,6 +651,188 @@ pub const Document = struct {
     transitions: []const CategoryTransition = &.{},
     /// Behavior names to bind on instantiation.
     behaviors: []const []const u8 = &.{},
+    /// Names of the events clip keys report, in id order (docs/ui-stack.md, "Clips"). Wire v13.
+    events: []const []const u8 = &.{},
+    /// Named ease curves that clip blocks can use in place of an ease. Wire v13.
+    curves: []const ClipCurve = &.{},
+    /// Named animations of this document's nodes, in authoring order, which is their id order. Wire v13.
+    clips: []const Clip = &.{},
+};
+
+// ---- clips (docs/ui-stack.md, "Clips") ----
+
+/// A named clip: tracks of blocks on node targets, keys that report events, and other clips it uses.
+pub const Clip = struct {
+    /// Clip name. Taken from the map key, not a field.
+    name: []const u8 = "",
+    /// Seconds. Every block, key and use must end by then.
+    length: f32,
+    /// Plays again from the start when it ends. A looping clip has no `then` and cannot be used by another clip.
+    loop: bool = false,
+    /// Named times, each a number of seconds or another mark plus an offset.
+    marks: []const ClipMark = &.{},
+    /// Points that scale, squash and rotation turn about, per node path: 0 to 1 from the left and top of the node.
+    pivots: []const ClipPivot = &.{},
+    tracks: []const ClipTrack = &.{},
+    /// Other clips of this document played on a node, or on a row of nodes one `stagger` apart.
+    uses: []const ClipUse = &.{},
+    /// Events reported at a time, each optionally bursting a UI particle node.
+    keys: []const ClipKey = &.{},
+    /// A clip of this document that starts when this one ends.
+    then: ?[]const u8 = null,
+    /// A clip of this document played in place of this one when reduced motion is on.
+    reduced: ?[]const u8 = null,
+};
+
+/// A time in a clip: `offset` seconds after the mark `mark`, or after the clip's start when `mark` is empty. Written as a
+/// number, a mark name, or `.{ "mark", offset }`.
+pub const ClipTime = struct {
+    mark: []const u8 = "",
+    offset: f32 = 0,
+};
+
+pub const ClipMark = struct { name: []const u8, at: ClipTime };
+
+pub const ClipPivot = struct {
+    /// Node path relative to the clip's root ("" is the root itself).
+    node: []const u8,
+    pivot: [2]f32,
+};
+
+/// What a track animates. Paint targets are relative and never lay the screen out again: an offset adds, a scale and a
+/// tint multiply, a rotation adds, and each is neutral at rest. Property targets write the node's real value.
+pub const ClipTarget = enum {
+    /// Canvas pixels added to the paint position (a pair).
+    offset,
+    offset_x,
+    offset_y,
+    /// A uniform paint scale; 1 is rest.
+    scale,
+    scale_x,
+    scale_y,
+    /// Height multiplied and width divided by this number; 1 is rest.
+    squash,
+    /// Degrees counterclockwise added to the paint rotation.
+    rotation,
+    /// An RGBA multiply of the subtree, written `#RRGGBB`, `#RRGGBBAA` or as a palette token.
+    tint,
+    /// Opacity, 0 to 255 (the `alpha` property).
+    alpha,
+    /// The `visible` property. Step blocks only.
+    visible,
+    /// `fill.amount`; the node needs a `fill`.
+    fill_amount,
+    /// `tile.offset` (a pair); the node needs a `tile`.
+    tile_offset,
+    /// The width in canvas pixels; the node's width must be a pixel size. Lays the screen out again.
+    w,
+    /// The height in canvas pixels; the node's height must be a pixel size. Lays the screen out again.
+    h,
+
+    /// The kind of value its blocks take.
+    pub fn valueKind(target: ClipTarget) std.meta.Tag(ClipValue) {
+        return switch (target) {
+            .offset, .tile_offset => .pair,
+            .tint => .color,
+            .visible => .boolean,
+            else => .number,
+        };
+    }
+
+    /// True for the relative paint targets, false for the absolute properties.
+    pub fn isPaint(target: ClipTarget) bool {
+        return switch (target) {
+            .offset, .offset_x, .offset_y, .scale, .scale_x, .scale_y, .squash, .rotation, .tint => true,
+            .alpha, .visible, .fill_amount, .tile_offset, .w, .h => false,
+        };
+    }
+};
+
+/// A block's value: a number, a pair, a colour or a flag, as its track's target takes.
+pub const ClipValue = union(enum) {
+    number: f32,
+    pair: [2]f32,
+    /// `#RRGGBB`, `#RRGGBBAA` or a palette token.
+    color: []const u8,
+    boolean: bool,
+};
+
+pub const ClipTrack = struct {
+    /// Node path relative to the clip's root ("" is the root itself, or the node a `uses` entry names).
+    node: []const u8,
+    target: ClipTarget,
+    blocks: []const ClipBlock,
+};
+
+/// One block on a track: a tween sets the value, and a ring, shake or wobble adds an oscillation on top.
+pub const ClipBlock = struct {
+    at: ClipTime = .{},
+    /// Seconds. Left out, a tween is a step that jumps to `to` at `at`. Oscillations need one.
+    dur: ?f32 = null,
+    shape: Shape,
+
+    pub const Shape = union(enum) {
+        tween: ClipTween,
+        ring: ClipRing,
+        shake: ClipShake,
+        wobble: ClipWobble,
+    };
+};
+
+pub const ClipTween = struct {
+    /// Left out, the block starts from the previous tween's `to` on the track, or from the node's value when the clip
+    /// starts if no tween comes before it.
+    from: ?ClipValue = null,
+    to: ClipValue,
+    /// Any named ease except `unset` and `custom_curve`.
+    ease: motion.Ease = .linear,
+    /// A name in the document's `.curves`, used in place of `ease`.
+    curve: []const u8 = "",
+};
+
+/// A kick that rings back to rest: `amount * sin(tau * hz * t) * e^(-t / decay)` (`gk_motion.pose.wobble`).
+pub const ClipRing = struct { amount: ClipValue, hz: f32, decay: f32 };
+
+/// Random offsets up to `amount` per lane, redrawn `hz` times a second and fading out over the block.
+pub const ClipShake = struct {
+    amount: ClipValue,
+    hz: f32,
+    /// Left out, the baker derives one from the clip, the node path and the target, so the shake is the same every run.
+    seed: ?u32 = null,
+};
+
+/// A plain sine, `amount * sin(tau * hz * t)`, optionally fading in or out over the block.
+pub const ClipWobble = struct {
+    amount: ClipValue,
+    hz: f32,
+    fade: Fade = .none,
+
+    pub const Fade = enum { none, in, out };
+};
+
+/// Another clip of the document played on `on`: its node paths are relative to that node. With several nodes, row `i`
+/// starts `i * stagger` seconds after `at`.
+pub const ClipUse = struct {
+    clip: []const u8,
+    /// One node path, or a list of them.
+    on: []const []const u8,
+    at: ClipTime = .{},
+    stagger: f32 = 0,
+};
+
+pub const ClipKey = struct {
+    at: ClipTime = .{},
+    /// A name in the document's `.events`.
+    event: []const u8,
+    /// A node path with `.particles` whose `.play` is false: the key bursts it.
+    burst: ?[]const u8 = null,
+};
+
+pub const ClipCurve = struct {
+    /// Curve name. Taken from the map key, not a field.
+    name: []const u8 = "",
+    /// Keys from time 0 to 1, evaluated with `gk_motion.Curve`.
+    keys: []const motion.Key,
 };
 
 pub fn propertyType(prop: Property) std.meta.Tag(Value) {
