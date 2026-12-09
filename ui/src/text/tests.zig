@@ -1505,3 +1505,162 @@ test "trim cuts layout scratch to the reserve and keeps reserved layouts allocat
     defer engine.release(second.id);
     try t.expectEqual(allocations, counts.allocations);
 }
+
+const latin_file: text.FontFile = .{ .path = "NotoSans-test.ttf" };
+const japanese_file: text.FontFile = .{ .path = "NotoSansJP-test.ttf" };
+
+fn widthOf(engine: *text.Engine, style: text.api.StyleId, string: []const u8) !f32 {
+    const result = try engine.layout(&.{ .style = style, .text = string, .max_width = null, .lang = "ja" });
+    defer engine.release(result.id);
+    return result.metrics.w;
+}
+
+test "a font set swaps a style's fonts, and its fallbacks and the registered fonts come back" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const body = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = &.{latin_file} });
+    const reference = try engine.addStyle(.{ .name = "reference", .size = 24, .fonts = &.{japanese_file} });
+    try engine.addFontSet(.{ .name = "ja", .variants = &.{.{ .style = "body", .fonts = &.{japanese_file} }} });
+    try engine.addFontSet(.{ .name = "fallback", .fallbacks = &.{japanese_file} });
+    // The text is laid out before the switch too, so a coverage result cached for the old chain would show.
+    const text_ja = "日本語";
+    const before = try widthOf(&engine, body, text_ja);
+    const expected = try widthOf(&engine, reference, text_ja);
+    try t.expect(before != expected);
+
+    try t.expect(try engine.useFontSet("ja"));
+    try t.expectEqualStrings("ja", engine.fontSet().?);
+    try t.expectEqual(expected, try widthOf(&engine, body, text_ja));
+    try t.expect(!try engine.useFontSet("ja"));
+    try t.expectEqualStrings(japanese_file.path, engine.styleSpec(body).?.fonts[0].path);
+
+    try t.expect(try engine.useFontSet("fallback"));
+    try t.expectEqual(expected, try widthOf(&engine, body, text_ja));
+    try t.expectEqual(@as(usize, 2), engine.styleSpec(body).?.fonts.len);
+    // A style that is added while a set is active gets the set's fallbacks too.
+    const late = try engine.addStyle(.{ .name = "late", .size = 24, .fonts = &.{latin_file} });
+    try t.expectEqual(expected, try widthOf(&engine, late, text_ja));
+
+    try t.expect(try engine.useFontSet(null));
+    try t.expectEqual(@as(?[]const u8, null), engine.fontSet());
+    try t.expectEqual(before, try widthOf(&engine, body, text_ja));
+    try t.expectError(error.UnknownFontSet, engine.useFontSet("th"));
+    try t.expectError(error.UnknownStyle, engine.addFontSet(.{ .name = "bad", .variants = &.{.{ .style = "nope", .fonts = &.{latin_file} }} }));
+    try t.expectError(error.UnknownStyle, engine.addFontSet(.{ .name = "ja" }));
+}
+
+test "a switch drops the glyphs and words of fonts no style uses and keeps the ones still in use" {
+    // The default fonts stay live for lazily imported styles, so this engine has none.
+    var engine = try text.Engine.init(t.allocator, t.io, .{ .font_root = test_font_root, .default_fonts = &.{} });
+    defer engine.deinit();
+    const body = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = &.{latin_file} });
+    const ui = try engine.addStyle(.{ .name = "ui", .size = 24, .fonts = &.{latin_file} });
+    try engine.addFontSet(.{ .name = "half", .variants = &.{.{ .style = "body", .fonts = &.{japanese_file} }} });
+    try engine.addFontSet(.{ .name = "all", .variants = &.{
+        .{ .style = "body", .fonts = &.{japanese_file} },
+        .{ .style = "ui", .fonts = &.{japanese_file} },
+    } });
+    const api = engine.apiEngine();
+    const first = try api.layout(&.{ .style = body, .text = "Hello", .max_width = null });
+    const second = try api.layout(&.{ .style = ui, .text = "Hello", .max_width = null });
+    api.release(first.id);
+    api.release(second.id);
+    _ = api.takeUploads();
+    const resident = engine.atlas.lookup.count();
+    try t.expect(resident >= 4);
+    const sans_face: usize = 0;
+
+    // `ui` still names the Latin font: its face, glyphs and words stay.
+    try t.expect(try engine.useFontSet("half"));
+    try t.expectEqual(resident, engine.atlas.lookup.count());
+    var words: usize = 0;
+    for (engine.words.entries) |entry| words += @intFromBool(entry.valid and entry.face == sans_face);
+    try t.expect(words > 0);
+
+    // Now nothing names it.
+    try t.expect(try engine.useFontSet("all"));
+    try t.expectEqual(@as(usize, 0), engine.atlas.lookup.count());
+    for (engine.words.entries) |entry| try t.expect(!(entry.valid and entry.face == sans_face));
+}
+
+test "a glyph a live layout pins survives the switch and ages out once released" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const body = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = &.{latin_file} });
+    try engine.addFontSet(.{ .name = "ja", .variants = &.{.{ .style = "body", .fonts = &.{japanese_file} }} });
+    const api = engine.apiEngine();
+    const held = try api.layout(&.{ .style = body, .text = "Hi", .max_width = null });
+    _ = api.takeUploads();
+    try t.expect(try engine.useFontSet("ja"));
+    try t.expectEqual(@as(usize, 2), engine.atlas.lookup.count());
+    api.release(held.id);
+    _ = api.takeUploads();
+    try t.expectEqual(@as(usize, 2), engine.atlas.lookup.count());
+    try t.expect(engine.trim() > 0);
+    try t.expectEqual(@as(usize, 0), engine.atlas.lookup.count());
+}
+
+test "font sets in a catalog and a failed switch leaves the old fonts in effect" {
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(failing.allocator(), t.io, .{ .font_root = test_font_root, .default_fonts = raw_fonts });
+    defer engine.deinit();
+    try engine.loadCatalog(
+        \\.{
+        \\    .styles = .{ .{ .name = "body", .fonts = .{ .{ .path = "NotoSans-test.ttf" } }, .size = 24 } },
+        \\    .font_sets = .{
+        \\        .{ .name = "ja", .variants = .{ .{ .style = "body", .fonts = .{ .{ .path = "NotoSansJP-test.ttf" } }, .size = 30 } } },
+        \\    },
+        \\}
+    );
+    const body = try engine.apiEngine().style("body");
+    const before = try widthOf(&engine, body, "日本語");
+
+    var failures: usize = 0;
+    while (true) : (failures += 1) {
+        failing.fail_index = failing.alloc_index + failures;
+        const changed = engine.useFontSet("ja") catch |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            try t.expectEqual(@as(?[]const u8, null), engine.fontSet());
+            try t.expectEqual(before, try widthOf(&engine, body, "日本語"));
+            continue;
+        };
+        try t.expect(changed);
+        break;
+    }
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expect(failures > 0);
+    try t.expectEqual(@as(f32, 30), engine.styleSpec(body).?.size);
+    try t.expect((try widthOf(&engine, body, "日本語")) > before);
+}
+
+test "after a switch settles, laying out warm text allocates nothing and uploads nothing" {
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counting.allocator(), t.io, .{});
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const bundled_jp: text.FontFile = .{ .path = "NotoSansJP.ttf.zst" };
+    try engine.addFontSet(.{ .name = "ja", .variants = &.{.{ .style = "body", .fonts = &.{bundled_jp} }} });
+    const api = engine.apiEngine();
+    const style = try api.style("body");
+    var storage: [100][64]u8 = undefined;
+    var strings: [100][]const u8 = undefined;
+    for (&strings, &storage, 0..) |*string, *buffer, i| string.* = try std.fmt.bufPrint(buffer, "{d}: 日本語。かな、山。", .{i});
+    try engine.prewarm(style, &strings);
+    _ = api.takeUploads();
+
+    for ([_]?[]const u8{ "ja", null, "ja" }) |set| {
+        try t.expect(try engine.useFontSet(set));
+        try engine.prewarm(style, &strings);
+        _ = api.takeUploads();
+        var frames: [strings.len]text.api.Layout = undefined;
+        var bytes: usize = 0;
+        for (0..4) |frame| {
+            const before = counting.allocated_bytes;
+            for (strings, &frames) |string, *result| result.* = try api.layout(&.{ .style = style, .text = string, .max_width = 300 });
+            for (frames) |result| api.release(result.id);
+            try t.expectEqual(@as(usize, 0), api.takeUploads().len);
+            if (frame != 0) bytes += counting.allocated_bytes - before;
+        }
+        try t.expectEqual(@as(usize, 0), bytes);
+    }
+}
