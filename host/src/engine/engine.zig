@@ -62,6 +62,9 @@ pub const profiler = defaults_mod.profiler;
 pub const analytics = defaults_mod.analytics;
 /// Writes the game's `Save` when the app goes to the background, is terminated or quits (docs/engine.md "Saves").
 pub const saves = defaults_mod.saves;
+/// Device settings in their own file next to the saves: `engine.settings.load(save.Settings(Module), ctx)` and `save` (docs/formats/save.md
+/// "Device settings").
+pub const settings = @import("settings.zig");
 /// Opt-in, dev builds: one looping scene at a time with a clock you can pause, scrub and step, keys, `gk-ctl gallery` commands and a
 /// still per scene for the shot gate. Add it with `try app.add(engine.gallery)`, then give it scenes with
 /// `try ctx.get(engine.gallery).?.add(.{ ... })` in `start`. In a build without dev tools it is `add` and nothing else (docs/dev-loop.md
@@ -168,6 +171,8 @@ test {
     _ = app_mod;
     _ = @import("headless_test.zig");
     _ = @import("history_test.zig");
+    _ = @import("settings.zig");
+    _ = @import("clock_test.zig");
     _ = @import("history.zig");
     _ = @import("gallery_test.zig");
     _ = @import("ui.zig");

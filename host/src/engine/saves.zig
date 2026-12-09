@@ -119,7 +119,7 @@ pub const State = struct {
     }
 
     /// A run whose start the game does not own: a script, a recording, a given seed or `--gk-restore`.
-    fn driven(ctx: *const Ctx) bool {
+    pub fn driven(ctx: *const Ctx) bool {
         if (appOf(ctx).restored) return true;
         const hc = hostOf(ctx) orelse return false;
         return hc.agent.has_script or hc.agent.recording() or hc.agent_seed != null;
@@ -244,12 +244,7 @@ pub const State = struct {
     }
 
     fn openRuntime(s: *const State, app: *app_mod.App) !*io.Runtime {
-        // The process's own Io, like the host's other file code: no thread pool is made per save.
-        const process_io = std.Io.Threaded.global_single_threaded.io();
-        if (s.root) |root| return io.Runtime.createWithIo(app.gpa, process_io, root, .{});
-        const pref = sdl.SDL_GetPrefPath(app.org.ptr, app.app_name.ptr) orelse return error.NoPrefPath;
-        defer sdl.SDL_free(pref);
-        return io.Runtime.createWithIo(app.gpa, process_io, std.mem.span(pref), .{});
+        return openRuntimeAt(app, s.root);
     }
 
     /// `skip_same`: a lifecycle save skips a document identical to the last one written.
@@ -317,6 +312,16 @@ pub const State = struct {
         if (s.on_quit) s.auto(ctx, "quit");
     }
 };
+
+/// The runtime over the saves root: `root`, or the per-user data directory (`SDL_GetPrefPath(org, app name)`) when null. It
+/// uses the process's own Io, like the host's other file code, so no thread pool is made per call.
+pub fn openRuntimeAt(app: *app_mod.App, root: ?[]const u8) !*io.Runtime {
+    const process_io = std.Io.Threaded.global_single_threaded.io();
+    if (root) |r| return io.Runtime.createWithIo(app.gpa, process_io, r, .{});
+    const pref = sdl.SDL_GetPrefPath(app.org.ptr, app.app_name.ptr) orelse return error.NoPrefPath;
+    defer sdl.SDL_free(pref);
+    return io.Runtime.createWithIo(app.gpa, process_io, std.mem.span(pref), .{});
+}
 
 fn WorldWire(comptime Module: type) type {
     return struct {
