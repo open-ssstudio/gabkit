@@ -905,3 +905,93 @@ Draw from `world.pad.visual(&layout)` (pixels). To keep the system back gesture 
 `pad.controlRegions(&layout, &buf)` to `host.gestures.setExclusion` after each `.resized` (it takes the slice as it is; only 200 dp per side edge, from the bottom, is honoured, see `host.gestures.applied()`). Proof: `zig build test` for the
 rules (feed `Finger` values to `pad.feed` in a headless test) and a script with `finger_down`, `finger_move` and
 `finger_up` steps plus `expect world` on the hero.
+
+## 19. Cheats and tunables for play-testing a mechanic
+
+Engine game. Do this in the same change as the mechanic, so the owner and other agents can reach it without playing ten
+minutes first. Commands record a request and the game's tick applies it; switches and multipliers are tunables the rules
+read, so they show in the Tunables window, persist in `tune/overrides.json` and appear in a play-test mark's
+`tunables.txt`. Everything vanishes without `agent-control` (the `dev.command` and `register` calls are empty stubs).
+Register: `give_gold N`, `set_level N`, `skip_time SECONDS`, `spawn KIND N` (an enum argument, so the console lists the
+names), `win`, `lose`, and tunables `god_mode`, `damage_taken`, `gold_gain`.
+
+The example's World has `gold`, `level`, `clock`, `foes` and `outcome` fields.
+
+```zig
+const engine = host.engine;
+
+pub const Kind = enum { grunt, brute, boss };
+
+/// Switches and multipliers the rules read with `ctx.get(Tuning)`: they show in the Tunables window.
+pub const Tuning = struct {
+    pub const State = Knobs;
+};
+pub const Knobs = struct {
+    god_mode: bool = false,
+    damage_taken: f32 = 1,
+    gold_gain: f32 = 1,
+    pub const tune = .{
+        .damage_taken = .{ .min = 0, .max = 10, .step = 0.1, .doc = "Damage the player takes." },
+        .gold_gain = .{ .min = 0, .max = 100, .step = 0.5, .doc = "Gold earned." },
+    };
+};
+
+/// A plugin: add it after `engine.defaults` and `Tuning`. Commands record what was asked; `apply` runs it.
+pub const Cheats = struct {
+    pub const State = struct {
+        gold: u32 = 0,
+        level: ?u8 = null,
+        skip_seconds: f32 = 0,
+        spawn: ?struct { kind: Kind, count: u16 } = null,
+        outcome: enum { none, won, lost } = .none,
+    };
+
+    pub fn start(s: *State, ctx: *engine.Ctx) !void {
+        const dev = &ctx.get(engine.devtools).?.dev;
+        try host.tune.register(dev, "cheat", ctx.get(Tuning).?);
+        try dev.command("give_gold", giveGold, s, .{ .doc = "Add gold", .args = &.{"amount"} });
+        try dev.command("set_level", setLevel, s, .{ .doc = "Jump to a level", .args = &.{"level"} });
+        try dev.command("skip_time", skipTime, s, .{ .doc = "Move the clock on", .args = &.{"seconds"} });
+        try dev.command("spawn_foe", spawnFoe, s, .{ .doc = "Add foes", .args = &.{ "kind", "count" } });
+        try dev.command("win", win, s, .{ .doc = "Win this fight" });
+        try dev.command("lose", lose, s, .{ .doc = "Lose this fight" });
+    }
+
+    fn giveGold(s: *State, amount: u32) void {
+        s.gold +|= amount;
+    }
+    fn setLevel(s: *State, level: u8) void {
+        s.level = level;
+    }
+    fn skipTime(s: *State, seconds: f32) void {
+        s.skip_seconds += seconds;
+    }
+    fn spawnFoe(s: *State, kind: Kind, count: u16) void {
+        s.spawn = .{ .kind = kind, .count = count };
+    }
+    fn win(s: *State) void {
+        s.outcome = .won;
+    }
+    fn lose(s: *State) void {
+        s.outcome = .lost;
+    }
+
+    /// Call first in the game's `tick`.
+    pub fn apply(w: *World, ctx: *engine.Ctx) void {
+        const s = ctx.get(@This()) orelse return;
+        w.gold +|= s.gold;
+        if (s.level) |level| w.level = level;
+        w.clock += s.skip_seconds;
+        if (s.spawn) |spawn| w.foes +|= spawn.count; // the game's own spawn call, here a counter
+        if (s.outcome != .none) w.outcome = if (s.outcome == .won) .won else .lost;
+        s.* = .{};
+    }
+};
+```
+
+In the game: `pub fn plugins(app) !void { try app.add(engine.defaults); try app.add(Tuning); try app.add(Cheats); }` and call
+`Cheats.apply(w, ctx)` first in `tick`. Rules read `ctx.get(Tuning)` as in recipe 5 (`god_mode`, `damage_taken`,
+`gold_gain`); a game whose replays matter marks the run non-replayable with `dev.onTouch`. Proof: in the console, `spawn_foe `
+lists the kinds, `spawn_foe gurnt 1` logs `Did you mean: spawn_foe grunt 1`, and
+`host/src/engine/headless_test.zig` ("play-test cheats") compiles and runs this code. Then F8 saves a mark of the moment
+(`docs/devtools.md` "Play-test mark").

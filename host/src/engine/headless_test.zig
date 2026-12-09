@@ -889,6 +889,119 @@ test "engine devtools: headless keeps the registry for register and attaches not
     }
 }
 
+/// The play-test cheats recipe (docs/devtools.md "Cheats for play-testing", recipes.md 19): commands only record a request, and
+/// the game's tick applies it, so the World is written in a tick like everything else.
+const CheatGame = struct {
+    pub const config: engine.Config = .{ .title = "cheats", .hz = 30 };
+    pub const World = struct {
+        gold: u32 = 0,
+        level: u8 = 1,
+        clock: f32 = 0,
+        foes: u16 = 0,
+        outcome: enum { playing, won, lost } = .playing,
+    };
+
+    pub const Kind = enum { grunt, brute, boss };
+
+    /// Multipliers and switches the rules read with `ctx.get(Tuning)`: they show in the Tunables window.
+    pub const Tuning = struct {
+        pub const State = Knobs;
+    };
+    pub const Knobs = struct {
+        god_mode: bool = false,
+        damage_taken: f32 = 1,
+        gold_gain: f32 = 1,
+        pub const tune = .{
+            .damage_taken = .{ .min = 0, .max = 10, .step = 0.1, .doc = "Damage the player takes." },
+            .gold_gain = .{ .min = 0, .max = 100, .step = 0.5, .doc = "Gold earned." },
+        };
+    };
+
+    pub const Cheats = struct {
+        pub const State = struct {
+            gold: u32 = 0,
+            level: ?u8 = null,
+            skip_seconds: f32 = 0,
+            spawn: ?struct { kind: Kind, count: u16 } = null,
+            outcome: enum { none, won, lost } = .none,
+        };
+
+        pub fn start(s: *State, ctx: *engine.Ctx) !void {
+            const dev = &ctx.get(engine.devtools).?.dev;
+            try host.tune.register(dev, "cheat", ctx.get(Tuning).?);
+            try dev.command("give_gold", giveGold, s, .{ .doc = "Add gold", .args = &.{"amount"} });
+            try dev.command("set_level", setLevel, s, .{ .doc = "Jump to a level", .args = &.{"level"} });
+            try dev.command("skip_time", skipTime, s, .{ .doc = "Move the clock on", .args = &.{"seconds"} });
+            try dev.command("spawn_foe", spawnFoe, s, .{ .doc = "Add foes", .args = &.{ "kind", "count" } });
+            try dev.command("win", win, s, .{ .doc = "Win this fight" });
+            try dev.command("lose", lose, s, .{ .doc = "Lose this fight" });
+        }
+
+        fn giveGold(s: *State, amount: u32) void {
+            s.gold +|= amount;
+        }
+        fn setLevel(s: *State, level: u8) void {
+            s.level = level;
+        }
+        fn skipTime(s: *State, seconds: f32) void {
+            s.skip_seconds += seconds;
+        }
+        fn spawnFoe(s: *State, kind: Kind, count: u16) void {
+            s.spawn = .{ .kind = kind, .count = count };
+        }
+        fn win(s: *State) void {
+            s.outcome = .won;
+        }
+        fn lose(s: *State) void {
+            s.outcome = .lost;
+        }
+
+        /// Call first in the game's tick.
+        pub fn apply(w: *World, ctx: *engine.Ctx) void {
+            const s = ctx.get(@This()) orelse return;
+            w.gold +|= s.gold;
+            if (s.level) |level| w.level = level;
+            w.clock += s.skip_seconds;
+            if (s.spawn) |spawn| w.foes +|= spawn.count;
+            if (s.outcome != .none) w.outcome = if (s.outcome == .won) .won else .lost;
+            s.* = .{};
+        }
+    };
+
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+        try app.add(Tuning);
+        try app.add(Cheats);
+    }
+
+    pub fn tick(w: *World, ctx: *engine.Ctx) !void {
+        Cheats.apply(w, ctx);
+        w.clock += ctx.dt;
+    }
+};
+
+test "engine devtools: play-test cheats record a request and the next tick applies it, with a hint for a mistyped value" {
+    if (!host.devtools.enabled) return error.SkipZigTest;
+    var h = try engine.headless(CheatGame, testing.allocator, .{});
+    defer h.deinit();
+    try h.tick(1);
+    const dev = &h.loop.app.get(@import("defaults.zig").devtools).?.dev;
+    try testing.expect(dev.registry.find("cheat.god_mode") != null);
+    for ([_][]const u8{ "give_gold 50", "set_level 7", "skip_time 2.5", "spawn_foe boss 3", "spawn_foe gurnt 1" }) |line| try dev.commands.submit(line);
+    dev.commands.drain(&dev.registry, null);
+    try testing.expectEqualStrings("Did you mean: spawn_foe grunt 1", dev.commands.recent(0));
+    try h.tick(1);
+    const w = h.world();
+    try testing.expectEqual(@as(u32, 50), w.gold);
+    try testing.expectEqual(@as(u8, 7), w.level);
+    try testing.expectEqual(@as(u16, 3), w.foes);
+    try testing.expect(w.clock > 2.5);
+    try dev.commands.submit("win");
+    dev.commands.drain(&dev.registry, null);
+    try h.tick(1);
+    try testing.expect(h.world().outcome == .won);
+}
+
 // Config.render, ctx.world / Frame.readWorld and the devtools overlay slot (GKIT-39).
 
 const Linear = struct {

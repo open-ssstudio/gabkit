@@ -75,7 +75,7 @@ F1 shows and hides the dev tools. A game that needs F1 for itself, or a laptop w
 `dev.init(ctx.gpa, .{ .toggle_keys = &.{ .f1, .ctrl_p } })`. The keys are `.f1` to `.f12`, `.ctrl_p`, `.ctrl_d`, `.ctrl_k`
 and `.ctrl_e`, up to four at once. The list replaces F1, so name `.f1` to keep it; an empty list is `error.NoToggleKey`, since the tools could not be shown
 again. `dev.setToggleKeys` changes it later. The keys arrive through the host's own event path, so the game needs no SDL event filter. The File menu and the
-hotkeys hint show the first key. The backtick, Ctrl+S, Ctrl+F and F3 stay as they are.
+hotkeys hint show the first key. The backtick, Ctrl+S, Ctrl+F and F3 stay as they are. F8 saves a play-test mark (`Options.mark_key`, "Play-test mark"), unless it is a toggle key.
 
 ### Game windows
 
@@ -237,11 +237,35 @@ runs without the watcher can still call `setBuildStatus` itself.
   the ticks completed before the interruption.
 - In the console, use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`. Use `save` to write the
   override file. Compound values use JSON arrays, colours use channels in 0-1, and enum names can be bare or quoted.
+  Tab completes and a failed line suggests the nearest name ("Console completion"). `mark NOTE` saves a play-test mark.
 - Typed commands accept positional arguments, for example `give_xp 500`, or a JSON object. Zig reflects parameter
   types. Use `.args` for names in JSON and help. The default name for a single parameter is `n`, and multiple
   parameters use `arg1`, `arg2` and so on. The only pointer type accepted in an argument is `[]const u8`. Its bytes are valid only during the
   callback. Copy the bytes if the game needs to retain them. Arguments containing whitespace use JSON quotes.
   A returned error is shown in the console or in the agent reply.
+
+### Console completion
+
+The prompt ranks what you could mean as you type and lists it above the prompt, best match nearest it, with the usage of a
+game command on top (`spawn_foe kind:Kind count:u16  Add foes`) and `N more` when the list is longer than eight. The matching
+is fuzzy and ignores case: `gg` finds `give_gold`, `fden` finds `fog.density`, and a match that starts the name or begins
+a word (after `.`, `_`, `-` or a capital) ranks higher. It completes
+
+- the command name, including the built-ins and the game's commands;
+- the path after `set`, `get` and `reset`, and the value after `set PATH` for an enum or a bool;
+- every argument of a game command whose type is an enum (the names) or a bool (`true`, `false`). Other argument types
+  show only the usage line.
+
+**Tab** puts the chosen entry in place of the word you are typing and adds a space. While you type, **Up** and **Down**
+move the choice (Up goes up the list, to the worse matches). With an empty prompt, or right after a recalled line, they
+walk the command history as before. **Enter** runs the line as typed.
+
+A command that fails with an unknown name, an unknown tunable path or a value that is not in the list logs the error and
+then one line, `Did you mean: spawn_foe grunt 1`, with the nearest known word put in place. It matches by letters in
+order for words of three characters or more, and by a few edits (a swapped or missing letter) for the rest.
+`Dev.commands.hints` and `Dev.commands.didYouMean` hold the matching if a game draws its own prompt. They use fixed
+buffers, so typing allocates nothing. The hints cover tunable paths and enum values, not World paths or the keys of a
+JSON argument.
 
 ### Console log
 
@@ -301,6 +325,143 @@ An engine game (`engine.Loop`) with the dev tools on gives the dev tools a windo
   any more; one it did register keeps its registration, and a full registry logs a warning and the launch goes on. The reset value is the type's own field default, not
   the World initializer's value.
 - Agent and script side: `gk-ctl world ...`, `wait-until world`, `expect world` (docs/host.md, Agent control).
+
+## Play-test mark
+
+Play-testing is playing the game, cheating and tuning to judge a mechanic, so the dev tools have one step for "this felt
+wrong, here". **F8** (when no toggle key is F8), the console command `mark NOTE...` and `gk-ctl mark NOTE...` each save a
+mark: one folder with everything about the moment.
+
+```
+artifacts/playtest/20261210-140322-too-fast-on-wave-3/
+  mark.json     the note, the UTC time, the frame and tick, and what else was saved
+  shot.png      the next frame drawn
+  state.gkimg   the rewind history as a repro file (the same file as `gk-ctl history save`)
+  tunables.txt  the tunables that differ from their defaults: `path: default -> current`, one per line
+```
+
+The folder is under the capture directory, `artifacts/` unless the game runs with `--gk-out DIR`, then `DIR/playtest/`.
+Its name is the UTC time, then the words of the note (lowercase, at most 32 bytes); a second mark in the same second adds
+`-2`. `mark.json` is one JSON line:
+
+```json
+{"note":"too fast on wave 3","time_utc":"2026-12-10T14:03:22Z","frame":5210,"tick":3410,"shot":"shot.png","state":"state.gkimg","tunables":"tunables.txt","tunables_changed":2}
+```
+
+`state` is `null` and `state_error` says why when no state was saved: `NoHistory` for a game without the rewind history
+(history is on under `zig build dev` and `--gk-listen`; `--gk-history SECONDS` turns it on anywhere). A mark never fails
+for that reason. `shot` is the request: the host writes the PNG when the next frame is drawn, and a screenshot taken
+with the dev shell open shows the shell, so press F8 with the tools hidden for a clean picture. Open the state with
+`--gk-restore FILE` (docs/dev-loop.md "Rewind and replay").
+
+`dev.init(gpa, .{ .mark_key = .f9 })` moves the key, `.{ .mark_key = null }` turns it off. A game can call `dev.mark(note)`
+itself, from a button, and gets the folder back. A game command named `mark` takes the console name; the key and
+`gk-ctl mark` keep working. The mark command and key only record and save: they change no game state, so the history
+does not cut and `onTouch` does not run. `gk-ctl mark` calls the `playtest.mark` action, whose reply is
+`{"ok":true,"dir":"...","state":true}` (docs/formats/agent-control.md).
+
+## Cheats for play-testing
+
+A game gets judged by playing it, and a mechanic is hard to judge when reaching the interesting moment takes ten minutes.
+When you build a mechanic, register the commands and tunables that jump to it, in the same change. A game that wired them
+early (resss05 registers its cheats in `src/cheats.zig`; resss04 registers 20 commands and 22 multipliers) is the one
+the owner can play-test the day the mechanic lands.
+
+| Kind | Register | Typical names |
+|---|---|---|
+| Resources | A command with the amount | `give_gold N`, `give ITEM N`, `grant REWARD` |
+| Progress | A command with the target | `set_level N`, `set_stage STAGE`, `open PAGE` |
+| Time | A command that moves the game clock or the wave timer | `skip_time SECONDS`, `set_time T` |
+| Content | A command with an enum argument, so completion lists the names | `spawn KIND N`, `offer`, `grant` |
+| Outcome | A command with no argument | `win`, `lose` |
+| Switches | A tunable bool read by the rules | `cheat.god_mode`, `cheat.one_hit_kills` |
+| Feel | A tunable multiplier with a range and a doc | `cheat.damage_taken`, `cheat.gold_gain`, `cheat.enemy_speed` |
+
+Two habits keep them safe. A command **records a request and the tick applies it**: the handler runs at the frame
+boundary on the host thread, and a write made in the tick goes through the game's own rules and events like every other
+change, in a deterministic place. And everything is **development only**: the commands exist only under `host.devtools.enabled` (the calls are
+empty stubs without agent control), and a game whose tunables change replays marks the run non-replayable with
+`dev.onTouch`. A multiplier belongs in a tunable, not in a command, so it shows in the Tunables window, survives a
+restart in `tune/overrides.json` and appears in a mark's `tunables.txt`.
+
+The example's World has `gold`, `level`, `clock`, `foes` and `outcome` fields.
+
+```zig
+const engine = host.engine;
+
+pub const Kind = enum { grunt, brute, boss };
+
+/// Switches and multipliers the rules read with `ctx.get(Tuning)`: they show in the Tunables window.
+pub const Tuning = struct {
+    pub const State = Knobs;
+};
+pub const Knobs = struct {
+    god_mode: bool = false,
+    damage_taken: f32 = 1,
+    gold_gain: f32 = 1,
+    pub const tune = .{
+        .damage_taken = .{ .min = 0, .max = 10, .step = 0.1, .doc = "Damage the player takes." },
+        .gold_gain = .{ .min = 0, .max = 100, .step = 0.5, .doc = "Gold earned." },
+    };
+};
+
+/// A plugin: add it after `engine.defaults` and `Tuning`. Commands record what was asked; `apply` runs it.
+pub const Cheats = struct {
+    pub const State = struct {
+        gold: u32 = 0,
+        level: ?u8 = null,
+        skip_seconds: f32 = 0,
+        spawn: ?struct { kind: Kind, count: u16 } = null,
+        outcome: enum { none, won, lost } = .none,
+    };
+
+    pub fn start(s: *State, ctx: *engine.Ctx) !void {
+        const dev = &ctx.get(engine.devtools).?.dev;
+        try host.tune.register(dev, "cheat", ctx.get(Tuning).?);
+        try dev.command("give_gold", giveGold, s, .{ .doc = "Add gold", .args = &.{"amount"} });
+        try dev.command("set_level", setLevel, s, .{ .doc = "Jump to a level", .args = &.{"level"} });
+        try dev.command("skip_time", skipTime, s, .{ .doc = "Move the clock on", .args = &.{"seconds"} });
+        try dev.command("spawn_foe", spawnFoe, s, .{ .doc = "Add foes", .args = &.{ "kind", "count" } });
+        try dev.command("win", win, s, .{ .doc = "Win this fight" });
+        try dev.command("lose", lose, s, .{ .doc = "Lose this fight" });
+    }
+
+    fn giveGold(s: *State, amount: u32) void {
+        s.gold +|= amount;
+    }
+    fn setLevel(s: *State, level: u8) void {
+        s.level = level;
+    }
+    fn skipTime(s: *State, seconds: f32) void {
+        s.skip_seconds += seconds;
+    }
+    fn spawnFoe(s: *State, kind: Kind, count: u16) void {
+        s.spawn = .{ .kind = kind, .count = count };
+    }
+    fn win(s: *State) void {
+        s.outcome = .won;
+    }
+    fn lose(s: *State) void {
+        s.outcome = .lost;
+    }
+
+    /// Call first in the game's `tick`.
+    pub fn apply(w: *World, ctx: *engine.Ctx) void {
+        const s = ctx.get(@This()) orelse return;
+        w.gold +|= s.gold;
+        if (s.level) |level| w.level = level;
+        w.clock += s.skip_seconds;
+        if (s.spawn) |spawn| w.foes +|= spawn.count; // the game's own spawn call, here a counter
+        if (s.outcome != .none) w.outcome = if (s.outcome == .won) .won else .lost;
+        s.* = .{};
+    }
+};
+```
+
+In the console, `spawn_foe ` then lists `grunt`, `brute` and `boss`, and `spawn_foe gurnt 1` answers with
+`Did you mean: spawn_foe grunt 1`. A game with host callbacks registers the same with its own `Dev`
+(`game.dev.command(...)`, "Game setup"). The code is compiled by `engine devtools: play-test cheats` in
+`host/src/engine/headless_test.zig`. The `gabkit` skill's recipe 19 carries the same example for agents.
 
 ## Overrides
 

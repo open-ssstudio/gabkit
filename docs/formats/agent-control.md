@@ -201,6 +201,15 @@ milliseconds since SDL started (`SDL_GetTicks`), and `count` is greater than one
 the console's Clear never resets it, so polling with `after` keeps working. `seen` counts the lines written per severity (repeats included) since the last Clear. A collapsed repeat keeps its `seq` (only `count` and `t` change). `limit` 0 returns no entries. `truncated` is true when the
 reply buffer held fewer entries than matched.
 
+### Dev tools `playtest.mark` action
+
+A game with dev tools attached registers the action `playtest.mark` (`gk-ctl mark [NOTE...]`). It saves a play-test mark, the
+same as the F8 key and the console command `mark`: a new folder `<out>/playtest/<UTC time>-<note words>/` holding
+`mark.json`, `tunables.txt`, `shot.png` and, when the engine keeps the rewind history, `state.gkimg` (docs/devtools.md
+"Play-test mark"). Optional JSON `args`: `note` (text, at most 512 bytes). The reply is `{"ok":true,"dir":"<folder>","state":true}`;
+`state` is false when no state was saved (history off), and the manifest says why. The PNG is written by the host when the next
+frame is drawn, so it may appear a frame after the reply.
+
 ### Live commands
 
 | `cmd` | Request fields | Reply fields |

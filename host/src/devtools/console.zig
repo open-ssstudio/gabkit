@@ -23,6 +23,8 @@ pub const Command = struct {
     /// The game's registered context, passed back to the handler as its first argument.
     context: ?*anyopaque = null,
     invoke: *const fn (context: ?*anyopaque, args: []const u8) anyerror!void,
+    /// The command writes no game state, so the touch hooks (the history's cut, the game's `onTouch`) do not run for it.
+    passive: bool = false,
 };
 
 /// A command handler is `fn (context: *T, ...arguments) !void`: the first parameter is the pointer the game registers
@@ -317,7 +319,7 @@ pub const State = struct {
         if (state.find(name)) |command| {
             try command.invoke(command.context, words.rest);
             try writer.writeAll("OK");
-            return true;
+            return !command.passive;
         }
         if (std.mem.eql(u8, name, "save")) {
             if (try words.next() != null) return error.TooManyArguments;

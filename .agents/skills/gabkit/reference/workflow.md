@@ -226,6 +226,14 @@ The dev UI is a thin shell (menu bar, toolbar, status bar) and four floating win
   500`. A script uses `.{ .call = .{ .name = "tune.set", .args = "fog.density 0.6" } }`; it needs no `--tune-file` (the
   edit stays in memory and applies at the next frame boundary), and a script that calls `tune.*` where the dev tools are
   not attached fails with a message that says so.
+- **Play-test mark**: F8, the console command `mark NOTE...` and `gk-ctl mark NOTE...` save one folder,
+  `artifacts/playtest/<UTC time>-<note words>/`, with `mark.json`, `shot.png`, `state.gkimg` (the rewind history as a repro
+  file; `gk-ctl history save` writes the same file) and `tunables.txt` (the changed tunables). Use it to hand a person or
+  another agent "this felt wrong, here". `docs/devtools.md` "Play-test mark".
+- **Console completion**: the prompt lists fuzzy, case-insensitive matches for command names, tunable paths, enum values and
+  the enum or bool arguments of game commands; Tab takes one; a failed line logs `Did you mean: ...`.
+- **Cheats for play-testing**: when you build a mechanic, register the commands and tunables that reach it (give, set level,
+  skip time, spawn, win, lose, god mode, multipliers) in the same change: [recipes.md](recipes.md) recipe 19.
 - A tuned rules value changes the run: mark it non-replayable in `dev.onTouch(context, callback)` when replays matter.
 - Under `engine.headless` the devtools plugin is inert: `register` works and tunables can be read, nothing attaches,
   so the game needs no headless guard.

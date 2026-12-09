@@ -15,6 +15,7 @@ pub const tune = @import("tune.zig");
 const build_status = @import("build_status.zig");
 const Banner = @import("banner.zig").Banner;
 const overrides = @import("overrides.zig");
+const mark_mod = @import("mark.zig");
 /// The window a game adds with `Dev.window`.
 pub const game_window = @import("game_window.zig");
 /// The rows a game window callback fills.
@@ -107,6 +108,9 @@ pub const ToggleKey = enum {
     }
 };
 
+const whitespace = " \t\r\n";
+const mark_path_bytes = 768;
+
 /// How many toggle keys a game can set.
 pub const max_toggle_keys = 4;
 
@@ -116,6 +120,9 @@ pub const Options = struct {
     /// The keys that show or hide the dev tools, one to `max_toggle_keys`. Setting them replaces F1: list `.f1` to keep it.
     /// The game no longer needs an SDL event filter to move the shortcut.
     toggle_keys: []const ToggleKey = &.{.f1},
+    /// The key that saves a play-test mark (`Dev.mark`, docs/devtools.md "Play-test mark"), working whether or not the tools are
+    /// shown. Null turns it off. A toggle key wins if the two are the same.
+    mark_key: ?ToggleKey = .f8,
 };
 
 /// The quality dropdown's entries: Auto, Low, Medium, High.
@@ -135,6 +142,11 @@ pub const Dev = if (enabled) struct {
     explicit_path: bool = false,
     toggle_keys: [max_toggle_keys]ToggleKey = .{ .f1, .f1, .f1, .f1 },
     toggle_count: u8 = 1,
+    mark_key: ?ToggleKey = .f8,
+    /// The mark key was pressed: the next boundary saves the mark.
+    mark_pending: bool = false,
+    /// The folder of the last mark, `<capture dir>/playtest/<name>`.
+    mark_dir: [mark_path_bytes]u8 = undefined,
     /// The windows a game added with `window`, in order. The panel makes their frames when it is created, so they are
     /// registered before the dev tools first open.
     game_windows: [game_window.max_windows]game_window.Window = undefined,
@@ -195,6 +207,7 @@ pub const Dev = if (enabled) struct {
         if (options.tune_capacity == 0 or options.tune_capacity > std.math.maxInt(u32) / 2)
             return error.InvalidTuneCapacity;
         try dev.setToggleKeys(options.toggle_keys);
+        dev.mark_key = options.mark_key;
         dev.registry = .init(try allocator.alloc(tune.Row, options.tune_capacity));
         dev.registry_allocator = allocator;
     }
@@ -273,6 +286,8 @@ pub const Dev = if (enabled) struct {
         errdefer ctx.gpa.destroy(storage);
         storage.* = .{ .allocator = ctx.gpa };
         try agent_bridge.attach(dev, &ctx.agent);
+        // A game's own `mark` command wins.
+        dev.commands.add(.{ .name = "mark", .doc = "Save a play-test mark: note, screenshot, state and changed tunables in one folder", .example = "mark too fast on wave 3", .args = &.{.{ .name = "note", .type = "string" }}, .context = dev, .invoke = cmdMark, .passive = true }) catch {};
         dev.override_storage = storage;
         dev.agent = &ctx.agent;
         ctx.dev = dev;
@@ -476,6 +491,9 @@ pub const Dev = if (enabled) struct {
         /// After a game command (`compare`: it is a change only when the hash moved) or a change to a tunable inside
         /// `world`: live it is a cut; in history it is undone (the future is kept).
         written: *const fn (*anyopaque, compare: bool) void,
+        /// Writes the history as a repro file at this path (a play-test mark saves its state with it) and returns the newest
+        /// tick. Null when the engine offers no such save.
+        save: ?*const fn (*anyopaque, file: []const u8) anyerror!u64 = null,
         /// The World's bytes: a tunable pointing in here is game state.
         world: []const u8,
         /// The run is in history: World tunables wait until Play branches.
@@ -635,6 +653,10 @@ pub const Dev = if (enabled) struct {
                     }
                     return true;
                 }
+                if (dev.mark_key) |key| if (key.matches(raw.key.key, raw.key.mod)) {
+                    if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) dev.mark_pending = true;
+                    return true;
+                };
                 if (raw.key.key == sdl.SDLK_GRAVE) {
                     if (raw.type == sdl.SDL_EVENT_KEY_DOWN) {
                         dev.skip_grave_text = true;
@@ -674,6 +696,10 @@ pub const Dev = if (enabled) struct {
             dev.reload();
         }
         dev.commands.drainWithSave(&dev.registry, dev.commandTouch(), .{ .ctx = dev, .run = consoleSave });
+        if (dev.mark_pending) {
+            dev.mark_pending = false;
+            dev.markAndLog("");
+        }
         dev.apply();
         dev.publishAudio(ctx);
         dev.override_storage.?.cache.reportUnknown(&dev.registry, dev.declared_groups, .{});
@@ -776,6 +802,97 @@ pub const Dev = if (enabled) struct {
     pub fn exportDiff(dev: *const Dev, path: []const u8) !void {
         try overrides.save(&dev.registry, dir(), io, path, .{ .format = .diff });
     }
+
+    /// What a mark saved: its folder (valid until the next mark) and whether the World's state is in it.
+    pub const Mark = struct { dir: []const u8, state: bool };
+
+    /// Saves a play-test mark (docs/devtools.md "Play-test mark"): a new folder `<capture dir>/playtest/<time>-<note words>/`
+    /// holding `mark.json` (the note, the time and what else was saved), `tunables.txt` (the tunables that differ from their
+    /// defaults, as `exportDiff` writes them), `state.gkimg` (the rewind history as a repro file, when the engine keeps one)
+    /// and `shot.png` (the next frame drawn, written by the host). A failed state save is not an error: the manifest says why.
+    pub fn mark(dev: *Dev, text: []const u8) !Mark {
+        const agent = dev.agent orelse return error.DevtoolsNotAttached;
+        var note = std.mem.trim(u8, text, whitespace);
+        if (note.len > mark_mod.note_bytes) {
+            var cut: usize = mark_mod.note_bytes;
+            while (cut != 0 and note[cut] & 0xc0 == 0x80) cut -= 1;
+            note = note[0..cut];
+        }
+        var ns: sdl.SDL_Time = 0;
+        _ = sdl.SDL_GetCurrentTime(&ns);
+        var date: sdl.SDL_DateTime = undefined;
+        if (!sdl.SDL_TimeToDateTime(ns, &date, false)) return error.MarkTime;
+        const now: mark_mod.Utc = .{ .year = date.year, .month = @intCast(date.month), .day = @intCast(date.day), .hour = @intCast(date.hour), .minute = @intCast(date.minute), .second = @intCast(date.second) };
+
+        const base = std.fmt.bufPrint(&dev.mark_dir, "{s}/{s}", .{ agent.captureDir(), mark_mod.root }) catch return error.PathTooLong;
+        try dir().createDirPath(io, base);
+        var attempt: u8 = 1;
+        var name_bytes: [mark_mod.name_bytes]u8 = undefined;
+        const name, const folder = while (true) : (attempt += 1) {
+            const name = mark_mod.folderName(&name_bytes, now, note, attempt);
+            const full = std.fmt.bufPrint(dev.mark_dir[base.len..], "/{s}", .{name}) catch return error.PathTooLong;
+            dir().createDir(io, dev.mark_dir[0 .. base.len + full.len], .default_dir) catch |err| switch (err) {
+                error.PathAlreadyExists => if (attempt < 99) continue else return err,
+                else => return err,
+            };
+            break .{ name, dev.mark_dir[0 .. base.len + full.len] };
+        };
+
+        var path: [mark_path_bytes + 32]u8 = undefined;
+        try dev.exportDiff(std.fmt.bufPrint(&path, "{s}/{s}", .{ folder, mark_mod.tunables_file }) catch return error.PathTooLong);
+        var changed: usize = 0;
+        for (dev.registry.rows()) |*row| {
+            if (row.changedValue(row.value())) changed += 1;
+        }
+
+        var state_error: ?[]const u8 = null;
+        const tick: ?u64 = saved: {
+            const history = dev.history orelse {
+                state_error = "NoHistory";
+                break :saved null;
+            };
+            const save_fn = history.save orelse {
+                state_error = "NoHistory";
+                break :saved null;
+            };
+            const file = std.fmt.bufPrint(&path, "{s}/{s}", .{ folder, mark_mod.state_file }) catch return error.PathTooLong;
+            break :saved save_fn(history.userdata, file) catch |err| {
+                state_error = @errorName(err);
+                break :saved null;
+            };
+        };
+
+        var shot_path: [mark_path_bytes]u8 = undefined;
+        const shot = agent.requestCaptureShot(std.fmt.bufPrint(&shot_path, "{s}/{s}/{s}", .{ mark_mod.root, name, mark_mod.shot_file }) catch return error.PathTooLong) != null;
+
+        var bytes: [4096]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&bytes);
+        mark_mod.writeManifest(&w, .{
+            .note = note,
+            .time = now,
+            .frame = agent.frame,
+            .shot = shot,
+            .state = tick != null,
+            .state_error = state_error,
+            .tick = tick,
+            .tunables_changed = changed,
+        }) catch return error.MarkTooLarge;
+        try dir().writeFile(io, .{ .sub_path = std.fmt.bufPrint(&path, "{s}/{s}", .{ folder, mark_mod.manifest_file }) catch return error.PathTooLong, .data = w.buffered() });
+        return .{ .dir = folder, .state = tick != null };
+    }
+
+    fn markAndLog(dev: *Dev, note: []const u8) void {
+        const saved = dev.mark(note) catch |err| return dev.logAs(.@"error", .cmd, @errorName(err));
+        var line: [mark_path_bytes + 16]u8 = undefined;
+        dev.logAs(.info, .cmd, std.fmt.bufPrint(&line, "mark saved: {s}", .{saved.dir}) catch "mark saved");
+    }
+
+    fn cmdMark(context: ?*anyopaque, args: []const u8) anyerror!void {
+        const dev: *Dev = @ptrCast(@alignCast(context.?));
+        var note = std.mem.trim(u8, args, whitespace);
+        if (note.len >= 2 and note[0] == '"' and note[note.len - 1] == '"') note = note[1 .. note.len - 1];
+        dev.markAndLog(note);
+    }
 } else Disabled;
 
 /// What `Dev` is without `-Dagent-control`: every call is empty and no callback is referenced, so a game's dev code costs
@@ -802,6 +919,10 @@ pub const Disabled = struct {
     pub inline fn submit(_: *@This(), _: []const u8) !void {}
     pub inline fn save(_: *Dev) !void {}
     pub inline fn exportDiff(_: *const @This(), _: []const u8) !void {}
+    pub const Mark = struct { dir: []const u8, state: bool };
+    pub inline fn mark(_: *@This(), _: []const u8) !Mark {
+        return .{ .dir = "", .state = false };
+    }
     pub inline fn frame(_: *@This(), _: *const host.app.Context) ?host.gpu.Layer {
         return null;
     }
