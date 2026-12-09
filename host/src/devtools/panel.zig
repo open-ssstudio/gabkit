@@ -14,6 +14,7 @@ const overrides = @import("overrides.zig");
 const logs = @import("log.zig");
 const windows = @import("windows.zig");
 const ConsoleDrawer = @import("console_drawer.zig");
+const ConsoleHints = @import("console_hints.zig");
 const WorldView = @import("world_panel.zig");
 const game_window = @import("game_window.zig");
 const dev_module = @import("dev.zig");
@@ -262,6 +263,15 @@ pub const Panel = struct {
     log_search_id: Id,
     prompt: kit.TextInput,
     log_view: ConsoleDrawer.Drawer,
+    hint_view: ConsoleHints.View,
+    /// The completion list under construction for the prompt's text: what it was made for, its ranked candidates and the one
+    /// Tab takes. `hint_nav` is set while the user typed the line, so Up and Down move through the list instead of the history.
+    hints: console.Hints = .{},
+    hint_line: [max_text]u8 = undefined,
+    hint_len: usize = 0,
+    hint_selected: usize = 0,
+    hint_nav: bool = false,
+    hint_dirty: bool = true,
     world_view: WorldView.View,
     profile: ProfileTab = .{},
     graph_held: bool = false,
@@ -372,6 +382,7 @@ pub const Panel = struct {
             .prompt = undefined,
             .log_search = undefined,
             .log_view = undefined,
+            .hint_view = undefined,
             .world_view = undefined,
         };
         errdefer p.engine.deinit();
@@ -437,6 +448,7 @@ pub const Panel = struct {
             made += 1;
         }
         try p.log_view.bind(&p.screen, &p.controls, p.ids.console_body);
+        try p.hint_view.bind(&p.screen, p.ids.console_body);
         try p.world_view.bind(&p.screen, p.ids.world_view);
         try p.setupChrome();
         try p.setupWindows(canvas, saved);
@@ -1080,10 +1092,15 @@ pub const Panel = struct {
             .submitted => try p.endGameEdit(true),
         };
         while (p.prompt.poll()) |e| switch (e) {
-            .changed => {},
+            .changed => {
+                p.hint_nav = true;
+                p.hint_selected = 0;
+                p.hint_dirty = true;
+            },
             .submitted => {
                 dev.submit(p.prompt.value()) catch |err| dev.log(@errorName(err));
                 p.prompt.setValue("");
+                p.hint_nav = false;
                 p.log_view.follow();
             },
             .canceled => {
@@ -1157,6 +1174,19 @@ pub const Panel = struct {
         }
     }
 
+    /// Keeps the completion list in step with the prompt: rewritten only when the text, the selection or the window's size changed.
+    fn syncHints(p: *Panel, dev: *Dev) !void {
+        const line = if (p.prompt.isFocused() and p.set.open(console_at) and p.set.bodyVisible(console_at)) p.prompt.value() else "";
+        if (!p.hint_dirty and std.mem.eql(u8, line, p.hint_line[0..p.hint_len])) return;
+        p.hint_dirty = false;
+        @memcpy(p.hint_line[0..line.len], line);
+        p.hint_len = line.len;
+        if (line.len == 0) return p.hint_view.hide(&p.screen);
+        dev.commands.hints(&dev.registry, line, &p.hints);
+        p.hint_selected = @min(p.hint_selected, p.hints.count -| 1);
+        try p.hint_view.show(&p.screen, &p.hints, p.hint_selected);
+    }
+
     fn inputFor(p: *Panel, id: Id) *kit.TextInput {
         return if (id == p.search_id) &p.search else if (id == p.edit_id) &p.edit else if (id == p.log_search_id) &p.log_search else if (id == p.game_edit_id) &p.game_edit else &p.prompt;
     }
@@ -1188,12 +1218,26 @@ pub const Panel = struct {
     fn key(p: *Panel, dev: *Dev, k: kit.Key, mods: kit.Mods) !void {
         if (p.prompt.isFocused()) switch (k) {
             .up, .down => {
+                // While the user is typing, the list takes the arrow keys, best match nearest the prompt; the history needs
+                // an empty line or a recalled one.
+                if (p.hint_nav and p.hints.count != 0 and p.hint_len != 0) {
+                    p.hint_selected = if (k == .up) @min(p.hint_selected + 1, p.hints.count - 1) else p.hint_selected -| 1;
+                    p.hint_dirty = true;
+                    return;
+                }
+                p.hint_nav = false;
                 p.prompt.setValue(dev.commands.recall(k == .up));
                 return;
             },
             .tab => {
                 var bytes: [max_text]u8 = undefined;
-                if (dev.commands.complete(&dev.registry, p.prompt.value(), &bytes)) |matched| p.prompt.setValue(matched);
+                var found: console.Hints = .{};
+                dev.commands.hints(&dev.registry, p.prompt.value(), &found);
+                if (found.accept(p.prompt.value(), if (p.hint_selected < found.count) p.hint_selected else 0, &bytes)) |next| {
+                    p.prompt.setValue(next);
+                    p.hint_nav = true;
+                    p.hint_selected = 0;
+                }
                 return;
             },
             .page_up => return p.log_view.scroll(@intCast(@max(1, p.log_view.visible_rows -| 1))),
@@ -1561,6 +1605,8 @@ pub const Panel = struct {
                 .console => if (resized) {
                     const bar = ConsoleDrawer.bar_height;
                     try p.log_view.resize(&p.screen, r.w, r.h - ConsoleDrawer.log_top - bar);
+                    p.hint_view.place(r.w, r.h - bar);
+                    p.hint_dirty = true;
                     try p.screen.node(ids.console_search).set(.w, .{ .px = @max(80, r.w - 420) });
                     try p.setRect(ids.console_bar, 0, r.h - bar, r.w, bar);
                     try p.setRect(ids.prompt, 26, 3, @max(40, r.w - 34), 22);
@@ -1757,6 +1803,7 @@ pub const Panel = struct {
         }
         try p.updateGames(dev, dt);
         if (p.set.open(console_at) and p.set.bodyVisible(console_at)) try p.log_view.refresh(&p.screen, &dev.commands.ring);
+        try p.syncHints(dev);
         if (p.set.open(world_at) and p.set.bodyVisible(world_at)) try p.world_view.refresh(&p.screen, dev.commands.world);
         if (p.want_save) {
             p.want_save = false;

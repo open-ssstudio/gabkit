@@ -1,0 +1,20 @@
+// One line of the console's completion list: a candidate, the one Tab takes, or a note (usage, "N more"). The view sets the state.
+.{
+    .kind = .component,
+    .name = "HintRow",
+    .root = .{
+        .name = "HintRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 16 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "raised" } },
+            .{ .name = "Text", .size = .{ .w = .{ .parent = -16 }, .h = 16 }, .offset = .{ 8, 0 }, .clip = true, .text = .{ .style = "small", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "text" } },
+        },
+    },
+    .states = .{
+        .pick = .{
+            .off = .{ .{ "Bg", .tint, "raised" }, .{ "Text", .tint, "dim" } },
+            .on = .{ .{ "Bg", .tint, "select" }, .{ "Text", .tint, "white" } },
+            .note = .{ .{ "Bg", .tint, "panel" }, .{ "Text", .tint, "faint" } },
+        },
+    },
+}

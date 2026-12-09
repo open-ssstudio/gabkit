@@ -1028,3 +1028,81 @@ test "devtools panel game window numbers: scrubbing stops at the range, typing i
 const world_source = @import("world_source.zig");
 const kit_window = @import("gk_ui_controls").window;
 const windows = @import("windows.zig");
+
+test "devtools panel console lists ranked hints while typing, Tab takes one and Enter runs it, with no warm allocation" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev hints", 1280, 900, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 1280, 900 }, .window = .{ 1280, 900 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev hints" }).input_policy),
+        .origin = 0,
+        .gpa = counter.allocator(),
+        .tune_file = path[0..path_len],
+    };
+    defer ctx.agent.deinit();
+
+    const Game = struct {
+        const Mode = enum { warm, cold };
+        picked: ?Mode = null,
+        fn spawnFoe(g: *@This(), mode: Mode) void {
+            g.picked = mode;
+        }
+    };
+    var game: Game = .{};
+    var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{});
+    defer dev.deinit();
+    try dev.command("spawn_foe", Game.spawnFoe, &game, .{ .doc = "Spawn a foe.", .args = &.{"mode"} });
+    try dev.attach(&ctx);
+    defer dev.detach(&ctx);
+    dev.panel_open = true;
+    const dt = 1.0 / 60.0;
+    try dev.boundary(&ctx, dt);
+    const panel = dev.panel.?;
+    const console_at: usize = @intFromEnum(windows.Win.console);
+    panel.set.show(console_at);
+    panel.focus_request = .prompt;
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(panel.prompt.isFocused());
+
+    try std.testing.expect(try dev.consume(&ctx, .{ .text = "spawn_foe " }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(panel.hint_view.shown);
+    try std.testing.expectEqual(@as(usize, 2), panel.hints.count);
+    try std.testing.expect(std.mem.startsWith(u8, panel.hints.usage(), "spawn_foe mode:"));
+    try std.testing.expect(try dev.consume(&ctx, .{ .text = "C" }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("cold", panel.hints.items[0]);
+
+    // Frames with the list showing and unchanged allocate nothing.
+    const warm = counter.alloc_index;
+    for (0..4) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(warm, counter.alloc_index);
+
+    const tab: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_TAB, .key = sdl.SDLK_TAB, .repeat = false } };
+    try std.testing.expect(try dev.consume(&ctx, .{ .sdl = &tab }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("spawn_foe cold ", panel.prompt.value());
+
+    // Enter runs the line and clears the list.
+    try std.testing.expect(try dev.consume(&ctx, .{ .key = .{ .key = .enter, .shift = false, .ctrl = false, .alt = false, .repeat = false } }));
+    try dev.boundary(&ctx, dt);
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(?Game.Mode, .cold), game.picked);
+    try std.testing.expect(!panel.hint_view.shown);
+}
