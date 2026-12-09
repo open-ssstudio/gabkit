@@ -142,6 +142,10 @@ first and `defer bridge.deinit()` after it. `Screen.deinit` asserts, in safe bui
 the assert is the chosen guard. In dev builds the bridge logs each rejected entry once with its first issue, and each
 `rich_key` name that is not in the catalog once. Text set with `setTextArgs` is not re-formatted by `switchTo`: see Number formats. Test: `cd ui && zig build test-loc`.
 
+### Fonts per locale
+
+A locale that needs other fonts (Japanese, Thai, a pixel face with Vietnamese letters) uses a text engine font set, defined once with `addFontSet` and made current with `engine.useFontSet("ja")` or `Screen.useFontSet(&engine, "ja")` ([text.md](text.md#font-sets)). Do it in the same frame as `bridge.switchTo`, in either order: both only invalidate text, and each text is laid out once at the next frame. If `switchTo` returns `error.OutOfMemory`, call `useFontSet` again with the previous set so fonts and language agree.
+
 ### Baked glyphs per locale
 
 A locale's glyphs can come pre-rasterized from the asset bake (`.glyphs` on the `.ui` folder, [assets.md](assets.md#glyph-atlases)):

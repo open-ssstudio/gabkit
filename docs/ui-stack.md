@@ -53,7 +53,7 @@ once code holds pointers to them.
   interface layout direction and optional string lookup. An interface direction change alone reuses text layouts.
   Call `refreshText` if translations change while switching direction with the same tag and lookup.
   The text engine's `interface_direction` option controls neutral text. `setTextScale` updates the supplied engine and the screen. Refresh other screens
-  that share that engine with `refreshText`.
+  that share that engine with `refreshText`. `Screen.useFontSet(&engine, name)` does the same for a font set switch ([text.md](text.md#font-sets)).
 - Call `screen.frame()` to lay out, gather glyphs and take uploads. For each upload, request its page
   description with `frame.atlases.get(upload.atlas)`, create or update the GPU texture, then draw
   `frame.list.commands`. Keep a GPU atlas per text engine, including when it serves several trees.

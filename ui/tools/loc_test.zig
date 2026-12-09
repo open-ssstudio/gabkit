@@ -280,3 +280,127 @@ test "a {0:P} value is formatted for the active locale and shown through setText
         try std.testing.expectEqualStrings(e.text, try shown(scratch.allocator(), &screen, "Bonus"));
     }
 }
+
+/// Forwards to a real engine and counts the layouts the screens ask for.
+const CountingEngine = struct {
+    inner: ui.text_api.Engine,
+    layouts: usize = 0,
+
+    const api = ui.text_api;
+    const vtable: api.Engine.VTable = .{
+        .style = style,
+        .layout = layout,
+        .glyphs = glyphs,
+        .richGlyphs = richGlyphs,
+        .lines = lines,
+        .linkCells = linkCells,
+        .caretStops = caretStops,
+        .release = release,
+        .atlasInfo = atlasInfo,
+        .takeUploads = takeUploads,
+    };
+
+    fn cast(ptr: *anyopaque) *CountingEngine {
+        return @ptrCast(@alignCast(ptr));
+    }
+    fn engine(self: *CountingEngine) api.Engine {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+    fn style(ptr: *anyopaque, name: []const u8) api.Error!api.StyleId {
+        return cast(ptr).inner.style(name);
+    }
+    fn layout(ptr: *anyopaque, req: *const api.Request) api.Error!api.Layout {
+        cast(ptr).layouts += 1;
+        return cast(ptr).inner.layout(req);
+    }
+    fn glyphs(ptr: *anyopaque, id: api.LayoutId) []const api.Glyph {
+        return cast(ptr).inner.glyphs(id);
+    }
+    fn richGlyphs(ptr: *anyopaque, id: api.LayoutId) []const api.RichGlyph {
+        return cast(ptr).inner.richGlyphs(id);
+    }
+    fn lines(ptr: *anyopaque, id: api.LayoutId) []const api.Line {
+        return cast(ptr).inner.lines(id);
+    }
+    fn linkCells(ptr: *anyopaque, id: api.LayoutId) []const api.LinkCell {
+        return cast(ptr).inner.linkCells(id);
+    }
+    fn caretStops(ptr: *anyopaque, req: *const api.Request, out: []api.caret.Stop) api.Error![]const api.caret.Stop {
+        return cast(ptr).inner.caretStops(req, out);
+    }
+    fn release(ptr: *anyopaque, id: api.LayoutId) void {
+        cast(ptr).inner.release(id);
+    }
+    fn atlasInfo(ptr: *anyopaque, page: u16) api.AtlasInfo {
+        return cast(ptr).inner.atlasInfo(page);
+    }
+    fn takeUploads(ptr: *anyopaque) []const api.Upload {
+        return cast(ptr).inner.takeUploads();
+    }
+};
+
+const japanese_title: shaped.FontSet = .{
+    .name = "ja",
+    .variants = &.{.{ .style = "title", .fonts = &.{.{ .path = "NotoSansJP.ttf.zst" }}, .size = 32 }},
+};
+
+test "a font set and a locale switch relayout every text once and keep the nodes' styles" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.engine.addFontSet(japanese_title);
+    var counting: CountingEngine = .{ .inner = env.engine.apiEngine() };
+    var screen = try env.project.create(a, "Loc", .{ .pixels = .{ 320, 160 }, .engine = counting.engine() });
+    defer screen.deinit();
+    var en = try loc.Catalog.load(en_blob);
+    var ja = try loc.Catalog.load(ja_blob);
+    var bridge = try Bridge.init(a, &en, "en", false, names);
+    defer bridge.deinit();
+    try bridge.attach(&screen);
+    _ = try screen.frame();
+    const laid_out = counting.layouts;
+    try std.testing.expect(laid_out >= 5);
+    const play = screen.runtime.find("Play").?;
+    const style = screen.runtime.readNode(play).?.style.?;
+    try std.testing.expectEqual(@as(f32, 16), screen.runtime.readNode(play).?.text_block.?.em);
+
+    // The font set first, then the locale: two invalidations, one layout per text.
+    try std.testing.expect(try env.engine.useFontSet("ja"));
+    screen.refreshText();
+    try bridge.switchTo(&ja, "ja", false);
+    try std.testing.expectEqual(laid_out, counting.layouts);
+    _ = try screen.frame();
+    try std.testing.expectEqual(2 * laid_out, counting.layouts);
+    try std.testing.expectEqual(style, screen.runtime.readNode(play).?.style.?);
+    try std.testing.expectEqual(@as(f32, 32), screen.runtime.readNode(play).?.text_block.?.em);
+    _ = try screen.frame();
+    try std.testing.expectEqual(2 * laid_out, counting.layouts);
+}
+
+test "Screen.useFontSet refreshes its text, ignores a set already in effect and rejects a foreign engine" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.engine.addFontSet(japanese_title);
+    var screen = try env.screen();
+    defer screen.deinit();
+    _ = try screen.frame();
+    const play = screen.runtime.find("Play").?;
+    try std.testing.expectEqual(@as(f32, 16), screen.runtime.readNode(play).?.text_block.?.em);
+
+    try screen.useFontSet(&env.engine, "ja");
+    _ = try screen.frame();
+    try std.testing.expectEqual(@as(f32, 32), screen.runtime.readNode(play).?.text_block.?.em);
+    try std.testing.expectError(error.UnknownFontSet, screen.useFontSet(&env.engine, "th"));
+    // Already in effect: no refresh, so the cached layout stays.
+    const cached = screen.runtime.readNode(play).?.text_block.?.id;
+    try screen.useFontSet(&env.engine, "ja");
+    try std.testing.expectEqual(cached, screen.runtime.readNode(play).?.text_block.?.id);
+    try screen.useFontSet(&env.engine, null);
+    _ = try screen.frame();
+    try std.testing.expectEqual(@as(f32, 16), screen.runtime.readNode(play).?.text_block.?.em);
+
+    var other = try shaped.Engine.init(a, std.testing.io, .{});
+    defer other.deinit();
+    try std.testing.expectError(error.FontLoad, screen.useFontSet(&other, null));
+}
