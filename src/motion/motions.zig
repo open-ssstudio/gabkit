@@ -326,24 +326,24 @@ const Columns = struct {
         std.debug.assert(general_slot_bytes == 97);
     }
 
-    fn take(comptime S: type, off: *usize, n: usize, base: ?[*]u8) S {
+    fn take(comptime S: type, off: *usize, n: usize, base: ?[*]u8, comptime line: bool) S {
         const E = @typeInfo(S).pointer.child;
-        off.* = std.mem.alignForward(usize, off.*, @alignOf(E));
+        off.* = std.mem.alignForward(usize, off.*, if (line) 64 else @alignOf(E));
         // Sizing pass: nothing is read through the dangling, aligned address.
         const p: [*]E = if (base) |b| @ptrCast(@alignCast(b + off.*)) else @ptrFromInt(@alignOf(E));
         off.* += n * @sizeOf(E);
         return p[0..n];
     }
 
-    /// `n` is the number of plain slots, `gn` that of general ones.
-    fn carveFields(comptime S: type, n: usize, gn: usize, off: *usize, base: ?[*]u8) S {
+    /// `n` is the number of plain slots, `gn` that of general ones. `line`: every array starts on a cache line.
+    fn carveFields(comptime S: type, n: usize, gn: usize, comptime line: bool, off: *usize, base: ?[*]u8) S {
         var out: S = undefined;
         inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |name, ft| switch (@typeInfo(ft)) {
             .array => |a| for (&@field(out, name)) |*s| {
-                s.* = take(a.child, off, n, base);
+                s.* = take(a.child, off, n, base, line);
             },
-            .@"struct" => @field(out, name) = carveFields(ft, if (ft == General) gn else n, gn, off, base),
-            else => @field(out, name) = take(ft, off, n, base),
+            .@"struct" => @field(out, name) = carveFields(ft, if (ft == General) gn else n, gn, ft == Dense, off, base),
+            else => @field(out, name) = take(ft, off, n, base, line),
         };
         return out;
     }
@@ -351,7 +351,7 @@ const Columns = struct {
     /// Carves `n` slots, and `gn` general ones, out of `base`; with no base it only measures.
     fn carve(n: usize, gn: usize, base: ?[*]u8) struct { cols: Columns, bytes: usize } {
         var off: usize = 0;
-        const cols = carveFields(Columns, n, gn, &off, base);
+        const cols = carveFields(Columns, n, gn, false, &off, base);
         return .{ .cols = cols, .bytes = off };
     }
 
