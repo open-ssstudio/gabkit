@@ -5,6 +5,7 @@ const std = @import("std");
 const format = @import("layout.zig");
 const markup_mod = @import("markup.zig");
 const numfmt = @import("gk_numfmt");
+const plural_mod = @import("plural.zig");
 const Allocator = std.mem.Allocator;
 
 pub const EntrySpec = struct {
@@ -16,6 +17,24 @@ pub const EntrySpec = struct {
     /// The source-language `{n}` mask for the schema hash. Null takes it from `markup`, which is right for the
     /// source locale; the baker sets it for every locale so a `#Table.key` fallback does not change the schema.
     source_arg_mask: ?u16 = null,
+    /// The plural forms of this key. `markup` is then the `other` form (what `text` shows) and `missing` is set when any
+    /// form is missing.
+    plural: ?Plural = null,
+};
+
+/// One form of a plural key.
+pub const FormSpec = struct {
+    category: plural_mod.Category,
+    markup: []const u8,
+    /// This form had no translation and `markup` is the fallback.
+    missing: bool = false,
+};
+
+pub const Plural = struct {
+    /// The argument whose value picks the form, `{0}` to `{9}`.
+    count_arg: u8 = 0,
+    /// Exactly the categories of `Spec.plural_rules`, in category order, `other` last.
+    forms: []const FormSpec,
 };
 
 pub const TableSpec = struct {
@@ -39,11 +58,13 @@ pub const Spec = struct {
     pseudo: bool = false,
     /// The locale's number symbols for `{n:SPEC}`; the defaults are stored as nothing.
     numbers: numfmt.Symbols = .{},
+    /// The locale's plural rules, stored in the blob when any entry is plural.
+    plural_rules: plural_mod.Rules = .{},
     tables: []const TableSpec,
     links: []const LinkSpec = &.{},
 };
 
-pub const Error = error{ OutOfMemory, TooLarge, UnknownLinkTable, BadNumberSymbols };
+pub const Error = error{ OutOfMemory, TooLarge, UnknownLinkTable, BadNumberSymbols, BadPlural };
 
 const Pool = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -92,12 +113,36 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
 
     var entry_count: usize = 0;
     var uses_numbers = !spec.numbers.isDefault();
+    const rules_mask = spec.plural_rules.mask();
+    var plural_count: u32 = 0;
     for (spec.tables) |t| {
         entry_count += t.entries.len;
         for (t.entries) |en| {
             if (markup_mod.hasSpec(en.markup)) uses_numbers = true;
+            const p = en.plural orelse continue;
+            plural_count += 1;
+            if (p.count_arg > 9 or p.forms.len != @popCount(rules_mask)) return error.BadPlural;
+            var expect: u8 = 0;
+            for (p.forms) |form| {
+                const bit = @as(u8, 1) << @intFromEnum(form.category);
+                if (bit <= expect) return error.BadPlural; // not in category order, or a repeat
+                expect |= bit;
+                if (markup_mod.hasSpec(form.markup)) uses_numbers = true;
+            }
+            if (expect != rules_mask) return error.BadPlural;
         }
     }
+    if (!spec.plural_rules.valid()) return error.BadPlural;
+    const form_count: usize = @popCount(rules_mask);
+    const record_size = format.variant_header_size + form_count * format.form_size;
+    const variants = try a.alloc(u8, if (plural_count == 0) 0 else format.variants_prefix_size + plural_count * record_size);
+    @memset(variants, 0);
+    var next_record: u32 = format.variants_prefix_size;
+    if (plural_count != 0) for ([_]plural_mod.Category{ .zero, .one, .two, .few, .many }, 0..) |c, i| {
+        const rule = try pool.add(a, spec.plural_rules.text(c));
+        format.wr32(variants, i * 8, rule.off);
+        format.wr32(variants, i * 8 + 4, rule.len);
+    };
     if (entry_count > std.math.maxInt(u32) / 2 or spec.tables.len > std.math.maxInt(u32)) return error.TooLarge;
 
     const tables = try a.alloc(u8, spec.tables.len * format.table_size);
@@ -122,7 +167,34 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
             try plain_buf.resize(a, en.markup.len);
             const plain_text = markup_mod.plain(en.markup, plain_buf.items);
             const plain = if (std.mem.eql(u8, plain_text, en.markup)) mk else try pool.add(a, plain_text);
-            const mask = markup_mod.argMask(en.markup);
+            var mask = markup_mod.argMask(en.markup);
+            var variant_offset: u32 = 0;
+            if (en.plural) |p| {
+                variant_offset = next_record;
+                const record = variants[next_record..][0..record_size];
+                next_record += @intCast(record_size);
+                record[0] = p.count_arg;
+                for (p.forms, 0..) |form, fi| {
+                    const fm = try pool.add(a, form.markup);
+                    try plain_buf.resize(a, form.markup.len);
+                    const form_plain = markup_mod.plain(form.markup, plain_buf.items);
+                    const fp = if (std.mem.eql(u8, form_plain, form.markup)) fm else try pool.add(a, form_plain);
+                    const fmask = markup_mod.argMask(form.markup);
+                    mask |= fmask;
+                    var fflags: u16 = 0;
+                    if (form.missing) fflags |= format.EntryFlags.missing;
+                    if (fmask != 0) fflags |= format.EntryFlags.args;
+                    if (!std.mem.eql(u8, form_plain, form.markup)) fflags |= format.EntryFlags.markup;
+                    if (form.markup.len == 0 and !form.missing) fflags |= format.EntryFlags.empty;
+                    const slot = record[format.variant_header_size + fi * format.form_size ..][0..format.form_size];
+                    format.wr32(slot, format.form.markup_off, fm.off);
+                    format.wr32(slot, format.form.markup_len, fm.len);
+                    format.wr32(slot, format.form.plain_off, fp.off);
+                    format.wr32(slot, format.form.plain_len, fp.len);
+                    format.wr16(slot, format.form.flags, fflags);
+                    format.wr16(slot, format.form.arg_mask, fmask);
+                }
+            }
             var flags: u16 = 0;
             if (en.missing) flags |= format.EntryFlags.missing;
             if (mask != 0) flags |= format.EntryFlags.args;
@@ -137,7 +209,7 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
             format.wr32(rec, format.e.plain_len, plain.len);
             format.wr16(rec, format.e.flags, flags);
             format.wr16(rec, format.e.arg_mask, mask);
-            format.wr32(rec, format.e.variants, 0);
+            format.wr32(rec, format.e.variants, variant_offset);
             id += 1;
         }
     }
@@ -209,14 +281,15 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
     const entries_off = std.mem.alignForward(usize, tables_off + tables.len, 8);
     const index_off = std.mem.alignForward(usize, entries_off + entries.len, 8);
     const links_off = std.mem.alignForward(usize, index_off + index.len, 8);
-    const pool_off = std.mem.alignForward(usize, links_off + links.items.len, 8);
+    const variants_off = std.mem.alignForward(usize, links_off + links.items.len, 8);
+    const pool_off = std.mem.alignForward(usize, variants_off + variants.len, 8);
     const total = pool_off + pool.bytes.items.len;
     if (total > std.math.maxInt(u32)) return error.TooLarge;
 
     const out = try a.alloc(u8, total);
     @memset(out, 0);
     @memcpy(out[0..4], &format.magic);
-    format.wr16(out, format.h.version, format.version);
+    format.wr16(out, format.h.version, if (plural_count == 0) format.version else format.version_plurals);
     var flags: u16 = 0;
     if (spec.fallback_key) flags |= format.HeaderFlags.fallback_key;
     if (spec.pseudo) flags |= format.HeaderFlags.pseudo;
@@ -236,8 +309,8 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
     format.wr32(out, format.h.index_slots, @intCast(slots));
     format.wr32(out, format.h.links_off, @intCast(links_off));
     format.wr32(out, format.h.links_len, @intCast(links.items.len));
-    format.wr32(out, format.h.variants_off, 0);
-    format.wr32(out, format.h.variants_count, 0);
+    format.wr32(out, format.h.variants_off, if (plural_count == 0) 0 else @intCast(variants_off));
+    format.wr32(out, format.h.variants_count, plural_count);
     format.wr32(out, format.h.pool_off, @intCast(pool_off));
     format.wr32(out, format.h.pool_len, @intCast(pool.bytes.items.len));
     format.wr64(out, format.h.schema_hash, format.schemaHash(spec.tables));
@@ -245,6 +318,7 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
     @memcpy(out[entries_off..][0..entries.len], entries);
     @memcpy(out[index_off..][0..index.len], index);
     @memcpy(out[links_off..][0..links.items.len], links.items);
+    @memcpy(out[variants_off..][0..variants.len], variants);
     @memcpy(out[pool_off..][0..pool.bytes.items.len], pool.bytes.items);
     format.wr64(out, format.h.content_hash, format.contentHash(out));
     return out;
