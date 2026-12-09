@@ -21,13 +21,13 @@ pub fn secondsUntilNextDay(unix_s: i64, utc_offset_s: i32) i64 {
 
 /// 1970-01-01 was a Thursday.
 pub fn weekday(day: i64) Weekday {
-    return @enumFromInt(@mod(day + 3, 7));
+    return @fromBackingInt(@intCast(@mod(day + 3, 7)));
 }
 
 /// The week a day belongs to, counting weeks that start on `first`. Equal for every day of one week, and one greater
 /// for the next.
 pub fn weekOf(day: i64, first: Weekday) i64 {
-    return @divFloor(day + 3 - @intFromEnum(first), 7);
+    return @divFloor(day + 3 - @backingInt(first), 7);
 }
 
 /// The calendar date of a day number (proleptic Gregorian).

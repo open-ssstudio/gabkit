@@ -104,8 +104,8 @@ pub const Calendar = struct {
 
     fn compare(c: *const Calendar, s: Sample, o: Options) Observation {
         const wall_delta = s.unix_s -| c.wall;
-        const boot = s.boot_s orelse return c.unchecked(wall_delta, o);
-        if (s.boot_id == 0 or s.boot_id != c.boot_id or boot < c.boot_s) return c.unchecked(wall_delta, o);
+        const boot = s.boot_s orelse return unchecked(wall_delta, o);
+        if (s.boot_id == 0 or s.boot_id != c.boot_id or boot < c.boot_s) return unchecked(wall_delta, o);
         const real = boot - c.boot_s;
         const skew = wall_delta - real;
         if (@abs(skew) <= o.tolerance_s) return .{ .verdict = .ok, .elapsed_s = @max(wall_delta, 0), .skew_s = 0, .new_day = false };
@@ -114,7 +114,7 @@ pub const Calendar = struct {
 
     /// No monotonic clock to compare with (a reboot, or a platform without one): a wall clock that went back is seen, a
     /// jump forward cannot be told from time passing.
-    fn unchecked(_: *const Calendar, wall_delta: i64, o: Options) Observation {
+    fn unchecked(wall_delta: i64, o: Options) Observation {
         if (wall_delta >= -o.tolerance_s) return .{ .verdict = .ok, .elapsed_s = @max(wall_delta, 0), .skew_s = 0, .new_day = false };
         return .{ .verdict = .set_back, .elapsed_s = 0, .skew_s = wall_delta, .new_day = false };
     }
