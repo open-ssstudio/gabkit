@@ -77,17 +77,14 @@ pub const Quad = struct {
     mask: MaskRefs = no_masks,
     filter: ?Filter = null,
     tiled: bool = false,
-    /// Deprecated: use `tiled`; removed in 0.3.0. A quad is tiled if either is set, so code that still sets `repeat` works.
-    /// Read a quad's state with `isTiled`.
-    repeat: bool = false,
     fill: ?Fill = null,
     /// One-based index into the host's material table for this layer (`UiLayer.materials`, set by `Tree.setMaterial`); zero
     /// is the plain sprite shader. Only sprites carry one: a nine-slice, a solid, a glyph and a mask's shape never do.
     material: u16 = 0,
 
-    /// True if the quad samples with the repeating sampler: `tiled`, or the deprecated `repeat`.
+    /// True if the quad samples with the repeating sampler (`tiled`).
     pub fn isTiled(q: Quad) bool {
-        return q.tiled or q.repeat;
+        return q.tiled;
     }
 };
 pub const NineSlice = struct {

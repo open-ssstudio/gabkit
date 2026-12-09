@@ -23,11 +23,6 @@ pub const max_write_bytes = kit.window.Set.writeBound(max_windows);
 /// What the dev tools read of a layout file: a larger or truncated file fails to parse and the defaults apply.
 pub const max_read_bytes = kit.window.Set.max_file_bytes;
 
-/// Deprecated: use `max_windows`; removed in 0.3.0.
-pub const max_total = max_windows;
-/// Deprecated: use `max_write_bytes`; removed in 0.3.0.
-pub const max_file_bytes = max_write_bytes;
-
 /// The menu bar and the toolbar above the windows, the status bar below them: canvas pixels.
 pub const strip_top: f32 = 52;
 pub const strip_bottom: f32 = 22;

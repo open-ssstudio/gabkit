@@ -210,18 +210,11 @@ test "a state patch writes the fill amount and the tile offset" {
     try testing.expectEqual([2]f32{ 2.5, 1 }, t.nodes[t.find("Group/Sky").?].p.tile.?.offset);
 }
 
-test "the deprecated Fill.Mode name is the same type as Fill.Shape" {
-    try testing.expect(schema.Fill.Mode == schema.Fill.Shape);
-}
-
-test "the deprecated Quad.repeat still tiles a quad" {
+test "a quad is tiled only when tiled is set" {
     const zero: draw.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
     const base: draw.Quad = .{ .texture = 0, .src = zero, .dst = zero, .tint = draw.Color.white };
     try testing.expect(!base.isTiled());
-    var old = base;
-    old.repeat = true;
-    try testing.expect(old.isTiled());
-    var new = base;
-    new.tiled = true;
-    try testing.expect(new.isTiled());
+    var tiled = base;
+    tiled.tiled = true;
+    try testing.expect(tiled.isTiled());
 }

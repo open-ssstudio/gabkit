@@ -350,11 +350,6 @@ pub fn assignLights(o: AssignOptions) !u32 {
     return overflow;
 }
 
-/// Deprecated: use `assignLights`; removed in 0.3.0.
-pub fn assign(g: Grid, proj: Mat4, bounds: []const Aabb, spheres: []const g3.Sphere, lamps: []const Lamp, counts: []u32, cells: []u32, indices: *std.ArrayList(u32), scores: []f32, a: std.mem.Allocator) !u32 {
-    return assignLights(.{ .grid = g, .proj = proj, .bounds = bounds, .spheres = spheres, .lamps = lamps, .counts = counts, .cells = cells, .indices = indices, .scores = scores, .allocator = a });
-}
-
 /// The bounding sphere of a spot light's cone (apex `position`, axis `dir` unit, half angle `outer`, length `range`): the
 /// cone's own, when that is smaller than the range sphere.
 pub fn spotSphere(position: Vec3, dir: Vec3, outer: f32, range: f32) g3.Sphere {
@@ -982,7 +977,7 @@ test "the deprecated positional assign gives what assignLights gives" {
     defer a.free(scores);
     var indices: std.ArrayList(u32) = .empty;
     defer indices.deinit(a);
-    const overflow = try assign(g.grid, g.proj, g.bounds, &spheres, &lamps, counts, cells, &indices, scores, a);
+    const overflow = try assignLights(.{ .grid = g.grid, .proj = g.proj, .bounds = g.bounds, .spheres = &spheres, .lamps = &lamps, .counts = counts, .cells = cells, .indices = &indices, .scores = scores, .allocator = a });
     try testing.expectEqual(run.overflow, overflow);
     try testing.expectEqualSlices(u32, run.cells, cells);
     try testing.expectEqualSlices(u32, run.indices.items, indices.items);

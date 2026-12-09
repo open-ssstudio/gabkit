@@ -6233,7 +6233,7 @@ test "a UI tile repeats through the repeating sampler, seams included, and sharp
     var target = try gpu.Offscreen.init(device, node_out, node_out);
     defer target.deinit();
     var q = nodeQuad();
-    q.repeat = true;
+    q.tiled = true;
     // A window of 2 x 8 tiles over the 16 pixel node: each texel is 2 pixels wide and 1 tall.
     q.src = .{ .x = 0, .y = 0, .w = tile_w * 2, .h = tile_h * 8 };
     var got: NodePixels = undefined;
@@ -6380,7 +6380,7 @@ test "a tile of exactly one repeat stays a tile as it scrolls: one patched comma
     const clear: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     for ([_]gpu.Filter{ .point, .sharp }) |filter| {
         var q = nodeQuad();
-        q.repeat = true;
+        q.tiled = true;
         q.filter = filter;
         var commands = [_]ui.draw.Command{.{ .quad = q }};
         var got: NodePixels = undefined;

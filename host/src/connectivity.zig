@@ -142,19 +142,12 @@ pub const Tracker = struct {
     }
 };
 
-/// Deprecated: use `Tracker`; removed in 0.3.0.
-pub const Connectivity = Tracker;
-
 test "desktop constant until the platform reports" {
     var fake: Fake = .{};
     var c = Tracker.init(nativeBackend(&fake));
     c.start();
     try std.testing.expectEqual(State{ .online = true, .metered = false, .known = false }, c.state());
     try std.testing.expect(c.poll() == null);
-}
-
-test "the deprecated Connectivity name is the same type" {
-    try std.testing.expect(Connectivity == Tracker);
 }
 
 test "a change is delivered once and then read as the state" {
