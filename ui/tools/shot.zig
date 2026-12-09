@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--runtime-texture NODE=FILE] [--rects OUT.json]\n");
+        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--runtime-texture NODE=FILE] [--rects OUT.json] [--font-sets SETS.zon --use-font-set NAME]\n");
         return 2;
     }
     const a = init.gpa;
@@ -29,6 +29,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var linear = false;
     var runtime_texture: ?shot_view.RuntimeTexture = null;
     var rects_path: ?[:0]const u8 = null;
+    var font_sets_path: ?[:0]const u8 = null;
+    var use_font_set: ?[:0]const u8 = null;
     var background: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     var i: usize = 6;
     while (i < args.len) : (i += 2) {
@@ -51,6 +53,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
             runtime_texture = try shot_view.RuntimeTexture.parse(value);
         } else if (ui.schema.eql(key, "--rects")) {
             rects_path = value;
+        } else if (ui.schema.eql(key, "--font-sets")) {
+            font_sets_path = value;
+        } else if (ui.schema.eql(key, "--use-font-set")) {
+            use_font_set = value;
         } else if (ui.schema.eql(key, "--filter")) {
             if (!ui.schema.eql(value, "point") and !ui.schema.eql(value, "linear")) return error.InvalidFilter;
             linear = ui.schema.eql(value, "linear");
@@ -68,8 +74,25 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     const catalog = try fonts.readCatalog(init, args[0], mode, err);
     var project = try ui.Project.loadWithCatalog(a, bytes, catalog);
     defer project.deinit();
-    var engine = try fonts.load(init, a, project, catalog, args[5], err);
+    // `--font-sets` is a ZON list of font sets; the shot is drawn, the set made current, and drawn again beside it.
+    var sets: []const fonts.FontSet = &.{};
+    var set_files: std.ArrayList([]const u8) = .empty;
+    if (font_sets_path) |path| {
+        const arena = init.arena.allocator();
+        const source = try arena.dupeSentinel(u8, try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)), 0);
+        var diag: std.zon.parse.Diagnostics = undefined;
+        sets = std.zon.parse.fromSlice([]const fonts.FontSet, .{ .gpa = a, .arena = arena, .source = source, .diagnostics = &diag }) catch |e| {
+            if (e == error.ParseZon) try err.print("{f}\n", .{diag.fmt(path)});
+            return e;
+        };
+        for (sets) |set| {
+            for (set.variants) |variant| for (variant.fonts) |file| try set_files.append(arena, file.path);
+            for (set.fallbacks) |file| try set_files.append(arena, file.path);
+        }
+    }
+    var engine = try fonts.loadWithFiles(init, a, project, catalog, args[5], set_files.items, err);
     defer engine.deinit();
+    for (sets) |set| try engine.addFontSet(set);
     var screen = try project.create(a, args[1], .{ .pixels = pixels, .engine = engine.apiEngine() });
     defer screen.deinit();
     screen.setCanvas(pixels, reference);
@@ -95,26 +118,35 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         try renderer.bind(.{ .textures = project.model.textures, .commands = &.{} });
         try renderer.setTexture(id, texture);
     }
-    const frame = try screen.frame();
-    try renderer.prepare(frame.list, assets);
-    try renderer.upload(frame.atlases, frame.uploads);
-    var off = try render.Offscreen.init(width, height);
-    defer off.deinit();
-    off.begin(background);
-    const rendered = renderer.execute(frame.list, width, height, .offscreen);
-    off.end();
-    try rendered;
-    const rgba = try off.readRgba(a);
-    defer a.free(rgba);
-    var alpha: usize = 3;
-    while (alpha < rgba.len) : (alpha += 4) rgba[alpha] = 255;
-    try render.writePng(rgba, width, height, args[4]);
+    var pass: usize = 0;
+    var out_path: []const u8 = args[4];
+    while (true) : (pass += 1) {
+        const frame = try screen.frame();
+        try renderer.prepare(frame.list, assets);
+        try renderer.upload(frame.atlases, frame.uploads);
+        var off = try render.Offscreen.init(width, height);
+        defer off.deinit();
+        off.begin(background);
+        const rendered = renderer.execute(frame.list, width, height, .offscreen);
+        off.end();
+        try rendered;
+        const rgba = try off.readRgba(a);
+        defer a.free(rgba);
+        var alpha: usize = 3;
+        while (alpha < rgba.len) : (alpha += 4) rgba[alpha] = 255;
+        try render.writePng(rgba, width, height, out_path);
+        try out.print("{s} {d}x{d}: {d} nodes, {d} commands → {s}\n", .{ args[1], width, height, screen.runtime.nodes.len, frame.list.commands.len, out_path });
+        const set = use_font_set orelse break;
+        if (pass == 1) break;
+        try screen.useFontSet(&engine, set);
+        const stem = if (std.mem.endsWith(u8, args[4], ".png")) args[4][0 .. args[4].len - 4] else args[4];
+        out_path = try std.fmt.allocPrint(init.arena.allocator(), "{s}-{s}.png", .{ stem, set });
+    }
     if (rects_path) |path| {
         var json: Io.Writer.Allocating = .init(a);
         defer json.deinit();
         try shot_view.writeRects(&json.writer, a, &screen.runtime, pixels);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json.written() });
     }
-    try out.print("{s} {d}x{d}: {d} nodes, {d} commands → {s}\n", .{ args[1], width, height, screen.runtime.nodes.len, frame.list.commands.len, args[4] });
     return 0;
 }
