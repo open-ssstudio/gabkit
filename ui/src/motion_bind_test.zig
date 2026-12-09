@@ -714,7 +714,7 @@ test "removing the nodes bound to a sequence cancels an endless sequence with th
             .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
         },
     };
-    var bank = try mb.Motions.init(a, .{ .capacity = 8, .event_capacity = 8 });
+    var bank = try mb.Motions.init(a, .{ .capacity = 8, .general_capacity = 8, .event_capacity = 8 });
     defer bank.deinit(a);
     var t = try tree.Tree.init(a, chip_model, "Screen", null);
     defer t.deinit();
@@ -754,7 +754,7 @@ test "binding the same motion to the same target again changes nothing" {
 }
 
 test "freeing one of two trees that share a sequence leaves it running for the other" {
-    var bank = try mb.Motions.init(a, .{ .capacity = 8, .event_capacity = 8 });
+    var bank = try mb.Motions.init(a, .{ .capacity = 8, .general_capacity = 8, .event_capacity = 8 });
     defer bank.deinit(a);
     const bytes = try uib.write(a, model);
     defer a.free(bytes);
