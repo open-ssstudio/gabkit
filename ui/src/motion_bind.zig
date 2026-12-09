@@ -129,6 +129,8 @@ pub const Lanes = struct {
             .vec4 => if (l.len == 4) l.v else null,
             // A colour takes an Rgba, four numbers or three (alpha is kept).
             .color => if (l.len == 4) l.v else if (l.len == 3) .{ l.v[0], l.v[1], l.v[2], current[3] } else null,
+            // No UI property is a rotation or a 64-bit value.
+            .quat, .f64, .i64 => null,
         };
     }
 };

@@ -41,6 +41,8 @@ const Hasher = struct {
                 s.put(v.handle.index);
                 s.put(v.handle.generation);
                 s.put(v.user);
+            } else if (T == m.Quat) {
+                s.put([4]f32{ v.x, v.y, v.z, v.w });
             } else @compileError("hash: " ++ @typeName(T)),
             else => s.h.update(std.mem.asBytes(&v)),
         }
@@ -51,7 +53,13 @@ const keys_a = [_]Key{ Key.linear(0, 0), Key.linear(0.4, 1.5), Key.smooth(0.7, 0
 const keys_b = [_]Key{ .{ .time = 0, .value = 0, .out_tangent = 3 }, .{ .time = 1, .value = 1, .in_tangent = -1 } };
 
 fn pick(rng: *Rng, comptime T: type) T {
-    const all = std.enums.values(T);
+    // The members of 0.2.2, when the hashes were recorded: a later member must not change what the scenarios draw.
+    const all: []const T = switch (T) {
+        m.LoopType => &.{ .restart, .yoyo, .incremental },
+        m.Shape => &.{ .tween, .punch, .shake },
+        m.Kind => &.{ .f32, .vec2, .vec3, .vec4, .color, .int },
+        else => std.enums.values(T),
+    };
     return all[rng.below(@intCast(all.len))];
 }
 
@@ -59,7 +67,7 @@ fn lane(rng: *Rng) f32 {
     return @floatFromInt(rng.range(-40, 40));
 }
 
-fn randomSpec(rng: *Rng, in_seq: bool, clean: bool) Spec {
+fn randomSpec(rng: *Rng, in_seq: bool, clean: bool, extra: bool) Spec {
     var o: Options = .{};
     o.duration = if (rng.chance(0.08)) 0 else @as(f32, @floatFromInt(rng.range(1, 30))) * 0.05;
     o.delay = if (rng.chance(0.4)) @as(f32, @floatFromInt(rng.range(0, 12))) * 0.05 else 0;
@@ -76,9 +84,21 @@ fn randomSpec(rng: *Rng, in_seq: bool, clean: bool) Spec {
     o.frequency = @as(f32, @floatFromInt(rng.range(1, 24)));
     o.damping = if (rng.chance(0.4)) @as(f32, @floatFromInt(rng.range(1, 8))) * 0.5 else 0;
     o.seed = if (rng.chance(0.5)) rng.next() else 0;
-    const shape = pick(rng, m.Shape);
+    var shape = pick(rng, m.Shape);
     if (shape != .tween and o.loop_type == .incremental) o.loop_type = .yoyo;
-    const kind = pick(rng, m.Kind);
+    var kind = pick(rng, m.Kind);
+    if (extra) {
+        // What 0.3.0 added, drawn only in the 0.3.0 scenario so the older ones draw what they always drew.
+        o.loop_type = pickAny(rng, m.LoopType);
+        shape = pickAny(rng, m.Shape);
+        kind = pickAny(rng, m.Kind);
+        o.delay_every_loop = rng.chance(0.3);
+        o.decay = @as(f32, @floatFromInt(rng.range(1, 6))) * 0.05;
+        if (in_seq and rng.chance(0.08) and o.duration > 0) o.loops = .infinite;
+        if (kind == .quat) shape = .tween;
+        if (shape != .tween and (o.loop_type == .incremental or o.loop_type == .flip)) o.loop_type = .yoyo;
+        if (kind == .quat and o.loop_type == .incremental) o.loop_type = .restart;
+    }
     var sp: Spec = .{ .kind = kind, .shape = shape, .opt = o };
     for (&sp.from, &sp.to) |*a, *b| {
         a.* = lane(rng);
@@ -88,18 +108,39 @@ fn randomSpec(rng: *Rng, in_seq: bool, clean: bool) Spec {
         for (sp.from[1..]) |*a| a.* = 0;
         for (sp.to[1..]) |*a| a.* = 0;
     }
+    if (extra) {
+        if (kind == .quat) {
+            sp.from[3] = 41;
+            sp.to[3] = -41;
+        }
+        sp.from64 = @as(f64, lane(rng)) * 1e11 + 0.25;
+        sp.to64 = @as(f64, lane(rng)) * 1e11 - 0.5;
+    }
     return sp;
 }
 
+fn pickAny(rng: *Rng, comptime T: type) T {
+    const all = std.enums.values(T);
+    return all[rng.below(@intCast(all.len))];
+}
+
 test "mixed scenario hash" {
-    try std.testing.expectEqual(expected_hash, try scenarioHash(false));
+    try std.testing.expectEqual(expected_hash, try scenarioHash(false, false));
 }
 
 test "mixed scenario hash, scalar specs with zero extra lanes" {
-    try std.testing.expectEqual(expected_hash_clean, try scenarioHash(true));
+    try std.testing.expectEqual(expected_hash_clean, try scenarioHash(true, false));
 }
 
-fn scenarioHash(clean: bool) !u64 {
+/// The mixed scenario with what 0.3.0 added: flip loops, a delay on every loop, rings, rotations, f64 and i64, endless
+/// items, gaps, pause, seek, speed and reverse. Recorded on their first implementation.
+const expected_hash_030: u64 = 0x2e4cbc5e961a66b;
+
+test "mixed scenario hash with pause, seek, speed, reverse and the 0.3.0 kinds and loops" {
+    try std.testing.expectEqual(expected_hash_030, try scenarioHash(true, true));
+}
+
+fn scenarioHash(clean: bool, extra: bool) !u64 {
     const gpa = std.testing.allocator;
     var b = try Motions.init(gpa, .{ .capacity = 160, .general_capacity = 160, .event_capacity = 12, .seed = 99 });
     defer b.deinit(gpa);
@@ -117,7 +158,7 @@ fn scenarioHash(clean: bool) !u64 {
         while (ops > 0) : (ops -= 1) {
             switch (rng.below(10)) {
                 0, 1, 2, 3 => {
-                    const r = b.start(randomSpec(&rng, false, clean));
+                    const r = b.start(randomSpec(&rng, false, clean, extra));
                     hs.put(@as(u8, if (r) |_| 1 else |_| 0));
                     if (r) |h| {
                         log[log_n % log.len] = h;
@@ -132,7 +173,7 @@ fn scenarioHash(clean: bool) !u64 {
                     log_n += 1;
                     var items = rng.below(5) + 1;
                     while (items > 0) : (items -= 1) {
-                        const sp = randomSpec(&rng, true, clean);
+                        const sp = randomSpec(&rng, true, clean, extra);
                         const r = switch (rng.below(3)) {
                             0 => b.append(seq, sp),
                             1 => b.join(seq, sp),
@@ -145,12 +186,13 @@ fn scenarioHash(clean: bool) !u64 {
                     }
                     if (rng.chance(0.3)) {
                         const inner = b.sequence(.{ .loops = .{ .count = rng.below(2) + 1 } }) catch continue;
-                        if (b.append(inner, randomSpec(&rng, true, clean))) |h| {
+                        if (b.append(inner, randomSpec(&rng, true, clean, extra))) |h| {
                             log[log_n % log.len] = h;
                             log_n += 1;
                         } else |_| {}
                         b.addSequence(seq, .append, inner) catch {};
                     }
+                    if (extra and rng.chance(0.3)) hs.put(@as(u8, if (b.appendInterval(seq, @as(f32, @floatFromInt(rng.below(4))) * 0.1)) |_| 1 else |_| 0));
                     if (rng.chance(0.3) and held_n < held.len and b.hold(seq)) {
                         held[held_n] = seq;
                         held_n += 1;
@@ -174,6 +216,22 @@ fn scenarioHash(clean: bool) !u64 {
                     const h = held[held_n];
                     // A held handle can be stale after a cancel; `unhold` is safe then, `releaseHold` too.
                     if (rng.chance(0.5)) b.unhold(h) else hs.put(b.releaseHold(h));
+                },
+                8, 9 => if (extra and log_n > 0) {
+                    const h = log[rng.below(@intCast(@min(log_n, log.len)))];
+                    const speeds = [_]f32{ 2, 0.5, -1, -0.25, 0, 1 };
+                    const r = switch (rng.below(5)) {
+                        0 => b.pause(h),
+                        1 => b.unpause(h),
+                        2 => b.seek(h, @as(f64, @floatFromInt(rng.below(40))) * 0.07),
+                        else => b.setSpeed(h, speeds[rng.below(speeds.len)]),
+                    };
+                    hs.put(@as(u8, if (r) |_| 0 else |err| switch (err) {
+                        error.CapacityExceeded => 1,
+                        error.InvalidArgument => 2,
+                        error.InvalidHandle => 3,
+                        error.SequenceStarted => 4,
+                    }));
                 },
                 else => {},
             }
@@ -199,6 +257,17 @@ fn scenarioHash(clean: bool) !u64 {
             hs.put(b.endTime(h));
             hs.put(b.timelineOffset(h));
             hs.put(b.timelineStart(h));
+            if (extra) {
+                hs.put(b.get(f64, h));
+                hs.put(b.get(i64, h));
+                hs.put(b.get(m.Quat, h));
+                hs.put(b.isPaused(h));
+                hs.put(b.speed(h));
+                hs.put(b.time(h));
+                hs.put(b.duration(h));
+                hs.put(b.totalDuration(h));
+                hs.put(b.completedLoops(h));
+            }
         }
         const live = @min(log_n, log.len);
         for (0..live) |j| {
@@ -208,7 +277,8 @@ fn scenarioHash(clean: bool) !u64 {
         }
     }
     const got = hs.h.final();
-    if (got != (if (clean) expected_hash_clean else expected_hash)) std.debug.print("golden hash (clean={}): 0x{x}\n", .{ clean, got });
+    const want = if (extra) expected_hash_030 else if (clean) expected_hash_clean else expected_hash;
+    if (got != want) std.debug.print("golden hash (clean={}, extra={}): 0x{x}\n", .{ clean, extra, got });
     return got;
 }
 
