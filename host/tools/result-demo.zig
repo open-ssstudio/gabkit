@@ -416,10 +416,10 @@ const Demo = struct {
     /// Paint pivots of the covers and the start state of what fades in. Direct writes, so before any motion is bound.
     fn initialPoses(d: *Demo) !void {
         const invisible: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 0 };
-        try d.node("Fade/CoverLower").setPaintTransform(.{ .py = lower_row / mask_h, .dy = 2560 - header_edge });
-        try d.node("Fade/CoverUpper").setPaintTransform(.{ .py = upper_row / mask_h, .dy = -400 - upper_hold });
+        try d.node("Fade/CoverLower").setPaintTransform(.{ .pivot = .{ 0.5, lower_row / mask_h }, .dy = 2560 - header_edge });
+        try d.node("Fade/CoverUpper").setPaintTransform(.{ .pivot = .{ 0.5, upper_row / mask_h }, .dy = -400 - upper_hold });
         // The hero squashes about its feet: a paint pivot at the picture's lowest row (`hero_feet` of a `hero_h` px node at `hero_top`).
-        try d.node("Fade/Band/Hero").setPaintTransform(.{ .py = (hero_feet - hero_top) / hero_h, .tint = invisible });
+        try d.node("Fade/Band/Hero").setPaintTransform(.{ .pivot = .{ 0.5, (hero_feet - hero_top) / hero_h }, .tint = invisible });
         // The title is hidden by its wipe mask parked off the left edge (the counter group cancels it), the stamp and the ring by tint.
         try d.node("Fade/TitleReveal").setPaintTransform(.{ .dx = -1360 });
         try d.node("Fade/TitleReveal/TitleCounter").setPaintTransform(.{ .dx = 1360 });

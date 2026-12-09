@@ -104,7 +104,7 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     try std.testing.expectEqual(ids[1], try screen.hitTest(5, 25, null));
     try std.testing.expectEqual(null, try screen.hitTest(5, 190, null));
     try std.testing.expectEqual(@as(f32, 0), (try screen.read(ids[0])).rect.y);
-    try nodes.@"/Rows"().setPaintTransform(.{ .sx = 2, .sy = 2, .px = 0, .py = 0 });
+    try nodes.@"/Rows"().setPaintTransform(.{ .sx = 2, .sy = 2, .pivot = .{ 0, 0 } });
     const scaled = try screen.frame();
     try std.testing.expect(!scaled.relayout);
     const scaled_info = try screen.read(ids[1]);

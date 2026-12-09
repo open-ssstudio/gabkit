@@ -84,5 +84,5 @@ pub const Panel = struct {
 
 pub fn setFill(node: anytype, progress: f32) !void {
     try node.set(.visible, progress > 0);
-    if (progress > 0) try node.setPaintTransform(.{ .sx = @min(1, @max(0, progress)), .px = 0 });
+    if (progress > 0) try node.setPaintTransform(.{ .sx = @min(1, @max(0, progress)), .pivot = .{ 0, 0.5 } });
 }

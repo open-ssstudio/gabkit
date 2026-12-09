@@ -173,7 +173,7 @@ _ = screen.step(dt_real);                               // state transitions
 | Target | Value | Relayout |
 |---|---|---|
 | `.property = p` for the interpolable set: `x`, `y`, `x_percent`, `y_percent`, `rotation`, `alpha` (int), `fill_amount` (a progress ring or bar), `tile_offset` (a scrolling sprite, vec2, any finite value), `tint` (colour), a size mode of one kind (`w`, `h` as px, percent...), set size bounds, `pivot`, `padding`, `gap`, `border`, `border_scale`, `line_height` | per property: f32, vec2, int or colour (`node.motionSource(target)` tells the kind and the current value) | as for `node.set` |
-| `.scale` | vec2, paint scale about the paint pivot (`px`, `py`, or `PaintTransform.pivot` when set) | none |
+| `.scale` | vec2, paint scale about `PaintTransform.pivot` (the centre of the node when it is null) | none |
 | `.scale_uniform` | f32, both paint scale axes | none |
 | `.paint_offset` | vec2, paint translation in canvas pixels | none |
 | `.paint_rotation` | f32, degrees added to `rotation` | none |
