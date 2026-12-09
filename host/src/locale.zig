@@ -23,11 +23,9 @@ pub const Preferred = struct {
     /// Adds `language` and `country` as one tag, normalising the codes Java still reports in their old form.
     pub fn add(p: *Preferred, language: []const u8, country: []const u8) void {
         if (p.count == max_tags or language.len == 0) return;
-        var buf: [max_tag_len]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
+        var w: std.Io.Writer = .fixed(&p.tags[p.count]);
         w.writeAll(legacy(language)) catch {};
         if (country.len != 0) w.print("_{s}", .{country}) catch {};
-        @memcpy(p.tags[p.count][0..w.end], buf[0..w.end]);
         p.lens[p.count] = @intCast(w.end);
         p.count += 1;
     }
