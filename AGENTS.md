@@ -30,6 +30,8 @@ Zig on GabKit; a host only renders, plays audio, samples input and binds platfor
 | Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog`, generated key enums, `gk_ui.LocBridge`, pseudo-locale | `docs/loc.md` |
 | In-app purchase order coordinator (`gk_store`): wire contract, what the server must verify, fake store | `docs/store.md` |
 | Account auth protocol core (`gk_auth`): session machine, PKCE, identity linking, wire contract | `docs/auth.md` |
+| Calendar clock (`gk_clock`): day numbers, trusted time, clock set back, `Event.clock`, `Config.clock` | `docs/clock.md` |
+| Device settings (`gk_save.Settings`, `engine.settings`): volumes, vsync, haptics, language outside the World save | `docs/device-settings.md` (format: `docs/formats/save.md` "Device settings") |
 | Motion: tween, punch, shake, sequences, UI binding (`gk_motion.Motions`, `Screen.applyMotions`) | `docs/motion.md` |
 | CI on GitHub Actions: triggers, jobs (`test-all`, `cross`, `test-package` on tags), what it skips, pinned Zig, NDK and action SHAs, cache | `docs/ci.md` |
 | Dev loop: build profiles (dev, release), `zig build dev` watcher, `.gk-dev/status.zon`, `--clean`, platform notes | `docs/dev-loop.md` |
@@ -45,7 +47,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`, `impostor`: the impostor manifest types); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`, `clock`, `impostor`: the impostor manifest types); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` |
 | `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |

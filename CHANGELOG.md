@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `gk_clock` (`gabkit.clock`), a calendar clock for daily resets and offline rewards: `Calendar` (plain data, keep it in the World) turns
+  the host's `Sample`s into a trusted `now`, the local day, the offline seconds since the last sample and a verdict that says when the
+  device clock was set back or forward, using the boot clock and a boot id. Day math: `dayOf`, `weekday`, `weekOf`, `civil`. The host
+  reads the clocks with `host.device_clock` and delivers `Event.clock` when the game sets `Config.clock`, so a replay records the
+  wall clock as input. A driven run gets a fixed sample ([clock.md](docs/clock.md)).
+- `gk_save.Settings(Module)` and `engine.settings.load` and `save`: a typed, versioned device settings file (`device/<id>.json`)
+  outside the World save, with migrations, atomic writes and defaults on a missing or damaged file
+  ([device-settings.md](docs/device-settings.md), [formats/save.md](docs/formats/save.md) "Device settings").
+
+### Changed
+
+- `host.app.Event` has a new member `clock`: a `switch` on it with no `else` prong needs a case ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).

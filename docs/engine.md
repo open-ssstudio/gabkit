@@ -204,6 +204,10 @@ thermal status or worse and restores the game's cap at `.light` or better (`.mod
 a still per scene for the shot gate. It never writes the World (a scene that keeps state keeps it in its own `userdata`), so the rewind history and `history verify` see
 the same World with or without it, and its frame and event hooks do nothing while the history replays a logged frame or event. Add it with `try app.add(engine.gallery)` (docs/dev-loop.md "Effect gallery").
 
+**Device settings (`engine.settings`).** `engine.settings.load(Settings, ctx)` and `save` keep volumes, vsync, haptics and the like in
+`device/<id>.json` under the saves root, outside the World save ([device-settings.md](device-settings.md)). A driven run, and a headless run
+without a saves root, touch no disk.
+
 **Saves (`engine.saves`).** A game opts in by declaring `pub const Save = engine.save.WorldModule(World, .{ .version = 1 })` in its
 module (docs/world.md "Saves"; a `Save` that is not that module for the game's `World` is a compile error); the Loop then wires the
 plugin to it. Loading stays the game's decision, in its `start`, after it built the new World. **Catch the error, never `try` it, and

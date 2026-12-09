@@ -87,6 +87,11 @@ event at all; its contact is a `.touch` pointer). SDL's touch pseudo mouse
 (`SDL_TOUCH_MOUSEID`) is dropped, so a mouse event is a real mouse. A game with `gk_ui_controls`' `Config.auto_device`
 passes it to `Controls.pointerDownAs` so the controls follow the device.
 
+### Calendar clock
+
+`Config.clock = .{}` delivers `Event.clock` with the device's clocks (wall, boot, zone) for a `gk_clock.Calendar`. A driven run
+gets a fixed sample instead. Everything about it is in [clock.md](clock.md).
+
 ### Fingers
 
 Set `Config.fingers = .{}` to receive `Event.finger`, one event per contact change, and to keep `ctx.fingers`. It is off
