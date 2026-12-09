@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- UI clips (format and bake). A `.ui.zon` document can declare `.events`, `.curves` and `.clips`: named animations of its nodes with marks, pivots, tracks of tween, ring, shake and wobble blocks on paint targets (`offset`, `scale`, `squash`, `rotation`, `tint` and their axes) and property targets (`alpha`, `visible`, `fill_amount`, `tile_offset`, `w`, `h`), `uses` of other clips with `stagger`, event keys that can burst a particle node, `then` and `reduced`. The baker checks every rule with a message naming the clip, track and block, resolves marks, expands uses and writes flat records into `.uib` v13; `uib.Document.clips` returns them. Generated bindings gain `Clip` and `Event` enums per document. There is no player yet (`docs/ui-stack.md` "Clips").
+- `flip_x` and `flip_y` on a sprite, nine-slice or tiled sprite node mirror its texture, as node fields and as properties for overrides, exposures and state patches. The emitter writes a negative source extent, which both renderers draw (`docs/ui-stack.md` "Flip").
+
+### Changed
+
+- `.uib` v13 carries clips and flip. A project that uses neither keeps its v12 bytes (`docs/formats/ui-bin.md`).
+- `ui.schema.Property` gains `flip_x` and `flip_y`, which breaks an exhaustive `switch` over it ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).

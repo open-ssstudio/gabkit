@@ -1412,6 +1412,106 @@ Check: `cd ui && zig build test` (the fill geometry, the v12 format, the emitter
 rings at several amounts, bars, a nine-slice fill, tiles at three offsets and a node scaled and turned about its pivot,
 written to `ui/artifacts/fill-shot.png`).
 
+### Flip
+
+`.flip_x = true` mirrors a sprite, nine-slice or tiled sprite left to right, and `.flip_y = true` top to bottom. Both are
+node fields and boolean properties, so an override, exposure or state patch can flip a node too (`node.set(.flip_x, true)`).
+Wire format: [ui-bin.md](formats/ui-bin.md), v13.
+
+Godot has `flip_h` and `flip_v` on `Sprite2D` and `TextureRect`, and Unity has `flipX` and `flipY` on `SpriteRenderer` (its UI
+`Image` has none, so people use a negative scale). GabKit follows them: the flip is a property of the picture, not a
+transform. Layout, hit testing, the pivot and children do not move, only the texture under the node is mirrored.
+
+The emitter writes the command's `src` rectangle with a negative width or height, the same rule the host batch uses for
+world sprites, so neither renderer needs a new field. A nine-slice reads its border from the far edge of a mirrored source
+(`draw.NineSlice.sourceEdges`): its border is the same on every side, so the mirrored source is exactly the mirrored image.
+A tiled sprite mirrors its sampling window. A fill keeps its geometry and direction, and only the texture under it is
+mirrored. Text and empty nodes reject a flip: a mirrored glyph is never what a layout wants, and RTL already mirrors text.
+
+### Clips
+
+A clip is a named animation of a document's nodes, written in the `.ui.zon` file and baked into the `.uib` (v13). M1
+covers the format and the bake: the loaded model holds the baked clips (`uib.Document.clips(model)`), and the generated
+bindings name them. Playing them is a later milestone.
+
+```zig
+.events = .{ "land", "chime" },
+.curves = .{ .lift = .{ .{ .time = 0, .value = 0 }, .{ .time = 1, .value = 1 } } },
+.clips = .{
+    .open = .{
+        .length = 1.2,
+        .marks = .{ .land = 0.3, .settle = .{ "land", 0.4 } },
+        .pivots = .{ .Chest = .{ 0.5, 1 } },
+        .tracks = .{
+            .{ "Chest", .offset_y, .{.{ .dur = 0.3, .from = -200, .to = 0, .ease = .in_quad }} },
+            .{ "Chest", .squash, .{
+                .{ .at = "land", .dur = 0.2, .to = 0.8, .ease = .out_quad },
+                .{ .at = "land", .dur = 0.6, .ring = .{ .amount = -0.3, .hz = 4, .decay = 0.12 } },
+                .{ .at = "settle", .dur = 0.2, .to = 1, .curve = "lift" },
+            } },
+            .{ "Stage", .offset, .{.{ .at = "land", .dur = 0.15, .shake = .{ .amount = .{ 3.5, 3.5 }, .hz = 40 } }} },
+            .{ "Glow", .visible, .{ .{ .to = false }, .{ .at = "land", .to = true } } },
+        },
+        .uses = .{.{ .clip = "pop", .on = .{ "Slots/A", "Slots/B", "Slots/C" }, .at = "settle", .stagger = 0.08 }},
+        .keys = .{.{ .at = "land", .event = "land", .burst = "Dust" }},
+        .then = "idle",
+        .reduced = "open_still",
+    },
+    // ...
+},
+```
+
+**Clip.** `length` (seconds, required), `loop` (default `false`), `marks`, `pivots`, `tracks`, `uses`, `keys`, and the
+optional `then` (a clip of the document that starts when this one ends) and `reduced` (the clip played instead when reduced
+motion is on). A looping clip has no `then` and no other clip can use it; a reduced variant cannot have one of its own.
+Clip ids follow authoring order.
+
+**Times.** A time is seconds, a mark name, or `.{ "mark", offset }`. Marks are named times in the same forms, resolved at
+bake; a mark defined through itself is an error. Every block, key and use must lie within `0..length`.
+
+**Node paths.** Track, pivot, key and `uses` paths are relative to the clip's root: `""` is the document root for a clip
+played on a screen, and the `on` node inside a used clip. `pivots` maps a path to a 0 to 1 point (from the left and top)
+that `scale`, `squash` and `rotation` turn about; it becomes `PaintTransform.pivot` when the clip plays.
+
+**Tracks.** `.{ "path", .target, .{ blocks } }`, one per node and target. Paint targets are relative and never lay the
+screen out again: `offset` (a pair of canvas pixels), `offset_x`, `offset_y`, `scale`, `scale_x`, `scale_y`, `squash` (height
+times it, width divided by it; 1 is rest), `rotation` (degrees counterclockwise) and `tint` (`#RRGGBB`, `#RRGGBBAA` or a
+palette token, an RGBA multiply of the subtree). Property targets write the node's real value: `alpha` (0 to 255),
+`visible` (steps only), `fill_amount` (needs a `fill`), `tile_offset` (a pair; needs a `tile`), `w` and `h` (the node's size
+on that axis must be in pixels; these lay the screen out again). One node cannot have two tracks that write one value, such
+as `scale` with `scale_x` or `offset` with `offset_y`.
+
+**Blocks.** A block is a record with `at` (default 0) and `dur`, and exactly one of:
+
+| Kind | Fields | Meaning |
+|---|---|---|
+| tween | `to`, `from?`, `ease?` or `curve?` | Sets the value. Without `dur` it is a step that jumps to `to` at `at` and takes no `from`, `ease` or `curve`. Without `from` it starts from the previous tween's `to`, or from the node's value when the clip starts if it is the first tween of its track. `ease` is any `gk_motion.Ease` name except `unset` and `custom_curve`; `curve` names an entry of `.curves`, evaluated with `gk_motion.Curve` |
+| ring | `ring = .{ .amount, .hz, .decay }` | A kick that rings back to rest, added to the value: `amount * sin(tau * hz * t) * e^(-t / decay)`, as `gk_motion.pose.wobble` |
+| shake | `shake = .{ .amount, .hz, .seed? }` | Random offsets up to `amount`, redrawn `hz` times a second and fading over the block, added to the value. Without `seed` the baker derives one from the clip, node path, target and block, so a shake is the same on every run and every seek |
+| wobble | `wobble = .{ .amount, .hz, .fade? }` | A plain sine added to the value, with `fade = .in` or `.out` over the block (default `.none`) |
+
+Oscillations need `dur`, and do not apply to `tint` or `visible`. Tweens on one track cannot overlap, and two cannot start
+at the same time; oscillations may overlap anything. Every oscillation is written in `hz` and fades in or out with `fade`,
+one way for each thing.
+
+**Uses.** `.{ .clip, .on, .at?, .stagger? }` plays another clip of the document on one node, or on a list of nodes, row `i`
+starting `i * stagger` seconds after `at`. The bake expands uses into plain tracks, so the player never sees them. Uses
+nest at most four deep, a clip cannot reach itself through them, and a used clip must fit in the user's length.
+
+**Keys.** `.{ .at, .event, .burst? }` reports an event from the document's `.events` list when the playhead passes it. `burst`
+names a node with `.particles` whose `.play` is `false`, and the key bursts it.
+
+**Bake.** The baker resolves marks to seconds, expands uses and staggers, turns node paths into node indices of the
+document's instance (the indices the generated bindings use), merges every block of one node and target into one track,
+sorts tracks by node then target, blocks by start and keys by time, and resolves the `from` of each tween (or marks the
+first one to capture the value at play). Every rule above fails the bake with a message that names the clip, track and
+block. The records are fixed-size and flat, with no names or pointers ([ui-bin.md](formats/ui-bin.md) v13); a document's
+clip and event names are kept beside them for the bindings and hot reload. An extending component does not inherit its
+base's clips.
+
+**Bindings.** A document with clips gets `pub const Clip = enum(u32) { ... }`, and one with events gets
+`pub const Event = enum(u32) { ... }`, in authoring order. Both are part of the bindings' structure hash.
+
 ### View navigation
 
 `ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a

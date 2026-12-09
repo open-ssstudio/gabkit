@@ -1,4 +1,4 @@
-# UI blob v4–v12 (`GKUI`)
+# UI blob v4–v13 (`GKUI`)
 
 GabKit UI uses one `*.ui.zon` per screen or component. `ui-bake` validates a project and writes one
 `*.uib`. Source of truth: `ui/src/schema.zig`, `zon.zig`, `bake.zig`, and `uib.zig`.
@@ -64,6 +64,8 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   repeats a whole sprite texture (`scale` above 0 is canvas pixels per texel, `offset` is in whole repeats). `fill` needs a sprite or
   nine-slice, `tile` a sprite, and a tiled sprite cannot have a `region`. The properties `fill_amount` and `tile_offset`
   (an override, exposure or state patch value) write `fill.amount` and `tile.offset`; `filter` has no property.
+  `flip_x` and `flip_y` are boolean node fields and properties (v13) that mirror the texture of a sprite, nine-slice or
+  tile; a node without a sprite or nine-slice rejects them ([UI stack, Flip](../ui-stack.md#flip)).
   A nine-slice's `border_scale` multiplies the source border to compute the destination border. An empty
   texture path hides the renderable. `texture_aspect` multiplies the source aspect on width and its
   reciprocal on height. Bounds must be ordered. A region must fit its PNG, and twice the nine-slice
@@ -90,6 +92,9 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   default. The baker rejects unknown categories and states, duplicate keys and invalid values with the file, line and
   field path, then stores each record on the matching category or state. The runtime contract is in
   [UI stack §6](../ui-stack.md#6-states-controls-animation).
+- `.events` (a list of names), `.curves` (a map of name to `gk_motion.Key` lists) and `.clips` (a map of name to clip)
+  are document fields (v13). The format, the rules and how the bake expands a clip are in
+  [UI stack, Clips](../ui-stack.md#clips).
 - `ui-bake --rich-names names.zon` accepts `.icons` entries with a `.name` and a PNG path as `.value`,
   relative to the bake directory. See [rich-text icons](rich-text.md#baked-inline-icons) for tint behavior.
   Icons occupy one em and align to the baseline. The entries are
@@ -100,7 +105,16 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 ## Binary
 
-Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions), v8 (soft masks: node fields `mask`, `mask_show_graphic`, `mask_invert` and their properties), v9 (UI particles: the node field `particles`; pinned, schema id `0x8cbe1ee5859f6713` = `particles_schema_id` in `ui/src/uib.zig`), v10 (hit padding: the node field `hit_padding`, an f32 pair of canvas px each side, and the `hit_padding` property tag, the last property ordinal, `pair` value tag; pinned, schema id `0x33d9ddab93ad7caf` = `hit_padding_schema_id`), v11 (3D views: the node field `view3d`, a `u16` id appended after `hit_padding`, and the `view3d` property tag, the last property ordinal, whose patch value is a `count`; pinned, schema id `0x132195791c8b3edd` = `view3d_schema_id`). Each pinned version has a compile-time check that fails when its schema changes (a change needs the next version; write, decode and size each have an explicit arm per version). The writer emits v8 only when a node or patch uses a mask, v9 only when a node has `particles` (it carries mask data too, if any), and v10 only when a node, patch or exposure uses `hit_padding` (it carries particles and mask data too, if any); and v11 only when a node, override, exposure or state patch uses `view3d` (it carries the older data too, if any); v12 (node fill, filter and tile: the node fields `fill` (`?Fill`: `f32 amount`, `enum kind`, `f32 start_angle`, `bool clockwise`), `filter` (`?Filter`: `point`, `linear`, `sharp`) and `tile` (`?Tile`: `f32 scale`, `f32[2] offset`), appended in that order after `view3d`, and the property tags `fill_amount` (a `number`) and `tile_offset` (a `pair`, any finite numbers), the last two property ordinals; pinned, schema id `0x4e52df830a198fa3` = `fill_schema_id`). The writer emits v12 only when a node has one of the three fields, or an override, exposure, state patch, state reset or authored-default bit names `fill_amount` or `tile_offset` (it carries the older data too, if any). Any other model keeps its older bytes, and an older reader path rejects the data of a newer version. The reader still takes v1 to v11.
+Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions), v8 (soft masks: node fields `mask`, `mask_show_graphic`, `mask_invert` and their properties), v9 (UI particles: the node field `particles`; pinned, schema id `0x8cbe1ee5859f6713` = `particles_schema_id` in `ui/src/uib.zig`), v10 (hit padding: the node field `hit_padding`, an f32 pair of canvas px each side, and the `hit_padding` property tag, the last property ordinal, `pair` value tag; pinned, schema id `0x33d9ddab93ad7caf` = `hit_padding_schema_id`), v11 (3D views: the node field `view3d`, a `u16` id appended after `hit_padding`, and the `view3d` property tag, the last property ordinal, whose patch value is a `count`; pinned, schema id `0x132195791c8b3edd` = `view3d_schema_id`). Each pinned version has a compile-time check that fails when its schema changes (a change needs the next version; write, decode and size each have an explicit arm per version). The writer emits v8 only when a node or patch uses a mask, v9 only when a node has `particles` (it carries mask data too, if any), and v10 only when a node, patch or exposure uses `hit_padding` (it carries particles and mask data too, if any); and v11 only when a node, override, exposure or state patch uses `view3d` (it carries the older data too, if any); v12 (node fill, filter and tile: the node fields `fill` (`?Fill`: `f32 amount`, `enum kind`, `f32 start_angle`, `bool clockwise`), `filter` (`?Filter`: `point`, `linear`, `sharp`) and `tile` (`?Tile`: `f32 scale`, `f32[2] offset`), appended in that order after `view3d`, and the property tags `fill_amount` (a `number`) and `tile_offset` (a `pair`, any finite numbers), the last two property ordinals; pinned, schema id `0x4e52df830a198fa3` = `fill_schema_id`). The writer emits v12 only when a node has one of the three fields, or an override, exposure, state patch, state reset or authored-default bit names `fill_amount` or `tile_offset` (it carries the older data too, if any). Any other model keeps its older bytes, and an older reader path rejects the data of a newer version. The reader still takes v1 to v12.
+
+v13 (clips and flip; pinned, schema id `0xa0329b2f0cf48934` = `clip_schema_id`): the node fields `flip_x` and `flip_y`
+(booleans, appended after `tile`) and the property tags `flip_x` and `flip_y` (`boolean` values, the last two property
+ordinals); the document fields `clip_names` (a slice of strings), `first_clip` (u32) and `events` (a slice of strings),
+appended after the scaler; and seven model slices after the nodes (see the grammar below). The schema signature lists the
+clip target as an opaque word, like the ease, so a later target joins v13 without a new schema id; the reader rejects a
+target number it does not know. The writer emits v13 only when a document has clips, events or curves, or a node,
+override, exposure, state patch, state reset or authored-default bit uses `flip_x` or `flip_y`. Every other model keeps
+its v12 or older bytes.
 
 Little-endian. All offsets are bytes from the start of the blob unless stated otherwise. The writer returns an
 8-byte-aligned buffer. Records start at 8-byte alignment and each encoded word starts at a multiple of 4; the
@@ -111,7 +125,7 @@ before graph validation. Both calls release the temporary validation allocations
 
 ```text
 0      [4]u8  magic "GKUI"
-4      u16    format_version = 4 to 12
+4      u16    format_version = 4 to 13
 6      u16    header_size = 32
 8      u64    content_hash     XxHash3-64 (seed 0) over bytes [16 .. total_size)
 16     u32    total_size       must equal byte length
@@ -123,11 +137,14 @@ pool_off ... interned UTF-8 string bytes
 
 ```text
 records  := rich_catalog slice(texture) slice(document) slice(node)
+            slice(clip) slice(track) slice(block) slice(clip_key) slice(pivot)    // v13 and later
+            slice(curve) slice(curve_key)                                          // v13 and later
 rich_catalog := slice(u32(style_id)) slice(u32(fx_id))
 texture  := str(path) u32(width) u32(height)
 document := str(name) enum(kind) optional(canvas[2]) optional(base_doc_index)
             u32(root_node_index) slice(exposure) slice(category) slice(str(behavior))
             tagged(canvas_scaler)  // v5 and later
+            slice(str(clip_name)) u32(first_clip) slice(str(event))   // v13 and later
 node     := u32(subtree_end) optional(component_doc_index) node_fields
 category := str(name) slice(state) optional(transition)   // transition: v7 and later
 state    := str(name) slice(patch) slice(state_reset) optional(transition)   // transition: v7 and later
@@ -137,6 +154,15 @@ patch    := str(node_path) enum(property) tagged(value)
 selection := str(category) str(state_name)
 exposure := str(name) str(node_path) enum(property) str(category)
 str      := u32(pool_relative_offset) u32(byte_length)
+range    := u32(start) u32(len)
+clip     := f32(length) bool(loop) u32(then) u32(reduced) range(tracks) range(keys) range(pivots)
+track    := u32(node) u32(target) u32(param) range(blocks)
+block    := enum(kind) f32(start) f32(duration) f32[4](from) f32[4](to) u32(ease) u32(curve)
+            bool(capture) f32(hz) f32(decay) u32(seed) enum(fade)
+clip_key := f32(time) u32(event) u32(burst)
+pivot    := u32(node) f32[2](pivot)
+curve    := range(curve_keys)
+curve_key := f32(time) f32(value) f32(in_tangent) f32(out_tangent) enum(interp)
 ```
 
 - Each `slice` is a u32 item count followed by the items. Each `optional` is a u32 0 or 1 followed by the
@@ -181,6 +207,21 @@ str      := u32(pool_relative_offset) u32(byte_length)
   The catalog prefix contains sorted unique IDs from the bake's rich names. The loader checks
   every explicit GKRT style ID and every nonzero FX ID against those lists. FX ID zero means no effect.
   The font sidecar must supply every declared rich style ID.
+- v13 clips. The records are flat and fixed-size; ranges index the model slices named in the grammar, and `0xFFFFFFFF`
+  (`uib.no_index`) marks an absent `then`, `reduced`, `curve` or `burst`. A document's clips are
+  `clips[first_clip ..][0 .. clip_names.len]`, documents follow each other in order, and the clips' track, key and pivot
+  ranges, and the tracks' block ranges, tile their slices in order with no gaps. `then` and `reduced` index a clip of the
+  same document. `node` and `burst` are node indices in one instance of the document (0 is its root, the index the
+  bindings use); `event` indexes the document's `events`. Tracks are sorted by node then target with one track per pair
+  and at least one block; blocks by start, and tweens on a track never overlap; keys by time; pivots by node. Times lie
+  within `0..length`. `target` is the `schema.ClipTarget` ordinal and `param` is zero (room for a material parameter's
+  offset and type). Block kinds are tween, ring, shake and wobble. Values use the target's lanes (one for a number or a
+  flag, two for a pair, four for an RGBA colour from 0 to 1) and the other lanes are zero. A tween has a named ease other
+  than `unset`, and `custom_curve` exactly when `curve` is set; `capture` (start from the node's value at play) only on
+  the first tween of a track; a zero `duration` is a step; `visible` takes steps only. An oscillation has `ease = unset`,
+  no `from`, `duration` and `hz` above zero, `decay` above zero for a ring and zero otherwise, a `seed` only on a shake and
+  a `fade` (`none`, `in`, `out`) only on a wobble; `tint` and `visible` take none. Each curve is a valid `gk_motion.Curve`
+  and the curves tile `curve_keys`.
 - Documents are sorted by UTF-8 name bytes. Each document's local nodes occupy one contiguous pre-order range.
   `subtree_end` is the exclusive end index of the node and its local descendants, so the next sibling is
   at that index. The base and component references are document indices. Reusable component nodes are
