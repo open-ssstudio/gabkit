@@ -33,6 +33,7 @@ pub const View = struct {
             try screen.node(text.*).reserveText(text_bytes + 8, null);
             try screen.node(row.*).set(.visible, false);
         }
+        try screen.node(root).set(.visible, false);
     }
 
     /// Where the list sits for a console body of this width, ending at `bottom` (the top of the prompt bar).
@@ -52,7 +53,8 @@ pub const View = struct {
         try root.set(.visible, true);
         try root.set(.w, .{ .px = v.width });
         try root.set(.h, .{ .px = height });
-        try root.setPositionOffset(.{ 0, v.bottom - height });
+        try root.set(.x, 0);
+        try root.set(.y, v.bottom - height);
         v.shown = true;
         var y: f32 = 0;
         if (usage.len != 0) {
@@ -87,7 +89,8 @@ pub const View = struct {
         const row = screen.node(v.rows[index]);
         try row.set(.visible, true);
         try row.set(.w, .{ .px = v.width });
-        try row.setPositionOffset(.{ 0, y });
+        try row.set(.x, 0);
+        try row.set(.y, y);
         try row.setState("pick", state);
         try screen.node(v.texts[index]).set(.text, .{ .literal = text });
     }
