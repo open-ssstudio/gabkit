@@ -77,6 +77,10 @@ What it changes (about 90 added lines, all additions except the two cache argume
   driver copies it at creation); `GK_GetVulkanPipelineCacheLoadedBytes(device)` and `GK_GetVulkanPipelineCacheData(device, out,
   size, &driverVersion)` read back (the latter also reports the device's `driverVersion`). They return 0 or false for a non-Vulkan device. No paths and no file I/O are in SDL: `host/src/gpu/pipeline_cache.zig`
   owns them.
+- `VulkanRenderer.gkPipelinesCreated` (an atomic) counts successful graphics and compute pipeline creations, and
+  `GK_GetVulkanPipelinesCreated(device)` reads it. The host compares it from frame to frame to see when the cache has stopped
+  growing and saves it from a worker thread (`docs/host.md` "Pipeline cache"). Pipelines the cache already held count too, so the
+  host also compares sizes before it writes.
 - The seed is accepted only if its `VkPipelineCacheHeaderVersionOne` (length, version, vendor id, device id,
   `pipelineCacheUUID`) and the seed's `driverVersion` match the selected physical device; drivers validate this too, the patch makes the outcome observable.
 

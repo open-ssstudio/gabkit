@@ -2,7 +2,7 @@
 //! 1. texture creation no longer acquires and submits a command buffer of its own. Its first layout transition is recorded
 //!    at the next submit, into a preamble command buffer that goes into the same `vkQueueSubmit` ahead of the submitted buffer.
 //! 2. one VkPipelineCache for every graphics and compute pipeline, seeded by the host with the previous run's blob
-//!    (GKIT-85; `GK_SetVulkanPipelineCacheSeed`, `GK_GetVulkanPipelineCacheData`, `GK_GetVulkanPipelineCacheLoadedBytes`).
+//!    (GKIT-85; `GK_SetVulkanPipelineCacheSeed`, `GK_GetVulkanPipelineCacheData`, `GK_GetVulkanPipelineCacheLoadedBytes`, `GK_GetVulkanPipelinesCreated`).
 //! 3. per-pass GPU timestamp queries (GKIT-93; `GK_GpuTimingInit`, `GK_GpuTimingBegin`, `GK_GpuTimingLabel`, `GK_GpuTimingRead`): a
 //!    VkQueryPool per frame slot, a bottom-of-pipe timestamp pair around every render, compute and copy pass of a command buffer the host
 //!    attached, and a non-blocking read-back.
@@ -424,6 +424,7 @@ const edits = [_]Edit{
         \\    Uint32 queueFamilyIndex;
         \\    VkQueue unifiedQueue;
         \\    VkPipelineCache pipelineCache; // gabkit patch: VK_NULL_HANDLE when creation failed
+        \\    SDL_AtomicInt gkPipelinesCreated; // gabkit patch: graphics and compute pipelines created so far, successes only
         \\    size_t pipelineCacheLoadedBytes; // gabkit patch: seed bytes the cache was created with, 0 when none or rejected
         \\
         ,
@@ -546,6 +547,36 @@ const edits = [_]Edit{
     },
     .{
         .old =
+        \\        &graphicsPipeline->pipeline);
+        \\
+        \\    SDL_stack_free(vertexInputBindingDescriptions);
+        ,
+        .new =
+        \\        &graphicsPipeline->pipeline);
+        \\    if (vulkanResult == VK_SUCCESS) { // gabkit patch: the host saves the cache once this stops moving
+        \\        SDL_AddAtomicInt(&renderer->gkPipelinesCreated, 1);
+        \\    }
+        \\
+        \\    SDL_stack_free(vertexInputBindingDescriptions);
+        ,
+    },
+    .{
+        .old =
+        \\        &vulkanComputePipeline->pipeline);
+        \\
+        \\    if (vulkanResult != VK_SUCCESS) {
+        ,
+        .new =
+        \\        &vulkanComputePipeline->pipeline);
+        \\    if (vulkanResult == VK_SUCCESS) { // gabkit patch
+        \\        SDL_AddAtomicInt(&renderer->gkPipelinesCreated, 1);
+        \\    }
+        \\
+        \\    if (vulkanResult != VK_SUCCESS) {
+        ,
+    },
+    .{
+        .old =
         \\    renderer->vkDestroyDevice(renderer->logicalDevice, NULL);
         ,
         .new =
@@ -590,6 +621,15 @@ const edits = [_]Edit{
         \\    }
         \\    *driverVersion = renderer->physicalDeviceProperties.properties.driverVersion;
         \\    return renderer->vkGetPipelineCacheData(renderer->logicalDevice, renderer->pipelineCache, size, out) == VK_SUCCESS;
+        \\}
+        \\
+        \\// Graphics and compute pipelines this device created (successes only, whether or not the cache already held them). The host
+        \\// compares it from frame to frame to see when the cache has stopped changing; one atomic load, any thread.
+        \\SDL_DECLSPEC Uint32 SDLCALL GK_GetVulkanPipelinesCreated(SDL_GPUDevice *device);
+        \\SDL_DECLSPEC Uint32 SDLCALL GK_GetVulkanPipelinesCreated(SDL_GPUDevice *device)
+        \\{
+        \\    VulkanRenderer *renderer = VULKAN_INTERNAL_PipelineCacheRenderer(device);
+        \\    return renderer != NULL ? (Uint32)SDL_GetAtomicInt(&renderer->gkPipelinesCreated) : 0;
         \\}
         \\
         \\static SDL_PropertiesID VULKAN_GetDeviceProperties(
