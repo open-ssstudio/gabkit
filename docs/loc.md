@@ -130,7 +130,7 @@ device, and an English-only game gets `null`. Codes compare without case and `-`
 
 - **Tags.** A tag is `language` or `language_COUNTRY` (`vi`, `en_US`), read by `SDL_GetPreferredLocales`: Android takes the
   system's locale list (`LocaleList`, including a per-app language), iOS and macOS `NSLocale.preferredLanguages`, Linux the
-  `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` variables. On Apple systems a script stays in the language (`zh-Hant_TW`), so
+  `LANG` and `LANGUAGE` variables. On Apple systems a script stays in the language (`zh-Hant_TW`), so
   give a script-based game language a code that equals the whole tag. Android's old Java codes `in`, `iw` and `ji` come back
   as `id`, `he` and `yi`. At most 8 tags of 24 bytes are kept.
 - **Nothing to read.** `preferred().count` is 0 when the platform says nothing (no `LANG`, a minimal container). `pick` then
