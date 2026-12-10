@@ -13,6 +13,8 @@ const kit = @import("gk_ui_controls");
 const gpu = host.gpu;
 const sdl = host.sdl;
 const ui = host.ui;
+/// Most `--material-layout` arguments the editor takes.
+const max_layout_args = 16;
 const schema = ui.schema;
 const zon_edit = ui.zon_edit;
 const edit = @import("ui-editor-edit.zig");
@@ -25,7 +27,7 @@ const Allocator = std.mem.Allocator;
 const blob = @embedFile("ui-editor.uib");
 const white_png = @embedFile("white.png");
 const icons_png = @embedFile("icons.png");
-const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--loc DIR] [--font-map FILE.zon] [--shot FILE.png [--shot-node PATH] [--shot-pick texture|palette|key] [--shot-lang CODE|pseudo|length|keys]] [--check] [--editkit=DIR] [--copy-to DIR] [--scratch DIR]\n";
+const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--loc DIR] [--font-map FILE.zon] [--material-layout NAME.layout.zon]... [--shot FILE.png [--shot-node PATH] [--shot-pick texture|palette|key] [--shot-lang CODE|pseudo|length|keys]] [--check] [--editkit=DIR] [--copy-to DIR] [--scratch DIR]\n";
 const text_size: f32 = 13;
 const wheel_step: f32 = 48;
 const bg: ui.draw.Color = .{ .r = 22, .g = 23, .b = 27, .a = 255 };
@@ -72,6 +74,9 @@ const Options = struct {
     copy_to: ?[]const u8 = null,
     /// `project` is a copy the editor made (`main` sets it): the status bar says so at startup.
     is_copy: bool = false,
+    /// `--material-layout` files: the custom shaders the screens may name (docs/ui-stack.md, "Materials").
+    layouts: [max_layout_args][]const u8 = undefined,
+    layout_count: usize = 0,
 
     fn parse(args: []const [:0]const u8) !Options {
         var o: Options = .{};
@@ -113,6 +118,11 @@ const Options = struct {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
                 o.font_map = args[i];
+            } else if (std.mem.eql(u8, arg, "--material-layout")) {
+                i += 1;
+                if (i >= args.len or o.layout_count == max_layout_args) return error.InvalidArguments;
+                o.layouts[o.layout_count] = args[i];
+                o.layout_count += 1;
             } else if (std.mem.eql(u8, arg, "--copy-to")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
@@ -616,6 +626,9 @@ const Editor = struct {
     /// The `--loc` and `--font-map` options.
     loc_opt: ?[]const u8 = null,
     font_opt: ?[]const u8 = null,
+    /// The `--material-layout` files, passed to every bake and read by the inspector's Material section.
+    layout_paths: [max_layout_args][]const u8 = undefined,
+    layout_count: usize = 0,
     /// The palette path the editor found by convention (`<project>/palette.json`); `palette` points at it then.
     palette_own: ?[]u8 = null,
     /// The palette came from `--palette` (a reload passes it again) and not from `<project>/palette.json` (a reload looks again).
@@ -688,6 +701,8 @@ const Editor = struct {
             .border_input = undefined,
             .loc_opt = o.loc,
             .font_opt = o.font_map,
+            .layout_paths = o.layouts,
+            .layout_count = o.layout_count,
             .st = .{ .{ .arena = .init(a) }, .{ .arena = .init(a) } },
             .t_arena = .init(a),
         };
@@ -1026,7 +1041,7 @@ const Editor = struct {
         errdefer if (!adopted) if (eff_palette) |p| e.a.free(p);
         var diag: std.Io.Writer.Allocating = .init(e.a);
         defer diag.deinit();
-        var next = ui.HotReload.init(e.a, e.io, .{ .dir = dir, .palette = eff_palette }, &diag.writer) catch |err| {
+        var next = ui.HotReload.init(e.a, e.io, .{ .dir = dir, .palette = eff_palette, .material_layouts = e.layout_paths[0..e.layout_count] }, &diag.writer) catch |err| {
             e.logf("open {s} failed: {s}", .{ dir, @errorName(err) });
             e.logText(diag.written());
             return err;
@@ -1559,6 +1574,43 @@ const Editor = struct {
         return std.fmt.allocPrint(e.prop_arena.allocator(), fmt, args);
     }
 
+    /// The node's material: its preset, shader and every parameter of the shader's layout with the node's own value.
+    fn materialRows(e: *Editor, preset: ui.uib.Material, block: *const [16]u32) !void {
+        try e.section("Material");
+        try e.rowStr("Preset", "{s}", .{preset.name});
+        try e.rowStr("Shader", "{s}", .{preset.shader});
+        const layout = e.materialLayout(preset.shader) orelse
+            return e.rowStr("Parameters", "{s}", .{"unknown: pass the shader's --material-layout"});
+        for (layout.members) |m| {
+            const words = block[m.offset / 4 ..][0..m.kind.lanes()];
+            var text: std.Io.Writer.Allocating = .init(e.prop_arena.allocator());
+            if (m.kind == .other) try text.writer.print("{d} bytes", .{m.size});
+            for (words, 0..) |w, i| {
+                if (i != 0) try text.writer.writeAll(", ");
+                switch (m.kind.scalar()) {
+                    .float => try text.writer.print("{d}", .{@as(f32, @bitCast(w))}),
+                    .int => try text.writer.print("{d}", .{@as(i32, @bitCast(w))}),
+                    .uint, .other => try text.writer.print("{d}", .{w}),
+                }
+            }
+            const filled = std.mem.eql(u8, m.name, ui.material_layout.node_size_name) or std.mem.eql(u8, m.name, ui.material_layout.time_name);
+            try e.rowStr(m.name, "{s}{s}  ({s})", .{ text.written(), if (filled) " (filled at run time)" else "", @tagName(m.kind) });
+        }
+    }
+
+    /// A built-in's layout, or the `--material-layout` file of shader `name` read into the inspector's arena.
+    fn materialLayout(e: *Editor, name: []const u8) ?ui.material_layout.Layout {
+        if (ui.material_layout.builtin(name)) |b| return b.layout;
+        const a = e.prop_arena.allocator();
+        for (e.layout_paths[0..e.layout_count]) |path| {
+            const source = std.Io.Dir.cwd().readFileAllocOptions(e.io, path, a, .limited(1 << 20), .of(u8), 0) catch continue;
+            var diagnostics: std.zon.parse.Diagnostics = undefined;
+            const layout = ui.material_layout.parse(e.a, a, source, &diagnostics) catch continue;
+            if (std.mem.eql(u8, layout.name, name)) return layout;
+        }
+        return null;
+    }
+
     fn rowStr(e: *Editor, name: []const u8, comptime fmt: []const u8, args: anytype) !void {
         try e.addProp(.{ .name = name, .kind = .string, .value = .{ .string = try e.arenaStr(fmt, args) } });
     }
@@ -1777,6 +1829,10 @@ const Editor = struct {
             try e.rowTexture(sp.tex);
             if (sp.region) |r| try e.addProp(.{ .name = "Region", .kind = .rect, .value = .{ .rect = .{ @floatFromInt(r[0]), @floatFromInt(r[1]), @floatFromInt(r[2]), @floatFromInt(r[3]) } }, .decimals = 0 });
             try e.rowColor("Tint", sp.tint, authored_tint);
+            if (e.src.items[s].rt != none) {
+                const node = &rt.nodes[e.src.items[s].rt];
+                if (node.material != 0) try e.materialRows(rt.model.materials[node.material - 1], &node.material_block);
+            }
         }
         if (np.nine) |ns| {
             try e.section("Nine-slice");

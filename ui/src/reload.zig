@@ -9,6 +9,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const bake = @import("bake.zig");
+const material_layout = @import("material_layout.zig");
 const bindings = @import("bindings.zig");
 const fonts = @import("fonts.zig");
 const host = @import("host.zig");
@@ -29,6 +30,9 @@ pub const Options = struct {
     /// Only watched: the baked blob does not depend on it, but the text engine's styles do (`Report.fonts_changed`).
     font_map: ?[]const u8 = null,
     rich_names: bake.RichNames = .{},
+    /// The layout files of the game's material shaders that the screens name (`UiBakeOptions.material_layouts`), read at
+    /// each bake. Borrowed: the slice must outlive the reload.
+    material_layouts: []const []const u8 = &.{},
     /// Set it when the game uses typed bindings; see `Report.bindings_stale`.
     bindings: ?Bindings = null,
     /// Seconds of `update` time between two looks at the files.
@@ -130,6 +134,7 @@ pub const HotReload = struct {
     palette: ?[]u8,
     font_map: ?[]u8,
     rich_names: bake.RichNames,
+    material_layouts: []const []const u8,
     compiled: ?Bindings,
     poll_interval: f32,
     gen: Generation,
@@ -153,6 +158,7 @@ pub const HotReload = struct {
             .palette = null,
             .font_map = null,
             .rich_names = options.rich_names,
+            .material_layouts = options.material_layouts,
             .compiled = options.bindings,
             .poll_interval = options.poll_interval,
             .gen = undefined,
@@ -387,7 +393,21 @@ pub const HotReload = struct {
             try msg.print("{s}: {s}\n", .{ h.dir, @errorName(err) });
             return error.Failed;
         };
-        const model = bake.buildWithRichNames(gpa, &diag, h.io, dir, inputs, palette, h.rich_names) catch |err| {
+        const layouts = try arena.allocator().alloc(material_layout.Layout, h.material_layouts.len);
+        for (h.material_layouts, layouts) |path, *layout| {
+            const source = cwd.readFileAllocOptions(h.io, path, arena.allocator(), .limited(1 << 20), .of(u8), 0) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                try msg.print("{s}: {s}\n", .{ path, @errorName(err) });
+                return error.Failed;
+            };
+            var parsed: std.zon.parse.Diagnostics = undefined;
+            layout.* = material_layout.parse(gpa, arena.allocator(), source, &parsed) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                try msg.print("{f}", .{parsed.fmt(path)});
+                return error.Failed;
+            };
+        }
+        const model = bake.buildWithMaterials(gpa, &diag, h.io, dir, inputs, palette, h.rich_names, null, layouts) catch |err| {
             if (err == error.OutOfMemory) return err;
             for (diag.messages.items) |m| try msg.print("{s}\n", .{m});
             try msg.print("bake failed: {d} problem(s)\n", .{diag.messages.items.len});
