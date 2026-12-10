@@ -1,7 +1,8 @@
 //! What UI materials cost per frame (docs/ui-stack.md, "Materials"; roadmap P2): 512 sprite nodes of one screen, painted,
 //! turned into draw materials (`gpu.UiMaterials`) and batched by a headless drawer, for 600 frames. Cases: no material, one
 //! shared preset, the preset with 64 nodes that have values of their own, and the preset with every node's value written each
-//! frame in eight phase groups (a clip on every node). Prints user-space instructions per frame for the paint (writes included),
+//! frame in eight phase groups (a clip on every node); then the same 512 nodes as nine-slices and as two-glyph texts, each
+//! plain and with the shared preset (M6: a material on every cell and glyph). Prints user-space instructions per frame for the paint (writes included),
 //! the fill and the drawer's prepare
 //! (Linux `perf_event_open`), the draws and material switches of a frame, and the allocations after warm-up.
 const std = @import("std");
@@ -18,7 +19,20 @@ const frames = 600;
 const warm = 10;
 const canvas: [2]f32 = .{ columns * 20, count / columns * 20 };
 
-const Case = enum { plain, shared, overrides, animated };
+const Case = enum {
+    plain,
+    shared,
+    overrides,
+    animated,
+    nine_plain,
+    nine,
+    text_plain,
+    text,
+
+    fn plainCase(case: Case) bool {
+        return case == .plain or case == .nine_plain or case == .text_plain;
+    }
+};
 
 const Counter = struct {
     fd: i32 = -1,
@@ -62,9 +76,13 @@ fn buildModel(a: std.mem.Allocator, case: Case) !uib.Model {
             .name = try std.fmt.allocPrint(a, "S{d}", .{i}),
             .offset = .{ x + 2, y + 2 },
             .size = .{ .w = .{ .px = 16 }, .h = .{ .px = 16 } },
-            .sprite = .{ .tex = "star.png" },
         } };
-        if (case == .plain) continue;
+        switch (case) {
+            .nine_plain, .nine => n.local.nine = .{ .tex = "star.png", .border = 4 },
+            .text_plain, .text => n.local.text = .{ .style = "ui", .str = .{ .literal = "Go" }, .wrap = .none },
+            else => n.local.sprite = .{ .tex = "star.png" },
+        }
+        if (case.plainCase()) continue;
         n.material = 0;
         if (case == .overrides and i % 8 == 0) {
             n.material_block = @intCast(blocks.items.len);
@@ -78,12 +96,12 @@ fn buildModel(a: std.mem.Allocator, case: Case) !uib.Model {
     documents[0] = .{ .name = "Bench", .kind = .screen, .canvas = canvas, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} };
     const textures = try a.alloc(uib.Texture, 1);
     textures[0] = .{ .path = "star.png", .width = 64, .height = 64 };
-    return .{ .documents = documents, .nodes = nodes, .textures = textures, .materials = if (case == .plain) &.{} else materials, .material_blocks = blocks.items };
+    return .{ .documents = documents, .nodes = nodes, .textures = textures, .materials = if (case.plainCase()) &.{} else materials, .material_blocks = blocks.items };
 }
 
 const Result = struct { paint: u64 = 0, fill: u64 = 0, prepare: u64 = 0, draws: usize = 0, switches: usize = 0, allocations: usize = 0 };
 
-fn run(backing: std.mem.Allocator, case: Case, counter: Counter) !Result {
+fn run(backing: std.mem.Allocator, io: std.Io, case: Case, counter: Counter) !Result {
     var arena: std.heap.ArenaAllocator = .init(backing);
     defer arena.deinit();
     // Counts allocations (it never fails): a warm frame must make none.
@@ -94,7 +112,12 @@ fn run(backing: std.mem.Allocator, case: Case, counter: Counter) !Result {
     defer drawer.deinit();
     try drawer.enableMaterials();
     const project: ui.Project = .{ .arena = .init(backing), .model = model, .content_hash = 0 };
-    var screen = try project.create(a, "Bench", .{ .pixels = canvas });
+    const engine = try backing.create(host.text.Engine);
+    defer backing.destroy(engine);
+    engine.* = try host.text.Engine.init(backing, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
+    defer engine.deinit();
+    _ = try engine.addStyle(.{ .name = "ui", .fonts = host.text.bundled_fonts, .size = 12, .mode = .sdf });
+    var screen = try project.create(a, "Bench", .{ .pixels = canvas, .engine = engine.apiEngine() });
     defer screen.deinit();
     var materials = try gpu.UiMaterials.init(a, &drawer.inner.materials, model.materials);
     defer materials.deinit(a);
@@ -122,7 +145,7 @@ fn run(backing: std.mem.Allocator, case: Case, counter: Counter) !Result {
             .paint_table = painted.list.paint_table,
             .materials = table,
             .textures = &textures,
-        } }} });
+        } }}, .text = .capture(engine.apiEngine()) });
         const t3 = counter.read();
         if (!measured) continue;
         result.paint += t1 - t0;
@@ -141,7 +164,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("material-bench: {d} sprites, {d} frames; user instructions per frame\n", .{ count, frames });
     std.debug.print("{s:<10} {s:>10} {s:>10} {s:>10} {s:>6} {s:>9} {s:>7}\n", .{ "case", "paint", "fill", "prepare", "draws", "switches", "allocs" });
     for (std.enums.values(Case)) |case| {
-        const r = try run(init.gpa, case, counter);
+        const r = try run(init.gpa, init.io, case, counter);
         std.debug.print("{s:<10} {d:>10} {d:>10} {d:>10} {d:>6} {d:>9} {d:>7}\n", .{ @tagName(case), r.paint / frames, r.fill / frames, r.prepare / frames, r.draws, r.switches, r.allocations });
     }
 }
