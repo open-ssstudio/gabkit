@@ -564,5 +564,6 @@ test "a tint-only transform on the value node is allowed and an unfocused caret 
 
 test {
     _ = @import("controls_test.zig");
+    _ = @import("nav_test.zig");
     _ = @import("text_input_scroll_test.zig");
 }

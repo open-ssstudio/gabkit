@@ -145,7 +145,8 @@ fn valueControl(c: *const Controls, id: Id) ?u32 {
     };
 }
 
-fn isVertical(c: *Controls, ci: u32) bool {
+/// Internal: shared with `controls.zig`, not part of the API.
+pub fn isVertical(c: *Controls, ci: u32) bool {
     const v = &c.list.items[ci].value;
     return switch (v.orientation) {
         .horizontal => false,

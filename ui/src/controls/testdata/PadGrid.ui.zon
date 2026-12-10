@@ -1,0 +1,23 @@
+.{
+    .kind = .screen,
+    .name = "PadGrid",
+    .canvas = .{ 240, 600 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{ .name = "R0C0", .instance = "Btn", .overrides = .{ .x = 0, .y = 10 } },
+            .{ .name = "R0C1", .instance = "Btn", .overrides = .{ .x = 80, .y = 10 } },
+            .{ .name = "R0C2", .instance = "Btn", .overrides = .{ .x = 160, .y = 10 } },
+            .{ .name = "R1C0", .instance = "Btn", .overrides = .{ .x = 0, .y = 50 } },
+            .{ .name = "R1C1", .instance = "Btn", .overrides = .{ .x = 80, .y = 50 } },
+            .{ .name = "R1C2", .instance = "Btn", .overrides = .{ .x = 160, .y = 50 } },
+            .{ .name = "R2C0", .instance = "Btn", .overrides = .{ .x = 0, .y = 90 } },
+            .{ .name = "R2C1", .instance = "Btn", .overrides = .{ .x = 80, .y = 90 } },
+            .{ .name = "R2C2", .instance = "Btn", .overrides = .{ .x = 160, .y = 90 } },
+            .{ .name = "Hidden", .instance = "Btn", .overrides = .{ .x = 80, .y = 130, .visible = false } },
+            .{ .name = "Lone", .instance = "Btn", .overrides = .{ .x = 80, .y = 200 } },
+            .{ .name = "Slider", .instance = "HSlider", .overrides = .{ .x = 10, .y = 260 } },
+            .{ .name = "Below", .instance = "Btn", .overrides = .{ .x = 80, .y = 300 } },
+        },
+    },
+}
