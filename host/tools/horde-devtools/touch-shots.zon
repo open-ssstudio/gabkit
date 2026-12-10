@@ -1,0 +1,34 @@
+// The dev tools by touch at a phone's size and zoom (`--devtools-shots WxH --devtools-touch SCALE`): the three-finger
+// gesture opens the shell, then the windows are shown in turn, and the same gesture closes it. The host cancels the
+// fingers when the gesture completes, so the script does not lift them.
+.{
+    .max_frames = 900,
+    .steps = .{
+        .{ .wait_frames = 90 },
+        .{ .finger_down = .{ .finger = 0, .at = .{ .x = 200, .y = 900 } } },
+        .{ .finger_down = .{ .finger = 1, .at = .{ .x = 400, .y = 900 } } },
+        .{ .finger_down = .{ .finger = 2, .at = .{ .x = 600, .y = 900 } } },
+        .{ .wait_frames = 50 },
+        .{ .wait_frames = 40 },
+        .{ .call = .{ .name = "dt1.expect_surface", .args = "true false" } },
+        .{ .shot = "touch-shell-@SIZE@.png" },
+        .{ .call = .{ .name = "dt1.window", .args = "profiler open" } },
+        .{ .wait_frames = 40 },
+        .{ .shot = "touch-profiler-@SIZE@.png" },
+        .{ .call = .{ .name = "dt1.window", .args = "profiler close" } },
+        .{ .call = .{ .name = "dt1.window", .args = "world open" } },
+        .{ .wait_frames = 20 },
+        .{ .shot = "touch-world-@SIZE@.png" },
+        .{ .call = .{ .name = "dt1.window", .args = "world close" } },
+        .{ .call = .{ .name = "dt1.window", .args = "horde_game open" } },
+        .{ .wait_frames = 20 },
+        .{ .shot = "touch-game-window-@SIZE@.png" },
+        .{ .finger_down = .{ .finger = 0, .at = .{ .x = 200, .y = 900 } } },
+        .{ .finger_down = .{ .finger = 1, .at = .{ .x = 400, .y = 900 } } },
+        .{ .finger_down = .{ .finger = 2, .at = .{ .x = 600, .y = 900 } } },
+        .{ .wait_frames = 50 },
+        .{ .wait_frames = 20 },
+        .{ .call = .{ .name = "dt1.expect_surface", .args = "false false" } },
+        .{ .shot = "touch-closed-@SIZE@.png" },
+    },
+}

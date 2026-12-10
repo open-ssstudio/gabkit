@@ -273,16 +273,39 @@ pub const Screen = struct {
         return clip.play(&s.runtime, id, options);
     }
 
+    /// The document whose clips `play` takes with `on`: the screen's own for null, or the component's for the root node of an
+    /// instance or item. Null for another node. For tools that list clips (`gk-ctl ui clip list`).
+    pub fn clipDocument(s: *const Screen, on: ?Id) ?u32 {
+        const root = on orelse return s.runtime.document_index;
+        return clip.rootDocument(&s.runtime, s.runtime.slot(root) orelse return null);
+    }
+
     /// Plays a clip by name, for tools that have no bindings (an editor, a shot tool).
     pub fn playNamed(s: *Screen, name: []const u8, options: clip.Options) clip.Error!clip.Handle {
-        const doc = if (options.on) |on|
-            s.runtime.nodes[s.runtime.slot(on) orelse return error.UnknownNode].state_doc orelse return error.UnknownNode
-        else
-            s.runtime.document_index;
+        const doc = s.clipDocument(options.on) orelse return error.UnknownNode;
         for (s.runtime.model.documents[doc].clip_names, 0..) |n, i| {
             if (schema.eql(n, name)) return clip.play(&s.runtime, @intCast(i), options);
         }
         return error.UnknownClip;
+    }
+
+    /// Whether the document of `on` (null: the screen) has a clip `name` that plays on its own.
+    pub fn hasClip(s: *const Screen, name: []const u8, on: ?Id) bool {
+        const doc = s.clipDocument(on) orelse return false;
+        for (s.runtime.model.documents[doc].clip_names) |n| if (schema.eql(n, name)) return true;
+        return false;
+    }
+
+    /// The handle of the clip `name` that plays, is paused or is held on `on` (null: the screen), or null when it does not. After
+    /// a `then` the handle is the `then` clip's: the clip that was played has none (`clip.handleFor`). A state's clip has none. For
+    /// tools that pose a clip the game started.
+    pub fn clipHandle(s: *const Screen, name: []const u8, on: ?Id) ?clip.Handle {
+        const doc = s.clipDocument(on) orelse return null;
+        const d = s.runtime.model.documents[doc];
+        for (d.clip_names, 0..) |n, i| {
+            if (schema.eql(n, name)) return clip.handleFor(&s.runtime, on orelse 0, d.first_clip + @as(u32, @intCast(i)));
+        }
+        return null;
     }
 
     /// Stops advancing the clip; it stays where it is.

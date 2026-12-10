@@ -16,6 +16,11 @@ const build_status = @import("build_status.zig");
 const Banner = @import("banner.zig").Banner;
 const overrides = @import("overrides.zig");
 const mark_mod = @import("mark.zig");
+const touch_input = @import("touch.zig");
+/// The touch gesture that shows and hides the dev tools (`Options.touch_open`).
+pub const TouchGesture = touch_input.Gesture;
+pub const TouchClock = touch_input.Clock;
+pub const TouchId = touch_input.Id;
 /// The bookmark list: named states saved and opened from the dev tools (docs/devtools.md "Bookmarks").
 pub const bookmarks = @import("bookmarks.zig");
 /// The window a game adds with `Dev.window`.
@@ -124,6 +129,11 @@ pub const ToggleKey = enum {
 const whitespace = " \t\r\n";
 const mark_path_bytes = 768;
 
+/// The narrowest canvas, in dev UI pixels, the automatic touch zoom leaves.
+const touch_min_canvas: f32 = 340;
+/// The least dev UI height left above an on-screen keyboard that takes half the screen: the Console prompt and a few log rows.
+const touch_min_canvas_above_keyboard: f32 = 240;
+
 /// How many toggle keys a game can set.
 pub const max_toggle_keys = 4;
 
@@ -136,6 +146,25 @@ pub const Options = struct {
     /// The key that saves a play-test mark (`Dev.mark`, docs/devtools.md "Play-test mark"), working whether or not the tools are
     /// shown. Null turns it off. A toggle key wins if the two are the same.
     mark_key: ?ToggleKey = .f8,
+    /// The touch gesture that shows and hides the dev tools: by default three fingers held still for 0.6 seconds. Null turns
+    /// it off. It needs no `app.Config.fingers`, works on desktop touch screens too, and never opens in a game with fewer
+    /// fingers down (docs/devtools.md, "Dev tools by touch").
+    touch_open: ?touch_input.Gesture = .{},
+    /// When the dev UI is drawn for fingers (larger, with a close button and room above the on-screen keyboard).
+    touch_ui: TouchUi = .auto,
+    /// How many device pixels one dev UI pixel takes in the touch layout. Null picks it from the screen's DPI (about 4 on a
+    /// 400 DPI phone). A fixed number of 1 or more overrides that.
+    touch_scale: ?f32 = null,
+};
+
+/// When the dev UI takes its touch layout.
+pub const TouchUi = enum {
+    /// On Android and iOS, and on any device where the tools were opened by the touch gesture; a key opens the desktop layout.
+    auto,
+    /// Always, for example to look at the phone layout on a desktop.
+    always,
+    /// Never.
+    never,
 };
 
 /// The quality dropdown's entries: Auto, Low, Medium, High.
@@ -156,6 +185,12 @@ pub const Dev = if (enabled) struct {
     toggle_keys: [max_toggle_keys]ToggleKey = .{ .f1, .f1, .f1, .f1 },
     toggle_count: u8 = 1,
     mark_key: ?ToggleKey = .f8,
+    touch_open: ?touch_input.Gesture = .{},
+    touch_ui: TouchUi = .auto,
+    touch_scale: ?f32 = null,
+    touch_tracker: touch_input.Tracker = .{},
+    /// The tools were last opened by the gesture: the touch layout applies (`TouchUi.auto`).
+    touch_opened: bool = false,
     /// The mark key was pressed: the next boundary saves the mark.
     mark_pending: bool = false,
     /// The folder of the last mark, `<capture dir>/playtest/<name>`.
@@ -232,6 +267,11 @@ pub const Dev = if (enabled) struct {
             return error.InvalidTuneCapacity;
         try dev.setToggleKeys(options.toggle_keys);
         dev.mark_key = options.mark_key;
+        if (options.touch_open) |g| if (!g.valid()) return error.InvalidTouchGesture;
+        if (options.touch_scale) |scale| if (!(scale >= 1 and scale <= 16)) return error.InvalidTouchScale;
+        dev.touch_open = options.touch_open;
+        dev.touch_ui = options.touch_ui;
+        dev.touch_scale = options.touch_scale;
         dev.registry = .init(try allocator.alloc(tune.Row, options.tune_capacity));
         dev.registry_allocator = allocator;
     }
@@ -249,6 +289,82 @@ pub const Dev = if (enabled) struct {
     fn isToggle(dev: *const Dev, code: u32, mod: u16) bool {
         for (dev.toggle_keys[0..dev.toggle_count]) |key| if (key.matches(code, mod)) return true;
         return false;
+    }
+
+    /// Shows the tools, or hides them when they are shown: what a toggle key does, and what the touch gesture does with
+    /// `by_touch`, which picks the dev UI's layout (`TouchUi.auto`).
+    fn toggleShell(dev: *Dev, by_touch: bool) void {
+        // The toggle key over the console shown alone closes it; otherwise it shows or hides the whole shell.
+        if (dev.console_open and !dev.panel_open) {
+            dev.console_open = false;
+            return;
+        }
+        dev.panel_open = !dev.panel_open;
+        dev.console_open = false;
+        if (dev.panel_open) dev.touch_opened = by_touch;
+    }
+
+    /// A touch contact, before the game sees it: `id` tells the contacts apart and `pos` is in drawable pixels. True when
+    /// the contact belongs to a gesture that fired and the host must drop it.
+    pub fn touchContact(dev: *Dev, ctx: *const host.app.Context, id: touch_input.Id, scripted: bool, phase: touch_input.Phase, pos: host.input.Vec2, clock: TouchClock) bool {
+        const gesture = dev.touch_open orelse return false;
+        if (dev.panel_disabled) return false;
+        const dpi = ctx.metrics.drawableDpi();
+        const slop = gesture.slop_mm / 25.4 * dpi;
+        return dev.touch_tracker.feed(gesture, slop, id, scripted, phase, pos.x, pos.y, clock);
+    }
+
+    /// Whether a real finger is tracked, so the host should check that SDL still has it down (`touchPrune`).
+    pub fn touchBusy(dev: *const Dev) bool {
+        return dev.touch_open != null and (dev.touch_tracker.count + dev.touch_tracker.overflow) != 0;
+    }
+
+    /// SDL's touch `devices` and the fingers it has down on them (`live`): a tracked finger of those devices that is not
+    /// among them lost its lift.
+    pub fn touchPrune(dev: *Dev, devices: []const u64, live: []const touch_input.Id) void {
+        dev.touch_tracker.prune(devices, live);
+    }
+
+    /// Once a frame. True when the gesture completed this frame: the host cancels what the game has seen of those fingers
+    /// (while the tools are still in the state the game saw them in), then calls `touchToggle`.
+    pub fn touchPoll(dev: *Dev, clock: TouchClock) bool {
+        const gesture = dev.touch_open orelse return false;
+        if (dev.panel_disabled or !dev.touch_tracker.poll(gesture, clock)) return false;
+        return true;
+    }
+
+    /// The host has cancelled the fingers of a gesture that fired: shows or hides the tools. The agent forgets its own
+    /// fingers with that cancel, so the tracker forgets them too.
+    pub fn touchToggle(dev: *Dev) void {
+        dev.toggleShell(true);
+        dev.touch_tracker.forgetScripted();
+    }
+
+    /// Every contact ended without a release (focus lost, background): the gesture starts over.
+    pub fn touchReset(dev: *Dev) void {
+        dev.touch_tracker.reset();
+    }
+
+    /// Whether the dev UI uses its touch layout now.
+    fn touchLayout(dev: *const Dev) bool {
+        return switch (dev.touch_ui) {
+            .always => true,
+            .never => false,
+            .auto => @import("builtin").abi.isAndroid() or @import("builtin").os.tag == .ios or dev.touch_opened,
+        };
+    }
+
+    /// Device pixels per dev UI pixel: 1 on a desktop. In the touch layout it is the DPI over 100 (a menu row about 6 mm tall),
+    /// kept low enough that the canvas stays `touch_min_canvas` wide, so the Console's filter row fits a portrait phone, and
+    /// that half the screen's height (what the on-screen keyboard may take) still holds `touch_min_canvas_above_keyboard`
+    /// pixels, so the Console's prompt stays above the keyboard in landscape.
+    fn uiZoom(dev: *const Dev, ctx: *const host.app.Context) f32 {
+        if (!dev.touchLayout()) return 1;
+        if (dev.touch_scale) |scale| return scale;
+        const by_dpi = ctx.metrics.drawableDpi() / 100;
+        const by_width = ctx.metrics.pixels[0] / touch_min_canvas;
+        const by_height = ctx.metrics.pixels[1] / 2 / touch_min_canvas_above_keyboard;
+        return std.math.clamp(@min(by_dpi, by_width, by_height), 1, 4);
     }
 
     /// Adds a window of the game's own to the dev tools: `callback(context, rows)` fills `rows` with text, editable values
@@ -415,7 +531,7 @@ pub const Dev = if (enabled) struct {
         const name = dev.layoutPath(&path) orelse return;
         var bytes: [windows.max_write_bytes]u8 = undefined;
         var w: std.Io.Writer = .fixed(&bytes);
-        panel.set.write(&w) catch return;
+        panel.writeLayout(&w) catch return;
         // Atomic, so a crash or a concurrent reader never sees half a layout.
         var file = dir().createFileAtomic(io, name, .{ .make_path = true, .replace = true }) catch |err|
             return dev.commands.logAs(.warn, .tune, @errorName(err));
@@ -712,13 +828,7 @@ pub const Dev = if (enabled) struct {
             .sdl => |raw| if (raw.type == sdl.SDL_EVENT_KEY_DOWN or raw.type == sdl.SDL_EVENT_KEY_UP) {
                 if (dev.isToggle(raw.key.key, raw.key.mod)) {
                     if (raw.type == sdl.SDL_EVENT_KEY_DOWN and !raw.key.repeat) {
-                        // The toggle key over the console shown alone closes it; otherwise it shows or hides the whole shell.
-                        if (dev.console_open and !dev.panel_open) {
-                            dev.console_open = false;
-                        } else {
-                            dev.panel_open = !dev.panel_open;
-                            dev.console_open = false;
-                        }
+                        dev.toggleShell(false);
                     }
                     return true;
                 }
@@ -787,6 +897,8 @@ pub const Dev = if (enabled) struct {
                 }
             }
             const panel = dev.panel.?;
+            panel.want_touch = dev.touchLayout();
+            panel.want_zoom = dev.uiZoom(ctx);
             if (!dev.panel_was_open) panel.sampleMouse(ctx);
             try panel.update(dev, ctx, dt);
         } else if (dev.panel_was_open) try dev.panel.?.close(ctx);

@@ -5281,9 +5281,29 @@ test "a custom material is masked without a change to its source, and a shader w
     try std.testing.expect(lit(&unmasked, 48, 48));
     try std.testing.expectError(error.UnmaskableMaterial, m.draw(&.{matQuad(2, .{ 1, 0 }, 0)}, &.{half}, &paints, &materials, &masked));
     try std.testing.expectError(error.BadMaterialRef, m.draw(&.{matQuad(3, .{ 0, 0 }, 0)}, &.{}, &paints, &materials, &masked));
+    // A fill set at run time draws the plain sprite: the material shaders take one whole quad.
     var filled = matQuad(1, .{ 0, 0 }, 0);
     filled.quad.fill = .{ .amount = 0.5 };
-    try std.testing.expectError(error.InvalidSpriteTile, m.draw(&.{filled}, &.{}, &paints, &materials, &masked));
+    try m.draw(&.{filled}, &.{}, &paints, &materials, &masked);
+}
+
+test "a UI layer with more distinct materials than a frame holds draws the rest plain instead of failing" {
+    const count = gpu.max_frame_materials + 44;
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 2 * count });
+    defer headless.deinit();
+    try headless.inner.enableMaterials();
+    const tex = headless.texture(8, 8);
+    const textures = [_]?gpu.Texture{ tex, tex, tex };
+    var commands: [count]ui.draw.Command = undefined;
+    var materials: [count]gpu.Material = undefined;
+    for (&commands, &materials, 0..) |*c, *m, i| {
+        c.* = matQuad(@intCast(i + 1), .{ 0, 0 }, 0);
+        m.* = .grayscale(@as(f32, @floatFromInt(i)) / count);
+    }
+    const stats = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .materials = &materials, .textures = &textures } }} });
+    // The table holds 255 materials, each starting a run; the 45 past them share one run of the plain sprite.
+    try std.testing.expectEqual(@as(usize, gpu.max_frame_materials), stats.draws);
+    try std.testing.expect(headless.inner.material_overflow_logged);
 }
 
 test "a UI material layer leaves other frames alone: same digest with an unused table, and warm frames allocate nothing" {

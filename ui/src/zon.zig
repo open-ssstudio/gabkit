@@ -329,7 +329,8 @@ const Reader = struct {
             inline for (info.field_names, info.field_types, 0..) |key_name, Field, i| {
                 if ((T != schema.Node or comptime !eql(key_name, "authored_defaults")) and
                     (T != schema.CategoryTransition or comptime !eql(key_name, "category")) and
-                    (T != schema.Clip or comptime !eql(key_name, "name")) and eql(name, key_name))
+                    (T != schema.Clip or comptime !eql(key_name, "name")) and
+                    (T != schema.Material or comptime !eql(key_name, "name")) and eql(name, key_name))
                 {
                     if (seen[i]) return r.fail(token, field, "duplicate field");
                     seen[i] = true;
@@ -344,6 +345,12 @@ const Reader = struct {
                         try r.clipCurves(child, field)
                     else if (T == schema.Document and comptime eql(key_name, "clips"))
                         try r.clips(child, field)
+                    else if (T == schema.Document and comptime eql(key_name, "materials"))
+                        try r.materials(child, field)
+                    else if (T == schema.Material and comptime eql(key_name, "params"))
+                        try r.materialParams(child, field)
+                    else if (T == schema.Node and comptime eql(key_name, "material"))
+                        try r.nodeMaterial(child, field)
                     else if (T == schema.Clip and comptime eql(key_name, "marks"))
                         try r.clipMarks(child, field)
                     else if (T == schema.Clip and comptime eql(key_name, "pivots"))
@@ -611,6 +618,40 @@ const Reader = struct {
         }.read);
     }
 
+    fn materials(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.Material {
+        return r.named(schema.Material, node, path, struct {
+            fn read(rr: Reader, child: NodeIndex, field: []const u8, name: []const u8) ParseError!schema.Material {
+                var material = try rr.record(schema.Material, child, field);
+                material.name = name;
+                return material;
+            }
+        }.read);
+    }
+
+    fn materialParams(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.MaterialParam {
+        return r.named(schema.MaterialParam, node, path, struct {
+            fn read(rr: Reader, child: NodeIndex, field: []const u8, name: []const u8) ParseError!schema.MaterialParam {
+                return .{ .name = name, .value = try rr.clipValue(child, field) };
+            }
+        }.read);
+    }
+
+    /// `"preset"` or `.{ "preset", .{ .param = value, ... } }`.
+    fn nodeMaterial(r: Reader, node: NodeIndex, path: []const u8) ParseError!?schema.NodeMaterial {
+        switch (r.ast.nodeTag(node)) {
+            .string_literal, .multiline_string_literal => return .{ .preset = try r.value([]const u8, node, path) },
+            .identifier => if (eql(r.ast.tokenSlice(r.ast.nodeMainToken(node)), "null")) return null,
+            else => {},
+        }
+        var buffer: [2]NodeIndex = undefined;
+        const parts = try r.items(node, path, &buffer);
+        if (parts.len != 2) return r.fail(r.ast.firstToken(node), path, "expected \"preset\" or .{ \"preset\", .{ .param = value } }");
+        return .{
+            .preset = try r.value([]const u8, parts[0], try r.itemPath(path, 0)),
+            .set = try r.materialParams(parts[1], try r.itemPath(path, 1)),
+        };
+    }
+
     fn clipMarks(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.ClipMark {
         return r.named(schema.ClipMark, node, path, struct {
             fn read(rr: Reader, child: NodeIndex, field: []const u8, name: []const u8) ParseError!schema.ClipMark {
@@ -650,9 +691,25 @@ const Reader = struct {
             }
             track.* = .{
                 .node = try r.value([]const u8, parts[0], try r.itemPath(item, 0)),
-                .target = try r.value(schema.ClipTarget, parts[1], try r.itemPath(item, 1)),
+                .target = undefined,
                 .blocks = blocks,
             };
+            // A material parameter is written `.@"material.NAME"`; every other target is a plain tag.
+            const target_path = try r.itemPath(item, 1);
+            const first = r.ast.firstToken(parts[1]);
+            if (r.ast.nodeTag(parts[1]) == .enum_literal and r.ast.tokenSlice(first + 1)[0] == '@') {
+                const tag = try r.quoted(target_path, r.ast.tokenSlice(first + 1)[1..], first);
+                if (std.mem.startsWith(u8, tag, "material.")) {
+                    const param = tag["material.".len..];
+                    if (!schema.validString(param, false) or std.mem.indexOfScalar(u8, param, '.') != null)
+                        return r.fail(first, target_path, "expected .@\"material.NAME\" with a parameter name");
+                    track.target = .material;
+                    track.param = param;
+                    continue;
+                }
+            }
+            track.target = try r.value(schema.ClipTarget, parts[1], target_path);
+            if (track.target == .material) return r.fail(first, target_path, "write a material parameter as .@\"material.NAME\"");
         }
         return out;
     }
@@ -717,7 +774,7 @@ const Reader = struct {
         }
     }
 
-    /// A number, a pair `.{ x, y }`, a colour string or `true` / `false`.
+    /// A number, a pair `.{ x, y }`, three or four numbers, a colour string or `true` / `false`.
     fn clipValue(r: Reader, node: NodeIndex, path: []const u8) ParseError!schema.ClipValue {
         return switch (r.ast.nodeTag(node)) {
             .string_literal, .multiline_string_literal => .{ .color = try r.value([]const u8, node, path) },
@@ -726,7 +783,14 @@ const Reader = struct {
                 .{ .boolean = try r.value(bool, node, path) }
             else
                 .{ .number = try r.value(f32, node, path) },
-            else => .{ .pair = try r.value([2]f32, node, path) },
+            else => blk: {
+                const numbers = try r.value([]const f32, node, path);
+                break :blk switch (numbers.len) {
+                    2 => .{ .pair = numbers[0..2].* },
+                    3, 4 => .{ .numbers = numbers },
+                    else => r.fail(r.ast.firstToken(node), path, "expected a number, two to four numbers, a colour or a flag"),
+                };
+            },
         };
     }
 
@@ -835,7 +899,7 @@ const SourceWriter = struct {
                 } else fields;
                 inline for (info.field_names, info.field_attrs) |name, attr| {
                     if (T == schema.Node and comptime eql(name, "authored_defaults")) continue;
-                    if (T == schema.Clip and comptime eql(name, "name")) continue;
+                    if ((T == schema.Clip or T == schema.Material) and comptime eql(name, "name")) continue;
                     var nested: [schema.property_count][]const u8 = undefined;
                     const authored = nestedFields(name, paths, &nested);
                     const payload = @field(v, name);
@@ -851,6 +915,12 @@ const SourceWriter = struct {
                             try w.clipCurves(payload);
                         } else if (T == schema.Document and comptime eql(name, "clips")) {
                             try w.clips(payload);
+                        } else if (T == schema.Document and comptime eql(name, "materials")) {
+                            try w.materials(payload);
+                        } else if (T == schema.Material and comptime eql(name, "params")) {
+                            try w.materialParams(payload);
+                        } else if (T == schema.Node and comptime eql(name, "material")) {
+                            try w.nodeMaterial(payload.?);
                         } else if (T == schema.Clip and comptime eql(name, "marks")) {
                             try w.clipMarks(payload);
                         } else if (T == schema.Clip and comptime eql(name, "pivots")) {
@@ -1028,6 +1098,40 @@ const SourceWriter = struct {
         try object.end();
     }
 
+    fn materials(w: *SourceWriter, entries: []const schema.Material) WriteError!void {
+        var object = try w.zon.beginStruct(.{});
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(w.gpa);
+        for (entries) |entry| {
+            try w.unique(&seen, entry.name);
+            try object.fieldPrefix(entry.name);
+            try w.value(entry);
+        }
+        try object.end();
+    }
+
+    fn materialParams(w: *SourceWriter, entries: []const schema.MaterialParam) WriteError!void {
+        var object = try w.zon.beginStruct(compact);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(w.gpa);
+        for (entries) |entry| {
+            try w.unique(&seen, entry.name);
+            try object.fieldPrefix(entry.name);
+            try w.clipValue(entry.value);
+        }
+        try object.end();
+    }
+
+    fn nodeMaterial(w: *SourceWriter, material: schema.NodeMaterial) WriteError!void {
+        if (material.set.len == 0) return w.value(material.preset);
+        var tuple = try w.zon.beginTuple(compact);
+        try tuple.fieldPrefix();
+        try w.value(material.preset);
+        try tuple.fieldPrefix();
+        try w.materialParams(material.set);
+        try tuple.end();
+    }
+
     fn clipMarks(w: *SourceWriter, entries: []const schema.ClipMark) WriteError!void {
         var object = try w.zon.beginStruct(.{ .whitespace_style = .{ .fields = entries.len } });
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -1058,7 +1162,12 @@ const SourceWriter = struct {
             try list.fieldPrefix();
             var tuple = try w.zon.beginTuple(compact);
             try tuple.field(track.node, .{});
-            try tuple.field(track.target, .{});
+            if (track.target == .material) {
+                const tag = try std.fmt.allocPrint(w.gpa, "material.{s}", .{track.param});
+                defer w.gpa.free(tag);
+                try tuple.fieldPrefix();
+                try w.zon.ident(tag);
+            } else try tuple.field(track.target, .{});
             try tuple.fieldPrefix();
             var blocks = try w.zon.beginTuple(.{ .whitespace_style = .{ .wrap = track.blocks.len > 1 } });
             for (track.blocks) |block| {

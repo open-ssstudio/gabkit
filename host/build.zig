@@ -130,7 +130,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_profiler_off_tests.step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
-        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows", "devtools game", "devtools mark", "devtools bookmarks", "devtools motions" } });
+        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows", "devtools game", "devtools mark", "devtools bookmarks", "devtools motions", "devtools touch" } });
         devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
     }
     // `console` and `log` import the agent's wire helpers, so they run inside the host module (the filters above).
@@ -705,6 +705,8 @@ pub fn build(b: *std.Build) void {
                 b.step("live-restart-bench", "Time build finished -> first restored frame with 10k migrated entities (ReleaseFast host with live control)").dependOn(&bench.step);
                 const history_bench = executable(b, fast_live, "history-bench", "tools/history_bench.zig");
                 b.step("history-bench", "Measure the rewind history: per-tick capture at 1k and 10k entities, per-frame log, rewind latency (ReleaseFast host with live control)").dependOn(&b.addRunArtifact(history_bench).step);
+                const material_bench = executable(b, fast_live, "material-bench", "tools/material-bench.zig");
+                b.step("material-bench", "Measure UI materials per frame: paint, fill and batching of 512 sprites sharing a preset, with overrides and animated values (ReleaseFast)").dependOn(&b.addRunArtifact(material_bench).step);
                 const history_bench_debug = executable(b, debug, "history-bench-debug", "tools/history_bench.zig");
                 b.step("history-bench-debug", "history-bench on the Debug host (the dev profile): the restart-in-history cost with lazy image hashes").dependOn(&b.addRunArtifact(history_bench_debug).step);
             }
@@ -1968,6 +1970,13 @@ pub const MaterialShaderOptions = struct {
     regenerate: bool = false,
 };
 
+/// The layout file of a material module from `addMaterialShader` (`NAME.layout.zon` from its compiled directory), for
+/// `UiBakeOptions.material_layouts`: a screen may then name the shader in its `.materials`. The file exists once the shader was
+/// compiled with a GabKit that writes layout files.
+pub fn materialLayout(material: *std.Build.Module) std.Build.LazyPath {
+    return material.root_source_file.?.dirname().path(material.owner, "layout.zon");
+}
+
 /// Path of `material.glsl`, the prelude a custom material shader includes (`#include "material.glsl"`): pass its
 /// directory to your own glslang runs with `-I`.
 pub fn materialPreludePath(dep: *std.Build.Dependency) std.Build.LazyPath {
@@ -1976,6 +1985,8 @@ pub fn materialPreludePath(dep: *std.Build.Dependency) std.Build.LazyPath {
 
 /// An importable module for a custom sprite-material shader: `abi`, `name` and `desc(host.gpu.MaterialDesc)`,
 /// the registration descriptor (`drawer.registerMaterial(mod.desc(host.gpu.MaterialDesc))`). The compiled files come from `options.compiled`.
+/// With a layout file there (`NAME.layout.zon`, written by `shaders.sh --material`) the module also has `layout`, `layout_hash`
+/// and `Params`, the extern struct of the shader's own parameter block, so a game never writes that struct by hand.
 pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, options: MaterialShaderOptions) *std.Build.Module {
     const files = b.addWriteFiles();
     if (options.regenerate) {
@@ -2016,6 +2027,34 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
     };
     const n = options.name;
+    // The layout file (`NAME.layout.zon`, docs/formats/material-layout.md) gives `Params` and the layout hash. A `compiled`
+    // directory built before layout files existed still embeds: the material works from code and cannot be named in a screen
+    // until `-Dregenerate-materials` writes the file.
+    const has_layout = options.regenerate or blk: {
+        b.root.access(b.graph.io, b.fmt("{s}/{s}.layout.zon", .{ options.compiled, n }), .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (has_layout) {
+        _ = files.addCopyFile(b.path(b.fmt("{s}/{s}.layout.zon", .{ options.compiled, n })), "layout.zon");
+        // The layout reader is the UI package's (`gk_ui.material_layout`), copied in: it needs only std, so the module needs no
+        // target of its own.
+        const ui_dep = gabkit_dep.builder.dependency("gabkit_ui", .{ .renderer = false });
+        _ = files.addCopyFile(ui_dep.path("src/material_layout.zig"), "material_layout.zig");
+    }
+    const layout_decls = if (has_layout)
+        \\const material_layout = @import("material_layout.zig");
+        \\/// The shader's parameter block, from its own reflection (`layout.zon`; `host.materialLayout` gives the file to `addUiBake`).
+        \\pub const layout: material_layout.Layout = @import("layout.zon");
+        \\/// The extern struct of the parameter block: pass it to `Material.custom`. Members keep the shader's names and offsets.
+        \\pub const Params = material_layout.Params(layout);
+        \\/// The hash a screen that names this shader was baked against (`MaterialDesc.layout_hash`).
+        \\pub const layout_hash: ?u64 = material_layout.hash(layout);
+        \\
+    else
+        \\/// No layout file: compile the shader again (`-Dregenerate-materials`) to name it in a screen and get `Params`.
+        \\pub const layout_hash: ?u64 = null;
+        \\
+    ;
     // Live builds watch `NAME.frag` beside the compiled folder without game code (`MaterialDesc.source`, `host.shader_reload`). Absolute,
     // as the host directory is: the game runs from any directory. Empty when the file is not there.
     const source_path: []const u8 = blk: {
@@ -2047,12 +2086,13 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\    .fragment_array = .{{ @embedFile("{[n]s}-array.frag.spv"), @embedFile("{[n]s}-array.frag.msl") }},
         \\    .fragment_straight = .{{ @embedFile("{[n]s}-straight.frag.spv"), @embedFile("{[n]s}-straight.frag.msl") }},
         \\    .fragment_straight_array = .{{ @embedFile("{[n]s}-straight-array.frag.spv"), @embedFile("{[n]s}-straight-array.frag.msl") }},
-        \\{[masked]s}    }};
+        \\{[masked]s}    .layout_hash = layout_hash,
+        \\    }};
         \\    if (@FieldType(Desc, "source") != void) d.source = source_path;
         \\    return d;
         \\}}
-        \\
-    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields, .path = std.zig.fmtString(source_path) });
+        \\{[layout]s}
+    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields, .path = std.zig.fmtString(source_path), .layout = layout_decls });
     return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
 }
 
@@ -3711,6 +3751,40 @@ pub fn galleryShotScenes(b: *std.Build, names: []const []const u8) []const ShotS
         if (!isPathComponent(name) or std.mem.indexOfScalar(u8, name, '"') != null) std.debug.panic("gallery shot scene \"{s}\" must be one path component with no quote", .{name});
         const script = b.fmt(".{{ .seed = 1, .steps = .{{ .{{ .call = .{{ .name = \"gallery.show\", .args = \"{{\\\"scene\\\":\\\"{s}\\\"}}\" }} }}, .{{ .wait_frames = 1 }}, .{{ .wait_until = .{{ .query = \"gallery.idle\", .timeout_frames = 4000 }} }}, .{{ .shot = \"{s}.png\" }}, .quit }} }}\n", .{ name, name });
         scene.* = .{ .name = name, .script = files.add(b.fmt("gallery-{s}.zon", .{name}), script) };
+    }
+    return scenes;
+}
+
+/// What `clipShotScenes` takes: a UI clip and the times to approve it at.
+pub const ClipStills = struct {
+    /// A clip of a screen registered with the agent (`addScreen`), or of the component instance `on`.
+    clip: []const u8,
+    /// Seconds into the clip, each one scene. Finite, not negative and distinct to the millisecond.
+    times: []const f32,
+    /// The path of the root of a component instance or runtime item, whose document's clip `clip` is.
+    on: ?[]const u8 = null,
+};
+
+/// The shot gate scenes of one UI clip (docs/shot-gate.md "Clips as stills"): one per time, named `<clip>-<ms>ms` (the time in
+/// milliseconds, four digits at least). Each is a generated script that poses the clip at its time with the `clip` step, waits a
+/// frame and takes the shot, so the approved set is the clip's look over time. The game's executable needs agent control.
+pub fn clipShotScenes(b: *std.Build, options: ClipStills) []const ShotScene {
+    const files = b.addWriteFiles();
+    const scenes = b.allocator.alloc(ShotScene, options.times.len) catch @panic("OOM");
+    const plain = struct {
+        fn ok(text: []const u8) bool {
+            return std.mem.indexOfAny(u8, text, "\"\\\n") == null;
+        }
+    }.ok;
+    if (!isPathComponent(options.clip) or !plain(options.clip) or (options.on != null and !plain(options.on.?)))
+        std.debug.panic("clip shot scene \"{s}\": the clip is one path component and no name has a quote, backslash or newline", .{options.clip});
+    for (options.times, scenes, 0..) |seconds, *scene, i| {
+        if (!std.math.isFinite(seconds) or seconds < 0) std.debug.panic("clip \"{s}\": time {d} must be finite and not negative", .{ options.clip, seconds });
+        const name = b.fmt("{s}-{d:0>4}ms", .{ options.clip, @as(u32, @intFromFloat(@round(seconds * 1000))) });
+        for (scenes[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, name)) std.debug.panic("clip \"{s}\": two times fall on {s}", .{ options.clip, name });
+        const on = if (options.on) |path| b.fmt(", .on = \"{s}\"", .{path}) else "";
+        const script = b.fmt(".{{ .seed = 1, .steps = .{{ .{{ .clip = .{{ .action = .seek, .name = \"{s}\", .at = {d}{s} }} }}, .{{ .wait_frames = 1 }}, .{{ .shot = \"{s}.png\" }}, .quit }} }}\n", .{ options.clip, seconds, on, name });
+        scene.* = .{ .name = name, .script = files.add(b.fmt("clip-{s}.zon", .{name}), script) };
     }
     return scenes;
 }

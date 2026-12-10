@@ -224,6 +224,9 @@ const Options = struct {
     devtools_check: bool = false,
     /// `--devtools-shots WxH`: the dev tools screenshot script at that window size, into `artifacts/devui`.
     devtools_shots: ?[2]c_int = null,
+    /// `--devtools-touch SCALE` with `--devtools-shots`: the touch layout at that zoom, opened by the three-finger gesture,
+    /// into `artifacts/devui/touch-*.png`.
+    devtools_touch: ?f32 = null,
     devtools_prof: if (host.devtools.enabled) []const u8 else void = if (host.devtools.enabled) "zig-out/bin/gk-prof" else {},
     tune_file: if (host.devtools.enabled) ?[]const u8 else void = if (host.devtools.enabled) null else {},
 
@@ -244,6 +247,10 @@ const Options = struct {
                 o.devtools_check = true;
                 o.action = .check;
                 o.devtools_shots = .{ try std.fmt.parseInt(c_int, size[0..x], 10), try std.fmt.parseInt(c_int, size[x + 1 ..], 10) };
+            } else if (std.mem.eql(u8, arg, "--devtools-touch")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.devtools_touch = try std.fmt.parseFloat(f32, std.mem.span(args[i]));
             } else if (host.devtools.enabled and std.mem.eql(u8, arg, "--devtools-prof")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
@@ -1432,7 +1439,8 @@ const Window = struct {
                 const size = window_opts.devtools_shots orelse .{ 960, 640 };
                 if (!sdl.SDL_SetWindowSize(ctx.window, size[0], size[1])) return error.DevtoolsWindowSize;
             }
-            try w.dev.init(ctx.gpa, .{});
+            try w.dev.init(ctx.gpa, .{ .touch_ui = if (window_opts.devtools_touch != null) .always else .auto, .touch_scale = window_opts.devtools_touch });
+            if (window_opts.devtools_touch != null) ctx.fingers_cfg = .{};
             errdefer if (ctx.dev == null) w.dev.deinit();
             try host.tune.register(&w.dev, "horde", &w.tuning);
             if (window_opts.devtools_shots != null) {
@@ -1849,7 +1857,8 @@ fn devtoolsShots(init: std.process.Init, opts: Options, size: [2]c_int) !void {
     dir.deleteFile(init.io, folder ++ "/devtools-windows.json") catch {};
     var label: [24]u8 = undefined;
     const text = try std.fmt.bufPrint(&label, "{d}x{d}", .{ size[0], size[1] });
-    const source = try std.mem.replaceOwned(u8, init.arena.allocator(), @embedFile("horde-devtools/shots.zon"), "@SIZE@", text);
+    const script_text = if (opts.devtools_touch != null) @embedFile("horde-devtools/touch-shots.zon") else @embedFile("horde-devtools/shots.zon");
+    const source = try std.mem.replaceOwned(u8, init.arena.allocator(), script_text, "@SIZE@", text);
     try dir.writeFile(init.io, .{ .sub_path = script, .data = source });
     const args = [_][:0]const u8{ "horde", "--tune-file", path, "--gk-script", script, "--gk-headless", "--gk-out", folder };
     var pointers: [args.len:null][*c]u8 = undefined;

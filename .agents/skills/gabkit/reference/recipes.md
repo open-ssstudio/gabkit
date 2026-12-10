@@ -520,13 +520,16 @@ if (comptime host.shader_reload.enabled) {
 if (comptime host.shader_reload.enabled) game.shaders.deinit();
 ```
 
-Draw with a material value on a sprite or layer (`Params` is an `extern struct` of at most 64 bytes, a multiple
-of 4, laid out as the shader's std140 block: use vec4 members; `custom` asserts the size at comptime):
+Draw with a material value on a sprite or layer. `stripes.Params` is generated from `materials/compiled/stripes.layout.zon`
+(the shader's own block, written by `--material`), so its member names and offsets match the shader:
 
 ```zig
-const Params = extern struct { tint: [4]f32 };
-const m = gpu.Material.custom(game.material, Params{ .tint = .{ 1, 0, 0, 1 } }, 0, null);
+const m = gpu.Material.custom(game.material, stripes.Params{ .tint = .{ 1, 0, 0, 1 } }, 0, null);
 ```
+
+On a UI node, name it in the screen instead: bake with `.material_layouts = &.{host.materialLayout(stripes)}` in
+`addUiBake`, then `.materials = .{ .striped = .{ .shader = "stripes", .params = .{ .tint = "#ff0000" } } }` and
+`.material = "striped"` on a sprite node (`host/tests/consumer/materials/ui/Stripes.ui.zon`).
 
 Proof: edit the `.frag`, save, the frame changes; `gk-ctl get shaders` reports no error.
 

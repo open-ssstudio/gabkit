@@ -109,7 +109,8 @@ pub const Finger = struct { id: u8, phase: FingerPhase, pos: Vec2, pressure: f32
   warning. `pos` is in drawable pixels, like pointer events. `pressure` is SDL's for a finger and 1 for the mouse and
   scripts. There is no timestamp: a game counts ticks.
 - Order: for a contact that is the UI pointer, its `pointer_*` event comes first, then its `.finger`. `.finger` skips
-  the dev tools; a press they consumed is `captured`.
+  the dev tools; a press they consumed is `captured`, and so is a finger that lands on the dev UI while another contact is
+  the pointer. The dev tools' own touch gesture (`docs/devtools.md` "Dev tools by touch") sees every touch before the game does.
 - `const held = ctx.fingers.active(); for (held.slice()) |f| ...` lists the contacts held now (a fixed table, no allocation;
   keep the `active()` result in a variable, `slice()` points into it). It is for presentation: derive
   game state from `Event.finger`, which the rewind history logs (appended after `.sdl`, so the tags of the other events
@@ -1001,6 +1002,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
 | `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches; `profile gpu-passes-on\|gpu-passes-off\|gpu-passes-split-on\|gpu-passes-split-off` the per-pass GPU timing and its debug split ([GPU pass timing](#gpu-pass-timing)) |
+| `ui clip list [--on PATH]`, `ui clip play NAME [--at S] [--speed X] [--on PATH]`, `ui clip seek NAME S [--on PATH]` | UI clips of the registered screens (`ui-stack.md` "Clips"): `list` the clips that play on their own with their length and, for a running one, its state and time; `play` starts one (with the game's time); `seek` poses it at a time and holds it paused, so `shot` after it shows that frame. `--on` is the root node of a component instance or item, for its document's clips. The same as the `clip` script step. A clip as a set of stills for the shot gate: [shot-gate.md](shot-gate.md#clips-as-stills) |
 | `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gpu` (also `gk-ctl gpu`) is the Vulkan pipeline cache's loaded and saved bytes ([Pipeline cache](#pipeline-cache)) and the per-pass GPU time list ([GPU pass timing](#gpu-pass-timing)); `get locale` is the device's preferred languages ([Device language](#device-language)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
 | `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line. The host registers `safe_area L,T,R,B` and `device NAME[:landscape]` on desktop ([Fake safe area](#fake-safe-area-and-device-presets)) |
 | `step N`, `speed X` | time (below) |
@@ -2225,8 +2227,9 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` to built tools and drop the two source arguments). It writes six variants
    into `DIR` (`NAME.frag`, `NAME-array.frag` for atlas array pages, `NAME-straight.frag`, `NAME-straight-array.frag` for
    the straight-alpha blend, and `NAME-masked-straight.frag` and `NAME-masked-straight-array.frag` for a UI node under a
-   soft mask, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against) and
-   `SHA256SUMS`. Each artifact embeds a hash of the source, `material.glsl` and anything they include. Commit `DIR`: a
+   soft mask, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against), `NAME.layout.zon`
+   (the parameter block at set 3, binding 0, from SPIR-V reflection: [formats/material-layout.md](formats/material-layout.md))
+   and `SHA256SUMS`. Each artifact embeds a hash of the source, `material.glsl` and anything they include. Commit `DIR`: a
    normal build needs no shader tools. The MSL is generated, **unverified on Metal**.
 3. In the game's `build.zig`, turn `DIR` into an importable module (`gabkit` is `b.dependency("gabkit_host", ...)`):
    ```zig
@@ -2236,13 +2239,18 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    });
    game.addImport("stripes_material", stripes);
    ```
-   The module has `name`, `abi` and `desc(host.gpu.MaterialDesc)`. Without `-Dregenerate-materials` the checked-in
+   The module has `name`, `abi`, `desc(host.gpu.MaterialDesc)` and, from `NAME.layout.zon`, `layout`, `Params` (an extern
+   struct of the parameter block with the shader's own member names and offsets, padding included) and `layout_hash`
+   (which `desc` puts in `MaterialDesc.layout_hash`). `host_build.materialLayout(stripes)` is the layout file, for
+   `UiBakeOptions.material_layouts`, so screens may name the shader ([Materials on UI nodes](#materials-on-ui-nodes)). A
+   `compiled` folder made before layout files existed still builds: it has `layout_hash = null` and no `Params` until it is
+   compiled again. Without `-Dregenerate-materials` the checked-in
    outputs are embedded as they are; with it the build runs `shaders.sh --material` first (built tools from the two
    environment variables above, else GabKit's pinned glslang and SPIRV-Cross are fetched and built) and writes into `DIR`.
 4. Register once at init or warm and build the material per use:
    ```zig
    const id = try drawer.registerMaterial(stripes.desc(gpu.MaterialDesc));
-   const m = gpu.Material.custom(id, StripeParams{ .tint = .{ 1, 0, 0, 1 } }, 0, null);   // params: extern struct, <= 64 bytes
+   const m = gpu.Material.custom(id, stripes.Params{ .tint = .{ 1, 0, 0, 1 } }, 0, null);   // params: extern struct, <= 64 bytes
    ```
    Pass `params` as a named `extern struct`. An anonymous literal of constants, such as `.{ .box = [4]f32{ 56, 64, 6, 0 } }`,
    has `comptime` fields that hold no bytes, so `custom` refuses it at compile time instead of sending zeros.
@@ -2385,20 +2393,38 @@ layer takes a material ([below](#particle-layer-materials)).
 ### Materials on UI nodes
 
 A sprite node can draw with a material: glow, scrim, liquid or any registered custom shader on a node of a UI screen. The
-material is a runtime choice of the game, not part of the screen's format.
+screen names it ([ui-stack.md](ui-stack.md#materials)): a preset in the document's `.materials`, a node's `.material`, and
+clip tracks `.@"material.NAME"`. The host turns each frame's material table into draw materials with `gpu.UiMaterials`:
 
 ```zig
-const materials = [_]gpu.Material{ .glow(gold, 2, 6, 1), .custom(liquid, LiquidParams{ ... }, 0, null) };
-try screen.tree.setMaterial(glow_node, 1);          // one-based slot of the table below; 0 takes the material back
-// each frame, with the layer: the table may change every frame (a glow that pulses), the slot stays
-.{ .ui = .{ .commands = list.commands, .paint_table = list.paint_table, .mask_table = list.mask_table,
-            .materials = &materials, .textures = textures } }
+// once, after registering the custom shaders the screens name (and enableMaterials for the built-ins)
+var materials = try gpu.UiMaterials.init(gpa, &drawer.materials, project.model.materials);
+// each frame, with the layer
+const painted = try screen.collectPaint(true);
+.{ .ui = .{ .commands = painted.list.commands, .paint_table = painted.list.paint_table, .mask_table = painted.list.mask_table,
+            .materials = try materials.fill(gpa, painted.list, textures, @floatCast(screen.runtime.fx_clock)), .textures = textures } }
 ```
 
-`Tree.setMaterial(node, slot)` re-emits only that node, and `Quad.material` carries the slot. `UiLayer.materials` (or
-`Frame.ui_materials` in the flat form) is the table: a game forwards it with the other tables. The drawer draws the node's
-quad like a world sprite with that material, with the straight-alpha blend, so a material needs its straight variants.
-What the node's sprite does, the material does:
+`engine.ui` does this itself: it resolves a screen's presets in the render plugin's drawer at the first paint that has a
+material (and again after a hot reload swaps the screen's tree) and fills `UiLayer.materials` every frame. Headless, with
+no drawer, the layer gets no materials, since nothing draws. A shader the drawer has not registered fails with
+`error.MissingMaterialShader`, and one whose parameter block differs from the layout the screen was baked against
+(`MaterialDesc.layout_hash`) with `error.MaterialLayoutMismatch`; both log the material and shader names.
+`UiMaterials.initPlain` is the viewer's form (the UI editor uses it): such a preset is logged and draws as the plain sprite.
+
+A live shader reload reads the `NAME.layout.zon` that `shaders.sh --material` writes beside the shader and passes its hash
+to `Drawer.reloadMaterial`; without a usable file the registered hash stays. Every registration or reload moves
+`Registry.generation`, and the next `UiMaterials.fill` resolves the presets again: a preset whose shader now has another
+block draws plain, logged, until the screens are baked again (a UI hot reload with the layout files watched does that).
+
+`CommandList.material_table` has one entry per sprite that draws with a material: the preset and the node's own 64-byte
+block with `node_size` filled. `UiMaterials.fill` writes `time` (a float member of that name), picks the preset's second
+texture (`.texture` in the screen, `Model.textures[preset.texture]`, null while not resident: the game's loader makes it
+resident like a sprite's) and builds each material with `gpu.materialFromBlock`, which applies a built-in's clamps and
+padding (an outline or glow whose width a clip animates keeps room around the sprite). `Quad.material` is the one-based
+entry. `UiLayer.materials` (or `Frame.ui_materials` in the flat form) stays the drawer's input, so a game may still build it
+by hand. The drawer draws the node's quad like a world sprite with that material, with the straight-alpha blend, so a
+material needs its straight variants. What the node's sprite does, the material does:
 
 - **Paint pose.** The quad is the node's own, so a paint pivot, rotation and scale (`setPaintTransform`, a scroll) move
   the material with it. A material with padding (a glow) grows the quad about the node's centre before the pose applies,
@@ -2420,10 +2446,23 @@ What the node's sprite does, the material does:
   and no masks.
 - **Draw runs.** A layer with a material table is prepared fresh each frame and never serves as the cached first layer
   (like a layer with particles), because material runs index the frame's own table. Materials break runs as they do for
-  world sprites (`Stats.material_switches`).
+  world sprites (`Stats.material_switches`): neighbouring sprites whose material, parameters, padding and texture are the
+  same bytes draw in one run, so nodes that share a preset batch, and a node with its own value starts a run of its own.
+  A shader with a `node_size` member gets each node's own size in its block, so nodes of different sizes split runs too.
+  `zig build material-bench` (512 sprites, user instructions per frame, ReleaseFast, this machine): no material 399,695
+  to prepare in 1 draw; one shared preset 34,339 to fill and 505,194 to prepare, still 1 draw; 64 nodes with values of
+  their own 568,971 and 128 draws (each override splits the run around it); every node animated in eight interleaved
+  phase groups 718,462 to write and paint, 767,379 to prepare and 512 draws. None allocates once warm. The drawer compares
+  a sprite's material with the previous one before hashing it, which took the shared case from 704,972 and the overrides
+  case from 713,506; when every neighbour differs (the animated case) the compare costs about 3 % more than hashing alone. A frame holds at
+  most 255 distinct materials (`gpu.max_frame_materials` less the default): a UI quad past them draws with the plain
+  sprite shader, logged once per frame, and the frame goes on. Values per instance (one run for any values) are not done
+  in 0.3.0 (owner, GKIT-D289): the material ABI stays as it is, so a screen that animates many nodes to different values
+  pays one run per node and keeps them under 255 distinct blocks.
 - **Limits.** Only sprite nodes (`draw.Quad`) take a material: a nine-slice, glyphs, rect lists and 3D views draw without
-  one. A tiled or filled sprite with a material fails with `error.InvalidSpriteTile`, as a tiled world sprite does. A slot
-  past the table fails with `error.BadMaterialRef`. A material draws with the point or linear filter, never `sharp`.
+  one. A material node given a fill or tile from code draws its plain sprite (the emit gives it no material entry and the
+  drawer draws such a quad plain). A slot past the table fails with `error.BadMaterialRef`. The bake refuses a material on
+  a node without a sprite, or on a tiled or filled one, and the reader refuses a `.uib` that has one. A material draws with the point or linear filter, never `sharp`.
   The second sampler (`Material.texture`) is nearest and unmipped, as for world sprites.
 
 Tests: `host/tests/drawer.zig` draws a glow and the custom checker shader under rectangle, hard and texture masks (2D and

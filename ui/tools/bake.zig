@@ -4,7 +4,7 @@ const cli = @import("cli.zig");
 const fonts = @import("font_catalog.zig");
 const Io = std.Io;
 
-const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--rich-names names.zon] [--verify] [--fonts map.zon] [--emit-zig FILE] [--depfile FILE]\n";
+const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--rich-names names.zon] [--verify] [--fonts map.zon] [--emit-zig FILE] [--depfile FILE] [--material-layout NAME.layout.zon]...\n";
 
 pub fn main(init: std.process.Init) !void {
     try cli.main(init, "ui-bake", run);
@@ -23,6 +23,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var font_map_path: ?[]const u8 = null;
     var zig_path: ?[]const u8 = null;
     var depfile_path: ?[]const u8 = null;
+    var layout_paths: std.ArrayList([]const u8) = .empty;
     var i: usize = 3;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--palette") and palette_path == null and i + 1 < args.len) {
@@ -40,6 +41,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         } else if (std.mem.eql(u8, args[i], "--depfile") and depfile_path == null and i + 1 < args.len) {
             i += 1;
             depfile_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--material-layout") and i + 1 < args.len) {
+            i += 1;
+            try layout_paths.append(a, args[i]);
         } else if (std.mem.eql(u8, args[i], "--verify") and !verify) {
             verify = true;
         } else {
@@ -87,8 +91,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
             return 1;
         };
     } else ui.bake.RichNames{};
+    // The game shaders' layouts (docs/formats/material-layout.md): a document's `.materials` may name them.
+    const layouts = ui.material_layout.readAll(init.gpa, a, init.io, cwd, layout_paths.items, err) catch |e| switch (e) {
+        error.InvalidLayout => return 1,
+        else => |x| return x,
+    };
     var reads: ui.bake.Reads = .empty;
-    const model = ui.bake.buildWithReads(init.gpa, &diag, init.io, dir, inputs, palette, rich_names, &reads) catch |e| {
+    const model = ui.bake.buildWithMaterials(init.gpa, &diag, init.io, dir, inputs, palette, rich_names, &reads, layouts) catch |e| {
         for (diag.messages.items) |msg| try err.print("{s}\n", .{msg});
         try err.print("bake failed: {d} problem(s)\n", .{diag.messages.items.len});
         if (e != error.BakeFailed) return e;
@@ -129,6 +138,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         for ([_]?[]const u8{ palette_path, font_map_path, rich_names_path }) |maybe| if (maybe) |file| {
             try list.writer.print("{s}\n", .{try cwd.realPathFileAlloc(init.io, file, a)});
         };
+        for (layout_paths.items) |file| try list.writer.print("{s}\n", .{try cwd.realPathFileAlloc(init.io, file, a)});
         for (inputs) |input| try list.writer.print("{s}\n", .{try dir.realPathFileAlloc(init.io, input.path, a)});
         for (reads.items) |file| try list.writer.print("{s}\n", .{try dir.realPathFileAlloc(init.io, file, a)});
         try cwd.writeFile(init.io, .{ .sub_path = path, .data = list.written() });

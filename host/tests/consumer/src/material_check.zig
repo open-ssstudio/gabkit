@@ -1,14 +1,16 @@
 //! Consumer check for custom sprite materials (docs/host.md, "Custom materials"): `materials/stripes.frag` is this
 //! game's own shader, compiled by `shaders.sh --material` into `materials/compiled` and embedded through
-//! `host.addMaterialShader`. The check registers it and draws one sprite, then one instanced particle layer, through it;
-//! drawing must build no pipeline (`gpu_counters.violations` stays 0).
+//! `host.addMaterialShader`. The check registers it and draws one sprite, then one instanced particle layer, then a screen
+//! that names it in its `.materials` (`materials/ui/Stripes.ui.zon`), through it; drawing must build no pipeline
+//! (`gpu_counters.violations` stays 0).
 const std = @import("std");
 const host = @import("gk_host");
 const stripes = @import("stripes_material");
 const gpu = host.gpu;
 const sdl = host.sdl;
 
-const Params = extern struct { tint: [4]f32 };
+/// The parameter block, generated from the shader's own layout file.
+const Params = stripes.Params;
 
 const Region = extern struct {
     page: u16,
@@ -59,6 +61,40 @@ fn particleLayerCheck(drawer: *gpu.Drawer, device: gpu.Device, id: gpu.MaterialI
     if (gpu.gpu_counters.violations != before) return error.PipelineBuiltMidFrame;
 }
 
+/// A screen's preset and a node's own value draw through the consumer's shader: Red's stripes take the preset's tint, Blue's
+/// the value its node sets.
+fn screenCheck(a: std.mem.Allocator, drawer: *gpu.Drawer, device: gpu.Device) !void {
+    var project = try host.ui.Project.load(a, @embedFile("stripes.uib"));
+    defer project.deinit();
+    var screen = try project.create(a, "Stripes", .{ .pixels = .{ 32, 16 } });
+    defer screen.deinit();
+    var materials = try gpu.UiMaterials.init(a, &drawer.materials, project.model.materials);
+    defer materials.deinit(a);
+    const white: [8 * 8 * 4]u8 = @splat(255);
+    var textures: [1]?gpu.Texture = .{try drawer.loadRgba(&white, 8, 8, 32)};
+    defer drawer.releaseTexture(textures[0].?);
+    var target = try gpu.Offscreen.init(device, 32, 16);
+    defer target.deinit();
+    const painted = try screen.collectPaint(true);
+    const before = gpu.gpu_counters.violations;
+    _ = try drawer.render(target, .{ .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 }, .layers = &.{.{ .ui = .{
+        .commands = painted.list.commands,
+        .paint_table = painted.list.paint_table,
+        .materials = try materials.fill(a, painted.list, &textures, 0),
+        .textures = &textures,
+    } }} });
+    var pixels: [32 * 16 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    const red = pixels[(4 * 32 + 6) * 4 ..][0..4];
+    const blue = pixels[(4 * 32 + 22) * 4 ..][0..4];
+    const odd = pixels[(5 * 32 + 22) * 4 ..][0..4];
+    if (!std.mem.eql(u8, red, &.{ 255, 0, 0, 255 }) or !std.mem.eql(u8, blue, &.{ 0, 0, 255, 255 }) or !std.mem.eql(u8, odd, &.{ 255, 255, 255, 255 })) {
+        std.debug.print("material check failed on a screen: preset {any}, override {any}, odd row {any}\n", .{ red.*, blue.*, odd.* });
+        return error.WrongPixels;
+    }
+    if (gpu.gpu_counters.violations != before) return error.PipelineBuiltMidFrame;
+}
+
 pub fn main() !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
@@ -103,5 +139,6 @@ pub fn main() !void {
         return error.WrongPixels;
     }
     try particleLayerCheck(&drawer, device, id);
+    try screenCheck(gpa.allocator(), &drawer, device);
     std.debug.print("material check ok: custom material '{s}' (ABI {d}) drew through the consumer's own compiled shader\n", .{ stripes.name, stripes.abi });
 }
