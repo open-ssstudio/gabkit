@@ -63,8 +63,8 @@ inspector order) and stores f32.
 
 ### Table data
 
-Each table is its owner column, `row count × u32` object indices in strictly ascending order, padded with zeros to a
-multiple of 8, then its rows, `row count × stride` bytes, padded with zeros to a multiple of 8. An object has at most
+Each table is its owner column, `row count × u32` object indices in strictly ascending order, padded to a multiple of 8,
+then its rows, `row count × stride` bytes, padded to a multiple of 8. The writer pads with zeros; readers ignore padding. An object has at most
 one row per table.
 
 A row is the World codec's encoding of the value ([world-image.md](world-image.md) "Values"): bool 1 byte (0 or 1),
@@ -80,7 +80,8 @@ rest of the row is zero, so every row has the same stride. Two types the format 
 
 ## Structure hash
 
-xxHash3-64 (seed 0) over, in order: each object's key and exported bit (as u64 each); each exported object's name
+xxHash3-64 (seed 0) over, in order: each object's key, then its flags masked to the exported bit (2 when exported, 0
+otherwise), each as a little-endian u64; each exported object's name
 length (u64), name bytes and index (u64), in object order; each present table's name id and schema id (u64 each), in
 the bake's component order. It changes when an object is added, removed, renamed or re-exported, or a component type
 appears, disappears or changes layout, and not when a value changes. The generated module of the scene carries the same
@@ -88,11 +89,16 @@ value (`structure_hash`), so a game can tell that the blob it loaded indexes obj
 
 ## Reader checks
 
-`Scene.parse` reads the blob in place and allocates nothing. It checks the magic, version, total size and section sizes;
-every object (the root first with the whole scene as its subtree, `parent < index`, each subtree inside its parent's,
-known flags, a valid origin, finite floats, a unit quaternion within 1e-3); the key column (strictly ascending, each
-entry naming the object with that key); and every table (name ids strictly ascending, row count at most the object
-count, the span inside the blob, owners strictly ascending and below the object count, the last table ending at the
-blob's end). `Scene.verify` checks the content hash. The rows of a table are decoded and checked (bools, enum tags,
-optionals, union tags, text lengths) the first time a game asks for that table with a type whose schema id and stride
-match; another layout is `error.SchemaMismatch`.
+`Scene.parse` reads the blob in place and allocates nothing. It checks:
+
+- the magic, version, reserved header field (0), total size and section sizes;
+- every object: the root first with the whole scene as its subtree; `parent < index`; the parent is the nearest earlier
+  object whose subtree is still open (true pre-order); each subtree inside its parent's; known flags; a valid origin;
+  finite floats; a non-zero scale; a unit quaternion within 1e-3;
+- the key column: strictly ascending, each entry naming the object with that key, reserved words 0;
+- every table: name ids strictly ascending, row count from 1 to the object count, the span inside the blob, owners
+  strictly ascending and below the object count, the last table ending exactly at the blob's end.
+
+`Scene.verify` checks the content hash. The rows of a table are decoded and checked (bools, enum tags, optionals, union
+tags, text lengths, every `ObjectRef` empty or below the object count) each time a game asks for that table with a type
+whose schema id and stride match; another layout is `error.SchemaMismatch`.

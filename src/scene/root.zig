@@ -16,6 +16,7 @@ const gk_hash = @import("gk_hash");
 const gk_assets = @import("gk_assets");
 const gk_world = @import("gk_world");
 const gk_scene3d = @import("gk_scene3d");
+const gk_collections = @import("gk_collections");
 pub const format = @import("format.zig");
 
 const codec = gk_world.codec;
@@ -25,6 +26,9 @@ pub const Vec3 = gk_scene3d.Vec3;
 pub const Quat = gk_scene3d.Quat;
 
 // --- types shared by the source, the bake and the runtime ----------------------------------------------------------
+
+/// Text in a component (`gk_scene.Text(32)`): written as a string in the source, at most `N` bytes.
+pub const Text = gk_collections.FixedString;
 
 /// A reference from a component to another object of the same scene. In the source it is a path relative to the object
 /// that holds the component (`"../BossSpawn"`, `"Glow"`); the bake turns it into the object's index.
@@ -39,6 +43,11 @@ pub const ObjectRef = struct {
         return if (r.index == none) null else r.index;
     }
 };
+
+/// True for `ObjectRef` (by its marker declaration, so a copy of the type from another module instance counts too).
+pub fn isObjectRef(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "gk_scene_object_ref");
+}
 
 /// A reference to an asset of one of `kinds`. In the source it is a path from the asset root (`"props/keep.glb"`); the
 /// bake checks that the asset exists with an allowed kind and stores its id and kind. An empty reference has id 0.
@@ -232,6 +241,7 @@ pub const Object = struct {
 pub const Scene = struct {
     bytes: []const u8,
     header: format.Header,
+    layout: format.Layout,
 
     /// Checks the structure of `bytes` (O(objects + tables + rows)): header, sizes, the pre-order tree, finite transforms,
     /// unit rotations, sorted unique keys, component tables. Allocates nothing. The content hash is `verify`'s job.
@@ -239,30 +249,36 @@ pub const Scene = struct {
         if (bytes.len < format.header_size or !std.mem.eql(u8, bytes[0..4], &format.magic)) return error.BadMagic;
         const h = format.Header.read(bytes);
         if (h.version != format.version) return error.VersionMismatch;
+        if (std.mem.readInt(u16, bytes[6..8], .little) != 0) return error.CorruptData;
         const layout = format.Layout.compute(h.object_count, h.origin_count, h.table_count) orelse return error.BadSize;
         if (h.total_size != bytes.len or layout.tables_data > bytes.len) return error.BadSize;
-        const s: Scene = .{ .bytes = bytes, .header = h };
-        try s.checkObjects(layout);
-        try s.checkTables(layout);
+        const s: Scene = .{ .bytes = bytes, .header = h, .layout = layout };
+        try s.checkObjects();
+        try s.checkTables();
         return s;
     }
 
-    fn checkObjects(s: Scene, layout: format.Layout) Error!void {
+    fn checkObjects(s: Scene) Error!void {
         const n = s.header.object_count;
         if (n == 0) return error.CorruptData;
         for (0..n) |i| {
-            const o = format.ObjectRecord.read(s.bytes[layout.objects + i * format.object_size ..][0..format.object_size]);
+            const o = s.record(i);
             if (i == 0) {
                 if (o.parent != format.no_parent or o.subtree_end != n) return error.CorruptData;
             } else {
                 if (o.parent >= i) return error.CorruptData;
-                const p = format.ObjectRecord.read(s.bytes[layout.objects + o.parent * format.object_size ..][0..format.object_size]);
-                // Pre-order: the object is inside its parent's subtree, and so is its own subtree.
-                if (o.subtree_end <= i or o.subtree_end > p.subtree_end) return error.CorruptData;
+                if (o.subtree_end <= i or o.subtree_end > s.record(o.parent).subtree_end) return error.CorruptData;
+                // Pre-order: the parent is the nearest earlier object whose subtree is still open at `i`. The walk
+                // passes each object once over the whole scene (an object is passed only when its subtree closes at
+                // `i`), so the check is O(objects).
+                var open: u32 = @intCast(i - 1);
+                while (s.record(open).subtree_end <= i) open = s.record(open).parent;
+                if (o.parent != open) return error.CorruptData;
             }
             if (o.origin >= s.header.origin_count) return error.CorruptData;
             if (o.flags & ~format.flags_known != 0) return error.CorruptData;
             for (o.position ++ o.rotation ++ o.scale) |f| if (!std.math.isFinite(f)) return error.CorruptData;
+            for (o.scale) |f| if (f == 0) return error.CorruptData;
             const q = o.rotation;
             if (@abs(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] - 1) > 1e-3) return error.CorruptData;
         }
@@ -273,17 +289,18 @@ pub const Scene = struct {
             if (k > 0 and e.key <= prev) return error.CorruptData;
             prev = e.key;
             if (e.index >= n or s.record(e.index).key != e.key) return error.CorruptData;
+            if (std.mem.readInt(u32, s.bytes[s.layout.keys + k * format.key_size + 12 ..][0..4], .little) != 0) return error.CorruptData;
         }
     }
 
-    fn checkTables(s: Scene, layout: format.Layout) Error!void {
-        var at: usize = layout.tables_data;
+    fn checkTables(s: Scene) Error!void {
+        var at: usize = s.layout.tables_data;
         var prev: u64 = 0;
         for (0..s.header.table_count) |t| {
             const th = s.tableHeader(t);
             if (t > 0 and th.name_id <= prev) return error.CorruptData;
             prev = th.name_id;
-            if (th.row_count > s.header.object_count) return error.CorruptData;
+            if (th.row_count == 0 or th.row_count > s.header.object_count) return error.CorruptData;
             const span = format.tableSpan(th.row_count, th.stride) orelse return error.BadSize;
             if (span > s.bytes.len - at) return error.BadSize;
             var last: u32 = 0;
@@ -319,24 +336,21 @@ pub const Scene = struct {
     }
 
     fn record(s: Scene, i: usize) format.ObjectRecord {
-        return format.ObjectRecord.read(s.bytes[format.header_size + i * format.object_size ..][0..format.object_size]);
+        return format.ObjectRecord.read(s.bytes[s.layout.objects + i * format.object_size ..][0..format.object_size]);
     }
 
     fn keyEntry(s: Scene, k: usize) format.KeyEntry {
-        const layout = format.Layout.compute(s.header.object_count, s.header.origin_count, s.header.table_count).?;
-        return format.KeyEntry.read(s.bytes[layout.keys + k * format.key_size ..][0..format.key_size]);
+        return format.KeyEntry.read(s.bytes[s.layout.keys + k * format.key_size ..][0..format.key_size]);
     }
 
     fn tableHeader(s: Scene, t: usize) format.TableHeader {
-        const layout = format.Layout.compute(s.header.object_count, s.header.origin_count, s.header.table_count).?;
-        return format.TableHeader.read(s.bytes[layout.tables + t * format.table_header_size ..][0..format.table_header_size]);
+        return format.TableHeader.read(s.bytes[s.layout.tables + t * format.table_header_size ..][0..format.table_header_size]);
     }
 
     /// Object `i` (pre-order; 0 is the root). `i` must be below `len()`.
     pub fn object(s: Scene, i: u32) Object {
         std.debug.assert(i < s.header.object_count);
         const r = s.record(i);
-        const layout = format.Layout.compute(s.header.object_count, s.header.origin_count, s.header.table_count).?;
         return .{
             .parent = if (r.parent == format.no_parent) null else r.parent,
             .subtree_end = r.subtree_end,
@@ -348,7 +362,7 @@ pub const Scene = struct {
             },
             .active = r.flags & format.flag_active != 0,
             .exported = r.flags & format.flag_exported != 0,
-            .origin = std.mem.readInt(u64, s.bytes[layout.origins + r.origin * 8 ..][0..8], .little),
+            .origin = std.mem.readInt(u64, s.bytes[s.layout.origins + r.origin * 8 ..][0..8], .little),
         };
     }
 
@@ -380,7 +394,9 @@ pub const Scene = struct {
 
     /// The rows of component `name` of `set` (a struct of component types such as `builtin` or a game's `components`),
     /// in object order. An absent table is an empty iterator. `SchemaMismatch` when the table was baked from another
-    /// layout of the type; `CorruptData` when a stored value is not a legal value of the type (checked here, once).
+    /// layout of the type; `CorruptData` when a stored value is not a legal value of the type or an `ObjectRef` points
+    /// past the scene. Every call decodes and checks every row of the table (O(rows)): call it at load and keep the
+    /// iterator (`at(r)` reads any row, and a copy restarts it), not once per frame.
     pub fn components(s: Scene, comptime set: anytype, comptime name: std.meta.FieldEnum(@TypeOf(set))) Error!Components(@field(set, @tagName(name))) {
         return s.componentsOf(@field(set, @tagName(name)), @tagName(name));
     }
@@ -389,11 +405,12 @@ pub const Scene = struct {
     pub fn componentsOf(s: Scene, comptime T: type, name: []const u8) Error!Components(T) {
         comptime validateComponent(T);
         const table = (try s.findTable(nameId(name), schemaId(T), maxEncodedSize(T))) orelse return .{ .owners = &.{}, .rows = &.{} };
-        var it: Components(T) = .{ .owners = table.owners, .rows = table.rows };
+        const it: Components(T) = .{ .owners = table.owners, .rows = table.rows };
         for (0..table.count) |r| {
             var v: T = undefined;
             var reader: codec.Reader = .{ .data = it.rowBytes(r) };
             codec.readInto(T, &reader, &v) catch return error.CorruptData;
+            if (!refsInRange(T, &v, s.header.object_count)) return error.CorruptData;
         }
         return it;
     }
@@ -408,8 +425,7 @@ pub const Scene = struct {
     const Table = struct { count: u32, owners: []const u8, rows: []const u8 };
 
     fn findTable(s: Scene, name_id: u64, schema_id: u64, stride: usize) Error!?Table {
-        const layout = format.Layout.compute(s.header.object_count, s.header.origin_count, s.header.table_count).?;
-        var at: usize = layout.tables_data;
+        var at: usize = s.layout.tables_data;
         for (0..s.header.table_count) |t| {
             const th = s.tableHeader(t);
             const span = format.tableSpan(th.row_count, th.stride).?;
@@ -427,6 +443,24 @@ pub const Scene = struct {
         return null;
     }
 };
+
+/// Every `ObjectRef` inside `v` is empty or below `objects`.
+fn refsInRange(comptime T: type, v: *const T, objects: u32) bool {
+    if (comptime isObjectRef(T)) return v.index == ObjectRef.none or v.index < objects;
+    if (comptime gk_world.registry.isText(T)) return true;
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_names, info.field_types, info.field_attrs) |name, FT, attr| {
+            if (!attr.@"comptime" and !refsInRange(FT, &@field(v.*, name), objects)) return false;
+        },
+        .array => |info| for (v) |*e| if (!refsInRange(info.child, e, objects)) return false,
+        .optional => |o| if (v.*) |*inner| return refsInRange(o.child, inner, objects),
+        .@"union" => switch (v.*) {
+            inline else => |*payload| return refsInRange(@TypeOf(payload.*), payload, objects),
+        },
+        else => {},
+    }
+    return true;
+}
 
 /// One row of a component table: the object that holds it and its value.
 pub fn Component(comptime T: type) type {
@@ -455,7 +489,7 @@ pub fn Components(comptime T: type) type {
         pub fn at(it: Self, r: u32) Component(T) {
             var v: T = undefined;
             var reader: codec.Reader = .{ .data = it.rowBytes(r) };
-            // `Scene.components` decoded every row once already.
+            // `Scene.componentsOf` decoded and checked every row already.
             codec.readInto(T, &reader, &v) catch unreachable;
             return .{ .object = std.mem.readInt(u32, it.owners[r * 4 ..][0..4], .little), .value = v };
         }

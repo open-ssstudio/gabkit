@@ -112,32 +112,86 @@ test "typed components, counts and schema checks" {
     try testing.expectError(error.SchemaMismatch, s.components(.{ .prop = Changed }, .prop));
 }
 
+/// The data offset of the table named `name` in a blob made by `sample`.
+fn tableData(bytes: []const u8, name: []const u8) usize {
+    const layout = format.Layout.compute(4, 1, 3).?;
+    var at: usize = layout.tables_data;
+    for (0..3) |t| {
+        const th = format.TableHeader.read(bytes[layout.tables + t * format.table_header_size ..][0..format.table_header_size]);
+        if (th.name_id == scene.nameId(name)) return at;
+        at += format.tableSpan(th.row_count, th.stride).?;
+    }
+    unreachable;
+}
+
+fn patched(a: std.mem.Allocator, good: []const u8, at: usize, comptime T: type, value: T) ![]u8 {
+    const bad = try a.dupe(u8, good);
+    std.mem.writeInt(T, bad[at..][0..@sizeOf(T)], value, .little);
+    return bad;
+}
+
 test "parse rejects broken blobs" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const good = try sample(a);
+    const layout = format.Layout.compute(4, 1, 3).?;
     try testing.expectError(error.BadMagic, scene.Scene.parse(good[0..10]));
     try testing.expectError(error.BadSize, scene.Scene.parse(good[0 .. good.len - 8]));
 
-    const cases = [_]struct { at: usize, value: u32, err: scene.Error }{
-        .{ .at = 4, .value = 2, .err = error.VersionMismatch },
+    const obj0 = format.header_size;
+    const Case = struct { at: usize, value: u32, err: scene.Error, wide: bool = false };
+    const cases = [_]Case{
+        // Reserved header field.
+        .{ .at = 6, .value = 1, .err = error.CorruptData },
         // Object 2's parent is itself.
-        .{ .at = format.header_size + 2 * format.object_size, .value = 2, .err = error.CorruptData },
+        .{ .at = obj0 + 2 * format.object_size, .value = 2, .err = error.CorruptData },
+        // Object 2 (A/B) names the root as its parent while A's subtree is still open: not pre-order.
+        .{ .at = obj0 + 2 * format.object_size, .value = 0, .err = error.CorruptData },
         // Object 1's subtree reaches past its parent's.
-        .{ .at = format.header_size + 1 * format.object_size + 4, .value = 5, .err = error.CorruptData },
+        .{ .at = obj0 + 1 * format.object_size + 4, .value = 5, .err = error.CorruptData },
+        // Object 1's subtree ends before its child.
+        .{ .at = obj0 + 1 * format.object_size + 4, .value = 2, .err = error.CorruptData },
         // A NaN position.
-        .{ .at = format.header_size + 16, .value = 0x7fc0_0000, .err = error.CorruptData },
+        .{ .at = obj0 + 16, .value = 0x7fc0_0000, .err = error.CorruptData },
         // A rotation that is not a unit quaternion.
-        .{ .at = format.header_size + 28 + 12, .value = @bitCast(@as(f32, 2)), .err = error.CorruptData },
+        .{ .at = obj0 + 28 + 12, .value = @bitCast(@as(f32, 2)), .err = error.CorruptData },
+        // A zero scale.
+        .{ .at = obj0 + 44, .value = 0, .err = error.CorruptData },
         // An unknown flag.
-        .{ .at = format.header_size + 56, .value = 8, .err = error.CorruptData },
+        .{ .at = obj0 + 56, .value = 8, .err = error.CorruptData },
+        // An origin past the origin column.
+        .{ .at = obj0 + 60, .value = 1, .err = error.CorruptData },
+        // A key entry pointing past the objects, and a non-zero reserved word in one.
+        .{ .at = layout.keys + 8, .value = 4, .err = error.CorruptData },
+        .{ .at = layout.keys + 12, .value = 1, .err = error.CorruptData },
+        // Table name ids out of order.
+        .{ .at = layout.tables + format.table_header_size, .value = 0, .err = error.CorruptData, .wide = true },
+        // A table with no rows, and one whose span runs past the end.
+        .{ .at = layout.tables + 16, .value = 0, .err = error.CorruptData },
+        .{ .at = layout.tables + 20, .value = 0x7fff_ffff, .err = error.BadSize },
+        // Owners out of range and out of order (the prop table has owners 1 and 3).
+        .{ .at = tableData(good, "prop"), .value = 99, .err = error.CorruptData },
+        .{ .at = tableData(good, "prop") + 4, .value = 1, .err = error.CorruptData },
     };
-    for (cases) |c| {
-        const bad = try a.dupe(u8, good);
-        if (c.at == 4) std.mem.writeInt(u16, bad[4..6], @intCast(c.value), .little) else std.mem.writeInt(u32, bad[c.at..][0..4], c.value, .little);
-        try testing.expectError(c.err, scene.Scene.parse(bad));
+    for (cases, 0..) |c, i| {
+        const bad = if (c.wide) try patched(a, good, c.at, u64, c.value) else if (c.at == 6) try patched(a, good, c.at, u16, @intCast(c.value)) else try patched(a, good, c.at, u32, c.value);
+        _ = scene.Scene.parse(bad) catch |e| {
+            if (e != c.err) std.debug.print("case {d}: {t}\n", .{ i, e });
+            try testing.expectEqual(c.err, e);
+            continue;
+        };
+        std.debug.print("case {d} parsed\n", .{i});
+        return error.TestUnexpectedResult;
     }
+    try testing.expectError(error.VersionMismatch, scene.Scene.parse(try patched(a, good, 4, u16, 2)));
+
+    // Bytes after the last table.
+    const longer = try a.alignedAlloc(u8, .@"16", good.len + 8);
+    @memcpy(longer[0..good.len], good);
+    @memset(longer[good.len..], 0);
+    std.mem.writeInt(u32, longer[16..20], @intCast(longer.len), .little);
+    try testing.expectError(error.BadSize, scene.Scene.parse(longer));
 
     // A changed byte parses but fails the content hash.
     const flipped = try a.dupe(u8, good);
@@ -145,21 +199,18 @@ test "parse rejects broken blobs" {
     const s = try scene.Scene.parse(flipped);
     try testing.expectError(error.ContentHashMismatch, s.verify());
 
-    // A stored bool that is not 0 or 1 is caught when its table is first read.
-    const layout = format.Layout.compute(4, 1, 3).?;
-    // Tables sorted by name id; find the prop table's first row and break its `fire` byte.
-    const ok = try scene.Scene.parse(good);
-    var at: usize = layout.tables_data;
-    for (0..3) |t| {
-        const th = format.TableHeader.read(good[layout.tables + t * format.table_header_size ..][0..format.table_header_size]);
-        if (th.name_id == scene.nameId("prop")) break;
-        at += format.tableSpan(th.row_count, th.stride).?;
-    }
-    _ = ok;
+    // A stored bool that is not 0 or 1 is caught when its table is read.
     const bad_bool = try a.dupe(u8, good);
-    bad_bool[at + format.align8(2 * 4)] = 7;
-    const parsed = try scene.Scene.parse(bad_bool);
-    try testing.expectError(error.CorruptData, parsed.components(game, .prop));
+    bad_bool[tableData(good, "prop") + format.align8(2 * 4)] = 7;
+    try testing.expectError(error.CorruptData, (try scene.Scene.parse(bad_bool)).components(game, .prop));
+
+    // An object reference past the scene is caught the same way; an empty one is fine.
+    const door_row = tableData(good, "door") + format.align8(4);
+    const far = try patched(a, good, door_row, u32, 4);
+    try testing.expectError(error.CorruptData, (try scene.Scene.parse(far)).components(game, .door));
+    const none = try patched(a, good, door_row, u32, scene.ObjectRef.none);
+    var doors = try (try scene.Scene.parse(none)).components(game, .door);
+    try testing.expectEqual(@as(?u32, null), doors.next().?.value.target.get());
 }
 
 test "Euler degrees match the inspector's XYZ order" {
