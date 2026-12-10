@@ -9,6 +9,14 @@ const builtin = @import("builtin");
 const host = @import("../root.zig");
 const sdl = host.sdl;
 const android = @import("power_android.zig");
+const perf_hint = @import("perf_hint.zig");
+/// The Android performance hint session (docs/host.md "Performance hint session"). The host drives the rest of
+/// `perf_hint.zig` itself.
+pub const hint = struct {
+    pub const State = perf_hint.State;
+    pub const setEnabled = perf_hint.setEnabled;
+    pub const targetFor = perf_hint.targetFor;
+};
 
 /// `PowerManager.THERMAL_STATUS_*`; `.unknown` where the platform gives none (desktop, or a failed read).
 pub const Thermal = enum(i8) { unknown = -1, none, light, moderate, severe, critical, emergency, shutdown };
@@ -34,6 +42,11 @@ pub const Config = struct {
     /// The forecast `getThermalHeadroom` is asked for. 0 is the current headroom. A forecast needs a few recent temperature samples, and at
     /// one ask per 10 s the platform may have stopped sampling in between, so a value above 0 may get the current headroom instead.
     headroom_forecast_s: u8 = 0,
+    /// Android: report each frame's CPU work to the system so it sets CPU clocks (API 33 and newer; a no-op elsewhere). Independent of
+    /// `enabled`, which only controls the sampler thread. `host.power.hint.setEnabled` switches it at run time.
+    performance_hints: bool = true,
+    /// Also tell the system the frame thread may prefer efficiency cores (API 35). Off: it can cost frame time on a busy device.
+    hint_power_efficiency: bool = false,
 };
 
 /// The frame cap a game gets without setting `Config.frame_cap_hz`: 60 on mobile, display rate (0) on desktop.
@@ -209,6 +222,7 @@ pub fn stop() void {
     cap_hz = 0;
     uncapped = false;
     cap_window = null;
+    perf_hint.reset();
     const t = thread orelse return;
     stopping.store(true, .release);
     sdl.SDL_SignalSemaphore(stop_signal);
@@ -228,7 +242,9 @@ pub fn query(_: ?*anyopaque, w: *std.Io.Writer) !void {
     if (s.battery_pct) |p| try w.print("{d}", .{p}) else try w.writeAll("null");
     try w.print(",\"battery\":\"{s}\",\"age_ms\":", .{@tagName(s.battery)});
     if (s.age_ms) |a| try w.print("{d}", .{a}) else try w.writeAll("null");
-    try w.print(",\"samples\":{d},\"headroom_nan\":{d},\"headroom_asks\":{d}}}", .{ sample_count.load(.acquire), nan_count.load(.acquire), ask_count.load(.acquire) });
+    try w.print(",\"samples\":{d},\"headroom_nan\":{d},\"headroom_asks\":{d},\"hint\":", .{ sample_count.load(.acquire), nan_count.load(.acquire), ask_count.load(.acquire) });
+    try perf_hint.writeJson(w);
+    try w.writeByte('}');
 }
 
 /// Plots the status on the profiler timeline, once a frame (-1 = unknown). Nothing without the profiler.
@@ -246,6 +262,13 @@ var uncapped = false;
 var cap_window: ?*sdl.SDL_Window = null;
 var set_frame_rate: ?*const fn (?*anyopaque, f32, i8) callconv(.c) i32 = null;
 var frame_rate_resolved = false;
+
+/// Applies `Config.performance_hints` and `hint_power_efficiency` and sets the first frame target. Call once, after the window and
+/// the frame cap are set.
+pub fn configureHint(cfg: Config) void {
+    perf_hint.configure(cfg.performance_hints, cfg.hint_power_efficiency);
+    perf_hint.retarget(perf_hint.targetFor(cap_hz, windowRefreshHz(), uncapped));
+}
 
 /// The window whose display rate is asked for the cap (Android) and whose refresh rate decides the pacing hint.
 pub fn setWindow(window: *sdl.SDL_Window) void {
@@ -295,12 +318,13 @@ pub fn setFrameCap(hz: u16) void {
 /// change (`SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED`) moves the second.
 pub fn reapplyFrameCap() void {
     applyDisplayRate();
+    perf_hint.retarget(perf_hint.targetFor(cap_hz, windowRefreshHz(), uncapped));
     var buf: [8]u8 = undefined;
-    const hint = (if (uncapped) null else callbackRateHint(windowRefreshHz(), cap_hz)) orelse {
+    const rate = (if (uncapped) null else callbackRateHint(windowRefreshHz(), cap_hz)) orelse {
         _ = sdl.SDL_SetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE, null);
         return;
     };
-    const text = std.fmt.bufPrintSentinel(&buf, "{d}", .{hint}, 0) catch unreachable;
+    const text = std.fmt.bufPrintSentinel(&buf, "{d}", .{rate}, 0) catch unreachable;
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE, text.ptr);
 }
 
@@ -396,7 +420,7 @@ test "power query is valid JSON and a desktop reads thermal unknown" {
     try std.testing.expect(s.age_ms != null);
     try std.testing.expect(@intFromEnum(s.battery) <= @intFromEnum(Battery.charged));
 
-    var buf: [512]u8 = undefined;
+    var buf: [768]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try query(null, &w);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
@@ -410,6 +434,7 @@ test "power query is valid JSON and a desktop reads thermal unknown" {
     try std.testing.expectEqual(@as(i64, 1), obj.get("samples").?.integer);
     try std.testing.expectEqual(@as(i64, 0), obj.get("headroom_nan").?.integer);
     try std.testing.expectEqual(@as(i64, 0), obj.get("headroom_asks").?.integer);
+    try std.testing.expect(obj.get("hint").?.object.get("state") != null);
     try std.testing.expect(obj.get("battery") != null and obj.get("battery_pct") != null and obj.get("age_ms") != null);
 
     resetForTest();
