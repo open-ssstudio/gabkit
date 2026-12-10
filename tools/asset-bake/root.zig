@@ -15,6 +15,10 @@ pub const diag = @import("diag.zig");
 pub const gen = @import("gen.zig");
 pub const outputs = @import("outputs.zig");
 pub const kinds = @import("kinds.zig");
+/// The scene kind (docs/scene.md): `sceneDef(components)` for a baker with a game's scene component types.
+pub const scene_bake = @import("scene_bake.zig");
+/// The command line of `gk-asset-bake`, for a game's own baker executable.
+pub const cli = @import("cli.zig");
 pub const mesh_bake = kinds.mesh_bake;
 
 test {
@@ -23,5 +27,6 @@ test {
     _ = @import("anim_test.zig");
     _ = @import("vat_test.zig");
     _ = @import("fixture_gltf.zig");
-    inline for (.{ lib, tables, seal_tool, settings, project, cache, diag, gen, outputs, kinds, mesh_bake }) |m| testing.refAllDecls(m);
+    _ = @import("scene_test.zig");
+    inline for (.{ lib, tables, seal_tool, settings, project, cache, diag, gen, outputs, kinds, mesh_bake, scene_bake, cli }) |m| testing.refAllDecls(m);
 }

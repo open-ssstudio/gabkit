@@ -3,7 +3,7 @@
 //!
 //! Layout rules:
 //!   - A file's kind comes from its name: `.png .jpg .jpeg` texture, `.ogg .wav .flac .mp3` audio, `.ttf .otf .ttc`
-//!     font, `.gltf .glb` mesh, `.fx.zon` particles, `.constants.json` config constants, `.table.json .table.csv` config table.
+//!     font, `.gltf .glb` mesh, `.fx.zon` particles, `.scene.zon` scene, `.constants.json` config constants, `.table.json .table.csv` config table.
 //!   - A folder named `*.sprites`, `*.loc` or `*.ui` is one asset (a sprite set, a loc catalog, a UI bundle). Textures
 //!     and fonts inside a `*.ui` folder are also assets in their own right.
 //!   - `<name>.import.zon` beside a file or folder holds its import settings; `folder.import.zon` holds defaults for the
@@ -50,7 +50,7 @@ const suffixes = [_]struct { []const u8, AssetKind }{
     .{ ".mp3", .audio },               .{ ".ttf", .font },               .{ ".otf", .font },
     .{ ".ttc", .font },                .{ ".fx.zon", .particles },       .{ ".constants.json", .config_constants },
     .{ ".table.json", .config_table }, .{ ".table.csv", .config_table }, .{ ".gltf", .mesh },
-    .{ ".glb", .mesh },
+    .{ ".glb", .mesh },                .{ ".scene.zon", .scene },
 };
 
 const dir_suffixes = [_]struct { []const u8, AssetKind }{

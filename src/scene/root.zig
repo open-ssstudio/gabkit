@@ -222,7 +222,7 @@ pub const Object = struct {
     local: Trs,
     /// The object's own `active` flag (a parent switched off does not change it).
     active: bool,
-    /// Marked `.export` in the source; the generated module names it.
+    /// Marked `.exported = true` in the source; the generated module names it.
     exported: bool,
     /// The asset id of the scene file that defined the object (the scene itself, a prefab it instances or a variant's base).
     origin: u64,

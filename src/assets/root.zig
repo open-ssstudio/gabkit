@@ -54,6 +54,8 @@ pub const Kind = enum(u8) {
     /// `GKGA` baked glyph atlas of one locale of a UI bundle (docs/formats/glyph-atlas.md), in its own pack
     /// `glyphs-<code>`; loaded with `Engine.loadGlyphAtlas`.
     glyph_atlas = 17,
+    /// `GKSC` baked scene or prefab (`gk_scene`, docs/formats/scene.md), from a `*.scene.zon` file.
+    scene = 18,
 };
 
 /// Entry flag bits (`Asset.flags`). Which bits mean something depends on the kind.

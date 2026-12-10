@@ -27,6 +27,7 @@ const enum_names = std.enums.EnumArray(settings.AssetKind, []const u8).init(.{
     .raw = "Raw",
     .mesh = "Mesh",
     .glyph_atlas = "GlyphAtlas",
+    .scene = "Scene",
 });
 
 fn hasKind(list: []const project.Asset, kind: settings.AssetKind) bool {
@@ -57,7 +58,7 @@ fn write(w: *std.Io.Writer, list: []const project.Asset, gens: []const GenFile, 
     for (std.enums.values(settings.AssetKind)) |kind| {
         // Kinds added after the first release get an enum only when the root has such an asset, so a project without one
         // generates the same `assets.zig` as before the kind existed.
-        if (kind == .mesh and !hasKind(list, kind)) continue;
+        if ((kind == .mesh or kind == .scene) and !hasKind(list, kind)) continue;
         // Glyph atlases are found by `glyphAtlasId(ui, code)`; `entries` still names their packs.
         if (kind == .glyph_atlas) continue;
         try w.print("/// Asset ids of kind {s}: the tag value is the id (a hash of the project path).\npub const {s} = enum(u64) {{\n", .{ @tagName(kind), enum_names.get(kind) });
