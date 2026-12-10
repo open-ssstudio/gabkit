@@ -1061,12 +1061,15 @@ test "devtools panel console lists ranked hints while typing, Tab takes one and 
         fn spawnFoe(g: *@This(), mode: Mode) void {
             g.picked = mode;
         }
+        fn noop(_: *@This()) void {}
     };
     var game: Game = .{};
     var dev: Dev = .{};
     try dev.init(ctx.gpa, .{});
     defer dev.deinit();
     try dev.command("spawn_foe", Game.spawnFoe, &game, .{ .doc = "Spawn a foe.", .args = &.{"mode"} });
+    // A usage line as long as the console keeps (160 bytes): its row must have been reserved at the start.
+    try dev.command("long_doc", Game.noop, &game, .{ .doc = "A command whose one-line description is as long as the console's usage line allows, so the hint row that shows it has to be reserved for the longest text and never grow while the player types" });
     try dev.attach(&ctx);
     defer dev.detach(&ctx);
     dev.panel_open = true;
@@ -1089,9 +1092,19 @@ test "devtools panel console lists ranked hints while typing, Tab takes one and 
     try dev.boundary(&ctx, dt);
     try std.testing.expectEqualStrings("cold", panel.hints.items[0]);
 
-    // Frames with the list showing and unchanged allocate nothing.
+    // Frames with the list showing and unchanged allocate nothing, and neither do keystrokes that change it, the longest
+    // usage line included.
     const warm = counter.alloc_index;
     for (0..4) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expect(try dev.consume(&ctx, .{ .text = "o" }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("cold", panel.hints.items[0]);
+    panel.prompt.setValue("long_doc ");
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(panel.hints.usage().len >= 150);
+    panel.prompt.setValue("spawn_foe Co");
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqualStrings("cold", panel.hints.items[0]);
     try std.testing.expectEqual(warm, counter.alloc_index);
 
     const tab: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_TAB, .key = sdl.SDLK_TAB, .repeat = false } };
@@ -1105,4 +1118,53 @@ test "devtools panel console lists ranked hints while typing, Tab takes one and 
     try dev.boundary(&ctx, dt);
     try std.testing.expectEqual(@as(?Game.Mode, .cold), game.picked);
     try std.testing.expect(!panel.hint_view.shown);
+}
+
+test "devtools panel the mark key is consumed while the tools are hidden and the next boundary saves a mark" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev mark", 640, 480, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var out_dir: [128]u8 = undefined;
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 640, 480 }, .window = .{ 640, 480 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev mark" }).input_policy),
+        .origin = 0,
+        .gpa = std.testing.allocator,
+        .tune_file = path[0..path_len],
+    };
+    ctx.agent.out_dir = try std.fmt.bufPrint(&out_dir, ".zig-cache/tmp/{s}", .{temp.sub_path});
+    ctx.agent.out_explicit = true;
+    defer ctx.agent.deinit();
+    var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{});
+    defer dev.deinit();
+    try dev.attach(&ctx);
+    defer dev.detach(&ctx);
+
+    const down: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_SCANCODE_F8, .key = sdl.SDLK_F8, .repeat = false } };
+    const up: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_UP, .scancode = sdl.SDL_SCANCODE_F8, .key = sdl.SDLK_F8, .repeat = false } };
+    try std.testing.expect(!dev.visible());
+    try std.testing.expect(try dev.consumeKey(&ctx, &down, .{ .sdl = &down }));
+    try std.testing.expect(dev.mark_pending);
+    try std.testing.expect(try dev.consumeKey(&ctx, &up, .{ .sdl = &up }));
+    try dev.boundary(&ctx, 1.0 / 60.0);
+    try std.testing.expect(!dev.mark_pending);
+    try std.testing.expect(std.mem.startsWith(u8, dev.commands.recent(0), "mark saved: "));
+    try std.testing.expect(ctx.agent.shot_pending);
+    // `Options.mark_key = null` turns the key off: F8 goes to the game.
+    dev.mark_key = null;
+    try std.testing.expect(!try dev.consumeKey(&ctx, &down, .{ .sdl = &down }));
+    try std.testing.expect(!dev.mark_pending);
 }

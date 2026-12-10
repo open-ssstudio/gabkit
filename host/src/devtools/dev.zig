@@ -286,8 +286,7 @@ pub const Dev = if (enabled) struct {
         errdefer ctx.gpa.destroy(storage);
         storage.* = .{ .allocator = ctx.gpa };
         try agent_bridge.attach(dev, &ctx.agent);
-        // A game's own `mark` command wins.
-        dev.commands.add(.{ .name = "mark", .doc = "Save a play-test mark: note, screenshot, state and changed tunables in one folder", .example = "mark too fast on wave 3", .args = &.{.{ .name = "note", .type = "string" }}, .context = dev, .invoke = cmdMark, .passive = true }) catch {};
+        dev.addMarkCommand();
         dev.override_storage = storage;
         dev.agent = &ctx.agent;
         ctx.dev = dev;
@@ -445,6 +444,16 @@ pub const Dev = if (enabled) struct {
         const erased: ?*anyopaque = @ptrCast(@constCast(context));
         var reflected = shape;
         reflected.context = erased;
+        // A game's own `mark` takes the console name from the built-in one, which stays on the key and `gk-ctl mark`.
+        const builtin_mark: ?usize = for (dev.commands.commands[0..dev.commands.command_count], 0..) |existing, i| {
+            if (existing.invoke == &cmdMark and std.mem.eql(u8, existing.name, name)) break i;
+        } else null;
+        if (builtin_mark) |i| {
+            dev.commands.commands[i] = reflected;
+            dev.agent_bindings[i] = agent_bridge.binding(dev, shape, erased);
+            if (dev.agent) |agent| try agent_bridge.addCommand(&dev.agent_bindings[i], agent);
+            return;
+        }
         const at = dev.commands.command_count;
         try dev.commands.add(reflected);
         errdefer dev.commands.command_count = at;
@@ -491,8 +500,8 @@ pub const Dev = if (enabled) struct {
         /// After a game command (`compare`: it is a change only when the hash moved) or a change to a tunable inside
         /// `world`: live it is a cut; in history it is undone (the future is kept).
         written: *const fn (*anyopaque, compare: bool) void,
-        /// Writes the history as a repro file at this path (a play-test mark saves its state with it) and returns the newest
-        /// tick. Null when the engine offers no such save.
+        /// Writes the history as a repro file at this path (a play-test mark saves its state with it) and returns the tick the game is
+        /// at (the cursor; the head while live). Null when the engine offers no such save.
         save: ?*const fn (*anyopaque, file: []const u8) anyerror!u64 = null,
         /// The World's bytes: a tunable pointing in here is game state.
         world: []const u8,
@@ -501,7 +510,7 @@ pub const Dev = if (enabled) struct {
     };
 
     /// What the console runs after a game command: the history's cut, then the game's touch callback.
-    fn commandTouch(dev: *Dev) ?console.Touch {
+    pub fn commandTouch(dev: *Dev) ?console.Touch {
         if (dev.history == null) return dev.touch_callback;
         return .{ .context = dev, .run = touchedByCommand, .before = beforeByCommand, .failed = failedByCommand };
     }
@@ -809,7 +818,8 @@ pub const Dev = if (enabled) struct {
     /// Saves a play-test mark (docs/devtools.md "Play-test mark"): a new folder `<capture dir>/playtest/<time>-<note words>/`
     /// holding `mark.json` (the note, the time and what else was saved), `tunables.txt` (the tunables that differ from their
     /// defaults, as `exportDiff` writes them), `state.gkimg` (the rewind history as a repro file, when the engine keeps one)
-    /// and `shot.png` (the next frame drawn, written by the host). A failed state save is not an error: the manifest says why.
+    /// and `shot.png` (the next frame drawn, written by the host's `captureFrame`; not requested when a shot is already waiting). A failed
+    /// state save is not an error: the manifest says why. A note is cut at 512 bytes.
     pub fn mark(dev: *Dev, text: []const u8) !Mark {
         const agent = dev.agent orelse return error.DevtoolsNotAttached;
         var note = std.mem.trim(u8, text, whitespace);
@@ -863,7 +873,8 @@ pub const Dev = if (enabled) struct {
         };
 
         var shot_path: [mark_path_bytes]u8 = undefined;
-        const shot = agent.requestCaptureShot(std.fmt.bufPrint(&shot_path, "{s}/{s}/{s}", .{ mark_mod.root, name, mark_mod.shot_file }) catch return error.PathTooLong) != null;
+        // A shot already waiting for this frame (a script's or `gk-ctl shot`) keeps its place: a second request would replace it.
+        const shot = !agent.shot_pending and agent.requestCaptureShot(std.fmt.bufPrint(&shot_path, "{s}/{s}/{s}", .{ mark_mod.root, name, mark_mod.shot_file }) catch return error.PathTooLong) != null;
 
         var bytes: [4096]u8 = undefined;
         var w: std.Io.Writer = .fixed(&bytes);
@@ -879,6 +890,12 @@ pub const Dev = if (enabled) struct {
         }) catch return error.MarkTooLarge;
         try dir().writeFile(io, .{ .sub_path = std.fmt.bufPrint(&path, "{s}/{s}", .{ folder, mark_mod.manifest_file }) catch return error.PathTooLong, .data = w.buffered() });
         return .{ .dir = folder, .state = tick != null };
+    }
+
+    /// The console's `mark` command. A game's own command of that name registered before takes the name, and one registered
+    /// after replaces this one (`command`).
+    fn addMarkCommand(dev: *Dev) void {
+        dev.commands.add(.{ .name = "mark", .doc = "Save a play-test mark: note, screenshot, state and changed tunables in one folder", .example = "mark too fast on wave 3", .args = &.{.{ .name = "note", .type = "string" }}, .context = dev, .invoke = cmdMark, .passive = true }) catch {};
     }
 
     fn markAndLog(dev: *Dev, note: []const u8) void {
@@ -950,6 +967,95 @@ test "devtools app quality callback fires on a real change only and the tier sta
     dev.setQuality(200);
     try std.testing.expectEqual(@as(u8, quality_levels - 1), dev.quality_tier);
     try std.testing.expectEqual(@as(u32, 2), probe.calls);
+}
+
+test "devtools mark: the console command saves without a cut, history adds the state, a waiting shot stays, a game's mark replaces it" {
+    if (!enabled) return error.SkipZigTest;
+    const t = std.testing;
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    var out_dir: [128]u8 = undefined;
+    var agent: host.agent.Agent = .{ .out_dir = try std.fmt.bufPrint(&out_dir, ".zig-cache/tmp/{s}", .{temp.sub_path}), .out_explicit = true };
+    defer agent.deinit();
+    var dev: Dev = .{};
+    try dev.init(t.allocator, .{});
+    defer dev.deinit();
+    dev.agent = &agent;
+    defer dev.agent = null;
+    dev.addMarkCommand();
+
+    const Hist = struct {
+        befores: u32 = 0,
+        writes: u32 = 0,
+        fn before(u: *anyopaque) void {
+            const h: *@This() = @ptrCast(@alignCast(u));
+            h.befores += 1;
+        }
+        fn written(u: *anyopaque, _: bool) void {
+            const h: *@This() = @ptrCast(@alignCast(u));
+            h.writes += 1;
+        }
+        fn save(_: *anyopaque, file: []const u8) anyerror!u64 {
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = file, .data = "history" });
+            return 42;
+        }
+        fn back(_: *anyopaque, _: bool) void {}
+        fn live(_: *anyopaque) void {}
+        fn status(_: *anyopaque, _: []u8) []const u8 {
+            return "";
+        }
+        fn held(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var hist: Hist = .{};
+    dev.history = .{ .userdata = &hist, .back = Hist.back, .live = Hist.live, .status = Hist.status, .before = Hist.before, .written = Hist.written, .world = "", .in_history = Hist.held, .save = Hist.save };
+
+    try dev.commands.submit("mark felt slow");
+    dev.commands.drain(&dev.registry, dev.commandTouch());
+    try t.expect(std.mem.startsWith(u8, dev.commands.recent(1), "mark saved: "));
+    // Passive: the history's cut check never ran.
+    try t.expectEqual(@as(u32, 0), hist.writes);
+    const saved_dir = dev.commands.recent(1)["mark saved: ".len..];
+    const rel = saved_dir[std.mem.indexOf(u8, saved_dir, "playtest/").?..];
+    var path: [200]u8 = undefined;
+    const manifest = try temp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/mark.json", .{rel}), t.allocator, .limited(4096));
+    defer t.allocator.free(manifest);
+    try t.expect(std.mem.indexOf(u8, manifest, "\"note\":\"felt slow\"") != null);
+    try t.expect(std.mem.indexOf(u8, manifest, "\"tick\":42,\"shot\":\"shot.png\",\"state\":\"state.gkimg\"") != null);
+    const state = try temp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/state.gkimg", .{rel}), t.allocator, .limited(64));
+    defer t.allocator.free(state);
+    try t.expectEqualStrings("history", state);
+
+    // The shot of the first mark still waits for its frame: a second mark does not replace it.
+    try t.expect(agent.shot_pending);
+    const waiting = try t.allocator.dupe(u8, agent.shot_buf[0..agent.shot_len]);
+    defer t.allocator.free(waiting);
+    const second = try dev.mark("again");
+    try t.expect(second.state);
+    try t.expectEqualStrings(waiting, agent.shot_buf[0..agent.shot_len]);
+    const rel2 = second.dir[std.mem.indexOf(u8, second.dir, "playtest/").?..];
+    const manifest2 = try temp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/mark.json", .{rel2}), t.allocator, .limited(4096));
+    defer t.allocator.free(manifest2);
+    try t.expect(std.mem.indexOf(u8, manifest2, "\"shot\":null") != null);
+
+    // A game's own `mark` takes the console name after the built-in one was added.
+    const Game = struct {
+        called: u32 = 0,
+        fn mark(g: *@This()) void {
+            g.called += 1;
+        }
+    };
+    var game: Game = .{};
+    try dev.command("mark", Game.mark, &game, .{ .doc = "The game's mark." });
+    try t.expectEqual(@as(usize, 1), dev.commands.command_count);
+    try dev.commands.submit("mark");
+    dev.commands.drain(&dev.registry, dev.commandTouch());
+    try t.expectEqual(@as(u32, 1), game.called);
+    try t.expectEqual(@as(u32, 1), hist.writes);
+    try t.expectError(error.DuplicateCommand, dev.command("mark", Game.mark, &game, .{}));
+    // The key and `Dev.mark` still work.
+    _ = try dev.mark("");
 }
 
 test "devtools app build slot follows the watcher's status file and logs a failure once" {

@@ -50,11 +50,13 @@ pub const Manifest = struct {
     time: Utc,
     /// The agent's frame counter when the mark was taken.
     frame: u64,
+    /// A screenshot was requested; false when another one was already waiting for the frame.
     shot: bool,
     /// Null when the state was not saved; `state_error` says why.
     state: bool,
     state_error: ?[]const u8 = null,
-    /// The rewind history's newest tick, when the state was saved.
+    /// The tick the game was at (the history's cursor, which is the head while live), when the state was saved. A repro file
+    /// opens at its oldest image: `replay` to this tick reaches the moment.
     tick: ?u64 = null,
     tunables_changed: usize,
 };

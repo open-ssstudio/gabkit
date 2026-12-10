@@ -215,7 +215,7 @@ fn markAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !void {
     const args = std.mem.trim(u8, raw, whitespace);
     var scratch: [2048]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
-    const parsed: MarkArgs = if (args.len == 0) .{} else try std.json.parseFromSliceLeaky(MarkArgs, fixed.allocator(), args, .{});
+    const parsed: MarkArgs = if (args.len == 0) .{} else std.json.parseFromSliceLeaky(MarkArgs, fixed.allocator(), args, .{}) catch |err| return if (err == error.OutOfMemory) error.NoteTooLong else err;
     const dev = owner(ctx);
     const saved = try dev.mark(parsed.note);
     try writer.writeAll("{\"ok\":true,\"dir\":");
@@ -361,15 +361,17 @@ test "devtools mark writes the manifest and the changed tunables into one folder
     // A second mark in the same second gets its own folder.
     try std.testing.expect(!std.mem.eql(u8, folders[0], folders[1]));
     try std.testing.expect(std.mem.indexOf(u8, folders[0], "-too-fast-on-wave-3") != null);
-    try std.testing.expect(agent.shot_pending);
-    try std.testing.expect(std.mem.endsWith(u8, agent.shot_buf[0..agent.shot_len], "-too-fast-on-wave-3-2/shot.png"));
-
+    // The first mark's shot still waits for its frame, so the second does not replace it.
     var path: [160]u8 = undefined;
+    try std.testing.expect(agent.shot_pending);
+    try std.testing.expect(std.mem.endsWith(u8, agent.shot_buf[0..agent.shot_len], try std.fmt.bufPrint(&path, "{s}/shot.png", .{folders[0]})));
+
     const manifest = try temp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/mark.json", .{folders[0]}), std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(manifest);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"note\":\"Too fast on wave 3!\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"state\":null,\"state_error\":\"NoHistory\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"tunables_changed\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"shot\":\"shot.png\"") != null);
     const diff = try temp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/tunables.txt", .{folders[0]}), std.testing.allocator, .limited(4096));
     defer std.testing.allocator.free(diff);
     try std.testing.expectEqualStrings("fog.density: 0.5 -> 0.9\n", diff);
