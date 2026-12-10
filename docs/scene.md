@@ -146,7 +146,7 @@ in the prefab, or on the instance's own line for the root.
 |---|---|---|
 | `mesh` | `gk_scene.Mesh` | `asset` (mesh, required), `metallic`, `roughness` (optional material overrides), `cast_shadow` (true), `occluder` |
 | `sprite` | `gk_scene.Sprite` | `asset` (texture or sprite set, required), `frame`, `size` (world units), `pivot` (0.5, 0), `tint`, `billboard` |
-| `light` | `gk_scene.Light` | `kind` (`point`, `spot`), `color`, `intensity` (1), `range` (10), `inner_angle`, `outer_angle` (degrees), `shadow` |
+| `light` | `gk_scene.Light` | `kind` (`point`, `spot`), `color`, `intensity` (1), `range` (10), `inner_angle`, `outer_angle` (half angles, degrees), `shadow` |
 | `particles` | `gk_scene.Particles` | `effect` (particles asset, required), `play` (true) |
 
 `gk_scene.builtin` is the set of them, for `Scene.components`.

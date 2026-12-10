@@ -98,13 +98,13 @@ pub const Sprite = struct {
 
 pub const LightKind = enum(u8) { point, spot };
 
-/// A light at the object's world position, shining along its forward axis (spot).
+/// A light at the object's world position, shining along its forward axis (-Z) when it is a spot.
 pub const Light = struct {
     kind: LightKind = .point,
     color: [3]u8 = .{ 255, 255, 255 },
     intensity: f32 = 1,
     range: f32 = 10,
-    /// Spot cone angles in degrees.
+    /// Spot cone half angles in degrees: from the axis to the edge of the full beam and of the falloff.
     inner_angle: f32 = 30,
     outer_angle: f32 = 45,
     shadow: bool = false,
