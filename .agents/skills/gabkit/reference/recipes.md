@@ -909,23 +909,25 @@ rules (feed `Finger` values to `pad.feed` in a headless test) and a script with 
 ## 19. Cheats and tunables for play-testing a mechanic
 
 Engine game. Do this in the same change as the mechanic, so the owner and other agents can reach it without playing ten
-minutes first. Commands record a request and the game's tick applies it; switches and multipliers are tunables the rules
-read, so they show in the Tunables window, persist in `tune/overrides.json` and appear in a play-test mark's
-`tunables.txt`. Everything vanishes without `agent-control` (the `dev.command` and `register` calls are empty stubs).
-Register: `give_gold N`, `set_level N`, `skip_time SECONDS`, `spawn KIND N` (an enum argument, so the console lists the
-names), `win`, `lose`, and tunables `god_mode`, `damage_taken`, `gold_gain`.
+minutes first. Register: `give_gold N`, `set_level N`, `skip_time SECONDS`, `spawn KIND N` (an enum argument, so the
+console lists the names), `win`, `lose`, and the tunables `god_mode`, `damage_taken`, `gold_gain`. Everything vanishes
+without `agent-control` (the `dev.command` and `register` calls are empty stubs).
 
-The example's World has `gold`, `level`, `clock`, `foes` and `outcome` fields.
+**Write the World in the command handler, and keep the switches in the World.** The handler runs at the frame boundary; the
+rewind history compares the World's hash around it and cuts when it changed, so rewind, replay, `history verify` and the
+`state.gkimg` of a play-test mark all include the cheat. A command that only records a request in plugin state for the tick
+to apply leaves no trace the history can log, and a replay then loses the cheat. A multiplier is a tunable registered on a
+World field (`&world.knobs`): a change is a cut too, it shows in the Tunables window, persists in `tune/overrides.json` and
+appears in a mark's `tunables.txt`.
+
+The example's World has `gold`, `level`, `clock`, `foes`, `outcome` and `knobs` fields.
 
 ```zig
 const engine = host.engine;
 
 pub const Kind = enum { grunt, brute, boss };
 
-/// Switches and multipliers the rules read with `ctx.get(Tuning)`: they show in the Tunables window.
-pub const Tuning = struct {
-    pub const State = Knobs;
-};
+/// Switches and multipliers the rules read as `world.knobs`: they show in the Tunables window.
 pub const Knobs = struct {
     god_mode: bool = false,
     damage_taken: f32 = 1,
@@ -936,19 +938,23 @@ pub const Knobs = struct {
     };
 };
 
-/// A plugin: add it after `engine.defaults` and `Tuning`. Commands record what was asked; `apply` runs it.
+pub const World = struct {
+    gold: u32 = 0,
+    level: u8 = 1,
+    clock: f32 = 0,
+    foes: u16 = 0,
+    outcome: enum { playing, won, lost } = .playing,
+    knobs: Knobs = .{},
+};
+
+/// A plugin: add it after `engine.defaults`. The commands write the World at the frame boundary.
 pub const Cheats = struct {
-    pub const State = struct {
-        gold: u32 = 0,
-        level: ?u8 = null,
-        skip_seconds: f32 = 0,
-        spawn: ?struct { kind: Kind, count: u16 } = null,
-        outcome: enum { none, won, lost } = .none,
-    };
+    pub const State = struct { world: *World = undefined };
 
     pub fn start(s: *State, ctx: *engine.Ctx) !void {
+        s.world = ctx.world(World);
         const dev = &ctx.get(engine.devtools).?.dev;
-        try host.tune.register(dev, "cheat", ctx.get(Tuning).?);
+        try host.tune.register(dev, "cheat", &s.world.knobs);
         try dev.command("give_gold", giveGold, s, .{ .doc = "Add gold", .args = &.{"amount"} });
         try dev.command("set_level", setLevel, s, .{ .doc = "Jump to a level", .args = &.{"level"} });
         try dev.command("skip_time", skipTime, s, .{ .doc = "Move the clock on", .args = &.{"seconds"} });
@@ -958,40 +964,30 @@ pub const Cheats = struct {
     }
 
     fn giveGold(s: *State, amount: u32) void {
-        s.gold +|= amount;
+        s.world.gold +|= amount;
     }
     fn setLevel(s: *State, level: u8) void {
-        s.level = level;
+        s.world.level = level;
     }
     fn skipTime(s: *State, seconds: f32) void {
-        s.skip_seconds += seconds;
+        s.world.clock += seconds;
     }
     fn spawnFoe(s: *State, kind: Kind, count: u16) void {
-        s.spawn = .{ .kind = kind, .count = count };
+        _ = kind;
+        s.world.foes +|= count; // the game's own spawn call goes here
     }
     fn win(s: *State) void {
-        s.outcome = .won;
+        s.world.outcome = .won;
     }
     fn lose(s: *State) void {
-        s.outcome = .lost;
-    }
-
-    /// Call first in the game's `tick`.
-    pub fn apply(w: *World, ctx: *engine.Ctx) void {
-        const s = ctx.get(@This()) orelse return;
-        w.gold +|= s.gold;
-        if (s.level) |level| w.level = level;
-        w.clock += s.skip_seconds;
-        if (s.spawn) |spawn| w.foes +|= spawn.count; // the game's own spawn call, here a counter
-        if (s.outcome != .none) w.outcome = if (s.outcome == .won) .won else .lost;
-        s.* = .{};
+        s.world.outcome = .lost;
     }
 };
 ```
 
-In the game: `pub fn plugins(app) !void { try app.add(engine.defaults); try app.add(Tuning); try app.add(Cheats); }` and call
-`Cheats.apply(w, ctx)` first in `tick`. Rules read `ctx.get(Tuning)` as in recipe 5 (`god_mode`, `damage_taken`,
-`gold_gain`); a game whose replays matter marks the run non-replayable with `dev.onTouch`. Proof: in the console, `spawn_foe `
-lists the kinds, `spawn_foe gurnt 1` logs `Did you mean: spawn_foe grunt 1`, and
-`host/src/engine/headless_test.zig` ("play-test cheats") compiles and runs this code. Then F8 saves a mark of the moment
-(`docs/devtools.md` "Play-test mark").
+In the game: `pub fn plugins(app) !void { try app.add(engine.defaults); try app.add(Cheats); }`. Rules read `w.knobs`
+(`god_mode`, `damage_taken`, `gold_gain`). Proof: in the console, `spawn_foe ` lists the kinds, `spawn_foe gurnt 1` logs
+`Did you mean: spawn_foe grunt 1`, and `host/src/engine/headless_test.zig` ("play-test cheats") compiles and runs this code,
+including a run with the history on that verifies, rewinds, replays and marks after the cheats. Then F8 saves a mark of the
+moment (`docs/devtools.md` "Play-test mark"); after `--gk-restore state.gkimg`, `gk-ctl replay-to TICK` with the mark's
+`tick` reaches it.

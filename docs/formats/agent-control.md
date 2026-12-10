@@ -206,9 +206,10 @@ reply buffer held fewer entries than matched.
 A game with dev tools attached registers the action `playtest.mark` (`gk-ctl mark [NOTE...]`). It saves a play-test mark, the
 same as the F8 key and the console command `mark`: a new folder `<out>/playtest/<UTC time>-<note words>/` holding
 `mark.json`, `tunables.txt`, `shot.png` and, when the engine keeps the rewind history, `state.gkimg` (docs/devtools.md
-"Play-test mark"). Optional JSON `args`: `note` (text, at most 512 bytes). The reply is `{"ok":true,"dir":"<folder>","state":true}`;
+"Play-test mark"). Optional JSON `args`: `note` (text; a longer one is cut at 512 bytes, and a request over 2 KiB fails with `NoteTooLong`). The reply is `{"ok":true,"dir":"<folder>","state":true}`;
 `state` is false when no state was saved (history off), and the manifest says why. The PNG is written by the host when the next
-frame is drawn, so it may appear a frame after the reply.
+frame is drawn, by the engine's `captureFrame`, so it may appear a frame after the reply; `mark.json` has `"shot":null` when a
+shot already waiting for the frame kept its place. `tick` in `mark.json` is the history's cursor: `replay-to` it after `--gk-restore`.
 
 ### Live commands
 

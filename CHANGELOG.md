@@ -6,11 +6,11 @@
 
 - **A better console prompt.** The console ranks command names, tunable paths, enum values and the arguments of game commands by a fuzzy, case-insensitive match and lists them above the prompt. Tab takes the choice and Up and Down move it while you type. A game command's enum and bool arguments complete too (`Arg.choices`), and the usage of the command shows on top of the list. A line that fails with an unknown command, path or value logs `Did you mean: ...` with the nearest known word put in place. `Dev.commands.hints` and `didYouMean` do the matching with fixed buffers (`docs/devtools.md` "Console completion").
 - **Play-test mark.** F8, the console command `mark NOTE`, `gk-ctl mark NOTE` and `Dev.mark` save a note, a screenshot, the rewind history as a repro file and the changed tunables into one folder, `artifacts/playtest/<time>-<note>/` (`docs/devtools.md` "Play-test mark"). The new action is `playtest.mark`. `console.Command.passive` marks a command that writes no game state, so the touch hooks do not run for it.
-- **A play-test recipe.** `docs/devtools.md` "Cheats for play-testing" and the `gabkit` skill (rule 12, recipe 19) say which cheats and tunables a game registers with each mechanic, with code that the engine tests compile.
+- **A play-test recipe.** `docs/devtools.md` "Cheats for play-testing" and the `gabkit` skill (rule 12, recipe 19) say which cheats and tunables a game registers with each mechanic, with code that the engine tests compile, run with the rewind history on, and replay. A cheat writes the World in its command, so the history cuts and a replay or a mark's state keeps it.
 
 ### Changed
 
-- In a dev build the dev tools take F8 for the play-test mark. A game that uses F8 sets `.mark_key = null` or another key in `dev.init(gpa, .{ ... })`.
+- In a dev build the dev tools take F8 for the play-test mark. A game that uses F8 sets `.mark_key = null` or another key in `dev.init(gpa, .{ ... })` ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 
 ## 0.2.2 (2026-12-09)
 

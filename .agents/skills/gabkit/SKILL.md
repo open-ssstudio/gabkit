@@ -90,7 +90,8 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
     hook, never in `start` ([reference/world.md](reference/world.md)).
 12. **Wire the cheats when you build a mechanic.** Register the console commands and tunables that reach it (give, set
     level, skip time, spawn, win, lose, god mode, multipliers) in the same change, so it can be play-tested at once
-    (recipe 19; `docs/devtools.md` "Cheats for play-testing"). F8 or `gk-ctl mark NOTE` then saves a note, shot, state and
+    (recipe 19; `docs/devtools.md` "Cheats for play-testing"). A command writes the World itself and the switches live
+    in the World, or the history loses the cheat on replay. F8 or `gk-ctl mark NOTE` then saves a note, shot, state and
     changed tunables in one folder.
 
 ## Verify in the game

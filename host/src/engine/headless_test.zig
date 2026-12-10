@@ -889,24 +889,15 @@ test "engine devtools: headless keeps the registry for register and attaches not
     }
 }
 
-/// The play-test cheats recipe (docs/devtools.md "Cheats for play-testing", recipes.md 19): commands only record a request, and
-/// the game's tick applies it, so the World is written in a tick like everything else.
+/// The play-test cheats recipe (docs/devtools.md "Cheats for play-testing", recipes.md 19): a command writes the World at the frame
+/// boundary, where the rewind history sees it (its hash changed, so it is a cut), and the switches and multipliers live in the
+/// World too, so a tunable edit is a cut as well.
 const CheatGame = struct {
     pub const config: engine.Config = .{ .title = "cheats", .hz = 30 };
-    pub const World = struct {
-        gold: u32 = 0,
-        level: u8 = 1,
-        clock: f32 = 0,
-        foes: u16 = 0,
-        outcome: enum { playing, won, lost } = .playing,
-    };
 
     pub const Kind = enum { grunt, brute, boss };
 
-    /// Multipliers and switches the rules read with `ctx.get(Tuning)`: they show in the Tunables window.
-    pub const Tuning = struct {
-        pub const State = Knobs;
-    };
+    /// Switches and multipliers the rules read from the World (`w.knobs`): they show in the Tunables window.
     pub const Knobs = struct {
         god_mode: bool = false,
         damage_taken: f32 = 1,
@@ -917,18 +908,22 @@ const CheatGame = struct {
         };
     };
 
+    pub const World = struct {
+        gold: u32 = 0,
+        level: u8 = 1,
+        clock: f32 = 0,
+        foes: u16 = 0,
+        outcome: enum { playing, won, lost } = .playing,
+        knobs: Knobs = .{},
+    };
+
     pub const Cheats = struct {
-        pub const State = struct {
-            gold: u32 = 0,
-            level: ?u8 = null,
-            skip_seconds: f32 = 0,
-            spawn: ?struct { kind: Kind, count: u16 } = null,
-            outcome: enum { none, won, lost } = .none,
-        };
+        pub const State = struct { world: *World = undefined };
 
         pub fn start(s: *State, ctx: *engine.Ctx) !void {
+            s.world = ctx.world(World);
             const dev = &ctx.get(engine.devtools).?.dev;
-            try host.tune.register(dev, "cheat", ctx.get(Tuning).?);
+            try host.tune.register(dev, "cheat", &s.world.knobs);
             try dev.command("give_gold", giveGold, s, .{ .doc = "Add gold", .args = &.{"amount"} });
             try dev.command("set_level", setLevel, s, .{ .doc = "Jump to a level", .args = &.{"level"} });
             try dev.command("skip_time", skipTime, s, .{ .doc = "Move the clock on", .args = &.{"seconds"} });
@@ -938,49 +933,40 @@ const CheatGame = struct {
         }
 
         fn giveGold(s: *State, amount: u32) void {
-            s.gold +|= amount;
+            s.world.gold +|= amount;
         }
         fn setLevel(s: *State, level: u8) void {
-            s.level = level;
+            s.world.level = level;
         }
         fn skipTime(s: *State, seconds: f32) void {
-            s.skip_seconds += seconds;
+            s.world.clock += seconds;
         }
         fn spawnFoe(s: *State, kind: Kind, count: u16) void {
-            s.spawn = .{ .kind = kind, .count = count };
+            _ = kind;
+            s.world.foes +|= count; // the game's own spawn call goes here
         }
         fn win(s: *State) void {
-            s.outcome = .won;
+            s.world.outcome = .won;
         }
         fn lose(s: *State) void {
-            s.outcome = .lost;
-        }
-
-        /// Call first in the game's tick.
-        pub fn apply(w: *World, ctx: *engine.Ctx) void {
-            const s = ctx.get(@This()) orelse return;
-            w.gold +|= s.gold;
-            if (s.level) |level| w.level = level;
-            w.clock += s.skip_seconds;
-            if (s.spawn) |spawn| w.foes +|= spawn.count;
-            if (s.outcome != .none) w.outcome = if (s.outcome == .won) .won else .lost;
-            s.* = .{};
+            s.world.outcome = .lost;
         }
     };
 
     pub fn plugins(app: *engine.App) !void {
         try app.add(engine.defaults);
-        try app.add(Tuning);
         try app.add(Cheats);
     }
 
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+
     pub fn tick(w: *World, ctx: *engine.Ctx) !void {
-        Cheats.apply(w, ctx);
         w.clock += ctx.dt;
+        if (w.foes != 0 and !w.knobs.god_mode) w.gold +|= @intFromFloat(w.knobs.damage_taken);
     }
 };
 
-test "engine devtools: play-test cheats record a request and the next tick applies it, with a hint for a mistyped value" {
+test "engine headless: devtools play-test cheats run as commands, with a hint for a mistyped value" {
     if (!host.devtools.enabled) return error.SkipZigTest;
     var h = try engine.headless(CheatGame, testing.allocator, .{});
     defer h.deinit();
@@ -990,7 +976,6 @@ test "engine devtools: play-test cheats record a request and the next tick appli
     for ([_][]const u8{ "give_gold 50", "set_level 7", "skip_time 2.5", "spawn_foe boss 3", "spawn_foe gurnt 1" }) |line| try dev.commands.submit(line);
     dev.commands.drain(&dev.registry, null);
     try testing.expectEqualStrings("Did you mean: spawn_foe grunt 1", dev.commands.recent(0));
-    try h.tick(1);
     const w = h.world();
     try testing.expectEqual(@as(u32, 50), w.gold);
     try testing.expectEqual(@as(u8, 7), w.level);
@@ -998,8 +983,62 @@ test "engine devtools: play-test cheats record a request and the next tick appli
     try testing.expect(w.clock > 2.5);
     try dev.commands.submit("win");
     dev.commands.drain(&dev.registry, null);
-    try h.tick(1);
     try testing.expect(h.world().outcome == .won);
+}
+
+test "engine headless: devtools play-test cheats are cuts, so history verifies, replays and marks them" {
+    if (!host.devtools.enabled or !@import("history.zig").enabled) return error.SkipZigTest;
+    const L = Loop(CheatGame);
+    const Ops = L.History;
+    var h = try engine.headless(CheatGame, testing.allocator, .{});
+    defer h.deinit();
+    const loop = h.loop;
+    try loop.startHistory(30, 64 << 20, 1 << 20);
+    try Ops.attachDevtools(loop);
+    const dev = &loop.app.get(@import("defaults.zig").devtools).?.dev;
+
+    try h.tick(40);
+    // Each cheat writes the World and the history cuts, the way the toolbar and the console run them.
+    for ([_][]const u8{ "give_gold 50", "set_level 7", "spawn_foe boss 3" }) |line| try dev.commands.submit(line);
+    dev.commands.drain(&dev.registry, dev.commandTouch());
+    try testing.expectEqual(@as(u64, 3), loop.hist.cuts);
+    // A multiplier is a tunable inside the World: also a cut once applied.
+    try dev.commands.submit("set cheat.damage_taken 4");
+    dev.commands.drain(&dev.registry, dev.commandTouch());
+    dev.apply();
+    try testing.expectEqual(@as(u64, 4), loop.hist.cuts);
+    try h.tick(80);
+    const head = h.hash();
+    try testing.expectEqual(@as(u8, 7), h.world().level);
+
+    const v = try Ops.verify(loop, 0, std.math.maxInt(u64));
+    try testing.expect(!v.mismatch);
+    try testing.expect(v.stopped == null);
+    try testing.expectEqual(head, h.hash());
+
+    // Back to just after the cheats and forward again: the same World, cheats and all.
+    _ = try Ops.rewind(loop, 45);
+    const replayed = try Ops.replayTo(loop, null, true, false);
+    try testing.expect(!replayed.diverged);
+    try testing.expectEqual(head, h.hash());
+    try testing.expectEqual(@as(u16, 3), h.world().foes);
+
+    // A mark in history records the cursor, which is where `replay` goes after `--gk-restore`.
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var out_dir: [128]u8 = undefined;
+    var agent: host.agent.Agent = .{ .out_dir = try std.fmt.bufPrint(&out_dir, ".zig-cache/tmp/{s}", .{temp.sub_path}), .out_explicit = true };
+    defer agent.deinit();
+    dev.agent = &agent;
+    defer dev.agent = null;
+    _ = try Ops.rewind(loop, 60);
+    const saved = try dev.mark("cursor");
+    try testing.expect(saved.state);
+    const rel = saved.dir[std.mem.indexOf(u8, saved.dir, "playtest/").?..];
+    var path: [200]u8 = undefined;
+    const manifest = try temp.dir.readFileAlloc(std.testing.io, try std.fmt.bufPrint(&path, "{s}/mark.json", .{rel}), testing.allocator, .limited(4096));
+    defer testing.allocator.free(manifest);
+    try testing.expect(std.mem.indexOf(u8, manifest, "\"tick\":60,") != null);
 }
 
 // Config.render, ctx.world / Frame.readWorld and the devtools overlay slot (GKIT-39).
