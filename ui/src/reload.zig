@@ -1037,6 +1037,24 @@ test "a reload keeps what other writers took from a clip" {
     try testing.expectEqual(@as(f32, 7), r.paint("Title").dy);
 }
 
+test "a value another writer took before a then hand-off stays released across a reload" {
+    var r: ClipReload = undefined;
+    try r.init();
+    defer r.deinit();
+    const title = r.screen.runtime.find("Title").?;
+    const h = try r.screen.playNamed("chain", .{});
+    _ = r.screen.step(0.25);
+    try r.screen.node(title).setPaintChannels(.{ .offset = true }, .{ .dy = 7 });
+    _ = r.screen.step(0.5);
+    try r.reload();
+    try testing.expectEqual(@as(f32, 7), r.paint("Title").dy);
+    _ = r.screen.step(0.1);
+    try testing.expectEqual(@as(f32, 7), r.paint("Title").dy);
+    try testing.expect(r.screen.stop(h, true));
+    try testing.expectEqual(@as(f32, 7), r.paint("Title").dy);
+    try testing.expectEqual(@as(f32, 0), r.paint("Title").rotation);
+}
+
 test "a reload carries a clip on a component instance by its path, without carrying its pose as a written value" {
     var r: ClipReload = undefined;
     try r.init();

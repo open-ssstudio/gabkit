@@ -793,15 +793,14 @@ fn begin(t: *Tree, slot: usize, index: u32) void {
     p.key = moveKey(clip.keys.of(uib.ClipKey, t.model.clip_keys), 0, p.time);
 }
 
-/// `then`: the clip playing on `slot` hands over to `next`. The values it owned go on the restore list, where the
-/// next clip takes back those it keys.
+/// `then`: the clip playing on `slot` hands over to `next`. Its values go on the restore list, where the next clip
+/// takes back those it keys. Values other writers took stay there marked not owned, so a reload keeps them released.
 fn chainTo(t: *Tree, slot: usize, next: u32) void {
     const table = &t.clips;
     const p = &table.players[slot];
     const tracks = t.model.clips[p.clip].tracks.of(uib.Track, t.model.tracks);
     for (tracks, table.states(slot)[0..tracks.len]) |track, s| {
-        if (!s.owned) continue;
-        table.pushOrphan(slot, .{ .node = track.node, .target = track.target, .pivot = s.pivot != null, .rest = s.rest });
+        table.pushOrphan(slot, .{ .node = track.node, .target = track.target, .owned = s.owned, .pivot = s.pivot != null, .rest = s.rest });
     }
     p.time = 0;
     begin(t, slot, next);
