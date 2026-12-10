@@ -49,6 +49,7 @@ A tagged union, written `.{ .kind = payload }` (`.quit` has no payload).
 | `pinch` | `{ center: Target, from: f32, to: f32, frames: u32 = 10 }`: fingers 0 and 1 (both up) go down on a horizontal line through `center`, `from` pixels apart, move to `to` apart over `frames` frames and lift |
 | `key` | `{ key: Key, shift: bool = false, ctrl: bool = false, alt: bool = false }`; `Key` is `left right home end backspace delete enter escape select_all copy paste cut` |
 | `key_raw` | `{ code: u32, mod: u16 = 0 }`: an SDL keycode and `SDL_Keymod` bits |
+| `pad` | `.connect`, `.disconnect`, `.{ .button = Button }`, `.{ .button_down = Button }`, `.{ .button_up = Button }` or `.{ .axis = .{ .axis = Axis, .value = f32 } }`: the agent's gamepad as SDL gamepad events (`host.pad`). `button` goes down and up one frame later, `button_down` and `button_up` do one half (a hold); an axis value is -1 to 1 and stays set. `Button` is `south east west north back guide start left_stick right_stick left_shoulder right_shoulder dpad_up dpad_down dpad_left dpad_right`, `Axis` is `left_x left_y right_x right_y left_trigger right_trigger`; any pad step plugs the pad in first |
 | `text` | string, at most 1023 bytes |
 | `wait_until` | `{ visible, hidden, exists: ?string, text_equals: ?TextCheck, world: ?WorldCond, query: ?Query, timeout_frames: u32 = 600 }`, exactly one condition set; a `Query` is `"name"` or `.{ .name = "rune_ready", .arg = .fire }` (an enum name, integer, bool or string, converted to the type `engine.worldQuery` declared; host.md "Agent control") |
 | `expect` | one of `.visible`, `.not_visible`, `.exists` (a path), `.text = TextCheck` or `.budget = .{ .metric, .op, .value, .frames = 60, .agg = .avg }`, a frame-profiler budget (host.md "Frame profiler"): `.op` is `.lt .le .gt .ge .eq`, `.agg` is `.last .avg .max .p95`; needs a build with `-Dprofiler` (on in Debug) |
@@ -77,8 +78,8 @@ wire contract in [agent-control.md](agent-control.md).
 ## Recorder output
 
 `--gk-record` writes `.version = 1`, `.seed` when set, and only the fields that differ from their defaults:
-`tap`, `long_press`, `drag` (as the pointer tracker classified the press), `key`, `key_raw`, `text` and
-`wait_frames`. Real hover and wheel input is not recorded. The recorder allocates one list entry per event; that is the one place a running agent allocates per
+`tap`, `long_press`, `drag` (as the pointer tracker classified the press), `key`, `key_raw`, `text`, `pad` (`connect`, `disconnect`, `button_down`, `button_up`, `axis`) and
+`wait_frames`. Real hover and wheel input is not recorded. Every real pad records onto the one agent pad: two pads replay merged on it, and one pad's disconnect unplugs the agent pad. Axis events are recorded as they come, one step each. The recorder allocates one list entry per event; that is the one place a running agent allocates per
 event, and only while recording. A run that does not record allocates nothing per frame (a test replaces the
 agent's allocator with a failing one and runs a script through every step kind).
 

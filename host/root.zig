@@ -23,6 +23,7 @@ pub const exit_info = @import("src/exit_info.zig");
 pub const surface = @import("src/surface.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
 pub const haptics = @import("src/haptics.zig");
+pub const pad = @import("src/pad.zig");
 /// Online and metered state of the default network, as a hint (docs/host.md "Connectivity").
 pub const connectivity = @import("src/connectivity.zig");
 /// Local notifications: permission, scheduling and which notification opened the app (docs/host.md "Local notifications").
@@ -308,6 +309,7 @@ test {
     _ = surface;
     _ = gestures;
     _ = haptics;
+    _ = pad;
     _ = connectivity;
     _ = notifications;
     _ = @import("src/open_url.zig");

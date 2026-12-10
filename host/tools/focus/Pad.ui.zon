@@ -1,0 +1,33 @@
+.{
+    .kind = .screen,
+    .name = "Pad",
+    .canvas = .{ 480, 340 },
+    .root = .{
+        .name = "Pad",
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#14161C" } },
+            .{
+                .name = "Title",
+                .size = .{ .w = 440, .h = 30 },
+                .offset = .{ 20, 12 },
+                .text = .{ .style = "ui", .str = "Pad focus", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+            .{
+                .name = "Status",
+                .size = .{ .w = 440, .h = 30 },
+                .offset = .{ 20, 296 },
+                .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+            .{ .name = "B0", .instance = "Btn", .overrides = .{ .x = 20, .y = 50, .@"Label.text" = "1" } },
+            .{ .name = "B1", .instance = "Btn", .overrides = .{ .x = 170, .y = 50, .@"Label.text" = "2" } },
+            .{ .name = "B2", .instance = "Btn", .overrides = .{ .x = 320, .y = 50, .@"Label.text" = "3" } },
+            .{ .name = "B3", .instance = "Btn", .overrides = .{ .x = 20, .y = 110, .@"Label.text" = "4" } },
+            .{ .name = "B4", .instance = "Btn", .overrides = .{ .x = 170, .y = 110, .@"Label.text" = "5" } },
+            .{ .name = "B5", .instance = "Btn", .overrides = .{ .x = 320, .y = 110, .@"Label.text" = "6" } },
+            .{ .name = "B6", .instance = "Btn", .overrides = .{ .x = 20, .y = 170, .@"Label.text" = "7" } },
+            .{ .name = "B7", .instance = "Btn", .overrides = .{ .x = 170, .y = 170, .@"Label.text" = "8" } },
+            .{ .name = "B8", .instance = "Btn", .overrides = .{ .x = 320, .y = 170, .@"Label.text" = "9" } },
+            .{ .name = "Quit", .instance = "Wide", .overrides = .{ .x = 20, .y = 240 } },
+        },
+    },
+}

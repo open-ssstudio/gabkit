@@ -889,6 +889,15 @@ pub fn build(b: *std.Build) void {
     controls_run.stdio = .inherit;
     controls_run.setCwd(b.path("."));
     b.step("controls-demo", "Run the GabKit UI controls gallery: controls-demo -- [--shot out.png] [--check]").dependOn(&controls_run.step);
+    // The focus demo (C6): a pad, keys and the UI focus. `--shot` renders the focus moving, `--check` asserts a scripted run.
+    const focus_bake = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = b.path("tools/focus"), .out_name = "focus.uib" });
+    const focus_demo = addFocusDemo(b, native, focus_bake);
+    b.installArtifact(focus_demo);
+    const focus_run = b.addRunArtifact(focus_demo);
+    focus_run.addPassthruArgs();
+    focus_run.stdio = .inherit;
+    focus_run.setCwd(b.path("."));
+    b.step("focus-demo", "Run the pad focus demo: focus-demo -- [--shot out.png] [--check]").dependOn(&focus_run.step);
     // The soft-mask demo (U8): `--shot`, `--frames` for a scroll sequence, `--check` for pixel asserts.
     const mask_demo = addMaskDemo(b, native);
     b.installArtifact(mask_demo);
@@ -1252,6 +1261,23 @@ pub fn build(b: *std.Build) void {
         ground_check.setCwd(b.path("."));
         test_step.dependOn(&ground_check.step);
     }
+    // The focus demo under checks and under an agent script: the pad steps reach it as SDL gamepad events.
+    const focus_debug = addFocusDemo(b, debug, focus_bake);
+    const focus_check = b.addRunArtifact(focus_debug);
+    focus_check.addArg("--check");
+    focus_check.stdio = .inherit;
+    focus_check.setCwd(b.path("."));
+    test_step.dependOn(&focus_check.step);
+    const focus_agent = b.addRunArtifact(focus_debug);
+    focus_agent.addArg("--gk-script");
+    focus_agent.addFileArg(b.path("tools/focus/smoke.zon"));
+    focus_agent.addArgs(&.{ "--gk-headless", "--gk-out", "artifacts/focus-agent" });
+    focus_agent.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/agent-prefs");
+    focus_agent.setCwd(b.path("."));
+    focus_agent.has_side_effects = true;
+    focus_agent.stdio = .inherit;
+    b.step("test-focus-agent", "Drive the focus demo headless with a script that presses pad buttons and moves a stick").dependOn(&focus_agent.step);
+    test_step.dependOn(&focus_agent.step);
     const controls_debug = addControlsDemo(b, debug, gallery);
     const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");
@@ -3325,6 +3351,15 @@ fn addControlsDemo(b: *std.Build, m: Modules, gallery: gabkit_ui_build.UiBake) *
     exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
     exe.root_module.addAnonymousImport("controls.uib", .{ .root_source_file = gallery.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/controls/white.png") });
+    return exe;
+}
+
+/// The focus demo with its baked `.uib` and white texture embedded.
+fn addFocusDemo(b: *std.Build, m: Modules, bake: gabkit_ui_build.UiBake) *std.Build.Step.Compile {
+    const exe = executable(b, m, "focus-demo", "tools/focus-demo.zig");
+    exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
+    exe.root_module.addAnonymousImport("focus.uib", .{ .root_source_file = bake.uib });
+    exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/focus/white.png") });
     return exe;
 }
 

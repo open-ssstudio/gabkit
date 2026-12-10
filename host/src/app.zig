@@ -1501,6 +1501,22 @@ pub fn Callbacks(comptime Game: type) type {
                     e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_GetScancodeFromKey(sdl_key.code, null), .key = sdl_key.code, .mod = sdl_key.mod, .down = true } };
                 },
                 .key_raw => |k| e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_GetScancodeFromKey(k.code, null), .key = k.code, .mod = k.mod, .down = true } },
+                .pad => |q| e = switch (q) {
+                    .connect => .{ .gdevice = .{ .type = sdl.SDL_EVENT_GAMEPAD_ADDED, .which = host.pad.agent_id } },
+                    .disconnect => .{ .gdevice = .{ .type = sdl.SDL_EVENT_GAMEPAD_REMOVED, .which = host.pad.agent_id } },
+                    .button => |b| .{ .gbutton = .{
+                        .type = if (b.down) sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN else sdl.SDL_EVENT_GAMEPAD_BUTTON_UP,
+                        .which = host.pad.agent_id,
+                        .button = @intFromEnum(b.button),
+                        .down = b.down,
+                    } },
+                    .axis => |m| .{ .gaxis = .{
+                        .type = sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION,
+                        .which = host.pad.agent_id,
+                        .axis = @intFromEnum(m.axis),
+                        .value = @intFromFloat(std.math.clamp(m.value, -1, 1) * 32767),
+                    } },
+                },
                 .key_up => |k| e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_UP, .scancode = sdl.SDL_GetScancodeFromKey(k.code, null), .key = k.code, .mod = k.mod, .down = false } },
                 .text => |bytes| {
                     // SDL only sends text while text input is active; a script that types into nothing is wrong.
@@ -1612,6 +1628,7 @@ pub fn Callbacks(comptime Game: type) type {
         fn dispatch(state: *State, e: *const sdl.SDL_Event) !void {
             const ctx = &state.ctx;
             host.haptics.noteInput(e);
+            ctx.agent.recordPad(e);
             switch (e.type) {
                 sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, sdl.SDL_EVENT_WINDOW_SAFE_AREA_CHANGED => {
                     ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
