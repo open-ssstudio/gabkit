@@ -181,6 +181,9 @@ pub const UiBakeOptions = struct {
     /// A `names.zon` for `ui-bake --rich-names`: the icons of `<icon=name/>` (each `.value` is a PNG path relative to `project`),
     /// plus rich styles and text effects. Without it a rich string may not name an icon.
     rich_names: ?std.Build.LazyPath = null,
+    /// Layout files of the game's material shaders (`NAME.layout.zon`; `host.materialLayout(material_module)` gives one from
+    /// `addMaterialShader`), so a document's `.materials` may name those shaders. A recompiled shader bakes the screens again.
+    material_layouts: []const std.Build.LazyPath = &.{},
     verify: bool = false,
 };
 
@@ -236,6 +239,10 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
     if (options.rich_names) |names| {
         run.addArg("--rich-names");
         run.addFileArg(names);
+    }
+    for (options.material_layouts) |layout| {
+        run.addArg("--material-layout");
+        run.addFileArg(layout);
     }
     if (options.verify) run.addArg("--verify");
     return .{

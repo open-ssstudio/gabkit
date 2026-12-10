@@ -8,6 +8,7 @@ const draw = @import("draw.zig");
 const transition = @import("transition.zig");
 const motion_bind = @import("motion_bind.zig");
 const text_fx = @import("text_fx.zig");
+const node_material = @import("node_material.zig");
 const Allocator = std.mem.Allocator;
 /// The high 32 bits store a generation. Authored nodes use generation zero.
 pub const Id = u64;
@@ -79,8 +80,14 @@ pub const Node = struct {
     texture: ?draw.TextureId = null,
     /// The rect list `Tree.setRects` gave the node, borrowed from the caller.
     rects: []const draw.RectFill = &.{},
-    /// The material slot `Tree.setMaterial` gave the node's sprite (`draw.Quad.material`); zero for none.
+    // ---- materials (M5; `node_material.zig` owns these three fields) ----
+    /// The node's material: a one-based index in `Model.materials`, zero for none.
     material: u16 = 0,
+    /// The node's own copy of its material's parameter block (std140, 64 bytes).
+    material_block: [16]u32 = @splat(0),
+    /// One-based index of this node's entry in the emit cache's material table; zero unless its sprite drew with one.
+    material_entry: u16 = 0,
+    // ---- end materials ----
     rect: draw.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     own_ink: paint.Ink = .{},
     subtree_ink: paint.Ink = .{},
@@ -2012,17 +2019,13 @@ pub const Tree = struct {
         t.markPaint(id);
     }
 
-    /// Draws the node's sprite with the material at one-based `material` of the host's material table (`UiLayer.materials`), or
-    /// with the plain sprite shader for 0. The material follows the node's paint pose and soft masks like the sprite
-    /// does. It applies to a sprite node: a nine-slice or a tiled or filled sprite draws without it, or fails the frame
-    /// (docs/ui-stack.md, "Materials"). Only this node is emitted again. Not part of the screen's format, and not carried
-    /// over a hot reload.
-    pub fn setMaterial(t: *Tree, node_id: Id, material: u16) Error!void {
+    /// Sets one parameter of the node's material (docs/ui-stack.md, "Materials"): `value` (an `f32`, a `[2]f32` and so on)
+    /// at byte `offset` of the shader's block, usually `@offsetOf(shader.Params, "name")` of the module `addMaterialShader`
+    /// made. Only this node changes; the screen's other nodes keep the preset's values. Fails with `error.InvalidProperty`
+    /// for a node without a material and `error.InvalidValue` past the block. Not carried over a hot reload.
+    pub fn setMaterialParam(t: *Tree, node_id: Id, offset: usize, value: anytype) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
-        if (t.nodes[id].material == material) return;
-        t.nodes[id].material = material;
-        t.revision +%= 1;
-        t.markPaint(id);
+        try node_material.write(t, id, offset, std.mem.asBytes(&value));
     }
 
     pub fn markSubtreePaint(t: *Tree, id: Index) void {
@@ -2623,6 +2626,7 @@ const Builder = struct {
         } else {
             b.nodes[id].p = local;
             b.nodes[id].base_record = index;
+            node_material.init(&b.nodes[id], b.model, index);
         }
         b.nodes[id].p.name = local.name;
         if (local.dynamic.enabled()) b.nodes[id].p.dynamic = local.dynamic;

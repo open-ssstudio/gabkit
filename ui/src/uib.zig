@@ -97,7 +97,8 @@ pub const Track = struct {
     /// The node's index in an instance of the document (the index the generated bindings use), 0 being its root.
     node: u32,
     target: ClipTarget,
-    /// Reserved for a material parameter's place and type. Zero for every target of this version.
+    /// A `.material` track's parameter: its byte offset and float lanes, packed by `materialParam`. Zero for every other
+    /// target.
     param: u32 = 0,
     /// In `Model.blocks`, sorted by start; at least one.
     blocks: Range,
@@ -159,6 +160,55 @@ pub const Node = struct {
     component: ?u32,
     /// Local properties and assignments. Topology is stored in the enclosing record.
     local: schema.Node,
+    /// The node's material: an index in `Model.materials`, or `no_index`. v13.
+    material: u32 = no_index,
+    /// The node's own parameter block, when it changes any preset value: an index in `Model.material_blocks`, or
+    /// `no_index` to start from the preset's. v13.
+    material_block: u32 = no_index,
+};
+
+/// A material preset (docs/ui-stack.md, "Materials"): the shader a node draws its sprite with and the values it starts from.
+/// No parameter name reaches the runtime; clips and code write by byte offset.
+pub const Material = struct {
+    /// The preset's name, for tools and messages.
+    name: []const u8,
+    /// The shader's name: a built-in's, or `MaterialDesc.name` of a shader the game registers.
+    shader: []const u8,
+    /// `material_layout.hash` of the shader's layout when the screen was baked; the host refuses a shader whose layout
+    /// differs.
+    layout_hash: u64,
+    /// Bytes of the shader's block that are its own (the rest of `block` is zero).
+    size: u32,
+    /// Texels of room around the sprite. A built-in outline or glow works out its own.
+    pad: u32,
+    /// The second texture: an index in `Model.textures`, or `no_index`.
+    texture: u32,
+    /// Byte offset of the block's `node_size` (`vec2`) member, which the runtime fills, or `no_index`.
+    node_size: u32,
+    /// Byte offset of the block's `time` (`float`) member, which the runtime fills, or `no_index`.
+    time: u32,
+    /// The preset's parameter block: 64 bytes in little-endian 32-bit words, laid out as the shader's std140 block.
+    block: [16]u32,
+};
+
+/// The byte offset and lane count `Track.param` packs for a `.material` track: the offset in the low 16 bits and the lanes
+/// (1 to 4 floats) in the next 8.
+pub fn materialParam(offset: u16, lanes: u8) u32 {
+    return @as(u32, offset) | @as(u32, lanes) << 16;
+}
+
+pub const MaterialParam = struct {
+    offset: u16,
+    lanes: u8,
+
+    /// The parameter of a `.material` track's `param`, or null when it is not one (out of the 64-byte block, not on a
+    /// word, or not 1 to 4 lanes).
+    pub fn of(param: u32) ?MaterialParam {
+        const offset: u16 = @truncate(param);
+        const lanes: u8 = @truncate(param >> 16);
+        if (param >> 24 != 0 or lanes == 0 or lanes > 4 or offset % 4 != 0 or @as(u32, offset) + 4 * @as(u32, lanes) > 64) return null;
+        return .{ .offset = offset, .lanes = lanes };
+    }
 };
 
 pub const RichCatalog = struct {
@@ -204,6 +254,10 @@ pub const Model = struct {
     pivots: []const Pivot = &.{},
     curves: []const Curve = &.{},
     curve_keys: []const motion.Key = &.{},
+    /// v13: every document's material presets, in document order.
+    materials: []const Material = &.{},
+    /// v13: the parameter blocks of nodes that change a preset's values (`Node.material_block`).
+    material_blocks: []const [16]u32 = &.{},
 };
 
 fn put(comptime Int: type, bytes: []u8, offset: usize, value: Int) void {
@@ -332,6 +386,7 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if (T == schema.Node and std.mem.eql(u8, name, "view3d")) return view3d_version;
     if (T == schema.Node and isFillField(name)) return fill_version;
     if (T == schema.Node and isFlipField(name)) return clip_version;
+    if (T == Node and (std.mem.eql(u8, name, "material") or std.mem.eql(u8, name, "material_block"))) return clip_version;
     if (T == Model and isClipModelField(name)) return clip_version;
     if (T == Document and (std.mem.eql(u8, name, "clip_names") or std.mem.eql(u8, name, "first_clip") or std.mem.eql(u8, name, "events")))
         return clip_version;
@@ -349,7 +404,7 @@ fn isFillField(comptime name: []const u8) bool {
 }
 
 fn isClipModelField(comptime name: []const u8) bool {
-    for ([_][]const u8{ "clips", "tracks", "blocks", "clip_keys", "pivots", "curves", "curve_keys" }) |field| {
+    for ([_][]const u8{ "clips", "tracks", "blocks", "clip_keys", "pivots", "curves", "curve_keys", "materials", "material_blocks" }) |field| {
         if (std.mem.eql(u8, name, field)) return true;
     }
     return false;
@@ -376,7 +431,8 @@ fn isMaskProperty(prop: schema.Property) bool {
 }
 
 fn skipNodeField(comptime name: []const u8) bool {
-    return std.mem.eql(u8, name, "instance") or std.mem.eql(u8, name, "children") or std.mem.eql(u8, name, "generated");
+    return std.mem.eql(u8, name, "instance") or std.mem.eql(u8, name, "children") or std.mem.eql(u8, name, "generated") or
+        std.mem.eql(u8, name, "material");
 }
 
 /// Includes only fields written by Encoder, in wire order.
@@ -440,7 +496,7 @@ comptime {
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
 const fill_schema_id: u64 = 0x4e52df830a198fa3;
-const clip_schema_id: u64 = 0x1cf435d15a73ddb7;
+const clip_schema_id: u64 = 0x0c3884b82e59668e;
 comptime {
     if (version != clip_version) @compileError("pin the schema id of the new wire version");
 }
@@ -595,10 +651,10 @@ pub fn usesFill(model: Model) bool {
     return false;
 }
 
-/// True when the model needs v13: a document has clips, events or curves, or a node, override, exposure, state patch,
+/// True when the model needs v13: a document has clips, events, curves or materials, or a node, override, exposure, state patch,
 /// state reset or authored-default bit uses `flip_x` or `flip_y`.
 pub fn usesClipVersion(model: Model) bool {
-    if (model.clips.len != 0 or model.curves.len != 0) return true;
+    if (model.clips.len != 0 or model.curves.len != 0 or model.materials.len != 0) return true;
     for (model.documents) |doc| {
         if (doc.events.len != 0) return true;
         for (doc.exposes) |exposure| if (isFlipProperty(exposure.prop)) return true;
@@ -1033,12 +1089,32 @@ fn validate(arena: Allocator, graph_allocator: Allocator, model: Model, strings:
         root = end;
     }
     if (root != model.nodes.len) return error.BadUiBinary;
+    try validateMaterials(model);
     const bad_edges = try cycles(arena, model);
     defer arena.free(bad_edges);
     if (bad_edges.len != 0) return error.BadUiBinary;
     _ = try countInstances(graph_allocator, model, null, null);
     try checkGraph(graph_allocator, model, .{ .decoded = textures }, decoded_size, .{ .sink = null });
     try validateClips(arena, graph_allocator, model);
+}
+
+/// The v13 material records: presets in range, and nodes pointing at presets and blocks that exist.
+fn validateMaterials(model: Model) ReadError!void {
+    if (model.materials.len > std.math.maxInt(u16)) return error.BadUiBinary;
+    for (model.materials) |m| {
+        if (m.name.len == 0 or m.shader.len == 0 or m.size > 64 or m.size % 4 != 0 or m.pad > 16) return error.BadUiBinary;
+        if (m.texture != no_index and m.texture >= model.textures.len) return error.BadUiBinary;
+        if (m.node_size != no_index and (m.node_size % 4 != 0 or m.node_size + 8 > m.size)) return error.BadUiBinary;
+        if (m.time != no_index and (m.time % 4 != 0 or m.time + 4 > m.size)) return error.BadUiBinary;
+    }
+    for (model.nodes) |n| {
+        if (n.material == no_index) {
+            if (n.material_block != no_index) return error.BadUiBinary;
+            continue;
+        }
+        if (n.material >= model.materials.len) return error.BadUiBinary;
+        if (n.material_block != no_index and n.material_block >= model.material_blocks.len) return error.BadUiBinary;
+    }
 }
 
 /// The v13 clip records: every range in bounds and owned by one parent in order, indices pointing where they may, blocks
@@ -1105,13 +1181,22 @@ fn validateClip(model: Model, clip: Clip, index: u32, scope: ClipScope, next: *C
     try nextRange(&next.pivots, clip.pivots, model.pivots.len);
     const tracks = clip.tracks.of(Track, model.tracks);
     for (tracks, 0..) |track, i| {
-        if (track.node >= scope.nodes.len or track.param != 0 or track.blocks.len == 0) return error.BadUiBinary;
-        if (track.target.missing(scope.nodes[track.node].p) != null) return error.BadUiBinary;
-        // Sorted by node then target, and no two tracks of one node write the same value.
+        if (track.node >= scope.nodes.len or track.blocks.len == 0) return error.BadUiBinary;
+        if (track.target == .material) {
+            const param = MaterialParam.of(track.param) orelse return error.BadUiBinary;
+            const material = scope.nodes[track.node].material;
+            if (material == 0 or param.offset + 4 * @as(u32, param.lanes) > model.materials[material - 1].size) return error.BadUiBinary;
+        } else if (track.param != 0 or track.target.missing(scope.nodes[track.node].p) != null) return error.BadUiBinary;
+        // Sorted by node then target (material parameters by offset), and no two tracks of one node write the same value.
         var k = i;
         while (k > 0 and tracks[k - 1].node == track.node) {
             k -= 1;
-            if (@intFromEnum(tracks[k].target) >= @intFromEnum(track.target) or tracks[k].target.channels() & track.target.channels() != 0)
+            const other = tracks[k];
+            if (other.target == .material and track.target == .material) {
+                const a = MaterialParam.of(other.param).?;
+                const b = MaterialParam.of(track.param).?;
+                if (a.offset + 4 * @as(u32, a.lanes) > b.offset) return error.BadUiBinary;
+            } else if (@intFromEnum(other.target) >= @intFromEnum(track.target) or other.target.channels() & track.target.channels() != 0)
                 return error.BadUiBinary;
         }
         if (i != 0 and tracks[i - 1].node > track.node) return error.BadUiBinary;
@@ -1121,7 +1206,7 @@ fn validateClip(model: Model, clip: Clip, index: u32, scope: ClipScope, next: *C
         for (track.blocks.of(Block, model.blocks)) |block| {
             if (!(block.start >= start) or !(block.duration >= 0) or !(block.start + block.duration <= clip.length)) return error.BadUiBinary;
             start = block.start;
-            try validateBlock(model, track.target, block, last_tween == null);
+            try validateBlock(model, track, block, last_tween == null);
             if (block.kind != .tween) continue;
             if (last_tween) |prev| if (!(block.start > prev.start) or block.start < prev.start + prev.duration) return error.BadUiBinary;
             last_tween = block;
@@ -1144,7 +1229,17 @@ fn validateClip(model: Model, clip: Clip, index: u32, scope: ClipScope, next: *C
 }
 
 /// The rules the baker checks on a block's own fields, so a loaded block can be played without checks.
-fn validateBlock(model: Model, target: ClipTarget, block: Block, first_tween: bool) ReadError!void {
+fn validateBlock(model: Model, track: Track, block: Block, first_tween: bool) ReadError!void {
+    const target = track.target;
+    // A material parameter takes its own lanes: finite where used, zero past them.
+    const used: usize = if (target == .material) MaterialParam.of(track.param).?.lanes else switch (target.valueKind()) {
+        .pair => 2,
+        .color => 4,
+        else => 1,
+    };
+    if (target == .material) for ([_][4]f32{ block.from, block.to }) |lanes| {
+        for (lanes[used..]) |v| if (v != 0) return error.BadUiBinary;
+    };
     if (block.kind != .tween and (target == .tint or target == .visible)) return error.BadUiBinary;
     switch (block.kind) {
         .tween => {
@@ -1167,9 +1262,8 @@ fn validateBlock(model: Model, target: ClipTarget, block: Block, first_tween: bo
             if (!(block.duration > 0) or !(std.math.isFinite(block.hz) and block.hz > 0) or block.capture or
                 block.curve != no_index or block.ease != .unset) return error.BadUiBinary;
             for (block.from) |v| if (v != 0) return error.BadUiBinary;
-            const lanes: usize = if (target.valueKind() == .pair) 2 else 1;
-            for (block.to[0..lanes]) |v| if (!std.math.isFinite(v)) return error.BadUiBinary;
-            for (block.to[lanes..]) |v| if (v != 0) return error.BadUiBinary;
+            for (block.to[0..used]) |v| if (!std.math.isFinite(v)) return error.BadUiBinary;
+            for (block.to[used..]) |v| if (v != 0) return error.BadUiBinary;
             if (if (block.kind == .ring) !(std.math.isFinite(block.decay) and block.decay > 0) else block.decay != 0) return error.BadUiBinary;
             if (block.kind != .shake and block.seed != 0) return error.BadUiBinary;
             if (block.kind != .wobble and block.fade != .none) return error.BadUiBinary;

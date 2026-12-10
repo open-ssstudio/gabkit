@@ -8,6 +8,8 @@ const rich_wire = @import("gk_ui_text_api").rich_wire;
 const text = @import("gk_ui_text_api");
 const Tree = @import("tree.zig").Tree;
 const clip_bake = @import("clip_bake.zig");
+const material_bake = @import("material_bake.zig");
+const material_layout = @import("material_layout.zig");
 const draw = @import("draw.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -71,6 +73,12 @@ pub const Reads = std.ArrayList([]const u8);
 /// Like `buildWithRichNames`; when `reads` is set, every font and texture file the bake opened is appended to it, so a
 /// build system can tell what else the result depends on.
 pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, inputs: []const Input, palette: Palette, names: RichNames, reads: ?*Reads) !uib.Model {
+    return buildWithMaterials(gpa, diag, io, project, inputs, palette, names, reads, &.{});
+}
+
+/// Like `buildWithReads`, with the layouts of the game's material shaders (`material_layout.parse` of each layout file), so
+/// a document's `.materials` may name them. The built-in materials need none.
+pub fn buildWithMaterials(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, inputs: []const Input, palette: Palette, names: RichNames, reads: ?*Reads, material_layouts: []const material_layout.Layout) !uib.Model {
     var b: Baker = .{
         .reads = reads,
         .a = diag.arena,
@@ -112,6 +120,8 @@ pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: I
     }
 
     const docs = try b.a.alloc(uib.Document, b.inputs.len);
+    // Each preset's second texture, in document then preset order (`material_bake.run`).
+    var preset_textures: std.ArrayList(u32) = .empty;
     for (b.inputs, docs) |*in, *out| {
         const doc = in.document;
         const loc: Location = .{ .file = in.path, .field = ".root" };
@@ -126,6 +136,10 @@ pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: I
         const root: u32 = @intCast(b.nodes.items.len);
         if (doc.root.mount.len != 0) try b.problem(loc, "mount", "a document root cannot be mounted", .{});
         try b.flatten(&in.document.root, loc, base, doc.asset_root, 2);
+        for (doc.materials) |preset| {
+            const path = if (preset.texture) |tex| try b.texture(loc, doc.asset_root, try std.fmt.allocPrint(b.a, "{s}.texture", .{try zon.mapField(b.a, ".materials", preset.name)}), tex) else "";
+            try preset_textures.append(b.a, if (path.len == 0) uib.no_index else b.texture_index.get(path) orelse uib.no_index);
+        }
         try b.unique(schema.Exposure, loc, ".exposes", doc.exposes, false);
         try b.unique(schema.Category, loc, ".states", doc.states, true);
         for (doc.behaviors, 0..) |name, i| {
@@ -200,7 +214,9 @@ pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: I
     try b.checkStateDefaults(gpa, model, runtime_checks);
     try b.checkMaskDepth(gpa, model);
     if (diag.messages.items.len != 0) return error.BakeFailed;
-    try clip_bake.run(gpa, diag, b.inputs, docs, &model, palette);
+    try material_bake.run(diag, b.inputs, docs, &model, material_layouts, palette, b.locations.items, preset_textures.items);
+    if (diag.messages.items.len != 0) return error.BakeFailed;
+    try clip_bake.run(gpa, diag, b.inputs, docs, &model, palette, material_layouts);
     if (diag.messages.items.len != 0) return error.BakeFailed;
     return model;
 }
@@ -240,7 +256,8 @@ fn lessThan(_: void, a: Input, b: Input) bool {
     };
 }
 
-const Location = struct { file: []const u8, field: []const u8 };
+/// Where a node or a problem is in the source: the file and the field path.
+pub const Location = struct { file: []const u8, field: []const u8 };
 
 const Baker = struct {
     a: Allocator,

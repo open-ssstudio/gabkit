@@ -498,6 +498,9 @@ pub const Node = struct {
     flip_x: bool = false,
     /// Draws the sprite or nine-slice mirrored top to bottom, with the same rules as `flip_x`. Wire v13.
     flip_y: bool = false,
+    /// The sprite's material: a preset of the document's `.materials`, with values this node changes (docs/ui-stack.md,
+    /// "Materials"). Source only: the bake checks it and stores the result in `uib.Node`, so a loaded binary has null here.
+    material: ?NodeMaterial = null,
 };
 
 /// How a sprite, nine-slice or inline text icon samples its texture when it is not drawn at its source size. Never
@@ -655,6 +658,39 @@ pub const Document = struct {
     curves: []const ClipCurve = &.{},
     /// Named animations of this document's nodes, in authoring order, which is their id order. Wire v13.
     clips: []const Clip = &.{},
+    /// Material presets the document's sprite nodes name (docs/ui-stack.md, "Materials"). Wire v13.
+    materials: []const Material = &.{},
+};
+
+// ---- materials (docs/ui-stack.md, "Materials") ----
+
+/// A material preset: a shader the game registers and values for some of its parameters. The names, types and places of
+/// the parameters come from the shader's layout, never from the screen.
+pub const Material = struct {
+    /// Preset name. Taken from the map key, not a field.
+    name: []const u8 = "",
+    /// A built-in (`flash`, `tint`, `outline`, `dissolve`, `palette`, `grayscale`, `glow`, `cracks`) or a game shader whose
+    /// layout file the bake was given.
+    shader: []const u8,
+    /// Values by parameter name. A parameter left out is zero, or a built-in's default.
+    params: []const MaterialParam = &.{},
+    /// Texels of room around the sprite for a game shader that draws past its edge, 0 to 16. A built-in outline or glow
+    /// works out its own.
+    pad: u8 = 0,
+    /// The second texture a shader samples (a texture path, as a sprite's `.tex`), or null for none.
+    texture: ?[]const u8 = null,
+};
+
+/// A value for one parameter: a number, a pair, a list of three or four numbers, or a colour (`#RRGGBB`, `#RRGGBBAA`, a
+/// palette token) for a `vec3` or `vec4`.
+pub const MaterialParam = struct { name: []const u8, value: ClipValue };
+
+/// A node's material, written `"preset"` or `.{ "preset", .{ .param = value, ... } }`. The node keeps its own copy of the
+/// preset's values: changing or animating one changes this node only.
+pub const NodeMaterial = struct {
+    preset: []const u8,
+    /// Values this node changes.
+    set: []const MaterialParam = &.{},
 };
 
 // ---- clips (docs/ui-stack.md, "Clips") ----
@@ -726,6 +762,9 @@ pub const ClipTarget = enum {
     w,
     /// The height in canvas pixels; the node's height must be a pixel size. Lays the screen out again.
     h,
+    /// A parameter of the node's material, written `.@"material.NAME"`: a `float`, `vec2`, `vec3` or `vec4` of the shader's
+    /// block (`ClipTrack.param` names it). Absolute, like a property.
+    material,
 
     /// The kind of value its blocks take.
     pub fn valueKind(target: ClipTarget) std.meta.Tag(ClipValue) {
@@ -733,6 +772,8 @@ pub const ClipTarget = enum {
             .offset, .tile_offset => .pair,
             .tint => .color,
             .visible => .boolean,
+            // The parameter's type decides: a number, a pair, or three or four numbers or a colour.
+            .material => .numbers,
             else => .number,
         };
     }
@@ -751,7 +792,8 @@ pub const ClipTarget = enum {
         };
     }
 
-    /// Why `node` cannot take this target, or null when it can.
+    /// Why `node` cannot take this target, or null when it can. `.material` is checked against the node's baked material
+    /// instead, which a source node does not carry.
     pub fn missing(target: ClipTarget, node: Node) ?[]const u8 {
         return switch (target) {
             .fill_amount => if (node.fill == null) "the node has no .fill" else null,
@@ -768,7 +810,7 @@ pub const ClipTarget = enum {
         const used: usize = switch (target.valueKind()) {
             .number, .boolean => 1,
             .pair => 2,
-            .color => 4,
+            .color, .numbers => 4,
         };
         for (lanes[used..]) |v| if (v != 0) return false;
         for (lanes[0..used]) |v| if (!std.math.isFinite(v)) return false;
@@ -793,12 +835,16 @@ pub const ClipValue = union(enum) {
     /// `#RRGGBB`, `#RRGGBBAA` or a palette token.
     color: []const u8,
     boolean: bool,
+    /// Three or four numbers, for a material's `vec3` or `vec4`.
+    numbers: []const f32,
 };
 
 pub const ClipTrack = struct {
     /// Node path relative to the clip's root ("" is the root itself, or the node a `uses` entry names).
     node: []const u8,
     target: ClipTarget,
+    /// The parameter name of a `.material` target; empty for every other target.
+    param: []const u8 = "",
     blocks: []const ClipBlock,
 };
 
