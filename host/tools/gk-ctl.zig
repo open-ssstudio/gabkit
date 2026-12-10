@@ -17,6 +17,7 @@ const usage =
     \\  tap PATH|X Y        long-press PATH|X Y [--frames N]       drag FROM TO [--frames N]   (a point is X,Y)
     \\  finger down N PATH|X Y | finger move N PATH|X Y [--frames F] | finger up N | finger cancel N   a held finger, N 0 to 9 (the game must set Config.fingers)
     \\  pinch CENTER FROM TO [--frames F]    fingers 0 and 1 FROM px apart to TO px apart, centred on CENTER (a node path or X,Y)
+    \\  pad connect | pad disconnect | pad button NAME | pad axis NAME VALUE   the agent's gamepad (NAME: south east west north back guide start left_stick right_stick left_shoulder right_shoulder dpad_up dpad_down dpad_left dpad_right; axis left_x left_y right_x right_y left_trigger right_trigger, VALUE -1 to 1)
     \\  hover PATH|X Y      wheel PATH|X,Y DX DY   (DX DY are Event.wheel's values; the game must set hover_and_wheel)
     \\  key NAME [--shift] [--ctrl] [--alt]    key-raw CODE [--mod M]    text WORDS...
     \\       NAME: left right home end backspace delete enter escape (editing keys), or up down pageup pagedown insert tab space f1..f24 (raw keys)
@@ -565,6 +566,11 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         return buildRequest(arena, io, "call", &args, w, save_to, wait);
     }
     const eql = std.mem.eql;
+    if (eql(u8, name, "pad")) {
+        if (argv.len == 0) return error.Usage;
+        const sub: []const u8 = if (eql(u8, argv[0], "connect")) "pad-connect" else if (eql(u8, argv[0], "disconnect")) "pad-disconnect" else if (eql(u8, argv[0], "button")) "pad-button" else if (eql(u8, argv[0], "axis")) "pad-axis" else return error.Usage;
+        return buildRequest(arena, io, sub, argv[1..], w, save_to, wait);
+    }
     if (eql(u8, name, "finger")) {
         if (argv.len == 0) return error.Usage;
         const sub: []const u8 = if (eql(u8, argv[0], "down")) "finger-down" else if (eql(u8, argv[0], "move")) "finger-move" else if (eql(u8, argv[0], "up")) "finger-up" else if (eql(u8, argv[0], "cancel")) "finger-cancel" else return error.Usage;
@@ -576,7 +582,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try w.writeAll(argv[0]);
         return;
     }
-    const cmd: []const u8 = if (eql(u8, name, "finger-down")) "finger_down" else if (eql(u8, name, "finger-move")) "finger_move" else if (eql(u8, name, "finger-up")) "finger_up" else if (eql(u8, name, "finger-cancel")) "finger_cancel" else if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw") or (eql(u8, name, "key") and rawKeyCode(keyArg(argv) orelse "") != null)) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "help")) "commands" else if (eql(u8, name, "world")) "call" else if (eql(u8, name, "zones") or eql(u8, name, "spikes") or eql(u8, name, "capture") or eql(u8, name, "capture-spike")) "profile" else name;
+    const cmd: []const u8 = if (eql(u8, name, "finger-down")) "finger_down" else if (eql(u8, name, "finger-move")) "finger_move" else if (eql(u8, name, "finger-up")) "finger_up" else if (eql(u8, name, "finger-cancel")) "finger_cancel" else if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw") or (eql(u8, name, "key") and rawKeyCode(keyArg(argv) orelse "") != null)) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else if (eql(u8, name, "pad-connect")) "pad_connect" else if (eql(u8, name, "pad-disconnect")) "pad_disconnect" else if (eql(u8, name, "pad-button")) "pad_button" else if (eql(u8, name, "pad-axis")) "pad_axis" else if (eql(u8, name, "help")) "commands" else if (eql(u8, name, "world")) "call" else if (eql(u8, name, "zones") or eql(u8, name, "spikes") or eql(u8, name, "capture") or eql(u8, name, "capture-spike")) "profile" else name;
     try w.print("{{\"cmd\":\"{s}\"", .{cmd});
     if (eql(u8, name, "tap") or eql(u8, name, "long-press")) {
         const frames = try a.option("--frames");
@@ -651,6 +657,19 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
             if (ctrl) try w.writeAll(",\"ctrl\":true");
             if (alt) try w.writeAll(",\"alt\":true");
         }
+    } else if (eql(u8, name, "pad-connect") or eql(u8, name, "pad-disconnect")) {
+        if (a.rest().len != 0) return error.Usage;
+    } else if (eql(u8, name, "pad-button")) {
+        const r = a.rest();
+        if (r.len != 1) return error.Usage;
+        try w.writeAll(",\"button\":");
+        try jsonString(w, r[0]);
+    } else if (eql(u8, name, "pad-axis")) {
+        const r = a.rest();
+        if (r.len != 2) return error.Usage;
+        try w.writeAll(",\"axis\":");
+        try jsonString(w, r[0]);
+        try w.print(",\"amount\":{d}", .{try number(r[1])});
     } else if (eql(u8, name, "key-raw")) {
         const mod = try a.option("--mod");
         const r = a.rest();
@@ -1604,6 +1623,27 @@ test "finger and pinch become the live finger commands" {
     var wait: Wait = .{};
     try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "finger", &.{ "up", "10" }, &request, &destination, &wait));
     try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "finger", &.{"tap"}, &request, &destination, &wait));
+}
+
+test "pad becomes the live pad commands" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buffer: [256]u8 = undefined;
+    var destination: ?[]const u8 = null;
+    const cases = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{ "pad", "connect" }, "{\"cmd\":\"pad_connect\"}" },
+        .{ &.{ "pad", "button", "dpad_left" }, "{\"cmd\":\"pad_button\",\"button\":\"dpad_left\"}" },
+        .{ &.{ "pad", "axis", "left_x", "0.8" }, "{\"cmd\":\"pad_axis\",\"axis\":\"left_x\",\"amount\":0.8}" },
+    };
+    for (cases) |case| {
+        var request: Io.Writer = .fixed(&buffer);
+        var wait: Wait = .{};
+        try buildRequest(arena.allocator(), std.testing.io, case[0][0], case[0][1..], &request, &destination, &wait);
+        try std.testing.expectEqualStrings(case[1], request.buffered());
+    }
+    var request: Io.Writer = .fixed(&buffer);
+    var wait: Wait = .{};
+    try std.testing.expectError(error.Usage, buildRequest(arena.allocator(), std.testing.io, "pad", &.{"button"}, &request, &destination, &wait));
 }
 
 test "fresh is the engine's fresh command" {

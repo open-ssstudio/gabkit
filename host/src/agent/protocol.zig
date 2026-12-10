@@ -3,6 +3,7 @@
 const std = @import("std");
 const app = @import("../app.zig");
 const script = @import("script.zig");
+const pad = @import("../pad.zig");
 const world_path = @import("gk_world").path;
 
 pub const Cmd = enum {
@@ -19,6 +20,10 @@ pub const Cmd = enum {
     pinch,
     key,
     key_raw,
+    pad_connect,
+    pad_disconnect,
+    pad_button,
+    pad_axis,
     text,
     wait_frames,
     wait_seconds,
@@ -76,6 +81,10 @@ pub const Request = struct {
     alt: bool = false,
     code: ?u32 = null,
     mod: u16 = 0,
+    /// `pad_button`, and `pad_axis` with its `amount` (-1 to 1; a trigger 0 to 1): the agent's pad.
+    button: ?pad.Button = null,
+    axis: ?pad.Axis = null,
+    amount: ?f32 = null,
     text: ?[]const u8 = null,
     visible: ?[]const u8 = null,
     hidden: ?[]const u8 = null,
@@ -155,6 +164,10 @@ pub fn toStep(cmd: Cmd, r: *const Request) Mapped {
         } },
         .key => .{ .key = .{ .key = r.key orelse return bad("key needs a key"), .shift = r.shift, .ctrl = r.ctrl, .alt = r.alt } },
         .key_raw => .{ .key_raw = .{ .code = r.code orelse return bad("key_raw needs a code"), .mod = r.mod } },
+        .pad_connect => .{ .pad = .connect },
+        .pad_disconnect => .{ .pad = .disconnect },
+        .pad_button => .{ .pad = .{ .button = r.button orelse return bad("pad_button needs a button") } },
+        .pad_axis => .{ .pad = .{ .axis = .{ .axis = r.axis orelse return bad("pad_axis needs an axis"), .value = r.amount orelse return bad("pad_axis needs an amount") } } },
         .text => .{ .text = r.text orelse return bad("text needs text") },
         .wait_frames => .{ .wait_frames = r.frames orelse return bad("wait_frames needs frames") },
         .wait_seconds => .{ .wait_seconds = r.seconds orelse return bad("wait_seconds needs seconds") },
@@ -322,6 +335,9 @@ test "every scripted command maps onto its step and is validated" {
         .{ "{\"cmd\":\"pinch\",\"center\":{\"x\":5,\"y\":6},\"from_distance\":80,\"to_distance\":240,\"frames\":4}", .pinch },
         .{ "{\"cmd\":\"key\",\"key\":\"backspace\",\"shift\":true}", .key },
         .{ "{\"cmd\":\"key_raw\",\"code\":97}", .key_raw },
+        .{ "{\"cmd\":\"pad_connect\"}", .pad },
+        .{ "{\"cmd\":\"pad_button\",\"button\":\"south\"}", .pad },
+        .{ "{\"cmd\":\"pad_axis\",\"axis\":\"left_x\",\"amount\":0.5}", .pad },
         .{ "{\"cmd\":\"text\",\"text\":\"hi\\n\"}", .text },
         .{ "{\"cmd\":\"wait_frames\",\"frames\":3}", .wait_frames },
         .{ "{\"cmd\":\"wait_seconds\",\"seconds\":0.5}", .wait_seconds },
@@ -349,6 +365,8 @@ test "every scripted command maps onto its step and is validated" {
         "{\"cmd\":\"long_press\",\"target\":{\"x\":1,\"y\":1},\"frames\":0}",
         "{\"cmd\":\"wait_seconds\",\"seconds\":-1}",
         "{\"cmd\":\"finger_down\",\"target\":{\"x\":1,\"y\":2}}",
+        "{\"cmd\":\"pad_button\"}",
+        "{\"cmd\":\"pad_axis\",\"axis\":\"left_x\"}",
         "{\"cmd\":\"finger_up\",\"finger\":10}",
         "{\"cmd\":\"finger_move\",\"finger\":0,\"target\":{\"x\":1,\"y\":2},\"frames\":0}",
         "{\"cmd\":\"pinch\",\"center\":{\"x\":1,\"y\":2},\"from_distance\":80}",

@@ -541,7 +541,7 @@ pub const Control = struct {
         c.kind = cmd;
         const r = &c.req;
         switch (cmd) {
-            .tap, .long_press, .drag, .hover, .wheel, .finger_down, .finger_move, .finger_up, .finger_cancel, .pinch, .key, .key_raw, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .log => if (isInput(cmd) and a.inHistory())
+            .tap, .long_press, .drag, .hover, .wheel, .finger_down, .finger_move, .finger_up, .finger_cancel, .pinch, .key, .key_raw, .pad_connect, .pad_disconnect, .pad_button, .pad_axis, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .log => if (isInput(cmd) and a.inHistory())
                 c.failStructured(.wrong_state, "in history: input is not sent into the past", "gk-ctl resume to branch, or replay-to head")
             else switch (protocol.toStep(cmd, r)) {
                 .bad => |message| if (cmd == .expect and r.budget != null)
@@ -630,7 +630,7 @@ pub const Control = struct {
 
     fn isInput(cmd: protocol.Cmd) bool {
         return switch (cmd) {
-            .tap, .long_press, .drag, .hover, .wheel, .finger_down, .finger_move, .finger_up, .finger_cancel, .pinch, .key, .key_raw, .text => true,
+            .tap, .long_press, .drag, .hover, .wheel, .finger_down, .finger_move, .finger_up, .finger_cancel, .pinch, .key, .key_raw, .pad_connect, .pad_disconnect, .pad_button, .pad_axis, .text => true,
             else => false,
         };
     }

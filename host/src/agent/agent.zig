@@ -31,6 +31,14 @@ pub const Step = format.Step;
 pub const Target = format.Target;
 pub const Flags = flags.Flags;
 
+/// What the agent's pad does in one frame.
+pub const PadInput = union(enum) {
+    connect,
+    disconnect,
+    button: struct { button: host.pad.Button, down: bool },
+    axis: struct { axis: host.pad.Axis, value: f32 },
+};
+
 /// Input the agent asks the host to inject this frame.
 pub const Input = union(enum) {
     pointer_down: Vec2,
@@ -49,6 +57,8 @@ pub const Input = union(enum) {
     key_raw: format.RawKey,
     /// The release of a `key` or `key_raw`, sent on the frame after it.
     key_up: format.RawKey,
+    /// The agent's pad (`pad.agent_id`) changes; the host delivers it as an SDL gamepad event.
+    pad: PadInput,
     /// Borrowed from the script.
     text: []const u8,
 };
@@ -219,6 +229,9 @@ pub const Agent = struct {
     press_frame: u32 = 0,
     /// The key whose release is due on the next frame.
     release: ?format.RawKey = null,
+    /// The agent's pad is plugged in, and the button of a `pad` press whose release is due on the next frame.
+    pad_on: bool = false,
+    pad_release: ?host.pad.Button = null,
     shot_pending: bool = false,
     /// Video and audio capture (media.zig); idle unless a `media_start` step or `--gk-capture` began it.
     media: if (capture_on) media.Media else void = if (capture_on) .{} else {},
@@ -624,6 +637,10 @@ pub const Agent = struct {
             a.emit(.{ .key_up = key });
             a.release = null;
         }
+        if (a.pad_release) |button| {
+            a.emit(.{ .pad = .{ .button = .{ .button = button, .down = false } } });
+            a.pad_release = null;
+        }
         if (!scripted) {
             if (live_on) if (a.control) |c| c.drive(a);
             return a.inputs[0..a.input_len];
@@ -667,6 +684,12 @@ pub const Agent = struct {
                 c.endFrame(a);
             }
         }
+    }
+
+    fn plugPad(a: *Agent) void {
+        if (a.pad_on) return;
+        a.pad_on = true;
+        a.emit(.{ .pad = .connect });
     }
 
     fn emit(a: *Agent, input: Input) void {
@@ -863,6 +886,25 @@ pub const Agent = struct {
             .key_raw => |k| {
                 a.emit(.{ .key_raw = k });
                 a.release = k;
+            },
+            .pad => |q| switch (q) {
+                .connect => {
+                    if (!a.pad_on) a.emit(.{ .pad = .connect });
+                    a.pad_on = true;
+                },
+                .disconnect => {
+                    if (a.pad_on) a.emit(.{ .pad = .disconnect });
+                    a.pad_on = false;
+                },
+                .button => |b| {
+                    a.plugPad();
+                    a.emit(.{ .pad = .{ .button = .{ .button = b, .down = true } } });
+                    a.pad_release = b;
+                },
+                .axis => |m| {
+                    a.plugPad();
+                    a.emit(.{ .pad = .{ .axis = .{ .axis = m.axis, .value = m.value } } });
+                },
             },
             .text => |t| a.emit(.{ .text = t }),
             .wait_until => |w| {
