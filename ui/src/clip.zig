@@ -1201,6 +1201,17 @@ pub fn statusOf(t: *const Tree, h: Handle) ?Status {
     return t.clips.players[slot].status;
 }
 
+/// The handle of the player whose clip `index` (an index in `Model.clips`) is the one it plays now, whether playing, paused
+/// or held, on `base` (0 for the screen's own clips), or null. After a `then` the player is the same one but its clip is the
+/// next, so the handle belongs to the `then` clip and the first clip has none: playing the first again restarts the chain
+/// (`play`). For tools that pose a clip they did not start (`gk-ctl ui clip seek`). A state's clip has none.
+pub fn handleFor(t: *const Tree, base: Id, index: u32) ?Handle {
+    for (t.clips.players, 0..) |p, slot| {
+        if (p.live and p.base == base and p.clip == index and p.category == null) return t.clips.handleOf(slot);
+    }
+    return null;
+}
+
 /// Advances every playing clip by `dt` seconds and writes what changed. Allocation-free. Zero, negative and NaN steps
 /// do nothing; infinity skips every clip that ends to its end.
 pub fn step(t: *Tree, dt: f32) void {
@@ -1404,7 +1415,7 @@ pub fn stateClipRunning(t: *const Tree, top: ?Index) bool {
 /// The document whose clips play on node `index`: the screen's for its root, a component's for an instance or item of
 /// it. Null for any other node, and for an instance whose nodes do not line up with the component's own (children
 /// were mounted into it from the screen).
-fn rootDocument(t: *const Tree, index: Index) ?u32 {
+pub fn rootDocument(t: *const Tree, index: Index) ?u32 {
     if (index == 0) return t.document_index;
     const doc = t.nodes[index].state_doc orelse return null;
     const count = if (t.clips.doc_nodes.len == 0) 0 else t.clips.doc_nodes[doc];

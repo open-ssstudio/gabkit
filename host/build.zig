@@ -3771,6 +3771,40 @@ pub fn galleryShotScenes(b: *std.Build, names: []const []const u8) []const ShotS
     return scenes;
 }
 
+/// What `clipShotScenes` takes: a UI clip and the times to approve it at.
+pub const ClipStills = struct {
+    /// A clip of a screen registered with the agent (`addScreen`), or of the component instance `on`.
+    clip: []const u8,
+    /// Seconds into the clip, each one scene. Finite, not negative and distinct to the millisecond.
+    times: []const f32,
+    /// The path of the root of a component instance or runtime item, whose document's clip `clip` is.
+    on: ?[]const u8 = null,
+};
+
+/// The shot gate scenes of one UI clip (docs/shot-gate.md "Clips as stills"): one per time, named `<clip>-<ms>ms` (the time in
+/// milliseconds, four digits at least). Each is a generated script that poses the clip at its time with the `clip` step, waits a
+/// frame and takes the shot, so the approved set is the clip's look over time. The game's executable needs agent control.
+pub fn clipShotScenes(b: *std.Build, options: ClipStills) []const ShotScene {
+    const files = b.addWriteFiles();
+    const scenes = b.allocator.alloc(ShotScene, options.times.len) catch @panic("OOM");
+    const plain = struct {
+        fn ok(text: []const u8) bool {
+            return std.mem.indexOfAny(u8, text, "\"\\\n") == null;
+        }
+    }.ok;
+    if (!isPathComponent(options.clip) or !plain(options.clip) or (options.on != null and !plain(options.on.?)))
+        std.debug.panic("clip shot scene \"{s}\": the clip is one path component and no name has a quote, backslash or newline", .{options.clip});
+    for (options.times, scenes, 0..) |seconds, *scene, i| {
+        if (!std.math.isFinite(seconds) or seconds < 0) std.debug.panic("clip \"{s}\": time {d} must be finite and not negative", .{ options.clip, seconds });
+        const name = b.fmt("{s}-{d:0>4}ms", .{ options.clip, @as(u32, @intFromFloat(@round(seconds * 1000))) });
+        for (scenes[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, name)) std.debug.panic("clip \"{s}\": two times fall on {s}", .{ options.clip, name });
+        const on = if (options.on) |path| b.fmt(", .on = \"{s}\"", .{path}) else "";
+        const script = b.fmt(".{{ .seed = 1, .steps = .{{ .{{ .clip = .{{ .action = .seek, .name = \"{s}\", .at = {d}{s} }} }}, .{{ .wait_frames = 1 }}, .{{ .shot = \"{s}.png\" }}, .quit }} }}\n", .{ options.clip, seconds, on, name });
+        scene.* = .{ .name = name, .script = files.add(b.fmt("clip-{s}.zon", .{name}), script) };
+    }
+    return scenes;
+}
+
 /// A quality tier: the arguments that select it (for example `--post low`). One approved set exists per tier.
 pub const ShotTier = struct {
     name: []const u8,

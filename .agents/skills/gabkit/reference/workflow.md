@@ -284,6 +284,10 @@ builds (`add` stays, so no guard). A scene name has no `/` or `..`: it is the fi
   .tiers = &.{.{ .name = "gallery" }} })` adds `check-shots-gallery`; the owner approves a new scene list with `approve-shots-gallery`,
   an agent never does. Details: `docs/dev-loop.md` "Effect gallery", `docs/shot-gate.md` "Gallery stills".
 - Example: `cd host && zig build gallery-demo` (seven scenes, source `host/tools/gallery-demo.zig`).
+- A UI clip as stills: `.scenes = host.clipShotScenes(b, .{ .clip = "intro", .times = &.{ 0, 0.1, 0.4 } })` in a gate of its own (`.name`) makes one
+  scene per time, each a script of the `clip` step (`.{ .clip = .{ .action = .seek, .name = "intro", .at = 0.1 } }`, which poses the clip and holds it
+  paused), a `wait_frames`, and the `shot`. A new clip needs the owner's `approve-shots-NAME`. Look first with `gk-ctl ui clip seek intro 0.1` and
+  `gk-ctl shot`. `docs/shot-gate.md` "Clips as stills".
 
 ## Live shader reload
 

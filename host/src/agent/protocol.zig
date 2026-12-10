@@ -32,6 +32,7 @@ pub const Cmd = enum {
     shot,
     call,
     log,
+    clip,
     // Live only
     hello,
     query,
@@ -213,6 +214,16 @@ pub fn toStep(cmd: Cmd, r: *const Request) Mapped {
         .shot => .{ .shot = r.path orelse return bad("shot needs a path") },
         .call => .{ .call = .{ .name = r.name orelse return bad("call needs a name"), .args = r.args } },
         .log => .{ .log = r.text orelse return bad("log needs text") },
+        .clip => blk: {
+            const action = std.meta.stringToEnum(script.ClipStep.Action, r.action orelse return bad("clip needs an action: play, seek or list")) orelse return bad("clip action is play, seek or list");
+            break :blk .{ .clip = .{
+                .action = action,
+                .name = r.name orelse return bad("clip needs a name"),
+                .at = r.seconds,
+                .on = r.path,
+                .speed = r.speed orelse 1,
+            } };
+        },
         else => unreachable,
     };
     if (script.validate(.{ .steps = &.{step} })) |problem| return bad(problem.message);
@@ -352,6 +363,7 @@ test "every scripted command maps onto its step and is validated" {
         .{ "{\"cmd\":\"shot\",\"path\":\"a.png\"}", .shot },
         .{ "{\"cmd\":\"call\",\"name\":\"reset\",\"args\":\"x\"}", .call },
         .{ "{\"cmd\":\"log\",\"text\":\"hello\"}", .log },
+        .{ "{\"cmd\":\"clip\",\"action\":\"seek\",\"name\":\"intro\",\"seconds\":0.4,\"path\":\"Card\"}", .clip },
     };
     for (cases) |case| {
         const env, const req = try parse(&arena, case[0]);
@@ -376,6 +388,10 @@ test "every scripted command maps onto its step and is validated" {
         "{\"cmd\":\"finger_up\",\"finger\":10}",
         "{\"cmd\":\"finger_move\",\"finger\":0,\"target\":{\"x\":1,\"y\":2},\"frames\":0}",
         "{\"cmd\":\"pinch\",\"center\":{\"x\":1,\"y\":2},\"from_distance\":80}",
+        "{\"cmd\":\"clip\",\"name\":\"intro\"}",
+        "{\"cmd\":\"clip\",\"action\":\"rewind\",\"name\":\"intro\"}",
+        "{\"cmd\":\"clip\",\"action\":\"play\"}",
+        "{\"cmd\":\"clip\",\"action\":\"seek\",\"name\":\"intro\",\"seconds\":-1}",
     }) |line| {
         const e, const r = try parse(&arena, line);
         try std.testing.expect(toStep(std.meta.stringToEnum(Cmd, e.cmd).?, &r) == .bad);
