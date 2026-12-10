@@ -80,6 +80,16 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, filters: bool, a: Allocator, comm
             .color = .{ .r = effect.color[0], .g = effect.color[1], .b = effect.color[2], .a = n.p.alpha },
         } else null;
         const icon_filter = if (filters) inheritedFilter(t, n) else null;
+        // A text node's material draws its glyphs, each with the node's rectangle (a node has no sprite beside its text).
+        const text_material = n.material_entry;
+        const node_rect: draw.Rect = if (text_material == 0) .{ .x = 0, .y = 0, .w = 0, .h = 0 } else blk: {
+            var rect = n.rect;
+            if (map.rotated) {
+                rect.x = 0;
+                rect.y = 0;
+            }
+            break :blk map.destination(t, rect);
+        };
         const engine = t.engine.?;
         const glyphs = engine.glyphs(block.id);
         const rich = engine.richGlyphs(block.id);
@@ -151,6 +161,8 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, filters: bool, a: Allocator, comm
             // A scaled quad covers more or fewer canvas pixels with the same texels (after the bold, which is the style's).
             const canvas_texels = if (g.mode == .sdf) texels / ((fx.scale[0] + fx.scale[1]) / 2) else texels;
             commands.appendAssumeCapacity(.{ .glyph = .{
+                .material = text_material,
+                .node = node_rect,
                 .atlas = g.atlas,
                 .mode = g.mode,
                 .src = g.src,
@@ -380,6 +392,7 @@ fn decorate(t: *const Tree, n: *const Node, command: draw.Command, filters: bool
         .nine_slice => |*q| {
             q.filter = filter;
             q.fill = fill;
+            q.material = n.material_entry;
         },
         else => unreachable,
     }
@@ -446,13 +459,13 @@ fn maskChain(t: *const Tree, n: *const Node) draw.MaskRefs {
     return refs;
 }
 
-/// Whether the node's sprite draws with its material: it has one and a texture, and no fill or tile set at run time (those
-/// draw plain, as the bake refuses them).
+/// Whether the node draws with its material: it has one, and a sprite or nine-slice (filled or tiled too) or text to draw
+/// it on.
 fn drawsMaterial(n: *const Node) bool {
-    return n.material != 0 and n.texture != null and n.p.fill == null and n.p.tile == null;
+    return n.material != 0 and (n.texture != null or n.p.text != null);
 }
 
-/// A sprite's material entry: the node's own block with `node_size` set to the node's size in device pixels.
+/// A node's material entry: the node's own block with `node_size` set to the node's size in device pixels.
 fn materialEntry(t: *const Tree, n: *const Node, map: Paint) draw.MaterialEntry {
     const material = t.model.materials[n.material - 1];
     var entry: draw.MaterialEntry = .{ .material = n.material - 1, .block = t.material_blocks.items[n.material_slot] };

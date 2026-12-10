@@ -413,6 +413,8 @@ pub fn bindBits(channel: motion_bind.Target.Channel) u32 {
         .paint_offset => claimBits(.offset),
         .paint_rotation => claimBits(.rotation),
         .paint_tint => claimBits(.tint),
+        // Only bytes that overlap: `Tree.takeFromClips` releases a material bind's parameter, not this whole set.
+        .material_param => claimBits(.material),
     };
 }
 
@@ -790,10 +792,11 @@ fn begin(t: *Tree, slot: usize, index: u32) void {
     for (tracks, table.states(slot)[0..tracks.len]) |track, *s| {
         const node = p.base + track.node;
         const taken = restOfOthers(t, slot, node, track.target, track.param);
-        // Only clips write material parameters: no transition or bound motion to cancel.
-        if (track.target == .material)
-            releaseParam(t, node, claimBits(.material), track.param, slot)
-        else
+        // No transition writes a material parameter; a motion bound to overlapping bytes stops.
+        if (track.target == .material) {
+            t.cancelMaterialBinds(node, track.param);
+            releaseParam(t, node, claimBits(.material), track.param, slot);
+        } else
             t.clipClaim(node, track.target, claimBits(track.target), slot);
         const blocks = track.blocks.of(uib.Block, t.model.blocks);
         s.* = .{};

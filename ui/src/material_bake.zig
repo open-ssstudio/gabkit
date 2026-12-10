@@ -173,12 +173,8 @@ pub fn run(diag: *zon.Diagnostics, inputs: []const bake.Input, docs: []const uib
                 try b.problem(loc.file, field, "a component instance draws its component's root: put the material there", .{});
                 continue;
             }
-            if (n.local.sprite == null) {
-                try b.problem(loc.file, field, "a material draws a sprite: the node needs .sprite", .{});
-                continue;
-            }
-            if (n.local.fill != null or n.local.tile != null) {
-                try b.problem(loc.file, field, "a filled or tiled sprite cannot draw with a material", .{});
+            if (n.local.sprite == null and n.local.nine == null and n.local.text == null) {
+                try b.problem(loc.file, field, "a material draws the node's sprite, nine-slice or text: the node has none", .{});
                 continue;
             }
             const index = for (presets, 0..) |preset, k| {

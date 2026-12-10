@@ -9,9 +9,12 @@ const schema = @import("schema.zig");
 const tree = @import("tree.zig");
 const layout = @import("layout.zig");
 const emit = @import("emit.zig");
+const draw = @import("draw.zig");
 const material_layout = @import("material_layout.zig");
 const node_material = @import("node_material.zig");
 const clip = @import("clip.zig");
+const text_api = @import("gk_ui_text_api");
+const motion_bind = @import("motion_bind.zig");
 
 const testing = std.testing;
 const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x18";
@@ -175,9 +178,8 @@ test "every material rule reports the preset, node or track it breaks" {
         \\.{{ .name = "Hud", .kind = .screen, .root = .{{ .name = "Root" }}, .materials = .{{ {s} }} }}
     , .{case[0]}), case[1]);
     const nodes = [_][2][]const u8{
-        .{ ".{ .name = \"N\", .material = \"shine\" }", "a material draws a sprite: the node needs .sprite" },
+        .{ ".{ .name = \"N\", .material = \"shine\" }", "a material draws the node's sprite, nine-slice or text: the node has none" },
         .{ ".{ .name = \"N\", .sprite = .{ .tex = \"sheet.png\" }, .material = \"gone\" }", "no material 'gone'" },
-        .{ ".{ .name = \"N\", .sprite = .{ .tex = \"sheet.png\" }, .tile = .{}, .material = \"shine\" }", "a filled or tiled sprite cannot draw with a material" },
         .{ ".{ .name = \"N\", .sprite = .{ .tex = \"sheet.png\" }, .material = .{ \"shine\", .{ .tint = 2 } } }", "parameter 'tint': expected a finite list of four numbers or a colour (vec4)" },
     };
     for (nodes) |case| try expectProblem(try std.fmt.bufPrint(&buffer,
@@ -260,6 +262,83 @@ test "each node draws its own copy: a write changes one node's entry, and node_s
     try testing.expectEqual(@as(f32, 0.4), @as(f32, @bitCast(tinted.material_table[1].block[7])));
     // The model's blocks are untouched: another screen from the same project starts from the baked values.
     try testing.expectEqual(@as(f32, 0.9), @as(f32, @bitCast(b.model.?.materials[0].block[0])));
+}
+
+/// A text engine that lays every string out as two glyphs, for the emit test of a text node with a material.
+const TwoGlyphs = struct {
+    const glyph_list = [_]text_api.Glyph{
+        .{ .atlas = 0, .mode = .sdf, .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .dst = .{ .x = 0, .y = 0, .w = 8, .h = 8 } },
+        .{ .atlas = 0, .mode = .sdf, .src = .{ .x = 8, .y = 0, .w = 8, .h = 8 }, .dst = .{ .x = 8, .y = 0, .w = 8, .h = 8 } },
+    };
+    fn style(_: *anyopaque, _: []const u8) text_api.Error!text_api.StyleId {
+        return 0;
+    }
+    fn shape(_: *anyopaque, _: *const text_api.Request) text_api.Error!text_api.Layout {
+        return .{ .id = @enumFromInt(0), .metrics = .{ .w = 16, .h = 8, .baseline = 6, .lines = 1 } };
+    }
+    fn glyphs(_: *anyopaque, _: text_api.LayoutId) []const text_api.Glyph {
+        return &glyph_list;
+    }
+    fn release(_: *anyopaque, _: text_api.LayoutId) void {}
+    fn atlas(_: *anyopaque, _: u16) text_api.AtlasInfo {
+        return .{ .w = 16, .h = 8, .mode = .sdf };
+    }
+    fn uploads(_: *anyopaque) []const text_api.Upload {
+        return &.{};
+    }
+    fn engine(self: *TwoGlyphs) text_api.Engine {
+        return .{ .ptr = self, .vtable = &.{ .style = style, .layout = shape, .glyphs = glyphs, .release = release, .atlasInfo = atlas, .takeUploads = uploads } };
+    }
+};
+
+test "a nine-slice, a tiled and a filled sprite and a text node draw with their materials" {
+    var b = try bakeSource(
+        \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
+        \\  .root = .{ .name = "Root", .children = .{
+        \\    .{ .name = "Nine", .size = .{ .w = 40, .h = 20 }, .nine = .{ .tex = "sheet.png", .border = 4 }, .material = "shine" },
+        \\    .{ .name = "Tiled", .size = .{ .w = 40, .h = 10 }, .offset = .{ 0, 20 }, .sprite = .{ .tex = "sheet.png" }, .tile = .{}, .material = "shine" },
+        \\    .{ .name = "Filled", .size = .{ .w = 20, .h = 20 }, .offset = .{ 0, 30 }, .sprite = .{ .tex = "sheet.png" }, .fill = .{ .amount = 0.5 }, .material = "shine" },
+        \\    .{ .name = "Label", .size = .{ .w = 30, .h = 10 }, .offset = .{ 0, 50 }, .text = .{ .style = "ui", .str = "Hi" }, .material = "shine" },
+        \\  } },
+        \\  .materials = .{ .shine = .{ .shader = "sheen", .params = .{ .width = 0.5 } } },
+        \\}
+    );
+    defer b.deinit();
+    for (b.diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+    var fake: TwoGlyphs = .{};
+    var t = try tree.Tree.init(testing.allocator, b.model.?, "Hud", fake.engine());
+    defer t.deinit();
+    var cache = emit.Cache.init(testing.allocator);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, .{ .reference = .{ 100, 100 }, .pixels = .{ 200, 200 } });
+    const list = (try cache.getPaint(&t, false)).list;
+    // One entry per node, with node_size the node's own size in device pixels (a text node's too).
+    try testing.expectEqual(@as(usize, 4), list.material_table.len);
+    try testing.expectEqual(@as(f32, 60), @as(f32, @bitCast(list.material_table[3].block[8])));
+    var seen: [4]u32 = @splat(0);
+    for (list.commands) |c| switch (c) {
+        .nine_slice => |q| {
+            try testing.expectEqual(@as(u16, 1), q.material);
+            seen[0] += 1;
+        },
+        .quad => |q| {
+            if (q.tiled) {
+                try testing.expectEqual(@as(u16, 2), q.material);
+                seen[1] += 1;
+            } else {
+                try testing.expectEqual(@as(u16, 3), q.material);
+                seen[2] += 1;
+            }
+        },
+        .glyph => |g| {
+            // Every glyph sees the whole label, in device pixels.
+            try testing.expectEqual(@as(u16, 4), g.material);
+            try testing.expectEqual(draw.Rect{ .x = 0, .y = 100, .w = 60, .h = 20 }, g.node);
+            seen[3] += 1;
+        },
+        else => {},
+    };
+    try testing.expectEqual([4]u32{ 1, 1, 1, 2 }, seen);
 }
 
 test "pooled items keep their own material blocks: a recycled item starts from the preset again" {
@@ -360,6 +439,68 @@ test "a clip plays a material track: it restores on stop, a second clip on the s
     try testing.expectEqual(@as(f32, 9), widthNow(&t, node, width));
 }
 
+test "a bound motion drives one material parameter: per parameter, the writer started last wins" {
+    var b = try bakeSource(
+        \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
+        \\  .root = .{ .name = "Root", .children = .{
+        \\    .{ .name = "B", .size = .{ .w = 30, .h = 10 }, .sprite = .{ .tex = "sheet.png" }, .material = .{ "shine", .{ .width = 0.25 } } },
+        \\    .{ .name = "P", .size = .{ .w = 30, .h = 10 }, .sprite = .{ .tex = "sheet.png" } },
+        \\  } },
+        \\  .materials = .{ .shine = .{ .shader = "sheen" } },
+        \\  .clips = .{ .pulse = .{ .length = 1, .tracks = .{ .{ "B", .@"material.width", .{.{ .dur = 1, .from = 0, .to = 1, .ease = .linear }} } } } },
+        \\}
+    );
+    defer b.deinit();
+    for (b.diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+    // The bank outlives the tree, whose deinit releases the binds still held.
+    var bank = try motion_bind.Motions.init(testing.allocator, .{ .capacity = 8 });
+    defer bank.deinit(testing.allocator);
+    var t = try tree.Tree.init(testing.allocator, b.model.?, "Hud", null);
+    defer t.deinit();
+    try t.reserveMotionBinds(4);
+    const id = t.find("B").?;
+    const node = t.slot(id).?;
+    const width: motion_bind.Target = .{ .material_param = .{ .offset = @offsetOf(material_layout.Params(sheen), "width") } };
+    const tint: motion_bind.Target = .{ .material_param = .{ .offset = @offsetOf(material_layout.Params(sheen), "tint"), .lanes = 4 } };
+    const Spec = motion_bind.motion_module.motions.Spec;
+
+    // The current value and the kind come from the node's own block; a node without a material or bytes past the block refuse.
+    const source = try t.motionSource(id, tint);
+    try testing.expectEqual(motion_bind.Kind.vec4, source.kind);
+    try testing.expectEqual(@as(f32, 0.25), (try t.motionSource(id, width)).lanes[0]);
+    try testing.expectError(error.InvalidProperty, t.motionSource(t.find("P").?, width));
+    try testing.expectError(error.InvalidValue, t.motionSource(id, .{ .material_param = .{ .offset = 44, .lanes = 2 } }));
+
+    const grow = try bank.start(Spec.tween(f32, 0, 2, .{ .duration = 1, .ease = .linear }));
+    try t.bindMotion(&bank, grow, id, width);
+    _ = bank.step(0.5, 0.5);
+    _ = t.applyMotions();
+    try testing.expectApproxEqAbs(@as(f32, 1), node_material.readTrack(&t, node, width.material_param.param())[0], 1e-5);
+    // A clip on the same bytes starts later and takes the parameter; the motion is cancelled.
+    const pulse = try clip.play(&t, clipNamed(&t, "pulse"), .{});
+    try testing.expect(!t.motionBound(id, width));
+    clip.step(&t, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), node_material.readTrack(&t, node, width.material_param.param())[0], 1e-5);
+    // A bind started after the clip takes it back, and a bind on another parameter leaves the width alone.
+    const again = try bank.start(Spec.tween(f32, 3, 3, .{ .duration = 1 }));
+    try t.bindMotion(&bank, again, id, width);
+    const shade = try bank.start(Spec.tween([4]f32, .{ 0, 0, 0, 0 }, .{ 1, 1, 1, 1 }, .{ .duration = 1, .ease = .linear }));
+    try t.bindMotion(&bank, shade, id, tint);
+    clip.step(&t, 0.25);
+    _ = bank.step(0.5, 0.5);
+    _ = t.applyMotions();
+    try testing.expectEqual(@as(f32, 3), node_material.readTrack(&t, node, width.material_param.param())[0]);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), node_material.readTrack(&t, node, tint.material_param.param())[3], 1e-5);
+    _ = pulse;
+    // A write from code takes the bytes it writes: the tint motion stops, the width motion goes on.
+    try t.setMaterialParam(id, tint.material_param.offset, [4]f32{ 0, 1, 0, 1 });
+    try testing.expect(!t.motionBound(id, tint));
+    try testing.expect(t.motionBound(id, width));
+    _ = bank.step(0.25, 0.25);
+    _ = t.applyMotions();
+    try testing.expectEqual([4]f32{ 0, 1, 0, 1 }, node_material.readTrack(&t, node, tint.material_param.param()));
+}
+
 fn expectRejected(m: uib.Model) !void {
     const bytes = try uib.write(testing.allocator, m);
     defer testing.allocator.free(bytes);
@@ -398,11 +539,10 @@ test "the reader rejects forged material records" {
         try expectRejected(forged);
     }
     {
-        // A material on a tiled sprite, which the bake refuses.
+        // A material on a node with nothing to draw it on, which the bake refuses.
         var forged = model;
         const nodes = try a.dupe(uib.Node, model.nodes);
-        nodes[4].material = 0;
-        nodes[4].local.tile = .{};
+        nodes[0].material = 0;
         forged.nodes = nodes;
         try expectRejected(forged);
     }

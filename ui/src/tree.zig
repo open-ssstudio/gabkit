@@ -1253,7 +1253,43 @@ pub const Tree = struct {
             .paint_tint => .{ .kind = .color, .lanes = .{
                 @floatFromInt(n.paint.tint.r), @floatFromInt(n.paint.tint.g), @floatFromInt(n.paint.tint.b), @floatFromInt(n.paint.tint.a),
             } },
+            .material_param => |p| blk: {
+                const material = node_material.preset(t, index) orelse return error.InvalidProperty;
+                const param = p.param();
+                const at = uib.MaterialParam.of(param) orelse return error.InvalidValue;
+                if (at.offset + 4 * @as(u32, at.lanes) > material.size) return error.InvalidValue;
+                const kinds = [_]motion_bind.Kind{ .f32, .vec2, .vec3, .vec4 };
+                break :blk .{ .kind = kinds[at.lanes - 1], .lanes = node_material.readTrack(t, index, param) };
+            },
         };
+    }
+
+    /// A bind on `channel` of `node` takes the values it writes from the clips playing them.
+    fn takeFromClips(t: *Tree, node: Id, channel: motion_bind.Target.Channel) void {
+        switch (channel) {
+            .material_param => |p| clip.releaseParam(t, node, clip.claimBits(.material), p.param(), null),
+            else => clip.release(t, node, clip.bindBits(channel), null),
+        }
+    }
+
+    /// A clip track or a direct write took bytes `param` (as `Track.param` packs them) of `node`'s material block: the
+    /// motions bound to overlapping parameters are cancelled.
+    pub fn cancelMaterialBinds(t: *Tree, node: Id, param: u32) void {
+        const taken = uib.MaterialParam.of(param) orelse return;
+        var keep: usize = 0;
+        for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            if (b.node == node and b.target == .material_param) {
+                const p = b.target.material_param;
+                if (p.offset < taken.offset + 4 * @as(u32, taken.lanes) and taken.offset < p.offset + 4 * @as(u32, p.lanes)) {
+                    endBind(b, .cancel);
+                    continue;
+                }
+            }
+            t.binds[keep] = b;
+            keep += 1;
+        }
+        t.bind_len = keep;
     }
 
     /// Drives `target` of `node_id` with the motion `handle`, written after every `applyMotions`. The motion's kind must
@@ -1285,7 +1321,7 @@ pub const Tree = struct {
             try t.nodes[index].owned_strings[2].ensureTotalCapacity(t.a, 7);
         if (!bank.hold(handle)) return error.BindingCapacity;
         if (target == .property) t.cancelTransition(node_id, target.property);
-        clip.release(t, node_id, clip.bindBits(channel), null);
+        t.takeFromClips(node_id, channel);
         t.replaceBinds(node_id, channel, bank, handle);
         t.binds[t.bind_len] = .{ .bank = bank, .handle = handle, .node = node_id, .target = target, .shape = source.shape, .size = source.size };
         t.bind_len += 1;
@@ -1472,7 +1508,7 @@ pub const Tree = struct {
         t.binds[t.bind_len] = moved;
         t.bind_len += 1;
         // The bind outlived the reload, so it is newer than any clip the reload carried: it keeps its values.
-        clip.release(t, node_id, clip.bindBits(b.target.channel()), null);
+        t.takeFromClips(node_id, b.target.channel());
         return true;
     }
 
@@ -1552,6 +1588,7 @@ pub const Tree = struct {
                 // Hot reload carries what the game wrote, and a motion's value is one.
                 t.nodes[index].written |= @as(u64, 1) << @intFromEnum(prop);
             },
+            .material_param => |p| node_material.write(t, index, p.offset, std.mem.sliceAsBytes(lanes[0..p.lanes])) catch return false,
             else => {
                 var p = t.nodes[index].paint;
                 switch (b.target) {
@@ -1574,7 +1611,7 @@ pub const Tree = struct {
                         .b = transition.channel(lanes[2]),
                         .a = transition.channel(lanes[3]),
                     },
-                    .property => unreachable,
+                    .property, .material_param => unreachable,
                 }
                 validatePaint(p) catch return false;
                 t.storePaint(index, p);
@@ -2025,7 +2062,7 @@ pub const Tree = struct {
                 .paint_offset => channels.offset,
                 .paint_rotation => channels.rotation,
                 .paint_tint => channels.tint,
-                .property => false,
+                .property, .material_param => false,
             };
             if (hit) {
                 endBind(b, .cancel);
@@ -2138,14 +2175,17 @@ pub const Tree = struct {
     /// block, usually `@offsetOf(shader.Params, "name")` of the module `addMaterialShader` made. `value` is an `f32`, `i32`
     /// or `u32`, or an array or `@Vector` of 2 to 4 of one (checked at compile time); `offset` is a multiple of 4 and, for a
     /// built-in material, the start of a member of that type (asserted). Only this node changes; the screen's other nodes
-    /// keep the preset's values. A clip animating the same bytes stops writing them, as for any property write. Fails with
+    /// keep the preset's values. A clip animating the same bytes stops writing them, and a motion bound to them
+    /// (`bindMotion` with `.material_param`) is cancelled, as for any property write. Fails with
     /// `error.InvalidProperty` for a node without a material and `error.InvalidValue` past the block. Not carried over a
     /// hot reload.
     pub fn setMaterialParam(t: *Tree, node_id: Id, offset: usize, value: anytype) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
         try node_material.writeValue(t, id, offset, value);
         const lanes = comptime node_material.kindOf(@TypeOf(value)).lanes();
-        clip.releaseParam(t, node_id, clip.claimBits(.material), uib.materialParam(@intCast(offset), lanes), null);
+        const param = uib.materialParam(@intCast(offset), lanes);
+        t.cancelMaterialBinds(node_id, param);
+        clip.releaseParam(t, node_id, clip.claimBits(.material), param, null);
     }
 
     pub fn markSubtreePaint(t: *Tree, id: Index) void {
