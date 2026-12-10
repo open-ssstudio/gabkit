@@ -896,6 +896,7 @@ const Impl = struct {
         const abi_text = try std.Io.Dir.cwd().readFile(r.io, abi_path, &abi_buf);
         const abi = std.fmt.parseInt(u32, std.mem.trim(u8, abi_text, " \r\n"), 10) catch return error.BadAbiFile;
         try r.opts.drawer.reloadMaterial(e.id, .{
+            .layout_hash = r.layoutHash(e.out_dir, e.name),
             .name = e.name,
             .abi = abi,
             .samplers = samplers,
@@ -906,6 +907,22 @@ const Impl = struct {
             .fragment_masked_straight = .{ files[8], files[9] },
             .fragment_masked_straight_array = .{ files[10], files[11] },
         });
+    }
+
+    /// The hash of the `NAME.layout.zon` that `shaders.sh --material` wrote beside the shader, so screens baked against another
+    /// block draw plain (`UiMaterials`). Null when the file is missing or bad (logged): the drawer keeps the registered hash.
+    fn layoutHash(r: *Impl, dir: []const u8, name: []const u8) ?u64 {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}.layout.zon", .{ dir, name }) catch return null;
+        var arena: std.heap.ArenaAllocator = .init(r.gpa);
+        defer arena.deinit();
+        const source = std.Io.Dir.cwd().readFileAllocOptions(r.io, path, arena.allocator(), .limited(1 << 20), .of(u8), 0) catch return null;
+        var msg: std.Io.Writer.Allocating = .init(arena.allocator());
+        const layout = materials.layouts.read(r.gpa, arena.allocator(), path, source, &.{}, &msg.writer) catch {
+            log.warn("material '{s}': its layout file is not usable, the registered layout stays: {s}", .{ name, msg.written() });
+            return null;
+        };
+        return materials.layouts.hash(layout);
     }
 
     /// Hands the compiled shader to the effect's pipes. They rebuild at the next boundary that lists the effect (`Drawer.refreshEffects`).

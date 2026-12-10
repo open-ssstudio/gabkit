@@ -19,6 +19,7 @@ const uib = @import("uib.zig");
 const tree_mod = @import("tree.zig");
 const transition = @import("transition.zig");
 const motion_bind = @import("motion_bind.zig");
+const node_material = @import("node_material.zig");
 const motion = @import("gk_motion");
 const dmath = @import("gk_dmath");
 const Rng = @import("gk_rng").Rng;
@@ -137,6 +138,8 @@ const TrackState = struct {
 const Orphan = struct {
     node: u32,
     target: Target,
+    /// `Track.param`: which parameter of a `.material` target, zero otherwise.
+    param: u32 = 0,
     owned: bool = true,
     /// The clip turned the node about its own pivot: a restore takes it back.
     pivot: bool = false,
@@ -147,6 +150,7 @@ const Orphan = struct {
 pub const Released = struct {
     node: u32,
     target: Target,
+    param: u32 = 0,
 };
 
 const Player = struct {
@@ -288,7 +292,7 @@ pub const Table = struct {
 
     /// Adds a value to the player's restore list; one already there for that node and target keeps its older rest.
     fn pushOrphan(table: *Table, slot: usize, o: Orphan) void {
-        for (table.orphansOf(slot)) |*e| if (e.node == o.node and e.target == o.target) {
+        for (table.orphansOf(slot)) |*e| if (e.node == o.node and e.target == o.target and e.param == o.param) {
             e.owned = e.owned or o.owned;
             return;
         };
@@ -339,11 +343,13 @@ pub const Table = struct {
 
 // ---- targets and channels ----------------------------------------------------------------------------------------
 
-fn lanesOf(target: Target) usize {
+fn lanesOf(target: Target, param: u32) usize {
+    if (target == .material) return uib.MaterialParam.of(param).?.lanes;
     return switch (target.valueKind()) {
         .number, .boolean => 1,
         .pair => 2,
         .color => 4,
+        .numbers => unreachable, // only `.material`, handled above
     };
 }
 
@@ -362,6 +368,16 @@ pub fn claimBits(target: Target) u32 {
     };
 }
 
+/// Whether a writer of the values `bits` takes what a track of `target` writes. A `.material` writer takes only the tracks
+/// whose parameter bytes (`Track.param`) overlap its own `param`: two clips may animate different parameters of one node.
+fn takes(bits: u32, param: u32, target: Target, track_param: u32) bool {
+    if (claimBits(target) & bits == 0) return false;
+    if (target != .material) return true;
+    const a = uib.MaterialParam.of(param) orelse return true;
+    const b = uib.MaterialParam.of(track_param) orelse return true;
+    return a.offset < b.offset + 4 * @as(u32, b.lanes) and b.offset < a.offset + 4 * @as(u32, a.lanes);
+}
+
 fn targetProperty(target: Target) ?schema.Property {
     return switch (target) {
         .alpha => .alpha,
@@ -370,7 +386,7 @@ fn targetProperty(target: Target) ?schema.Property {
         .tile_offset => .tile_offset,
         .w => .w,
         .h => .h,
-        // M5: a material parameter target names no property; its value goes to the node's own parameter block.
+        // A material parameter names no property: `writeProperty` writes the node's parameter block.
         else => null,
     };
 }
@@ -421,9 +437,10 @@ fn neutral(target: Target) [4]f32 {
 }
 
 /// The node's value of `target` now, in the target's lanes.
-fn current(t: *const Tree, index: Index, target: Target) [4]f32 {
+fn current(t: *const Tree, index: Index, target: Target, param: u32) [4]f32 {
     const p = t.nodes[index].paint;
     return switch (target) {
+        .material => if (t.nodes[index].material != 0) node_material.readTrack(t, index, param) else @splat(0),
         .offset => .{ p.dx, p.dy, 0, 0 },
         .offset_x => .{ p.dx, 0, 0, 0 },
         .offset_y => .{ p.dy, 0, 0, 0 },
@@ -545,14 +562,18 @@ fn evaluate(model: uib.Model, blocks: []const uib.Block, s: *TrackState, lanes: 
 
 // ---- writing -------------------------------------------------------------------------------------------------------
 
-fn writeProperty(t: *Tree, index: Index, target: Target, v: [4]f32) void {
+fn writeProperty(t: *Tree, index: Index, target: Target, param: u32, v: [4]f32) void {
+    if (target == .material) {
+        // A loaded track always fits its node's block; a node that lost its material (a reload) is left alone.
+        if (t.nodes[index].material != 0) node_material.writeTrack(t, index, param, v);
+        return;
+    }
     const value: schema.Value = switch (target) {
         .alpha => .{ .byte = transition.channel(v[0]) },
         .visible => .{ .boolean = v[0] != 0 },
         .fill_amount => .{ .number = v[0] },
         .tile_offset => .{ .pair = .{ v[0], v[1] } },
         .w, .h => .{ .size = .{ .px = v[0] } },
-        // M5: a material parameter writes the node's own parameter block here.
         else => unreachable,
     };
     t.clipWriteProperty(index, targetProperty(target).?, value);
@@ -634,13 +655,13 @@ fn apply(t: *Tree, slot: usize) void {
             const region = regionOf(blocks, s, p.time);
             if (s.written and region == s.region and region != .inside) continue;
             s.region = region;
-            const v = evaluate(t.model, blocks, s, lanesOf(track.target), p.time);
+            const v = evaluate(t.model, blocks, s, lanesOf(track.target, track.param), p.time);
             if (s.written and std.mem.eql(f32, &v, &s.last)) continue;
             s.last = v;
             s.written = true;
             if (isPaint(track.target)) {
                 paint = true;
-            } else if (index) |at| writeProperty(t, at, track.target, v);
+            } else if (index) |at| writeProperty(t, at, track.target, track.param, v);
         }
         if (paint) if (index) |at| writePaint(t, at, tracks[i..j], states_[i..j], false);
         i = j;
@@ -655,7 +676,7 @@ fn restoreAll(t: *Tree, slot: usize) void {
         if (!o.owned) continue;
         const at = t.slot(p.base + o.node) orelse continue;
         if (!isPaint(o.target)) {
-            writeProperty(t, at, o.target, o.rest);
+            writeProperty(t, at, o.target, o.param, o.rest);
             continue;
         }
         var paint = t.nodes[at].paint;
@@ -688,7 +709,7 @@ fn restoreAll(t: *Tree, slot: usize) void {
         var j = i;
         while (j < tracks.len and tracks[j].node == node) : (j += 1) {
             if (!states_[j].owned or isPaint(tracks[j].target)) continue;
-            if (index) |at| writeProperty(t, at, tracks[j].target, states_[j].rest);
+            if (index) |at| writeProperty(t, at, tracks[j].target, tracks[j].param, states_[j].rest);
         }
         if (index) |at| writePaint(t, at, tracks[i..j], states_[i..j], true);
         i = j;
@@ -700,6 +721,12 @@ fn restoreAll(t: *Tree, slot: usize) void {
 /// Another writer took the values `bits` of node `node` over: the players (but `except`) stop writing them. A held
 /// player left with nothing to hold is freed.
 pub fn release(t: *Tree, node: Id, bits: u32, except: ?usize) void {
+    releaseParam(t, node, bits, 0, except);
+}
+
+/// `release` for a writer of one material parameter (`param` as `Track.param` packs it): only tracks on overlapping bytes
+/// stop. `Tree.setMaterialParam` and a clip starting a `.material` track call it.
+pub fn releaseParam(t: *Tree, node: Id, bits: u32, param: u32, except: ?usize) void {
     const table = &t.clips;
     if (table.live == 0 or bits == 0) return;
     for (table.players, 0..) |*p, slot| {
@@ -710,11 +737,11 @@ pub fn release(t: *Tree, node: Id, bits: u32, except: ?usize) void {
         const states_ = table.states(slot);
         var owned = false;
         for (tracks, states_[0..tracks.len]) |track, *s| {
-            if (track.node == local and claimBits(track.target) & bits != 0) s.owned = false;
+            if (track.node == local and takes(bits, param, track.target, track.param)) s.owned = false;
             owned = owned or s.owned;
         }
         for (table.orphansOf(slot)) |*o| {
-            if (o.node == local and claimBits(o.target) & bits != 0) o.owned = false;
+            if (o.node == local and takes(bits, param, o.target, o.param)) o.owned = false;
             owned = owned or o.owned;
         }
         if (!owned and p.status == .held) free(table, slot);
@@ -731,16 +758,16 @@ fn ownsAny(t: *Tree, slot: usize) bool {
 
 /// The rest value another player keeps for `node`'s `target`, which a clip starting on it takes over (MED: so its
 /// restore gives the authored value, not the other clip's pose).
-fn restOfOthers(t: *Tree, slot: usize, node: Id, target: Target) ?[4]f32 {
+fn restOfOthers(t: *Tree, slot: usize, node: Id, target: Target, param: u32) ?[4]f32 {
     const table = &t.clips;
     for (table.players, 0..) |p, other| {
         if (!p.live or other == slot or node < p.base or node - p.base >= std.math.maxInt(u32)) continue;
         const local: u32 = @intCast(node - p.base);
         const tracks = t.model.clips[p.clip].tracks.of(uib.Track, t.model.tracks);
         for (tracks, table.states(other)[0..tracks.len]) |track, s| {
-            if (s.owned and track.node == local and track.target == target) return s.rest;
+            if (s.owned and track.node == local and track.target == target and track.param == param) return s.rest;
         }
-        for (table.orphansOf(other)) |o| if (o.owned and o.node == local and o.target == target) return o.rest;
+        for (table.orphansOf(other)) |o| if (o.owned and o.node == local and o.target == target and o.param == param) return o.rest;
     }
     return null;
 }
@@ -762,8 +789,12 @@ fn begin(t: *Tree, slot: usize, index: u32) void {
     const pivots = clip.pivots.of(uib.Pivot, t.model.pivots);
     for (tracks, table.states(slot)[0..tracks.len]) |track, *s| {
         const node = p.base + track.node;
-        const taken = restOfOthers(t, slot, node, track.target);
-        t.clipClaim(node, track.target, claimBits(track.target), slot);
+        const taken = restOfOthers(t, slot, node, track.target, track.param);
+        // Only clips write material parameters: no transition or bound motion to cancel.
+        if (track.target == .material)
+            releaseParam(t, node, claimBits(.material), track.param, slot)
+        else
+            t.clipClaim(node, track.target, claimBits(track.target), slot);
         const blocks = track.blocks.of(uib.Block, t.model.blocks);
         s.* = .{};
         for (blocks, 0..) |b, k| {
@@ -774,7 +805,7 @@ fn begin(t: *Tree, slot: usize, index: u32) void {
             s.pivot = pv.pivot;
         };
         if (t.slot(node)) |at| {
-            s.capture = current(t, at, track.target);
+            s.capture = current(t, at, track.target, track.param);
             s.base = if (isPaint(track.target)) neutral(track.target) else s.capture;
         }
         s.rest = taken orelse s.base;
@@ -782,11 +813,11 @@ fn begin(t: *Tree, slot: usize, index: u32) void {
         var i: usize = 0;
         while (i < p.orphan_len) {
             const o = table.orphansOf(slot)[i];
-            if (o.node != track.node or claimBits(o.target) & claimBits(track.target) == 0) {
+            if (o.node != track.node or !takes(claimBits(track.target), track.param, o.target, o.param)) {
                 i += 1;
                 continue;
             }
-            if (o.target == track.target and o.owned) s.rest = o.rest;
+            if (o.target == track.target and o.param == track.param and o.owned) s.rest = o.rest;
             table.removeOrphan(slot, i);
         }
     }
@@ -800,7 +831,7 @@ fn chainTo(t: *Tree, slot: usize, next: u32) void {
     const p = &table.players[slot];
     const tracks = t.model.clips[p.clip].tracks.of(uib.Track, t.model.tracks);
     for (tracks, table.states(slot)[0..tracks.len]) |track, s| {
-        table.pushOrphan(slot, .{ .node = track.node, .target = track.target, .owned = s.owned, .pivot = s.pivot != null, .rest = s.rest });
+        table.pushOrphan(slot, .{ .node = track.node, .target = track.target, .param = track.param, .owned = s.owned, .pivot = s.pivot != null, .rest = s.rest });
     }
     p.time = 0;
     begin(t, slot, next);
@@ -1253,11 +1284,11 @@ pub fn takeForReload(t: *Tree, out: []Carried, released: []Released) Taken {
         const first = used;
         const tracks = t.model.clips[p.clip].tracks.of(uib.Track, t.model.tracks);
         for (tracks, table.states(slot)[0..tracks.len]) |track, s| if (!s.owned and used < released.len) {
-            released[used] = .{ .node = track.node, .target = track.target };
+            released[used] = .{ .node = track.node, .target = track.target, .param = track.param };
             used += 1;
         };
         for (table.orphansOf(slot)) |o| if (!o.owned and used < released.len) {
-            released[used] = .{ .node = o.node, .target = o.target };
+            released[used] = .{ .node = o.node, .target = o.target, .param = o.param };
             used += 1;
         };
         out[taken.carried] = .{
@@ -1348,9 +1379,9 @@ fn releaseCarried(t: *Tree, slot: usize, released: []const Released) void {
     const tracks = t.model.clips[table.players[slot].clip].tracks.of(uib.Track, t.model.tracks);
     for (released) |r| {
         for (tracks, table.states(slot)[0..tracks.len]) |track, *s| {
-            if (track.node == r.node and track.target == r.target) s.owned = false;
+            if (track.node == r.node and track.target == r.target and track.param == r.param) s.owned = false;
         }
-        for (table.orphansOf(slot)) |*o| if (o.node == r.node and o.target == r.target) {
+        for (table.orphansOf(slot)) |*o| if (o.node == r.node and o.target == r.target and o.param == r.param) {
             o.owned = false;
         };
     }

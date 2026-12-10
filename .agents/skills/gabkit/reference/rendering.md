@@ -58,11 +58,15 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
   `grayscale` on a `Sprite`, a `SpriteLayer` or a `ParticleLayer`.
 - Custom: a `.frag` in the game repo that includes `material.glsl`, compiled outputs committed, a module from
   `host.addMaterialShader`, `drawer.registerMaterial(module.desc(gpu.MaterialDesc))`, then
-  `gpu.Material.custom(id, params, pad, aux)` (params: an `extern struct` of at most 64 bytes, a multiple of 4,
-  std140 layout). Recipe 10 in [recipes.md](recipes.md); worked example `host/tests/consumer`.
-- A UI sprite node takes a material too: `tree.setMaterial(node, slot)` and a table `UiLayer.materials` (one-based slot), drawn
-  under the node's paint pose and soft masks (`docs/host.md` "Materials on UI nodes"). Recompile custom shaders once
-  (`-Dregenerate-materials`) for the masked variants; without them a mask over the material fails with `error.UnmaskableMaterial`.
+  `gpu.Material.custom(id, module.Params{ ... }, pad, aux)` (`Params` is generated from the shader's own `NAME.layout.zon`).
+  Recipe 10 in [recipes.md](recipes.md); worked example `host/tests/consumer`.
+- A UI sprite node takes a material in the screen file: presets in `.materials`, `.material = "name"` or
+  `.{ "name", .{ .param = value } }` on the node, clip tracks `.@"material.param"`; pass custom shaders' layout files with
+  `UiBakeOptions.material_layouts = &.{host.materialLayout(module)}`. Each node has its own copy of the values;
+  `tree.setMaterialParam(node, @offsetOf(module.Params, "x"), v)` changes one from code. `engine.ui` draws them; by hand,
+  `gpu.UiMaterials` fills `UiLayer.materials` (`docs/ui-stack.md` "Materials", `docs/host.md` "Materials on UI nodes").
+  Recompile custom shaders once (`-Dregenerate-materials`) for the layout file and the masked variants; without the
+  latter a mask over the material fails with `error.UnmaskableMaterial`.
 - Live reload in Debug desktop builds: `host.shader_reload` ([workflow.md](workflow.md)).
 - Never commit hand-compiled `.spv`/`.msl` made outside `addMaterialShader`; the module checks the ABI at registration
   (`error.MaterialAbiMismatch`).
