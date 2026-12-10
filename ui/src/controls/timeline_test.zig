@@ -98,4 +98,6 @@ test "easeCurve: dots inside the box, rising for an ease in and overshooting for
     for (out[0..m]) |d| top = @min(top, d.rect.y);
     try testing.expect(top < out[m - 1].rect.y);
     try testing.expectEqual(@as(usize, 0), tl.easeCurve(.linear, .{ .x = 0, .y = 0, .w = 1, .h = 10 }, .white, &out));
+    // One dot is no curve.
+    try testing.expectEqual(@as(usize, 0), tl.easeCurve(.linear, box, .white, out[0..1]));
 }

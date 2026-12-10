@@ -147,7 +147,7 @@ pub fn snapDelta(raw: f32, edges: []const f32, candidates: []const f32, threshol
 /// Draws `ease` as dots inside `box` (y down; 0 at the bottom of the box, 1 at its top, with room for an overshoot of
 /// a quarter each way). Returns the rects written, at most `out.len`.
 pub fn easeCurve(ease: Ease, box: Rect, tint: Color, out: []RectFill) usize {
-    if (box.w < 2 or box.h < 2 or out.len == 0) return 0;
+    if (box.w < 2 or box.h < 2 or out.len < 2) return 0;
     const n: usize = @min(out.len, @as(usize, @intFromFloat(std.math.clamp(box.w / 2, 2, 64))));
     const dot: f32 = 2;
     for (0..n) |i| {
@@ -191,15 +191,25 @@ fn rectOf(screen: *ui.Screen, id: Id) !Rect {
     return (try screen.read(id)).rect;
 }
 
-/// A text node whose text is written only when it changes.
+/// A text node whose text is written only when it changes. Text past `cap` bytes (the storage reserved on the node) is
+/// cut on a UTF-8 boundary.
 const Text = struct {
     id: Id,
-    buf: [32]u8 = undefined,
+    cap: usize,
+    buf: [64]u8 = undefined,
     len: usize = 0,
     shown: bool = true,
 
+    fn init(screen: *ui.Screen, id: Id, cap: usize) !Text {
+        std.debug.assert(cap <= 64);
+        try screen.node(id).reserveText(cap, null);
+        return .{ .id = id, .cap = cap };
+    }
+
     fn put(t: *Text, screen: *ui.Screen, s: []const u8) !void {
-        const cut = s[0..@min(s.len, t.buf.len)];
+        var n = @min(s.len, t.cap);
+        while (n < s.len and n > 0 and s[n] & 0xC0 == 0x80) n -= 1;
+        const cut = s[0..n];
         if (!t.shown) {
             try screen.node(t.id).set(.visible, true);
             t.shown = true;
@@ -222,6 +232,8 @@ const Text = struct {
 };
 
 pub const max_labels = 32;
+/// The width the ruler allows per byte of a label or a flag name when it keeps them apart.
+const glyph_w: f32 = 6;
 const max_ruler_rects = 512;
 
 /// The time ruler: ticks every `Ruler.step`, a label on each major tick, the time past the clip's end shaded, marks as
@@ -251,15 +263,9 @@ pub const TimeRuler = struct {
     pub fn init(screen: *ui.Screen, node: Id, labels: []const Id, flags: []const Id, head: ?Id) !TimeRuler {
         var r: TimeRuler = .{ .screen = screen, .node = node, .head = head };
         r.label_len = @min(labels.len, max_labels);
-        for (labels[0..r.label_len], 0..) |id, i| {
-            try screen.node(id).reserveText(16, null);
-            r.labels[i] = .{ .id = id };
-        }
+        for (labels[0..r.label_len], 0..) |id, i| r.labels[i] = try .init(screen, id, 16);
         r.flag_len = @min(flags.len, max_labels);
-        for (flags[0..r.flag_len], 0..) |id, i| {
-            try screen.node(id).reserveText(32, null);
-            r.flags[i] = .{ .id = id };
-        }
+        for (flags[0..r.flag_len], 0..) |id, i| r.flags[i] = try .init(screen, id, 32);
         return r;
     }
 
@@ -269,12 +275,32 @@ pub const TimeRuler = struct {
         r.len += 1;
     }
 
-    /// Draws the ticks, labels and flags of a clip `length` seconds long. `hot` is the mark to highlight.
+    /// Draws the ticks, labels and flags of a clip `length` seconds long. `hot` is the mark to highlight. A tick label that
+    /// would run into a mark's flag is left out: the flag wins.
     pub fn draw(r: *TimeRuler, length: f32, marks: []const Mark, hot: ?usize) !void {
         const box = try rectOf(r.screen, r.node);
         r.len = 0;
         const end_x = r.ruler.x(length);
         if (end_x < box.w) r.push(.{ .x = @max(0, end_x), .y = 0, .w = box.w - @max(0, end_x), .h = box.h }, r.colors.beyond);
+        // The flags first, so the labels can keep off them. Text widths are estimated (`glyph_w` per byte).
+        var flag_end: [max_labels]f32 = undefined;
+        r.flag_count = 0;
+        for (marks, 0..) |m, i| {
+            const px = r.ruler.x(m.t);
+            if (px < -4 or px > box.w) continue;
+            const tint = if (hot == i) r.colors.mark_hot else r.colors.mark;
+            r.push(.{ .x = px, .y = 0, .w = 1, .h = box.h }, tint);
+            r.push(.{ .x = px - 3, .y = 0, .w = 7, .h = 6 }, tint);
+            if (r.flag_count < r.flag_len) {
+                try r.flags[r.flag_count].put(r.screen, m.name);
+                try r.flags[r.flag_count].place(r.screen, px + 5, -1);
+                r.flag_x[r.flag_count] = px;
+                r.flag_mark[r.flag_count] = i;
+                flag_end[r.flag_count] = px + 5 + @as(f32, @floatFromInt(@min(m.name.len, r.flags[r.flag_count].cap))) * glyph_w;
+                r.flag_count += 1;
+            }
+        }
+        for (r.flags[r.flag_count..r.flag_len]) |*f| try f.hide(r.screen);
         const major = r.ruler.step(70);
         const minor = major / 5;
         const first: i64 = @intFromFloat(@floor(r.ruler.start / minor));
@@ -291,28 +317,19 @@ pub const TimeRuler = struct {
             if (is_major and used < r.label_len) {
                 var buf: [16]u8 = undefined;
                 const text = formatSeconds(&buf, t, major);
-                try r.labels[used].put(r.screen, text);
-                try r.labels[used].place(r.screen, px + 3, 0);
-                used += 1;
+                const x0 = px + 3;
+                const x1 = x0 + @as(f32, @floatFromInt(text.len)) * glyph_w;
+                const clear = for (r.flag_x[0..r.flag_count], flag_end[0..r.flag_count]) |fx, fe| {
+                    if (x0 < fe and x1 > fx - 3) break false;
+                } else true;
+                if (clear) {
+                    try r.labels[used].put(r.screen, text);
+                    try r.labels[used].place(r.screen, x0, 0);
+                    used += 1;
+                }
             }
         }
         for (r.labels[used..r.label_len]) |*l| try l.hide(r.screen);
-        r.flag_count = 0;
-        for (marks, 0..) |m, i| {
-            const px = r.ruler.x(m.t);
-            if (px < -4 or px > box.w) continue;
-            const tint = if (hot == i) r.colors.mark_hot else r.colors.mark;
-            r.push(.{ .x = px, .y = 0, .w = 1, .h = box.h }, tint);
-            r.push(.{ .x = px - 3, .y = 0, .w = 7, .h = 6 }, tint);
-            if (r.flag_count < r.flag_len) {
-                try r.flags[r.flag_count].put(r.screen, m.name);
-                try r.flags[r.flag_count].place(r.screen, px + 5, -1);
-                r.flag_x[r.flag_count] = px;
-                r.flag_mark[r.flag_count] = i;
-                r.flag_count += 1;
-            }
-        }
-        for (r.flags[r.flag_count..r.flag_len]) |*f| try f.hide(r.screen);
         try r.screen.node(r.node).setRects(r.rects[0..r.len]);
     }
 
@@ -368,10 +385,7 @@ pub const TrackList = struct {
     pub fn init(screen: *ui.Screen, node: Id, names: []const Id, row_h: f32) !TrackList {
         var l: TrackList = .{ .screen = screen, .node = node, .row_h = row_h };
         l.len = @min(names.len, max_rows);
-        for (names[0..l.len], 0..) |id, i| {
-            try screen.node(id).reserveText(64, null);
-            l.names[i] = .{ .id = id };
-        }
+        for (names[0..l.len], 0..) |id, i| l.names[i] = try .init(screen, id, 64);
         return l;
     }
 
