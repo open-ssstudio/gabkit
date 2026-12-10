@@ -1,0 +1,47 @@
+// The timeline dock's sample: a chest that drops, lands, opens and shows its item (`ui-editor --check`, the M7 shot).
+.{
+    .kind = .screen,
+    .name = "Main",
+    .canvas = .{ 400, 300 },
+    .root = .{
+        .name = "Root",
+        .state = .{ .look = "closed" },
+        .children = .{
+            .{ .name = "Glow", .size = .{ .w = 160, .h = 160 }, .offset = .{ 120, 30 }, .sprite = .{ .tex = "white.png", .tint = "#F5C84C" }, .alpha = 0 },
+            .{
+                .name = "Chest",
+                .size = .{ .w = 120, .h = 80 },
+                .offset = .{ 140, 160 },
+                .sprite = .{ .tex = "white.png", .tint = "#8A5A2B" },
+                .children = .{
+                    .{ .name = "Lid", .size = .{ .w = 120, .h = 28 }, .offset = .{ 0, -28 }, .sprite = .{ .tex = "white.png", .tint = "#B07A3E" } },
+                },
+            },
+            .{ .name = "Item", .size = .{ .w = 40, .h = 40 }, .offset = .{ 180, 110 }, .sprite = .{ .tex = "white.png", .tint = "#7CE0A3" }, .alpha = 0 },
+        },
+    },
+    .states = .{ .look = .{ .closed = .{.{ "Item", .alpha, 0 }}, .opened = .{.{ "Item", .alpha, 255 }} } },
+    // Opening plays the clip (the States tab's scrub plays it too).
+    .transitions = .{ .look = .{ .states = .{ .opened = .{ .clip = "open" } } } },
+    .events = .{ "land", "reveal" },
+    .clips = .{
+        .open = .{
+            .length = 2,
+            .marks = .{ .land = 0.4, .burst = .{ "land", 0.5 } },
+            .tracks = .{
+                .{ "Chest", .offset_y, .{ .{ .dur = 0.4, .from = -140, .to = 0, .ease = .in_quad }, .{ .at = "land", .dur = 0.2, .to = 6, .ease = .out_quad }, .{ .at = .{ "land", 0.2 }, .dur = 0.3, .to = 0, .ease = .out_back } } },
+                .{ "Chest/Lid", .rotation, .{.{ .at = "burst", .dur = 0.5, .wobble = .{ .amount = 6, .hz = 5, .fade = .out } }} },
+                .{ "Glow", .alpha, .{ .{ .at = "burst", .dur = 0.3, .to = 200, .ease = .out_quad }, .{ .at = 1.5, .dur = 0.5, .to = 120 } } },
+                .{ "Item", .alpha, .{.{ .at = "burst", .to = 255 }} },
+            },
+            .uses = .{.{ .clip = "pop", .on = "Item", .at = "burst" }},
+            .keys = .{ .{ .at = "land", .event = "land" }, .{ .at = "burst", .event = "reveal" } },
+        },
+        .pop = .{
+            .length = 0.5,
+            .tracks = .{
+                .{ "", .scale, .{.{ .dur = 0.5, .from = 0.2, .to = 1, .ease = .out_back }} },
+            },
+        },
+    },
+}

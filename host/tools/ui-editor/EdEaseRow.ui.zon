@@ -1,0 +1,21 @@
+// A row of the timeline's ease picker: the ease drawn as a small curve (rects over `Curve`), and its name.
+.{
+    .kind = .component,
+    .name = "EdEaseRow",
+    .root = .{
+        .name = "EdEaseRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 30 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+            .{ .name = "Curve", .size = .{ .w = 44, .h = 26 }, .offset = .{ 4, 2 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -60 }, .h = .{ .percent = 100 } }, .offset = .{ 56, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{ .{ "Bg", .tint, "#16171B" }, .{ "Label", .tint, "#D6D9E0" } },
+            .highlighted = .{ .{ "Bg", .tint, "#2D3039" }, .{ "Label", .tint, "#D6D9E0" } },
+            .selected = .{ .{ "Bg", .tint, "#2D5A9C" }, .{ "Label", .tint, "#FFFFFF" } },
+        },
+    },
+}

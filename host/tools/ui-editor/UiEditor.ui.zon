@@ -1,4 +1,4 @@
-// The UI editor shell (U5b): menu bar, documents and hierarchy on the left, the canvas in the centre over the console, the
+// The UI editor shell (U5b): menu bar, documents and hierarchy on the left, the canvas in the centre over the console and the timeline, the
 // inspector on the right and a status bar, in nested splitters like the editkit demo. Built from `tools/ui-editor/*.ui.zon` only;
 // the viewed project is baked in-process (`ui.HotReload`).
 .{
@@ -72,6 +72,10 @@
             .{ .name = "PickPop", .instance = "EdPickPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "AssetPop", .instance = "EdAssetPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "EasePop", .instance = "EdDropPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            // The timeline dock's clip and speed lists and its ease picker.
+            .{ .name = "TlClipPop", .instance = "EdDropPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "TlSpeedPop", .instance = "EdDropPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "TlEasePop", .instance = "EdEasePop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "Tip", .instance = "EkTip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
         },
     },
