@@ -1,0 +1,153 @@
+// GabKit source SHA-256: 17ef5303fd0bb16f9b467ed9ca0965e77515647925a2c4e8d8b8eaa85a4908f4
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 tint;
+    float phase;
+    float width;
+    float slant;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 region [[user(locn4), flat]];
+};
+
+static inline __attribute__((always_inline))
+float2 materialTextureSize(texture2d_array<float> imageTexture, sampler imageTextureSmplr)
+{
+    return float2(int3(imageTexture.get_width(), imageTexture.get_height(), imageTexture.get_array_size()).xy);
+}
+
+static inline __attribute__((always_inline))
+float2 materialTexel(texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord)
+{
+    return texcoord * materialTextureSize(imageTexture, imageTextureSmplr);
+}
+
+static inline __attribute__((always_inline))
+float4 materialFetch(thread const float2& texel, texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float4& mode)
+{
+    float2 uv = texel / materialTextureSize(imageTexture, imageTextureSmplr);
+    float3 _106 = float3(uv, mode.w);
+    return imageTexture.sample(imageTextureSmplr, _106.xy, uint(rint(_106.z)));
+}
+
+static inline __attribute__((always_inline))
+bool materialInside(thread const float2& texel, thread float4& region)
+{
+    bool _64 = texel.x >= region.x;
+    bool _73;
+    if (_64)
+    {
+        _73 = texel.y >= region.y;
+    }
+    else
+    {
+        _73 = _64;
+    }
+    bool _82;
+    if (_73)
+    {
+        _82 = texel.x < region.z;
+    }
+    else
+    {
+        _82 = _73;
+    }
+    bool _91;
+    if (_82)
+    {
+        _91 = texel.y < region.w;
+    }
+    else
+    {
+        _91 = _82;
+    }
+    return _91;
+}
+
+static inline __attribute__((always_inline))
+float4 materialSource(texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord, thread float4& region, thread float4& mode, thread float4& color)
+{
+    float2 param = materialTexel(imageTexture, imageTextureSmplr, texcoord);
+    float4 c = materialFetch(param, imageTexture, imageTextureSmplr, mode) * color;
+    float2 param_1 = materialTexel(imageTexture, imageTextureSmplr, texcoord);
+    if (!materialInside(param_1, region))
+    {
+        c = float4(0.0);
+    }
+    bool _128 = mode.x == 1.0;
+    bool _136;
+    if (!_128)
+    {
+        _136 = mode.x == 2.0;
+    }
+    else
+    {
+        _136 = _128;
+    }
+    if (_136)
+    {
+        float _140 = c.w;
+        float4 _141 = c;
+        float3 _143 = _141.xyz * _140;
+        c.x = _143.x;
+        c.y = _143.y;
+        c.z = _143.z;
+    }
+    return c;
+}
+
+static inline __attribute__((always_inline))
+float4 materialResult(thread float4& c)
+{
+    float3 _157;
+    if (c.w > 0.0)
+    {
+        _157 = c.xyz / float3(c.w);
+    }
+    else
+    {
+        _157 = float3(0.0);
+    }
+    c.x = _157.x;
+    c.y = _157.y;
+    c.z = _157.z;
+    return c;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _202 [[buffer(0)]], texture2d_array<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.region, in.mode, in.color);
+    float2 uv = (materialTexel(imageTexture, imageTextureSmplr, in.texcoord) - in.region.xy) / fast::max(in.region.zw - in.region.xy, float2(9.9999999747524270787835121154785e-07));
+    float x = uv.x + ((1.0 - uv.y) * _202.slant);
+    float centre = mix(-_202.width, (1.0 + _202.slant) + _202.width, _202.phase);
+    float band = 1.0 - smoothstep(0.0, fast::max(_202.width, 9.9999997473787516355514526367188e-05), abs(x - centre));
+    float4 _235 = c;
+    float _246 = c.w;
+    float _251 = c.w;
+    float3 _253 = fast::min(_235.xyz + (_202.tint.xyz * ((_202.tint.w * band) * _246)), float3(_251));
+    c.x = _253.x;
+    c.y = _253.y;
+    c.z = _253.z;
+    float4 param = c;
+    float4 _264 = materialResult(param);
+    out.pixel = _264;
+    return out;
+}

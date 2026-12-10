@@ -34,7 +34,12 @@ float glowAlphaAt(vec2 texel) {
     vec2 base = floor(p);
     vec2 f = p - base;
     vec2 uv = (base + 1.0) / materialTextureSize();
-#ifdef SPRITE_ARRAY
+#ifdef MATERIAL_GLYPH
+    // A glyph's shape is its red channel; its outline counts as covered.
+    vec4 red = textureGather(imageTexture, vec3(uv, mode.w), 0);
+    vec4 g = vec4(materialGlyphCoverage(red.x, glyphShape.x), materialGlyphCoverage(red.y, glyphShape.x),
+                  materialGlyphCoverage(red.z, glyphShape.x), materialGlyphCoverage(red.w, glyphShape.x));
+#elif defined(SPRITE_ARRAY)
     vec4 g = textureGather(imageTexture, vec3(uv, mode.w), 3);
 #else
     vec4 g = textureGather(imageTexture, uv, 3);

@@ -25,10 +25,12 @@ const sprite_blends = std.enums.values(batch.SpritePipeline);
 const straight_slot = sprite_blends.len;
 
 /// Pipelines of one material shader: world sprites by `[array][straight]`, sprite layers and particle layers by `[straight]`,
-/// and a UI node's material under a soft mask by `[array]` (straight-alpha only; built with the masks).
+/// a UI node's material under a soft mask by `[array]` (straight-alpha only; built with the masks), and a UI text's glyphs
+/// by `[masked]` (the glyph variants; the masked one is built with the masks).
 pub const MaterialPipes = struct {
     world: [2][2]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
     masked: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    glyph: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     instanced: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
 };
@@ -52,6 +54,8 @@ pub fn builtinMaterial() materials.Desc {
         .fragment_straight_array = host.shaders.sprite_material_straight_array,
         .fragment_masked_straight = host.shaders.sprite_material_masked_straight,
         .fragment_masked_straight_array = host.shaders.sprite_material_masked_straight_array,
+        .fragment_glyph = host.shaders.sprite_material_glyph,
+        .fragment_glyph_masked = host.shaders.sprite_material_glyph_masked,
         .samplers = 2,
     };
 }
@@ -246,7 +250,7 @@ pub const Set = struct {
 
     /// Releases the pipelines of materials under a soft mask.
     pub fn releaseMaskedMaterials(set: *Set, device: device_api.Device) void {
-        for (&set.materials) |*pipes| for (&pipes.masked) |*p| {
+        for (&set.materials) |*pipes| for ([_]*?*sdl.SDL_GPUGraphicsPipeline{ &pipes.masked[0], &pipes.masked[1], &pipes.glyph[1] }) |p| {
             if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
             p.* = null;
         };
@@ -264,7 +268,7 @@ pub const Set = struct {
         if (pipes.masked[0] != null) return;
         const straight = desc.fragment_masked_straight orelse return;
         const straight_array = desc.fragment_masked_straight_array orelse return;
-        errdefer for (&pipes.masked) |*p| {
+        errdefer for ([_]*?*sdl.SDL_GPUGraphicsPipeline{ &pipes.masked[0], &pipes.masked[1], &pipes.glyph[1] }) |p| {
             if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
             p.* = null;
         };
@@ -274,6 +278,11 @@ pub const Set = struct {
             const fs = try shader(device, code, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 6, 2, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             slot_pipe.* = try create(device, vs, fs, format, over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA), true);
+        }
+        if (desc.fragment_glyph_masked) |code| {
+            const fs = try shader(device, code, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 6, 2, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            pipes.glyph[1] = try create(device, vs, fs, format, over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA), true);
         }
     }
 
@@ -341,6 +350,11 @@ pub const Set = struct {
                 pipes.instanced[straight] = try create(device, instanced_vs, fs, format, blend, false);
             }
         };
+        if (desc.fragment_glyph) |code| {
+            const fs = try shader(device, code, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, desc.samplers, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            pipes.glyph[0] = try create(device, vs, fs, format, over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA), true);
+        }
         if (set.masked_materials) try set.addMaterialMasked(device, format, slot, desc);
     }
 
@@ -397,6 +411,7 @@ pub const Set = struct {
     pub fn releaseMaterialPipes(device: device_api.Device, pipes: MaterialPipes) void {
         for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         for (pipes.masked) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        for (pipes.glyph) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         for (pipes.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         for (pipes.particles) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
     }
@@ -533,6 +548,7 @@ pub const Set = struct {
 
     /// The pipeline of a UI node's material run under a soft mask (`Run.mask`); the run is a straight-alpha quad run.
     pub fn maskedMaterialFor(set: Set, run: batch.Run, id: materials.MaterialId) *sdl.SDL_GPUGraphicsPipeline {
+        if (run.sample == .glyph_linear or run.sample == .glyph_point) return set.materials[materials.shaderSlot(id).?].glyph[1].?;
         std.debug.assert(run.straight_only and !run.instanced and !run.particles);
         return set.materials[materials.shaderSlot(id).?].masked[@intFromBool(run.array)].?;
     }
@@ -541,6 +557,7 @@ pub const Set = struct {
     pub fn forMaterial(set: Set, run: batch.Run, id: materials.MaterialId) *sdl.SDL_GPUGraphicsPipeline {
         const pipes = set.materials[materials.shaderSlot(id).?];
         const straight = @intFromBool(run.straight_only);
+        if (run.sample == .glyph_linear or run.sample == .glyph_point) return pipes.glyph[0].?;
         if (run.particles) return pipes.particles[straight].?;
         if (run.instanced) return pipes.instanced[straight].?;
         return pipes.world[@intFromBool(run.array)][straight].?;

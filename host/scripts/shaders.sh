@@ -2,7 +2,7 @@
 # Regenerates the committed SPIR-V and MSL (docs/host.md, "Build and tools").
 #   shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC                       every GabKit shader, in host/shaders
 #   shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material SRC.frag --out DIR
-#                                                                one game's sprite-material shader: the six variants,
+#                                                                one game's sprite-material shader: the eight variants,
 #                                                                NAME.abi, NAME.layout.zon (its parameter block) and SHA256SUMS in DIR
 #   shaders.sh --list                                            every GabKit shader as ARTIFACT, SOURCE and DEFINES, tab-separated
 #                                                                (needs no tools; the live reload reads it)
@@ -68,17 +68,18 @@ shaders=$here/shaders
 abi=$(sed -n 's/^#define GABKIT_MATERIAL_ABI \([0-9][0-9]*\).*/\1/p' "$shaders/material.glsl")
 [ -n "$abi" ] || { echo "shaders.sh: material.glsl has no GABKIT_MATERIAL_ABI" >&2; exit 1; }
 
-# A sprite-material fragment shader (it includes material.glsl) is built in six variants, named NAME.frag
+# A sprite-material fragment shader (it includes material.glsl) is built in eight variants, named NAME.frag
 # (premultiplied pipeline), NAME-array.frag (atlas array pages, -DSPRITE_ARRAY), NAME-straight.frag and
-# NAME-straight-array.frag (the straight-alpha pipeline, -DMATERIAL_STRAIGHT), and NAME-masked-straight.frag and
-# NAME-masked-straight-array.frag (a UI node's material under a soft mask, -DMATERIAL_MASKED), each as .spv and .msl,
-# plus NAME.abi.
+# NAME-straight-array.frag (the straight-alpha pipeline, -DMATERIAL_STRAIGHT), NAME-masked-straight.frag and
+# NAME-masked-straight-array.frag (a UI node's material under a soft mask, -DMATERIAL_MASKED), and
+# NAME-glyph-straight-array.frag and NAME-glyph-masked-straight-array.frag (a UI text's glyphs, -DMATERIAL_GLYPH), each
+# as .spv and .msl, plus NAME.abi.
 # The embedded source hash covers the source, material.glsl and anything either includes.
 build_material() {
   src=$1
   dir=$2
   name=$(basename "$src" .frag)
-  for variant in "|" "-array|-DSPRITE_ARRAY" "-straight|-DMATERIAL_STRAIGHT" "-straight-array|-DSPRITE_ARRAY -DMATERIAL_STRAIGHT" "-masked-straight|-DMATERIAL_STRAIGHT -DMATERIAL_MASKED" "-masked-straight-array|-DSPRITE_ARRAY -DMATERIAL_STRAIGHT -DMATERIAL_MASKED"; do
+  for variant in "|" "-array|-DSPRITE_ARRAY" "-straight|-DMATERIAL_STRAIGHT" "-straight-array|-DSPRITE_ARRAY -DMATERIAL_STRAIGHT" "-masked-straight|-DMATERIAL_STRAIGHT -DMATERIAL_MASKED" "-masked-straight-array|-DSPRITE_ARRAY -DMATERIAL_STRAIGHT -DMATERIAL_MASKED" "-glyph-straight-array|-DSPRITE_ARRAY -DMATERIAL_STRAIGHT -DMATERIAL_GLYPH" "-glyph-masked-straight-array|-DSPRITE_ARRAY -DMATERIAL_STRAIGHT -DMATERIAL_MASKED -DMATERIAL_GLYPH"; do
     suffix=${variant%%|*}
     defines=${variant#*|}
     artifact=$dir/$name$suffix.frag

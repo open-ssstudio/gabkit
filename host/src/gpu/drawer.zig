@@ -1807,8 +1807,12 @@ pub const Drawer = struct {
     frame_materials: std.ArrayList(Material) = .empty,
     last_material: ?*const Material = null,
     last_material_index: u16 = 0,
-    /// This frame already logged that its material table was full (`uiMaterialQuad`).
+    /// The material table filled up in this frame (`useUiMaterial`), and the warning about it was logged. It is logged once
+    /// and again only after a frame that fit, so a screen that stays over the limit does not log every frame.
+    material_overflow_frame: bool = false,
     material_overflow_logged: bool = false,
+    /// A UI text drew plain because its material shader has no glyph variant (`uiMaterialGlyph`); logged once.
+    logged_glyph_material: bool = false,
     /// Open-addressing index of `frame_materials` by value (0 is empty: entry 0 is the default and never stored),
     /// cleared when a frame used any material. Twice `max_frame_materials`, so a probe always ends.
     material_index: [2 * materials.max_frame_materials]u16 = @splat(0),
@@ -3062,7 +3066,8 @@ pub const Drawer = struct {
         drawer.frame_materials.items.len = 1;
         drawer.last_material = null;
         drawer.last_material_index = 0;
-        drawer.material_overflow_logged = false;
+        if (!drawer.material_overflow_frame) drawer.material_overflow_logged = false;
+        drawer.material_overflow_frame = false;
         drawer.batch.material = 0;
         drawer.batch.material_pad = 0;
         drawer.instance_count = 0;
@@ -4100,7 +4105,10 @@ pub const Drawer = struct {
         switch (cmd.*) {
             .quad => |q| {
                 const texture = try lookup(display.textures, q.texture);
-                if (q.material != 0) try drawer.uiMaterialQuad(geometry, display, q, texture, sample) else try uiQuad(geometry, q, texture, sample);
+                // A tile window has no room for padding: its source already runs past the texture.
+                if (q.material != 0 and try drawer.useUiMaterial(geometry, display, q.material, texture.layers != 0) and q.isTiled()) geometry.material_pad = 0;
+                defer geometry.material = 0;
+                try uiQuad(geometry, q, texture, sample);
             },
             .solid => |q| geometry.quad(.{
                 .texture = drawer.solid.?,
@@ -4114,7 +4122,12 @@ pub const Drawer = struct {
                 .dst = q.dst,
                 .tint = q.tint,
             }, sample, .{}, q.affine),
-            .nine_slice => |q| geometry.nineSlice(q, try lookup(display.textures, q.texture), sample),
+            .nine_slice => |q| {
+                const texture = try lookup(display.textures, q.texture);
+                if (q.material != 0) _ = try drawer.useUiMaterial(geometry, display, q.material, texture.layers != 0);
+                defer geometry.material = 0;
+                geometry.nineSlice(q, texture, sample);
+            },
             // The view's texture holds premultiplied colour (the scene blends over a transparent clear), so it composites
             // with the premultiplied blend and a premultiplied tint.
             .view3d => |*q| if (drawer.viewThisFrame(q.id)) if (drawer.scene.viewTexture(q.id)) |view| {
@@ -4129,36 +4142,93 @@ pub const Drawer = struct {
             .scissor_push => |clip| try geometry.push(clip),
             .paint_scissor_push => |clip| try geometry.pushPaint(clip.bounds, geometry.paint_slot),
             .scissor_pop => try geometry.pop(),
-            .glyph => |g| try drawer.glyph(geometry, g, display.canvas_scale),
+            .glyph => |*g| if (g.material != 0) try drawer.uiMaterialGlyph(geometry, display, g, display.canvas_scale) else try drawer.glyph(geometry, g.*, display.canvas_scale),
             // A frame-by-frame run that `prepareParticles` records; the cached prefix never holds one.
             .particles => {},
         }
     }
 
-    /// A UI quad with a material (`Quad.material`): drawn like a world sprite with that material, under the command's paint
-    /// pose and soft masks. The quad grows by the material's padding, and a fill or a tile has no room for it. A material
-    /// under a mask needs the masked variant of its shader. Such a layer is never cached (`UiLayer.hasMaterials`), so
-    /// `geometry` is the drawer's own batch, which the material state lives on.
-    fn uiMaterialQuad(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
-        if (q.material > display.materials.len) return error.BadMaterialRef;
-        const m = &display.materials[q.material - 1];
-        // A fill or tile draws plain: the material shaders take one whole quad.
-        if (m.id == .default or q.fill != null or q.isTiled()) return uiQuad(geometry, q, texture, sample);
+    /// Makes the material of a UI command (`material`, one-based into the layer's table) the batch's for the command's
+    /// quads: they draw like world sprites with that material and the straight-alpha blend, under the command's paint pose
+    /// and soft masks. A sprite grows by the material's padding; a nine-slice grows on its outer edges; a fill or tile
+    /// draws its pieces unpadded, each with the whole node as its region. False, and the batch stays plain, for the default
+    /// preset and when the frame's material table is full (logged once, and again only after a frame that fit). A
+    /// material under a mask needs the masked variant of its shader. Such a layer is never cached (`UiLayer.hasMaterials`),
+    /// so `geometry` is the drawer's own batch, which the material state lives on. The caller resets `geometry.material`.
+    fn useUiMaterial(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, material: u16, array: bool) !bool {
+        if (material > display.materials.len) return error.BadMaterialRef;
+        const m = &display.materials[material - 1];
+        if (m.id == .default) return false;
         std.debug.assert(geometry == &drawer.batch);
-        const array = texture.layers != 0;
         drawer.useMaterial(m, .straight_alpha, array) catch |err| switch (err) {
-            // A full frame table never ends the frame: the quad draws with the plain sprite shader.
+            // A full frame table never ends the frame: the command draws with the plain shader.
             error.TooManyMaterials => {
+                drawer.material_overflow_frame = true;
                 if (!drawer.material_overflow_logged) hostlog.scoped(.default).warn("ui: more than {d} distinct materials in one frame; the rest draw without their material", .{materials.max_frame_materials - 1});
                 drawer.material_overflow_logged = true;
-                return uiQuad(geometry, q, texture, sample);
+                return false;
             },
             else => return err,
         };
-        defer geometry.material = 0;
         if (geometry.mask[0] != 0 and !drawer.materials.supportsMasked(m.id, array)) return error.UnmaskableMaterial;
-        const s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
-        geometry.quad(s, sample, .{}, q.affine);
+        return true;
+    }
+
+    /// A glyph of a text node with a material (`Glyph.material`): the material's glyph variant (`-DMATERIAL_GLYPH`) reads
+    /// the atlas as the glyph's shape, so `materialSource()` is the drawn glyph (its fill over its outline, an SDF's
+    /// softness and weight included) and the region is the text node's rectangle (`Glyph.node`). No padding and no shadow.
+    /// A shader compiled before the glyph variants existed draws the text plain, logged once.
+    fn uiMaterialGlyph(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, g: *const draw.Glyph, canvas_scale: f32) !void {
+        if (g.material > display.materials.len) return error.BadMaterialRef;
+        const id = display.materials[g.material - 1].id;
+        if (id != .default and !drawer.materials.supportsGlyph(id, geometry.mask[0] != 0)) {
+            if (!drawer.logged_glyph_material) {
+                drawer.logged_glyph_material = true;
+                hostlog.line(.warn, "GabKit UI: a text's material shader has no glyph variant (compile it again with shaders.sh --material); the text draws plain", .{});
+            }
+            return drawer.glyph(geometry, g.*, canvas_scale);
+        }
+        if (g.dst.w <= 0 or g.dst.h <= 0 or g.src.w <= 0 or g.src.h <= 0) return;
+        if (!try drawer.useUiMaterial(geometry, display, g.material, true)) return drawer.glyph(geometry, g.*, canvas_scale);
+        defer {
+            geometry.material = 0;
+            geometry.region = null;
+        }
+        geometry.material_pad = 0;
+        const array = drawer.arrays[@backingInt(g.mode)];
+        const layer = array.find(g.atlas) orelse return error.BadAtlasId;
+        const texture: Texture = .{ .handle = array.handle.?, .width = array.size.width, .height = array.size.height };
+        // The material vertex stage reads: mode (spread, softness, layer), and the outline packed into whole numbers a float
+        // holds exactly (rgb in 24 bits; alpha and the width in 1/256 texel in 24), and the weight.
+        var style: batch.GlyphStyle = .{};
+        style.layer_and_slot = 1;
+        style.mode = .{ 0, 0, @floatFromInt(layer) };
+        var width: f32 = 0;
+        var outline: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+        if (g.mode == .sdf) {
+            const spread = drawer.options.sdf_spread;
+            const override = drawer.options.sdf_scale_override;
+            const device_factor = if (override) |scale| 1 / scale else g.sdf_texels_per_device_pixel;
+            const canvas_factor = if (override) |scale| canvas_scale / scale else g.sdf_texels_per_canvas;
+            const min_softness = @min(0.01, spread * 0.5);
+            const dynamic = g.paint_slot != 0;
+            const softness = 0.55 * device_factor;
+            style.mode[0] = spread;
+            style.mode[1] = if (!dynamic)
+                std.math.clamp(softness, min_softness, spread - min_softness)
+            else if (override != null) -softness else softness;
+            if (g.outline) |o| {
+                width = if (dynamic) o.width * canvas_factor else @min(o.width * canvas_factor, spread - style.mode[1]);
+                outline = o.color;
+            }
+            style.offset_and_bold[2] = g.sdf_bold;
+        }
+        const rgb: u32 = @as(u32, outline.r) << 16 | @as(u32, outline.g) << 8 | outline.b;
+        const alpha_width: u32 = @as(u32, outline.a) << 16 | @as(u32, @intFromFloat(std.math.clamp(@round(width * 256), 0, 65535)));
+        style.offset_and_bold[0] = @floatFromInt(rgb);
+        style.offset_and_bold[1] = @floatFromInt(alpha_width);
+        geometry.region = batch.Batch.nodeRegion(g.src, g.dst, g.node);
+        geometry.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (g.mode == .sdf or (if (g.affine) |m| !m.snapped else false)) .glyph_linear else .glyph_point, style, g.affine);
     }
 
     /// A UI quad. A tile (`q.tiled`) draws its source as a window onto the whole texture, which runs past it: the window's
@@ -5441,7 +5511,7 @@ pub const Drawer = struct {
     /// One 4-byte-aligned allocation holding every code blob of `desc` (SPIR-V wants word alignment) and a `Desc`
     /// whose slices point into it.
     fn copyMaterialDesc(a: std.mem.Allocator, desc: MaterialDesc) !struct { desc: MaterialDesc, bytes: []align(4) u8 } {
-        const codes = [_]?materials.Code{ desc.fragment, desc.fragment_array, desc.fragment_straight, desc.fragment_straight_array, desc.fragment_masked_straight, desc.fragment_masked_straight_array };
+        const codes = [_]?materials.Code{ desc.fragment, desc.fragment_array, desc.fragment_straight, desc.fragment_straight_array, desc.fragment_masked_straight, desc.fragment_masked_straight_array, desc.fragment_glyph, desc.fragment_glyph_masked };
         var total: usize = desc.name.len;
         if (comptime materials.live) total += desc.source.len;
         for (codes) |code| if (code) |pair| for (pair) |blob| {
@@ -5451,7 +5521,7 @@ pub const Drawer = struct {
         const bytes = try a.alignedAlloc(u8, .@"4", total);
         var at: usize = 0;
         var out = desc;
-        var copies: [6]?materials.Code = undefined;
+        var copies: [codes.len]?materials.Code = undefined;
         for (codes, &copies) |code, *copy| {
             const pair = code orelse {
                 copy.* = null;
@@ -5478,6 +5548,8 @@ pub const Drawer = struct {
         out.fragment_straight_array = copies[3];
         out.fragment_masked_straight = copies[4];
         out.fragment_masked_straight_array = copies[5];
+        out.fragment_glyph = copies[6];
+        out.fragment_glyph_masked = copies[7];
         return .{ .desc = out, .bytes = bytes };
     }
 

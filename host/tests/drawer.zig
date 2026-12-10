@@ -5281,10 +5281,113 @@ test "a custom material is masked without a change to its source, and a shader w
     try std.testing.expect(lit(&unmasked, 48, 48));
     try std.testing.expectError(error.UnmaskableMaterial, m.draw(&.{matQuad(2, .{ 1, 0 }, 0)}, &.{half}, &paints, &materials, &masked));
     try std.testing.expectError(error.BadMaterialRef, m.draw(&.{matQuad(3, .{ 0, 0 }, 0)}, &.{}, &paints, &materials, &masked));
-    // A fill set at run time draws the plain sprite: the material shaders take one whole quad.
-    var filled = matQuad(1, .{ 0, 0 }, 0);
-    filled.quad.fill = .{ .amount = 0.5 };
-    try m.draw(&.{filled}, &.{}, &paints, &materials, &masked);
+}
+
+const SheenParams = extern struct { tint: [4]f32 = .{ 1, 1, 1, 1 }, phase: f32 = 0.5, width: f32 = 0.15, slant: f32 = 0.25 };
+
+fn registerSheen(drawer: *gpu.Drawer) !gpu.MaterialId {
+    return drawer.registerMaterial(.{
+        .name = "sheen",
+        .fragment = host.shaders.sheen,
+        .fragment_array = host.shaders.sheen_array,
+        .fragment_straight = host.shaders.sheen_straight,
+        .fragment_straight_array = host.shaders.sheen_straight_array,
+        .fragment_masked_straight = host.shaders.sheen_masked_straight,
+        .fragment_masked_straight_array = host.shaders.sheen_masked_straight_array,
+        .fragment_glyph = host.shaders.sheen_glyph,
+        .fragment_glyph_masked = host.shaders.sheen_glyph_masked,
+        .abi = gpu.material_abi,
+        .samplers = 1,
+    });
+}
+
+const sheen_node: ui.draw.Rect = .{ .x = 16, .y = 32, .w = 96, .h = 40 };
+const sheen_gray: ui.draw.Color = .{ .r = 110, .g = 110, .b = 110, .a = 255 };
+
+/// The pixels where `got` is lit match `want` within `tolerance`; returns how many were lit.
+fn expectLitMatch(name: []const u8, want: []const u8, got: []const u8, tolerance: i32) !usize {
+    var count: usize = 0;
+    var bad: usize = 0;
+    for (0..mask_size) |y| for (0..mask_size) |x| {
+        if (!lit(got, x, y)) continue;
+        count += 1;
+        for (0..3) |c| {
+            const i = (y * mask_size + x) * 4 + c;
+            if (@abs(@as(i32, want[i]) - @as(i32, got[i])) > tolerance) bad += 1;
+        }
+    };
+    if (bad != 0) std.debug.print("{s}: {d} channels differ\n", .{ name, bad });
+    try std.testing.expectEqual(@as(usize, 0), bad);
+    return count;
+}
+
+test "a material sees the whole node on a nine-slice, a tiled strip and a fill: a sheen crosses them as on one sprite" {
+    var m: MatRig = undefined;
+    try m.init();
+    defer m.deinit();
+    const sheen = try registerSheen(&m.rig.drawer);
+    const materials = [_]gpu.Material{gpu.Material.custom(sheen, SheenParams{}, 0, null)};
+    // Texture 1 (the mask texture slot, unused as a mask here) is a 4 x 4 white image for the nine-slice and the tile.
+    m.mask_texture = try m.rig.drawer.loadRgba(&(@as([64]u8, @splat(255))), 4, 4, 16);
+    var plain: [mask_size * mask_size * 4]u8 = undefined;
+    var got: [mask_size * mask_size * 4]u8 = undefined;
+    try m.draw(&.{.{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .dst = sheen_node, .tint = sheen_gray, .material = 1 } }}, &.{}, &.{}, &materials, &plain);
+    // One band: bright in the middle of the node, the plain grey at its ends.
+    try std.testing.expect(plain[(52 * mask_size + 64) * 4] > 200);
+    try std.testing.expectEqual(@as(u8, 110), plain[(52 * mask_size + 20) * 4]);
+    try std.testing.expectEqual(@as(u8, 110), plain[(52 * mask_size + 108) * 4]);
+
+    try m.draw(&.{.{ .nine_slice = .{ .texture = 1, .src = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .dst = sheen_node, .border = 1, .dst_border = 10, .tint = sheen_gray, .material = 1 } }}, &.{}, &.{}, &materials, &got);
+    try std.testing.expect(maxDifference(&plain, &got) <= 2);
+    try m.draw(&.{.{ .quad = .{ .texture = 1, .src = .{ .x = 0, .y = 0, .w = 13, .h = 5 }, .dst = sheen_node, .tint = sheen_gray, .tiled = true, .material = 1 } }}, &.{}, &.{}, &materials, &got);
+    try std.testing.expect(maxDifference(&plain, &got) <= 2);
+    var filled: ui.draw.Command = .{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .dst = sheen_node, .tint = sheen_gray, .fill = .{ .amount = 0.6 }, .material = 1 } };
+    try m.draw(&.{filled}, &.{}, &.{}, &materials, &got);
+    const shown = try expectLitMatch("radial fill", &plain, &got, 2);
+    try std.testing.expect(shown > 96 * 40 / 2 and shown < 96 * 40 * 7 / 10);
+    filled.quad.fill = .{ .amount = 0.5, .kind = .from_start };
+    try m.draw(&.{filled}, &.{}, &.{}, &materials, &got);
+    _ = try expectLitMatch("bar fill", &plain, &got, 2);
+    // A nine-slice fill keeps the node as its region too.
+    try m.draw(&.{.{ .nine_slice = .{ .texture = 1, .src = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .dst = sheen_node, .border = 1, .dst_border = 10, .tint = sheen_gray, .fill = .{ .amount = 0.7, .kind = .from_start }, .material = 1 } }}, &.{}, &.{}, &materials, &got);
+    _ = try expectLitMatch("nine-slice fill", &plain, &got, 2);
+}
+
+test "a text's material draws every glyph with the text node as its region, and a shader without glyph variants draws it plain" {
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, rig.device, .{ .linear = true, .bitmap = .{ .width = 8, .height = 8, .layers = 1 } });
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const sheen = try registerSheen(&drawer);
+    const old = try drawer.registerMaterial(.{ .name = "sheen-old", .fragment = host.shaders.sheen, .fragment_array = host.shaders.sheen_array, .fragment_straight = host.shaders.sheen_straight, .fragment_straight_array = host.shaders.sheen_straight_array, .abi = gpu.material_abi, .samplers = 1 });
+    const materials = [_]gpu.Material{ gpu.Material.custom(sheen, SheenParams{}, 0, null), gpu.Material.custom(old, SheenParams{}, 0, null) };
+    var font: Font = .{};
+    const full: [64]u8 = @splat(255);
+    const uploads = [_]api.Upload{.{ .atlas = Font.atlas_id, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &full }};
+    const textures = [_]?gpu.Texture{rig.solid};
+    const Draw = struct {
+        fn frame(d: *gpu.Drawer, r: *MaskRig, f: *Font, up: []const api.Upload, commands: []const ui.draw.Command, table: []const gpu.Material, tex: []const ?gpu.Texture, out: *[mask_size * mask_size * 4]u8) !void {
+            _ = try d.render(r.target, .{ .clear = mask_black, .text = .{ .engine = f.engine(), .uploads = up }, .layers = &.{.{ .ui = .{ .commands = commands, .materials = table, .textures = tex } }} });
+            try r.target.readRgba(out);
+        }
+    };
+    var plain: [mask_size * mask_size * 4]u8 = undefined;
+    var got: [mask_size * mask_size * 4]u8 = undefined;
+    try Draw.frame(&drawer, &rig, &font, &uploads, &.{.{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .dst = sheen_node, .tint = sheen_gray, .material = 1 } }}, &materials, &textures, &plain);
+    // Two solid glyphs that tile the node: the band runs across both as across the sprite.
+    const left: ui.draw.Glyph = .{ .atlas = Font.atlas_id, .mode = .bitmap, .src = Font.glyph_size, .dst = .{ .x = 16, .y = 32, .w = 48, .h = 40 }, .tint = sheen_gray, .material = 1, .node = sheen_node };
+    var right = left;
+    right.dst.x = 64;
+    try Draw.frame(&drawer, &rig, &font, &uploads, &.{ .{ .glyph = left }, .{ .glyph = right } }, &materials, &textures, &got);
+    try std.testing.expect(maxDifference(&plain, &got) <= 2);
+    // A shader compiled before the glyph variants: the text draws plain, logged once.
+    var plain_left = left;
+    plain_left.material = 2;
+    try Draw.frame(&drawer, &rig, &font, &uploads, &.{.{ .glyph = plain_left }}, &materials, &textures, &got);
+    try std.testing.expect(drawer.logged_glyph_material);
+    try std.testing.expectEqual(@as(u8, 110), got[(52 * mask_size + 40) * 4]);
 }
 
 test "a UI layer with more distinct materials than a frame holds draws the rest plain instead of failing" {
@@ -5304,6 +5407,13 @@ test "a UI layer with more distinct materials than a frame holds draws the rest 
     // The table holds 255 materials, each starting a run; the 45 past them share one run of the plain sprite.
     try std.testing.expectEqual(@as(usize, gpu.max_frame_materials), stats.draws);
     try std.testing.expect(headless.inner.material_overflow_logged);
+    // The warning stays logged while every frame overflows, and is armed again after a frame that fits.
+    _ = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = &commands, .materials = &materials, .textures = &textures } }} });
+    try std.testing.expect(headless.inner.material_overflow_logged and headless.inner.material_overflow_frame);
+    _ = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = commands[0..1], .materials = &materials, .textures = &textures } }} });
+    try std.testing.expect(headless.inner.material_overflow_logged and !headless.inner.material_overflow_frame);
+    _ = try headless.prepare(128, 128, .{ .layers = &.{.{ .ui = .{ .commands = commands[0..1], .materials = &materials, .textures = &textures } }} });
+    try std.testing.expect(!headless.inner.material_overflow_logged);
 }
 
 test "a UI material layer leaves other frames alone: same digest with an unused table, and warm frames allocate nothing" {

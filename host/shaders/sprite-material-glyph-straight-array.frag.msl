@@ -1,0 +1,447 @@
+// GabKit source SHA-256: 70d78d155e905499cd951d18a7dea29d7ec647d8aae299119ab3145acbc862a1
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Material
+{
+    float4 p0;
+    float4 p1;
+    float4 p2;
+    float4 p3;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 flash [[user(locn3), flat]];
+    float4 region [[user(locn4), flat]];
+    float3 glyphShape [[user(locn5), flat]];
+    float4 glyphOutline [[user(locn6), flat]];
+};
+
+static inline __attribute__((always_inline))
+float materialGlyphCoverage(thread const float& red, thread const float& grow, thread float4& mode, thread float3& glyphShape)
+{
+    if (mode.y == 0.0)
+    {
+        return red;
+    }
+    float _distance = (((red - 0.501960813999176025390625) * (2.0 * mode.y)) + glyphShape.z) + grow;
+    return smoothstep(-mode.z, mode.z, _distance);
+}
+
+static inline __attribute__((always_inline))
+float4 materialSource(texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord, thread float4& mode, thread float3& glyphShape, thread float4& color, thread float4& glyphOutline)
+{
+    float3 _171 = float3(texcoord, mode.w);
+    float red = imageTexture.sample(imageTextureSmplr, _171.xy, uint(rint(_171.z))).x;
+    float param = red;
+    float param_1 = 0.0;
+    float fill = materialGlyphCoverage(param, param_1, mode, glyphShape) * color.w;
+    float4 g = float4(color.xyz * fill, fill);
+    if (glyphShape.x > 0.0)
+    {
+        float param_2 = red;
+        float param_3 = glyphShape.x;
+        float edge = glyphOutline.w * materialGlyphCoverage(param_2, param_3, mode, glyphShape);
+        g += (float4(glyphOutline.xyz * edge, edge) * (1.0 - fill));
+    }
+    return g;
+}
+
+static inline __attribute__((always_inline))
+float2 materialTextureSize(texture2d_array<float> imageTexture, sampler imageTextureSmplr)
+{
+    return float2(int3(imageTexture.get_width(), imageTexture.get_height(), imageTexture.get_array_size()).xy);
+}
+
+static inline __attribute__((always_inline))
+float2 materialTexel(texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord)
+{
+    return texcoord * materialTextureSize(imageTexture, imageTextureSmplr);
+}
+
+static inline __attribute__((always_inline))
+float materialGlyphAlpha(thread const float& red, thread float4& mode, thread float3& glyphShape, thread float4& color, thread float4& glyphOutline)
+{
+    float param = red;
+    float param_1 = 0.0;
+    float fill = materialGlyphCoverage(param, param_1, mode, glyphShape) * color.w;
+    if (glyphShape.x <= 0.0)
+    {
+        return fill;
+    }
+    float param_2 = red;
+    float param_3 = glyphShape.x;
+    return fill + ((glyphOutline.w * materialGlyphCoverage(param_2, param_3, mode, glyphShape)) * (1.0 - fill));
+}
+
+static inline __attribute__((always_inline))
+float materialAlphaAt(thread const float2& texel, texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float4& mode, thread float3& glyphShape, thread float4& color, thread float4& glyphOutline)
+{
+    float3 _157 = float3(texel / materialTextureSize(imageTexture, imageTextureSmplr), mode.w);
+    float param = imageTexture.sample(imageTextureSmplr, _157.xy, uint(rint(_157.z))).x;
+    return materialGlyphAlpha(param, mode, glyphShape, color, glyphOutline);
+}
+
+static inline __attribute__((always_inline))
+float noiseAt(thread const int2& cell)
+{
+    uint h = (uint(cell.x) * 374761393u) + (uint(cell.y) * 668265263u);
+    h = (h ^ (h >> uint(13))) * 1274126177u;
+    h ^= (h >> uint(16));
+    return float(h & 255u) / 256.0;
+}
+
+static inline __attribute__((always_inline))
+float glowAlphaAt(thread const float2& texel, texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float4& mode, thread float3& glyphShape, thread float4& region)
+{
+    float2 p = texel - float2(0.5);
+    float2 base = floor(p);
+    float2 f = p - base;
+    float2 uv = (base + float2(1.0)) / materialTextureSize(imageTexture, imageTextureSmplr);
+    float3 _344 = float3(uv, mode.w);
+    float4 red = imageTexture.gather(imageTextureSmplr, _344.xy, uint(rint(_344.z)), int2(0), component::x);
+    float param = red.x;
+    float param_1 = glyphShape.x;
+    float param_2 = red.y;
+    float param_3 = glyphShape.x;
+    float param_4 = red.z;
+    float param_5 = glyphShape.x;
+    float param_6 = red.w;
+    float param_7 = glyphShape.x;
+    float4 g = float4(materialGlyphCoverage(param, param_1, mode, glyphShape), materialGlyphCoverage(param_2, param_3, mode, glyphShape), materialGlyphCoverage(param_4, param_5, mode, glyphShape), materialGlyphCoverage(param_6, param_7, mode, glyphShape));
+    float2 c0 = base + float2(0.5);
+    float2 c1 = base + float2(1.5);
+    bool _391 = c0.x >= region.x;
+    bool _399;
+    if (_391)
+    {
+        _399 = c0.x < region.z;
+    }
+    else
+    {
+        _399 = _391;
+    }
+    float _400;
+    if (_399)
+    {
+        _400 = 1.0 - f.x;
+    }
+    else
+    {
+        _400 = 0.0;
+    }
+    float x0 = _400;
+    bool _413 = c1.x >= region.x;
+    bool _421;
+    if (_413)
+    {
+        _421 = c1.x < region.z;
+    }
+    else
+    {
+        _421 = _413;
+    }
+    float _422;
+    if (_421)
+    {
+        _422 = f.x;
+    }
+    else
+    {
+        _422 = 0.0;
+    }
+    float x1 = _422;
+    bool _434 = c0.y >= region.y;
+    bool _442;
+    if (_434)
+    {
+        _442 = c0.y < region.w;
+    }
+    else
+    {
+        _442 = _434;
+    }
+    float _443;
+    if (_442)
+    {
+        _443 = 1.0 - f.y;
+    }
+    else
+    {
+        _443 = 0.0;
+    }
+    float y0 = _443;
+    bool _456 = c1.y >= region.y;
+    bool _464;
+    if (_456)
+    {
+        _464 = c1.y < region.w;
+    }
+    else
+    {
+        _464 = _456;
+    }
+    float _465;
+    if (_464)
+    {
+        _465 = f.y;
+    }
+    else
+    {
+        _465 = 0.0;
+    }
+    float y1 = _465;
+    return ((((g.w * x0) * y0) + ((g.z * x1) * y0)) + ((g.y * x1) * y1)) + ((g.x * x0) * y1);
+}
+
+static inline __attribute__((always_inline))
+bool crackAt(thread const float2& local, thread const float& damage, texture2d<float> auxTexture, sampler auxTextureSmplr)
+{
+    int2 size = int2(auxTexture.get_width(), auxTexture.get_height());
+    int2 cell = int2(floor(local));
+    int2 wrapped = cell - (size * int2(floor((float2(cell) + float2(0.5)) / float2(size))));
+    return auxTexture.read(uint2(wrapped), 0).x > (1.0 - damage);
+}
+
+static inline __attribute__((always_inline))
+float4 materialResult(thread float4& c)
+{
+    float3 _228;
+    if (c.w > 0.0)
+    {
+        _228 = c.xyz / float3(c.w);
+    }
+    else
+    {
+        _228 = float3(0.0);
+    }
+    c.x = _228.x;
+    c.y = _228.y;
+    c.z = _228.z;
+    return c;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Material& _504 [[buffer(0)]], texture2d_array<float> imageTexture [[texture(0)]], texture2d<float> auxTexture [[texture(1)]], sampler imageTextureSmplr [[sampler(0)]], sampler auxTextureSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    int kind = int(_504.p0.w + 0.5);
+    float t = fast::clamp(_504.p0.x + in.flash.w, 0.0, 1.0);
+    float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.mode, in.glyphShape, in.color, in.glyphOutline);
+    if (kind == 1)
+    {
+        float4 _525 = c;
+        float _532 = c.w;
+        float3 _536 = mix(_525.xyz, _504.p1.xyz * _532, float3(t));
+        c.x = _536.x;
+        c.y = _536.y;
+        c.z = _536.z;
+    }
+    else
+    {
+        if (kind == 2)
+        {
+            if (_504.p0.y < 0.5)
+            {
+                float4 m = float4((c.xyz * _504.p1.xyz) * _504.p1.w, c.w * _504.p1.w);
+                c = mix(c, m, float4(t));
+            }
+            else
+            {
+                float4 _579 = c;
+                float _588 = c.w;
+                float _594 = c.w;
+                float3 _596 = fast::min(_579.xyz + (((_504.p1.xyz * _504.p1.w) * _588) * t), float3(_594));
+                c.x = _596.x;
+                c.y = _596.y;
+                c.z = _596.z;
+            }
+        }
+        else
+        {
+            if (kind == 3)
+            {
+                if (c.w < 1.0)
+                {
+                    float width = fast::clamp(_504.p0.y, 0.0, 4.0);
+                    int rings = int(ceil(width));
+                    float2 at = materialTexel(imageTexture, imageTextureSmplr, in.texcoord);
+                    float reach = 0.0;
+                    for (int k = 1; k <= rings; k++)
+                    {
+                        float r = (width * float(k)) / float(rings);
+                        for (int dy = -1; dy <= 1; dy++)
+                        {
+                            for (int dx = -1; dx <= 1; dx++)
+                            {
+                                if ((dx == 0) && (dy == 0))
+                                {
+                                    continue;
+                                }
+                                float2 param = at + (float2(float(dx), float(dy)) * r);
+                                reach = fast::max(reach, materialAlphaAt(param, imageTexture, imageTextureSmplr, in.mode, in.glyphShape, in.color, in.glyphOutline));
+                            }
+                        }
+                    }
+                    float oa = (_504.p1.w * reach) * t;
+                    c += (float4(_504.p1.xyz * oa, oa) * (1.0 - c.w));
+                }
+            }
+            else
+            {
+                if (kind == 4)
+                {
+                    float2 local = materialTexel(imageTexture, imageTextureSmplr, in.texcoord) - in.region.xy;
+                    float cell = fast::max(_504.p0.z, 1.0);
+                    int2 param_1 = int2(floor(local / float2(cell)));
+                    float n = noiseAt(param_1);
+                    float band = _504.p0.y * fast::min(1.0, 4.0 * t);
+                    if (n < t)
+                    {
+                        c = float4(0.0);
+                    }
+                    else
+                    {
+                        if (n < (t + band))
+                        {
+                            float4 _755 = c;
+                            float _761 = c.w;
+                            float3 _766 = mix(_755.xyz, _504.p1.xyz * _761, float3(_504.p1.w));
+                            c.x = _766.x;
+                            c.y = _766.y;
+                            c.z = _766.z;
+                        }
+                    }
+                }
+                else
+                {
+                    if (kind == 5)
+                    {
+                        int2 lutSize = int2(auxTexture.get_width(), auxTexture.get_height());
+                        float _787;
+                        if (c.w > 0.0)
+                        {
+                            _787 = c.x / c.w;
+                        }
+                        else
+                        {
+                            _787 = 0.0;
+                        }
+                        float index = _787;
+                        float2 uv = float2(((index * (float(lutSize.x) - 1.0)) + 0.5) / float(lutSize.x), (_504.p0.y + 0.5) / float(lutSize.y));
+                        float4 lut = auxTexture.sample(auxTextureSmplr, uv);
+                        float4 _821 = c;
+                        float _826 = c.w;
+                        float3 _830 = mix(_821.xyz, lut.xyz * _826, float3(t));
+                        c.x = _830.x;
+                        c.y = _830.y;
+                        c.z = _830.z;
+                    }
+                    else
+                    {
+                        if (kind == 6)
+                        {
+                            float luma = dot(c.xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+                            float4 _851 = c;
+                            float3 _857 = mix(_851.xyz, float3(luma), float3(t));
+                            c.x = _857.x;
+                            c.y = _857.y;
+                            c.z = _857.z;
+                        }
+                        else
+                        {
+                            if (kind == 7)
+                            {
+                                float core = fast::max(_504.p0.y, 0.0);
+                                float reach_1 = core + fast::max(_504.p0.z, 0.0);
+                                float strength = (_504.p1.w * t) * in.color.w;
+                                float own = c.w / fast::max(in.color.w, 9.9999997473787516355514526367188e-05);
+                                if (((own < 1.0) && (reach_1 > 0.0)) && (strength > 0.0))
+                                {
+                                    float2 at_1 = materialTexel(imageTexture, imageTextureSmplr, in.texcoord);
+                                    float spin = 6.283185482025146484375 * fract(52.98291778564453125 * fract(dot(gl_FragCoord.xy, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+                                    float2 dir = float2(cos(spin), sin(spin));
+                                    float share = 0.0;
+                                    for (int i = 0; i < 32; i++)
+                                    {
+                                        float r2 = (float(i) + 0.5) / 32.0;
+                                        float2 param_2 = at_1 + (dir * (sqrt(r2) * reach_1));
+                                        share += (glowAlphaAt(param_2, imageTexture, imageTextureSmplr, in.mode, in.glyphShape, in.region) * (1.0 - r2));
+                                        dir = float2((dir.x * (-0.737368881702423095703125)) - (dir.y * 0.675490319728851318359375), (dir.x * 0.675490319728851318359375) + (dir.y * (-0.737368881702423095703125)));
+                                    }
+                                    share /= 16.0;
+                                    float x = fast::min(core / reach_1, 0.999000012874603271484375);
+                                    float edgeShare = fast::max((acos(x) - ((x * (1.0 + (0.666666686534881591796875 * (1.0 - (x * x))))) * sqrt(1.0 - (x * x)))) / 3.1415927410125732421875, 0.0199999995529651641845703125);
+                                    float oa_1 = strength * smoothstep(0.0, 1.0, share / edgeShare);
+                                    c += (float4(_504.p1.xyz * oa_1, oa_1) * (1.0 - c.w));
+                                }
+                            }
+                            else
+                            {
+                                if (kind == 8)
+                                {
+                                    float2 local_1 = ((materialTexel(imageTexture, imageTextureSmplr, in.texcoord) - floor((in.region.xy + in.region.zw) * 0.5)) + floor(float2(int2(auxTexture.get_width(), auxTexture.get_height())) * 0.5)) + _504.p0.yz;
+                                    float damage = fast::clamp(_504.p0.x, 0.0, 1.0);
+                                    bool _1065 = damage > 0.0;
+                                    bool _1071;
+                                    if (_1065)
+                                    {
+                                        _1071 = c.w > 0.0;
+                                    }
+                                    else
+                                    {
+                                        _1071 = _1065;
+                                    }
+                                    if (_1071)
+                                    {
+                                        float2 param_3 = local_1;
+                                        float param_4 = damage;
+                                        if (crackAt(param_3, param_4, auxTexture, auxTextureSmplr))
+                                        {
+                                            float4 _1081 = c;
+                                            float _1087 = c.w;
+                                            float3 _1092 = mix(_1081.xyz, _504.p1.xyz * _1087, float3(_504.p1.w));
+                                            c.x = _1092.x;
+                                            c.y = _1092.y;
+                                            c.z = _1092.z;
+                                        }
+                                        else
+                                        {
+                                            float2 param_5 = local_1 - float2(1.0);
+                                            float param_6 = damage;
+                                            if (crackAt(param_5, param_6, auxTexture, auxTextureSmplr))
+                                            {
+                                                float4 _1109 = c;
+                                                float _1115 = c.w;
+                                                float3 _1120 = mix(_1109.xyz, _504.p2.xyz * _1115, float3(_504.p2.w));
+                                                c.x = _1120.x;
+                                                c.y = _1120.y;
+                                                c.z = _1120.z;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    float4 param_7 = c;
+    float4 _1131 = materialResult(param_7);
+    out.pixel = _1131;
+    return out;
+}

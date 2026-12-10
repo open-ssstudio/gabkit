@@ -261,6 +261,10 @@ pub const Batch = struct {
     /// needs around each sprite. The drawer sets them around one draw and restores zero.
     material: u16 = 0,
     material_pad: u8 = 0,
+    /// The region a material sees for the next `quad` or `piece` (bounds in texels, `x0, y0, x1, y1`), in place of the
+    /// sprite's source: the whole node's rectangle in the texels of one cell of it (a nine-slice cell, a glyph), so a
+    /// material reads one surface across the node. Null is the source. The drawer sets it around one command.
+    region: ?[4]f32 = null,
     /// The soft masks of the next `quad` runs (`Run.mask`); the drawer sets them around one UI command and restores zero.
     mask: draw.MaskRefs = draw.no_masks,
     /// The next `quad` run is a point light (`pointLight` sets and restores it).
@@ -366,10 +370,15 @@ pub const Batch = struct {
                 };
                 // A material or sharp shader clamps to the sprite's region (bounds in texels, in the shadow slot, which
                 // only glyphs read).
-                if (batch.material != 0 or sample.isSharp())
+                if (batch.material != 0 and batch.region != null)
+                    style.shadow = batch.region.?
+                else if (batch.material != 0 or sample.isSharp())
                     style.shadow = .{ @min(s.src.x, s.src.x + s.src.w), @min(s.src.y, s.src.y + s.src.h), @max(s.src.x, s.src.x + s.src.w), @max(s.src.y, s.src.y + s.src.h) };
             },
-            .glyph_point, .glyph_linear => {},
+            // A glyph with a material carries the text node's region in the same slot (`Drawer.uiMaterialGlyph`).
+            .glyph_point, .glyph_linear => if (batch.material != 0) {
+                style.shadow = batch.region.?;
+            },
         }
         style.layer_and_slot |= @as(u32, batch.paint_slot) << 16;
         return .{ .sample = sample, .pipeline = pipeline, .straight = straight, .clip = clip };
@@ -591,18 +600,64 @@ pub const Batch = struct {
         return run;
     }
 
-    /// Draws a nine-slice, cut to `q.fill` when it has one.
+    /// Draws a nine-slice, cut to `q.fill` when it has one. Under a material every cell sees the whole nine-slice as its
+    /// region (`nodeRegion`), and the padding grows only the outer edges, so the cells still meet.
     pub fn nineSlice(batch: *Batch, q: draw.NineSlice, texture: Texture, sample: Sample) void {
         const sx, const sy = q.sourceEdges();
         const dx, const dy = q.destinationEdges();
+        const pad: f32 = @floatFromInt(batch.material_pad);
+        batch.material_pad = 0;
+        defer {
+            batch.material_pad = @intFromFloat(pad);
+            batch.region = null;
+        }
         for (0..3) |y| for (0..3) |x| {
-            const src: Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
-            const dst: Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
+            var src: Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
+            var dst: Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
             // A mirrored axis has negative source extents; an empty cell has none.
             if (src.w == 0 or src.h == 0 or dst.w <= 0 or dst.h <= 0) continue;
+            if (batch.material != 0) {
+                batch.region = nodeRegion(src, dst, q.dst);
+                // A fill's pieces take no padding, as a filled sprite's do.
+                if (pad != 0 and q.fill == null) {
+                    growSides(&src.x, &src.w, &dst.x, &dst.w, pad, x == 0, x == 2);
+                    growSides(&src.y, &src.h, &dst.y, &dst.h, pad, y == 0, y == 2);
+                }
+            }
             const cell: Sprite = .{ .src = src, .dst = dst, .texture = texture, .tint = q.tint };
             if (q.fill) |f| batch.filled(cell, sample, q.affine, f, q.dst, false) else batch.quad(cell, sample, .{}, q.affine);
         };
+    }
+
+    /// The texel bounds `x0, y0, x1, y1` that rectangle `node` covers under the map that takes `dst` to `src`: what a
+    /// material sees as the region of one cell of a nine-slice or one glyph of a text, so `(materialTexel() - region.xy) /
+    /// (region.zw - region.xy)` runs 0 to 1 across the whole node in every cell. For a plain sprite (`dst` is `node`) it is
+    /// the source rectangle.
+    pub fn nodeRegion(src: Rect, dst: Rect, node: Rect) [4]f32 {
+        const kx = src.w / dst.w;
+        const ky = src.h / dst.h;
+        const x0 = src.x + (node.x - dst.x) * kx;
+        const x1 = src.x + (node.x + node.w - dst.x) * kx;
+        const y0 = src.y + (node.y - dst.y) * ky;
+        const y1 = src.y + (node.y + node.h - dst.y) * ky;
+        return .{ @min(x0, x1), @min(y0, y1), @max(x0, x1), @max(y0, y1) };
+    }
+
+    /// `grow` on the near side, the far side or both, by `pad` texels and the same distance in the destination's scale.
+    fn growSides(sx: *f32, sw: *f32, dx: *f32, dw: *f32, pad: f32, near: bool, far: bool) void {
+        if (sw.* == 0) return;
+        const ratio = dw.* / sw.*;
+        const sign: f32 = if (sw.* < 0) -1 else 1;
+        if (near) {
+            sx.* -= sign * pad;
+            sw.* += sign * pad;
+            dx.* -= sign * pad * ratio;
+            dw.* += sign * pad * ratio;
+        }
+        if (far) {
+            sw.* += sign * pad;
+            dw.* += sign * pad * ratio;
+        }
     }
 
     /// A sprite or one cell of a nine-slice cut to `fill`, as `ui.fill.piecesPerCell` pieces. `node` is the whole sprite or
