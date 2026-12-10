@@ -2268,3 +2268,68 @@ test "engine headless: a plugin deinit after a failed launch still sees the Worl
     try testing.expectError(error.NoStart, engine.headless(WorldReader, testing.allocator, .{}));
     try testing.expect(WorldReader.seen_world);
 }
+
+const PaintGame = struct {
+    pub const config = Probe.config;
+    pub const World = Probe.World;
+    var skip = false;
+    var pushed_over: bool = false;
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+        try app.replace(engine.render, Spy);
+    }
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+    pub fn draw(_: *const World, f: *engine.Frame) !void {
+        if (pushed_over) try f.screens.push(.{ .commands = &.{}, .paint_table = &.{} });
+        if (skip) f.skipPresent();
+    }
+};
+
+var paint_loads: u32 = 0;
+
+fn countLoad(_: ?*anyopaque, _: *engine.Ctx, _: host.ui.draw.CommandList, _: []?gpu.Texture) anyerror!void {
+    paint_loads += 1;
+}
+
+test "engine ui: screens paint after the game's draw, and a frame that skips its present paints nothing" {
+    const loop = try testing.allocator.create(Loop(PaintGame));
+    defer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .hz = 10 });
+    defer loop.teardown();
+    var ts: host.agent.TestUi = undefined;
+    try ts.init(.{ 100, 200 });
+    defer ts.deinit();
+    var ctx = loop.core.context();
+    const ui = ctx.get(engine.ui).?;
+    try ui.attach(&ctx, &ts.screen, .{ .load = countLoad });
+    // The ui plugin reads only the metrics of the host context (and the agent's screen list, which is empty here).
+    var hc: host.app.Context = undefined;
+    hc.metrics = .{ .pixels = .{ 100, 200 }, .window = .{ 100, 200 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 };
+    hc.agent = .{ .gpa = testing.allocator };
+    defer hc.agent.screens.deinit(testing.allocator);
+    loop.app.host = &hc;
+    defer loop.app.host = null;
+    const spy = loop.core.context().get(Spy).?;
+    paint_loads = 0;
+    PaintGame.pushed_over = false;
+
+    PaintGame.skip = true;
+    try loop.frameOnce(.{ 100, 200 }, 0, 0);
+    try testing.expectEqual(@as(u32, 0), paint_loads);
+    try testing.expectEqual(@as(u32, 0), spy.presents);
+
+    // The next frame presents: the screen paints once and nothing the skipped frame did is missing.
+    PaintGame.skip = false;
+    try loop.frameOnce(.{ 100, 200 }, 0, 0);
+    try testing.expectEqual(@as(u32, 1), paint_loads);
+    try testing.expectEqual(@as(u32, 1), spy.presents);
+    try testing.expectEqual(@as(usize, 1), spy.kind_count);
+    try testing.expectEqual(@as(u8, 'u'), spy.kinds[0]);
+
+    // A screen the game's draw pushes still lands over the ui plugin's: the reserved layer keeps its place.
+    PaintGame.pushed_over = true;
+    try loop.frameOnce(.{ 100, 200 }, 0, 0);
+    try testing.expectEqual(@as(u32, 2), paint_loads);
+    try testing.expectEqual(@as(usize, 2), spy.kind_count);
+}
