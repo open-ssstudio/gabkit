@@ -23,6 +23,7 @@ pub const exit_info = @import("src/exit_info.zig");
 pub const surface = @import("src/surface.zig");
 /// Vibration: `play(id)` and `oneShot` (docs/host.md "Haptics").
 pub const haptics = @import("src/haptics.zig");
+pub const pad = @import("src/pad.zig");
 /// Online and metered state of the default network, as a hint (docs/host.md "Connectivity").
 pub const connectivity = @import("src/connectivity.zig");
 /// Local notifications: permission, scheduling and which notification opened the app (docs/host.md "Local notifications").
@@ -97,6 +98,8 @@ pub const asset_reload = @import("src/asset_reload.zig");
 pub const shader_reload = @import("src/shader_reload.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
+/// Baked scenes on the host: `scene.Draw` turns a scene's meshes, sprites, lights and particles into draw rows (docs/scene.md).
+pub const scene = @import("src/scene.zig");
 /// Built-in cube, sphere and plane meshes as GKMS blobs (placeholders, tests, demos).
 pub const shapes = @import("src/gpu/shapes.zig");
 /// The headless 3D maths (`Camera`, `Mat4`, `Aabb`, ...) and the GKMS mesh format, as `Layer.scene3d` and `Drawer.loadMesh` take them.
@@ -273,6 +276,7 @@ test {
         _ = @import("src/devtools/panel_test.zig");
         _ = @import("src/devtools/call_tree.zig");
         _ = @import("src/devtools/agent_bridge.zig");
+        _ = @import("src/devtools/motion_list.zig");
         _ = devtools.builtins;
     }
     _ = @import("src/agent/script.zig");
@@ -296,6 +300,7 @@ test {
     _ = asset_reload;
     _ = shader_reload;
     _ = gpu;
+    _ = scene;
     _ = shapes;
     _ = profiler;
     _ = power;
@@ -304,6 +309,7 @@ test {
     _ = surface;
     _ = gestures;
     _ = haptics;
+    _ = pad;
     _ = connectivity;
     _ = notifications;
     _ = @import("src/open_url.zig");

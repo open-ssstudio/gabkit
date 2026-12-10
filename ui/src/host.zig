@@ -9,6 +9,8 @@ const schema = @import("schema.zig");
 const fonts = @import("fonts.zig");
 const motion_bind = @import("motion_bind.zig");
 const text_fx = @import("text_fx.zig");
+/// Clip playback (docs/ui-stack.md, "Playing clips").
+pub const clip = @import("clip.zig");
 const text = @import("gk_ui_text_api");
 const Allocator = std.mem.Allocator;
 /// Stable 64-bit node identifier for the lifetime of a live node.
@@ -247,12 +249,96 @@ pub const Screen = struct {
         return s.runtime.fx_stats;
     }
 
-    /// Advance state-change transitions by `dt` seconds, the unit of the host tick. Allocation-free.
-    /// A zero, negative or NaN `dt` does nothing; infinity finishes every transition. A view's show or hide is
-    /// complete when `transitioning(root)` is false, checked right after `setState` (nothing may have started) and
-    /// after each step.
+    /// Advance state-change transitions and clips by `dt` seconds, the unit of the host tick. Allocation-free.
+    /// A zero, negative or NaN `dt` does nothing; infinity finishes every transition and skips every clip that ends to
+    /// its end. A view's show or hide is complete when `transitioning(root)` is false, checked right after `setState`
+    /// (nothing may have started) and after each step. `TransitionStep.clips` says whether a clip still plays.
     pub fn step(s: *Screen, dt: f32) TransitionStep {
-        return s.runtime.stepTransitions(dt);
+        var result = s.runtime.stepTransitions(dt);
+        clip.step(&s.runtime, dt);
+        result.clips = s.runtime.clips.playing();
+        return result;
+    }
+
+    // ---- clips (docs/ui-stack.md, "Playing clips") -------------------------------------------------------------
+
+    /// Plays a clip of the screen's document: `which` is the generated bindings' `Clip` (or its id). It returns at once
+    /// with the pose of its start written; `step` advances it. See `clip.play` for the rules on other writers.
+    pub fn play(s: *Screen, which: anytype, options: clip.Options) clip.Error!clip.Handle {
+        const id: u32 = switch (@typeInfo(@TypeOf(which))) {
+            .@"enum" => @intFromEnum(which),
+            .int, .comptime_int => @intCast(which),
+            else => @compileError("a clip is the bindings' Clip or its id"),
+        };
+        return clip.play(&s.runtime, id, options);
+    }
+
+    /// Plays a clip by name, for tools that have no bindings (an editor, a shot tool).
+    pub fn playNamed(s: *Screen, name: []const u8, options: clip.Options) clip.Error!clip.Handle {
+        const doc = if (options.on) |on|
+            s.runtime.nodes[s.runtime.slot(on) orelse return error.UnknownNode].state_doc orelse return error.UnknownNode
+        else
+            s.runtime.document_index;
+        for (s.runtime.model.documents[doc].clip_names, 0..) |n, i| {
+            if (schema.eql(n, name)) return clip.play(&s.runtime, @intCast(i), options);
+        }
+        return error.UnknownClip;
+    }
+
+    /// Stops advancing the clip; it stays where it is.
+    pub fn pause(s: *Screen, h: clip.Handle) clip.Error!void {
+        try clip.pause(&s.runtime, h);
+    }
+
+    /// Plays a paused clip on from where it stopped (`resume` is a Zig keyword; the name follows `Motions.unpause`).
+    pub fn unpause(s: *Screen, h: clip.Handle) clip.Error!void {
+        try clip.unpause(&s.runtime, h);
+    }
+
+    /// Moves the clip to `seconds` and writes that pose now; keys in between are reported only with `.events = true`.
+    pub fn seek(s: *Screen, h: clip.Handle, seconds: f32, options: clip.SeekOptions) clip.Error!void {
+        try clip.seek(&s.runtime, h, seconds, options);
+    }
+
+    /// Clip seconds per second; negative plays backwards.
+    pub fn setSpeed(s: *Screen, h: clip.Handle, speed: f32) clip.Error!void {
+        try clip.setSpeed(&s.runtime, h, speed);
+    }
+
+    /// Plays the clip the other way from where it is.
+    pub fn reverse(s: *Screen, h: clip.Handle) clip.Error!void {
+        try clip.reverse(&s.runtime, h);
+    }
+
+    /// Jumps to the end (a tap that skips an intro); the keys in between are reported marked `skipped`.
+    pub fn skip(s: *Screen, h: clip.Handle) clip.Error!void {
+        try clip.skip(&s.runtime, h);
+    }
+
+    /// Stops the clip; with `restore` the values it still writes go back to the authored screen's. False for a stale
+    /// handle.
+    pub fn stop(s: *Screen, h: clip.Handle, restore: bool) bool {
+        return clip.stop(&s.runtime, h, restore);
+    }
+
+    /// The clip's time in seconds, or null for a stale handle.
+    pub fn clipTime(s: *const Screen, h: clip.Handle) ?f32 {
+        return clip.timeOf(&s.runtime, h);
+    }
+
+    pub fn clipStatus(s: *const Screen, h: clip.Handle) ?clip.Status {
+        return clip.statusOf(&s.runtime, h);
+    }
+
+    /// The next clip event (a key the playhead passed, or a clip that ended), oldest first. Poll after `step`.
+    pub fn pollClipEvent(s: *Screen) ?clip.Event {
+        return s.runtime.clips.poll();
+    }
+
+    /// Grows the clip table to `players` clips and `events` waiting events, during setup. Nothing to do for a screen
+    /// whose project has no clip.
+    pub fn reserveClips(s: *Screen, players: u32, events: u32) tree.Error!void {
+        try s.runtime.clips.reserve(s.runtime.a, players, events);
     }
 
     /// Whether a transition is running on the subtree of `root`, or anywhere when null.

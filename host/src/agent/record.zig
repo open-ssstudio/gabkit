@@ -68,6 +68,12 @@ pub const Recorder = struct {
         r.cursor = start + 1;
     }
 
+    pub fn pad(r: *Recorder, frame: u32, step: script.PadStep) !void {
+        const start = try r.place(frame);
+        try r.steps.append(r.arena.allocator(), .{ .pad = step });
+        r.cursor = start + 1;
+    }
+
     pub fn text(r: *Recorder, frame: u32, bytes: []const u8) !void {
         const start = try r.place(frame);
         try r.steps.append(r.arena.allocator(), .{ .text = try r.arena.allocator().dupe(u8, bytes) });

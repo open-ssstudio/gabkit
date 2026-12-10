@@ -612,6 +612,8 @@ pub const Fx = struct {
         if (fx.inert or fx.bound == null) return false;
         std.debug.assert(fx.bound == rt);
         const relaid = ui.layout.ensure(rt, view) catch return error.Layout;
+        // Clip keys that burst a particle node start its effect here.
+        for (rt.clips.takeBursts()) |id| fx.play(id) catch {};
         for (fx.nodes.items) |*n| {
             n.live = 0;
             const index = rt.slot(n.id) orelse {

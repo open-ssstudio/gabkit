@@ -93,3 +93,101 @@ test "the jungle variant re-dresses the gate and keeps every key" {
     // The variant keeps the base's export and the landmark's reference to it.
     try testing.expectEqual(ids.scene_beacon_gate_jungle.Exported.BossSpawn.key(), ids.scene_beacon_gate.Exported.BossSpawn.key());
 }
+
+/// A game's World rows for the landmarks, sized up front: what `gk_scene.instantiate` writes into.
+const World = struct {
+    const Placement = struct { origin: gk_scene.Origin, world: gk_scene.Mat4, mesh: u64, block_half: [2]u8, fire: bool };
+    const Glow = struct { origin: gk_scene.Origin, at: [3]f32, range: f32 };
+
+    placements: [64]Placement = undefined,
+    placement_count: u32 = 0,
+    glows: [32]Glow = undefined,
+    glow_count: u32 = 0,
+    /// The landmark roots, each with a boss spawn.
+    bosses: [4]gk_scene.Origin = undefined,
+    boss_count: u32 = 0,
+
+    const Spawner = struct {
+        pub fn prop(w: *World, at: gk_scene.Placed, p: types.Prop) !void {
+            if (w.placement_count == w.placements.len) return error.TooManyPlacements;
+            w.placements[w.placement_count] = .{ .origin = at.origin, .world = at.world, .mesh = 0, .block_half = p.block_half, .fire = p.fire };
+            w.placement_count += 1;
+        }
+        // Declared after `prop`, so on an object with both it runs second and fills in the row `prop` made.
+        pub fn mesh(w: *World, at: gk_scene.Placed, m: gk_scene.Mesh) !void {
+            if (w.placement_count == 0 or w.placements[w.placement_count - 1].origin.key != at.key) return;
+            w.placements[w.placement_count - 1].mesh = m.asset.id;
+        }
+        pub fn light(w: *World, at: gk_scene.Placed, l: gk_scene.Light) !void {
+            if (w.glow_count == w.glows.len) return error.TooManyLights;
+            const p = at.world.transformPoint(.zero);
+            w.glows[w.glow_count] = .{ .origin = at.origin, .at = .{ p.x, p.y, p.z }, .range = l.range };
+            w.glow_count += 1;
+        }
+        pub fn landmark(w: *World, at: gk_scene.Placed, l: types.Landmark) !void {
+            if (l.boss_spawn.get() == null) return error.NoBossSpawn;
+            w.bosses[w.boss_count] = at.origin;
+            w.boss_count += 1;
+        }
+    };
+
+    /// A digest of every spawned row, in spawn order: the golden for the four landmarks.
+    fn hash(w: *const World) u64 {
+        var h = std.hash.XxHash3.init(0);
+        for (w.placements[0..w.placement_count]) |p| {
+            h.update(std.mem.asBytes(&p.origin));
+            h.update(std.mem.asBytes(&p.world.m));
+            h.update(std.mem.asBytes(&p.mesh));
+            h.update(&p.block_half);
+            h.update(&[_]u8{@intFromBool(p.fire)});
+        }
+        for (w.glows[0..w.glow_count]) |g| h.update(std.mem.asBytes(&g));
+        return h.final();
+    }
+};
+
+test "instantiate the four landmarks into game rows, deterministically" {
+    const landmarks = [_]u64{ ids.Scene.beacon_gate.id(), ids.Scene.bone_shrine.id(), ids.Scene.ruined_keep.id(), ids.Scene.lavafall.id() };
+    var world: World = .{};
+    var transforms: [64]gk_scene.Mat4 = undefined;
+    for (landmarks, 0..) |id, k| {
+        const s = try load(id);
+        // Room is checked first, as the game checks its table sizes.
+        try testing.expect(world.placement_count + try s.count(types.components, .prop) <= world.placements.len);
+        const x: f32 = @floatFromInt(k * 40);
+        try gk_scene.instantiate(s, types.components, World.Spawner, &world, .{ .scene_id = id, .root = .{ .translation = .{ .x = x } }, .transforms = &transforms });
+    }
+    try testing.expectEqual(@as(u32, 9 + 17 + 15 + 5), world.placement_count);
+    try testing.expectEqual(@as(u32, 4), world.boss_count);
+    for (world.placements[0..world.placement_count]) |p| try testing.expect(p.mesh != 0);
+    // A placement finds its object again by its origin.
+    const first = world.placements[0];
+    try testing.expectEqual(ids.Scene.beacon_gate.id(), first.origin.scene);
+    try testing.expect((try load(first.origin.scene)).find(first.origin.key) != null);
+    try testing.expectEqual(@as(u64, golden_world_hash), world.hash());
+}
+
+/// The digest of the four landmarks spawned side by side. A change to the fixture, the bake or the transform maths moves it:
+/// check the new rows, then update it in the same commit.
+const golden_world_hash = 0xb924_691b_2274_a33a;
+
+test "diff between the gate and its jungle variant: one added object, the re-dressed ones changed" {
+    const base = try load(ids.Scene.beacon_gate.id());
+    const v = try load(ids.Scene.beacon_gate_jungle.id());
+    var buf: [64]gk_scene.Change = undefined;
+    const changes = try gk_scene.diff(base, v, types.components, &buf);
+    var added: u32 = 0;
+    for (changes) |c| {
+        if (c.old == null) {
+            added += 1;
+            try testing.expectEqual(gk_scene.keyOf("Keep1/Vines"), c.key);
+        } else if (c.key == gk_scene.keyOf("Wall1")) {
+            try testing.expect(c.switched and !c.changed and !c.moved);
+        } else if (c.key == gk_scene.keyOf("Keep1") or c.key == gk_scene.keyOf("Brazier1/Glow")) {
+            try testing.expect(c.changed and !c.switched and !c.moved);
+        } else return error.UnexpectedChange;
+    }
+    // The root's landmark points at BossSpawn, whose index the added object moved: by key it is the same reference.
+    try testing.expectEqual(@as(u32, 1), added);
+    try testing.expectEqual(@as(usize, 4), changes.len);
+}

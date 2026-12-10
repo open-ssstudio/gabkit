@@ -70,7 +70,11 @@ pub fn run(w: anytype, action: Action) !void {
         .camera => |preset| try w.action(.set_camera, .{ .preset = preset }),
         .snap_step => {},
         .plain => |name| switch (name) {
-            .place_asset => if (w.asset_choice) |i| try w.placeFromGui(i, .zero),
+            // Greyed out in a scene file, so their shortcuts do nothing there either.
+            .place_asset, .begin_rename, .duplicate, .delete => if (w.doc == null) switch (name) {
+                .place_asset => if (w.asset_choice) |i| try w.placeFromGui(i, .zero),
+                else => try w.action(name, .{}),
+            },
             .set_space => try w.action(name, .{ .local = !w.stage.local }),
             .set_snap => try w.action(name, .{ .enabled = !w.stage.snap.enabled }),
             .set_mode => try w.action(name, .{ .mode = if (w.model.mode == .@"3d") "2d" else "3d" }),

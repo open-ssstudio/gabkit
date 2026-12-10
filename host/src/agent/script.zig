@@ -4,6 +4,7 @@ const app = @import("../app.zig");
 const max_fingers = @import("../../root.zig").input.max_fingers;
 const profiler = @import("../profiler.zig");
 const media = @import("media.zig");
+const pad = @import("../pad.zig");
 const gk_world = @import("gk_world");
 const world_path = gk_world.path;
 const Zoir = std.zig.Zoir;
@@ -37,6 +38,20 @@ pub const Pinch = struct { center: Target, from: f32, to: f32, frames: u32 = 10 
 pub const KeyPress = struct { key: app.Key, shift: bool = false, ctrl: bool = false, alt: bool = false };
 /// An SDL keycode (`SDLK_*`) and `SDL_Keymod` bits, delivered as a raw `.sdl` key event unless `mapKey` claims it.
 pub const RawKey = struct { code: u32, mod: u16 = 0 };
+
+/// One input of the agent's pad (`pad.agent_id`): it reaches the game as the `Event.sdl` gamepad events SDL would send.
+pub const PadStep = union(enum) {
+    /// The pad plugs in. Any other pad step plugs it in first when it is not.
+    connect,
+    disconnect,
+    /// A press: down now, up on the next frame.
+    button: pad.Button,
+    /// The button goes down and stays down (a hold, and the repeat of a held direction), or comes up.
+    button_down: pad.Button,
+    button_up: pad.Button,
+    /// An axis moves to `value` and stays: -1 to 1 for a stick axis (y grows downward), 0 to 1 for a trigger.
+    axis: struct { axis: pad.Axis, value: f32 },
+};
 pub const TextCheck = struct { path: []const u8, equals: []const u8 };
 pub const Call = struct { name: []const u8, args: []const u8 = "" };
 
@@ -182,6 +197,8 @@ pub const Step = union(enum) {
     pinch: Pinch,
     key: KeyPress,
     key_raw: RawKey,
+    /// Input of the agent's pad, delivered as SDL gamepad events (`Event.sdl`).
+    pad: PadStep,
     text: []const u8,
     wait_until: WaitUntil,
     expect: Expect,
@@ -206,6 +223,7 @@ pub const RecordedStep = union(enum) {
     key: KeyPress,
     key_raw: RawKey,
     text: []const u8,
+    pad: PadStep,
 };
 
 /// A recording as a script file.
@@ -433,6 +451,10 @@ pub fn validate(script: Script) ?Problem {
             .pinch => |p| targetProblem(p.center) orelse
                 if (!std.math.isFinite(p.from) or !std.math.isFinite(p.to) or p.from < 0 or p.to < 0) "from and to must be finite and not negative" else if (p.frames == 0) "frames must be at least 1" else null,
             .text => |t| if (t.len > max_text) "text is longer than 1023 bytes" else null,
+            .pad => |q| switch (q) {
+                .axis => |m| if (!std.math.isFinite(m.value) or m.value < -1 or m.value > 1) "an axis value must be between -1 and 1" else null,
+                else => null,
+            },
             .wait_seconds => |s| if (!std.math.isFinite(s) or s < 0 or s > max_wait_seconds) "seconds must be between 0 and 65535" else null,
             .key => |k| switch (k.key) {
                 // mapKey does not take Alt+letter for a shortcut (AltGr typing), so it would arrive as a raw key.
@@ -559,6 +581,28 @@ test "hover and wheel steps parse and validate" {
     try std.testing.expect(validate(.{ .steps = &nan }) != null);
     const both = [_]Step{.{ .hover = .{ .path = "A", .x = 1 } }};
     try std.testing.expect(validate(.{ .steps = &both }) != null);
+}
+
+test "pad steps parse and validate" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const script = try parseText(
+        \\.{ .steps = .{
+        \\    .{ .pad = .connect },
+        \\    .{ .pad = .{ .button = .dpad_down } },
+        \\    .{ .pad = .{ .axis = .{ .axis = .left_x, .value = -0.5 } } },
+        \\    .{ .pad = .disconnect },
+        \\    .{ .pad = .{ .button_down = .south } },
+        \\    .{ .pad = .{ .button_up = .south } },
+        \\} }
+    , &diagnostics, arena.allocator());
+    try std.testing.expectEqual(pad.Button.dpad_down, script.steps[1].pad.button);
+    try std.testing.expectEqual(pad.Button.south, script.steps[4].pad.button_down);
+    try std.testing.expectEqual(@as(f32, -0.5), script.steps[2].pad.axis.value);
+    try std.testing.expectEqual(@as(?Problem, null), validate(script));
+    const loud = [_]Step{.{ .pad = .{ .axis = .{ .axis = .left_x, .value = 2 } } }};
+    try std.testing.expectEqual(@as(usize, 1), validate(.{ .steps = &loud }).?.step);
 }
 
 test "finger steps parse, serialise and validate" {

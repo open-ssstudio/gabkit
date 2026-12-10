@@ -52,25 +52,27 @@ On the development machine (i5-13600KF), with 64,000 motions:
 | Linear f32 tween | 1.0 ns | 1.9 ns |
 | f32 tween with `out_quad` | 1.3 ns | 2.2 ns |
 | vec2 or colour tween | 1.2 ns | 2.3 ns (vec2), 3.8 ns (colour) |
-| Sequence, punch, shake or curve tween | 14.0 ns | 15.4 ns |
+| Sequence, punch, shake or curve tween | 13.0 ns | 14.2 ns |
 
 User instructions per motion and `step` (ReleaseFast, 64,000 motions; with a read of every value in brackets). The
-0.3.0 playback, loop and callback features left the plain path as it was and cost the general path about 26 instructions
-a step (the pause, speed and every-loop checks and the wider evaluation):
+0.3.0 playback, loop and callback features left the plain path as it was. On the general path they first cost about 26
+instructions a step (238.1, the pause, speed and every-loop checks and the wider evaluation); a general slot now keeps
+one byte of timing flags (paused, sped up, flip, delay on every loop, endless sequence), and a root or item with none
+of them set takes a step without those checks, which won back about half of it:
 
 | Kind | 0.2.2 | 0.3.0 |
 |---|---|---|
 | Linear f32 tween | 20.5 (46.5) | 20.5 (46.5) |
 | f32 tween with `out_quad` | 26.0 (54.0) | 26.0 (54.0) |
 | vec2 tween | 23.6 (54.6) | 23.6 (54.6) |
-| colour tween | 23.6 (81.6) | 23.6 (77.6) |
-| Sequence, punch, shake or curve tween | 212.6 (244.8) | 238.1 (273.2) |
-| Half plain, half general | 142.2 (177.1) | 157.3 (191.0) |
+| colour tween | 23.6 (81.6) | 23.6 (80.6) |
+| Sequence, punch, shake or curve tween | 212.6 (244.8) | 226.1 (260.4) |
+| Half plain, half general | 142.2 (177.1) | 150.4 (185.7) |
 
 A plain tween takes about 180 bytes, all allocated in `init` (175 bytes of columns, 4 for the free list and half a byte for
-the bit sets). A general slot takes 104 bytes more, which is why only a quarter of the slots have one by default. A bank of
-64,000 slots with the default pool holds about 206 bytes per slot, and about 180 with `general_capacity = 0`. Give a bank that runs
-many sequences, punches or shakes a bigger `general_capacity`; a bank with `general_capacity = capacity` holds about 284 bytes per slot.
+the bit sets). A general slot takes 103 bytes more, which is why only a quarter of the slots have one by default. A bank of
+64,000 slots with the default pool holds about 205 bytes per slot, and about 180 with `general_capacity = 0`. Give a bank that runs
+many sequences, punches or shakes a bigger `general_capacity`; a bank with `general_capacity = capacity` holds about 283 bytes per slot.
 The callback table (`callback_capacity`, 16 by default) adds about 3 KB per bank.
 
 ### Values
@@ -120,8 +122,8 @@ rounded to f32 and the other lanes read 0. `Spec.from64` and `to64` hold the ful
 
 `duration` (0.3 s), `delay`, `delay_every_loop`, `ease` (`gk.motion.Ease`, default linear), `curve`, `loops` (`.once`,
 `.{ .count = n }`, `.infinite`), `loop_type` (`restart`, `yoyo`, `incremental`, `flip`; incremental and flip are for
-tweens only), `clock` (`.game` or `.real`), `user`, `loop_events`, `frequency`, `damping`, `decay` (ring), `seed`, and
-the callbacks `on_complete`, `on_loop`, `on_cancel`. Items of a sequence take `clock`, `user`, `loop_events` and the
+tweens only), `clock` (`.game` or `.real`), `user`, `loop_events`, `frequency`, `damping`, `decay` (ring), `seed`, the
+callbacks `on_complete`, `on_loop`, `on_cancel`, and `debug_name` (see [Debugging](#debugging)). Items of a sequence take `clock`, `user`, `loop_events` and the
 callbacks from the sequence: non-default values on an item (or on a nested sequence) are `error.InvalidArgument`.
 
 - **Delay:** until the delay ends the motion reads `from` with phase `pending`; the UI adapter writes nothing then.
@@ -237,6 +239,44 @@ start (its own delay included). It is false again early in a restart loop or lat
 timeline stepped in 0.1 s or in one 2.5 s step reads the same. An endless sequence that has no item, or only zero-length
 items, at its first step is cancelled with a `cancelled` event (it has nothing to repeat).
 
+### Debugging
+
+The dev tools list the live motions of a bank, like LitMotion's Motion Tracker window (`WithDebugName` and
+`MotionDebugger`) and DOTween's inspector of active tweens:
+
+```zig
+// Setup, after dev.init and before the dev tools first open (docs/devtools.md "Motions window"):
+try dev.addMotions("ui", &bank);
+// Name the motions worth finding:
+_ = try bank.start(Spec.tween(f32, 0, 1, .{ .duration = 0.4, .debug_name = "shop slide" }));
+```
+
+- **Names.** `Options.debug_name` gives a motion, a sequence or an item a name. The bank copies it (a name built in a
+  stack buffer is fine) and cuts it at `debug_name_bytes` (31) on a character boundary. Only a bank with
+  `Config.debug_names` keeps names, in a table of its own beside the slots: 32 bytes a slot, allocated in `init`. It is on
+  by default in Debug builds, where the dev tools run (the dev profile is Debug), and off in release builds, where a bank
+  has no table, the slot sizes stay as above (the slot-size assert in `motions.zig` is unchanged) and `step` never
+  touches names, so the release bench is the same with or without names. A release build that keeps the dev tools
+  (`.agent_control = true`) sets `.debug_names = true` itself to see the names.
+- **Reading.** `bank.live()` walks every slot in use in slot order (running motions, sequences, their items and finished
+  motions not freed yet), `bank.items(seq)` walks the items of a sequence in order, and `bank.inspect(h)` returns an
+  `Info`: handle, name, shape (null for a sequence), kind, parent sequence, phase, paused, speed, time, duration, total,
+  completed loops, loop count and type, value lanes and `user`. None of it allocates; it is for tools and tests, not for
+  running motions.
+- **`gk-ctl get motions`** prints every listed bank (capacity, slots and general slots in use, events dropped) and its
+  live motions in slot order, each with `handle` (`"index:generation"`), `name`, `kind`, `shape` (`sequence` for one),
+  `parent`, `phase`, `paused`, `speed`, `time`, `duration`, `total` (null when endless), `completed_loops`, `loops` (null
+  when endless), `loop_type`, `user`, `value` (one to four numbers by kind, null for a sequence), and `node` and
+  `target`: the path of the UI node a motion drives (`Tree.bindMotion`) in a screen registered with the agent
+  (`Agent.addScreen`), as `gk-ctl tree` prints it, and the property or paint channel. Numbers have six decimals; an
+  `int` value is rounded as the game reads it, an `f64` value is in full precision (scientific form) and an `i64` one
+  exact. A bank whose listing would not fit the 56 KiB reply stops early with `"truncated": true`, and the reply has a
+  `truncated` of its own for banks left out.
+- **The Motions window** (F1, View > Motions) shows the same live, one line a motion, items indented under their
+  sequence: `3:1 shop slide tween f32 running 0.25/0.40s = 62.5 > hud/Shop.x`.
+
+`cd host && zig build motion-demo-dev -- --devtools-shot DIR` draws the window over the motion demo (`DIR/motions.png`).
+
 ## UI binding
 
 `ui/src/motion_bind.zig` and `NodeHandle`/`Screen`/`Tree` methods. A motion is bound to a **target** of a node; the
@@ -316,13 +356,11 @@ whose motion has ended, after writing the final value.
   `hold`; a debug assert checks) and must outlive every screen bound to it. Freeing a screen (`Screen.deinit`, or
   `Screen.unbindMotions()` earlier) releases the motions still bound to it: each timeline (the whole sequence of an item)
   is cancelled unless another tree still holds it, so endless loops do not leak bank slots. Deinit screens before the bank.
-- **Hot reload.** The swap ends the bound motions of the old tree first: finite timelines complete and write their end
-  value, endless ones are cancelled where they stand, and every motion-driven property write counts as a written value,
-  so the reloaded screen keeps the end state (`Tree.settleMotions`). The new screen has no bindings but a bind table
-  as big as the old one's, so the reload callback can start the motions again. Cancelled and completed events are queued
-  as usual. The settling happens before the swap's fallible carry-over (which reads the settled values), like finishing
-  the transitions: if the reload then fails (out of memory) the old screens stay in use with their motions ended and
-  their end values kept.
+- **Hot reload.** A bound motion survives a reload when its node's path still exists in the new tree: the bind moves to
+  that node (same handle, target and timeline) and keeps playing from where it was, so a looping idle does not stop on
+  every edit. A bind whose node is gone, or that targets a runtime item (the game adds items again), is released as
+  `Screen.deinit` releases it. The new screen's bind table is as big as the old one's. A reload that fails (out of
+  memory) leaves the old screens in use with their binds untouched.
 - **Storage:** `reserveMotionBinds(n)` sizes the table (one entry per target in flight). `BindingCapacity` when full;
   re-binding a bound target needs no free entry. Growing the table keeps the live binds. Binding a tint reserves its colour string once; `applyMotions` and the
   writes never allocate.

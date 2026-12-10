@@ -52,6 +52,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
             .{ .name = "gk_motion", .module = gabkit.module("gk_motion") },
+            .{ .name = "gk_dmath", .module = gabkit.module("gk_dmath") },
+            .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
         },
     });
     const renderer_enabled = b.option(bool, "renderer", "Build the raylib backend, ui-shot and the text demo") orelse as_root;
@@ -116,6 +118,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "gk_hash", .module = fast_gabkit.module("gk_hash") },
             .{ .name = "gk_motion", .module = fast_gabkit.module("gk_motion") },
+            .{ .name = "gk_dmath", .module = fast_gabkit.module("gk_dmath") },
+            .{ .name = "gk_rng", .module = fast_gabkit.module("gk_rng") },
         },
     });
     fast_ui.addImport("gk_ui_text_api", b.modules.get("gk_ui_text_api").?);
@@ -215,6 +219,8 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
         .imports = &.{
             .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
             .{ .name = "gk_motion", .module = gabkit.module("gk_motion") },
+            .{ .name = "gk_dmath", .module = gabkit.module("gk_dmath") },
+            .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
             .{ .name = "gk_ui_text_api", .module = contract },
         },
     });

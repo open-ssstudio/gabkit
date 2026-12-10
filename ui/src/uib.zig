@@ -378,6 +378,7 @@ const DecodedSize = struct {
 };
 
 fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
+    if (T == schema.Transition and std.mem.eql(u8, name, "clip")) return clip_version;
     if ((T == schema.State or T == schema.Category) and std.mem.eql(u8, name, "transition")) return transition_version;
     if (T == schema.Node and std.mem.eql(u8, name, "dynamic")) return dynamic_version;
     if (T == schema.Node and isMaskField(name)) return mask_version;
@@ -496,7 +497,7 @@ comptime {
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
 const fill_schema_id: u64 = 0x4e52df830a198fa3;
-const clip_schema_id: u64 = 0x0c3884b82e59668e;
+const clip_schema_id: u64 = 0x088078d0edf53209;
 comptime {
     if (version != clip_version) @compileError("pin the schema id of the new wire version");
 }
@@ -1292,17 +1293,25 @@ fn validateDocument(arena: Allocator, d: Document, textures: StringMap(Texture),
         if (schema.eql(category.name, "none") or
             (try names.getOrPut(arena, category.name.ptr)).found_existing) return error.BadUiBinary;
         states.clearRetainingCapacity();
-        if (category.transition) |t| if (!t.valid()) return error.BadUiBinary;
+        if (category.transition) |t| if (!validTransition(d, t)) return error.BadUiBinary;
         for (category.states) |state| {
             if (state.name.len == 0 or (try states.getOrPut(arena, state.name.ptr)).found_existing)
                 return error.BadUiBinary;
-            if (state.transition) |t| if (!t.valid()) return error.BadUiBinary;
+            if (state.transition) |t| if (!validTransition(d, t)) return error.BadUiBinary;
             try validatePatches(state.set, textures, strings);
             for (state.reset) |reset| {
                 if (reset.prop == .state or !validAddress(reset.node, reset.prop, "", strings)) return error.BadUiBinary;
             }
         }
     }
+}
+
+/// A transition's clip names a clip of the document that declares it.
+fn validTransition(d: Document, t: schema.Transition) bool {
+    if (!t.valid()) return false;
+    if (t.clip.len == 0) return true;
+    for (d.clip_names) |name| if (schema.eql(name, t.clip)) return true;
+    return false;
 }
 
 fn validAddress(path: []const u8, prop: schema.Property, category: []const u8, strings: StringTable) bool {

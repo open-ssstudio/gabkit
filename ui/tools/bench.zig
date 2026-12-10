@@ -13,10 +13,17 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         try measureLoad(init, args[1], out);
         return 0;
     }
+    if (args.len >= 1 and args.len <= 2 and ui.schema.eql(args[0], "--clips")) {
+        const frames = if (args.len == 2) try std.fmt.parseInt(usize, args[1], 10) else 2000;
+        if (frames == 0) return error.InvalidFrames;
+        try benchClips(init, frames, out);
+        return 0;
+    }
     if (args.len < 6) {
         try err.writeAll("usage: ui-bench <file.uib> <element> <W> <H> <font asset root> <text/path> [frames]\n");
         try err.writeAll("       ui-bench <file.uib> <element> <W> <H> <font asset root> --verify <steps> [--batch N] [seed ...]\n");
         try err.writeAll("       ui-bench --load <file.uib>\n");
+        try err.writeAll("       ui-bench --clips [frames]\n");
         return 2;
     }
     var count: Counting = .{ .parent = init.gpa };
@@ -326,5 +333,133 @@ const Counting = struct {
         const c: *Counting = @ptrCast(@alignCast(ptr));
         c.parent.rawFree(memory, alignment, ra);
         c.adjust(memory.len, 0);
+    }
+};
+
+/// Clip playback: 16, 64 and 256 looping clips, one per node, each with four tracks (an eased offset, a scale ring, an
+/// alpha tween and a rotation wobble). Times `Screen.step` per frame, with user-space instructions and bytes per frame.
+fn benchClips(init: std.process.Init, frames: usize, out: *Io.Writer) !void {
+    const max_clips = 256;
+    var count: Counting = .{ .parent = init.gpa };
+    const a = count.allocator();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const blob = try clipsBlob(init, arena.allocator(), max_clips);
+    var project = try ui.Project.load(a, blob);
+    defer project.deinit();
+    var counter = Instructions.open(init.io);
+    defer counter.close();
+    try out.print("clips, {d} frames per sample at 60 Hz, 7 samples, ReleaseFast, user-space instructions from {d} PMU(s)\n", .{ frames, counter.n });
+    for ([_]usize{ 16, 64, 256 }) |n| {
+        var screen = try project.create(a, "Clips", .{ .pixels = .{ 1280, 720 }, .max_nodes = max_clips + 8 });
+        defer screen.deinit();
+        try screen.reserveClips(@intCast(n), 64);
+        var name: [8]u8 = undefined;
+        for (0..n) |i| _ = try screen.playNamed(try std.fmt.bufPrint(&name, "c{d}", .{i}), .{ .start_at = @as(f32, @floatFromInt(i % 60)) / 60 });
+        const dt: f32 = 1.0 / 60.0;
+        for (0..64) |_| _ = screen.step(dt);
+        var elapsed: [7]f64 = undefined;
+        var instructions: [7]f64 = undefined;
+        var growth: usize = 0;
+        for (&elapsed, &instructions) |*ns, *ins| {
+            count.growth = 0;
+            counter.reset();
+            const start = Io.Timestamp.now(init.io, .awake);
+            for (0..frames) |_| std.mem.doNotOptimizeAway(screen.step(dt));
+            const took: f64 = @floatFromInt(start.durationTo(Io.Timestamp.now(init.io, .awake)).toNanoseconds());
+            ins.* = @as(f64, @floatFromInt(counter.read())) / @as(f64, @floatFromInt(frames));
+            ns.* = took / @as(f64, @floatFromInt(frames));
+            growth += count.growth;
+            while (screen.pollClipEvent()) |_| {}
+        }
+        std.mem.sort(f64, &elapsed, {}, std.sort.asc(f64));
+        std.mem.sort(f64, &instructions, {}, std.sort.asc(f64));
+        try out.print("{d} clips: {d:.0} ns/frame, {d:.0} instructions/frame, {d:.3} bytes/frame\n", .{
+            n, elapsed[3], instructions[3], @as(f64, @floatFromInt(growth)) / @as(f64, @floatFromInt(frames * 7)),
+        });
+    }
+}
+
+fn clipsBlob(init: std.process.Init, a: Allocator, n: usize) ![]align(8) u8 {
+    var text: std.Io.Writer.Allocating = .init(a);
+    const w = &text.writer;
+    try w.writeAll(".{ .name = \"Clips\", .kind = .screen, .canvas = .{ 1280, 720 }, .root = .{ .name = \"Root\", .children = .{\n");
+    for (0..n) |i| try w.print("  .{{ .name = \"N{d}\", .offset = .{{ {d}, {d} }}, .size = .{{ .w = 32, .h = 32 }} }},\n", .{ i, (i % 32) * 40, (i / 32) * 40 });
+    try w.writeAll("} },\n.clips = .{\n");
+    for (0..n) |i| try w.print(
+        \\  .c{d} = .{{ .length = 1, .loop = true, .tracks = .{{
+        \\    .{{ "N{d}", .offset_y, .{{ .{{ .dur = 0.5, .from = 0, .to = -20, .ease = .out_quad }}, .{{ .at = 0.5, .dur = 0.5, .to = 0, .ease = .in_quad }} }} }},
+        \\    .{{ "N{d}", .scale, .{{ .{{ .dur = 1, .ring = .{{ .amount = 0.2, .hz = 3, .decay = 0.3 }} }} }} }},
+        \\    .{{ "N{d}", .alpha, .{{ .{{ .dur = 1, .from = 100, .to = 255 }} }} }},
+        \\    .{{ "N{d}", .rotation, .{{ .{{ .dur = 1, .wobble = .{{ .amount = 5, .hz = 2 }} }} }} }},
+        \\  }} }},
+        \\
+    , .{ i, i, i, i, i });
+    try w.writeAll("} }\n");
+    try w.writeByte(0);
+    const written = text.written();
+    const source: [:0]const u8 = written[0 .. written.len - 1 :0];
+    var diag: ui.zon.Diagnostics = .{ .arena = a };
+    const inputs = [_]ui.bake.Input{.{ .path = "Clips.ui.zon", .document = try ui.zon.parse(a, "Clips.ui.zon", source, &diag) }};
+    const palette = try ui.bake.readPalette(&diag, "palette.json", "{}");
+    const model = ui.bake.build(a, &diag, init.io, Io.Dir.cwd(), &inputs, palette) catch |e| {
+        for (diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+        return e;
+    };
+    return ui.uib.write(a, model);
+}
+
+/// User-space instructions retired by this thread, summed over the hybrid PMUs (cpu_core and cpu_atom) when the kernel
+/// lists them, else the generic hardware counter (GKIT-D94). Reads 0 when perf_event_open is refused.
+const Instructions = struct {
+    fds: [2]i32 = .{ -1, -1 },
+    n: usize = 0,
+
+    const linux = std.os.linux;
+
+    fn open(io: Io) Instructions {
+        var c: Instructions = .{};
+        if (@import("builtin").os.tag != .linux) return c;
+        const instructions: u64 = @intFromEnum(linux.PERF.COUNT.HW.INSTRUCTIONS);
+        for ([_][]const u8{ "cpu_core", "cpu_atom" }) |pmu| {
+            var path: [96]u8 = undefined;
+            var buf: [32]u8 = undefined;
+            const file = std.fmt.bufPrint(&path, "/sys/bus/event_source/devices/{s}/type", .{pmu}) catch continue;
+            const text = Io.Dir.cwd().readFile(io, file, &buf) catch continue;
+            const id = std.fmt.parseInt(u64, std.mem.trim(u8, text, " \n"), 10) catch continue;
+            c.add(instructions | id << 32);
+        }
+        if (c.n == 0) c.add(instructions);
+        return c;
+    }
+
+    fn add(c: *Instructions, config: u64) void {
+        var attr: linux.perf_event_attr = .{ .type = .HARDWARE, .config = config };
+        attr.flags = .{ .disabled = true, .exclude_kernel = true, .exclude_hv = true };
+        const rc = linux.perf_event_open(&attr, 0, -1, -1, linux.PERF.FLAG.FD_CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) return;
+        c.fds[c.n] = @intCast(rc);
+        c.n += 1;
+    }
+
+    fn reset(c: *Instructions) void {
+        for (c.fds[0..c.n]) |fd| {
+            _ = linux.ioctl(fd, linux.PERF.EVENT_IOC.RESET, 0);
+            _ = linux.ioctl(fd, linux.PERF.EVENT_IOC.ENABLE, 0);
+        }
+    }
+
+    fn read(c: *Instructions) u64 {
+        var total: u64 = 0;
+        for (c.fds[0..c.n]) |fd| {
+            _ = linux.ioctl(fd, linux.PERF.EVENT_IOC.DISABLE, 0);
+            var value: u64 = 0;
+            if (linux.read(fd, std.mem.asBytes(&value), 8) == 8) total += value;
+        }
+        return total;
+    }
+
+    fn close(c: *Instructions) void {
+        for (c.fds[0..c.n]) |fd| _ = linux.close(fd);
     }
 };

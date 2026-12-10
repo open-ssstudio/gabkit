@@ -64,6 +64,10 @@ pub const NewNode = union(enum) {
 /// A node's position in pre-order (the root is 0). Property edits keep it valid; structure edits do not.
 pub const NodeRef = struct { ordinal: u32 };
 
+/// What every splice is checked against: a `.ui.zon` document, or any text that parses as ZON. A tool for another
+/// `.zon` format (the scene editor's `*.scene.zon`) uses `.zon` and checks the rest itself.
+pub const Check = enum { ui, zon };
+
 pub const Source = struct {
     gpa: Allocator,
     buf: [:0]u8,
@@ -72,11 +76,19 @@ pub const Source = struct {
     message: ?[]u8 = null,
     /// The state at the start of the running call, kept to roll back to.
     held: ?struct { buf: [:0]u8, ast: Ast } = null,
+    check: Check = .ui,
 
+    /// A `.ui.zon` document.
     pub fn init(gpa: Allocator, source: []const u8) Error!Source {
+        return initChecked(gpa, source, .ui);
+    }
+
+    /// Any document with a `.root` node whose children sit in `.children` lists, such as a `*.scene.zon` file: the
+    /// field and tree edits work the same, and each splice only has to parse as ZON.
+    pub fn initChecked(gpa: Allocator, source: []const u8, check: Check) Error!Source {
         const buf = try gpa.dupeSentinel(u8, source, 0);
         errdefer gpa.free(buf);
-        return .{ .gpa = gpa, .buf = buf, .ast = try parseChecked(gpa, buf, null) };
+        return .{ .gpa = gpa, .buf = buf, .ast = try parseChecked(gpa, buf, null, check), .check = check };
     }
 
     pub fn deinit(s: *Source) void {
@@ -1062,7 +1074,9 @@ pub const Source = struct {
         const copy = try s.gpa.dupe(u8, s.buf[s.nodeStart(tuple)..s.nodeEnd(tuple)]);
         defer s.gpa.free(copy);
         try s.insertField(try s.categoryNode(category), fresh, copy, false);
-        if (try s.transitionOf(category, name)) |t| try s.setStateTransitionInner(category, fresh, t);
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
+        if (try s.transitionOf(arena.allocator(), category, name)) |t| try s.setStateTransitionInner(category, fresh, t);
         return fresh;
     }
 
@@ -1107,6 +1121,10 @@ pub const Source = struct {
     fn renderTransition(gpa: Allocator, t: schema.Transition) Allocator.Error![]u8 {
         var w: std.Io.Writer.Allocating = .init(gpa);
         errdefer w.deinit();
+        if (t.clip.len != 0) {
+            w.writer.print(".{{ .clip = \"{f}\" }}", .{std.zig.fmtString(t.clip)}) catch return error.OutOfMemory;
+            return w.toOwnedSlice();
+        }
         w.writer.print(".{{ .duration_ms = {d}", .{t.duration_ms}) catch return error.OutOfMemory;
         if (t.ease != .linear) w.writer.print(", .ease = .{f}", .{std.zig.fmtIdPU(@tagName(t.ease))}) catch return error.OutOfMemory;
         if (t.delay_ms != 0) w.writer.print(", .delay_ms = {d}", .{t.delay_ms}) catch return error.OutOfMemory;
@@ -1114,11 +1132,9 @@ pub const Source = struct {
         return w.toOwnedSlice();
     }
 
-    /// The transition a state authors in `.transitions`, if any.
-    fn transitionOf(s: *const Source, category: []const u8, state: []const u8) Error!?schema.Transition {
-        var arena: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena.deinit();
-        var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    /// The transition a state authors in `.transitions`, if any. Its clip name lives in `arena`.
+    fn transitionOf(s: *const Source, arena: Allocator, category: []const u8, state: []const u8) Error!?schema.Transition {
+        var diag: zon.Diagnostics = .{ .arena = arena };
         const doc = zon.parse(s.gpa, "edit.ui.zon", s.buf, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ParseZon => return error.ParseZon,
@@ -1781,7 +1797,7 @@ pub const Source = struct {
         @memcpy(out[0..start], s.buf[0..start]);
         @memcpy(out[start..][0..replacement.len], replacement);
         @memcpy(out[start + replacement.len ..], s.buf[end..]);
-        const ast = try parseChecked(gpa, out, s);
+        const ast = try parseChecked(gpa, out, s, s.check);
         if (s.held == null) {
             s.held = .{ .buf = s.buf, .ast = s.ast };
         } else {
@@ -1793,7 +1809,20 @@ pub const Source = struct {
     }
 };
 
-fn parseChecked(gpa: Allocator, buf: [:0]const u8, owner: ?*Source) Error!Ast {
+fn parseChecked(gpa: Allocator, buf: [:0]const u8, owner: ?*Source, check: Check) Error!Ast {
+    if (check == .zon) {
+        var ast = try Ast.parse(gpa, buf, .{ .mode = .zon });
+        errdefer ast.deinit(gpa);
+        if (ast.errors.len == 0) return ast;
+        if (owner) |s| {
+            var w: std.Io.Writer.Allocating = .init(gpa);
+            defer w.deinit();
+            ast.renderError(ast.errors[0], &w.writer) catch return error.OutOfMemory;
+            if (s.message) |m| gpa.free(m);
+            s.message = try w.toOwnedSlice();
+        }
+        return error.ParseZon;
+    }
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var diag: zon.Diagnostics = .{ .arena = arena.allocator() };

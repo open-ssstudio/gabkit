@@ -426,6 +426,25 @@ test "menus: shortcuts share the table with the shortcut text, run the item and 
     try t.expectEqual(@as(u32, 33), take(c, .menu_activated).?.index);
 }
 
+test "context menu: a pad's directions and back belong to the open menu" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    var d: Data = undefined;
+    d.init();
+    try d.setup(&rig);
+    try c.openContextMenu(&d.ctx, 100, 300);
+    const focus = c.focused();
+    try t.expect(try c.nav(.down));
+    try t.expect(try c.nav(.up));
+    try t.expectEqual(focus, c.focused());
+    try t.expect(c.isMenuOpen());
+    try t.expect(try c.nav(.back));
+    try t.expect(!c.isMenuOpen());
+    try t.expect(!try c.nav(.back));
+}
+
 test "context menu: opens at a point, flips above at the bottom, closes on a pick, Escape or an outside press" {
     var rig: Rig = undefined;
     try editorRig(&rig, t.allocator, .{ .device = .mouse });

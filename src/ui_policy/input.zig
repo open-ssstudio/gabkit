@@ -13,6 +13,10 @@ pub const FingerPhase = enum(u8) { down, move, up, cancel };
 /// What produced a contact: a mouse button, or a finger or pen on a touch surface.
 pub const Device = enum(u8) { mouse, touch };
 
+/// What a gamepad or a keyboard asks of the UI: the four directions, the confirm button (A, Enter, Space) and the cancel
+/// button (B, Escape). `host.pad.Navigator` produces them and `gk_ui_controls.Controls.nav` takes them.
+pub const Nav = enum { up, down, left, right, activate, back };
+
 /// One contact of a multi-finger stream (`host.app.Event.finger`, `Config.fingers`). `id` is a slot, the lowest free one
 /// at `down`, stable until `up` or `cancel`; a freed slot is reused. `pos` is in drawable pixels, like pointer events.
 /// `captured` is true when UI or dev tools claimed the contact at `down`; it stays true for the contact's life.

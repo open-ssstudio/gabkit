@@ -96,8 +96,8 @@ fn drawDirector(game: *Game, rows: *gk.Rows) void {
 `name` keys the layout file (letters, digits and underscores, at most 32 bytes) and `title` is shown in the title bar and
 the View menu. Call `window` after `init` and before the shell first opens; it returns `error.TooLate` after that,
 `error.DuplicateWindow` for a name in use (the built-in `tunables`, `profiler`, `world` and `console` included),
-`error.InvalidWindowName` and `error.TooManyWindows`. A game has at most 8 windows; the shell's four built-in ones and the Bookmarks window
-make 13 of the 16 a layout holds.
+`error.InvalidWindowName` and `error.TooManyWindows`. A game has at most 8 windows; the shell's four built-in ones and the Bookmarks and
+Motions windows make 14 of the 16 a layout holds.
 
 The window allocates its row buffer once when you call `window` (`options.rows` slots of at most 64) and nothing later.
 The callback runs only while the window is open and unfolded, at most ten times a second, and at once after input in the
@@ -118,6 +118,19 @@ float, so on a very large integer drag in steps or type the value.
 Without `-Dagent-control`, `dev.window` is an empty function: it allocates nothing, never refers to the callback, and the
 callback and everything it uses are left out of the build. The rows are kept for the dev tools only, so a game keeps its
 state in its own fields and does not read it back from the rows.
+
+### Motions window
+
+`dev.addMotions(name, &bank)` lists a `gk_motion` bank in the dev tools, like LitMotion's Motion Tracker: the Motions
+window (View > Motions) shows each live motion, sequence and item on one line, with its handle, debug name, shape, kind,
+phase, time, loops, value and the UI node and property it drives, and `gk-ctl get motions` returns the same as JSON
+(docs/motion.md "Debugging"). Call it after `init` and before the dev tools first open, like `window`; the first bank adds
+the window in a slot of its own, so the game keeps all 8 of its windows (`error.TooLate` and `error.DuplicateWindow`
+as for `window`; a game window named `motions` is taken). Up to `motion_list.max_banks` (4) banks, each with its own name
+(`error.DuplicateMotionBank`, `error.TooManyMotionBanks`; `error.MotionBankNameTooLong` past 32 bytes). The bank and the name must stay at their addresses until the
+game quits. A bound motion names its node when the screen is registered with the agent (`ctx.agent.addScreen`). The
+window shows 64 lines; past them it only counts the rest, and the last line says how many were left out. `gk-ctl get
+motions` stops a bank's list, or the list of banks, short of the 56 KiB reply with `"truncated": true`. Without `-Dagent-control` the call does nothing.
 
 ## Shell and floating windows
 

@@ -1,0 +1,21 @@
+// Drives host/tools/focus-demo.zig through the agent's pad: plug in, move the focus with the d-pad and the left stick, click.
+// Run: cd host && zig build test-focus-agent
+.{
+    .steps = .{
+        .{ .pad = .connect },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "pad 0 connected: Agent pad" } } },
+        .{ .pad = .{ .button = .dpad_down } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "focus B0" } } },
+        .{ .pad = .{ .button = .dpad_right } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "focus B1" } } },
+        .{ .pad = .{ .button = .dpad_down } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "focus B7" } } },
+        .{ .pad = .{ .axis = .{ .axis = .left_x, .value = 1.0 } } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "focus B8" } } },
+        .{ .pad = .{ .axis = .{ .axis = .left_x, .value = 0.0 } } },
+        .{ .pad = .{ .button = .south } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "clicked B8" } } },
+        .{ .shot = "focus-agent.png" },
+        .quit,
+    },
+}

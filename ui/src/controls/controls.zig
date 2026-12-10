@@ -174,6 +174,14 @@
 //! drops the focus of a text input. Pointer presses do not focus other controls, so `focused` visuals mean keyboard
 //! focus. Arrow keys skip disabled and hidden members of a radio or tab group.
 //!
+//! Pad and directional navigation (C6): `nav(Nav)` is the one entry for a gamepad or a keyboard: `up`, `down`, `left` and
+//! `right` move the focus to the nearest focusable control in that direction (`navigate`), `activate` is Enter, and
+//! `back` closes the top menu, popup or tooltip and says whether it did anything. A control that uses a direction itself
+//! keeps it: a slider along its own axis, a list view's rows, a tree view's keys. Nothing focuses until `nav` or `focus`
+//! is called, so a pointer or a finger never shows a focus. `Config.arrow_focus` also lets `key` move the focus with
+//! the arrow keys nothing else used. The focus shows through the `focused` state of the control (the same one a Tab
+//! gives).
+//!
 //! Text input: a node bound `text_input` is the field node of a `TextInput`. Wire it like this: on `focus_changed` for
 //! that node call `TextInput.setFocus(event.focused)`; on `pressed` call `TextInput.tap(event.x, event.y)` for the
 //! caret; while it is focused offer each key to `TextInput.key` first and call `Controls.key` only when it returns
@@ -230,6 +238,13 @@ const Index = ui.tree.Index;
 pub const Id = ui.host.Id;
 pub const Key = text_input.Key;
 pub const Mods = text_input.Mods;
+
+/// A direction the focus moves in (`Controls.navigate`).
+pub const Dir = enum { up, down, left, right };
+
+/// What a gamepad or a keyboard asks of the UI (`Controls.nav`): the four directions, the confirm button (A, Enter, Space)
+/// and the cancel button (B, Escape). The same type as `host.pad.Nav`.
+pub const Nav = input.Nav;
 /// U9: what holding a button does, and its optional feel (see `button.zig`).
 pub const Behavior = btn.Behavior;
 pub const Feel = btn.Feel;
@@ -399,7 +414,44 @@ pub const Config = struct {
     /// The device follows the input: a `hover` call is a mouse, and `pointerDownAs` names the device of a press. Off,
     /// `device` is fixed until `setDevice`.
     auto_device: bool = false,
+    /// `key` moves the focus with the arrow keys no control used (`navigate`), and the first arrow key focuses the first
+    /// control. Off, only `nav` does. Not while a text input has the focus.
+    arrow_focus: bool = false,
 };
+
+const NavScore = struct {
+    /// The candidate does not overlap the focused control across the direction. Any overlapping candidate beats it.
+    off_line: bool,
+    distance: f32,
+
+    fn beats(a: NavScore, b: ?NavScore) bool {
+        const o = b orelse return true;
+        return if (a.off_line != o.off_line) !a.off_line else a.distance < o.distance;
+    }
+};
+
+/// How far `to` is from `from` going `dir`, or null when it is not that way: its centre and its far edge must lie
+/// beyond those of `from`. See `Controls.navigate`.
+fn navScore(from: ui.draw.Rect, to: ui.draw.Rect, dir: Dir) ?NavScore {
+    const horizontal = dir == .left or dir == .right;
+    const forward = dir == .right or dir == .down;
+    const a0 = if (horizontal) from.x else from.y;
+    const a1 = a0 + if (horizontal) from.w else from.h;
+    const b0 = if (horizontal) to.x else to.y;
+    const b1 = b0 + if (horizontal) to.w else to.h;
+    const ca = (a0 + a1) / 2;
+    const cb = (b0 + b1) / 2;
+    if (forward) {
+        if (cb <= ca or b1 <= a1) return null;
+    } else if (cb >= ca or b0 >= a0) return null;
+    const gap = @max(if (forward) b0 - a1 else a0 - b1, 0);
+    const p0 = if (horizontal) from.y else from.x;
+    const p1 = p0 + if (horizontal) from.h else from.w;
+    const q0 = if (horizontal) to.y else to.x;
+    const q1 = q0 + if (horizontal) to.h else to.w;
+    const across = @max(@max(p0, q0) - @min(p1, q1), 0);
+    return .{ .off_line = across > 0, .distance = gap + 0.25 * @abs((p0 + p1) / 2 - (q0 + q1) / 2) + across };
+}
 
 /// The cursor shape a pointer over a splitter's divider asks for (`Controls.cursorHint`).
 pub const Cursor = enum { resize_ew, resize_ns };
@@ -1479,7 +1531,7 @@ pub const Controls = struct {
         defer c.gt.end();
         if (k == .escape and try c.gt.back(c)) return true;
         const before = c.focus_ctl;
-        const consumed = try c.keyImpl(k, mods);
+        const consumed = try c.keyImpl(k, mods) or try c.arrowFocus(k, mods);
         // A keyboard or controller move of the focus is the focus trigger of the global tooltip.
         if (c.focus_ctl != before) try c.gt.focusChanged(c);
         return consumed;
@@ -1547,6 +1599,145 @@ pub const Controls = struct {
         return true;
     }
 
+    fn arrowFocus(c: *Controls, k: Key, mods: Mods) Error!bool {
+        if (!c.cfg.arrow_focus or mods.shift or mods.ctrl or mods.alt) return false;
+        const dir: Dir = switch (k) {
+            .up => .up,
+            .down => .down,
+            .left => .left,
+            .right => .right,
+            else => return false,
+        };
+        if (c.focus_ctl) |f| if (c.list.items[f].kind == .text_input) return false;
+        return c.navigate(dir);
+    }
+
+    /// One press of a gamepad or keyboard action; returns whether the UI used it. A direction goes to what has the focus
+    /// when that control uses it (a slider along its axis, the rows of a list view, a tree view's keys, an open menu),
+    /// and otherwise `navigate` moves the focus; with no focus yet, the first control takes it. `activate` is Enter on
+    /// the focused control. `back` closes the top tooltip, menu or popup, or ends a text input's focus, and returns false
+    /// when there was nothing to close: the game then goes back itself. Call it again for a held direction's repeats.
+    pub fn nav(c: *Controls, n: Nav) Error!bool {
+        c.gt.begin();
+        defer c.gt.end();
+        const before = c.focus_ctl;
+        const consumed = try c.navImpl(n);
+        if (c.focus_ctl != before) try c.gt.focusChanged(c);
+        return consumed;
+    }
+
+    /// The release of `activate` (A, Enter, Space): ends a hold or a repeat the press began, like `keyUp`. Any other
+    /// action returns false.
+    pub fn navUp(c: *Controls, n: Nav) Error!bool {
+        return n == .activate and try c.keyUp(.enter);
+    }
+
+    /// `nav` for an action that came from the keyboard (`host.pad.Step.from_key`): a text input that has the focus owns
+    /// the arrow keys, Enter and Space, so they are not used. `back` still is.
+    pub fn navKey(c: *Controls, n: Nav) Error!bool {
+        if (n != .back) if (c.focus_ctl) |f| if (c.list.items[f].kind == .text_input) return false;
+        return c.nav(n);
+    }
+
+    fn navImpl(c: *Controls, n: Nav) Error!bool {
+        const k: Key = switch (n) {
+            .activate => return c.keyImpl(.enter, .{}),
+            .back => return c.navBack(),
+            .up => .up,
+            .down => .down,
+            .left => .left,
+            .right => .right,
+        };
+        try c.validateFocus();
+        if (try menus.key(c, k, .{})) {
+            try c.refreshAll();
+            try c.finish();
+            return true;
+        }
+        const vertical = k == .up or k == .down;
+        if (c.focus_ctl) |f| switch (c.list.items[f].kind) {
+            // A slider keeps the keys along its own axis; the other two leave it.
+            .slider => if (vertical == widgets.isVertical(c, f) and try widgets.valueKey(c, f, k)) return true,
+            // A list or tree keeps a key only when it moved, expanded or collapsed something: at the ends, on an empty
+            // list or on a leaf with left or right the focus leaves.
+            .list_view, .tree_view => if (c.list.items[f].kind == .tree_view or vertical) {
+                const before = c.rowState(f);
+                const used = if (c.list.items[f].kind == .tree_view) try tree.key(c, f, k, .{}) else try lists.listKey(c, f, k, .{});
+                if (used and !std.meta.eql(before, c.rowState(f))) return true;
+            },
+            else => {},
+        };
+        return c.navigate(switch (k) {
+            .up => .up,
+            .down => .down,
+            .left => .left,
+            else => .right,
+        });
+    }
+
+    /// What a key can change in a list or tree view: the cursor or active row, whether it is expanded and the number of visible rows.
+    fn rowState(c: *const Controls, f: u32) struct { cursor: ?u32, active: ?u32, expanded: bool, count: u32 } {
+        const ctl = &c.list.items[f];
+        const t = ctl.tree orelse return .{ .cursor = ctl.list.cursor, .active = null, .expanded = false, .count = ctl.list.count };
+        // A lazily filled node expands before it has rows, so its `expanded` flag is part of the state.
+        const expanded = if (t.active) |a| t.nodes[a].expanded else false;
+        return .{ .cursor = ctl.list.cursor, .active = t.active, .expanded = expanded, .count = ctl.list.count };
+    }
+
+    fn navBack(c: *Controls) Error!bool {
+        if (try c.gt.back(c)) return true;
+        try c.validateFocus();
+        if (try menus.key(c, .escape, .{})) {
+            try c.refreshAll();
+            try c.finish();
+            return true;
+        }
+        if (c.popup_len > 0) {
+            try widgets.closeTop(c);
+            return true;
+        }
+        const f = c.focus_ctl orelse return false;
+        if (c.list.items[f].kind != .text_input) return false;
+        try c.setFocus(null);
+        return true;
+    }
+
+    /// Moves the focus to the nearest focusable control in a direction and scrolls it into view; returns whether one
+    /// took it. With no focus yet the first focusable control (tree order) takes it, whatever the direction. A control
+    /// is a candidate when it lies further along `dir` than the focused one (its centre and its far edge). One that
+    /// overlaps the focused one across `dir` always beats one that does not, so a grid with a gap in it moves straight
+    /// over the gap and never to a diagonal. The nearest wins by the gap along `dir`, plus a quarter of the offset between
+    /// the centres, which picks the cell it overlaps most in a ragged row. Nothing wraps. A modal
+    /// popup keeps the search inside it. To send a direction somewhere the layout would not, check `focused` and call
+    /// `focus` before `nav`.
+    pub fn navigate(c: *Controls, dir: Dir) Error!bool {
+        try c.validateFocus();
+        const rt = &c.screen.runtime;
+        const modal = widgets.modalNode(c);
+        const scope: Index = if (modal) |m| rt.slot(m) orelse 0 else 0;
+        const here: ?ui.draw.Rect = if (c.focus_ctl) |f| (try c.screen.read(c.list.items[f].id)).rect else null;
+        var best: ?u32 = null;
+        var best_score: ?NavScore = null;
+        var i: ?Index = scope;
+        while (i) |index| : (i = nextInSubtree(rt, scope, index)) {
+            const ci = c.by_id.get(rt.publicId(index)) orelse continue;
+            if (ci == c.focus_ctl or !c.focusable(ci)) continue;
+            const from = here orelse {
+                best = ci;
+                break;
+            };
+            const score = navScore(from, (try c.screen.read(c.list.items[ci].id)).rect, dir) orelse continue;
+            if (score.beats(best_score)) {
+                best = ci;
+                best_score = score;
+            }
+        }
+        const t = best orelse return false;
+        try c.setFocus(t);
+        try widgets.reveal(c, t);
+        return true;
+    }
+
     /// The focused control's node.
     pub fn focused(c: *const Controls) ?Id {
         const id = c.list.items[c.focus_ctl orelse return null].id;
@@ -1596,8 +1787,11 @@ pub const Controls = struct {
         return isFocusKind(ctl.kind) and c.enabled(ctl.id) and c.visible(ctl.id);
     }
 
+    /// Drops a focus that is disabled, hidden or outside the open modal popup, so the next move starts from the first control
+    /// of the popup.
     fn validateFocus(c: *Controls) Error!void {
-        if (c.focus_ctl) |f| if (!c.focusable(f)) try c.setFocus(null);
+        const f = c.focus_ctl orelse return;
+        if (!widgets.focusInside(c, c.list.items[f].id) or !c.focusable(f)) try c.setFocus(null);
     }
 
     fn moveFocus(c: *Controls, back: bool) Error!bool {

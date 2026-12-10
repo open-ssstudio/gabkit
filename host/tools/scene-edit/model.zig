@@ -48,6 +48,28 @@ pub const Model = struct {
         m.names.deinit();
     }
 
+    /// Replaces every object with `objects` (ids 1 to n, in order) and drops the undo history: an open scene file was
+    /// baked again, and its undo history is the file's (`document.zig`). A selection past the new objects is cleared.
+    pub fn replace(m: *Model, objects: []const Object) !void {
+        for (m.history.items) |cmd| m.a.free(cmd.changes);
+        m.history.clearRetainingCapacity();
+        m.cursor = 0;
+        m.objects.clearRetainingCapacity();
+        _ = m.names.reset(.retain_capacity);
+        try m.objects.ensureTotalCapacity(m.a, objects.len);
+        const na = m.names.allocator();
+        for (objects, 1..) |o, id| {
+            std.debug.assert(o.id == id);
+            var copy = o;
+            copy.name = try na.dupe(u8, o.name);
+            if (copy.components.mesh) |*mesh| mesh.asset_path.relative = try na.dupe(u8, mesh.asset_path.relative);
+            m.objects.appendAssumeCapacity(copy);
+        }
+        if (m.selection) |s| if (s > objects.len) {
+            m.selection = null;
+        };
+    }
+
     pub fn get(m: *const Model, id: Id) ?Object {
         if (id == 0 or id > m.objects.items.len) return null;
         return m.objects.items[id - 1];

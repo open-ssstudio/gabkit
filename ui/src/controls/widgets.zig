@@ -145,7 +145,8 @@ fn valueControl(c: *const Controls, id: Id) ?u32 {
     };
 }
 
-fn isVertical(c: *Controls, ci: u32) bool {
+/// Internal: shared with `controls.zig`, not part of the API.
+pub fn isVertical(c: *Controls, ci: u32) bool {
     const v = &c.list.items[ci].value;
     return switch (v.orientation) {
         .horizontal => false,
@@ -357,6 +358,14 @@ pub fn insideScope(c: *const Controls, handler: ?Id) bool {
     for (c.popups[m..c.popup_len]) |p| if (Controls.isWithin(&c.screen.runtime, h, p.node)) return true;
     // A shown global-tooltip card is a root child outside every popup, but it belongs to whatever opened it.
     return c.gt.inShownCard(c, h);
+}
+
+/// Whether keyboard focus on `id` is allowed while a modal popup is open: no modal, or `id` is inside a popup from the modal
+/// up (a non-modal popup above it counts) or is the control a popup focused.
+pub fn focusInside(c: *const Controls, id: Id) bool {
+    if (insideScope(c, id)) return true;
+    for (c.popups[modalIndex(c) orelse return true .. c.popup_len]) |p| if (p.focus_to == id) return true;
+    return false;
 }
 
 /// A press outside the modal scope: closes it.

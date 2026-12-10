@@ -28,12 +28,15 @@ pub const motion_bind = @import("motion_bind.zig");
 pub const material_layout = @import("material_layout.zig");
 /// Per-node material parameters: the block a node draws with and the write path clips use; see docs/ui-stack.md, "Materials".
 pub const node_material = @import("node_material.zig");
+/// Clip playback: handles, options, events; see docs/ui-stack.md, "Playing clips".
+pub const clip = @import("clip.zig");
 
 test {
     _ = zon;
     _ = fill;
     _ = @import("fill_test.zig");
     _ = @import("clip_test.zig");
+    _ = @import("clip_runtime_test.zig");
     _ = zon_edit;
     _ = @import("zon_edit_test.zig");
     _ = uib;
