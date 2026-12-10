@@ -69,6 +69,12 @@ adapter with no baseline (or one whose baseline names another adapter) exits non
 
 Select the adapter with Vulkan's usual environment (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`); leave them unset for the GPU.
 
+On a Linux machine with a hybrid CPU (performance and efficiency cores, such as the i5-13600KF the RTX 3060 baseline was
+recorded on), the bench pins itself and every thread it starts to the cores with the highest top clock and prints
+`pinned to the N logical CPUs ...`. Unpinned, the scheduler moved some passes to an efficiency core, where the relay runs
+at 0.168 ms instead of 0.108 ms: the relay p95 then swung from 0.116 to 0.175 ms between runs of the same commit, around
+its 0.148 ms limit (GKIT-92). A CPU whose cores all have the same top clock is left alone.
+
 ### world-siege
 
 The siege's simulation alone (no GPU, no rendering, no HUD) on its plain arrays and on GabKit World containers
