@@ -7,6 +7,7 @@ const loop_mod = @import("loop.zig");
 const Loop = loop_mod.Loop;
 const history = @import("history.zig");
 const gk_world = @import("gk_world");
+const bookmarks = @import("../devtools/bookmarks.zig");
 
 const Hist = struct {
     pub const config: engine.Config = .{ .title = "hist", .hz = 10 };
@@ -1062,4 +1063,147 @@ test "engine headless: a hook that changes nothing takes no image, so Back and L
     try loop.tickN(1);
     try testing.expectEqual(@as(u32, 5), Restoring.calls);
     try testing.expectEqual(cuts, cutCount(loop));
+}
+
+test "engine headless: a bookmark opens in place at the moment it was saved, and the history goes on from it" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try play(loop, 70);
+    // Saved while in history: the moment is the cursor, not the head.
+    _ = try Ops.rewind(loop, 33);
+    const moment = loop.hash();
+    const saved_at = loop.hist.cursor_tick;
+    const saved_pos = loop.hist.cursor - loop.hist.log.start;
+    const bytes = try Ops.reproAlloc(loop, gpa);
+    defer gpa.free(bytes);
+    _ = try Ops.replayTo(loop, null, false, false);
+    const head = loop.hash();
+    try testing.expect(moment != head);
+
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const file = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/b.gkimg", .{temp.sub_path});
+    try temp.dir.writeFile(testing.io, .{ .sub_path = "b.gkimg", .data = bytes });
+
+    // Another run, further along, with another seed: the jump replaces all of it.
+    const other = try gpa.create(L);
+    defer freeLoop(gpa, other);
+    try other.setup(gpa, null, &.{}, .{ .seed = 1, .hz = 10 });
+    try other.startHistory(30, 256 << 20, 1 << 20);
+    try play(other, 15);
+    try testing.expectEqual(bookmarks.Compat.ok, Ops.inspectPrefix(other, bytes[0..@min(bytes.len, 4096)]));
+    other.core.game_build = 5;
+    try testing.expectEqual(bookmarks.Compat.other_build, Ops.inspectPrefix(other, bytes[0..@min(bytes.len, 4096)]));
+    other.core.game_build = 0;
+
+    const landed = try Ops.loadFile(other, file, saved_pos);
+    try testing.expectEqual(saved_at, landed.tick);
+    try testing.expectEqual(moment, other.hash());
+    try testing.expect(other.hist.in_history);
+    try testing.expectEqual(@as(u64, 70), other.hist.head_tick);
+    // The saved run's future is there to replay, and reaches the same head.
+    const r = try Ops.replayTo(other, null, false, false);
+    try testing.expect(!r.diverged);
+    try testing.expectEqual(head, other.hash());
+    // Without a position the jump lands at the head, live and paused.
+    try testing.expectEqual(@as(u64, 70), (try Ops.loadFile(other, file, null)).tick);
+    try testing.expectEqual(head, other.hash());
+    try testing.expect(!other.hist.in_history);
+
+    // Saved live: the moment is the head, after the last tick's frame and event records, which a tick number cannot name.
+    try play(loop, 5);
+    const live_hash = loop.hash();
+    const live_pos = loop.hist.cursor - loop.hist.log.start;
+    const live_bytes = try Ops.reproAlloc(loop, gpa);
+    defer gpa.free(live_bytes);
+    try temp.dir.writeFile(testing.io, .{ .sub_path = "live.gkimg", .data = live_bytes });
+    const live_file = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/live.gkimg", .{temp.sub_path});
+    const opened_live = try Ops.loadFile(other, live_file, live_pos);
+    try testing.expectEqual(@as(u64, 75), opened_live.tick);
+    try testing.expect(opened_live.warning == null);
+    try testing.expectEqual(live_hash, other.hash());
+    try testing.expect(!other.hist.in_history);
+
+    // The changed game fails a tick during the replay: the file is loaded all the same, and the reason comes back.
+    other.app.pause_on_error = true;
+    Hist.fail_at = 73; // the newest image is at tick 70, so the replay to tick 75 crosses it
+    defer Hist.fail_at = null;
+    const stopped = try Ops.loadFile(other, live_file, live_pos);
+    try testing.expect(stopped.warning != null);
+    try testing.expectEqual(@as(u64, 72), stopped.tick);
+    try testing.expectEqual(@as(u64, 75), other.hist.head_tick);
+    try testing.expect(other.hist.in_history);
+}
+
+const Other = struct {
+    pub const config: engine.Config = .{ .title = "other", .hz = 10 };
+    pub const World = struct { n: u32 = 0, m: u32 = 0 };
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(world: *World, _: *engine.Ctx) !void {
+        world.n += 1;
+    }
+};
+
+test "engine headless: a bookmark from another World layout is refused and changes nothing" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try play(loop, 40);
+    const bytes = try Ops.reproAlloc(loop, gpa);
+    defer gpa.free(bytes);
+
+    const OtherLoop = Loop(Other);
+    const foreign = try gpa.create(OtherLoop);
+    defer gpa.destroy(foreign);
+    try foreign.setup(gpa, null, &.{}, .{ .seed = 2, .hz = 10 });
+    defer foreign.teardown();
+    try foreign.startHistory(30, 256 << 20, 1 << 20);
+    try foreign.tickN(5);
+    const before = foreign.hash();
+    const head = foreign.hist.head_tick;
+    try testing.expectEqual(bookmarks.Compat.other_layout, OtherLoop.History.inspectPrefix(foreign, bytes));
+    try testing.expectError(error.OtherLayout, OtherLoop.History.loadImage(foreign, bytes));
+    try testing.expectEqual(before, foreign.hash());
+    try testing.expectEqual(head, foreign.hist.head_tick);
+    try testing.expect(!foreign.hist.in_history);
+
+    // A prefix that ends inside the header is not an image to judge yet.
+    try testing.expectEqual(bookmarks.Compat.unchecked, Ops.inspectPrefix(loop, bytes[0..12]));
+    try testing.expectEqual(bookmarks.Compat.unreadable, Ops.inspectPrefix(loop, "not an image"));
+}
+
+test "engine headless: a damaged bookmark or one without a history is handled before the World is touched" {
+    if (comptime !history.enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const loop = try newLoop(gpa, 1 << 20);
+    defer freeLoop(gpa, loop);
+    try play(loop, 40);
+    const bytes = try Ops.reproAlloc(loop, gpa);
+    defer gpa.free(bytes);
+    const before = loop.hash();
+
+    try testing.expectError(error.NotAnImage, Ops.loadImage(loop, bytes[0 .. bytes.len / 2]));
+    try testing.expectError(error.NotAnImage, Ops.loadImage(loop, "not an image at all"));
+    // A history entry whose cursor is not the image's tick.
+    const bad = try gpa.dupe(u8, bytes);
+    defer gpa.free(bad);
+    const info = try gk_world.snapshot.inspect(bad);
+    const entry = info.state(history.state_name).?;
+    const at = @intFromPtr(entry.ptr) - @intFromPtr(bad.ptr);
+    std.mem.writeInt(u64, bad[at + 28 ..][0..8], 999, .little);
+    try testing.expectError(error.BadHistory, Ops.loadImage(loop, bad));
+    try testing.expectEqual(before, loop.hash());
+    try testing.expectEqual(@as(u64, 40), loop.hist.head_tick);
+
+    // A plain World image (no history) restores as a state, a cut.
+    try play(loop, 5);
+    const plain = try loop.writeSnapshotAlloc(gpa);
+    defer gpa.free(plain);
+    try play(loop, 30);
+    try testing.expectEqual(@as(u64, 45), try Ops.loadImage(loop, plain));
+    try testing.expectEqual(@as(u64, 45), loop.core.tick_count);
 }

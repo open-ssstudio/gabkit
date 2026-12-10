@@ -130,7 +130,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_profiler_off_tests.step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
-        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows", "devtools game", "devtools mark", "devtools motions" } });
+        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows", "devtools game", "devtools mark", "devtools bookmarks", "devtools motions" } });
         devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
     }
     // `console` and `log` import the agent's wire helpers, so they run inside the host module (the filters above).

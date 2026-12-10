@@ -9,7 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 /// `glyph_atlas` is never scanned: the bake adds one per (UI bundle, locale) when the bundle's `.glyphs` is set.
-pub const AssetKind = enum { texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw, mesh, glyph_atlas };
+pub const AssetKind = enum { texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw, mesh, glyph_atlas, scene };
 
 pub const Astc = enum { none, @"4x4", @"5x5", @"6x6", @"8x8" };
 
@@ -51,6 +51,8 @@ pub const Audio = struct {
 pub const Font = struct {};
 pub const Particles = struct {};
 pub const Raw = struct {};
+/// `*.scene.zon` (docs/scene.md): no settings of its own besides the common ones.
+pub const Scene = struct {};
 
 pub const Mesh = struct {
     /// Reorder triangles and vertices for the GPU: vertex cache, overdraw, vertex fetch (meshoptimizer). Off keeps the
@@ -179,6 +181,7 @@ pub fn Of(comptime kind: AssetKind) type {
         .raw => Raw,
         .mesh => Mesh,
         .glyph_atlas => GlyphAtlas,
+        .scene => Scene,
     };
 }
 
@@ -189,7 +192,7 @@ pub const Common = struct {
     /// Overrides the generated name (default: the file or folder name without its kind suffix).
     name: []const u8 = "",
     /// Forces the kind. Needed only for a file whose extension names none (`raw`).
-    kind: enum { auto, texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw, mesh } = .auto,
+    kind: enum { auto, texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw, mesh, scene } = .auto,
     /// Encrypt the asset's pack entries (all the entries it produces: sprite pages, locale blobs...) with the bake's seal
     /// key (docs/assets.md "Sealing"). Not part of the asset's cache key: the cache holds unencrypted objects.
     seal: bool = false,
@@ -256,6 +259,7 @@ pub const Defaults = struct {
     ui: Partial(Ui) = .{},
     raw: Partial(Raw) = .{},
     mesh: Partial(Mesh) = .{},
+    scene: Partial(Scene) = .{},
 };
 
 /// The running layers of folder defaults on the way down the tree.
@@ -274,6 +278,7 @@ pub const Layers = struct {
     ui: Partial(Ui) = .{},
     raw: Partial(Raw) = .{},
     mesh: Partial(Mesh) = .{},
+    scene: Partial(Scene) = .{},
 
     pub fn apply(l: Layers, a: Allocator, d: Defaults) Allocator.Error!Layers {
         var out = l;
@@ -322,6 +327,7 @@ pub const Effective = union(AssetKind) {
     raw: Raw,
     mesh: Mesh,
     glyph_atlas: GlyphAtlas,
+    scene: Scene,
 
     /// Deterministic text of the settings, for the cache key.
     pub fn canonical(e: Effective, a: Allocator) Allocator.Error![]const u8 {

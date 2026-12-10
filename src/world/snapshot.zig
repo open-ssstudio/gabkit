@@ -52,6 +52,8 @@ pub const default_max_type_bytes: usize = 1 << 20;
 pub const Info = struct {
     gabkit_build: u64,
     game_build: u64,
+    /// The layout signature text. It equals `registry.signature(World)` when the image was written by the same World type.
+    type_text: []const u8,
     /// The image's plugin-state section; read entries with `state`.
     states: []const u8,
 
@@ -159,8 +161,9 @@ fn parseSections(image: []const u8) RestoreError!Sections {
     const version = try hr.r32();
     if (version == 1) return error.BadImage; // the v1 signature cannot mark non-exhaustive enums
     if (version != format_version) return error.UnsupportedVersion;
-    var info: Info = .{ .gabkit_build = try hr.int(u64), .game_build = try hr.int(u64), .states = &.{} };
+    var info: Info = .{ .gabkit_build = try hr.int(u64), .game_build = try hr.int(u64), .type_text = &.{}, .states = &.{} };
     const type_text = try section(&r);
+    info.type_text = type_text;
     const world_bytes = try section(&r);
     info.states = try section(&r);
     if (r.remaining() != 0) return error.BadImage;
@@ -178,6 +181,32 @@ fn parseSections(image: []const u8) RestoreError!Sections {
 /// anything in.
 pub fn inspect(image: []const u8) RestoreError!Info {
     return (try parseSections(image)).info;
+}
+
+/// What `peek` reads from the first bytes of an image.
+pub const Peek = struct {
+    gabkit_build: u64,
+    game_build: u64,
+    /// The layout signature text. It equals `registry.signature(World)` when the image was written by the same World type.
+    type_text: []const u8,
+};
+
+/// Reads the builds and the layout signature from the start of an image, so a tool can say whether a file belongs to the
+/// running game without reading all of it. `error.Truncated` when `prefix` ends inside those sections (read more of the file
+/// and call again); the other errors are `inspect`'s.
+pub fn peek(prefix: []const u8) (RestoreError || error{Truncated})!Peek {
+    if (prefix.len < magic.len) return error.Truncated;
+    if (!std.mem.eql(u8, prefix[0..magic.len], &magic)) return error.BadImage;
+    var r: codec.Reader = .{ .data = prefix, .pos = magic.len };
+    const head_len = r.r32() catch return error.Truncated;
+    var hr: codec.Reader = .{ .data = r.bytes(head_len) catch return error.Truncated };
+    const version = try hr.r32();
+    if (version == 1) return error.BadImage;
+    if (version != format_version) return error.UnsupportedVersion;
+    const gabkit_build = try hr.int(u64);
+    const game_build = try hr.int(u64);
+    const type_len = r.r32() catch return error.Truncated;
+    return .{ .gabkit_build = gabkit_build, .game_build = game_build, .type_text = r.bytes(type_len) catch return error.Truncated };
 }
 
 /// Restore `image` into `world` with the default options (see `restoreWith`).

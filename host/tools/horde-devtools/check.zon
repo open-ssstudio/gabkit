@@ -101,6 +101,13 @@
         .{ .wait_frames = 12 },
         .{ .call = .{ .name = "dt1.expect_game", .args = "clicks 1" } },
         .{ .shot = "game-window-check.png" },
+        // The Bookmarks window lists the files of the capture folder (this game keeps no rewind history, so it only lists them).
+        .{ .call = .{ .name = "dt1.window", .args = "bookmarks open" } },
+        .{ .wait_frames = 6 },
+        .{ .call = .{ .name = "dt1.expect_open", .args = "bookmarks true" } },
+        .{ .shot = "bookmarks-check.png" },
+        .{ .call = .{ .name = "dt1.window", .args = "bookmarks close" } },
+        .{ .wait_frames = 2 },
         .{ .call = .{ .name = "dt1.window", .args = "profiler open" } },
         .{ .call = .{ .name = "dt1.drag_window", .args = "profiler tab:horde_game" } },
         .{ .wait_frames = 12 },

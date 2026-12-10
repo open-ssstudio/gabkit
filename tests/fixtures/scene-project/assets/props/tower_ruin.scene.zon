@@ -1,0 +1,7 @@
+.{
+    .root = .{
+        .name = "TowerRuin",
+        .mesh = .{ .asset = "props/cw_tower_ruin.gltf", .occluder = true },
+        .prop = .{ .block_half = .{ 3, 3 } },
+    },
+}

@@ -63,7 +63,7 @@ const Fixture = struct {
     }
 };
 
-const max_glyphs = 16;
+const max_glyphs = 32;
 const Quads = struct {
     n: usize = 0,
     g: [max_glyphs]draw.Glyph = undefined,
@@ -312,16 +312,17 @@ test "reduced motion: motion stops and the typewriter shows everything" {
 test "live effects re-emit without allocating over 64 warm frames" {
     var f = try Fixture.init();
     defer f.deinit();
-    var set: fxm.text.Set = .{};
-    var entries: [4]fx.Entry = undefined;
-    const names = [_]ui.rich.Named(u16){ .{ .name = "wave", .value = 1 }, .{ .name = "shake", .value = 2 }, .{ .name = "typewriter", .value = 3 }, .{ .name = "rainbow", .value = 4 } };
+    var set: fxm.text.Set = .{ .scramble = .{ .chars_per_second = 2 } };
+    var entries: [5]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){ .{ .name = "wave", .value = 1 }, .{ .name = "shake", .value = 2 }, .{ .name = "typewriter", .value = 3 }, .{ .name = "rainbow", .value = 4 }, .{ .name = "scramble", .value = 5 } };
     const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
     var ui_counts = std.testing.FailingAllocator.init(a, .{});
     var screen = try f.open(ui_counts.allocator(), &reg, false);
     defer screen.deinit();
     const node = labelOf(&screen);
-    var b = ui.rich.Builder.init(f.buffers);
-    for ([_][]const u8{ "wavy ", "shake ", "typed ", "rainbow" }, 1..) |word, id| {
+    const cap: ui.rich.Capacity = .{ .text = 64, .runs = 8, .styles = 8, .objects = 0, .links = 0, .slots = 0, .depth = 2 };
+    var b = ui.rich.Builder.init(try cap.alloc(f.arena.allocator()));
+    for ([_][]const u8{ "wavy ", "shake ", "typed ", "rainbow ", "scrambled" }, 1..) |word, id| {
         try b.push(.{ .fx = @intCast(id) });
         try b.text(word);
         try b.pop();
@@ -332,7 +333,7 @@ test "live effects re-emit without allocating over 64 warm frames" {
         _ = try screen.frame();
     }
     const calls = screen.textFxStats().applied_runs;
-    try expect(calls >= 4);
+    try expect(calls >= 5);
     const allocations = ui_counts.allocations;
     const bytes = ui_counts.allocated_bytes;
     var changed: usize = 0;
@@ -343,7 +344,7 @@ test "live effects re-emit without allocating over 64 warm frames" {
     try equal(allocations, ui_counts.allocations);
     try equal(bytes, ui_counts.allocated_bytes);
     try equal(64, changed);
-    try expect(screen.textFxStats().applied_runs >= calls + 64 * 4 - 64);
+    try expect(screen.textFxStats().applied_runs >= calls + 64 * 5 - 64);
 }
 
 fn at(m: ?draw.Affine, x: f32, y: f32) [2]f32 {
@@ -691,6 +692,113 @@ test "a typewriter span split into visual runs by a nested span reveals in readi
     _ = screen.step(5);
     q = try quadsOf(&screen, node);
     try equal(q.n, q.visible());
+}
+
+test "scramble draws other glyphs of the span in the slots, centred on them, then settles to the plain text" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var set: fxm.text.Set = .{ .scramble = .{ .chars_per_second = 4, .jitter = 0 } };
+    var entries: [5]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){.{ .name = "scramble", .value = 1 }};
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var plain_screen = try f.open(a, null, false);
+    defer plain_screen.deinit();
+    var screen = try f.open(a, &reg, false);
+    defer screen.deinit();
+    try f.setText(labelOf(&plain_screen), "ABCDEF", 1);
+    try f.setText(labelOf(&screen), "ABCDEF", 1);
+    const plain = try quadsOf(&plain_screen, labelOf(&plain_screen));
+    screen.setFxClock(0);
+    const mid = try quadsOf(&screen, labelOf(&screen));
+    try equal(plain.n, mid.n);
+    var swapped: usize = 0;
+    for (plain.items(), mid.items()) |p, q| {
+        if (std.meta.eql(p.src, q.src)) continue;
+        swapped += 1;
+        // The glyph drawn in a slot is centred on the slot's ink and sits on the same baseline as the slot's own.
+        try std.testing.expectApproxEqAbs(p.dst.x + p.dst.w / 2, q.dst.x + q.dst.w / 2, 1.01);
+    }
+    try expect(swapped >= 4);
+    // The same clock gives the same frame.
+    const again = try quadsOf(&screen, labelOf(&screen));
+    for (mid.items(), again.items()) |p, q| try std.testing.expectEqualDeep(p, q);
+    // Past the last settle time the text is the plain text and stops costing re-emission.
+    screen.setFxClock(5);
+    const done = try quadsOf(&screen, labelOf(&screen));
+    for (plain.items(), done.items()) |p, q| try std.testing.expectEqualDeep(p, q);
+    try expect(!screen.textFxLive());
+    // Reduced motion shows the plain text from the start.
+    var calm = try f.open(a, &reg, true);
+    defer calm.deinit();
+    try f.setText(labelOf(&calm), "ABCDEF", 1);
+    const calm_q = try quadsOf(&calm, labelOf(&calm));
+    for (plain.items(), calm_q.items()) |p, q| try std.testing.expectEqualDeep(p, q);
+}
+
+/// Writes `from` values an effect must not be trusted with, cycling over its glyph quads: out of range, a rule, itself,
+/// then the last glyph quad of the run (on another line when the text wraps) and the first. A rule's own `from` is set too.
+const Hostile = struct {
+    pub fn apply(_: *Hostile, _: fx.RunCtx, glyphs: []fx.GlyphXform) bool {
+        var rule: u32 = 0;
+        var first: u32 = 0;
+        var last: u32 = 0;
+        var seen = false;
+        for (glyphs) |g| {
+            if (g.kind != .glyph) {
+                rule = g.index;
+            } else {
+                if (!seen) first = g.index;
+                seen = true;
+                last = g.index;
+            }
+        }
+        var n: usize = 0;
+        for (glyphs) |*g| {
+            if (g.kind != .glyph) {
+                g.from = first;
+                continue;
+            }
+            g.from = switch (n % 5) {
+                0 => std.math.maxInt(u32),
+                1 => rule,
+                2 => g.index,
+                3 => last,
+                else => first,
+            };
+            n += 1;
+        }
+        return false;
+    }
+};
+
+test "an effect that writes bad sources cannot corrupt the frame: invalid ones draw plain" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var hostile: Hostile = .{};
+    const entries = [_]fx.Entry{.{ .id = 1, .fx = fx.TextFx.of(Hostile, &hostile, "hostile") }};
+    const reg: fx.Registry = .{ .entries = &entries };
+    var plain_screen = try f.open(a, null, false);
+    defer plain_screen.deinit();
+    var screen = try f.open(a, &reg, false);
+    defer screen.deinit();
+    // Underlined, and long enough to wrap onto a second line.
+    const text = "ABCDEFGHIJ ABCDEFGHIJ ABCDEFGHIJ";
+    try setUnderlined(&f, labelOf(&plain_screen), text, 0);
+    try setUnderlined(&f, labelOf(&screen), text, 1);
+    const plain = try quadsOf(&plain_screen, labelOf(&plain_screen));
+    const bad = try quadsOf(&screen, labelOf(&screen));
+    try equal(plain.n, bad.n);
+    try equal(plain.rules, bad.rules);
+    // Rules never move. A glyph whose source was invalid (the first three of every five) is the plain glyph.
+    for (plain.r[0..plain.rules], bad.r[0..bad.rules]) |p, q| try std.testing.expectEqualDeep(p, q);
+    var plain_glyphs: usize = 0;
+    for (plain.items(), bad.items(), 0..) |p, q, i| {
+        if (i % 5 <= 2) {
+            try std.testing.expectEqualDeep(p, q);
+            plain_glyphs += 1;
+        }
+    }
+    try expect(plain_glyphs >= 15);
 }
 
 test "twin: incremental and rebuilt lists agree with a registry, effect text and a stepping clock" {

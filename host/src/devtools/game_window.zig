@@ -8,6 +8,8 @@ const std = @import("std");
 
 /// A game gets this many windows; the four built-in ones make up the other slots of the window set.
 pub const max_windows = 8;
+/// The slots the dev tools reserve for game windows: the game's, and one for the Bookmarks window the dev tools add themselves.
+pub const window_slots = max_windows + 1;
 /// The most rows one window can ask for.
 pub const max_rows = 64;
 /// The longest line of text, in bytes. A longer one is cut.
@@ -303,6 +305,9 @@ pub const Window = struct {
     clock: f32 = interval,
     /// Input reached the window: run at the next boundary whatever the clock says.
     wake: bool = true,
+    /// What the callback does is not a change to the game's state: a click on a button does not run the history's cut check and
+    /// the game's touch hook. Only the dev tools' own windows set it.
+    passive: bool = false,
 
     /// The key of the window in the layout file.
     pub fn name(w: *const Window) []const u8 {

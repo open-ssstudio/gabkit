@@ -17,6 +17,7 @@
                 .{ .name = "Speed", .instance = "EkButton", .overrides = .{ .w = 44, .@"Label.text" = "1x" } },
                 .{ .name = "Back", .instance = "EkButton", .overrides = .{ .w = 44, .@"Label.text" = "Back" } },
                 .{ .name = "Live", .instance = "EkButton", .overrides = .{ .w = 40, .@"Label.text" = "Live" } },
+                .{ .name = "Bookmarks", .instance = "EkButton", .overrides = .{ .w = 74, .@"Label.text" = "Bookmarks" } },
                 .{ .name = "Sep1", .size = .{ .w = 9, .h = 18 }, .children = .{.{ .name = "Line", .size = .{ .w = 1, .h = 18 }, .offset = .{ 4, 0 }, .sprite = .{ .tex = "white.png", .tint = "edge" } }} },
                 .{ .name = "QualityLabel", .size = .{ .w = 44, .h = 22 }, .text = .{ .style = "small", .str = "Quality", .halign = .start, .valign = .center, .wrap = .none, .tint = "dim" } },
                 .{ .name = "Quality", .instance = "EkDropdown", .overrides = .{ .w = 84, .h = 22, .@"Arrow.x" = 64 } },
@@ -107,6 +108,10 @@
                 .{ .name = "Rows", .instance = "DtPropBox", .mount = "Body", .overrides = .{ .x = 6, .y = 6, .w = 266, .h = 270 } },
             } },
             .{ .name = "WinGame7", .instance = "EkWindow", .overrides = .{ .x = 40, .y = 80, .w = 280, .h = 300, .visible = false }, .children = .{
+                .{ .name = "Tabs", .instance = "DtTabs", .mount = "Bar", .overrides = .{ .visible = false } },
+                .{ .name = "Rows", .instance = "DtPropBox", .mount = "Body", .overrides = .{ .x = 6, .y = 6, .w = 266, .h = 270 } },
+            } },
+            .{ .name = "WinGame8", .instance = "EkWindow", .overrides = .{ .x = 40, .y = 80, .w = 280, .h = 300, .visible = false }, .children = .{
                 .{ .name = "Tabs", .instance = "DtTabs", .mount = "Bar", .overrides = .{ .visible = false } },
                 .{ .name = "Rows", .instance = "DtPropBox", .mount = "Body", .overrides = .{ .x = 6, .y = 6, .w = 266, .h = 270 } },
             } },

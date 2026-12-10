@@ -22,6 +22,7 @@ pub const particles = @import("gk_particles");
 pub const assets = @import("gk_assets");
 pub const mesh = @import("gk_mesh");
 pub const scene3d = @import("gk_scene3d");
+pub const scene = @import("gk_scene");
 pub const impostor_layout = @import("gk_impostor_layout");
 pub const gkan = @import("gk_gkan");
 pub const loc = @import("gk_loc");

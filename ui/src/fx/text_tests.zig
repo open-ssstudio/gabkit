@@ -206,3 +206,83 @@ test "typewriter runs on its own span of the text" {
     _ = t.apply(ctx(0.05, 3), &rtl);
     try testing.expect(!rtl[0].visible and !rtl[1].visible and rtl[2].visible);
 }
+
+test "scramble flickers glyphs into the span's own glyphs and settles left to right" {
+    var s: d.Scramble = .{ .chars_per_second = 10, .jitter = 0 };
+    var g = run(6);
+    try testing.expect(s.apply(ctx(0.25, 6), &g));
+    // Glyphs 0 and 1 settled at 0.0 and 0.1... and 0.2: three are done, three still draw another glyph of the run.
+    for (g, 0..) |x, i| {
+        if (i < 3) {
+            try testing.expectEqual(null, x.from);
+        } else {
+            try testing.expect(x.from != null and x.from.? < 6 and x.from.? != i);
+        }
+    }
+    // The same clock gives the same frame, and a later step of the quantized time changes it.
+    var again = run(6);
+    _ = s.apply(ctx(0.25, 6), &again);
+    for (g, again) |a, b| try testing.expectEqual(a.from, b.from);
+    var later = run(6);
+    _ = s.apply(ctx(0.30, 6), &later);
+    var changed = false;
+    for (g[3..], later[3..]) |a, b| changed = changed or a.from != b.from;
+    try testing.expect(changed);
+    // Seeds differ, and everything settles.
+    var other: d.Scramble = .{ .chars_per_second = 10, .jitter = 0, .seed = 9 };
+    var o = run(6);
+    _ = other.apply(ctx(0.25, 6), &o);
+    var differs = false;
+    for (g[3..], o[3..]) |a, b| differs = differs or a.from != b.from;
+    try testing.expect(differs);
+    var done = run(6);
+    try testing.expect(!s.apply(ctx(1, 6), &done));
+    for (done) |x| try testing.expect(x.isIdentity());
+}
+
+test "scramble leaves rules and icons alone and never borrows them" {
+    var s: d.Scramble = .{ .chars_per_second = 1, .jitter = 0, .delay = 1 };
+    var g = [_]fx.GlyphXform{
+        .{ .index = 0, .order = 0 },
+        .{ .index = 1, .order = 0, .kind = .underline },
+        .{ .index = 2, .order = 1 },
+        .{ .index = 3, .order = 1, .kind = .underline },
+    };
+    _ = s.apply(ctx(0, 4), &g);
+    try testing.expectEqual(null, g[1].from);
+    try testing.expectEqual(null, g[3].from);
+    // The only glyph to borrow is the other one; a try that lands on a rule borrows nothing.
+    try testing.expect(g[0].from == null or g[0].from.? == 2);
+    try testing.expect(g[2].from == null or g[2].from.? == 0);
+    try testing.expect(g[0].from != null or g[2].from != null);
+}
+
+test "scramble shows the final text for right-to-left runs, clusters and reduced motion" {
+    var s: d.Scramble = .{};
+    var rtl = [_]fx.GlyphXform{ .{ .index = 0, .order = 2 }, .{ .index = 1, .order = 1 }, .{ .index = 2, .order = 0 } };
+    try testing.expect(!s.apply(ctx(0, 3), &rtl));
+    var cluster = marked();
+    cluster[1].kind = .glyph;
+    try testing.expect(!s.apply(ctx(0, 4), &cluster));
+    for (rtl) |x| try testing.expect(x.isIdentity());
+    for (cluster) |x| try testing.expect(x.isIdentity());
+    var reduced = ctx(0, 5);
+    reduced.reduced_motion = true;
+    var g = run(5);
+    try testing.expect(!s.apply(reduced, &g));
+    for (g) |x| try testing.expect(x.isIdentity());
+    // A span of one has nothing to borrow.
+    var one = run(1);
+    try testing.expect(!s.apply(ctx(0, 1), &one));
+}
+
+test "scramble runs on its own span and tolerates bad parameters" {
+    var s: d.Scramble = .{ .chars_per_second = std.math.nan(f32), .jitter = -1, .rate = 0, .delay = std.math.inf(f32) };
+    var span = [_]fx.GlyphXform{ .{ .index = 8, .order = 8 }, .{ .index = 9, .order = 9 }, .{ .index = 10, .order = 10 } };
+    var c = ctx(0.1, 11);
+    c.first = 8;
+    c.span_first = 8;
+    c.span_end = 11;
+    _ = s.apply(c, &span);
+    for (span) |x| if (x.from) |f| try testing.expect(f >= 8 and f <= 10);
+}

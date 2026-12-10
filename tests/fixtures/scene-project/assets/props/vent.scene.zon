@@ -1,0 +1,7 @@
+.{
+    .root = .{
+        .name = "Vent",
+        .mesh = .{ .asset = "props/cw_vent.gltf" },
+        .prop = .{ .fire = true, .smoke = true },
+    },
+}

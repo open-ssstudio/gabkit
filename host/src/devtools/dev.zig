@@ -16,6 +16,8 @@ const build_status = @import("build_status.zig");
 const Banner = @import("banner.zig").Banner;
 const overrides = @import("overrides.zig");
 const mark_mod = @import("mark.zig");
+/// The bookmark list: named states saved and opened from the dev tools (docs/devtools.md "Bookmarks").
+pub const bookmarks = @import("bookmarks.zig");
 /// The window a game adds with `Dev.window`.
 pub const game_window = @import("game_window.zig");
 /// The rows a game window callback fills.
@@ -33,6 +35,15 @@ fn dir() std.Io.Dir {
 }
 fn ticks() u64 {
     return sdl.SDL_GetTicks();
+}
+
+/// The wall clock in UTC: only names files (a mark's folder, a bookmark), never game logic.
+fn utcNow() !mark_mod.Utc {
+    var ns: sdl.SDL_Time = 0;
+    _ = sdl.SDL_GetCurrentTime(&ns);
+    var date: sdl.SDL_DateTime = undefined;
+    if (!sdl.SDL_TimeToDateTime(ns, &date, false)) return error.MarkTime;
+    return .{ .year = date.year, .month = @intCast(date.month), .day = @intCast(date.day), .hour = @intCast(date.hour), .minute = @intCast(date.minute), .second = @intCast(date.second) };
 }
 
 /// Lines from `std.log` and SDL's log output reach the ring through here, from whatever thread logs them.
@@ -149,9 +160,16 @@ pub const Dev = if (enabled) struct {
     mark_pending: bool = false,
     /// The folder of the last mark, `<capture dir>/playtest/<name>`.
     mark_dir: [mark_path_bytes]u8 = undefined,
+    /// The bookmark list and what its window remembers, made on first use (`bookmarkState`).
+    bookmark_state: ?*bookmarks.State = null,
+    /// 1 once the Bookmarks window took its slot (`attach`), so the game still has all of `game_window.max_windows`.
+    bookmark_window: u8 = 0,
+    /// A line for the console prompt, set by a window button and taken by the panel at its next update.
+    prompt_fill: [96]u8 = undefined,
+    prompt_fill_len: u8 = 0,
     /// The windows a game added with `window`, in order. The panel makes their frames when it is created, so they are
     /// registered before the dev tools first open.
-    game_windows: [game_window.max_windows]game_window.Window = undefined,
+    game_windows: [game_window.window_slots]game_window.Window = undefined,
     game_window_count: u8 = 0,
     /// The banks added with `addMotions`.
     motion_banks: motion_list.Banks = .{},
@@ -243,7 +261,7 @@ pub const Dev = if (enabled) struct {
         if (!game_window.validName(name)) return error.InvalidWindowName;
         for (windows.configs) |builtin| if (std.mem.eql(u8, builtin.name, name)) return error.DuplicateWindow;
         for (dev.game_windows[0..dev.game_window_count]) |*existing| if (std.mem.eql(u8, existing.name(), name)) return error.DuplicateWindow;
-        if (dev.game_window_count == game_window.max_windows) return error.TooManyWindows;
+        if (dev.game_window_count -| dev.bookmark_window == game_window.max_windows) return error.TooManyWindows;
         const rows = std.math.clamp(options.rows, 1, game_window.max_rows);
         const slots = try allocator.alloc(game_window.Slot, rows);
         const Wrap = struct {
@@ -310,6 +328,8 @@ pub const Dev = if (enabled) struct {
         storage.* = .{ .allocator = ctx.gpa };
         try agent_bridge.attach(dev, &ctx.agent);
         dev.addMarkCommand();
+        dev.addBookmarkWindow();
+        dev.addBookmarkCommand();
         dev.override_storage = storage;
         dev.agent = &ctx.agent;
         ctx.dev = dev;
@@ -467,9 +487,9 @@ pub const Dev = if (enabled) struct {
         const erased: ?*anyopaque = @ptrCast(@constCast(context));
         var reflected = shape;
         reflected.context = erased;
-        // A game's own `mark` takes the console name from the built-in one, which stays on the key and `gk-ctl mark`.
+        // A game's own `mark` or `bookmark` takes the console name from the built-in one, which stays on `gk-ctl` and the key.
         const builtin_mark: ?usize = for (dev.commands.commands[0..dev.commands.command_count], 0..) |existing, i| {
-            if (existing.invoke == &cmdMark and std.mem.eql(u8, existing.name, name)) break i;
+            if ((existing.invoke == &cmdMark or existing.invoke == &cmdBookmark) and std.mem.eql(u8, existing.name, name)) break i;
         } else null;
         if (builtin_mark) |i| {
             dev.commands.commands[i] = reflected;
@@ -510,6 +530,8 @@ pub const Dev = if (enabled) struct {
         if (dev.history) |h| h.written(h.userdata, true);
     }
 
+    pub const Saved = bookmarks.Saved;
+
     pub const History = struct {
         userdata: *anyopaque,
         /// Back one tick, or one image.
@@ -523,9 +545,15 @@ pub const Dev = if (enabled) struct {
         /// After a game command (`compare`: it is a change only when the hash moved) or a change to a tunable inside
         /// `world`: live it is a cut; in history it is undone (the future is kept).
         written: *const fn (*anyopaque, compare: bool) void,
-        /// Writes the history as a repro file at this path (a play-test mark saves its state with it) and returns the tick the game is
-        /// at (the cursor; the head while live). Null when the engine offers no such save.
-        save: ?*const fn (*anyopaque, file: []const u8) anyerror!u64 = null,
+        /// Writes the history as a repro file at this path (a play-test mark saves its state with it) and returns where the game is
+        /// (the cursor; the head while live). Null when the engine offers no such save.
+        save: ?*const fn (*anyopaque, file: []const u8) anyerror!Saved = null,
+        /// Whether the first bytes of a repro file belong to this game (bookmarks). Null when the engine cannot tell.
+        inspect: ?*const fn (*anyopaque, prefix: []const u8) bookmarks.Compat = null,
+        /// Opens a repro file in the running game and replays it to the log position `offset` (the head when null). Nothing changes
+        /// when the file is refused. Once it loaded the result says where the game is, with a warning when the replay stopped early.
+        /// Null when the engine offers no such load.
+        load: ?*const fn (*anyopaque, file: []const u8, offset: ?u64) anyerror!bookmarks.Opened = null,
         /// The World's bytes: a tunable pointing in here is game state.
         world: []const u8,
         /// The run is in history: World tunables wait until Play branches.
@@ -802,6 +830,7 @@ pub const Dev = if (enabled) struct {
         }
         if (dev.panel) |panel| panel.destroy();
         dev.panel = null;
+        if (dev.bookmark_state) |state| state.destroy();
         for (dev.game_windows[0..dev.game_window_count]) |w| dev.registry_allocator.?.free(w.rows.slots);
         dev.builtin_settings = .{};
         dev.freeRegistry();
@@ -851,11 +880,7 @@ pub const Dev = if (enabled) struct {
             while (cut != 0 and note[cut] & 0xc0 == 0x80) cut -= 1;
             note = note[0..cut];
         }
-        var ns: sdl.SDL_Time = 0;
-        _ = sdl.SDL_GetCurrentTime(&ns);
-        var date: sdl.SDL_DateTime = undefined;
-        if (!sdl.SDL_TimeToDateTime(ns, &date, false)) return error.MarkTime;
-        const now: mark_mod.Utc = .{ .year = date.year, .month = @intCast(date.month), .day = @intCast(date.day), .hour = @intCast(date.hour), .minute = @intCast(date.minute), .second = @intCast(date.second) };
+        const now = try utcNow();
 
         const base = std.fmt.bufPrint(&dev.mark_dir, "{s}/{s}", .{ agent.captureDir(), mark_mod.root }) catch return error.PathTooLong;
         try dir().createDirPath(io, base);
@@ -879,7 +904,7 @@ pub const Dev = if (enabled) struct {
         }
 
         var state_error: ?[]const u8 = null;
-        const tick: ?u64 = saved: {
+        const saved_at: ?Saved = saved: {
             const history = dev.history orelse {
                 state_error = "NoHistory";
                 break :saved null;
@@ -906,13 +931,289 @@ pub const Dev = if (enabled) struct {
             .time = now,
             .frame = agent.frame,
             .shot = shot,
-            .state = tick != null,
+            .state = saved_at != null,
             .state_error = state_error,
-            .tick = tick,
+            .tick = if (saved_at) |at| at.tick else null,
+            .offset = if (saved_at) |at| at.offset else null,
             .tunables_changed = changed,
         }) catch return error.MarkTooLarge;
         try dir().writeFile(io, .{ .sub_path = std.fmt.bufPrint(&path, "{s}/{s}", .{ folder, mark_mod.manifest_file }) catch return error.PathTooLong, .data = w.buffered() });
-        return .{ .dir = folder, .state = tick != null };
+        if (dev.bookmark_state) |state| state.dirty = true;
+        return .{ .dir = folder, .state = saved_at != null };
+    }
+
+    // ── bookmarks ───────────────────────────────────────────────────────────────────────────────
+
+    fn bookmarkState(dev: *Dev) !*bookmarks.State {
+        if (dev.bookmark_state) |state| return state;
+        const allocator = dev.registry_allocator orelse return error.DevtoolsNotInitialized;
+        dev.bookmark_state = try bookmarks.State.create(allocator);
+        return dev.bookmark_state.?;
+    }
+
+    fn bookmarkInspector(dev: *const Dev) ?bookmarks.Inspector {
+        const h = dev.history orelse return null;
+        const run = h.inspect orelse return null;
+        return .{ .userdata = h.userdata, .run = run };
+    }
+
+    /// Scans the capture directory's `world/` and `playtest/` folders again.
+    pub fn bookmarkRefresh(dev: *Dev) void {
+        const state = dev.bookmarkState() catch return;
+        const agent = dev.agent orelse return;
+        state.refresh(io, agent.captureDir(), dev.bookmarkInspector());
+    }
+
+    /// Saves the run's rewind history as a bookmark, `<capture dir>/world/NAME.gkimg` (what `gk-ctl history save NAME` writes) with
+    /// a small file beside it that holds the tick and log position the game is at, so a jump comes back to this exact moment,
+    /// live or in history. A bookmark of the same name is replaced. Returns that tick. `error.NoHistory` when the history is off.
+    pub fn bookmarkSave(dev: *Dev, name: []const u8) !u64 {
+        const agent = dev.agent orelse return error.DevtoolsNotAttached;
+        if (!bookmarks.validName(name)) return error.InvalidName;
+        const h = dev.history orelse return error.NoHistory;
+        const save_fn = h.save orelse return error.NoHistory;
+        var folder: [bookmarks.path_bytes]u8 = undefined;
+        const base = std.fmt.bufPrint(&folder, "{s}/" ++ bookmarks.world_dir, .{agent.captureDir()}) catch return error.PathTooLong;
+        try dir().createDirPath(io, base);
+        var file: [bookmarks.path_bytes + 32]u8 = undefined;
+        const image = std.fmt.bufPrint(&file, "{s}/{s}" ++ bookmarks.image_suffix, .{ base, name }) catch return error.PathTooLong;
+        const at = try save_fn(h.userdata, image);
+        var side: [bookmarks.path_bytes + 48]u8 = undefined;
+        var json: [48]u8 = undefined;
+        try dir().writeFile(io, .{
+            .sub_path = std.fmt.bufPrint(&side, "{s}/{s}" ++ bookmarks.sidecar_suffix, .{ base, name }) catch return error.PathTooLong,
+            .data = try bookmarks.writeSidecar(&json, at.tick, at.offset),
+        });
+        (try dev.bookmarkState()).dirty = true;
+        return at.tick;
+    }
+
+    /// `bm-20261210-140322`, with `-2`, `-3` when that name is taken.
+    pub fn bookmarkAutoName(dev: *Dev, buf: []u8) ![]const u8 {
+        const agent = dev.agent orelse return error.DevtoolsNotAttached;
+        const now = try utcNow();
+        var path: [bookmarks.path_bytes + 64]u8 = undefined;
+        var attempt: u8 = 1;
+        while (attempt < 99) : (attempt += 1) {
+            const name = if (attempt == 1)
+                try std.fmt.bufPrint(buf, "bm-{d:0>4}{d:0>2}{d:0>2}-{d:0>2}{d:0>2}{d:0>2}", .{ @as(u32, @intCast(@max(now.year, 0))), now.month, now.day, now.hour, now.minute, now.second })
+            else
+                try std.fmt.bufPrint(buf, "bm-{d:0>4}{d:0>2}{d:0>2}-{d:0>2}{d:0>2}{d:0>2}-{d}", .{ @as(u32, @intCast(@max(now.year, 0))), now.month, now.day, now.hour, now.minute, now.second, attempt });
+            const image = std.fmt.bufPrint(&path, "{s}/" ++ bookmarks.world_dir ++ "/{s}" ++ bookmarks.image_suffix, .{ agent.captureDir(), name }) catch return error.PathTooLong;
+            _ = dir().statFile(io, image, .{}) catch return name;
+        }
+        return error.PathTooLong;
+    }
+
+    /// Opens a bookmark or a play-test mark's state in the running game: the World, tick and seed become the file's and the
+    /// history starts again from it, at the moment it was saved. Saved in history, the game is paused in history there (Play
+    /// branches, like after Back); saved live, or from a file that records no position, it reaches the head and runs live,
+    /// with the game's `restored` hook run, then pauses. Returns the tick, with a warning when the replay to the saved moment stopped
+    /// early (the file loaded, and the game is at the World the replay reached). Nothing changes when the file is refused:
+    /// `error.OtherLayout` for a file written by another build's World, `error.NoHistory` when the history is off,
+    /// `error.NotFound` for an unknown name.
+    pub fn bookmarkJump(dev: *Dev, name: []const u8) !bookmarks.Opened {
+        return dev.bookmarkOpen(try dev.bookmarkTarget(name, null));
+    }
+
+    /// The entry called `name` after a new scan: of this kind, or any (a bookmark before a mark) when `kind` is null.
+    fn bookmarkTarget(dev: *Dev, name: []const u8, kind: ?bookmarks.Kind) !*const bookmarks.Entry {
+        const state = try dev.bookmarkState();
+        dev.bookmarkRefresh();
+        return (if (kind) |k| state.findKind(k, name) else state.find(name)) orelse error.NotFound;
+    }
+
+    fn bookmarkOpen(dev: *Dev, entry: *const bookmarks.Entry) !bookmarks.Opened {
+        const h = dev.history orelse return error.NoHistory;
+        const load_fn = h.load orelse return error.NoHistory;
+        switch (entry.compat) {
+            .other_layout => return error.OtherLayout,
+            .unreadable => return error.NotAnImage,
+            .unknown, .unchecked, .ok, .other_build => {},
+        }
+        return load_fn(h.userdata, entry.file(), entry.offset);
+    }
+
+    /// Deletes a bookmark's files. A play-test mark is a record of a play test and stays: `error.IsMark`.
+    pub fn bookmarkDelete(dev: *Dev, name: []const u8) !void {
+        try dev.bookmarkRemove(try dev.bookmarkTarget(name, null));
+    }
+
+    fn bookmarkRemove(dev: *Dev, entry: *const bookmarks.Entry) !void {
+        if (entry.kind == .mark) return error.IsMark;
+        const image = entry.file();
+        try dir().deleteFile(io, image);
+        var side: [bookmarks.path_bytes + 16]u8 = undefined;
+        const stem = image[0 .. image.len - bookmarks.image_suffix.len];
+        dir().deleteFile(io, std.fmt.bufPrint(&side, "{s}" ++ bookmarks.sidecar_suffix, .{stem}) catch return) catch {};
+        (try dev.bookmarkState()).dirty = true;
+    }
+
+    /// One sentence for what went wrong, for the console and the window.
+    pub fn bookmarkMessage(buf: []u8, err: anyerror, name: []const u8) []const u8 {
+        const text = switch (err) {
+            error.NoHistory => std.fmt.bufPrint(buf, "bookmarks need the rewind history (zig build dev, --gk-listen or --gk-history SECONDS)", .{}),
+            error.InvalidName => std.fmt.bufPrint(buf, "bookmark names are letters, digits, - _ and . (at most {d} bytes)", .{bookmarks.name_bytes}),
+            error.NotFound => std.fmt.bufPrint(buf, "no bookmark or mark named {s}", .{name}),
+            error.OtherLayout => std.fmt.bufPrint(buf, "{s} is from another build: its World layout differs from this one, so it cannot load here; start the game with --gk-restore FILE to migrate it", .{name}),
+            error.NotAnImage => std.fmt.bufPrint(buf, "{s} is not a World image this build reads", .{name}),
+            error.BadHistory, error.LogTooLarge => std.fmt.bufPrint(buf, "{s} holds a history this run cannot take (damaged, or longer than the log ring)", .{name}),
+            error.IsMark => std.fmt.bufPrint(buf, "{s} is a play-test mark: delete its folder by hand", .{name}),
+            else => std.fmt.bufPrint(buf, "{s}: {s}", .{ name, @errorName(err) }),
+        } catch return @errorName(err);
+        return text;
+    }
+
+    /// Runs a bookmark action for the console and the window: logs the result, and keeps it as the window's status line.
+    fn bookmarkDo(dev: *Dev, action: BookmarkAction, name: []const u8, kind: ?bookmarks.Kind) void {
+        var line: [256]u8 = undefined;
+        var auto: [40]u8 = undefined;
+        const state = dev.bookmarkState() catch return;
+        const result: anyerror!bookmarks.Opened = switch (action) {
+            .save => blk: {
+                const chosen = if (name.len != 0) name else dev.bookmarkAutoName(&auto) catch |err| break :blk err;
+                const tick = dev.bookmarkSave(chosen) catch |err| break :blk err;
+                dev.logAs(.info, .cmd, std.fmt.bufPrint(&line, "bookmark {s} saved at tick {d}", .{ chosen, tick }) catch "bookmark saved");
+                state.setStatus("saved {s} at tick {d}", .{ chosen, tick });
+                return;
+            },
+            .jump => blk: {
+                const target = dev.bookmarkTarget(name, kind) catch |err| break :blk err;
+                break :blk dev.bookmarkOpen(target);
+            },
+            .delete => blk: {
+                const target = dev.bookmarkTarget(name, kind) catch |err| break :blk err;
+                dev.bookmarkRemove(target) catch |err| break :blk err;
+                dev.logAs(.info, .cmd, std.fmt.bufPrint(&line, "bookmark {s} deleted", .{name}) catch "bookmark deleted");
+                state.setStatus("deleted {s}", .{name});
+                return;
+            },
+        };
+        if (result) |opened| {
+            const tick = opened.tick;
+            if (opened.warning) |why| {
+                const text = std.fmt.bufPrint(&line, "bookmark {s} opened at tick {d}, but the replay to its saved moment stopped: {s}", .{ name, tick, why }) catch "bookmark opened, but the replay stopped";
+                dev.logAs(.warn, .cmd, text);
+                state.setStatus("{s}", .{text});
+                return;
+            }
+            // A state saved in history comes back in history; one saved live is at the head of its run, live.
+            const h = dev.history.?;
+            if (h.in_history(h.userdata)) {
+                dev.logAs(.info, .cmd, std.fmt.bufPrint(&line, "bookmark {s}: at tick {d}, paused in history; Play branches", .{ name, tick }) catch "bookmark opened");
+                state.setStatus("opened {s} at tick {d}, paused in history", .{ name, tick });
+            } else {
+                dev.logAs(.info, .cmd, std.fmt.bufPrint(&line, "bookmark {s}: at tick {d}, the head of its run; the game is live and paused, Play continues", .{ name, tick }) catch "bookmark opened");
+                state.setStatus("opened {s} at tick {d}, live and paused", .{ name, tick });
+            }
+        } else |err| {
+            const text = bookmarkMessage(&line, err, name);
+            dev.logAs(.@"error", .cmd, text);
+            state.setStatus("{s}", .{text});
+        }
+    }
+
+    const BookmarkAction = enum { save, jump, delete };
+
+    /// The console's `bookmark save|jump|delete|list [NAME]`.
+    fn addBookmarkCommand(dev: *Dev) void {
+        dev.commands.add(.{
+            .name = "bookmark",
+            .doc = "Named states: save the run, jump to one (paused in history), delete one, or list them",
+            .example = "bookmark save before-boss",
+            .args = &.{
+                .{ .name = "action", .type = "string", .choices = &.{ "save", "jump", "delete", "list" } },
+                .{ .name = "name", .type = "string" },
+            },
+            .context = dev,
+            .invoke = cmdBookmark,
+            .passive = true,
+        }) catch {};
+    }
+
+    fn cmdBookmark(context: ?*anyopaque, args: []const u8) anyerror!void {
+        const dev: *Dev = @ptrCast(@alignCast(context.?));
+        const text = std.mem.trim(u8, args, whitespace);
+        const split = std.mem.indexOfAny(u8, text, whitespace) orelse text.len;
+        const word = text[0..split];
+        var name = std.mem.trim(u8, text[split..], whitespace);
+        if (name.len >= 2 and name[0] == '"' and name[name.len - 1] == '"') name = name[1 .. name.len - 1];
+        if (std.mem.eql(u8, word, "list")) return dev.bookmarkList();
+        const action = std.meta.stringToEnum(BookmarkAction, word) orelse return error.UnknownBookmarkAction;
+        if (action != .save and name.len == 0) return error.NameMissing;
+        dev.bookmarkDo(action, name, null);
+    }
+
+    fn bookmarkList(dev: *Dev) void {
+        const state = dev.bookmarkState() catch return;
+        dev.bookmarkRefresh();
+        if (state.len == 0) return dev.log("no bookmarks yet: bookmark save NAME");
+        var line: [bookmarks.name_bytes + 200]u8 = undefined;
+        for (state.list()) |*e| {
+            var w: std.Io.Writer = .fixed(&line);
+            w.print("{s}{s}", .{ if (e.kind == .mark) "mark " else "", e.name() }) catch {};
+            if (e.tick) |t| w.print("  tick {d}", .{t}) catch {};
+            if (e.compat != .ok) w.print("  ({s})", .{e.compat.describe()}) catch {};
+            dev.log(w.buffered());
+        }
+        if (state.more != 0) dev.log("more files than the list holds; the newest are shown");
+    }
+
+    /// The Bookmarks window takes the slot that is not the game's (`game_window.window_slots`).
+    fn addBookmarkWindow(dev: *Dev) void {
+        if (dev.bookmark_window != 0) return;
+        dev.bookmark_window = 1;
+        dev.window("bookmarks", .{ .title = "Bookmarks", .rows = game_window.max_rows, .width = 400 }, dev, bookmarkRows) catch {
+            dev.bookmark_window = 0;
+            return;
+        };
+        // A click here opens or saves a state through the history, which is not a change the game's touch hook should hear of.
+        dev.game_windows[dev.game_window_count - 1].passive = true;
+    }
+
+    /// The window's rows: the buttons, the delete switch, the last result, then the bookmarks and the marks, newest first.
+    fn bookmarkRows(dev: *Dev, rows: *Rows) void {
+        const state = dev.bookmarkState() catch return rows.text("Out of memory", .{});
+        const live = dev.history != null and dev.history.?.load != null;
+        if (!live) rows.text("History is off (--gk-history SECONDS)", .{});
+        if (rows.button("Save bookmark")) dev.bookmarkDo(.save, "", null);
+        if (rows.button("Save as... (console)")) {
+            const line = "bookmark save ";
+            @memcpy(dev.prompt_fill[0..line.len], line);
+            dev.prompt_fill_len = line.len;
+        }
+        if (rows.button("Refresh")) state.dirty = true;
+        if (rows.button(if (state.delete_on_click) "Delete mode: ON, click an entry" else "Delete mode: off")) state.delete_on_click = !state.delete_on_click;
+        if (state.dirty) dev.bookmarkRefresh();
+        if (state.status().len != 0) rows.text("{s}", .{state.status()});
+        var clicked: ?usize = null;
+        for ([_]bookmarks.Kind{ .bookmark, .mark }) |kind| {
+            var first = true;
+            for (state.list(), 0..) |*e, i| {
+                if (e.kind != kind) continue;
+                if (first) {
+                    rows.text("{s}", .{if (kind == .bookmark) "Bookmarks (gk-ctl history save, Save bookmark)" else "Play-test marks (F8)"});
+                    first = false;
+                }
+                var label: [bookmarks.name_bytes + 16]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&label);
+                // The label is cut at `game_window.label_bytes`: leave room for the tick.
+                var suffix: [16]u8 = undefined;
+                const tail = if (e.tick) |t| std.fmt.bufPrint(&suffix, " @{d}", .{t}) catch "" else "";
+                const room = game_window.label_bytes -| tail.len;
+                w.print("{s}{s}", .{ e.name()[0..game_window.utf8Prefix(e.name(), room)], tail }) catch {};
+                if (rows.button(w.buffered())) clicked = i;
+                if (e.compat != .ok) rows.text("    {s}", .{e.compat.describe()});
+            }
+        }
+        if (state.len == 0) rows.text("No bookmarks yet. Save one, or run: gk-ctl history save NAME", .{});
+        if (state.more != 0) rows.text("{d} more files not listed", .{state.more});
+        if (clicked) |i| {
+            const e = &state.entries[i];
+            var name: [bookmarks.name_bytes]u8 = undefined;
+            @memcpy(name[0..e.name_len], e.name());
+            dev.bookmarkDo(if (state.delete_on_click) .delete else .jump, name[0..e.name_len], e.kind);
+        }
     }
 
     /// The console's `mark` command. A game's own command of that name registered before takes the name, and one registered
@@ -964,6 +1265,13 @@ pub const Disabled = struct {
     pub inline fn mark(_: *@This(), _: []const u8) !Mark {
         return .{ .dir = "", .state = false };
     }
+    pub inline fn bookmarkSave(_: *@This(), _: []const u8) !u64 {
+        return 0;
+    }
+    pub inline fn bookmarkJump(_: *@This(), _: []const u8) !bookmarks.Opened {
+        return 0;
+    }
+    pub inline fn bookmarkDelete(_: *@This(), _: []const u8) !void {}
     pub inline fn frame(_: *@This(), _: *const host.app.Context) ?host.gpu.Layer {
         return null;
     }
@@ -1019,9 +1327,9 @@ test "devtools mark: the console command saves without a cut, history adds the s
             const h: *@This() = @ptrCast(@alignCast(u));
             h.writes += 1;
         }
-        fn save(_: *anyopaque, file: []const u8) anyerror!u64 {
+        fn save(_: *anyopaque, file: []const u8) anyerror!bookmarks.Saved {
             try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = file, .data = "history" });
-            return 42;
+            return .{ .tick = 42, .offset = 420 };
         }
         fn back(_: *anyopaque, _: bool) void {}
         fn live(_: *anyopaque) void {}
@@ -1046,7 +1354,7 @@ test "devtools mark: the console command saves without a cut, history adds the s
     const manifest = try temp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/mark.json", .{rel}), t.allocator, .limited(4096));
     defer t.allocator.free(manifest);
     try t.expect(std.mem.indexOf(u8, manifest, "\"note\":\"felt slow\"") != null);
-    try t.expect(std.mem.indexOf(u8, manifest, "\"tick\":42,\"shot\":\"shot.png\",\"state\":\"state.gkimg\"") != null);
+    try t.expect(std.mem.indexOf(u8, manifest, "\"tick\":42,\"offset\":420,\"shot\":\"shot.png\",\"state\":\"state.gkimg\"") != null);
     const state = try temp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/state.gkimg", .{rel}), t.allocator, .limited(64));
     defer t.allocator.free(state);
     try t.expectEqualStrings("history", state);
@@ -1080,6 +1388,229 @@ test "devtools mark: the console command saves without a cut, history adds the s
     try t.expectError(error.DuplicateCommand, dev.command("mark", Game.mark, &game, .{}));
     // The key and `Dev.mark` still work.
     _ = try dev.mark("");
+}
+
+/// A history that saves a text file, judges a file by its first byte (`L` another layout, `B` another build, `X` unreadable)
+/// and records what it was asked to open.
+const BookmarkHistory = struct {
+    loaded: u32 = 0,
+    last_file: [256]u8 = undefined,
+    last_len: usize = 0,
+    last_offset: ?u64 = null,
+    cursor: u64 = 40,
+    warning: ?[]const u8 = null,
+
+    fn save(u: *anyopaque, file: []const u8) anyerror!bookmarks.Saved {
+        const h: *@This() = @ptrCast(@alignCast(u));
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = file, .data = "image" });
+        return .{ .tick = h.cursor, .offset = h.cursor * 10 };
+    }
+    fn inspect(_: *anyopaque, prefix: []const u8) bookmarks.Compat {
+        if (prefix.len == 0) return .unreadable;
+        return switch (prefix[0]) {
+            'L' => .other_layout,
+            'B' => .other_build,
+            'X' => .unreadable,
+            else => .ok,
+        };
+    }
+    fn load(u: *anyopaque, file: []const u8, offset: ?u64) anyerror!bookmarks.Opened {
+        const h: *@This() = @ptrCast(@alignCast(u));
+        h.loaded += 1;
+        @memcpy(h.last_file[0..file.len], file);
+        h.last_len = file.len;
+        h.last_offset = offset;
+        return .{ .tick = if (offset) |o| o / 10 else 99, .warning = h.warning };
+    }
+    fn back(_: *anyopaque, _: bool) void {}
+    fn live(_: *anyopaque) void {}
+    fn before(_: *anyopaque) void {}
+    fn written(_: *anyopaque, _: bool) void {}
+    fn status(_: *anyopaque, _: []u8) []const u8 {
+        return "";
+    }
+    fn held(_: *anyopaque) bool {
+        return false;
+    }
+    fn attach(h: *@This(), dev: *Dev) void {
+        dev.history = .{ .userdata = h, .back = back, .live = live, .status = status, .before = before, .written = written, .world = "", .in_history = held, .save = save, .inspect = inspect, .load = load };
+    }
+};
+
+test "devtools bookmarks save, list, jump and delete, and say plainly when a file is from another build" {
+    if (!enabled) return error.SkipZigTest;
+    const t = std.testing;
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    var out_dir: [128]u8 = undefined;
+    var agent: host.agent.Agent = .{ .out_dir = try std.fmt.bufPrint(&out_dir, ".zig-cache/tmp/{s}", .{temp.sub_path}), .out_explicit = true };
+    defer agent.deinit();
+    var dev: Dev = .{};
+    try dev.init(t.allocator, .{});
+    defer dev.deinit();
+    dev.agent = &agent;
+    defer dev.agent = null;
+    dev.addBookmarkCommand();
+    var hist: BookmarkHistory = .{};
+    hist.attach(&dev);
+
+    try t.expectEqual(@as(u64, 40), try dev.bookmarkSave("before-boss"));
+    try t.expectError(error.InvalidName, dev.bookmarkSave("a b"));
+    // The same file `gk-ctl history save` writes, and the tick beside it.
+    const sidecar = try temp.dir.readFileAlloc(io, "world/before-boss.bookmark.json", t.allocator, .limited(64));
+    defer t.allocator.free(sidecar);
+    try t.expectEqualStrings("{\"tick\":40,\"offset\":400}\n", sidecar);
+    _ = try temp.dir.statFile(io, "world/before-boss.gkimg", .{});
+
+    // A file another build wrote, a file of another build with the same layout, and a damaged one; a play-test mark with a state.
+    try temp.dir.writeFile(io, .{ .sub_path = "world/old.gkimg", .data = "Layout" });
+    try temp.dir.writeFile(io, .{ .sub_path = "world/rebuilt.gkimg", .data = "Build" });
+    try temp.dir.writeFile(io, .{ .sub_path = "world/junk.gkimg", .data = "Xx" });
+    try temp.dir.writeFile(io, .{ .sub_path = "world/notes.txt", .data = "not listed" });
+    hist.cursor = 55;
+    const marked = try dev.mark("felt slow");
+    try t.expect(marked.state);
+
+    dev.bookmarkRefresh();
+    const state = dev.bookmark_state.?;
+    try t.expectEqual(@as(usize, 5), state.len);
+    try t.expectEqual(bookmarks.Compat.ok, state.find("before-boss").?.compat);
+    try t.expectEqual(@as(?u64, 40), state.find("before-boss").?.tick);
+    try t.expectEqual(bookmarks.Compat.other_layout, state.find("old").?.compat);
+    try t.expectEqual(bookmarks.Compat.other_build, state.find("rebuilt").?.compat);
+    try t.expectEqual(bookmarks.Compat.unreadable, state.find("junk").?.compat);
+    const mark_name = std.fs.path.basename(marked.dir);
+    try t.expectEqual(bookmarks.Kind.mark, state.find(mark_name).?.kind);
+    try t.expectEqual(@as(?u64, 55), state.find(mark_name).?.tick);
+    try t.expectEqual(@as(?u64, 550), state.find(mark_name).?.offset);
+
+    // A jump opens the file at the saved log position, through the engine.
+    try t.expectEqual(@as(u64, 40), (try dev.bookmarkJump("before-boss")).tick);
+    try t.expectEqual(@as(u32, 1), hist.loaded);
+    try t.expectEqual(@as(?u64, 400), hist.last_offset);
+    try t.expect(std.mem.endsWith(u8, hist.last_file[0..hist.last_len], "world/before-boss.gkimg"));
+    // Same layout, another build: it opens.
+    _ = try dev.bookmarkJump("rebuilt");
+    try t.expectEqual(@as(u32, 2), hist.loaded);
+    // Another layout or a damaged file: refused before the engine is asked.
+    try t.expectError(error.OtherLayout, dev.bookmarkJump("old"));
+    try t.expectError(error.NotAnImage, dev.bookmarkJump("junk"));
+    try t.expectError(error.NotFound, dev.bookmarkJump("nothing"));
+    try t.expectEqual(@as(u32, 2), hist.loaded);
+    // A mark opens at its own position.
+    _ = try dev.bookmarkJump(mark_name);
+    try t.expectEqual(@as(?u64, 550), hist.last_offset);
+    // A file that loaded but whose replay stopped early is an opened state with the reason, not an error.
+    hist.warning = "a tick hook failed; the failure is held";
+    try t.expectEqualStrings(hist.warning.?, (try dev.bookmarkJump("before-boss")).warning.?);
+    dev.bookmarkDo(.jump, "before-boss", null);
+    try t.expect(std.mem.indexOf(u8, dev.bookmark_state.?.status(), "stopped: a tick hook failed") != null);
+    try t.expectEqual(logs.Severity.warn, dev.commands.ring.newest(0).?.severity);
+    hist.warning = null;
+
+    // The console says it in a sentence, with the way out.
+    try dev.commands.submit("bookmark jump old");
+    dev.commands.drain(&dev.registry, dev.commandTouch());
+    const line = dev.commands.recent(1);
+    try t.expect(std.mem.indexOf(u8, line, "old is from another build") != null);
+    try t.expect(std.mem.indexOf(u8, line, "--gk-restore") != null);
+    try dev.commands.submit("bookmark save from-console");
+    dev.commands.drain(&dev.registry, dev.commandTouch());
+    try t.expectEqualStrings("bookmark from-console saved at tick 55", dev.commands.recent(1));
+
+    // Delete removes the image and its tick file; a mark stays.
+    try dev.bookmarkDelete("before-boss");
+    try t.expectError(error.FileNotFound, temp.dir.statFile(io, "world/before-boss.gkimg", .{}));
+    try t.expectError(error.FileNotFound, temp.dir.statFile(io, "world/before-boss.bookmark.json", .{}));
+    try t.expectError(error.IsMark, dev.bookmarkDelete(mark_name));
+}
+
+test "devtools bookmarks gk-ctl's action lists, saves, jumps and refuses a file from another build with a sentence" {
+    if (!enabled) return error.SkipZigTest;
+    const t = std.testing;
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    var out_dir: [128]u8 = undefined;
+    var agent: host.agent.Agent = .{ .out_dir = try std.fmt.bufPrint(&out_dir, ".zig-cache/tmp/{s}", .{temp.sub_path}), .out_explicit = true };
+    defer agent.deinit();
+    var dev: Dev = .{};
+    try dev.init(t.allocator, .{});
+    defer dev.deinit();
+    try agent_bridge.attach(&dev, &agent);
+    dev.agent = &agent;
+    defer dev.agent = null;
+    var hist: BookmarkHistory = .{};
+    hist.attach(&dev);
+    try temp.dir.createDirPath(io, "world");
+    try temp.dir.writeFile(io, .{ .sub_path = "world/old.gkimg", .data = "Layout" });
+
+    const action = agent.findAction("playtest.bookmark").?;
+    var buf: [2048]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    try action.run(action.userdata, "{\"op\":\"save\",\"name\":\"first\"}", &out);
+    try t.expectEqualStrings("{\"ok\":true,\"name\":\"first\",\"tick\":40}", out.buffered());
+    out.end = 0;
+    try action.run(action.userdata, "{\"op\":\"jump\",\"name\":\"first\"}", &out);
+    try t.expectEqualStrings("{\"ok\":true,\"tick\":40,\"in_history\":false}", out.buffered());
+    out.end = 0;
+    try action.run(action.userdata, "{\"op\":\"jump\",\"name\":\"old\"}", &out);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "\"ok\":false") != null);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "old is from another build") != null);
+    out.end = 0;
+    try action.run(action.userdata, "", &out);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "\"name\":\"old\",\"kind\":\"bookmark\",\"tick\":null,\"offset\":null,\"compat\":\"other_layout\",\"loadable\":false") != null);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "\"name\":\"first\",\"kind\":\"bookmark\",\"tick\":40,\"offset\":400,\"compat\":\"ok\",\"loadable\":true") != null);
+    hist.warning = "a tick hook failed; the failure is held";
+    out.end = 0;
+    try action.run(action.userdata, "{\"op\":\"jump\",\"name\":\"first\"}", &out);
+    try t.expectEqualStrings("{\"ok\":true,\"tick\":40,\"in_history\":false,\"warning\":\"a tick hook failed; the failure is held\"}", out.buffered());
+    try t.expectEqual(@as(u32, 2), hist.loaded);
+    agent_bridge.detach(&dev, &agent);
+}
+
+test "devtools bookmarks the window allocates nothing while the list is open and unchanged" {
+    if (!enabled) return error.SkipZigTest;
+    const t = std.testing;
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    var out_dir: [128]u8 = undefined;
+    var agent: host.agent.Agent = .{ .out_dir = try std.fmt.bufPrint(&out_dir, ".zig-cache/tmp/{s}", .{temp.sub_path}), .out_explicit = true };
+    defer agent.deinit();
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var dev: Dev = .{};
+    try dev.init(counting.allocator(), .{});
+    defer dev.deinit();
+    dev.agent = &agent;
+    defer dev.agent = null;
+    var hist: BookmarkHistory = .{};
+    hist.attach(&dev);
+    _ = try dev.bookmarkSave("one");
+    _ = try dev.bookmarkSave("two");
+    try temp.dir.writeFile(io, .{ .sub_path = "world/other.gkimg", .data = "Layout" });
+
+    const slots = try t.allocator.alloc(game_window.Slot, game_window.max_rows);
+    defer t.allocator.free(slots);
+    var rows: Rows = .{ .slots = slots };
+    rows.begin();
+    dev.bookmarkRows(&rows);
+    rows.end();
+    // Three bookmarks, one of them from another build with its explanation, under their heading.
+    var buttons: usize = 0;
+    var text_other = false;
+    for (rows.slots[0..rows.len]) |slot| {
+        if (slot.shape == .button) buttons += 1;
+        if (std.mem.indexOf(u8, slot.line(), "from another build") != null) text_other = true;
+    }
+    try t.expectEqual(@as(usize, 4 + 3), buttons); // Save, Save as, Refresh, Delete mode and the three bookmarks
+    try t.expect(text_other);
+
+    const before = counting.alloc_index;
+    for (0..200) |_| {
+        rows.begin();
+        dev.bookmarkRows(&rows);
+        rows.end();
+    }
+    try t.expectEqual(before, counting.alloc_index);
 }
 
 test "devtools app build slot follows the watcher's status file and logs a failure once" {

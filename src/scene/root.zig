@@ -1,0 +1,507 @@
+//! gk_scene: baked scenes and prefabs (`GKSC`, docs/formats/scene.md), read headless.
+//!
+//! A `*.scene.zon` file is baked by the asset bake into one flat blob: every instance and variant is expanded, so the
+//! runtime sees a pre-order list of objects with local transforms and one table per component type. `Scene.parse`
+//! checks the structure once (no allocation, no copy: the scene is a view of the bytes); after that every read is a
+//! bounds-checked decode or a binary search. See docs/scene.md.
+//!
+//! ```zig
+//! const scene = try gk_scene.Scene.parse(pack.findKind(ids.Scene.beacon_gate.id(), .scene).?.payload);
+//! var props = try scene.components(scene_types.components, .prop);
+//! while (props.next()) |c| spawnProp(c.object, c.value);
+//! ```
+
+const std = @import("std");
+const gk_hash = @import("gk_hash");
+const gk_assets = @import("gk_assets");
+const gk_world = @import("gk_world");
+const gk_scene3d = @import("gk_scene3d");
+const gk_collections = @import("gk_collections");
+pub const format = @import("format.zig");
+
+const codec = gk_world.codec;
+pub const Trs = gk_scene3d.Trs;
+pub const Mat4 = gk_scene3d.Mat4;
+pub const Vec3 = gk_scene3d.Vec3;
+pub const Quat = gk_scene3d.Quat;
+
+// --- types shared by the source, the bake and the runtime ----------------------------------------------------------
+
+/// Text in a component (`gk_scene.Text(32)`): written as a string in the source, at most `N` bytes.
+pub const Text = gk_collections.FixedString;
+
+/// A reference from a component to another object of the same scene. In the source it is a path relative to the object
+/// that holds the component (`"../BossSpawn"`, `"Glow"`); the bake turns it into the object's index.
+pub const ObjectRef = struct {
+    index: u32 = none,
+
+    pub const none: u32 = 0xFFFF_FFFF;
+    pub const gk_scene_object_ref = {};
+
+    /// The object index, or null when the reference was left empty.
+    pub fn get(r: ObjectRef) ?u32 {
+        return if (r.index == none) null else r.index;
+    }
+};
+
+/// True for `ObjectRef` (by its marker declaration, so a copy of the type from another module instance counts too).
+pub fn isObjectRef(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "gk_scene_object_ref");
+}
+
+/// A reference to an asset of one of `kinds`. In the source it is a path from the asset root (`"props/keep.glb"`); the
+/// bake checks that the asset exists with an allowed kind and stores its id and kind. An empty reference has id 0.
+pub fn AssetRef(comptime kinds: []const gk_assets.Kind) type {
+    if (kinds.len == 0) @compileError("AssetRef needs at least one asset kind");
+    return struct {
+        id: u64 = 0,
+        /// The `gk_assets.Kind` value of the asset, 0 when empty.
+        kind: u8 = 0,
+
+        pub const gk_scene_asset_kinds = kinds;
+
+        /// The asset's id and kind, or null when the reference was left empty.
+        pub fn get(r: @This()) ?struct { id: u64, kind: gk_assets.Kind } {
+            if (r.id == 0) return null;
+            return .{ .id = r.id, .kind = std.enums.fromInt(gk_assets.Kind, r.kind) orelse return null };
+        }
+    };
+}
+
+/// A static mesh, drawn as a 3D instance at the object's world transform.
+pub const Mesh = struct {
+    asset: AssetRef(&.{.mesh}) = .{},
+    /// Override of the mesh materials' metallic factor, as the scene editor stores it.
+    metallic: ?f32 = null,
+    roughness: ?f32 = null,
+    cast_shadow: bool = true,
+    occluder: bool = false,
+
+    pub const scene_required = .{"asset"};
+};
+
+/// A sprite: a 2D sprite, or a card in a 3D scene.
+pub const Sprite = struct {
+    asset: AssetRef(&.{ .texture, .sprite_set }) = .{},
+    /// The frame of a sprite set.
+    frame: u32 = 0,
+    /// Size in world units.
+    size: [2]f32 = .{ 1, 1 },
+    /// The point of the sprite at the object's position, from 0 to 1 (0.5, 0 is the bottom centre).
+    pivot: [2]f32 = .{ 0.5, 0 },
+    tint: [4]u8 = .{ 255, 255, 255, 255 },
+    /// A card that turns to face the camera.
+    billboard: bool = false,
+
+    pub const scene_required = .{"asset"};
+};
+
+pub const LightKind = enum(u8) { point, spot };
+
+/// A light at the object's world position, shining along its forward axis (spot).
+pub const Light = struct {
+    kind: LightKind = .point,
+    color: [3]u8 = .{ 255, 255, 255 },
+    intensity: f32 = 1,
+    range: f32 = 10,
+    /// Spot cone angles in degrees.
+    inner_angle: f32 = 30,
+    outer_angle: f32 = 45,
+    shadow: bool = false,
+};
+
+/// A particle effect emitter.
+pub const Particles = struct {
+    effect: AssetRef(&.{.particles}) = .{},
+    play: bool = true,
+
+    pub const scene_required = .{"effect"};
+};
+
+/// The built-in components, by the name a scene file uses for them. Pass it to `Scene.components` like a game's own set.
+pub const builtin = .{ .mesh = Mesh, .sprite = Sprite, .light = Light, .particles = Particles };
+
+/// Compile error when `T` cannot be a scene component: a plain struct whose fields all have defaults, with no containers
+/// (the World row rules, docs/world.md).
+pub fn validateComponent(comptime T: type) void {
+    gk_world.registry.validateRow(T);
+}
+
+/// The schema id of a component type: `gk_hash.schemaId` over its World layout signature (field names and types, not
+/// the type's name). A baked table whose schema id differs from the type asked for is `error.SchemaMismatch`.
+pub fn schemaId(comptime T: type) u64 {
+    return comptime gk_hash.schemaId(gk_world.registry.signature(T));
+}
+
+/// The id of a component name in a baked table (`"mesh"`, `"prop"`).
+pub fn nameId(name: []const u8) u64 {
+    return gk_hash.XxHash3.hash(0, name);
+}
+
+/// The key of an object: XxHash3-64 of its name path below the scene root (`"Keep/Glow"`; the root is `""`). Saves and
+/// hot reload name an object by its scene and key.
+pub fn keyOf(path: []const u8) u64 {
+    return gk_hash.XxHash3.hash(0, path);
+}
+
+/// The largest number of bytes the World codec writes for one `T` (docs/formats/world-image.md): the fixed row stride
+/// of a component table.
+pub fn maxEncodedSize(comptime T: type) usize {
+    return comptime switch (@typeInfo(T)) {
+        .void => 0,
+        .bool => 1,
+        .int => |i| if (T == usize or T == isize) 8 else (i.bits + 7) / 8,
+        .float => @sizeOf(T),
+        .@"enum" => |e| maxEncodedSize(e.tag_type),
+        .vector => |v| v.len * maxEncodedSize(v.child),
+        .array => |a| a.len * maxEncodedSize(a.child),
+        .optional => |o| 1 + maxEncodedSize(o.child),
+        .@"struct" => |s| blk: {
+            if (gk_world.registry.isText(T)) break :blk 4 + T.capacity;
+            var n: usize = 0;
+            for (s.field_types, s.field_attrs) |FT, attr| {
+                if (!attr.@"comptime") n += maxEncodedSize(FT);
+            }
+            break :blk n;
+        },
+        .@"union" => |u| blk: {
+            var n: usize = 0;
+            for (u.field_types) |FT| n = @max(n, maxEncodedSize(FT));
+            break :blk maxEncodedSize(@typeInfo(u.tag_type.?).@"enum".tag_type) + n;
+        },
+        else => @compileError("gk_scene: unsupported component field type " ++ @typeName(T)),
+    };
+}
+
+/// Writes `v` in the World codec's encoding into `out` (exactly `maxEncodedSize(T)` bytes), zero-padded.
+pub fn encodeRow(comptime T: type, v: *const T, out: []u8) void {
+    std.debug.assert(out.len == maxEncodedSize(T));
+    @memset(out, 0);
+    var sink = codec.Sink.toBuffer(out);
+    codec.write(&sink, T, v);
+    std.debug.assert(!sink.overflowed());
+}
+
+/// Euler angles in degrees to a unit quaternion (x, y, z, w), applying X, then Y, then Z: the order of the scene editor's
+/// inspector (`gk_ui_controls.props.rotationFromDegrees`). The bake uses it on the source's `rotation`.
+pub fn rotationFromDegrees(degrees: [3]f64) [4]f32 {
+    const k = std.math.pi / 180.0 * 0.5;
+    const x = degrees[0] * k;
+    const y = degrees[1] * k;
+    const z = degrees[2] * k;
+    const sx = @sin(x);
+    const cx = @cos(x);
+    const sy = @sin(y);
+    const cy = @cos(y);
+    const sz = @sin(z);
+    const cz = @cos(z);
+    const q = [4]f64{
+        sx * cy * cz - cx * sy * sz,
+        cx * sy * cz + sx * cy * sz,
+        cx * cy * sz - sx * sy * cz,
+        cx * cy * cz + sx * sy * sz,
+    };
+    const inv = 1 / @sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    return .{ @floatCast(q[0] * inv), @floatCast(q[1] * inv), @floatCast(q[2] * inv), @floatCast(q[3] * inv) };
+}
+
+// --- runtime ---------------------------------------------------------------------------------------------------------
+
+pub const Error = error{
+    /// Not a scene blob: wrong magic or a header that does not fit.
+    BadMagic,
+    VersionMismatch,
+    /// The bytes are not the length the header says, or a section does not fit.
+    BadSize,
+    /// The object tree, a key, a table or a value breaks the rules of docs/formats/scene.md.
+    CorruptData,
+    ContentHashMismatch,
+    /// The component table of that name was baked from a type with another layout: rebake the scene.
+    SchemaMismatch,
+};
+
+/// One object of a scene.
+pub const Object = struct {
+    /// The parent's index; null for the root (index 0).
+    parent: ?u32,
+    /// One past the last object of this object's subtree (pre-order).
+    subtree_end: u32,
+    key: u64,
+    /// The transform relative to the parent.
+    local: Trs,
+    /// The object's own `active` flag (a parent switched off does not change it).
+    active: bool,
+    /// Marked `.exported = true` in the source; the generated module names it.
+    exported: bool,
+    /// The asset id of the scene file that defined the object (the scene itself, a prefab it instances or a variant's base).
+    origin: u64,
+};
+
+/// A view of a baked scene. Holds no memory of its own: the bytes must outlive it.
+pub const Scene = struct {
+    bytes: []const u8,
+    header: format.Header,
+    layout: format.Layout,
+
+    /// Checks the structure of `bytes` (O(objects + tables + rows)): header, sizes, the pre-order tree, finite transforms,
+    /// unit rotations, sorted unique keys, component tables. Allocates nothing. The content hash is `verify`'s job.
+    pub fn parse(bytes: []const u8) Error!Scene {
+        if (bytes.len < format.header_size or !std.mem.eql(u8, bytes[0..4], &format.magic)) return error.BadMagic;
+        const h = format.Header.read(bytes);
+        if (h.version != format.version) return error.VersionMismatch;
+        if (std.mem.readInt(u16, bytes[6..8], .little) != 0) return error.CorruptData;
+        const layout = format.Layout.compute(h.object_count, h.origin_count, h.table_count) orelse return error.BadSize;
+        if (h.total_size != bytes.len or layout.tables_data > bytes.len) return error.BadSize;
+        const s: Scene = .{ .bytes = bytes, .header = h, .layout = layout };
+        try s.checkObjects();
+        try s.checkTables();
+        return s;
+    }
+
+    fn checkObjects(s: Scene) Error!void {
+        const n = s.header.object_count;
+        if (n == 0) return error.CorruptData;
+        for (0..n) |i| {
+            const o = s.record(i);
+            if (i == 0) {
+                if (o.parent != format.no_parent or o.subtree_end != n) return error.CorruptData;
+            } else {
+                if (o.parent >= i) return error.CorruptData;
+                if (o.subtree_end <= i or o.subtree_end > s.record(o.parent).subtree_end) return error.CorruptData;
+                // Pre-order: the parent is the nearest earlier object whose subtree is still open at `i`. The walk
+                // passes each object once over the whole scene (an object is passed only when its subtree closes at
+                // `i`), so the check is O(objects).
+                var open: u32 = @intCast(i - 1);
+                while (s.record(open).subtree_end <= i) open = s.record(open).parent;
+                if (o.parent != open) return error.CorruptData;
+            }
+            if (o.origin >= s.header.origin_count) return error.CorruptData;
+            if (o.flags & ~format.flags_known != 0) return error.CorruptData;
+            for (o.position ++ o.rotation ++ o.scale) |f| if (!std.math.isFinite(f)) return error.CorruptData;
+            for (o.scale) |f| if (f == 0) return error.CorruptData;
+            const q = o.rotation;
+            if (@abs(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3] - 1) > 1e-3) return error.CorruptData;
+        }
+        // Keys: strictly ascending, each pointing at the object with that key, so the column is a bijection.
+        var prev: u64 = 0;
+        for (0..n) |k| {
+            const e = s.keyEntry(k);
+            if (k > 0 and e.key <= prev) return error.CorruptData;
+            prev = e.key;
+            if (e.index >= n or s.record(e.index).key != e.key) return error.CorruptData;
+            if (std.mem.readInt(u32, s.bytes[s.layout.keys + k * format.key_size + 12 ..][0..4], .little) != 0) return error.CorruptData;
+        }
+    }
+
+    fn checkTables(s: Scene) Error!void {
+        var at: usize = s.layout.tables_data;
+        var prev: u64 = 0;
+        for (0..s.header.table_count) |t| {
+            const th = s.tableHeader(t);
+            if (t > 0 and th.name_id <= prev) return error.CorruptData;
+            prev = th.name_id;
+            if (th.row_count == 0 or th.row_count > s.header.object_count) return error.CorruptData;
+            const span = format.tableSpan(th.row_count, th.stride) orelse return error.BadSize;
+            if (span > s.bytes.len - at) return error.BadSize;
+            var last: u32 = 0;
+            for (0..th.row_count) |r| {
+                const owner = std.mem.readInt(u32, s.bytes[at + r * 4 ..][0..4], .little);
+                if (owner >= s.header.object_count or (r > 0 and owner <= last)) return error.CorruptData;
+                last = owner;
+            }
+            at += span;
+        }
+        if (at != s.bytes.len) return error.BadSize;
+    }
+
+    /// Checks the content hash over the whole blob (O(bytes)): a load-time or debug check, as `gk_assets.Pack.verify`.
+    pub fn verify(s: Scene) Error!void {
+        if (format.contentHash(s.bytes) != s.header.content_hash) return error.ContentHashMismatch;
+    }
+
+    /// The number of objects.
+    pub fn len(s: Scene) u32 {
+        return s.header.object_count;
+    }
+
+    /// XxHash3-64 of the blob after the hash field: pin it beside config hashes in a replay.
+    pub fn contentHash(s: Scene) u64 {
+        return s.header.content_hash;
+    }
+
+    /// A hash of what generated code depends on (object keys and indices, exported names, component schema ids). The
+    /// generated module of the scene holds the same value as `structure_hash`.
+    pub fn structureHash(s: Scene) u64 {
+        return s.header.structure_hash;
+    }
+
+    fn record(s: Scene, i: usize) format.ObjectRecord {
+        return format.ObjectRecord.read(s.bytes[s.layout.objects + i * format.object_size ..][0..format.object_size]);
+    }
+
+    fn keyEntry(s: Scene, k: usize) format.KeyEntry {
+        return format.KeyEntry.read(s.bytes[s.layout.keys + k * format.key_size ..][0..format.key_size]);
+    }
+
+    fn tableHeader(s: Scene, t: usize) format.TableHeader {
+        return format.TableHeader.read(s.bytes[s.layout.tables + t * format.table_header_size ..][0..format.table_header_size]);
+    }
+
+    /// Object `i` (pre-order; 0 is the root). `i` must be below `len()`.
+    pub fn object(s: Scene, i: u32) Object {
+        std.debug.assert(i < s.header.object_count);
+        const r = s.record(i);
+        return .{
+            .parent = if (r.parent == format.no_parent) null else r.parent,
+            .subtree_end = r.subtree_end,
+            .key = r.key,
+            .local = .{
+                .translation = .{ .x = r.position[0], .y = r.position[1], .z = r.position[2] },
+                .rotation = .{ .x = r.rotation[0], .y = r.rotation[1], .z = r.rotation[2], .w = r.rotation[3] },
+                .scale = .{ .x = r.scale[0], .y = r.scale[1], .z = r.scale[2] },
+            },
+            .active = r.flags & format.flag_active != 0,
+            .exported = r.flags & format.flag_exported != 0,
+            .origin = std.mem.readInt(u64, s.bytes[s.layout.origins + r.origin * 8 ..][0..8], .little),
+        };
+    }
+
+    /// The index of the object with `key`, or null when the scene has none (a renamed or deleted object after an update).
+    /// A binary search over the sorted key column.
+    pub fn find(s: Scene, key: u64) ?u32 {
+        var lo: usize = 0;
+        var hi: usize = s.header.object_count;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const e = s.keyEntry(mid);
+            if (e.key == key) return e.index;
+            if (e.key < key) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+
+    /// The world matrix of every object for one placement of the scene at `root`, in one pre-order pass: `out[i]` is
+    /// `root * local(path to i)`. `out.len` must be at least `len()`. Allocates nothing.
+    pub fn worldTransforms(s: Scene, root: Trs, out: []Mat4) void {
+        std.debug.assert(out.len >= s.header.object_count);
+        const base = root.toMat4();
+        for (0..s.header.object_count) |i| {
+            const o = s.object(@intCast(i));
+            const local = o.local.toMat4();
+            out[i] = if (o.parent) |p| out[p].mul(local) else base.mul(local);
+        }
+    }
+
+    /// The rows of component `name` of `set` (a struct of component types such as `builtin` or a game's `components`),
+    /// in object order. An absent table is an empty iterator. `SchemaMismatch` when the table was baked from another
+    /// layout of the type; `CorruptData` when a stored value is not a legal value of the type or an `ObjectRef` points
+    /// past the scene. Every call decodes and checks every row of the table (O(rows)): call it at load and keep the
+    /// iterator (`at(r)` reads any row, and a copy restarts it), not once per frame.
+    pub fn components(s: Scene, comptime set: anytype, comptime name: std.meta.FieldEnum(@TypeOf(set))) Error!Components(@field(set, @tagName(name))) {
+        return s.componentsOf(@field(set, @tagName(name)), @tagName(name));
+    }
+
+    /// `components` with the type and the name given apart, for tools that walk a set.
+    pub fn componentsOf(s: Scene, comptime T: type, name: []const u8) Error!Components(T) {
+        comptime validateComponent(T);
+        const table = (try s.findTable(nameId(name), schemaId(T), maxEncodedSize(T))) orelse return .{ .owners = &.{}, .rows = &.{} };
+        const it: Components(T) = .{ .owners = table.owners, .rows = table.rows };
+        for (0..table.count) |r| {
+            var v: T = undefined;
+            var reader: codec.Reader = .{ .data = it.rowBytes(r) };
+            codec.readInto(T, &reader, &v) catch return error.CorruptData;
+            if (!refsInRange(T, &v, s.header.object_count)) return error.CorruptData;
+        }
+        return it;
+    }
+
+    /// The number of rows of component `name` of `set`: how many World rows spawning it needs.
+    pub fn count(s: Scene, comptime set: anytype, comptime name: std.meta.FieldEnum(@TypeOf(set))) Error!u32 {
+        const T = @field(set, @tagName(name));
+        const table = (try s.findTable(nameId(@tagName(name)), schemaId(T), maxEncodedSize(T))) orelse return 0;
+        return table.count;
+    }
+
+    const Table = struct { count: u32, owners: []const u8, rows: []const u8 };
+
+    fn findTable(s: Scene, name_id: u64, schema_id: u64, stride: usize) Error!?Table {
+        var at: usize = s.layout.tables_data;
+        for (0..s.header.table_count) |t| {
+            const th = s.tableHeader(t);
+            const span = format.tableSpan(th.row_count, th.stride).?;
+            if (th.name_id == name_id) {
+                if (th.schema_id != schema_id or th.stride != stride) return error.SchemaMismatch;
+                const rows_at = at + format.align8(th.row_count * 4);
+                return .{
+                    .count = th.row_count,
+                    .owners = s.bytes[at..][0 .. th.row_count * 4],
+                    .rows = s.bytes[rows_at..][0 .. th.row_count * th.stride],
+                };
+            }
+            at += span;
+        }
+        return null;
+    }
+};
+
+/// Every `ObjectRef` inside `v` is empty or below `objects`.
+fn refsInRange(comptime T: type, v: *const T, objects: u32) bool {
+    if (comptime isObjectRef(T)) return v.index == ObjectRef.none or v.index < objects;
+    if (comptime gk_world.registry.isText(T)) return true;
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_names, info.field_types, info.field_attrs) |name, FT, attr| {
+            if (!attr.@"comptime" and !refsInRange(FT, &@field(v.*, name), objects)) return false;
+        },
+        .array => |info| for (v) |*e| if (!refsInRange(info.child, e, objects)) return false,
+        .optional => |o| if (v.*) |*inner| return refsInRange(o.child, inner, objects),
+        .@"union" => switch (v.*) {
+            inline else => |*payload| return refsInRange(@TypeOf(payload.*), payload, objects),
+        },
+        else => {},
+    }
+    return true;
+}
+
+/// One row of a component table: the object that holds it and its value.
+pub fn Component(comptime T: type) type {
+    return struct { object: u32, value: T };
+}
+
+/// An iterator over one component table, in object order. Decodes each row by value; allocates nothing.
+pub fn Components(comptime T: type) type {
+    return struct {
+        owners: []const u8,
+        rows: []const u8,
+        pos: u32 = 0,
+
+        const Self = @This();
+        const stride = maxEncodedSize(T);
+
+        pub fn len(it: Self) u32 {
+            return @intCast(it.owners.len / 4);
+        }
+
+        fn rowBytes(it: Self, r: usize) []const u8 {
+            return it.rows[r * stride ..][0..stride];
+        }
+
+        /// Row `r` (below `len()`).
+        pub fn at(it: Self, r: u32) Component(T) {
+            var v: T = undefined;
+            var reader: codec.Reader = .{ .data = it.rowBytes(r) };
+            // `Scene.componentsOf` decoded and checked every row already.
+            codec.readInto(T, &reader, &v) catch unreachable;
+            return .{ .object = std.mem.readInt(u32, it.owners[r * 4 ..][0..4], .little), .value = v };
+        }
+
+        pub fn next(it: *Self) ?Component(T) {
+            if (it.pos >= it.len()) return null;
+            defer it.pos += 1;
+            return it.at(it.pos);
+        }
+    };
+}
+
+test {
+    _ = @import("tests.zig");
+}

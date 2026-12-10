@@ -1,0 +1,6 @@
+.{
+    .root = .{
+        .name = "Vines",
+        .mesh = .{ .asset = "jungle/vines.gltf" },
+    },
+}

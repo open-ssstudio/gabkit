@@ -211,6 +211,16 @@ same as the F8 key and the console command `mark`: a new folder `<out>/playtest/
 frame is drawn, by the engine's `captureFrame`, so it may appear a frame after the reply; `mark.json` has `"shot":null` when a
 shot already waiting for the frame kept its place. `tick` in `mark.json` is the history's cursor: `replay-to` it after `--gk-restore`.
 
+### Dev tools `playtest.bookmark` action
+
+A game with dev tools attached registers the action `playtest.bookmark` (`gk-ctl bookmark [list | save [NAME] | jump NAME | delete NAME]`):
+the named states of the Bookmarks window (docs/devtools.md "Bookmarks"). JSON `args`: `op` (`list`, the default, `save`, `jump` or
+`delete`) and `name`. `list` replies `{"ok":true,"bookmarks":[{"name":"before-boss","kind":"bookmark","tick":3410,"offset":91234,"compat":"ok","loadable":true,"note":"","file":"artifacts/world/before-boss.gkimg"}],"more":0}`:
+`kind` is `bookmark` or `mark`, `tick` and `offset` (the cursor's position in the history's log) are null when the file does not say, `compat` is `ok`, `other_build`, `other_layout`, `unreadable`, `unchecked` (its layout signature is longer than the part read, so opening decides) or `unknown`
+(the rewind history is off), and `note` is the sentence the window shows. `save` replies `{"ok":true,"name":"...","tick":N}` (no name picks
+`bm-DATE-TIME`), `jump` `{"ok":true,"tick":N,"in_history":B}` (paused in history when the state was saved in history; saved live it is the head, live and paused, with the `restored` hook run). A file that loaded but whose replay to the saved moment stopped early (a tick hook of the changed game failed) is still `ok`, with `"warning":"<reason>"` and the tick the replay reached, `delete` `{"ok":true}`. A file that cannot load, an unknown name,
+a play-test mark to delete or history off is `{"ok":false,"code":"rejected","error":"<one sentence>"}` and changes nothing: a file that is refused leaves the run as it was.
+
 ### Live commands
 
 | `cmd` | Request fields | Reply fields |
@@ -259,11 +269,11 @@ the agent's pause is on or a failure is held; `seed_source` is `entropy` only in
 only under live control that no script drives; with `--gk-script`, or with no live control, it ends the run with a
 failure exit that names the hook, the plugin and the error.
 
-`get power` is registered by the host in every build with live control: `{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1,"headroom_asks":91}`.
+`get power` is registered by the host in every build with live control: `{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1,"headroom_asks":91,"hint":{"state":"active","target_ns":16666667,"last_ns":4712000,"reports":5120,"failures":0}}`.
 `thermal` is `unknown`, `none`, `light`, `moderate`, `severe`, `critical`, `emergency` or `shutdown` and `thermal_status` its number (-1 unknown);
 `headroom`, `battery_pct` and `age_ms` (milliseconds since the sample, not since the headroom value) are `null` when unknown; `battery` is `unknown`, `on_battery`,
 `no_battery`, `charging` or `charged`; `samples` counts power samples, `headroom_asks` the times the platform was asked for the headroom (once at start, then once per 10 s, so `headroom` can be 10 s old or more) and `headroom_nan` the asks the platform
-answered NaN to (the last good value is kept; a NaN on every ask, the first included, means the device does not report headroom). The member `headroom_asks` is additive. On desktop `thermal` is `unknown` and `headroom` null.
+answered NaN to (the last good value is kept; a NaN on every ask, the first included, means the device does not report headroom). The members `headroom_asks` and `hint` are additive. `hint` is the Android performance hint session (docs/host.md "Performance hint session"): `state` is `off`, `unsupported`, `failed`, `idle` or `active`, `target_ns` the frame period it is measured against (0 without one), `last_ns` the last reported CPU work, `reports` and `failures` count since start. On desktop `hint.state` is `unsupported` and `thermal` is `unknown` and `headroom` null.
 
 `get exit` is registered the same way (`host.exit_info`, docs/analytics.md "Vendor kills and ANRs"): how the app's main process ended since the last launch, read once at start from `ApplicationExitInfo` (Android 11 and newer; only the main process, and only an exit recorded after the one reported before, so a relaunch with nothing new says `null`): `{"supported":true,"reason":"anr","reason_code":6,"status":0,"importance":100,"timestamp_ms":1796575504139,"description":"..."}`. `reason` is the lowercase name of `ApplicationExitInfo.REASON_*` (`reason_N` for a code the list lacks), `importance` 100 means the app was in the foreground, `timestamp_ms` is the wall clock, and `description` is the system's one line, cut to 160 printable ASCII characters. `{"supported":false,"reason":null}` on desktop and iOS. `{"supported":true,"reason":null}` means Android but no exit to report: nothing new since the last launch, a device before Android 11, a failed read, or `Config.exit_info` false.
 

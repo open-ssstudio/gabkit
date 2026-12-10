@@ -49,6 +49,9 @@ pub const State = struct {
     /// `low_memory` gives back the text engine's unpinned atlas pages and layout scratch (`Engine.trim`); glyphs
     /// rasterize again when next needed.
     trim_on_low_memory: bool = true,
+    /// The layers `draw` reserved in `Frame.screens` for this frame, from index `first`; `paint` fills them.
+    first: usize = 0,
+    reserved: usize = 0,
 
     fn gpa(s: *State) std.mem.Allocator {
         return s.slot_counting.allocator();
@@ -127,16 +130,34 @@ pub fn deinit(s: *State, ctx: *Ctx) void {
     s.slots = .empty;
 }
 
+/// Reserves the screens' place in `f.screens`, so a screen the game's `draw` pushes lands over them as before. The
+/// painting waits for `paint`, which the Loop runs after the game's `draw` unless it called `skipPresent`.
 pub fn draw(s: *State, f: *Frame) !void {
+    s.reserved = 0;
+    if (hostOf(f.ctx) == null) return;
+    const first = f.screens.len;
+    for (s.slots.items) |_| try f.screens.push(.{ .commands = &.{} });
+    s.first = first;
+    s.reserved = s.slots.items.len;
+}
+
+/// Paints the reserved screens into the frame. The Loop calls it after the game's `draw`, only on a frame that presents,
+/// so a skipped frame lays out and paints nothing. A failure leaves the layers empty.
+pub fn paint(s: *State, f: *Frame) !void {
     const hc = hostOf(f.ctx) orelse return;
-    if (s.slots.items.len == 0) return;
-    for (s.slots.items) |slot| {
+    const count = @min(s.reserved, s.slots.items.len);
+    s.reserved = 0;
+    const layers = f.screens.buf[s.first..][0..count];
+    errdefer for (layers) |*layer| {
+        layer.* = .{ .commands = &.{} };
+    };
+    for (s.slots.items[0..count], layers) |slot, *layer| {
         const screen = slot.screen;
         screen.view = hc.metrics.apply(&screen.runtime);
         // Glyph uploads stay pending until the Loop captures them, after every screen and the game's `draw`.
         const painted = try screen.collectPaint(true);
         if (slot.options.load) |load| try load(slot.options.userdata, f.ctx, painted.list, slot.options.textures);
-        try f.screens.push(layerOf(slot.options, painted.list, painted.canvas_scale));
+        layer.* = layerOf(slot.options, painted.list, painted.canvas_scale);
     }
 }
 

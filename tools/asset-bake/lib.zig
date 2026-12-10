@@ -15,6 +15,7 @@ const outputs = @import("outputs.zig");
 const gen = @import("gen.zig");
 const tables = @import("tables.zig");
 const seal_tool = @import("seal_tool.zig");
+const scene_bake = @import("scene_bake.zig");
 const diag = @import("diag.zig");
 const Diags = diag.Diags;
 const Io = std.Io;
@@ -47,6 +48,8 @@ pub const Options = struct {
     require_packs: []const []const u8 = &.{},
     /// Config table schemas this baker links.
     tables: []const tables.TableDef = &.{},
+    /// The scene component types this baker links (`scene_bake.sceneDef(game_components)`); default: the built-in ones.
+    scenes: *const scene_bake.SceneDef = &scene_bake.builtin_only,
     /// Identity of the baker build, folded into every key so a changed baker rebakes everything. Null: the content hash
     /// of the running executable (`executableIdentity`), which is right for a game's own baker built around this
     /// library too.
@@ -487,6 +490,15 @@ const Runner = struct {
                 }
             },
             .ui => h.key(r.ui_identity),
+            .scene => {
+                // Asset references resolve against the whole root: an asset added, removed or changed in kind rebakes
+                // every scene (cheap: no scene reads another asset's bytes). Scene files it instances are its deps.
+                h.framed(r.opts.scenes.signature);
+                for (r.list) |other| {
+                    h.framed(other.path);
+                    h.framed(@tagName(other.kind));
+                }
+            },
             .glyph_atlas => |s| {
                 // What the atlas is baked from: the bundle's baked bytes (not its key, which changes once its dependency
                 // record exists) and this locale's catalog alone, so editing another locale's text leaves it cached.
@@ -624,6 +636,8 @@ const Runner = struct {
             .tables = r.opts.tables,
             .dep_blobs = dep_blobs.items,
             .embed_mesh_images = r.opts.embed_mesh_images,
+            .list = r.list,
+            .scenes = r.opts.scenes,
         };
         // What a UI bundle read last time, hashed now: compared after the bake (an edit inside the bake changes it).
         const recorded = if (usesDeps(asset.kind) and !r.opts.check) try r.recordedDeps(r.base_keys[i]) else null;
@@ -910,10 +924,10 @@ fn dirExists(io: Io, parent: Io.Dir, path: []const u8) bool {
 }
 
 /// Kinds whose bake reads files beyond the asset's own inputs and reports them (`cache.Object.deps`): a UI bundle's
-/// palette and textures, a glTF's external buffers, a glyph atlas's font files and `glyphs.zon`. Their contents join the
-/// cache key.
+/// palette and textures, a glTF's external buffers, a glyph atlas's font files and `glyphs.zon`, the scenes a scene
+/// instances or extends. Their contents join the cache key.
 fn usesDeps(kind: settings.AssetKind) bool {
-    return kind == .ui or kind == .mesh or kind == .glyph_atlas;
+    return kind == .ui or kind == .mesh or kind == .glyph_atlas or kind == .scene;
 }
 
 fn contains(list: []const []const u8, name: []const u8) bool {

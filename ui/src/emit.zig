@@ -87,13 +87,13 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, filters: bool, a: Allocator, comm
         const device_scale: f32 = @floatCast(map.minScale() * t.scale);
         const xforms = if (t.text_fx) |registry| try textFx(t, n, registry, rich) else &.{};
         var lines = block.cursor(engine);
-        for (glyphs, 0..) |g, index| {
-            var rect = block.glyphRect(g, lines.offset(index, .glyph_end));
+        for (glyphs, 0..) |slot, index| {
             var fx: text_fx.GlyphXform = .{};
-            if (xforms.len != 0) {
-                fx = xforms[index].sanitized();
-                if (!fx.isIdentity()) rect = fxRect(rect, fx);
-            }
+            if (xforms.len != 0) fx = xforms[index].sanitized();
+            const from = if (fx.from) |f| substituteSource(rich, index, f) else null;
+            const g = if (from) |f| substitute(glyphs, rich, index, f) else slot;
+            var rect = block.glyphRect(g, lines.offset(index, .glyph_end));
+            if (xforms.len != 0 and !fx.isIdentity()) rect = fxRect(rect, fx);
             const dst = map.destination(t, rect);
             const glyph_affine = if (fx.rotation != 0) rotated(affine, dst, fx.rotation) else affine;
             var glyph_outline = outline;
@@ -130,10 +130,12 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, filters: bool, a: Allocator, comm
                         continue;
                     },
                 }
-                const slope = attrs.slant * @as(f32, @floatCast((if (map.rotated) 1 else @abs(map.sx)) * t.scale));
+                // The image is the source quad's, so its weight, size and slant are too; tint and link stay the slot's.
+                const look = if (from) |f| rich[f] else attrs;
+                const slope = look.slant * @as(f32, @floatCast((if (map.rotated) 1 else @abs(map.sx)) * t.scale));
                 shear = .{ slope * (attrs.baseline - g.dst.y), slope * (attrs.baseline - g.dst.y - g.dst.h) };
-                bold = attrs.bold;
-                if (attrs.em > 0) em = attrs.em;
+                bold = look.bold;
+                if (look.em > 0) em = look.em;
             }
             // Use the common em size so equal SDF styles produce identical parameters.
             const texels = if (g.mode != .sdf or g.dst.h <= 0)
@@ -184,6 +186,23 @@ fn textFx(t: *Tree, n: *Node, registry: *const text_fx.Registry, rich: []const t
     }, &t.fx_stats);
     t.setFxState(n, state);
     return t.fx_scratch.items;
+}
+
+/// `from` when quad `slot` may show quad `from`'s glyph (`GlyphXform.from`): both are plain glyph quads, `from` is in the
+/// text and is not the slot itself.
+fn substituteSource(rich: []const text.RichGlyph, slot: usize, from: u32) ?u32 {
+    if (from >= rich.len or from == slot or rich[slot].kind != .glyph or rich[from].kind != .glyph) return null;
+    return from;
+}
+
+/// Quad `from`'s glyph image in the place of quad `slot`: centred on the slot's ink, on its baseline.
+fn substitute(glyphs: []const text.Glyph, rich: []const text.RichGlyph, slot: usize, from: u32) text.Glyph {
+    std.debug.assert(rich.len == glyphs.len);
+    const s = glyphs[slot];
+    var g = glyphs[from];
+    g.dst.x = s.dst.x + (s.dst.w - g.dst.w) / 2;
+    g.dst.y = rich[slot].baseline + (g.dst.y - rich[from].baseline);
+    return g;
 }
 
 /// The quad rectangle after the offset and the scale about its centre (canvas pixels).

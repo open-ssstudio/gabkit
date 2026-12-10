@@ -33,12 +33,13 @@ Zig on GabKit; a host only renders, plays audio, samples input and binds platfor
 | Calendar clock (`gk_clock`): day numbers, trusted time, clock set back, `Event.clock`, `Config.clock` | `docs/clock.md` |
 | Device settings (`gk_save.Settings`, `engine.settings`): volumes, vsync, haptics, language outside the World save | `docs/device-settings.md` (format: `docs/formats/save.md` "Device settings") |
 | Motion: tween, punch, ring, shake, sequences, playback control, callbacks, groups, debug names and the Motions window, UI binding (`gk_motion.Motions`, `gk_motion.Group`, `Screen.applyMotions`) | `docs/motion.md` |
+| Scenes and prefabs: `*.scene.zon` source, instances, variants, overrides, game components, the scene bake and its checks, `gk_scene` read API | `docs/scene.md` |
 | CI on GitHub Actions: triggers, jobs (`test-all`, `cross`, `test-package` on tags), what it skips, pinned Zig, NDK and action SHAs, cache | `docs/ci.md` |
 | Dev loop: build profiles (dev, release), `zig build dev` watcher, `.gk-dev/status.zon`, `--clean`, platform notes | `docs/dev-loop.md` |
 | Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox | `docs/parts.md` |
 | Touch controls (`gk_touch`): sticks and buttons from `Event.finger`, layout, ownership, edges, exclusion regions | `docs/touch.md` |
 | Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets`, sealing (encrypted pack entries, `pack-key`) | `docs/assets.md` |
-| On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack, pipeline cache) | `docs/formats/*.md` |
+| On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack, pipeline cache, scene) | `docs/formats/*.md` |
 
 One home per fact: change the owning doc and link to it. If a doc disagrees with the code, the code wins; fix the doc in
 the same change. A module the catalog has not built is "to port"; never describe an API that does not exist.
@@ -47,13 +48,13 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`, `clock`, `impostor`: the impostor manifest types); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `parts`, `ui_policy`, `touch`, `loc`, `anim`, `particles`, `store`, `auth`, `clock`, `impostor`: the impostor manifest types, `scene`: baked scenes read headless); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` |
 | `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |
 | `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
 | `tools/impostor-bake` | Impostor baker (`zig build impostor-bake`, `gabkit.addImpostors`): a glTF model to colour and normal atlases, a `.zon` manifest and a typed Zig module; the runtime is the host's optional `gk_impostor` (`docs/impostors.md`) |
-| `tools/asset-bake` | Unified incremental asset baker (`zig build asset-bake`, `gabkit.addAssets`): textures, audio, fonts, sprites, configs, loc, particles, UI to `.gkpack` packs, typed ids and generated sources; runtime in `src/assets` (`gk_assets`) |
+| `tools/asset-bake` | Unified incremental asset baker (`zig build asset-bake`, `gabkit.addAssets`): textures, audio, fonts, sprites, configs, loc, particles, UI, scenes to `.gkpack` packs, typed ids and generated sources; runtime in `src/assets` (`gk_assets`); `scene_bake.zig` flattens `*.scene.zon` (`docs/scene.md`) |
 | `tools/render-bench` | Device GPU benchmark (separate package) |
 | `tools/combat-bench` | Combat performance gate (separate package): a portrait battle and a 480-enemy siege through the real UI and host drawer; `zig build check` (headless: goldens, zero allocation, caps) and `zig build bench` (RTX 3060 timing against `baselines/`) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `src/controls/` the controls (`gk_ui_controls`: `Controls`, `TextInput`); `render/` raylib backend and shaders; `tools/` bake, shot, bench, font pack, text demo |

@@ -117,7 +117,7 @@ slices into `List` or `Table` storage) belongs in `ready`, never in `start`.
 | `ready` | `(*State, *Ctx) !void` | Once, after the game's `start` and after a live-restart restore, so it sees the final World (the dev tools attach here, after the game registered its settings) |
 | `tick` | `(*State, *Ctx) !void` | Every fixed tick |
 | `frame` | `(*State, *Ctx) !void` | Every frame, before drawing |
-| `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw`; the World is read with `f.readWorld(W)` (const) |
+| `draw` | `(*State, *Frame) !void` | Every frame, plugins first, then the game's `draw`; the World is read with `f.readWorld(W)` (const); the ui plugin only reserves its screens' layers here and paints them after the game's `draw`, on frames that present, so a `draw` that calls `f.skipPresent()` pays for no screen layout or paint |
 | `present` | `(*State, *Frame) !void` | After the game's `draw`, unless a `draw` called `f.skipPresent()` for this frame (no acquire, no present, no vsync wait, no shot; for benchmarks). The glyph uploads the Loop captured after the game's `draw` (`f.text`) are kept by the render plugin's drawer for the next frame that presents (`Drawer.holdText`), also when a held failure of the render plugin's present skips it, so text drawn after such a frame still shows; a game that replaced the render plugin holds them itself |
 | `event` | `(*State, *Ctx, Event) !void` | Every host event, plugins first, then the game's `event` |
 | `after_event` | `(*State, *Ctx, Event) !void` | The same event after the game's `event`, plugins in reverse order: a plugin acts on what the game's handler just did (`engine.audio` pauses after a game that paused itself, `engine.saves` writes what the handler put in the World). A failure is the event's failure (see Errors) |
@@ -310,6 +310,8 @@ pixels), `f.clear`, and fixed-capacity lists that fail with `error.CapacityExcee
 | `f.screens` | UI screens (`gpu.UiLayer`: commands, paint table, texture table), bottom to top; the ui plugin fills it, a game with its own UI pushes here | 8 |
 | `f.above`, `f.over(w)` | World commands over the UI and the layers, under the dev overlay `f.top` (the profiler overlay, the failure line) | 4096 |
 | `f.effects` | Frame effects (screen wipes), after the last layer | 4 |
+
+The `engine.ui` screens paint after the game's `draw` and before the glyph capture, and not on a frame that called `f.skipPresent()`. Its layers are reserved in `screens` during the plugins' `draw` hooks, so the order below holds, but they are empty until the game's `draw` has returned. A game's own `draw` edits to a screen therefore show in the same frame.
 
 On screen the order is `below`, `layers`, `screens`, `above`, then `f.top` (the dev tools overlay, one optional layer; `engine.devtools` sets it); `f.display()` composes it into the `gpu.Frame` the drawer
 takes (always as `layers`, so it carries the paint table, textures and effects), and `f.text` is the shared glyph atlas.

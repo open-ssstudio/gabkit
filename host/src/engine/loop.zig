@@ -404,6 +404,15 @@ pub fn Loop(comptime Game: type) type {
                 if (r) |_| {} else |_| f.rewind(mark);
                 try app.check(.draw, "game", r);
             }
+            // The screens paint after the game's `draw` so a frame it skips (`skipPresent`) pays for no layout or paint.
+            if (!f.skip_present) if (ctx.get(ui_plugin)) |ui_state| {
+                const id = gk_world.typeId(ui_plugin);
+                if (!failedHere(app, .draw, id)) {
+                    const zone = host.profiler.zone("engine.paint.ui");
+                    defer zone.end();
+                    try app.checkAs(.draw, ui_plugin.name, id, ui_plugin.paint(ui_state, &f));
+                }
+            };
             if (comptime live_mod.enabled) try self.drawNotice(&f);
             // Once, after every layout of the frame (screens, plugins and the game's `draw`): the engine hands each upload out once.
             if (f.text == null) if (f.text_engine) |text_engine| {

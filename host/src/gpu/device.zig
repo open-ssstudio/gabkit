@@ -6,6 +6,7 @@ pub const gpu_timing = @import("gpu_timing.zig");
 /// Present mode switching and the GPU clock sampler used while a measurement runs.
 pub const clock = @import("clock.zig");
 const hostlog = @import("../log.zig");
+const perf_hint = @import("../perf_hint.zig");
 const process_env = @import("../process_env.zig");
 
 const VulkanDevices = opaque {};
@@ -453,6 +454,8 @@ pub const Device = struct {
 
     /// Waits until the GPU is idle; a failure is logged and may mark the device lost.
     pub fn waitIdle(device: Device) bool {
+        const hint_from = perf_hint.stamp();
+        defer perf_hint.noteSince(hint_from);
         if (sdl.SDL_WaitForGPUIdle(device.handle)) return true;
         Health.failed("wait for idle");
         return false;
@@ -460,6 +463,8 @@ pub const Device = struct {
 
     /// Waits for one fence; a failed wait is logged and may mark the device lost.
     pub fn waitFence(device: Device, fence: *sdl.SDL_GPUFence) bool {
+        const hint_from = perf_hint.stamp();
+        defer perf_hint.noteSince(hint_from);
         if (sdl.SDL_WaitForGPUFences(device.handle, true, &[_]?*sdl.SDL_GPUFence{fence}, 1)) return true;
         Health.failed("fence wait");
         return false;
