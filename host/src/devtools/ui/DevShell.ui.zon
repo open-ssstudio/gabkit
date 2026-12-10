@@ -12,6 +12,7 @@
             .{ .name = "Toolbar", .size = .{ .w = .{ .percent = 100 }, .h = 28 }, .offset = .{ 0, 24 }, .padding = .{ 6, 0 }, .layout = .{ .row = .{ .gap = 3, .align_cross = .center } }, .children = .{
                 .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "panel" } },
                 .{ .name = "Line", .size = .{ .w = .{ .percent = 100 }, .h = 1 }, .ignore_layout = true, .anchor = .bottom_start, .sprite = .{ .tex = "white.png", .tint = "line" } },
+                .{ .name = "CloseTools", .instance = "EkIconButton", .overrides = .{ .visible = false, .@"Icon.region" = .{ 32, 16, 16, 16 } } },
                 .{ .name = "Play", .instance = "EkIconButton", .overrides = .{ .@"Icon.region" = .{ 0, 32, 16, 16 } } },
                 .{ .name = "Step", .instance = "EkIconButton", .overrides = .{ .@"Icon.region" = .{ 32, 32, 16, 16 } } },
                 .{ .name = "Speed", .instance = "EkButton", .overrides = .{ .w = 44, .@"Label.text" = "1x" } },

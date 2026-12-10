@@ -324,6 +324,106 @@ test "devtools panel searches, collapses and scrolls 600 rows without warm alloc
     try std.testing.expectEqual(resized, counter.resize_index);
 }
 
+test "devtools panel touch: a finger drag scrolls the Console log and the Tunables grid, a tap still taps, and a zoomed panel hit-tests in canvas pixels" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try temp.dir.realPathFile(io, "overrides.json", &path);
+    host.agent.applyHeadless();
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Dev panel touch", 960, 640, 0) orelse return error.TestWindow;
+    defer sdl.SDL_DestroyWindow(window);
+    var device = try host.gpu.Device.init();
+    defer device.deinit();
+    var ctx: host.app.Context = .{
+        .window = window,
+        .device = device,
+        .metrics = .{ .pixels = .{ 960, 640 }, .window = .{ 960, 640 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+        .pointer = .init((host.app.Config{ .title = "Dev panel touch" }).input_policy),
+        .origin = 0,
+        .gpa = std.testing.allocator,
+        .tune_file = path[0..path_len],
+        .pointer_device = .touch,
+    };
+    defer ctx.agent.deinit();
+    var dev: Dev = .{};
+    try dev.init(ctx.gpa, .{ .tune_capacity = 600 });
+    defer dev.deinit();
+    try dev.attach(&ctx);
+    defer dev.detach(&ctx);
+    var rows: ScaleRows = .{};
+    try rows.fill(&dev, "rows", 300);
+    var line: [32]u8 = undefined;
+    for (0..80) |i| dev.log(try std.fmt.bufPrint(&line, "log line {d}", .{i}));
+    dev.panel_open = true;
+    const dt = 1.0 / 60.0;
+    try dev.boundary(&ctx, dt);
+    const panel = dev.panel.?;
+    const Pointer = host.input.Vec2;
+
+    // The Console: a drag down shows older lines, a drag up comes back; the press under the finger is not a click.
+    const console_body = panel.set.bodyRect(@intFromEnum(host.devtools.windows.Win.console));
+    const cx = console_body.x + 80;
+    const cy = console_body.y + console_body.h / 2;
+    try std.testing.expectEqual(@as(usize, 0), panel.log_view.offset);
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = Pointer{ .x = cx, .y = cy } }));
+    var moved: f32 = 0;
+    while (moved < 64) : (moved += 8) try std.testing.expect(try dev.consume(&ctx, .{ .pointer_move = .{ .position = .{ .x = cx, .y = cy + moved + 8 } } }));
+    try std.testing.expectEqual(@as(usize, 4), panel.log_view.offset);
+    while (moved > 0) : (moved -= 8) _ = try dev.consume(&ctx, .{ .pointer_move = .{ .position = .{ .x = cx, .y = cy + moved - 8 } } });
+    try std.testing.expectEqual(@as(usize, 0), panel.log_view.offset);
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = cx, .y = cy } } }));
+
+    // The Tunables grid scrolls by the controls' own drag: a finger moving up moves later rows into view.
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(panel.controls.propRowNode(panel.grid, 0) != null);
+    const gx: f32 = 700;
+    var gy: f32 = 560;
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = Pointer{ .x = gx, .y = gy } }));
+    while (gy > 100) {
+        gy -= 25;
+        _ = try dev.consume(&ctx, .{ .pointer_move = .{ .position = .{ .x = gx, .y = gy } } });
+        try dev.boundary(&ctx, dt);
+    }
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = .{ .x = gx, .y = gy } } }));
+    for (0..30) |_| try dev.boundary(&ctx, dt);
+    try std.testing.expect(panel.controls.propRowNode(panel.grid, 0) == null);
+
+    // A tap on a section's expander still toggles it.
+    try panel.controls.scrollTo(panel.grid, 0, 0);
+    try dev.boundary(&ctx, dt);
+    const expander = panel.screen.runtime.findFrom(panel.controls.propRowNode(panel.grid, 0).?, "Expander").?;
+    const rect = (try panel.screen.read(expander)).rect;
+    const tap: Pointer = .{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = tap }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = tap } }));
+    try dev.boundary(&ctx, dt);
+    try std.testing.expect(panel.props[0].collapsed);
+
+    // At a zoom of 2 the windows sit in a canvas half the size, and a press at device pixels still finds them.
+    dev.touch_ui = .always;
+    dev.touch_scale = 2;
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(f32, 2), panel.zoom);
+    try std.testing.expectEqual(@as(f32, 480), panel.canvas[0]);
+    try std.testing.expectEqual(@as(f32, 320), panel.canvas[1]);
+    const tunables = panel.set.items[0].state.rect;
+    try std.testing.expect(tunables.x + tunables.w <= 480.01);
+    const inside: Pointer = .{ .x = (tunables.x + tunables.w / 2) * 2, .y = (tunables.y + 40) * 2 };
+    try std.testing.expect(dev.overUi(inside));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_down = inside }));
+    try std.testing.expect(try dev.consume(&ctx, .{ .pointer_up = .{ .position = inside } }));
+    // The strips are twice as tall in device pixels: 52 canvas pixels of menu bar and toolbar are 104.
+    try std.testing.expect(dev.overUi(.{ .x = 3, .y = 100 }));
+    // Back at 1 the old layout returns.
+    dev.touch_ui = .never;
+    try dev.boundary(&ctx, dt);
+    try std.testing.expectEqual(@as(f32, 960), panel.canvas[0]);
+}
+
 const ScaleRows = struct {
     const Stats = struct { heat: f32 = 0, speed: f32 = 0, enabled: bool = false, count: u32 = 0 };
     const Batch = struct {

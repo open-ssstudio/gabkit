@@ -204,6 +204,7 @@ const Ids = struct {
     save: Id,
     reset_all: Id,
     toolbar: Id,
+    close_tools: Id,
     status: Id,
     menu_bar: Id,
     play: Id,
@@ -242,6 +243,20 @@ const tunables_at = @intFromEnum(Win.tunables);
 const profiler_at = @intFromEnum(Win.profiler);
 const console_at = @intFromEnum(Win.console);
 const world_at = @intFromEnum(Win.world);
+
+/// A finger pressed on the Console log, the World list or the Profiler's call tree: those scroll by rows, which the
+/// controls' scroll views do not do for them, so a drag past `touch_slop` scrolls them here. A press that never moves is a tap.
+const TouchDrag = struct {
+    window: usize,
+    /// Canvas position of the press, and where the last scrolled row boundary was.
+    start: host.input.Vec2,
+    y: f32,
+    moved: bool = false,
+};
+/// Canvas pixels a finger must travel before a press on a row list becomes a scroll.
+const touch_slop: f32 = 6;
+/// The resize band of a window in the touch layout, canvas pixels each side of the edge: about 5 mm at the zoom of a phone.
+const touch_grip: f32 = 10;
 
 /// A field to focus once the window it sits in is on screen (the frame's nodes only show after `apply`).
 const FocusRequest = enum { none, prompt, search };
@@ -296,6 +311,18 @@ pub const Panel = struct {
     dirty: bool = true,
     painted: bool = false,
     want_save: bool = false,
+    /// The touch layout and zoom (device pixels per canvas pixel) the dev asked for (`Dev.boundary` sets them before each
+    /// update), the ones the dev UI was laid out with, and the part of the surface the soft keyboard covers. The canvas is the
+    /// surface above the keyboard divided by the zoom: every window, strip and hit test below works in canvas pixels, and
+    /// only `controls` takes device pixels.
+    want_touch: bool = false,
+    want_zoom: f32 = 1,
+    touch: bool = false,
+    zoom: f32 = 1,
+    inset: f32 = 0,
+    canvas: [2]f32 = .{ 0, 0 },
+    /// A finger down on a body that scrolls by rows (docs/devtools.md "Dev tools by touch").
+    drag: ?TouchDrag = null,
 
     /// The floating windows. `set.items` points into `set_items`, which is stable because the panel lives on the heap.
     set: kit.window.Set,
@@ -391,6 +418,7 @@ pub const Panel = struct {
         };
         errdefer p.engine.deinit();
         const canvas: [2]f32 = .{ @floatFromInt(width), @floatFromInt(height) };
+        p.canvas = canvas;
         // Two small bitmap styles: 12 px for labels and 11 px for dense text, like an editor.
         const ui_style = try p.engine.addStyle(.{ .name = "ui", .fonts = host.text.bundled_fonts, .size = 12, .mode = .bitmap, .features = &.{"-kern"} });
         const small_style = try p.engine.addStyle(.{ .name = "small", .fonts = host.text.bundled_fonts, .size = 11, .mode = .bitmap, .features = &.{"-kern"} });
@@ -567,6 +595,7 @@ pub const Panel = struct {
             .menu_bar = p.find("MenuBar"),
             .play = p.find("Toolbar/Play"),
             .play_icon = p.find("Toolbar/Play/Icon"),
+            .close_tools = p.find("Toolbar/CloseTools"),
             .step = p.find("Toolbar/Step"),
             .speed = p.find("Toolbar/Speed"),
             .speed_label = p.find("Toolbar/Speed/Label"),
@@ -664,6 +693,7 @@ pub const Panel = struct {
         try c.setDropdown(p.log_view.category_id, p.ids.drop_category, &ConsoleDrawer.category_items);
         try c.setDropdownSelected(p.log_view.category_id, 0);
         const tips = [_]struct { Id, []const u8 }{
+            .{ p.ids.close_tools, "Close the dev tools" },
             .{ p.ids.play, "Pause or resume the game" },
             .{ p.ids.step, "Step one frame" },
             .{ p.ids.speed, "Game speed" },
@@ -1013,7 +1043,7 @@ pub const Panel = struct {
             .reset_layout => {
                 // The layout file kept after a failed read is overwritten from now on.
                 dev.layout_hold = false;
-                const defaults = p.layoutDefaults(@floatFromInt(p.target.width), @floatFromInt(p.target.height));
+                const defaults = p.layoutDefaults(p.canvas[0], p.canvas[1]);
                 p.set.resetLayout(defaults[0..p.set.items.len]);
                 if (!host.profiler.enabled) p.set.items[profiler_at].state.visible = false;
             },
@@ -1132,6 +1162,7 @@ pub const Panel = struct {
             }
             return;
         }
+        if (node == ids.close_tools) return p.command(dev, ctx, .close_tools);
         if (node == ids.console_button) return p.command(dev, ctx, .console);
         if (node == ids.play) return p.command(dev, ctx, .pause);
         if (node == ids.step) return p.command(dev, ctx, .step);
@@ -1258,15 +1289,43 @@ pub const Panel = struct {
         _ = try p.controls.key(k, mods);
     }
 
+    /// A finger on a row list moved: past `touch_slop` the press becomes a scroll (it no longer clicks what is under it), and
+    /// each row of travel moves the list one row. Dragging down shows what is above, as a finger on paper does.
+    fn dragScroll(p: *Panel, drag: *TouchDrag, v: host.input.Vec2) !void {
+        if (!drag.moved) {
+            if (@abs(v.y - drag.start.y) < touch_slop and @abs(v.x - drag.start.x) < touch_slop) return;
+            drag.moved = true;
+            drag.y = drag.start.y;
+            try p.controls.pointerCancel(1);
+        }
+        const row: f32 = switch (drag.window) {
+            console_at => ConsoleDrawer.row_height,
+            world_at => WorldView.row_height,
+            else => 16,
+        };
+        const rows: i32 = @intFromFloat(@trunc((v.y - drag.y) / row));
+        if (rows == 0) return;
+        drag.y += @as(f32, @floatFromInt(rows)) * row;
+        switch (drag.window) {
+            console_at => p.log_view.scroll(rows),
+            world_at => p.world_view.scroll(-rows),
+            else => if (host.profiler.enabled) {
+                // The call tree moves three rows to a step.
+                var n = @abs(rows);
+                while (n > 0) : (n -|= 3) _ = p.profile.wheel(drag.start.x, drag.start.y, if (rows > 0) -1 else 1);
+            },
+        }
+    }
+
     pub fn sampleMouse(p: *Panel, ctx: *const Context) void {
         if (sdl.SDL_GetMouseFocus() != ctx.window) return;
         var x: f32 = 0;
         var y: f32 = 0;
         _ = sdl.SDL_GetMouseState(&x, &y);
-        p.mouse_position = .{
+        p.mouse_position = p.canvasPoint(.{
             .x = x * ctx.metrics.pixels[0] / ctx.metrics.window[0],
             .y = y * ctx.metrics.pixels[1] / ctx.metrics.window[1],
-        };
+        });
     }
 
     /// A menu or dropdown list is open: it can reach outside the windows' rectangles, so it takes every pointer event.
@@ -1278,11 +1337,20 @@ pub const Panel = struct {
     /// The menu bar, toolbar or status bar, which exist only while the whole shell is open.
     fn overStrip(p: *const Panel, dev: *const Dev, v: host.input.Vec2) bool {
         if (!dev.panel_open) return false;
-        return v.y < windows.strip_top or v.y >= @as(f32, @floatFromInt(p.target.height)) - windows.strip_bottom;
+        return v.y < windows.strip_top or v.y >= p.canvas[1] - windows.strip_bottom;
     }
 
-    /// Whether the dev UI, not the game, takes a pointer at this point: a popup, a window or a strip.
-    pub fn overUi(p: *const Panel, dev: *const Dev, v: host.input.Vec2) bool {
+    /// A point in device pixels, as the host reports pointers, in canvas pixels.
+    fn canvasPoint(p: *const Panel, v: host.input.Vec2) host.input.Vec2 {
+        return .{ .x = v.x / p.zoom, .y = v.y / p.zoom };
+    }
+
+    /// Whether the dev UI, not the game, takes a pointer at this device pixel: a popup, a window or a strip.
+    pub fn overUi(p: *const Panel, dev: *const Dev, device: host.input.Vec2) bool {
+        return p.overCanvas(dev, p.canvasPoint(device));
+    }
+
+    fn overCanvas(p: *const Panel, dev: *const Dev, v: host.input.Vec2) bool {
         return p.capturing() or p.set.at(v.x, v.y) != null or p.overStrip(dev, v);
     }
 
@@ -1321,8 +1389,11 @@ pub const Panel = struct {
         }
         if (!dev.visible()) return false;
         switch (e) {
-            .pointer_down => |v| {
+            .pointer_down => |device| {
+                const v = p.canvasPoint(device);
                 if (ctx.pointer_device == .mouse) p.mouse_position = v;
+                const finger = ctx.pointer_device != .mouse;
+                p.drag = null;
                 if (!p.capturing()) {
                     if (p.set.at(v.x, v.y) != null) {
                         // The topmost window under the pointer takes the press (raised, focused); the game never sees it.
@@ -1332,9 +1403,14 @@ pub const Panel = struct {
                         if (hit.window >= windows.count) p.games[hit.window - windows.count].wake = true;
                         switch (hit.part) {
                             .title, .edge, .tab => return true,
-                            .body => if (host.profiler.enabled and hit.window == profiler_at and p.profile.click(v.x, v.y)) {
-                                p.graph_held = true;
-                                return true;
+                            .body => {
+                                const scrolls = hit.window == console_at or hit.window == world_at or (host.profiler.enabled and hit.window == profiler_at);
+                                if (finger and scrolls) p.drag = .{ .window = hit.window, .start = v, .y = v.y };
+                                // A finger's tap on the call tree waits for its release: the same press may be a scroll.
+                                if (host.profiler.enabled and hit.window == profiler_at and !finger and p.profile.click(v.x, v.y)) {
+                                    p.graph_held = true;
+                                    return true;
+                                }
                             },
                             .collapse, .close => {},
                         }
@@ -1347,18 +1423,24 @@ pub const Panel = struct {
                         return false;
                     }
                 } else p.held = true;
-                const device: kit.controls.Device = if (ctx.pointer_device == .mouse) .mouse else .touch;
-                try p.controls.pointerDownAs(device, 1, v.x, v.y);
+                const kind: kit.controls.Device = if (finger) .touch else .mouse;
+                try p.controls.pointerDownAs(kind, 1, device.x, device.y);
             },
             .pointer_move => |s| {
-                if (ctx.pointer_device == .mouse) p.mouse_position = s.position;
+                const v = p.canvasPoint(s.position);
+                if (ctx.pointer_device == .mouse) p.mouse_position = v;
                 if (!p.held) return false;
                 if (p.graph_held) return true;
-                if (p.set.move(s.position.x, s.position.y)) return true;
+                if (p.set.move(v.x, v.y)) return true;
+                if (p.drag) |*drag| {
+                    try p.dragScroll(drag, v);
+                    return true;
+                }
                 try p.controls.pointerMove(1, s.position.x, s.position.y);
             },
             .pointer_up => |s| {
-                if (ctx.pointer_device == .mouse) p.mouse_position = s.position;
+                const v = p.canvasPoint(s.position);
+                if (ctx.pointer_device == .mouse) p.mouse_position = v;
                 if (!p.held) return false;
                 p.held = false;
                 if (p.graph_held) {
@@ -1366,28 +1448,38 @@ pub const Panel = struct {
                     return true;
                 }
                 if (p.set.release()) return true;
+                if (p.drag) |drag| {
+                    p.drag = null;
+                    if (drag.moved) return true;
+                    if (host.profiler.enabled and drag.window == profiler_at and p.profile.click(v.x, v.y)) {
+                        try p.controls.pointerCancel(1);
+                        return true;
+                    }
+                }
                 try p.controls.pointerUp(1, s.position.x, s.position.y);
             },
             .pointer_cancel => {
                 if (!p.held) return false;
                 p.held = false;
                 p.graph_held = false;
+                p.drag = null;
                 p.set.cancel();
                 try p.controls.pointerCancel(1);
             },
             .long_press => return p.held,
-            .hover => |v| {
+            .hover => |device| {
+                const v = p.canvasPoint(device);
                 p.mouse_position = v;
                 p.set.hover(v.x, v.y);
                 if (host.profiler.enabled) {
                     const over = p.set.at(v.x, v.y);
                     p.profile.hovered = if (over != null and over.?.window == profiler_at and !p.capturing()) .{ v.x, v.y } else null;
                 }
-                if (!p.overUi(dev, v)) {
+                if (!p.overCanvas(dev, v)) {
                     try p.controls.hoverLeave();
                     return false;
                 }
-                try p.controls.hover(v.x, v.y);
+                try p.controls.hover(device.x, device.y);
             },
             .hover_leave => {
                 p.mouse_position = null;
@@ -1398,12 +1490,13 @@ pub const Panel = struct {
                 return false;
             },
             .wheel => |w| {
-                p.mouse_position = w.position;
-                if (!p.overUi(dev, w.position)) return false;
+                const v = p.canvasPoint(w.position);
+                p.mouse_position = v;
+                if (!p.overCanvas(dev, v)) return false;
                 const sign: f32 = if (w.flipped) 1 else -1;
-                if (!p.capturing()) if (p.set.at(w.position.x, w.position.y)) |hit| {
+                if (!p.capturing()) if (p.set.at(v.x, v.y)) |hit| {
                     if (hit.part == .body and hit.window == profiler_at and host.profiler.enabled and
-                        p.profile.wheel(w.position.x, w.position.y, sign * w.dy)) return true;
+                        p.profile.wheel(v.x, v.y, sign * w.dy)) return true;
                     if (hit.part == .body and hit.window == console_at) {
                         p.log_view.scroll(if (w.dy * sign < 0) 3 else -3);
                         return true;
@@ -1530,6 +1623,7 @@ pub const Panel = struct {
         p.mouse_position = null;
         p.held = false;
         p.graph_held = false;
+        p.drag = null;
         p.set.cancel();
         p.set.blur();
         p.set.hoverLeave();
@@ -1568,8 +1662,8 @@ pub const Panel = struct {
         try s.node(ids.toolbar).set(.visible, shell);
         try s.node(ids.status).set(.visible, shell);
         if (!shell) return;
-        const w: f32 = @floatFromInt(p.target.width);
-        const h: f32 = @floatFromInt(p.target.height);
+        const w = p.canvas[0];
+        const h = p.canvas[1];
         try p.setRect(ids.toolbar, 0, menu_height, w, toolbar_height);
         try p.setRect(ids.status, 0, h - status_height, w, status_height);
     }
@@ -1703,15 +1797,30 @@ pub const Panel = struct {
         try s.node(ids.alloc).set(.text, .{ .literal = "Allocs -" });
     }
 
-    fn resizeTarget(p: *Panel, ctx: *Context) !void {
+    /// Follows the surface, the touch layout and the soft keyboard: a new size makes a new target, and any of them changes the
+    /// canvas the windows live in.
+    fn syncView(p: *Panel, ctx: *Context) !void {
         const width, const height = pixelSize(ctx);
-        if (width == p.target.width and height == p.target.height) return;
-        const target = try gpu.Offscreen.init(ctx.device, width, height);
-        p.target.deinit();
-        p.target = target;
-        try p.drawer.warm(.{ .target = p.target, .textures = @intCast(@max(8, p.textures.len)) });
-        const canvas: [2]f32 = .{ @floatFromInt(width), @floatFromInt(height) };
-        p.screen.setCanvas(canvas, canvas);
+        const resized = width != p.target.width or height != p.target.height;
+        // The keyboard covers the bottom of the surface: the dev UI lives above it, so the Console prompt stays in sight.
+        const inset: f32 = if (p.want_touch) std.math.clamp(ctx.keyboard_inset, 0, @as(f32, @floatFromInt(height)) * 0.6) else 0;
+        if (!resized and p.want_touch == p.touch and p.want_zoom == p.zoom and inset == p.inset) return;
+        if (resized) {
+            const target = try gpu.Offscreen.init(ctx.device, width, height);
+            p.target.deinit();
+            p.target = target;
+            try p.drawer.warm(.{ .target = p.target, .textures = @intCast(@max(8, p.textures.len)) });
+        }
+        if (p.want_touch != p.touch) try p.screen.node(p.ids.close_tools).set(.visible, p.want_touch);
+        p.touch = p.want_touch;
+        p.zoom = p.want_zoom;
+        p.inset = inset;
+        p.set.grip_band_out = if (p.touch) touch_grip else kit.window.grip_out;
+        p.set.grip_band_in = if (p.touch) touch_grip else kit.window.grip_in;
+        const pixels: [2]f32 = .{ @floatFromInt(width), @as(f32, @floatFromInt(height)) - inset };
+        const canvas: [2]f32 = .{ pixels[0] / p.zoom, pixels[1] / p.zoom };
+        p.canvas = canvas;
+        p.screen.setCanvas(pixels, canvas);
         // The windows follow the canvas: until the user arranged them they take the first-run layout for the new size.
         p.set.setBounds(windows.bounds(canvas[0], canvas[1]));
         const defaults = p.layoutDefaults(canvas[0], canvas[1]);
@@ -1779,7 +1888,7 @@ pub const Panel = struct {
         const update_zone = host.profiler.zone("devtools.update");
         var update_open = true;
         errdefer if (update_open) update_zone.end();
-        try p.resizeTarget(ctx);
+        try p.syncView(ctx);
         const shell = dev.panel_open and !dev.panel_disabled;
         const quick = dev.console_open and !shell and !dev.panel_disabled;
         try p.syncWindows(dev, shell, quick);
