@@ -1607,7 +1607,10 @@ document's marks and curves resolve in the library document. A library clip may 
 third one, and it must have no keys: a use cannot carry an event, so a clip with keys is refused. `Doc` is a document of the
 project, or a library GabKit ships (`GkMotion`). A project document with the same name wins, so a game forks a library by
 adding a document with that name. A library is only read. It adds no screen, no clip and no name to the game's `Clip` enum.
-A clip name cannot contain a `/`.
+A clip name cannot contain a `/`. A use drops `then` and cannot repeat a clip, so a clip with `then` or `.loop` cannot be used,
+local or library: use both clips, or chain them in the clip that uses them. The four-deep limit counts the uses inside one document.
+The nesting a `Doc/clip` use adds is bounded, because a library clip cannot use a clip of a third document, but it is not counted
+in that limit.
 
 **Keys.** `.{ .at, .event, .burst? }` reports an event from the document's `.events` list when the playhead passes it. `burst`
 names a node with `.particles` whose `.play` is `false`, and the key bursts it.
@@ -1719,9 +1722,10 @@ gk-ctl ui clip play intro [--at S] [--speed X] [--on PATH]
 
 `--clip NAME@SECONDS` is the older spelling of `--clip NAME --at SECONDS` and still works. A contact sheet is one PNG of up to 64
 frames, evenly spaced with the first at the start and the last at the end, laid out about as wide as tall, each with its time in
-seconds under it. It writes the whole clip, so `--frames` does not take `--at`. Posing is a pure function of the time, so a sheet frame
+seconds under it. A sheet more than 16384 pixels on a side is refused with a message. It writes the whole clip, so `--frames` does not take `--at`. Posing is a pure function of the time, so a sheet frame
 shows the same pixels as playing to that time. `--on PATH` of `gk-ctl` is the root of a component instance or item, to use its
-document's clips. The commands are in [host.md](host.md#gk-ctl) and [formats/agent-control.md](formats/agent-control.md), and a clip
+document's clips, and it must be such a root (another node is an error). After a `then` hand-off the player belongs to the next clip: `clip list`
+shows that clip as playing and the first as idle (`clip.handleFor`), and `seek` of the first restarts it. The commands are in [host.md](host.md#gk-ctl) and [formats/agent-control.md](formats/agent-control.md), and a clip
 becomes approved stills in the shot gate ([shot-gate.md](shot-gate.md#clips-as-stills)).
 
 ### View navigation

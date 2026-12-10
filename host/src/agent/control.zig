@@ -660,23 +660,26 @@ pub const Control = struct {
     /// state of the ones that play.
     fn clipList(c: *Control, a: *Agent, req: *const protocol.Request) void {
         const found: ?Agent.Found = if (req.path) |path| (a.find(path) orelse return c.failNodeMissing(path)) else null;
+        if (found) |f| if (f.screen.clipDocument(f.id) == null)
+            return c.failStructured(.invalid_arg, "node is not the root of a component instance, so it has no clips", "Use `gk-ctl ui clip list` for the screens' clips, or a path to the root of a component instance.");
         var r = c.reply(true);
         r.raw(",\"clips\":[");
         var first = true;
         if (found) |f| {
-            writeClips(&r, f.screen, req.path.?, f.id, &first);
-        } else for (a.screens.items) |entry| writeClips(&r, entry.screen, entry.name orelse "", null, &first);
+            writeClips(&r, f.screen, "on", req.path.?, f.id, &first);
+        } else for (a.screens.items) |entry| writeClips(&r, entry.screen, "screen", entry.name orelse "", null, &first);
         r.raw("]");
         r.end();
     }
 
-    fn writeClips(r: *Reply, screen: *ui.Screen, name: []const u8, on: ?ui.tree.Id, first: *bool) void {
+    /// `owner_key` is `screen` (the registered name) or `on` (the path of the instance).
+    fn writeClips(r: *Reply, screen: *ui.Screen, comptime owner_key: []const u8, name: []const u8, on: ?ui.tree.Id, first: *bool) void {
         const doc = screen.clipDocument(on) orelse return;
         const model = screen.runtime.model;
         const d = model.documents[doc];
         for (d.clip_names, 0..) |clip_name, i| {
             const clip = model.clips[d.first_clip + i];
-            r.print("{s}{{\"screen\":{f},\"name\":{f},\"length\":{d},\"loop\":{}", .{ if (first.*) "" else ",", Json{ .s = name }, Json{ .s = clip_name }, clip.length, clip.loop });
+            r.print("{s}{{\"" ++ owner_key ++ "\":{f},\"name\":{f},\"length\":{d},\"loop\":{}", .{ if (first.*) "" else ",", Json{ .s = name }, Json{ .s = clip_name }, clip.length, clip.loop });
             first.* = false;
             if (screen.clipHandle(clip_name, on)) |h| {
                 r.print(",\"state\":\"{s}\",\"time\":{d}", .{ @tagName(screen.clipStatus(h).?), screen.clipTime(h).? });

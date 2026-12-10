@@ -219,7 +219,7 @@ pub fn toStep(cmd: Cmd, r: *const Request) Mapped {
             break :blk .{ .clip = .{
                 .action = action,
                 .name = r.name orelse return bad("clip needs a name"),
-                .at = r.seconds orelse 0,
+                .at = r.seconds,
                 .on = r.path,
                 .speed = r.speed orelse 1,
             } };

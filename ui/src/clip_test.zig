@@ -8,7 +8,10 @@ const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x
 /// A screen whose nodes the clip sources below animate: Root (0), Row (1) with A (2) and B (3), Bar (4) with a fill,
 /// Sparks (5) with particles that wait for a burst, Box (6) with a pixel width, Sky (7) with a tile.
 fn screen(comptime clips: []const u8) [:0]const u8 {
-    return
+    return screen_head ++ clips ++ "\n}";
+}
+
+const screen_head =
     \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
     \\  .root = .{ .name = "Root", .children = .{
     \\    .{ .name = "Row", .children = .{ .{ .name = "A" }, .{ .name = "B" } } },
@@ -18,8 +21,7 @@ fn screen(comptime clips: []const u8) [:0]const u8 {
     \\    .{ .name = "Sky", .size = .{ .w = 40, .h = 40 }, .sprite = .{ .tex = "sheet.png" }, .tile = .{} },
     \\  } },
     \\
-    ++ clips ++ "\n}";
-}
+;
 
 const Baked = struct {
     arena: std.heap.ArenaAllocator,
@@ -191,6 +193,7 @@ test "every clip rule reports the clip, track and block it breaks" {
         .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"Box\", .h, .{.{ .to = 1 }} }} } }", "height is not a pixel size" },
         .{ ".clips = .{ .a = .{ .length = 1, .uses = .{.{ .clip = \"a\", .on = \"Row\" }} } }", "uses 'a', which uses it again" },
         .{ ".clips = .{ .a = .{ .length = 1, .loop = true }, .b = .{ .length = 1, .uses = .{.{ .clip = \"a\", .on = \"Row\" }} } }", "a looping clip cannot be used" },
+        .{ ".clips = .{ .a = .{ .length = 1, .then = \"c\" }, .c = .{ .length = 1 }, .b = .{ .length = 1, .uses = .{.{ .clip = \"a\", .on = \"Row\" }} } }", "a use drops then" },
         .{ ".clips = .{ .a = .{ .length = 1 }, .b = .{ .length = 1, .uses = .{.{ .clip = \"a\", .on = .{ \"Row/A\", \"Row/B\" }, .stagger = 0.5 }} } }", "runs from 0 to 1.5 s" },
         .{ ".clips = .{ .a = .{ .length = 1 }, .b = .{ .length = 1, .uses = .{.{ .clip = \"a\", .on = \"Row/A\", .stagger = 0.5 }} } }", "stagger needs a list of nodes" },
         .{ ".clips = .{ .a = .{ .length = 1, .keys = .{.{ .event = \"boom\" }} } }", "no event 'boom'" },
@@ -291,6 +294,64 @@ test "a use of Doc/clip bakes the same tracks as a copy of that clip in the docu
     try std.testing.expectEqualStrings("intro", lib.model.?.documents[0].clip_names[0]);
 }
 
+test "every GkMotion clip bakes through a use" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    const library = try zon.parse(gpa, "GkMotion.ui.zon", @embedFile("lib/GkMotion.ui.zon"), &diag);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, screen_head);
+    try text.appendSlice(gpa, "  .clips = .{\n");
+    for (library.clips) |clip| {
+        // Every clip of its own length on its own node, with a spare second.
+        try text.print(gpa, "    .@\"use_{s}\" = .{{ .length = {d}, .uses = .{{.{{ .clip = \"GkMotion/{s}\", .on = \"Row/A\" }}}} }},\n", .{ clip.name, clip.length + 1, clip.name });
+    }
+    try text.appendSlice(gpa, "  },\n}");
+    const source = try gpa.dupeSentinel(u8, text.items, 0);
+    defer gpa.free(source);
+    var b = try bakeSource(source);
+    defer b.deinit();
+    for (b.errors()) |message| std.debug.print("{s}\n", .{message});
+    const model = b.model.?;
+    try std.testing.expectEqual(library.clips.len, model.documents[0].clip_names.len);
+    for (library.clips) |clip| {
+        const name = try std.fmt.allocPrint(arena.allocator(), "use_{s}", .{clip.name});
+        const tracks, _ = try clipRecords(model, name);
+        try std.testing.expect(tracks.len != 0);
+    }
+}
+
+test "the motion standard's example clips bake" {
+    // The "Using it" example of docs/ui-motion-standard.md.
+    var b = try bakeSource(
+        \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
+        \\  .root = .{ .name = "Root", .children = .{
+        \\    .{ .name = "Panel" },
+        \\    .{ .name = "Slots", .children = .{ .{ .name = "A" }, .{ .name = "B" }, .{ .name = "C" } } },
+        \\    .{ .name = "Button" },
+        \\  } },
+        \\  .clips = .{
+        \\    .open = .{ .length = 1.0, .uses = .{
+        \\        .{ .clip = "GkMotion/slide_in", .on = "Panel" },
+        \\        .{ .clip = "GkMotion/pop_in", .on = .{ "Slots/A", "Slots/B", "Slots/C" }, .at = 0.3, .stagger = 0.2 },
+        \\    } },
+        \\    .cta = .{ .length = 0.25, .then = "pulse", .uses = .{.{ .clip = "GkMotion/cta", .on = "Button" }} },
+        \\    .pulse = .{ .length = 2.4, .loop = true, .uses = .{.{ .clip = "GkMotion/cta_pulse", .on = "Button" }} },
+        \\  },
+        \\}
+    );
+    defer b.deinit();
+    for (b.errors()) |message| std.debug.print("{s}\n", .{message});
+    const model = b.model.?;
+    try std.testing.expectEqual(@as(usize, 3), model.documents[0].clip_names.len);
+    const open, _ = try clipRecords(model, "open");
+    try std.testing.expectEqual(@as(usize, 2 + 3), open.len);
+    const pulse, const record = try clipRecords(model, "pulse");
+    try std.testing.expect(record.loop and pulse.len == 1);
+}
+
 test "a project document named like a library wins, and its curves and marks resolve in it" {
     var b = try bakeAll(&.{
         screen(
@@ -351,18 +412,44 @@ test "a use of Doc/clip reports a missing document, a missing clip and a library
         }
         try std.testing.expect(found);
     }
-    var nested = try bakeAll(&.{
-        screen(".clips = .{ .a = .{ .length = 1, .uses = .{.{ .clip = \"Fx/quiet\", .on = \"Row\" }} } },"),
+    // Only the library clips a use reaches are checked for third-document uses.
+    const fx_nested =
         \\.{ .name = "Fx", .kind = .component, .root = .{ .name = "S" },
-        \\  .clips = .{ .quiet = .{ .length = 1, .uses = .{.{ .clip = "Other/x", .on = "" }} } },
+        \\  .clips = .{
+        \\    .quiet = .{ .length = 1, .tracks = .{.{ "", .alpha, .{.{ .to = 1 }} }} },
+        \\    .nested = .{ .length = 1, .uses = .{.{ .clip = "Third/x", .on = "" }} },
+        \\  },
+        \\}
+    ;
+    const third =
+        \\.{ .name = "Third", .kind = .component, .root = .{ .name = "T" },
+        \\  .clips = .{ .x = .{ .length = 1, .tracks = .{.{ "", .alpha, .{.{ .to = 1 }} }} } },
+        \\}
+    ;
+    var reach = try bakeAll(&.{ screen(".clips = .{ .a = .{ .length = 1, .uses = .{.{ .clip = \"Fx/quiet\", .on = \"Row\" }} } },"), fx_nested, third });
+    defer reach.deinit();
+    for (reach.errors()) |message| std.debug.print("{s}\n", .{message});
+    try std.testing.expect(reach.model != null);
+    var nested = try bakeAll(&.{ screen(".clips = .{ .a = .{ .length = 1, .uses = .{.{ .clip = \"Fx/nested\", .on = \"Row\" }} } },"), fx_nested, third });
+    defer nested.deinit();
+    try std.testing.expect(nested.model == null);
+    try std.testing.expectEqual(@as(usize, 1), nested.errors().len);
+    try std.testing.expect(std.mem.indexOf(u8, nested.errors()[0], "cannot use 'Third/x' of another document") != null);
+    // A project document used as a library reports its own problems once, not again for each use.
+    var broken = try bakeAll(&.{
+        screen(".clips = .{ .a = .{ .length = 1, .uses = .{.{ .clip = \"Fx/quiet\", .on = \"Row\" }} }, .b = .{ .length = 1, .uses = .{.{ .clip = \"Fx/quiet\", .on = \"Row\" }} } },"),
+        \\.{ .name = "Fx", .kind = .component, .root = .{ .name = "S" },
+        \\  .clips = .{ .quiet = .{ .length = 0 } },
         \\}
         ,
     });
-    defer nested.deinit();
-    try std.testing.expect(nested.model == null);
-    var refused = false;
-    for (nested.errors()) |message| refused = refused or std.mem.indexOf(u8, message, "cannot use 'Other/x' of another document") != null;
-    try std.testing.expect(refused);
+    defer broken.deinit();
+    try std.testing.expect(broken.model == null);
+    var length_problems: usize = 0;
+    for (broken.errors()) |message| {
+        if (std.mem.indexOf(u8, message, "the length must be a positive") != null) length_problems += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), length_problems);
     var ok = try bakeAll(&.{ screen(".clips = .{ .a = .{ .length = 1, .uses = .{.{ .clip = \"Fx/quiet\", .on = \"Row\" }} } },"), library });
     defer ok.deinit();
     for (ok.errors()) |message| std.debug.print("{s}\n", .{message});

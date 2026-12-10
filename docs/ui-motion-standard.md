@@ -65,30 +65,40 @@ track is on the node the clip plays on (path `""`), so one clip fits any node. T
 | `pop_in` | 0.18 | Staggered pop: scale 0.7 -> 1.1 over 0.10 (`out_cubic`), then 1.1 -> 1.0 (`in_out_quad`). The white flash needs an overlay node, so it is the screen's |
 | `slide_in` | 0.30 | Band open: offset (+80, -80) -> 0 and scale 1.08 -> 1.0, `out_cubic` |
 | `press` | 0.06 | Goes down: scale 1 -> 0.94 and squash 1 -> 0.95, `out_quad`, and holds that pose |
-| `release` | 0.30 | Lets go from the pressed pose: scale 0.94 -> 1.0 over 0.18 (`out_back`), squash back with a ring of 0.06 at 3 Hz decaying in 0.1 |
-| `cta` | 0.25 | Call to action: scale 0.5 -> 1.0, `out_back`, then `cta_pulse` follows |
-| `cta_pulse` | 2.4, loops | Alpha 1 -> 0.4 on a 1.2 s yoyo, written as a tint so no geometry is emitted again |
+| `release` | 0.30 | Lets go from wherever the press is (the first tweens have no `from`, so an early release starts from the current pose): scale back to 1.0 over 0.12 and squash over 0.08, both `out_quad`, each with a ring at 4 Hz decaying in 0.12 (0.08 on scale, 0.14 on squash) |
+| `cta` | 0.25 | Call to action: scale 0.5 -> 1.0, `out_back`. The pulse after it is `cta_pulse`, chained by the game (below) |
+| `cta_pulse` | 2.4 | One cycle of the pulse: alpha 1 -> 0.4 on a 1.2 s yoyo, written as a tint so no geometry is emitted again. It does not loop, because a use cannot repeat a clip. The game loops it (below) |
 | `fold_away` | 0.20 | Fold exit: scale in Y 1 -> 0.6, `in_out_cubic`, and fades during the last 40 %. Riding the edge to the new line is the screen's own offset track |
 
 The table has no values for a press, so `press` and `release` are the library's own. The squash of both is a scale only: a
-skewed squash needs skew (F3), which is not built, so it waits for it. A contact sheet of each clip is one command:
-`ui-shot lib.uib GkMotion W H OUT.png FONTS --clip release --frames 8`.
+skewed squash needs skew (F3), which is not built, so it waits for it.
 
 **Using it.** A clip of a game's own screen uses a library clip by its qualified name, on any node:
 
 ```zig
 .clips = .{
-    .open = .{ .length = 0.5, .uses = .{
+    .open = .{ .length = 1.0, .uses = .{
         .{ .clip = "GkMotion/slide_in", .on = "Panel" },
-        .{ .clip = "GkMotion/pop_in", .on = .{ "Slots/A", "Slots/B", "Slots/C" }, .at = 0.2, .stagger = 0.08 },
+        .{ .clip = "GkMotion/pop_in", .on = .{ "Slots/A", "Slots/B", "Slots/C" }, .at = 0.3, .stagger = 0.2 },
     } },
+    // The call to action arrives, then pulses until the screen stops it.
+    .cta = .{ .length = 0.25, .then = "pulse", .uses = .{.{ .clip = "GkMotion/cta", .on = "Button" }} },
+    .pulse = .{ .length = 2.4, .loop = true, .uses = .{.{ .clip = "GkMotion/cta_pulse", .on = "Button" }} },
 },
 ```
+
+A use drops `then` and cannot repeat a clip, so the baker refuses a use of a clip that has `then` or loops. That is why the library
+has no chain: the game writes the wrapper, a looping clip of its own that uses `GkMotion/cta_pulse`, and chains it from its `cta` with
+`then`. The test `the motion standard's example clips bake` bakes exactly this example.
 
 The library is built into the baker, so it works in `addUiBake`, in UI hot reload and in the editor with nothing to copy. It adds
 no screen and no clip to the game's model. To change a beat for one game, add a document named `GkMotion` to the project: it wins
 over the built-in one, so copy `ui/src/lib/GkMotion.ui.zon` and edit it. A library clip that has keys is refused. The format is in
-`docs/ui-stack.md` "Clips", under Uses. A clip can still be played on an instance of `GkMotion` (`Options.on`).
+[ui-stack.md](ui-stack.md#clips), under Uses.
+
+**Looking at a library clip.** The library's own root draws nothing, so a render of `GkMotion` shows an empty node. Render a screen that
+uses the clip instead, for example `ui-shot game.uib Game W H OUT.png FONTS --clip open --frames 8`. A project fork of `GkMotion`
+whose root has a sprite can be played on an instance (`Options.on`) and rendered on its own.
 
 ## How to build it
 

@@ -35,27 +35,31 @@
                 .{ "", .squash, .{.{ .dur = 0.06, .from = 1.0, .to = 0.95, .ease = .out_quad }} },
             },
         },
-        // It lets go: back to rest from the pressed pose, with a small overshoot and a settling ring.
+        // It lets go: back to rest from wherever the press is (no `from`, so an early release starts from the current pose),
+        // with a ring on both scale and squash that settles in about 0.3 s.
         .release = .{
             .length = 0.3,
             .tracks = .{
-                .{ "", .scale, .{.{ .dur = 0.18, .from = 0.94, .to = 1.0, .ease = .out_back }} },
+                .{ "", .scale, .{
+                    .{ .dur = 0.12, .to = 1.0, .ease = .out_quad },
+                    .{ .dur = 0.3, .ring = .{ .amount = 0.08, .hz = 4, .decay = 0.12 } },
+                } },
                 .{ "", .squash, .{
-                    .{ .dur = 0.08, .from = 0.95, .to = 1.0, .ease = .out_quad },
-                    .{ .dur = 0.3, .ring = .{ .amount = 0.06, .hz = 3, .decay = 0.1 } },
+                    .{ .dur = 0.08, .to = 1.0, .ease = .out_quad },
+                    .{ .dur = 0.3, .ring = .{ .amount = 0.14, .hz = 4, .decay = 0.12 } },
                 } },
             },
         },
-        // Call to action (rule 8): it arrives from 0.5 with `out_back`, then pulses until it is used.
+        // Call to action (rule 8): it arrives from 0.5 with `out_back`. The pulse that follows is `cta_pulse`. A use drops
+        // `then` and cannot repeat, so the game chains them in its own clips (docs/ui-motion-standard.md, "Using it").
         .cta = .{
             .length = 0.25,
             .tracks = .{.{ "", .scale, .{.{ .dur = 0.25, .from = 0.5, .to = 1.0, .ease = .out_back }} }},
-            .then = "cta_pulse",
         },
-        // The pulse is alpha 1 -> 0.4 on a 1.2 s yoyo, written as a tint so that no geometry is emitted again.
+        // One cycle of the pulse: alpha 1 -> 0.4 on a 1.2 s yoyo, written as a tint so that no geometry is emitted again. It
+        // does not loop, because a looping clip cannot be used: the game's own looping clip uses it.
         .cta_pulse = .{
             .length = 2.4,
-            .loop = true,
             .tracks = .{
                 .{ "", .tint, .{
                     .{ .dur = 1.2, .from = "#FFFFFFFF", .to = "#FFFFFF66", .ease = .in_out_quad },

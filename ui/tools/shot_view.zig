@@ -160,20 +160,27 @@ pub const ContactSheet = struct {
     const background: [4]u8 = .{ 24, 24, 28, 255 };
     const ink: [4]u8 = .{ 235, 235, 235, 255 };
 
-    pub fn init(count: usize, cell_w: u32, cell_h: u32) ContactSheet {
+    /// The widest or tallest sheet the PNG export takes.
+    pub const max_side = 16384;
+
+    /// Fails with `SheetTooLarge` when the sheet would be wider or taller than `max_side` pixels.
+    pub fn init(count: usize, cell_w: u32, cell_h: u32) error{SheetTooLarge}!ContactSheet {
         std.debug.assert(count >= 1 and count <= max_frames);
-        const n: f32 = @floatFromInt(count);
-        const wide: f32 = @floatFromInt(cell_w);
-        const tall: f32 = @floatFromInt(cell_h + label_h);
-        const cols: u32 = std.math.clamp(@as(u32, @intFromFloat(@ceil(@sqrt(n * tall / wide)))), 1, @as(u32, @intCast(count)));
-        const rows: u32 = (@as(u32, @intCast(count)) + cols - 1) / cols;
+        const n: f64 = @floatFromInt(count);
+        const wide: f64 = @floatFromInt(@max(cell_w, 1));
+        const tall: f64 = @floatFromInt(@as(u64, cell_h) + label_h);
+        const cols: u64 = std.math.clamp(@as(u64, @intFromFloat(@ceil(@sqrt(n * tall / wide)))), 1, count);
+        const rows: u64 = (count + cols - 1) / cols;
+        const width = cols * (@as(u64, cell_w) + gap) + gap;
+        const height = rows * (@as(u64, cell_h) + label_h) + gap;
+        if (width > max_side or height > max_side) return error.SheetTooLarge;
         return .{
-            .cols = cols,
-            .rows = rows,
+            .cols = @intCast(cols),
+            .rows = @intCast(rows),
             .cell_w = cell_w,
             .cell_h = cell_h,
-            .width = cols * (cell_w + gap) + gap,
-            .height = rows * (cell_h + label_h) + gap,
+            .width = @intCast(width),
+            .height = @intCast(height),
         };
     }
 

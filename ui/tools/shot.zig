@@ -142,7 +142,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         try renderer.setTexture(id, texture);
     }
     if (clip_options.frames) |count| {
-        const sheet = shot_view.ContactSheet.init(count, width, height);
+        const sheet = shot_view.ContactSheet.init(count, width, height) catch {
+            try err.print("--frames {d} of {d}x{d} makes a sheet over {d} pixels on a side; use fewer frames or a smaller size\n", .{ count, width, height, shot_view.ContactSheet.max_side });
+            return 2;
+        };
         const grid = try sheet.alloc(a);
         defer a.free(grid);
         for (0..count) |index| {

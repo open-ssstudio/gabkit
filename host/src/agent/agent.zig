@@ -1241,7 +1241,7 @@ pub const Agent = struct {
         };
         if (c.action == .seek) {
             screen.pause(handle) catch {};
-            screen.seek(handle, c.at, .{}) catch |failure| {
+            screen.seek(handle, c.at orelse 0, .{}) catch |failure| {
                 a.fail("clip \"{s}\": {s}", .{ c.name, hostlog.errorText(failure) });
                 return false;
             };
@@ -1762,6 +1762,8 @@ const ClipUi = struct {
         \\  .clips = .{
         \\    .drop = .{ .length = 1, .tracks = .{ .{ "Box", .offset_y, .{ .{ .dur = 1, .from = 0, .to = 100 } } } } },
         \\    .loopy = .{ .length = 1, .loop = true, .tracks = .{ .{ "Box", .rotation, .{ .{ .dur = 1, .from = 0, .to = 90 } } } } },
+        \\    .intro = .{ .length = 0.5, .then = "outro", .tracks = .{ .{ "Box", .offset_x, .{ .{ .dur = 0.5, .from = 0, .to = 50 } } } } },
+        \\    .outro = .{ .length = 1, .tracks = .{ .{ "Box", .scale, .{ .{ .dur = 1, .from = 1, .to = 2 } } } } },
         \\  },
         \\}
     ;
@@ -1837,12 +1839,70 @@ test "clip steps play a clip, pose it and hold it, on the screen or on a compone
     try std.testing.expect(cu.screen.hasClip("pop", card) and !cu.screen.hasClip("pop", null));
 }
 
+/// Runs `script` against the screen of `cu` until it passes.
+fn runClipScript(cu: *ClipUi, script: [:0]const u8) !void {
+    var a: Agent = .{ .hz = 60 };
+    defer a.deinit();
+    try a.setScript("seek.zon", script);
+    try a.addScreen(null, &cu.screen);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, a.status);
+}
+
+test "seek poses a clip that is playing, held or chained and lists the clip that plays" {
+    var cu: ClipUi = undefined;
+    try cu.init();
+    defer cu.deinit();
+    const screen = &cu.screen;
+    // Playing: seek poses the same player and pauses it.
+    try runClipScript(&cu, ".{ .steps = .{ .{ .clip = .{ .name = \"loopy\" } } } }");
+    const playing = screen.clipHandle("loopy", null).?;
+    try std.testing.expectEqual(ui.clip.Status.playing, screen.clipStatus(playing).?);
+    try runClipScript(&cu, ".{ .steps = .{ .{ .clip = .{ .action = .seek, .name = \"loopy\", .at = 0.25 } } } }");
+    const posed = screen.clipHandle("loopy", null).?;
+    try std.testing.expectEqual(ui.clip.Status.paused, screen.clipStatus(posed).?);
+    try std.testing.expectEqual(@as(f32, 0.25), screen.clipTime(posed).?);
+    // Held: a clip that ended is posed again from its end.
+    try runClipScript(&cu, ".{ .steps = .{ .{ .clip = .{ .name = \"drop\" } } } }");
+    _ = screen.step(2);
+    try std.testing.expectEqual(ui.clip.Status.held, screen.clipStatus(screen.clipHandle("drop", null).?).?);
+    try runClipScript(&cu, ".{ .steps = .{ .{ .clip = .{ .action = .seek, .name = \"drop\", .at = 0.5 } } } }");
+    const held = screen.clipHandle("drop", null).?;
+    try std.testing.expectEqual(ui.clip.Status.paused, screen.clipStatus(held).?);
+    try std.testing.expectEqual(@as(f32, 0.5), screen.clipTime(held).?);
+    // Chained: after `intro` hands off to `outro` the player is outro's, and a list reports outro playing, intro idle.
+    try runClipScript(&cu, ".{ .steps = .{ .{ .clip = .{ .name = \"intro\" } } } }");
+    _ = screen.step(0.6);
+    try std.testing.expect(screen.clipHandle("intro", null) == null);
+    const chained = screen.clipHandle("outro", null).?;
+    try std.testing.expectEqual(ui.clip.Status.playing, screen.clipStatus(chained).?);
+    // Seeking `intro` now restarts it, and poses it at the time asked.
+    try runClipScript(&cu, ".{ .steps = .{ .{ .clip = .{ .action = .seek, .name = \"intro\", .at = 0.25 } } } }");
+    const again = screen.clipHandle("intro", null).?;
+    try std.testing.expectEqual(ui.clip.Status.paused, screen.clipStatus(again).?);
+    try std.testing.expectEqual(@as(f32, 0.25), screen.clipTime(again).?);
+    try std.testing.expect(screen.clipHandle("outro", null) == null);
+    const box = &screen.runtime.nodes[screen.runtime.slot(screen.runtime.find("Box").?).?];
+    try std.testing.expectEqual(@as(f32, 25), box.paint.dx);
+}
+
+test "a clip step without at starts at the clip's own start, which is the end for a reverse clip" {
+    var cu: ClipUi = undefined;
+    try cu.init();
+    defer cu.deinit();
+    try runClipScript(&cu, ".{ .steps = .{ .{ .clip = .{ .name = \"drop\", .speed = -1 } } } }");
+    const handle = cu.screen.clipHandle("drop", null).?;
+    try std.testing.expectEqual(@as(f32, 1), cu.screen.clipTime(handle).?);
+}
+
 test "the script clipShotScenes writes loads, and its shot is named like the scene" {
     var a: Agent = .{ .hz = 60 };
     defer a.deinit();
     try a.setScript("clip-intro-0200ms.zon", ".{ .seed = 1, .steps = .{ .{ .clip = .{ .action = .seek, .name = \"intro\", .at = 0.2, .on = \"Hud/Card\" } }, .{ .wait_frames = 1 }, .{ .shot = \"intro-0200ms.png\" }, .quit } }\n");
     try std.testing.expectEqual(format.ClipStep.Action.seek, a.steps[0].clip.action);
-    try std.testing.expectEqual(@as(f32, 0.2), a.steps[0].clip.at);
+    try std.testing.expectEqual(@as(?f32, 0.2), a.steps[0].clip.at);
 }
 
 test "a clip step with an unknown clip or node fails the script with a message" {

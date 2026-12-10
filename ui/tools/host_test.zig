@@ -1275,7 +1275,7 @@ test "a contact sheet spaces its frames evenly and labels each cell" {
     try std.testing.expectEqual(@as(f32, 1), shot_view.sheetTime(2, 2, 5));
     try std.testing.expectEqual(@as(f32, 2), shot_view.sheetTime(2, 4, 5));
 
-    const sheet = shot_view.ContactSheet.init(6, 120, 90);
+    const sheet = try shot_view.ContactSheet.init(6, 120, 90);
     try std.testing.expect(sheet.cols * sheet.rows >= 6);
     const pixels = try sheet.alloc(a);
     defer a.free(pixels);
@@ -1299,11 +1299,16 @@ test "a contact sheet spaces its frames evenly and labels each cell" {
     try std.testing.expect(ink > 6 * 20);
 
     // A frame narrower than its label clips the label instead of writing outside the cell.
-    const narrow = shot_view.ContactSheet.init(2, 20, 20);
+    const narrow = try shot_view.ContactSheet.init(2, 20, 20);
     const small = try narrow.alloc(a);
     defer a.free(small);
     const cell = try a.alloc(u8, 20 * 20 * 4);
     defer a.free(cell);
     @memset(cell, 0);
     narrow.put(small, 1, cell, 12.34);
+
+    // A sheet past the PNG export's limit is refused, and the multiplication cannot wrap.
+    try std.testing.expectError(error.SheetTooLarge, shot_view.ContactSheet.init(64, 4096, 4096));
+    try std.testing.expectError(error.SheetTooLarge, shot_view.ContactSheet.init(2, 4294967295, 4294967295));
+    _ = try shot_view.ContactSheet.init(1, 16000, 16000);
 }

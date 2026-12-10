@@ -277,7 +277,7 @@ pub const Screen = struct {
     /// instance or item. Null for another node. For tools that list clips (`gk-ctl ui clip list`).
     pub fn clipDocument(s: *const Screen, on: ?Id) ?u32 {
         const root = on orelse return s.runtime.document_index;
-        return s.runtime.nodes[s.runtime.slot(root) orelse return null].state_doc;
+        return clip.rootDocument(&s.runtime, s.runtime.slot(root) orelse return null);
     }
 
     /// Plays a clip by name, for tools that have no bindings (an editor, a shot tool).
@@ -296,8 +296,9 @@ pub const Screen = struct {
         return false;
     }
 
-    /// The handle of the clip `name` that plays, is paused or is held on `on` (null: the screen), or null when it does not. A
-    /// state's clip has none. For tools that pose a clip the game started.
+    /// The handle of the clip `name` that plays, is paused or is held on `on` (null: the screen), or null when it does not. After
+    /// a `then` the handle is the `then` clip's: the clip that was played has none (`clip.handleFor`). A state's clip has none. For
+    /// tools that pose a clip the game started.
     pub fn clipHandle(s: *const Screen, name: []const u8, on: ?Id) ?clip.Handle {
         const doc = s.clipDocument(on) orelse return null;
         const d = s.runtime.model.documents[doc];

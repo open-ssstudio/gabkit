@@ -211,14 +211,16 @@ const Doc = struct {
         if (d.libs.get(name)) |lib| return lib;
         var file: []const u8 = undefined;
         var source: ?schema.Document = null;
+        var builtin = false;
         for (d.inputs) |input| if (eql(input.document.name, name)) {
             file = input.path;
             source = input.document;
             break;
         };
-        if (source == null) for (builtin_libraries) |builtin| if (eql(builtin.name, name)) {
-            file = builtin.file;
-            source = zon.parse(d.gpa, file, builtin.source, d.diag) catch |err| switch (err) {
+        if (source == null) for (builtin_libraries) |shipped| if (eql(shipped.name, name)) {
+            file = shipped.file;
+            builtin = true;
+            source = zon.parse(d.gpa, file, shipped.source, d.diag) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.ParseZon => null,
             };
@@ -243,7 +245,10 @@ const Doc = struct {
         };
         const before = d.diag.messages.items.len;
         try ld.checkAll();
-        lib.* = .{ .origin = ld.o, .ok = d.diag.messages.items.len == before };
+        const ok = d.diag.messages.items.len == before;
+        // A project document reports its own problems when the loop reaches it.
+        if (!builtin) d.diag.messages.shrinkRetainingCapacity(before);
+        lib.* = .{ .origin = ld.o, .ok = ok };
         try d.libs.put(d.gpa, name, lib);
         return lib;
     }
@@ -266,7 +271,7 @@ const Doc = struct {
             return null;
         };
         if (!lib.ok) {
-            try d.problem(field, "{s}: document '{s}' has problems of its own, reported above", .{ label, name[0..slash] });
+            try d.problem(field, "{s}: document '{s}' has problems of its own, reported for it", .{ label, name[0..slash] });
             return null;
         }
         for (lib.origin.source.clips, 0..) |clip, index| {
@@ -425,9 +430,12 @@ const Doc = struct {
                 continue;
             }
             if (use.stagger != 0 and use.on.len < 2) try d.problem(field, "{s}: stagger needs a list of nodes", .{label});
+            // A library clip that uses another document's clip is refused where a use reaches it (`expand`), not here.
+            if (d.in_library and std.mem.indexOfScalar(u8, use.clip, '/') != null) continue;
             const target = try d.useTarget(use.clip, field, label) orelse continue;
             const used = target.origin.source.clips[target.index];
             if (used.loop) try d.problem(field, "{s}: a looping clip cannot be used by another clip", .{label});
+            if (used.then) |then| try d.problem(field, "{s}: a use drops then, so '{s}' (then '{s}') cannot be used; use both clips, or chain them in the clip that uses them", .{ label, use.clip, then });
             const last = start + @as(f32, @floatFromInt(use.on.len - 1)) * use.stagger;
             if (start < 0 or last + used.length > clip.length + tolerance)
                 try d.problem(field, "{s}: runs from {d} to {d} s, outside the clip's 0 to {d} s", .{ label, start, last + used.length, clip.length });
@@ -782,7 +790,10 @@ const Doc = struct {
         for (clip.uses, 0..) |use, ui| {
             const field = if (via) |v| v.field else try d.clipField(clip, ".uses[{d}].clip", .{ui});
             const start = shift + (try d.time(ci, use.at, field, "use")).?;
-            const target = (try d.useTarget(use.clip, field, "use")).?;
+            const target = try d.useTarget(use.clip, field, "use") orelse {
+                d.unresolved = true;
+                continue;
+            };
             const outer: Origin = d.o;
             const was_library = d.in_library;
             d.o = target.origin;
