@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--runtime-texture NODE=FILE] [--rects OUT.json] [--font-sets SETS.zon --use-font-set NAME]\n");
+        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--runtime-texture NODE=FILE] [--rects OUT.json] [--font-sets SETS.zon --use-font-set NAME: also writes OUT-NAME.png after the switch, and --rects then describes the screen after it]\n");
         return 2;
     }
     const a = init.gpa;
@@ -140,7 +140,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         if (pass == 1) break;
         try screen.useFontSet(&engine, set);
         const stem = if (std.mem.endsWith(u8, args[4], ".png")) args[4][0 .. args[4].len - 4] else args[4];
-        out_path = try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}-{s}.png", .{ stem, set }, 0);
+        const safe_name = try init.arena.allocator().dupe(u8, set);
+        for (safe_name) |*ch| {
+            if (!std.ascii.isAlphanumeric(ch.*) and ch.* != '-' and ch.* != '_') ch.* = '_';
+        }
+        out_path = try std.fmt.allocPrintSentinel(init.arena.allocator(), "{s}-{s}.png", .{ stem, safe_name }, 0);
     }
     if (rects_path) |path| {
         var json: Io.Writer.Allocating = .init(a);

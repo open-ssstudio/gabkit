@@ -333,12 +333,15 @@ pub const Engine = struct {
     }
 
     /// Make the fonts of set `name` current for every style, or the registered fonts for null, and return whether
-    /// anything changed (false when `name` was already current). Rebuild every live layout afterwards, as after
+    /// the current set changed (false when `name` was already current, and nothing is done). Rebuild every live layout afterwards, as after
     /// `setTextScale`; the style ids a layout names stay valid. The switch opens the new fonts, ends a running async
     /// prewarm, and evicts the glyphs and shaped words of fonts no style uses any more (glyphs a layout still pins
     /// age out once it is released). It allocates; nothing allocates after it once the new text is warm. On
-    /// failure the old fonts stay in effect.
+    /// failure the old fonts stay in effect: `error.UnknownFontSet` for a name no set has, `error.FontLoad` when none
+    /// of the fonts of a style the switch changes can be opened (a misspelled path), `error.OutOfMemory`.
     pub fn useFontSet(engine: *Engine, name: ?[]const u8) FontSetError!bool {
+        const index = if (name) |n| engine.fonts.findSet(n) orelse return error.UnknownFontSet else null;
+        if (index == engine.fonts.active) return false;
         if (engine.warm) |job| engine.destroyWarm(job);
         const dead = (try engine.fonts.useSet(name)) orelse return false;
         defer engine.a.free(dead);

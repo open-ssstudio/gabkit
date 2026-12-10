@@ -377,7 +377,7 @@ test "a font set and a locale switch relayout every text once and keep the nodes
     try std.testing.expectEqual(2 * laid_out, counting.layouts);
 }
 
-test "Screen.useFontSet refreshes its text, ignores a set already in effect and rejects a foreign engine" {
+test "Screen.useFontSet refreshes its text, also for a set already in effect, and rejects a foreign engine" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
@@ -392,10 +392,10 @@ test "Screen.useFontSet refreshes its text, ignores a set already in effect and 
     _ = try screen.frame();
     try std.testing.expectEqual(@as(f32, 32), screen.runtime.readNode(play).?.text_block.?.em);
     try std.testing.expectError(error.UnknownFontSet, screen.useFontSet(&env.engine, "th"));
-    // Already in effect: no refresh, so the cached layout stays.
-    const cached = screen.runtime.readNode(play).?.text_block.?.id;
+    // Already in effect on the engine (another screen switched it): this screen still refreshes.
+    try std.testing.expect(screen.runtime.readNode(play).?.text_block != null);
     try screen.useFontSet(&env.engine, "ja");
-    try std.testing.expectEqual(cached, screen.runtime.readNode(play).?.text_block.?.id);
+    try std.testing.expect(screen.runtime.readNode(play).?.text_block == null);
     try screen.useFontSet(&env.engine, null);
     _ = try screen.frame();
     try std.testing.expectEqual(@as(f32, 16), screen.runtime.readNode(play).?.text_block.?.em);

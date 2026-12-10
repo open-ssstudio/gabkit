@@ -476,7 +476,7 @@ pub const Fonts = struct {
         try fonts.sets.append(fonts.a, .{ .name = name, .variants = variants, .fallbacks = fallbacks });
     }
 
-    fn findSet(fonts: *const Fonts, name: []const u8) ?u32 {
+    pub fn findSet(fonts: *const Fonts, name: []const u8) ?u32 {
         for (fonts.sets.items, 0..) |set, i| if (std.mem.eql(u8, set.name, name)) return @intCast(i);
         return null;
     }
@@ -508,7 +508,7 @@ pub const Fonts = struct {
     /// Make font set `name` current, or the registered styles for null. Returns the faces no style uses any more
     /// (indexed by `FaceId`; the caller frees it with `fonts.a` and drops their cached words and glyphs), or null when
     /// `name` is already current. The fonts of every style the switch changes are opened first, so a failure leaves
-    /// the old set in effect. Allocates; layouts that used the old fonts are stale.
+    /// the old set in effect; `error.FontLoad` means none of a changed style's fonts could be opened. Allocates; layouts that used the old fonts are stale.
     pub fn useSet(fonts: *Fonts, name: ?[]const u8) SetError!?[]bool {
         const index: ?u32 = if (name) |n| fonts.findSet(n) orelse return error.UnknownFontSet else null;
         if (index == fonts.active) return null;
@@ -524,7 +524,8 @@ pub const Fonts = struct {
         defer fonts.a.free(stale);
         for (stale, current, fonts.styles.items) |*is_stale, new, old| {
             is_stale.* = !sameFaces(old.style, new.style);
-            if (is_stale.*) try fonts.warmSpec(new.style, fonts.attributed);
+            // A style none of whose fonts open would fail every layout, so the switch is refused.
+            if (is_stale.* and !try fonts.warmSpec(new.style, fonts.attributed)) return error.FontLoad;
         }
         const dead = try fonts.deadFaces(current);
         // Nothing below fails.
@@ -618,29 +619,33 @@ pub const Fonts = struct {
     }
 
     pub fn warmStyle(fonts: *Fonts, id: api.StyleId, attributed: bool) api.Error!void {
-        return fonts.warmSpec(fonts.styles.items[id].style, attributed);
+        _ = try fonts.warmSpec(fonts.styles.items[id].style, attributed);
     }
 
-    fn warmSpec(fonts: *Fonts, spec: Style, attributed: bool) api.Error!void {
+    /// Open every loadable font of `spec`. Returns false when none of them opened.
+    fn warmSpec(fonts: *Fonts, spec: Style, attributed: bool) api.Error!bool {
+        var opened = false;
         for (spec.fonts) |file| {
             const data = fonts.dataFor(file.path, false) catch |err| switch (err) {
                 error.FontLoad => continue,
                 else => return err,
             };
-            try fonts.warmFace(data, file.index, spec, false);
+            opened = try fonts.warmFace(data, file.index, spec, false) or opened;
             if (attributed) {
                 for (0..4) |emphasis| {
-                    try fonts.warmFace(data, file.index, emphasisStyle(spec, @intCast(emphasis)), true);
+                    _ = try fonts.warmFace(data, file.index, emphasisStyle(spec, @intCast(emphasis)), true);
                 }
             }
         }
+        return opened;
     }
 
-    fn warmFace(fonts: *Fonts, data: u32, index: u32, spec: Style, paint_synthesis: bool) api.Error!void {
+    fn warmFace(fonts: *Fonts, data: u32, index: u32, spec: Style, paint_synthesis: bool) api.Error!bool {
         _ = fonts.openFace(data, index, spec, paint_synthesis) catch |err| switch (err) {
-            error.FontLoad => return,
+            error.FontLoad => return false,
             else => return err,
         };
+        return true;
     }
 
     fn loadData(fonts: *Fonts, file: []const u8, system: bool) api.Error!u32 {

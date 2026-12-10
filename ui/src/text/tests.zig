@@ -1664,3 +1664,51 @@ test "after a switch settles, laying out warm text allocates nothing and uploads
         try t.expectEqual(@as(usize, 0), bytes);
     }
 }
+
+test "a set naming a missing font is refused and the old fonts stay in effect" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const body = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = &.{latin_file} });
+    try engine.addFontSet(.{ .name = "typo", .variants = &.{.{ .style = "body", .fonts = &.{.{ .path = "NoSuchFont.ttf" }} }} });
+    // One loadable font in the chain is enough.
+    try engine.addFontSet(.{ .name = "partial", .variants = &.{.{ .style = "body", .fonts = &.{ .{ .path = "NoSuchFont.ttf" }, japanese_file } }} });
+    const before = try widthOf(&engine, body, "Hello");
+    try t.expectError(error.FontLoad, engine.useFontSet("typo"));
+    try t.expectEqual(@as(?[]const u8, null), engine.fontSet());
+    try t.expectEqual(before, try widthOf(&engine, body, "Hello"));
+    try t.expect(try engine.useFontSet("partial"));
+}
+
+test "a variant can name a style added while another set is active, and a failed catalog rolls back" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const body = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = &.{latin_file} });
+    try engine.addFontSet(.{ .name = "fallback", .fallbacks = &.{japanese_file} });
+    try t.expect(try engine.useFontSet("fallback"));
+    const late = try engine.addStyle(.{ .name = "late", .size = 24, .fonts = &.{latin_file} });
+    try engine.addFontSet(.{ .name = "late-ja", .variants = &.{.{ .style = "late", .fonts = &.{japanese_file}, .size = 30 }} });
+    try t.expect(try engine.useFontSet("late-ja"));
+    try t.expectEqual(@as(f32, 30), engine.styleSpec(late).?.size);
+    try t.expectEqual(@as(f32, 24), engine.styleSpec(body).?.size);
+    try t.expect(try engine.useFontSet("fallback"));
+    try t.expectEqual(@as(f32, 24), engine.styleSpec(late).?.size);
+    try t.expectEqual(@as(usize, 2), engine.styleSpec(late).?.fonts.len);
+
+    // A catalog whose second set names an unknown style adds nothing, not even its first set or its styles.
+    const sets = engine.fonts.sets.items.len;
+    const styles = engine.fonts.styles.items.len;
+    try t.expectError(error.UnknownStyle, engine.loadCatalog(
+        \\.{
+        \\    .styles = .{ .{ .name = "extra", .fonts = .{ .{ .path = "NotoSans-test.ttf" } }, .size = 20 } },
+        \\    .font_sets = .{
+        \\        .{ .name = "ok", .variants = .{ .{ .style = "extra", .fonts = .{ .{ .path = "NotoSansJP-test.ttf" } } } } },
+        \\        .{ .name = "bad", .variants = .{ .{ .style = "nope", .fonts = .{ .{ .path = "NotoSansJP-test.ttf" } } } } },
+        \\    },
+        \\}
+    ));
+    try t.expectEqual(sets, engine.fonts.sets.items.len);
+    try t.expectEqual(styles, engine.fonts.styles.items.len);
+    try t.expectEqual(styles, engine.fonts.base.items.len);
+    try t.expectError(error.UnknownFontSet, engine.useFontSet("ok"));
+    _ = try engine.addStyle(.{ .name = "extra", .size = 20, .fonts = &.{latin_file} });
+}

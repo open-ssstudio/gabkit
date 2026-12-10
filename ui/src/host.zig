@@ -171,12 +171,14 @@ pub const Screen = struct {
 
     /// Switch `engine` (a `gk_ui_text.Engine` this screen draws with) to its font set `name`, or to the registered
     /// fonts for null, and rebuild this screen's text. The nodes keep their style ids, so nothing is recreated and
-    /// each text is laid out once, at the next frame. Like `setTextScale`, this refreshes only this screen: when
-    /// screens share the engine, call `refreshText` on every other one. Call it in any order with a locale switch in
-    /// the same frame. Returns `error.UnknownFontSet` for a name the engine does not have.
+    /// each text is laid out once, at the next frame. Like `setTextScale`, this refreshes only this screen, and it
+    /// refreshes it even when the engine already has `name` current: with several screens on one engine, call it on
+    /// each (the first switches, the rest only refresh). Call it in any order with a locale switch in the same
+    /// frame. Errors are those of `Engine.useFontSet`: `error.UnknownFontSet`, `error.FontLoad`, `error.OutOfMemory`.
     pub fn useFontSet(s: *Screen, engine: anytype, name: ?[]const u8) !void {
         if (s.runtime.engine == null or s.runtime.engine.?.ptr != engine.apiEngine().ptr) return error.FontLoad;
-        if (try engine.useFontSet(name)) s.refreshText();
+        _ = try engine.useFontSet(name);
+        s.refreshText();
     }
 
     pub fn refreshText(s: *Screen) void {
