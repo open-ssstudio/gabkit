@@ -1062,7 +1062,9 @@ pub const Source = struct {
         const copy = try s.gpa.dupe(u8, s.buf[s.nodeStart(tuple)..s.nodeEnd(tuple)]);
         defer s.gpa.free(copy);
         try s.insertField(try s.categoryNode(category), fresh, copy, false);
-        if (try s.transitionOf(category, name)) |t| try s.setStateTransitionInner(category, fresh, t);
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
+        if (try s.transitionOf(arena.allocator(), category, name)) |t| try s.setStateTransitionInner(category, fresh, t);
         return fresh;
     }
 
@@ -1107,6 +1109,10 @@ pub const Source = struct {
     fn renderTransition(gpa: Allocator, t: schema.Transition) Allocator.Error![]u8 {
         var w: std.Io.Writer.Allocating = .init(gpa);
         errdefer w.deinit();
+        if (t.clip.len != 0) {
+            w.writer.print(".{{ .clip = \"{f}\" }}", .{std.zig.fmtString(t.clip)}) catch return error.OutOfMemory;
+            return w.toOwnedSlice();
+        }
         w.writer.print(".{{ .duration_ms = {d}", .{t.duration_ms}) catch return error.OutOfMemory;
         if (t.ease != .linear) w.writer.print(", .ease = .{f}", .{std.zig.fmtIdPU(@tagName(t.ease))}) catch return error.OutOfMemory;
         if (t.delay_ms != 0) w.writer.print(", .delay_ms = {d}", .{t.delay_ms}) catch return error.OutOfMemory;
@@ -1114,11 +1120,9 @@ pub const Source = struct {
         return w.toOwnedSlice();
     }
 
-    /// The transition a state authors in `.transitions`, if any.
-    fn transitionOf(s: *const Source, category: []const u8, state: []const u8) Error!?schema.Transition {
-        var arena: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena.deinit();
-        var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    /// The transition a state authors in `.transitions`, if any. Its clip name lives in `arena`.
+    fn transitionOf(s: *const Source, arena: Allocator, category: []const u8, state: []const u8) Error!?schema.Transition {
+        var diag: zon.Diagnostics = .{ .arena = arena };
         const doc = zon.parse(s.gpa, "edit.ui.zon", s.buf, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ParseZon => return error.ParseZon,

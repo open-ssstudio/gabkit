@@ -107,10 +107,13 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions), v8 (soft masks: node fields `mask`, `mask_show_graphic`, `mask_invert` and their properties), v9 (UI particles: the node field `particles`; pinned, schema id `0x8cbe1ee5859f6713` = `particles_schema_id` in `ui/src/uib.zig`), v10 (hit padding: the node field `hit_padding`, an f32 pair of canvas px each side, and the `hit_padding` property tag, the last property ordinal, `pair` value tag; pinned, schema id `0x33d9ddab93ad7caf` = `hit_padding_schema_id`), v11 (3D views: the node field `view3d`, a `u16` id appended after `hit_padding`, and the `view3d` property tag, the last property ordinal, whose patch value is a `count`; pinned, schema id `0x132195791c8b3edd` = `view3d_schema_id`). Each pinned version has a compile-time check that fails when its schema changes (a change needs the next version; write, decode and size each have an explicit arm per version). The writer emits v8 only when a node or patch uses a mask, v9 only when a node has `particles` (it carries mask data too, if any), and v10 only when a node, patch or exposure uses `hit_padding` (it carries particles and mask data too, if any); and v11 only when a node, override, exposure or state patch uses `view3d` (it carries the older data too, if any); v12 (node fill, filter and tile: the node fields `fill` (`?Fill`: `f32 amount`, `enum kind`, `f32 start_angle`, `bool clockwise`), `filter` (`?Filter`: `point`, `linear`, `sharp`) and `tile` (`?Tile`: `f32 scale`, `f32[2] offset`), appended in that order after `view3d`, and the property tags `fill_amount` (a `number`) and `tile_offset` (a `pair`, any finite numbers), the last two property ordinals; pinned, schema id `0x4e52df830a198fa3` = `fill_schema_id`). The writer emits v12 only when a node has one of the three fields, or an override, exposure, state patch, state reset or authored-default bit names `fill_amount` or `tile_offset` (it carries the older data too, if any). Any other model keeps its older bytes, and an older reader path rejects the data of a newer version. The reader still takes v1 to v12.
 
-v13 (clips and flip; pinned, schema id `0x1cf435d15a73ddb7` = `clip_schema_id`): the node fields `flip_x` and `flip_y`
+v13 (clips and flip; pinned, schema id `0xc854c29d73f63d52` = `clip_schema_id`, re-pinned in 0.3.0 before any release
+wrote it, when transitions gained `clip`): the node fields `flip_x` and `flip_y`
 (booleans, appended after `tile`) and the property tags `flip_x` and `flip_y` (`boolean` values, the last two property
 ordinals); the document fields `clip_names` (a slice of strings), `first_clip` (u32) and `events` (a slice of strings),
-appended after the scaler; and seven model slices after the nodes (see the grammar below). The schema signature lists the
+appended after the scaler; the transition field `clip` (a string, empty for a timed transition; a transition naming a
+clip has zero duration and delay and a linear ease, and the clip is one of the declaring document's `clip_names`); and
+seven model slices after the nodes (see the grammar below). The schema signature lists the
 clip target's tags like any other enum, so a new target (material parameters) re-pins the schema id. The writer emits v13 only when a document has clips, events or curves, or a node,
 override, exposure, state patch, state reset or authored-default bit uses `flip_x` or `flip_y`. Every other model keeps
 its v12 or older bytes.
@@ -147,7 +150,7 @@ document := str(name) enum(kind) optional(canvas[2]) optional(base_doc_index)
 node     := u32(subtree_end) optional(component_doc_index) node_fields
 category := str(name) slice(state) optional(transition)   // transition: v7 and later
 state    := str(name) slice(patch) slice(state_reset) optional(transition)   // transition: v7 and later
-transition := f32(duration_ms) enum(ease) f32(delay_ms)
+transition := f32(duration_ms) enum(ease) f32(delay_ms) str(clip)   // clip: v13 and later
 state_reset := str(node_path) enum(property)
 patch    := str(node_path) enum(property) tagged(value)
 selection := str(category) str(state_name)

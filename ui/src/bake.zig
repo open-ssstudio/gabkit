@@ -201,6 +201,7 @@ pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: I
     try b.checkMaskDepth(gpa, model);
     if (diag.messages.items.len != 0) return error.BakeFailed;
     try clip_bake.run(gpa, diag, b.inputs, docs, &model, palette);
+    try b.transitionClips(docs);
     if (diag.messages.items.len != 0) return error.BakeFailed;
     return model;
 }
@@ -379,7 +380,29 @@ const Baker = struct {
 
     fn transition(b: *Baker, loc: Location, field: []const u8, t: schema.Transition) !bool {
         if (t.valid()) return true;
-        try b.problem(loc, field, "expected finite non-negative duration_ms and delay_ms and a named ease other than unset and custom_curve", .{});
+        if (t.clip.len != 0)
+            try b.problem(loc, field, "a transition with a clip takes no duration_ms, delay_ms or ease", .{})
+        else
+            try b.problem(loc, field, "expected finite non-negative duration_ms and delay_ms and a named ease other than unset and custom_curve", .{});
+        return false;
+    }
+
+    /// A transition's clip names a clip of its own document that plays on its own (a used-only clip has no id).
+    fn transitionClips(b: *Baker, docs: []const uib.Document) !void {
+        for (b.inputs, docs) |in, doc| for (in.document.transitions) |entry| {
+            const group = try zon.mapField(b.a, ".transitions", categoryKey(entry.category));
+            const loc: Location = .{ .file = in.path, .field = ".root" };
+            if (entry.default.clip.len != 0 and !hasClip(doc, entry.default.clip))
+                try b.problem(loc, try zon.mapField(b.a, group, "default"), "no clip '{s}' that plays on its own in this document", .{entry.default.clip});
+            for (entry.states) |state| if (state.transition.clip.len != 0 and !hasClip(doc, state.transition.clip)) {
+                const field = try zon.mapField(b.a, try zon.mapField(b.a, group, "states"), state.name);
+                try b.problem(loc, field, "no clip '{s}' that plays on its own in this document", .{state.transition.clip});
+            };
+        };
+    }
+
+    fn hasClip(doc: uib.Document, name: []const u8) bool {
+        for (doc.clip_names) |n| if (eql(n, name)) return true;
         return false;
     }
 
