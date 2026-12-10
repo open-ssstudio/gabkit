@@ -1239,6 +1239,11 @@ pub const AssetsOptions = struct {
     imports: []const std.Build.Module.Import = &.{},
     /// A game's own baker executable (built around `gk_asset_bake` with its config schemas) instead of `gk-asset-bake`.
     baker: ?std.Build.LazyPath = null,
+    /// The game's scene types file (docs/scene.md "Game components"): it declares `pub const components = .{ .prop = Prop }`
+    /// and may import `gk_scene`. The bake builds `gk-asset-bake` with it, so `*.scene.zon` files can use those components
+    /// and every value is checked against its type. The game's rules import the same file. Not with `baker`: a game with its
+    /// own baker passes `scene_bake.sceneDef(components)` to `cli.main` itself.
+    scene_components: ?std.Build.LazyPath = null,
     /// The key file that seals the entries of assets with the `.seal` import setting (docs/assets.md "Sealing"): 64 hex
     /// digits, outside git (`zig build pack-key` makes one, see `addPackKeyStep`). A game's own baker must read
     /// `--seal-key FILE` like `gk-asset-bake` does. A changed key bakes every pack again.
@@ -1408,8 +1413,45 @@ fn sameBake(a: BakeKey, b: BakeKey) bool {
 }
 
 pub fn addAssets(b: *std.Build, dep: *std.Build.Dependency, options: AssetsOptions) BakedAssets {
-    const baker: Baker = if (options.baker) |path| .{ .path = path } else .{ .package = dep };
+    const baker: Baker = if (options.scene_components) |types| blk: {
+        if (options.baker != null) @panic("addAssets: `scene_components` builds the baker, so it cannot be combined with `baker`; a game's own baker passes `scene_bake.sceneDef(components)` to `cli.main`");
+        break :blk .{ .path = sceneBaker(b, dep, types) };
+    } else if (options.baker) |path| .{ .path = path } else .{ .package = dep };
     return runAssetBake(b, baker, dep.module("gk_anim"), dep.module("gk_loc"), dep.namedLazyPath("gk-seal"), options);
+}
+
+/// The scene bakers of this build, one per core package and types file, so the `addAssets` calls of several profiles share one
+/// bake (`sameBake` compares the baker's path).
+var scene_bakers: std.ArrayList(struct { dep: *std.Build.Dependency, types: std.Build.LazyPath, exe: std.Build.LazyPath }) = .empty;
+
+/// `gk-asset-bake` built for the build machine with a game's scene types file (`AssetsOptions.scene_components`).
+fn sceneBaker(b: *std.Build, dep: *std.Build.Dependency, types: std.Build.LazyPath) std.Build.LazyPath {
+    for (scene_bakers.items) |known| {
+        if (sameBuilderPath(known.dep.builder, "", dep.builder, "") and sameLazyPath(known.types, types)) return known.exe;
+    }
+    const exe = sceneBakerExe(b, dep.module("gk_asset_bake"), dep.path("tools/asset-bake/scene_main.zig"), types, .ReleaseSafe);
+    scene_bakers.append(b.allocator, .{ .dep = dep, .types = types, .exe = exe }) catch @panic("OOM");
+    return exe;
+}
+
+fn sceneBakerExe(b: *std.Build, lib: *std.Build.Module, main: std.Build.LazyPath, types: std.Build.LazyPath, optimize: std.builtin.OptimizeMode) std.Build.LazyPath {
+    // The types file sees the baker's own `gk_scene`, so `ObjectRef` and `AssetRef` are the types the bake knows.
+    const gk_scene_host = lib.import_table.get("gabkit").?.import_table.get("gk_scene").?;
+    return b.addExecutable(.{
+        .name = "gk-asset-bake",
+        .root_module = b.createModule(.{
+            .root_source_file = main,
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "gk_asset_bake", .module = lib },
+                .{ .name = "scene_components", .module = b.createModule(.{
+                    .root_source_file = types,
+                    .imports = &.{.{ .name = "gk_scene", .module = gk_scene_host }},
+                }) },
+            },
+        }),
+    }).getEmittedBin();
 }
 
 /// Where `zig build pack-key` writes the seal key when `PackKeyOptions.path` is left alone.
@@ -1787,6 +1829,33 @@ fn addAssetBake(
     const build_run = b.addRunArtifact(b.addTest(.{ .root_module = build_test }));
     step.dependOn(&build_run.step);
     test_all.dependOn(&build_run.step);
+
+    // Scenes through the build (docs/scene.md): resss04's landmarks with the game's types file, read back with the same file.
+    const scene_types = b.path("tests/fixtures/scene-project/scene_types.zig");
+    const scene_baked = runAssetBake(b, .{ .path = sceneBakerExe(b, lib_module, b.path("tools/asset-bake/scene_main.zig"), scene_types, tool_optimize) }, host_anim, host_loc, seal_exe, .{
+        .source = b.path("tests/fixtures/scene-project/assets"),
+        .cache_name = "scene-test",
+        .packs = &.{"main"},
+    });
+    const host_scene = host_gabkit.import_table.get("gk_scene").?;
+    const scene_test = b.createModule(.{
+        .root_source_file = b.path("tools/asset-bake/scene_build_test.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
+            .{ .name = "gk_scene", .module = host_scene },
+            .{ .name = "assets", .module = scene_baked.zig_module },
+            .{ .name = "scene_types", .module = b.createModule(.{
+                .root_source_file = scene_types,
+                .imports = &.{.{ .name = "gk_scene", .module = host_scene }},
+            }) },
+        },
+    });
+    scene_test.addAnonymousImport("main.gkpack", .{ .root_source_file = scene_baked.pack(b, "main") });
+    const scene_run = b.addRunArtifact(b.addTest(.{ .root_module = scene_test }));
+    step.dependOn(&scene_run.step);
+    test_all.dependOn(&scene_run.step);
 
     // Sealing through the build (docs/assets.md "Sealing"): bake `tests/fixtures/seal-project` with the published test key,
     // open the sealed pack with the generated `pack_key` module, and scan a ReleaseSafe binary that uses that module for

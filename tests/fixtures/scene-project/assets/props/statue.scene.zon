@@ -1,0 +1,7 @@
+.{
+    .root = .{
+        .name = "Statue",
+        .mesh = .{ .asset = "props/cw_statue.gltf", .occluder = true },
+        .prop = .{ .block_half = .{ 2, 2 } },
+    },
+}

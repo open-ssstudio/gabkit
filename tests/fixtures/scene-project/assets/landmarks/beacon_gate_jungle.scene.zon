@@ -1,0 +1,14 @@
+// The jungle biome's beacon gate: the same set piece, re-dressed.
+.{
+    .extends = "landmarks/beacon_gate.scene.zon",
+    .root = .{
+        .overrides = .{
+            .@"Keep1.mesh.asset" = "jungle/temple_door.gltf",
+            .@"Brazier1/Glow.light.color" = .{ 120, 255, 140 },
+            .@"Wall1.active" = false,
+        },
+        .children = .{
+            .{ .name = "Vines", .mount = "Keep1", .instance = "jungle/vines.scene.zon", .position = .{ 0, 2, 0 } },
+        },
+    },
+}

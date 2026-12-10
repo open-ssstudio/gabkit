@@ -1,0 +1,14 @@
+.{
+    .root = .{
+        .name = "Keep",
+        .mesh = .{ .asset = "props/cw_keep.gltf", .occluder = true },
+        .prop = .{ .fire = true },
+        .children = .{
+            .{
+                .name = "Glow",
+                .position = .{ -2.6, 8.75, -1.9 },
+                .light = .{ .color = .{ 255, 92, 24 }, .range = 8.2, .intensity = 28 },
+            },
+        },
+    },
+}
