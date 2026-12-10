@@ -815,6 +815,9 @@ fn claimSlot(t: *Tree, base: Id, index: u32, category: ?[]const u8) Error!usize 
             continue;
         }
         if (p.base == base and p.played == index and sameCategory(p.category, category)) {
+            // Playing it again restarts it: put its rest values back first, so the new run captures those and not a
+            // mid-flight pose (`stop(restore)` would otherwise leave the node there).
+            restoreAll(t, slot);
             free(table, slot);
             return slot;
         }

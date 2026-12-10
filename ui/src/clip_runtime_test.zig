@@ -374,3 +374,20 @@ test "a transition clip must name a clip of its document and take no duration; i
     defer a.free(generated);
     try testing.expect(std.mem.indexOf(u8, generated, "pub fn play(self: Self, clip: Clip") != null);
 }
+
+test "playing a clip again restarts it from the authored values, which a stop with restore puts back" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const box = f.node("Box");
+    const first = try s.play(Clip.drop, .{});
+    _ = s.step(0.25);
+    try testing.expect(box.p.alpha < 255);
+    const again = try s.play(Clip.drop, .{});
+    try testing.expect(s.clipStatus(first) == null);
+    try testing.expectEqual(@as(u8, 255), box.p.alpha);
+    _ = s.step(0.25);
+    try testing.expect(s.stop(again, true));
+    try testing.expectEqual(@as(u8, 255), box.p.alpha);
+    try approx(0, box.paint.dy);
+}
