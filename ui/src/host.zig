@@ -493,7 +493,8 @@ pub const NodeHandle = struct {
     }
 
     /// `setTextArgs` for a plural key. `form` is what the generated `text_args` accessor returns (a `loc.Category`);
-    /// pass `@intFromEnum(form)`. The text shows that form's template, and the localized one follows a language change.
+    /// pass `@intFromEnum(form)`. The text shows that form's template. The form does not follow a language change: after `bridge.switchTo`
+    /// call the generated `text_args` and this again, since the category came from the old language's rules.
     pub fn setTextArgsForm(n: NodeHandle, args: ?*const rich.Arguments, form: u8) tree.Error!void {
         try n.screen.runtime.setTextArgsForm(n.id, args, form);
     }

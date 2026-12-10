@@ -774,6 +774,17 @@ test "missing forms are reported by row and fall back to the language's own othe
     try t.expect(ru.isMissing(0));
     try t.expectEqualStrings("Другие", ru.pluralPlain(0, .few));
     try t.expectEqualStrings("Один", ru.pluralPlain(0, .one));
+    // Only the `few` form is flagged: `other` has its own cell, and it comes after `few` in the record.
+    const record = loc.layout.rd32(ru.blob, ru.entries_off + loc.layout.e.variants);
+    const flags_of = struct {
+        fn at(c: loc.Catalog, offset: u32, form: usize) u16 {
+            return loc.layout.rd16(c.blob, c.variants_off + offset + loc.layout.variant_header_size + form * loc.layout.form_size + loc.layout.form.flags);
+        }
+    }.at;
+    try t.expectEqual(@as(u16, 0), flags_of(ru, record, 0) & loc.layout.EntryFlags.missing); // one
+    try t.expectEqual(loc.layout.EntryFlags.missing, flags_of(ru, record, 1) & loc.layout.EntryFlags.missing); // few
+    try t.expectEqual(@as(u16, 0), flags_of(ru, record, 2) & loc.layout.EntryFlags.missing); // many
+    try t.expectEqual(@as(u16, 0), flags_of(ru, record, 3) & loc.layout.EntryFlags.missing); // other
     // With the key as fallback, a missing form shows the row it is in.
     const keyed = try bake.bake(arena.allocator(), .{
         .languages_json = plural_languages,

@@ -550,7 +550,11 @@ test "plural blobs load, and damaged ones never read out of bounds" {
     const as_v1 = try a.dupe(u8, good);
     loc.layout.wr16(as_v1, loc.layout.h.version, 1);
     try t.expectError(error.UnsupportedVariants, loc.Catalog.load(as_v1));
-    // A record offset that points nowhere, or a rule that does not parse.
+    // The record header's reserved bytes must be zero.
+    const reserved = try a.dupe(u8, good);
+    reserved[loc.layout.rd32(good, loc.layout.h.variants_off) + loc.layout.variants_prefix_size + 1] = 1;
+    try t.expectError(error.CorruptData, loc.Catalog.load(reserved));
+    // A record offset that points nowhere, or a rule that does not parse: flip every byte in turn.
     const probe = try a.dupe(u8, good);
     for (0..probe.len) |i| {
         const old = probe[i];

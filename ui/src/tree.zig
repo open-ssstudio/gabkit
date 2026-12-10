@@ -582,7 +582,10 @@ pub const Tree = struct {
             node.owned_strings = strings;
             node.text_args = args;
             node.reserved_text = reserved_text;
-            if (args) |storage| storage.table = @splat(null);
+            if (args) |storage| {
+                storage.table = @splat(null);
+                storage.form = default_text_form;
+            }
             node.generation = generation;
             node.item_root = root;
             node.parent = shift(base.parent, root);

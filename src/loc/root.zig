@@ -203,7 +203,7 @@ pub const Catalog = struct {
         if (c.variants_off + total > c.pool_off) return error.CorruptData;
         for (0..c.variants_count) |r| {
             const record = c.blob[c.variants_off + f.variants_prefix_size + r * record_size ..];
-            if (record[0] > 9) return error.CorruptData;
+            if (record[0] > 9 or record[1] != 0 or record[2] != 0 or record[3] != 0) return error.CorruptData;
             for (0..forms) |i| {
                 const slot = record[f.variant_header_size + i * f.form_size ..];
                 if (c.pool(f.rd32(slot, f.form.markup_off), f.rd32(slot, f.form.markup_len)) == null or

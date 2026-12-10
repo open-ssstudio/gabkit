@@ -38,7 +38,7 @@ The baker is deterministic: the same sources and options produce the same bytes.
 | 60 | u32 | Variants count: the number of plural keys, 0 in v1 |
 | 64 | u32 | String pool offset (the last section) |
 | 68 | u32 | String pool byte length |
-| 72 | u64 | Schema hash: FNV-1a 64 over the ordered table names, key counts, keys and each entry's source-language `{n}` argument mask |
+| 72 | u64 | Schema hash: FNV-1a 64 over the ordered table names, key counts, keys, each entry's source-language `{n}` argument mask and, for a plural key, its count argument |
 | 80 | u64 | Content hash: FNV-1a 64 over the whole blob, with these eight bytes read as zero |
 | 88 | u32 | Number symbols: pool offset of the string below, 0 when the locale uses the defaults |
 | 92 | u32 | Number symbols: byte length, 0 for the defaults |

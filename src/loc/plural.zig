@@ -63,31 +63,28 @@ pub const Operands = struct {
         return o;
     }
 
-    /// The operands of the number as it is shown. A specifier (`F1`, `N2`) fixes the visible fraction digits; `O<k>` shifts
-    /// an integer; anything else shows the shortest text that reads back exactly. A float of 1e18 or more, or a
-    /// non-finite one, has the largest integer part and no fraction.
+    /// The operands of the number as it is shown, so the text and its form agree. A specifier is applied as the display
+    /// applies it: `F1` and `N2` fix the fraction digits, `P` shows the number times 100, `D3` and `O1` round a float to
+    /// an integer first and `O1` then adds 1. With no specifier a float shows the shortest text that reads back exactly. A
+    /// float of 1e18 or more, or a non-finite one, has the largest integer part and no fraction.
     pub fn of(value: numfmt.Value, spec_text: []const u8) Operands {
-        const spec = numfmt.Spec.parse(spec_text);
-        switch (value) {
-            .int => |v| {
-                const shown = if (spec) |s| (if (s.kind == .offset) v +| s.offset else v) else v;
-                var o = fromInt(shown);
-                if (spec) |s| if (s.kind == .fixed or s.kind == .number) {
-                    o.v = s.digits;
-                };
-                return o;
-            },
-            .float => |x| {
+        var buf: [512]u8 = undefined;
+        const spec = numfmt.Spec.parse(spec_text) orelse return switch (value) {
+            .int => |v| fromInt(v),
+            .float => |x| blk: {
                 const a = @abs(x);
-                if (!std.math.isFinite(a) or a >= 1e18) return .{ .i = std.math.maxInt(u64) };
-                var buf: [512]u8 = undefined;
-                const shown = if (spec) |s| switch (s.kind) {
-                    .fixed, .number => numfmt.format(&buf, .{ .kind = .fixed, .digits = s.digits }, .{ .float = a }, .{}) catch return .{},
-                    else => std.fmt.bufPrint(&buf, "{d}", .{a}) catch return .{},
-                } else std.fmt.bufPrint(&buf, "{d}", .{a}) catch return .{};
-                return parse(shown) orelse .{};
+                if (!std.math.isFinite(a) or a >= 1e18) break :blk .{ .i = std.math.maxInt(u64) };
+                const shown = std.fmt.bufPrint(&buf, "{d}", .{a}) catch return .{};
+                break :blk parse(shown) orelse .{};
             },
+        };
+        switch (value) {
+            .float => |x| if (!std.math.isFinite(x) or @abs(x) >= 1e18) return .{ .i = std.math.maxInt(u64) },
+            .int => {},
         }
+        // Plain symbols: a point, no grouping, and a percent pattern that is only the number.
+        const shown = numfmt.format(&buf, spec, value, .{ .group = "", .percent = "{}" }) catch return .{};
+        return parse(shown) orelse .{};
     }
 };
 
@@ -306,6 +303,18 @@ test "operands follow CLDR" {
     try t.expectEqual(@as(u8, 1), half.v);
     try t.expectEqual(@as(u8, 2), Operands.of(.{ .float = 2.0 }, "F2").v);
     try t.expectEqual(@as(u64, 4), Operands.of(.{ .int = 3 }, "O1").i);
+    // The number as shown: a percent is times 100, and D and O round a float to an integer first.
+    const english: Rules = .{ .one = "i = 1 and v = 0" };
+    try t.expectEqual(Category.one, english.select(Operands.of(.{ .float = 0.01 }, "P")));
+    try t.expectEqual(Category.other, english.select(Operands.of(.{ .float = 0.5 }, "P")));
+    try t.expectEqual(@as(u64, 50), Operands.of(.{ .float = 0.5 }, "P").i);
+    try t.expectEqual(@as(u8, 1), Operands.of(.{ .float = 0.015 }, "P").v);
+    try t.expectEqual(@as(u64, 100), Operands.of(.{ .int = 1 }, "P").i);
+    try t.expectEqual(@as(u64, 7), Operands.of(.{ .float = 6.6 }, "D3").i);
+    try t.expectEqual(@as(u64, 2), Operands.of(.{ .float = 1.2 }, "O1").i);
+    try t.expectEqual(@as(u8, 0), Operands.of(.{ .float = 1.2 }, "O1").v);
+    try t.expectEqual(@as(u64, 12345), Operands.of(.{ .float = 12345.0 }, "N").i);
+    try t.expectEqual(@as(u8, 1), Operands.of(.{ .float = 12345.0 }, "N1").v);
     try t.expectEqual(@as(u64, 3), Operands.of(.{ .float = -3.0 }, "").i);
     try t.expectEqual(std.math.maxInt(u64), Operands.of(.{ .float = std.math.inf(f64) }, "").i);
 }

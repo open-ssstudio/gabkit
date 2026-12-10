@@ -346,3 +346,22 @@ test "a plural key shows the form its count selects, through setTextArgsForm" {
     try std.testing.expectEqualStrings("11 apples", try shown(scratch.allocator(), &screen, "Apples"));
     try std.testing.expectError(error.InvalidValue, screen.runtime.setTextArgsForm(apples, &out, 6));
 }
+
+test "a reused list item does not keep the plural form of its last use" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var screen = try env.screen();
+    defer screen.deinit();
+    const parent: ui.tree.Id = 0; // the screen root
+    var out: loc.TextArgs = @splat(null);
+    out[0] = "3";
+    const first = try screen.addItem(parent, "Item");
+    try screen.runtime.setTextArgsForm(first, &out, @intFromEnum(loc.Category.few));
+    try std.testing.expectEqual(@as(u8, 3), screen.runtime.readNode(first).?.text_args.?.form);
+    try screen.removeItem(first);
+    // One item in the pool, so the next one takes the same nodes.
+    const second = try screen.addItem(parent, "Item");
+    try std.testing.expectEqual(ui.tree.default_text_form, screen.runtime.readNode(second).?.text_args.?.form);
+    try std.testing.expect(screen.runtime.readNode(second).?.text_args.?.table[0] == null);
+}

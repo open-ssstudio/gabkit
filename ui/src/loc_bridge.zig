@@ -1,7 +1,7 @@
 //! Connects a GabKit `loc` catalog to the UI's `Localize` hook without either package importing the other.
 //!
 //! `Catalog` is duck-typed: any type with `find(name) ?u32`, `entryCount()`, `name(id)`, `markupOf(id)`, `noteUse(id)` and
-//! `textByName(name)` (GabKit's `loc.Catalog` is one). A catalog that also has `isPlural(id)`, `pluralMask()` and
+//! `textByName(name)` (GabKit's `loc.Catalog` is one). A catalog that also has `isPlural(id)`, `pluralRules()` (with `mask()`) and
 //! `pluralMarkup(id, category)` has plural keys: the bridge keeps one wire per form, and `Localize.lookupRichForm`
 //! hands out the one a text asked for with `setTextArgsForm`. The bridge parses each entry's GKRT markup once per language
 //! switch, with the game's own `rich.Names`, and retains the encoded wire. `lookupRich` then hands the tree a retained

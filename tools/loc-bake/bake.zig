@@ -356,12 +356,14 @@ fn entrySpec(a: Allocator, row: Row, langs: Languages, l: Locale, li: usize, opt
     // The forms the language has, `other` last. A form with no translation shows the language's own `other` when that
     // is translated, else the source language's form, else `other` of the source.
     const mask = (l.rules orelse loc.plural.Rules{}).mask();
+    // `other` is flagged by its own cell: a missing `few` before it must not mark it.
+    const other_missing = entry.missing;
     var forms: std.ArrayList(loc.Builder.FormSpec) = .empty;
     for (0..loc.plural.category_count) |c| {
         if (mask & (@as(u8, 1) << @intCast(c)) == 0) continue;
         const category: loc.Category = @enumFromInt(c);
         if (category == .other) {
-            try forms.append(a, .{ .category = .other, .markup = entry.markup, .missing = entry.missing });
+            try forms.append(a, .{ .category = .other, .markup = entry.markup, .missing = other_missing });
             continue;
         }
         const cells = p.forms[c].?;
