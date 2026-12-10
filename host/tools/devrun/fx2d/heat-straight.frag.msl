@@ -1,4 +1,4 @@
-// GabKit source SHA-256: dd55fec8192106e9f4eafa6128d545d4465332618ba3dabeeb32b349e2d81ef4
+// GabKit source SHA-256: 6e19a3ee6170517b14b3509412cd639480ce56fe9fbc28f595fe4bc02ff64b0a
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -88,24 +88,24 @@ float4 materialSource(texture2d<float> imageTexture, sampler imageTextureSmplr, 
     {
         c = float4(0.0);
     }
-    bool _158 = mode.x == 1.0;
-    bool _166;
-    if (!_158)
+    bool _163 = mode.x == 1.0;
+    bool _171;
+    if (!_163)
     {
-        _166 = mode.x == 2.0;
+        _171 = mode.x == 2.0;
     }
     else
     {
-        _166 = _158;
+        _171 = _163;
     }
-    if (_166)
+    if (_171)
     {
-        float _170 = c.w;
-        float4 _172 = c;
-        float3 _174 = _172.xyz * _170;
-        c.x = _174.x;
-        c.y = _174.y;
-        c.z = _174.z;
+        float _175 = c.w;
+        float4 _177 = c;
+        float3 _179 = _177.xyz * _175;
+        c.x = _179.x;
+        c.y = _179.y;
+        c.z = _179.z;
     }
     return c;
 }
@@ -119,7 +119,8 @@ float materialAlphaAt(thread const float2& texel, texture2d<float> imageTexture,
         return 0.0;
     }
     int2 size = int2(imageTexture.get_width(), imageTexture.get_height());
-    int2 at = clamp(int2(floor(texel)), int2(0), size - int2(1));
+    int2 at = int2(floor(texel));
+    at -= (size * int2(floor(float2(at) / float2(size))));
     float a = imageTexture.read(uint2(at), 0).w;
     return a * color.w;
 }
@@ -127,22 +128,22 @@ float materialAlphaAt(thread const float2& texel, texture2d<float> imageTexture,
 static inline __attribute__((always_inline))
 float4 materialResult(thread float4& c)
 {
-    float3 _188;
+    float3 _193;
     if (c.w > 0.0)
     {
-        _188 = c.xyz / float3(c.w);
+        _193 = c.xyz / float3(c.w);
     }
     else
     {
-        _188 = float3(0.0);
+        _193 = float3(0.0);
     }
-    c.x = _188.x;
-    c.y = _188.y;
-    c.z = _188.z;
+    c.x = _193.x;
+    c.y = _193.y;
+    c.z = _193.z;
     return c;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Params& _243 [[buffer(0)]], texture2d<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _248 [[buffer(0)]], texture2d<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
 {
     main0_out out = {};
     float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.region, in.color, in.mode);
@@ -153,15 +154,15 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _243 [[buffe
     float2 param_3 = t - float2(0.0, 2.0);
     float inner = fast::min(fast::min(materialAlphaAt(param, imageTexture, imageTextureSmplr, in.region, in.color), materialAlphaAt(param_1, imageTexture, imageTextureSmplr, in.region, in.color)), fast::min(materialAlphaAt(param_2, imageTexture, imageTextureSmplr, in.region, in.color), materialAlphaAt(param_3, imageTexture, imageTextureSmplr, in.region, in.color)));
     float edge = fast::clamp(1.0 - inner, 0.0, 1.0);
-    float flick = 0.5 + (0.5 * sin((((_243.timing.x * 7.0) + _243.timing.y) + (t.x * 0.89999997615814208984375)) + (t.y * 1.2999999523162841796875)));
-    float _281 = c.w;
-    float4 _283 = c;
-    float3 _285 = _283.xyz + ((_243.ink.xyz * ((edge * (0.550000011920928955078125 + (0.449999988079071044921875 * flick))) * _243.ink.w)) * _281);
-    c.x = _285.x;
-    c.y = _285.y;
-    c.z = _285.z;
+    float flick = 0.5 + (0.5 * sin((((_248.timing.x * 7.0) + _248.timing.y) + (t.x * 0.89999997615814208984375)) + (t.y * 1.2999999523162841796875)));
+    float _287 = c.w;
+    float4 _289 = c;
+    float3 _291 = _289.xyz + ((_248.ink.xyz * ((edge * (0.550000011920928955078125 + (0.449999988079071044921875 * flick))) * _248.ink.w)) * _287);
+    c.x = _291.x;
+    c.y = _291.y;
+    c.z = _291.z;
     float4 param_4 = c;
-    float4 _296 = materialResult(param_4);
-    out.pixel = _296;
+    float4 _302 = materialResult(param_4);
+    out.pixel = _302;
     return out;
 }

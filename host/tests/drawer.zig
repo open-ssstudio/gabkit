@@ -49,6 +49,7 @@ const Font = struct {
     first: [1]api.Upload = undefined,
     pending: bool = false,
     sdf_from: ?u16 = null,
+    atlas_width: u32 = 8,
 
     fn style(_: *anyopaque, _: []const u8) api.Error!api.StyleId {
         return 0;
@@ -72,7 +73,7 @@ const Font = struct {
     fn atlasInfo(ptr: *anyopaque, id: u16) api.AtlasInfo {
         const f: *Font = @ptrCast(@alignCast(ptr));
         const sdf = if (f.sdf_from) |first| id >= first else false;
-        return .{ .w = 8, .h = 8, .mode = if (sdf) .sdf else .bitmap };
+        return .{ .w = f.atlas_width, .h = 8, .mode = if (sdf) .sdf else .bitmap };
     }
 
     fn takeUploads(ptr: *anyopaque) []const api.Upload {
@@ -5382,12 +5383,44 @@ test "a text's material draws every glyph with the text node as its region, and 
     right.dst.x = 64;
     try Draw.frame(&drawer, &rig, &font, &uploads, &.{ .{ .glyph = left }, .{ .glyph = right } }, &materials, &textures, &got);
     try std.testing.expect(maxDifference(&plain, &got) <= 2);
+    try std.testing.expect(drawer.material_glyphs_ready);
     // A shader compiled before the glyph variants: the text draws plain, logged once.
     var plain_left = left;
     plain_left.material = 2;
     try Draw.frame(&drawer, &rig, &font, &uploads, &.{.{ .glyph = plain_left }}, &materials, &textures, &got);
     try std.testing.expect(drawer.logged_glyph_material);
     try std.testing.expectEqual(@as(u8, 110), got[(52 * mask_size + 40) * 4]);
+}
+
+test "a glowing glyph reads only its own atlas cell: a neighbour in the atlas gives no stray halo" {
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, rig.device, .{ .linear = true, .bitmap = .{ .width = 16, .height = 8, .layers = 1 } });
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    // A 16 x 8 page: the glyph drawn is the empty left cell, its neighbour on the right is solid.
+    var page: [16 * 8]u8 = @splat(0);
+    for (0..8) |y| @memset(page[y * 16 + 8 ..][0..8], 255);
+    var font: Font = .{ .atlas_width = 16 };
+    const uploads = [_]api.Upload{.{ .atlas = Font.atlas_id, .x = 0, .y = 0, .w = 16, .h = 8, .pixels = &page }};
+    const materials = [_]gpu.Material{gpu.Material.glow(mat_orange, 2, 4, 1)};
+    // The text node is three glyphs wide, so its region covers the neighbour's texels: only the glyph's cell keeps them out.
+    const empty: ui.draw.Glyph = .{ .atlas = Font.atlas_id, .mode = .bitmap, .src = Font.glyph_size, .dst = .{ .x = 16, .y = 32, .w = 32, .h = 32 }, .tint = mask_white, .material = 1, .node = .{ .x = 16, .y = 32, .w = 96, .h = 32 } };
+    _ = try drawer.render(rig.target, .{ .clear = mask_black, .text = .{ .engine = font.engine(), .uploads = &uploads }, .layers = &.{.{ .ui = .{ .commands = &.{.{ .glyph = empty }}, .materials = &materials } }} });
+    try rig.target.readRgba(&rig.pixels);
+    for (0..mask_size) |y| for (0..mask_size) |x| {
+        if (lit(&rig.pixels, x, y)) {
+            std.debug.print("stray halo at ({d}, {d})\n", .{ x, y });
+            return error.TestUnexpectedResult;
+        }
+    };
+    // The solid neighbour itself glows where it is drawn.
+    var solid = empty;
+    solid.src.x = 8;
+    _ = try drawer.render(rig.target, .{ .clear = mask_black, .layers = &.{.{ .ui = .{ .commands = &.{.{ .glyph = solid }}, .materials = &materials } }} });
+    try rig.target.readRgba(&rig.pixels);
+    try std.testing.expect(lit(&rig.pixels, 32, 48));
 }
 
 test "a UI layer with more distinct materials than a frame holds draws the rest plain instead of failing" {

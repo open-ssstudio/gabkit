@@ -1,4 +1,4 @@
-// GabKit source SHA-256: dd55fec8192106e9f4eafa6128d545d4465332618ba3dabeeb32b349e2d81ef4
+// GabKit source SHA-256: 6e19a3ee6170517b14b3509412cd639480ce56fe9fbc28f595fe4bc02ff64b0a
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -115,24 +115,24 @@ float4 materialSource(texture2d_array<float> imageTexture, sampler imageTextureS
     {
         c = float4(0.0);
     }
-    bool _471 = mode.x == 1.0;
-    bool _479;
-    if (!_471)
+    bool _478 = mode.x == 1.0;
+    bool _486;
+    if (!_478)
     {
-        _479 = mode.x == 2.0;
+        _486 = mode.x == 2.0;
     }
     else
     {
-        _479 = _471;
+        _486 = _478;
     }
-    if (_479)
+    if (_486)
     {
-        float _483 = c.w;
-        float4 _484 = c;
-        float3 _486 = _484.xyz * _483;
-        c.x = _486.x;
-        c.y = _486.y;
-        c.z = _486.z;
+        float _490 = c.w;
+        float4 _491 = c;
+        float3 _493 = _491.xyz * _490;
+        c.x = _493.x;
+        c.y = _493.y;
+        c.z = _493.z;
     }
     return c;
 }
@@ -146,9 +146,10 @@ float materialAlphaAt(thread const float2& texel, texture2d_array<float> imageTe
         return 0.0;
     }
     int3 size = int3(imageTexture.get_width(), imageTexture.get_height(), imageTexture.get_array_size());
-    int2 at = clamp(int2(floor(texel)), int2(0), size.xy - int2(1));
-    int3 _445 = int3(at, clamp(int(mode.w + 0.5), 0, size.z - 1));
-    float a = imageTexture.read(uint2(_445.xy), uint(_445.z), 0).w;
+    int2 at = int2(floor(texel));
+    at -= (size.xy * int2(floor(float2(at) / float2(size.xy))));
+    int3 _452 = int3(at, clamp(int(mode.w + 0.5), 0, size.z - 1));
+    float a = imageTexture.read(uint2(_452.xy), uint(_452.z), 0).w;
     return a * color.w;
 }
 
@@ -282,18 +283,18 @@ float softMask(constant Mask& _135, texture2d_array<float> maskArray0, sampler m
 static inline __attribute__((always_inline))
 float4 materialResult(thread float4& c, constant Mask& _135, texture2d_array<float> maskArray0, sampler maskArray0Smplr, texture2d_array<float> maskArray1, sampler maskArray1Smplr, texture2d<float> maskImage0, sampler maskImage0Smplr, texture2d<float> maskImage1, sampler maskImage1Smplr, thread float4& gl_FragCoord)
 {
-    float3 _500;
+    float3 _507;
     if (c.w > 0.0)
     {
-        _500 = c.xyz / float3(c.w);
+        _507 = c.xyz / float3(c.w);
     }
     else
     {
-        _500 = float3(0.0);
+        _507 = float3(0.0);
     }
-    c.x = _500.x;
-    c.y = _500.y;
-    c.z = _500.z;
+    c.x = _507.x;
+    c.y = _507.y;
+    c.z = _507.z;
     if (c.w > 0.0)
     {
         c.w *= softMask(_135, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
@@ -301,7 +302,7 @@ float4 materialResult(thread float4& c, constant Mask& _135, texture2d_array<flo
     return c;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Params& _564 [[buffer(0)]], constant Mask& _135 [[buffer(1)]], texture2d_array<float> imageTexture [[texture(0)]], texture2d<float> maskImage0 [[texture(2)]], texture2d_array<float> maskArray0 [[texture(3)]], texture2d<float> maskImage1 [[texture(4)]], texture2d_array<float> maskArray1 [[texture(5)]], sampler imageTextureSmplr [[sampler(0)]], sampler maskImage0Smplr [[sampler(2)]], sampler maskArray0Smplr [[sampler(3)]], sampler maskImage1Smplr [[sampler(4)]], sampler maskArray1Smplr [[sampler(5)]], float4 gl_FragCoord [[position]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _571 [[buffer(0)]], constant Mask& _135 [[buffer(1)]], texture2d_array<float> imageTexture [[texture(0)]], texture2d<float> maskImage0 [[texture(2)]], texture2d_array<float> maskArray0 [[texture(3)]], texture2d<float> maskImage1 [[texture(4)]], texture2d_array<float> maskArray1 [[texture(5)]], sampler imageTextureSmplr [[sampler(0)]], sampler maskImage0Smplr [[sampler(2)]], sampler maskArray0Smplr [[sampler(3)]], sampler maskImage1Smplr [[sampler(4)]], sampler maskArray1Smplr [[sampler(5)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
     float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.region, in.mode, in.color);
@@ -312,15 +313,15 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _564 [[buffe
     float2 param_3 = t - float2(0.0, 2.0);
     float inner = fast::min(fast::min(materialAlphaAt(param, imageTexture, imageTextureSmplr, in.region, in.mode, in.color), materialAlphaAt(param_1, imageTexture, imageTextureSmplr, in.region, in.mode, in.color)), fast::min(materialAlphaAt(param_2, imageTexture, imageTextureSmplr, in.region, in.mode, in.color), materialAlphaAt(param_3, imageTexture, imageTextureSmplr, in.region, in.mode, in.color)));
     float edge = fast::clamp(1.0 - inner, 0.0, 1.0);
-    float flick = 0.5 + (0.5 * sin((((_564.timing.x * 7.0) + _564.timing.y) + (t.x * 0.89999997615814208984375)) + (t.y * 1.2999999523162841796875)));
-    float _600 = c.w;
-    float4 _602 = c;
-    float3 _604 = _602.xyz + ((_564.ink.xyz * ((edge * (0.550000011920928955078125 + (0.449999988079071044921875 * flick))) * _564.ink.w)) * _600);
-    c.x = _604.x;
-    c.y = _604.y;
-    c.z = _604.z;
+    float flick = 0.5 + (0.5 * sin((((_571.timing.x * 7.0) + _571.timing.y) + (t.x * 0.89999997615814208984375)) + (t.y * 1.2999999523162841796875)));
+    float _607 = c.w;
+    float4 _609 = c;
+    float3 _611 = _609.xyz + ((_571.ink.xyz * ((edge * (0.550000011920928955078125 + (0.449999988079071044921875 * flick))) * _571.ink.w)) * _607);
+    c.x = _611.x;
+    c.y = _611.y;
+    c.z = _611.z;
     float4 param_4 = c;
-    float4 _615 = materialResult(param_4, _135, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
-    out.pixel = _615;
+    float4 _622 = materialResult(param_4, _135, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
+    out.pixel = _622;
     return out;
 }

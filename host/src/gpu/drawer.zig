@@ -529,6 +529,21 @@ pub const Frame = struct {
     frame_effects: []const FrameEffect = &.{},
 
     /// True when a particle layer draws a non-default material: the only frames that need the particle-material pipelines.
+    /// True when a UI layer with a material table has a glyph that draws with a material. Read only until the text material
+    /// pipelines exist.
+    fn hasMaterialText(frame: Frame) bool {
+        for (frame.layers) |layer| switch (layer) {
+            .ui => |display| if (display.hasMaterials() and materialGlyphIn(display.commands)) return true,
+            else => {},
+        };
+        return frame.ui_materials.len != 0 and materialGlyphIn(frame.ui_commands);
+    }
+
+    fn materialGlyphIn(commands: []const draw.Command) bool {
+        for (commands) |*cmd| if (cmd.* == .glyph and cmd.glyph.material != 0) return true;
+        return false;
+    }
+
     fn hasMaterialParticles(frame: Frame) bool {
         for (frame.layers) |layer| switch (layer) {
             .particles => |particles| if (particles.material.id != .default) return true,
@@ -1838,6 +1853,9 @@ pub const Drawer = struct {
     /// particle layers with the default shader. A successful `prepareParticleMaterials` clears it, and so does `retryParticleMaterials`
     /// (read it with `materialParticlesFailed`).
     material_particles_failed: bool = false,
+    /// The UI text material pipelines exist (`pipeline.Set.addMaterialGlyph`): built at the first frame boundary with a UI
+    /// glyph that has a material, or by `prepareTextMaterials`; from then on every later material and format gets them.
+    material_glyphs_ready: bool = false,
     /// The 3D state: meshes, pipelines (built when a `scene3d` layer first appears), depth targets, the frame's scenes.
     scene: s3.State = undefined,
     /// UI 3D views already given a pass this frame.
@@ -2104,6 +2122,7 @@ pub const Drawer = struct {
         // A boot frame with a masked UI layer builds the mask pipelines here, off the first real frame.
         if (options.frame) |boot| try drawer.ensureMasks(boot);
         if (options.frame) |boot| drawer.ensureParticleMaterials(boot);
+        if (options.frame) |boot| try drawer.ensureTextMaterials(boot);
         _ = try drawer.pipelinesForFormat(format);
         drawer.refreshComposites();
         drawer.refreshFrameEffects();
@@ -3863,6 +3882,7 @@ pub const Drawer = struct {
         if (drawer.mask_materials_ready) try set.initMaskedMaterials(drawer.device, postfx.hdr_format, &drawer.materials);
         if (drawer.mask_particles_ready) try set.initMaskedParticles(drawer.device, postfx.hdr_format);
         if (drawer.material_particles_ready) try set.initMaterialParticles(drawer.device, postfx.hdr_format, &drawer.materials);
+        if (drawer.material_glyphs_ready) try set.initMaterialGlyphs(drawer.device, postfx.hdr_format, &drawer.materials);
         // A scene3d layer inside the post_world bracket renders into the RGBA16F world target.
         if (drawer.scene.ready) try drawer.scene.build(drawer.device, postfx.hdr_format);
         drawer.hdr_pipelines = set;
@@ -4105,8 +4125,7 @@ pub const Drawer = struct {
         switch (cmd.*) {
             .quad => |q| {
                 const texture = try lookup(display.textures, q.texture);
-                // A tile window has no room for padding: its source already runs past the texture.
-                if (q.material != 0 and try drawer.useUiMaterial(geometry, display, q.material, texture.layers != 0) and q.isTiled()) geometry.material_pad = 0;
+                if (q.material != 0) _ = try drawer.useUiMaterial(geometry, display, q.material, texture.layers != 0);
                 defer geometry.material = 0;
                 try uiQuad(geometry, q, texture, sample);
             },
@@ -4176,49 +4195,43 @@ pub const Drawer = struct {
 
     /// A glyph of a text node with a material (`Glyph.material`): the material's glyph variant (`-DMATERIAL_GLYPH`) reads
     /// the atlas as the glyph's shape, so `materialSource()` is the drawn glyph (its fill over its outline, an SDF's
-    /// softness and weight included) and the region is the text node's rectangle (`Glyph.node`). No padding and no shadow.
-    /// A shader compiled before the glyph variants existed draws the text plain, logged once.
+    /// softness and weight included) and the region is the text node's rectangle (`Glyph.node`). Taps stay inside the
+    /// glyph's own atlas cell. No padding and no shadow. A material the drawer has not registered fails as on a sprite; a
+    /// shader compiled before the glyph variants existed draws the text plain, logged once.
     fn uiMaterialGlyph(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, g: *const draw.Glyph, canvas_scale: f32) !void {
-        if (g.material > display.materials.len) return error.BadMaterialRef;
-        const id = display.materials[g.material - 1].id;
-        if (id != .default and !drawer.materials.supportsGlyph(id, geometry.mask[0] != 0)) {
-            if (!drawer.logged_glyph_material) {
-                drawer.logged_glyph_material = true;
-                hostlog.line(.warn, "GabKit UI: a text's material shader has no glyph variant (compile it again with shaders.sh --material); the text draws plain", .{});
-            }
-            return drawer.glyph(geometry, g.*, canvas_scale);
-        }
         if (g.dst.w <= 0 or g.dst.h <= 0 or g.src.w <= 0 or g.src.h <= 0) return;
         if (!try drawer.useUiMaterial(geometry, display, g.material, true)) return drawer.glyph(geometry, g.*, canvas_scale);
         defer {
             geometry.material = 0;
             geometry.region = null;
         }
+        if (!drawer.materials.supportsGlyph(display.materials[g.material - 1].id, geometry.mask[0] != 0)) {
+            if (!drawer.logged_glyph_material) {
+                drawer.logged_glyph_material = true;
+                hostlog.line(.warn, "GabKit UI: a text's material shader has no glyph variant (compile it again with shaders.sh --material); the text draws plain", .{});
+            }
+            geometry.material = 0;
+            return drawer.glyph(geometry, g.*, canvas_scale);
+        }
         geometry.material_pad = 0;
         const array = drawer.arrays[@backingInt(g.mode)];
         const layer = array.find(g.atlas) orelse return error.BadAtlasId;
         const texture: Texture = .{ .handle = array.handle.?, .width = array.size.width, .height = array.size.height };
-        // The material vertex stage reads: mode (spread, softness, layer), and the outline packed into whole numbers a float
-        // holds exactly (rgb in 24 bits; alpha and the width in 1/256 texel in 24), and the weight.
+        // The material vertex stage reads: mode (spread, softness, layer); the outline packed into whole numbers a float
+        // holds exactly (rgb in 24 bits; alpha and the width in 1/256 texel in 24) and the weight; and the glyph's own cell
+        // in the slot a sprite's flash takes.
         var style: batch.GlyphStyle = .{};
         style.layer_and_slot = 1;
         style.mode = .{ 0, 0, @floatFromInt(layer) };
+        style.outline = .{ g.src.x, g.src.y, g.src.x + g.src.w, g.src.y + g.src.h };
         var width: f32 = 0;
         var outline: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
         if (g.mode == .sdf) {
-            const spread = drawer.options.sdf_spread;
-            const override = drawer.options.sdf_scale_override;
-            const device_factor = if (override) |scale| 1 / scale else g.sdf_texels_per_device_pixel;
-            const canvas_factor = if (override) |scale| canvas_scale / scale else g.sdf_texels_per_canvas;
-            const min_softness = @min(0.01, spread * 0.5);
-            const dynamic = g.paint_slot != 0;
-            const softness = 0.55 * device_factor;
-            style.mode[0] = spread;
-            style.mode[1] = if (!dynamic)
-                std.math.clamp(softness, min_softness, spread - min_softness)
-            else if (override != null) -softness else softness;
+            const sdf = drawer.sdfStyle(g.*, canvas_scale);
+            style.mode[0] = sdf.spread;
+            style.mode[1] = sdf.softness;
             if (g.outline) |o| {
-                width = if (dynamic) o.width * canvas_factor else @min(o.width * canvas_factor, spread - style.mode[1]);
+                width = sdf.outline_width;
                 outline = o.color;
             }
             style.offset_and_bold[2] = g.sdf_bold;
@@ -4228,7 +4241,29 @@ pub const Drawer = struct {
         style.offset_and_bold[0] = @floatFromInt(rgb);
         style.offset_and_bold[1] = @floatFromInt(alpha_width);
         geometry.region = batch.Batch.nodeRegion(g.src, g.dst, g.node);
-        geometry.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (g.mode == .sdf or (if (g.affine) |m| !m.snapped else false)) .glyph_linear else .glyph_point, style, g.affine);
+        geometry.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, glyphSample(g.*), style, g.affine);
+    }
+
+    fn glyphSample(g: draw.Glyph) batch.Sample {
+        return if (g.mode == .sdf or (if (g.affine) |m| !m.snapped else false)) .glyph_linear else .glyph_point;
+    }
+
+    /// An SDF glyph's spread, edge softness and outline width in atlas texels, as both glyph paths pass them to the vertex
+    /// stage. A glyph in a paint slot (`paint_slot != 0`) keeps its softness and width unclamped: the vertex stage clamps
+    /// them after the slot's scale (a negative softness is already in atlas texels, under `sdf_scale_override`).
+    fn sdfStyle(drawer: *const Drawer, g: draw.Glyph, canvas_scale: f32) struct { spread: f32, softness: f32, outline_width: f32, canvas_factor: f32 } {
+        const spread = drawer.options.sdf_spread;
+        const override = drawer.options.sdf_scale_override;
+        const device_factor = if (override) |scale| 1 / scale else g.sdf_texels_per_device_pixel;
+        const canvas_factor = if (override) |scale| canvas_scale / scale else g.sdf_texels_per_canvas;
+        const min_softness = @min(0.01, spread * 0.5);
+        const dynamic = g.paint_slot != 0;
+        const raw = 0.55 * device_factor;
+        const softness = if (!dynamic)
+            std.math.clamp(raw, min_softness, spread - min_softness)
+        else if (override != null) -raw else raw;
+        const width = if (g.outline) |o| (if (dynamic) o.width * canvas_factor else @min(o.width * canvas_factor, spread - softness)) else 0;
+        return .{ .spread = spread, .softness = softness, .outline_width = width, .canvas_factor = canvas_factor };
     }
 
     /// A UI quad. A tile (`q.tiled`) draws its source as a window onto the whole texture, which runs past it: the window's
@@ -4558,33 +4593,24 @@ pub const Drawer = struct {
         const texture: Texture = .{ .handle = array.handle.?, .width = array.size.width, .height = array.size.height };
         var style: batch.GlyphStyle = .{};
         style.layer_and_slot = layer;
-        const is_sdf = g.mode == .sdf;
-        if (is_sdf) {
-            const spread = drawer.options.sdf_spread;
-            const override = drawer.options.sdf_scale_override;
-            const device_factor = if (override) |scale| 1 / scale else g.sdf_texels_per_device_pixel;
-            const canvas_factor = if (override) |scale| canvas_scale / scale else g.sdf_texels_per_canvas;
-            const min_softness = @min(0.01, spread * 0.5);
-            style.mode[0] = spread;
-            const dynamic = g.paint_slot != 0;
-            const softness = 0.55 * device_factor;
-            style.mode[1] = if (!dynamic)
-                std.math.clamp(softness, min_softness, spread - min_softness)
-            else if (override != null) -softness else softness;
+        if (g.mode == .sdf) {
+            const sdf = drawer.sdfStyle(g, canvas_scale);
+            style.mode[0] = sdf.spread;
+            style.mode[1] = sdf.softness;
             if (g.outline) |o| {
-                style.mode[2] = if (dynamic) o.width * canvas_factor else @min(o.width * canvas_factor, spread - style.mode[1]);
+                style.mode[2] = sdf.outline_width;
                 style.outline = color(o.color);
             }
             style.offset_and_bold[2] = g.sdf_bold;
             if (g.shadow) |s| {
                 style.shadow = color(s.color);
                 style.offset_and_bold[0..2].* = .{
-                    std.math.clamp(s.offset[0] * canvas_factor, -spread, spread) / @as(f32, @floatFromInt(texture.width)),
-                    std.math.clamp(s.offset[1] * canvas_factor, -spread, spread) / @as(f32, @floatFromInt(texture.height)),
+                    std.math.clamp(s.offset[0] * sdf.canvas_factor, -sdf.spread, sdf.spread) / @as(f32, @floatFromInt(texture.width)),
+                    std.math.clamp(s.offset[1] * sdf.canvas_factor, -sdf.spread, sdf.spread) / @as(f32, @floatFromInt(texture.height)),
                 };
             }
         }
-        geometry.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (is_sdf or (if (g.affine) |m| !m.snapped else false)) .glyph_linear else .glyph_point, style, g.affine);
+        geometry.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, glyphSample(g), style, g.affine);
     }
 
     fn reserveAtlasPage(drawer: *Drawer, info: ui.text_api.AtlasInfo, id: u16) !void {
@@ -5073,6 +5099,7 @@ pub const Drawer = struct {
             if (drawer.device.handle != target.device.handle) return error.WrongDevice;
             try drawer.ensureMasks(frame);
             drawer.ensureParticleMaterials(frame);
+            try drawer.ensureTextMaterials(frame);
             drawer.refreshEffects(false);
             try drawer.ensureScene3d(frame, null);
             break :blk Profile.mark(prof, .setup, .prepare, start);
@@ -5097,6 +5124,7 @@ pub const Drawer = struct {
             try drawer.queueFrameText(frame.text);
             try drawer.ensureMasks(frame);
             drawer.ensureParticleMaterials(frame);
+            try drawer.ensureTextMaterials(frame);
             const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
             drawer.refreshComposites();
             drawer.refreshFrameEffects();
@@ -5562,12 +5590,15 @@ pub const Drawer = struct {
         defer boundary.leave();
         const desc = custom orelse pipeline.builtinMaterial();
         const particles = drawer.material_particles_ready;
+        const glyphs = drawer.material_glyphs_ready;
         try drawer.pipelines.addMaterial(drawer.device, dev.rgba, slot, desc);
         errdefer drawer.pipelines.removeMaterial(drawer.device, slot);
         if (particles) try drawer.pipelines.addMaterialParticles(drawer.device, dev.rgba, slot, desc);
+        if (glyphs) try drawer.pipelines.addMaterialGlyph(drawer.device, dev.rgba, slot, desc);
         if (drawer.hdr_ready) try drawer.hdr_pipelines.addMaterial(drawer.device, postfx.hdr_format, slot, desc);
         errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.removeMaterial(drawer.device, slot);
         if (drawer.hdr_ready and particles) try drawer.hdr_pipelines.addMaterialParticles(drawer.device, postfx.hdr_format, slot, desc);
+        if (drawer.hdr_ready and glyphs) try drawer.hdr_pipelines.addMaterialGlyph(drawer.device, postfx.hdr_format, slot, desc);
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) {
             drawer.swapchain_pipelines.addMaterial(drawer.device, drawer.swapchain_format, slot, desc) catch |err| {
                 drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
@@ -5577,7 +5608,42 @@ pub const Drawer = struct {
                 drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
                 return err;
             };
+            if (glyphs) drawer.swapchain_pipelines.addMaterialGlyph(drawer.device, drawer.swapchain_format, slot, desc) catch |err| {
+                drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
+                return err;
+            };
         }
+    }
+
+    /// Builds the UI text material pipelines at the first frame boundary whose frame has a glyph with a material, in every
+    /// pipeline set the drawer has; later sets and materials get them at creation. Never mid-frame: this runs at the top of
+    /// `render`, `present` and `warm`, under `Boundary`. Until then a frame with UI materials looks through its commands
+    /// for such a glyph. A game with material text calls `prepareTextMaterials` at a loading screen instead.
+    fn ensureTextMaterials(drawer: *Drawer, frame: Frame) !void {
+        if (drawer.headless or drawer.material_glyphs_ready or !frame.hasMaterialText()) return;
+        try drawer.buildTextMaterials();
+    }
+
+    /// Builds the UI text material pipelines now, for every material registered so far and every later one, so a loading
+    /// screen pays for them instead of the first frame that draws a text with a material. Frame boundary only: inside the
+    /// compose window it fails with `error.TextMaterialsPreparedWhileComposing`. Idempotent; a no-op on a headless drawer. A
+    /// game that never puts a material on a text never builds them.
+    pub fn prepareTextMaterials(drawer: *Drawer) !void {
+        if (dev.Guard.composing()) return error.TextMaterialsPreparedWhileComposing;
+        if (drawer.headless or drawer.material_glyphs_ready) return;
+        try drawer.buildTextMaterials();
+    }
+
+    fn buildTextMaterials(drawer: *Drawer) !void {
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.pipelines.initMaterialGlyphs(drawer.device, dev.rgba, &drawer.materials);
+        errdefer drawer.pipelines.releaseMaterialGlyphs(drawer.device);
+        if (drawer.hdr_ready) try drawer.hdr_pipelines.initMaterialGlyphs(drawer.device, postfx.hdr_format, &drawer.materials);
+        errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.releaseMaterialGlyphs(drawer.device);
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+            try drawer.swapchain_pipelines.initMaterialGlyphs(drawer.device, drawer.swapchain_format, &drawer.materials);
+        drawer.material_glyphs_ready = true;
     }
 
     /// Builds the particle-layer material pipelines (`ParticleLayer.material`) at the first frame boundary whose frame has a
@@ -6623,6 +6689,7 @@ pub const Drawer = struct {
             if (drawer.mask_materials_ready) try next.initMaskedMaterials(drawer.device, format, &drawer.materials);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
             if (drawer.material_particles_ready) try next.initMaterialParticles(drawer.device, format, &drawer.materials);
+            if (drawer.material_glyphs_ready) try next.initMaterialGlyphs(drawer.device, format, &drawer.materials);
             if (drawer.scene.ready) try drawer.scene.build(drawer.device, format);
             drawer.swapchain_pipelines.deinit(drawer.device);
             drawer.swapchain_pipelines = next;

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: dd55fec8192106e9f4eafa6128d545d4465332618ba3dabeeb32b349e2d81ef4
+// GabKit source SHA-256: 6e19a3ee6170517b14b3509412cd639480ce56fe9fbc28f595fe4bc02ff64b0a
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -24,6 +24,7 @@ struct main0_in
     float4 mode [[user(locn2), flat]];
     float3 glyphShape [[user(locn5), flat]];
     float4 glyphOutline [[user(locn6), flat]];
+    float4 glyphCell [[user(locn7), flat]];
 };
 
 static inline __attribute__((always_inline))
@@ -40,8 +41,8 @@ float materialGlyphCoverage(thread const float& red, thread const float& grow, t
 static inline __attribute__((always_inline))
 float4 materialSource(texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord, thread float4& mode, thread float3& glyphShape, thread float4& color, thread float4& glyphOutline)
 {
-    float3 _158 = float3(texcoord, mode.w);
-    float red = imageTexture.sample(imageTextureSmplr, _158.xy, uint(rint(_158.z))).x;
+    float3 _201 = float3(texcoord, mode.w);
+    float red = imageTexture.sample(imageTextureSmplr, _201.xy, uint(rint(_201.z))).x;
     float param = red;
     float param_1 = 0.0;
     float fill = materialGlyphCoverage(param, param_1, mode, glyphShape) * color.w;
@@ -69,6 +70,40 @@ float2 materialTexel(texture2d_array<float> imageTexture, sampler imageTextureSm
 }
 
 static inline __attribute__((always_inline))
+bool materialInGlyph(thread const float2& texel, thread float4& glyphCell)
+{
+    bool _73 = texel.x >= glyphCell.x;
+    bool _82;
+    if (_73)
+    {
+        _82 = texel.y >= glyphCell.y;
+    }
+    else
+    {
+        _82 = _73;
+    }
+    bool _91;
+    if (_82)
+    {
+        _91 = texel.x < glyphCell.z;
+    }
+    else
+    {
+        _91 = _82;
+    }
+    bool _100;
+    if (_91)
+    {
+        _100 = texel.y < glyphCell.w;
+    }
+    else
+    {
+        _100 = _91;
+    }
+    return _100;
+}
+
+static inline __attribute__((always_inline))
 float materialGlyphAlpha(thread const float& red, thread float4& mode, thread float3& glyphShape, thread float4& color, thread float4& glyphOutline)
 {
     float param = red;
@@ -84,32 +119,37 @@ float materialGlyphAlpha(thread const float& red, thread float4& mode, thread fl
 }
 
 static inline __attribute__((always_inline))
-float materialAlphaAt(thread const float2& texel, texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float4& mode, thread float3& glyphShape, thread float4& color, thread float4& glyphOutline)
+float materialAlphaAt(thread const float2& texel, texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float4& glyphCell, thread float4& mode, thread float3& glyphShape, thread float4& color, thread float4& glyphOutline)
 {
-    float3 _144 = float3(texel / materialTextureSize(imageTexture, imageTextureSmplr), mode.w);
-    float param = imageTexture.sample(imageTextureSmplr, _144.xy, uint(rint(_144.z))).x;
-    return materialGlyphAlpha(param, mode, glyphShape, color, glyphOutline);
+    float2 param = texel;
+    if (!materialInGlyph(param, glyphCell))
+    {
+        return 0.0;
+    }
+    float3 _187 = float3(texel / materialTextureSize(imageTexture, imageTextureSmplr), mode.w);
+    float param_1 = imageTexture.sample(imageTextureSmplr, _187.xy, uint(rint(_187.z))).x;
+    return materialGlyphAlpha(param_1, mode, glyphShape, color, glyphOutline);
 }
 
 static inline __attribute__((always_inline))
 float4 materialResult(thread float4& c)
 {
-    float3 _215;
+    float3 _258;
     if (c.w > 0.0)
     {
-        _215 = c.xyz / float3(c.w);
+        _258 = c.xyz / float3(c.w);
     }
     else
     {
-        _215 = float3(0.0);
+        _258 = float3(0.0);
     }
-    c.x = _215.x;
-    c.y = _215.y;
-    c.z = _215.z;
+    c.x = _258.x;
+    c.y = _258.y;
+    c.z = _258.z;
     return c;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Params& _270 [[buffer(0)]], texture2d_array<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _313 [[buffer(0)]], texture2d_array<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
 {
     main0_out out = {};
     float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.mode, in.glyphShape, in.color, in.glyphOutline);
@@ -118,17 +158,17 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _270 [[buffe
     float2 param_1 = t - float2(2.0, 0.0);
     float2 param_2 = t + float2(0.0, 2.0);
     float2 param_3 = t - float2(0.0, 2.0);
-    float inner = fast::min(fast::min(materialAlphaAt(param, imageTexture, imageTextureSmplr, in.mode, in.glyphShape, in.color, in.glyphOutline), materialAlphaAt(param_1, imageTexture, imageTextureSmplr, in.mode, in.glyphShape, in.color, in.glyphOutline)), fast::min(materialAlphaAt(param_2, imageTexture, imageTextureSmplr, in.mode, in.glyphShape, in.color, in.glyphOutline), materialAlphaAt(param_3, imageTexture, imageTextureSmplr, in.mode, in.glyphShape, in.color, in.glyphOutline)));
+    float inner = fast::min(fast::min(materialAlphaAt(param, imageTexture, imageTextureSmplr, in.glyphCell, in.mode, in.glyphShape, in.color, in.glyphOutline), materialAlphaAt(param_1, imageTexture, imageTextureSmplr, in.glyphCell, in.mode, in.glyphShape, in.color, in.glyphOutline)), fast::min(materialAlphaAt(param_2, imageTexture, imageTextureSmplr, in.glyphCell, in.mode, in.glyphShape, in.color, in.glyphOutline), materialAlphaAt(param_3, imageTexture, imageTextureSmplr, in.glyphCell, in.mode, in.glyphShape, in.color, in.glyphOutline)));
     float edge = fast::clamp(1.0 - inner, 0.0, 1.0);
-    float flick = 0.5 + (0.5 * sin((((_270.timing.x * 7.0) + _270.timing.y) + (t.x * 0.89999997615814208984375)) + (t.y * 1.2999999523162841796875)));
-    float _309 = c.w;
-    float4 _311 = c;
-    float3 _313 = _311.xyz + ((_270.ink.xyz * ((edge * (0.550000011920928955078125 + (0.449999988079071044921875 * flick))) * _270.ink.w)) * _309);
-    c.x = _313.x;
-    c.y = _313.y;
-    c.z = _313.z;
+    float flick = 0.5 + (0.5 * sin((((_313.timing.x * 7.0) + _313.timing.y) + (t.x * 0.89999997615814208984375)) + (t.y * 1.2999999523162841796875)));
+    float _352 = c.w;
+    float4 _354 = c;
+    float3 _356 = _354.xyz + ((_313.ink.xyz * ((edge * (0.550000011920928955078125 + (0.449999988079071044921875 * flick))) * _313.ink.w)) * _352);
+    c.x = _356.x;
+    c.y = _356.y;
+    c.z = _356.z;
     float4 param_4 = c;
-    float4 _324 = materialResult(param_4);
-    out.pixel = _324;
+    float4 _367 = materialResult(param_4);
+    out.pixel = _367;
     return out;
 }

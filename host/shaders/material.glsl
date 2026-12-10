@@ -33,13 +33,20 @@
 layout(location=0) in vec2 texcoord;
 layout(location=1) in vec4 color;
 layout(location=2) flat in vec4 mode;     // x: blend code, w: array layer
+#ifdef MATERIAL_GLYPH
+// A glyph has no flash.
+const vec4 flash = vec4(0.0);
+#else
 layout(location=3) flat in vec4 flash;    // a: per-instance weight
+#endif
 layout(location=4) flat in vec4 region;
 #ifdef MATERIAL_GLYPH
 // The glyph's look, from the material vertex stage: x the outline width in atlas texels, z the SDF weight; the outline
-// colour, straight. mode.y is the SDF spread (0 for a bitmap glyph) and mode.z the edge softness.
+// colour, straight. mode.y is the SDF spread (0 for a bitmap glyph) and mode.z the edge softness. glyphCell is the
+// glyph's own texels in the atlas (x0, y0, x1, y1): a tap outside it would read a neighbouring glyph.
 layout(location=5) flat in vec3 glyphShape;
 layout(location=6) flat in vec4 glyphOutline;
+layout(location=7) flat in vec4 glyphCell;
 #endif
 layout(location=0) out vec4 pixel;
 #ifdef SPRITE_ARRAY
@@ -62,6 +69,11 @@ bool materialInside(vec2 texel) {
 }
 
 #ifdef MATERIAL_GLYPH
+// Whether a texel position lies in the glyph's own cell of the atlas.
+bool materialInGlyph(vec2 texel) {
+    return texel.x >= glyphCell.x && texel.y >= glyphCell.y && texel.x < glyphCell.z && texel.y < glyphCell.w;
+}
+
 // A glyph's coverage, 0 to 1, from the atlas's red channel, its shape grown by `grow` atlas texels (an SDF's outline).
 float materialGlyphCoverage(float red, float grow) {
     if (mode.y == 0.0) return red;
@@ -94,19 +106,23 @@ vec4 materialFetch(vec2 texel) {
 // position falls in (no filtering, no mip), so a tap never sees a neighbour in the atlas whatever the sampler.
 float materialAlphaAt(vec2 texel) {
 #ifdef MATERIAL_GLYPH
-    // A glyph's taps filter (an SDF's edge is smooth) and are not cut to the region, which is the whole text.
+    // A glyph's taps filter (an SDF's edge is smooth) and are cut to the glyph's own cell, not to the region (the whole text).
+    if (!materialInGlyph(texel)) return 0.0;
     return materialGlyphAlpha(texture(imageTexture, vec3(texel / materialTextureSize(), mode.w)).r);
 #else
     if (!materialInside(texel)) return 0.0;
-    // The region is in the real texture's texels; a stand-in bound for it (the drawer's 1x1 placeholder while a lazy
-    // texture is not ready) is smaller, and an out-of-range texelFetch is undefined, so clamp to what is bound.
+    // The region is in the real texture's texels, and a tiled sprite's runs past the texture: wrap into what is bound,
+    // which also keeps a stand-in (the drawer's 1x1 placeholder while a lazy texture is not ready) in range, since an
+    // out-of-range texelFetch is undefined.
 #ifdef SPRITE_ARRAY
     ivec3 size = textureSize(imageTexture, 0);
-    ivec2 at = clamp(ivec2(floor(texel)), ivec2(0), size.xy - 1);
+    ivec2 at = ivec2(floor(texel));
+    at -= size.xy * ivec2(floor(vec2(at) / vec2(size.xy)));
     float a = texelFetch(imageTexture, ivec3(at, clamp(int(mode.w + 0.5), 0, size.z - 1)), 0).a;
 #else
     ivec2 size = textureSize(imageTexture, 0);
-    ivec2 at = clamp(ivec2(floor(texel)), ivec2(0), size - 1);
+    ivec2 at = ivec2(floor(texel));
+    at -= size * ivec2(floor(vec2(at) / vec2(size)));
     float a = texelFetch(imageTexture, at, 0).a;
 #endif
     return a * color.a;

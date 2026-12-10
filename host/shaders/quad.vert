@@ -17,6 +17,8 @@ layout(location=5) flat out vec3 offsetAndBold;
 // A UI text's glyph under a material (material.glsl, MATERIAL_GLYPH): its outline colour. The other varyings keep their
 // material meaning (region in the shadow slot, layer in mode.w); offsetAndBold carries the outline width and the weight.
 layout(location=6) flat out vec4 materialGlyphOutline;
+// A glyph's own cell in the atlas (x0, y0, x1, y1), in the slot a sprite's flash takes; read only by the glyph variants.
+layout(location=7) flat out vec4 materialGlyphCell;
 #endif
 layout(set=1,binding=0,std140) uniform View { vec2 pixelToClip; };
 struct PaintEntry { vec4 x; vec4 y; vec4 tint; };
@@ -36,6 +38,7 @@ void main() {
     uint alphaWidth = uint(glyphOffsetAndBold.y);
     materialGlyphOutline = vec4(float((rgb >> 16) & 255u), float((rgb >> 8) & 255u), float(rgb & 255u), float(alphaWidth >> 16)) / 255.0;
     offsetAndBold = vec3(float(alphaWidth & 65535u) / 256.0, 0.0, glyphOffsetAndBold.z);
+    materialGlyphCell = glyphOutline;
 #endif
     uint slot = layerAndSlot >> 16;
     if (slot != 0u) {

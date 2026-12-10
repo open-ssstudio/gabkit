@@ -2438,17 +2438,21 @@ sprite does, the material does:
   nine-slice follows the node's outer edge, not each cell's. The ABI (`GABKIT_MATERIAL_ABI` 1) does not change.
 - **Padding.** A sprite grows by the material's padding on every side, a nine-slice only on its outer edges (its inner
   cells stay where they are). Tiles, fill pieces and glyphs take no padding: a glow there stays inside the node's quads.
-  On a tile window, `materialAlphaAt` reads a texel past the texture clamped to its edge, not wrapped, so an edge effect
-  that taps neighbours (outline, glow) suits a sprite or a nine-slice better than a tiled strip.
+  On a tile window, `materialAlphaAt` wraps a texel past the texture into it, as the tile's sampler does.
 - **Text.** Glyph atlases hold coverage or a signed distance in their red channel, so a text draws with two more variants
   of the shader, built with `-DMATERIAL_GLYPH` (`NAME-glyph-straight-array` and `NAME-glyph-masked-straight-array`). In
   them `materialSource()` is the glyph as the text shader draws it (the fill in the tint over the outline, an SDF's
   softness and weight applied, no shadow), `materialFetch()` is white with the fill's coverage, and `materialAlphaAt()` is
-  the drawn alpha at any texel (filtered, not cut to the region, since the region is the whole text). The material vertex
+  the drawn alpha at any texel (filtered, and cut to the glyph's own cell of the atlas rather than to the region, which is
+  the whole text; the cell comes in at location 7, in the slot a sprite's flash takes, and a glyph's `flash` is zero). The material vertex
   stage takes the glyph's outline as whole numbers a float holds exactly (colour in 24 bits, alpha and the width in
   1/256 texel) in the slot a sprite leaves zero. A shader compiled before the variants existed draws sprites as before and
-  its text plain, logged once (`Registry.supportsGlyph`). The built-in glow reads a glyph's shape for its halo. Rich-text
-  icons and underlines draw plain.
+  its text plain, logged once (`Registry.supportsGlyph`); a material the drawer has not registered fails as it does on a
+  sprite. The built-in glow reads a glyph's shape for its halo, cut to the glyph's cell. Rich-text icons and underlines
+  draw plain. The glyph pipelines are built lazily, like the particle-layer ones: at the first frame boundary whose frame
+  has a glyph with a material (until then a frame with a material table looks through its commands for one), or by
+  `Drawer.prepareTextMaterials` at a loading screen, and from then on for every later material and format. A game with no
+  material on a text builds none.
 
 - **Paint pose.** The quad is the node's own, so a paint pivot, rotation and scale (`setPaintTransform`, a scroll) move
   the material with it. A material with padding (a glow) grows the quad about the node's centre before the pose applies,
@@ -2464,7 +2468,7 @@ sprite does, the material does:
 - **Cost.** The masked variant adds the mask's own work to the material's: one texture sample for a textured mask level
   (two for two nested textured masks, as for a plain masked sprite), none for a rectangle mask, and none for a fragment
   the material leaves transparent (the padding of a glow outside its reach). The masked pipelines of a material are built
-  lazily, two per material and pipeline set (three with the glyph variant): at the first frame boundary whose frame has a masked UI layer with a material
+  lazily, two per material and pipeline set (three once the text material pipelines exist): at the first frame boundary whose frame has a masked UI layer with a material
   table (the top of `render`, `present` or `warm`), or by `Drawer.prepareMaskedMaterials` at a loading screen, and by
   `registerMaterial` once they exist. A game with masks and no UI materials builds none, and neither does one with materials
   and no masks.

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 70d78d155e905499cd951d18a7dea29d7ec647d8aae299119ab3145acbc862a1
+// GabKit source SHA-256: 0913bfba7b5e0f111162a977647567dd5d0463cb4112afbb4ed70f4574fc04bd
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -117,24 +117,24 @@ float4 materialSource(texture2d<float> imageTexture, sampler imageTextureSmplr, 
     {
         c = float4(0.0);
     }
-    bool _463 = mode.x == 1.0;
-    bool _471;
-    if (!_463)
+    bool _469 = mode.x == 1.0;
+    bool _477;
+    if (!_469)
     {
-        _471 = mode.x == 2.0;
+        _477 = mode.x == 2.0;
     }
     else
     {
-        _471 = _463;
+        _477 = _469;
     }
-    if (_471)
+    if (_477)
     {
-        float _475 = c.w;
-        float4 _476 = c;
-        float3 _478 = _476.xyz * _475;
-        c.x = _478.x;
-        c.y = _478.y;
-        c.z = _478.z;
+        float _481 = c.w;
+        float4 _482 = c;
+        float3 _484 = _482.xyz * _481;
+        c.x = _484.x;
+        c.y = _484.y;
+        c.z = _484.z;
     }
     return c;
 }
@@ -148,7 +148,8 @@ float materialAlphaAt(thread const float2& texel, texture2d<float> imageTexture,
         return 0.0;
     }
     int2 size = int2(imageTexture.get_width(), imageTexture.get_height());
-    int2 at = clamp(int2(floor(texel)), int2(0), size - int2(1));
+    int2 at = int2(floor(texel));
+    at -= (size * int2(floor(float2(at) / float2(size))));
     float a = imageTexture.read(uint2(at), 0).w;
     return a * color.w;
 }
@@ -172,86 +173,87 @@ float glowAlphaAt(thread const float2& texel, texture2d<float> imageTexture, sam
     float4 g = imageTexture.gather(imageTextureSmplr, uv, int2(0), component::w);
     float2 c0 = base + float2(0.5);
     float2 c1 = base + float2(1.5);
-    bool _623 = c0.x >= region.x;
-    bool _631;
-    if (_623)
-    {
-        _631 = c0.x < region.z;
-    }
-    else
-    {
-        _631 = _623;
-    }
-    float _632;
+    float4 bounds = region;
+    bool _631 = c0.x >= bounds.x;
+    bool _639;
     if (_631)
     {
-        _632 = 1.0 - f.x;
+        _639 = c0.x < bounds.z;
     }
     else
     {
-        _632 = 0.0;
+        _639 = _631;
     }
-    float x0 = _632;
-    bool _645 = c1.x >= region.x;
-    bool _653;
-    if (_645)
+    float _640;
+    if (_639)
     {
-        _653 = c1.x < region.z;
+        _640 = 1.0 - f.x;
     }
     else
     {
-        _653 = _645;
+        _640 = 0.0;
     }
-    float _654;
+    float x0 = _640;
+    bool _653 = c1.x >= bounds.x;
+    bool _661;
     if (_653)
     {
-        _654 = f.x;
+        _661 = c1.x < bounds.z;
     }
     else
     {
-        _654 = 0.0;
+        _661 = _653;
     }
-    float x1 = _654;
-    bool _666 = c0.y >= region.y;
-    bool _674;
-    if (_666)
+    float _662;
+    if (_661)
     {
-        _674 = c0.y < region.w;
+        _662 = f.x;
     }
     else
     {
-        _674 = _666;
+        _662 = 0.0;
     }
-    float _675;
+    float x1 = _662;
+    bool _674 = c0.y >= bounds.y;
+    bool _682;
     if (_674)
     {
-        _675 = 1.0 - f.y;
+        _682 = c0.y < bounds.w;
     }
     else
     {
-        _675 = 0.0;
+        _682 = _674;
     }
-    float y0 = _675;
-    bool _688 = c1.y >= region.y;
-    bool _696;
-    if (_688)
+    float _683;
+    if (_682)
     {
-        _696 = c1.y < region.w;
+        _683 = 1.0 - f.y;
     }
     else
     {
-        _696 = _688;
+        _683 = 0.0;
     }
-    float _697;
+    float y0 = _683;
+    bool _696 = c1.y >= bounds.y;
+    bool _704;
     if (_696)
     {
-        _697 = f.y;
+        _704 = c1.y < bounds.w;
     }
     else
     {
-        _697 = 0.0;
+        _704 = _696;
     }
-    float y1 = _697;
+    float _705;
+    if (_704)
+    {
+        _705 = f.y;
+    }
+    else
+    {
+        _705 = 0.0;
+    }
+    float y1 = _705;
     return ((((g.w * x0) * y0) + ((g.z * x1) * y0)) + ((g.y * x1) * y1)) + ((g.x * x0) * y1);
 }
 
@@ -394,18 +396,18 @@ float softMask(constant Mask& _149, texture2d_array<float> maskArray0, sampler m
 static inline __attribute__((always_inline))
 float4 materialResult(thread float4& c, constant Mask& _149, texture2d_array<float> maskArray0, sampler maskArray0Smplr, texture2d_array<float> maskArray1, sampler maskArray1Smplr, texture2d<float> maskImage0, sampler maskImage0Smplr, texture2d<float> maskImage1, sampler maskImage1Smplr, thread float4& gl_FragCoord)
 {
-    float3 _492;
+    float3 _498;
     if (c.w > 0.0)
     {
-        _492 = c.xyz / float3(c.w);
+        _498 = c.xyz / float3(c.w);
     }
     else
     {
-        _492 = float3(0.0);
+        _498 = float3(0.0);
     }
-    c.x = _492.x;
-    c.y = _492.y;
-    c.z = _492.z;
+    c.x = _498.x;
+    c.y = _498.y;
+    c.z = _498.z;
     if (c.w > 0.0)
     {
         c.w *= softMask(_149, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
@@ -413,39 +415,39 @@ float4 materialResult(thread float4& c, constant Mask& _149, texture2d_array<flo
     return c;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Material& _736 [[buffer(0)]], constant Mask& _149 [[buffer(1)]], texture2d<float> imageTexture [[texture(0)]], texture2d<float> auxTexture [[texture(1)]], texture2d<float> maskImage0 [[texture(2)]], texture2d_array<float> maskArray0 [[texture(3)]], texture2d<float> maskImage1 [[texture(4)]], texture2d_array<float> maskArray1 [[texture(5)]], sampler imageTextureSmplr [[sampler(0)]], sampler auxTextureSmplr [[sampler(1)]], sampler maskImage0Smplr [[sampler(2)]], sampler maskArray0Smplr [[sampler(3)]], sampler maskImage1Smplr [[sampler(4)]], sampler maskArray1Smplr [[sampler(5)]], float4 gl_FragCoord [[position]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Material& _744 [[buffer(0)]], constant Mask& _149 [[buffer(1)]], texture2d<float> imageTexture [[texture(0)]], texture2d<float> auxTexture [[texture(1)]], texture2d<float> maskImage0 [[texture(2)]], texture2d_array<float> maskArray0 [[texture(3)]], texture2d<float> maskImage1 [[texture(4)]], texture2d_array<float> maskArray1 [[texture(5)]], sampler imageTextureSmplr [[sampler(0)]], sampler auxTextureSmplr [[sampler(1)]], sampler maskImage0Smplr [[sampler(2)]], sampler maskArray0Smplr [[sampler(3)]], sampler maskImage1Smplr [[sampler(4)]], sampler maskArray1Smplr [[sampler(5)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
-    int kind = int(_736.p0.w + 0.5);
-    float t = fast::clamp(_736.p0.x + in.flash.w, 0.0, 1.0);
+    int kind = int(_744.p0.w + 0.5);
+    float t = fast::clamp(_744.p0.x + in.flash.w, 0.0, 1.0);
     float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.region, in.color, in.mode);
     if (kind == 1)
     {
-        float4 _755 = c;
-        float _761 = c.w;
-        float3 _765 = mix(_755.xyz, _736.p1.xyz * _761, float3(t));
-        c.x = _765.x;
-        c.y = _765.y;
-        c.z = _765.z;
+        float4 _763 = c;
+        float _769 = c.w;
+        float3 _773 = mix(_763.xyz, _744.p1.xyz * _769, float3(t));
+        c.x = _773.x;
+        c.y = _773.y;
+        c.z = _773.z;
     }
     else
     {
         if (kind == 2)
         {
-            if (_736.p0.y < 0.5)
+            if (_744.p0.y < 0.5)
             {
-                float4 m = float4((c.xyz * _736.p1.xyz) * _736.p1.w, c.w * _736.p1.w);
+                float4 m = float4((c.xyz * _744.p1.xyz) * _744.p1.w, c.w * _744.p1.w);
                 c = mix(c, m, float4(t));
             }
             else
             {
-                float4 _807 = c;
-                float _816 = c.w;
-                float _822 = c.w;
-                float3 _824 = fast::min(_807.xyz + (((_736.p1.xyz * _736.p1.w) * _816) * t), float3(_822));
-                c.x = _824.x;
-                c.y = _824.y;
-                c.z = _824.z;
+                float4 _815 = c;
+                float _824 = c.w;
+                float _830 = c.w;
+                float3 _832 = fast::min(_815.xyz + (((_744.p1.xyz * _744.p1.w) * _824) * t), float3(_830));
+                c.x = _832.x;
+                c.y = _832.y;
+                c.z = _832.z;
             }
         }
         else
@@ -454,7 +456,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Material& _736 [[buf
             {
                 if (c.w < 1.0)
                 {
-                    float width = fast::clamp(_736.p0.y, 0.0, 4.0);
+                    float width = fast::clamp(_744.p0.y, 0.0, 4.0);
                     int rings = int(ceil(width));
                     float2 at = materialTexel(imageTexture, imageTextureSmplr, in.texcoord);
                     float reach = 0.0;
@@ -474,8 +476,8 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Material& _736 [[buf
                             }
                         }
                     }
-                    float oa = (_736.p1.w * reach) * t;
-                    c += (float4(_736.p1.xyz * oa, oa) * (1.0 - c.w));
+                    float oa = (_744.p1.w * reach) * t;
+                    c += (float4(_744.p1.xyz * oa, oa) * (1.0 - c.w));
                 }
             }
             else
@@ -483,10 +485,10 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Material& _736 [[buf
                 if (kind == 4)
                 {
                     float2 local = materialTexel(imageTexture, imageTextureSmplr, in.texcoord) - in.region.xy;
-                    float cell = fast::max(_736.p0.z, 1.0);
+                    float cell = fast::max(_744.p0.z, 1.0);
                     int2 param_1 = int2(floor(local / float2(cell)));
                     float n = noiseAt(param_1);
-                    float band = _736.p0.y * fast::min(1.0, 4.0 * t);
+                    float band = _744.p0.y * fast::min(1.0, 4.0 * t);
                     if (n < t)
                     {
                         c = float4(0.0);
@@ -495,12 +497,12 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Material& _736 [[buf
                     {
                         if (n < (t + band))
                         {
-                            float4 _980 = c;
-                            float _986 = c.w;
-                            float3 _991 = mix(_980.xyz, _736.p1.xyz * _986, float3(_736.p1.w));
-                            c.x = _991.x;
-                            c.y = _991.y;
-                            c.z = _991.z;
+                            float4 _988 = c;
+                            float _994 = c.w;
+                            float3 _999 = mix(_988.xyz, _744.p1.xyz * _994, float3(_744.p1.w));
+                            c.x = _999.x;
+                            c.y = _999.y;
+                            c.z = _999.z;
                         }
                     }
                 }
@@ -509,43 +511,43 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Material& _736 [[buf
                     if (kind == 5)
                     {
                         int2 lutSize = int2(auxTexture.get_width(), auxTexture.get_height());
-                        float _1011;
+                        float _1019;
                         if (c.w > 0.0)
                         {
-                            _1011 = c.x / c.w;
+                            _1019 = c.x / c.w;
                         }
                         else
                         {
-                            _1011 = 0.0;
+                            _1019 = 0.0;
                         }
-                        float index = _1011;
-                        float2 uv = float2(((index * (float(lutSize.x) - 1.0)) + 0.5) / float(lutSize.x), (_736.p0.y + 0.5) / float(lutSize.y));
+                        float index = _1019;
+                        float2 uv = float2(((index * (float(lutSize.x) - 1.0)) + 0.5) / float(lutSize.x), (_744.p0.y + 0.5) / float(lutSize.y));
                         float4 lut = auxTexture.sample(auxTextureSmplr, uv);
-                        float4 _1045 = c;
-                        float _1050 = c.w;
-                        float3 _1054 = mix(_1045.xyz, lut.xyz * _1050, float3(t));
-                        c.x = _1054.x;
-                        c.y = _1054.y;
-                        c.z = _1054.z;
+                        float4 _1053 = c;
+                        float _1058 = c.w;
+                        float3 _1062 = mix(_1053.xyz, lut.xyz * _1058, float3(t));
+                        c.x = _1062.x;
+                        c.y = _1062.y;
+                        c.z = _1062.z;
                     }
                     else
                     {
                         if (kind == 6)
                         {
                             float luma = dot(c.xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
-                            float4 _1075 = c;
-                            float3 _1081 = mix(_1075.xyz, float3(luma), float3(t));
-                            c.x = _1081.x;
-                            c.y = _1081.y;
-                            c.z = _1081.z;
+                            float4 _1083 = c;
+                            float3 _1089 = mix(_1083.xyz, float3(luma), float3(t));
+                            c.x = _1089.x;
+                            c.y = _1089.y;
+                            c.z = _1089.z;
                         }
                         else
                         {
                             if (kind == 7)
                             {
-                                float core = fast::max(_736.p0.y, 0.0);
-                                float reach_1 = core + fast::max(_736.p0.z, 0.0);
-                                float strength = (_736.p1.w * t) * in.color.w;
+                                float core = fast::max(_744.p0.y, 0.0);
+                                float reach_1 = core + fast::max(_744.p0.z, 0.0);
+                                float strength = (_744.p1.w * t) * in.color.w;
                                 float own = c.w / fast::max(in.color.w, 9.9999997473787516355514526367188e-05);
                                 if (((own < 1.0) && (reach_1 > 0.0)) && (strength > 0.0))
                                 {
@@ -564,37 +566,37 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Material& _736 [[buf
                                     float x = fast::min(core / reach_1, 0.999000012874603271484375);
                                     float edgeShare = fast::max((acos(x) - ((x * (1.0 + (0.666666686534881591796875 * (1.0 - (x * x))))) * sqrt(1.0 - (x * x)))) / 3.1415927410125732421875, 0.0199999995529651641845703125);
                                     float oa_1 = strength * smoothstep(0.0, 1.0, share / edgeShare);
-                                    c += (float4(_736.p1.xyz * oa_1, oa_1) * (1.0 - c.w));
+                                    c += (float4(_744.p1.xyz * oa_1, oa_1) * (1.0 - c.w));
                                 }
                             }
                             else
                             {
                                 if (kind == 8)
                                 {
-                                    float2 local_1 = ((materialTexel(imageTexture, imageTextureSmplr, in.texcoord) - floor((in.region.xy + in.region.zw) * 0.5)) + floor(float2(int2(auxTexture.get_width(), auxTexture.get_height())) * 0.5)) + _736.p0.yz;
-                                    float damage = fast::clamp(_736.p0.x, 0.0, 1.0);
-                                    bool _1288 = damage > 0.0;
-                                    bool _1294;
-                                    if (_1288)
+                                    float2 local_1 = ((materialTexel(imageTexture, imageTextureSmplr, in.texcoord) - floor((in.region.xy + in.region.zw) * 0.5)) + floor(float2(int2(auxTexture.get_width(), auxTexture.get_height())) * 0.5)) + _744.p0.yz;
+                                    float damage = fast::clamp(_744.p0.x, 0.0, 1.0);
+                                    bool _1296 = damage > 0.0;
+                                    bool _1302;
+                                    if (_1296)
                                     {
-                                        _1294 = c.w > 0.0;
+                                        _1302 = c.w > 0.0;
                                     }
                                     else
                                     {
-                                        _1294 = _1288;
+                                        _1302 = _1296;
                                     }
-                                    if (_1294)
+                                    if (_1302)
                                     {
                                         float2 param_3 = local_1;
                                         float param_4 = damage;
                                         if (crackAt(param_3, param_4, auxTexture, auxTextureSmplr))
                                         {
-                                            float4 _1304 = c;
-                                            float _1310 = c.w;
-                                            float3 _1315 = mix(_1304.xyz, _736.p1.xyz * _1310, float3(_736.p1.w));
-                                            c.x = _1315.x;
-                                            c.y = _1315.y;
-                                            c.z = _1315.z;
+                                            float4 _1312 = c;
+                                            float _1318 = c.w;
+                                            float3 _1323 = mix(_1312.xyz, _744.p1.xyz * _1318, float3(_744.p1.w));
+                                            c.x = _1323.x;
+                                            c.y = _1323.y;
+                                            c.z = _1323.z;
                                         }
                                         else
                                         {
@@ -602,12 +604,12 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Material& _736 [[buf
                                             float param_6 = damage;
                                             if (crackAt(param_5, param_6, auxTexture, auxTextureSmplr))
                                             {
-                                                float4 _1332 = c;
-                                                float _1338 = c.w;
-                                                float3 _1343 = mix(_1332.xyz, _736.p2.xyz * _1338, float3(_736.p2.w));
-                                                c.x = _1343.x;
-                                                c.y = _1343.y;
-                                                c.z = _1343.z;
+                                                float4 _1340 = c;
+                                                float _1346 = c.w;
+                                                float3 _1351 = mix(_1340.xyz, _744.p2.xyz * _1346, float3(_744.p2.w));
+                                                c.x = _1351.x;
+                                                c.y = _1351.y;
+                                                c.z = _1351.z;
                                             }
                                         }
                                     }
@@ -620,7 +622,7 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Material& _736 [[buf
         }
     }
     float4 param_7 = c;
-    float4 _1354 = materialResult(param_7, _149, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
-    out.pixel = _1354;
+    float4 _1362 = materialResult(param_7, _149, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
+    out.pixel = _1362;
     return out;
 }

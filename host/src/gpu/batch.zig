@@ -611,6 +611,9 @@ pub const Batch = struct {
             batch.material_pad = @intFromFloat(pad);
             batch.region = null;
         }
+        // The outer edges are those of the first and last columns and rows that draw (a border of zero leaves one empty).
+        const cols = outerCells(sx, dx);
+        const rows = outerCells(sy, dy);
         for (0..3) |y| for (0..3) |x| {
             var src: Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
             var dst: Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
@@ -620,8 +623,8 @@ pub const Batch = struct {
                 batch.region = nodeRegion(src, dst, q.dst);
                 // A fill's pieces take no padding, as a filled sprite's do.
                 if (pad != 0 and q.fill == null) {
-                    growSides(&src.x, &src.w, &dst.x, &dst.w, pad, x == 0, x == 2);
-                    growSides(&src.y, &src.h, &dst.y, &dst.h, pad, y == 0, y == 2);
+                    growSides(&src.x, &src.w, &dst.x, &dst.w, pad, x == cols[0], x == cols[1]);
+                    growSides(&src.y, &src.h, &dst.y, &dst.h, pad, y == rows[0], y == rows[1]);
                 }
             }
             const cell: Sprite = .{ .src = src, .dst = dst, .texture = texture, .tint = q.tint };
@@ -641,6 +644,17 @@ pub const Batch = struct {
         const y0 = src.y + (node.y - dst.y) * ky;
         const y1 = src.y + (node.y + node.h - dst.y) * ky;
         return .{ @min(x0, x1), @min(y0, y1), @max(x0, x1), @max(y0, y1) };
+    }
+
+    /// The first and last of a nine-slice's three columns (or rows) that have extent in both the source and the destination.
+    fn outerCells(src: [4]f32, dst: [4]f32) [2]usize {
+        var first: usize = 3;
+        var last: usize = 0;
+        for (0..3) |i| if (src[i + 1] != src[i] and dst[i + 1] > dst[i]) {
+            first = @min(first, i);
+            last = i;
+        };
+        return .{ first, last };
     }
 
     /// `grow` on the near side, the far side or both, by `pad` texels and the same distance in the destination's scale.
@@ -972,4 +986,49 @@ test "a filled sprite at amount 1 writes the plain quad, and the other pieces ha
     try std.testing.expectEqual(4 * 4, batch.used);
     batch.filled(sprite, .sprite_point, null, .{ .amount = 0.3, .kind = .from_start }, sprite.dst, false);
     try std.testing.expectEqual(5 * 4, batch.used);
+}
+
+test "a nine-slice under a padded material grows only its outer edges, and every cell sees the whole node" {
+    var batch = try Batch.init(std.testing.allocator, 16);
+    defer batch.deinit(std.testing.allocator);
+    batch.beginPass(100, 100);
+    const texture: Texture = .{ .handle = @ptrFromInt(1), .width = 12, .height = 12 };
+    // 12 x 12 texels with a 4-texel border drawn over 30 x 30 at (10, 10) with a 4-pixel border: the corners are 1:1.
+    const q: draw.NineSlice = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 12, .h = 12 }, .dst = .{ .x = 10, .y = 10, .w = 30, .h = 30 }, .border = 4, .dst_border = 4, .tint = .white, .material = 1 };
+    batch.material = 1;
+    batch.material_pad = 2;
+    batch.nineSlice(q, texture, .sprite_point);
+    try std.testing.expectEqual(@as(usize, 9 * 4), batch.used);
+    try std.testing.expectEqual(@as(u8, 2), batch.material_pad);
+    try std.testing.expectEqual(@as(?[4]f32, null), batch.region);
+    var lo: [2]f32 = .{ 100, 100 };
+    var hi: [2]f32 = .{ 0, 0 };
+    for (batch.vertices[0..batch.used]) |v| for (0..2) |axis| {
+        lo[axis] = @min(lo[axis], v.xy[axis]);
+        hi[axis] = @max(hi[axis], v.xy[axis]);
+    };
+    try std.testing.expectEqual([2]f32{ 8, 8 }, lo);
+    try std.testing.expectEqual([2]f32{ 42, 42 }, hi);
+    // The centre cell (the fifth) keeps its place: 14 to 36 on both axes, and its texels 4 to 8.
+    const centre = batch.vertices[4 * 4 ..][0..4];
+    try std.testing.expectEqual([2]f32{ 14, 14 }, centre[0].xy);
+    try std.testing.expectEqual([2]f32{ 36, 36 }, centre[3].xy);
+    // The top left corner grows up and left only: 8 to 14.
+    const corner = batch.vertices[0..4];
+    try std.testing.expectEqual([2]f32{ 8, 8 }, corner[0].xy);
+    try std.testing.expectEqual([2]f32{ 14, 14 }, corner[3].xy);
+    // Each cell's region is the node mapped into its own texels: the corner's 1:1 gives the node's 30 pixels as 30 texels
+    // from (0, 0); the centre's 4 texels over 22 pixels give 4 + (10 - 14) * 4 / 22 at its near edge.
+    try std.testing.expectEqual([4]f32{ 0, 0, 30, 30 }, corner[0].glyph.shadow);
+    try std.testing.expectApproxEqAbs(@as(f32, 4 - 4.0 * 4.0 / 22.0), centre[0].glyph.shadow[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 4 + 26.0 * 4.0 / 22.0), centre[0].glyph.shadow[2], 1e-4);
+
+    // A border of zero leaves the outer columns and rows empty: the centre cell is then the outer one and grows.
+    const start = batch.used;
+    var bare = q;
+    bare.border = 0;
+    bare.dst_border = 0;
+    batch.nineSlice(bare, texture, .sprite_point);
+    try std.testing.expectEqual(@as(usize, 4), batch.used - start);
+    try std.testing.expectEqual([2]f32{ 10 - 2.0 * 30.0 / 12.0, 10 - 2.0 * 30.0 / 12.0 }, batch.vertices[start].xy);
 }
