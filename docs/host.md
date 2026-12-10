@@ -2483,9 +2483,9 @@ sprite does, the material does:
   phase groups 718,462 to write and paint, 767,379 to prepare and 512 draws. None allocates once warm. The drawer compares
   a sprite's material with the previous one before hashing it, which took the shared case from 704,972 and the overrides
   case from 713,506; when every neighbour differs (the animated case) the compare costs about 3 % more than hashing alone.
-  The same 512 nodes as nine-slices cost 2,943,057 to prepare plain and 3,253,930 with one shared preset (about 11 %
-  more: the region of each of the nine cells), and as two-glyph texts 853,557 plain and 1,011,280 with the preset (about
-  18 % more: the glyph style packing); a shared preset adds no draw to either. A frame holds at
+  The same 512 nodes as nine-slices cost 2,978,897 to prepare plain and 3,307,178 with one shared preset (about 11 %
+  more: the region of each of the nine cells), and as two-glyph texts 824,885 plain and 1,025,616 with the preset (about
+  24 % more: the material per glyph, the style packing and the glyph's cell); a shared preset adds no draw to either. A frame holds at
   most 255 distinct materials (`gpu.max_frame_materials` less the default): a UI quad past them draws with the plain
   sprite shader. The warning is logged once and again only after a frame that fit, so a screen that stays over the limit
 does not log every frame, and the frame goes on. Values per instance (one run for any values) are not done
