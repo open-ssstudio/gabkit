@@ -1436,15 +1436,26 @@ pub const TestClient = struct {
     /// hanging the suite. A socket receive timeout would not do: Zig's reader treats its EAGAIN as a programmer bug.
     fn lineWithin(c: *TestClient, ms: i32) !?[]u8 {
         if (@import("builtin").os.tag != .windows and c.reader.interface.bufferedLen() == 0) {
-            var fds = [_]std.posix.pollfd{.{ .fd = c.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, ms) == 0) return error.Timeout;
+            if (!try pollIn(c.stream.socket.handle, ms)) return error.Timeout;
         }
         return c.reader.interface.takeDelimiter('\n') catch |failure| switch (failure) {
             error.ReadFailed => null,
             else => failure,
         };
     }
+
+    /// Whether a line or the end of the stream is waiting. Without poll (Windows) it always says yes.
+    fn readable(c: *TestClient) !bool {
+        if (@import("builtin").os.tag == .windows or c.reader.interface.bufferedLen() != 0) return true;
+        return pollIn(c.stream.socket.handle, 0);
+    }
 };
+
+/// Whether `fd` has data or the peer's hang-up to read within `ms`.
+fn pollIn(fd: std.posix.fd_t, ms: i32) !bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    return try std.posix.poll(&fds, ms) != 0;
+}
 
 const Rig = struct {
     ts: TestUi,
@@ -1539,12 +1550,11 @@ const Rig = struct {
         }
     }
 
-    /// Sends a request and runs frames until the reply is out, then reads it.
+    /// Sends a request and runs frames until its reply can be read, then reads it. It waits on this client's socket,
+    /// not on the server's reply count, which also counts replies to a connection that just left.
     fn ask(r: *Rig, request: []const u8) ![]u8 {
-        const before = r.ctl().replied;
         try r.client.sendLine(request);
-        try r.waitReplies(before, 1);
-        return (try r.client.line()) orelse error.ConnectionClosed;
+        return (try r.lineAfterFrames(r.client)) orelse error.ConnectionClosed;
     }
 
     /// Runs frames until `count` replies beyond `before` are out. A request that left in several segments waits for the
@@ -1552,11 +1562,51 @@ const Rig = struct {
     fn waitReplies(r: *Rig, before: u32, count: u32) !void {
         const c = r.ctl();
         var n: u32 = 0;
-        while (c.replied -% before < count) : (n += 1) {
-            if (n > 400) return error.NoReply;
-            if (n > 20) sdl.SDL_Delay(1);
-            try r.frame();
+        while (c.replied -% before < count) : (n += 1) try r.paced(n);
+    }
+
+    /// Runs frames until `done` holds. Wait on what a step needs, never on a count of frames: a segment written to the
+    /// loopback reaches the server's socket only when the kernel gets to it, which under load can be many frames later.
+    fn waitUntil(r: *Rig, comptime done: fn (*Rig) bool) !void {
+        var n: u32 = 0;
+        while (!done(r)) : (n += 1) try r.paced(n);
+    }
+
+    /// Runs frames until the running command is in `state`.
+    fn waitState(r: *Rig, state: State) !void {
+        var n: u32 = 0;
+        while (r.ctl().state != state) : (n += 1) try r.paced(n);
+    }
+
+    /// Runs frames until `client` has a line or the end of its stream waiting, then reads it.
+    fn lineAfterFrames(r: *Rig, client: *TestClient) !?[]u8 {
+        var n: u32 = 0;
+        while (!try client.readable()) : (n += 1) try r.paced(n);
+        return client.line();
+    }
+
+    /// Wait step `n` of the helpers above: the first frames run at once, later ones are paced in real time, and the
+    /// wait fails after about 5 s (longer when sleeps overrun under load).
+    fn paced(r: *Rig, n: u32) !void {
+        if (n > 5000) return error.NoReply;
+        if (n > 20) sdl.SDL_Delay(1);
+        try r.frame();
+    }
+
+    /// Closes the client and connects a new one once the server's end of the old connection has the hang-up. The old
+    /// client's FIN and the new one's handshake cross the loopback separately; a connection that is accepted while the
+    /// old one still looks open is refused as busy, which is right for a second client but not what a reconnect in
+    /// these tests means. Linux waits for the hang-up itself; elsewhere anything readable ends the wait.
+    fn reconnect(r: *Rig) !void {
+        const c = r.ctl();
+        const server_end = c.client;
+        r.client.close();
+        if (@import("builtin").os.tag != .windows and server_end != net.invalid) {
+            const hang_up: i16 = if (@import("builtin").os.tag == .linux) 0x2000 else std.posix.POLL.IN; // POLLRDHUP
+            var fds = [_]std.posix.pollfd{.{ .fd = @intCast(server_end), .events = hang_up, .revents = 0 }};
+            if (try std.posix.poll(&fds, 5_000) == 0) return error.NoHangUp;
         }
+        r.client = try TestClient.connect(c.port);
     }
 
     fn expectReply(r: *Rig, request: []const u8, needles: []const []const u8) !void {
@@ -2112,8 +2162,7 @@ test "one client at a time, a token on the first message, and bad input is an er
         // A second connection is told so and closed, whatever the first is doing.
         const second = try TestClient.connect(c.port);
         defer second.close();
-        try r.frames(3);
-        const reply = (try second.line()).?;
+        const reply = (try r.lineAfterFrames(second)).?;
         try std.testing.expect(std.mem.indexOf(u8, reply, "busy: another client is connected") != null);
         try std.testing.expect(try second.line() == null);
     }
@@ -2152,29 +2201,23 @@ test "one client at a time, a token on the first message, and bad input is an er
     try std.testing.expectEqual(@as(usize, 0), c.in_len);
 
     // A wrong token closes the connection; so does a missing one on a fresh connection.
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.reconnect();
     try r.client.send("{\"id\":12,\"token\":\"00000000000000000000000000000000\",\"cmd\":\"hello\"}\n");
-    try r.frames(3);
-    try std.testing.expect(std.mem.indexOf(u8, (try r.client.line()).?, "bad token") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try r.lineAfterFrames(r.client)).?, "bad token") != null);
     try std.testing.expect(try r.client.line() == null);
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.reconnect();
     try r.client.send("{\"id\":13,\"cmd\":\"hello\"}\n");
-    try r.frames(3);
-    try std.testing.expect(std.mem.indexOf(u8, (try r.client.line()).?, "token required") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try r.lineAfterFrames(r.client)).?, "token required") != null);
     try std.testing.expect(try r.client.line() == null);
 
     // The token may be repeated on later messages, and a wrong one then still closes.
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.reconnect();
     const good = try std.fmt.allocPrint(std.testing.allocator, "{{\"token\":\"{s}\",\"cmd\":\"hello\"}}", .{c.token});
     defer std.testing.allocator.free(good);
     try r.expectReply(good, &.{"\"ok\":true"});
     try r.expectReply(good, &.{"\"ok\":true"});
     try r.client.send("{\"token\":\"nope\",\"cmd\":\"hello\"}\n");
-    try r.frames(3);
-    try std.testing.expect(std.mem.indexOf(u8, (try r.client.line()).?, "bad token") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try r.lineAfterFrames(r.client)).?, "bad token") != null);
 }
 
 test "a client that leaves mid-command gets no stale reply for the next one" {
@@ -2182,16 +2225,16 @@ test "a client that leaves mid-command gets no stale reply for the next one" {
     defer r.destroy();
     const c = r.ctl();
     try r.client.send("{\"id\":1,\"cmd\":\"wait_frames\",\"frames\":30}\n");
-    try r.frames(5);
-    try std.testing.expect(c.state == .step);
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.waitState(.step);
+    try r.reconnect();
     const hello = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":2,\"token\":\"{s}\",\"cmd\":\"hello\"}}\n", .{c.token});
     defer std.testing.allocator.free(hello);
     try r.client.send(hello);
-    try r.frames(60);
-    const reply = (try r.client.line()).?;
+    const reply = (try r.lineAfterFrames(r.client)).?;
     try std.testing.expect(std.mem.indexOf(u8, reply, "\"id\":2,\"ok\":true") != null);
+    // Long past the 30 frames the first client asked for: nothing more comes.
+    try r.frames(60);
+    try std.testing.expect(!try r.client.readable());
     try std.testing.expect(c.state == .idle);
 }
 
@@ -2213,11 +2256,7 @@ test "live capture completion replies with its output path" {
 
     const before = c.replied;
     try r.client.sendLine("{\"id\":20,\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":1,\"out\":\"control-test.gkprof\"}");
-    for (0..10) |_| {
-        if (c.state == .capture) break;
-        try r.frame();
-    }
-    try std.testing.expect(c.state == .capture);
+    try r.waitState(.capture);
     try std.testing.expect(profiler.captureStatus() == .pending);
     profiler.global.beginFrame();
     profiler.global.endFrame();
@@ -2235,16 +2274,10 @@ test "canceling live and scripted captures releases the profiler" {
     profiler.cancelCapture();
 
     try r.client.sendLine("{\"id\":21,\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":100}");
-    for (0..10) |_| {
-        if (c.state == .capture) break;
-        try r.frame();
-    }
-    try std.testing.expect(c.state == .capture);
+    try r.waitState(.capture);
     try std.testing.expect(profiler.captureStatus() == .pending);
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
-    try r.frames(2);
-    try std.testing.expect(c.state == .idle);
+    try r.reconnect();
+    try r.waitState(.idle);
     try std.testing.expect(profiler.captureStatus() == .idle);
 
     const hello = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":22,\"token\":\"{s}\",\"cmd\":\"hello\"}}", .{c.token});
@@ -2252,11 +2285,11 @@ test "canceling live and scripted captures releases the profiler" {
     try r.expectReply(hello, &.{"\"id\":22,\"ok\":true"});
 
     try r.client.sendLine("{\"id\":23,\"cmd\":\"run\",\"source\":\".{ .max_frames = 100, .steps = .{ .{ .capture = .{ .frames = 100 } } } }\"}");
-    for (0..10) |_| {
-        if (c.state == .script and profiler.captureStatus() == .pending) break;
-        try r.frame();
-    }
-    try std.testing.expect(c.state == .script);
+    try r.waitUntil(struct {
+        fn capturing(x: *Rig) bool {
+            return x.ctl().state == .script and profiler.captureStatus() == .pending;
+        }
+    }.capturing);
     try std.testing.expect(profiler.captureStatus() == .pending);
     const before = c.replied;
     try r.client.sendLine("{\"id\":24,\"cmd\":\"cancel\"}");
@@ -2290,13 +2323,8 @@ test "deinit cancels a direct live capture" {
     const r = try Rig.create();
     defer r.destroy();
     profiler.cancelCapture();
-    const c = r.ctl();
     try r.client.sendLine("{\"id\":26,\"cmd\":\"profile\",\"action\":\"capture\",\"frames\":100}");
-    for (0..10) |_| {
-        if (c.state == .capture) break;
-        try r.frame();
-    }
-    try std.testing.expect(c.state == .capture);
+    try r.waitState(.capture);
     try std.testing.expect(profiler.captureStatus() == .pending);
 
     r.agent.deinit();
@@ -2310,8 +2338,11 @@ test "an unauthenticated connection is dropped after a while" {
     c.dropClient();
     const idle = try TestClient.connect(c.port);
     defer idle.close();
-    try r.frames(2);
-    try std.testing.expect(c.client != net.invalid);
+    try r.waitUntil(struct {
+        fn accepted(x: *Rig) bool {
+            return x.ctl().client != net.invalid;
+        }
+    }.accepted);
     c.auth_timeout_ns = 0;
     try r.frames(2);
     try std.testing.expect(c.client == net.invalid);
@@ -2479,8 +2510,7 @@ test "garbage lines are answered or dropped and never take the game down" {
     }
     // Everything queued gets answered; a fresh connection proves the game still listens.
     try r.frames(50);
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.reconnect();
     const hello = try std.fmt.allocPrint(std.testing.allocator, "{{\"token\":\"{s}\",\"cmd\":\"hello\"}}", .{c.token});
     defer std.testing.allocator.free(hello);
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
@@ -2508,20 +2538,21 @@ test "a command whose client left is cancelled, a held press is released, and th
 
     // A long wait.
     try r.client.sendLine("{\"cmd\":\"wait_frames\",\"frames\":100000}");
-    try r.frames(5);
-    try std.testing.expect(c.state == .step);
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.waitState(.step);
+    try r.reconnect();
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"id\":2,\"ok\":true") != null);
     try std.testing.expect(r.agent.current == null and !r.agent.live_step);
 
     // A press held down is cancelled.
     r.seen.clearRetainingCapacity();
     try r.client.sendLine("{\"cmd\":\"long_press\",\"target\":{\"path\":\"Box\"},\"frames\":100000}");
-    try r.frames(5);
+    try r.waitUntil(struct {
+        fn pressed(x: *Rig) bool {
+            return x.seen.items.len != 0;
+        }
+    }.pressed);
     try std.testing.expect(r.seen.items[0][1] == .pointer_down);
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.reconnect();
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
     // Cancelled, not released: a release would have dropped or tapped whatever is under it.
     try std.testing.expect(r.seen.items[r.seen.items.len - 1][1] == .pointer_cancel);
@@ -2530,19 +2561,15 @@ test "a command whose client left is cancelled, a held press is released, and th
     // A long step count.
     try r.expectReply("{\"cmd\":\"pause\"}", &.{"\"paused\":true"});
     try r.client.sendLine("{\"cmd\":\"step\",\"n\":1000000}");
-    try r.frames(5);
-    try std.testing.expect(c.state == .step_n);
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.waitState(.step_n);
+    try r.reconnect();
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
     try std.testing.expectEqual(@as(u32, 0), c.time.step_left);
 
     // A script.
     try r.client.sendLine("{\"cmd\":\"run\",\"source\":\".{ .steps = .{ .{ .wait_frames = 100000 } } }\"}");
-    try r.frames(5);
-    try std.testing.expect(c.state == .script);
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.waitState(.script);
+    try r.reconnect();
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
     try std.testing.expect(!r.agent.has_script and !r.agent.exit_failed);
 }
@@ -2556,15 +2583,13 @@ test "a client that shuts down its sending side still gets its answers" {
     defer std.testing.allocator.free(hello);
     // One request, then the sending side is shut down at once, as `printf ... | nc -N` does.
     var before = c.replied;
-    r.client.close();
-    r.client = try TestClient.connect(c.port);
+    try r.reconnect();
     try r.client.sendLine(hello);
     try r.client.stream.shutdown(io, .send);
     try r.waitReplies(before, 1);
     try std.testing.expect(std.mem.indexOf(u8, (try r.client.line()).?, "\"id\":9,\"ok\":true") != null);
     // Served, so the connection ends.
-    try r.frames(3);
-    try std.testing.expect(try r.client.line() == null);
+    try std.testing.expect(try r.lineAfterFrames(r.client) == null);
     try std.testing.expect(c.client == net.invalid);
 
     // A command that takes frames is still answered after the shutdown.
@@ -2577,7 +2602,7 @@ test "a client that shuts down its sending side still gets its answers" {
     try r.client.stream.shutdown(io, .send);
     try r.waitReplies(before, 1);
     try std.testing.expect(std.mem.indexOf(u8, (try r.client.line()).?, "\"id\":10,\"ok\":true") != null);
-    try r.frames(3);
+    try std.testing.expect(try r.lineAfterFrames(r.client) == null);
     try std.testing.expect(c.client == net.invalid);
 }
 
@@ -2624,8 +2649,11 @@ test "a capture a live run script started ends with the script, finished or canc
     const c = r.ctl();
     const before = c.replied;
     try r.client.sendLine("{\"id\":8,\"cmd\":\"run\",\"source\":\".{ .steps = .{ .{ .media_start = .{ .dir = \\\"cap-live\\\", .video = false } }, .{ .wait_frames = 100000 } } }\"}");
-    try r.frames(6);
-    try std.testing.expect(r.agent.media.active);
+    try r.waitUntil(struct {
+        fn recording(x: *Rig) bool {
+            return x.agent.media.active;
+        }
+    }.recording);
     try r.client.sendLine("{\"id\":9,\"cmd\":\"cancel\"}");
     try r.waitReplies(before, 2);
     try std.testing.expect(!r.agent.media.active);
@@ -2666,11 +2694,9 @@ test "a connection that fails before authenticating gets one reply and is closed
     defer r.destroy();
     const c = r.ctl();
     for ([_][]const u8{ "garbage", "{\"cmd\":5}", "[1]" }) |line| {
-        r.client.close();
-        r.client = try TestClient.connect(c.port);
+        try r.reconnect();
         try r.client.sendLine(line);
-        try r.frames(4);
-        try std.testing.expect(std.mem.indexOf(u8, (try r.client.line()).?, "\"ok\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, (try r.lineAfterFrames(r.client)).?, "\"ok\":false") != null);
         try std.testing.expect(try r.client.line() == null);
     }
     // An oversized first line too.
