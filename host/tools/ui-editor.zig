@@ -2328,7 +2328,14 @@ const Editor = struct {
         return null;
     }
 
-    /// The transition grid: duration, delay and easing of the selected row. Rows are 0 section, 1 duration, 2 delay, 3 easing.
+    /// The clips of the open document that a transition may play (the ones that play on their own).
+    fn docClips(e: *Editor) []const []const u8 {
+        const di = e.docIndex(e.doc_name) orelse return &.{};
+        return e.doc.runtime.model.documents[di].clip_names;
+    }
+
+    /// The transition grid: duration, delay and easing of the selected row. Rows are 0 section, 1 duration, 2 delay, 3 easing,
+    /// and 4 the clip played in their place when the document has clips.
     fn rebuildTGrid(e: *Editor) !void {
         _ = e.t_arena.reset(.retain_capacity);
         e.t_props.clearRetainingCapacity();
@@ -2342,6 +2349,17 @@ const Editor = struct {
                 try e.t_props.append(e.a, .{ .name = f[0], .kind = .float, .value = .{ .float = f[1] }, .default = .{ .float = 0 }, .min = 0, .max = 60000, .step = 10, .decimals = 0, .overridden = rt.own, .desc = why });
             }
             try e.t_props.append(e.a, .{ .name = "Ease", .kind = .choice, .value = .{ .choice = easeIndex(rt.t.ease) }, .default = .{ .choice = easeIndex(.linear) }, .items = &ease_names, .overridden = rt.own, .desc = why });
+            const clips = e.docClips();
+            if (clips.len != 0) {
+                const items = try a.alloc([]const u8, clips.len + 1);
+                items[0] = "none";
+                @memcpy(items[1..], clips);
+                var at: u32 = 0;
+                for (clips, 1..) |name, k| if (std.mem.eql(u8, name, rt.t.clip)) {
+                    at = @intCast(k);
+                };
+                try e.t_props.append(e.a, .{ .name = "Clip", .kind = .choice, .value = .{ .choice = at }, .default = .{ .choice = 0 }, .items = items, .overridden = rt.own, .desc = "a clip plays in place of the time, delay and ease" });
+            }
         };
         try e.controls.setProps(e.ids.tgrid, e.t_props.items, e.ids.ease_pop);
     }
@@ -2741,6 +2759,8 @@ const Editor = struct {
         const i = e.st_sel orelse return;
         const row = e.stRow(i) orelse return;
         var tr = (e.rowTransition(row) orelse return).t;
+        // A clip and a timed blend exclude each other: setting one clears the other.
+        if (index != 4) tr.clip = "" else tr = .{};
         switch (index) {
             1 => tr.duration_ms = switch (v) {
                 .float => |f| @floatCast(f),
@@ -2753,6 +2773,13 @@ const Editor = struct {
             3 => tr.ease = switch (v) {
                 .choice => |c| if (c < ease_values.len) ease_values[c] else return,
                 else => return,
+            },
+            4 => {
+                const clips = e.docClips();
+                tr.clip = switch (v) {
+                    .choice => |c| if (c == 0) "" else if (c <= clips.len) clips[c - 1] else return,
+                    else => return,
+                };
             },
             else => return,
         }
@@ -7394,7 +7421,7 @@ const Check = struct {
 
         // The transition fields.
         try c.pickRow(.{ .kind = .category, .cat = "mode" });
-        c.expect(ed.t_props.items.len == 4 and ed.t_props.items[1].value.float == 1000 and ed.t_props.items[3].value.choice == easeIndex(.out_quad), "the category's default transition is in the grid", .{});
+        c.expect(ed.t_props.items.len == 5 and ed.t_props.items[1].value.float == 1000 and ed.t_props.items[3].value.choice == easeIndex(.out_quad), "the category's default transition is in the grid", .{});
         const before_dur = try c.fileNow(file);
         defer a.free(before_dur);
         try c.clickId(try c.tPart(1, "Num1"));
@@ -7426,7 +7453,7 @@ const Check = struct {
         c.expectFile(file, t5, "undo of the reset");
         // A state's own transition (delay 200 ms in the sample).
         try c.pickRow(.{ .kind = .state, .cat = "mode", .name = "big" });
-        c.expect(ed.t_props.items.len == 4 and ed.t_props.items[2].value.float == 200 and ed.t_props.items[2].overridden, "a state's own transition is in the grid", .{});
+        c.expect(ed.t_props.items.len == 5 and ed.t_props.items[4].value.choice == 0 and ed.t_props.items[2].value.float == 200 and ed.t_props.items[2].overridden, "a state's own transition is in the grid", .{});
         try c.clickId(try c.tPart(2, "Num1"));
         try ed.typed("100");
         try ed.key(.enter, .{});
@@ -7437,6 +7464,21 @@ const Check = struct {
         try ed.stepHistory(true);
         try c.frame(0.05);
         c.expectFile(file, t5, "undo of the delay");
+        // A clip in place of the time, delay and ease (the sample's `pop`), and back to a timed blend.
+        try ed.commitTransition(4, .{ .choice = 1 });
+        try c.frame(0.05);
+        const tc1 = try c.fileNow(file);
+        defer a.free(tc1);
+        c.expect(has(tc1, ".big = .{ .clip = \"pop\" }") and ed.t_props.items[4].value.choice == 1, "the clip replaces the state's timing", .{});
+        try ed.commitTransition(1, .{ .float = 300 });
+        try c.frame(0.05);
+        const tc2 = try c.fileNow(file);
+        defer a.free(tc2);
+        c.expect(has(tc2, ".big = .{ .duration_ms = 300 }") and ed.t_props.items[4].value.choice == 0, "a duration takes the clip's place", .{});
+        try ed.stepHistory(true);
+        try ed.stepHistory(true);
+        try c.frame(0.05);
+        c.expectFile(file, t5, "undo of the clip");
         // Undo all the way: the file is the sample again.
         while (ed.history.applied > 0) try ed.stepHistory(true);
         try c.frame(0.05);
@@ -7900,6 +7942,7 @@ const sample_states =
     \\        .other = .{ .x = .{.{ "Other", .alpha, 100 }}, .y = .{.{ "Box", .x, 77 }} },
     \\    },
     \\    .transitions = .{ .mode = .{ .default = .{ .duration_ms = 1000, .ease = .out_quad }, .states = .{ .big = .{ .duration_ms = 800, .delay_ms = 200, .ease = .out_quad } } } },
+    \\    .clips = .{ .pop = .{ .length = 0.3, .tracks = .{.{ "Box", .scale, .{.{ .dur = 0.3, .from = 0.5, .to = 1 }} }} } },
     \\}
     ;
 
