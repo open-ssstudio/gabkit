@@ -32,7 +32,7 @@ Zig on GabKit; a host only renders, plays audio, samples input and binds platfor
 | Account auth protocol core (`gk_auth`): session machine, PKCE, identity linking, wire contract | `docs/auth.md` |
 | Calendar clock (`gk_clock`): day numbers, trusted time, clock set back, `Event.clock`, `Config.clock` | `docs/clock.md` |
 | Device settings (`gk_save.Settings`, `engine.settings`): volumes, vsync, haptics, language outside the World save | `docs/device-settings.md` (format: `docs/formats/save.md` "Device settings") |
-| Motion: tween, punch, ring, shake, sequences, playback control, callbacks, groups, UI binding (`gk_motion.Motions`, `gk_motion.Group`, `Screen.applyMotions`) | `docs/motion.md` |
+| Motion: tween, punch, ring, shake, sequences, playback control, callbacks, groups, debug names and the Motions window, UI binding (`gk_motion.Motions`, `gk_motion.Group`, `Screen.applyMotions`) | `docs/motion.md` |
 | CI on GitHub Actions: triggers, jobs (`test-all`, `cross`, `test-package` on tags), what it skips, pinned Zig, NDK and action SHAs, cache | `docs/ci.md` |
 | Dev loop: build profiles (dev, release), `zig build dev` watcher, `.gk-dev/status.zon`, `--clean`, platform notes | `docs/dev-loop.md` |
 | Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox | `docs/parts.md` |

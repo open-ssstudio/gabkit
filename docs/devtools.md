@@ -119,6 +119,19 @@ Without `-Dagent-control`, `dev.window` is an empty function: it allocates nothi
 callback and everything it uses are left out of the build. The rows are kept for the dev tools only, so a game keeps its
 state in its own fields and does not read it back from the rows.
 
+### Motions window
+
+`dev.addMotions(name, &bank)` lists a `gk_motion` bank in the dev tools, like LitMotion's Motion Tracker: the Motions
+window (View > Motions) shows each live motion, sequence and item on one line, with its handle, debug name, shape, kind,
+phase, time, loops, value and the UI node and property it drives, and `gk-ctl get motions` returns the same as JSON
+(docs/motion.md "Debugging"). Call it after `init` and before the dev tools first open, like `window`; the first bank adds
+the window, which takes one of the game's 8 windows (`error.TooLate`, `error.TooManyWindows` and
+`error.DuplicateWindow` as for `window`). Up to `motion_list.max_banks` (4) banks, each with its own name
+(`error.DuplicateMotionBank`, `error.TooManyMotionBanks`). The bank and the name must stay at their addresses until the
+game quits. A bound motion names its node when the screen is registered with the agent (`ctx.agent.addScreen`). The
+window shows 64 lines, a cut list ends with a line that says how many were left out, and `gk-ctl get motions` stops a
+bank's list short of the 56 KiB reply with `"truncated": true`. Without `-Dagent-control` the call does nothing.
+
 ## Shell and floating windows
 
 The dev tools draw as a thin shell (menu bar, toolbar, status bar) and four floating windows: **Tunables**,

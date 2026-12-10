@@ -1261,6 +1261,11 @@ pub fn build(b: *std.Build) void {
     motion_run.setCwd(b.path("."));
     b.step("motion-demo", "Run the GabKit motion demo: motion-demo -- [--shot out.png] [--video out.mp4 --seconds S] [--check]").dependOn(&motion_run.step);
     const motion_debug = addMotionDemo(b, debug, motion_ui);
+    const motion_dev = b.addRunArtifact(motion_debug);
+    motion_dev.addPassthruArgs();
+    motion_dev.stdio = .inherit;
+    motion_dev.setCwd(b.path("."));
+    b.step("motion-demo-dev", "Run the motion demo on the Debug host with the dev tools (F1, View > Motions) and gk-ctl get motions: motion-demo-dev -- [--devtools-shot DIR]").dependOn(&motion_dev.step);
     const motion_check = b.addRunArtifact(motion_debug);
     motion_check.addArg("--check");
     motion_check.stdio = .inherit;

@@ -65,9 +65,9 @@ of them set takes a step without those checks, which won back about half of it:
 | Linear f32 tween | 20.5 (46.5) | 20.5 (46.5) |
 | f32 tween with `out_quad` | 26.0 (54.0) | 26.0 (54.0) |
 | vec2 tween | 23.6 (54.6) | 23.6 (54.6) |
-| colour tween | 23.6 (81.6) | 23.6 (77.6) |
-| Sequence, punch, shake or curve tween | 212.6 (244.8) | 226.1 (261.3) |
-| Half plain, half general | 142.2 (177.1) | 150.4 (184.1) |
+| colour tween | 23.6 (81.6) | 23.6 (80.6) |
+| Sequence, punch, shake or curve tween | 212.6 (244.8) | 226.1 (260.4) |
+| Half plain, half general | 142.2 (177.1) | 150.4 (185.7) |
 
 A plain tween takes about 180 bytes, all allocated in `init` (175 bytes of columns, 4 for the free list and half a byte for
 the bit sets). A general slot takes 103 bytes more, which is why only a quarter of the slots have one by default. A bank of
@@ -122,8 +122,8 @@ rounded to f32 and the other lanes read 0. `Spec.from64` and `to64` hold the ful
 
 `duration` (0.3 s), `delay`, `delay_every_loop`, `ease` (`gk.motion.Ease`, default linear), `curve`, `loops` (`.once`,
 `.{ .count = n }`, `.infinite`), `loop_type` (`restart`, `yoyo`, `incremental`, `flip`; incremental and flip are for
-tweens only), `clock` (`.game` or `.real`), `user`, `loop_events`, `frequency`, `damping`, `decay` (ring), `seed`, and
-the callbacks `on_complete`, `on_loop`, `on_cancel`. Items of a sequence take `clock`, `user`, `loop_events` and the
+tweens only), `clock` (`.game` or `.real`), `user`, `loop_events`, `frequency`, `damping`, `decay` (ring), `seed`, the
+callbacks `on_complete`, `on_loop`, `on_cancel`, and `debug_name` (see [Debugging](#debugging)). Items of a sequence take `clock`, `user`, `loop_events` and the
 callbacks from the sequence: non-default values on an item (or on a nested sequence) are `error.InvalidArgument`.
 
 - **Delay:** until the delay ends the motion reads `from` with phase `pending`; the UI adapter writes nothing then.
@@ -238,6 +238,42 @@ the sequence counts as reached), `running` after, `settled` for every item once 
 start (its own delay included). It is false again early in a restart loop or late in a yoyo's reversed pass. The same
 timeline stepped in 0.1 s or in one 2.5 s step reads the same. An endless sequence that has no item, or only zero-length
 items, at its first step is cancelled with a `cancelled` event (it has nothing to repeat).
+
+### Debugging
+
+The dev tools list the live motions of a bank, like LitMotion's Motion Tracker window (`WithDebugName` and
+`MotionDebugger`) and DOTween's inspector of active tweens:
+
+```zig
+// Setup, after dev.init and before the dev tools first open (docs/devtools.md "Motions window"):
+try dev.addMotions("ui", &bank);
+// Name the motions worth finding:
+_ = try bank.start(Spec.tween(f32, 0, 1, .{ .duration = 0.4, .debug_name = "shop slide" }));
+```
+
+- **Names.** `Options.debug_name` gives a motion, a sequence or an item a name. The bank copies it (a name built in a
+  stack buffer is fine) and cuts it at `debug_name_bytes` (31) on a character boundary. Only a bank with
+  `Config.debug_names` keeps names, in a table of its own beside the slots: 32 bytes a slot, allocated in `init`. It is on
+  by default in Debug builds, where the dev tools run (the dev profile is Debug), and off in release builds, where a bank
+  has no table, the slot sizes stay as above (the slot-size assert in `motions.zig` is unchanged) and `step` never
+  touches names, so the release bench is the same with or without names. A release build that keeps the dev tools
+  (`.agent_control = true`) sets `.debug_names = true` itself to see the names.
+- **Reading.** `bank.live()` walks every slot in use in slot order (running motions, sequences, their items and finished
+  motions not freed yet), `bank.items(seq)` walks the items of a sequence in order, and `bank.inspect(h)` returns an
+  `Info`: handle, name, shape (null for a sequence), kind, parent sequence, phase, paused, speed, time, duration, total,
+  completed loops, loop count and type, value lanes and `user`. None of it allocates; it is for tools and tests, not for
+  running motions.
+- **`gk-ctl get motions`** prints every listed bank (capacity, slots and general slots in use, events dropped) and its
+  live motions in slot order, each with `handle` (`"index:generation"`), `name`, `kind`, `shape` (`sequence` for one),
+  `parent`, `phase`, `paused`, `speed`, `time`, `duration`, `total` (null when endless), `completed_loops`, `loops` (null
+  when endless), `loop_type`, `user`, `value` (one to four numbers by kind, `f64` and `i64` in full precision, null for a
+  sequence), and `node` and `target`: the path of the UI node a motion drives (`Tree.bindMotion`) in a screen registered
+  with the agent (`Agent.addScreen`), as `gk-ctl tree` prints it, and the property or paint channel. A bank whose listing
+  would not fit the 56 KiB reply stops early with `"truncated": true`.
+- **The Motions window** (F1, View > Motions) shows the same live, one line a motion, items indented under their
+  sequence: `3:1 shop slide tween f32 running 0.25/0.40s = 62.5 > hud/Shop.x`.
+
+`cd host && zig build motion-demo-dev -- --devtools-shot DIR` draws the window over the motion demo (`DIR/motions.png`).
 
 ## UI binding
 

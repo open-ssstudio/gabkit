@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Motion debugging** (T7). `Options.debug_name` names a motion, sequence or item, like LitMotion's `WithDebugName`. A bank keeps the names in a table beside its slots only with `Config.debug_names`, on by default in Debug builds: release builds keep no names and spend no bytes per slot and no time in `step` on them. `Motions.inspect`, `live` and `items` read every live motion (handle, name, shape, kind, parent, phase, time, loops, value). `dev.addMotions(name, &bank)` lists a bank in the dev tools: a Motions window (View > Motions) and `gk-ctl get motions`, which also name the UI node and property each motion drives (`docs/motion.md` "Debugging", `docs/devtools.md` "Motions window"). `zig build motion-demo-dev -- --devtools-shot DIR` (in `host/`) shows it.
+
 - **Shadow strength.** `Sun.shadow_strength` and `Light3d.shadow_strength` (0 to 1, default 1) lighten the sun's and a shadowed light's shadow toward the lit pixel, so a game no longer has to raise the ambient light to fake it. The default renders the same pixels as before. `crowd-demo --night --shadow-strength S` shows it (`docs/3d.md` "Shadow strength").
 
 ### Changed
@@ -15,7 +17,7 @@
 - In a dev build the dev tools take F8 for the play-test mark. A game that uses F8 sets `.mark_key = null` or another key in `dev.init(gpa, .{ ... })` ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 - `host.app.Event` has a new member `clock`: a `switch` on it with no `else` prong needs a case ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 - A `Motions` general slot costs 103 bytes instead of 97 (pause, speed, the timing flags and the callback entry). Plain tweens are unchanged at about 180 bytes.
-- `Motions.step` on the general path (sequences, punches, shakes, curve tweens) costs 226.1 user instructions per motion instead of 212.6 (261.3 instead of 244.8 with a read), 14.0 ns instead of 12.7 with 64,000 motions on the development machine (`zig build motion-bench`, under the bench lock). The pause, speed and loop features first cost 238.1; a root or item that is not paused, sped up, flipped, delayed on every loop or an endless sequence now takes a step without those checks, which won back about half. Plain tweens are unchanged: 20.5 instructions (46.5 with a read), 1.0 ns. A bank of half of each goes from 142.2 to 150.4 instructions per slot.
+- `Motions.step` on the general path (sequences, punches, shakes, curve tweens) costs 226.1 user instructions per motion instead of 212.6 (260.4 instead of 244.8 with a read), 14.0 ns instead of 12.7 with 64,000 motions on the development machine (`zig build motion-bench`, under the bench lock). The pause, speed and loop features first cost 238.1; a root or item that is not paused, sped up, flipped, delayed on every loop or an endless sequence now takes a step without those checks, which won back about half. Plain tweens are unchanged: 20.5 instructions (46.5 with a read), 1.0 ns. A bank of half of each goes from 142.2 to 150.4 instructions per slot.
 
 ### Removed
 
