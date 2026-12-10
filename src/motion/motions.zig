@@ -151,6 +151,11 @@ pub const Options = struct {
     /// that cancelled it, or at the end of the `step` in which an endless sequence with nothing to repeat cancelled
     /// itself. The handle is already stale.
     on_cancel: ?Callback = null,
+    /// A name for the dev tools, like LitMotion's `WithDebugName`: `Motions.inspect`, the dev tools' Motions window and
+    /// `gk-ctl get motions` show it. Only a bank with `Config.debug_names` keeps it (Debug builds by default); it is copied,
+    /// so a name built in a stack buffer is fine, and cut at `debug_name_bytes` on a character boundary. Sequence items
+    /// may have one too.
+    debug_name: []const u8 = "",
 
     fn hasCallbacks(o: Options) bool {
         return o.on_complete != null or o.on_loop != null or o.on_cancel != null;
@@ -277,6 +282,31 @@ pub const Config = struct {
     callback_capacity: u32 = 16,
     /// Seeds the bank's `Rng` (shake seeds drawn when `Options.seed` is 0).
     seed: u64 = 1,
+    /// Keep each motion's `Options.debug_name`, in a table of its own beside the slots (`debug_name_bytes + 1` bytes per
+    /// slot). On by default in Debug builds, which is where the dev tools run; a release build keeps no names and spends
+    /// nothing on them, neither bytes per slot nor time in `step`.
+    debug_names: bool = builtin.mode == .debug,
+};
+
+/// The longest `Options.debug_name` a bank keeps, in bytes.
+pub const debug_name_bytes = 31;
+
+/// One slot's `Options.debug_name` (`Config.debug_names`).
+const DebugName = struct {
+    len: u8 = 0,
+    bytes: [debug_name_bytes]u8 = undefined,
+
+    fn set(n: *DebugName, name: []const u8) void {
+        var len = @min(name.len, debug_name_bytes);
+        // Cut on a character boundary: never in the middle of a UTF-8 sequence.
+        if (len < name.len) while (len > 0 and name[len] & 0xc0 == 0x80) : (len -= 1) {};
+        @memcpy(n.bytes[0..len], name[0..len]);
+        n.len = @intCast(len);
+    }
+
+    fn slice(n: *const DebugName) []const u8 {
+        return n.bytes[0..n.len];
+    }
 };
 
 pub fn kindOf(comptime T: type) Kind {
@@ -1113,6 +1143,8 @@ pub const Motions = struct {
     /// Set by the first `hold`: the address the bank has been used at. Owners that keep a pointer to the bank (the UI
     /// binding) need it not to move; a later `hold` on a moved bank asserts.
     anchor: ?*const Motions = null,
+    /// `Options.debug_name` by slot; empty without `Config.debug_names`.
+    names: []DebugName = &.{},
 
     pub fn init(gpa: std.mem.Allocator, config: Config) std.mem.Allocator.Error!Motions {
         const n: usize = config.capacity;
@@ -1131,6 +1163,9 @@ pub const Motions = struct {
         errdefer gpa.free(callbacks);
         @memset(callbacks, .{});
         const due = try gpa.alloc(Due, 2 * callbacks.len);
+        errdefer gpa.free(due);
+        const names: []DebugName = if (config.debug_names) try gpa.alloc(DebugName, n) else &.{};
+        @memset(names, .{});
         const col = Columns.carve(n, gn, mem.ptr).cols;
         @memset(col.generation, 1);
         for (0..n) |i| col.reset(i);
@@ -1138,7 +1173,7 @@ pub const Motions = struct {
         // The lowest index is handed out first.
         for (free, 0..) |*f, i| f.* = @intCast(config.capacity - 1 - i);
         for (col.g.free, 0..) |*f, g| f.* = @intCast(gn - 1 - g);
-        return .{ .col = col, .mem = mem, .free = free, .free_len = config.capacity, .gfree_len = @intCast(gn), .bits = bits, .events = events, .callbacks = callbacks, .due = due, .rng = Rng.init(config.seed) };
+        return .{ .col = col, .mem = mem, .free = free, .free_len = config.capacity, .gfree_len = @intCast(gn), .bits = bits, .events = events, .callbacks = callbacks, .due = due, .rng = Rng.init(config.seed), .names = names };
     }
 
     pub fn deinit(m: *Motions, gpa: std.mem.Allocator) void {
@@ -1149,6 +1184,7 @@ pub const Motions = struct {
         gpa.free(m.events);
         gpa.free(m.callbacks);
         gpa.free(m.due);
+        gpa.free(m.names);
         m.* = undefined;
     }
 
@@ -1553,6 +1589,127 @@ pub const Motions = struct {
         if (r.kind != kindOf(T)) return null;
         return fromLanes(T, r.lanes);
     }
+
+    // ---- inspection ----------------------------------------------------------------------------------------------
+    //
+    // For the dev tools (the Motions window, `gk-ctl get motions`) and tests: none of it is needed to run motions.
+
+    /// A motion, sequence or item as the dev tools show it (`inspect`).
+    pub const Info = struct {
+        handle: Handle,
+        /// `Options.debug_name`: empty when it has none or the bank keeps no names (`Config.debug_names`). It points into
+        /// the bank and is valid until the slot is freed.
+        name: []const u8,
+        /// Null for a sequence.
+        shape: ?Shape,
+        /// The kind of value; `f32` for a sequence, which has none.
+        kind: Kind,
+        /// The sequence this is an item of; `Handle.invalid` for a root.
+        parent: Handle,
+        phase: Phase,
+        /// The root of the timeline is paused (`pause`).
+        paused: bool,
+        /// The `setSpeed` factor of the root of the timeline.
+        speed: f32,
+        /// Seconds since it started, its delay included: `time` for a root. An item counts from the start of the current
+        /// pass of its sequence, less its place in it.
+        time: f64,
+        /// `duration`: one loop, or one pass of a sequence.
+        duration: f64,
+        /// `totalDuration`: infinite for endless loops.
+        total: f64,
+        /// Loops finished so far (`completedLoops`; for an item, in the current pass of its sequence).
+        completed_loops: u32,
+        /// The loop count; 0 for endless loops.
+        loops: u32,
+        loop_type: LoopType,
+        /// The value lanes (`Reading.lanes`); zeros for a sequence.
+        lanes: [4]f32,
+        user: u64,
+    };
+
+    /// Everything the dev tools show about a motion, sequence or item; null for a stale handle.
+    pub fn inspect(m: *const Motions, h: Handle) ?Info {
+        const i = m.slotIndex(h) orelse return null;
+        const c = &m.col;
+        const top = m.rootOf(i);
+        const seq = c.isSeq(i);
+        const k = c.dense_of[i];
+        const elapsed = if (k != none) c.dn.elapsed[k] else c.elapsed[i];
+        const p = c.passNow(i, elapsed);
+        const fl = c.flags[i];
+        const g = c.gen_of[i];
+        const phase: Phase = if (c.flags[top].state == .done)
+            .settled
+        else if (seq or fl.mode == .item)
+            (if (c.g.started[g]) .running else .pending)
+        else if (p.started) .running else .pending;
+        const rg = c.gen_of[top];
+        return .{
+            .handle = h,
+            .name = if (m.names.len != 0) m.names[i].slice() else "",
+            .shape = if (seq) null else c.shapeOf(i),
+            .kind = c.kind[i],
+            .parent = if (c.parentOf(i) != none) m.handleOf(c.parentOf(i)) else .invalid,
+            .phase = phase,
+            .paused = rg != none and c.g.timing[rg].paused,
+            .speed = if (rg != none) c.g.speed[rg] else 1,
+            .time = elapsed,
+            .duration = c.passLength(i),
+            .total = c.total(i),
+            .completed_loops = if (p.finished) c.loops[i] else if (p.started) p.index else 0,
+            .loops = c.loops[i],
+            .loop_type = loopTypeOf(fl.loop_type),
+            .lanes = if (seq) @splat(0) else if (k != none) denseLanes(&c.dn, k) else m.valueLanes(i),
+            .user = c.user[i],
+        };
+    }
+
+    /// Whether the bank keeps debug names (`Config.debug_names`).
+    pub fn keepsNames(m: *const Motions) bool {
+        return m.names.len != 0;
+    }
+
+    /// The slots in use, in slot order: running motions, sequences and their items, and finished ones not yet freed.
+    /// `var it = bank.live(); while (it.next()) |h| ...`. Starting or freeing motions during the walk is not allowed.
+    pub fn live(m: *const Motions) Live {
+        return .{ .bank = m };
+    }
+
+    pub const Live = struct {
+        bank: *const Motions,
+        at: u32 = 0,
+
+        pub fn next(it: *Live) ?Handle {
+            const b = it.bank;
+            while (it.at < b.high) {
+                const i = it.at;
+                it.at += 1;
+                if (b.col.flags[i].state != .free) return b.handleOf(i);
+            }
+            return null;
+        }
+    };
+
+    /// The items of sequence `seq` in the order they were added; nothing for a stale handle or anything else.
+    pub fn items(m: *const Motions, seq: Handle) Items {
+        const i = m.slotIndex(seq) orelse return .{ .bank = m, .at = none };
+        if (!m.col.isSeq(i)) return .{ .bank = m, .at = none };
+        return .{ .bank = m, .at = m.col.g.first[m.col.gen_of[i]] };
+    }
+
+    pub const Items = struct {
+        bank: *const Motions,
+        at: u32,
+
+        pub fn next(it: *Items) ?Handle {
+            if (it.at == none) return null;
+            const b = it.bank;
+            const h = b.handleOf(it.at);
+            it.at = b.col.g.next[b.col.gen_of[it.at]];
+            return h;
+        }
+    };
 
     // ---- stepping ------------------------------------------------------------------------------------------------
 
@@ -2143,6 +2300,7 @@ pub const Motions = struct {
             x.seed[g] = if (spec.shape == .shake) (if (o.seed != 0) o.seed else m.rng.next()) else 0;
         }
         if (o.hasCallbacks()) m.takeCallbacks(i, s.g, o);
+        if (m.names.len != 0) m.names[i].set(o.debug_name);
         if (!is_seq) _ = evalAt(&m.col, i, 0, false, 0);
         // A zero-length tween has no pass to vectorize (`passOf`): it steps as a general root and ends on its first step.
         if (s.g == none) m.denseInsert(i) else if (!item) m.setBit(gen_set, i);
