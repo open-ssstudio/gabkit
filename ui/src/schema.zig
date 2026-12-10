@@ -251,6 +251,10 @@ pub const Property = enum {
     fill_amount,
     /// How far the tiled sprite is scrolled, in whole repeats (`Tile.offset`). Any finite number; 1 is one whole tile.
     tile_offset,
+    /// Mirrors the sprite or nine-slice left to right (`Node.flip_x`).
+    flip_x,
+    /// Mirrors the sprite or nine-slice top to bottom (`Node.flip_y`).
+    flip_y,
 };
 
 pub const Value = union(enum) {
@@ -488,6 +492,12 @@ pub const Node = struct {
     filter: ?Filter = null,
     /// Repeats the sprite across the node (docs/ui-stack.md, "Tile"). Wire v12.
     tile: ?Tile = null,
+    /// Draws the sprite or nine-slice mirrored left to right, as if the texture were flipped (docs/ui-stack.md, "Flip").
+    /// Layout, fill and hit testing do not change. A tiled sprite's pattern is mirrored, and `tile.offset` still scrolls
+    /// it the same way on screen as unflipped, like a mirrored world sprite. Wire v13.
+    flip_x: bool = false,
+    /// Draws the sprite or nine-slice mirrored top to bottom, with the same rules as `flip_x`. Wire v13.
+    flip_y: bool = false,
 };
 
 /// How a sprite, nine-slice or inline text icon samples its texture when it is not drawn at its source size. Never
@@ -639,6 +649,229 @@ pub const Document = struct {
     transitions: []const CategoryTransition = &.{},
     /// Behavior names to bind on instantiation.
     behaviors: []const []const u8 = &.{},
+    /// Names of the events clip keys report, in id order (docs/ui-stack.md, "Clips"). Wire v13.
+    events: []const []const u8 = &.{},
+    /// Named ease curves that clip blocks can use in place of an ease. Wire v13.
+    curves: []const ClipCurve = &.{},
+    /// Named animations of this document's nodes, in authoring order, which is their id order. Wire v13.
+    clips: []const Clip = &.{},
+};
+
+// ---- clips (docs/ui-stack.md, "Clips") ----
+
+/// A named clip: tracks of blocks on node targets, keys that report events, and other clips it uses.
+pub const Clip = struct {
+    /// Clip name. Taken from the map key, not a field.
+    name: []const u8 = "",
+    /// Seconds. Every block, key and use must end by then.
+    length: f32,
+    /// Plays again from the start when it ends. A looping clip has no `then` and cannot be used by another clip.
+    loop: bool = false,
+    /// Named times, each a number of seconds or another mark plus an offset.
+    marks: []const ClipMark = &.{},
+    /// Points that scale, squash and rotation turn about, per node path: 0 to 1 from the left and top of the node.
+    pivots: []const ClipPivot = &.{},
+    tracks: []const ClipTrack = &.{},
+    /// Other clips of this document played on a node, or on a row of nodes one `stagger` apart.
+    uses: []const ClipUse = &.{},
+    /// Events reported at a time, each optionally bursting a UI particle node.
+    keys: []const ClipKey = &.{},
+    /// A clip of this document that starts when this one ends.
+    then: ?[]const u8 = null,
+    /// A clip of this document played in place of this one when reduced motion is on.
+    reduced: ?[]const u8 = null,
+};
+
+/// A time in a clip: `offset` seconds after the mark `mark`, or after the clip's start when `mark` is empty. Written as a
+/// number, a mark name, or `.{ "mark", offset }`.
+pub const ClipTime = struct {
+    mark: []const u8 = "",
+    offset: f32 = 0,
+};
+
+pub const ClipMark = struct { name: []const u8, at: ClipTime };
+
+pub const ClipPivot = struct {
+    /// Node path relative to the clip's root ("" is the root itself).
+    node: []const u8,
+    pivot: [2]f32,
+};
+
+/// What a track animates. Paint targets are relative and never lay the screen out again: an offset adds, a scale and a
+/// tint multiply, a rotation adds, and each is neutral at rest. Property targets write the node's real value.
+pub const ClipTarget = enum {
+    /// Canvas pixels added to the paint position (a pair).
+    offset,
+    offset_x,
+    offset_y,
+    /// A uniform paint scale; 1 is rest.
+    scale,
+    scale_x,
+    scale_y,
+    /// Height multiplied and width divided by this number; 1 is rest.
+    squash,
+    /// Degrees counterclockwise added to the paint rotation.
+    rotation,
+    /// An RGBA multiply of the subtree, written `#RRGGBB`, `#RRGGBBAA` or as a palette token.
+    tint,
+    /// Opacity, 0 to 255 (the `alpha` property).
+    alpha,
+    /// The `visible` property. Step blocks only.
+    visible,
+    /// `fill.amount`; the node needs a `fill`.
+    fill_amount,
+    /// `tile.offset` (a pair); the node needs a `tile`.
+    tile_offset,
+    /// The width in canvas pixels; the node's width must be a pixel size. Lays the screen out again.
+    w,
+    /// The height in canvas pixels; the node's height must be a pixel size. Lays the screen out again.
+    h,
+
+    /// The kind of value its blocks take.
+    pub fn valueKind(target: ClipTarget) std.meta.Tag(ClipValue) {
+        return switch (target) {
+            .offset, .tile_offset => .pair,
+            .tint => .color,
+            .visible => .boolean,
+            else => .number,
+        };
+    }
+
+    /// The values the target writes, one bit each: two tracks on one node may not share a bit (`.scale` with `.scale_x`).
+    pub fn channels(target: ClipTarget) u32 {
+        comptime std.debug.assert(std.enums.values(ClipTarget).len + 4 <= 32);
+        return switch (target) {
+            .offset => 0b11,
+            .offset_x => 0b01,
+            .offset_y => 0b10,
+            .scale => 0b1100,
+            .scale_x => 0b0100,
+            .scale_y => 0b1000,
+            else => @as(u32, 1) << @intCast(@as(u32, @intFromEnum(target)) + 4),
+        };
+    }
+
+    /// Why `node` cannot take this target, or null when it can.
+    pub fn missing(target: ClipTarget, node: Node) ?[]const u8 {
+        return switch (target) {
+            .fill_amount => if (node.fill == null) "the node has no .fill" else null,
+            .tile_offset => if (node.tile == null) "the node has no .tile" else null,
+            .w => if (node.size.w != .px) "the node's width is not a pixel size" else null,
+            .h => if (node.size.h != .px) "the node's height is not a pixel size" else null,
+            else => null,
+        };
+    }
+
+    /// Whether `lanes` (as `uib.Block` stores a value) is a value this target takes: finite, alpha 0 to 255, squash
+    /// above 0, sizes not negative, a flag 0 or 1, colour channels 0 to 1, and unused lanes 0.
+    pub fn validLanes(target: ClipTarget, lanes: [4]f32) bool {
+        const used: usize = switch (target.valueKind()) {
+            .number, .boolean => 1,
+            .pair => 2,
+            .color => 4,
+        };
+        for (lanes[used..]) |v| if (v != 0) return false;
+        for (lanes[0..used]) |v| if (!std.math.isFinite(v)) return false;
+        const v = lanes[0];
+        return switch (target) {
+            .alpha => v >= 0 and v <= 255,
+            .squash => v > 0,
+            .w, .h => v >= 0,
+            .visible => v == 0 or v == 1,
+            .tint => for (lanes) |c| {
+                if (c < 0 or c > 1) break false;
+            } else true,
+            else => true,
+        };
+    }
+};
+
+/// A block's value: a number, a pair, a colour or a flag, as its track's target takes.
+pub const ClipValue = union(enum) {
+    number: f32,
+    pair: [2]f32,
+    /// `#RRGGBB`, `#RRGGBBAA` or a palette token.
+    color: []const u8,
+    boolean: bool,
+};
+
+pub const ClipTrack = struct {
+    /// Node path relative to the clip's root ("" is the root itself, or the node a `uses` entry names).
+    node: []const u8,
+    target: ClipTarget,
+    blocks: []const ClipBlock,
+};
+
+/// One block on a track: a tween sets the value, and a ring, shake or wobble adds an oscillation on top.
+pub const ClipBlock = struct {
+    at: ClipTime = .{},
+    /// Seconds. Left out, a tween is a step that jumps to `to` at `at`. Oscillations need one.
+    dur: ?f32 = null,
+    shape: Shape,
+
+    pub const Shape = union(enum) {
+        tween: ClipTween,
+        ring: ClipRing,
+        shake: ClipShake,
+        wobble: ClipWobble,
+    };
+};
+
+pub const ClipTween = struct {
+    /// Left out, the block starts from the previous tween's `to` on the track, or from the node's value when the clip
+    /// starts if no tween comes before it.
+    from: ?ClipValue = null,
+    to: ClipValue,
+    /// Any named ease except `unset` and `custom_curve`.
+    ease: motion.Ease = .linear,
+    /// A name in the document's `.curves`, used in place of `ease`.
+    curve: []const u8 = "",
+};
+
+/// A kick that rings back to rest: `amount * sin(tau * hz * t) * e^(-t / decay)`, with `t` and `decay` in seconds. This is
+/// the motion standard's ring, not `gk_motion`'s punch, which adds a linear fade.
+pub const ClipRing = struct { amount: ClipValue, hz: f32, decay: f32 };
+
+/// Random offsets up to `amount` per lane, redrawn `hz` times a second and fading out over the block.
+pub const ClipShake = struct {
+    amount: ClipValue,
+    hz: f32,
+    /// Left out, the baker derives one from the clip, the node path and the target, so the shake is the same every run.
+    seed: ?u32 = null,
+};
+
+/// A plain sine, `amount * sin(tau * hz * t)`, optionally fading in or out over the block.
+pub const ClipWobble = struct {
+    amount: ClipValue,
+    hz: f32,
+    fade: Fade = .none,
+
+    pub const Fade = enum { none, in, out };
+};
+
+/// Another clip of the document played on `on`: its node paths are relative to that node. With several nodes, row `i`
+/// starts `i * stagger` seconds after `at`.
+pub const ClipUse = struct {
+    clip: []const u8,
+    /// One node path, or a list of them.
+    on: []const []const u8,
+    at: ClipTime = .{},
+    stagger: f32 = 0,
+};
+
+pub const ClipKey = struct {
+    at: ClipTime = .{},
+    /// A name in the document's `.events`.
+    event: []const u8,
+    /// A node path with `.particles` whose `.play` is false: the key bursts it.
+    burst: ?[]const u8 = null,
+};
+
+pub const ClipCurve = struct {
+    /// Curve name. Taken from the map key, not a field.
+    name: []const u8 = "",
+    /// Keys from time 0 to 1, evaluated with `gk_motion.Curve`.
+    keys: []const motion.Key,
 };
 
 pub fn propertyType(prop: Property) std.meta.Tag(Value) {
@@ -653,7 +886,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
         .anchor => .anchor,
         .pivot, .padding, .hit_padding, .tile_offset => .pair,
         .layout => .layout,
-        .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert => .boolean,
+        .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert, .flip_x, .flip_y => .boolean,
         .alpha => .byte,
         .tex, .tint, .style => .string,
         .state => .state,
@@ -698,6 +931,8 @@ pub fn property(node: Node, prop: Property) ?Value {
         .view3d => .{ .count = node.view3d },
         .fill_amount => .{ .number = if (node.fill) |f| f.amount else return null },
         .tile_offset => .{ .pair = if (node.tile) |t| t.offset else return null },
+        .flip_x => .{ .boolean = if (node.sprite != null or node.nine != null) node.flip_x else return null },
+        .flip_y => .{ .boolean = if (node.sprite != null or node.nine != null) node.flip_y else return null },
         .alpha => .{ .byte = node.alpha },
         .tex => .{ .string = if (node.sprite) |s| s.tex else if (node.nine) |n| n.tex else return null },
         .region => .{ .region = if (node.sprite) |s| s.region else if (node.nine) |n| n.region else return null },

@@ -1,5 +1,6 @@
 const std = @import("std");
 const schema = @import("schema.zig");
+const motion = @import("gk_motion");
 const Allocator = std.mem.Allocator;
 
 pub const SourceLocation = struct { line: usize = 1, column: usize = 1 };
@@ -172,6 +173,8 @@ const Reader = struct {
             .number_literal, .negation, .identifier => true,
             else => false,
         }) return .{ .px = try r.leaf(f32, node, path) };
+        if (T == schema.ClipTime) return r.clipTime(node, path);
+        if (T == schema.ClipValue) return r.clipValue(node, path);
         return switch (@typeInfo(T)) {
             .optional => |info| if (r.ast.nodeTag(node) == .identifier and eql(r.ast.tokenSlice(r.ast.nodeMainToken(node)), "null"))
                 null
@@ -325,7 +328,8 @@ const Reader = struct {
             const field = try r.fieldPath(path, name);
             inline for (info.field_names, info.field_types, 0..) |key_name, Field, i| {
                 if ((T != schema.Node or comptime !eql(key_name, "authored_defaults")) and
-                    (T != schema.CategoryTransition or comptime !eql(key_name, "category")) and eql(name, key_name))
+                    (T != schema.CategoryTransition or comptime !eql(key_name, "category")) and
+                    (T != schema.Clip or comptime !eql(key_name, "name")) and eql(name, key_name))
                 {
                     if (seen[i]) return r.fail(token, field, "duplicate field");
                     seen[i] = true;
@@ -336,6 +340,18 @@ const Reader = struct {
                         try r.categories(child, field)
                     else if (T == schema.Document and comptime eql(key_name, "transitions"))
                         try r.transitions(child, field)
+                    else if (T == schema.Document and comptime eql(key_name, "curves"))
+                        try r.clipCurves(child, field)
+                    else if (T == schema.Document and comptime eql(key_name, "clips"))
+                        try r.clips(child, field)
+                    else if (T == schema.Clip and comptime eql(key_name, "marks"))
+                        try r.clipMarks(child, field)
+                    else if (T == schema.Clip and comptime eql(key_name, "pivots"))
+                        try r.clipPivots(child, field)
+                    else if (T == schema.Clip and comptime eql(key_name, "tracks"))
+                        try r.clipTracks(child, field)
+                    else if (T == schema.ClipUse and comptime eql(key_name, "on"))
+                        try r.nodeList(child, field)
                     else if (T == schema.CategoryTransition and comptime eql(key_name, "states"))
                         try r.stateTransitions(child, field)
                     else if (T == schema.Node and comptime eql(key_name, "state"))
@@ -559,6 +575,177 @@ const Reader = struct {
         return out;
     }
 
+    /// A map of names to records or values, read by `read(r, child, field, name)`.
+    fn named(r: Reader, comptime T: type, node: NodeIndex, path: []const u8, comptime read: fn (Reader, NodeIndex, []const u8, []const u8) ParseError!T) ParseError![]const T {
+        var buffer: [2]NodeIndex = undefined;
+        const entries = try r.fields(node, path, &buffer);
+        const out = try r.diag.arena.alloc(T, entries.len);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(r.gpa);
+        for (entries, out) |child, *entry| {
+            const token = r.ast.firstToken(child) - 2;
+            const name = try r.key(token, path);
+            const field = try mapField(r.diag.arena, path, name);
+            try r.unique(&seen, token, name, field);
+            try r.mark(token, field);
+            entry.* = try read(r, child, field, name);
+        }
+        return out;
+    }
+
+    fn clipCurves(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.ClipCurve {
+        return r.named(schema.ClipCurve, node, path, struct {
+            fn read(rr: Reader, child: NodeIndex, field: []const u8, name: []const u8) ParseError!schema.ClipCurve {
+                return .{ .name = name, .keys = try rr.value([]const motion.Key, child, field) };
+            }
+        }.read);
+    }
+
+    fn clips(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.Clip {
+        return r.named(schema.Clip, node, path, struct {
+            fn read(rr: Reader, child: NodeIndex, field: []const u8, name: []const u8) ParseError!schema.Clip {
+                var clip = try rr.record(schema.Clip, child, field);
+                clip.name = name;
+                return clip;
+            }
+        }.read);
+    }
+
+    fn clipMarks(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.ClipMark {
+        return r.named(schema.ClipMark, node, path, struct {
+            fn read(rr: Reader, child: NodeIndex, field: []const u8, name: []const u8) ParseError!schema.ClipMark {
+                return .{ .name = name, .at = try rr.clipTime(child, field) };
+            }
+        }.read);
+    }
+
+    fn clipPivots(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.ClipPivot {
+        return r.named(schema.ClipPivot, node, path, struct {
+            fn read(rr: Reader, child: NodeIndex, field: []const u8, name: []const u8) ParseError!schema.ClipPivot {
+                return .{ .node = name, .pivot = try rr.value([2]f32, child, field) };
+            }
+        }.read);
+    }
+
+    /// Each track is `.{ "node/path", .target, .{ block, ... } }`. Tracks and blocks are marked as `tracks[i]` and
+    /// `tracks[i].blocks[j]` for diagnostics.
+    fn clipTracks(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.ClipTrack {
+        var buffer: [2]NodeIndex = undefined;
+        const entries = try r.items(node, path, &buffer);
+        const out = try r.diag.arena.alloc(schema.ClipTrack, entries.len);
+        for (entries, out, 0..) |child, *track, i| {
+            const item = try r.itemPath(path, i);
+            try r.mark(r.ast.firstToken(child), item);
+            var tuple_buffer: [2]NodeIndex = undefined;
+            const parts = try r.items(child, item, &tuple_buffer);
+            if (parts.len != 3) return r.fail(r.ast.firstToken(child), item, "expected a track .{ \"node/path\", .target, .{ blocks } }");
+            const blocks_path = try r.fieldPath(item, "blocks");
+            var blocks_buffer: [2]NodeIndex = undefined;
+            const block_nodes = try r.items(parts[2], blocks_path, &blocks_buffer);
+            const blocks = try r.diag.arena.alloc(schema.ClipBlock, block_nodes.len);
+            for (block_nodes, blocks, 0..) |block_node, *block, j| {
+                const block_path = try r.itemPath(blocks_path, j);
+                try r.mark(r.ast.firstToken(block_node), block_path);
+                block.* = try r.clipBlock(block_node, block_path);
+            }
+            track.* = .{
+                .node = try r.value([]const u8, parts[0], try r.itemPath(item, 0)),
+                .target = try r.value(schema.ClipTarget, parts[1], try r.itemPath(item, 1)),
+                .blocks = blocks,
+            };
+        }
+        return out;
+    }
+
+    fn clipBlock(r: Reader, node: NodeIndex, path: []const u8) ParseError!schema.ClipBlock {
+        const Field = enum { at, dur, from, to, ease, curve, ring, shake, wobble };
+        var seen = std.EnumSet(Field).empty;
+        var out: schema.ClipBlock = .{ .shape = undefined };
+        var tween: schema.ClipTween = .{ .to = undefined };
+        var shape: ?schema.ClipBlock.Shape = null;
+        var buffer: [2]NodeIndex = undefined;
+        for (try r.fields(node, path, &buffer)) |child| {
+            const token = r.ast.firstToken(child) - 2;
+            const name = try r.key(token, path);
+            const field = try r.fieldPath(path, name);
+            const which = std.meta.stringToEnum(Field, name) orelse return r.fail(token, field, "unknown field");
+            if (seen.contains(which)) return r.fail(token, field, "duplicate field");
+            seen.insert(which);
+            try r.mark(token, field);
+            switch (which) {
+                .at => out.at = try r.clipTime(child, field),
+                .dur => out.dur = try r.value(f32, child, field),
+                .from => tween.from = try r.clipValue(child, field),
+                .to => tween.to = try r.clipValue(child, field),
+                .ease => tween.ease = try r.value(motion.Ease, child, field),
+                .curve => tween.curve = try r.value([]const u8, child, field),
+                inline .ring, .shake, .wobble => |tag| {
+                    if (shape != null) return r.fail(token, field, "a block is one of a tween (.to), .ring, .shake or .wobble");
+                    shape = @unionInit(schema.ClipBlock.Shape, @tagName(tag), try r.value(@FieldType(schema.ClipBlock.Shape, @tagName(tag)), child, field));
+                },
+            }
+        }
+        const tween_only = seen.contains(.from) or seen.contains(.ease) or seen.contains(.curve);
+        if (seen.contains(.to)) {
+            if (shape != null) return r.fail(r.ast.firstToken(node), path, "a block is one of a tween (.to), .ring, .shake or .wobble");
+            out.shape = .{ .tween = tween };
+        } else if (shape) |s| {
+            if (tween_only) return r.fail(r.ast.firstToken(node), path, "only a tween block (.to) takes .from, .ease or .curve");
+            out.shape = s;
+        } else return r.fail(r.ast.firstToken(node), path, "expected .to (a tween), .ring, .shake or .wobble");
+        return out;
+    }
+
+    /// A number of seconds, a mark name, or `.{ "mark", offset }`.
+    fn clipTime(r: Reader, node: NodeIndex, path: []const u8) ParseError!schema.ClipTime {
+        const first = r.ast.firstToken(node);
+        switch (r.ast.nodeTag(node)) {
+            .string_literal, .multiline_string_literal => {
+                const name = try r.value([]const u8, node, path);
+                if (!schema.validString(name, false)) return r.fail(first, path, "expected a mark name");
+                return .{ .mark = name };
+            },
+            .number_literal, .negation, .identifier => return .{ .offset = try r.value(f32, node, path) },
+            else => {
+                var buffer: [2]NodeIndex = undefined;
+                const parts = try r.items(node, path, &buffer);
+                if (parts.len != 2) return r.fail(first, path, "expected seconds, a mark name or .{ \"mark\", offset }");
+                const name = try r.value([]const u8, parts[0], try r.itemPath(path, 0));
+                if (!schema.validString(name, false)) return r.fail(first, path, "expected a mark name");
+                return .{ .mark = name, .offset = try r.value(f32, parts[1], try r.itemPath(path, 1)) };
+            },
+        }
+    }
+
+    /// A number, a pair `.{ x, y }`, a colour string or `true` / `false`.
+    fn clipValue(r: Reader, node: NodeIndex, path: []const u8) ParseError!schema.ClipValue {
+        return switch (r.ast.nodeTag(node)) {
+            .string_literal, .multiline_string_literal => .{ .color = try r.value([]const u8, node, path) },
+            .number_literal, .negation => .{ .number = try r.value(f32, node, path) },
+            .identifier => if (eql(r.ast.tokenSlice(r.ast.nodeMainToken(node)), "true") or eql(r.ast.tokenSlice(r.ast.nodeMainToken(node)), "false"))
+                .{ .boolean = try r.value(bool, node, path) }
+            else
+                .{ .number = try r.value(f32, node, path) },
+            else => .{ .pair = try r.value([2]f32, node, path) },
+        };
+    }
+
+    /// One node path, or a nonempty list of them.
+    fn nodeList(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const []const u8 {
+        switch (r.ast.nodeTag(node)) {
+            .string_literal, .multiline_string_literal => {
+                const out = try r.diag.arena.alloc([]const u8, 1);
+                out[0] = try r.value([]const u8, node, path);
+                return out;
+            },
+            else => {
+                const out = try r.value([]const []const u8, node, path);
+                if (out.len == 0) return r.fail(r.ast.firstToken(node), path, "expected a node path or a nonempty list of them");
+                return out;
+            },
+        }
+    }
+
     fn statePatch(r: Reader, node: NodeIndex, path: []const u8) ParseError!schema.Patch {
         var buffer: [2]NodeIndex = undefined;
         const tuple = try r.items(node, path, &buffer);
@@ -619,10 +806,12 @@ const SourceWriter = struct {
         const T = @TypeOf(v);
         if (T == []const u8) return w.zon.string(v, .{});
         if (T == []const schema.Selection) return w.selections(v);
+        if (T == schema.ClipTime) return w.clipTime(v);
+        if (T == schema.ClipValue) return w.clipValue(v);
         switch (@typeInfo(T)) {
             .@"struct" => {
                 const info = @typeInfo(T).@"struct";
-                var object = try w.zon.beginStruct(if (T == schema.Document or T == schema.Node or T == schema.Text) .{} else compact);
+                var object = try w.zon.beginStruct(if (T == schema.Document or T == schema.Node or T == schema.Text or T == schema.Clip) .{} else compact);
                 var node_fields: [schema.property_count][]const u8 = undefined;
                 const paths = if (T == schema.Node) blk: {
                     var count: usize = 0;
@@ -635,6 +824,7 @@ const SourceWriter = struct {
                 } else fields;
                 inline for (info.field_names, info.field_attrs) |name, attr| {
                     if (T == schema.Node and comptime eql(name, "authored_defaults")) continue;
+                    if (T == schema.Clip and comptime eql(name, "name")) continue;
                     var nested: [schema.property_count][]const u8 = undefined;
                     const authored = nestedFields(name, paths, &nested);
                     const payload = @field(v, name);
@@ -646,6 +836,18 @@ const SourceWriter = struct {
                             try w.categories(payload);
                         } else if (T == schema.Document and comptime eql(name, "transitions")) {
                             try w.transitions(payload);
+                        } else if (T == schema.Document and comptime eql(name, "curves")) {
+                            try w.clipCurves(payload);
+                        } else if (T == schema.Document and comptime eql(name, "clips")) {
+                            try w.clips(payload);
+                        } else if (T == schema.Clip and comptime eql(name, "marks")) {
+                            try w.clipMarks(payload);
+                        } else if (T == schema.Clip and comptime eql(name, "pivots")) {
+                            try w.clipPivots(payload);
+                        } else if (T == schema.Clip and comptime eql(name, "tracks")) {
+                            try w.clipTracks(payload);
+                        } else if (T == schema.ClipUse and comptime eql(name, "on")) {
+                            if (payload.len == 1) try w.value(payload[0]) else try w.value(payload);
                         } else if (T == schema.Node and comptime eql(name, "overrides")) {
                             try w.overrides(payload);
                         } else try w.valueWithFields(payload, authored.paths);
@@ -784,6 +986,130 @@ const SourceWriter = struct {
             try category.end();
         }
         try object.end();
+    }
+
+    fn clipCurves(w: *SourceWriter, entries: []const schema.ClipCurve) WriteError!void {
+        var object = try w.zon.beginStruct(.{});
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(w.gpa);
+        for (entries) |entry| {
+            try w.unique(&seen, entry.name);
+            try object.fieldPrefix(entry.name);
+            var keys = try w.zon.beginTuple(.{ .whitespace_style = .{ .fields = entry.keys.len } });
+            for (entry.keys) |key| {
+                try keys.fieldPrefix();
+                try w.value(key);
+            }
+            try keys.end();
+        }
+        try object.end();
+    }
+
+    fn clips(w: *SourceWriter, entries: []const schema.Clip) WriteError!void {
+        var object = try w.zon.beginStruct(.{});
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(w.gpa);
+        for (entries) |entry| {
+            try w.unique(&seen, entry.name);
+            try object.fieldPrefix(entry.name);
+            try w.value(entry);
+        }
+        try object.end();
+    }
+
+    fn clipMarks(w: *SourceWriter, entries: []const schema.ClipMark) WriteError!void {
+        var object = try w.zon.beginStruct(.{ .whitespace_style = .{ .fields = entries.len } });
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(w.gpa);
+        for (entries) |entry| {
+            try w.unique(&seen, entry.name);
+            try object.fieldPrefix(entry.name);
+            try w.clipTime(entry.at);
+        }
+        try object.end();
+    }
+
+    fn clipPivots(w: *SourceWriter, entries: []const schema.ClipPivot) WriteError!void {
+        var object = try w.zon.beginStruct(.{ .whitespace_style = .{ .fields = entries.len } });
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(w.gpa);
+        for (entries) |entry| {
+            try w.unique(&seen, entry.node);
+            try object.fieldPrefix(entry.node);
+            try w.value(entry.pivot);
+        }
+        try object.end();
+    }
+
+    fn clipTracks(w: *SourceWriter, tracks: []const schema.ClipTrack) WriteError!void {
+        var list = try w.zon.beginTuple(.{});
+        for (tracks) |track| {
+            try list.fieldPrefix();
+            var tuple = try w.zon.beginTuple(compact);
+            try tuple.field(track.node, .{});
+            try tuple.field(track.target, .{});
+            try tuple.fieldPrefix();
+            var blocks = try w.zon.beginTuple(.{ .whitespace_style = .{ .wrap = track.blocks.len > 1 } });
+            for (track.blocks) |block| {
+                try blocks.fieldPrefix();
+                try w.clipBlock(block);
+            }
+            try blocks.end();
+            try tuple.end();
+        }
+        try list.end();
+    }
+
+    fn clipBlock(w: *SourceWriter, block: schema.ClipBlock) WriteError!void {
+        var object = try w.zon.beginStruct(compact);
+        if (!schema.equal(block.at, schema.ClipTime{})) {
+            try object.fieldPrefix("at");
+            try w.clipTime(block.at);
+        }
+        if (block.dur) |dur| {
+            try object.fieldPrefix("dur");
+            try w.value(dur);
+        }
+        switch (block.shape) {
+            .tween => |tween| {
+                if (tween.from) |from| {
+                    try object.fieldPrefix("from");
+                    try w.clipValue(from);
+                }
+                try object.fieldPrefix("to");
+                try w.clipValue(tween.to);
+                if (tween.ease != .linear) {
+                    try object.fieldPrefix("ease");
+                    try w.value(tween.ease);
+                }
+                if (tween.curve.len != 0) {
+                    try object.fieldPrefix("curve");
+                    try w.value(tween.curve);
+                }
+            },
+            inline else => |payload, tag| {
+                try object.fieldPrefix(@tagName(tag));
+                try w.value(payload);
+            },
+        }
+        try object.end();
+    }
+
+    fn clipTime(w: *SourceWriter, at: schema.ClipTime) WriteError!void {
+        if (at.mark.len == 0) return w.value(at.offset);
+        if (at.offset == 0) return w.value(at.mark);
+        var tuple = try w.zon.beginTuple(compact);
+        try tuple.fieldPrefix();
+        try w.value(at.mark);
+        try tuple.fieldPrefix();
+        try w.value(at.offset);
+        try tuple.end();
+    }
+
+    fn clipValue(w: *SourceWriter, v: schema.ClipValue) WriteError!void {
+        switch (v) {
+            inline else => |payload| try w.value(payload),
+        }
     }
 
     fn statePatch(w: *SourceWriter, list: *Serializer.Tuple, entry: schema.Patch) WriteError!void {

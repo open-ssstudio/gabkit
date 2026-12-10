@@ -69,6 +69,8 @@ pub const Solid = struct { dst: Rect, tint: Color, affine: ?Affine = null, paint
 /// With `tiled` the host samples with a repeating sampler and `src` may run past the texture (a tiled sprite).
 pub const Quad = struct {
     texture: TextureId,
+    /// Source rectangle in texels. A negative width or height reads that axis backwards, which mirrors the sprite
+    /// (`schema.Node.flip_x`, `flip_y`).
     src: Rect,
     dst: Rect,
     tint: Color,
@@ -89,6 +91,8 @@ pub const Quad = struct {
 };
 pub const NineSlice = struct {
     texture: TextureId,
+    /// Source rectangle in texels. A negative width or height mirrors that axis, as for `Quad.src`: the far edge of the
+    /// texture is drawn first and the border is read from it (`sourceEdges`).
     src: Rect,
     dst: Rect,
     border: f32,
@@ -103,6 +107,12 @@ pub const NineSlice = struct {
     /// Draws only part of the nine-slice (a progress bar, for example).
     fill: ?Fill = null,
 
+    /// The texel edges of the three columns (x) and three rows (y), in drawing order. On a mirrored axis they run
+    /// backwards, so each cell's source extent is negative there.
+    pub fn sourceEdges(q: NineSlice) [2][4]f32 {
+        return .{ sourceSlices(q.src.x, q.src.w, q.border), sourceSlices(q.src.y, q.src.h, q.border) };
+    }
+
     pub fn destinationEdges(q: NineSlice) [2][4]f32 {
         // Keep the same device border width when the local axes stretch by different amounts.
         const stretch = if (q.affine) |m| .{ @sqrt(m.xx * m.xx + m.yx * m.yx), @sqrt(m.xy * m.xy + m.yy * m.yy) } else .{ 1, 1 };
@@ -113,6 +123,11 @@ pub const NineSlice = struct {
         };
     }
 };
+
+fn sourceSlices(start: f32, extent: f32, border: f32) [4]f32 {
+    const inset = std.math.copysign(border, extent);
+    return .{ start, start + inset, start + extent - inset, start + extent };
+}
 
 fn sliceEdges(start: f32, extent: f32, border: f32, snapped: bool) [4]f32 {
     const inset = @min(extent / 2, border);

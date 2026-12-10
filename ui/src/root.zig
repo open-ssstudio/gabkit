@@ -29,6 +29,7 @@ test {
     _ = zon;
     _ = fill;
     _ = @import("fill_test.zig");
+    _ = @import("clip_test.zig");
     _ = zon_edit;
     _ = @import("zon_edit_test.zig");
     _ = uib;

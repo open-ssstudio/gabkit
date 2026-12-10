@@ -7,6 +7,7 @@ const rich = @import("gk_ui_text_api").rich;
 const rich_wire = @import("gk_ui_text_api").rich_wire;
 const text = @import("gk_ui_text_api");
 const Tree = @import("tree.zig").Tree;
+const clip_bake = @import("clip_bake.zig");
 const draw = @import("draw.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -167,7 +168,7 @@ pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: I
             .behaviors = doc.behaviors,
         };
     }
-    const model: uib.Model = .{
+    var model: uib.Model = .{
         .documents = docs,
         .nodes = b.nodes.items,
         .textures = b.textures.items,
@@ -198,6 +199,8 @@ pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: I
     if (normalization_error) |err| return err;
     try b.checkStateDefaults(gpa, model, runtime_checks);
     try b.checkMaskDepth(gpa, model);
+    if (diag.messages.items.len != 0) return error.BakeFailed;
+    try clip_bake.run(gpa, diag, b.inputs, docs, &model, palette);
     if (diag.messages.items.len != 0) return error.BakeFailed;
     return model;
 }

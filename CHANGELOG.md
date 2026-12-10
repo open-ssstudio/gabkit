@@ -24,6 +24,8 @@
 - `host.app.Event` has a new member `clock`: a `switch` on it with no `else` prong needs a case ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 - A `Motions` general slot costs 104 bytes instead of 97 (pause, speed, the loop delay flag and the callback entry). Plain tweens are unchanged at about 180 bytes.
 - `Motions.step` on the general path (sequences, punches, shakes, curve tweens) costs 238.1 user instructions per motion instead of 212.6 (273.2 instead of 244.8 with a read), 14.0 ns instead of 12.7 with 64,000 motions on the development machine (`zig build motion-bench`, under the bench lock). Plain tweens are unchanged: 20.5 instructions (46.5 with a read), 1.0 ns. A bank of half of each goes from 142.2 to 157.3 instructions per slot.
+- `.uib` v13 carries clips and flip. A project that uses neither keeps its v12 bytes (`docs/formats/ui-bin.md`).
+- `ui.schema.Property` gains `flip_x` and `flip_y`, which breaks an exhaustive `switch` over it ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 
 ### Removed
 
@@ -70,6 +72,9 @@
 - `gk.motion.Group(n)`: a fixed list of handles an owner keeps, with `cancelAll`, `completeAll` and `isActive`, at no cost per motion (`docs/parts.md` has the entity note).
 - `Spec.ring` and `Options.decay`: the UI motion standard's ring, `strength * sin(2 pi f t) * e^(-t / decay)`, bit for bit `gk_motion.wobble`.
 - A punch did not follow the motion standard's ring, so games used their own formula (resss05 `docs/art/motion.md`). The punch keeps its shape; the standard's ring is now `Spec.ring`, and `docs/ui-motion-standard.md` says which to use.
+
+- UI clips (format and bake). A `.ui.zon` document can declare `.events`, `.curves` and `.clips`: named animations of its nodes with marks, pivots, tracks of tween, ring, shake and wobble blocks on paint targets (`offset`, `scale`, `squash`, `rotation`, `tint` and their axes) and property targets (`alpha`, `visible`, `fill_amount`, `tile_offset`, `w`, `h`), `uses` of other clips with `stagger`, event keys that can burst a particle node, `then` and `reduced`. The baker checks every rule with a message naming the clip, track and block, resolves marks, expands uses and writes flat records into `.uib` v13; `uib.Document.clips` returns them. Generated bindings gain `Clip` and `Event` enums per document. There is no player yet (`docs/ui-stack.md` "Clips").
+- `flip_x` and `flip_y` on a sprite, nine-slice or tiled sprite node mirror its texture, as node fields and as properties for overrides, exposures and state patches. The emitter writes a negative source extent, which both renderers draw (`docs/ui-stack.md` "Flip").
 
 ## 0.2.2 (2026-12-09)
 

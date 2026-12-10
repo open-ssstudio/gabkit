@@ -86,6 +86,12 @@ fn withValue(n: schema.Node, prop: schema.Property, v: schema.Value) ?schema.Nod
         .tile_offset => if (o.tile) |*tile| {
             tile.offset = v.pair;
         } else return null,
+        .flip_x => if (o.sprite != null or o.nine != null) {
+            o.flip_x = v.boolean;
+        } else return null,
+        .flip_y => if (o.sprite != null or o.nine != null) {
+            o.flip_y = v.boolean;
+        } else return null,
         .alpha => o.alpha = v.byte,
         .rotation => o.rotation = v.number,
         .tex => if (o.sprite) |*sp| {
@@ -914,7 +920,7 @@ test "written values read back equal" {
         };
         if (!schema.validValue(prop, v)) continue;
         const path: []const []const u8 = switch (prop) {
-            .tex, .region, .border, .border_scale, .fill_amount, .tile_offset => &.{ "Root", "N" },
+            .tex, .region, .border, .border_scale, .fill_amount, .tile_offset, .flip_x, .flip_y => &.{ "Root", "N" },
             else => root,
         };
         var src = try Source.init(gpa, base);
@@ -953,7 +959,7 @@ fn samples(prop: schema.Property) []const schema.Value {
         .fill_amount => &.{ .{ .number = 0.25 }, .{ .number = 1.5 } },
         .tile_offset => &.{ .{ .pair = .{ 0.5, -2 } }, .{ .pair = .{ 0, 0 } } },
         .rotation => &.{ .{ .number = 45 }, .{ .number = -12.5 } },
-        .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert => &.{ .{ .boolean = true }, .{ .boolean = false } },
+        .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert, .flip_x, .flip_y => &.{ .{ .boolean = true }, .{ .boolean = false } },
         .alpha => &.{ .{ .byte = 128 }, .{ .byte = 255 } },
         .tex => &.{ .{ .string = "a/b.png" }, .{ .string = "" } },
         .region => &.{ .{ .region = .{ 1, 2, 3, 4 } }, .{ .region = null } },

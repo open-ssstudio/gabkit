@@ -1,4 +1,4 @@
-//! Little-endian GKUI v4 to v12. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4 to v13. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
@@ -14,12 +14,16 @@ pub const hit_padding_version: u16 = 10;
 pub const view3d_version: u16 = 11;
 /// The wire version that adds the node fields `fill`, `filter` and `tile` and the properties `fill_amount` and `tile_offset`.
 pub const fill_version: u16 = 12;
+/// The wire version that adds clips (`Model.clips` and the records they index, `Document.clip_names` and `events`) and the
+/// node fields and properties `flip_x` and `flip_y`.
+pub const clip_version: u16 = 13;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = fill_version;
+pub const version: u16 = clip_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
 const motion = @import("gk_motion");
+const tree = @import("tree.zig");
 const rich_wire = text.rich_wire;
 const header_size = 32;
 
@@ -39,6 +43,114 @@ pub const Document = struct {
     states: []const schema.Category,
     behaviors: []const []const u8,
     scaler: schema.CanvasScaler = .letterbox,
+    /// The names of this document's clips in id order: clip `i` is `Model.clips[first_clip + i]`. v13.
+    clip_names: []const []const u8 = &.{},
+    /// Index of the document's first clip in `Model.clips`. The documents' clips follow each other in document order.
+    first_clip: u32 = 0,
+    /// The names of the events its clip keys report, in id order. v13.
+    events: []const []const u8 = &.{},
+
+    /// This document's clips, indexed by clip id.
+    pub fn clips(d: Document, model: Model) []const Clip {
+        return model.clips[d.first_clip..][0..d.clip_names.len];
+    }
+};
+
+/// Marks an absent index in a clip record (`Clip.then`, `Clip.reduced`, `Block.curve`, `ClipKey.burst`).
+pub const no_index: u32 = std.math.maxInt(u32);
+
+/// A run of records in one of the model's flat arrays.
+pub const Range = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+
+    pub fn of(r: Range, comptime T: type, items: []const T) []const T {
+        return items[r.start..][0..r.len];
+    }
+
+    fn end(r: Range) u64 {
+        return @as(u64, r.start) + r.len;
+    }
+};
+
+/// A baked clip (docs/ui-stack.md, "Clips"): marks are resolved to seconds and `uses` are expanded into plain tracks.
+pub const Clip = struct {
+    /// Seconds.
+    length: f32,
+    loop: bool,
+    /// Index in `Model.clips` of the clip that starts when this one ends, or `no_index`. Always a clip of the same document.
+    then: u32,
+    /// Index in `Model.clips` of the clip played instead when reduced motion is on, or `no_index`.
+    reduced: u32,
+    /// In `Model.tracks`, sorted by node then target, one track per pair.
+    tracks: Range,
+    /// In `Model.clip_keys`, sorted by time.
+    keys: Range,
+    /// In `Model.pivots`, sorted by node.
+    pivots: Range,
+};
+
+/// What a track animates.
+pub const ClipTarget = schema.ClipTarget;
+
+pub const Track = struct {
+    /// The node's index in an instance of the document (the index the generated bindings use), 0 being its root.
+    node: u32,
+    target: ClipTarget,
+    /// Reserved for a material parameter's place and type. Zero for every target of this version.
+    param: u32 = 0,
+    /// In `Model.blocks`, sorted by start; at least one.
+    blocks: Range,
+};
+
+pub const BlockKind = enum { tween, ring, shake, wobble };
+
+/// One block of a track. Values use the target's lanes: one for a number, two for a pair, four for a colour (RGBA from 0
+/// to 1), and a flag as 0 or 1. Unused lanes and fields are zero.
+pub const Block = struct {
+    kind: BlockKind,
+    /// Seconds from the clip's start.
+    start: f32,
+    /// Seconds; zero for a step, which jumps to `to` at `start`.
+    duration: f32,
+    /// Tween: the value at `start`, unless `capture`.
+    from: [4]f32,
+    /// Tween: the value at the end, held afterwards. Ring, shake and wobble: the amount per lane.
+    to: [4]f32,
+    /// Tween: its ease; `custom_curve` when `curve` is set.
+    ease: motion.Ease,
+    /// Tween: index in `Model.curves`, or `no_index`.
+    curve: u32,
+    /// Tween: start from the node's value when the clip starts, not from `from`. Only the first tween of a track.
+    capture: bool,
+    /// Ring, shake, wobble: swings, samples or cycles per second.
+    hz: f32,
+    /// Ring: seconds for the swing to shrink to 1/e.
+    decay: f32,
+    /// Shake: the noise seed.
+    seed: u32,
+    /// Wobble: how its amount fades over the block.
+    fade: schema.ClipWobble.Fade,
+};
+
+pub const ClipKey = struct {
+    /// Seconds from the clip's start.
+    time: f32,
+    /// The event id: an index into the document's `events`.
+    event: u32,
+    /// The particle node to burst (an index like `Track.node`), or `no_index`.
+    burst: u32,
+};
+
+pub const Pivot = struct {
+    node: u32,
+    /// 0 to 1 from the left and top of the node.
+    pivot: [2]f32,
+};
+
+pub const Curve = struct {
+    /// In `Model.curve_keys`; a valid `gk_motion.Curve`.
+    keys: Range,
 };
 
 pub const Node = struct {
@@ -84,6 +196,14 @@ pub const Model = struct {
     documents: []const Document,
     nodes: []const Node,
     rich_catalog: RichCatalog = .{},
+    /// v13: every document's clips, in document order (`Document.first_clip`).
+    clips: []const Clip = &.{},
+    tracks: []const Track = &.{},
+    blocks: []const Block = &.{},
+    clip_keys: []const ClipKey = &.{},
+    pivots: []const Pivot = &.{},
+    curves: []const Curve = &.{},
+    curve_keys: []const motion.Key = &.{},
 };
 
 fn put(comptime Int: type, bytes: []u8, offset: usize, value: Int) void {
@@ -211,6 +331,10 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if (T == schema.Node and std.mem.eql(u8, name, "hit_padding")) return hit_padding_version;
     if (T == schema.Node and std.mem.eql(u8, name, "view3d")) return view3d_version;
     if (T == schema.Node and isFillField(name)) return fill_version;
+    if (T == schema.Node and isFlipField(name)) return clip_version;
+    if (T == Model and isClipModelField(name)) return clip_version;
+    if (T == Document and (std.mem.eql(u8, name, "clip_names") or std.mem.eql(u8, name, "first_clip") or std.mem.eql(u8, name, "events")))
+        return clip_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
     return 1;
@@ -222,6 +346,25 @@ fn isMaskField(comptime name: []const u8) bool {
 
 fn isFillField(comptime name: []const u8) bool {
     return std.mem.eql(u8, name, "fill") or std.mem.eql(u8, name, "filter") or std.mem.eql(u8, name, "tile");
+}
+
+fn isClipModelField(comptime name: []const u8) bool {
+    for ([_][]const u8{ "clips", "tracks", "blocks", "clip_keys", "pivots", "curves", "curve_keys" }) |field| {
+        if (std.mem.eql(u8, name, field)) return true;
+    }
+    return false;
+}
+
+fn isFlipField(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "flip_x") or std.mem.eql(u8, name, "flip_y");
+}
+
+fn isFlipProperty(prop: schema.Property) bool {
+    return prop == .flip_x or prop == .flip_y;
+}
+
+fn flipBits() u64 {
+    return schema.propertyBit(.flip_x) | schema.propertyBit(.flip_y);
 }
 
 fn isFillProperty(prop: schema.Property) bool {
@@ -269,6 +412,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
                 if (wire_version < hit_padding_version and T == schema.Property and std.mem.eql(u8, name, "hit_padding")) continue;
                 if (wire_version < view3d_version and T == schema.Property and std.mem.eql(u8, name, "view3d")) continue;
                 if (wire_version < fill_version and T == schema.Property and (std.mem.eql(u8, name, "fill_amount") or std.mem.eql(u8, name, "tile_offset"))) continue;
+                if (wire_version < clip_version and T == schema.Property and isFlipField(name)) continue;
                 tags = tags ++ std.fmt.comptimePrint("{s}={d};", .{ name, @backingInt(@field(T, name)) });
             }
             break :blk tags ++ "}";
@@ -283,7 +427,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
 }
 
 fn schemaId(comptime wire_version: u16) u64 {
-    @setEvalBranchQuota(150_000);
+    @setEvalBranchQuota(250_000);
     return Hash.hash(0, signature(RichCatalog, wire_version) ++ signature(Model, wire_version));
 }
 
@@ -296,8 +440,14 @@ comptime {
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
 const fill_schema_id: u64 = 0x4e52df830a198fa3;
+const clip_schema_id: u64 = 0x1cf435d15a73ddb7;
 comptime {
-    if (version != fill_version) @compileError("pin the schema id of the new wire version");
+    if (version != clip_version) @compileError("pin the schema id of the new wire version");
+}
+comptime {
+    @setEvalBranchQuota(400_000);
+    if (schemaId(clip_version) != clip_schema_id)
+        @compileError(std.fmt.comptimePrint("GKUI v13 schema changed: 0x{x}", .{schemaId(clip_version)}));
 }
 comptime {
     if (schemaId(fill_version) != fill_schema_id)
@@ -356,7 +506,7 @@ comptime {
 }
 
 fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
-    @setEvalBranchQuota(10_000);
+    @setEvalBranchQuota(20_000);
     if (T == []const u8) return 8;
     return switch (@typeInfo(T)) {
         .void => 0,
@@ -445,7 +595,28 @@ pub fn usesFill(model: Model) bool {
     return false;
 }
 
+/// True when the model needs v13: a document has clips, events or curves, or a node, override, exposure, state patch,
+/// state reset or authored-default bit uses `flip_x` or `flip_y`.
+pub fn usesClipVersion(model: Model) bool {
+    if (model.clips.len != 0 or model.curves.len != 0) return true;
+    for (model.documents) |doc| {
+        if (doc.events.len != 0) return true;
+        for (doc.exposes) |exposure| if (isFlipProperty(exposure.prop)) return true;
+        for (doc.states) |category| for (category.states) |state| {
+            for (state.set) |patch| if (isFlipProperty(patch.prop)) return true;
+            for (state.reset) |reset| if (isFlipProperty(reset.prop)) return true;
+        };
+    }
+    for (model.nodes) |node| {
+        const local = node.local;
+        if (local.flip_x or local.flip_y or local.authored_defaults & flipBits() != 0) return true;
+        for (local.overrides) |patch| if (isFlipProperty(patch.prop)) return true;
+    }
+    return false;
+}
+
 fn wireVersion(model: Model) u16 {
+    if (usesClipVersion(model)) return clip_version;
     if (usesFill(model)) return fill_version;
     if (usesView3d(model)) return view3d_version;
     if (usesHitPadding(model)) return hit_padding_version;
@@ -507,6 +678,7 @@ fn writeAt(gpa: Allocator, model: Model, wire_version: u16) Encoder.Error![]alig
         hit_padding_version => hit_padding_schema_id,
         view3d_version => view3d_schema_id,
         fill_version => fill_schema_id,
+        clip_version => clip_schema_id,
         else => unreachable,
     });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
@@ -653,6 +825,7 @@ const Decoder = struct {
                 if (T == schema.Property and tag == .hit_padding and r.wire_version < hit_padding_version) return error.BadUiBinary;
                 if (T == schema.Property and tag == .view3d and r.wire_version < view3d_version) return error.BadUiBinary;
                 if (T == schema.Property and isFillProperty(tag) and r.wire_version < fill_version) return error.BadUiBinary;
+                if (T == schema.Property and isFlipProperty(tag) and r.wire_version < clip_version) return error.BadUiBinary;
                 break :blk tag;
             },
             .optional => |info| if (try r.flag()) try r.value(info.child) else null,
@@ -675,6 +848,7 @@ const Decoder = struct {
                     hit_padding_version => comptime minimumSize(info.child, hit_padding_version),
                     view3d_version => comptime minimumSize(info.child, view3d_version),
                     fill_version => comptime minimumSize(info.child, fill_version),
+                    clip_version => comptime minimumSize(info.child, clip_version),
                     else => unreachable,
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -715,6 +889,7 @@ const Decoder = struct {
                     return error.BadUiBinary;
                 if (T == schema.Node and r.wire_version < fill_version and
                     out.authored_defaults & (schema.propertyBit(.fill_amount) | schema.propertyBit(.tile_offset)) != 0) return error.BadUiBinary;
+                if (T == schema.Node and r.wire_version < clip_version and out.authored_defaults & flipBits() != 0) return error.BadUiBinary;
                 break :blk out;
             },
             .@"union" => |info| switch (try r.value(info.tag_type.?)) {
@@ -779,6 +954,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         hit_padding_version => hit_padding_schema_id,
         view3d_version => view3d_schema_id,
         fill_version => fill_schema_id,
+        clip_version => clip_schema_id,
         else => return error.BadUiBinary,
     };
     const pool_off = get(u32, bytes, 20);
@@ -862,6 +1038,143 @@ fn validate(arena: Allocator, graph_allocator: Allocator, model: Model, strings:
     if (bad_edges.len != 0) return error.BadUiBinary;
     _ = try countInstances(graph_allocator, model, null, null);
     try checkGraph(graph_allocator, model, .{ .decoded = textures }, decoded_size, .{ .sink = null });
+    try validateClips(arena, graph_allocator, model);
+}
+
+/// The v13 clip records: every range in bounds and owned by one parent in order, indices pointing where they may, blocks
+/// and keys inside their clip and sorted, and the values each block kind needs.
+fn validateClips(arena: Allocator, graph_allocator: Allocator, model: Model) ReadError!void {
+    var names: StringMap(void) = .empty;
+    defer names.deinit(arena);
+    var next: Cursors = .{};
+    var first_clip: u64 = 0;
+    var instances: usize = 0;
+    for (model.documents, 0..) |d, i| {
+        for ([_][]const []const u8{ d.clip_names, d.events }) |list| {
+            names.clearRetainingCapacity();
+            for (list) |name| {
+                if (name.len == 0 or (try names.getOrPut(arena, name.ptr)).found_existing) return error.BadUiBinary;
+            }
+        }
+        if (d.first_clip != first_clip) return error.BadUiBinary;
+        const end = first_clip + d.clip_names.len;
+        if (end > model.clips.len) return error.BadUiBinary;
+        if (d.clip_names.len != 0) {
+            instances += try countInstances(graph_allocator, model, @intCast(i), null);
+            if (instances > clipInstanceBudget(model)) return error.BadUiBinary;
+            // Node-dependent rules are checked here, on an instance of the document, so a player checks nothing per frame.
+            var t = tree.Tree.initDocument(graph_allocator, model, @intCast(i), null, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadUiBinary,
+            };
+            defer t.deinit();
+            const scope: ClipScope = .{ .first = d.first_clip, .end = @intCast(end), .nodes = t.nodes[0..t.static_count], .events = d.events.len };
+            for (model.clips[d.first_clip..@intCast(end)], d.first_clip..) |clip, index| try validateClip(model, clip, @intCast(index), scope, &next);
+        }
+        first_clip = end;
+    }
+    if (first_clip != model.clips.len or next.tracks != model.tracks.len or next.blocks != model.blocks.len or
+        next.keys != model.clip_keys.len or next.pivots != model.pivots.len) return error.BadUiBinary;
+    var curve_key: u64 = 0;
+    for (model.curves) |curve| {
+        if (curve.keys.start != curve_key or curve.keys.len == 0 or curve.keys.end() > model.curve_keys.len) return error.BadUiBinary;
+        curve_key = curve.keys.end();
+        (motion.Curve{ .keys = curve.keys.of(motion.Key, model.curve_keys) }).validate() catch return error.BadUiBinary;
+    }
+    if (curve_key != model.curve_keys.len) return error.BadUiBinary;
+}
+
+const Cursors = struct { tracks: u64 = 0, blocks: u64 = 0, keys: u64 = 0, pivots: u64 = 0 };
+const ClipScope = struct { first: u32, end: u32, nodes: []const tree.Node, events: usize };
+
+/// A range that starts where the previous one of its kind ended and fits in `len` items.
+fn nextRange(cursor: *u64, r: Range, len: usize) ReadError!void {
+    if (r.start != cursor.* or r.end() > len) return error.BadUiBinary;
+    cursor.* = r.end();
+}
+
+fn validateClip(model: Model, clip: Clip, index: u32, scope: ClipScope, next: *Cursors) ReadError!void {
+    if (!(std.math.isFinite(clip.length) and clip.length > 0)) return error.BadUiBinary;
+    for ([_]u32{ clip.then, clip.reduced }) |ref| {
+        if (ref != no_index and (ref < scope.first or ref >= scope.end)) return error.BadUiBinary;
+    }
+    if (clip.loop and clip.then != no_index) return error.BadUiBinary;
+    if (clip.reduced != no_index and (clip.reduced == index or model.clips[clip.reduced].reduced != no_index)) return error.BadUiBinary;
+    try nextRange(&next.tracks, clip.tracks, model.tracks.len);
+    try nextRange(&next.keys, clip.keys, model.clip_keys.len);
+    try nextRange(&next.pivots, clip.pivots, model.pivots.len);
+    const tracks = clip.tracks.of(Track, model.tracks);
+    for (tracks, 0..) |track, i| {
+        if (track.node >= scope.nodes.len or track.param != 0 or track.blocks.len == 0) return error.BadUiBinary;
+        if (track.target.missing(scope.nodes[track.node].p) != null) return error.BadUiBinary;
+        // Sorted by node then target, and no two tracks of one node write the same value.
+        var k = i;
+        while (k > 0 and tracks[k - 1].node == track.node) {
+            k -= 1;
+            if (@intFromEnum(tracks[k].target) >= @intFromEnum(track.target) or tracks[k].target.channels() & track.target.channels() != 0)
+                return error.BadUiBinary;
+        }
+        if (i != 0 and tracks[i - 1].node > track.node) return error.BadUiBinary;
+        try nextRange(&next.blocks, track.blocks, model.blocks.len);
+        var last_tween: ?Block = null;
+        var start: f32 = 0;
+        for (track.blocks.of(Block, model.blocks)) |block| {
+            if (!(block.start >= start) or !(block.duration >= 0) or !(block.start + block.duration <= clip.length)) return error.BadUiBinary;
+            start = block.start;
+            try validateBlock(model, track.target, block, last_tween == null);
+            if (block.kind != .tween) continue;
+            if (last_tween) |prev| if (!(block.start > prev.start) or block.start < prev.start + prev.duration) return error.BadUiBinary;
+            last_tween = block;
+        }
+    }
+    var time: f32 = 0;
+    for (clip.keys.of(ClipKey, model.clip_keys)) |key| {
+        if (!(key.time >= time) or key.time > clip.length or key.event >= scope.events) return error.BadUiBinary;
+        if (key.burst != no_index) {
+            if (key.burst >= scope.nodes.len) return error.BadUiBinary;
+            const particles = scope.nodes[key.burst].p.particles orelse return error.BadUiBinary;
+            if (particles.play) return error.BadUiBinary;
+        }
+        time = key.time;
+    }
+    for (clip.pivots.of(Pivot, model.pivots), 0..) |pivot, i| {
+        if (pivot.node >= scope.nodes.len or (i != 0 and model.pivots[clip.pivots.start + i - 1].node >= pivot.node)) return error.BadUiBinary;
+        if (!std.math.isFinite(pivot.pivot[0]) or !std.math.isFinite(pivot.pivot[1])) return error.BadUiBinary;
+    }
+}
+
+/// The rules the baker checks on a block's own fields, so a loaded block can be played without checks.
+fn validateBlock(model: Model, target: ClipTarget, block: Block, first_tween: bool) ReadError!void {
+    if (block.kind != .tween and (target == .tint or target == .visible)) return error.BadUiBinary;
+    switch (block.kind) {
+        .tween => {
+            if (std.enums.tagName(motion.Ease, block.ease) == null or block.ease == .unset) return error.BadUiBinary;
+            if ((block.ease == .custom_curve) != (block.curve != no_index) or (block.curve != no_index and block.curve >= model.curves.len))
+                return error.BadUiBinary;
+            if (block.capture and !first_tween) return error.BadUiBinary;
+            if (block.hz != 0 or block.decay != 0 or block.seed != 0 or block.fade != .none) return error.BadUiBinary;
+            if (!target.validLanes(block.to)) return error.BadUiBinary;
+            // A step jumps to `to`; a capturing tween's `from` is read at play.
+            if (block.duration == 0) {
+                if (block.capture or block.ease != .linear or !std.meta.eql(block.from, block.to)) return error.BadUiBinary;
+            } else if (target == .visible) {
+                return error.BadUiBinary;
+            } else if (block.capture) {
+                for (block.from) |v| if (v != 0) return error.BadUiBinary;
+            } else if (!target.validLanes(block.from)) return error.BadUiBinary;
+        },
+        .ring, .shake, .wobble => {
+            if (!(block.duration > 0) or !(std.math.isFinite(block.hz) and block.hz > 0) or block.capture or
+                block.curve != no_index or block.ease != .unset) return error.BadUiBinary;
+            for (block.from) |v| if (v != 0) return error.BadUiBinary;
+            const lanes: usize = if (target.valueKind() == .pair) 2 else 1;
+            for (block.to[0..lanes]) |v| if (!std.math.isFinite(v)) return error.BadUiBinary;
+            for (block.to[lanes..]) |v| if (v != 0) return error.BadUiBinary;
+            if (if (block.kind == .ring) !(std.math.isFinite(block.decay) and block.decay > 0) else block.decay != 0) return error.BadUiBinary;
+            if (block.kind != .shake and block.seed != 0) return error.BadUiBinary;
+            if (block.kind != .wobble and block.fade != .none) return error.BadUiBinary;
+        },
+    }
 }
 
 fn validateDocument(arena: Allocator, d: Document, textures: StringMap(Texture), strings: StringTable) ReadError!void {
@@ -964,6 +1277,8 @@ pub fn validateNode(n: schema.Node, inherits: bool, texture: ?Texture, wire: ?Wi
         if (particles.effect.len == 0 or !std.unicode.utf8ValidateSlice(particles.effect))
             try report.emit("particles.effect", null, "expected a nonempty effect id");
     }
+    if ((n.flip_x or n.flip_y) and n.sprite == null and n.nine == null)
+        try report.emit(if (n.flip_x) "flip_x" else "flip_y", null, "requires a sprite or nine-slice");
     if (n.fill) |fill| {
         if (n.sprite == null and n.nine == null) try report.emit("fill", null, "requires a sprite or nine-slice");
         if (!std.math.isFinite(fill.start_angle)) try report.emit("fill.start_angle", null, "expected a finite angle");
@@ -2088,6 +2403,12 @@ pub fn countInstances(a: Allocator, model: Model, requested: ?u32, sink: ?IssueS
     return countInstancesWithLimit(a, model, requested, sink, null);
 }
 
+/// How many nodes the documents with clips may instantiate in all when a blob is checked, so a small blob cannot make the
+/// load build trees without end. The baker refuses a project over it.
+pub fn clipInstanceBudget(model: Model) usize {
+    return 16 * instanceLimit(model, null);
+}
+
 pub fn instanceLimit(model: Model, maximum: ?u32) usize {
     return @min(65_536, maximum orelse @max(1024, model.nodes.len *| 64));
 }
@@ -2770,4 +3091,93 @@ test "v12 validation: fill needs a sprite or nine-slice, tile a sprite, and a po
     try validateNode(bad[0], false, null, null, 0, null);
     // A tiled sprite repeats the whole texture, so a region is an error.
     try std.testing.expectError(error.BadUiBinary, validateNode(.{ .name = "R", .sprite = .{ .tex = "a.png", .region = .{ 0, 0, 4, 4 } }, .tile = .{} }, false, .{ .path = "a.png", .width = 8, .height = 8 }, null, 0, null));
+}
+
+test "v13 carries flip_x and flip_y; a model without them keeps its v12 bytes, and v12 cannot name them" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var nodes = [_]Node{
+        .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 3, .component = null, .local = .{ .name = "S", .sprite = .{ .tex = "" }, .tile = .{} } },
+        .{ .end = 3, .component = null, .local = .{ .name = "N", .nine = .{ .tex = "" } } },
+    };
+    const plain = try write(a, view3dModel(&nodes, &.{view3d_doc}));
+    defer a.free(plain);
+    try std.testing.expectEqual(fill_version, get(u16, plain, 4));
+    const same = try writeAt(a, view3dModel(&nodes, &.{view3d_doc}), fill_version);
+    defer a.free(same);
+    try std.testing.expectEqualSlices(u8, same, plain);
+
+    nodes[1].local.flip_x = true;
+    nodes[2].local.flip_y = true;
+    const flipped = try write(a, view3dModel(&nodes, &.{view3d_doc}));
+    defer a.free(flipped);
+    try std.testing.expectEqual(clip_version, get(u16, flipped, 4));
+    try std.testing.expectEqualDeep(view3dModel(&nodes, &.{view3d_doc}), try read(a, arena.allocator(), flipped));
+
+    nodes[1].local.flip_x = false;
+    nodes[2].local.flip_y = false;
+    var doc = view3d_doc;
+    doc.states = &.{.{ .name = "c", .states = &.{.{ .name = "s", .set = &.{.{ .node = "N", .prop = .flip_x, .value = .{ .boolean = true } }} }} }};
+    try std.testing.expectEqual(clip_version, wireVersion(view3dModel(&nodes, &.{doc})));
+    const forged = try writeAt(a, view3dModel(&nodes, &.{doc}), fill_version);
+    defer a.free(forged);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), forged));
+
+    // A flip needs something to mirror.
+    try std.testing.expectError(error.BadUiBinary, validateNode(.{ .name = "T", .text = .{ .style = "ui" }, .flip_x = true }, false, null, null, 0, null));
+}
+
+/// Components C0 to C10, where C0 is one node and each later one is a root with two instances of the one before (2047
+/// nodes for C10), and `screens` screens whose root is an instance of C10, each with one empty clip.
+fn clipBudgetModel(a: Allocator, screens: usize) !Model {
+    var nodes: std.ArrayList(Node) = .empty;
+    var docs: std.ArrayList(Document) = .empty;
+    var clips: std.ArrayList(Clip) = .empty;
+    const empty: Document = .{ .name = "", .kind = .component, .canvas = null, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} };
+    for (0..11) |k| {
+        var doc = empty;
+        doc.name = try std.fmt.allocPrint(a, "C{d:0>2}", .{k});
+        doc.root = @intCast(nodes.items.len);
+        try docs.append(a, doc);
+        const root: u32 = @intCast(nodes.items.len);
+        if (k == 0) {
+            try nodes.append(a, .{ .end = root + 1, .component = null, .local = .{ .name = "R" } });
+        } else {
+            try nodes.append(a, .{ .end = root + 3, .component = null, .local = .{ .name = "R" } });
+            try nodes.append(a, .{ .end = root + 2, .component = @intCast(k - 1), .local = .{ .name = "A" } });
+            try nodes.append(a, .{ .end = root + 3, .component = @intCast(k - 1), .local = .{ .name = "B" } });
+        }
+    }
+    for (0..screens) |j| {
+        var doc = empty;
+        doc.name = try std.fmt.allocPrint(a, "S{d:0>2}", .{j});
+        doc.kind = .screen;
+        doc.root = @intCast(nodes.items.len);
+        doc.clip_names = &.{"c"};
+        doc.first_clip = @intCast(j);
+        try docs.append(a, doc);
+        try nodes.append(a, .{ .end = @intCast(nodes.items.len + 1), .component = 10, .local = .{ .name = "R" } });
+        try clips.append(a, .{ .length = 1, .loop = false, .then = no_index, .reduced = no_index, .tracks = .{}, .keys = .{}, .pivots = .{} });
+    }
+    return .{ .textures = &.{}, .documents = docs.items, .nodes = nodes.items, .clips = clips.items };
+}
+
+test "a blob whose documents with clips instantiate too many nodes in all is rejected" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 31 screens of 2047 nodes stay under 16 times the instance limit of 62 stored nodes; a 32nd passes it.
+    const under = try clipBudgetModel(a, 31);
+    try std.testing.expect(31 * 2047 <= clipInstanceBudget(under));
+    const fits = try write(gpa, under);
+    defer gpa.free(fits);
+    _ = try read(gpa, a, fits);
+    const over = try clipBudgetModel(a, 32);
+    try std.testing.expect(32 * 2047 > clipInstanceBudget(over));
+    const bytes = try write(gpa, over);
+    defer gpa.free(bytes);
+    try std.testing.expectError(error.BadUiBinary, read(gpa, a, bytes));
 }

@@ -1786,6 +1786,8 @@ const Editor = struct {
         }
         if (np.sprite != null or np.nine != null) {
             if (np.filter) |f| try e.rowStr("Filter", "{s}", .{@tagName(f)});
+            try e.rowFlag("Flip X", .flip_x, np.flip_x, false);
+            try e.rowFlag("Flip Y", .flip_y, np.flip_y, false);
             if (np.fill) |f| {
                 try e.section("Fill");
                 try e.addBound(.{ .name = "Amount", .kind = .float, .value = .{ .float = f.amount }, .default = .{ .float = 1 }, .min = 0, .max = 1, .step = 0.05, .decimals = 2, .desc = "the fraction drawn; the game drives it at run time" }, .fill_amount);
@@ -3339,7 +3341,7 @@ const Editor = struct {
                 .int => |i| .{ .count = @intCast(std.math.clamp(i, 0, 65535)) },
                 else => null,
             },
-            .visible, .clip, .mask, .mask_show_graphic, .mask_invert => switch (v) {
+            .visible, .clip, .mask, .mask_show_graphic, .mask_invert, .flip_x, .flip_y => switch (v) {
                 .bool => |b| .{ .boolean = b },
                 else => null,
             },

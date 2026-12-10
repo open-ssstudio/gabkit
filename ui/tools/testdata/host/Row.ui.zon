@@ -13,4 +13,12 @@
             .normal = .{},
         },
     },
+    .events = .{"shown"},
+    .clips = .{
+        .flash = .{
+            .length = 0.2,
+            .tracks = .{.{ "", .alpha, .{.{ .dur = 0.2, .from = 0, .to = 255 }} }},
+            .keys = .{.{ .event = "shown" }},
+        },
+    },
 }
