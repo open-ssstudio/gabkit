@@ -39,7 +39,7 @@ Zig on GabKit; a host only renders, plays audio, samples input and binds platfor
 | Shared entity parts (`gk_parts`): Body, Sprite, Health, Status, Lifetime, Steering, Hitbox | `docs/parts.md` |
 | Touch controls (`gk_touch`): sticks and buttons from `Event.finger`, layout, ownership, edges, exclusion regions | `docs/touch.md` |
 | Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets`, sealing (encrypted pack entries, `pack-key`) | `docs/assets.md` |
-| On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack, pipeline cache, scene) | `docs/formats/*.md` |
+| On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, store order table, asset pack, pipeline cache, scene, material layout) | `docs/formats/*.md` |
 
 One home per fact: change the owning doc and link to it. If a doc disagrees with the code, the code wins; fix the doc in
 the same change. A module the catalog has not built is "to port"; never describe an API that does not exist.

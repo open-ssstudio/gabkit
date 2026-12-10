@@ -1064,13 +1064,55 @@ sequence and `-- --check` asserts pixels (also part of `zig build test`).
 
 ### Materials
 
-A sprite node can draw with a material (a glow, scrim, liquid or custom shader of the host's, `gpu.Material`).
-`Tree.setMaterial(node, slot)` gives the node a one-based slot of the host's material table (`UiLayer.materials`); zero
-takes it back. The emitted sprite command carries it as `draw.Quad.material`, so the screen's format, the baked `.uib` and
-the command's other fields do not change, and the material is not carried over a hot reload. The material follows the
-node's paint pose and its soft masks like the sprite does. Only a plain sprite takes one: a nine-slice, text, rect
-lists and 3D views ignore it, and a filled or tiled sprite with a material fails the frame in the host. How the host draws
-it, what it costs and what a custom shader needs: [host.md](host.md#materials-on-ui-nodes).
+A sprite node can draw with a material: a built-in (`flash`, `tint`, `outline`, `dissolve`, `palette`, `grayscale`,
+`glow`, `cracks`) or a game's own shader (`host.addMaterialShader`). The screen file names it, and the bake checks every
+value against the shader's parameter layout:
+
+```zig
+.materials = .{
+    .shine = .{ .shader = "sheen", .params = .{ .width = 0.9, .tint = "gold" }, .pad = 2, .texture = "noise.png" },
+    .rim = .{ .shader = "outline", .params = .{ .width = 2, .color = "#ff000080" } },
+},
+// on a sprite node: the preset, or the preset with values of its own
+.material = "shine",
+.material = .{ "shine", .{ .width = 0.25 } },
+// in a clip: any float or vector parameter
+.{ "Card", .@"material.tint", .{.{ .dur = 0.5, .to = "gold" }} },
+```
+
+- **Presets.** `.materials` maps a name to `.shader` (a built-in, or a shader whose layout file the bake was given:
+  `UiBakeOptions.material_layouts = &.{host.materialLayout(sheen)}`, `ui-bake --material-layout FILE`), `.params` (by member
+  name), `.pad` (texels of room around the sprite, 0 to 16; a built-in outline or glow computes its own) and `.texture`
+  (the shader's second texture, a path like a sprite's). A preset starts from zeros, or from a built-in's constructor
+  defaults (`amount` 1 where the constructor sets it).
+- **Values.** A float takes a number, `vec2` a pair, `vec3` and `vec4` a list of numbers or a colour (`#RRGGBB`,
+  `#RRGGBBAA` or a palette token, RGBA 0 to 1), `int` and `uint` whole numbers. `node_size` (a `vec2`) and `time` (a
+  float) are filled by the runtime, the node's size in device pixels and the screen's clock, and cannot be set. Arrays,
+  matrices and structs keep their bytes and cannot be set from a screen.
+- **Each node has its own copy.** A node that names a preset copies its 64-byte block when the screen is created.
+  Changing or animating a value on one node never changes another (the uGUI mistake, where `image.material` edits the
+  asset every user shares, cannot happen). Nodes whose blocks hold the same bytes draw in one batch; a node with its own
+  values starts a batch of its own.
+- **Clip tracks.** `.@"material.NAME"` animates a float, `vec2`, `vec3` or `vec4` member with tweens and oscillations like
+  any other track. Several tracks on one node animate different members; two on overlapping bytes are refused.
+- **From code.** `Tree.setMaterialParam(node, offset, value)` writes a value at a byte offset of the node's block
+  (`@offsetOf(sheen.Params, "width")`); only that node paints again. `node_material.writeTrack(tree, index, param, value)`
+  is what a clip player calls for a `.material` track (`Track.param` packs the offset and lane count).
+- **Rules the bake checks.** The node needs a plain `.sprite` (no fill or tile); a component instance takes its material on
+  the component's root; a preset must exist in the same document; every value must fit its member.
+
+The baked `.uib` stores the presets (`Model.materials`, each with its shader's layout hash), the blocks of nodes with
+values of their own and each node's preset ([formats/ui-bin.md](formats/ui-bin.md)). The emitted sprite command carries
+a one-based index into the paint's `CommandList.material_table`; the host turns that into draw materials
+([host.md](host.md#materials-on-ui-nodes)) and refuses a shader whose layout hash differs from the baked one. The
+material follows the node's paint pose and its soft masks like the sprite does. Runtime values set from code are not
+carried over a hot reload.
+
+**Prior art.** Unity UI shares one material asset between `Image`s; per-element values need a material instance
+(`image.material` creates one and breaks batching) or vertex channels, and `MaterialPropertyBlock` does not apply to UI and
+breaks SRP batching on renderers. Godot 4 has `instance uniform` on canvas items (up to 16 per shader), set per node
+without a new material. GabKit takes Godot's model: the preset is the shared material, a node's own value is a
+per-instance copy of a 64-byte block, and batching depends only on the bytes, not on whether a value was overridden.
 
 ### UI particles
 

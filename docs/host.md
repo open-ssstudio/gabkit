@@ -2221,8 +2221,9 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` to built tools and drop the two source arguments). It writes six variants
    into `DIR` (`NAME.frag`, `NAME-array.frag` for atlas array pages, `NAME-straight.frag`, `NAME-straight-array.frag` for
    the straight-alpha blend, and `NAME-masked-straight.frag` and `NAME-masked-straight-array.frag` for a UI node under a
-   soft mask, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against) and
-   `SHA256SUMS`. Each artifact embeds a hash of the source, `material.glsl` and anything they include. Commit `DIR`: a
+   soft mask, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against), `NAME.layout.zon`
+   (the parameter block at set 3, binding 0, from SPIR-V reflection: [formats/material-layout.md](formats/material-layout.md))
+   and `SHA256SUMS`. Each artifact embeds a hash of the source, `material.glsl` and anything they include. Commit `DIR`: a
    normal build needs no shader tools. The MSL is generated, **unverified on Metal**.
 3. In the game's `build.zig`, turn `DIR` into an importable module (`gabkit` is `b.dependency("gabkit_host", ...)`):
    ```zig
@@ -2232,13 +2233,18 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    });
    game.addImport("stripes_material", stripes);
    ```
-   The module has `name`, `abi` and `desc(host.gpu.MaterialDesc)`. Without `-Dregenerate-materials` the checked-in
+   The module has `name`, `abi`, `desc(host.gpu.MaterialDesc)` and, from `NAME.layout.zon`, `layout`, `Params` (an extern
+   struct of the parameter block with the shader's own member names and offsets, padding included) and `layout_hash`
+   (which `desc` puts in `MaterialDesc.layout_hash`). `host_build.materialLayout(stripes)` is the layout file, for
+   `UiBakeOptions.material_layouts`, so screens may name the shader ([Materials on UI nodes](#materials-on-ui-nodes)). A
+   `compiled` folder made before layout files existed still builds: it has `layout_hash = null` and no `Params` until it is
+   compiled again. Without `-Dregenerate-materials` the checked-in
    outputs are embedded as they are; with it the build runs `shaders.sh --material` first (built tools from the two
    environment variables above, else GabKit's pinned glslang and SPIRV-Cross are fetched and built) and writes into `DIR`.
 4. Register once at init or warm and build the material per use:
    ```zig
    const id = try drawer.registerMaterial(stripes.desc(gpu.MaterialDesc));
-   const m = gpu.Material.custom(id, StripeParams{ .tint = .{ 1, 0, 0, 1 } }, 0, null);   // params: extern struct, <= 64 bytes
+   const m = gpu.Material.custom(id, stripes.Params{ .tint = .{ 1, 0, 0, 1 } }, 0, null);   // params: extern struct, <= 64 bytes
    ```
    Pass `params` as a named `extern struct`. An anonymous literal of constants, such as `.{ .box = [4]f32{ 56, 64, 6, 0 } }`,
    has `comptime` fields that hold no bytes, so `custom` refuses it at compile time instead of sending zeros.
@@ -2381,20 +2387,31 @@ layer takes a material ([below](#particle-layer-materials)).
 ### Materials on UI nodes
 
 A sprite node can draw with a material: glow, scrim, liquid or any registered custom shader on a node of a UI screen. The
-material is a runtime choice of the game, not part of the screen's format.
+screen names it ([ui-stack.md](ui-stack.md#materials)): a preset in the document's `.materials`, a node's `.material`, and
+clip tracks `.@"material.NAME"`. The host turns each frame's material table into draw materials with `gpu.UiMaterials`:
 
 ```zig
-const materials = [_]gpu.Material{ .glow(gold, 2, 6, 1), .custom(liquid, LiquidParams{ ... }, 0, null) };
-try screen.tree.setMaterial(glow_node, 1);          // one-based slot of the table below; 0 takes the material back
-// each frame, with the layer: the table may change every frame (a glow that pulses), the slot stays
-.{ .ui = .{ .commands = list.commands, .paint_table = list.paint_table, .mask_table = list.mask_table,
-            .materials = &materials, .textures = textures } }
+// once, after registering the custom shaders the screens name (and enableMaterials for the built-ins)
+var materials = try gpu.UiMaterials.init(gpa, &drawer.materials, project.model.materials);
+// each frame, with the layer
+const painted = try screen.collectPaint(true);
+.{ .ui = .{ .commands = painted.list.commands, .paint_table = painted.list.paint_table, .mask_table = painted.list.mask_table,
+            .materials = try materials.fill(gpa, painted.list, textures, @floatCast(screen.runtime.fx_clock)), .textures = textures } }
 ```
 
-`Tree.setMaterial(node, slot)` re-emits only that node, and `Quad.material` carries the slot. `UiLayer.materials` (or
-`Frame.ui_materials` in the flat form) is the table: a game forwards it with the other tables. The drawer draws the node's
-quad like a world sprite with that material, with the straight-alpha blend, so a material needs its straight variants.
-What the node's sprite does, the material does:
+`engine.ui` does this itself: it resolves a screen's presets in the render plugin's drawer at the first paint that has a
+material (and again after a reload changes them) and fills `UiLayer.materials` every frame. A shader the drawer has not
+registered fails with `error.MissingMaterialShader`, and one whose parameter block differs from the layout the screen was
+baked against (`MaterialDesc.layout_hash`) with `error.MaterialLayoutMismatch`; both log the material and shader names.
+
+`CommandList.material_table` has one entry per sprite that draws with a material: the preset and the node's own 64-byte
+block with `node_size` filled. `UiMaterials.fill` writes `time` (a float member of that name), picks the preset's second
+texture (`.texture` in the screen, `Model.textures[preset.texture]`, null while not resident: the game's loader makes it
+resident like a sprite's) and builds each material with `gpu.materialFromBlock`, which applies a built-in's clamps and
+padding (an outline or glow whose width a clip animates keeps room around the sprite). `Quad.material` is the one-based
+entry. `UiLayer.materials` (or `Frame.ui_materials` in the flat form) stays the drawer's input, so a game may still build it
+by hand. The drawer draws the node's quad like a world sprite with that material, with the straight-alpha blend, so a
+material needs its straight variants. What the node's sprite does, the material does:
 
 - **Paint pose.** The quad is the node's own, so a paint pivot, rotation and scale (`setPaintTransform`, a scroll) move
   the material with it. A material with padding (a glow) grows the quad about the node's centre before the pose applies,
@@ -2416,10 +2433,12 @@ What the node's sprite does, the material does:
   and no masks.
 - **Draw runs.** A layer with a material table is prepared fresh each frame and never serves as the cached first layer
   (like a layer with particles), because material runs index the frame's own table. Materials break runs as they do for
-  world sprites (`Stats.material_switches`).
+  world sprites (`Stats.material_switches`): neighbouring sprites whose material, parameters, padding and texture are the
+  same bytes draw in one run, so nodes that share a preset batch, and a node with its own value starts a run of its own.
 - **Limits.** Only sprite nodes (`draw.Quad`) take a material: a nine-slice, glyphs, rect lists and 3D views draw without
   one. A tiled or filled sprite with a material fails with `error.InvalidSpriteTile`, as a tiled world sprite does. A slot
-  past the table fails with `error.BadMaterialRef`. A material draws with the point or linear filter, never `sharp`.
+  past the table fails with `error.BadMaterialRef`. The bake already refuses a material on a node without a sprite, or on a
+  tiled or filled one. A material draws with the point or linear filter, never `sharp`.
   The second sampler (`Material.texture`) is nearest and unmipped, as for world sprites.
 
 Tests: `host/tests/drawer.zig` draws a glow and the custom checker shader under rectangle, hard and texture masks (2D and
