@@ -361,20 +361,26 @@ pub const StateReset = struct {
     prop: Property,
 };
 
-/// Tween between the on-screen values and a selected state's values. Zero duration and delay mean instant.
+/// Tween between the on-screen values and a selected state's values. Zero duration and delay mean instant. A transition
+/// may name a clip instead: the state's values apply at once and the clip plays over them.
 pub const Transition = struct {
     duration_ms: f32 = 0,
     /// Any named easing except `unset` and `custom_curve`.
     ease: motion.Ease = .linear,
     delay_ms: f32 = 0,
+    /// A clip of the document that declares the transition, played when the state is selected, in place of
+    /// `duration_ms`, `ease` and `delay_ms` (which keep their defaults). Wire v13.
+    clip: []const u8 = "",
 
     pub fn valid(t: Transition) bool {
+        if (t.clip.len != 0) return t.duration_ms == 0 and t.delay_ms == 0 and t.ease == .linear;
         return nonnegative(t.duration_ms) and nonnegative(t.delay_ms) and
             t.ease != .unset and t.ease != .custom_curve and std.enums.tagName(motion.Ease, t.ease) != null;
     }
 
+    /// No tween and no clip: the state applies at once.
     pub fn instant(t: Transition) bool {
-        return t.duration_ms == 0 and t.delay_ms == 0;
+        return t.duration_ms == 0 and t.delay_ms == 0 and t.clip.len == 0;
     }
 };
 

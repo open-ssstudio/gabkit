@@ -65,7 +65,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `scripts/` | `package.py`, the release tarball packer behind `test-package` |
 
 `gk_ui` core imports only std, `gk_hash`, `gk_motion` (easing and the `Motions` bank, which pulls in `gk_rng` and
-`gk_numeric` for `dmath`) and `gk_ui_text_api`. raylib appears only in `render/` directories and tools,
+`gk_numeric` for `dmath`), `gk_dmath` and `gk_rng` (clip rings, wobbles and shakes) and `gk_ui_text_api`. raylib appears only in `render/` directories and tools,
 behind a build option. HarfBuzz, FreeType, libunibreak and zstd appear only in `gk_ui_text`.
 
 ## Build and verify

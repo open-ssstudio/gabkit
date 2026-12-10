@@ -356,13 +356,11 @@ whose motion has ended, after writing the final value.
   `hold`; a debug assert checks) and must outlive every screen bound to it. Freeing a screen (`Screen.deinit`, or
   `Screen.unbindMotions()` earlier) releases the motions still bound to it: each timeline (the whole sequence of an item)
   is cancelled unless another tree still holds it, so endless loops do not leak bank slots. Deinit screens before the bank.
-- **Hot reload.** The swap ends the bound motions of the old tree first: finite timelines complete and write their end
-  value, endless ones are cancelled where they stand, and every motion-driven property write counts as a written value,
-  so the reloaded screen keeps the end state (`Tree.settleMotions`). The new screen has no bindings but a bind table
-  as big as the old one's, so the reload callback can start the motions again. Cancelled and completed events are queued
-  as usual. The settling happens before the swap's fallible carry-over (which reads the settled values), like finishing
-  the transitions: if the reload then fails (out of memory) the old screens stay in use with their motions ended and
-  their end values kept.
+- **Hot reload.** A bound motion survives a reload when its node's path still exists in the new tree: the bind moves to
+  that node (same handle, target and timeline) and keeps playing from where it was, so a looping idle does not stop on
+  every edit. A bind whose node is gone, or that targets a runtime item (the game adds items again), is released as
+  `Screen.deinit` releases it. The new screen's bind table is as big as the old one's. A reload that fails (out of
+  memory) leaves the old screens in use with their binds untouched.
 - **Storage:** `reserveMotionBinds(n)` sizes the table (one entry per target in flight). `BindingCapacity` when full;
   re-binding a bound target needs no free entry. Growing the table keeps the live binds. Binding a tint reserves its colour string once; `applyMotions` and the
   writes never allocate.

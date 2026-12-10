@@ -24,12 +24,15 @@ pub const text_fx = @import("text_fx.zig");
 pub const twin = @import("twin.zig");
 /// Binding `gk_motion` motions to node properties; see docs/motion.md.
 pub const motion_bind = @import("motion_bind.zig");
+/// Clip playback: handles, options, events; see docs/ui-stack.md, "Playing clips".
+pub const clip = @import("clip.zig");
 
 test {
     _ = zon;
     _ = fill;
     _ = @import("fill_test.zig");
     _ = @import("clip_test.zig");
+    _ = @import("clip_runtime_test.zig");
     _ = zon_edit;
     _ = @import("zon_edit_test.zig");
     _ = uib;

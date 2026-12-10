@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--runtime-texture NODE=FILE] [--rects OUT.json] [--font-sets SETS.zon --use-font-set NAME: also writes OUT-NAME.png after the switch, and --rects then describes the screen after it]\n");
+        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--runtime-texture NODE=FILE] [--rects OUT.json] [--clip NAME@SECONDS: the screen's clip NAME posed at SECONDS] [--font-sets SETS.zon --use-font-set NAME: also writes OUT-NAME.png after the switch, and --rects then describes the screen after it]\n");
         return 2;
     }
     const a = init.gpa;
@@ -31,6 +31,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var rects_path: ?[:0]const u8 = null;
     var font_sets_path: ?[:0]const u8 = null;
     var use_font_set: ?[:0]const u8 = null;
+    var clip_pose: ?struct { name: []const u8, seconds: f32 } = null;
     var background: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     var i: usize = 6;
     while (i < args.len) : (i += 2) {
@@ -57,6 +58,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
             font_sets_path = value;
         } else if (ui.schema.eql(key, "--use-font-set")) {
             use_font_set = value;
+        } else if (ui.schema.eql(key, "--clip")) {
+            const at = std.mem.lastIndexOfScalar(u8, value, '@') orelse return error.InvalidClip;
+            clip_pose = .{ .name = value[0..at], .seconds = try std.fmt.parseFloat(f32, value[at + 1 ..]) };
         } else if (ui.schema.eql(key, "--filter")) {
             if (!ui.schema.eql(value, "point") and !ui.schema.eql(value, "linear")) return error.InvalidFilter;
             linear = ui.schema.eql(value, "linear");
@@ -99,6 +103,14 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     screen.setZoom(zoom);
     screen.setScaler(scaler);
     screen.setSafeArea(safe);
+    if (clip_pose) |pose| {
+        const h = screen.playNamed(pose.name, .{}) catch |e| {
+            try err.print("--clip: no clip '{s}' that plays on its own in {s}\n", .{ pose.name, args[1] });
+            return e;
+        };
+        try screen.pause(h);
+        try screen.seek(h, pose.seconds, .{});
+    }
     const context = try render.OffscreenContext.open();
     defer context.close();
     var renderer = render.Renderer.init(a);

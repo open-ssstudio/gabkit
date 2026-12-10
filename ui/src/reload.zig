@@ -16,6 +16,7 @@ const schema = @import("schema.zig");
 const tree = @import("tree.zig");
 const uib = @import("uib.zig");
 const zon = @import("zon.zig");
+const clip = @import("clip.zig");
 
 const log = std.log.scoped(.ui_reload);
 
@@ -40,7 +41,8 @@ pub const Report = struct {
     generation: u32 = 0,
     bake_ns: u64 = 0,
     swap_ns: u64 = 0,
-    /// Selections, runtime writes, paint transforms, offsets and text arguments applied to the new tree.
+    /// Selections, runtime writes, paint transforms, offsets, text arguments, clips and bound motions applied to the new
+    /// tree.
     carried: u32 = 0,
     /// Carry-over records with no taker: the node is gone or no longer accepts the value.
     dropped: u32 = 0,
@@ -467,14 +469,33 @@ pub const HotReload = struct {
                 return error.Failed;
             };
             s.runtime.remember = true;
-            // Same bind table size as the old screen, so the game can bind its motions again in the callback.
+            // Same bind and clip tables as the old screen: its bound motions and clips move over.
             s.runtime.reserveMotionBinds(old.runtime.binds.len) catch |err| {
                 s.deinit();
                 return err;
             };
+            s.runtime.clips.reserve(s.runtime.a, @intCast(old.runtime.clips.players.len), @intCast(old.runtime.clips.events.len)) catch |err| {
+                s.deinit();
+                return err;
+            };
+            clip.inheritGenerations(&s.runtime, &old.runtime);
             news[made] = s;
             made += 1;
         }
+        var players: usize = 0;
+        var released_len: usize = 0;
+        for (h.entries.items) |e| {
+            players = @max(players, e.screen.runtime.clips.players.len);
+            released_len = @max(released_len, clip.releasedCapacity(&e.screen.runtime.clips));
+        }
+        const carried = try gpa.alloc(clip.Carried, players);
+        defer gpa.free(carried);
+        const released = try gpa.alloc(clip.Released, released_len);
+        defer gpa.free(released);
+        const paths = try gpa.alloc([]const u8, players);
+        defer gpa.free(paths);
+        var path_bytes: std.heap.ArenaAllocator = .init(gpa);
+        defer path_bytes.deinit();
         // Every new screen exists: only now touch the old ones, so a failed reload leaves them as they were.
         for (h.entries.items, news) |*e, *s| {
             const old = e.screen;
@@ -482,18 +503,35 @@ pub const HotReload = struct {
             // A reference equal to the old document default follows the new document canvas.
             const old_default = old.runtime.document.canvas orelse old.view.pixels;
             if (std.meta.eql(old.view.reference, old_default)) s.view.reference = s.runtime.document.canvas orelse old.view.pixels;
-            // Written values are read from the old tree: settle tweens so a mid-flight value is not carried. Motions bound
-            // to it end the same way: finite ones at their end value, endless ones where they stand, both carried as
-            // written values. The new screen starts with no bindings, but a table as big as the old one; the game starts
-            // its motions again. This runs before the fallible `carry`, which reads the settled values: if `carry` runs out
-            // of memory the reload fails and the old screens stay in use with their bound motions ended (as their
-            // transitions are) and the end values kept, not with the motions running.
-            old.runtime.settleMotions();
+            // Written values are read from the old tree: settle tweens so a mid-flight value is not carried. Every clip stops
+            // with its values restored, so no clip pose is carried as a written value; those on the screen root and on
+            // component instances play again on the new tree at the same time, on the node with the same path, and those
+            // on runtime items go with their items. This runs before the fallible `carry`: if it runs out of memory the
+            // reload fails and the old screens stay in use with their transitions finished and their clips stopped. Bound
+            // motions keep running and move to the new tree once every carry succeeded, onto the node with the same path.
+            const taken = clip.takeForReload(&old.runtime, carried, released);
+            if (taken.on_items != 0) {
+                log.info("{d} clip(s) on runtime items of \"{s}\" dropped with their items", .{ taken.on_items, e.name });
+                report.dropped += @intCast(taken.on_items);
+            }
+            for (carried[0..taken.carried], paths[0..taken.carried]) |c, *path| {
+                path.* = if (c.base == 0) "" else try path_bytes.allocator().dupe(u8, try pathOf(&old.runtime, old.runtime.slot(c.base).?, &scratch, gpa));
+            }
             _ = old.runtime.finishTransitions(null);
             try carry(&old.runtime, &s.runtime, gpa, &scratch, report);
+            for (carried[0..taken.carried], paths[0..taken.carried]) |c, path| {
+                const base: ?tree.Id = if (path.len == 0) 0 else s.runtime.find(path);
+                if (base != null and clip.carryTo(&s.runtime, c, base.?)) {
+                    report.carried += 1;
+                } else {
+                    log.info("clip \"{s}\" on \"{s}\" is gone from \"{s}\": dropped", .{ c.name, if (path.len == 0) "<root>" else path, e.name });
+                    report.dropped += 1;
+                }
+            }
             e.structure_changed = structureSignature(&old.runtime) != structureSignature(&s.runtime);
         }
         for (h.entries.items, news) |e, *s| {
+            moveBinds(&e.screen.runtime, &s.runtime, gpa, &scratch, report);
             // A screen attached to a `LocBridge` stays attached: the bridge points at the screen's address, which is kept, and the
             // language itself was carried to the new tree above.
             s.localizer = e.screen.localizer;
@@ -583,6 +621,28 @@ fn carry(old: *const tree.Tree, new: *tree.Tree, gpa: Allocator, scratch: *std.A
     }
     _ = new.finishTransitions(null);
     if (old.language.len != 0 or old.localize != null) new.setLocale(old.language, old.localize);
+}
+
+/// Moves the old tree's bound motions to the nodes with the same path in the new tree, where the node still takes the
+/// target the same way. The others are released (their motion is cancelled unless another tree holds it).
+fn moveBinds(old: *tree.Tree, new: *tree.Tree, gpa: Allocator, scratch: *std.ArrayList(u8), report: *Report) void {
+    for (old.binds[0..old.bind_len]) |b| {
+        const moved = blk: {
+            const index = old.slot(b.node) orelse break :blk false;
+            // Runtime items are not carried; the game adds them again.
+            if (index >= old.static_count) break :blk false;
+            const path = pathOf(old, index, scratch, gpa) catch break :blk false;
+            const id = new.find(path) orelse break :blk false;
+            break :blk new.adoptBind(b, id);
+        };
+        if (moved) {
+            report.carried += 1;
+        } else {
+            tree.Tree.releaseBind(b);
+            report.dropped += 1;
+        }
+    }
+    old.bind_len = 0;
 }
 
 fn modelHasTexture(model: uib.Model, name: []const u8) bool {
@@ -846,9 +906,10 @@ test "selected states, runtime text and scroll offsets survive when the path sti
     try testing.expectEqual(@as(u8, 100), screen.runtime.readNode(screen.runtime.find("Panel").?).?.p.alpha);
 }
 
-test "bound motions settle for a reload: a finished one keeps its end value, an endless one where it stood" {
+test "bound motions and clips survive a reload where their node path still exists" {
     var f = try Fixture.init();
     defer f.deinit();
+    f.transitions = ".clips = .{ .lift = .{ .length = 1, .tracks = .{ .{ \"Title\", .offset_y, .{ .{ .dur = 1, .to = -40 } } } } } },";
     try f.main("Hello", 100, "");
     var h = try f.open(testing.allocator, .{ .dir = "" });
     defer h.deinit();
@@ -862,24 +923,172 @@ test "bound motions settle for a reload: a finished one keeps its end value, an 
     try h.add(&screen, "Main", opts, null, null);
     try screen.reserveMotionBinds(4);
     const panel = screen.node(screen.runtime.find("Panel").?);
-    _ = try panel.tweenTo(&bank, .{ .property = .alpha }, 40, .{ .duration = 2 });
+    _ = try panel.tweenTo(&bank, .{ .property = .alpha }, 55, .{ .duration = 2 });
     _ = try panel.tweenTo(&bank, .scale_uniform, 3, .{ .duration = 1, .loops = .infinite, .loop_type = .yoyo });
+    const lift = try screen.playNamed("lift", .{});
+    _ = screen.step(0.5);
     _ = bank.step(0.5, 0.5);
     _ = screen.applyMotions();
     try f.main("Edited", 130, "");
     try testing.expectEqual(Outcome.reloaded, h.check());
     const now = &screen.runtime;
-    const node = now.readNode(now.find("Panel").?).?;
-    try testing.expectEqual(@as(u8, 40), node.p.alpha);
-    try testing.expectEqual(@as(f32, 2), node.paint.sx);
-    try testing.expectEqual(@as(usize, 0), now.bind_len);
-    _ = bank.step(0, 0);
-    try testing.expectEqual(@as(u32, 0), bank.used());
-    // The new screen's table is as big as the old one's: the reload callback can bind again.
+    try testing.expectEqual(@as(usize, 2), now.bind_len);
+    // The clip goes on from the same time on the new tree, under the same handle.
+    const title = now.find("Title").?;
+    try testing.expectEqual(@as(f32, -20), now.readNode(title).?.paint.dy);
+    try testing.expectEqual(@as(?f32, 0.5), screen.clipTime(lift));
+    _ = screen.step(0.5);
+    try testing.expectEqual(@as(f32, -40), now.readNode(title).?.paint.dy);
     try testing.expectEqual(@as(usize, 4), now.binds.len);
-    const again = screen.node(now.find("Panel").?);
-    _ = try again.tweenTo(&bank, .{ .property = .alpha }, 90, .{ .duration = 2 });
-    try testing.expect(again.motionBound(.{ .property = .alpha }));
+    // Both motions go on writing to the new tree's node.
+    _ = bank.step(1.5, 1.5);
+    _ = screen.applyMotions();
+    const node = now.readNode(now.find("Panel").?).?;
+    try testing.expectEqual(@as(u8, 55), node.p.alpha);
+    try testing.expectEqual(@as(f32, 1), node.paint.sx);
+    try testing.expectEqual(@as(usize, 1), now.bind_len);
+}
+
+/// A screen with the reload fixture's `Main` and clips: `chain` (Title offset, then `turn`, Title rotation), `glow` (Title
+/// alpha from 0, played by the `mode.lit` state), and a `Chip` instance whose `pop` fades its Face.
+const ClipReload = struct {
+    f: Fixture,
+    h: HotReload,
+    fake: FakeEngine,
+    screen: host.Screen,
+    edits: u32 = 0,
+
+    const clips =
+        \\.transitions = .{ .mode = .{ .states = .{ .lit = .{ .clip = "glow" } } } },
+        \\.clips = .{
+        \\  .chain = .{ .length = 0.5, .tracks = .{ .{ "Title", .offset_y, .{ .{ .dur = 0.5, .to = -40 } } } }, .then = "turn" },
+        \\  .turn = .{ .length = 1, .tracks = .{ .{ "Title", .rotation, .{ .{ .dur = 1, .to = 90 } } } } },
+        \\  .glow = .{ .length = 1, .tracks = .{ .{ "Title", .alpha, .{ .{ .dur = 1, .from = 0, .to = 255 } } } } },
+        \\},
+    ;
+
+    fn init(r: *ClipReload) !void {
+        r.f = try Fixture.init();
+        errdefer r.f.deinit();
+        r.edits = 0;
+        r.f.transitions = clips;
+        try r.f.write("Chip.ui.zon",
+            \\.{ .kind = .component, .name = "Chip",
+            \\  .root = .{ .name = "Chip", .size = .{ .w = 10, .h = 10 }, .children = .{ .{ .name = "Face", .size = .{ .w = 10, .h = 10 } } } },
+            \\  .clips = .{ .pop = .{ .length = 1, .tracks = .{ .{ "Face", .alpha, .{ .{ .dur = 1, .from = 0, .to = 200 } } } } } },
+            \\}
+        );
+        try r.f.main("Hello", 100, ".{ .name = \"Chip\", .instance = \"Chip\" },");
+        r.h = try r.f.open(testing.allocator, .{ .dir = "" });
+        errdefer r.h.deinit();
+        r.fake = .{ .known = &.{"ui"} };
+        r.screen = try r.h.project().create(testing.allocator, "Main", r.fake.options());
+        errdefer r.screen.deinit();
+        try r.h.add(&r.screen, "Main", r.fake.options(), null, null);
+    }
+
+    fn deinit(r: *ClipReload) void {
+        r.screen.deinit();
+        r.h.deinit();
+        r.f.deinit();
+    }
+
+    fn reload(r: *ClipReload) !void {
+        r.edits += 1;
+        try r.f.main(if (r.edits % 2 == 1) "Edited" else "Again", 130, ".{ .name = \"Chip\", .instance = \"Chip\" },");
+        try testing.expectEqual(Outcome.reloaded, r.h.check());
+    }
+
+    fn paint(r: *ClipReload, path: []const u8) tree.PaintTransform {
+        return r.screen.runtime.readNode(r.screen.runtime.find(path).?).?.paint;
+    }
+
+    fn alpha(r: *ClipReload, path: []const u8) u8 {
+        return r.screen.runtime.readNode(r.screen.runtime.find(path).?).?.p.alpha;
+    }
+};
+
+test "a reload carries a then chain at the clip it reached, with the earlier clip's end pose and its restore" {
+    var r: ClipReload = undefined;
+    try r.init();
+    defer r.deinit();
+    const h = try r.screen.playNamed("chain", .{});
+    _ = r.screen.step(0.75);
+    try testing.expectEqual(@as(f32, -40), r.paint("Title").dy);
+    try r.reload();
+    try testing.expectEqual(@as(f32, -40), r.paint("Title").dy);
+    try testing.expectApproxEqAbs(@as(f32, 22.5), r.paint("Title").rotation, 1e-3);
+    try testing.expectEqual(@as(?f32, 0.25), r.screen.clipTime(h));
+    try testing.expect(r.screen.stop(h, true));
+    try testing.expectEqual(@as(f32, 0), r.paint("Title").dy);
+    try testing.expectEqual(@as(f32, 0), r.paint("Title").rotation);
+}
+
+test "a reload keeps what other writers took from a clip" {
+    var r: ClipReload = undefined;
+    try r.init();
+    defer r.deinit();
+    const title = r.screen.runtime.find("Title").?;
+    _ = try r.screen.playNamed("chain", .{});
+    _ = r.screen.step(0.25);
+    try r.screen.node(title).setPaintChannels(.{ .offset = true }, .{ .dy = 7 });
+    try r.reload();
+    _ = r.screen.step(0.1);
+    try testing.expectEqual(@as(f32, 7), r.paint("Title").dy);
+}
+
+test "a value another writer took before a then hand-off stays released across a reload" {
+    var r: ClipReload = undefined;
+    try r.init();
+    defer r.deinit();
+    const title = r.screen.runtime.find("Title").?;
+    const h = try r.screen.playNamed("chain", .{});
+    _ = r.screen.step(0.25);
+    try r.screen.node(title).setPaintChannels(.{ .offset = true }, .{ .dy = 7 });
+    _ = r.screen.step(0.5);
+    try r.reload();
+    try testing.expectEqual(@as(f32, 7), r.paint("Title").dy);
+    _ = r.screen.step(0.1);
+    try testing.expectEqual(@as(f32, 7), r.paint("Title").dy);
+    try testing.expect(r.screen.stop(h, true));
+    try testing.expectEqual(@as(f32, 7), r.paint("Title").dy);
+    try testing.expectEqual(@as(f32, 0), r.paint("Title").rotation);
+}
+
+test "a reload carries a clip on a component instance by its path, without carrying its pose as a written value" {
+    var r: ClipReload = undefined;
+    try r.init();
+    defer r.deinit();
+    const h = try r.screen.playNamed("pop", .{ .on = r.screen.runtime.find("Chip").? });
+    _ = r.screen.step(0.5);
+    try testing.expectEqual(@as(u8, 100), r.alpha("Chip/Face"));
+    try r.reload();
+    try testing.expectEqual(@as(u8, 100), r.alpha("Chip/Face"));
+    _ = r.screen.step(0.25);
+    try testing.expectEqual(@as(u8, 150), r.alpha("Chip/Face"));
+    try testing.expect(r.screen.stop(h, true));
+    try testing.expectEqual(@as(u8, 255), r.alpha("Chip/Face"));
+}
+
+test "a reload replaces the state clip the replayed selection started, and stale handles stay stale" {
+    var r: ClipReload = undefined;
+    try r.init();
+    defer r.deinit();
+    // A handle stopped before a reload never names a clip played after it.
+    const gone = try r.screen.playNamed("turn", .{});
+    try testing.expect(r.screen.stop(gone, true));
+    try r.reload();
+    const next = try r.screen.playNamed("turn", .{});
+    try testing.expectEqual(gone.slot, next.slot);
+    try testing.expect(r.screen.clipStatus(gone) == null);
+    try testing.expect(r.screen.stop(next, true));
+    try r.screen.node(0).setState("mode", "lit");
+    _ = r.screen.step(0.5);
+    try r.reload();
+    try testing.expect(r.alpha("Title") > 100 and r.alpha("Title") < 150);
+    // Leaving the state restores the authored alpha, not the start pose of the replayed clip.
+    try r.screen.node(0).setState("mode", "dim");
+    try testing.expectEqual(@as(u8, 255), r.alpha("Title"));
 }
 
 const FakeCatalog = struct {
