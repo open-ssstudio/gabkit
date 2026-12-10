@@ -1067,6 +1067,7 @@ pub const Agent = struct {
                 };
                 return a.done();
             },
+            .clip => |c| return a.clipStep(c),
             .log => |m| {
                 std.debug.print("{s}: {s}\n", .{ if (a.live_step) "agent" else a.script_name, m });
                 if (live_on) control.logLine(m);
@@ -1207,6 +1208,45 @@ pub const Agent = struct {
             a.current = null;
         }
         return false;
+    }
+
+    /// The registered screen and the instance root (null for the screen's own) a clip is meant for: the node `on` names, or
+    /// else the first screen whose document has a clip `name`. Failures are recorded and return null.
+    fn clipOwner(a: *Agent, c: format.ClipStep) ?struct { screen: *ui.Screen, on: ?ui.tree.Id } {
+        if (c.on) |path| {
+            const found = a.find(path) orelse {
+                a.fail("clip \"{s}\": no node \"{s}\"", .{ c.name, path });
+                return null;
+            };
+            return .{ .screen = found.screen, .on = found.id };
+        }
+        for (a.screens.items) |entry| {
+            if (entry.screen.hasClip(c.name, null)) return .{ .screen = entry.screen, .on = null };
+        }
+        a.fail("clip \"{s}\": no screen has a clip of that name that plays on its own", .{c.name});
+        return null;
+    }
+
+    /// `play` starts the clip and leaves it to the game's time. `seek` poses it and holds it there, starting it paused when
+    /// it does not play yet, so a shot after it shows that time whatever the frame rate.
+    fn clipStep(a: *Agent, c: format.ClipStep) bool {
+        const owner = a.clipOwner(c) orelse return false;
+        const screen = owner.screen;
+        const handle = switch (c.action) {
+            .play => screen.playNamed(c.name, .{ .start_at = c.at, .speed = c.speed, .on = owner.on }),
+            .seek => if (screen.clipHandle(c.name, owner.on)) |h| h else screen.playNamed(c.name, .{ .on = owner.on }),
+        } catch |failure| {
+            a.fail("clip \"{s}\": {s}", .{ c.name, hostlog.errorText(failure) });
+            return false;
+        };
+        if (c.action == .seek) {
+            screen.pause(handle) catch {};
+            screen.seek(handle, c.at, .{}) catch |failure| {
+                a.fail("clip \"{s}\": {s}", .{ c.name, hostlog.errorText(failure) });
+                return false;
+            };
+        }
+        return a.done();
     }
 
     fn done(a: *Agent) bool {
@@ -1703,6 +1743,131 @@ test "a screen name prefixes paths when given" {
     try std.testing.expect(a.find("Mainly/Box") == null);
     a.removeScreen(&ts.screen);
     try std.testing.expect(a.find("Main/Box") == null);
+}
+
+/// A baked screen with clips, for the clip steps: `Hud` has the clips `drop` and `loopy`, and a component instance `Card` whose
+/// document has the clip `pop`.
+const ClipUi = struct {
+    arena: std.heap.ArenaAllocator,
+    bytes: []align(8) u8,
+    project: ui.Project,
+    screen: ui.Screen,
+
+    const hud =
+        \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 200 },
+        \\  .root = .{ .name = "Root", .children = .{
+        \\    .{ .name = "Box", .size = .{ .w = 40, .h = 40 } },
+        \\    .{ .name = "Card", .instance = "Card" },
+        \\  } },
+        \\  .clips = .{
+        \\    .drop = .{ .length = 1, .tracks = .{ .{ "Box", .offset_y, .{ .{ .dur = 1, .from = 0, .to = 100 } } } } },
+        \\    .loopy = .{ .length = 1, .loop = true, .tracks = .{ .{ "Box", .rotation, .{ .{ .dur = 1, .from = 0, .to = 90 } } } } },
+        \\  },
+        \\}
+    ;
+    const card =
+        \\.{ .name = "Card", .kind = .component,
+        \\  .root = .{ .name = "Card", .size = .{ .w = 10, .h = 10 }, .children = .{ .{ .name = "Face", .size = .{ .w = 10, .h = 10 } } } },
+        \\  .clips = .{ .pop = .{ .length = 0.5, .tracks = .{ .{ "Face", .scale, .{ .{ .dur = 0.5, .from = 0, .to = 1 } } } } } },
+        \\}
+    ;
+
+    fn init(c: *ClipUi) !void {
+        const gpa = std.testing.allocator;
+        c.arena = .init(gpa);
+        errdefer c.arena.deinit();
+        var diag: ui.zon.Diagnostics = .{ .arena = c.arena.allocator() };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const palette = try ui.bake.readPalette(&diag, "palette.json", "{}");
+        const inputs = [_]ui.bake.Input{
+            .{ .path = "Hud.ui.zon", .document = try ui.zon.parse(gpa, "Hud.ui.zon", hud, &diag) },
+            .{ .path = "Card.ui.zon", .document = try ui.zon.parse(gpa, "Card.ui.zon", card, &diag) },
+        };
+        const model = try ui.bake.build(gpa, &diag, std.testing.io, tmp.dir, &inputs, palette);
+        c.bytes = try ui.uib.write(gpa, model);
+        errdefer gpa.free(c.bytes);
+        c.project = try ui.Project.load(gpa, c.bytes);
+        errdefer c.project.deinit();
+        c.screen = try c.project.create(gpa, "Hud", .{ .pixels = .{ 100, 200 } });
+    }
+
+    fn deinit(c: *ClipUi) void {
+        c.screen.deinit();
+        c.project.deinit();
+        std.testing.allocator.free(c.bytes);
+        c.arena.deinit();
+    }
+};
+
+test "clip steps play a clip, pose it and hold it, on the screen or on a component instance" {
+    var cu: ClipUi = undefined;
+    try cu.init();
+    defer cu.deinit();
+    var a: Agent = .{ .hz = 60 };
+    defer a.deinit();
+    try a.setScript("clips.zon",
+        \\.{ .steps = .{
+        \\    .{ .clip = .{ .action = .seek, .name = "drop", .at = 0.5 } },
+        \\    .{ .clip = .{ .name = "loopy", .at = 0.25 } },
+        \\    .{ .clip = .{ .action = .seek, .name = "pop", .at = 0.25, .on = "Card" } },
+        \\} }
+    );
+    try a.addScreen(null, &cu.screen);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, a.status);
+    const box = &cu.screen.runtime.nodes[cu.screen.runtime.slot(cu.screen.runtime.find("Box").?).?];
+    // Seek poses the clip, holds it paused at that time and does not advance with the game.
+    const drop = cu.screen.clipHandle("drop", null).?;
+    try std.testing.expectEqual(ui.clip.Status.paused, cu.screen.clipStatus(drop).?);
+    try std.testing.expectEqual(@as(f32, 0.5), cu.screen.clipTime(drop).?);
+    _ = cu.screen.step(1);
+    try std.testing.expectEqual(@as(f32, 0.5), cu.screen.clipTime(drop).?);
+    try std.testing.expectEqual(@as(f32, 50), box.paint.dy);
+    // Play starts at `at` and runs with the screen's step.
+    const loopy = cu.screen.clipHandle("loopy", null).?;
+    try std.testing.expectEqual(ui.clip.Status.playing, cu.screen.clipStatus(loopy).?);
+    try std.testing.expectEqual(@as(f32, 0.25), cu.screen.clipTime(loopy).?);
+    // A component instance's clip is found through its root node, and is not the screen's.
+    const card = cu.screen.runtime.find("Card").?;
+    try std.testing.expect(cu.screen.clipHandle("pop", card) != null);
+    try std.testing.expect(cu.screen.clipHandle("pop", null) == null);
+    try std.testing.expect(cu.screen.hasClip("pop", card) and !cu.screen.hasClip("pop", null));
+}
+
+test "the script clipShotScenes writes loads, and its shot is named like the scene" {
+    var a: Agent = .{ .hz = 60 };
+    defer a.deinit();
+    try a.setScript("clip-intro-0200ms.zon", ".{ .seed = 1, .steps = .{ .{ .clip = .{ .action = .seek, .name = \"intro\", .at = 0.2, .on = \"Hud/Card\" } }, .{ .wait_frames = 1 }, .{ .shot = \"intro-0200ms.png\" }, .quit } }\n");
+    try std.testing.expectEqual(format.ClipStep.Action.seek, a.steps[0].clip.action);
+    try std.testing.expectEqual(@as(f32, 0.2), a.steps[0].clip.at);
+}
+
+test "a clip step with an unknown clip or node fails the script with a message" {
+    var cu: ClipUi = undefined;
+    try cu.init();
+    defer cu.deinit();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ ".{ .steps = .{ .{ .clip = .{ .name = \"nope\" } } } }", "clip \"nope\": no screen has a clip of that name that plays on its own" },
+        .{ ".{ .steps = .{ .{ .clip = .{ .name = \"pop\", .on = \"Missing\" } } } }", "clip \"pop\": no node \"Missing\"" },
+        .{ ".{ .steps = .{ .{ .clip = .{ .name = \"drop\", .on = \"Box\" } } } }", "clip \"drop\": UnknownNode" },
+    }) |case| {
+        var a: Agent = .{ .hz = 60 };
+        defer a.deinit();
+        try a.setScript("bad.zon", case[0]);
+        try a.addScreen(null, &cu.screen);
+        var seen: std.ArrayList(Seen) = .empty;
+        defer seen.deinit(std.testing.allocator);
+        try drive(&a, 10, &seen);
+        try std.testing.expectEqual(Agent.Status.failed, a.status);
+        try std.testing.expectEqualStrings(case[1], a.message());
+    }
+    var a: Agent = .{ .hz = 60 };
+    defer a.deinit();
+    try std.testing.expectError(error.InvalidScript, a.setScript("bad.zon", ".{ .steps = .{ .{ .clip = .{ .name = \"\" } } } }"));
+    try std.testing.expectError(error.InvalidScript, a.setScript("bad.zon", ".{ .steps = .{ .{ .clip = .{ .name = \"drop\", .at = -1 } } } }"));
 }
 
 const Marks = struct {

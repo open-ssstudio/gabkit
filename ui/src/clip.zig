@@ -1167,6 +1167,15 @@ pub fn statusOf(t: *const Tree, h: Handle) ?Status {
     return t.clips.players[slot].status;
 }
 
+/// The handle of the clip `index` (an index in `Model.clips`) playing, paused or held on `base` (0 for the screen's own
+/// clips), or null. For tools that pose a clip they did not start (`gk-ctl ui clip seek`).
+pub fn handleFor(t: *const Tree, base: Id, index: u32) ?Handle {
+    for (t.clips.players, 0..) |p, slot| {
+        if (p.live and p.base == base and p.played == index and p.category == null) return t.clips.handleOf(slot);
+    }
+    return null;
+}
+
 /// Advances every playing clip by `dt` seconds and writes what changed. Allocation-free. Zero, negative and NaN steps
 /// do nothing; infinity skips every clip that ends to its end.
 pub fn step(t: *Tree, dt: f32) void {

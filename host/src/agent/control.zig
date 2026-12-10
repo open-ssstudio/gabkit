@@ -553,6 +553,13 @@ pub const Control = struct {
                     c.state = .step;
                 },
             },
+            .clip => if (std.mem.eql(u8, r.action orelse "", "list")) c.clipList(a, r) else switch (protocol.toStep(cmd, r)) {
+                .bad => |message| c.fail(.invalid_arg, "{s}", .{message}),
+                .step => |step| {
+                    a.beginLive(step);
+                    c.state = .step;
+                },
+            },
             .call => {
                 const name = r.name orelse return c.fail(.invalid_arg, "call needs a name", .{});
                 if (a.findAction(name)) |action| {
@@ -647,6 +654,35 @@ pub const Control = struct {
         if (a.fixed_hz) |hz| r.print(",\"fixed_hz\":{d}", .{hz}) else r.raw(",\"fixed_hz\":null");
         if (a.heldText().len != 0) r.print(",\"failure\":{f}", .{Json{ .s = a.heldText() }});
         r.end();
+    }
+
+    /// `clip` with action `list`: the clips of every screen, or of the component instance `path` names, with the time and
+    /// state of the ones that play.
+    fn clipList(c: *Control, a: *Agent, req: *const protocol.Request) void {
+        const found: ?Agent.Found = if (req.path) |path| (a.find(path) orelse return c.failNodeMissing(path)) else null;
+        var r = c.reply(true);
+        r.raw(",\"clips\":[");
+        var first = true;
+        if (found) |f| {
+            writeClips(&r, f.screen, req.path.?, f.id, &first);
+        } else for (a.screens.items) |entry| writeClips(&r, entry.screen, entry.name orelse "", null, &first);
+        r.raw("]");
+        r.end();
+    }
+
+    fn writeClips(r: *Reply, screen: *ui.Screen, name: []const u8, on: ?ui.tree.Id, first: *bool) void {
+        const doc = screen.clipDocument(on) orelse return;
+        const model = screen.runtime.model;
+        const d = model.documents[doc];
+        for (d.clip_names, 0..) |clip_name, i| {
+            const clip = model.clips[d.first_clip + i];
+            r.print("{s}{{\"screen\":{f},\"name\":{f},\"length\":{d},\"loop\":{}", .{ if (first.*) "" else ",", Json{ .s = name }, Json{ .s = clip_name }, clip.length, clip.loop });
+            first.* = false;
+            if (screen.clipHandle(clip_name, on)) |h| {
+                r.print(",\"state\":\"{s}\",\"time\":{d}", .{ @tagName(screen.clipStatus(h).?), screen.clipTime(h).? });
+            } else r.raw(",\"state\":\"idle\"");
+            r.raw("}");
+        }
     }
 
     fn commands(c: *Control, a: *Agent, req: *const protocol.Request) void {
