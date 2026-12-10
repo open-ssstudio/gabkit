@@ -1085,13 +1085,21 @@ pub const Tree = struct {
             t.cancelTween(written, write.prop);
             if (write.prop == .layout) t.cancelTween(written, .gap);
         }
-        // A transition that names a clip applies the state's values at once and plays the clip over them.
+        // A transition that names a clip applies the state's values at once and plays the clip over them; a node it
+        // hides stays visible until the clip ends.
+        var clip_hold: f32 = 0;
         const tween = for (selections) |selection| {
-            if (findTransition(t.model, t.nodes[id].state_doc, selection)) |declared|
+            if (findTransition(t.model, t.nodes[id].state_doc, selection)) |declared| {
+                if (declared.clip.len != 0) clip_hold = clip.holdLength(t, id, declared.clip);
                 break if (declared.instant() or declared.clip.len != 0) null else declared;
+            }
         } else null;
         for (t.pending_ids.items, t.pending.items) |target, p| {
-            if (tween) |spec| t.commitTween(target, spec, p) else t.commit(target, t.nodes[target].p, p);
+            if (tween) |spec| {
+                t.commitTween(target, spec, p, false);
+            } else if (clip_hold > 0) {
+                t.commitTween(target, .{ .duration_ms = clip_hold * 1000 }, p, true);
+            } else t.commit(target, t.nodes[target].p, p);
         }
         if (t.clips.players.len != 0) for (selections) |selection| {
             const canonical = canonicalSelection(t.model, t.nodes[id].state_doc, selection) orelse continue;
@@ -1102,15 +1110,16 @@ pub const Tree = struct {
     }
 
     /// Commit a state's values, starting a tween for each property that interpolates and applying the rest now.
-    /// Visibility turning off is held until the tween ends. A property whose tween cannot start is applied now.
-    fn commitTween(t: *Tree, target: Index, spec: schema.Transition, new: schema.Node) void {
+    /// Visibility turning off is held until the tween ends. A property whose tween cannot start is applied now. With
+    /// `hold_only` (a state that plays a clip) only that hold starts, for the clip's length.
+    fn commitTween(t: *Tree, target: Index, spec: schema.Transition, new: schema.Node, hold_only: bool) void {
         const old = t.nodes[target].p;
         const id = t.publicId(target);
         var now = new;
         var started: [schema.property_count]schema.Property = undefined;
         var started_len: usize = 0;
         for (std.enums.values(schema.Property)) |prop| {
-            if (prop == .state) continue;
+            if (prop == .state or (hold_only and prop != .visible)) continue;
             const to = schema.property(new, prop) orelse continue;
             const from = schema.property(old, prop) orelse continue;
             if (schema.equal(from, to)) continue;
@@ -1444,6 +1453,8 @@ pub const Tree = struct {
         moved.node = node_id;
         t.binds[t.bind_len] = moved;
         t.bind_len += 1;
+        // The bind outlived the reload, so it is newer than any clip the reload carried: it keeps its values.
+        clip.release(t, node_id, clip.bindBits(b.target.channel()), null);
         return true;
     }
 
@@ -1709,9 +1720,11 @@ pub const Tree = struct {
         t.setResolvedValue(index, tw.prop, value) catch {};
     }
 
-    /// Whether a tween is running on `root` or a descendant, or anywhere when `root` is null.
+    /// Whether a tween, or a clip a state played (its own length, not a `then` clip after it), is running on `root` or a
+    /// descendant, or anywhere when `root` is null.
     pub fn transitioning(t: *const Tree, root: ?Id) bool {
         const top = if (root) |id| (t.slot(id) orelse return false) else null;
+        if (clip.stateClipRunning(t, top)) return true;
         for (t.tweens[0..t.tween_len]) |tw| {
             const index = t.slot(tw.node) orelse continue;
             if (top == null or t.within(index, top.?)) return true;

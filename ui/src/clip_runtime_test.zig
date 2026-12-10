@@ -21,8 +21,14 @@ const source =
     \\    .{ .name = "Sparks", .particles = .{ .effect = "sparks", .play = false } },
     \\    .{ .name = "Card", .instance = "Card" },
     \\  } },
-    \\  .states = .{ .look = .{ .shown = .{ .{ "Box", .x, 5 } }, .hidden = .{ .{ "Box", .x, 0 } }, .plain = .{ .{ "Box", .x, 9 } } } },
-    \\  .transitions = .{ .look = .{ .states = .{ .shown = .{ .clip = "drop" }, .hidden = .{ .clip = "lift" } } } },
+    \\  .states = .{
+    \\    .look = .{ .shown = .{ .{ "Box", .x, 5 } }, .hidden = .{ .{ "Box", .x, 0 } }, .plain = .{ .{ "Box", .x, 9 } } },
+    \\    .view = .{ .open = .{ .{ "Box", .visible, true } }, .closed = .{ .{ "Box", .visible, false } } },
+    \\  },
+    \\  .transitions = .{
+    \\    .look = .{ .states = .{ .shown = .{ .clip = "drop" }, .hidden = .{ .clip = "lift" } } },
+    \\    .view = .{ .states = .{ .closed = .{ .clip = "lift" } } },
+    \\  },
     \\  .events = .{ "land", "done" },
     \\  .clips = .{
     \\    .drop = .{
@@ -40,6 +46,7 @@ const source =
     \\    .idle = .{ .length = 0.5, .loop = true, .tracks = .{ .{ "Box", .rotation, .{ .{ .dur = 0.5, .wobble = .{ .amount = 5, .hz = 2 } } } } } },
     \\    .lift = .{ .length = 0.4, .tracks = .{ .{ "Box", .offset_y, .{ .{ .dur = 0.4, .to = -50 } } } } },
     \\    .shake = .{ .length = 0.5, .tracks = .{ .{ "Box", .offset, .{ .{ .dur = 0.5, .shake = .{ .amount = .{ 4, 4 }, .hz = 30 } } } } } },
+    \\    .fade = .{ .length = 0.5, .tracks = .{ .{ "Box", .alpha, .{ .{ .dur = 0.5, .to = 0 } } } } },
     \\  },
     \\}
 ;
@@ -116,7 +123,7 @@ fn bakeErrors(arena: *std.heap.ArenaAllocator, text: [:0]const u8) ![]const []co
     }
 }
 
-const Clip = enum(u32) { drop, idle, lift, shake };
+const Clip = enum(u32) { drop, idle, lift, shake, fade };
 
 fn approx(expected: f32, actual: f32) !void {
     try testing.expectApproxEqAbs(expected, actual, 1e-4);
@@ -390,4 +397,90 @@ test "playing a clip again restarts it from the authored values, which a stop wi
     try testing.expect(s.stop(again, true));
     try testing.expectEqual(@as(u8, 255), box.p.alpha);
     try approx(0, box.paint.dy);
+}
+
+test "a then chain restores the authored screen: on stop, on a restart and on a state switch" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const box = f.node("Box");
+    const bar = f.node("Bar");
+    const authored_fill = bar.p.fill.?.amount;
+    // drop ends at 1 and hands over to idle, which keys only the rotation.
+    const h = try s.play(Clip.drop, .{});
+    _ = s.step(1.1);
+    try testing.expectEqual(@as(u8, 100), box.p.alpha);
+    try approx(0.25, bar.p.fill.?.amount);
+    try testing.expect(box.paint.rotation != 0);
+    try testing.expect(s.stop(h, true));
+    try testing.expectEqual(@as(u8, 255), box.p.alpha);
+    try approx(authored_fill, bar.p.fill.?.amount);
+    try approx(0, box.paint.dy);
+    try approx(0, box.paint.rotation);
+    try approx(1, box.paint.sy);
+    // A restart after the chain moved on starts from the authored values again.
+    _ = try s.play(Clip.drop, .{});
+    _ = s.step(1.1);
+    const again = try s.play(Clip.drop, .{});
+    try testing.expectEqual(@as(u8, 255), box.p.alpha);
+    try approx(authored_fill, bar.p.fill.?.amount);
+    _ = s.stop(again, true);
+    // A state whose clip chained on is switched off the same way.
+    try s.node(0).setState("look", "shown");
+    _ = s.step(1.1);
+    try s.node(0).setState("look", "plain");
+    try testing.expectEqual(@as(u8, 255), box.p.alpha);
+    try approx(authored_fill, bar.p.fill.?.amount);
+    try approx(0, box.paint.rotation);
+}
+
+test "a clip that takes a value from another clip restores the authored value, not the other clip's pose" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const box = f.node("Box");
+    const drop = try s.play(Clip.drop, .{});
+    _ = s.step(0.25);
+    try testing.expect(box.p.alpha < 255);
+    const fade = try s.play(Clip.fade, .{});
+    _ = s.step(0.25);
+    try testing.expect(s.stop(fade, true));
+    try testing.expectEqual(@as(u8, 255), box.p.alpha);
+    _ = s.stop(drop, true);
+}
+
+test "a state that hides a node with a clip keeps it visible until the clip ends, and transitioning says so" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const id = s.runtime.find("Box").?;
+    // A view navigator hides a view by selecting its hidden state, then waits for `transitioning(view)`.
+    try s.node(0).setState("view", "closed");
+    try testing.expect(s.runtime.nodes[id].p.visible);
+    try testing.expect(s.transitioning(0) and s.transitioning(id));
+    _ = s.step(0.2);
+    try testing.expect(s.runtime.nodes[id].p.visible and s.transitioning(0));
+    try approx(-25, s.runtime.nodes[id].paint.dy);
+    _ = s.step(0.25);
+    try testing.expect(!s.runtime.nodes[id].p.visible);
+    try testing.expect(!s.transitioning(0));
+    // A state clip counts for its own length only, not for the looping clip its `then` starts.
+    try s.node(0).setState("look", "shown");
+    try testing.expect(s.transitioning(0));
+    _ = s.step(1.1);
+    try testing.expect(!s.transitioning(0));
+}
+
+test "a skip and a seek report keys without starting their particle bursts" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const h = try s.play(Clip.drop, .{});
+    try s.seek(h, 0.9, .{ .events = true });
+    try testing.expect(s.pollClipEvent().?.burst == null);
+    try testing.expectEqual(@as(usize, 0), s.runtime.clips.takeBursts().len);
+    try s.seek(h, 0, .{});
+    try s.skip(h);
+    try testing.expect(s.pollClipEvent().?.burst == null);
+    try testing.expectEqual(@as(usize, 0), s.runtime.clips.takeBursts().len);
 }

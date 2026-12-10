@@ -5,9 +5,14 @@
 //!
 //! A track's value is a pure function of the clip time, so play, seek, reverse and scrub need no other state: the tween
 //! block that started last at or before the time (holding its `to` after it ends; before the first tween, that tween's
-//! `from`, or the value at play when the first tween is a step), plus every oscillation block running at that time.
-//! Per-track cursors only make finding that block cheap. A loaded blob was checked by the reader, so nothing is checked
-//! per frame, and nothing allocates after the table is made.
+//! `from`, or the track's base when the first tween is a step), plus every oscillation block running at that time. The
+//! base is the node's value when the clip started for a property, and rest (no offset, scale 1...) for a paint target.
+//! Per-track cursors make finding those blocks and the keys cheap: a frame walks no block or key list. A loaded blob was
+//! checked by the reader, so nothing is checked per frame, and nothing allocates after the table is made.
+//!
+//! Restoring (`stop(restore)`, a state switch, a restart) puts back the authored screen: each track keeps the value to
+//! restore (`rest`), which a `then` chain hands from clip to clip, and the tracks a clip of the chain no longer keys stay
+//! on the player's restore list until the chain stops.
 const std = @import("std");
 const schema = @import("schema.zig");
 const uib = @import("uib.zig");
@@ -27,7 +32,7 @@ const none: u32 = std.math.maxInt(u32);
 
 /// Players a tree holds until `Screen.reserveClips` raises it.
 pub const default_players: u32 = 16;
-/// Clip events that wait to be polled before new ones are dropped.
+/// Clip events that wait to be polled; while the queue is full, new ones are dropped.
 pub const default_events: u32 = 32;
 /// Particle starts from keys that wait for the next `gk_ui_fx.Fx.step`.
 pub const burst_capacity = 16;
@@ -114,12 +119,34 @@ const TrackState = struct {
     /// Clip time at which the last block ends.
     end: f32 = 0,
     pivot: ?[2]f32 = null,
-    /// The value restored by `stop(restore)`: the node's value at play for a property, the neutral value for a paint
-    /// target.
+    /// The first block that may be an oscillation still running, and the latest end of the oscillations before it:
+    /// a frame adds the oscillations from there to `cursor` only.
+    osc_from: u32 = 0,
+    osc_ended: f32 = -std.math.inf(f32),
+    /// The value restored by `stop(restore)`: the authored one (the node's value when the chain or the writer it took
+    /// the value from started) for a property, rest for a paint target.
     rest: [4]f32 = @splat(0),
+    /// Where the track's value starts from: the node's value at play for a property, rest for a paint target.
+    base: [4]f32 = @splat(0),
     /// The node's value at play, where a capturing tween starts.
     capture: [4]f32 = @splat(0),
     last: [4]f32 = @splat(0),
+};
+
+/// A value an earlier clip of a `then` chain wrote that the clip playing now does not key: restored with the chain.
+const Orphan = struct {
+    node: u32,
+    target: Target,
+    owned: bool = true,
+    /// The clip turned the node about its own pivot: a restore takes it back.
+    pivot: bool = false,
+    rest: [4]f32,
+};
+
+/// A value a carried clip no longer owned (another writer took it), by node and target.
+pub const Released = struct {
+    node: u32,
+    target: Target,
 };
 
 const Player = struct {
@@ -142,6 +169,8 @@ const Player = struct {
     order: u64 = 0,
     /// For a clip a state transition played: the state category (borrowed from the model). Null for `play`.
     category: ?[]const u8 = null,
+    /// Entries of the player's restore list (`Table.orphans`).
+    orphan_len: u32 = 0,
 };
 
 pub const Table = struct {
@@ -149,6 +178,9 @@ pub const Table = struct {
     /// `stride` track states per player.
     tracks: []TrackState = &.{},
     stride: u32 = 0,
+    /// `orphan_stride` restore list entries per player: the tracks of every clip of the longest `then` chain.
+    orphans: []Orphan = &.{},
+    orphan_stride: u32 = 0,
     events: []Event = &.{},
     event_head: u32 = 0,
     event_len: u32 = 0,
@@ -171,6 +203,19 @@ pub const Table = struct {
         for (model.clips) |c| stride = @max(stride, c.tracks.len);
         var table: Table = .{ .stride = stride };
         errdefer table.deinit(a);
+        const seen = try a.alloc(bool, model.clips.len);
+        defer a.free(seen);
+        for (model.clips, 0..) |c, i| {
+            if (c.then == uib.no_index) continue;
+            @memset(seen, false);
+            var sum: u32 = 0;
+            var at: u32 = @intCast(i);
+            while (at != uib.no_index and !seen[at]) : (at = model.clips[at].then) {
+                seen[at] = true;
+                sum += model.clips[at].tracks.len;
+            }
+            table.orphan_stride = @max(table.orphan_stride, sum);
+        }
         table.doc_nodes = try a.alloc(u32, model.documents.len);
         for (model.documents, table.doc_nodes, 0..) |d, *n, i| {
             n.* = 0;
@@ -189,6 +234,7 @@ pub const Table = struct {
         a.free(table.doc_nodes);
         a.free(table.players);
         a.free(table.tracks);
+        a.free(table.orphans);
         a.free(table.events);
         table.* = .{};
     }
@@ -200,13 +246,18 @@ pub const Table = struct {
             const grown = try a.alloc(Player, players);
             errdefer a.free(grown);
             const tracks = try a.alloc(TrackState, @as(usize, players) * table.stride);
+            errdefer a.free(tracks);
+            const orphans = try a.alloc(Orphan, @as(usize, players) * table.orphan_stride);
             @memcpy(grown[0..table.players.len], table.players);
             @memset(grown[table.players.len..], .{});
             @memcpy(tracks[0..table.tracks.len], table.tracks);
+            @memcpy(orphans[0..table.orphans.len], table.orphans);
             a.free(table.players);
             a.free(table.tracks);
+            a.free(table.orphans);
             table.players = grown;
             table.tracks = tracks;
+            table.orphans = orphans;
         }
         if (events > table.events.len) {
             const grown = try a.alloc(Event, events);
@@ -229,6 +280,28 @@ pub const Table = struct {
 
     fn states(table: *Table, slot: usize) []TrackState {
         return table.tracks[slot * table.stride ..][0..table.stride];
+    }
+
+    fn orphansOf(table: *Table, slot: usize) []Orphan {
+        return table.orphans[slot * table.orphan_stride ..][0..table.players[slot].orphan_len];
+    }
+
+    /// Adds a value to the player's restore list; one already there for that node and target keeps its older rest.
+    fn pushOrphan(table: *Table, slot: usize, o: Orphan) void {
+        for (table.orphansOf(slot)) |*e| if (e.node == o.node and e.target == o.target) {
+            e.owned = e.owned or o.owned;
+            return;
+        };
+        const p = &table.players[slot];
+        std.debug.assert(p.orphan_len < table.orphan_stride);
+        table.orphans[slot * table.orphan_stride + p.orphan_len] = o;
+        p.orphan_len += 1;
+    }
+
+    fn removeOrphan(table: *Table, slot: usize, i: usize) void {
+        const list = table.orphansOf(slot);
+        list[i] = list[list.len - 1];
+        table.players[slot].orphan_len -= 1;
     }
 
     fn push(table: *Table, e: Event) void {
@@ -447,13 +520,26 @@ fn evaluate(model: uib.Model, blocks: []const uib.Block, s: *TrackState, lanes: 
     } else if (s.first_tween != none) blk: {
         // Before its first tween a track shows where that tween starts; a step only applies at its time.
         const b = blocks[s.first_tween];
-        break :blk if (b.duration == 0) s.rest else if (b.capture) s.capture else b.from;
-    } else s.rest;
-    if (s.has_oscillation) for (blocks[0..s.cursor]) |b| {
-        if (b.kind == .tween or time >= b.start + b.duration) continue;
-        const add = oscillation(b, time - b.start, lanes);
-        for (v[0..lanes], add[0..lanes]) |*x, y| x.* += y;
-    };
+        break :blk if (b.duration == 0) s.base else if (b.capture) s.capture else b.from;
+    } else s.base;
+    if (s.has_oscillation) {
+        // Back before the end of an oscillation already passed: find the first running one again.
+        if (time < s.osc_ended or s.osc_from > s.cursor) {
+            s.osc_from = 0;
+            s.osc_ended = -std.math.inf(f32);
+        }
+        while (s.osc_from < s.cursor) : (s.osc_from += 1) {
+            const b = blocks[s.osc_from];
+            if (b.kind == .tween) continue;
+            if (time < b.start + b.duration) break;
+            s.osc_ended = @max(s.osc_ended, b.start + b.duration);
+        }
+        for (blocks[s.osc_from..s.cursor]) |b| {
+            if (b.kind == .tween or time >= b.start + b.duration) continue;
+            const add = oscillation(b, time - b.start, lanes);
+            for (v[0..lanes], add[0..lanes]) |*x, y| x.* += y;
+        }
+    }
     return v;
 }
 
@@ -561,9 +647,38 @@ fn apply(t: *Tree, slot: usize) void {
     }
 }
 
+/// Writes back the rest values of what the player still owns: its restore list first, then the clip playing now.
 fn restoreAll(t: *Tree, slot: usize) void {
     const table = &t.clips;
     const p = table.players[slot];
+    for (table.orphansOf(slot)) |o| {
+        if (!o.owned) continue;
+        const at = t.slot(p.base + o.node) orelse continue;
+        if (!isPaint(o.target)) {
+            writeProperty(t, at, o.target, o.rest);
+            continue;
+        }
+        var paint = t.nodes[at].paint;
+        switch (o.target) {
+            .offset => {
+                paint.dx = 0;
+                paint.dy = 0;
+            },
+            .offset_x => paint.dx = 0,
+            .offset_y => paint.dy = 0,
+            .scale_x => paint.sx = 1,
+            .scale_y => paint.sy = 1,
+            .scale, .squash => {
+                paint.sx = 1;
+                paint.sy = 1;
+            },
+            .rotation => paint.rotation = 0,
+            .tint => paint.tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+            else => unreachable,
+        }
+        if (o.pivot) paint.pivot = null;
+        t.clipWritePaint(at, paint);
+    }
     const tracks = t.model.clips[p.clip].tracks.of(uib.Track, t.model.tracks);
     const states_ = table.states(slot)[0..tracks.len];
     var i: usize = 0;
@@ -598,8 +713,36 @@ pub fn release(t: *Tree, node: Id, bits: u32, except: ?usize) void {
             if (track.node == local and claimBits(track.target) & bits != 0) s.owned = false;
             owned = owned or s.owned;
         }
+        for (table.orphansOf(slot)) |*o| {
+            if (o.node == local and claimBits(o.target) & bits != 0) o.owned = false;
+            owned = owned or o.owned;
+        }
         if (!owned and p.status == .held) free(table, slot);
     }
+}
+
+/// Whether the player still writes or restores anything.
+fn ownsAny(t: *Tree, slot: usize) bool {
+    const table = &t.clips;
+    for (table.states(slot)[0..t.model.clips[table.players[slot].clip].tracks.len]) |s| if (s.owned) return true;
+    for (table.orphansOf(slot)) |o| if (o.owned) return true;
+    return false;
+}
+
+/// The rest value another player keeps for `node`'s `target`, which a clip starting on it takes over (MED: so its
+/// restore gives the authored value, not the other clip's pose).
+fn restOfOthers(t: *Tree, slot: usize, node: Id, target: Target) ?[4]f32 {
+    const table = &t.clips;
+    for (table.players, 0..) |p, other| {
+        if (!p.live or other == slot or node < p.base or node - p.base >= std.math.maxInt(u32)) continue;
+        const local: u32 = @intCast(node - p.base);
+        const tracks = t.model.clips[p.clip].tracks.of(uib.Track, t.model.tracks);
+        for (tracks, table.states(other)[0..tracks.len]) |track, s| {
+            if (s.owned and track.node == local and track.target == target) return s.rest;
+        }
+        for (table.orphansOf(other)) |o| if (o.owned and o.node == local and o.target == target) return o.rest;
+    }
+    return null;
 }
 
 fn free(table: *Table, slot: usize) void {
@@ -607,8 +750,9 @@ fn free(table: *Table, slot: usize) void {
     table.live -= 1;
 }
 
-/// Starts clip `index` on the player in `slot` at its time: takes each track's values from other writers, reads the
-/// values to start from and to restore, and writes the pose of that time.
+/// Starts clip `index` on the player in `slot` at its time: takes each track's values from other writers and reads the
+/// values to start from and to restore. The caller writes the pose (`apply`). A track takes the rest value from the
+/// player's restore list (an earlier clip of its `then` chain) or from the clip it takes the value from.
 fn begin(t: *Tree, slot: usize, index: u32) void {
     const table = &t.clips;
     const p = &table.players[slot];
@@ -618,6 +762,7 @@ fn begin(t: *Tree, slot: usize, index: u32) void {
     const pivots = clip.pivots.of(uib.Pivot, t.model.pivots);
     for (tracks, table.states(slot)[0..tracks.len]) |track, *s| {
         const node = p.base + track.node;
+        const taken = restOfOthers(t, slot, node, track.target);
         t.clipClaim(node, track.target, claimBits(track.target), slot);
         const blocks = track.blocks.of(uib.Block, t.model.blocks);
         s.* = .{};
@@ -630,26 +775,56 @@ fn begin(t: *Tree, slot: usize, index: u32) void {
         };
         if (t.slot(node)) |at| {
             s.capture = current(t, at, track.target);
-            s.rest = if (isPaint(track.target)) neutral(track.target) else s.capture;
+            s.base = if (isPaint(track.target)) neutral(track.target) else s.capture;
+        }
+        s.rest = taken orelse s.base;
+        // The chain's earlier value for this node: its rest stands; what this track's restore also resets leaves the list.
+        var i: usize = 0;
+        while (i < p.orphan_len) {
+            const o = table.orphansOf(slot)[i];
+            if (o.node != track.node or claimBits(o.target) & claimBits(track.target) == 0) {
+                i += 1;
+                continue;
+            }
+            if (o.target == track.target and o.owned) s.rest = o.rest;
+            table.removeOrphan(slot, i);
         }
     }
-    p.key = keyIndex(t.model, clip, p.time);
-    apply(t, slot);
+    p.key = moveKey(clip.keys.of(uib.ClipKey, t.model.clip_keys), 0, p.time);
+}
+
+/// `then`: the clip playing on `slot` hands over to `next`. The values it owned go on the restore list, where the
+/// next clip takes back those it keys.
+fn chainTo(t: *Tree, slot: usize, next: u32) void {
+    const table = &t.clips;
+    const p = &table.players[slot];
+    const tracks = t.model.clips[p.clip].tracks.of(uib.Track, t.model.tracks);
+    for (tracks, table.states(slot)[0..tracks.len]) |track, s| {
+        if (!s.owned) continue;
+        table.pushOrphan(slot, .{ .node = track.node, .target = track.target, .pivot = s.pivot != null, .rest = s.rest });
+    }
+    p.time = 0;
+    begin(t, slot, next);
 }
 
 // ---- events -------------------------------------------------------------------------------------------------------
 
-/// Keys before `time`.
-fn keyIndex(model: uib.Model, clip: uib.Clip, time: f32) u32 {
-    var k: u32 = 0;
-    for (clip.keys.of(uib.ClipKey, model.clip_keys)) |key| k += @intFromBool(key.time < time);
-    return k;
+/// The number of keys before `time`, moved from `from` (the count at a nearby time): a step moves it by the keys it
+/// passed.
+fn moveKey(keys: []const uib.ClipKey, from: u32, time: f32) u32 {
+    var k = @min(from, keys.len);
+    while (k > 0 and keys[k - 1].time >= time) k -= 1;
+    while (k < keys.len and keys[k].time < time) k += 1;
+    return @intCast(k);
 }
 
-fn report(t: *Tree, slot: usize, key: uib.ClipKey, skipped: bool) void {
+/// How a key is reached: playing starts its particle burst, a skip or a seek reports it only.
+const Reach = enum { play, seek, skip };
+
+fn report(t: *Tree, slot: usize, key: uib.ClipKey, reach: Reach) void {
     const table = &t.clips;
     const p = table.players[slot];
-    const burst: ?Id = if (key.burst != uib.no_index) p.base + key.burst else null;
+    const burst: ?Id = if (key.burst != uib.no_index and reach == .play) p.base + key.burst else null;
     if (burst) |id| {
         if (table.burst_len < burst_capacity) {
             table.bursts[table.burst_len] = id;
@@ -663,31 +838,32 @@ fn report(t: *Tree, slot: usize, key: uib.ClipKey, skipped: bool) void {
         .clip = p.clip - t.model.documents[p.document].first_clip,
         .event = key.event,
         .time = key.time,
-        .skipped = skipped,
+        .skipped = reach == .skip,
         .burst = burst,
     });
 }
 
 /// Reports the keys from the player's time up to `to` going forwards (`to` itself when `closed`).
-fn reportForward(t: *Tree, slot: usize, to: f32, closed: bool, skipped: bool) void {
+fn reportForward(t: *Tree, slot: usize, to: f32, closed: bool, reach: Reach) void {
     const p = &t.clips.players[slot];
     const keys = t.model.clips[p.clip].keys.of(uib.ClipKey, t.model.clip_keys);
     while (p.key < keys.len and (keys[p.key].time < to or (closed and keys[p.key].time == to))) : (p.key += 1)
-        report(t, slot, keys[p.key], skipped);
+        report(t, slot, keys[p.key], reach);
 }
 
-/// Reports the keys from the player's time down to `to` going backwards, latest first (`to` itself when `closed`).
-fn reportBackward(t: *Tree, slot: usize, to: f32, closed: bool, skipped: bool) void {
-    const p = t.clips.players[slot];
+/// Reports the keys from the player's time (itself included) down to `to` going backwards, latest first (`to` itself
+/// when `closed`), and moves the key cursor to `to`.
+fn reportBackward(t: *Tree, slot: usize, to: f32, closed: bool, reach: Reach) void {
+    const p = &t.clips.players[slot];
     const keys = t.model.clips[p.clip].keys.of(uib.ClipKey, t.model.clip_keys);
-    var k = keys.len;
-    while (k > 0) {
-        k -= 1;
-        const at = keys[k].time;
-        if (at > p.time) continue;
+    var k: usize = p.key;
+    while (k < keys.len and keys[k].time <= p.time) k += 1;
+    while (k > 0) : (k -= 1) {
+        const at = keys[k - 1].time;
         if (at < to or (!closed and at == to)) break;
-        report(t, slot, keys[k], skipped);
+        report(t, slot, keys[k - 1], reach);
     }
+    p.key = moveKey(keys, @intCast(k), to);
 }
 
 fn ended(t: *Tree, slot: usize) void {
@@ -711,14 +887,13 @@ fn finish(t: *Tree, slot: usize, forwards: bool) bool {
     ended(t, slot);
     const then = t.model.clips[p.clip].then;
     if (forwards and then != uib.no_index) {
-        p.time = 0;
         p.passes = if (t.model.clips[then].loop) 0 else 1;
-        begin(t, slot, then);
+        chainTo(t, slot, then);
+        apply(t, slot);
         return true;
     }
     p.status = .held;
-    for (table.states(slot)[0..t.model.clips[p.clip].tracks.len]) |s| if (s.owned) return false;
-    free(table, slot);
+    if (!ownsAny(t, slot)) free(table, slot);
     return false;
 }
 
@@ -741,11 +916,11 @@ fn advance(t: *Tree, slot: usize, delta: f32) void {
         if (rest > 0) {
             const to = p.time + rest;
             if (to < length) {
-                reportForward(t, slot, to, false, false);
+                reportForward(t, slot, to, false, .play);
                 p.time = to;
                 break;
             }
-            reportForward(t, slot, length, true, false);
+            reportForward(t, slot, length, true, .play);
             rest = to - length;
             if (p.passes != 1) {
                 if (p.passes > 1) p.passes -= 1;
@@ -758,17 +933,17 @@ fn advance(t: *Tree, slot: usize, delta: f32) void {
         } else {
             const to = p.time + rest;
             if (to > 0) {
-                reportBackward(t, slot, to, false, false);
+                reportBackward(t, slot, to, false, .play);
                 p.time = to;
-                p.key = keyIndex(t.model, t.model.clips[p.clip], to);
                 break;
             }
-            reportBackward(t, slot, 0, true, false);
+            reportBackward(t, slot, 0, true, .play);
             rest = to;
             if (p.passes != 1) {
                 if (p.passes > 1) p.passes -= 1;
                 p.time = length;
-                p.key = keyIndex(t.model, t.model.clips[p.clip], length);
+                const keys = t.model.clips[p.clip].keys.of(uib.ClipKey, t.model.clip_keys);
+                p.key = moveKey(keys, @intCast(keys.len), length);
                 continue;
             }
             p.time = 0;
@@ -800,6 +975,7 @@ pub fn play(t: *Tree, id: u32, options: Options) Error!Handle {
     const index = d.first_clip + id;
     const slot = try claimSlot(t, base, index, null);
     start(t, slot, doc, base, index, options);
+    apply(t, slot);
     return t.clips.handleOf(slot);
 }
 
@@ -869,7 +1045,10 @@ pub fn selectState(t: *Tree, index: Index, category: []const u8, clip_name: ?[]c
         if (earlier_len < earlier.len) {
             earlier[earlier_len] = table.handleOf(slot);
             earlier_len += 1;
-        } else free(table, slot);
+        } else {
+            restoreAll(t, slot);
+            free(table, slot);
+        }
     }
     if (clip_name) |name| play: {
         const doc = rootDocument(t, index) orelse break :play;
@@ -878,8 +1057,19 @@ pub fn selectState(t: *Tree, index: Index, category: []const u8, clip_name: ?[]c
         const slot = claimSlot(t, base, clip, category) catch break :play;
         start(t, slot, doc, base, clip, .{});
         table.players[slot].category = category;
+        apply(t, slot);
     }
     for (earlier[0..earlier_len]) |h| _ = stop(t, h, true);
+}
+
+/// How long a state that plays clip `clip_name` on node `index` keeps a node it hides visible: the clip's length, or 0
+/// when it loops or the node has no such clip (the state then applies at once).
+pub fn holdLength(t: *const Tree, index: Index, clip_name: []const u8) f32 {
+    if (t.clips.players.len == 0) return 0;
+    const doc = rootDocument(t, index) orelse return 0;
+    const d = t.model.documents[doc];
+    const c = t.model.clips[d.first_clip + (clipId(d, clip_name) orelse return 0)];
+    return if (c.loop) 0 else c.length;
 }
 
 pub fn pause(t: *Tree, h: Handle) Error!void {
@@ -929,11 +1119,13 @@ pub fn seek(t: *Tree, h: Handle, seconds: f32, options: SeekOptions) Error!void 
     const p = &t.clips.players[slot];
     const clip = t.model.clips[p.clip];
     const to = std.math.clamp(seconds, 0, clip.length);
-    if (options.events) {
-        if (to > p.time) reportForward(t, slot, to, false, false) else if (to < p.time) reportBackward(t, slot, to, false, false);
+    if (options.events and to > p.time) {
+        reportForward(t, slot, to, false, .seek);
+    } else if (options.events and to < p.time) {
+        reportBackward(t, slot, to, false, .seek);
     }
     p.time = to;
-    p.key = keyIndex(t.model, clip, to);
+    p.key = moveKey(clip.keys.of(uib.ClipKey, t.model.clip_keys), p.key, to);
     if (p.status == .held and to > 0 and to < clip.length) p.status = .paused;
     apply(t, slot);
 }
@@ -946,12 +1138,11 @@ pub fn skip(t: *Tree, h: Handle) Error!void {
     const length = t.model.clips[p.clip].length;
     const forwards = p.speed >= 0;
     if (forwards) {
-        reportForward(t, slot, length, true, true);
+        reportForward(t, slot, length, true, .skip);
         p.time = length;
     } else {
-        reportBackward(t, slot, 0, true, true);
+        reportBackward(t, slot, 0, true, .skip);
         p.time = 0;
-        p.key = 0;
     }
     p.passes = 1;
     if (p.status == .held) return apply(t, slot);
@@ -1010,6 +1201,9 @@ pub fn dropStale(t: *Tree) void {
 
 /// A playing, paused or held clip as hot reload carries it to a new tree of the same document.
 pub const Carried = struct {
+    /// The root node of the clip in the old tree: 0 for the screen's own clip, else a component instance's root. The
+    /// reload finds the node with the same path in the new tree.
+    base: Id,
     /// The clip played (not the one it moved on to with `then`), by name.
     name: []const u8,
     /// The clip playing now, by name; equal to `name` unless `then` moved on.
@@ -1022,25 +1216,53 @@ pub const Carried = struct {
     passes: u32,
     /// The handle, kept on the new tree.
     handle: Handle,
+    /// The values another writer had taken from it (a bind, a direct write): the new player leaves them alone.
+    released: []const Released,
 };
 
-/// The screen-root clips of `t` (clips on items are not carried), oldest first, for `carryTo`. Each is then stopped
-/// with its values restored, so the old tree's written values hold no clip pose.
-pub fn takeForReload(t: *Tree, out: []Carried) usize {
+/// What `takeForReload` found.
+pub const Taken = struct {
+    /// Entries of `out` filled, oldest first.
+    carried: usize = 0,
+    /// Clips on runtime items: they go with their items, which the game adds again.
+    on_items: usize = 0,
+};
+
+/// Every clip of `t` on the screen root or a component instance, oldest first, for `carryTo`; `released` holds their
+/// released values (`releasedCapacity`). Then every clip stops with its values restored, so `carry` reads no clip pose
+/// as a written value.
+pub fn takeForReload(t: *Tree, out: []Carried, released: []Released) Taken {
     const table = &t.clips;
-    var n: usize = 0;
+    var taken: Taken = .{};
+    var used: usize = 0;
     var last: u64 = 0;
-    while (n < out.len) {
+    while (taken.carried < out.len) {
         var next: ?usize = null;
         for (table.players, 0..) |p, slot| {
-            if (!p.live or p.base != 0 or p.order <= last) continue;
+            if (!p.live or p.order <= last) continue;
             if (next == null or p.order < table.players[next.?].order) next = slot;
         }
         const slot = next orelse break;
         const p = table.players[slot];
         last = p.order;
+        const at = t.slot(p.base) orelse continue;
+        if (at >= t.static_count) {
+            taken.on_items += 1;
+            continue;
+        }
         const d = t.model.documents[p.document];
-        out[n] = .{
+        const first = used;
+        const tracks = t.model.clips[p.clip].tracks.of(uib.Track, t.model.tracks);
+        for (tracks, table.states(slot)[0..tracks.len]) |track, s| if (!s.owned and used < released.len) {
+            released[used] = .{ .node = track.node, .target = track.target };
+            used += 1;
+        };
+        for (table.orphansOf(slot)) |o| if (!o.owned and used < released.len) {
+            released[used] = .{ .node = o.node, .target = o.target };
+            used += 1;
+        };
+        out[taken.carried] = .{
+            .base = p.base,
             .name = d.clip_names[p.played - d.first_clip],
             .now = d.clip_names[p.clip - d.first_clip],
             .category = p.category,
@@ -1049,42 +1271,101 @@ pub fn takeForReload(t: *Tree, out: []Carried) usize {
             .speed = p.speed,
             .passes = p.passes,
             .handle = table.handleOf(slot),
+            .released = released[first..used],
         };
-        n += 1;
+        taken.carried += 1;
     }
     for (table.players, 0..) |p, slot| {
-        if (p.live and p.base == 0) _ = stop(t, table.handleOf(slot), true);
+        if (p.live) _ = stop(t, table.handleOf(slot), true);
     }
-    return n;
+    return taken;
 }
 
-/// Plays a carried clip on the new tree at the same time, speed and state, without events, under the same handle when
-/// its slot is free. False when the document no longer has a clip of that name.
-pub fn carryTo(t: *Tree, c: Carried) bool {
+/// The `released` entries `takeForReload` may need for a table.
+pub fn releasedCapacity(table: *const Table) usize {
+    return table.players.len * (table.stride + table.orphan_stride);
+}
+
+/// The new table's handles never match an old one that is not carried: each slot starts one generation past the old
+/// slot's. Call it before anything plays on the new tree.
+pub fn inheritGenerations(t: *Tree, old: *const Tree) void {
+    const n = @min(t.clips.players.len, old.clips.players.len);
+    for (t.clips.players[0..n], old.clips.players[0..n]) |*p, o| p.generation = o.generation +% 1;
+}
+
+/// Plays a carried clip on the new tree on `base` (the node with the old root's path) at the same time, speed and state,
+/// without events, under the same handle when its slot is free. A clip that had moved on with `then` replays the chain
+/// up to it, each earlier clip at its end. False when the node has no clip of that name.
+pub fn carryTo(t: *Tree, c: Carried, base: Id) bool {
     const table = &t.clips;
-    const d = t.model.documents[t.document_index];
-    const played = clipId(d, c.name) orelse return false;
-    const now = clipId(d, c.now) orelse return false;
-    const index = d.first_clip + played;
+    const root = t.slot(base) orelse return false;
+    const doc = rootDocument(t, root) orelse return false;
+    const d = t.model.documents[doc];
+    const played = d.first_clip + (clipId(d, c.name) orelse return false);
+    const now = d.first_clip + (clipId(d, c.now) orelse return false);
     // The state's category, borrowed from the new model.
-    const category: ?[]const u8 = if (c.category) |name| canonicalCategory(t, name) orelse return false else null;
+    const category: ?[]const u8 = if (c.category) |name|
+        canonicalCategory(t.model, t.nodes[root].state_doc, name) orelse return false
+    else
+        null;
     // Replaying the state selections may have started this clip already.
     for (table.players, 0..) |p, slot| {
-        if (p.live and p.base == 0 and p.played == index and sameCategory(p.category, category)) free(table, slot);
+        if (p.live and p.base == base and p.played == played and sameCategory(p.category, category)) {
+            restoreAll(t, slot);
+            free(table, slot);
+        }
     }
     const same = c.handle.slot < table.players.len and !table.players[c.handle.slot].live;
-    const slot = if (same) c.handle.slot else claimSlot(t, 0, index, category) catch return false;
-    start(t, slot, t.document_index, 0, index, .{ .speed = c.speed });
+    const slot = if (same) c.handle.slot else claimSlot(t, base, played, category) catch return false;
+    start(t, slot, doc, base, played, .{ .speed = c.speed });
     const p = &table.players[slot];
     if (same) p.generation = c.handle.generation;
     p.category = category;
-    if (now != played) begin(t, slot, d.first_clip + now);
+    releaseCarried(t, slot, c.released);
+    var hops: usize = 0;
+    while (p.clip != now) : (hops += 1) {
+        const next = t.model.clips[p.clip].then;
+        if (next == uib.no_index or hops == t.model.clips.len) {
+            restoreAll(t, slot);
+            free(table, slot);
+            return false;
+        }
+        p.time = t.model.clips[p.clip].length;
+        apply(t, slot);
+        chainTo(t, slot, next);
+        releaseCarried(t, slot, c.released);
+    }
     p.passes = c.passes;
     p.status = c.status;
     p.time = std.math.clamp(c.time, 0, t.model.clips[p.clip].length);
-    p.key = keyIndex(t.model, t.model.clips[p.clip], p.time);
+    p.key = moveKey(t.model.clips[p.clip].keys.of(uib.ClipKey, t.model.clip_keys), 0, p.time);
     apply(t, slot);
     return true;
+}
+
+/// Marks the values a carried clip had lost to other writers as not owned.
+fn releaseCarried(t: *Tree, slot: usize, released: []const Released) void {
+    const table = &t.clips;
+    const tracks = t.model.clips[table.players[slot].clip].tracks.of(uib.Track, t.model.tracks);
+    for (released) |r| {
+        for (tracks, table.states(slot)[0..tracks.len]) |track, *s| {
+            if (track.node == r.node and track.target == r.target) s.owned = false;
+        }
+        for (table.orphansOf(slot)) |*o| if (o.node == r.node and o.target == r.target) {
+            o.owned = false;
+        };
+    }
+}
+
+/// Whether a clip a state played is still running its own length (not a `then` clip after it) on `top` or below it,
+/// or anywhere when null: the state's show or hide is not over yet.
+pub fn stateClipRunning(t: *const Tree, top: ?Index) bool {
+    for (t.clips.players) |p| {
+        if (!p.live or p.category == null or p.status == .held or p.clip != p.played) continue;
+        const at = t.slot(p.base) orelse continue;
+        if (top == null or within(t, at, top.?)) return true;
+    }
+    return false;
 }
 
 /// The document whose clips play on node `index`: the screen's for its root, a component's for an instance or item of
@@ -1114,7 +1395,13 @@ fn clipId(d: uib.Document, name: []const u8) ?u32 {
     return null;
 }
 
-fn canonicalCategory(t: *const Tree, name: []const u8) ?[]const u8 {
-    for (t.document.states) |c| if (schema.eql(c.name, name)) return c.name;
+/// The category spelled with the model's own string, found the way a selection is (the document, then its bases).
+fn canonicalCategory(model: uib.Model, origin: ?u32, name: []const u8) ?[]const u8 {
+    var at = origin;
+    while (at) |doc| {
+        const d = model.documents[doc];
+        for (d.states) |c| if (schema.eql(c.name, name)) return c.name;
+        at = d.base orelse model.nodes[d.root].component;
+    }
     return null;
 }
