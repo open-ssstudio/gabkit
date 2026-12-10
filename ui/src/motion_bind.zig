@@ -22,7 +22,8 @@ pub const Options = motion.motions.Options;
 /// the node's own material block.
 pub const Target = union(enum) {
     property: schema.Property,
-    /// Paint scale as vec2 `(sx, sy)` about the paint pivot. Neither axis may reach zero.
+    /// Paint scale as vec2 `(sx, sy)` about the paint pivot. Neither axis may reach zero. It stretches along the node's own
+    /// axes, or the parent's when the node's `PaintTransform.parent_axes` is set (a turned node squashing flat).
     scale,
     /// Paint scale of both axes as one f32.
     scale_uniform,

@@ -2,7 +2,8 @@
 // clip plays on (path ""), so a screen uses a clip on any node. Times and pixel offsets are the standard's, for a
 // 1080 x 2160 canvas: shorter sequences keep the ratios and the ease names.
 //
-// The squash beats use scale only. A skewed squash (F3) is not built yet.
+// The squash beats use scale only. On a turned node they squash along its own axes; a node whose
+// `PaintTransform.parent_axes` is set squashes flat along its parent's axes instead (F3).
 .{
     .name = "GkMotion",
     .kind = .component,

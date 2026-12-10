@@ -50,6 +50,7 @@ test {
     _ = @import("runtime_test.zig");
     _ = @import("mask_test.zig");
     _ = @import("hit_padding_test.zig");
+    _ = @import("parent_axes_test.zig");
     _ = @import("view3d_test.zig");
     _ = @import("rects_test.zig");
     _ = @import("material_test.zig");

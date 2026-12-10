@@ -471,7 +471,7 @@ const Doc = struct {
             .tween => |tween| {
                 if (block.dur == null and (tween.from != null or tween.ease != .linear or tween.curve.len != 0))
                     try d.problem(field, "{s}: a step (no dur) takes no from, ease or curve", .{label});
-                if (target == .visible and block.dur != null) try d.problem(field, "{s}: .visible takes step blocks only (leave out dur)", .{label});
+                if (kind == .boolean and block.dur != null) try d.problem(field, "{s}: .{s} takes step blocks only (leave out dur)", .{ label, @tagName(target) });
                 if (tween.ease == .unset or tween.ease == .custom_curve or std.enums.tagName(motion.Ease, tween.ease) == null)
                     try d.problem(field, "{s}: expected a named ease other than unset and custom_curve", .{label});
                 if (tween.curve.len != 0) {
@@ -490,9 +490,8 @@ const Doc = struct {
                     if (tag == .ring and !(std.math.isFinite(osc.decay) and osc.decay > 0)) try d.problem(field, "{s}: decay must be above 0", .{label});
                     return;
                 }
-                if (kind == .color or kind == .boolean) {
-                    return d.problem(field, "{s}: .{s} takes tween blocks only", .{ label, @tagName(target) });
-                }
+                if (kind == .color) return d.problem(field, "{s}: .{s} takes tween blocks only", .{ label, @tagName(target) });
+                if (kind == .boolean) return d.problem(field, "{s}: .{s} takes step blocks only", .{ label, @tagName(target) });
                 if (block.dur == null) try d.problem(field, "{s}: a .{s} block needs dur", .{ label, @tagName(tag) });
                 if (osc.amount != kind) {
                     try d.problem(field, "{s}: the amount must be a {s} for .{s}", .{ label, @tagName(kind), @tagName(target) });

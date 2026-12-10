@@ -682,6 +682,7 @@ pub const TextInput = struct {
         const value_node = screen.runtime.readNode(i.cfg.value).?;
         var geometry = value_node.paint;
         geometry.tint = .white;
+        geometry.parent_axes = false;
         std.debug.assert(ui.schema.equal(geometry, ui.tree.PaintTransform{}));
         i.style = try i.engine.style(value_node.p.text.?.style);
         i.view = i.editor.view(i.view_buf, i.mask()) catch unreachable;
