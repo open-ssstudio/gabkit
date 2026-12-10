@@ -1,0 +1,14 @@
+// The consumer's own material named from a screen (docs/host.md, "Materials on UI nodes"): `stripes` is checked against
+// its layout file (`host.materialLayout(stripes)` in build.zig), Red uses the preset and Blue changes its tint.
+.{
+    .name = "Stripes",
+    .kind = .screen,
+    .canvas = .{ 32, 16 },
+    .root = .{ .name = "Root", .children = .{
+        .{ .name = "Red", .offset = .{ 4, 4 }, .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = "white8.png" }, .material = "striped" },
+        .{ .name = "Blue", .offset = .{ 20, 4 }, .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = "white8.png" }, .material = .{ "striped", .{ .tint = "#0000ff" } } },
+    } },
+    .materials = .{
+        .striped = .{ .shader = "stripes", .params = .{ .tint = "#ff0000" } },
+    },
+}
