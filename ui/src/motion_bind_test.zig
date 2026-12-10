@@ -955,15 +955,20 @@ test "reduced motion makes a state transition instant" {
     try testing.expectEqual(@as(u8, 100), r.p().alpha);
 }
 
-test "reduced motion makes a bound motion jump to its end, an endless one stops where it stands" {
+test "reduced motion ends a bound motion: a finite one at its end value, an endless one back at its rest value" {
     const r = try Rig.init(a);
     defer r.deinit(a);
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .rotation }, 30, .{ .duration = 1, .loops = .infinite, .loop_type = .yoyo });
+    _ = try r.node().tweenTo(&r.bank, .paint_offset, .{ 40, 40 }, .{ .duration = 1, .loops = .infinite });
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .x }, 100, .{ .duration = 1, .delay = 5 });
+    r.frame(0.5);
+    try testing.expect(r.p().rotation > 0);
     r.screen.setReducedMotion(true);
-    _ = try r.node().tweenTo(&r.bank, .{ .property = .x }, 100, .{ .duration = 1 });
-    _ = try r.node().tweenTo(&r.bank, .{ .property = .rotation }, 30, .{ .duration = 1, .delay = 5 });
     r.frame(0.01);
     try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
-    try testing.expectEqual(@as(f32, 30), r.p().rotation);
+    try testing.expectEqual(@as(f32, 0), r.p().rotation);
+    try testing.expectEqual(@as(f32, 0), r.screen.runtime.nodes[r.id].paint.dx);
     try testing.expect(!r.node().motionBound(.{ .property = .x }));
     try testing.expect(!r.node().motionBound(.{ .property = .rotation }));
+    try testing.expect(!r.node().motionBound(.paint_offset));
 }

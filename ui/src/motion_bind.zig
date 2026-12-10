@@ -78,6 +78,9 @@ pub const Bind = struct {
     target: Target,
     shape: transition.Shape,
     size: std.meta.Tag(schema.AxisSize),
+    /// The target's value when the motion was bound (or the earlier bind of the same target's): where reduced motion puts
+    /// an endless motion back (`Tree.applyMotions`). Lanes as `Source.lanes`.
+    rest: [4]f32 = @splat(0),
 };
 
 pub const Applied = struct {

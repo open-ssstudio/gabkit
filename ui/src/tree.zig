@@ -1286,8 +1286,16 @@ pub const Tree = struct {
         if (!bank.hold(handle)) return error.BindingCapacity;
         if (target == .property) t.cancelTransition(node_id, target.property);
         clip.release(t, node_id, clip.bindBits(channel), null);
+        // The value a motion that replaces another on this target rests at is the first one's.
+        var rest = source.lanes;
+        for (t.binds[0..t.bind_len]) |b| {
+            if (b.node == node_id and std.meta.eql(b.target, target)) {
+                rest = b.rest;
+                break;
+            }
+        }
         t.replaceBinds(node_id, channel, bank, handle);
-        t.binds[t.bind_len] = .{ .bank = bank, .handle = handle, .node = node_id, .target = target, .shape = source.shape, .size = source.size };
+        t.binds[t.bind_len] = .{ .bank = bank, .handle = handle, .node = node_id, .target = target, .shape = source.shape, .size = source.size, .rest = rest };
         t.bind_len += 1;
         if (reading.phase != .pending and !t.beaten(t.bind_len - 1)) _ = t.writeBind(index, t.binds[t.bind_len - 1], reading.lanes);
     }
@@ -1508,11 +1516,17 @@ pub const Tree = struct {
     /// (a negative size from an overshooting ease) is skipped until the next pass; `checkMotionValue` finds an end
     /// value that would be refused.
     ///
-    /// Under reduced motion (`setReducedMotion`) every bound motion first jumps to its end (an endless one is cancelled where
-    /// it stands), so each lands on its final value in this pass and unbinds.
+    /// Under reduced motion (`setReducedMotion`) every bound motion first ends in this pass and unbinds: a finite one jumps
+    /// to its end value, an endless one (a pulse, a sheen) is cancelled and its target goes back to the value it had when it
+    /// was bound, whatever the target.
     pub fn applyMotions(t: *Tree) motion_bind.Applied {
-        if (t.fx_reduced_motion) for (t.binds[0..t.bind_len]) |b| {
-            if (!b.bank.completeRoot(b.handle)) _ = b.bank.cancelRoot(b.handle);
+        if (t.fx_reduced_motion) for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            if (b.bank.completeRoot(b.handle)) continue;
+            const reading = b.bank.read(b.handle) orelse continue;
+            if (reading.phase == .settled) continue;
+            _ = b.bank.cancelRoot(b.handle);
+            if (t.slot(b.node)) |index| _ = t.writeBind(index, b, b.rest);
         };
         var written: usize = 0;
         for (0..t.bind_len) |i| {
@@ -1698,8 +1712,9 @@ pub const Tree = struct {
 
     /// The one reduced-motion switch (`Screen.setReducedMotion`). It stands text effects down and makes movement instant:
     /// a clip plays its `reduced` variant or jumps to its end (`clip.play`), a state transition applies at once, and a
-    /// bound motion jumps to its end at the next `applyMotions`. It is read when a clip or a state starts, so running
-    /// ones are not cut short.
+    /// bound motion ends at the next `applyMotions`, a running one included, while the switch is on (a finite one at its end
+    /// value, an endless one back at the value it was bound at). A clip or
+    /// a state reads it when it starts, so a running one is not cut short.
     pub fn setReducedMotion(t: *Tree, on: bool) void {
         if (t.fx_reduced_motion == on) return;
         t.fx_reduced_motion = on;
