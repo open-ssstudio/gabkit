@@ -81,6 +81,13 @@ pub fn build(b: *std.Build) void {
         material_check.use_lld = true;
         material_check.use_llvm = true;
     }
+    // A screen names the shader in its `.materials`: the bake checks it against the shader's layout file.
+    const stripes_ui = host.gabkit_ui_build.addUiBake(b, host.uiDependency(dep, target, optimize), .{
+        .project = b.path("materials/ui"),
+        .out_name = "stripes.uib",
+        .material_layouts = &.{host.materialLayout(stripes)},
+    });
+    material_check.root_module.addAnonymousImport("stripes.uib", .{ .root_source_file = stripes_ui.uib });
     // `gk_env3d` is an optional module of the host package: one file that imports it through the dependency proves a consumer gets it
     // from the package's `.paths`. This fixture uses a checkout path; the fetched-tarball route is `zig build test-package` in the
     // GabKit root (scripts/package.py, templates/minimal). Built with the consumer, never run.

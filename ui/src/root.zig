@@ -24,6 +24,10 @@ pub const text_fx = @import("text_fx.zig");
 pub const twin = @import("twin.zig");
 /// Binding `gk_motion` motions to node properties; see docs/motion.md.
 pub const motion_bind = @import("motion_bind.zig");
+/// Material parameter layouts (the shader's own block, built-ins included); see docs/ui-stack.md, "Materials".
+pub const material_layout = @import("material_layout.zig");
+/// Per-node material parameters: the block a node draws with and the write path clips use; see docs/ui-stack.md, "Materials".
+pub const node_material = @import("node_material.zig");
 /// Clip playback: handles, options, events; see docs/ui-stack.md, "Playing clips".
 pub const clip = @import("clip.zig");
 
@@ -47,6 +51,7 @@ test {
     _ = @import("view3d_test.zig");
     _ = @import("rects_test.zig");
     _ = @import("material_test.zig");
+    _ = material_layout;
     _ = @import("text_fx_test.zig");
 }
 

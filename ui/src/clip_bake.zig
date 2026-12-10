@@ -8,6 +8,8 @@ const bake = @import("bake.zig");
 const motion = @import("gk_motion");
 const Hash = @import("gk_hash").XxHash3;
 const Tree = @import("tree.zig").Tree;
+const material_bake = @import("material_bake.zig");
+const material_layout = @import("material_layout.zig");
 const Allocator = std.mem.Allocator;
 
 /// How deep `uses` may nest below a clip.
@@ -49,7 +51,8 @@ const Output = struct {
 
 /// Checks and bakes the clips, events and curves of `inputs` (sorted like `docs`) into `model`. Problems go to `diag`; the
 /// records of a document with a problem are left out, so the caller fails the bake.
-pub fn run(gpa: Allocator, diag: *zon.Diagnostics, inputs: []const bake.Input, docs: []uib.Document, model: *uib.Model, palette: bake.Palette) !void {
+/// `layouts` are the game shaders' layouts, which `.material` tracks are checked against.
+pub fn run(gpa: Allocator, diag: *zon.Diagnostics, inputs: []const bake.Input, docs: []uib.Document, model: *uib.Model, palette: bake.Palette, layouts: []const material_layout.Layout) !void {
     var out: Output = .{};
     const a = diag.arena;
     var libs: Libs = .empty;
@@ -70,6 +73,7 @@ pub fn run(gpa: Allocator, diag: *zon.Diagnostics, inputs: []const bake.Input, d
             .out = &out,
             .inputs = inputs,
             .libs = &libs,
+            .layouts = layouts,
         };
         const before = diag.messages.items.len;
         try d.checkAll();
@@ -132,6 +136,8 @@ const Marks = std.StringHashMapUnmanaged(f32);
 const Item = struct {
     node: u32,
     target: schema.ClipTarget,
+    /// `Track.param`: a `.material` track's offset and lanes, zero otherwise.
+    param: u32 = 0,
     block: uib.Block,
     /// The source tween's `from` was left out.
     open_from: bool,
@@ -167,6 +173,7 @@ const Doc = struct {
     libs: *Libs,
     /// Checking or expanding a clip of a library document: it cannot use clips of other documents.
     in_library: bool = false,
+    layouts: []const material_layout.Layout,
     tree: *const Tree = undefined,
     /// Each source clip's id among the document's playable clips, or null for a clip only other clips use.
     ids: []const ?u32 = &.{},
@@ -231,6 +238,7 @@ const Doc = struct {
             .out = d.out,
             .inputs = d.inputs,
             .libs = d.libs,
+            .layouts = d.layouts,
             .in_library = true,
         };
         const before = d.diag.messages.items.len;
@@ -396,10 +404,10 @@ const Doc = struct {
         }
         for (clip.tracks, 0..) |track, ti| {
             const track_field = try d.clipField(clip, ".tracks[{d}]", .{ti});
-            const track_label = try std.fmt.allocPrint(d.a, "clip '{s}', track '{s}' .{s}", .{ clip.name, track.node, @tagName(track.target) });
+            const track_label = try std.fmt.allocPrint(d.a, "clip '{s}', track '{s}' .{s}", .{ clip.name, track.node, try targetName(d.a, track) });
             if (!schema.nodePath(track.node)) try d.problem(track_field, "{s}: invalid node path", .{track_label});
             if (track.blocks.len == 0) try d.problem(track_field, "{s}: a track needs at least one block", .{track_label});
-            for (clip.tracks[0..ti]) |prev| if (eql(prev.node, track.node) and prev.target == track.target)
+            for (clip.tracks[0..ti]) |prev| if (eql(prev.node, track.node) and prev.target == track.target and eql(prev.param, track.param))
                 try d.problem(track_field, "{s}: the clip already has this track; put the blocks in one track", .{track_label});
             for (track.blocks, 0..) |block, bi| {
                 const field = try std.fmt.allocPrint(d.a, "{s}.blocks[{d}]", .{ track_field, bi });
@@ -459,6 +467,14 @@ const Doc = struct {
                 try d.checkValue(target, tween.to, field, label, "to");
             },
             inline .ring, .shake, .wobble => |osc, tag| {
+                // A material parameter's value is checked against its type once the node is known (`expand`).
+                if (target == .material) {
+                    if (block.dur == null) try d.problem(field, "{s}: a .{s} block needs dur", .{ label, @tagName(tag) });
+                    if (!finite(osc.amount)) try d.problem(field, "{s}: the amount must be finite", .{label});
+                    if (!(std.math.isFinite(osc.hz) and osc.hz > 0)) try d.problem(field, "{s}: hz must be above 0", .{label});
+                    if (tag == .ring and !(std.math.isFinite(osc.decay) and osc.decay > 0)) try d.problem(field, "{s}: decay must be above 0", .{label});
+                    return;
+                }
                 if (kind == .color or kind == .boolean) {
                     return d.problem(field, "{s}: .{s} takes tween blocks only", .{ label, @tagName(target) });
                 }
@@ -474,6 +490,7 @@ const Doc = struct {
 
     fn checkValue(d: *Doc, target: schema.ClipTarget, v: schema.ClipValue, field: []const u8, label: []const u8, comptime which: []const u8) !void {
         const kind = target.valueKind();
+        if (target == .material) return if (!finite(v)) d.problem(field, "{s}: " ++ which ++ " must be finite", .{label});
         if (v != kind) return d.problem(field, "{s}: " ++ which ++ " must be a {s} for .{s}", .{ label, @tagName(kind), @tagName(target) });
         if (!finite(v)) return d.problem(field, "{s}: " ++ which ++ " must be finite", .{label});
         switch (v) {
@@ -518,21 +535,18 @@ const Doc = struct {
     }
 
     fn color(d: *Doc, s: []const u8) ?[4]f32 {
-        const digits = if (std.mem.startsWith(u8, s, "#")) s[1..] else (d.palette.map.get(s) orelse return null);
-        const hex = if (std.mem.startsWith(u8, digits, "#")) digits[1..] else digits;
-        if (hex.len != 6 and !(hex.len == 8 and s[0] == '#')) return null;
-        for (hex) |c| if (!std.ascii.isHex(c)) return null;
-        var out: [4]f32 = .{ 1, 1, 1, 1 };
-        for (0..hex.len / 2) |i| out[i] = @as(f32, @floatFromInt(std.fmt.parseInt(u8, hex[i * 2 ..][0..2], 16) catch return null)) / 255;
-        return out;
+        return material_bake.color(d.palette, s);
     }
 
-    fn lanes(d: *Doc, v: schema.ClipValue) [4]f32 {
+    /// The lanes of a checked value; a material parameter's (`member`) as its type takes them, or null when it does not fit.
+    fn lanes(d: *Doc, v: schema.ClipValue, member: ?material_layout.Member) ?[4]f32 {
+        if (member) |m| return material_bake.floats(m.kind.lanes(), v, d.palette);
         return switch (v) {
             .number => |n| .{ n, 0, 0, 0 },
             .pair => |p| .{ p[0], p[1], 0, 0 },
             .color => |c| d.color(c).?,
             .boolean => |b| .{ @floatFromInt(@intFromBool(b)), 0, 0, 0 },
+            .numbers => unreachable,
         };
     }
 
@@ -545,6 +559,7 @@ const Doc = struct {
             fn item(_: void, l: Item, r: Item) bool {
                 if (l.node != r.node) return l.node < r.node;
                 if (l.target != r.target) return @intFromEnum(l.target) < @intFromEnum(r.target);
+                if (l.param != r.param) return @as(u16, @truncate(l.param)) < @as(u16, @truncate(r.param));
                 if (l.block.start != r.block.start) return l.block.start < r.block.start;
                 return l.order < r.order;
             }
@@ -572,7 +587,7 @@ const Doc = struct {
         const items = x.items.items;
         while (i < items.len) {
             var j = i + 1;
-            while (j < items.len and items[j].node == items[i].node and items[j].target == items[i].target) j += 1;
+            while (j < items.len and items[j].node == items[i].node and items[j].target == items[i].target and items[j].param == items[i].param) j += 1;
             try d.checkChannels(items, i, clip);
             const group = items[i..j];
             var previous: ?*const Item = null;
@@ -588,6 +603,7 @@ const Doc = struct {
             try out.tracks.append(d.a, .{
                 .node = items[i].node,
                 .target = items[i].target,
+                .param = items[i].param,
                 .blocks = .{ .start = @intCast(out.blocks.items.len), .len = @intCast(group.len) },
             });
             for (group) |item| try out.blocks.append(d.a, item.block);
@@ -624,8 +640,13 @@ const Doc = struct {
         while (k > 0 and items[k - 1].node == here.node) {
             k -= 1;
             const other = items[k];
-            if (other.target == here.target) continue;
-            if (other.target.channels() & here.target.channels() != 0) {
+            if (other.target == here.target and other.param == here.param) continue;
+            const clash = if (other.target == .material and here.target == .material) blk: {
+                const a = uib.MaterialParam.of(other.param).?;
+                const b = uib.MaterialParam.of(here.param).?;
+                break :blk a.offset < b.offset + 4 * @as(u32, b.lanes) and b.offset < a.offset + 4 * @as(u32, a.lanes);
+            } else other.target.channels() & here.target.channels() != 0;
+            if (clash) {
                 try d.problem(here.field, "clip '{s}': {s} and {s} write the same value of one node", .{ clip.name, here.label, other.label });
                 return;
             }
@@ -647,11 +668,17 @@ const Doc = struct {
             const track_field = try d.clipField(clip, ".tracks[{d}]", .{ti});
             const field = if (via) |v| v.field else track_field;
             const label = if (via != null)
-                try std.fmt.allocPrint(d.a, "clip '{s}', use of '{s}' on '{s}', track '{s}' .{s}", .{ top.name, clip.name, prefix, track.node, @tagName(track.target) })
+                try std.fmt.allocPrint(d.a, "clip '{s}', use of '{s}' on '{s}', track '{s}' .{s}", .{ top.name, clip.name, prefix, track.node, try targetName(d.a, track) })
             else
-                try std.fmt.allocPrint(d.a, "clip '{s}', track '{s}' .{s}", .{ clip.name, track.node, @tagName(track.target) });
+                try std.fmt.allocPrint(d.a, "clip '{s}', track '{s}' .{s}", .{ clip.name, track.node, try targetName(d.a, track) });
             const node = try d.resolve(path, field, top.name) orelse continue;
             if (!try d.fits(node, track.target, field, label)) continue;
+            var member: ?material_layout.Member = null;
+            var param: u32 = 0;
+            if (track.target == .material) {
+                member = try d.materialParam(node, track.param, field, label) orelse continue;
+                param = uib.materialParam(member.?.offset, member.?.kind.lanes());
+            }
             for (track.blocks, 0..) |block, bi| {
                 const block_label = try std.fmt.allocPrint(d.a, "{s}, block {d}", .{ label, bi });
                 const block_field = if (via) |v| v.field else try std.fmt.allocPrint(d.a, "{s}.blocks[{d}]", .{ track_field, bi });
@@ -671,11 +698,23 @@ const Doc = struct {
                     .fade = .none,
                 };
                 var open_from = false;
+                const values: []const ?schema.ClipValue = switch (block.shape) {
+                    .tween => |tween| &.{ tween.to, tween.from },
+                    inline else => |osc| &.{osc.amount},
+                };
+                const misfit = if (member) |m| for (values) |maybe| {
+                    const v = maybe orelse continue;
+                    if (d.lanes(v, m) == null) break m;
+                } else null else null;
+                if (misfit) |m| {
+                    try d.problem(block_field, "{s}: expected a {s}", .{ block_label, material_bake.kindText(m.kind) });
+                    continue;
+                }
                 switch (block.shape) {
                     .tween => |tween| {
                         baked.kind = .tween;
-                        baked.to = d.lanes(tween.to);
-                        if (tween.from) |from| baked.from = d.lanes(from) else if (block.dur != null) {
+                        baked.to = d.lanes(tween.to, member).?;
+                        if (tween.from) |from| baked.from = d.lanes(from, member).? else if (block.dur != null) {
                             open_from = true;
                         } else baked.from = baked.to;
                         if (tween.curve.len != 0) {
@@ -685,19 +724,19 @@ const Doc = struct {
                     },
                     .ring => |ring| {
                         baked.kind = .ring;
-                        baked.to = d.lanes(ring.amount);
+                        baked.to = d.lanes(ring.amount, member).?;
                         baked.hz = ring.hz;
                         baked.decay = ring.decay;
                     },
                     .shake => |shake| {
                         baked.kind = .shake;
-                        baked.to = d.lanes(shake.amount);
+                        baked.to = d.lanes(shake.amount, member).?;
                         baked.hz = shake.hz;
                         baked.seed = shake.seed orelse seed(top.name, clip.name, path, track.target, bi);
                     },
                     .wobble => |wobble| {
                         baked.kind = .wobble;
-                        baked.to = d.lanes(wobble.amount);
+                        baked.to = d.lanes(wobble.amount, member).?;
                         baked.hz = wobble.hz;
                         baked.fade = wobble.fade;
                     },
@@ -714,6 +753,7 @@ const Doc = struct {
                 try x.items.append(d.a, .{
                     .node = node,
                     .target = track.target,
+                    .param = param,
                     .block = baked,
                     .open_from = open_from,
                     .order = @intCast(x.items.items.len),
@@ -769,6 +809,24 @@ const Doc = struct {
         return d.tree.slot(id).?;
     }
 
+    /// The member a `.material` track on `node` animates, or null after reporting why there is none.
+    fn materialParam(d: *Doc, node: u32, name: []const u8, field: []const u8, label: []const u8) !?material_layout.Member {
+        const material = d.tree.nodes[node].material;
+        if (material == 0) {
+            d.unresolved = true;
+            try d.problem(field, "{s}: the node has no .material", .{label});
+            return null;
+        }
+        const preset = d.tree.model.materials[material - 1];
+        const shader = material_bake.find(d.layouts, preset.shader) orelse return null;
+        if (material_bake.unsettable(shader.layout, name, true)) |why| {
+            d.unresolved = true;
+            try d.problem(field, "{s}: shader '{s}', parameter '{s}': {s}", .{ label, preset.shader, name, why });
+            return null;
+        }
+        return shader.layout.member(name).?;
+    }
+
     /// Whether the node has what the target writes.
     fn fits(d: *Doc, node: u32, target: schema.ClipTarget, field: []const u8, label: []const u8) !bool {
         const message = target.missing(d.tree.nodes[node].p) orelse return true;
@@ -793,8 +851,17 @@ fn finite(v: schema.ClipValue) bool {
     return switch (v) {
         .number => |n| std.math.isFinite(n),
         .pair => |p| std.math.isFinite(p[0]) and std.math.isFinite(p[1]),
+        .numbers => |list| for (list) |n| {
+            if (!std.math.isFinite(n)) break false;
+        } else true,
         .color, .boolean => true,
     };
+}
+
+/// A track's target as the source writes it: `offset`, or `material.NAME`.
+fn targetName(a: Allocator, track: schema.ClipTrack) Allocator.Error![]const u8 {
+    if (track.target == .material) return std.fmt.allocPrint(a, "material.{s}", .{track.param});
+    return @tagName(track.target);
 }
 
 fn join(a: Allocator, prefix: []const u8, path: []const u8) Allocator.Error![]const u8 {

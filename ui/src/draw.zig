@@ -80,7 +80,7 @@ pub const Quad = struct {
     filter: ?Filter = null,
     tiled: bool = false,
     fill: ?Fill = null,
-    /// One-based index into the host's material table for this layer (`UiLayer.materials`, set by `Tree.setMaterial`); zero
+    /// One-based index into `CommandList.material_table` (the host turns each entry into a `UiLayer.materials` entry); zero
     /// is the plain sprite shader. Only sprites carry one: a nine-slice, a solid, a glyph and a mask's shape never do.
     material: u16 = 0,
 
@@ -273,10 +273,21 @@ pub const MaskEntry = struct {
     slot: u16 = 0,
 };
 
+/// The material a sprite command draws with (docs/ui-stack.md, "Materials"): the node's preset and its own parameter block,
+/// with the block's `node_size` member already filled. The host fills `time` and turns the entry into its own material.
+pub const MaterialEntry = struct {
+    /// Index in `Model.materials`.
+    material: u16,
+    /// 64 bytes, the shader's std140 block in little-endian words.
+    block: [16]u32,
+};
+
 pub const CommandList = struct {
     paint_table: []const PaintEntry = &.{},
     /// Indexed by `mask - 1` of a command's `MaskRefs`.
     mask_table: []const MaskEntry = &.{},
+    /// Indexed by `material - 1` of a quad: one entry per sprite that draws with a material, in walk order.
+    material_table: []const MaterialEntry = &.{},
     /// Baked assets. The host adds runtime registrations to its own table at their returned IDs.
     textures: []const @import("uib.zig").Texture,
     commands: []const Command,
