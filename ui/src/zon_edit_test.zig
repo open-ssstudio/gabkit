@@ -1858,3 +1858,94 @@ test "a plain ZON document: field edits on scene objects keep the layout, and a 
         \\
     , src.text());
 }
+
+const clip_doc =
+    \\.{
+    \\    .name = "Pop",
+    \\    .kind = .screen,
+    \\    .root = .{ .name = "Root", .children = .{ .{ .name = "Box", .size = .{ .w = 10, .h = 10 } } } },
+    \\    .events = .{"land"},
+    \\    .clips = .{
+    \\        .open = .{
+    \\            .length = 2,
+    \\            .marks = .{ .land = 0.5, .after = .{ "land", 0.25 } },
+    \\            .tracks = .{
+    \\                // the drop
+    \\                .{ "Box", .offset_y, .{ .{ .dur = 0.5, .from = -40, .to = 0, .ease = .in_quad }, .{ .at = "land", .dur = 0.3, .to = 8 } } },
+    \\                .{ "Box", .rotation, .{.{ .at = 1, .dur = 0.5, .wobble = .{ .amount = 4, .hz = 6 } }} },
+    \\            },
+    \\            .keys = .{.{ .at = "land", .event = "land" }},
+    \\        },
+    \\    },
+    \\}
+;
+
+fn clipOf(a: Allocator, text: []const u8) !schema.Clip {
+    const doc = try parseDoc(a, text);
+    return doc.clips[0];
+}
+
+test "clip edits: move, trim, fields, add, remove, marks; comments kept, every result parsed" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src = try Source.init(gpa, clip_doc);
+    defer src.deinit();
+    // A move keeps the mark and changes the offset; a block back at 0 loses `.at`.
+    try src.setClipTime("open", .{ .block = .{ .track = 0, .block = 1 } }, .{ .mark = "land", .offset = 0.1 }, 0.4);
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".{ .at = .{ \"land\", 0.1 }, .dur = 0.4, .to = 8 }") != null);
+    try src.setClipTime("open", .{ .block = .{ .track = 1, .block = 0 } }, .{}, 0.5);
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".{ .dur = 0.5, .wobble") != null);
+    try src.setClipTime("open", .{ .block = .{ .track = 1, .block = 0 } }, .{ .offset = 1.25 }, 0.5);
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".{ .dur = 0.5, .wobble = .{ .amount = 4, .hz = 6 }, .at = 1.25 }") != null);
+    // A key moves; a step block has no duration.
+    try src.setClipTime("open", .{ .key = 0 }, .{ .mark = "after" }, null);
+    try testing.expectEqualStrings("after", (try clipOf(a, src.text())).keys[0].at.mark);
+    // Fields: ease replaced in place, from removed, a shape field set.
+    try src.setClipBlockField("open", 0, 0, &.{"ease"}, ".out_back");
+    try src.setClipBlockField("open", 0, 0, &.{"from"}, null);
+    try src.setClipBlockField("open", 1, 0, &.{ "wobble", "amount" }, "9");
+    var c = try clipOf(a, src.text());
+    try testing.expectEqual(.out_back, c.tracks[0].blocks[0].shape.tween.ease);
+    try testing.expect(c.tracks[0].blocks[0].shape.tween.from == null);
+    try testing.expectEqual(@as(f32, 9), c.tracks[1].blocks[0].shape.wobble.amount.number);
+    // Add a block and a track; remove them again, the track with its last block.
+    const at = try src.insertClipBlock("open", 0, .{ .at = .{ .offset = 1.5 }, .dur = 0.25, .shape = .{ .tween = .{ .from = .{ .number = 8 }, .to = .{ .number = 0 }, .ease = .out_quad } } });
+    try testing.expectEqual(@as(u32, 2), at);
+    const t = try src.addClipTrack("open", "Box", "alpha", .{ .at = .{ .mark = "land" }, .shape = .{ .tween = .{ .to = .{ .number = 128 } } } });
+    try testing.expectEqual(@as(u32, 2), t);
+    c = try clipOf(a, src.text());
+    try testing.expectEqual(@as(usize, 3), c.tracks.len);
+    try testing.expectEqual(schema.ClipTarget.alpha, c.tracks[2].target);
+    try testing.expectEqualStrings("land", c.tracks[2].blocks[0].at.mark);
+    try testing.expectEqual(@as(f32, 1.5), c.tracks[0].blocks[2].at.offset);
+    // A whole block written again keeps its place in the list.
+    try src.replaceClipBlock("open", 0, 2, .{ .at = .{ .offset = 1.25 }, .dur = 0.5, .shape = .{ .tween = .{ .to = .{ .number = 3 }, .ease = .in_out_sine } } });
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".{ .at = 1.25, .dur = 0.5, .to = 3, .ease = .in_out_sine }") != null);
+    try src.removeClipItem("open", .{ .block = .{ .track = 2, .block = 0 } });
+    try src.removeClipItem("open", .{ .block = .{ .track = 0, .block = 2 } });
+    c = try clipOf(a, src.text());
+    try testing.expectEqual(@as(usize, 2), c.tracks.len);
+    try testing.expectEqual(@as(usize, 2), c.tracks[0].blocks.len);
+    // Marks and the clip's own fields.
+    try src.setClipMark("open", "land", .{ .offset = 0.75 });
+    try src.setClipField("open", "length", "3");
+    try src.setClipField("open", "loop", "true");
+    c = try clipOf(a, src.text());
+    try testing.expectEqual(@as(f32, 0.75), c.marks[0].at.offset);
+    try testing.expectEqual(@as(f32, 3), c.length);
+    try testing.expect(c.loop);
+    // The key list goes when its last key does.
+    try src.removeClipItem("open", .{ .key = 0 });
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".keys") == null);
+    try testing.expect(std.mem.indexOf(u8, src.text(), "// the drop") != null);
+    // Refusals leave the text as it was.
+    const before = try gpa.dupe(u8, src.text());
+    defer gpa.free(before);
+    try testing.expectError(error.NodeNotFound, src.setClipTime("nope", .{ .key = 0 }, .{}, null));
+    try testing.expectError(error.BadIndex, src.setClipTime("open", .{ .block = .{ .track = 0, .block = 9 } }, .{}, null));
+    try testing.expectError(error.NodeNotFound, src.setClipMark("open", "nope", .{}));
+    try testing.expectError(error.InvalidValue, src.setClipTime("open", .{ .block = .{ .track = 0, .block = 0 } }, .{}, -1));
+    try testing.expectError(error.ParseZon, src.setClipBlockField("open", 0, 0, &.{"ease"}, ".not_an_ease"));
+    try testing.expectEqualStrings(before, src.text());
+}

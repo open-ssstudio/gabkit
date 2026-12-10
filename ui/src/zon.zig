@@ -772,6 +772,17 @@ pub fn writeValue(gpa: Allocator, v: schema.Value, writer: *std.Io.Writer) Write
     try encoder.patchValue(v);
 }
 
+/// Writes a clip block, a clip time or a clip value in its source spelling, as `write` does inside `.clips`.
+pub fn writeClip(gpa: Allocator, v: anytype, writer: *std.Io.Writer) WriteError!void {
+    var encoder: SourceWriter = .{ .gpa = gpa, .zon = .{ .writer = writer } };
+    switch (@TypeOf(v)) {
+        schema.ClipBlock => try encoder.clipBlock(v),
+        schema.ClipTime => try encoder.clipTime(v),
+        schema.ClipValue => try encoder.clipValue(v),
+        else => @compileError("writeClip takes a ClipBlock, a ClipTime or a ClipValue"),
+    }
+}
+
 pub fn writeAlloc(gpa: Allocator, doc: schema.Document) WriteError![]u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();

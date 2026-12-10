@@ -266,6 +266,12 @@ test "a state that names a clip plays it, and another state of the category inte
     try s.node(0).setState("look", "shown");
     try approx(5, box.p.offset[0]);
     try approx(-100, box.paint.dy);
+    // A tool scrubs the state's clip through its handle.
+    const state_clip = s.stateClip("look").?;
+    try testing.expect(s.stateClip("view") == null);
+    try s.seek(state_clip, 0.6, .{});
+    try approx(0, box.paint.dy);
+    try s.seek(state_clip, 0, .{});
     _ = s.step(0.5);
     try testing.expect(box.p.alpha < 255);
     // The lift clip takes the offset; the drop clip stops and puts the alpha it still owned back.

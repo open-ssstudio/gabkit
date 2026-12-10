@@ -330,6 +330,12 @@ pub const Screen = struct {
         return clip.statusOf(&s.runtime, h);
     }
 
+    /// The clip that selecting a state of `category` on the screen's root played (`.transitions` naming a clip), while it
+    /// plays, is paused or holds its end; null when there is none. A tool scrubs a state change with it.
+    pub fn stateClip(s: *const Screen, category: []const u8) ?clip.Handle {
+        return clip.stateClip(&s.runtime, 0, category);
+    }
+
     /// The next clip event (a key the playhead passed, or a clip that ended), oldest first. Poll after `step`.
     pub fn pollClipEvent(s: *Screen) ?clip.Event {
         return s.runtime.clips.poll();

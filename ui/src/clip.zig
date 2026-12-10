@@ -1367,6 +1367,16 @@ pub fn stateClipRunning(t: *const Tree, top: ?Index) bool {
     return false;
 }
 
+/// The clip a state of `category` played on node `index`, while it plays, is paused or holds its end. Null when none
+/// does.
+pub fn stateClip(t: *const Tree, index: Index, category: []const u8) ?Handle {
+    const base = t.publicId(index);
+    for (t.clips.players, 0..) |p, slot| {
+        if (p.live and p.base == base and p.category != null and schema.eql(p.category.?, category)) return t.clips.handleOf(slot);
+    }
+    return null;
+}
+
 /// The document whose clips play on node `index`: the screen's for its root, a component's for an instance or item of
 /// it. Null for any other node, and for an instance whose nodes do not line up with the component's own (children
 /// were mounted into it from the screen).
