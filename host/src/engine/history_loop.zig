@@ -768,7 +768,7 @@ pub fn Ops(comptime Loop: type) type {
         /// Whether the first bytes of an image belong to this World: its layout signature and game build against the running
         /// game's (the dev tools' bookmark list asks before it offers a file).
         pub fn inspectPrefix(self: *const Loop, prefix: []const u8) bookmarks.Compat {
-            const p = gk_world.snapshot.peek(prefix) catch return .unreadable;
+            const p = gk_world.snapshot.peek(prefix) catch |err| return if (err == error.Truncated) .unchecked else .unreadable;
             if (!std.mem.eql(u8, p.type_text, gk_world.registry.signature(World))) return .other_layout;
             return if (p.game_build == self.core.game_build) .ok else .other_build;
         }
@@ -782,8 +782,7 @@ pub fn Ops(comptime Loop: type) type {
             const h = &self.hist;
             if (!h.on) return error.NoHistory;
             const info = gk_world.snapshot.inspect(image) catch return error.NotAnImage;
-            const peeked = gk_world.snapshot.peek(image) catch return error.NotAnImage;
-            if (!std.mem.eql(u8, peeked.type_text, gk_world.registry.signature(World))) return error.OtherLayout;
+            if (!std.mem.eql(u8, info.type_text, gk_world.registry.signature(World))) return error.OtherLayout;
             const carried = info.state(history.state_name);
             if (carried) |bytes| {
                 const d = history.decode(bytes) orelse return error.BadHistory;
@@ -798,35 +797,55 @@ pub fn Ops(comptime Loop: type) type {
                 stopAudio(self);
                 return self.core.tick_count;
             }
-            const seconds = h.seconds;
-            const depth = h.slots.len;
-            const log_bytes = h.log.buf.len;
+            // The new history is built beside the old one, on a copy of the image's World: what can run out of memory happens
+            // before anything the run holds is replaced, so a failure leaves the run as it was.
+            const gpa = self.app.gpa;
+            const scratch = try gpa.create(World);
+            defer gpa.destroy(scratch);
+            scratch.* = .{};
+            defer gk_world.memory.releaseRuntime(gpa, scratch);
+            try gk_world.memory.startLike(gpa, scratch, self.core.world);
+            _ = try gk_world.snapshot.restoreWith(gpa, image, scratch, &report, .{});
+            const app = info.state("gk.app").?;
+            var next: @TypeOf(h.*) = .{};
+            const max_bytes = history.History(World).slotBytes(scratch) * h.slots.len;
+            try next.start(gpa, scratch, std.mem.readInt(u64, app[0..8], .little), std.mem.readInt(u64, app[8..16], .little), self.core.hz, h.seconds, max_bytes, h.log.buf.len);
+            errdefer next.deinit();
             try self.core.restoreWith(image, &report, .{});
             setClock(self, self.core.tick_count, self.core.seed);
             if (self.app.failure != null) self.app.resumeRun();
             stopAudio(self);
             h.deinit();
-            const max_bytes = history.History(World).slotBytes(self.core.world) * depth;
-            h.start(self.app.gpa, self.core.world, self.core.tick_count, self.core.seed, self.core.hz, seconds, max_bytes, log_bytes) catch |err| {
-                log(self, "history: the bookmark loaded, but the history could not start again ({s}); it is off for this run", .{@errorName(err)});
-                return err;
-            };
+            h.* = next;
             load(self, image, &report);
             return self.core.tick_count;
         }
 
-        /// Opens a bookmark file in place (`loadImage`), then rewinds to `tick` (the moment it was saved; the head when null)
-        /// inside the loaded window. Paused in history, like Back; Play branches. Returns the tick the game is at.
-        pub fn loadFile(self: *Loop, file: []const u8, tick: ?u64) anyerror!u64 {
+        /// Opens a bookmark file in place (`loadImage`), then replays it to the log position `offset` (a bookmark's sidecar or a
+        /// mark's manifest records it; the head when null). The position is the one `hookSave` returned, which a tick number is
+        /// not: a tick is a record followed by its frame, event and edit records, and the moment is after some of them. Saved in
+        /// history the game comes back in history, paused at the cursor (Play branches). Saved live, or with no position, the replay
+        /// reaches the head: the run is live, the game's `restored` hook has run, and the game is paused. Returns the tick.
+        pub fn loadFile(self: *Loop, file: []const u8, offset: ?u64) anyerror!u64 {
             const gpa = self.app.gpa;
             const io = std.Io.Threaded.global_single_threaded.io();
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, gpa, .limited(1 << 30));
             defer gpa.free(bytes);
             _ = try loadImage(self, bytes);
             const h = &self.hist;
-            if (tick) |t| _ = try rewind(self, std.math.clamp(t, h.from(), h.head_tick)) else _ = try replayTo(self, null, false, false);
-            // The dev tools' own "the World was written" check must not undo or cut what a load just set.
-            h.no_cut = true;
+            // A plain World image, or a history that did not carry, is already where the file says.
+            if (!h.in_history) return self.core.tick_count;
+            const at = @min(offset orelse h.log.end, h.log.end);
+            const i = h.imageAtOrBeforePos(at) orelse return error.OutOfWindow;
+            const s = h.slot(i);
+            try put(self, s);
+            h.cursor = s.pos;
+            h.cursor_tick = s.tick;
+            _ = replay(self, .{ .pos = at }, false, false) catch |err| {
+                log(self, "history: replaying the bookmark failed ({s})", .{@errorName(err)});
+                return error.Held;
+            };
+            pause(self);
             return self.core.tick_count;
         }
 
@@ -1002,14 +1021,14 @@ pub fn Ops(comptime Loop: type) type {
 
         /// A play-test mark's state: the history as a repro file at `file`, like `history save`. Returns the tick the game is at: the
         /// cursor, which is the head while live.
-        fn hookSave(userdata: *anyopaque, file: []const u8) anyerror!u64 {
+        fn hookSave(userdata: *anyopaque, file: []const u8) anyerror!bookmarks.Saved {
             const self = loopOf(userdata);
             const gpa = self.app.gpa;
             const bytes = try reproAlloc(self, gpa);
             defer gpa.free(bytes);
             const io = std.Io.Threaded.global_single_threaded.io();
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = bytes });
-            return self.hist.cursor_tick;
+            return .{ .tick = self.hist.cursor_tick, .offset = self.hist.cursor - self.hist.log.start };
         }
 
         fn hookInspect(userdata: *anyopaque, prefix: []const u8) bookmarks.Compat {
@@ -1017,8 +1036,8 @@ pub fn Ops(comptime Loop: type) type {
         }
 
         /// A bookmark's jump (`loadFile`).
-        fn hookLoad(userdata: *anyopaque, file: []const u8, tick: ?u64) anyerror!u64 {
-            return loadFile(loopOf(userdata), file, tick);
+        fn hookLoad(userdata: *anyopaque, file: []const u8, offset: ?u64) anyerror!u64 {
+            return loadFile(loopOf(userdata), file, offset);
         }
 
         fn hookHeld(userdata: *anyopaque) bool {
@@ -1182,6 +1201,9 @@ pub fn Ops(comptime Loop: type) type {
             const io = std.Io.Threaded.global_single_threaded.io();
             std.Io.Dir.cwd().createDirPath(io, dir) catch |err| return world_agent.refuse(w, "io_failed", @errorName(err), "Check that the capture directory is writable.");
             std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = bytes }) catch |err| return world_agent.refuse(w, "io_failed", @errorName(err), "Check that the capture directory is writable.");
+            // A bookmark's position file belongs to the image it was saved with, not to this one.
+            var side_buf: [800]u8 = undefined;
+            if (std.fmt.bufPrint(&side_buf, "{s}/{s}" ++ bookmarks.sidecar_suffix, .{ dir, req.name })) |side| std.Io.Dir.cwd().deleteFile(io, side) catch {} else |_| {}
             const h = &self.hist;
             try w.print("{{\"ok\":true,\"path\":{f},\"bytes\":{d},\"images\":{d},\"from\":{d},\"head\":{d}}}", .{ Json{ .s = file }, bytes.len, h.count, h.from(), h.head_tick });
         }

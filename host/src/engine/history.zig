@@ -769,6 +769,8 @@ pub fn invalid(d: *const Decoded) ?[]const u8 {
         if (row.offset < prev_offset or row.tick < prev_tick) return "the images are out of order";
         if (row.tick > hd.head) return "an image is after the head";
         if (hd.restart and !row.cut) return "a restart carries only cut images";
+        // A repro's first image is the World the file holds, at the cursor; a load takes it as that.
+        if (!hd.restart and n == 0 and (row.offset != hd.cursor_offset or row.tick != hd.cursor_tick)) return "the first image is not at the cursor";
         prev_tick = row.tick;
         prev_offset = row.offset;
     }

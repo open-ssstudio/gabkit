@@ -1075,6 +1075,7 @@ test "engine headless: a bookmark opens in place at the moment it was saved, and
     _ = try Ops.rewind(loop, 33);
     const moment = loop.hash();
     const saved_at = loop.hist.cursor_tick;
+    const saved_pos = loop.hist.cursor - loop.hist.log.start;
     const bytes = try Ops.reproAlloc(loop, gpa);
     defer gpa.free(bytes);
     _ = try Ops.replayTo(loop, null, false, false);
@@ -1098,7 +1099,7 @@ test "engine headless: a bookmark opens in place at the moment it was saved, and
     try testing.expectEqual(bookmarks.Compat.other_build, Ops.inspectPrefix(other, bytes[0..@min(bytes.len, 4096)]));
     other.core.game_build = 0;
 
-    const landed = try Ops.loadFile(other, file, saved_at);
+    const landed = try Ops.loadFile(other, file, saved_pos);
     try testing.expectEqual(saved_at, landed);
     try testing.expectEqual(moment, other.hash());
     try testing.expect(other.hist.in_history);
@@ -1107,9 +1108,22 @@ test "engine headless: a bookmark opens in place at the moment it was saved, and
     const r = try Ops.replayTo(other, null, false, false);
     try testing.expect(!r.diverged);
     try testing.expectEqual(head, other.hash());
-    // Without a moment the jump lands at the head.
+    // Without a position the jump lands at the head, live and paused.
     try testing.expectEqual(@as(u64, 70), try Ops.loadFile(other, file, null));
     try testing.expectEqual(head, other.hash());
+    try testing.expect(!other.hist.in_history);
+
+    // Saved live: the moment is the head, after the last tick's frame and event records, which a tick number cannot name.
+    try play(loop, 5);
+    const live_hash = loop.hash();
+    const live_pos = loop.hist.cursor - loop.hist.log.start;
+    const live_bytes = try Ops.reproAlloc(loop, gpa);
+    defer gpa.free(live_bytes);
+    try temp.dir.writeFile(testing.io, .{ .sub_path = "live.gkimg", .data = live_bytes });
+    const live_file = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/live.gkimg", .{temp.sub_path});
+    try testing.expectEqual(@as(u64, 75), try Ops.loadFile(other, live_file, live_pos));
+    try testing.expectEqual(live_hash, other.hash());
+    try testing.expect(!other.hist.in_history);
 }
 
 const Other = struct {
@@ -1145,8 +1159,9 @@ test "engine headless: a bookmark from another World layout is refused and chang
     try testing.expectEqual(head, foreign.hist.head_tick);
     try testing.expect(!foreign.hist.in_history);
 
-    // A prefix that ends inside the header is not an image to judge.
-    try testing.expectEqual(bookmarks.Compat.unreadable, Ops.inspectPrefix(loop, bytes[0..12]));
+    // A prefix that ends inside the header is not an image to judge yet.
+    try testing.expectEqual(bookmarks.Compat.unchecked, Ops.inspectPrefix(loop, bytes[0..12]));
+    try testing.expectEqual(bookmarks.Compat.unreadable, Ops.inspectPrefix(loop, "not an image"));
 }
 
 test "engine headless: a damaged bookmark or one without a history is handled before the World is touched" {
