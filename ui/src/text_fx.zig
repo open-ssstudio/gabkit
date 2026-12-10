@@ -19,6 +19,12 @@ pub const GlyphXform = struct {
     /// treat them alike (a wave, a shake, a reveal) on `order`.
     index: u32 = 0,
     order: u32 = 0,
+    /// Read-only: what the quad draws (a glyph, an icon, or an underline or strike rule).
+    kind: text.GlyphKind = .glyph,
+    /// Draw the glyph image of quad `from` (a plain glyph quad of this text) in this quad's place, centred on this
+    /// quad's ink and sitting on its baseline. The slot keeps its own style, tint and transform. Null draws its own
+    /// glyph. Ignored unless both quads are glyphs (not icons or rules) and `from` is in the text.
+    from: ?u32 = null,
     offset: [2]f32 = .{ 0, 0 },
     scale: [2]f32 = .{ 1, 1 },
     rotation: f32 = 0,
@@ -30,7 +36,7 @@ pub const GlyphXform = struct {
     visible: bool = true,
 
     pub fn isIdentity(x: GlyphXform) bool {
-        return x.visible and x.rotation == 0 and x.alpha == 1 and x.offset[0] == 0 and x.offset[1] == 0 and
+        return x.visible and x.from == null and x.rotation == 0 and x.alpha == 1 and x.offset[0] == 0 and x.offset[1] == 0 and
             x.scale[0] == 1 and x.scale[1] == 1 and x.color[0] == 1 and x.color[1] == 1 and x.color[2] == 1;
     }
 
@@ -171,7 +177,7 @@ pub fn applyRuns(reg: *const Registry, rich: []const text.RichGlyph, xf: []Glyph
     std.debug.assert(rich.len == xf.len);
     var order_end: u32 = 0;
     for (rich, xf, 0..) |g, *x, i| {
-        x.* = .{ .index = @intCast(i), .order = g.order };
+        x.* = .{ .index = @intCast(i), .order = g.order, .kind = g.kind };
         order_end = @max(order_end, g.order +| 1);
     }
     var state: State = .none;

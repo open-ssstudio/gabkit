@@ -87,13 +87,12 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, filters: bool, a: Allocator, comm
         const device_scale: f32 = @floatCast(map.minScale() * t.scale);
         const xforms = if (t.text_fx) |registry| try textFx(t, n, registry, rich) else &.{};
         var lines = block.cursor(engine);
-        for (glyphs, 0..) |g, index| {
-            var rect = block.glyphRect(g, lines.offset(index, .glyph_end));
+        for (glyphs, 0..) |slot, index| {
             var fx: text_fx.GlyphXform = .{};
-            if (xforms.len != 0) {
-                fx = xforms[index].sanitized();
-                if (!fx.isIdentity()) rect = fxRect(rect, fx);
-            }
+            if (xforms.len != 0) fx = xforms[index].sanitized();
+            const g = if (fx.from) |from| substitute(glyphs, rich, index, from) else slot;
+            var rect = block.glyphRect(g, lines.offset(index, .glyph_end));
+            if (!fx.isIdentity()) rect = fxRect(rect, fx);
             const dst = map.destination(t, rect);
             const glyph_affine = if (fx.rotation != 0) rotated(affine, dst, fx.rotation) else affine;
             var glyph_outline = outline;
@@ -184,6 +183,17 @@ fn textFx(t: *Tree, n: *Node, registry: *const text_fx.Registry, rich: []const t
     }, &t.fx_stats);
     t.setFxState(n, state);
     return t.fx_scratch.items;
+}
+
+/// The glyph quad `from`'s image in the place of quad `slot` (`GlyphXform.from`): centred on the slot's ink, on its
+/// baseline. The slot itself when `from` is not a plain glyph quad of the text.
+fn substitute(glyphs: []const text.Glyph, rich: []const text.RichGlyph, slot: usize, from: u32) text.Glyph {
+    if (from >= glyphs.len or rich.len != glyphs.len or rich[slot].kind != .glyph or rich[from].kind != .glyph) return glyphs[slot];
+    const s = glyphs[slot];
+    var g = glyphs[from];
+    g.dst.x = s.dst.x + (s.dst.w - g.dst.w) / 2;
+    g.dst.y = rich[slot].baseline + (g.dst.y - rich[from].baseline);
+    return g;
 }
 
 /// The quad rectangle after the offset and the scale about its centre (canvas pixels).
