@@ -2220,10 +2220,11 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    disk). Do not copy it: the build adds its directory with `-I`. `host/tests/consumer/materials/stripes.frag` is a small
    consumer-owned example, `host/shaders/custom/checker.frag` GabKit's own test shader.
 2. Compile it with `host/scripts/shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material NAME.frag --out DIR` (or set
-   `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` to built tools and drop the two source arguments). It writes six variants
+   `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` to built tools and drop the two source arguments). It writes eight variants
    into `DIR` (`NAME.frag`, `NAME-array.frag` for atlas array pages, `NAME-straight.frag`, `NAME-straight-array.frag` for
-   the straight-alpha blend, and `NAME-masked-straight.frag` and `NAME-masked-straight-array.frag` for a UI node under a
-   soft mask, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against), `NAME.layout.zon`
+   the straight-alpha blend, `NAME-masked-straight.frag` and `NAME-masked-straight-array.frag` for a UI node under a
+   soft mask, and `NAME-glyph-straight-array.frag` and `NAME-glyph-masked-straight-array.frag` for a UI text's glyphs,
+   each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against), `NAME.layout.zon`
    (the parameter block at set 3, binding 0, from SPIR-V reflection: [formats/material-layout.md](formats/material-layout.md))
    and `SHA256SUMS`. Each artifact embeds a hash of the source, `material.glsl` and anything they include. Commit `DIR`: a
    normal build needs no shader tools. The MSL is generated, **unverified on Metal**.
@@ -2240,7 +2241,8 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
    (which `desc` puts in `MaterialDesc.layout_hash`). `host_build.materialLayout(stripes)` is the layout file, for
    `UiBakeOptions.material_layouts`, so screens may name the shader ([Materials on UI nodes](#materials-on-ui-nodes)). A
    `compiled` folder made before layout files existed still builds: it has `layout_hash = null` and no `Params` until it is
-   compiled again. Without `-Dregenerate-materials` the checked-in
+   compiled again, and one made before the glyph variants existed builds without them (its text draws plain). Without
+   `-Dregenerate-materials` the checked-in
    outputs are embedded as they are; with it the build runs `shaders.sh --material` first (built tools from the two
    environment variables above, else GabKit's pinned glslang and SPIRV-Cross are fetched and built) and writes into `DIR`.
 4. Register once at init or warm and build the material per use:
@@ -2388,7 +2390,8 @@ layer takes a material ([below](#particle-layer-materials)).
 
 ### Materials on UI nodes
 
-A sprite node can draw with a material: glow, scrim, liquid or any registered custom shader on a node of a UI screen. The
+A sprite, nine-slice or text node can draw with a material: glow, scrim, liquid, a sheen or any registered custom shader
+on a node of a UI screen. The
 screen names it ([ui-stack.md](ui-stack.md#materials)): a preset in the document's `.materials`, a node's `.material`, and
 clip tracks `.@"material.NAME"`. The host turns each frame's material table into draw materials with `gpu.UiMaterials`:
 
@@ -2413,14 +2416,38 @@ to `Drawer.reloadMaterial`; without a usable file the registered hash stays. Eve
 `Registry.generation`, and the next `UiMaterials.fill` resolves the presets again: a preset whose shader now has another
 block draws plain, logged, until the screens are baked again (a UI hot reload with the layout files watched does that).
 
-`CommandList.material_table` has one entry per sprite that draws with a material: the preset and the node's own 64-byte
+`CommandList.material_table` has one entry per node that draws with a material: the preset and the node's own 64-byte
 block with `node_size` filled. `UiMaterials.fill` writes `time` (a float member of that name), picks the preset's second
 texture (`.texture` in the screen, `Model.textures[preset.texture]`, null while not resident: the game's loader makes it
 resident like a sprite's) and builds each material with `gpu.materialFromBlock`, which applies a built-in's clamps and
-padding (an outline or glow whose width a clip animates keeps room around the sprite). `Quad.material` is the one-based
-entry. `UiLayer.materials` (or `Frame.ui_materials` in the flat form) stays the drawer's input, so a game may still build it
-by hand. The drawer draws the node's quad like a world sprite with that material, with the straight-alpha blend, so a
-material needs its straight variants. What the node's sprite does, the material does:
+padding (an outline or glow whose width a clip animates keeps room around the sprite). `Quad.material`,
+`NineSlice.material` and `Glyph.material` are the one-based entry. `UiLayer.materials` (or `Frame.ui_materials` in the
+flat form) stays the drawer's input, so a game may still build it by hand. The drawer draws the node's quads like world
+sprites with that material, with the straight-alpha blend, so a material needs its straight variants. What the node's
+sprite does, the material does:
+
+- **One surface per node.** Every quad of the node gets the node's rectangle as its `region`, in that quad's texels: a
+  nine-slice's nine cells (`batch.Batch.nodeRegion` maps the node's rectangle through each cell's scale), a tiled sprite's
+  one window quad (its source already runs past the texture and wraps), the pieces of a fill (they already share the whole
+  sprite's cell) and each glyph (`Glyph.node`, the text node's rectangle in device pixels). So
+  `(materialTexel() - region.xy) / (region.zw - region.xy)` is the position in the node, 0 to 1, and a sheen
+  (`host/shaders/custom/sheen.frag`, `host.shaders.sheen`) crosses a button, a strip or a line of text once. For a plain
+  sprite the region is its source rectangle, as before. A nine-slice cell's taps outside its own texels read the
+  neighbouring cell or the atlas (`materialAlphaAt` is cut to the node, not to the cell), so an outline or glow around a
+  nine-slice follows the node's outer edge, not each cell's. The ABI (`GABKIT_MATERIAL_ABI` 1) does not change.
+- **Padding.** A sprite grows by the material's padding on every side, a nine-slice only on its outer edges (its inner
+  cells stay where they are). Tiles, fill pieces and glyphs take no padding: a glow there stays inside the node's quads.
+  On a tile window, `materialAlphaAt` reads a texel past the texture clamped to its edge, not wrapped, so an edge effect
+  that taps neighbours (outline, glow) suits a sprite or a nine-slice better than a tiled strip.
+- **Text.** Glyph atlases hold coverage or a signed distance in their red channel, so a text draws with two more variants
+  of the shader, built with `-DMATERIAL_GLYPH` (`NAME-glyph-straight-array` and `NAME-glyph-masked-straight-array`). In
+  them `materialSource()` is the glyph as the text shader draws it (the fill in the tint over the outline, an SDF's
+  softness and weight applied, no shadow), `materialFetch()` is white with the fill's coverage, and `materialAlphaAt()` is
+  the drawn alpha at any texel (filtered, not cut to the region, since the region is the whole text). The material vertex
+  stage takes the glyph's outline as whole numbers a float holds exactly (colour in 24 bits, alpha and the width in
+  1/256 texel) in the slot a sprite leaves zero. A shader compiled before the variants existed draws sprites as before and
+  its text plain, logged once (`Registry.supportsGlyph`). The built-in glow reads a glyph's shape for its halo. Rich-text
+  icons and underlines draw plain.
 
 - **Paint pose.** The quad is the node's own, so a paint pivot, rotation and scale (`setPaintTransform`, a scroll) move
   the material with it. A material with padding (a glow) grows the quad about the node's centre before the pose applies,
@@ -2436,7 +2463,7 @@ material needs its straight variants. What the node's sprite does, the material 
 - **Cost.** The masked variant adds the mask's own work to the material's: one texture sample for a textured mask level
   (two for two nested textured masks, as for a plain masked sprite), none for a rectangle mask, and none for a fragment
   the material leaves transparent (the padding of a glow outside its reach). The masked pipelines of a material are built
-  lazily, two per material and pipeline set: at the first frame boundary whose frame has a masked UI layer with a material
+  lazily, two per material and pipeline set (three with the glyph variant): at the first frame boundary whose frame has a masked UI layer with a material
   table (the top of `render`, `present` or `warm`), or by `Drawer.prepareMaskedMaterials` at a loading screen, and by
   `registerMaterial` once they exist. A game with masks and no UI materials builds none, and neither does one with materials
   and no masks.
@@ -2450,21 +2477,28 @@ material needs its straight variants. What the node's sprite does, the material 
   their own 568,971 and 128 draws (each override splits the run around it); every node animated in eight interleaved
   phase groups 718,462 to write and paint, 767,379 to prepare and 512 draws. None allocates once warm. The drawer compares
   a sprite's material with the previous one before hashing it, which took the shared case from 704,972 and the overrides
-  case from 713,506; when every neighbour differs (the animated case) the compare costs about 3 % more than hashing alone. A frame holds at
+  case from 713,506; when every neighbour differs (the animated case) the compare costs about 3 % more than hashing alone.
+  The same 512 nodes as nine-slices cost 2,943,057 to prepare plain and 3,253,930 with one shared preset (about 11 %
+  more: the region of each of the nine cells), and as two-glyph texts 853,557 plain and 1,011,280 with the preset (about
+  18 % more: the glyph style packing); a shared preset adds no draw to either. A frame holds at
   most 255 distinct materials (`gpu.max_frame_materials` less the default): a UI quad past them draws with the plain
-  sprite shader, logged once per frame, and the frame goes on. Values per instance (one run for any values) are not done
+  sprite shader. The warning is logged once and again only after a frame that fit, so a screen that stays over the limit
+does not log every frame, and the frame goes on. Values per instance (one run for any values) are not done
   in 0.3.0 (owner, GKIT-D289): the material ABI stays as it is, so a screen that animates many nodes to different values
   pays one run per node and keeps them under 255 distinct blocks.
-- **Limits.** Only sprite nodes (`draw.Quad`) take a material: a nine-slice, glyphs, rect lists and 3D views draw without
-  one. A material node given a fill or tile from code draws its plain sprite (the emit gives it no material entry and the
-  drawer draws such a quad plain). A slot past the table fails with `error.BadMaterialRef`. The bake refuses a material on
-  a node without a sprite, or on a tiled or filled one, and the reader refuses a `.uib` that has one. A material draws with the point or linear filter, never `sharp`.
+- **Limits.** Sprites (plain, tiled, filled), nine-slices and text take a material; rect lists, solids and 3D views draw
+  without one. A slot past the table fails with `error.BadMaterialRef`. The bake refuses a material on a node without a
+  sprite, nine-slice or text, and the reader refuses a `.uib` that has one. A material draws with the point or linear
+  filter, never `sharp`.
   The second sampler (`Material.texture`) is nearest and unmipped, as for world sprites.
 
 Tests: `host/tests/drawer.zig` draws a glow and the custom checker shader under rectangle, hard and texture masks (2D and
 array), upright and rotated, and compares them with the unmasked frame scaled by the mask's coverage and with the plain
-sprite, checks the frame digest with and without an unused table, and counts allocations over warm frames.
-`zig build mask-demo -- --shot out.png` shows the glow, scrim and liquid cases.
+sprite, checks the frame digest with and without an unused table, and counts allocations over warm frames. It also
+draws the sheen on a nine-slice, a tiled strip, radial and bar fills and two glyphs and compares each with the sheen on
+one plain sprite of the same rectangle. `zig build mask-demo -- --materials out.png` shows the glow, scrim and liquid
+cases; `-- --material-kinds DIR` writes `sheen-25.png`, `sheen-50.png` and `sheen-75.png`, the sheen at three phases on
+a nine-slice button, a tiled strip, a radial fill, a nine-slice bar fill and a line of text.
 
 ### UI particles
 

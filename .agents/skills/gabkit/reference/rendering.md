@@ -60,13 +60,19 @@ shaders, post-processing, 2D lighting or 3D. The drawer is `host.gpu` (`docs/hos
   `host.addMaterialShader`, `drawer.registerMaterial(module.desc(gpu.MaterialDesc))`, then
   `gpu.Material.custom(id, module.Params{ ... }, pad, aux)` (`Params` is generated from the shader's own `NAME.layout.zon`).
   Recipe 10 in [recipes.md](recipes.md); worked example `host/tests/consumer`.
-- A UI sprite node takes a material in the screen file: presets in `.materials`, `.material = "name"` or
-  `.{ "name", .{ .param = value } }` on the node, clip tracks `.@"material.param"`; pass custom shaders' layout files with
+- A UI sprite (plain, tiled, filled), nine-slice or text node takes a material in the screen file: presets in
+  `.materials`, `.material = "name"` or `.{ "name", .{ .param = value } }` on the node, clip tracks
+  `.@"material.param"`; pass custom shaders' layout files with
   `UiBakeOptions.material_layouts = &.{host.materialLayout(module)}`. Each node has its own copy of the values;
-  `tree.setMaterialParam(node, @offsetOf(module.Params, "x"), v)` changes one from code. `engine.ui` draws them; by hand,
-  `gpu.UiMaterials` fills `UiLayer.materials` (`docs/ui-stack.md` "Materials", `docs/host.md` "Materials on UI nodes").
-  Recompile custom shaders once (`-Dregenerate-materials`) for the layout file and the masked variants; without the
-  latter a mask over the material fails with `error.UnmaskableMaterial`.
+  `tree.setMaterialParam(node, @offsetOf(module.Params, "x"), v)` changes one from code, and
+  `bindMotion(node, .{ .material_param = .{ .offset = ..., .lanes = n } }, motion)` drives one with a motion (the writer
+  started last wins). `engine.ui` draws them; by hand, `gpu.UiMaterials` fills `UiLayer.materials` (`docs/ui-stack.md`
+  "Materials", `docs/host.md` "Materials on UI nodes").
+- For an effect across the whole node (a sheen), use `(materialTexel() - region.xy) / (region.zw - region.xy)`: `region`
+  is the node's rectangle for every nine-slice cell, tile, fill piece and glyph (`host/shaders/custom/sheen.frag`).
+  Recompile custom shaders once (`-Dregenerate-materials`) for the layout file, the masked variants and the glyph
+  variants; without the masked ones a mask over the material fails with `error.UnmaskableMaterial`, and without the glyph
+  ones text with the material draws plain (logged).
 - Live reload in Debug desktop builds: `host.shader_reload` ([workflow.md](workflow.md)).
 - Never commit hand-compiled `.spv`/`.msl` made outside `addMaterialShader`; the module checks the ABI at registration
   (`error.MaterialAbiMismatch`).
