@@ -5859,21 +5859,23 @@ gets its clock before the deadline instead of after a miss. It is on by default 
 
 - **What is reported.** One session holds the frame thread (everything per frame, `tick` to present, runs on SDL's main thread; the
   audio thread stays out). The target is one frame period: the frame cap, or the display rate when uncapped, or the display rate
-  when that is slower than the cap (`perf_hint.targetFor`). Each frame reports the thread's time in `advance` minus the time it was
-  blocked in the swapchain acquire, the presenting submit and frame fence waits. The waits are idle time: counting them would ask for
-  high clocks forever on a vsync-bound frame. A frame that returns early (minimized, stopped) reports nothing.
+  when that is slower than the cap (`perf_hint.targetFor`). Each frame reports the thread's time from the top of
+  the host's `advance` (before the deferred work, the game's `boundary`, the lifecycle sync and the keyboard inset) to the end of
+  the frame, minus the time it was blocked: the swapchain acquire, the presenting submit, and every GPU fence wait or wait for idle
+  (`Device.waitFence` and `Device.waitIdle`, which cover the frame fences, the lazy upload flush and offscreen reads). The waits are idle time: counting them would
+  ask for high clocks forever on a vsync-bound frame. A frame that returns early (minimized, stopped) reports nothing.
 - **Cost.** NDK C calls only (`APerformanceHint_*` in `libandroid.so`, API 33, looked up with `dlsym` so `min_sdk` 29 still loads).
   No JNI and no allocation per frame; the report is one call into the system service, and the wait stamps are one atomic load each
-  when no session is open. A session is created on the first frame, which is the thread that is registered.
+  when no session is open. The session is created once the frame has passed the lifecycle sync, on the thread that runs the frames, which is the thread that is registered.
 - **Lifecycle.** The target follows `host.power.setFrameCap`, `setUncapped` and display mode changes. Going to the background closes
   the session and the first frame after the app is back opens a new one. A GPU measurement (`uncap_when_measuring`) has no target,
-  so no session. If the platform refuses to create a session it is not retried.
+  so no session. If the platform refuses to create a session, or a report is answered with an error, the session is closed and not retried (`hint.state` reads `failed`).
 - **Switches.** `Config.power.performance_hints` (default true) turns it off for the whole run, and `host.power.hint.setEnabled(bool)`
-  switches it at run time (a settings toggle, or an A/B on a device). It is independent of `Config.power.enabled`, which only controls
+  (main thread only) switches it at run time (a settings toggle, or an A/B on a device). It is independent of `Config.power.enabled`, which only controls
   the sampler thread. `Config.power.hint_power_efficiency` (default false) also calls `setPreferPowerEfficiency` (API 35), which lets
   the system run the frame thread on efficiency cores: it saves power on a light game and can cost frame time on a busy one, so
   measure before turning it on.
-- **Everywhere else.** Desktop, iOS and Android below API 33 do nothing: `hint.state` reads `unsupported`.
+- **Everywhere else.** Desktop, iOS and Android below API 33 do nothing, and desktop and iOS read no clock for it: `hint.state` reads `unsupported`. `host.power.hint` exports only `setEnabled`, `State` and `targetFor`; the host drives the session itself.
 - **`gk-ctl get power`** has a `hint` object: `{"state":"active","target_ns":16666667,"last_ns":4712000,"reports":5120,"failures":0}`.
   `state` is `off`, `unsupported`, `failed` (the platform refused a session), `idle` (enabled, no session now) or `active`;
   `last_ns` is the last reported work; `failures` counts calls the system answered with an error.
