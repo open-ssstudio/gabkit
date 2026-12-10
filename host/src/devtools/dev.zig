@@ -268,10 +268,12 @@ pub const Dev = if (enabled) struct {
     /// call this after `init` and before the dev tools first open, like `window`. The bank and `name` must stay at their
     /// addresses until the game quits. At most `motion_list.max_banks` banks. Without `-Dagent-control` this does nothing.
     pub fn addMotions(dev: *Dev, name: []const u8, bank: *const host.ui.motion_bind.Motions) !void {
-        if (dev.motion_banks.len == 0) try dev.window(motion_list.window_name, .{ .title = motion_list.window_title, .rows = game_window.max_rows, .width = 520 }, dev, motionRows);
+        const first = dev.motion_banks.len == 0;
         try dev.motion_banks.add(name, bank);
+        errdefer dev.motion_banks.len -= 1;
+        if (first) try dev.window(motion_list.window_name, .{ .title = motion_list.window_title, .rows = game_window.max_rows, .width = 520 }, dev, motionRows);
         // Attached already: the query is added now (`attach` adds it when there are banks).
-        if (dev.agent) |agent| if (dev.motion_banks.len == 1) try agent_bridge.addMotionsQuery(dev, agent);
+        if (first) if (dev.agent) |agent| try agent_bridge.addMotionsQuery(dev, agent);
     }
 
     fn motionRows(dev: *Dev, rows: *Rows) void {

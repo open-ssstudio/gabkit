@@ -266,10 +266,12 @@ _ = try bank.start(Spec.tween(f32, 0, 1, .{ .duration = 0.4, .debug_name = "shop
 - **`gk-ctl get motions`** prints every listed bank (capacity, slots and general slots in use, events dropped) and its
   live motions in slot order, each with `handle` (`"index:generation"`), `name`, `kind`, `shape` (`sequence` for one),
   `parent`, `phase`, `paused`, `speed`, `time`, `duration`, `total` (null when endless), `completed_loops`, `loops` (null
-  when endless), `loop_type`, `user`, `value` (one to four numbers by kind, `f64` and `i64` in full precision, null for a
-  sequence), and `node` and `target`: the path of the UI node a motion drives (`Tree.bindMotion`) in a screen registered
-  with the agent (`Agent.addScreen`), as `gk-ctl tree` prints it, and the property or paint channel. A bank whose listing
-  would not fit the 56 KiB reply stops early with `"truncated": true`.
+  when endless), `loop_type`, `user`, `value` (one to four numbers by kind, null for a sequence), and `node` and
+  `target`: the path of the UI node a motion drives (`Tree.bindMotion`) in a screen registered with the agent
+  (`Agent.addScreen`), as `gk-ctl tree` prints it, and the property or paint channel. Numbers have six decimals; an
+  `int` value is rounded as the game reads it, an `f64` value is in full precision (scientific form) and an `i64` one
+  exact. A bank whose listing would not fit the 56 KiB reply stops early with `"truncated": true`, and the reply has a
+  `truncated` of its own for banks left out.
 - **The Motions window** (F1, View > Motions) shows the same live, one line a motion, items indented under their
   sequence: `3:1 shop slide tween f32 running 0.25/0.40s = 62.5 > hud/Shop.x`.
 

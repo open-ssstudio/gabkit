@@ -22,10 +22,13 @@ pub const window_name = "motions";
 pub const window_title = "Motions";
 /// The query of `gk-ctl get motions`.
 pub const query_name = "motions";
+/// The longest bank name `Banks.add` takes, in bytes.
+pub const max_name_bytes = 32;
 /// A node path in the listing is cut at this many bytes.
 const path_bytes = 128;
-/// The JSON listing stops a motion short of this many free bytes in the reply, and says it was cut.
-const json_headroom = 1536;
+/// The JSON listing stops short of this many free bytes in the reply, before a bank or a motion, and says it was cut. One
+/// motion, or one bank's header and the closing brackets, takes less, even with every string escaped.
+const json_headroom = 2048;
 
 pub const Bank = struct { name: []const u8, bank: *const Motions };
 
@@ -33,7 +36,8 @@ pub const Banks = struct {
     items: [max_banks]Bank = undefined,
     len: u8 = 0,
 
-    pub fn add(b: *Banks, name: []const u8, bank: *const Motions) error{ TooManyMotionBanks, DuplicateMotionBank }!void {
+    pub fn add(b: *Banks, name: []const u8, bank: *const Motions) error{ TooManyMotionBanks, DuplicateMotionBank, MotionBankNameTooLong }!void {
+        if (name.len > max_name_bytes) return error.MotionBankNameTooLong;
         for (b.slice()) |e| if (e.bank == bank or std.mem.eql(u8, e.name, name)) return error.DuplicateMotionBank;
         if (b.len == max_banks) return error.TooManyMotionBanks;
         b.items[b.len] = .{ .name = name, .bank = bank };
@@ -89,10 +93,15 @@ fn nodePath(t: *const host.ui.tree.Tree, screen: []const u8, index: host.ui.tree
     return buf[0..w.end];
 }
 
-/// The value of a motion in its own number of lanes; `f64` and `i64` in full precision.
+/// The value of a motion in its own number of lanes: an `int` rounded as the game reads it, `f64` and `i64` in full
+/// precision.
 fn writeValue(w: *Writer, bank: *const Motions, info: *const Info) !void {
     switch (info.kind) {
-        .f64 => return w.print("[{d}]", .{bank.get(f64, info.handle) orelse info.lanes[0]}),
+        // Shortest round trip in scientific form: full precision in at most 24 bytes.
+        .f64 => {
+            const v = bank.get(f64, info.handle) orelse 0;
+            return if (std.math.isFinite(v)) w.print("[{e}]", .{v}) else w.writeAll("[null]");
+        },
         .i64 => return w.print("[{d}]", .{bank.get(i64, info.handle) orelse 0}),
         .int => return w.print("[{d}]", .{bank.get(i32, info.handle) orelse 0}),
         else => {},
@@ -100,9 +109,16 @@ fn writeValue(w: *Writer, bank: *const Motions, info: *const Info) !void {
     try w.writeByte('[');
     for (info.lanes[0..laneCount(info.kind)], 0..) |v, l| {
         if (l != 0) try w.writeByte(',');
-        try w.print("{d}", .{v});
+        try writeNumber(w, v);
     }
     try w.writeByte(']');
+}
+
+/// A number with six decimals, in scientific form from 1e12 up, so that it takes at most 20 bytes; null when it is not
+/// finite.
+fn writeNumber(w: *Writer, v: f64) !void {
+    if (!std.math.isFinite(v)) return w.writeAll("null");
+    if (@abs(v) < 1e12) try w.print("{d:.6}", .{v}) else try w.print("{e:.6}", .{v});
 }
 
 fn writeHandle(w: *Writer, h: Handle) !void {
@@ -110,17 +126,17 @@ fn writeHandle(w: *Writer, h: Handle) !void {
     try w.print("\"{d}:{d}\"", .{ h.index, h.generation });
 }
 
-/// Seconds as JSON: an endless total is null.
-fn writeSeconds(w: *Writer, s: f64) !void {
-    if (std.math.isFinite(s)) try w.print("{d}", .{s}) else try w.writeAll("null");
-}
-
 /// The value of `gk-ctl get motions`: every bank and its live motions, sequences and items in slot order. A bank whose
-/// listing would not fit the reply stops early with `"truncated":true`.
+/// listing would not fit the reply stops early with `"truncated":true`, and so does the listing of banks.
 pub fn writeJson(banks: []const Bank, screens: []const ScreenEntry, w: *Writer) !void {
     try w.writeAll("{\"banks\":[");
+    var cut = false;
     for (banks, 0..) |entry, n| {
         const bank = entry.bank;
+        if (w.buffer.len - w.end < json_headroom) {
+            cut = true;
+            break;
+        }
         if (n != 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
         try std.json.Stringify.value(entry.name, .{}, w);
@@ -144,10 +160,15 @@ pub fn writeJson(banks: []const Bank, screens: []const ScreenEntry, w: *Writer) 
             try std.json.Stringify.value(info.name, .{}, w);
             try w.print(",\"kind\":\"{s}\",\"shape\":\"{s}\",\"parent\":", .{ @tagName(info.kind), if (info.shape) |s| @tagName(s) else "sequence" });
             try writeHandle(w, info.parent);
-            try w.print(",\"phase\":\"{s}\",\"paused\":{},\"speed\":{d},\"time\":{d},\"duration\":", .{ @tagName(info.phase), info.paused, info.speed, info.time });
-            try writeSeconds(w, info.duration);
+            try w.print(",\"phase\":\"{s}\",\"paused\":{},\"speed\":", .{ @tagName(info.phase), info.paused });
+            try writeNumber(w, info.speed);
+            try w.writeAll(",\"time\":");
+            try writeNumber(w, info.time);
+            try w.writeAll(",\"duration\":");
+            try writeNumber(w, info.duration);
+            // An endless total is null.
             try w.writeAll(",\"total\":");
-            try writeSeconds(w, info.total);
+            try writeNumber(w, info.total);
             try w.print(",\"completed_loops\":{d},\"loops\":", .{info.completed_loops});
             if (info.loops == 0) try w.writeAll("null") else try w.print("{d}", .{info.loops});
             try w.print(",\"loop_type\":\"{s}\",\"user\":{d},\"value\":", .{ @tagName(info.loop_type), info.user });
@@ -161,11 +182,12 @@ pub fn writeJson(banks: []const Bank, screens: []const ScreenEntry, w: *Writer) 
         }
         try w.print("],\"truncated\":{}}}", .{truncated});
     }
-    try w.writeAll("]}");
+    try w.print("],\"truncated\":{}}}", .{cut});
 }
 
 /// The rows of the Motions window: one line per bank, then one per live motion. Items are indented under the sequence
-/// they belong to wherever it sits in the slot order.
+/// they belong to wherever it sits in the slot order. Once the window is full the rest is only counted (every slot in
+/// use is one row), not read.
 pub fn fillRows(banks: []const Bank, screens: []const ScreenEntry, rows: *Rows) void {
     if (banks.len == 0) return rows.text("No motion banks: add one with dev.addMotions", .{});
     for (banks) |entry| {
@@ -173,25 +195,36 @@ pub fn fillRows(banks: []const Bank, screens: []const ScreenEntry, rows: *Rows) 
         rows.text("{s}: {d} of {d} slots, {d} of {d} general, {d} events dropped", .{
             entry.name, bank.used(), bank.capacity(), bank.generalUsed(), bank.generalCapacity(), bank.events_dropped,
         });
+        var shown: u32 = 0;
         var it = bank.live();
-        while (it.next()) |h| {
+        while (!full(rows)) {
+            const h = it.next() orelse break;
             const info = bank.inspect(h).?;
             if (info.parent.index != Handle.invalid.index) continue;
-            row(bank, screens, &info, 0, rows);
+            row(bank, screens, &info, 0, rows, &shown);
         }
+        rows.dropped += bank.used() - shown;
     }
 }
 
-/// One line for `info` and, for a sequence, its items below it.
-fn row(bank: *const Motions, screens: []const ScreenEntry, info: *const Info, depth: usize, rows: *Rows) void {
+fn full(rows: *const Rows) bool {
+    return rows.len == rows.slots.len;
+}
+
+/// One line for `info` and, for a sequence, its items below it, while the window has room; `shown` counts them.
+fn row(bank: *const Motions, screens: []const ScreenEntry, info: *const Info, depth: usize, rows: *Rows, shown: *u32) void {
     var line: [game_window.line_bytes]u8 = undefined;
     var w: Writer = .fixed(&line);
     // A line too long for the row is cut where the buffer ends.
     writeLine(&w, bank, screens, info, depth) catch {};
     rows.text("{s}", .{w.buffered()});
+    shown.* += 1;
     if (info.shape != null) return;
     var items = bank.items(info.handle);
-    while (items.next()) |ih| row(bank, screens, &bank.inspect(ih).?, depth + 1, rows);
+    while (!full(rows)) {
+        const ih = items.next() orelse break;
+        row(bank, screens, &bank.inspect(ih).?, depth + 1, rows, shown);
+    }
 }
 
 fn writeLine(w: *Writer, bank: *const Motions, screens: []const ScreenEntry, info: *const Info, depth: usize) !void {
@@ -231,13 +264,15 @@ test "devtools motions list every live motion as JSON and as window rows, with t
     var ts: host.agent.TestUi = undefined;
     try ts.init(.{ 100, 200 });
     defer ts.deinit();
-    try ts.screen.runtime.reserveMotionBinds(2);
+    try ts.screen.runtime.reserveMotionBinds(3);
     const Spec = motions.Spec;
     const slide = try bank.start(Spec.tween(f32, 0, 50, .{ .duration = 1, .debug_name = "slide" }));
     const seq = try bank.sequence(.{ .loops = .infinite, .debug_name = "intro" });
     _ = try bank.append(seq, Spec.punch([2]f32, .{ 0, 0 }, .{ 1, 2 }, .{ .duration = 0.5, .debug_name = "kick" }));
     const wide = try bank.start(Spec.tween(i64, 0, 1 << 40, .{ .duration = 2 }));
+    const fade = try bank.start(Spec.tween(i32, 0, 255, .{ .duration = 1, .debug_name = "fade" }));
     try ts.screen.runtime.bindMotion(&bank, slide, ts.screen.runtime.find("Box").?, .{ .property = .x });
+    try ts.screen.runtime.bindMotion(&bank, fade, ts.screen.runtime.find("Box").?, .{ .property = .alpha });
     _ = bank.step(0.25, 0.25);
     const screens = [_]ScreenEntry{.{ .name = "Main", .screen = &ts.screen }};
     var banks: Banks = .{};
@@ -248,6 +283,7 @@ test "devtools motions list every live motion as JSON and as window rows, with t
     var w: Writer = .fixed(&buf);
     try writeJson(banks.slice(), &screens, &w);
     const Listing = struct {
+        truncated: bool,
         banks: []const struct {
             name: []const u8,
             used: u32,
@@ -270,10 +306,11 @@ test "devtools motions list every live motion as JSON and as window rows, with t
     };
     const parsed = try std.json.parseFromSlice(Listing, t.allocator, w.buffered(), .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    try t.expect(!parsed.value.truncated);
     const b = parsed.value.banks[0];
     try t.expectEqualStrings("ui", b.name);
     try t.expect(b.names and !b.truncated);
-    try t.expectEqual(@as(usize, 4), b.motions.len);
+    try t.expectEqual(@as(usize, 5), b.motions.len);
     const s = b.motions[0];
     try t.expectEqualStrings("slide", s.name);
     try t.expectEqualStrings("tween", s.shape);
@@ -291,22 +328,39 @@ test "devtools motions list every live motion as JSON and as window rows, with t
     try t.expectEqual(@as(?[]const u8, null), b.motions[2].node);
     try t.expectEqualStrings("i64", b.motions[3].kind);
     try t.expectEqual(@as(f64, @floatFromInt(bank.get(i64, wide).?)), b.motions[3].value.?[0]);
+    // An int reads rounded, as the game gets it: 255 * 0.25 = 63.75.
+    try t.expectEqualStrings("int", b.motions[4].kind);
+    try t.expectEqual(@as(f64, 64), b.motions[4].value.?[0]);
+    try t.expectEqualStrings("alpha", b.motions[4].target.?);
 
-    // A reply too small for every motion stops early and says so.
+    // A reply too small for every motion stops early and says so, and one too small for a bank lists none.
     var small_buf: [json_headroom + 200]u8 = undefined;
     var small: Writer = .fixed(&small_buf);
     try writeJson(banks.slice(), &screens, &small);
     try t.expect(std.mem.indexOf(u8, small.buffered(), "\"truncated\":true") != null);
+    var tiny_buf: [json_headroom - 1]u8 = undefined;
+    var tiny: Writer = .fixed(&tiny_buf);
+    try writeJson(banks.slice(), &screens, &tiny);
+    try t.expectEqualStrings("{\"banks\":[],\"truncated\":true}", tiny.buffered());
 
     var slots: [8]game_window.Slot = undefined;
     var rows: Rows = .{ .slots = &slots };
     fillRows(banks.slice(), &screens, &rows);
-    try t.expectEqual(@as(usize, 5), rows.len);
-    try t.expect(std.mem.startsWith(u8, slots[0].line(), "ui: 4 of 8 slots"));
+    try t.expectEqual(@as(usize, 6), rows.len);
+    try t.expect(std.mem.startsWith(u8, slots[0].line(), "ui: 5 of 8 slots"));
     try t.expect(std.mem.indexOf(u8, slots[1].line(), "slide tween f32 running 0.25/1.00s = 12.5 > Main/Box.x") != null);
     try t.expect(std.mem.indexOf(u8, slots[2].line(), "intro sequence running") != null);
     // The item sits under its sequence, indented.
     try t.expect(std.mem.startsWith(u8, slots[3].line(), "  "));
     try t.expect(std.mem.indexOf(u8, slots[3].line(), "kick punch vec2") != null);
     try t.expect(std.mem.indexOf(u8, slots[4].line(), "- tween i64") != null);
+    try t.expect(std.mem.indexOf(u8, slots[5].line(), "fade tween int running 0.25/1.00s = 64 > Main/Box.alpha") != null);
+
+    // A full window counts the rest without reading it: the header and two motions shown, three slots counted.
+    var few: [3]game_window.Slot = undefined;
+    var short: Rows = .{ .slots = &few };
+    fillRows(banks.slice(), &screens, &short);
+    try t.expectEqual(@as(usize, 3), short.len);
+    try t.expectEqual(@as(usize, 3), short.dropped);
+    try t.expectError(error.MotionBankNameTooLong, banks.add("a name much longer than thirty-two bytes", &bank));
 }
