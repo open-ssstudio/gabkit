@@ -245,6 +245,10 @@ pub const Set = struct {
     order_dirty: bool = true,
     /// The frames sit just below this node (a popup layer, say); null puts them at the end of their parent.
     above: ?Id = null,
+    /// How far the resize band reaches outside and inside a window's edge, canvas pixels. A finger needs a wider band than a
+    /// mouse: the owner widens it with the touch layout.
+    grip_band_out: f32 = grip_out,
+    grip_band_in: f32 = grip_in,
 
     /// The only constructor: the fixed-size scratch arrays below rely on its bound check.
     pub fn init(buffer: []Window, configs: []const Config) error{TooManyWindows}!Set {
@@ -329,17 +333,17 @@ pub const Set = struct {
         const r = set.shown(i);
         const resizing = w.resizable and !w.state.collapsed and w.fold == 0;
         const reach: Rect = if (resizing)
-            .{ .x = r.x - grip_out, .y = r.y - grip_out, .w = r.w + 2 * grip_out, .h = r.h + 2 * grip_out }
+            .{ .x = r.x - set.grip_band_out, .y = r.y - set.grip_band_out, .w = r.w + 2 * set.grip_band_out, .h = r.h + 2 * set.grip_band_out }
         else
             r;
         if (!inside(reach, x, y)) return null;
         if (resizing) {
             // A docked window resizes from its inner edge only: the column or strip it sits in.
             const edge = dockEdge(w.state.dock, .{
-                .left = x < r.x + grip_in,
-                .right = x >= r.x + r.w - grip_in,
-                .top = y < r.y + grip_in,
-                .bottom = y >= r.y + r.h - grip_in,
+                .left = x < r.x + set.grip_band_in,
+                .right = x >= r.x + r.w - set.grip_band_in,
+                .top = y < r.y + set.grip_band_in,
+                .bottom = y >= r.y + r.h - set.grip_band_in,
             });
             if (edge.any()) return .{ .window = i, .part = .edge, .edge = edge };
         }
@@ -1627,6 +1631,19 @@ test "window: the hit test returns the topmost window through overlaps and nothi
     try testing.expectEqual(@as(usize, 2), set.at(650, 40 + bar_height).?.window);
     set.hide(2);
     try testing.expect(set.at(650, 100) == null);
+}
+
+test "window: a wider resize band lets a finger grab an edge from further out and in" {
+    var buffer: [3]Window = undefined;
+    var set = rig(&buffer);
+    // Alpha spans x 100..300. A mouse's band is 3 outside and 2 inside; a finger's is wider.
+    try testing.expect(set.at(92, 200) == null);
+    try testing.expectEqual(Part.body, set.at(108, 200).?.part);
+    set.grip_band_out = 10;
+    set.grip_band_in = 10;
+    try testing.expectEqual(Part.edge, set.at(92, 200).?.part);
+    try testing.expect(set.at(92, 200).?.edge.left);
+    try testing.expectEqual(Part.edge, set.at(108, 200).?.part);
 }
 
 test "window: title bar buttons are parts and the buttons' nodes map back to their window" {
