@@ -313,6 +313,8 @@ test {
     _ = surface;
     _ = gestures;
     _ = haptics;
+    _ = accessibility;
+    _ = ui_cues;
     _ = pad;
     _ = connectivity;
     _ = notifications;

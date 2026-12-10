@@ -1092,6 +1092,11 @@ pub fn Callbacks(comptime Game: type) type {
             try state.ctx.agent.registerQuery("gestures", null, host.gestures.query);
             state.ctx.syncGestures();
             try registerFakeInsets(state);
+            if (agent.control.enabled) try state.ctx.agent.registerWithSpec("reduced_motion", null, reducedMotionCommand, .{
+                .description = "Set the reduced-motion override: on, off, or system to read the device setting again. Runs under agent control start off.",
+                .args = &.{.{ .name = "value", .type = "string", .required = true, .doc = "on, off or system." }},
+                .example = "gk-ctl call reduced_motion value=on",
+            });
             if (safe_override) |o| {
                 var line: [160]u8 = undefined;
                 hostlog.line(.info, "%s", .{o.describe(&line).ptr});
@@ -1114,6 +1119,9 @@ pub fn Callbacks(comptime Game: type) type {
                 try state.ctx.agent.listen(port, config.app_name orelse config.title);
                 state.ctx.agent_active = true;
             }
+            // A run under agent control must look the same on a phone with Remove animations on: reduced motion is off
+            // until the script or `gk-ctl` turns it on.
+            if (state.ctx.driven() or state.ctx.agent_active) host.accessibility.setReducedMotion(false);
             errdefer if (devtools.enabled) {
                 if (state.ctx.dev) |dev| {
                     dev.detach(&state.ctx);
@@ -1129,6 +1137,10 @@ pub fn Callbacks(comptime Game: type) type {
                 hostlog.line(.warn, "GabKit watchdog: %s", .{hostlog.errorText(failure).ptr});
             };
             return state;
+        }
+
+        fn reducedMotionCommand(_: ?*anyopaque, args: []const u8) anyerror!void {
+            host.accessibility.setReducedMotion(try host.accessibility.parseChoice(args));
         }
 
         fn freezeCommand(_: ?*anyopaque, args: []const u8) anyerror!void {

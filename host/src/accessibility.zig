@@ -1,9 +1,14 @@
 //! The player's accessibility settings the host reads: for now, reduced motion (docs/host.md "Reduced motion").
 //!
 //! Android: `Settings.Global.ANIMATOR_DURATION_SCALE` is 0 (Settings, Accessibility, Remove animations; also set by the
-//! developer option and, on some devices, battery saver). iOS: `UIAccessibilityIsReduceMotionEnabled`. Desktop has no
+//! developer option). iOS: `UIAccessibilityIsReduceMotionEnabled`. Desktop has no
 //! system value, so the game sets it. The system is read by `refresh`: the host calls it at start and when the app resumes,
 //! never per frame. `setReducedMotion` overrides it on every platform (a settings toggle, a test, desktop). Frame thread only.
+//!
+//! A run under agent control (a script, a recording, a seed, a fixed step or a live `gk-ctl` connection) pins the override
+//! to off, so shots, replays and device checks look the same on a phone with Remove animations on; the `reduced_motion`
+//! command (`gk-ctl call reduced_motion on`, or a script's `.call` step) turns it on to test reduced motion.
+const std = @import("std");
 const builtin = @import("builtin");
 const sdl = @import("sdl");
 
@@ -29,6 +34,16 @@ pub fn refresh() void {
 /// The setting as the platform last gave it, whatever the override. False on desktop.
 pub fn systemReducedMotion() bool {
     return system_value;
+}
+
+/// The argument of the `reduced_motion` agent command: `on`, `off` or `system` (no override), alone or as `value=on`.
+pub fn parseChoice(args: []const u8) error{InvalidArgument}!?bool {
+    var text = std.mem.trim(u8, args, " \t\r\n");
+    if (std.mem.startsWith(u8, text, "value=")) text = text["value=".len..];
+    if (std.mem.eql(u8, text, "on")) return true;
+    if (std.mem.eql(u8, text, "off")) return false;
+    if (std.mem.eql(u8, text, "system")) return null;
+    return error.InvalidArgument;
 }
 
 fn readSystem() bool {
@@ -76,7 +91,6 @@ const Android = struct {
 };
 
 test "the override wins over the system value and null gives the system back" {
-    const std = @import("std");
     system_value = true;
     defer {
         system_value = false;
@@ -93,8 +107,14 @@ test "the override wins over the system value and null gives the system back" {
     try std.testing.expect(!reducedMotion());
 }
 
+test "the reduced_motion command argument" {
+    try std.testing.expectEqual(@as(?bool, true), try parseChoice("on"));
+    try std.testing.expectEqual(@as(?bool, false), try parseChoice(" value=off\n"));
+    try std.testing.expectEqual(@as(?bool, null), try parseChoice("system"));
+    try std.testing.expectError(error.InvalidArgument, parseChoice("maybe"));
+}
+
 test "refresh on desktop reads no system value" {
-    const std = @import("std");
     refresh();
     try std.testing.expect(!systemReducedMotion());
 }

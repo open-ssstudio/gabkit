@@ -1709,20 +1709,29 @@ are cancelled.
   the clip in one frame. A game that needs one sound for the outcome gives the clip a `reduced` variant with that key.
 - **State transitions** apply at once, and a state that plays a clip follows the two rules above (a node the state hides stays
   visible for the variant's length, and not at all after a jump). **Bound motions** (`bindMotion`, `tweenTo`) jump to their end at the
-  next `applyMotions`; an endless one is cancelled where it stands.
-- The switch is read when a clip, a state or a bind starts. Running ones are not cut short, and a `then` chain started by a
-  clip that was already playing is not changed. A looping clip without a variant jumps to its end too, so an ambient loop does not run under
+  next `applyMotions`; an endless one (a pulse, a sheen) is cancelled and its target goes back to the value it had when the
+  motion was bound, so a looping band does not freeze halfway across a button. This holds for every bind target.
+- A clip and a state read the switch when they start: a running one is not cut short, and a `then` chain started by a
+  clip that was already playing is not changed. A bound motion is different: while the switch is on, every bound motion, new
+  or already running, finishes at the next `applyMotions`. A looping clip without a variant jumps to its end too, so an ambient loop does not run under
   reduced motion; give it a variant when it should keep a calm loop.
-- Nothing allocates, and no event is lost: the jump goes through `skip`.
+- Nothing allocates. The jump goes through `skip`, so its events queue like any others (32 waiting by default,
+  `reserveClips`), and a `then` cycle (A, then B, then A) ends at the clip where it came round instead of hopping for ever.
+- The player of a variant is found by the clip that was asked for: `clipHandle("open")` returns it, a second `play` of `open`
+  restarts it whichever way the switch has gone since, and two clips that share one variant keep one player each.
 
 **Cue keys.** A key with a non-zero `sound` or `haptic` raises a cue when playing reaches it, from clip time, so a cue is as
 deterministic as the clip. `Screen.takeClipCues()` returns the cues raised since its last call (`clip.Cue`, `sound` and
-`haptic`, oldest first, 16 waiting like the burst queue; more are dropped and counted in `clips.cues_dropped`).
+`haptic`, oldest first, 16 waiting like the burst queue; more are dropped and counted in `clips.cues_dropped`). A cue the game
+does not take by the next `step` is dropped, so a cue never plays late.
 `host.ui_cues.play(&screen, context, soundFn)` takes them each frame after `step`, plays each haptic id through
 `host.haptics.play` and calls `soundFn(context, id)` for each sound id, where the game maps the id to its audio, as it does for a
 `Feel`'s sound ids (the ids are the game's; the UI has no audio dependency). Only playing raises a cue: a seek, a `skip`, `step(inf)`
 and a clip that reduced motion jumped to its end report their keys and raise none, as they start no particle burst. The ids
-are baked in `.uib` v13, so a clip plays the same cue on every run:
+are baked in `.uib` v13, so a clip plays the same cue on every run. The cue queue is a separate one on purpose, where a
+`Feel`'s cues are `Controls` events (`Event.cue`): clips belong to the `Screen`, which has no `Controls`, and a screen with
+clips need not have controls at all. The same ids and the same "the game maps them" rule apply, so a game's sound table
+serves both:
 
 ```zig
 .keys = .{ .{ .at = "reveal", .event = "reveal", .sound = 12, .haptic = 3 } },

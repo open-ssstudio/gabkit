@@ -5953,10 +5953,13 @@ host.accessibility.setReducedMotion(true);             // a game's own toggle, o
 - **Desktop** has no system value (`systemReducedMotion()` is false): the game sets it.
 - **When.** `app` calls `refresh()` once at start and again when the app resumes, never per frame, so a change made in Settings
   shows when the player comes back. `setReducedMotion(true|false)` overrides the system on every platform and `null` removes the
-  override.
+  override. A run under agent control (a script, a recording, a seed, a fixed step or a live `gk-ctl` connection) starts with the
+  override off, so shots, replays and device checks do not change on a phone with Remove animations on; `gk-ctl call
+  reduced_motion value=on` (or a script's `.call` step) turns it on to test reduced motion, and `value=system` gives the device
+  setting back. A recording does not store the value: a replay is pinned off like any scripted run.
 - **Screens.** The engine's ui plugin passes `reducedMotion()` to a screen when it is attached and before each paint
   (`Screen.setReducedMotion`), so the plugin owns the switch of its screens. A game that paints its own screens sets it
-  itself. The switch is read when a clip, state or bound motion starts.
+  itself. A clip and a state read the switch when they start; a bound motion finishes at the next `applyMotions` while it is on.
 
 ### Haptics
 

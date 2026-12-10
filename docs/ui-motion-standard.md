@@ -141,8 +141,9 @@ a fade or a dissolve and CSS's `prefers-reduced-motion` practice of keeping the 
 5. **State transitions are instant**, with a clip variant where the change needs a cue. Waits for a transition end still work.
 6. **Cues still happen, once.** The sound and haptic of the outcome play from the variant's key. A jump never fires every cue
    of the clip at once.
-7. **Time does not change.** Holds, timers and the order of beats are the same: reduced motion changes what moves, not how long the
-   player waits.
+7. **Keep the beats and their order when you write a variant.** A variant is as long as the clip it stands for, or shorter,
+   and fires the same event keys, so a hold or a wait for `.done` still works: reduced motion changes what moves, not what
+   happens or in what order.
 
 ## Known gaps
 
