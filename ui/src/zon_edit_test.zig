@@ -1804,3 +1804,42 @@ test "authoredString reads the text a string property is written as, assetRoot t
     try testing.expect((try src.authoredString(src.findNode(&.{ "S", "Plain" }).?, .tint)) == null);
     try testing.expectError(error.Unmappable, src.authoredString(src.findNode(&.{ "S", "Bare" }).?, .tint));
 }
+
+test "a plain ZON document: field edits on scene objects keep the layout, and a splice only has to parse" {
+    const scene =
+        \\.{
+        \\    .root = .{
+        \\        .name = "Gate",
+        \\        // the keep
+        \\        .children = .{
+        \\            .{ .name = "Keep", .instance = "props/keep.scene.zon", .position = .{ 1, 0, 0 } },
+        \\            .{ .name = "Glow", .light = .{ .range = 6 } },
+        \\        },
+        \\    },
+        \\}
+        \\
+    ;
+    try std.testing.expectError(error.ParseZon, zon_edit.Source.init(std.testing.allocator, scene));
+    var src = try zon_edit.Source.initChecked(std.testing.allocator, scene, .zon);
+    defer src.deinit();
+    try src.setField(.{ .ordinal = 1 }, &.{"position"}, ".{ 2, 0, 0 }");
+    try src.setField(.{ .ordinal = 1 }, &.{"rotation"}, ".{ 0, 90, 0 }");
+    try src.setField(.{ .ordinal = 2 }, &.{ "light", "range" }, "8.5");
+    try src.removeField(.{ .ordinal = 2 }, &.{ "light", "range" });
+    try src.setField(.{ .ordinal = 2 }, &.{ "light", "intensity" }, "2");
+    try std.testing.expectError(error.ParseZon, src.setField(.{ .ordinal = 2 }, &.{ "light", "range" }, "8.5 }"));
+    try std.testing.expect(src.message != null);
+    try std.testing.expectEqualStrings(
+        \\.{
+        \\    .root = .{
+        \\        .name = "Gate",
+        \\        // the keep
+        \\        .children = .{
+        \\            .{ .name = "Keep", .instance = "props/keep.scene.zon", .position = .{ 2, 0, 0 }, .rotation = .{ 0, 90, 0 } },
+        \\            .{ .name = "Glow", .light = .{ .intensity = 2 } },
+        \\        },
+        \\    },
+        \\}
+        \\
+    , src.text());
+}
