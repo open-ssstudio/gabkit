@@ -312,16 +312,16 @@ test "reduced motion: motion stops and the typewriter shows everything" {
 test "live effects re-emit without allocating over 64 warm frames" {
     var f = try Fixture.init();
     defer f.deinit();
-    var set: fxm.text.Set = .{};
-    var entries: [4]fx.Entry = undefined;
-    const names = [_]ui.rich.Named(u16){ .{ .name = "wave", .value = 1 }, .{ .name = "shake", .value = 2 }, .{ .name = "typewriter", .value = 3 }, .{ .name = "rainbow", .value = 4 } };
+    var set: fxm.text.Set = .{ .scramble = .{ .chars_per_second = 2 } };
+    var entries: [5]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){ .{ .name = "wave", .value = 1 }, .{ .name = "shake", .value = 2 }, .{ .name = "typewriter", .value = 3 }, .{ .name = "rainbow", .value = 4 }, .{ .name = "scramble", .value = 5 } };
     const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
     var ui_counts = std.testing.FailingAllocator.init(a, .{});
     var screen = try f.open(ui_counts.allocator(), &reg, false);
     defer screen.deinit();
     const node = labelOf(&screen);
     var b = ui.rich.Builder.init(f.buffers);
-    for ([_][]const u8{ "wavy ", "shake ", "typed ", "rainbow" }, 1..) |word, id| {
+    for ([_][]const u8{ "wavy ", "shake ", "typed ", "rainbow ", "scrambled" }, 1..) |word, id| {
         try b.push(.{ .fx = @intCast(id) });
         try b.text(word);
         try b.pop();
@@ -332,7 +332,7 @@ test "live effects re-emit without allocating over 64 warm frames" {
         _ = try screen.frame();
     }
     const calls = screen.textFxStats().applied_runs;
-    try expect(calls >= 4);
+    try expect(calls >= 5);
     const allocations = ui_counts.allocations;
     const bytes = ui_counts.allocated_bytes;
     var changed: usize = 0;
@@ -343,7 +343,7 @@ test "live effects re-emit without allocating over 64 warm frames" {
     try equal(allocations, ui_counts.allocations);
     try equal(bytes, ui_counts.allocated_bytes);
     try equal(64, changed);
-    try expect(screen.textFxStats().applied_runs >= calls + 64 * 4 - 64);
+    try expect(screen.textFxStats().applied_runs >= calls + 64 * 5 - 64);
 }
 
 fn at(m: ?draw.Affine, x: f32, y: f32) [2]f32 {
@@ -691,6 +691,47 @@ test "a typewriter span split into visual runs by a nested span reveals in readi
     _ = screen.step(5);
     q = try quadsOf(&screen, node);
     try equal(q.n, q.visible());
+}
+
+test "scramble draws other glyphs of the span in the slots, centred on them, then settles to the plain text" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var set: fxm.text.Set = .{ .scramble = .{ .chars_per_second = 4, .jitter = 0 } };
+    var entries: [5]fx.Entry = undefined;
+    const names = [_]ui.rich.Named(u16){.{ .name = "scramble", .value = 1 }};
+    const reg: fx.Registry = .{ .entries = try set.bind(&names, &entries) };
+    var plain_screen = try f.open(a, null, false);
+    defer plain_screen.deinit();
+    var screen = try f.open(a, &reg, false);
+    defer screen.deinit();
+    try f.setText(labelOf(&plain_screen), "ABCDEF", 1);
+    try f.setText(labelOf(&screen), "ABCDEF", 1);
+    const plain = try quadsOf(&plain_screen, labelOf(&plain_screen));
+    screen.setFxClock(0);
+    const mid = try quadsOf(&screen, labelOf(&screen));
+    try equal(plain.n, mid.n);
+    var swapped: usize = 0;
+    for (plain.items(), mid.items()) |p, q| {
+        if (std.meta.eql(p.src, q.src)) continue;
+        swapped += 1;
+        // The glyph drawn in a slot is centred on the slot's ink and sits on the same baseline as the slot's own.
+        try std.testing.expectApproxEqAbs(p.dst.x + p.dst.w / 2, q.dst.x + q.dst.w / 2, 1e-3);
+    }
+    try expect(swapped >= 4);
+    // The same clock gives the same frame.
+    const again = try quadsOf(&screen, labelOf(&screen));
+    for (mid.items(), again.items()) |p, q| try std.testing.expectEqualDeep(p, q);
+    // Past the last settle time the text is the plain text and stops costing re-emission.
+    screen.setFxClock(5);
+    const done = try quadsOf(&screen, labelOf(&screen));
+    for (plain.items(), done.items()) |p, q| try std.testing.expectEqualDeep(p, q);
+    try expect(!screen.textFxLive());
+    // Reduced motion shows the plain text from the start.
+    var calm = try f.open(a, &reg, true);
+    defer calm.deinit();
+    try f.setText(labelOf(&calm), "ABCDEF", 1);
+    const calm_q = try quadsOf(&calm, labelOf(&calm));
+    for (plain.items(), calm_q.items()) |p, q| try std.testing.expectEqualDeep(p, q);
 }
 
 test "twin: incremental and rebuilt lists agree with a registry, effect text and a stepping clock" {
