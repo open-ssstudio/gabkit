@@ -2004,3 +2004,21 @@ test "writeSnapshotAllocWith stores extra state entries after gk.app" {
     try testing.expectEqual(@as(u64, 5), b.tick_count);
     try testing.expectEqual(@as(u64, 3), b.seed);
 }
+
+test "peek reads the builds and the layout signature from the start of an image, and says when the prefix is short" {
+    const W = struct { n: u32 = 0 };
+    var w: W = .{};
+    const img = try snapshot.writeAlloc(testing.allocator, &w, .{ .gabkit_build = 3, .game_build = 7 });
+    defer testing.allocator.free(img);
+    const p = try snapshot.peek(img);
+    try testing.expectEqual(@as(u64, 3), p.gabkit_build);
+    try testing.expectEqual(@as(u64, 7), p.game_build);
+    try testing.expectEqualStrings(registry.signature(W), p.type_text);
+    // The prefix that ends the signature is enough.
+    _ = try snapshot.peek(img[0 .. 4 + 4 + 20 + 4 + p.type_text.len]);
+    for ([_]usize{ 0, 3, 7, 20, 31, 4 + 4 + 20 + 4 + p.type_text.len - 1 }) |n| try testing.expectError(error.Truncated, snapshot.peek(img[0..n]));
+    var bad = try testing.allocator.dupe(u8, img);
+    defer testing.allocator.free(bad);
+    bad[0] = 'X';
+    try testing.expectError(error.BadImage, snapshot.peek(bad));
+}
