@@ -164,6 +164,7 @@ test "clips bake marks, uses, stagger and steps into sorted flat records that re
 test "every clip rule reports the clip, track and block it breaks" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{ ".clips = .{ .a = .{ .length = 0 } }", "the length must be a positive" },
+        .{ ".clips = .{ .@\"a/b\" = .{ .length = 1 } }", "invalid clip name 'a/b'" },
         .{ ".clips = .{ .a = .{ .length = 1, .then = \"b\" } }", "then names no clip 'b'" },
         .{ ".clips = .{ .a = .{ .length = 1, .loop = true, .then = \"b\" }, .b = .{ .length = 1 } }", "loops, so it has no then" },
         .{ ".clips = .{ .a = .{ .length = 1, .reduced = \"b\" }, .b = .{ .length = 1, .reduced = \"a\" } }", "has a reduced variant of its own" },
@@ -235,6 +236,137 @@ test "uses nest at most four deep" {
     defer b.deinit();
     try std.testing.expect(b.model == null);
     try std.testing.expect(std.mem.indexOf(u8, b.errors()[0], "uses nest deeper than 4") != null);
+}
+
+fn clipRecords(model: uib.Model, name: []const u8) !struct { []const uib.Track, uib.Clip } {
+    var found: ?uib.Document = null;
+    for (model.documents) |doc| if (std.mem.eql(u8, doc.name, "Hud")) {
+        found = doc;
+    };
+    const doc = found.?;
+    for (doc.clip_names, 0..) |n, i| if (std.mem.eql(u8, n, name)) {
+        const clip = doc.clips(model)[i];
+        return .{ clip.tracks.of(uib.Track, model.tracks), clip };
+    };
+    return error.NoSuchClip;
+}
+
+fn expectSameTracks(a: uib.Model, b: uib.Model, name: []const u8) !void {
+    const left, _ = try clipRecords(a, name);
+    const right, _ = try clipRecords(b, name);
+    try std.testing.expect(left.len != 0);
+    try std.testing.expectEqual(left.len, right.len);
+    for (left, right) |l, r| {
+        try std.testing.expectEqual(l.node, r.node);
+        try std.testing.expectEqual(l.target, r.target);
+        try std.testing.expectEqualDeep(l.blocks.of(uib.Block, a.blocks), r.blocks.of(uib.Block, b.blocks));
+    }
+}
+
+test "a use of Doc/clip bakes the same tracks as a copy of that clip in the document" {
+    var lib = try bakeSource(screen(
+        \\  .clips = .{
+        \\    .intro = .{ .length = 0.5, .uses = .{.{ .clip = "GkMotion/pop_in", .on = .{ "Row/A", "Row/B" }, .at = 0.1, .stagger = 0.1 }} },
+        \\  },
+    ));
+    defer lib.deinit();
+    for (lib.errors()) |message| std.debug.print("{s}\n", .{message});
+    var local = try bakeSource(screen(
+        \\  .clips = .{
+        \\    .pop_in = .{ .length = 0.18, .marks = .{ .overshoot = 0.1 }, .tracks = .{
+        \\      .{ "", .scale, .{
+        \\        .{ .dur = 0.1, .from = 0.7, .to = 1.1, .ease = .out_cubic },
+        \\        .{ .at = "overshoot", .dur = 0.08, .to = 1.0, .ease = .in_out_quad },
+        \\      } },
+        \\    } },
+        \\    .intro = .{ .length = 0.5, .uses = .{.{ .clip = "pop_in", .on = .{ "Row/A", "Row/B" }, .at = 0.1, .stagger = 0.1 }} },
+        \\  },
+    ));
+    defer local.deinit();
+    for (local.errors()) |message| std.debug.print("{s}\n", .{message});
+    try expectSameTracks(lib.model.?, local.model.?, "intro");
+    // The library is a reference: it adds no document, no clip and no name to the game's model.
+    try std.testing.expectEqual(@as(usize, 1), lib.model.?.documents.len);
+    try std.testing.expectEqual(@as(usize, 1), lib.model.?.documents[0].clip_names.len);
+    try std.testing.expectEqualStrings("intro", lib.model.?.documents[0].clip_names[0]);
+}
+
+test "a project document named like a library wins, and its curves and marks resolve in it" {
+    var b = try bakeAll(&.{
+        screen(
+            \\  .clips = .{
+            \\    .a = .{ .length = 1, .uses = .{.{ .clip = "GkMotion/ease_in", .on = "Row/A", .at = 0.25 }} },
+            \\    .b = .{ .length = 1, .uses = .{.{ .clip = "GkMotion/pop_in", .on = "Row/B" }} },
+            \\  },
+        ),
+        \\.{ .name = "GkMotion", .kind = .component, .root = .{ .name = "S" },
+        \\  .curves = .{ .c = .{ .{ .time = 0, .value = 0 }, .{ .time = 1, .value = 1 } } },
+        \\  .clips = .{
+        \\    .ease_in = .{ .length = 0.5, .marks = .{ .late = 0.25 }, .tracks = .{.{ "", .alpha, .{.{ .at = "late", .dur = 0.25, .to = 200, .curve = "c" }} }} },
+        \\    .pop_in = .{ .length = 0.2, .tracks = .{.{ "", .scale, .{.{ .dur = 0.2, .from = 0.5, .to = 1, .ease = .linear }} }} },
+        \\  },
+        \\}
+        ,
+    });
+    defer b.deinit();
+    for (b.errors()) |message| std.debug.print("{s}\n", .{message});
+    const model = b.model.?;
+    const a, _ = try clipRecords(model, "a");
+    const blocks = a[0].blocks.of(uib.Block, model.blocks);
+    try std.testing.expectEqual(@as(f32, 0.5), blocks[0].start);
+    try std.testing.expectEqual(@as(usize, 2), model.curves[blocks[0].curve].keys.len);
+    // The game's own pop_in is not there: the project document's version is, 0.5 to 1 over 0.2 s, not the built-in beat.
+    const pop, _ = try clipRecords(model, "b");
+    const pop_blocks = pop[0].blocks.of(uib.Block, model.blocks);
+    try std.testing.expectEqual(@as(usize, 1), pop_blocks.len);
+    try std.testing.expectEqual(@as(f32, 0.5), pop_blocks[0].from[0]);
+}
+
+test "a use of Doc/clip reports a missing document, a missing clip and a library clip that has keys" {
+    const library =
+        \\.{ .name = "Fx", .kind = .component, .root = .{ .name = "S" }, .events = .{"boom"},
+        \\  .clips = .{
+        \\    .keyed = .{ .length = 1, .keys = .{.{ .event = "boom" }} },
+        \\    .wraps = .{ .length = 1, .uses = .{.{ .clip = "keyed", .on = "" }} },
+        \\    .quiet = .{ .length = 1, .tracks = .{.{ "", .alpha, .{.{ .to = 1 }} }} },
+        \\  },
+        \\}
+    ;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "Nowhere/x", "no document 'Nowhere'" },
+        .{ "GkMotion/nope", "document 'GkMotion' has no clip 'nope'" },
+        .{ "Fx/keyed", "has keys" },
+        .{ "Fx/wraps", "has keys" },
+        .{ "Fx/missing", "document 'Fx' has no clip 'missing'" },
+    };
+    inline for (cases) |case| {
+        var b = try bakeAll(&.{ screen(".clips = .{ .a = .{ .length = 1, .uses = .{.{ .clip = \"" ++ case[0] ++ "\", .on = \"Row\" }} } },"), library });
+        defer b.deinit();
+        try std.testing.expect(b.model == null);
+        var found = false;
+        for (b.errors()) |message| found = found or std.mem.indexOf(u8, message, case[1]) != null;
+        if (!found) {
+            std.debug.print("{s}: expected '{s}', got:\n", .{ case[0], case[1] });
+            for (b.errors()) |message| std.debug.print("{s}\n", .{message});
+        }
+        try std.testing.expect(found);
+    }
+    var nested = try bakeAll(&.{
+        screen(".clips = .{ .a = .{ .length = 1, .uses = .{.{ .clip = \"Fx/quiet\", .on = \"Row\" }} } },"),
+        \\.{ .name = "Fx", .kind = .component, .root = .{ .name = "S" },
+        \\  .clips = .{ .quiet = .{ .length = 1, .uses = .{.{ .clip = "Other/x", .on = "" }} } },
+        \\}
+        ,
+    });
+    defer nested.deinit();
+    try std.testing.expect(nested.model == null);
+    var refused = false;
+    for (nested.errors()) |message| refused = refused or std.mem.indexOf(u8, message, "cannot use 'Other/x' of another document") != null;
+    try std.testing.expect(refused);
+    var ok = try bakeAll(&.{ screen(".clips = .{ .a = .{ .length = 1, .uses = .{.{ .clip = \"Fx/quiet\", .on = \"Row\" }} } },"), library });
+    defer ok.deinit();
+    for (ok.errors()) |message| std.debug.print("{s}\n", .{message});
+    try std.testing.expect(ok.model != null);
 }
 
 test "a shake seed left out is the same every bake and differs per track" {

@@ -56,7 +56,7 @@ The values scale with the screen: shorter sequences keep the ratios and the easi
 
 ## Clip library
 
-`ui/lib/GkMotion.ui.zon` writes the beats above as clips ([ui-stack.md](ui-stack.md#clips)), so a game stops retyping them. Every
+`ui/src/lib/GkMotion.ui.zon` writes the beats above as clips ([ui-stack.md](ui-stack.md#clips)), so a game stops retyping them. Every
 track is on the node the clip plays on (path `""`), so one clip fits any node. The times and the pixel offsets are the table's, for a
 1080 x 2160 canvas.
 
@@ -74,9 +74,21 @@ The table has no values for a press, so `press` and `release` are the library's 
 skewed squash needs skew (F3), which is not built, so it waits for it. A contact sheet of each clip is one command:
 `ui-shot lib.uib GkMotion W H OUT.png FONTS --clip release --frames 8`.
 
-**Status.** A clip of another document cannot be used from a screen's own clips yet (`uses` names clips of its own document), so the
-library plays on an instance of `GkMotion` (`Options.on`) and is not yet reachable from a game's own clips. How one document names a clip of
-another is an open decision (roadmap M10).
+**Using it.** A clip of a game's own screen uses a library clip by its qualified name, on any node:
+
+```zig
+.clips = .{
+    .open = .{ .length = 0.5, .uses = .{
+        .{ .clip = "GkMotion/slide_in", .on = "Panel" },
+        .{ .clip = "GkMotion/pop_in", .on = .{ "Slots/A", "Slots/B", "Slots/C" }, .at = 0.2, .stagger = 0.08 },
+    } },
+},
+```
+
+The library is built into the baker, so it works in `addUiBake`, in UI hot reload and in the editor with nothing to copy. It adds
+no screen and no clip to the game's model. To change a beat for one game, add a document named `GkMotion` to the project: it wins
+over the built-in one, so copy `ui/src/lib/GkMotion.ui.zon` and edit it. A library clip that has keys is refused. The format is in
+`docs/ui-stack.md` "Clips", under Uses. A clip can still be played on an instance of `GkMotion` (`Options.on`).
 
 ## How to build it
 

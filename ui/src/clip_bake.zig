@@ -13,6 +13,27 @@ const Allocator = std.mem.Allocator;
 /// How deep `uses` may nest below a clip.
 const max_use_depth = 4;
 
+/// Documents GabKit ships. Their clips can be used by any document as `"Name/clip"`. A project document with the same
+/// name wins, so a game can fork one. They are references only and never become documents of the model.
+const builtin_libraries = [_]struct { name: []const u8, file: []const u8, source: [:0]const u8 }{
+    .{ .name = "GkMotion", .file = "GkMotion.ui.zon (built in)", .source = @embedFile("lib/GkMotion.ui.zon") },
+};
+
+/// The clips, marks and curves a `uses` entry reads: the document's own, or those of a library document.
+const Origin = struct {
+    source: schema.Document,
+    marks: []const ?Marks,
+    curve_base: u32,
+};
+
+/// A library document some clip uses, checked once per bake. `ok` is false after a problem, which was reported then.
+const Lib = struct { origin: Origin, ok: bool };
+
+const Libs = std.StringHashMapUnmanaged(*Lib);
+
+/// A used clip and where its marks and curves come from.
+const Target = struct { origin: Origin, index: usize, library: bool };
+
 const eql = schema.eql;
 
 /// The baked clip arrays, filled document by document.
@@ -31,20 +52,27 @@ const Output = struct {
 pub fn run(gpa: Allocator, diag: *zon.Diagnostics, inputs: []const bake.Input, docs: []uib.Document, model: *uib.Model, palette: bake.Palette) !void {
     var out: Output = .{};
     const a = diag.arena;
+    var libs: Libs = .empty;
+    defer libs.deinit(gpa);
     var instances: usize = 0;
     for (inputs, docs, 0..) |input, *doc, i| {
         doc.first_clip = @intCast(out.clips.items.len);
         const source = input.document;
         if (source.clips.len == 0 and source.events.len == 0 and source.curves.len == 0) continue;
-        var d: Doc = .{ .gpa = gpa, .a = a, .diag = diag, .file = input.path, .source = source, .palette = palette, .curve_base = @intCast(out.curves.items.len) };
+        var d: Doc = .{
+            .gpa = gpa,
+            .a = a,
+            .diag = diag,
+            .file = input.path,
+            .source = source,
+            .palette = palette,
+            .o = .{ .source = source, .marks = &.{}, .curve_base = @intCast(out.curves.items.len) },
+            .out = &out,
+            .inputs = inputs,
+            .libs = &libs,
+        };
         const before = diag.messages.items.len;
-        try d.checkNames();
-        try d.bakeCurves(&out);
-        const marks = try a.alloc(?Marks, source.clips.len);
-        for (source.clips, marks) |clip, *m| m.* = try d.resolveMarks(clip);
-        d.marks = marks;
-        for (source.clips) |clip| try d.checkClip(clip);
-        try d.checkUses();
+        try d.checkAll();
         if (diag.messages.items.len != before) continue;
         if (source.clips.len != 0) {
             instances += uib.countInstances(gpa, model.*, @intCast(i), null) catch |err| {
@@ -132,8 +160,13 @@ const Doc = struct {
     file: []const u8,
     source: schema.Document,
     palette: bake.Palette,
-    curve_base: u32,
-    marks: []const ?Marks = &.{},
+    /// What `uses` read from: this document, or a library document while one of its clips is checked or expanded.
+    o: Origin,
+    out: *Output,
+    inputs: []const bake.Input,
+    libs: *Libs,
+    /// Checking or expanding a clip of a library document: it cannot use clips of other documents.
+    in_library: bool = false,
     tree: *const Tree = undefined,
     /// Each source clip's id among the document's playable clips, or null for a clip only other clips use.
     ids: []const ?u32 = &.{},
@@ -154,23 +187,104 @@ const Doc = struct {
         return std.fmt.allocPrint(d.a, "{s}" ++ rest, .{base} ++ args);
     }
 
+    /// Every rule of the document's clips on their own, and the curves baked.
+    fn checkAll(d: *Doc) Allocator.Error!void {
+        const source = d.o.source;
+        try d.checkNames();
+        try d.bakeCurves(d.out);
+        const marks = try d.a.alloc(?Marks, source.clips.len);
+        for (source.clips, marks) |clip, *m| m.* = try d.resolveMarks(clip);
+        d.o.marks = marks;
+        for (source.clips) |clip| try d.checkClip(clip);
+        try d.checkUses();
+    }
+
+    /// The library document `name`: a project document, else one GabKit ships. Checked on first use, then shared.
+    fn loadLib(d: *Doc, name: []const u8) Allocator.Error!?*Lib {
+        if (d.libs.get(name)) |lib| return lib;
+        var file: []const u8 = undefined;
+        var source: ?schema.Document = null;
+        for (d.inputs) |input| if (eql(input.document.name, name)) {
+            file = input.path;
+            source = input.document;
+            break;
+        };
+        if (source == null) for (builtin_libraries) |builtin| if (eql(builtin.name, name)) {
+            file = builtin.file;
+            source = zon.parse(d.gpa, file, builtin.source, d.diag) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ParseZon => null,
+            };
+            if (source == null) return null;
+            break;
+        };
+        const document = source orelse return null;
+        const lib = try d.a.create(Lib);
+        var ld: Doc = .{
+            .gpa = d.gpa,
+            .a = d.a,
+            .diag = d.diag,
+            .file = file,
+            .source = document,
+            .palette = d.palette,
+            .o = .{ .source = document, .marks = &.{}, .curve_base = @intCast(d.out.curves.items.len) },
+            .out = d.out,
+            .inputs = d.inputs,
+            .libs = d.libs,
+            .in_library = true,
+        };
+        const before = d.diag.messages.items.len;
+        try ld.checkAll();
+        lib.* = .{ .origin = ld.o, .ok = d.diag.messages.items.len == before };
+        try d.libs.put(d.gpa, name, lib);
+        return lib;
+    }
+
+    /// The clip a use names: one of this document, or `"Doc/clip"` of a library document. Null after reporting why not.
+    fn useTarget(d: *Doc, name: []const u8, field: []const u8, label: []const u8) Allocator.Error!?Target {
+        const slash = std.mem.indexOfScalar(u8, name, '/') orelse {
+            const index = d.clipIndex(name) orelse {
+                try d.problem(field, "{s}: no clip '{s}' in this document", .{ label, name });
+                return null;
+            };
+            return .{ .origin = d.o, .index = index, .library = d.in_library };
+        };
+        if (d.in_library) {
+            try d.problem(field, "{s}: a library clip cannot use '{s}' of another document", .{ label, name });
+            return null;
+        }
+        const lib = try d.loadLib(name[0..slash]) orelse {
+            try d.problem(field, "{s}: no document '{s}' for '{s}' (a project document or a GabKit library)", .{ label, name[0..slash], name });
+            return null;
+        };
+        if (!lib.ok) {
+            try d.problem(field, "{s}: document '{s}' has problems of its own, reported above", .{ label, name[0..slash] });
+            return null;
+        }
+        for (lib.origin.source.clips, 0..) |clip, index| {
+            if (eql(clip.name, name[slash + 1 ..])) return .{ .origin = lib.origin, .index = index, .library = true };
+        }
+        try d.problem(field, "{s}: document '{s}' has no clip '{s}'", .{ label, name[0..slash], name[slash + 1 ..] });
+        return null;
+    }
+
     fn isUsed(d: *const Doc, ci: usize) bool {
         for (d.source.clips) |clip| for (clip.uses) |use| if (eql(use.clip, d.source.clips[ci].name)) return true;
         return false;
     }
 
     fn clipIndex(d: *const Doc, name: []const u8) ?usize {
-        for (d.source.clips, 0..) |clip, i| if (eql(clip.name, name)) return i;
+        for (d.o.source.clips, 0..) |clip, i| if (eql(clip.name, name)) return i;
         return null;
     }
 
     fn curveIndex(d: *const Doc, name: []const u8) ?usize {
-        for (d.source.curves, 0..) |curve, i| if (eql(curve.name, name)) return i;
+        for (d.o.source.curves, 0..) |curve, i| if (eql(curve.name, name)) return i;
         return null;
     }
 
     fn eventIndex(d: *const Doc, name: []const u8) ?usize {
-        for (d.source.events, 0..) |event, i| if (eql(event, name)) return i;
+        for (d.o.source.events, 0..) |event, i| if (eql(event, name)) return i;
         return null;
     }
 
@@ -186,7 +300,8 @@ const Doc = struct {
         }
         for (d.source.clips) |clip| {
             const field = try zon.mapField(d.a, ".clips", clip.name);
-            if (!schema.validString(clip.name, false)) try d.problem(field, "invalid clip name '{s}'", .{clip.name});
+            if (!schema.validString(clip.name, false) or std.mem.indexOfScalar(u8, clip.name, '/') != null)
+                try d.problem(field, "invalid clip name '{s}' (a '/' is how a use names a clip of another document)", .{clip.name});
             if (!(std.math.isFinite(clip.length) and clip.length > 0))
                 try d.problem(try d.clipField(clip, ".length", .{}), "clip '{s}': the length must be a positive number of seconds", .{clip.name});
             if (clip.then) |then| {
@@ -207,7 +322,7 @@ const Doc = struct {
     }
 
     fn bakeCurves(d: *Doc, out: *Output) !void {
-        for (d.source.curves) |curve| {
+        for (d.o.source.curves) |curve| {
             const field = try zon.mapField(d.a, ".curves", curve.name);
             (motion.Curve{ .keys = curve.keys }).validate() catch
                 try d.problem(field, "curve '{s}' needs at least one key, finite numbers and strictly increasing times", .{curve.name});
@@ -252,14 +367,14 @@ const Doc = struct {
 
     /// Seconds from the start of `clip`, or null after reporting an unknown mark.
     fn time(d: *Doc, clip_index: usize, at: schema.ClipTime, field: []const u8, label: []const u8) !?f32 {
-        const marks = d.marks[clip_index] orelse return null;
+        const marks = d.o.marks[clip_index] orelse return null;
         if (!std.math.isFinite(at.offset)) {
             try d.problem(field, "{s}: the time must be a finite number of seconds", .{label});
             return null;
         }
         if (at.mark.len == 0) return at.offset;
         const base = marks.get(at.mark) orelse {
-            try d.problem(field, "{s}: no mark '{s}' in clip '{s}'", .{ label, at.mark, d.source.clips[clip_index].name });
+            try d.problem(field, "{s}: no mark '{s}' in clip '{s}'", .{ label, at.mark, d.o.source.clips[clip_index].name });
             return null;
         };
         if (!std.math.isFinite(base + at.offset)) {
@@ -302,14 +417,12 @@ const Doc = struct {
                 continue;
             }
             if (use.stagger != 0 and use.on.len < 2) try d.problem(field, "{s}: stagger needs a list of nodes", .{label});
-            const used = d.clipIndex(use.clip) orelse {
-                try d.problem(field, "{s}: no clip '{s}' in this document", .{ label, use.clip });
-                continue;
-            };
-            if (d.source.clips[used].loop) try d.problem(field, "{s}: a looping clip cannot be used by another clip", .{label});
+            const target = try d.useTarget(use.clip, field, label) orelse continue;
+            const used = target.origin.source.clips[target.index];
+            if (used.loop) try d.problem(field, "{s}: a looping clip cannot be used by another clip", .{label});
             const last = start + @as(f32, @floatFromInt(use.on.len - 1)) * use.stagger;
-            if (start < 0 or last + d.source.clips[used].length > clip.length + tolerance)
-                try d.problem(field, "{s}: runs from {d} to {d} s, outside the clip's 0 to {d} s", .{ label, start, last + d.source.clips[used].length, clip.length });
+            if (start < 0 or last + used.length > clip.length + tolerance)
+                try d.problem(field, "{s}: runs from {d} to {d} s, outside the clip's 0 to {d} s", .{ label, start, last + used.length, clip.length });
         }
         for (clip.keys, 0..) |key, ki| {
             const field = try d.clipField(clip, ".keys[{d}].event", .{ki});
@@ -567,7 +680,7 @@ const Doc = struct {
                         } else baked.from = baked.to;
                         if (tween.curve.len != 0) {
                             baked.ease = .custom_curve;
-                            baked.curve = d.curve_base + @as(u32, @intCast(d.curveIndex(tween.curve).?));
+                            baked.curve = d.o.curve_base + @as(u32, @intCast(d.curveIndex(tween.curve).?));
                         } else baked.ease = tween.ease;
                     },
                     .ring => |ring| {
@@ -609,7 +722,9 @@ const Doc = struct {
                 });
             }
         }
-        for (clip.keys) |key| {
+        if (d.in_library and clip.keys.len != 0)
+            try d.problem(via.?.field, "clip '{s}': library clip '{s}' has keys, which a use of another document cannot carry", .{ top.name, clip.name });
+        for (if (d.in_library) clip.keys[0..0] else clip.keys) |key| {
             const field = if (via) |v| v.field else try d.clipField(clip, ".keys[{d}].event", .{x.keys.items.len});
             const at = @min(shift + (try d.time(ci, key.at, field, "key")).?, top.length);
             const burst = if (key.burst) |path| blk: {
@@ -625,12 +740,20 @@ const Doc = struct {
             try x.keys.append(d.a, .{ .key = .{ .time = at, .event = @intCast(d.eventIndex(key.event).?), .burst = burst }, .order = @intCast(x.keys.items.len) });
         }
         for (clip.uses, 0..) |use, ui| {
-            const used = d.clipIndex(use.clip).?;
             const field = if (via) |v| v.field else try d.clipField(clip, ".uses[{d}].clip", .{ui});
             const start = shift + (try d.time(ci, use.at, field, "use")).?;
+            const target = (try d.useTarget(use.clip, field, "use")).?;
+            const outer: Origin = d.o;
+            const was_library = d.in_library;
+            d.o = target.origin;
+            d.in_library = target.library;
+            defer {
+                d.o = outer;
+                d.in_library = was_library;
+            }
             for (use.on, 0..) |on, row| {
                 const next_via: Via = via orelse .{ .clip = ci, .field = field };
-                try d.expand(x, d.source.clips[used], used, try join(d.a, prefix, on), start + @as(f32, @floatFromInt(row)) * use.stagger, next_via);
+                try d.expand(x, target.origin.source.clips[target.index], target.index, try join(d.a, prefix, on), start + @as(f32, @floatFromInt(row)) * use.stagger, next_via);
             }
         }
     }

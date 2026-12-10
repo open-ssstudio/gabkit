@@ -1547,6 +1547,14 @@ one way for each thing.
 starting `i * stagger` seconds after `at`. The bake expands uses into plain tracks, so the player never sees them. Uses
 nest at most four deep, a clip cannot reach itself through them, and a used clip must fit in the user's length.
 
+A use can also name a clip of another document as `"Doc/clip"`, such as `"GkMotion/pop_in"` (`docs/ui-motion-standard.md`
+"Clip library"). The baker copies that clip's tracks onto the `on` node, so the form needs no new binary format. The library
+document's marks and curves resolve in the library document. A library clip may use clips of its own document, but not of a
+third one, and it must have no keys: a use cannot carry an event, so a clip with keys is refused. `Doc` is a document of the
+project, or a library GabKit ships (`GkMotion`). A project document with the same name wins, so a game forks a library by
+adding a document with that name. A library is only read. It adds no screen, no clip and no name to the game's `Clip` enum.
+A clip name cannot contain a `/`.
+
 **Keys.** `.{ .at, .event, .burst? }` reports an event from the document's `.events` list when the playhead passes it. `burst`
 names a node with `.particles` whose `.play` is `false`, and the key bursts it.
 
