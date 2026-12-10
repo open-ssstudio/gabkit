@@ -8,8 +8,9 @@ const std = @import("std");
 
 /// A game gets this many windows; the four built-in ones make up the other slots of the window set.
 pub const max_windows = 8;
-/// The slots the dev tools reserve for game windows: the game's, and one for the Bookmarks window the dev tools add themselves.
-pub const window_slots = max_windows + 1;
+/// The slots the dev tools reserve for game windows: the game's, and one each for the Bookmarks and Motions windows the dev
+/// tools add themselves.
+pub const window_slots = max_windows + 2;
 /// The most rows one window can ask for.
 pub const max_rows = 64;
 /// The longest line of text, in bytes. A longer one is cut.

@@ -1,4 +1,4 @@
-// The tab strip of a window group: up to thirteen `DtTab`s that replace the window title in its title bar. The panel
+// The tab strip of a window group: up to fourteen `DtTab`s that replace the window title in its title bar. The panel
 // places and labels the ones a group needs and shows the strip only while the window has two or more tabs.
 .{
     .kind = .component,
@@ -20,6 +20,7 @@
             .{ .name = "t11", .instance = "DtTab", .overrides = .{ .visible = false } },
             .{ .name = "t12", .instance = "DtTab", .overrides = .{ .visible = false } },
             .{ .name = "t13", .instance = "DtTab", .overrides = .{ .visible = false } },
+            .{ .name = "t14", .instance = "DtTab", .overrides = .{ .visible = false } },
         },
     },
 }

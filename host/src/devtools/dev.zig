@@ -164,6 +164,8 @@ pub const Dev = if (enabled) struct {
     bookmark_state: ?*bookmarks.State = null,
     /// 1 once the Bookmarks window took its slot (`attach`), so the game still has all of `game_window.max_windows`.
     bookmark_window: u8 = 0,
+    /// 1 once the Motions window took its slot (the first `addMotions`), the same way.
+    motion_window: u8 = 0,
     /// A line for the console prompt, set by a window button and taken by the panel at its next update.
     prompt_fill: [96]u8 = undefined,
     prompt_fill_len: u8 = 0,
@@ -261,7 +263,7 @@ pub const Dev = if (enabled) struct {
         if (!game_window.validName(name)) return error.InvalidWindowName;
         for (windows.configs) |builtin| if (std.mem.eql(u8, builtin.name, name)) return error.DuplicateWindow;
         for (dev.game_windows[0..dev.game_window_count]) |*existing| if (std.mem.eql(u8, existing.name(), name)) return error.DuplicateWindow;
-        if (dev.game_window_count -| dev.bookmark_window == game_window.max_windows) return error.TooManyWindows;
+        if (dev.game_window_count -| dev.bookmark_window -| dev.motion_window == game_window.max_windows) return error.TooManyWindows;
         const rows = std.math.clamp(options.rows, 1, game_window.max_rows);
         const slots = try allocator.alloc(game_window.Slot, rows);
         const Wrap = struct {
@@ -282,14 +284,21 @@ pub const Dev = if (enabled) struct {
     /// Lists `bank` in the dev tools under `name`, like LitMotion's Motion Tracker: the Motions window (View > Motions) and
     /// `gk-ctl get motions` show each live motion, sequence and item with its handle, debug name (`Options.debug_name`,
     /// kept in Debug builds), kind, shape, phase, time, loops, value, and the UI node and property it drives in a screen
-    /// registered with the agent. The first bank adds the Motions window, which takes one of the game's 8 windows, so
-    /// call this after `init` and before the dev tools first open, like `window`. The bank and `name` must stay at their
-    /// addresses until the game quits. At most `motion_list.max_banks` banks. Without `-Dagent-control` this does nothing.
+    /// registered with the agent. The first bank adds the Motions window in a slot of its own, not one of the game's 8
+    /// windows; call this after `init` and before the dev tools first open, like `window`. The bank and `name` must stay
+    /// at their addresses until the game quits. At most `motion_list.max_banks` banks. Without `-Dagent-control` this does
+    /// nothing.
     pub fn addMotions(dev: *Dev, name: []const u8, bank: *const host.ui.motion_bind.Motions) !void {
         const first = dev.motion_banks.len == 0;
         try dev.motion_banks.add(name, bank);
         errdefer dev.motion_banks.len -= 1;
-        if (first) try dev.window(motion_list.window_name, .{ .title = motion_list.window_title, .rows = game_window.max_rows, .width = 520 }, dev, motionRows);
+        if (first) {
+            dev.motion_window = 1;
+            errdefer dev.motion_window = 0;
+            try dev.window(motion_list.window_name, .{ .title = motion_list.window_title, .rows = game_window.max_rows, .width = 520 }, dev, motionRows);
+            // Reading the banks changes nothing in the game.
+            dev.game_windows[dev.game_window_count - 1].passive = true;
+        }
         // Attached already: the query is added now (`attach` adds it when there are banks).
         if (first) if (dev.agent) |agent| try agent_bridge.addMotionsQuery(dev, agent);
     }
