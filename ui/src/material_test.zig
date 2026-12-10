@@ -574,6 +574,29 @@ test "a material bind replaces binds on overlapping bytes, and counts them again
     try testing.expectError(error.BindingCapacity, r.t.bindMotion(&r.bank, try r.hold(f32, 2), r.id, bind_width));
 }
 
+test "reduced motion ends material binds: an endless sheen sweep goes back to rest, a finite one completes" {
+    var r: BindRig = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.t.reserveMotionBinds(2);
+    const Spec = motion_bind.motion_module.motions.Spec;
+    // A sheen that sweeps for ever, on the width (0.25 in the screen file), and a finite fade on the tint.
+    const sweep = try r.bank.start(Spec.tween(f32, 0, 1, .{ .duration = 1, .ease = .linear, .loops = .infinite }));
+    try r.t.bindMotion(&r.bank, sweep, r.id, bind_width);
+    const fade = try r.bank.start(Spec.tween([4]f32, .{ 0, 0, 0, 0 }, .{ 1, 1, 1, 1 }, .{ .duration = 2, .ease = .linear }));
+    try r.t.bindMotion(&r.bank, fade, r.id, bind_tint);
+    _ = r.bank.step(0.5, 0.5);
+    _ = r.t.applyMotions();
+    try testing.expectApproxEqAbs(@as(f32, 0.5), r.read(&r.t, bind_width)[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), r.read(&r.t, bind_tint)[3], 1e-5);
+    r.t.setReducedMotion(true);
+    _ = r.t.applyMotions();
+    try testing.expectEqual(@as(f32, 0.25), r.read(&r.t, bind_width)[0]);
+    try testing.expectEqual([4]f32{ 1, 1, 1, 1 }, r.read(&r.t, bind_tint));
+    try testing.expect(!r.t.motionBound(r.id, bind_width));
+    try testing.expect(!r.t.motionBound(r.id, bind_tint));
+}
+
 test "a clip stopped with restore leaves a parameter a bind took from it" {
     var r: BindRig = undefined;
     try r.init();
