@@ -78,8 +78,8 @@ wire contract in [agent-control.md](agent-control.md).
 ## Recorder output
 
 `--gk-record` writes `.version = 1`, `.seed` when set, and only the fields that differ from their defaults:
-`tap`, `long_press`, `drag` (as the pointer tracker classified the press), `key`, `key_raw`, `text` and
-`wait_frames`. Real hover and wheel input is not recorded. The recorder allocates one list entry per event; that is the one place a running agent allocates per
+`tap`, `long_press`, `drag` (as the pointer tracker classified the press), `key`, `key_raw`, `text`, `pad` (`connect`, `disconnect`, `button_down`, `button_up`, `axis`) and
+`wait_frames`. Real hover and wheel input is not recorded. Every real pad records onto the one agent pad: two pads replay merged on it, and one pad's disconnect unplugs the agent pad. Axis events are recorded as they come, one step each. The recorder allocates one list entry per event; that is the one place a running agent allocates per
 event, and only while recording. A run that does not record allocates nothing per frame (a test replaces the
 agent's allocator with a failing one and runs a script through every step kind).
 

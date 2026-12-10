@@ -777,7 +777,7 @@ return to normal; `gk-ctl` has no command to start one outside a script.
 step for the class the shell's pointer tracker gave the finished press, the one the game saw: `tap` (an 80 ms
 press that stayed put is a tap), `long_press`, or `drag` for a swipe or drag (end points and duration are kept, not
 the path; the end points are coordinates, so replay keeps the distance and direction). Tap and long-press targets are node paths when the frontmost node under the point is unique and registered, else coordinates.
-Keys become `key` (editing keys) or `key_raw`, committed text becomes `text`, idle frames become `wait_frames`; key
+Keys become `key` (editing keys) or `key_raw`, committed text becomes `text`, a real gamepad becomes `pad` steps (`connect`, `disconnect`, `button_down`, `button_up`, `axis`; every real pad records onto the single agent pad, so two pads replay merged and one pad's disconnect unplugs the agent pad), idle frames become `wait_frames`; key
 repeats and bare modifier presses are not recorded. Replay runs one input step per frame at least, so two inputs
 recorded in the same frame replay a frame apart; otherwise a recording replays the same input at the same frames.
 Steps do not nest: a key typed while a press is held is written before that press. Edit the result by hand to add `expect` and `shot` steps.
@@ -6014,7 +6014,7 @@ const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics 
   `Pads`. iOS pads are not built.
 - **Double back.** Some pads also send the system Back key (`SDLK_AC_BACK`, the host's `Event.back`) for their cancel button, so one press of B
   arrives as a pad button and as `Event.back`. Call `Navigator.systemBack()` for `Event.back` and go back only when it returns true: it is false when
-  the pad's cancel just did it, and a pad cancel that follows a system back within 0.15 s gives no step. A game that does not use `Navigator`
+  the pad's cancel just did it, and a pad cancel that follows a system back within 0.15 s gives no step (the window is the clock's, so it needs no `update`). A game that does not use `Navigator`
   ignores `Event.back` in the frame of a pad `back` itself.
 - **Flags.** `SDL_INIT_GAMEPAD`, `SDL_INIT_JOYSTICK` and `SDL_INIT_HAPTIC` are no longer dropped on Android: a game that asks gets them
   instead of a log line. SDL 3.4 no longer lists the phone's accelerometer as a joystick (the old hint is gone). The sensor still runs for the screen orientation, as before.
