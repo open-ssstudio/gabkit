@@ -58,6 +58,7 @@ A tagged union, written `.{ .kind = payload }` (`.quit` has no payload).
 | `media_start` | `{ dir: string, every: u32 = 1, video: bool = true, audio: bool = true }`: starts writing every `every`th drawn frame as `dir/frame_NNNNNN.png` and the mixer's output as `dir/audio.wav`, relative to `--gk-out`; takes no frame (host.md "Capture video and audio") |
 | `media_stop` | none: ends the capture and closes the files |
 | `call` | `{ name: string, args: string = "" }` |
+| `clip` | `{ action: .play or .seek = .play, name: string, at: f32 = 0, on: ?string, speed: f32 = 1 }`: a UI clip of a screen registered with `addScreen`, at once (no frame). `.play` starts the clip at `at` seconds and lets the game's time run it. `.seek` poses it at `at` and holds it there, paused (a clip that does not play yet is started paused), so a `shot` after it shows that time at any frame rate. `on` is the path of the root of a component instance or runtime item, whose document's clip `name` is used; without it the first screen with a clip of that name plays it. Fails with a message for an unknown clip or node. `at` is finite and not negative, `speed` finite |
 | `log` | string |
 | `quit` | none |
 

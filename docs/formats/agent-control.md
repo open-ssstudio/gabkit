@@ -150,6 +150,7 @@ time, in the order they arrived. "Step" commands are the scripted steps of
 | `capture` | in a script, `.capture = .{ .frames = N }` or `.capture = .{ .spike = .{ .ms = T, .before = K } }` | the `.gkprof` file was written; the spike form waits for a frame over `T` ms |
 | `call` | `name`, `args` (default "") | the game's command returned |
 | `log` | `text` | at once |
+| `clip` | `action` (`play` or `seek`), `name`, `seconds` (default 0), `path` (optional), `speed` (default 1, for `play`) | the clip was played or posed, at once. The `clip` step of [agent-script.md](agent-script.md): `seek` poses the clip at `seconds` and holds it paused, `play` starts it there, `path` is the root of a component instance. With `action` `list` it is a live command, below |
 
 A `target` is `{"path":"A/B"}` or `{"x":10,"y":20}` (drawable pixels). The same validation as at script load applies
 (`frames` of 0, a target with both forms, `text` over 1023 bytes ...): a reply of `ok:false` with the validator's message.
@@ -231,6 +232,7 @@ a play-test mark to delete or history off is `{"ok":false,"code":"rejected","err
 | `hello` | none | `version`, `name`, `pid`, `paused`, `speed`, `hz`, `headless`, `fixed_hz` (number or null), and `failure` (one line, `tick hook of game failed: Boom`) only while a game holds a failure |
 | `query` | `path` | `path`, `visible`, `rect` `{x,y,w,h}` in drawable pixels (or null), `text` (string or null), `children` |
 | `tree` | `path` (optional subtree root), `depth` (default 3, at most 32) | `nodes`: list of `{path, visible, rect, text, depth}`, parents before children; `truncated` when the reply limit (about 54 KiB) or a path longer than 512 bytes cut it short |
+| `clip` with `action` `list` | `path` (optional: the root of a component instance) | `clips`: a list of `{screen, name, length, loop, state, time}` for every clip that plays on its own, of each registered screen (`screen` is its registered name, or an empty string) or of the instance at `path`. `state` is `idle`, `playing`, `paused` or `held`, and `time` (seconds) comes with the last three |
 | `pause` / `resume` | none | `paused`. A failed hook of a [`host.engine`](../engine.md#errors) game pauses the run through this same state; `resume` clears the failure and runs on. In the rewind history `resume` branches: the future after the cursor is dropped and `branched_at` (the cursor tick) is in the reply |
 | `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran (a tick that failed or was skipped for a held failure is not counted, so a step can report fewer than `n`); an error unless paused |
 | `speed` | `speed` (0.1 to 8) | `speed` |

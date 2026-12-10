@@ -1644,7 +1644,23 @@ scale ring, an alpha tween and a rotation wobble; user-space instructions summed
 
 About 1,620 instructions per clip, 405 per track. An alpha write takes a short path (any byte is valid and it only
 repaints); the other property targets go through the full validated write, which costs about 2,000 instructions each.
-`zig build shot -- FILE.uib Screen W H OUT.png FONTS --clip NAME@SECONDS` renders a clip posed at a time.
+
+**Looking at a clip.** `ui-shot` poses a clip of the screen with no game running, and `gk-ctl` does it in a running game:
+
+```sh
+zig build shot -- FILE.uib Screen W H OUT.png FONTS --clip intro --at 0.4      # one frame at 0.4 s (--at is 0 without it)
+zig build shot -- FILE.uib Screen W H OUT.png FONTS --clip intro --frames 8    # a contact sheet of 8 frames from 0 to the clip's end
+gk-ctl ui clip list                      # the clips of every registered screen, with the time and state of those that play
+gk-ctl ui clip seek intro 0.4            # poses the clip at 0.4 s and holds it paused; then gk-ctl shot out.png
+gk-ctl ui clip play intro [--at S] [--speed X] [--on PATH]
+```
+
+`--clip NAME@SECONDS` is the older spelling of `--clip NAME --at SECONDS` and still works. A contact sheet is one PNG of up to 64
+frames, evenly spaced with the first at the start and the last at the end, laid out about as wide as tall, each with its time in
+seconds under it. It writes the whole clip, so `--frames` does not take `--at`. Posing is a pure function of the time, so a sheet frame
+shows the same pixels as playing to that time. `--on PATH` of `gk-ctl` is the root of a component instance or item, to use its
+document's clips. The commands are in [host.md](host.md#gk-ctl) and [formats/agent-control.md](formats/agent-control.md), and a clip
+becomes approved stills in the shot gate ([shot-gate.md](shot-gate.md#clips-as-stills)).
 
 ### View navigation
 
