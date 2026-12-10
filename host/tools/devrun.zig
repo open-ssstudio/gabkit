@@ -794,6 +794,14 @@ const Live = struct {
     pad_rumbles: u32 = 0,
     touch_downs: u32 = 0,
     trigger_high: bool = false,
+    /// The UI navigation check (C6): the pad and keys through `host.pad`, and what `Controls.nav` would be asked.
+    pads: host.pad.Pads = .init(.{ .open = false }),
+    nav: host.pad.Navigator = .{},
+    nav_steps: u32 = 0,
+    nav_repeats: u32 = 0,
+    nav_last: [24]u8 = @splat(0),
+    back_taken: u32 = 0,
+    back_dropped: u32 = 0,
     notify: Notify = .{},
     /// Seconds the next frame stops the game thread for (`live.set freeze=`): the ANR check of docs/analytics.md "Vendor kills and ANRs".
     freeze_s: f32 = 0,
@@ -819,6 +827,15 @@ const Live = struct {
 
     fn tick(l: *Live, dt: f32) void {
         l.t += dt;
+        if (l.nav.update(dt)) |step| l.noteNav(step, true);
+    }
+
+    /// One action `Controls.nav` would get: logged, counted and kept as `nav.last` in `get live`.
+    fn noteNav(l: *Live, step: host.pad.Step, repeat: bool) void {
+        if (repeat) l.nav_repeats += 1 else l.nav_steps += 1;
+        const text = std.fmt.bufPrint(&l.nav_last, "{s}{s}{s}", .{ @tagName(step.nav), if (step.down) "" else " up", if (step.from_key) " key" else "" }) catch l.nav_last[0..0];
+        l.nav_last[text.len] = 0;
+        log("NAV {s}{s}", .{ text, if (repeat) " (repeat)" else "" });
     }
 
     fn square(x: f32, y: f32, w: f32, h: f32, c: host.ui.draw.Color) gpu.World {
@@ -906,8 +923,27 @@ const Live = struct {
                 }
                 return;
             },
+            // The Android Back key, which some pads send for B as well as the button: go back once.
+            .back => {
+                if (l.nav.systemBack()) {
+                    l.back_taken += 1;
+                    log("BACK taken", .{});
+                } else {
+                    l.back_dropped += 1;
+                    log("BACK dropped: the pad's cancel button did it", .{});
+                }
+                return;
+            },
             else => return,
         };
+        if (l.pads.feed(ev)) |pad_event| {
+            if (l.nav.pad(pad_event)) |step| l.noteNav(step, false);
+            switch (pad_event) {
+                .button => |b| if (b.button == .east and b.down) log("PAD cancel (east) pressed; back taken {d} dropped {d}", .{ l.back_taken, l.back_dropped }),
+                else => {},
+            }
+        }
+        if (l.nav.key(ev)) |step| l.noteNav(step, false);
         switch (ev.type) {
             sdl.SDL_EVENT_GAMEPAD_ADDED => {
                 l.pad_added += 1;
@@ -995,6 +1031,7 @@ const Live = struct {
         try w.print("\"pad\":{{\"open\":{},\"name\":\"{s}\",\"added\":{d},\"removed\":{d},\"last_button\":\"{s}\",\"presses\":{d},\"trigger\":{d},\"stick\":[{d},{d}],\"trigger_rumbles\":{d}}},", .{
             l.pad != null, std.mem.sliceTo(&l.pad_name, 0), l.pad_added, l.pad_removed, std.mem.sliceTo(&l.pad_button, 0), l.pad_presses, l.pad_trigger, l.pad_stick[0], l.pad_stick[1], l.pad_rumbles,
         });
+        try w.print("\"nav\":{{\"steps\":{d},\"repeats\":{d},\"last\":\"{s}\",\"slots\":{d},\"back_taken\":{d},\"back_dropped\":{d}}},", .{ l.nav_steps, l.nav_repeats, std.mem.sliceTo(&l.nav_last, 0), l.pads.count(), l.back_taken, l.back_dropped });
         try w.print("\"touch_downs\":{d},\"haptics\":{{\"requested\":{d},\"performed\":{d},\"failed\":{d},\"device\":\"{s}\"}}}}", .{ l.touch_downs, hs.requested, hs.performed, hs.failed, @tagName(hs.device) });
     }
 

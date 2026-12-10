@@ -1,5 +1,5 @@
 //! Focus demo: a 3 x 3 grid of buttons (the middle one disabled) and a wide one, moved by a gamepad, the arrow keys, Enter
-//! and Escape through `host.pad` and `Controls.nav` (docs/host.md "Gamepads", docs/ui-stack.md "Focus by pad and keys").
+//! and Escape through `host.pad` and `Controls.nav` (docs/host.md "Gamepads", docs/ui-stack.md "Pad and directional navigation").
 //!
 //!   zig build focus-demo                         a window: a pad, the arrow keys, Enter or Space, Escape
 //!   zig build focus-demo -- --shot FILE.png      renders the focus moving through the grid offscreen: FILE-0.png to FILE-4.png
@@ -52,12 +52,17 @@ const Demo = struct {
     nav: pad.Navigator,
     status: Id,
     quit: bool = false,
+    /// `held` and `hold_canceled` events seen on the hold button B2.
+    held: u32 = 0,
+    canceled: u32 = 0,
 
     fn create(a: std.mem.Allocator, io: std.Io) !*Demo {
         const d = try a.create(Demo);
         errdefer a.destroy(d);
         d.a = a;
         d.quit = false;
+        d.held = 0;
+        d.canceled = 0;
         d.pads = .init(.{});
         d.nav = .{};
         d.engine = try a.create(host.text.Engine);
@@ -74,6 +79,7 @@ const Demo = struct {
         d.controls = try kit.Controls.init(a, &d.screen, .{});
         errdefer d.controls.deinit();
         try d.controls.setEnabled(d.find("B4"), false);
+        try d.controls.setBehavior(d.find("B2"), .{ .hold_confirm = .{ .duration = 0.5 } });
         d.controls.clearEvents();
         return d;
     }
@@ -106,18 +112,31 @@ const Demo = struct {
 
     /// One SDL event from the window, a script or a test: the pad's state, the pad and the keyboard as UI actions.
     fn feed(d: *Demo, raw: *const sdl.SDL_Event) !void {
-        const pad_event = d.pads.feed(raw);
-        if (pad_event) |p| switch (p) {
-            .connected => |i| try d.say("pad {d} connected: {s}", .{ i, d.pads.name(i) }),
-            .disconnected => |i| try d.say("pad {d} gone", .{i}),
-            else => {},
-        };
-        const action = d.nav.key(raw) orelse if (pad_event) |p| d.nav.pad(p) else null;
-        if (action) |s| try d.apply(s);
+        var pad_event = d.pads.feed(raw);
+        while (pad_event) |p| : (pad_event = d.pads.poll()) {
+            switch (p) {
+                .connected => |i| try d.say("pad {d} connected: {s}", .{ i, d.pads.name(i) }),
+                .disconnected => |i| try d.say("pad {d} gone", .{i}),
+                else => {},
+            }
+            if (d.nav.pad(p)) |s| try d.apply(s);
+        }
+        if (d.nav.key(raw)) |s| try d.apply(s);
+    }
+
+    /// What a game does when it rewinds or restores: nothing stays held, and a held confirm is released.
+    fn reset(d: *Demo) !void {
+        d.pads.reset();
+        if (d.nav.reset()) |s| try d.apply(s);
     }
 
     fn apply(d: *Demo, s: pad.Step) !void {
-        const used = if (s.down) try d.controls.nav(s.nav) else try d.controls.navUp(s.nav);
+        const used = try s.apply(&d.controls);
+        try d.drain();
+        if (s.down and !used and s.nav == .back) try d.say("back: nothing to close", .{});
+    }
+
+    fn drain(d: *Demo) !void {
         while (d.controls.poll()) |e| switch (e.kind) {
             .clicked => {
                 const name = d.screen.runtime.readNode(e.node).?.p.name;
@@ -125,14 +144,16 @@ const Demo = struct {
                 try d.say("clicked {s}", .{name});
             },
             .focus_changed => if (e.focused) try d.say("focus {s}", .{d.focusedName()}),
+            .held => d.held += 1,
+            .hold_canceled => d.canceled += 1,
             else => {},
         };
-        if (s.down and !used and s.nav == .back) try d.say("back: nothing to close", .{});
     }
 
     fn step(d: *Demo, dt: f32) !void {
         if (d.nav.update(dt)) |s| try d.apply(s);
         try d.controls.step(dt);
+        try d.drain();
     }
 };
 
@@ -291,6 +312,32 @@ fn runCheck(init: std.process.Init) !void {
     try demo.feed(&gone);
     c.expect(demo.nav.active == null and demo.pads.count() == 0, "an unplugged pad releases its direction", .{});
     c.focus("B7");
+    // A pad that goes away while confirm is held releases it: a hold button must not finish by itself.
+    try plugIn(demo);
+    _ = try demo.controls.focus(demo.find("B2"));
+    var south = padButton(.south, true);
+    try demo.feed(&south);
+    try demo.step(0.2);
+    try demo.feed(&gone);
+    try demo.step(1.0);
+    c.expect(demo.held == 0 and demo.canceled == 1, "a hold cut by a disconnect: held {d}, canceled {d}", .{ demo.held, demo.canceled });
+    // A rewind or restore does the same, through the game's reset.
+    try plugIn(demo);
+    try demo.feed(&south);
+    try demo.step(0.2);
+    try demo.reset();
+    try demo.step(1.0);
+    c.expect(demo.held == 0 and demo.canceled == 2 and !demo.pads.isDown(0, .south), "a hold cut by reset: held {d}, canceled {d}", .{ demo.held, demo.canceled });
+    // The same press held on, without a disconnect, does finish.
+    south = padButton(.south, false);
+    try demo.feed(&south);
+    south = padButton(.south, true);
+    try demo.feed(&south);
+    try demo.step(0.6);
+    c.expect(demo.held == 1, "a held confirm finishes: held {d}", .{demo.held});
+    south = padButton(.south, false);
+    try demo.feed(&south);
+    try demo.controls.blur();
     // The nav path allocates nothing: two rounds to warm, then one counted.
     try plugIn(demo);
     try c.round();
@@ -409,7 +456,9 @@ const Window = struct {
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
         w.demo.screen.view = ctx.metrics.apply(&w.demo.screen.runtime);
         switch (e) {
-            .back => ctx.stop = true,
+            .back => if (w.demo.nav.systemBack()) {
+                ctx.stop = true;
+            },
             .sdl => |raw| try w.demo.feed(raw),
             else => {},
         }
