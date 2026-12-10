@@ -607,6 +607,7 @@ set, so keep it current every frame as the examples do.
 | `.{ .pinch = .{ .center = c, .from = 80, .to = 240, .frames = 10 } }` | Fingers 0 and 1 `from` px apart on a horizontal line through `c`, spread to `to` px apart, then lifted. |
 | `.{ .key = .{ .key = .backspace, .shift = false, .ctrl = false, .alt = false } }` | An editing key: the host's `app.Key` (`left right home end backspace delete enter escape select_all copy paste cut`). Injected as the SDL key-down (with its scancode) that `mapKey` maps back, so it is a `.key` event after `startTextWith` and a raw `.sdl` event otherwise; the key-up arrives on the next frame. `SDL_GetKeyboardState` is not updated by injection. |
 | `.{ .key_raw = .{ .code = 0x61, .mod = 0 } }` | An SDL keycode and `SDL_Keymod` bits, as a raw `.sdl` key-down event (or `.key` when `mapKey` claims it), released on the next frame. |
+| `.{ .pad = .connect }`, `.{ .pad = .disconnect }`, `.{ .pad = .{ .button = .south } }`, `.{ .pad = .{ .axis = .{ .axis = .left_x, .value = 1.0 } } }` | The agent's gamepad, delivered as `Event.sdl` gamepad events (host.md "Gamepads"). A button goes down and up one frame later; an axis (-1 to 1) stays until the next one. Any pad step plugs the pad in first. |
 | `.{ .text = "hello" }` | One committed-text event (`.text`), at most 1023 bytes. Like SDL, only while text input is active: without a prior `startText` or `startTextWith` the step fails. |
 | `.{ .wait_until = .{ .visible = "P", .timeout_frames = 600 } }` | Waits until the condition holds, failing at the timeout (default 600). Exactly one of `.visible`, `.hidden`, `.exists` (paths) or `.text_equals = .{ .path, .equals }`. `hidden` also holds for a missing node. |
 | `.{ .wait_until = .{ .world = .{ .path = "battle.wave", .op = .ge, .value = 3 }, .timeout_frames = 600 } }` | Waits for a World field (engine games; docs/world.md "Paths"). `.op` is `.eq .ne .lt .le .gt .ge` (default `.eq`); `.value` is a number, `true`/`false` or an enum name (`.value = "dogs"`) or a flags field's names (`.value = "burning|frozen"`: exactly those bits, with `.eq` or `.ne`); leave `.op` and `.value` out for a bare bool (`.{ .path = "units#3.flags.burning" }`). The timeout message names what it saw: `battle.wave is 2, expected >= 3`. |
@@ -991,6 +992,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `finger down N TARGET`, `finger move N TARGET [--frames F]`, `finger up N`, `finger cancel N`, `pinch CENTER FROM TO [--frames F]` | the finger commands (N is 0 to 9; a `finger down` stays down after the reply, so the next `gk-ctl` call can move or lift it); an error reply when the game did not set `Config.fingers` |
 | `hover PATH` / `hover X Y`, `wheel PATH\|X,Y DX DY` | `hover` and `wheel` (`DX DY` are `Event.wheel`'s values); an error reply when the game did not set `hover_and_wheel` |
 | `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input. `NAME` is an editing key (`left right home end backspace delete enter escape select_all copy paste cut`, a `key` event) or, case-insensitively, `f1` ... `f24`, `up`, `down`, `pageup`, `pagedown`, `insert`, `tab` or `space`, which gk-ctl sends as the `key_raw` of that SDL keycode (`key F1` is `key-raw 1073741882`; the flags become `SDL_KMOD_LSHIFT/LCTRL/LALT`) |
+| `pad connect`, `pad disconnect`, `pad button NAME`, `pad axis NAME VALUE` | the agent's gamepad (`NAME` is a position name such as `south` or `dpad_down`; axes are `left_x left_y right_x right_y left_trigger right_trigger`, `VALUE` -1 to 1). Same as the script `pad` step |
 | `wait-frames N`, `wait-seconds S`, `wait-until visible\|hidden\|exists PATH`, `wait-until text PATH EQUALS` | waits (`--timeout-frames N`) |
 | `wait-until world WORLD_PATH [OP VALUE]`, `wait-until query NAME [ARG]` | waits for a World field (`wait-until world battle.wave '>=' 3`, a bare path is a bool) or a registered World query (`wait-until query rune_ready fire`; ARG goes over the wire as JSON `"arg"`: a number, `true`/`false` or a string, so a string query cannot be given a numeric-looking text) |
 | `expect visible\|not-visible\|exists PATH`, `expect text PATH EQUALS`, `expect world WORLD_PATH [OP VALUE]`, `expect query NAME [ARG]` | assertions |
@@ -5938,6 +5940,48 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
 - **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
   "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.
 
+### Gamepads
+
+`host.pad` turns SDL's gamepad events into a few events a game can use, and into UI navigation. There is no new `Event` member: pad events
+arrive as `Event.sdl`, as before, and a game hands each one to `Pads.feed`. This keeps every `switch` on `Event` as it was. Ask for the
+subsystem with `Config.init_flags = sdl.SDL_INIT_GAMEPAD` (desktop and Android; iOS pads are not built).
+
+```zig
+pub fn event(game: *Game, _: *host.app.Context, ev: host.app.Event) !void {
+    const raw = switch (ev) { .sdl => |raw| raw, else => return };
+    const pad_event = game.pads.feed(raw);                       // ?host.pad.Event: connected, disconnected, button, stick, trigger
+    const step = game.nav.key(raw) orelse if (pad_event) |p| game.nav.pad(p) else null;
+    if (step) |s| _ = if (s.down) try game.controls.nav(s.nav) else try game.controls.navUp(s.nav);
+}
+pub fn frame(game: *Game, ctx: *host.app.Context, _: f32) !void {
+    if (game.nav.update(ctx.frame_dt)) |s| _ = try game.controls.nav(s.nav);   // a held direction repeats
+}
+```
+
+- **Pads.** `Pads.feed` returns `.connected` and `.disconnected` (a slot 0 to 3), `.button` (`pad`, `button`, `down`), `.stick` and `.trigger`.
+  A pad keeps its slot while it stays plugged in and gets it back when it returns (it is remembered by GUID). Buttons are named by position
+  (`south`, `east`, `west`, `north`, `dpad_*`, `left_shoulder`, ...), as SDL3 does, so the A button of an Xbox pad and the B button of a Switch
+  pad are both `south`. A stick has a radial dead zone (`Config.stick_dead_zone`, 0.25), is rescaled to start at 0 outside it, and has `y` down like
+  the screen. A trigger reads 0 to 1 (`trigger_dead_zone`, 0.1). `isDown`, `stick`, `trigger`, `name` and `count` read the current state.
+  SDL's own mapping database (built in, plus `SDL_GAMECONTROLLERCONFIG`) decides what is a gamepad. Nothing allocates.
+- **Navigator.** `Navigator` makes `Controls.nav` steps from the d-pad, the left stick and the arrow keys (`up down left right`), and from
+  `south` or Enter or Space (`activate`) and `east` or Escape (`back`). The stick presses a direction at 0.6 and releases it at 0.35 (so a
+  stick on the edge does not flicker) and picks the dominant axis. A held direction repeats after 0.4 s, then every 0.1 s (`NavConfig`).
+  `NavConfig.swap_confirm = true` swaps `south` and `east`, the Nintendo layout; a game that wants it from the pad's own label reads
+  `SDL_GetGamepadButtonLabel`.
+- **UI focus.** `Controls.nav` moves the focus to the nearest focusable control in a direction (`docs/ui-stack.md`, "Pad and directional navigation").
+  Nothing is focused until the first `nav`, so a mouse or a finger never shows a focus ring, and the first direction lands on the first control.
+  The focus shows through the `focused` state the UI already has. There is no `.ui.zon` field for focus neighbours: the layout decides, and a
+  game that wants another target calls `Controls.focus(id)` before `nav`.
+- **Agent pad.** A script or `gk-ctl` drives one pad, which arrives as the same SDL gamepad events through `Pads.feed`, with joystick id
+  `pad.agent_id`. Script steps are `.{ .pad = .connect }`, `.{ .pad = .disconnect }`, `.{ .pad = .{ .button = .south } }` (down, and up on the next
+  frame) and `.{ .pad = .{ .axis = .{ .axis = .left_x, .value = 1.0 } } }` (an axis stays where it is put until the next axis step); a button or an axis
+  plugs the pad in first. `gk-ctl pad connect|disconnect|button NAME|axis NAME VALUE` does the same live. `zig build focus-demo` shows it
+  (`-- --shot out.png` renders the focus moving over a grid of buttons, `-- --check` runs a scripted pass and counts allocations), and
+  `zig build test-focus-agent` drives it with `host/tools/focus/smoke.zon`.
+- **Checked.** The unit tests cover the slots, the dead zone, the navigator and a real SDL virtual gamepad (skipped when SDL cannot make one).
+  No physical pad has been tried: the Android check below covers it.
+
 ### Gamepads on Android
 
 SDL's Android joystick and haptic backends are built into the host SDL (`sdl_android.zig`), over the `SDLControllerManager` Java glue that
@@ -5948,8 +5992,8 @@ device mapping (Switch and Steam pads that need HIDAPI are not covered). Ask for
 const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics = .{ .gamepad = true } };
 ```
 
-- **Input.** There is no GabKit pad event. The game reads raw `Event.sdl` pad events (`SDL_EVENT_GAMEPAD_ADDED`, `_BUTTON_DOWN`,
-  `_AXIS_MOTION`, `_REMOVED`) and opens the pad itself with `SDL_OpenGamepad`, as on desktop. UI focus by pad and iOS pads are not built.
+- **Input.** Pad events reach the game as `Event.sdl` and `host.pad.Pads` reads them (see "Gamepads" above), with `SDL_OpenGamepad` done by
+  `Pads`. iOS pads are not built.
   On some pads the B button also sends the system Back key (`SDLK_AC_BACK`).
 - **Flags.** `SDL_INIT_GAMEPAD`, `SDL_INIT_JOYSTICK` and `SDL_INIT_HAPTIC` are no longer dropped on Android: a game that asks gets them
   instead of a log line. SDL 3.4 no longer lists the phone's accelerometer as a joystick (the old hint is gone). The sensor still runs for the screen orientation, as before.
@@ -5977,6 +6021,7 @@ const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics 
   7. Press A again. Expect the pad (not the phone) buzzing.
   8. Disconnect the pad, then tap the screen. Expect `PAD removed` and the phone buzzing.
   9. Touch each screen corner with a finger (no pad needed). Expect a white square under the finger and `TOUCH down` at the corner's pixels. At `surface_scale` 0.8 this is the real-finger check of touch mapping that is still owed.
+  10. UI focus by pad (the game uses `Pads`, `Navigator` and `Controls.nav`; the host's `focus-demo` is not in the APK, so use a game screen with a grid of buttons). Nothing is focused before the first press. Press the d-pad down: the first control takes the focus and shows its `focused` state. Press right, down, left, up: the focus moves to the neighbour in that direction and never to a diagonal one. Hold right: it repeats after about 0.4 s, then about ten times a second, and stops at the last control. Push the left stick right past half way: one move, and none until it returns toward the centre. Press A: the control activates. Press B: an open popup closes. Touch the screen: no focus appears. **Not checked yet (no gamepad, 2026-12-10).**
 
 ### Connectivity
 
