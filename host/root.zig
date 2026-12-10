@@ -97,6 +97,8 @@ pub const asset_reload = @import("src/asset_reload.zig");
 pub const shader_reload = @import("src/shader_reload.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
+/// Baked scenes on the host: `scene.Draw` turns a scene's meshes, sprites, lights and particles into draw rows (docs/scene.md).
+pub const scene = @import("src/scene.zig");
 /// Built-in cube, sphere and plane meshes as GKMS blobs (placeholders, tests, demos).
 pub const shapes = @import("src/gpu/shapes.zig");
 /// The headless 3D maths (`Camera`, `Mat4`, `Aabb`, ...) and the GKMS mesh format, as `Layer.scene3d` and `Drawer.loadMesh` take them.
@@ -296,6 +298,7 @@ test {
     _ = asset_reload;
     _ = shader_reload;
     _ = gpu;
+    _ = scene;
     _ = shapes;
     _ = profiler;
     _ = power;

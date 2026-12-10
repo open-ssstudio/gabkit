@@ -156,6 +156,8 @@ pub fn build(b: *std.Build) void {
     b.step("test-notifications", "Run the local notification, open-URL and glue record tests").dependOn(&b.addRunArtifact(notifications_tests).step);
     const locale_tests = b.addTest(.{ .name = "locale-tests", .root_module = debug.host, .filters = &.{"locale.test."} });
     b.step("test-locale", "Run the device language tests").dependOn(&b.addRunArtifact(locale_tests).step);
+    const scene_draw_tests = b.addTest(.{ .name = "scene-draw-tests", .root_module = debug.host, .filters = &.{"scene.test."} });
+    b.step("test-scene-draw", "Run the host scene draw rows and scene hot reload tests").dependOn(&b.addRunArtifact(scene_draw_tests).step);
     const world_text_tests = b.addTest(.{ .name = "world-text-tests", .root_module = debug.host, .filters = &.{"world_text.test."} });
     b.step("test-world-text", "Run the world text tests").dependOn(&b.addRunArtifact(world_text_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
@@ -2923,6 +2925,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             // Not used by the host: an Android game builds `gk_impostor` over this module and takes the import from here.
             .{ .name = "gk_impostor_layout", .module = gabkit.module("gk_impostor_layout") },
             .{ .name = "gk_scene3d", .module = gabkit.module("gk_scene3d") },
+            .{ .name = "gk_scene", .module = gabkit.module("gk_scene") },
             .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
             .{ .name = "gk_world", .module = gabkit.module("gk_world") },
             .{ .name = "gk_save", .module = gabkit.module("gk_save") },
