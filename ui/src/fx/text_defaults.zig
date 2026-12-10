@@ -1,8 +1,8 @@
-//! Built-in text effects: wave, shake, typewriter and rainbow. They use only the public text FX hook
+//! Built-in text effects: wave, shake, typewriter, scramble and rainbow. They use only the public text FX hook
 //! (`gk_ui.text_fx`) and `gk_rng`, the same surface a game's own effect has. Each has a parameter struct with sane
 //! defaults; register one under a catalog name with `Set.bind`, or wrap your own instance with `TextFx.of`.
 //!
-//! Reduced motion: wave and shake stand still, typewriter shows the whole text at once, rainbow freezes its hue.
+//! Reduced motion: wave and shake stand still, typewriter and scramble show the whole text at once, rainbow freezes its hue.
 const std = @import("std");
 const ui = @import("gk_ui");
 const Rng = @import("gk_rng").Rng;
@@ -114,6 +114,78 @@ pub const Typewriter = struct {
     }
 };
 
+/// Characters of the span flicker into other characters of the same span, then settle on their own, left to right in
+/// logical order: the decode look of LitMotion's and DOTween's scramble modes and GSAP's ScrambleText. The text is
+/// scrambled from its first frame; after `delay` the first character settles, and `chars_per_second` later each next one.
+///
+/// The scramble alphabet is the span's own glyphs (`GlyphXform.from` draws another quad's glyph in a slot), so every
+/// glyph drawn is one the font already covers, in any script, with no emoji or fallback face. A span of three characters
+/// scrambles only among those three: tag the whole word, and use a long span for more variety.
+///
+/// Scripts where a shuffled glyph is wrong get no scramble: a run with a character of several glyph quads (Indic, Thai,
+/// marks) or a logical order that does not rise (right-to-left text) shows its final text at once. So does reduced
+/// motion. Seeded by `seed`, the logical order and the quantized time step, like `Shake`, so the same clock gives the
+/// same frame at any frame rate.
+pub const Scramble = struct {
+    /// Characters settled per second, left to right.
+    chars_per_second: f32 = 20,
+    /// Seconds the text stays fully scrambled before the first character settles.
+    delay: f32 = 0,
+    /// Each character settles up to this many characters' time late, at random, so the front is ragged.
+    jitter: f32 = 2,
+    /// How often the scrambled characters change, in steps per second.
+    rate: f32 = 24,
+    seed: u16 = 0,
+
+    /// Seconds after the text appeared when the character `rel` characters into the span settles, with the parameters
+    /// already sanitized.
+    fn settleAt(seed: u16, delay: f32, jitter: f32, cps: f32, rel: u32, order: u32) f32 {
+        var rng = Rng.init((@as(u64, seed) << 48) ^ (@as(u64, order) << 8) ^ 0x5c);
+        return delay + (@as(f32, @floatFromInt(rel)) + jitter * rng.float01()) / cps;
+    }
+
+    /// True when every glyph quad has its own character in reading order (left-to-right text, one quad per character).
+    fn shuffleable(glyphs: []const GlyphXform) bool {
+        var prev: ?u32 = null;
+        for (glyphs) |g| {
+            if (g.kind != .glyph) continue;
+            if (prev) |p| if (g.order <= p) return false;
+            prev = g.order;
+        }
+        return true;
+    }
+
+    pub fn apply(s: *Scramble, ctx: RunCtx, glyphs: []GlyphXform) bool {
+        if (ctx.reduced_motion or glyphs.len < 2 or !shuffleable(glyphs)) return false;
+        const t = age(ctx);
+        const step: u64 = @intFromFloat(@floor(@min(t * positive(s.rate, 24), 1.0e15)));
+        const jitter = if (std.math.isFinite(s.jitter) and s.jitter > 0) s.jitter else 0;
+        const delay = if (std.math.isFinite(s.delay) and s.delay > 0) s.delay else 0;
+        const cps = positive(s.chars_per_second, 20);
+        const end = delay + (@as(f32, @floatFromInt(ctx.span_end - ctx.span_first)) + jitter) / cps;
+        if (t >= end) return false;
+        const n: u32 = @intCast(glyphs.len);
+        for (glyphs, 0..) |*g, k| {
+            if (g.kind != .glyph or t >= settleAt(s.seed, delay, jitter, cps, g.order -| ctx.span_first, g.order)) continue;
+            var rng = Rng.init((@as(u64, s.seed) << 48) ^ (step << 20) ^ g.order);
+            // Another quad of the run, never this one. A few tries find a glyph quad among rules and icons.
+            for (0..4) |_| {
+                var pick = rng.below(n - 1);
+                if (pick >= k) pick += 1;
+                if (glyphs[pick].kind == .glyph) {
+                    g.from = glyphs[pick].index;
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
+    pub fn textFx(s: *Scramble) fx.TextFx {
+        return fx.TextFx.of(Scramble, s, "scramble");
+    }
+};
+
 /// Cycles the hue of the colour multiply: `spread` cycles across the text, `speed` cycles per second.
 pub const Rainbow = struct {
     speed: f32 = 0.5,
@@ -152,23 +224,25 @@ fn hsv(h: f32, s: f32, v: f32) [3]f32 {
     return .{ channel(k, 5, s, v), channel(k, 3, s, v), channel(k, 1, s, v) };
 }
 
-/// All four with their default parameters, and the entries for a catalog. Keep the set alive as long as the registry.
+/// All five with their default parameters, and the entries for a catalog. Keep the set alive as long as the registry.
 pub const Set = struct {
     wave: Wave = .{},
     shake: Shake = .{},
     typewriter: Typewriter = .{},
     rainbow: Rainbow = .{},
+    scramble: Scramble = .{},
 
-    pub const names = [_][]const u8{ "wave", "shake", "typewriter", "rainbow" };
+    pub const names = [_][]const u8{ "wave", "shake", "typewriter", "rainbow", "scramble" };
 
     /// Entries for the built-ins the catalog declares under their own names (`wave`, `shake`, `typewriter`,
-    /// `rainbow`); the others are skipped. `out` needs up to four slots.
+    /// `rainbow`, `scramble`); the others are skipped. `out` needs up to five slots.
     pub fn bind(s: *Set, catalog: []const ui.rich.Named(u16), out: []fx.Entry) fx.BindError![]const fx.Entry {
         return fx.bindKnown(catalog, &.{
             .{ .name = "wave", .fx = s.wave.textFx() },
             .{ .name = "shake", .fx = s.shake.textFx() },
             .{ .name = "typewriter", .fx = s.typewriter.textFx() },
             .{ .name = "rainbow", .fx = s.rainbow.textFx() },
+            .{ .name = "scramble", .fx = s.scramble.textFx() },
         }, out);
     }
 };
