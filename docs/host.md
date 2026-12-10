@@ -992,7 +992,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `world get PATH`, `world set PATH VALUE`, `world find TABLE [where] CONDS...`, `world spawn TABLE [JSON]`, `world despawn PATH`, `world count PATH`, `world list [PATH] [--offset N] [--limit N]`, `world snapshot save\|load NAME`, `world hash` | the World by path (docs/world.md "Paths"); each is the `world.*` action, so `call world.get` works too. Writes land at the next frame boundary and an out-of-range value is an error. Snapshots are files `<out>/world/<name>.gkw`. `set`, `spawn`, `despawn` and `snapshot load` are development-only (registered only with `-Dagent-control`, and refused with `wrong_state` while a hook failure is held); the reads, `snapshot save` and the World conditions exist wherever scripts run (a build without `-Dagent-control` refuses `snapshot load` with `wrong_state`) |
 | `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
 | `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches; `profile gpu-passes-on\|gpu-passes-off\|gpu-passes-split-on\|gpu-passes-split-off` the per-pass GPU timing and its debug split ([GPU pass timing](#gpu-pass-timing)) |
-| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gpu` (also `gk-ctl gpu`) is the Vulkan pipeline cache's loaded and saved bytes ([Pipeline cache](#pipeline-cache)) and the per-pass GPU time list ([GPU pass timing](#gpu-pass-timing)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
+| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking. `get power` is the battery and thermal status (below, "Device power and thermal"); `get metrics` is the window, drawable and safe metrics and where the safe area comes from ([Fake safe area](#fake-safe-area-and-device-presets)); `get gpu` (also `gk-ctl gpu`) is the Vulkan pipeline cache's loaded and saved bytes ([Pipeline cache](#pipeline-cache)) and the per-pass GPU time list ([GPU pass timing](#gpu-pass-timing)); `get locale` is the device's preferred languages ([Device language](#device-language)); `get gestures` is the back-gesture strips, the held exclusion rects and what the platform keeps of them ([gestures](#system-bars-cutout-and-gesture-exclusion)) |
 | `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line. The host registers `safe_area L,T,R,B` and `device NAME[:landscape]` on desktop ([Fake safe area](#fake-safe-area-and-device-presets)) |
 | `step N`, `speed X` | time (below) |
 | `shot [FILE]` | the PNG, decoded into `FILE` on your side; no `FILE` prints the base64 reply. `--remote PATH` has the game write `PATH` instead |
@@ -2737,7 +2737,7 @@ a reward flight of 8 icons with its counter, and 128 sprite debris pieces on the
 a frame is the same on any run. The material alternation is on purpose: the blocks are drawn in painter order, so each material block is its own run.
 
 `fx2d` is a timed job (offscreen, one row per variant). `fx2d-live` presents to the real window in portrait, and `gk-ctl --adb dev.gabkit.devrun call fx2d.set KEY=VALUE ...` changes
-`blocks`, `trails`, `crits`, `debris`, `materials`, `beams`, `text`, `reward` (0 or 1), `kinds` (materials allowed: 1 heat, 2 cracks, 4 outline, 8 ward) and `scale`. `get fx2d` reports the
+`blocks`, `trails`, `crits`, `debris`, `materials`, `beams`, `text`, `reward` (0 or 1), `labels` (how many block numbers the text draws; unset, one per block), `kinds` (materials allowed: 1 heat, 2 cracks, 4 outline, 8 ward) and `scale`. `get fx2d` reports the
 counts and the scene's own build time. The profiler scopes `fx2d.build`, `fx2d.particles`, `fx2d.beams`, `fx2d.text` and `fx2d.blocks` split the scene's CPU.
 
 **Phone** (Redmi, Mali-G57, Vulkan, 720 x 1600, battery 34.5 to 35 degrees C, `gk-ctl gpu` 120-frame medians after 240 settled frames, presented with vsync, taken before `uncap-on` worked on the phone, so the clock was down:
@@ -2762,8 +2762,10 @@ after `gk-ctl profile uncap-on`, which keeps the Mali busy and its clock up (thi
 | 30 crits alone | 3.1 | 1.6 | 1 | 720 | 57 |
 | beams alone | 3.0 | 1.1 | 1 | 690 | 54 |
 | 128 debris alone (instanced) | 1.2 | 0.7 | 1 | 0 | 4 |
-| reward flight, or the text alone | 0.6 to 0.7 | 0.5 | 0 | 0 | 0 |
+| the text alone (63 block numbers, variant `text only`) | to measure on the phone | to measure on the phone | | | |
 | an empty frame (clear only) | 0.6 | 0.5 | 0 | 0 | 0 |
+
+The `text only` variant drew nothing before 0.3.0 (its labels came from blocks, crits and the reward flight, all off), so the former "text alone" row was an empty frame: it read 0.6 to 0.7 ms, the same as the clear. The variant now draws the block numbers alone (`Options.labels`), and its row waits for a phone run.
 
 Rows are not additive: the GPU floor of a busy frame is above an empty one. **Desktop** (RTX 3060, offscreen 720 x 1600, under `gk-bench-lock`): the full scene is 0.08 ms GPU,
 0.21 ms wall p50, 0.05 ms prepare, 0.02 ms encode and 0.11 ms to build, 59 draws, 5,488 vertices, 433 KB copied.
@@ -5939,6 +5941,13 @@ const now = net.state();                                 // the last state, any 
   `fake.set(false, false)` makes the next `poll` return offline.
 - **Not an `app.Event`.** `Event` is switched over exhaustively by the host's own history codec and tools and by games; a new tag
   would break all of them and put a device reading into the rewind log. The poll model keeps device state out of the World.
+
+### Device language
+
+`host.locale.preferred()` returns the languages the player set on the device, most preferred first (`SDL_GetPreferredLocales`;
+Android, iOS and Linux included), and `Preferred.pick(codes)` maps them to a game's language codes. It is for the first launch,
+before the profile holds a language: how a game uses it, the tag forms and the platform notes are in [loc.md](loc.md#choosing-the-first-language).
+`gk-ctl get locale` prints `{"preferred":["vi_VN","en_US"]}`. `zig build test-locale` runs its tests.
 
 ### Local notifications
 

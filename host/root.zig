@@ -27,6 +27,8 @@ pub const connectivity = @import("src/connectivity.zig");
 pub const notifications = @import("src/notifications.zig");
 /// `host.openUrl(url)` opens an http or https page in the browser (docs/host.md "Local notifications", "Open a web page").
 pub const openUrl = @import("src/open_url.zig").open;
+/// The device's preferred languages, to pick the first launch's language (docs/loc.md "Choosing the first language").
+pub const locale = @import("src/locale.zig");
 /// Whether the player's own music is playing (docs/host.md "Audio focus").
 pub const music = @import("src/music.zig");
 /// The 2D camera and world view: `View2d` maps a canvas or a world to window pixels, `Camera2d` pans, zooms, shakes and punches it
@@ -302,6 +304,7 @@ test {
     _ = connectivity;
     _ = notifications;
     _ = @import("src/open_url.zig");
+    _ = locale;
     _ = @import("src/process_env.zig");
     _ = music;
     _ = view2d;

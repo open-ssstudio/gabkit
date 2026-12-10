@@ -10,6 +10,10 @@
 
 - iOS: an app links without referencing `host.notifications`. The bridge no longer holds a weak reference to `gk_ios_notifications_enabled`, which Zig's Mach-O linker reports as undefined. It now reads a weak default of 0 (`host/src/ios_optin.c`) that a game's `host.notifications` replaces with 1, so a game no longer needs `_ = host.notifications` in a `comptime` block. New step `zig build test-ios-optin` links both cases on Linux. The iOS fix is unverified on a Mac (GKIT-D226).
 
+- `host.locale`: `preferred()` reads the device's languages (SDL's `SDL_GetPreferredLocales`, on Android and iOS too) and `Preferred.pick(codes)` maps them to a game's language codes, so the first launch can pick the player's language. `gk-ctl get locale` prints the list. `docs/loc.md` "Choosing the first language" shows the mapping to a `Catalog`'s locales. Tested on the desktop only.
+- `addUiBake` takes `.rich_names`, the `names.zon` of `ui-bake --rich-names`, so a game can bake `<icon=name/>` texts without calling the tool itself. The `ui/tests/consumer` fixture bakes an icon through it.
+- devrun `fx2d` variant `text only` drew nothing, because its labels came from blocks, crits and the reward flight, all off. `fx2d.Options.labels` draws the block numbers on their own, `fx2d.set labels=N` sets it live, and the `docs/host.md` row is marked as waiting for a phone run (GKIT-117).
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).

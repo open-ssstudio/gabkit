@@ -154,6 +154,8 @@ pub fn build(b: *std.Build) void {
     b.step("test-process-env", "Run the process environment test (SDL_getenv keeps its own copy)").dependOn(&b.addRunArtifact(process_env_tests).step);
     const notifications_tests = b.addTest(.{ .name = "notifications-tests", .root_module = debug.host, .filters = &.{ "notifications.test.", "open_url.test.", "glue_wire.test.notification" } });
     b.step("test-notifications", "Run the local notification, open-URL and glue record tests").dependOn(&b.addRunArtifact(notifications_tests).step);
+    const locale_tests = b.addTest(.{ .name = "locale-tests", .root_module = debug.host, .filters = &.{"locale.test."} });
+    b.step("test-locale", "Run the device language tests").dependOn(&b.addRunArtifact(locale_tests).step);
     const world_text_tests = b.addTest(.{ .name = "world-text-tests", .root_module = debug.host, .filters = &.{"world_text.test."} });
     b.step("test-world-text", "Run the world text tests").dependOn(&b.addRunArtifact(world_text_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });

@@ -1,0 +1,18 @@
+.{
+    .kind = .screen,
+    .name = "Icons",
+    .canvas = .{ 320, 180 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{
+                .name = "Label",
+                .size = .{ .w = 288, .h = 40 },
+                .text = .{
+                    .str = .{ .rich = "Gem <icon=gem/> here" },
+                    .style = "body",
+                },
+            },
+        },
+    },
+}

@@ -112,6 +112,35 @@ const line = try strings.fmt.Combat.damage(&catalog, &buf, 10.5, 3); // typed ar
 - Switching language is loading another blob. The catalogs of one bake share ids and the schema hash, which also folds in
   each entry's source-language `{n}` set, so a template that gains an argument changes the generated accessors.
 
+## Choosing the first language
+
+On the first launch a game has no saved language. `host.locale.preferred()` reads the languages the player set on the device,
+most preferred first, and `Preferred.pick` maps them to the codes of the game's catalogs (`languages.json`):
+
+```zig
+const first = host.locale.preferred();
+const codes = [_][]const u8{ "en", "vi" }; // the locales the game ships, in `languages.json` order
+const language = first.pick(&codes) orelse 0; // 0 is the source language
+```
+
+Save the result in the profile. The player's own choice wins from then on, so ask the device only while the profile has no
+language. For each preferred tag, `pick` tries a code equal to the whole tag (`pt_BR`), then a code equal to its language (`pt`),
+then any code of that language (`pt_PT`), and then goes on to the next tag. A game that offers `vi` finds a Vietnamese
+device, and an English-only game gets `null`. Codes compare without case and `-` equals `_`.
+
+- **Tags.** A tag is `language` or `language_COUNTRY` (`vi`, `en_US`), read by `SDL_GetPreferredLocales`: Android takes the
+  system's locale list (`LocaleList`, including a per-app language), iOS and macOS `NSLocale.preferredLanguages`, Linux the
+  `LANG` and `LANGUAGE` variables. On Apple systems a script stays in the language (`zh-Hant_TW`), so
+  give a script-based game language a code that equals the whole tag. Android's old Java codes `in`, `iw` and `ji` come back
+  as `id`, `he` and `yi`. At most 8 tags of 24 bytes are kept.
+- **Nothing to read.** `preferred().count` is 0 when the platform says nothing (no `LANG`, a minimal container). `pick` then
+  gives `null`: use the source language. `SDL_PREFERRED_LOCALES=vi_VN,en` in the environment replaces the system's list, which
+  is how to try a language on a desktop. `gk-ctl get locale` prints what the host read.
+- **Cost.** Ask once at start. On Android it calls into Java. The list changes only when the player edits the system
+  settings, and the host does not report that: a game reads it again on its next launch.
+- **Tested.** The tag parsing, the hint and the matching are tested on the desktop. Android and iOS read the system with
+  SDL's own code, as above, and have not been run on a device for this.
+
 ## Showing text in GabKit UI
 
 A `.ui.zon` text node bound to `.str = .{ .key = "UI.play" }` shows plain text; `.rich_key = .{ .key = ..., .source = ... }`

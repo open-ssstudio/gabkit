@@ -178,6 +178,9 @@ pub const UiBakeOptions = struct {
     out_name: []const u8,
     fonts: ?std.Build.LazyPath = null,
     palette: ?std.Build.LazyPath = null,
+    /// A `names.zon` for `ui-bake --rich-names`: the icons of `<icon=name/>` (each `.value` is a PNG path relative to `project`),
+    /// plus rich styles and text effects. Without it a rich string may not name an icon.
+    rich_names: ?std.Build.LazyPath = null,
     verify: bool = false,
 };
 
@@ -229,6 +232,10 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
     if (options.palette) |palette| {
         run.addArg("--palette");
         run.addFileArg(palette);
+    }
+    if (options.rich_names) |names| {
+        run.addArg("--rich-names");
+        run.addFileArg(names);
     }
     if (options.verify) run.addArg("--verify");
     return .{

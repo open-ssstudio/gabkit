@@ -10,3 +10,11 @@ test "dependent native bake emits usable typed bindings" {
     defer screen.deinit();
     _ = try native_bindings.screens.Native.nodes(&screen);
 }
+
+test "rich_names gives an icon in baked text its texture" {
+    const a = std.testing.allocator;
+    var project = try ui.Project.load(a, @embedFile("icons.uib"));
+    defer project.deinit();
+    try std.testing.expectEqual(@as(usize, 1), project.model.textures.len);
+    try std.testing.expectEqualStrings("gem.png", project.model.textures[0].path);
+}
