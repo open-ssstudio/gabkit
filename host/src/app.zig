@@ -261,7 +261,7 @@ pub const Metrics = struct {
         var view = ui.layout.defaultView(tree, metrics.pixels);
         view.safe = metrics.safe;
         view.scaler = scaler;
-        view.screen_dpi = metrics.screen_dpi orelse estimateScreenDpi(metrics.display_scale);
+        view.screen_dpi = metrics.drawableDpi();
         return view;
     }
 
@@ -1233,7 +1233,7 @@ pub fn Callbacks(comptime Game: type) type {
             const time = if (fixed != null) seconds(ctx.agent.timeNs()) else seconds(now -| ctx.origin);
             if (ctx.agent.on) {
                 // A scripted release may arrive in the frame the hold ends: notice the hold first.
-                try pollLongPress(state, time);
+                try pollLongPress(state, time, now);
                 if (ctx.stop) return;
                 for (ctx.agent.pump()) |scripted| try deliverAgent(state, scripted);
                 try deliverPendingResize(state);
@@ -1245,7 +1245,7 @@ pub fn Callbacks(comptime Game: type) type {
                     return;
                 }
             }
-            try pollLongPress(state, time);
+            try pollLongPress(state, time, now);
             if (ctx.stop) return;
             try pollClock(state, now);
             if (ctx.stop) return;
@@ -1432,13 +1432,14 @@ pub fn Callbacks(comptime Game: type) type {
 
         /// A hold is noticed once per press. Under a fixed step it is counted in whole frames, which f32 seconds
         /// cannot do exactly once the run is long.
-        fn pollLongPress(state: *State, time: f32) !void {
+        fn pollLongPress(state: *State, time: f32, now: u64) !void {
             const ctx = &state.ctx;
-            if (devtools.enabled) if (ctx.dev) |dev| if (dev.touchPoll(time)) {
-                // The fingers that made the gesture went to the game too until it fired: they end now.
+            if (devtools.enabled) if (ctx.dev) |dev| if (dev.touchPoll(touchClock(ctx, now))) {
+                // The fingers that made the gesture went to the game too until it fired: they end now, before the tools
+                // change what a `pointer_cancel` would reach.
                 try cancelPointer(state);
                 try cancelFingers(state);
-                dev.touch_tracker.forgetScripted();
+                dev.touchToggle();
                 return;
             };
             const fired = if (ctx.agent.fixed_hz) |hz| held: {
@@ -1848,15 +1849,57 @@ pub fn Callbacks(comptime Game: type) type {
                 .mouse => return false,
             };
             if (touch.device == sdl.SDL_PEN_TOUCHID) return false;
-            const key = touch.finger ^ std.math.rotl(u64, touch.device, 32);
-            const t = if (ctx.agent.fixed_hz != null) seconds(ctx.agent.timeNs()) else seconds(time -| ctx.origin);
-            return dev.touchContact(ctx, key, touch.device == std.math.maxInt(sdl.SDL_TouchID), switch (action) {
+            const clock = touchClock(ctx, time);
+            if (action == .down and dev.touchBusy()) {
+                var set: LiveContacts = .{};
+                if (set.fetch()) dev.touchPrune(set.devices[0..set.n_devices], set.fingers[0..set.n_fingers]);
+            }
+            return dev.touchContact(ctx, .{ .device = touch.device, .finger = touch.finger }, touch.device == std.math.maxInt(sdl.SDL_TouchID), switch (action) {
                 .down => .down,
                 .move => .move,
                 .up => .up,
                 .cancel => .cancel,
-            }, pos, t);
+            }, pos, clock);
         }
+
+        /// The gesture's clock: whole frames under a fixed step, nanoseconds since the start otherwise. `now` is an SDL timestamp.
+        fn touchClock(ctx: *const Context, now: u64) devtools.TouchClock {
+            if (ctx.agent.fixed_hz) |hz| return .{ .now = ctx.agent.frame, .per_second = hz };
+            return .{ .now = now -| ctx.origin, .per_second = std.time.ns_per_s };
+        }
+
+        /// The touch devices SDL knows and the fingers it has down on them. A lift that never arrived leaves a finger the
+        /// tracker holds and SDL does not. A finger whose lift is still queued behind the contact being handled is missing too:
+        /// the tracker drops it early, and that lift then arrives as a stray one.
+        const LiveContacts = struct {
+            const max = 32;
+            devices: [max]u64 = undefined,
+            fingers: [max]devtools.TouchId = undefined,
+            n_devices: usize = 0,
+            n_fingers: usize = 0,
+
+            /// False when SDL cannot say, or there are too many to list.
+            fn fetch(set: *LiveContacts) bool {
+                var n_devices: c_int = 0;
+                const devices = sdl.SDL_GetTouchDevices(&n_devices) orelse return false;
+                defer sdl.SDL_free(devices);
+                for (devices[0..@intCast(n_devices)]) |device| {
+                    if (device == sdl.SDL_PEN_TOUCHID) continue;
+                    if (set.n_devices == max) return false;
+                    set.devices[set.n_devices] = device;
+                    set.n_devices += 1;
+                    var n_fingers: c_int = 0;
+                    const fingers = sdl.SDL_GetTouchFingers(device, &n_fingers) orelse continue;
+                    defer sdl.SDL_free(@ptrCast(fingers));
+                    for (fingers[0..@intCast(n_fingers)]) |finger| {
+                        if (set.n_fingers == max) return false;
+                        set.fingers[set.n_fingers] = .{ .device = device, .finger = finger.*.id };
+                        set.n_fingers += 1;
+                    }
+                }
+                return true;
+            }
+        };
 
         /// SDL reports a pen as a mouse and as a touch device; the two contacts are one pen.
         fn penLinked(active: ?Pointer, id: Pointer) bool {
@@ -3610,6 +3653,59 @@ test "devtools touch: a finger over the panel never reaches the game, and the cl
     touchUp(&rig, 4, cx, cy);
     try touchFrames(&rig, 3);
     try std.testing.expect(!dev.panel_open);
+}
+
+/// Three fingers held until the tools open, at the places `freeSpot` leaves alone, then the rig settled.
+fn touchFire(rig: *AgentRig(DevFingerGame)) !void {
+    touchDown(rig, 1, 300, 300);
+    touchDown(rig, 2, 400, 300);
+    touchDown(rig, 3, 500, 300);
+    try touchFrames(rig, 45);
+}
+
+test "devtools touch: focus lost during a fired gesture starts the gesture over, and one cancelled finger is swallowed" {
+    if (!devtools.enabled) return error.SkipZigTest;
+    const Rig = AgentRig(DevFingerGame);
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var tune_buf: [128]u8 = undefined;
+    var dev: devtools.Dev = .{};
+    var rig: Rig = undefined;
+    try touchRig(&rig, &dev, &temp, &tune_buf);
+    defer rig.deinit();
+    defer rig.state.ctx.device.deinit();
+    defer dev.deinit();
+    defer dev.detach(&rig.state.ctx);
+    const game = &rig.state.game;
+    dev.touch_scale = 2;
+
+    // One finger of the fired gesture is cancelled by the system: the game never hears of it, and the other two are
+    // still swallowed until they lift.
+    try touchFire(&rig);
+    try std.testing.expect(dev.panel_open);
+    const seen = game.fingers;
+    touchEvent(&rig, sdl.SDL_EVENT_FINGER_CANCELED, 2, 400.0 / 960.0, 300.0 / 640.0);
+    touchMove(&rig, 1, 301, 300);
+    try std.testing.expectEqual(seen, game.fingers);
+    touchUp(&rig, 1, 301, 300);
+    touchUp(&rig, 3, 500, 300);
+    const at = freeSpot(&dev);
+    touchDown(&rig, 5, at.x, at.y);
+    touchUp(&rig, 5, at.x, at.y);
+    try std.testing.expectEqual(seen + 2, game.fingers);
+
+    // The window loses focus with all three fingers of the next gesture still down and no lift to come: the tracker starts
+    // over, so the game's next touch is its own and the gesture works again.
+    try touchFire(&rig);
+    try std.testing.expect(!dev.panel_open);
+    const downs = game.downs;
+    var lost: sdl.SDL_Event = .{ .window = .{ .type = sdl.SDL_EVENT_WINDOW_FOCUS_LOST, .windowID = sdl.SDL_GetWindowID(rig.window) } };
+    _ = Rig.C.event(&rig.state, &lost);
+    touchDown(&rig, 6, at.x, at.y);
+    touchUp(&rig, 6, at.x, at.y);
+    try std.testing.expectEqual(downs + 1, game.downs);
+    try touchFire(&rig);
+    try std.testing.expect(dev.panel_open);
 }
 
 test "devtools app loads the flagged file after late attach and applies it to late tunables and a late mixer" {
