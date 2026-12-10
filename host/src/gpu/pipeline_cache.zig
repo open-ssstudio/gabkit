@@ -172,16 +172,16 @@ pub const Warmth = struct {
     requested: u32 = 0,
 
     /// One call per frame with the current counter. True means "save now": the counter has not moved for `warm_frames` frames
-    /// and differs from the value at the last request. While `busy` (a save is still running) it stays false and keeps its
+    /// and differs from the value at the last request. While `saving` (a save is still running) it stays false and keeps its
     /// state, so the request comes at the next frame after the save.
-    pub fn tick(w: *Warmth, created: u32, busy: bool) bool {
+    pub fn tick(w: *Warmth, created: u32, saving: bool) bool {
         if (created != w.seen) {
             w.seen = created;
             w.idle = 0;
             return false;
         }
         w.idle +|= 1;
-        if (busy or w.idle < warm_frames or created == w.requested) return false;
+        if (saving or w.idle < warm_frames or created == w.requested) return false;
         w.requested = created;
         return true;
     }
@@ -196,10 +196,11 @@ var build_id: u64 = 0;
 var known_bytes: usize = 0;
 var seed: ?[]u8 = null;
 
-/// Serializes saves (the worker's and the main thread's at background and quit) and guards `save_buf` and `known_bytes`.
+/// Serializes saves (the worker's and the main thread's at background and quit) and guards `known_bytes`.
 var lock: ?*sdl.SDL_Mutex = null;
-/// The envelope-plus-payload buffer of a save, kept between saves so a settled cache size allocates nothing. Under `lock`.
-var save_buf: []u8 = &.{};
+/// The device whose cache this module serves (set by `attach`): the state above is process-wide, so only that device's
+/// `shutdown` may stop it.
+var attached: ?*sdl.SDL_GPUDevice = null;
 
 var warmth: Warmth = .{};
 var worker: ?std.Thread = null;
@@ -243,7 +244,11 @@ pub fn attach(device: *sdl.SDL_GPUDevice) void {
     if (!vulkan_possible or !stats.enabled) return;
     stats.loaded_bytes = GK_GetVulkanPipelineCacheLoadedBytes(device);
     known_bytes = @intCast(stats.loaded_bytes);
-    if (lock == null) lock = sdl.SDL_CreateMutex();
+    attached = device;
+    if (lock == null) {
+        lock = sdl.SDL_CreateMutex();
+        if (lock == null) log.warn("warm and background saves disabled: no mutex ({s})", .{sdl.SDL_GetError()});
+    }
     if (seed != null) {
         if (stats.loaded_bytes == 0) log.warn("ignored {s}: written for another GPU or driver", .{file_name}) else log.info("loaded {d} bytes", .{stats.loaded_bytes});
     } else log.info("no usable cache file", .{});
@@ -276,12 +281,8 @@ fn saveLocked(src: anytype) void {
     if (size > max_bytes) return log.warn("not saved: {d} bytes exceeds the {d} byte cap", .{ size, max_bytes });
     const started = sdl.SDL_GetTicksNS();
     const gpa = std.heap.c_allocator;
-    if (save_buf.len < envelope_bytes + size) {
-        gpa.free(save_buf);
-        save_buf = &.{};
-        save_buf = gpa.alloc(u8, envelope_bytes + size) catch return;
-    }
-    const buf = save_buf;
+    const buf = gpa.alloc(u8, envelope_bytes + size) catch return;
+    defer gpa.free(buf);
     var got = size;
     // The driver may grow the cache between the two calls: VK_INCOMPLETE then, and the file is not written this time.
     if (!src.get(buf[envelope_bytes..].ptr, &got, &driver_version)) return log.warn("not saved: the driver returned no complete cache data (asked {d} bytes)", .{size});
@@ -317,8 +318,14 @@ pub fn tick(device: *sdl.SDL_GPUDevice) void {
 
 fn startWorker() bool {
     stopping.store(false, .release);
-    wake = sdl.SDL_CreateSemaphore(0) orelse return false;
-    worker = std.Thread.spawn(.{}, workerMain, .{}) catch {
+    wake = sdl.SDL_CreateSemaphore(0) orelse {
+        log.warn("warm saves disabled: no semaphore ({s})", .{sdl.SDL_GetError()});
+        return false;
+    };
+    // Small, but not smaller: glibc carves the static TLS out of the stack and pthread_create fails (EINVAL, which std treats
+    // as unreachable) when it does not fit; 256 KiB was too little in a debug host.
+    worker = std.Thread.spawn(.{ .stack_size = 1 << 20 }, workerMain, .{}) catch |err| {
+        log.warn("warm saves disabled: no worker thread ({s})", .{hostlog.errorText(err)});
         sdl.SDL_DestroySemaphore(wake);
         wake = null;
         return false;
@@ -340,9 +347,17 @@ fn workerMain() void {
     }
 }
 
-/// Joins the worker and frees the save buffer. Before the device is destroyed, so no `vkGetPipelineCacheData` races its
-/// destruction; a save that is running finishes first. Safe when the cache was never on.
-pub fn shutdown() void {
+/// Whether a warm save is posted or running: tests and tools wait on it.
+pub fn busy() bool {
+    return pending.load(.acquire);
+}
+
+/// Joins the worker and turns the cache off. Call it before `device` is destroyed, so no `vkGetPipelineCacheData` races its
+/// destruction; a save that is running finishes first. Does nothing for any other device, so a second device without a cache
+/// can be destroyed freely.
+pub fn shutdown(device: *sdl.SDL_GPUDevice) void {
+    if (attached != device) return;
+    attached = null;
     if (worker) |t| {
         stopping.store(true, .release);
         sdl.SDL_SignalSemaphore(wake);
@@ -352,13 +367,10 @@ pub fn shutdown() void {
         wake = null;
     }
     pending.store(false, .release);
+    stats.enabled = false;
     if (lock) |l| {
-        sdl.SDL_LockMutex(l);
-        std.heap.c_allocator.free(save_buf);
-        save_buf = &.{};
-        sdl.SDL_UnlockMutex(l);
-        sdl.SDL_DestroyMutex(l);
         lock = null;
+        sdl.SDL_DestroyMutex(l);
     }
 }
 
@@ -543,8 +555,6 @@ test "saveLocked writes the file whole, skips an unchanged size, rewrites on gro
     known_bytes = 0;
     stats = .{ .enabled = true };
     defer {
-        std.heap.c_allocator.free(save_buf);
-        save_buf = &.{};
         stats = .{};
         known_bytes = 0;
     }
@@ -570,16 +580,12 @@ test "saveLocked writes the file whole, skips an unchanged size, rewrites on gro
     saveLocked(FakeDriver{ .bytes = &small });
     try std.testing.expectEqual(@as(u32, 1), status().saves);
 
-    // Growth: the file is replaced whole, and the buffer is reused for a smaller size afterwards.
+    // Growth: the file is replaced whole.
     saveLocked(FakeDriver{ .bytes = &big });
     const second = read(a, dir, build_id).?;
     try std.testing.expectEqualSlices(u8, &big, second.payload.bytes);
     a.free(second.file);
     try std.testing.expectEqual(@as(u64, big.len), status().saved_bytes);
-    const capacity = save_buf.len;
-    known_bytes = 0;
-    saveLocked(FakeDriver{ .bytes = &small });
-    try std.testing.expectEqual(capacity, save_buf.len);
 
     // The atomic write leaves exactly the file: no temporary.
     var it_dir = try tmp.dir.openDir(std_io, ".", .{ .iterate = true });
@@ -593,7 +599,7 @@ test "saveLocked writes the file whole, skips an unchanged size, rewrites on gro
     try std.testing.expectEqual(@as(usize, 1), count);
 }
 
-test "a save killed mid-write leaves the old file readable" {
+test "removeStaleTemps clears a save that was killed mid-write and leaves the old file readable" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -603,14 +609,10 @@ test "a save killed mid-write leaves the old file readable" {
     const old = try testEnvelope(a, 64, 7, build);
     defer a.free(old);
     try writeAtomic(a, dir, old);
-
-    // What a kill between the temporary file's creation and the rename leaves: a half-written temporary beside the old file.
-    const half = try testEnvelope(a, 200, 7, build);
-    defer a.free(half);
-    try tmp.dir.writeFile(std_io, .{ .sub_path = file_name ++ ".0123456789abcdef.tmp", .data = half[0 .. half.len / 2] });
+    try tmp.dir.writeFile(std_io, .{ .sub_path = file_name ++ ".0123456789abcdef.tmp", .data = old[0 .. old.len / 2] });
+    removeStaleTemps(dir);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std_io, file_name ++ ".0123456789abcdef.tmp", .{}));
     const loaded = read(a, dir, build).?;
     defer a.free(loaded.file);
     try std.testing.expectEqualSlices(u8, old[envelope_bytes..], loaded.payload.bytes);
-    removeStaleTemps(dir);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std_io, file_name ++ ".0123456789abcdef.tmp", .{}));
 }

@@ -1464,7 +1464,7 @@ the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
 - **Save.** Three triggers, one writer. (1) **Warm:** once per frame, after the game's frame call, `Device.tickPipelineCache()` reads the
   patch's pipeline counter (one atomic load) and compares it to the last frame. When it has not moved for `pipeline_cache.warm_frames`
   (120, about 2 s at 60 Hz) frames and differs from the value at the last request, it wakes the `gk-pcache` worker thread, which
-  does the save; the frame thread does nothing else (no write, no fsync, no allocation after the first request starts the worker).
+  does the save; the frame thread does nothing else (no write, no fsync, no allocation after the first request starts the worker, which has a 1 MiB stack).
   A save that is still running postpones the next request to the frame after it. After that the rule stays quiet until a new
   pipeline appears and the counter settles for 120 frames again, so a session saves once after load, then once more after each
   new scene's pipelines. 120 frames is long enough for a scene change to finish its compiles, and short enough that an app
@@ -1477,7 +1477,7 @@ the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
   cache already held bump the counter but not the size, so the first warm save after a load usually writes nothing). It writes
   through `gk_io.files.writeAtomic` (temporary file, fsync, rename, directory sync), so a kill during the write leaves the
   previous file whole. A failure, or `VK_INCOMPLETE` because the driver grew the cache between the size query and the read, is
-  logged and ignored. The buffer of a save is kept between saves, so a settled cache size allocates nothing. The Vulkan spec
+  logged and ignored. The Vulkan spec
   makes a pipeline cache internally synchronized and lists no host-synchronization requirement for `vkGetPipelineCacheData`, so
   reading it on the worker while the frame thread creates pipelines is legal.
   Prior art: Godot saves on a worker after the cache grew by 3 MB (too coarse for this device's 0.2 to 1.4 MB caches); Unreal
@@ -1489,7 +1489,7 @@ the host (`src/gpu/pipeline_cache.zig`), so no path lives in SDL.
 - **Evidence.** One log line each, `loaded N bytes` or `ignored ...` at startup and `saved N bytes in T ms`, as `gk pipeline cache: ...`; `gk-ctl get gpu` answers `{"pipeline_cache":{"enabled","loaded_bytes","saved_bytes","saves"}}`.
   `loaded_bytes` 0 on a run that had a file means the driver or GPU changed.
 - **Tests.** `src/gpu/pipeline_cache.zig` (the warm rule as a pure function, `saveLocked` against a fake driver: write, skip, growth,
-  incomplete read, buffer reuse, no temporary file left, an old file readable beside a half-written temporary; envelope round trip; truncated, padded, torn, wrong-version and other-build files;
+  incomplete read, no temporary file left, a half-written temporary removed beside a readable old file; envelope round trip; truncated, padded, torn, wrong-version and other-build files;
   the inclusive cap; atomic replace) and `tests/drawer.zig` ("the pipeline cache is saved, loaded by the next device, and a
   foreign or other-driver file is ignored") on a real Vulkan device: the first run saves, the next device on the same GPU loads
   the same byte count (a failure if that GPU cannot be created again; the test only skips on a driver such as lavapipe that

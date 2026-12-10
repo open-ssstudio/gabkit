@@ -314,7 +314,7 @@ pub const Device = struct {
     }
 
     pub fn deinit(device: *Device) void {
-        pipeline_cache.shutdown();
+        pipeline_cache.shutdown(device.handle);
         gpu_timing.detachDevice(device.handle);
         sdl.SDL_DestroyGPUDevice(device.handle);
         device.* = undefined;

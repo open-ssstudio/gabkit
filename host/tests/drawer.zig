@@ -3223,8 +3223,10 @@ test "SDL Vulkan patch: the pipeline cache is saved, loaded by the next device o
         @memcpy(saver_name[0..saver_len], name[0..saver_len]);
         // Warm: frames with no new pipeline make the worker thread save, without a call from the test.
         for (0..cache.warm_frames + 10) |_| device.tickPipelineCache();
+        // The worker is idle again once its save (or its skip, on a driver that keeps nothing) is done.
         var waited: u32 = 0;
-        while (cache.status().saves == 0 and waited < 5000) : (waited += 1) sdl.SDL_Delay(1);
+        while (cache.busy() and waited < 5000) : (waited += 1) sdl.SDL_Delay(1);
+        try std.testing.expect(!cache.busy());
         // A driver that keeps nothing in a VkPipelineCache (lavapipe) has no data to round trip.
         if (cache.status().saves == 0) {
             device.savePipelineCache();
