@@ -920,6 +920,11 @@ pub const ClipKey = struct {
     event: []const u8,
     /// A node path with `.particles` whose `.play` is false: the key bursts it.
     burst: ?[]const u8 = null,
+    /// A sound id the host maps to its audio, like `Feel.cues` (zero for none). Raised as a clip cue when the playhead
+    /// reaches the key (`Screen.takeClipCues`).
+    sound: u32 = 0,
+    /// A haptic id for `host.haptics.play` (zero for none): 1 to 4 are the standard effects, 16 to 255 the game's own.
+    haptic: u32 = 0,
 };
 
 pub const ClipCurve = struct {

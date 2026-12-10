@@ -5936,6 +5936,32 @@ gets its clock before the deadline instead of after a miss. It is on by default 
   percentage; a perfetto trace with `cpu_frequency` shows the clock change. Some vendors' power HALs ignore the hints, so the gain can
   be nothing.
 
+### Reduced motion
+
+`host.accessibility` reads the player's reduced-motion setting (docs/ui-motion-standard.md "Reduced motion", docs/ui-stack.md
+"Playing clips"):
+
+```zig
+if (host.accessibility.reducedMotion()) { ... }        // the override, else the system setting read at start or resume
+host.accessibility.setReducedMotion(true);             // a game's own toggle, or desktop; null goes back to the system
+```
+
+- **Android** reads `Settings.Global.ANIMATOR_DURATION_SCALE` through the activity's content resolver (JNI, on the frame
+  thread, a handful of calls): a scale of 0 is reduced motion. Settings, Accessibility, Remove animations sets it, and so does
+  the developer option of that name. `ValueAnimator.areAnimatorsEnabled()` was left out because it also turns false in battery saver,
+  which is not a motion preference. Any failure reads as motion allowed.
+- **iOS** calls `UIAccessibilityIsReduceMotionEnabled` through `ios_bridge.m` (`gk_ios_reduce_motion`). Not run on a phone.
+- **Desktop** has no system value (`systemReducedMotion()` is false): the game sets it.
+- **When.** `app` calls `refresh()` once at start and again when the app resumes, never per frame, so a change made in Settings
+  shows when the player comes back. `setReducedMotion(true|false)` overrides the system on every platform and `null` removes the
+  override. A run under agent control (a script, a recording, a seed, a fixed step or a live `gk-ctl` connection) starts with the
+  override off, so shots, replays and device checks do not change on a phone with Remove animations on; `gk-ctl call
+  reduced_motion value=on` (or a script's `.call` step) turns it on to test reduced motion, and `value=system` gives the device
+  setting back. A recording does not store the value: a replay is pinned off like any scripted run.
+- **Screens.** The engine's ui plugin passes `reducedMotion()` to a screen when it is attached and before each paint
+  (`Screen.setReducedMotion`), so the plugin owns the switch of its screens. A game that paints its own screens sets it
+  itself. A clip and a state read the switch when they start; a bound motion finishes at the next `applyMotions` while it is on.
+
 ### Haptics
 
 `host.haptics` plays short vibrations from ids, in the same spirit as the UI's cue ids (docs/ui-stack.md "Sound and haptics are ids"):
@@ -5976,6 +6002,7 @@ const s = host.haptics.stats();                // .enabled, .device, .requested,
   performed, even on a phone without a Taptic Engine (or the simulator), which is silent. No permission or Info.plist key is needed.
 - **Desktop** has no backend: `start` logs one line ("no vibration on this platform"), `device == .unsupported`, and every call
   is a counted no-op (`dropped_unsupported`). Android API 33's `VibrationAttributes` (`USAGE_TOUCH`) is a later refinement.
+- **Clip cues.** A UI clip key with a `haptic` id plays it through `host.ui_cues.play(&screen, context, soundFn)` once per frame after `Screen.step` (docs/ui-stack.md "Cue keys"); a seek, a skip and a clip reduced motion jumped over play none.
 - **UI cues.** a UI feel's haptic ids play from the game's `Controls.poll` loop with `if (e.kind == .cue) host.haptics.play(e.haptic);` (id 0 is a no-op; no engine plugin is involved, so `gk_ui_controls` stays a live-control-only import of the host).
 - **Agent control.** `gk-ctl get haptics` answers `{"supported":true,"enabled":true,"device":"ready","requested":12,"performed":9,
   "dropped_disabled":0,"dropped_muted":0,"dropped_rate":3,"dropped_unknown":0,"dropped_invalid":0,"dropped_unsupported":0,"failed":0}`.

@@ -123,6 +123,28 @@ whose root has a sprite can be played on an instance (`Options.on`) and rendered
 - **Determinism.** Shakes and particles take a fixed `Rng` seed, so `--check` and videos are deterministic.
 - Each game supplies its own art, palette, edge shapes, frames and labels; the motion rules and values stay the same.
 
+## Reduced motion
+
+Every game honours the system's reduced-motion setting (iOS Reduce Motion, Android Remove animations, a game's own toggle).
+`host.accessibility.reducedMotion()` gives the switch and the engine's ui plugin passes it to every screen it paints
+(`Screen.setReducedMotion`, [clip rules](ui-stack.md#playing-clips)). The rules, following Apple's guidance to replace movement with
+a fade or a dissolve and CSS's `prefers-reduced-motion` practice of keeping the state change and dropping the travel:
+
+1. **Replace, do not strip.** The player must still see that something happened. Give each beat a `reduced` clip variant: a short
+   fade (about 0.15 s) or a still pose, with the same event keys. A clip with no variant jumps to its end, which is right for
+   decoration and wrong for a reveal, so write a variant for any clip the player waits on.
+2. **Nothing travels, spins, shakes or zooms.** Slams, shakes, rings, wipes, parallax, camera pulls and flying rewards become a fade or an
+   instant change. Reward flights are skipped or fly straight (the flight tables above).
+3. **No ambient loop.** Pulses, bobs, drifts and twinkles stand down. A call to action may keep a slow alpha pulse as a
+   `reduced` variant, never a scale pulse.
+4. **Flashes stay under three a second and never cover the screen.** A white flash overlay becomes a tint fade.
+5. **State transitions are instant**, with a clip variant where the change needs a cue. Waits for a transition end still work.
+6. **Cues still happen, once.** The sound and haptic of the outcome play from the variant's key. A jump never fires every cue
+   of the clip at once.
+7. **Keep the beats and their order when you write a variant.** A variant is as long as the clip it stands for, or shorter,
+   and fires the same event keys, so a hold or a wait for `.done` still works: reduced motion changes what moves, not what
+   happens or in what order.
+
 ## Known gaps
 
 - Inside a UI tree, a texture mask flexes only by scaling, so the wave reads as a scaled S rather than a travelling one. A procedural

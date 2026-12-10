@@ -37,6 +37,15 @@ pub const default_players: u32 = 16;
 pub const default_events: u32 = 32;
 /// Particle starts from keys that wait for the next `gk_ui_fx.Fx.step`.
 pub const burst_capacity = 16;
+/// Sound and haptic cues from keys that wait for `Screen.takeClipCues`, until the next `step`.
+pub const cue_capacity = 16;
+
+/// What a key with a sound or a haptic id raised when the playhead reached it by playing. The ids are the host's, as in
+/// a `Feel`'s cues: the game maps `sound` to its audio, and `host.ui_cues.play` plays `haptic`.
+pub const Cue = struct {
+    sound: u32,
+    haptic: u32,
+};
 
 /// A playing clip. Stale once the clip is stopped, ends without anything to hold, or is played again.
 pub const Handle = extern struct {
@@ -157,9 +166,12 @@ const Player = struct {
     generation: u32 = 0,
     live: bool = false,
     status: Status = .playing,
-    /// Index in `Model.clips` of the clip playing now, and of the one `play` named (they differ after a `then`).
+    /// Index in `Model.clips` of the clip playing now, and of the one `play` named (they differ after a `then`, and when
+    /// reduced motion played the named clip's variant).
     clip: u32 = 0,
     played: u32 = 0,
+    /// The clip `play` started: `played`, or its reduced variant when reduced motion was on.
+    first: u32 = 0,
     document: u32 = 0,
     /// The node id of the clip's root: a track's node id is `base + track.node`.
     base: Id = 0,
@@ -194,6 +206,10 @@ pub const Table = struct {
     burst_len: u32 = 0,
     /// Bursts lost to a full queue.
     bursts_dropped: u64 = 0,
+    cues: [cue_capacity]Cue = undefined,
+    cue_len: u32 = 0,
+    /// Cues lost to a full queue.
+    cues_dropped: u64 = 0,
     order: u64 = 0,
     live: u32 = 0,
     /// Per document: how many nodes an instance of a component with clips has (0 for the others), to check that an
@@ -330,6 +346,15 @@ pub const Table = struct {
     pub fn takeBursts(table: *Table) []const Id {
         const out = table.bursts[0..table.burst_len];
         table.burst_len = 0;
+        return out;
+    }
+
+    /// The cues keys raised since the last call, oldest first. Only a key reached by playing raises one: a seek, a skip
+    /// and a clip that reduced motion jumped to its end raise none (the keys are still reported as events). A cue not taken
+    /// by the next `step` is dropped, so none plays late. Valid until then.
+    pub fn takeCues(table: *Table) []const Cue {
+        const out = table.cues[0..table.cue_len];
+        table.cue_len = 0;
         return out;
     }
 
@@ -848,7 +873,7 @@ fn moveKey(keys: []const uib.ClipKey, from: u32, time: f32) u32 {
     return @intCast(k);
 }
 
-/// How a key is reached: playing starts its particle burst, a skip or a seek reports it only.
+/// How a key is reached: playing starts its particle burst and raises its cue, a skip or a seek reports it only.
 const Reach = enum { play, seek, skip };
 
 fn report(t: *Tree, slot: usize, key: uib.ClipKey, reach: Reach) void {
@@ -860,6 +885,12 @@ fn report(t: *Tree, slot: usize, key: uib.ClipKey, reach: Reach) void {
             table.bursts[table.burst_len] = id;
             table.burst_len += 1;
         } else table.bursts_dropped +%= 1;
+    }
+    if (reach == .play and (key.sound != 0 or key.haptic != 0)) {
+        if (table.cue_len < cue_capacity) {
+            table.cues[table.cue_len] = .{ .sound = key.sound, .haptic = key.haptic };
+            table.cue_len += 1;
+        } else table.cues_dropped +%= 1;
     }
     table.push(.{
         .kind = .key,
@@ -990,6 +1021,10 @@ fn advance(t: *Tree, slot: usize, delta: f32) void {
 /// values its tracks write from every other writer (a running state transition, a bound motion, another clip), and the
 /// pose at its start time is written at once. Playing a clip that already plays on the same root restarts it (the old
 /// handle goes stale). A full table first frees its oldest held clip.
+///
+/// With reduced motion on (`Tree.setReducedMotion`) the clip's `reduced` variant plays in its place, as a clip like any
+/// other (its events carry its own clip id). A clip without one jumps to its end at once, along with the clips of its
+/// `then` chain: its keys are reported as skipped and raise no cues, and the handle may be stale on return.
 pub fn play(t: *Tree, id: u32, options: Options) Error!Handle {
     if (!std.math.isFinite(options.speed)) return error.InvalidArgument;
     if (options.start_at) |at| if (!std.math.isFinite(at)) return error.InvalidArgument;
@@ -1001,12 +1036,29 @@ pub fn play(t: *Tree, id: u32, options: Options) Error!Handle {
     }
     const d = t.model.documents[doc];
     if (id >= d.clip_names.len) return error.UnknownClip;
-    // M8: with `t.fx_reduced_motion` on, play `clips[index].reduced` here instead (docs/ui-stack.md, "Playing clips").
-    const index = d.first_clip + id;
-    const slot = try claimSlot(t, base, index, null);
-    start(t, slot, doc, base, index, options);
+    var index = d.first_clip + id;
+    var instant = false;
+    if (t.fx_reduced_motion) {
+        const reduced = t.model.clips[index].reduced;
+        if (reduced != uib.no_index) index = reduced else instant = true;
+    }
+    const slot = try claimSlot(t, base, d.first_clip + id, null);
+    start(t, slot, doc, base, d.first_clip + id, index, options);
     apply(t, slot);
-    return t.clips.handleOf(slot);
+    const h = t.clips.handleOf(slot);
+    if (instant) jumpToEnd(t, h);
+    return h;
+}
+
+/// Reduced motion without a variant: skips the clip and every clip its `then` chain starts. A chain longer than the
+/// document's clips has come back to a clip it played, so the last skip does not chain: the player holds at that clip's end,
+/// as a looping clip's does.
+fn jumpToEnd(t: *Tree, h: Handle) void {
+    var left = t.model.clips.len;
+    while (statusOf(t, h) == .playing) {
+        left -= 1;
+        skipTo(t, h, left != 0) catch unreachable;
+    }
 }
 
 /// A free player for `index` on `base`: the one already playing it there, a free one, or the oldest held one.
@@ -1034,7 +1086,7 @@ fn claimSlot(t: *Tree, base: Id, index: u32, category: ?[]const u8) Error!usize 
     return slot;
 }
 
-fn start(t: *Tree, slot: usize, doc: u32, base: Id, index: u32, options: Options) void {
+fn start(t: *Tree, slot: usize, doc: u32, base: Id, played: u32, index: u32, options: Options) void {
     const table = &t.clips;
     const clip = t.model.clips[index];
     const p = &table.players[slot];
@@ -1043,7 +1095,8 @@ fn start(t: *Tree, slot: usize, doc: u32, base: Id, index: u32, options: Options
         .generation = p.generation +% 1,
         .live = true,
         .clip = index,
-        .played = index,
+        .played = played,
+        .first = index,
         .document = doc,
         .base = base,
         .speed = options.speed,
@@ -1084,21 +1137,33 @@ pub fn selectState(t: *Tree, index: Index, category: []const u8, clip_name: ?[]c
         const doc = rootDocument(t, index) orelse break :play;
         const d = t.model.documents[doc];
         const clip = d.first_clip + (clipId(d, name) orelse break :play);
+        var chosen = clip;
+        var instant = false;
+        if (t.fx_reduced_motion) {
+            const reduced = t.model.clips[chosen].reduced;
+            if (reduced != uib.no_index) chosen = reduced else instant = true;
+        }
         const slot = claimSlot(t, base, clip, category) catch break :play;
-        start(t, slot, doc, base, clip, .{});
+        start(t, slot, doc, base, clip, chosen, .{});
         table.players[slot].category = category;
         apply(t, slot);
+        if (instant) jumpToEnd(t, table.handleOf(slot));
     }
     for (earlier[0..earlier_len]) |h| _ = stop(t, h, true);
 }
 
 /// How long a state that plays clip `clip_name` on node `index` keeps a node it hides visible: the clip's length, or 0
-/// when it loops or the node has no such clip (the state then applies at once).
+/// when it loops or the node has no such clip (the state then applies at once). Under reduced motion, the length of the
+/// clip's `reduced` variant, or 0 when it has none (the clip jumps to its end).
 pub fn holdLength(t: *const Tree, index: Index, clip_name: []const u8) f32 {
     if (t.clips.players.len == 0) return 0;
     const doc = rootDocument(t, index) orelse return 0;
     const d = t.model.documents[doc];
-    const c = t.model.clips[d.first_clip + (clipId(d, clip_name) orelse return 0)];
+    var c = t.model.clips[d.first_clip + (clipId(d, clip_name) orelse return 0)];
+    if (t.fx_reduced_motion) {
+        if (c.reduced == uib.no_index) return 0;
+        c = t.model.clips[c.reduced];
+    }
     return if (c.loop) 0 else c.length;
 }
 
@@ -1163,6 +1228,11 @@ pub fn seek(t: *Tree, h: Handle, seconds: f32, options: SeekOptions) Error!void 
 /// Jumps to the end in the direction of play (the start when playing backwards), reports the keys in between marked
 /// `skipped`, and ends there: a clip with `then` starts the next clip from its beginning. A looping clip ends too.
 pub fn skip(t: *Tree, h: Handle) Error!void {
+    return skipTo(t, h, true);
+}
+
+/// `skip`; without `chain` a clip with `then` ends and holds instead of starting the next clip.
+fn skipTo(t: *Tree, h: Handle, chain: bool) Error!void {
     const slot = t.clips.find(h) orelse return error.InvalidHandle;
     const p = &t.clips.players[slot];
     const length = t.model.clips[p.clip].length;
@@ -1176,7 +1246,7 @@ pub fn skip(t: *Tree, h: Handle) Error!void {
     }
     p.passes = 1;
     if (p.status == .held) return apply(t, slot);
-    _ = finish(t, slot, forwards);
+    _ = finish(t, slot, forwards and chain);
 }
 
 /// Stops the clip. With `restore` the values it still writes go back to rest: paint targets to neutral, properties to
@@ -1201,10 +1271,10 @@ pub fn statusOf(t: *const Tree, h: Handle) ?Status {
 /// The handle of the player whose clip `index` (an index in `Model.clips`) is the one it plays now, whether playing, paused
 /// or held, on `base` (0 for the screen's own clips), or null. After a `then` the player is the same one but its clip is the
 /// next, so the handle belongs to the `then` clip and the first clip has none: playing the first again restarts the chain
-/// (`play`). For tools that pose a clip they did not start (`gk-ctl ui clip seek`). A state's clip has none.
+/// (`play`). Under reduced motion the player of a clip is the one playing its variant, so asking for the clip finds it. For tools that pose a clip they did not start (`gk-ctl ui clip seek`). A state's clip has none.
 pub fn handleFor(t: *const Tree, base: Id, index: u32) ?Handle {
     for (t.clips.players, 0..) |p, slot| {
-        if (p.live and p.base == base and p.clip == index and p.category == null) return t.clips.handleOf(slot);
+        if (p.live and p.base == base and p.category == null and (p.clip == index or (p.played == index and p.clip == p.first))) return t.clips.handleOf(slot);
     }
     return null;
 }
@@ -1213,6 +1283,8 @@ pub fn handleFor(t: *const Tree, base: Id, index: u32) ?Handle {
 /// do nothing; infinity skips every clip that ends to its end.
 pub fn step(t: *Tree, dt: f32) void {
     const table = &t.clips;
+    // A cue the game did not take within its frame is stale: it would sound late.
+    table.cue_len = 0;
     if (table.live == 0) return;
     if (dt == std.math.inf(f32)) {
         for (table.players, 0..) |p, slot| {
@@ -1247,6 +1319,8 @@ pub const Carried = struct {
     base: Id,
     /// The clip played (not the one it moved on to with `then`), by name.
     name: []const u8,
+    /// The clip that started first: `name`, or its reduced variant.
+    first: []const u8,
     /// The clip playing now, by name; equal to `name` unless `then` moved on.
     now: []const u8,
     /// The state category for a clip a state played, null for `play`.
@@ -1305,6 +1379,7 @@ pub fn takeForReload(t: *Tree, out: []Carried, released: []Released) Taken {
         out[taken.carried] = .{
             .base = p.base,
             .name = d.clip_names[p.played - d.first_clip],
+            .first = d.clip_names[p.first - d.first_clip],
             .now = d.clip_names[p.clip - d.first_clip],
             .category = p.category,
             .status = p.status,
@@ -1344,6 +1419,7 @@ pub fn carryTo(t: *Tree, c: Carried, base: Id) bool {
     const d = t.model.documents[doc];
     const played = d.first_clip + (clipId(d, c.name) orelse return false);
     const now = d.first_clip + (clipId(d, c.now) orelse return false);
+    const first = d.first_clip + (clipId(d, c.first) orelse return false);
     // The state's category, borrowed from the new model.
     const category: ?[]const u8 = if (c.category) |name|
         canonicalCategory(t.model, t.nodes[root].state_doc, name) orelse return false
@@ -1358,7 +1434,7 @@ pub fn carryTo(t: *Tree, c: Carried, base: Id) bool {
     }
     const same = c.handle.slot < table.players.len and !table.players[c.handle.slot].live;
     const slot = if (same) c.handle.slot else claimSlot(t, base, played, category) catch return false;
-    start(t, slot, doc, base, played, .{ .speed = c.speed });
+    start(t, slot, doc, base, played, first, .{ .speed = c.speed });
     const p = &table.players[slot];
     if (same) p.generation = c.handle.generation;
     p.category = category;
@@ -1402,7 +1478,7 @@ fn releaseCarried(t: *Tree, slot: usize, released: []const Released) void {
 /// or anywhere when null: the state's show or hide is not over yet.
 pub fn stateClipRunning(t: *const Tree, top: ?Index) bool {
     for (t.clips.players) |p| {
-        if (!p.live or p.category == null or p.status == .held or p.clip != p.played) continue;
+        if (!p.live or p.category == null or p.status == .held or p.clip != p.first) continue;
         const at = t.slot(p.base) orelse continue;
         if (top == null or within(t, at, top.?)) return true;
     }

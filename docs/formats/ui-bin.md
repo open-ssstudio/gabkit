@@ -107,8 +107,8 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions), v8 (soft masks: node fields `mask`, `mask_show_graphic`, `mask_invert` and their properties), v9 (UI particles: the node field `particles`; pinned, schema id `0x8cbe1ee5859f6713` = `particles_schema_id` in `ui/src/uib.zig`), v10 (hit padding: the node field `hit_padding`, an f32 pair of canvas px each side, and the `hit_padding` property tag, the last property ordinal, `pair` value tag; pinned, schema id `0x33d9ddab93ad7caf` = `hit_padding_schema_id`), v11 (3D views: the node field `view3d`, a `u16` id appended after `hit_padding`, and the `view3d` property tag, the last property ordinal, whose patch value is a `count`; pinned, schema id `0x132195791c8b3edd` = `view3d_schema_id`). Each pinned version has a compile-time check that fails when its schema changes (a change needs the next version; write, decode and size each have an explicit arm per version). The writer emits v8 only when a node or patch uses a mask, v9 only when a node has `particles` (it carries mask data too, if any), and v10 only when a node, patch or exposure uses `hit_padding` (it carries particles and mask data too, if any); and v11 only when a node, override, exposure or state patch uses `view3d` (it carries the older data too, if any); v12 (node fill, filter and tile: the node fields `fill` (`?Fill`: `f32 amount`, `enum kind`, `f32 start_angle`, `bool clockwise`), `filter` (`?Filter`: `point`, `linear`, `sharp`) and `tile` (`?Tile`: `f32 scale`, `f32[2] offset`), appended in that order after `view3d`, and the property tags `fill_amount` (a `number`) and `tile_offset` (a `pair`, any finite numbers), the last two property ordinals; pinned, schema id `0x4e52df830a198fa3` = `fill_schema_id`). The writer emits v12 only when a node has one of the three fields, or an override, exposure, state patch, state reset or authored-default bit names `fill_amount` or `tile_offset` (it carries the older data too, if any). Any other model keeps its older bytes, and an older reader path rejects the data of a newer version. The reader still takes v1 to v12.
 
-v13 (clips, flip and materials; pinned, schema id `0x088078d0edf53209` = `clip_schema_id`, re-pinned in 0.3.0 before any
-release wrote it, when transitions gained `clip` and the clip target `material` joined): the node fields `flip_x` and
+v13 (clips, flip and materials; pinned, schema id `0x558d4fb974e7390a` = `clip_schema_id`, re-pinned in 0.3.0 before any
+release wrote it, when transitions gained `clip`, the clip target `material` joined and `clip_key` gained `sound` and `haptic`): the node fields `flip_x` and
 `flip_y` (booleans, appended after `tile`) and the property tags `flip_x` and `flip_y` (`boolean` values, the last two
 property ordinals); the document fields `clip_names` (a slice of strings), `first_clip` (u32) and `events` (a slice of
 strings), appended after the scaler; the transition field `clip` (a string, empty for a timed transition; a transition
@@ -165,7 +165,7 @@ clip     := f32(length) bool(loop) u32(then) u32(reduced) range(tracks) range(ke
 track    := u32(node) u32(target) u32(param) range(blocks)
 block    := enum(kind) f32(start) f32(duration) f32[4](from) f32[4](to) u32(ease) u32(curve)
             bool(capture) f32(hz) f32(decay) u32(seed) enum(fade)
-clip_key := f32(time) u32(event) u32(burst)
+clip_key := f32(time) u32(event) u32(burst) u32(sound) u32(haptic)
 pivot    := u32(node) f32[2](pivot)
 curve    := range(curve_keys)
 curve_key := f32(time) f32(value) f32(in_tangent) f32(out_tangent) enum(interp)
@@ -216,7 +216,7 @@ material := str(name) str(shader) u64(layout_hash) u32(size) u32(pad) u32(textur
   every explicit GKRT style ID and every nonzero FX ID against those lists. FX ID zero means no effect.
   The font sidecar must supply every declared rich style ID.
 - v13 clips. The records are flat and fixed-size; ranges index the model slices named in the grammar, and `0xFFFFFFFF`
-  (`uib.no_index`) marks an absent `then`, `reduced`, `curve` or `burst`. A document's clips are
+  (`uib.no_index`) marks an absent `then`, `reduced`, `curve` or `burst`. A key's `sound` and `haptic` are host ids for a cue (zero for none; the reader does not check them). A document's clips are
   `clips[first_clip ..][0 .. clip_names.len]`, documents follow each other in order, and the clips' track, key and pivot
   ranges, and the tracks' block ranges, tile their slices in order with no gaps. `then` and `reduced` index a clip of the
   same document. `node` and `burst` are node indices in one instance of the document (0 is its root, the index the

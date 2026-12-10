@@ -64,7 +64,7 @@ pub const Options = struct {
     max_nodes: ?u32 = null,
     /// The game's text effects (`text_fx.zig`); borrowed, and it must outlive the screen. Null draws `<fx>` spans plain.
     text_fx: ?*const text_fx.Registry = null,
-    /// Text effects that move or flash stand down (`Screen.setReducedMotion`).
+    /// The reduced-motion switch at creation (`Screen.setReducedMotion`).
     reduced_motion: bool = false,
 };
 
@@ -236,6 +236,9 @@ pub const Screen = struct {
         return s.runtime.textFxLive();
     }
 
+    /// The reduced-motion switch for the whole screen (docs/ui-motion-standard.md "Reduced motion"): text effects that
+    /// move or flash stand down, a clip plays its `reduced` variant or jumps to its end, state transitions apply at once
+    /// and bound motions jump to their end. Games and the engine's ui plugin set it from `host.accessibility`.
     pub fn setReducedMotion(s: *Screen, on: bool) void {
         s.runtime.setReducedMotion(on);
     }
@@ -356,6 +359,12 @@ pub const Screen = struct {
     /// The next clip event (a key the playhead passed, or a clip that ended), oldest first. Poll after `step`.
     pub fn pollClipEvent(s: *Screen) ?clip.Event {
         return s.runtime.clips.poll();
+    }
+
+    /// The sound and haptic cues clip keys raised since the last call, oldest first (`clip.Cue`). Valid until the next
+    /// `step`. `host.ui_cues.play` plays them; a screen without clip keys that carry ids returns an empty slice.
+    pub fn takeClipCues(s: *Screen) []const clip.Cue {
+        return s.runtime.clips.takeCues();
     }
 
     /// Grows the clip table to `players` clips and `events` waiting events, during setup. Nothing to do for a screen

@@ -484,3 +484,236 @@ test "a skip and a seek report keys without starting their particle bursts" {
     try testing.expect(s.pollClipEvent().?.burst == null);
     try testing.expectEqual(@as(usize, 0), s.runtime.clips.takeBursts().len);
 }
+
+// ---- reduced motion and cue keys ------------------------------------------------------------------------------------
+
+const reduced_head =
+    \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
+    \\  .root = .{ .name = "Root", .children = .{ .{ .name = "Box", .size = .{ .w = 40, .h = 40 } } } },
+    \\  .states = .{ .pose = .{ .shown = .{ .{ "Box", .x, 5 } }, .hidden = .{ .{ "Box", .x, 0 } } } },
+    \\  .transitions = .{ .pose = .{ .states = .{ .shown = .{ .clip = "plain" }, .hidden = .{ .clip = "open" } } } },
+    \\  .events = .{ "land", "done" },
+    \\  .clips = .{
+    \\    .open = .{
+    \\      .length = 1,
+    \\      .tracks = .{ .{ "Box", .offset_y, .{ .{ .dur = 1, .from = -100, .to = 0 } } } },
+    \\      .keys = .{ .{ .at = 0.5, .event = "land", .sound = 7, .haptic = 2 }, .{ .at = 1, .event = "done" } },
+    \\      .reduced = "open_calm",
+    \\    },
+    \\    .open_calm = .{
+    \\      .length = 0.2,
+    \\      .tracks = .{ .{ "Box", .alpha, .{ .{ .dur = 0.2, .from = 0, .to = 255 } } } },
+    \\      .keys = .{ .{ .at = 0.2, .event = "done", .haptic = 3 } },
+    \\    },
+    \\    .plain = .{
+    \\      .length = 1,
+    \\      .tracks = .{ .{ "Box", .offset_x, .{ .{ .dur = 1, .from = 0, .to = 20 } } } },
+    \\      .keys = .{ .{ .at = 0.5, .event = "land", .sound = 9, .haptic = 16 } },
+    \\    },
+    \\    .chain = .{
+    \\      .length = 0.5,
+    \\      .tracks = .{ .{ "Box", .offset_y, .{ .{ .dur = 0.5, .from = 0, .to = -10 } } } },
+    \\      .then = "plain",
+    \\    },
+    \\    .ping = .{ .length = 0.2, .tracks = .{ .{ "Box", .offset_y, .{ .{ .dur = 0.2, .from = 0, .to = -5 } } } }, .keys = .{ .{ .at = 0.1, .event = "land" } }, .then = "pong" },
+    \\    .pong = .{ .length = 0.2, .tracks = .{ .{ "Box", .offset_y, .{ .{ .dur = 0.2, .from = -5, .to = 0 } } } }, .then = "ping" },
+    \\    .open2 = .{ .length = 1, .tracks = .{ .{ "Box", .offset_x, .{ .{ .dur = 1, .from = 0, .to = 9 } } } }, .reduced = "open_calm" },
+    \\    .many = .{ .length = 0.5, .tracks = .{ .{ "Box", .offset_x, .{ .{ .dur = 0.5, .from = 0, .to = 9 } } } }, .keys = .{
+;
+const many_count = clip.cue_capacity + 4;
+const many_keys = blk: {
+    var out: []const u8 = "";
+    for (0..many_count) |_| out = out ++ ".{ .at = 0.1, .event = \"land\", .sound = 1 }, ";
+    break :blk out;
+};
+const reduced_tail =
+    \\    } },
+    \\  },
+    \\}
+;
+const reduced_source = std.fmt.comptimePrint("{s} {s}{s}", .{ reduced_head, many_keys, reduced_tail });
+
+const ReducedClip = enum(u32) { open, open_calm, plain, chain, ping, pong, open2, many };
+
+test "a cue key fires once when played, and not on a seek or a skip" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    const h = try s.play(ReducedClip.open, .{});
+    _ = s.step(0.4);
+    try testing.expectEqual(@as(usize, 0), s.takeClipCues().len);
+    _ = s.step(0.2);
+    const cues = s.takeClipCues();
+    try testing.expectEqual(@as(usize, 1), cues.len);
+    try testing.expectEqual(@as(u32, 7), cues[0].sound);
+    try testing.expectEqual(@as(u32, 2), cues[0].haptic);
+    _ = s.step(0.1);
+    try testing.expectEqual(@as(usize, 0), s.takeClipCues().len);
+    // A seek back and a seek over the key report it and raise nothing.
+    try s.seek(h, 0.2, .{});
+    try s.seek(h, 0.9, .{ .events = true });
+    try testing.expectEqual(@as(u32, 0), s.pollClipEvent().?.event);
+    try testing.expectEqual(@as(usize, 0), s.takeClipCues().len);
+    // A skip from the start reports every key as skipped and raises nothing.
+    try s.seek(h, 0, .{});
+    while (s.pollClipEvent()) |_| {}
+    try s.skip(h);
+    try testing.expect(s.pollClipEvent().?.skipped);
+    try testing.expectEqual(@as(usize, 0), s.takeClipCues().len);
+}
+
+test "a cue key plays backwards too, and a cue-less key raises none" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    _ = try s.play(ReducedClip.open, .{ .start_at = 1, .speed = -1 });
+    _ = s.step(0.6);
+    try testing.expectEqual(@as(usize, 1), s.takeClipCues().len);
+    // The key at 1 ("done") has no ids, so only the one at 0.5 raised a cue.
+    try testing.expect(s.pollClipEvent().?.event == 1);
+}
+
+test "under reduced motion a clip plays its reduced variant" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    s.setReducedMotion(true);
+    const h = try s.play(ReducedClip.open, .{});
+    const box = f.node("Box");
+    try testing.expectEqual(clip.Status.playing, s.clipStatus(h).?);
+    try testing.expectEqual(@as(u8, 0), box.p.alpha);
+    _ = s.step(0.1);
+    try testing.expect(box.p.alpha > 100 and box.p.alpha < 160);
+    // The authored clip's own track is not touched.
+    try approx(0, box.paint.dy);
+    _ = s.step(0.2);
+    try testing.expectEqual(@as(u8, 255), box.p.alpha);
+    const done = s.pollClipEvent().?;
+    try testing.expect(!done.skipped);
+    try testing.expectEqual(@as(u32, 1), done.event);
+    try testing.expectEqual(@intFromEnum(ReducedClip.open_calm), done.clip);
+    // A variant plays like any clip: its key raises its cue.
+    const cues = s.takeClipCues();
+    try testing.expectEqual(@as(usize, 1), cues.len);
+    try testing.expectEqual(@as(u32, 3), cues[0].haptic);
+    // Switching it off plays the authored clip again.
+    s.setReducedMotion(false);
+    _ = try s.play(ReducedClip.open, .{});
+    try approx(-100, box.paint.dy);
+}
+
+test "under reduced motion a clip without a variant jumps to its end and reports its events as skipped" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    s.setReducedMotion(true);
+    const h = try s.play(ReducedClip.plain, .{});
+    const box = f.node("Box");
+    try approx(20, box.paint.dx);
+    try testing.expectEqual(clip.Status.held, s.clipStatus(h).?);
+    const land = s.pollClipEvent().?;
+    try testing.expect(land.skipped and land.event == 0 and land.kind == .key);
+    try testing.expectEqual(clip.EventKind.ended, s.pollClipEvent().?.kind);
+    try testing.expect(s.pollClipEvent() == null);
+    // The skipped key's cue is not played: a jump would fire every cue of a clip at once.
+    try testing.expectEqual(@as(usize, 0), s.takeClipCues().len);
+    // The clips of a `then` chain jump too.
+    _ = try s.play(ReducedClip.chain, .{});
+    try approx(-10, box.paint.dy);
+    try approx(20, box.paint.dx);
+    var ends: usize = 0;
+    while (s.pollClipEvent()) |e| ends += @intFromBool(e.kind == .ended);
+    try testing.expectEqual(@as(usize, 2), ends);
+    try testing.expectEqual(@as(usize, 0), s.runtime.clips.playing());
+    try testing.expectEqual(@as(usize, 0), s.takeClipCues().len);
+}
+
+test "under reduced motion a state that plays a clip jumps or plays the variant" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    s.setReducedMotion(true);
+    try s.node(0).setState("pose", "shown");
+    try approx(20, f.node("Box").paint.dx);
+    try testing.expect(!s.transitioning(0));
+    try s.node(0).setState("pose", "hidden");
+    _ = s.step(0.1);
+    try testing.expect(f.node("Box").p.alpha < 255);
+    try testing.expectEqual(@as(usize, 1), s.runtime.clips.playing());
+}
+
+test "reduced motion and cue keys allocate nothing once the screen exists" {
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    const f = try Fixture.init(counting.allocator(), &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    var before: [2]usize = undefined;
+    for (0..4) |pass| {
+        if (pass == 1) before = .{ counting.allocations, counting.resize_index };
+        s.setReducedMotion(pass % 2 == 0);
+        _ = try s.play(ReducedClip.open, .{});
+        _ = try s.play(ReducedClip.chain, .{});
+        for (0..30) |_| {
+            _ = s.step(1.0 / 30.0);
+            _ = s.takeClipCues();
+            while (s.pollClipEvent()) |_| {}
+        }
+        try s.node(0).setState("pose", "shown");
+        _ = s.step(0.5);
+        try s.node(0).setState("pose", "hidden");
+        _ = s.step(0.5);
+    }
+    try testing.expectEqual(before, [2]usize{ counting.allocations, counting.resize_index });
+}
+
+test "under reduced motion a then cycle holds at the end of a clip and floods no queue" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    s.setReducedMotion(true);
+    const h = try s.play(ReducedClip.ping, .{});
+    try testing.expectEqual(clip.Status.held, s.clipStatus(h).?);
+    try testing.expectEqual(@as(usize, 0), s.runtime.clips.playing());
+    try testing.expectEqual(@as(u64, 0), s.runtime.clips.events_dropped);
+    var ended: usize = 0;
+    while (s.pollClipEvent()) |e| ended += @intFromBool(e.kind == .ended);
+    try testing.expect(ended <= f.screen.runtime.model.clips.len);
+    // Stepping afterwards animates nothing.
+    const before = f.node("Box").paint.dy;
+    _ = s.step(0.5);
+    try approx(before, f.node("Box").paint.dy);
+}
+
+test "the requested clip decides a restart: the switch flips between plays, and clips sharing a variant stay apart" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    const first = try s.play(ReducedClip.open, .{});
+    s.setReducedMotion(true);
+    const second = try s.play(ReducedClip.open, .{});
+    try testing.expect(s.clipStatus(first) == null);
+    try testing.expect(s.clipStatus(second) != null);
+    try testing.expectEqual(@as(u32, 1), s.runtime.clips.live);
+    // Two clips with one variant each keep a player.
+    const third = try s.play(ReducedClip.open2, .{});
+    try testing.expectEqual(@as(u32, 2), s.runtime.clips.live);
+    try testing.expect(s.clipStatus(second) != null and s.clipStatus(third) != null);
+    // The variant's player is found by the clip that was asked for.
+    try testing.expectEqual(second, s.clipHandle("open", null).?);
+    try testing.expectEqual(third, s.clipHandle("open2", null).?);
+    try testing.expectEqual(second, s.clipHandle("open_calm", null).?);
+}
+
+test "cues the game does not take within the frame are dropped, and a full queue counts its losses" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    _ = try s.play(ReducedClip.open, .{});
+    _ = s.step(0.6);
+    _ = s.step(0.01);
+    try testing.expectEqual(@as(usize, 0), s.takeClipCues().len);
+    _ = try s.play(ReducedClip.many, .{});
+    _ = s.step(0.2);
+    try testing.expectEqual(@as(usize, clip.cue_capacity), s.takeClipCues().len);
+    try testing.expectEqual(@as(u64, 4), s.runtime.clips.cues_dropped);
+}

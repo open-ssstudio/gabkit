@@ -78,6 +78,12 @@ pub const Bind = struct {
     target: Target,
     shape: transition.Shape,
     size: std.meta.Tag(schema.AxisSize),
+    /// The target's value when the motion was bound (or the earlier bind of the same target's): where reduced motion puts
+    /// an endless motion back (`Tree.applyMotions`). Lanes as `Source.lanes`.
+    rest: [4]f32 = @splat(0),
+    /// The motion never ends (it loops for ever, or an enclosing sequence does), as `Motions.endLanes` says at bind time.
+    /// Another tree may cancel a shared motion first, and the reduced-motion pass still has to put this target back.
+    endless: bool = false,
 };
 
 pub const Applied = struct {

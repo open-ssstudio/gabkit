@@ -937,3 +937,74 @@ test "placeFlightIcon puts the node on the flight's icon and hides it for real w
     try testing.expect(!r.p().visible);
     try testing.expectEqual(@as(f32, 0), r.screen.runtime.nodes[r.id].paint.dy);
 }
+
+test "reduced motion makes a state transition instant" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    try r.screen.node(0).setState("look", "away");
+    try testing.expect(r.screen.transitioning(null));
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    r.screen.setReducedMotion(true);
+    try r.screen.node(0).setState("look", "home");
+    try testing.expect(!r.screen.transitioning(null));
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    try testing.expectEqual(@as(u8, 255), r.p().alpha);
+    try r.screen.node(0).setState("look", "away");
+    try testing.expect(!r.screen.transitioning(null));
+    try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
+    try testing.expectEqual(@as(u8, 100), r.p().alpha);
+}
+
+test "reduced motion ends a bound motion: a finite one at its end value, an endless one back at its rest value" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .rotation }, 30, .{ .duration = 1, .loops = .infinite, .loop_type = .yoyo });
+    _ = try r.node().tweenTo(&r.bank, .paint_offset, .{ 40, 40 }, .{ .duration = 1, .loops = .infinite });
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .x }, 100, .{ .duration = 1, .delay = 5 });
+    r.frame(0.5);
+    try testing.expect(r.p().rotation > 0);
+    r.screen.setReducedMotion(true);
+    r.frame(0.01);
+    try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
+    try testing.expectEqual(@as(f32, 0), r.p().rotation);
+    try testing.expectEqual(@as(f32, 0), r.screen.runtime.nodes[r.id].paint.dx);
+    try testing.expect(!r.node().motionBound(.{ .property = .x }));
+    try testing.expect(!r.node().motionBound(.{ .property = .rotation }));
+    try testing.expect(!r.node().motionBound(.paint_offset));
+}
+
+test "reduced motion puts back every target of one endless sequence, and of one motion bound in two trees" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const seq = try r.bank.sequence(.{ .loops = .infinite });
+    const slide = try r.bank.append(seq, Spec.tween(f32, 0, 100, .{ .duration = 1 }));
+    const fade = try r.bank.join(seq, Spec.tween(i32, 255, 100, .{ .duration = 1 }));
+    try r.node().bindMotion(&r.bank, slide, .{ .property = .x });
+    try r.node().bindMotion(&r.bank, fade, .{ .property = .alpha });
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, 50), r.p().offset[0]);
+    r.screen.setReducedMotion(true);
+    r.frame(0.01);
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    try testing.expectEqual(@as(u8, 255), r.p().alpha);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+
+    // One endless motion in two trees: the first to end it cancels it, and the second still goes back to rest.
+    const other = try Rig.init(a);
+    defer other.deinit(a);
+    const pulse = try r.node().tweenTo(&r.bank, .{ .property = .x }, 100, .{ .duration = 1, .loops = .infinite });
+    try other.node().bindMotion(&r.bank, pulse, .{ .property = .x });
+    r.screen.setReducedMotion(false);
+    _ = r.bank.step(0.5, 0.5);
+    _ = r.screen.applyMotions();
+    _ = other.screen.applyMotions();
+    try testing.expectEqual(@as(f32, 50), r.p().offset[0]);
+    try testing.expectEqual(@as(f32, 50), other.p().offset[0]);
+    r.screen.setReducedMotion(true);
+    other.screen.setReducedMotion(true);
+    _ = r.screen.applyMotions();
+    _ = other.screen.applyMotions();
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    try testing.expectEqual(@as(f32, 0), other.p().offset[0]);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len + other.screen.runtime.bind_len);
+}

@@ -785,7 +785,7 @@ const Doc = struct {
                 }
                 break :blk node;
             } else uib.no_index;
-            try x.keys.append(d.a, .{ .key = .{ .time = at, .event = @intCast(d.eventIndex(key.event).?), .burst = burst }, .order = @intCast(x.keys.items.len) });
+            try x.keys.append(d.a, .{ .key = .{ .time = at, .event = @intCast(d.eventIndex(key.event).?), .burst = burst, .sound = key.sound, .haptic = key.haptic }, .order = @intCast(x.keys.items.len) });
         }
         for (clip.uses, 0..) |use, ui| {
             const field = if (via) |v| v.field else try d.clipField(clip, ".uses[{d}].clip", .{ui});

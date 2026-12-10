@@ -66,6 +66,7 @@ pub const State = struct {
     /// Paints `screen` over the ones already attached and lets agent control address it. The screen must outlive the
     /// attachment.
     pub fn attach(s: *State, ctx: *Ctx, screen: *host.ui.Screen, options: Options) !void {
+        screen.setReducedMotion(host.accessibility.reducedMotion());
         try s.attachTo(if (hostOf(ctx)) |hc| &hc.agent else null, screen, options);
     }
 
@@ -162,6 +163,7 @@ pub fn paint(s: *State, f: *Frame) !void {
     };
     for (s.slots.items[0..count], layers) |*slot, *layer| {
         const screen = slot.screen;
+        screen.setReducedMotion(host.accessibility.reducedMotion());
         screen.view = hc.metrics.apply(&screen.runtime);
         // Glyph uploads stay pending until the Loop captures them, after every screen and the game's `draw`.
         const painted = try screen.collectPaint(true);
