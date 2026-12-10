@@ -4,6 +4,7 @@
 
 ### Added
 
+- **A `scramble` rich-text effect** (`gk_ui_fx.text.Scramble`, `<fx=scramble>`, part of `Set`). The span draws other glyphs of itself and settles left to right at a seeded, frame-rate independent rate. Right-to-left and mark-heavy text and reduced motion show the final text. `GlyphXform` gained `from` (draw another glyph quad's image in this slot) and a read-only `kind` for effects that need them. `text-fx-demo` has a scramble row (`docs/ui-stack.md` "Text effects").
 - **Shadow strength.** `Sun.shadow_strength` and `Light3d.shadow_strength` (0 to 1, default 1) lighten the sun's and a shadowed light's shadow toward the lit pixel, so a game no longer has to raise the ambient light to fake it. The default renders the same pixels as before. `crowd-demo --night --shadow-strength S` shows it (`docs/3d.md` "Shadow strength").
 
 ### Changed

@@ -529,7 +529,7 @@ One engine for all text, every script, English included. The U3 [text implementa
   copies the argument table and its strings for baked and localized rich templates. Pass null to
   clear the arguments. For builder output, append arguments with `Builder.argument` before calling
   `setRich`.
-- **Text effects** (X2): `<fx=name>` is rendered through a hook the game fills; GabKit ships four effects on the same
+- **Text effects** (X2): `<fx=name>` is rendered through a hook the game fills; GabKit ships five effects on the same
   hook. The hook is `gk_ui.text_fx` (`ui/src/text_fx.zig`), the built-ins are `gk_ui_fx.text` (`ui/src/fx/text_defaults.zig`),
   which imports only the public hook and `gk_rng`.
   - *Registering.* `<fx=name>` bakes to the id the bake's `rich.Names.fx` gives it (the same table the game passes to
@@ -537,7 +537,7 @@ One engine for all text, every script, English included. The U3 [text implementa
     alive as long as the screen). `text_fx.bind(names, &.{.{ .name = "wave", .fx = wave.textFx() }}, &entries)` resolves
     names through that table and errors on an unknown name (`bindKnown` skips names the catalog lacks). The built-ins
     come as one parameter set: `var set: gk_ui_fx.text.Set = .{ .wave = .{ .amplitude = 6 } }`, `set.bind(names, &entries)`
-    (entries for the built-ins the catalog declares under `wave`, `shake`, `typewriter`, `rainbow`). The parameters are
+    (entries for the built-ins the catalog declares under `wave`, `shake`, `typewriter`, `scramble`, `rainbow`; `out` needs up to five slots). The parameters are
     plain fields, so a registry entry is retuned in place and a game can replace a built-in by binding its own effect
     under the same name. No registry, an empty one, or a text with no `<fx>`: the display list is byte-identical to a
     build without this feature. Without a registry nothing runs; with one, a text with no `<fx>` costs one scan of its
@@ -567,9 +567,28 @@ One engine for all text, every script, English included. The U3 [text implementa
     start time (right-to-left text reveals in reading order); `Reward: <fx=typewriter>100</fx>` starts at once and settles
     when the span is out. Two separate spans with the same id reveal in sequence, the gap between them counting as
     time. A `fade` ramps the alpha of the arriving glyphs.
+    `Scramble{ chars_per_second 20, delay 0, jitter 2 characters, rate 24 steps/s, seed 0 }` shows the span scrambled from
+    its first frame and settles it left to right in logical order, the decode look of LitMotion's and DOTween's scramble
+    modes and GSAP's ScrambleText. Each unsettled character draws another glyph of the same span, picked by a `gk_rng`
+    draw seeded from the seed, the character's logical order and the quantized time step (the same clock gives the same
+    frame at any frame rate); `rate` is how often the picks change. Each character settles `1 / chars_per_second` after
+    the one before it, plus a random extra of up to `jitter` characters, so the front is ragged. `delay` holds the whole
+    span scrambled before the first character settles. Prior art, and what this takes from it: all three scramble the
+    unrevealed characters from a character set (LitMotion `ScrambleMode` upper, lower, numerals, all, or custom chars; DOTween
+    `ScrambleMode` the same with `scrambleChars`; GSAP `chars` `"upperCase"`, `"lowerCase"`, `"upperAndLowerCase"` or a
+    string) and reveal left to right (GSAP also has `rightToLeft`, `revealDelay` and a refresh `speed`). GabKit takes the
+    left-to-right reveal, the refresh rate, the reveal delay and the seed, and leaves out the alphabet: an effect only
+    transforms glyph quads, never chooses a codepoint, so the scramble set is the span's own glyphs
+    (`GlyphXform.from`). That keeps every drawn glyph one the font covers, so there is no fallback face and no emoji,
+    in Latin, Cyrillic, Greek and CJK text alike; the cost is that a span draws only characters it contains, so tag a word or more, not one
+    letter. Wide glyphs scrambled into narrow slots overlap their neighbours; the glyph is centred on the slot and sits on its baseline.
+    Joined or reordered scripts (Arabic and Hebrew, which run right to left, and Indic or Thai text, where a character is
+    several quads) have no scramble, because a shuffled glyph is wrong there: the span shows its final text at once, as
+    it does under reduced motion. The test is on the run: any two glyph quads sharing a logical order, or a
+    quad whose logical order does not rise, turns it off. Underline and strike rules and icons stay put.
     `Rainbow{ speed 0.5 cycles/s, spread 0.06 cycles/character, saturation 1, value 1 }` writes a hue to the colour
     multiply, so on white text it is the hue and on tinted text it tints. Under reduced motion wave and shake stand
-    still, the typewriter shows everything at once and the rainbow freezes at its spread. Non-finite or non-positive
+    still, the typewriter and the scramble show everything at once and the rainbow freezes at its spread. Non-finite or non-positive
     parameters fall back to the defaults.
   - *Writing an effect.* A type with `pub fn apply(self: *M, ctx: RunCtx, glyphs: []GlyphXform) bool`, wrapped with
     `TextFx.of(M, &instance, "tag")`:
@@ -590,8 +609,8 @@ One engine for all text, every script, English included. The U3 [text implementa
     quads with this run's id, so a right-to-left span that wraps into several visual runs is still one range) and
     `reduced_motion`.
     `GlyphXform` starts as the identity; `index` (the quad's position, which counts rules, icons and the separate quads
-    of a cluster) and `order` (the logical codepoint order) are read-only: key anything that must treat a character's
-    quads alike on `order`. `offset` (node-local canvas px: a paint transform or rotation on the node scales and turns
+    of a cluster) and `order` (the logical codepoint order) are read-only, as is `kind` (glyph, icon, underline or strike): key anything that must treat a character's
+    quads alike on `order`. `from`, when set to the index of another glyph quad, draws that quad's glyph image in this quad's place (centred on its ink, on its baseline, with this quad's own style, tint and transform); it is how `Scramble` swaps glyphs, and the emitter ignores it for icons, rules and indices outside the text. `offset` (node-local canvas px: a paint transform or rotation on the node scales and turns
     it with the text), `scale` and `rotation` (radians, clockwise, about the quad's centre), `color` (RGB multiply),
     `alpha` (the glyph outline follows it; there is no shadow) and `visible` are written. Icons and underline or strike quads of the run are transformed too. The result
     is sanitized (non-finite fields become the identity, ranges are clamped, a scale of zero hides) so a faulty effect
@@ -606,7 +625,7 @@ One engine for all text, every script, English included. The U3 [text implementa
     the largest effect text once, then allocates nothing. Hit testing and link cells use the unmoved layout, so a
     link inside a wave is hit where it would be without the effect. Effects shift quads in canvas pixels before the
     paint snap, so a slow wave of small amplitude moves in whole device pixels.
-  - *Example and check:* `cd host && zig build text-fx-demo -- --shot out.png [--time T]` (all four effects and a mixed line),
+  - *Example and check:* `cd host && zig build text-fx-demo -- --shot out.png [--time T]` (all five effects and a mixed line),
     `-- --frames DIR N` for a sequence, `-- --check` for pixel asserts including determinism and reduced motion; the
     tests are in `ui/src/text_fx_test.zig`, `ui/src/fx/text_tests.zig` and `ui/tools/text_fx_test.zig`.
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew
@@ -1608,7 +1627,7 @@ edits.
 | U6 | Editor: structure (done, U6a), states (done, U6b), assets (done, U6c) | A new screen built only in the editor (`--check` builds one from File > New with pickers and compares the file) |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |
 | U8 | Soft masks (done): sprite and nine-slice masks over any subtree, nesting of 2, invert, moving masks, no off-screen pass | `zig build mask-demo -- --check` and the mask tests in `ui/` and `host/`; no-mask frames byte-identical |
-| X2 | Text effects (done): the `<fx=>` hook with a game-owned registry, `wave`, `shake`, `typewriter` and `rainbow` built in on the same hook, reduced motion, per-text start time | `cd host && zig build text-fx-demo -- --check`, the tests in `ui/`; frames without effect text byte-identical |
+| X2 | Text effects (done): the `<fx=>` hook with a game-owned registry, `wave`, `shake`, `typewriter`, `scramble` and `rainbow` built in on the same hook, reduced motion, per-text start time | `cd host && zig build text-fx-demo -- --check`, the tests in `ui/`; frames without effect text byte-identical |
 | U12 | Global tooltip (done): one session with nested cards, a relation resolver, mouse, focus, touch and long-press triggers, placement with mirror-once | `zig build tooltip-demo -- --check`, the session tests in `ui_policy` and `tooltips_test.zig`; controls frames and `button-demo --check` unchanged |
 
 U3 and U5 can run alongside U2 once the format (U1) is fixed. U4a, U4b and U3b run in parallel after U2 and U3. U5 and
