@@ -1268,3 +1268,161 @@ test "devtools panel the mark key is consumed while the tools are hidden and the
     try std.testing.expect(!try dev.consumeKey(&ctx, &down, .{ .sdl = &down }));
     try std.testing.expect(!dev.mark_pending);
 }
+
+/// A dev tools panel in the touch layout on a 960x640 surface, a finger as the pointer, and a tiny World to tap.
+const TouchBed = struct {
+    const Crate = struct { hp: u16 = 10 };
+    const World = struct { wave: u32 = 3, crates: @import("gk_world").Table(Crate, 8) = .{} };
+
+    temp: std.testing.TmpDir,
+    path: [std.fs.max_path_bytes]u8 = undefined,
+    window: *sdl.SDL_Window = undefined,
+    device: host.gpu.Device = undefined,
+    ctx: host.app.Context = undefined,
+    dev: Dev = .{},
+    world: World = .{},
+
+    fn init(bed: *TouchBed, scale: f32) !void {
+        const io = std.testing.io;
+        bed.* = .{ .temp = std.testing.tmpDir(.{}) };
+        errdefer bed.temp.cleanup();
+        try bed.temp.dir.writeFile(io, .{ .sub_path = "overrides.json", .data = "{}" });
+        const path_len = try bed.temp.dir.realPathFile(io, "overrides.json", &bed.path);
+        host.agent.applyHeadless();
+        try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+        errdefer sdl.SDL_Quit();
+        bed.window = sdl.SDL_CreateWindow("Dev panel touch", 960, 640, 0) orelse return error.TestWindow;
+        errdefer sdl.SDL_DestroyWindow(bed.window);
+        bed.device = try host.gpu.Device.init();
+        errdefer bed.device.deinit();
+        bed.ctx = .{
+            .window = bed.window,
+            .device = bed.device,
+            .metrics = .{ .pixels = .{ 960, 640 }, .window = .{ 960, 640 }, .safe = @splat(0), .pixel_density = 1, .display_scale = 1 },
+            .pointer = .init((host.app.Config{ .title = "Dev panel touch" }).input_policy),
+            .origin = 0,
+            .gpa = std.testing.allocator,
+            .tune_file = bed.path[0..path_len],
+            .pointer_device = .touch,
+        };
+        try bed.dev.init(bed.ctx.gpa, .{});
+        errdefer bed.dev.deinit();
+        _ = try bed.world.crates.add(.{});
+        bed.dev.commands.world = world_source.of(World, &bed.world);
+        try bed.dev.attach(&bed.ctx);
+        bed.dev.touch_ui = .always;
+        bed.dev.touch_scale = scale;
+        bed.dev.panel_open = true;
+        try bed.dev.boundary(&bed.ctx, dt);
+    }
+
+    fn deinit(bed: *TouchBed) void {
+        bed.dev.detach(&bed.ctx);
+        bed.dev.deinit();
+        bed.ctx.agent.deinit();
+        bed.device.deinit();
+        sdl.SDL_DestroyWindow(bed.window);
+        sdl.SDL_Quit();
+        bed.temp.cleanup();
+    }
+
+    const dt = 1.0 / 60.0;
+
+    /// A tap at the middle of a node, in device pixels.
+    fn tap(bed: *TouchBed, node: anytype) !void {
+        const panel = bed.dev.panel.?;
+        const rect = (try panel.screen.read(node)).rect;
+        const at: host.input.Vec2 = .{ .x = (rect.x + rect.w / 2) * panel.zoom, .y = (rect.y + rect.h / 2) * panel.zoom };
+        try std.testing.expect(try bed.dev.consume(&bed.ctx, .{ .pointer_down = at }));
+        try std.testing.expect(try bed.dev.consume(&bed.ctx, .{ .pointer_up = .{ .position = at } }));
+        try bed.dev.boundary(&bed.ctx, dt);
+    }
+};
+
+test "devtools panel touch: the keyboard squeezes what is drawn and hit-tested, never the layout the user arranged" {
+    var bed: TouchBed = undefined;
+    try bed.init(1);
+    defer bed.deinit();
+    const ctx = &bed.ctx;
+    const dev = &bed.dev;
+    const panel = dev.panel.?;
+    const Pointer = host.input.Vec2;
+
+    // The user arranged the Tunables window low on the screen.
+    panel.set.customized = true;
+    const tunables = &panel.set.items[@intFromEnum(windows.Win.tunables)];
+    tunables.state.rect = .{ .x = 300, .y = 260, .w = 320, .h = 300 };
+    const arranged = tunables.state.rect;
+    var calm: [windows.max_write_bytes]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&calm);
+    try panel.writeLayout(&w);
+    const saved = try std.testing.allocator.dupe(u8, w.buffered());
+    defer std.testing.allocator.free(saved);
+
+    // The keyboard takes 300 of the 640 pixels: the canvas is the 340 above it, and the window is pulled inside.
+    ctx.keyboard_inset = 300;
+    try dev.boundary(ctx, TouchBed.dt);
+    try std.testing.expectEqual(@as(f32, 340), panel.canvas[1]);
+    const squeezed = tunables.state.rect;
+    try std.testing.expect(squeezed.y + squeezed.h <= 340.01);
+    try std.testing.expect(!std.meta.eql(arranged, squeezed));
+    // A press on the clamped window, and one on the status bar that now sits just above the keyboard, are the dev tools'.
+    const on_window: Pointer = .{ .x = squeezed.x + squeezed.w / 2, .y = squeezed.y + 20 };
+    try std.testing.expect(dev.overUi(on_window));
+    try std.testing.expect(dev.overUi(.{ .x = 5, .y = 335 }));
+    // Saving while the keyboard is up writes the layout from before, not the squeezed one.
+    var squeezed_bytes: [windows.max_write_bytes]u8 = undefined;
+    w = .fixed(&squeezed_bytes);
+    try panel.writeLayout(&w);
+    try std.testing.expectEqualStrings(saved, w.buffered());
+
+    // The keyboard goes: the rectangle is back where the user put it, and the saved layout never changed.
+    ctx.keyboard_inset = 0;
+    try dev.boundary(ctx, TouchBed.dt);
+    try std.testing.expectEqual(@as(f32, 640), panel.canvas[1]);
+    try std.testing.expect(std.meta.eql(arranged, tunables.state.rect));
+    w = .fixed(&squeezed_bytes);
+    try panel.writeLayout(&w);
+    try std.testing.expectEqualStrings(saved, w.buffered());
+
+    // A window the user moves while the keyboard is up stays where it was put.
+    ctx.keyboard_inset = 300;
+    try dev.boundary(ctx, TouchBed.dt);
+    tunables.state.rect.x = 10;
+    const moved = tunables.state.rect;
+    ctx.keyboard_inset = 0;
+    try dev.boundary(ctx, TouchBed.dt);
+    try std.testing.expect(std.meta.eql(moved, tunables.state.rect));
+}
+
+test "devtools panel touch: a finger tap on a Console chip and on a World row acts as a click" {
+    var bed: TouchBed = undefined;
+    try bed.init(2);
+    defer bed.deinit();
+    const dev = &bed.dev;
+    const panel = dev.panel.?;
+    const console_at: usize = @intFromEnum(windows.Win.console);
+    const world_at: usize = @intFromEnum(windows.Win.world);
+
+    // The Console: a tap on a severity chip toggles it, as a click does.
+    panel.set.show(console_at);
+    try dev.boundary(&bed.ctx, TouchBed.dt);
+    try dev.boundary(&bed.ctx, TouchBed.dt);
+    const before = panel.log_view.severities;
+    try bed.tap(panel.log_view.chips[0]);
+    try std.testing.expect(panel.log_view.severities != before);
+
+    // The World: a tap on a branch row goes into it.
+    panel.set.show(world_at);
+    try dev.boundary(&bed.ctx, TouchBed.dt);
+    try dev.boundary(&bed.ctx, TouchBed.dt);
+    const view = &panel.world_view;
+    try std.testing.expectEqualStrings("", view.current());
+    var branch: ?usize = null;
+    for (0..view.visible_rows) |i| if (view.shown(i).visible and view.shown(i).entry.kind != .leaf) {
+        branch = i;
+    };
+    try std.testing.expect(branch != null);
+    try bed.tap(view.rows[branch.?].root);
+    try std.testing.expect(view.current().len != 0);
+}

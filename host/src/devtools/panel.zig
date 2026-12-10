@@ -323,6 +323,10 @@ pub const Panel = struct {
     canvas: [2]f32 = .{ 0, 0 },
     /// A finger down on a body that scrolls by rows (docs/devtools.md "Dev tools by touch").
     drag: ?TouchDrag = null,
+    /// The touch layout pulls the windows into a smaller canvas (zoom, keyboard), and that must not rewrite the user's
+    /// layout: the rectangles before and after the pull. A window still where the pull left it goes back when the canvas
+    /// changes again, and the saved layout holds the rectangle from before.
+    home: ?Home = null,
 
     /// The floating windows. `set.items` points into `set_items`, which is stable because the panel lives on the heap.
     set: kit.window.Set,
@@ -482,6 +486,8 @@ pub const Panel = struct {
         try p.log_view.bind(&p.screen, &p.controls, p.ids.console_body);
         try p.hint_view.bind(&p.screen, p.ids.console_body);
         try p.world_view.bind(&p.screen, p.ids.world_view);
+        // The rows are runtime items: without this they are not buttons and a click on one does nothing.
+        for (p.world_view.rows) |row| try p.controls.bindTree(row.root);
         try p.setupChrome();
         try p.setupWindows(canvas, saved);
         // Selecting the dropdown's first entry queued an event; it is a default, not a choice.
@@ -1298,21 +1304,21 @@ pub const Panel = struct {
             drag.y = drag.start.y;
             try p.controls.pointerCancel(1);
         }
-        const row: f32 = switch (drag.window) {
-            console_at => ConsoleDrawer.row_height,
-            world_at => WorldView.row_height,
-            else => 16,
+        // The Profiler's call tree moves three rows to a wheel step: the travel left over waits for the next move.
+        const row: f32, const per_step: i32 = switch (drag.window) {
+            console_at => .{ ConsoleDrawer.row_height, 1 },
+            world_at => .{ WorldView.row_height, 1 },
+            else => .{ 16, 3 },
         };
-        const rows: i32 = @intFromFloat(@trunc((v.y - drag.y) / row));
-        if (rows == 0) return;
-        drag.y += @as(f32, @floatFromInt(rows)) * row;
+        const steps: i32 = @divTrunc(@as(i32, @intFromFloat(@trunc((v.y - drag.y) / row))), per_step);
+        if (steps == 0) return;
+        drag.y += @as(f32, @floatFromInt(steps * per_step)) * row;
         switch (drag.window) {
-            console_at => p.log_view.scroll(rows),
-            world_at => p.world_view.scroll(-rows),
+            console_at => p.log_view.scroll(steps),
+            world_at => p.world_view.scroll(-steps),
             else => if (host.profiler.enabled) {
-                // The call tree moves three rows to a step.
-                var n = @abs(rows);
-                while (n > 0) : (n -|= 3) _ = p.profile.wheel(drag.start.x, drag.start.y, if (rows > 0) -1 else 1);
+                var n = @abs(steps);
+                while (n > 0) : (n -= 1) _ = p.profile.wheel(drag.start.x, drag.start.y, if (steps > 0) -1 else 1);
             },
         }
     }
@@ -1797,6 +1803,31 @@ pub const Panel = struct {
         try s.node(ids.alloc).set(.text, .{ .literal = "Allocs -" });
     }
 
+    const Home = struct { before: [windows.max_windows]kit.window.Rect, after: [windows.max_windows]kit.window.Rect };
+
+    /// Puts back the rectangles the last pull into the canvas moved, except the ones the user has moved since.
+    fn restoreHome(p: *Panel) void {
+        const home = p.home orelse return;
+        p.home = null;
+        for (p.set.items, 0..) |*w, i| if (std.meta.eql(w.state.rect, home.after[i])) {
+            w.state.rect = home.before[i];
+        };
+    }
+
+    /// The layout file's bytes: the user's rectangles, not the ones squeezed into a touch canvas.
+    pub fn writeLayout(p: *Panel, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const home = p.home orelse return p.set.write(w);
+        var shown: [windows.max_windows]kit.window.Rect = undefined;
+        for (p.set.items, 0..) |*win, i| {
+            shown[i] = win.state.rect;
+            if (std.meta.eql(win.state.rect, home.after[i])) win.state.rect = home.before[i];
+        }
+        defer for (p.set.items, 0..) |*win, i| {
+            win.state.rect = shown[i];
+        };
+        try p.set.write(w);
+    }
+
     /// Follows the surface, the touch layout and the soft keyboard: a new size makes a new target, and any of them changes the
     /// canvas the windows live in.
     fn syncView(p: *Panel, ctx: *Context) !void {
@@ -1815,6 +1846,9 @@ pub const Panel = struct {
         p.touch = p.want_touch;
         p.zoom = p.want_zoom;
         p.inset = inset;
+        p.restoreHome();
+        var before: [windows.max_windows]kit.window.Rect = undefined;
+        for (p.set.items, 0..) |w, i| before[i] = w.state.rect;
         p.set.grip_band_out = if (p.touch) touch_grip else kit.window.grip_out;
         p.set.grip_band_in = if (p.touch) touch_grip else kit.window.grip_in;
         const pixels: [2]f32 = .{ @floatFromInt(width), @as(f32, @floatFromInt(height)) - inset };
@@ -1829,6 +1863,11 @@ pub const Panel = struct {
             if (!p.set.customized) w.state.rect = state.rect;
         }
         p.set.fit();
+        if (p.touch and p.set.customized) {
+            var home: Home = .{ .before = before, .after = undefined };
+            for (p.set.items, 0..) |w, i| home.after[i] = w.state.rect;
+            p.home = home;
+        }
         // A canvas taller than the display (or than the display seen at creation) needs more pooled rows.
         if (canvas[1] > p.grid_pool) {
             p.grid_pool = poolHeight(ctx, canvas[1]);
