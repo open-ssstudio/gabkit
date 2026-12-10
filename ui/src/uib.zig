@@ -141,6 +141,9 @@ pub const ClipKey = struct {
     event: u32,
     /// The particle node to burst (an index like `Track.node`), or `no_index`.
     burst: u32,
+    /// Sound and haptic ids raised as a clip cue when the key is played; zero for none.
+    sound: u32 = 0,
+    haptic: u32 = 0,
 };
 
 pub const Pivot = struct {
@@ -497,7 +500,7 @@ comptime {
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
 const fill_schema_id: u64 = 0x4e52df830a198fa3;
-const clip_schema_id: u64 = 0x088078d0edf53209;
+const clip_schema_id: u64 = 0x558d4fb974e7390a;
 comptime {
     if (version != clip_version) @compileError("pin the schema id of the new wire version");
 }

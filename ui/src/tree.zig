@@ -1109,7 +1109,7 @@ pub const Tree = struct {
         const tween = for (selections) |selection| {
             if (findTransition(t.model, t.nodes[id].state_doc, selection)) |declared| {
                 if (declared.clip.len != 0) clip_hold = clip.holdLength(t, id, declared.clip);
-                break if (declared.instant() or declared.clip.len != 0) null else declared;
+                break if (declared.instant() or declared.clip.len != 0 or t.fx_reduced_motion) null else declared;
             }
         } else null;
         for (t.pending_ids.items, t.pending.items) |target, p| {
@@ -1507,7 +1507,13 @@ pub const Tree = struct {
     /// items of one sequence on one target the latest reached writes. Allocation-free. A value the property rejects
     /// (a negative size from an overshooting ease) is skipped until the next pass; `checkMotionValue` finds an end
     /// value that would be refused.
+    ///
+    /// Under reduced motion (`setReducedMotion`) every bound motion first jumps to its end (an endless one is cancelled where
+    /// it stands), so each lands on its final value in this pass and unbinds.
     pub fn applyMotions(t: *Tree) motion_bind.Applied {
+        if (t.fx_reduced_motion) for (t.binds[0..t.bind_len]) |b| {
+            if (!b.bank.completeRoot(b.handle)) _ = b.bank.cancelRoot(b.handle);
+        };
         var written: usize = 0;
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
@@ -1690,6 +1696,10 @@ pub const Tree = struct {
         t.touchTextFx(true);
     }
 
+    /// The one reduced-motion switch (`Screen.setReducedMotion`). It stands text effects down and makes movement instant:
+    /// a clip plays its `reduced` variant or jumps to its end (`clip.play`), a state transition applies at once, and a
+    /// bound motion jumps to its end at the next `applyMotions`. It is read when a clip or a state starts, so running
+    /// ones are not cut short.
     pub fn setReducedMotion(t: *Tree, on: bool) void {
         if (t.fx_reduced_motion == on) return;
         t.fx_reduced_motion = on;

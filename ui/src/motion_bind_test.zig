@@ -937,3 +937,33 @@ test "placeFlightIcon puts the node on the flight's icon and hides it for real w
     try testing.expect(!r.p().visible);
     try testing.expectEqual(@as(f32, 0), r.screen.runtime.nodes[r.id].paint.dy);
 }
+
+test "reduced motion makes a state transition instant" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    try r.screen.node(0).setState("look", "away");
+    try testing.expect(r.screen.transitioning(null));
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    r.screen.setReducedMotion(true);
+    try r.screen.node(0).setState("look", "home");
+    try testing.expect(!r.screen.transitioning(null));
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    try testing.expectEqual(@as(u8, 255), r.p().alpha);
+    try r.screen.node(0).setState("look", "away");
+    try testing.expect(!r.screen.transitioning(null));
+    try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
+    try testing.expectEqual(@as(u8, 100), r.p().alpha);
+}
+
+test "reduced motion makes a bound motion jump to its end, an endless one stops where it stands" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    r.screen.setReducedMotion(true);
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .x }, 100, .{ .duration = 1 });
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .rotation }, 30, .{ .duration = 1, .delay = 5 });
+    r.frame(0.01);
+    try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
+    try testing.expectEqual(@as(f32, 30), r.p().rotation);
+    try testing.expect(!r.node().motionBound(.{ .property = .x }));
+    try testing.expect(!r.node().motionBound(.{ .property = .rotation }));
+}
