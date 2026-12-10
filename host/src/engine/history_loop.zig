@@ -12,6 +12,7 @@ const Agent = host.agent.Agent;
 const Writer = std.Io.Writer;
 const Time = @import("../dev_time.zig").Time;
 const Json = host.agent.protocol.Json;
+const bookmarks = host.devtools.bookmarks;
 
 pub const Stop = union(enum) {
     /// After the record that makes this tick.
@@ -761,6 +762,74 @@ pub fn Ops(comptime Loop: type) type {
             return r.reset.count == 0 and r.added.count == 0 and r.dropped.count == 0 and r.renamed.count == 0;
         }
 
+        /// Why `loadImage` refused a file. Nothing was changed for any of these.
+        pub const LoadError = error{ NoHistory, NotAnImage, OtherLayout, BadHistory, LogTooLarge } || gk_world.snapshot.RestoreError || std.mem.Allocator.Error;
+
+        /// Whether the first bytes of an image belong to this World: its layout signature and game build against the running
+        /// game's (the dev tools' bookmark list asks before it offers a file).
+        pub fn inspectPrefix(self: *const Loop, prefix: []const u8) bookmarks.Compat {
+            const p = gk_world.snapshot.peek(prefix) catch return .unreadable;
+            if (!std.mem.eql(u8, p.type_text, gk_world.registry.signature(World))) return .other_layout;
+            return if (p.game_build == self.core.game_build) .ok else .other_build;
+        }
+
+        /// Opens a repro file (or any World image) in the running game, all or nothing: the World, tick and seed become the
+        /// image's, and the history starts again from it, paused in history at the oldest image with the file's log ready to
+        /// replay. A file written by another World layout is refused (`OtherLayout`), as is any file that does not decode;
+        /// the checks run before the World is touched. A plain World image with no history entry restores as `snapshot load`
+        /// does, a cut. The game's `restored` hook runs when the run goes live (Play), as after any rewind. Returns the tick.
+        pub fn loadImage(self: *Loop, image: []const u8) LoadError!u64 {
+            const h = &self.hist;
+            if (!h.on) return error.NoHistory;
+            const info = gk_world.snapshot.inspect(image) catch return error.NotAnImage;
+            const peeked = gk_world.snapshot.peek(image) catch return error.NotAnImage;
+            if (!std.mem.eql(u8, peeked.type_text, gk_world.registry.signature(World))) return error.OtherLayout;
+            const carried = info.state(history.state_name);
+            if (carried) |bytes| {
+                const d = history.decode(bytes) orelse return error.BadHistory;
+                if (history.invalid(&d) != null) return error.BadHistory;
+                if (d.log.len > h.log.buf.len) return error.LogTooLarge;
+                const app = info.state("gk.app") orelse return error.NotAnImage;
+                if (app.len != 16 or std.mem.readInt(u64, app[0..8], .little) != d.header.cursor_tick) return error.BadHistory;
+            }
+            var report: gk_world.RestoreReport = .{};
+            if (carried == null) {
+                try self.restoreWith(image, &report, .{});
+                stopAudio(self);
+                return self.core.tick_count;
+            }
+            const seconds = h.seconds;
+            const depth = h.slots.len;
+            const log_bytes = h.log.buf.len;
+            try self.core.restoreWith(image, &report, .{});
+            setClock(self, self.core.tick_count, self.core.seed);
+            if (self.app.failure != null) self.app.resumeRun();
+            stopAudio(self);
+            h.deinit();
+            const max_bytes = history.History(World).slotBytes(self.core.world) * depth;
+            h.start(self.app.gpa, self.core.world, self.core.tick_count, self.core.seed, self.core.hz, seconds, max_bytes, log_bytes) catch |err| {
+                log(self, "history: the bookmark loaded, but the history could not start again ({s}); it is off for this run", .{@errorName(err)});
+                return err;
+            };
+            load(self, image, &report);
+            return self.core.tick_count;
+        }
+
+        /// Opens a bookmark file in place (`loadImage`), then rewinds to `tick` (the moment it was saved; the head when null)
+        /// inside the loaded window. Paused in history, like Back; Play branches. Returns the tick the game is at.
+        pub fn loadFile(self: *Loop, file: []const u8, tick: ?u64) anyerror!u64 {
+            const gpa = self.app.gpa;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, gpa, .limited(1 << 30));
+            defer gpa.free(bytes);
+            _ = try loadImage(self, bytes);
+            const h = &self.hist;
+            if (tick) |t| _ = try rewind(self, std.math.clamp(t, h.from(), h.head_tick)) else _ = try replayTo(self, null, false, false);
+            // The dev tools' own "the World was written" check must not undo or cut what a load just set.
+            h.no_cut = true;
+            return self.core.tick_count;
+        }
+
         /// Takes the `gk.history` entry of the image the run was restored from (a live restart or a repro file), with
         /// the restore's report. The history was started on the restored World.
         pub fn load(self: *Loop, image: []const u8, report: *const gk_world.RestoreReport) void {
@@ -889,7 +958,7 @@ pub fn Ops(comptime Loop: type) type {
             if (comptime host.devtools.enabled) if (self.app.get(@import("defaults.zig").devtools)) |state| if (state.initialised) {
                 const dev = &state.dev;
                 const world: [*]const u8 = @ptrCast(self.core.world);
-                dev.history = .{ .userdata = self, .back = hookBack, .live = hookLive, .status = hookStatus, .before = hookBefore, .written = hookWritten, .world = world[0..@sizeOf(World)], .in_history = hookHeld, .save = hookSave };
+                dev.history = .{ .userdata = self, .back = hookBack, .live = hookLive, .status = hookStatus, .before = hookBefore, .written = hookWritten, .world = world[0..@sizeOf(World)], .in_history = hookHeld, .save = hookSave, .inspect = hookInspect, .load = hookLoad };
                 try dev.commands.add(.{ .name = "rewind", .doc = "Rewind to tick T (or -N ticks), paused in history; Play branches", .example = "rewind -60", .args = &.{.{ .name = "tick", .type = "i64" }}, .context = self, .invoke = cmdRewind });
                 try dev.commands.add(.{ .name = "replay", .doc = "Replay the history to tick T, or to the head with no argument", .example = "replay", .args = &.{.{ .name = "tick", .type = "u64" }}, .context = self, .invoke = cmdReplay });
             };
@@ -941,6 +1010,15 @@ pub fn Ops(comptime Loop: type) type {
             const io = std.Io.Threaded.global_single_threaded.io();
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = bytes });
             return self.hist.cursor_tick;
+        }
+
+        fn hookInspect(userdata: *anyopaque, prefix: []const u8) bookmarks.Compat {
+            return inspectPrefix(loopOf(userdata), prefix);
+        }
+
+        /// A bookmark's jump (`loadFile`).
+        fn hookLoad(userdata: *anyopaque, file: []const u8, tick: ?u64) anyerror!u64 {
+            return loadFile(loopOf(userdata), file, tick);
         }
 
         fn hookHeld(userdata: *anyopaque) bool {
