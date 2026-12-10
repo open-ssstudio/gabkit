@@ -7,6 +7,7 @@ const text = @import("gk_ui_text_api");
 const draw = @import("draw.zig");
 const transition = @import("transition.zig");
 const motion_bind = @import("motion_bind.zig");
+const clip = @import("clip.zig");
 const text_fx = @import("text_fx.zig");
 const Allocator = std.mem.Allocator;
 /// The high 32 bits store a generation. Authored nodes use generation zero.
@@ -283,6 +284,8 @@ pub const Tree = struct {
     /// Motions bound to node properties (`bindMotion`), oldest first. Empty until `reserveMotionBinds` sizes it.
     binds: []motion_bind.Bind = &.{},
     bind_len: usize = 0,
+    /// Clip players and their events (clip.zig). Allocated once when the model has a clip; empty otherwise.
+    clips: clip.Table = .{},
     base_values: BaseValues,
     pending: std.ArrayList(schema.Node) = .empty,
     pending_ids: std.ArrayList(Index) = .empty,
@@ -388,6 +391,8 @@ pub const Tree = struct {
         else
             &.{};
         errdefer if (tweens.len != 0) a.free(tweens);
+        var clips: clip.Table = if (with_tweens) try clip.Table.init(a, model) else .{};
+        errdefer clips.deinit(a);
         var t: Tree = .{
             .a = a,
             .model = model,
@@ -398,6 +403,7 @@ pub const Tree = struct {
             .identity = next_identity.fetchAdd(1, .monotonic),
             .pending_index = pending_index,
             .tweens = tweens,
+            .clips = clips,
             .base_values = base_values,
             .node_capacity = nodes.len,
             .pending_capacity = nodes.len,
@@ -440,6 +446,7 @@ pub const Tree = struct {
         if (t.tweens.len != 0) t.a.free(t.tweens);
         t.unbindMotions();
         if (t.binds.len != 0) t.a.free(t.binds);
+        t.clips.deinit(t.a);
         t.base_values.deinit(t.a);
         t.layout_dirty.deinit(t.a);
         t.paint_dirty.deinit(t.a);
@@ -606,6 +613,7 @@ pub const Tree = struct {
         t.recycle(root);
         t.dropStaleTweens();
         t.dropStaleBinds();
+        clip.dropStale(t);
         t.dropRemoved(&t.layout_dirty);
         t.dropRemoved(&t.paint_dirty);
         t.structureChanged(parent);
@@ -1077,12 +1085,20 @@ pub const Tree = struct {
             t.cancelTween(written, write.prop);
             if (write.prop == .layout) t.cancelTween(written, .gap);
         }
+        // A transition that names a clip applies the state's values at once and plays the clip over them.
         const tween = for (selections) |selection| {
-            if (findTransition(t.model, t.nodes[id].state_doc, selection)) |declared| break if (declared.instant()) null else declared;
+            if (findTransition(t.model, t.nodes[id].state_doc, selection)) |declared|
+                break if (declared.instant() or declared.clip.len != 0) null else declared;
         } else null;
         for (t.pending_ids.items, t.pending.items) |target, p| {
             if (tween) |spec| t.commitTween(target, spec, p) else t.commit(target, t.nodes[target].p, p);
         }
+        if (t.clips.players.len != 0) for (selections) |selection| {
+            const canonical = canonicalSelection(t.model, t.nodes[id].state_doc, selection) orelse continue;
+            const declared = findTransition(t.model, t.nodes[id].state_doc, selection);
+            const name = if (declared) |d| (if (d.clip.len != 0) d.clip else null) else null;
+            clip.selectState(t, id, canonical.category, name);
+        };
     }
 
     /// Commit a state's values, starting a tween for each property that interpolates and applying the rest now.
@@ -1152,6 +1168,7 @@ pub const Tree = struct {
     fn cancelTween(t: *Tree, node: Id, prop: schema.Property) void {
         t.cancelTransition(node, prop);
         t.cancelBinds(node, .{ .property = prop });
+        clip.release(t, node, clip.propertyBits(prop), null);
     }
 
     fn cancelTransition(t: *Tree, node: Id, prop: schema.Property) void {
@@ -1241,6 +1258,7 @@ pub const Tree = struct {
             try t.nodes[index].owned_strings[2].ensureTotalCapacity(t.a, 7);
         if (!bank.hold(handle)) return error.BindingCapacity;
         if (target == .property) t.cancelTransition(node_id, target.property);
+        clip.release(t, node_id, clip.bindBits(channel), null);
         t.replaceBinds(node_id, channel, bank, handle);
         t.binds[t.bind_len] = .{ .bank = bank, .handle = handle, .node = node_id, .target = target, .shape = source.shape, .size = source.size };
         t.bind_len += 1;
@@ -1469,7 +1487,7 @@ pub const Tree = struct {
 
     /// The paint transform rejects a zero scale (it cannot be inverted), so a motion that shrinks to nothing ends on the
     /// smallest scale instead of stopping a frame short.
-    fn nonZeroScale(v: f32) f32 {
+    pub fn nonZeroScale(v: f32) f32 {
         const smallest = 1e-4;
         return if (@abs(v) < smallest) std.math.copysign(@as(f32, smallest), v) else v;
     }
@@ -1520,6 +1538,8 @@ pub const Tree = struct {
         running: usize,
         /// Tweens that reached their target during the step.
         finished: usize,
+        /// Clips still playing after the step (`Screen.step` fills it).
+        clips: usize = 0,
     };
 
     /// Advance every tween by `dt` seconds and write the blended values through the ordinary property path.
@@ -1921,6 +1941,7 @@ pub const Tree = struct {
         const id = t.slot(node_id) orelse return error.UnknownNode;
         try validatePaint(transform);
         t.cancelPaintBinds(node_id);
+        clip.release(t, node_id, clip.all_paint_bits, null);
         t.storePaint(id, transform);
     }
 
@@ -1962,6 +1983,7 @@ pub const Tree = struct {
             keep += 1;
         }
         t.bind_len = keep;
+        clip.release(t, node_id, clip.paintBits(channels), null);
         t.storePaint(id, p);
     }
 
@@ -1978,6 +2000,54 @@ pub const Tree = struct {
         if (moved) {
             if (n.parent) |parent| t.markInk(parent);
         }
+    }
+
+    /// Clip playback writes a property through the ordinary path (layout and paint invalidation as for `set`) without
+    /// taking it over from itself. A value the property refuses (a ring that overshoots a size) is skipped.
+    pub fn clipWriteProperty(t: *Tree, index: Index, prop: schema.Property, value: schema.Value) void {
+        if (prop == .alpha) {
+            // Any byte is a valid alpha and it changes nothing but paint: what `commit` does for it, without the
+            // node-wide validation and comparison (a fade writes it every frame).
+            const n = &t.nodes[index];
+            if (n.p.alpha == value.byte) return;
+            n.p.alpha = value.byte;
+            t.revision +%= 1;
+            t.markPaint(index);
+            return;
+        }
+        if (!schema.validValue(prop, value)) return;
+        t.setResolvedValue(index, prop, value) catch {};
+    }
+
+    pub fn clipWritePaint(t: *Tree, index: Index, transform: PaintTransform) void {
+        validatePaint(transform) catch return;
+        t.storePaint(index, transform);
+    }
+
+    /// A clip starting on node `node` takes the values `bits` (of `target`) from every other writer: a running state
+    /// transition, the motions bound to them and other clips.
+    pub fn clipClaim(t: *Tree, node: Id, target: schema.ClipTarget, bits: u32, player: usize) void {
+        switch (target) {
+            .alpha => t.cancelTransition(node, .alpha),
+            .visible => t.cancelTransition(node, .visible),
+            .fill_amount => t.cancelTransition(node, .fill_amount),
+            .tile_offset => t.cancelTransition(node, .tile_offset),
+            .w => t.cancelTransition(node, .w),
+            .h => t.cancelTransition(node, .h),
+            else => {},
+        }
+        var keep: usize = 0;
+        for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            if (b.node == node and clip.bindBits(b.target.channel()) & bits != 0) {
+                endBind(b, .cancel);
+                continue;
+            }
+            t.binds[keep] = b;
+            keep += 1;
+        }
+        t.bind_len = keep;
+        clip.release(t, node, bits, player);
     }
 
     pub fn setDynamicPaint(t: *Tree, node_id: Id, hint: schema.DynamicPaint) Error!void {

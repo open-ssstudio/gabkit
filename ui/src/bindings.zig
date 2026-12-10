@@ -77,6 +77,15 @@ fn body(a: Allocator, model: uib.Model) ![]const u8 {
                 \\            const Self = @This();
                 \\
             );
+            // A component's `Nodes` has the item as its base, so `play` plays the clip on that item.
+            if (doc.clip_names.len != 0) try w.writeAll(
+                \\            pub fn play(self: Self, clip: Clip, options: ui.host.clip.Options) ui.host.clip.Error!ui.host.clip.Handle {
+                \\                var o = options;
+                \\                if (self.base != 0) o.on = self.base;
+                \\                return self.screen.play(clip, o);
+                \\            }
+                \\
+            );
             try writeNode(a, w, &t, 0, "");
             try w.writeAll("        };\n    };\n");
         }

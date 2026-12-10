@@ -170,7 +170,8 @@ the runtime references it, so a build that never names it does not contain it; t
   overwrote carries that state's value (the replayed selection gives the same result); a `text` the sources or a state
   put there, such as a localized template with its key, is not carried and stays the new source's. A node that showed a
   texture set at runtime (`setTexture` with a `registerTexture` name, or any name absent from the new model) keeps
-  the source's texture and counts in `dropped`: call `setTexture` again in the callback.
+  the source's texture and counts in `dropped`: call `setTexture` again in the callback. Running clips play on by name
+  at the same time and under the same handle ("Playing clips").
 - **What does not, so re-do it in the callback:** runtime items (`addItem`, counted in `Report.items_dropped`), the
   `reserve*` capacities and `reserveTransitions`, runtime textures (`registerTexture`) and nodes pointing at them,
   `setDynamicPaint`, tweens in flight, and any node id the game cached. When `report.structure_changed` is set (a node
@@ -1453,9 +1454,9 @@ mirrored. Text and empty nodes reject a flip: a mirrored glyph is never what a l
 
 ### Clips
 
-A clip is a named animation of a document's nodes, written in the `.ui.zon` file and baked into the `.uib` (v13). M1
-covers the format and the bake: the loaded model holds the baked clips (`uib.Document.clips(model)`), and the generated
-bindings name them. Playing them is a later milestone.
+A clip is a named animation of a document's nodes, written in the `.ui.zon` file and baked into the `.uib` (v13). The
+loaded model holds the baked clips (`uib.Document.clips(model)`), the generated bindings name them, and a screen plays
+them ("Playing clips" below).
 
 ```zig
 .events = .{ "land", "chime" },
@@ -1538,6 +1539,76 @@ base's clips.
 
 **Bindings.** A document with clips gets `pub const Clip = enum(u32) { ... }`, and one with events gets
 `pub const Event = enum(u32) { ... }`, in authoring order. `Clip` lists only the clips that play on their own. Both are part of the bindings' structure hash.
+A component with clips also gets `Nodes.play(clip, options)`, which plays the clip on that instance or item.
+
+### Playing clips
+
+```zig
+const h = try screen.play(ui_hud.Clip.open, .{});      // the screen's own clip
+_ = screen.step(dt);                                     // every frame: transitions and clips
+while (screen.pollClipEvent()) |ev| switch (ev.kind) {
+    .key => if (ev.event == @intFromEnum(ui_hud.Event.land)) audio.play(.thud),
+    .ended => {},
+};
+try card.play(ui_card.Clip.pop, .{});                    // a component's clip on one instance or item
+try screen.seek(h, 0.5, .{});                            // scrub; keys are reported only with .events = true
+_ = screen.stop(h, true);                                // stop and put back the authored values
+```
+
+`Screen.play(clip, options)` takes a generated `Clip` (or its integer id) and returns a `clip.Handle`; `playNamed` takes the
+name, for tools without bindings. `Options` sets `start_at` (seconds), `speed` (negative plays backwards), `loops` (null
+keeps the clip's own; 0 repeats for ever) and `on`, the root node of a component instance or runtime item whose
+document's clip to play. A handle then takes `pause`, `unpause` (`resume` is a Zig keyword), `seek`, `setSpeed`, `reverse`,
+`skip` (jump to the end, reporting the keys in between marked `skipped`), `stop(restore)`, `clipTime` and `clipStatus`.
+A stale handle returns `error.InvalidHandle` (null or false for the queries and `stop`).
+
+**Evaluation.** A clip's pose is a pure function of its time: stepping to a time and seeking to it write the same values,
+and a shake draws from GabKit's `Rng` seeded by the block and the sample, so it repeats on every run and seek. Rings are
+`amount * sin(tau * hz * t) * e^(-t / decay)` and wobbles a sine through `gk_dmath`; tweens use `gk_motion`'s easing and
+curves. Clips run on the screen's own track table, not through `gk_motion.Motions`. Each track keeps a cursor on its
+current block, so a frame walks no block lists; a track writes its node only when its value changed, and a track before
+its first block or after its last one writes nothing at all. Paint targets compose into `PaintTransform` (scale and
+squash together, about the clip's pivot) and never lay the screen out; property targets go through the same validated
+write as `Screen.set`.
+
+**Writers.** The writer that started last owns the values it keys: a clip takes them from a running state transition,
+from motions bound to them (`bindMotion`) and from other clips; a later bind, transition, `setPaintTransform` or
+`setPaintChannels` on those values takes them back from the clip. A clip that ends holds its end values (`.held`, no cost
+per frame) until it is stopped or another writer takes them. `stop(h, true)` writes back the values the clip found when
+it started: the authored screen for property targets, rest (no offset, scale 1, no rotation or tint) for paint targets.
+
+**Events.** Keys and ends are queued like motion events and polled with `pollClipEvent` after `step`. A step that passes
+several keys reports each once, in order (latest first when playing backwards), and loops report their keys on every
+pass. `seek` reports nothing unless asked. A key's `burst` starts that particle node: `gk_ui_fx.Fx.step` plays the bursts
+the clips queued since the last step. The queue holds 32 events by default (`reserveClips`); the oldest is dropped when it
+is full.
+
+**States.** A transition in `.transitions` may name a clip in place of `duration_ms`, `delay_ms` and `ease`
+(`.shown = .{ .clip = "drop" }`; the bake refuses both at once, and a clip that is not one of the document's own). The state's
+patches apply at once and the clip plays from there; selecting another state of the same category stops it with
+`restore` before the new state applies. `TransitionStep.clips` says whether any clip still plays.
+
+**Capacity.** A screen whose project has clips holds 16 players and 32 events, allocated with the screen;
+`reserveClips(players, events)` grows them during setup. Nothing allocates after that: `play` past the limit returns
+`error.CapacityExceeded` (a held clip's slot is reused first). Removing an item stops its clips.
+
+**Hot reload.** A reload replays each running clip by name on the new tree at the same time, speed, pause state and handle,
+without events; a clip the edit removed is dropped with a log line.
+
+**Reduced motion.** The `reduced` clip is not played yet (M8); `clip.play` marks the spot.
+
+Measured with `zig build bench -- --clips` (ReleaseFast, i5-13600KF, 60 Hz steps, four tracks per clip: an eased offset, a
+scale ring, an alpha tween and a rotation wobble; user-space instructions summed over the core and atom PMUs, GKIT-D94):
+
+| Clips | ns per frame | Instructions per frame | Bytes per frame |
+|---|---|---|---|
+| 16 | 1,253 | 25,160 | 0 |
+| 64 | 5,007 | 100,403 | 0 |
+| 256 | 20,102 | 401,376 | 0 |
+
+About 1,570 instructions per clip, 390 per track. An alpha write takes a short path (any byte is valid and it only
+repaints); the other property targets go through the full validated write, which costs about 2,000 instructions each.
+`zig build shot -- FILE.uib Screen W H OUT.png FONTS --clip NAME@SECONDS` renders a clip posed at a time.
 
 ### View navigation
 

@@ -16,6 +16,7 @@ const schema = @import("schema.zig");
 const tree = @import("tree.zig");
 const uib = @import("uib.zig");
 const zon = @import("zon.zig");
+const clip = @import("clip.zig");
 
 const log = std.log.scoped(.ui_reload);
 
@@ -40,7 +41,7 @@ pub const Report = struct {
     generation: u32 = 0,
     bake_ns: u64 = 0,
     swap_ns: u64 = 0,
-    /// Selections, runtime writes, paint transforms, offsets and text arguments applied to the new tree.
+    /// Selections, runtime writes, paint transforms, offsets, text arguments and clips applied to the new tree.
     carried: u32 = 0,
     /// Carry-over records with no taker: the node is gone or no longer accepts the value.
     dropped: u32 = 0,
@@ -467,14 +468,23 @@ pub const HotReload = struct {
                 return error.Failed;
             };
             s.runtime.remember = true;
-            // Same bind table size as the old screen, so the game can bind its motions again in the callback.
+            // Same bind and clip tables as the old screen: the game can bind its motions again in the callback, and the
+            // clips move over.
             s.runtime.reserveMotionBinds(old.runtime.binds.len) catch |err| {
+                s.deinit();
+                return err;
+            };
+            s.runtime.clips.reserve(old.runtime.a, @intCast(old.runtime.clips.players.len), @intCast(old.runtime.clips.events.len)) catch |err| {
                 s.deinit();
                 return err;
             };
             news[made] = s;
             made += 1;
         }
+        var players: usize = 0;
+        for (h.entries.items) |e| players = @max(players, e.screen.runtime.clips.players.len);
+        const carried = try gpa.alloc(clip.Carried, players);
+        defer gpa.free(carried);
         // Every new screen exists: only now touch the old ones, so a failed reload leaves them as they were.
         for (h.entries.items, news) |*e, *s| {
             const old = e.screen;
@@ -484,13 +494,22 @@ pub const HotReload = struct {
             if (std.meta.eql(old.view.reference, old_default)) s.view.reference = s.runtime.document.canvas orelse old.view.pixels;
             // Written values are read from the old tree: settle tweens so a mid-flight value is not carried. Motions bound
             // to it end the same way: finite ones at their end value, endless ones where they stand, both carried as
-            // written values. The new screen starts with no bindings, but a table as big as the old one; the game starts
-            // its motions again. This runs before the fallible `carry`, which reads the settled values: if `carry` runs out
-            // of memory the reload fails and the old screens stay in use with their bound motions ended (as their
-            // transitions are) and the end values kept, not with the motions running.
+            // written values. Clips stop with their values restored, so no clip pose is carried as a written value, and
+            // play again on the new tree at the same time. This runs before the fallible `carry`: if it runs out of memory
+            // the reload fails and the old screens stay in use with their bound motions ended, their transitions finished
+            // and their clips stopped.
             old.runtime.settleMotions();
+            const clip_count = clip.takeForReload(&old.runtime, carried);
             _ = old.runtime.finishTransitions(null);
             try carry(&old.runtime, &s.runtime, gpa, &scratch, report);
+            for (carried[0..clip_count]) |c| {
+                if (clip.carryTo(&s.runtime, c)) {
+                    report.carried += 1;
+                } else {
+                    log.info("clip \"{s}\" is gone from \"{s}\": dropped", .{ c.name, e.name });
+                    report.dropped += 1;
+                }
+            }
             e.structure_changed = structureSignature(&old.runtime) != structureSignature(&s.runtime);
         }
         for (h.entries.items, news) |e, *s| {

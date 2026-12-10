@@ -1,0 +1,376 @@
+//! Clip playback (clip.zig): evaluation, events, writers, `then`, loops, states that play clips, hot reload carry.
+const std = @import("std");
+const zon = @import("zon.zig");
+const bake = @import("bake.zig");
+const uib = @import("uib.zig");
+const host = @import("host.zig");
+const tree = @import("tree.zig");
+const clip = @import("clip.zig");
+const bindings = @import("bindings.zig");
+const motion = @import("gk_motion");
+
+const testing = std.testing;
+const a = testing.allocator;
+const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x18";
+
+const source =
+    \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
+    \\  .root = .{ .name = "Root", .children = .{
+    \\    .{ .name = "Box", .size = .{ .w = 40, .h = 40 } },
+    \\    .{ .name = "Bar", .sprite = .{ .tex = "sheet.png" }, .fill = .{ .kind = .from_start } },
+    \\    .{ .name = "Sparks", .particles = .{ .effect = "sparks", .play = false } },
+    \\    .{ .name = "Card", .instance = "Card" },
+    \\  } },
+    \\  .states = .{ .look = .{ .shown = .{ .{ "Box", .x, 5 } }, .hidden = .{ .{ "Box", .x, 0 } }, .plain = .{ .{ "Box", .x, 9 } } } },
+    \\  .transitions = .{ .look = .{ .states = .{ .shown = .{ .clip = "drop" }, .hidden = .{ .clip = "lift" } } } },
+    \\  .events = .{ "land", "done" },
+    \\  .clips = .{
+    \\    .drop = .{
+    \\      .length = 1,
+    \\      .pivots = .{ .Box = .{ 0.5, 1 } },
+    \\      .tracks = .{
+    \\        .{ "Box", .offset_y, .{ .{ .at = 0.2, .dur = 0.4, .from = -100, .to = 0, .ease = .in_quad } } },
+    \\        .{ "Box", .alpha, .{ .{ .dur = 0.5, .to = 100 } } },
+    \\        .{ "Box", .squash, .{ .{ .at = 0.6, .dur = 0.4, .ring = .{ .amount = 0.3, .hz = 3, .decay = 0.12 } } } },
+    \\        .{ "Bar", .fill_amount, .{ .{ .at = 0.5, .to = 0.25 } } },
+    \\      },
+    \\      .keys = .{ .{ .at = 0.6, .event = "land", .burst = "Sparks" }, .{ .at = 1, .event = "done" } },
+    \\      .then = "idle",
+    \\    },
+    \\    .idle = .{ .length = 0.5, .loop = true, .tracks = .{ .{ "Box", .rotation, .{ .{ .dur = 0.5, .wobble = .{ .amount = 5, .hz = 2 } } } } } },
+    \\    .lift = .{ .length = 0.4, .tracks = .{ .{ "Box", .offset_y, .{ .{ .dur = 0.4, .to = -50 } } } } },
+    \\    .shake = .{ .length = 0.5, .tracks = .{ .{ "Box", .offset, .{ .{ .dur = 0.5, .shake = .{ .amount = .{ 4, 4 }, .hz = 30 } } } } } },
+    \\  },
+    \\}
+;
+
+const card =
+    \\.{ .name = "Card", .kind = .component,
+    \\  .root = .{ .name = "Card", .size = .{ .w = 10, .h = 10 }, .children = .{ .{ .name = "Face", .size = .{ .w = 10, .h = 10 } } } },
+    \\  .clips = .{ .pop = .{ .length = 0.2, .tracks = .{ .{ "Face", .scale, .{ .{ .dur = 0.2, .from = 0, .to = 1 } } } } } },
+    \\}
+;
+
+const Fixture = struct {
+    arena: std.heap.ArenaAllocator,
+    bytes: []align(8) u8,
+    project: host.Project,
+    screen: host.Screen,
+
+    fn init(allocator: std.mem.Allocator, sources: []const [:0]const u8) !*Fixture {
+        const f = try a.create(Fixture);
+        errdefer a.destroy(f);
+        f.arena = .init(a);
+        errdefer f.arena.deinit();
+        const model = try bakeModel(&f.arena, sources);
+        f.bytes = try uib.write(a, model);
+        errdefer a.free(f.bytes);
+        f.project = try host.Project.load(a, f.bytes);
+        errdefer f.project.deinit();
+        f.screen = try f.project.create(allocator, "Hud", .{ .pixels = .{ 100, 100 } });
+        return f;
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.screen.deinit();
+        f.project.deinit();
+        a.free(f.bytes);
+        f.arena.deinit();
+        a.destroy(f);
+    }
+
+    fn node(f: *Fixture, path: []const u8) *tree.Node {
+        return &f.screen.runtime.nodes[f.screen.runtime.find(path).?];
+    }
+};
+
+fn bakeModel(arena: *std.heap.ArenaAllocator, sources: []const [:0]const u8) !uib.Model {
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sheet.png", .data = png });
+    const palette = try bake.readPalette(&diag, "palette.json", "{}");
+    const inputs = try arena.allocator().alloc(bake.Input, sources.len);
+    for (sources, inputs, 0..) |text, *input, i| {
+        const path = if (i == 0) "Hud.ui.zon" else try std.fmt.allocPrint(arena.allocator(), "Doc{d}.ui.zon", .{i});
+        input.* = .{ .path = path, .document = try zon.parse(a, path, text, &diag) };
+    }
+    return bake.build(a, &diag, testing.io, tmp.dir, inputs, palette) catch |err| {
+        for (diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+        return err;
+    };
+}
+
+fn bakeErrors(arena: *std.heap.ArenaAllocator, text: [:0]const u8) ![]const []const u8 {
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sheet.png", .data = png });
+    const palette = try bake.readPalette(&diag, "palette.json", "{}");
+    const inputs = try arena.allocator().alloc(bake.Input, 2);
+    inputs[0] = .{ .path = "Hud.ui.zon", .document = try zon.parse(a, "Hud.ui.zon", text, &diag) };
+    inputs[1] = .{ .path = "Card.ui.zon", .document = try zon.parse(a, "Card.ui.zon", card, &diag) };
+    if (bake.build(a, &diag, testing.io, tmp.dir, inputs, palette)) |_| return &.{} else |err| switch (err) {
+        error.BakeFailed => return diag.messages.items,
+        else => return err,
+    }
+}
+
+const Clip = enum(u32) { drop, idle, lift, shake };
+
+fn approx(expected: f32, actual: f32) !void {
+    try testing.expectApproxEqAbs(expected, actual, 1e-4);
+}
+
+test "a clip's pose is a function of its time: stepping and seeking agree, before a tween its start holds" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const box = f.node("Box");
+    const h = try s.play(Clip.drop, .{});
+    // At 0 the offset tween (from 0.2) holds its `from`; the alpha tween captures the authored 255.
+    try approx(-100, box.paint.dy);
+    try testing.expectEqual(@as(u8, 255), box.p.alpha);
+    try testing.expectEqual(@as(?[2]f32, .{ 0.5, 1 }), box.paint.pivot);
+    var stepped: [20][3]f32 = undefined;
+    for (&stepped) |*row| {
+        _ = s.step(0.02);
+        row.* = .{ box.paint.dy, @floatFromInt(box.p.alpha), box.paint.sy };
+    }
+    try approx(0.4, s.clipTime(h).?);
+    // The in_quad tween at 0.4: halfway through its time, a quarter of its way.
+    try approx(-75, box.paint.dy);
+    for (stepped, 1..) |row, i| {
+        try s.seek(h, @as(f32, @floatFromInt(i)) * 0.02, .{});
+        try approx(row[0], box.paint.dy);
+        try approx(row[1], @floatFromInt(box.p.alpha));
+        try approx(row[2], box.paint.sy);
+    }
+    // The ring is gk_motion's: squash 1 + 0.3 * wobble, as height times it.
+    try s.seek(h, 0.7, .{});
+    const w = 1 + 0.3 * motion.wobble(0.1, 3, 0.12);
+    try approx(w, box.paint.sy);
+    try approx(1 / w, box.paint.sx);
+    // A step applies at its time and not before.
+    try approx(f.node("Bar").p.fill.?.amount, 0.25);
+    try s.seek(h, 0.3, .{});
+    try approx(1, f.node("Bar").p.fill.?.amount);
+}
+
+test "keys are reported once each in order, backwards in reverse, and a skip marks the rest skipped" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const h = try s.play(Clip.drop, .{});
+    _ = s.step(0.5);
+    try testing.expect(s.pollClipEvent() == null);
+    _ = s.step(0.25);
+    const land = s.pollClipEvent().?;
+    try testing.expectEqual(clip.EventKind.key, land.kind);
+    try testing.expectEqual(@as(u32, 0), land.event);
+    try testing.expectEqual(f.screen.runtime.find("Sparks"), land.burst);
+    try testing.expectEqualSlices(tree.Id, &.{f.screen.runtime.find("Sparks").?}, s.runtime.clips.takeBursts());
+    try testing.expect(s.pollClipEvent() == null);
+    // Backwards over the key reports it again; a seek reports nothing unless asked.
+    try s.reverse(h);
+    _ = s.step(0.25);
+    try testing.expectEqual(@as(u32, 0), s.pollClipEvent().?.event);
+    try s.seek(h, 0.9, .{});
+    try testing.expect(s.pollClipEvent() == null);
+    try s.seek(h, 0.5, .{ .events = true });
+    try testing.expectEqual(@as(u32, 0), s.pollClipEvent().?.event);
+    try s.setSpeed(h, 1);
+    try s.skip(h);
+    const skipped = [_]clip.Event{ s.pollClipEvent().?, s.pollClipEvent().?, s.pollClipEvent().? };
+    try testing.expect(skipped[0].skipped and skipped[0].event == 0);
+    try testing.expect(skipped[1].skipped and skipped[1].event == 1);
+    try testing.expectEqual(clip.EventKind.ended, skipped[2].kind);
+    // `then` started the looping idle clip under the same handle.
+    try testing.expectEqual(clip.Status.playing, s.clipStatus(h).?);
+    _ = s.step(1.2);
+    try approx(0.2, s.clipTime(h).?);
+}
+
+test "an ended clip holds at no cost, and a paused or finished track writes nothing" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const h = try s.play(Clip.lift, .{});
+    _ = s.step(0.5);
+    try testing.expectEqual(clip.Status.held, s.clipStatus(h).?);
+    try approx(-50, f.node("Box").paint.dy);
+    try testing.expectEqual(clip.EventKind.ended, s.pollClipEvent().?.kind);
+    const revision = s.runtime.revision;
+    _ = s.step(0.1);
+    try testing.expectEqual(revision, s.runtime.revision);
+    // Played backwards from the end it plays again.
+    try s.reverse(h);
+    _ = s.step(0.2);
+    try approx(-25, f.node("Box").paint.dy);
+    try s.pause(h);
+    const paused = s.runtime.revision;
+    _ = s.step(0.1);
+    try testing.expectEqual(paused, s.runtime.revision);
+    try s.unpause(h);
+    _ = s.step(0.3);
+    try approx(0, f.node("Box").paint.dy);
+    try testing.expect(s.stop(h, true));
+    try testing.expect(!s.stop(h, true));
+    try testing.expectError(error.InvalidHandle, s.pause(h));
+}
+
+test "the writer started last wins: a clip takes a value from a bind and a state, and gives it up to later ones" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const id = s.runtime.find("Box").?;
+    var bank = try motion.Motions.init(a, .{ .capacity = 4, .event_capacity = 4 });
+    defer bank.deinit(a);
+    try s.reserveMotionBinds(4);
+    _ = try s.node(id).tweenTo(&bank, .paint_offset, .{ 0, 30 }, .{ .duration = 1 });
+    try testing.expect(s.node(id).motionBound(.paint_offset));
+    const h = try s.play(Clip.lift, .{});
+    try testing.expect(!s.node(id).motionBound(.paint_offset));
+    _ = s.step(0.2);
+    try approx(-25, s.runtime.nodes[id].paint.dy);
+    // A direct write takes the offset back; the clip no longer moves it, and a restore leaves it alone.
+    try s.node(id).setPaintChannels(.{ .offset = true }, .{ .dy = 7 });
+    _ = s.step(0.1);
+    try approx(7, s.runtime.nodes[id].paint.dy);
+    // A later clip on the same value takes it from an earlier one.
+    const first = try s.play(Clip.drop, .{});
+    const second = try s.play(Clip.lift, .{ .start_at = 0.4 });
+    _ = s.step(0.1);
+    try approx(-50, s.runtime.nodes[id].paint.dy);
+    // The first still owns alpha and squash; stopping it with restore puts alpha back, not the offset.
+    try testing.expect(s.stop(first, true));
+    try testing.expectEqual(@as(u8, 255), s.runtime.nodes[id].p.alpha);
+    try approx(-50, s.runtime.nodes[id].paint.dy);
+    try testing.expect(s.stop(second, true));
+    try approx(0, s.runtime.nodes[id].paint.dy);
+    _ = h;
+}
+
+test "a state that names a clip plays it, and another state of the category interrupts it" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const box = f.node("Box");
+    try s.node(0).setState("look", "shown");
+    try approx(5, box.p.offset[0]);
+    try approx(-100, box.paint.dy);
+    _ = s.step(0.5);
+    try testing.expect(box.p.alpha < 255);
+    // The lift clip takes the offset; the drop clip stops and puts the alpha it still owned back.
+    try s.node(0).setState("look", "hidden");
+    try testing.expectEqual(@as(u8, 255), box.p.alpha);
+    _ = s.step(0.4);
+    try approx(-50, box.paint.dy);
+    // A state without a clip stops the lift clip and the offset goes back to rest.
+    try s.node(0).setState("look", "plain");
+    try approx(0, box.paint.dy);
+    try approx(9, box.p.offset[0]);
+    try testing.expectEqual(@as(usize, 0), s.runtime.clips.live);
+}
+
+test "a component's clip plays on an item through the generated play, and a removed item drops it" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    try s.reserve("Card", 2);
+    const item = try s.addItem(0, "Card");
+    const face = try s.runtime.itemNode(item, 1);
+    const h = try s.playNamed("pop", .{ .on = item });
+    try approx(1e-4, s.runtime.readNode(face).?.paint.sx);
+    _ = s.step(0.1);
+    try approx(0.5, s.runtime.readNode(face).?.paint.sx);
+    // The static instance of the component plays it too.
+    _ = try s.playNamed("pop", .{ .on = s.runtime.find("Card").? });
+    try s.removeItem(item);
+    try testing.expect(s.clipStatus(h) == null);
+    try testing.expectError(error.UnknownClip, s.playNamed("pop", .{}));
+    try testing.expectError(error.UnknownNode, s.playNamed("pop", .{ .on = s.runtime.find("Box").? }));
+}
+
+test "a shake is the same at every seek, loops wrap and report their keys every pass" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    const box = f.node("Box");
+    const h = try s.play(Clip.shake, .{ .loops = 3 });
+    _ = s.step(0.13);
+    const at = .{ box.paint.dx, box.paint.dy };
+    try testing.expect(at[0] != 0 and @abs(at[0]) <= 4);
+    try s.seek(h, 0.4, .{});
+    try s.seek(h, 0.13, .{});
+    try testing.expectEqual(at, .{ box.paint.dx, box.paint.dy });
+    _ = s.step(1.5);
+    try testing.expectEqual(clip.Status.held, s.clipStatus(h) orelse .held);
+    const drop = try s.play(Clip.drop, .{ .loops = 0 });
+    _ = s.step(2.75);
+    var lands: usize = 0;
+    while (s.pollClipEvent()) |e| lands += @intFromBool(e.kind == .key and e.event == 0 and e.handle.slot == drop.slot);
+    try testing.expectEqual(@as(usize, 3), lands);
+}
+
+test "clips step with no allocation once the screen exists" {
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    const f = try Fixture.init(counting.allocator(), &.{ source, card });
+    defer f.deinit();
+    const s = &f.screen;
+    var before: [2]usize = undefined;
+    for (0..3) |pass| {
+        // The first pass warms the state selection's scratch lists.
+        if (pass == 1) before = .{ counting.allocations, counting.resize_index };
+        const h = try s.play(Clip.drop, .{});
+        for (0..120) |_| {
+            _ = s.step(1.0 / 60.0);
+            while (s.pollClipEvent()) |_| {}
+            _ = s.runtime.clips.takeBursts();
+        }
+        try s.seek(h, 0.3, .{ .events = true });
+        try s.reverse(h);
+        _ = s.step(0.2);
+        try s.node(0).setState("look", "shown");
+        _ = s.step(0.3);
+        try s.node(0).setState("look", "hidden");
+        _ = s.step(0.5);
+        _ = s.stop(h, true);
+    }
+    try testing.expectEqual(before, [2]usize{ counting.allocations, counting.resize_index });
+}
+
+test "a transition clip must name a clip of its document and take no duration; it round trips the binary" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const timed = try bakeErrors(&arena,
+        \\.{ .name = "Hud", .kind = .screen, .root = .{ .name = "Root" },
+        \\  .states = .{ .look = .{ .on = .{}, .off = .{} } },
+        \\  .transitions = .{ .look = .{ .states = .{ .off = .{ .clip = "c", .duration_ms = 5 } } } },
+        \\  .clips = .{ .c = .{ .length = 1 } },
+        \\}
+    );
+    try testing.expectEqual(@as(usize, 1), timed.len);
+    try testing.expect(std.mem.indexOf(u8, timed[0], ".transitions.look.states.off: a transition with a clip takes no duration_ms") != null);
+    const unknown = try bakeErrors(&arena,
+        \\.{ .name = "Hud", .kind = .screen, .root = .{ .name = "Root" },
+        \\  .states = .{ .look = .{ .on = .{}, .off = .{} } },
+        \\  .transitions = .{ .look = .{ .default = .{ .clip = "nope" } } },
+        \\  .clips = .{ .c = .{ .length = 1 } },
+        \\}
+    );
+    try testing.expectEqual(@as(usize, 1), unknown.len);
+    try testing.expect(std.mem.indexOf(u8, unknown[0], ".transitions.look.default: no clip 'nope'") != null);
+    const model = try bakeModel(&arena, &.{ source, card });
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    const back = try uib.read(a, arena.allocator(), bytes);
+    const hud = back.documents[for (back.documents, 0..) |d, i| {
+        if (std.mem.eql(u8, d.name, "Hud")) break i;
+    } else unreachable];
+    try testing.expectEqualStrings("drop", hud.states[0].states[0].transition.?.clip);
+    // The generated bindings give each document with clips a typed `play`.
+    const generated = try bindings.generate(a, back, 0);
+    defer a.free(generated);
+    try testing.expect(std.mem.indexOf(u8, generated, "pub fn play(self: Self, clip: Clip") != null);
+}
