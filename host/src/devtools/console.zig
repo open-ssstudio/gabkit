@@ -300,7 +300,9 @@ pub const State = struct {
                 if (touch) |notify| if (notify.failed) |failed| failed(notify.context);
                 state.logAs(.@"error", .cmd, if (err == error.OverridesChanged) "OverridesChanged: file edited on disk. Wait for reload before saving again." else @errorName(err));
                 var corrected: [line_bytes]u8 = undefined;
-                if (state.didYouMean(registry, line, &corrected)) |better| {
+                // A World path failure is logged by `worldEdit`, not thrown, so no tunable is suggested for one.
+                const typo = err == error.UnknownCommand or err == error.UnknownPath or err == error.InvalidEnumTag or err == error.InvalidValue;
+                if (if (typo) state.didYouMean(registry, line, &corrected) else null) |better| {
                     var hint: [line_bytes + 16]u8 = undefined;
                     state.logAs(.info, .cmd, std.fmt.bufPrint(&hint, "Did you mean: {s}", .{better}) catch better);
                 }
@@ -424,13 +426,9 @@ pub const State = struct {
     pub fn hints(state: *State, registry: *tune.Registry, line: []const u8, out: *Hints) void {
         out.* = .{};
         const parsed = tokenize(line) orelse return;
-        var current: []const u8 = if (parsed.trailing_space) "" else parsed.items[parsed.count - 1];
+        const current: []const u8 = if (parsed.trailing_space) "" else parsed.items[parsed.count - 1];
         const before = parsed.items[0 .. parsed.count - @intFromBool(!parsed.trailing_space)];
-        var start = if (parsed.trailing_space) line.len else @intFromPtr(current.ptr) - @intFromPtr(line.ptr);
-        if (current.len != 0 and current[0] == '"') {
-            current = current[1..];
-            start += 1;
-        }
+        const start = if (parsed.trailing_space) line.len else @intFromPtr(current.ptr) - @intFromPtr(line.ptr);
         out.token_start = start;
         out.token = current;
         const which = slotFor(state, registry, before);
@@ -469,6 +467,7 @@ pub const State = struct {
     fn feed(state: *const State, registry: *tune.Registry, which: Slot, sink: anytype) void {
         switch (which) {
             .none, .arguments => {},
+            .game_commands => for (state.commands[0..state.command_count]) |cmd| sink.add(cmd.name),
             .commands => {
                 for (&builtins) |name| sink.add(name);
                 if (state.world != null) for ([_][]const u8{ "spawn", "despawn" }) |name| sink.add(name);
@@ -501,6 +500,8 @@ const Slot = union(enum) {
     /// A game command's argument with no fixed values: only the usage line helps.
     arguments,
     commands,
+    /// What `help NAME` takes: the game's own commands.
+    game_commands,
     paths,
     choices: []const []const u8,
 };
@@ -625,7 +626,7 @@ fn slotFor(state: *const State, registry: *tune.Registry, before: []const []cons
             else => .none,
         };
     }
-    if (is(u8, first, "help")) return if (before.len == 1) .commands else .none;
+    if (is(u8, first, "help")) return if (before.len == 1) .game_commands else .none;
     const cmd = state.find(first) orelse return .none;
     const index = before.len - 1;
     if (index >= cmd.args.len) return .none;

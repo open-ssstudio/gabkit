@@ -30,7 +30,7 @@ pub const View = struct {
         for (&v.rows, &v.texts) |*row, *text| {
             row.* = try screen.addItem(root, "HintRow");
             text.* = screen.runtime.findFrom(row.*, "Text").?;
-            try screen.node(text.*).reserveText(text_bytes + 8, null);
+            try screen.node(text.*).reserveText(@max(text_bytes, console.usage_bytes) + 8, null);
             try screen.node(row.*).set(.visible, false);
         }
         try screen.node(root).set(.visible, false);
