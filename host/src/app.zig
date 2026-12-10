@@ -108,7 +108,7 @@ pub const ClockConfig = struct {
     /// Seconds between samples while the app runs. One is also raised at the first frame and at every return to the
     /// foreground.
     period_s: u32 = 60,
-    /// What a driven run (`Context.driven`: a script, a recording, a capture, a fixed step or a given seed) gets instead of the
+    /// What a driven run (`Context.driven`: a script, a recording or a given seed) gets instead of the
     /// device's clocks, once at the start, so it repeats on any date: 2025-01-01 00:00 UTC.
     driven: gk_clock.Sample = .{ .unix_s = 1_735_689_600, .boot_s = 0, .boot_id = 1 },
 };
@@ -628,11 +628,11 @@ pub const Context = struct {
     /// System cursors made by `setCursor`, freed at shutdown.
     cursors: [std.enums.values(Cursor).len]?*sdl.SDL_Cursor = @splat(null),
 
-    /// Whether this run's start is not the player's: a script, a recording, a capture, a fixed step or a given seed. Such a run must
-    /// repeat on any machine and any date, so it reads no device clock (`Config.clock`), no device settings and no save
-    /// (docs/clock.md, docs/engine.md "Saves").
+    /// Whether this run's start is not the player's: a script, a recording or a given seed (`--gk-fixed-step` or `--gk-capture`
+    /// alone is not). Such a run must repeat on any machine and any date, so it reads no device clock (`Config.clock`), no device
+    /// settings and no save, and takes no OS seed (docs/clock.md, docs/engine.md "Saves").
     pub fn driven(ctx: *const Context) bool {
-        return ctx.agent.fixed_hz != null or ctx.agent.has_script or ctx.agent.recording() or ctx.agent_seed != null;
+        return ctx.agent.has_script or ctx.agent.recording() or ctx.agent_seed != null;
     }
 
     /// Asks `claims(userdata, pos)` once at each contact's down whether UI claims it (`Finger.captured`). A dev tools press

@@ -40,7 +40,7 @@ pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void {
 `period_s` (60 by default). Until the first event the calendar is empty (`cal.seen == false`): a game shows no daily
 state yet. The calendar adds no per-frame work and allocates nothing.
 
-A driven run (`Context.driven`: `--gk-script`, `--gk-record`, `--gk-capture`, a fixed step or `--gk-seed`) gets no device
+A driven run (`Context.driven`: `--gk-script`, `--gk-record` or `--gk-seed`) gets no device
 reading. It gets `ClockConfig.driven` once at the start (2025-01-01 00:00 UTC by default), and nothing at a later foreground,
 so a script and a replay repeat on any date. The same predicate keeps `engine.settings` and `engine.saves` off the disk.
 A test can raise any sample itself (`loop.eventOnce(.{ .clock = ... })`, or `observe` directly on a `Calendar`).

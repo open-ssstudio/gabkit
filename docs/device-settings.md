@@ -33,7 +33,7 @@ try Prefs.save(rt, value);
   migration step when a field is renamed or changes meaning; adding a field needs neither.
 - `load` always gives a usable value. `outcome` says what happened, so the game can tell the player when `unreadable` threw
   their settings away. Only a failing file system is an error. `engine.settings` reads and writes nothing in a driven run
-  (`Context.driven`: script, recording, capture, fixed step, given seed), and in a headless run without a saves root, so a script
+  (`Context.driven`: script, recording, given seed), and in a headless run without a saves root, so a script
   gives the same result on every machine. `save` also does nothing while the history replays an event or the World is in the past.
   A file whose module version this build cannot read is set aside by the next `save` as `.newer-<n>` (`Store.setAsideNewer`).
   The first language launch is C5's job, not this module's: use `.fresh` to pick it.

@@ -118,7 +118,7 @@ pub const State = struct {
         s.apply = null;
     }
 
-    /// A run whose start the game does not own: `Context.driven` (a script, a recording, a capture, a fixed step or a given seed)
+    /// A run whose start the game does not own: `Context.driven` (a script, a recording or a given seed)
     /// or `--gk-restore`.
     pub fn driven(ctx: *const Ctx) bool {
         if (appOf(ctx).restored) return true;
