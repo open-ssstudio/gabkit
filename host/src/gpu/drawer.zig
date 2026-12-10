@@ -86,6 +86,10 @@ pub const MaterialDesc = materials.Desc;
 pub const TintMode = materials.TintMode;
 /// The material shader contract version registered shaders must have been compiled against.
 pub const material_abi = materials.abi;
+/// A UI node's material from its baked parameter block (docs/host.md, "Materials on UI nodes").
+pub const materialFromBlock = materials.fromBlock;
+/// A screen's materials for `UiLayer.materials` (docs/host.md, "Materials on UI nodes").
+pub const UiMaterials = @import("ui_materials.zig").UiMaterials;
 /// The first id `registerMaterial` hands out; lower ids are the built-ins.
 pub const materials_first_custom = materials.first_custom;
 pub const Blend = batch.Blend;
@@ -368,7 +372,8 @@ pub const UiLayer = struct {
     paint_table: []const draw.PaintEntry = &.{},
     /// Soft masks (`CommandList.mask_table`); a command's `mask` indexes it. Mask sprites come from `textures`.
     mask_table: []const draw.MaskEntry = &.{},
-    /// The materials of the nodes that have one (`Tree.setMaterial`): a quad command's one-based `material` indexes it.
+    /// The draw materials of the screen's material table (`UiMaterials.fill` of `CommandList.material_table`): a quad
+    /// command's one-based `material` indexes it.
     /// A table with entries makes the layer prepare fresh each frame, and the layer is never the cached first layer. Read
     /// while the frame is prepared, so the contents may change every frame (docs/host.md "Materials on UI nodes").
     materials: []const Material = &.{},
@@ -8515,6 +8520,7 @@ test {
     _ = image;
     _ = atlas;
     _ = sprite_write;
+    _ = @import("ui_materials.zig");
 }
 
 test "trim releases the per-slot storage buffers and a headless drawer holds none" {

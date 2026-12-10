@@ -10,6 +10,7 @@ const appOf = @import("app.zig").appOf;
 const sdl = host.sdl;
 const Frame = @import("frame.zig").Frame;
 const hostlog = @import("../log.zig");
+const render = @import("render.zig");
 
 pub const name = "ui";
 pub const transient = true;
@@ -25,14 +26,17 @@ pub const Options = struct {
     name: ?[]const u8 = null,
     /// The screen's texture table, indexed by `TextureId`. The game owns and fills it, with `load` or before attaching.
     textures: []?gpu.Texture = &.{},
-    /// The materials of the screen's nodes (`Tree.setMaterial`): a node's one-based slot indexes this table, which the game
-    /// owns and may change every frame (docs/host.md "Materials on UI nodes"). Empty when no node has a material.
-    materials: []const gpu.Material = &.{},
     load: ?Loader = null,
     userdata: ?*anyopaque = null,
 };
 
-const Slot = struct { screen: *host.ui.Screen, options: Options };
+const Slot = struct {
+    screen: *host.ui.Screen,
+    options: Options,
+    /// The screen's materials (its `.materials`), resolved in the render plugin's drawer at the first paint that has them
+    /// and again when a reload changes the presets.
+    materials: ?gpu.UiMaterials = null,
+};
 
 pub const State = struct {
     /// How `start` builds the text engine: the fonts (`assets`, `default_fonts`, `font_root`), the atlas, the interface
@@ -90,9 +94,12 @@ pub const State = struct {
 
     fn drop(s: *State, screen: *host.ui.Screen) void {
         var kept: usize = 0;
-        for (s.slots.items) |slot| {
-            if (slot.screen == screen) continue;
-            s.slots.items[kept] = slot;
+        for (s.slots.items) |*slot| {
+            if (slot.screen == screen) {
+                if (slot.materials) |*m| m.deinit(s.gpa());
+                continue;
+            }
+            s.slots.items[kept] = slot.*;
             kept += 1;
         }
         s.slots.shrinkRetainingCapacity(kept);
@@ -151,22 +158,39 @@ pub fn paint(s: *State, f: *Frame) !void {
     errdefer for (layers) |*layer| {
         layer.* = .{ .commands = &.{} };
     };
-    for (s.slots.items[0..count], layers) |slot, *layer| {
+    for (s.slots.items[0..count], layers) |*slot, *layer| {
         const screen = slot.screen;
         screen.view = hc.metrics.apply(&screen.runtime);
         // Glyph uploads stay pending until the Loop captures them, after every screen and the game's `draw`.
         const painted = try screen.collectPaint(true);
         if (slot.options.load) |load| try load(slot.options.userdata, f.ctx, painted.list, slot.options.textures);
-        layer.* = layerOf(slot.options, painted.list, painted.canvas_scale);
+        const materials = if (painted.list.material_table.len == 0) &.{} else try materialsOf(s, f.ctx, slot, painted.list);
+        layer.* = layerOf(slot.options, painted.list, painted.canvas_scale, materials);
     }
 }
 
-fn layerOf(options: Options, list: host.ui.draw.CommandList, canvas_scale: f32) gpu.UiLayer {
+/// The draw materials of a paint: resolves the screen's presets in the render plugin's drawer when they are new (the first
+/// paint with materials, or a reload), then fills this frame's.
+fn materialsOf(s: *State, ctx: *Ctx, slot: *Slot, list: host.ui.draw.CommandList) ![]const gpu.Material {
+    const presets = slot.screen.runtime.model.materials;
+    if (slot.materials) |*m| if (m.presets.ptr != presets.ptr or m.presets.len != presets.len) {
+        m.deinit(s.gpa());
+        slot.materials = null;
+    };
+    if (slot.materials == null) {
+        const r = ctx.get(render) orelse return error.MissingMaterialShader;
+        const drawer = &(r.drawer orelse return error.MissingMaterialShader);
+        slot.materials = try gpu.UiMaterials.init(s.gpa(), &drawer.materials, presets);
+    }
+    return slot.materials.?.fill(s.gpa(), list, slot.options.textures, @floatCast(slot.screen.runtime.fx_clock));
+}
+
+fn layerOf(options: Options, list: host.ui.draw.CommandList, canvas_scale: f32, materials: []const gpu.Material) gpu.UiLayer {
     return .{
         .commands = list.commands,
         .paint_table = list.paint_table,
         .mask_table = list.mask_table,
-        .materials = options.materials,
+        .materials = materials,
         .textures = options.textures,
         .canvas_scale = canvas_scale,
     };
@@ -176,11 +200,11 @@ test "engine ui: the layer carries the screen's tables, the material table inclu
     const materials = [_]gpu.Material{.grayscale(1)};
     var textures: [1]?gpu.Texture = .{null};
     const list: host.ui.draw.CommandList = .{ .textures = &.{}, .commands = &.{} };
-    const layer = layerOf(.{ .textures = &textures, .materials = &materials }, list, 2);
+    const layer = layerOf(.{ .textures = &textures }, list, 2, &materials);
     try std.testing.expectEqual(@as(usize, 1), layer.materials.len);
     try std.testing.expectEqual(@as(usize, 1), layer.textures.len);
     try std.testing.expectEqual(@as(f32, 2), layer.canvas_scale);
-    try std.testing.expectEqual(@as(usize, 0), layerOf(.{}, list, 1).materials.len);
+    try std.testing.expectEqual(@as(usize, 0), layerOf(.{}, list, 1, &.{}).materials.len);
 }
 
 test "engine ui: screens attach without a cap, and a detach keeps the capacity so a re-attach allocates nothing" {

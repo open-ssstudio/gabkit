@@ -21,7 +21,7 @@ const uib = ui.uib;
 
 const canvas: [2]f32 = .{ 480, 800 };
 const scale = 2;
-const usage = "usage: zig build mask-demo -- [--shot FILE.png | --frames DIR N | --check | --materials FILE.png]\n";
+const usage = "usage: zig build mask-demo -- [--shot FILE.png | --frames DIR N | --check | --materials FILE.png | --material-screen FILE.png]\n";
 const bg: ui.draw.Color = .{ .r = 18, .g = 20, .b = 28, .a = 255 };
 
 const art = [_]struct { path: []const u8, bytes: []const u8, w: u32, h: u32 }{
@@ -242,7 +242,7 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-const Mode = union(enum) { shot: [:0]const u8, frames: struct { dir: []const u8, count: u32 }, check, materials: [:0]const u8 };
+const Mode = union(enum) { shot: [:0]const u8, frames: struct { dir: []const u8, count: u32 }, check, materials: [:0]const u8, material_screen: [:0]const u8 };
 
 /// The whole demo with `main`'s arguments; the iOS metal check (`tools/metal-check.zig`) calls it too.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
@@ -254,6 +254,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void
         .check
     else if (args.len == 2 and std.mem.eql(u8, args[0], "--materials"))
         .{ .materials = args[1] }
+    else if (args.len == 2 and std.mem.eql(u8, args[0], "--material-screen"))
+        .{ .material_screen = args[1] }
     else {
         std.debug.print("{s}", .{usage});
         return if (args.len == 0) {} else error.InvalidArguments;
@@ -266,6 +268,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void
     var drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
     defer drawer.deinit();
     if (mode == .materials) return materialsShot(io, a, &drawer, device, mode.materials);
+    if (mode == .material_screen) return materialScreenShot(io, a, &drawer, device, mode.material_screen);
     var target = try gpu.Offscreen.init(device, canvas[0] * scale, canvas[1] * scale);
     defer target.deinit();
     const nodes = try build(a);
@@ -292,17 +295,103 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void
             }
         },
         .check => try check(io, a, &drawer, &target, &demo),
-        .materials => unreachable,
+        .materials, .material_screen => unreachable,
     }
 }
 
-// Materials on masked nodes (docs/host.md "Materials on UI nodes"): the same screen API, a material slot per node.
+// Materials named by a screen file (docs/ui-stack.md "Materials"), through the bake: a preset, the same preset with values of
+// the node's own, and a clip's two material tracks written at 0, 0.5 and 1 of the clip by the clip player's write function.
+const screen_canvas: [2]f32 = .{ 416, 128 };
+const material_screen =
+    \\.{ .name = "M5", .kind = .screen, .canvas = .{ 416, 128 },
+    \\  .root = .{ .name = "Root", .children = .{
+    \\    .{ .name = "Preset", .offset = .{ 24, 32 }, .size = .{ .w = 64, .h = 64 }, .sprite = .{ .tex = "star.png", .tint = "#FFD26A" }, .material = "halo" },
+    \\    .{ .name = "Override", .offset = .{ 104, 32 }, .size = .{ .w = 64, .h = 64 }, .sprite = .{ .tex = "star.png", .tint = "#FFD26A" }, .material = .{ "halo", .{ .color = "#7AD7FF", .soft = 13 } } },
+    \\    .{ .name = "At0", .offset = .{ 184, 32 }, .size = .{ .w = 64, .h = 64 }, .sprite = .{ .tex = "star.png", .tint = "#FFD26A" }, .material = "rim" },
+    \\    .{ .name = "At1", .offset = .{ 264, 32 }, .size = .{ .w = 64, .h = 64 }, .sprite = .{ .tex = "star.png", .tint = "#FFD26A" }, .material = "rim" },
+    \\    .{ .name = "At2", .offset = .{ 344, 32 }, .size = .{ .w = 64, .h = 64 }, .sprite = .{ .tex = "star.png", .tint = "#FFD26A" }, .material = "rim" },
+    \\  } },
+    \\  .materials = .{
+    \\    .halo = .{ .shader = "glow", .params = .{ .amount = 1, .core = 3, .soft = 6, .color = "#FFFFFF" } },
+    \\    .rim = .{ .shader = "outline", .params = .{ .width = 1, .color = "#FF4060" } },
+    \\  },
+    \\  .clips = .{ .pulse = .{ .length = 1, .tracks = .{
+    \\    .{ "At0", .@"material.width", .{.{ .dur = 1, .from = 0.5, .to = 4 }} },
+    \\    .{ "At0", .@"material.color", .{.{ .dur = 1, .from = "#FF4060", .to = "#40FF80" }} },
+    \\  } } },
+    \\}
+;
+
+fn materialScreenShot(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, device: gpu.Device, path: [:0]const u8) !void {
+    try drawer.enableMaterials();
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    var diag: ui.zon.Diagnostics = .{ .arena = arena.allocator() };
+    // The bake reads the sprite from a project directory, as `ui-bake` does.
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, "artifacts/m5-project");
+    var dir = try cwd.openDir(io, "artifacts/m5-project", .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "star.png", .data = art[2].bytes });
+    const document = try ui.zon.parse(a, "M5.ui.zon", material_screen, &diag);
+    const model = ui.bake.buildWithMaterials(a, &diag, io, dir, &.{.{ .path = "M5.ui.zon", .document = document }}, .{}, .{}, null, &.{}) catch |err| {
+        for (diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+        return err;
+    };
+    const project: ui.Project = .{ .arena = .init(a), .model = model, .content_hash = 0 };
+    const scale_px: f32 = scale;
+    var screen = try project.create(a, "M5", .{ .pixels = .{ screen_canvas[0] * scale_px, screen_canvas[1] * scale_px } });
+    defer screen.deinit();
+    screen.setCanvas(.{ screen_canvas[0] * scale_px, screen_canvas[1] * scale_px }, screen_canvas);
+    // What the clip player writes at three times of the clip: each block's tween, linear, on its own column.
+    const t = &screen.runtime;
+    for ([_][]const u8{ "At0", "At1", "At2" }, [_]f32{ 0, 0.5, 1 }) |name, time| {
+        const index = t.slot(t.find(name) orelse return error.MissingNode).?;
+        for (model.tracks) |track| {
+            const block = model.blocks[track.blocks.start];
+            var value: [4]f32 = undefined;
+            for (&value, block.from, block.to) |*v, from, to| v.* = from + (to - from) * time;
+            ui.node_material.writeTrack(t, index, track.param, value);
+        }
+    }
+    var materials = try gpu.UiMaterials.init(a, &drawer.materials, model.materials);
+    defer materials.deinit(a);
+    var textures: [art.len]?gpu.Texture = @splat(null);
+    defer for (textures) |texture| if (texture) |tex| drawer.releaseTexture(tex);
+    for (model.textures, 0..) |texture, i| for (art) |source| {
+        if (std.mem.eql(u8, source.path, texture.path)) textures[i] = try drawer.loadImage(source.bytes, .{});
+    };
+    var target = try gpu.Offscreen.init(device, screen_canvas[0] * scale_px, screen_canvas[1] * scale_px);
+    defer target.deinit();
+    const painted = try screen.collectPaint(true);
+    const layer = [_]gpu.Layer{.{ .ui = .{
+        .commands = painted.list.commands,
+        .paint_table = painted.list.paint_table,
+        .materials = try materials.fill(a, painted.list, textures[0..model.textures.len], 0),
+        .textures = textures[0..model.textures.len],
+        .canvas_scale = painted.canvas_scale,
+    } }};
+    const stats = try drawer.render(target, .{ .layers = &layer, .clear = bg });
+    std.debug.print("material-screen: {d} draws, {d} material switches\n", .{ stats.draws, stats.material_switches });
+    try target.writePng(a, path);
+}
+
+// Materials on masked nodes (docs/host.md "Materials on UI nodes"): presets as a screen's `.materials` bakes them, one per
+// node that names it.
 
 const mat_canvas: [2]f32 = .{ 360, 800 };
-const glow_slot = 1;
-const checker_slot = 2;
-const scrim_slot = 3;
 const CheckerParams = extern struct { a: [4]f32, b: [4]f32, cell: [4]f32 };
+/// The checker's parameter block, as `shaders.sh --material` would write it.
+const checker_layout: ui.material_layout.Layout = .{ .name = "checker", .size = 48, .members = &.{
+    .{ .name = "a", .kind = .vec4, .offset = 0 },
+    .{ .name = "b", .kind = .vec4, .offset = 16 },
+    .{ .name = "cell", .kind = .vec4, .offset = 32 },
+} };
+
+/// A baked preset of `shader` whose block holds `m`'s parameters.
+fn preset(name: []const u8, shader: []const u8, layout: ui.material_layout.Layout, m: gpu.Material) uib.Material {
+    return .{ .name = name, .shader = shader, .layout_hash = ui.material_layout.hash(layout), .size = layout.size, .pad = m.pad, .texture = uib.no_index, .node_size = uib.no_index, .time = uib.no_index, .block = @bitCast(m.params) };
+}
 
 fn buildMaterials(a: std.mem.Allocator) ![]uib.Node {
     var b: Builder = .{ .a = a };
@@ -356,17 +445,26 @@ fn materialsShot(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, device: 
         .fragment_masked_straight_array = host.shaders.checker_masked_straight_array,
         .abi = gpu.material_abi,
         .samplers = 1,
+        .layout_hash = ui.material_layout.hash(checker_layout),
     });
-    const materials = [_]gpu.Material{
-        .glow(.{ .r = 255, .g = 255, .b = 255, .a = 255 }, 3, 9, 1),
-        .custom(checker, CheckerParams{ .a = .{ 0.2, 0.75, 0.95, 1 }, .b = .{ 0.05, 0.25, 0.5, 1 }, .cell = .{ 1, 0, 0, 0 } }, 0, null),
-        .tint(.{ .r = 0, .g = 0, .b = 0, .a = 150 }, .multiply),
+    const builtins = ui.material_layout;
+    const presets = [_]uib.Material{
+        preset("glow", "glow", builtins.builtin("glow").?.layout, .glow(.{ .r = 255, .g = 255, .b = 255, .a = 255 }, 3, 9, 1)),
+        preset("liquid", "checker", checker_layout, .custom(checker, CheckerParams{ .a = .{ 0.2, 0.75, 0.95, 1 }, .b = .{ 0.05, 0.25, 0.5, 1 }, .cell = .{ 1, 0, 0, 0 } }, 0, null)),
+        preset("scrim", "tint", builtins.builtin("tint").?.layout, .tint(.{ .r = 0, .g = 0, .b = 0, .a = 150 }, .multiply)),
     };
     const scale_px: f32 = scale;
     var target = try gpu.Offscreen.init(device, mat_canvas[0] * scale_px, mat_canvas[1] * scale_px);
     defer target.deinit();
     const nodes = try buildMaterials(a);
     defer a.free(nodes);
+    for (nodes) |*n| {
+        const name = n.local.name;
+        const glows = [_][]const u8{ "EdgeStar", "TurnedStar", "LowStar", "FreeStar", "FreeTurned" };
+        n.material = for (glows) |g| {
+            if (std.mem.eql(u8, name, g)) break 0;
+        } else if (std.mem.eql(u8, name, "Liquid")) 1 else if (std.mem.eql(u8, name, "Scrim")) 2 else uib.no_index;
+    }
     const engine = try a.create(host.text.Engine);
     defer a.destroy(engine);
     engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
@@ -377,29 +475,21 @@ fn materialsShot(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, device: 
     defer a.free(textures);
     for (textures, art) |*t, source| t.* = .{ .path = source.path, .width = source.w, .height = source.h };
     var documents = [_]uib.Document{.{ .name = "Materials", .kind = .screen, .canvas = mat_canvas, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }};
-    const project: ui.Project = .{ .arena = .init(a), .model = .{ .documents = &documents, .nodes = nodes, .textures = textures }, .content_hash = 0 };
+    const project: ui.Project = .{ .arena = .init(a), .model = .{ .documents = &documents, .nodes = nodes, .textures = textures, .materials = &presets }, .content_hash = 0 };
     var screen = try project.create(a, "Materials", .{ .pixels = .{ mat_canvas[0] * scale_px, mat_canvas[1] * scale_px }, .engine = engine.apiEngine() });
     defer screen.deinit();
     screen.setCanvas(.{ mat_canvas[0] * scale_px, mat_canvas[1] * scale_px }, mat_canvas);
     var gpu_textures: [art.len]?gpu.Texture = @splat(null);
     defer for (gpu_textures) |t| if (t) |texture| drawer.releaseTexture(texture);
     for (&gpu_textures, art) |*slot, source| slot.* = try drawer.loadImage(source.bytes, .{});
-    for ([_]struct { path: []const u8, slot: u16 }{
-        .{ .path = "GlowPanel/EdgeStar", .slot = glow_slot },
-        .{ .path = "GlowPanel/TurnedStar", .slot = glow_slot },
-        .{ .path = "GlowPanel/LowStar", .slot = glow_slot },
-        .{ .path = "FadeMask/Liquid", .slot = checker_slot },
-        .{ .path = "StarMask/Scrim", .slot = scrim_slot },
-        .{ .path = "TurnedMask/Scrim", .slot = scrim_slot },
-        .{ .path = "FreeStar", .slot = glow_slot },
-        .{ .path = "FreeTurned", .slot = glow_slot },
-    }) |entry| try screen.runtime.setMaterial(screen.runtime.find(entry.path) orelse return error.MissingNode, entry.slot);
+    var materials = try gpu.UiMaterials.init(a, &drawer.materials, &presets);
+    defer materials.deinit(a);
     const display = try screen.collectPaint(true);
     const layer = [_]gpu.Layer{.{ .ui = .{
         .commands = display.list.commands,
         .paint_table = display.list.paint_table,
         .mask_table = display.list.mask_table,
-        .materials = &materials,
+        .materials = try materials.fill(a, display.list, &gpu_textures, 0),
         .textures = &gpu_textures,
         .canvas_scale = display.canvas_scale,
     } }};
