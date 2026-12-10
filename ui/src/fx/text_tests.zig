@@ -241,7 +241,7 @@ test "scramble flickers glyphs into the span's own glyphs and settles left to ri
 }
 
 test "scramble leaves rules and icons alone and never borrows them" {
-    var s: d.Scramble = .{ .chars_per_second = 1, .jitter = 0 };
+    var s: d.Scramble = .{ .chars_per_second = 1, .jitter = 0, .delay = 1 };
     var g = [_]fx.GlyphXform{
         .{ .index = 0, .order = 0 },
         .{ .index = 1, .order = 0, .kind = .underline },
@@ -251,8 +251,10 @@ test "scramble leaves rules and icons alone and never borrows them" {
     _ = s.apply(ctx(0, 4), &g);
     try testing.expectEqual(null, g[1].from);
     try testing.expectEqual(null, g[3].from);
-    try testing.expectEqual(2, g[0].from.?);
-    try testing.expectEqual(0, g[2].from.?);
+    // The only glyph to borrow is the other one; a try that lands on a rule borrows nothing.
+    try testing.expect(g[0].from == null or g[0].from.? == 2);
+    try testing.expect(g[2].from == null or g[2].from.? == 0);
+    try testing.expect(g[0].from != null or g[2].from != null);
 }
 
 test "scramble shows the final text for right-to-left runs, clusters and reduced motion" {

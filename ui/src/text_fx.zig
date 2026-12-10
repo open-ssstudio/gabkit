@@ -21,9 +21,10 @@ pub const GlyphXform = struct {
     order: u32 = 0,
     /// Read-only: what the quad draws (a glyph, an icon, or an underline or strike rule).
     kind: text.GlyphKind = .glyph,
-    /// Draw the glyph image of quad `from` (a plain glyph quad of this text) in this quad's place, centred on this
-    /// quad's ink and sitting on its baseline. The slot keeps its own style, tint and transform. Null draws its own
-    /// glyph. Ignored unless both quads are glyphs (not icons or rules) and `from` is in the text.
+    /// Draw the glyph image of quad `from` in this quad's place, centred on this quad's ink and sitting on its baseline.
+    /// The image's size, face, weight and slant are the source glyph's; the slot keeps its own tint, link, fx id and
+    /// transform. Null draws its own glyph. Ignored (the quad draws its own glyph) unless both quads are glyphs (not
+    /// icons or rules), `from` is in the text and is not this quad.
     from: ?u32 = null,
     offset: [2]f32 = .{ 0, 0 },
     scale: [2]f32 = .{ 1, 1 },

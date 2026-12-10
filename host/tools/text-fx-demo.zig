@@ -2,7 +2,7 @@
 //!
 //!   wave, shake, typewriter (with a fade), rainbow, a plain control line, one line mixing three effects, and scramble.
 //!
-//!   zig build text-fx-demo -- --shot FILE.png [--time T]   one frame, 960 x 880, at clock T seconds (default 1.2)
+//!   zig build text-fx-demo -- --shot FILE.png [--time T]   one frame, 960 x 1000, at clock T seconds (default 1.2)
 //!   zig build text-fx-demo -- --frames DIR N               N frames at 60 fps (frame-000.png ...), for a video
 //!   zig build text-fx-demo -- --check                      renders frames and asserts what each effect must show
 //!
@@ -336,8 +336,8 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     // The live demo's texts started at clock zero (its first frame). The twin never drew at zero: an explicit start
     // gives it the same ages, so the frame depends on the clock alone.
     twin.screen.setTextFxStart(0);
-    live.screen.setFxClock(2.0);
-    twin.screen.setFxClock(2.0);
+    live.screen.setFxClock(1.0);
+    twin.screen.setFxClock(1.0);
     _ = try drawer.render(target.*, try live.frame(0));
     const first = try read(a, target);
     defer a.free(first);
@@ -345,6 +345,7 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     const second = try read(a, target);
     defer a.free(second);
     try expect(std.mem.eql(u8, first, second), "the same clock draws the same frame");
+    try expect(ink(first, 6) > 200 and !bandEqual(first, late, 6), "the scramble was still scrambling at that clock");
 
     // Reduced motion: the wave and shake rows equal what plain text would draw, the typewriter shows everything at once.
     var calm = try Demo.init(a, io, nodes, true);

@@ -537,7 +537,7 @@ One engine for all text, every script, English included. The U3 [text implementa
     alive as long as the screen). `text_fx.bind(names, &.{.{ .name = "wave", .fx = wave.textFx() }}, &entries)` resolves
     names through that table and errors on an unknown name (`bindKnown` skips names the catalog lacks). The built-ins
     come as one parameter set: `var set: gk_ui_fx.text.Set = .{ .wave = .{ .amplitude = 6 } }`, `set.bind(names, &entries)`
-    (entries for the built-ins the catalog declares under `wave`, `shake`, `typewriter`, `scramble`, `rainbow`; `out` needs up to five slots). The parameters are
+    (entries for the built-ins the catalog declares under `wave`, `shake`, `typewriter`, `rainbow`, `scramble`; `out` needs up to five slots). The parameters are
     plain fields, so a registry entry is retuned in place and a game can replace a built-in by binding its own effect
     under the same name. No registry, an empty one, or a text with no `<fx>`: the display list is byte-identical to a
     build without this feature. Without a registry nothing runs; with one, a text with no `<fx>` costs one scan of its
@@ -610,7 +610,7 @@ One engine for all text, every script, English included. The U3 [text implementa
     `reduced_motion`.
     `GlyphXform` starts as the identity; `index` (the quad's position, which counts rules, icons and the separate quads
     of a cluster) and `order` (the logical codepoint order) are read-only, as is `kind` (glyph, icon, underline or strike): key anything that must treat a character's
-    quads alike on `order`. `from`, when set to the index of another glyph quad, draws that quad's glyph image in this quad's place (centred on its ink, on its baseline, with this quad's own style, tint and transform); it is how `Scramble` swaps glyphs, and the emitter ignores it for icons, rules and indices outside the text. `offset` (node-local canvas px: a paint transform or rotation on the node scales and turns
+    quads alike on `order`. `from`, when set to the index of another glyph quad, draws that quad's glyph image in this quad's place (centred on its ink, on its baseline; its size, face, weight and slant are the source glyph's, and the tint, link and transform stay this quad's); it is how `Scramble` swaps glyphs, and the emitter ignores it for icons, rules and indices outside the text. `offset` (node-local canvas px: a paint transform or rotation on the node scales and turns
     it with the text), `scale` and `rotation` (radians, clockwise, about the quad's centre), `color` (RGB multiply),
     `alpha` (the glyph outline follows it; there is no shadow) and `visible` are written. Icons and underline or strike quads of the run are transformed too. The result
     is sanitized (non-finite fields become the identity, ranges are clamped, a scale of zero hides) so a faulty effect

@@ -122,10 +122,10 @@ pub const Typewriter = struct {
 /// glyph drawn is one the font already covers, in any script, with no emoji or fallback face. A span of three characters
 /// scrambles only among those three: tag the whole word, and use a long span for more variety.
 ///
-/// Scripts where a shuffled glyph is wrong (joined or reordered text such as Arabic, Hebrew and Indic scripts, and any
-/// span with a mark that makes two glyph quads of one character) get no scramble: they show the final text at once. So
-/// does reduced motion. Seeded by `seed`, the logical order and the quantized time step, like `Shake`, so the same clock
-/// gives the same frame at any frame rate.
+/// Scripts where a shuffled glyph is wrong get no scramble: a run with a character of several glyph quads (Indic, Thai,
+/// marks) or a logical order that does not rise (right-to-left text) shows its final text at once. So does reduced
+/// motion. Seeded by `seed`, the logical order and the quantized time step, like `Shake`, so the same clock gives the
+/// same frame at any frame rate.
 pub const Scramble = struct {
     /// Characters settled per second, left to right.
     chars_per_second: f32 = 20,
@@ -137,11 +137,11 @@ pub const Scramble = struct {
     rate: f32 = 24,
     seed: u16 = 0,
 
-    /// Seconds after the text appeared when the character `rel` characters into the span settles.
-    fn settleAt(s: *const Scramble, rel: u32, order: u32) f32 {
-        var rng = Rng.init((@as(u64, s.seed) << 48) ^ (@as(u64, order) << 8) ^ 0x5c);
-        const jitter = if (std.math.isFinite(s.jitter) and s.jitter > 0) s.jitter else 0;
-        return @max(s.delay, 0) + (@as(f32, @floatFromInt(rel)) + jitter * rng.float01()) / positive(s.chars_per_second, 20);
+    /// Seconds after the text appeared when the character `rel` characters into the span settles, with the parameters
+    /// already sanitized.
+    fn settleAt(seed: u16, delay: f32, jitter: f32, cps: f32, rel: u32, order: u32) f32 {
+        var rng = Rng.init((@as(u64, seed) << 48) ^ (@as(u64, order) << 8) ^ 0x5c);
+        return delay + (@as(f32, @floatFromInt(rel)) + jitter * rng.float01()) / cps;
     }
 
     /// True when every glyph quad has its own character in reading order (left-to-right text, one quad per character).
@@ -160,11 +160,13 @@ pub const Scramble = struct {
         const t = age(ctx);
         const step: u64 = @intFromFloat(@floor(@min(t * positive(s.rate, 24), 1.0e15)));
         const jitter = if (std.math.isFinite(s.jitter) and s.jitter > 0) s.jitter else 0;
-        const end = @max(s.delay, 0) + (@as(f32, @floatFromInt(ctx.span_end - ctx.span_first)) + jitter) / positive(s.chars_per_second, 20);
+        const delay = if (std.math.isFinite(s.delay) and s.delay > 0) s.delay else 0;
+        const cps = positive(s.chars_per_second, 20);
+        const end = delay + (@as(f32, @floatFromInt(ctx.span_end - ctx.span_first)) + jitter) / cps;
         if (t >= end) return false;
         const n: u32 = @intCast(glyphs.len);
         for (glyphs, 0..) |*g, k| {
-            if (g.kind != .glyph or t >= s.settleAt(g.order -| ctx.span_first, g.order)) continue;
+            if (g.kind != .glyph or t >= settleAt(s.seed, delay, jitter, cps, g.order -| ctx.span_first, g.order)) continue;
             var rng = Rng.init((@as(u64, s.seed) << 48) ^ (step << 20) ^ g.order);
             // Another quad of the run, never this one. A few tries find a glyph quad among rules and icons.
             for (0..4) |_| {
@@ -227,20 +229,20 @@ pub const Set = struct {
     wave: Wave = .{},
     shake: Shake = .{},
     typewriter: Typewriter = .{},
-    scramble: Scramble = .{},
     rainbow: Rainbow = .{},
+    scramble: Scramble = .{},
 
-    pub const names = [_][]const u8{ "wave", "shake", "typewriter", "scramble", "rainbow" };
+    pub const names = [_][]const u8{ "wave", "shake", "typewriter", "rainbow", "scramble" };
 
     /// Entries for the built-ins the catalog declares under their own names (`wave`, `shake`, `typewriter`,
-    /// `scramble`, `rainbow`); the others are skipped. `out` needs up to five slots.
+    /// `rainbow`, `scramble`); the others are skipped. `out` needs up to five slots.
     pub fn bind(s: *Set, catalog: []const ui.rich.Named(u16), out: []fx.Entry) fx.BindError![]const fx.Entry {
         return fx.bindKnown(catalog, &.{
             .{ .name = "wave", .fx = s.wave.textFx() },
             .{ .name = "shake", .fx = s.shake.textFx() },
             .{ .name = "typewriter", .fx = s.typewriter.textFx() },
-            .{ .name = "scramble", .fx = s.scramble.textFx() },
             .{ .name = "rainbow", .fx = s.rainbow.textFx() },
+            .{ .name = "scramble", .fx = s.scramble.textFx() },
         }, out);
     }
 };
