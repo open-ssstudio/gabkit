@@ -10,7 +10,9 @@ Loop writes and reads). The rewind history itself is described in docs/dev-loop.
   record replays by restoring its image), the World hash of each other ring image after the cursor, and the log from the
   cursor to the head.
 - **A repro file** (`gk-ctl history save NAME`, `<out>/world/NAME.gkimg`): the World section is the oldest ring image;
-  the entry holds every ring image, no hashes, and the whole log.
+  the entry holds every ring image, no hashes, and the whole log. A bookmark saved from the dev tools has a second file
+  beside it, `NAME.bookmark.json`, `{"tick":N}`: the tick the game was at (the cursor), which the image itself does not
+  record (its cursor is the oldest image). It is not part of the image format and a reader without it opens at the head.
 
 A restore ignores unknown state entries, so an image with `gk.history` still restores in a build or a tool that does not
 read it. A damaged entry drops the history only: the World still restores and the log says why.

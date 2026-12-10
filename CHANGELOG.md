@@ -6,8 +6,11 @@
 
 - **Shadow strength.** `Sun.shadow_strength` and `Light3d.shadow_strength` (0 to 1, default 1) lighten the sun's and a shadowed light's shadow toward the lit pixel, so a game no longer has to raise the ambient light to fake it. The default renders the same pixels as before. `crowd-demo --night --shadow-strength S` shows it (`docs/3d.md` "Shadow strength").
 
+- **Bookmarks in the dev tools.** A toolbar button opens a window that lists the named states on disk (the `gk-ctl history save` files and the play-test marks), saves the run as a new one, jumps to one in place and deletes one. A jump restores the file's World and starts the history again from it, paused in history at the saved moment, with no restart. A file written by another build's World layout says so and does not load, and a refused jump changes nothing. The console has `bookmark save|jump|delete|list` and `gk-ctl` has `bookmark` (action `playtest.bookmark`). New `gk_world.snapshot.peek` reads the builds and layout signature from the start of an image. `docs/devtools.md` "Bookmarks".
+
 ### Changed
 
+- The dev tools make room for one more game window, the Bookmarks window: `game_window.window_slots` is 9 and a game still has `max_windows` (8).
 - `Camera2d.punching` is now `punch_spring`.
 - A transform that moves from `px`/`py` to `pivot` now turns about that point too, not about the node's authored pivot. In the battle-result demo the hero sways about its feet instead of its top left corner, so it sits about 10 to 17 px differently while it sways.
 - A locale blob without plural keys is unchanged: still version 1, the same bytes. A blob with them is version 2, which a reader from before this release refuses.

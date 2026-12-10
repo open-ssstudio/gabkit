@@ -230,6 +230,9 @@ The dev UI is a thin shell (menu bar, toolbar, status bar) and four floating win
   `artifacts/playtest/<UTC time>-<note words>/`, with `mark.json`, `shot.png`, `state.gkimg` (the rewind history as a repro
   file; `gk-ctl history save` writes the same file) and `tunables.txt` (the changed tunables). Use it to hand a person or
   another agent "this felt wrong, here". `mark.json` has the tick; after `--gk-restore`, `replay-to` it. `docs/devtools.md` "Play-test mark".
+- **Bookmarks**: `gk-ctl bookmark save NAME` (or the toolbar's Bookmarks window, or the console's `bookmark save NAME`) names a state;
+  `gk-ctl bookmark jump NAME` reopens it in place, paused in history, so a mechanic can be tried again from the same moment.
+  A file from another build's World layout says so and does not load. `docs/devtools.md` "Bookmarks".
 - **Console completion**: the prompt lists fuzzy, case-insensitive matches for command names, tunable paths, enum values and
   the enum or bool arguments of game commands; Tab takes one; a failed line logs `Did you mean: ...`.
 - **Cheats for play-testing**: when you build a mechanic, register the commands and tunables that reach it (give, set level,
