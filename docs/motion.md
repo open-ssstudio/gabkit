@@ -43,7 +43,7 @@ slower per call (roughly 5 ns against 2.6 ns on the development machine).
 
 **Cost of `step`.** `zig build motion-bench` (Linux only, not part of `test`, ReleaseFast; time it under `~/ws/bin/gk-bench-lock`) steps banks of 1,000, 10,000 and 64,000 motions and prints the time and user instructions per slot, with and without reading every value.
 
-A plain tween (started from code, no curve, a duration above zero) is the cheapest kind: `step` advances plain tweens several at a time, wherever their slots are, with the same results as one at a time. Sequences, their items, punches, shakes, curve tweens and zero-length tweens take the general path, one slot at a time. Free slots cost almost nothing.
+A plain tween (started from code, no curve, a duration above zero, a `restart`, `yoyo` or `incremental` loop, no delay on every loop, no callbacks, f32 lanes) is the cheapest kind: `step` advances plain tweens several at a time, wherever their slots are, with the same results as one at a time. Sequences, their items, punches, rings, shakes, curve tweens, zero-length tweens, `flip` loops, a delay on every loop, the `f64` and `i64` kinds, motions with callbacks, and a plain tween once it is paused or given a speed take the general path, one slot at a time. Free slots cost almost nothing.
 
 On the development machine (i5-13600KF), with 64,000 motions:
 
@@ -52,12 +52,26 @@ On the development machine (i5-13600KF), with 64,000 motions:
 | Linear f32 tween | 1.0 ns | 1.9 ns |
 | f32 tween with `out_quad` | 1.3 ns | 2.2 ns |
 | vec2 or colour tween | 1.2 ns | 2.3 ns (vec2), 3.8 ns (colour) |
-| Sequence, punch, shake or curve tween | 12.2 ns | 13.0 ns |
+| Sequence, punch, shake or curve tween | 14.0 ns | 15.4 ns |
+
+User instructions per motion and `step` (ReleaseFast, 64,000 motions; with a read of every value in brackets). The
+0.3.0 playback, loop and callback features left the plain path as it was and cost the general path about 26 instructions
+a step (the pause, speed and every-loop checks and the wider evaluation):
+
+| Kind | 0.2.2 | 0.3.0 |
+|---|---|---|
+| Linear f32 tween | 20.5 (46.5) | 20.5 (46.5) |
+| f32 tween with `out_quad` | 26.0 (54.0) | 26.0 (54.0) |
+| vec2 tween | 23.6 (54.6) | 23.6 (54.6) |
+| colour tween | 23.6 (81.6) | 23.6 (77.6) |
+| Sequence, punch, shake or curve tween | 212.6 (244.8) | 238.1 (273.2) |
+| Half plain, half general | 142.2 (177.1) | 157.3 (191.0) |
 
 A plain tween takes about 180 bytes, all allocated in `init` (175 bytes of columns, 4 for the free list and half a byte for
-the bit sets). A general slot takes 97 bytes more, which is why only a quarter of the slots have one by default. A bank of
-64,000 slots with the default pool holds about 204 bytes per slot, and about 180 with `general_capacity = 0`. Give a bank that runs
-many sequences, punches or shakes a bigger `general_capacity`; a bank with `general_capacity = capacity` holds about 277 bytes per slot.
+the bit sets). A general slot takes 104 bytes more, which is why only a quarter of the slots have one by default. A bank of
+64,000 slots with the default pool holds about 206 bytes per slot, and about 180 with `general_capacity = 0`. Give a bank that runs
+many sequences, punches or shakes a bigger `general_capacity`; a bank with `general_capacity = capacity` holds about 284 bytes per slot.
+The callback table (`callback_capacity`, 16 by default) adds about 3 KB per bank.
 
 ### Values
 
@@ -67,26 +81,48 @@ many sequences, punches or shakes a bigger `general_capacity`; a bank with `gene
 | `[2]f32`, `[3]f32`, `[4]f32` | `.vec2`, `.vec3`, `.vec4` | per lane |
 | `Rgba` (`r,g,b,a: u8`) | `.color` | per channel, rounded and clamped |
 | `i32` | `.int` | interpolated in f32, rounded |
+| `Quat` (`x,y,z,w: f32`) | `.quat` | a rotation: tweens only, the shorter way round, read normalised |
+| `f64` | `.f64` | in double precision; general path |
+| `i64` | `.i64` | in double precision, rounded: exact up to 2^53; general path |
+| an extern struct of one to four `f32` | `.f32` to `.vec4` | a game's own vector type, read back as itself or as the array |
 
-`Spec.tween(T, from, to, opt)`, `Spec.punch(T, origin, strength, opt)`, `Spec.shake(T, origin, strength, opt)`.
-`bank.get(T, h)` reads the current value as the same `T`; `bank.read(h)` returns the raw `Reading` (`kind`, `phase`
-`pending|running|settled`, four f32 lanes).
+`Spec.tween(T, from, to, opt)`, `Spec.punch(T, origin, strength, opt)`, `Spec.ring(T, origin, strength, opt)`,
+`Spec.shake(T, origin, strength, opt)`. `bank.get(T, h)` reads the current value as the same `T`; `bank.read(h)` returns
+the raw `Reading` (`kind`, `phase` `pending|running|settled`, four f32 lanes).
+
+A rotation tween is LitMotion's: the four lanes are interpolated, then normalised when read (`get(Quat, h)`), which is a
+normalised lerp, not a slerp. At the start the two rotations are made unit length and put on the same side, so the turn
+takes the shorter way. Between rotations less than about 90 degrees apart it is within a fraction of a degree of a slerp,
+and it never passes through zero. `Reading.lanes` of a rotation are the lanes before normalising.
+
+The 64-bit kinds follow LitMotion too, which runs `double` and `long` as a lerp in double precision from the same float
+progress as every other kind (`DoubleMotionAdapter`, `LongMotionAdapter`). LitMotion keeps a store per value type;
+GabKit needs no store of its own: the f64 value sits in two lanes of the general path that the f32 kinds leave free, so
+a plain tween keeps its size and speed. `get(f64, h)` and `get(i64, h)` read the full value; `Reading.lanes[0]` holds it
+rounded to f32 and the other lanes read 0. `Spec.from64` and `to64` hold the full values of a spec built by hand.
 
 ### Shapes
 
 - **tween:** `from` to `to`, shaped by `ease` or by a custom `curve`.
 - **punch:** `origin + strength * sin(2 pi f t) * fade(t)`: a kick that rings back to `origin`. `frequency` is
   oscillations per loop, `damping` adds exponential decay on top of the linear fade. `ease` and `curve` are ignored.
+- **ring:** `origin + strength * sin(2 pi f t) * e^(-t / decay)` with `t` in seconds, `frequency` in Hz and `decay` in
+  seconds: the [UI motion standard](ui-motion-standard.md)'s ring, bit for bit the same as `gk_motion.wobble` and the
+  `RewardFlight` ring. It does not fade to zero by itself: it stops at `duration` and lands on `origin`, so give it about
+  five decays (at five, what is cut is under 1 percent of the strength). A ring ends at rest: whatever its frequency, a
+  finished pass shows `origin`, not the swing at `duration` (the rule for any timeline that replays a ring). A punch with the same numbers settles sooner,
+  because its linear fade multiplies the decay. `ease` and `curve` are ignored.
 - **shake:** random offsets in `[-strength, strength]` per lane, redrawn `frequency` times a second, fading to nothing.
   The noise is a pure function of the seed and the sample index from GabKit `Rng`, so it does not depend on the step
   size. `seed = 0` takes the next seed from the bank's own `Rng`. `ease` and `curve` are ignored.
 
 ### Options
 
-`duration` (0.3 s), `delay`, `ease` (`gk.motion.Ease`, default linear), `curve`, `loops` (`.once`, `.{ .count = n }`,
-`.infinite`), `loop_type` (`restart`, `yoyo`, `incremental`; incremental is for tweens only), `clock` (`.game` or
-`.real`), `user`, `loop_events`, `frequency`, `damping`, `seed`. Items of a sequence take `clock`, `user` and `loop_events`
-from the sequence: non-default values on an item (or on a nested sequence) are `error.InvalidArgument`.
+`duration` (0.3 s), `delay`, `delay_every_loop`, `ease` (`gk.motion.Ease`, default linear), `curve`, `loops` (`.once`,
+`.{ .count = n }`, `.infinite`), `loop_type` (`restart`, `yoyo`, `incremental`, `flip`; incremental and flip are for
+tweens only), `clock` (`.game` or `.real`), `user`, `loop_events`, `frequency`, `damping`, `decay` (ring), `seed`, and
+the callbacks `on_complete`, `on_loop`, `on_cancel`. Items of a sequence take `clock`, `user`, `loop_events` and the
+callbacks from the sequence: non-default values on an item (or on a nested sequence) are `error.InvalidArgument`.
 
 - **Delay:** until the delay ends the motion reads `from` with phase `pending`; the UI adapter writes nothing then.
 - **Clock:** `step(dt_game, dt_real)` advances each motion by the dt of its own clock, so a paused or slowed game keeps
@@ -97,8 +133,15 @@ from the sequence: non-default values on an item (or on a nested sequence) are `
   the key array alive while the motion runs (a comptime array is ideal). An invalid curve, a non-finite value, a negative duration
   or delay, a zero loop count, an endless loop of zero duration, a shake without frequency and incremental punch, shake
   or sequence are `error.InvalidArgument` at `start` (or `sequence`).
-- **Loops:** `restart` repeats from `from`; `yoyo` runs odd loops backwards; `incremental` continues from where the last
-  loop ended. A finished yoyo with an even loop count ends at `from`.
+- **Loops:** `restart` repeats from `from`; `yoyo` runs odd loops backwards (`ease(1 - t)`); `incremental` continues
+  from where the last loop ended; `flip` shows `1 - ease(t)` on odd loops, so the way back is the ease mirrored (an
+  `out_back` overshoots past `from` on the way back, where a yoyo would undershoot before it). A finished yoyo or flip with
+  an even loop count ends at `from`.
+- **Delay on every loop:** with `delay_every_loop` the motion waits `delay` before every loop, not only the first
+  (LitMotion's `DelayType.EveryLoop`). While a later loop waits, the motion shows the start of that loop (`from` for a
+  restart, `to` on a yoyo's odd loop), as LitMotion does. `totalDuration` is `loops * (delay + duration)`.
+- **Shared loop code:** `motions.passOf(delay, duration, loops, loop_type, delay_every_loop, elapsed)` is the loop
+  arithmetic of every motion as a pure function of time, public so that other timelines loop the same way.
 
 ### Handles and lifetime
 
@@ -116,6 +159,11 @@ from the sequence: non-default values on an item (or on a nested sequence) are `
   counts against `capacity`. The bank must not move once it has holders (a debug assert checks), and must outlive them.
 - `releaseHold(h)`: `unhold` that also cancels the timeline when that was its last hold and it is still running (an owner
   going away). A holder in another tree keeps it alive.
+- `gk.motion.Group(n)`: a fixed list of up to `n` handles an owner keeps (LitMotion's `CompositeMotionHandle`).
+  `add(bank, h)` (a full list first forgets the motions that ended, then `error.GroupFull`), `cancelAll(bank)`,
+  `completeAll(bank)` (endless motions stay in the list), `isActive(bank)` (any still running: what an owner waits on),
+  `prune`, `clear`. An item's handle stands for its whole timeline. Motions store nothing for it, so a bank costs the same
+  with or without groups. Give an entity one and call `cancelAll` when it dies ([parts.md](parts.md)).
 - Holds of a child sequence move to the outer sequence when `addSequence` nests it.
 - `sameSequence(a, b)`, `timelineOffset(h)` (one pass: the offsets plus the delay of every enclosing sequence, the root's
   included) and `timelineStart(h)` (that plus the item's own delay: when it begins to move) serve the binding.
@@ -123,9 +171,44 @@ from the sequence: non-default values on an item (or on a nested sequence) are `
 ### Events
 
 `pollEvent`, `pollEvents(out)`, `pendingEvents`. `Event{ kind: completed|loop|cancelled, handle, user }`. `loop` events
-are only queued with `loop_events = true`, at most one per step. A full event ring drops the new event and counts it in
-`bank.events_dropped`; size `event_capacity` for the events a frame can produce and drain it every frame. Events of one
-step are in slot order, not in the order the motions finished.
+are only queued with `loop_events = true` (or `on_loop`), at most one per step. A full event ring drops the new event and
+counts it in `bank.events_dropped`; size `event_capacity` for the events a frame can produce and drain it every frame.
+Events of one step are in slot order, not in the order the motions finished.
+
+**Callbacks.** `Options.on_complete`, `on_loop` and `on_cancel` take a `Callback{ function, context }`, called as
+`function(context, event)`. They run at the end of `step`, after every motion has advanced, in the order of their
+events, never in the middle of a step, so a replay that steps the same way calls them the same way. Events from calls
+between steps (`cancel`, `complete`, a `seek` to the end) run theirs at the start of the next `step`, before anything
+advances, so `on_complete` still reads the motion's end value through `event.handle`. A callback may start, cancel,
+complete, seek and read motions; the callbacks those queue run in the same pass. It must not call `step` or `deinit` of
+the bank (a debug assert checks). A finished motion whose callback has not run yet keeps its slot, so a start from a
+callback never frees it first. A last callback (`on_complete`, `on_cancel`) gives back its entry and its motion's slot
+just before it runs, so it can chain the next motion with callbacks even in a full bank; read the finished motion's
+value before starting another. Polled events are unchanged and do not
+depend on callbacks (the ring can drop an event whose callback still runs). Each motion or sequence with callbacks takes
+an entry of `Config.callback_capacity` (16 by default, at most 255) until its last event has been handled, and a general
+slot, which holds the entry's index, so an event finds its callbacks in one look-up and plain tweens pay nothing; a start
+with no entry free is `error.CapacityExceeded`. Items of a sequence take none: give the callbacks to the sequence. The C ABI keeps polling.
+To wait for a motion in game code, poll `isActive(h)` or a `Group`'s `isActive`, or use `on_complete`.
+
+### Playback control
+
+On a root motion or sequence (a plain motion is its own root). An item of a sequence is `error.InvalidHandle`: control
+its sequence. LitMotion has the same set on `MotionHandle` (`Time`, `PlaybackSpeed`, `Duration`, `TotalDuration`,
+`CompletedLoops`).
+
+| Call | What it does |
+|---|---|
+| `pause(h)`, `unpause(h)`, `isPaused(h)` | `step` stops advancing the motion, which stays `isActive`; `unpause` goes on from there |
+| `seek(h, seconds)` | Moves to a time since the start (delay included) and shows its values at once. No events, except that a time at or past the end completes it (`completed`, like `complete`). Paused or not, it goes on from there |
+| `setSpeed(h, factor)`, `speed(h)` | Multiplies the dt of each step. 0 holds it. Below 0 plays it backwards: it reports no `loop` events, and when it reaches time zero it stops on its start value and reports `completed`. Forwards again, entering a later loop reports `loop` |
+| `time(h)` | Seconds since the start, delay included |
+| `duration(h)`, `totalDuration(h)` | One loop (a sequence's timeline), and delay plus every loop (infinite for endless loops). Also for items |
+| `completedLoops(h)` | Loops finished so far: the loop count once completed |
+
+A plain tween that is paused or given a speed other than 1 leaves the packed tweens for the general path and takes a
+general slot (`error.CapacityExceeded` when the pool is full), so the others keep their speed. Its values stay bit for bit
+those of the packed path. `seek` does not move it.
 
 ### Sequences
 
@@ -138,9 +221,13 @@ _ = try bank.insert(seq, 2.0, Spec.tween(f32, 0, 1, .{ .duration = 0.2 }));     
 ```
 
 `append` starts an item after everything so far, `join` together with the previous item, `insert` at a time.
-`addSequence(seq, at, child)` nests a built, unstarted sequence with finite loops. `Options` on `sequence` (`delay`,
-`loops`, `loop_type`, `clock`, `user`, `loop_events`) apply to the whole timeline; one handle controls it and it emits
-one `completed` event. The items' own handles are for reading values (and for binding them to UI properties). A
+`appendInterval(seq, seconds)` adds an empty gap at the end: the next `append` starts after it, a sequence that ends on
+one waits it out, and the next `join` starts with the gap, as in LitMotion. `addSequence(seq, at, child)` nests a built,
+unstarted sequence with finite loops. An item may loop endlessly (a pulse that runs while the rest plays): the sequence
+then never ends, `complete` refuses it, `cancel` ends it, and nothing can be appended after the endless item (`join` and
+`insert` still can). `Options` on `sequence` (`delay`, `delay_every_loop`, `loops`, `loop_type` (`restart` or `yoyo`),
+`clock`, `user`, `loop_events` and the callbacks) apply to the whole timeline; one handle controls it and it emits one
+`completed` event. The items' own handles are for reading values (and for binding them to UI properties). A
 sequence takes items only before its first `step` (`error.SequenceStarted`). Items share the bank's capacity, and the sequence and each item take a slot of the general pool.
 
 An item's `phase` follows the timeline, not the step sizes: `pending` until the timeline first reaches it (a later loop of
@@ -363,11 +450,13 @@ usual; the feel's completed events can be skipped by `user`.
 
 ## Limits
 
-- Sequences, their items, punches, shakes, curve tweens and zero-length tweens share the general pool (`Config.general_capacity`, a quarter of `capacity` by default). A full pool refuses them with `error.CapacityExceeded` while plain tweens still start.
-- Sequences are fixed once started: no insertion later, no pause or seek, no reversal.
+- Sequences, their items and every motion that is not a plain tween (punches, rings, shakes, curve and zero-length tweens, flip loops, a delay on every loop, `f64` and `i64`, callbacks, a paused or retimed tween) share the general pool (`Config.general_capacity`, a quarter of `capacity` by default). A full pool refuses them with `error.CapacityExceeded` while plain tweens still start.
+- At most `Config.callback_capacity` motions with callbacks at once, and never more than 255.
+- Sequences are fixed once started: no insertion later. They can be paused, sought, sped up and played backwards.
 - Items inside a sequence are controlled only through the sequence, and take clock, user and loop events from it.
 - Events of one step come out in slot order, not finish order.
-- Punch and shake ignore `ease` and `curve`; incremental loops are for tweens.
+- Punch, ring and shake ignore `ease` and `curve`; incremental and flip loops are for tweens (not sequences), and a rotation only tweens.
+- Played backwards, a motion reports no `loop` events.
 - At most one `loop` event per motion per step; a large dt that crosses several loops reports one.
 - The event ring drops new events when full (counted, never a crash).
 - A motion borrows its custom curve's keys.

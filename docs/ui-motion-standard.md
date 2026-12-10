@@ -64,6 +64,11 @@ The values scale with the screen: shorter sequences keep the ratios and the easi
   frame effect, which sees the finished frame including the UI (host.md, "Frame transitions"); drive its `progress` with the beats above ("Wipe out", "Band open" with their `ease` names).
 - **Two-tone text split by an edge:** draw two copies, one under a mask and one under the same mask inverted. Text
   cannot be a mask. Soft masks nest at most 2 deep.
+- **A ring is `Spec.ring`, not a punch.** Every ring in this standard (and in a game's own tables, written `Ring(size, f, d)`)
+  is `size * sin(2 pi f t) * e^(-t / d)`, with `t` in seconds: `Spec.ring(T, rest, size, .{ .frequency = f, .decay = d,
+  .duration = 5 * d })` in a motion bank, `gk_motion.wobble` as a function of an age, the `RewardFlight` ring. A
+  `punch` is another shape: its frequency counts swings per loop and a linear fade to zero multiplies its decay, so it
+  settles sooner than the ring with the same numbers.
 - **Fade with paint tint, not `alpha`.** An `alpha` write re-emits geometry.
 - **Zero allocation per frame.** Reserve command capacity (`reserveCommands`), motion binds (`reserveMotionBinds`)
   and bank capacity at setup.

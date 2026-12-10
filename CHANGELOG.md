@@ -14,6 +14,8 @@
 - A key ending in `#zero`, `#one`, `#two`, `#few`, `#many` or `#other` is now a plural key. See `docs/migrations/0.3.0.md`.
 - In a dev build the dev tools take F8 for the play-test mark. A game that uses F8 sets `.mark_key = null` or another key in `dev.init(gpa, .{ ... })` ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 - `host.app.Event` has a new member `clock`: a `switch` on it with no `else` prong needs a case ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
+- A `Motions` general slot costs 104 bytes instead of 97 (pause, speed, the loop delay flag and the callback entry). Plain tweens are unchanged at about 180 bytes.
+- `Motions.step` on the general path (sequences, punches, shakes, curve tweens) costs 238.1 user instructions per motion instead of 212.6 (273.2 instead of 244.8 with a read), 14.0 ns instead of 12.7 with 64,000 motions on the development machine (`zig build motion-bench`, under the bench lock). Plain tweens are unchanged: 20.5 instructions (46.5 with a read), 1.0 ns. A bank of half of each goes from 142.2 to 157.3 instructions per slot.
 
 ### Removed
 
@@ -48,6 +50,15 @@
 - `gk_save.Settings(Module)` and `engine.settings.load` and `save`: a typed, versioned device settings file (`device/<id>.json`)
   outside the World save, with migrations, atomic writes and defaults on a missing or damaged file
   ([device-settings.md](docs/device-settings.md), [formats/save.md](docs/formats/save.md) "Device settings").
+
+- `gk_motion` playback control on a root motion or sequence: `pause`, `unpause`, `isPaused`, `seek`, `setSpeed` (a negative speed plays backwards and completes at time zero, with no `loop` events on the way) and `speed`, plus the readings `time`, `duration`, `totalDuration` and `completedLoops`. A plain tween that is paused or given a speed moves to the general pool, so the packed plain tweens keep their size and speed (`docs/motion.md` "Playback control").
+- `gk_motion` loops: `LoopType.flip` (odd loops show `1 - ease(t)`) and `Options.delay_every_loop` (the delay before every loop). The loop arithmetic is public as `motions.passOf`, a pure function of time, for other timelines to loop the same way.
+- `Motions.appendInterval` adds an empty gap at the end of a sequence, and a sequence item may now loop endlessly.
+- `gk_motion` value kinds: `Quat` rotations (shorter way round, read normalised), `f64` and `i64` in double precision, and any extern struct of one to four `f32` in `Spec.tween`.
+- `Options.on_complete`, `on_loop` and `on_cancel` callbacks. They run at the end of `step`, after every motion has advanced, in event order; those of a `complete`, `cancel` or `seek` between steps run at the start of the next `step`, while the motion still reads its end value. Polled events stay as they were. `Config.callback_capacity` sizes the table (16 by default, at most 255); a motion with callbacks takes a general slot, which finds its entry in one look-up.
+- `gk.motion.Group(n)`: a fixed list of handles an owner keeps, with `cancelAll`, `completeAll` and `isActive`, at no cost per motion (`docs/parts.md` has the entity note).
+- `Spec.ring` and `Options.decay`: the UI motion standard's ring, `strength * sin(2 pi f t) * e^(-t / decay)`, bit for bit `gk_motion.wobble`.
+- A punch did not follow the motion standard's ring, so games used their own formula (resss05 `docs/art/motion.md`). The punch keeps its shape; the standard's ring is now `Spec.ring`, and `docs/ui-motion-standard.md` says which to use.
 
 ## 0.2.2 (2026-12-09)
 

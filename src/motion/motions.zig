@@ -1,16 +1,21 @@
 //! `Motions`: a LitMotion-style motion bank. Struct-based motions started from code, stepped by caller-supplied dts,
 //! with no closures, no clock and no allocation after `init`.
 //!
-//! - **Values:** f32, vec2, vec3, vec4, RGBA colour (per channel) and i32 (rounded), each as up to four f32 lanes.
-//! - **Shapes:** `tween` (`from` to `to`), `punch` (a decaying oscillation around `from`) and `shake` (seeded noise
-//!   around `from` that decays linearly). For punch and shake `to` is the strength vector, not a target.
-//! - **Timing:** an initial `delay`, a `duration`, an `Ease` or a custom `Curve`, `loops` (a count or infinite) with a
-//!   `LoopType` (restart, yoyo, incremental) and a `Clock` per motion (game time or real time): `step(dt_game, dt_real)`.
+//! - **Values:** f32, vec2, vec3, vec4, RGBA colour (per channel), i32 (rounded), a rotation (`Quat`, normalised) and
+//!   any extern struct of one to four f32, each as up to four f32 lanes; f64 and i64 in double precision.
+//! - **Shapes:** `tween` (`from` to `to`), `punch` (a decaying oscillation around `from`), `ring` (the motion standard's
+//!   damped ring around `from`) and `shake` (seeded noise around `from` that decays linearly). For punch, ring and shake
+//!   `to` is the strength vector, not a target.
+//! - **Timing:** a `delay` (before the first loop or before every loop), a `duration`, an `Ease` or a custom `Curve`,
+//!   `loops` (a count or infinite) with a `LoopType` (restart, yoyo, incremental, flip) and a `Clock` per motion (game
+//!   time or real time): `step(dt_game, dt_real)`. A root motion or sequence can be paused, sought, sped up or played
+//!   backwards.
 //! - **Handles:** `Handle` is index plus generation, so a stale handle is safe everywhere. A motion that finishes keeps
 //!   its slot, and its final value readable, until the next `step` (or until the capacity is needed), then the handle
 //!   goes stale.
 //! - **Events:** completed, loop and cancelled go to a fixed FIFO that the caller polls. Each carries the caller's
-//!   `user` token. A full buffer drops the new event and counts it in `events_dropped`.
+//!   `user` token. A full buffer drops the new event and counts it in `events_dropped`. A motion can also name callbacks
+//!   (`Options.on_complete`, `on_loop`, `on_cancel`), which run at the end of `step`, never in the middle of it.
 //! - **Sequences:** a sequence is a motion whose content is a timeline of other motions and sequences. `append`
 //!   starts an item after everything so far, `join` runs it in parallel with the previous item, `insert` places it at a
 //!   time. One handle controls the whole timeline; the items' handles are for reading their values.
@@ -33,6 +38,8 @@ pub const Ease = motion.Ease;
 pub const Curve = curve_mod.Curve;
 
 const none = std.math.maxInt(u32);
+/// `General.callback` of a slot without callbacks.
+const no_callbacks = std.math.maxInt(u8);
 
 pub const Handle = extern struct {
     index: u32,
@@ -41,8 +48,23 @@ pub const Handle = extern struct {
     pub const invalid: Handle = .{ .index = none, .generation = 0 };
 };
 
-pub const Kind = enum(u8) { f32, vec2, vec3, vec4, color, int };
-pub const Shape = enum(u8) { tween, punch, shake };
+pub const Kind = enum(u8) {
+    f32,
+    vec2,
+    vec3,
+    vec4,
+    color,
+    int,
+    /// A rotation (`Quat`): the four lanes run on the shorter way round and `get(Quat, h)` normalises them, as
+    /// LitMotion's `Quaternion.LerpUnclamped` does. Tweens only.
+    quat,
+    /// Double precision: `from + (to - from) * progress` in f64 (`get(f64, h)`), where the progress (the eased time) is an
+    /// f32, as in LitMotion. `Reading.lanes[0]` holds the value rounded to f32.
+    f64,
+    /// A 64-bit integer, run like `f64` and rounded (`get(i64, h)`): exact up to 2^53.
+    i64,
+};
+pub const Shape = enum(u8) { tween, punch, shake, ring };
 pub const Clock = enum(u8) {
     /// Scaled game time (`dt_game`).
     game,
@@ -52,11 +74,14 @@ pub const Clock = enum(u8) {
 pub const LoopType = enum(u8) {
     /// Every loop runs `from` to `to` again.
     restart,
-    /// Odd loops run backwards, so the motion ping-pongs.
+    /// Odd loops run backwards, so the motion ping-pongs: they show `ease(1 - t)`.
     yoyo,
     /// Every loop continues from where the last ended: loop `k` runs `from + k*(to-from)` to `to + k*(to-from)`.
     /// Tweens only.
     incremental,
+    /// Odd loops show `1 - ease(t)`: the same way back as `yoyo` for a symmetric ease, the ease mirrored for any other
+    /// (an `out_back` overshoots past `from` on the way back). Tweens only.
+    flip,
 };
 pub const Loops = union(enum) {
     count: u32,
@@ -72,11 +97,30 @@ pub const Rgba = extern struct {
     a: u8 = 255,
 };
 
+/// A rotation as a unit quaternion, for `Spec.tween` (kind `quat`). Convert to and from the game's own type.
+pub const Quat = extern struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    z: f32 = 0,
+    w: f32 = 1,
+};
+
+/// A function the bank calls with an event of a motion (see `Options.on_complete`).
+pub const Callback = struct {
+    function: *const fn (context: ?*anyopaque, event: Event) void,
+    /// Passed back as the first argument.
+    context: ?*anyopaque = null,
+};
+
 pub const Options = struct {
     /// Seconds of one loop. Zero completes on the first step after the delay.
     duration: f32 = 0.3,
-    /// Seconds before the first loop. The motion shows `from` and writes nothing bound to it until the delay ends.
+    /// Seconds before the first loop (before every loop with `delay_every_loop`). The motion shows `from` and writes
+    /// nothing bound to it until the first delay ends.
     delay: f32 = 0,
+    /// Wait `delay` before every loop, not only the first (LitMotion's `DelayType.EveryLoop`). While it waits the motion
+    /// shows the start of the coming loop.
+    delay_every_loop: bool = false,
     ease: Ease = .linear,
     /// Replaces `ease` when set. The caller keeps the keys alive while the motion runs.
     curve: ?Curve = null,
@@ -87,37 +131,78 @@ pub const Options = struct {
     user: u64 = 0,
     /// Report a `loop` event each time a loop ends (at most one per step).
     loop_events: bool = false,
-    /// Punch: oscillations per loop. Shake: noise samples per second.
+    /// Punch: oscillations per loop. Ring: oscillations per second. Shake: noise samples per second.
     frequency: f32 = 10,
     /// Extra exponential decay of a punch or shake over a loop, on top of the linear fade (0 = none).
     damping: f32 = 0,
+    /// Ring: seconds for the swing to shrink to about a third (`e^(-t / decay)`). Must be above zero for a ring.
+    decay: f32 = 0.12,
     /// Shake noise seed; 0 draws one from the bank's `Rng` when the motion starts.
     seed: u64 = 0,
+    /// Called at the end of the `step` in which the motion completed. After a `complete` or a `seek` to the end between
+    /// steps, it is called at the start of the next `step`, before anything advances, while the motion still reads its
+    /// end value. Callbacks run after every motion has advanced, in the order of their events; they may start, cancel,
+    /// complete, seek and read motions, but must not call `step` or `deinit` of the bank (a debug assert checks). A
+    /// motion with any callback takes an entry of `Config.callback_capacity` and a general slot.
+    on_complete: ?Callback = null,
+    /// Called for every `loop` event; setting it also queues the polled `loop` events (`loop_events`).
+    on_loop: ?Callback = null,
+    /// Called at the start of the next `step` after the motion was cancelled between steps, in the same pass of callbacks
+    /// that cancelled it, or at the end of the `step` in which an endless sequence with nothing to repeat cancelled
+    /// itself. The handle is already stale.
+    on_cancel: ?Callback = null,
+
+    fn hasCallbacks(o: Options) bool {
+        return o.on_complete != null or o.on_loop != null or o.on_cancel != null;
+    }
 };
 
 pub const Spec = struct {
     kind: Kind = .f32,
     shape: Shape = .tween,
     from: [4]f32 = @splat(0),
-    /// The target of a tween; the strength of a punch or shake.
+    /// The target of a tween; the strength of a punch, ring or shake.
     to: [4]f32 = @splat(0),
+    /// `from` and `to` of the `f64` and `i64` kinds, in full precision (`from` and `to` then hold them rounded to f32).
+    from64: f64 = 0,
+    to64: f64 = 0,
     opt: Options = .{},
 
-    /// `T` is f32, [2]f32, [3]f32, [4]f32, `Rgba` or i32.
+    /// `T` is f32, [2]f32, [3]f32, [4]f32, `Rgba`, i32, `Quat`, f64, i64 or an extern struct of one to four f32 fields
+    /// (read back with `get` as the same type or as the array of the same length).
     pub fn tween(comptime T: type, from: T, to: T, opt: Options) Spec {
-        return .{ .kind = kindOf(T), .shape = .tween, .from = lanesOf(T, from), .to = lanesOf(T, to), .opt = opt };
+        return make(T, .tween, from, to, opt);
     }
 
-    /// Kicks away from `origin` by up to `strength` and rings back to it: `origin + strength * sin(2 pi f t) * fade(t)`.
-    /// `Options.ease` and `curve` do not apply.
+    /// Kicks away from `origin` by up to `strength` and rings back to it: `origin + strength * sin(2 pi f t) * fade(t)`,
+    /// where `t` runs 0 to 1 over the loop and `fade` is `1 - t` times the optional `damping`. `Options.ease` and
+    /// `curve` do not apply.
     pub fn punch(comptime T: type, origin: T, strength: T, opt: Options) Spec {
-        return .{ .kind = kindOf(T), .shape = .punch, .from = lanesOf(T, origin), .to = lanesOf(T, strength), .opt = opt };
+        return make(T, .punch, origin, strength, opt);
+    }
+
+    /// The motion standard's ring: `origin + strength * sin(2 pi f t) * e^(-t / decay)`, with `t` in seconds,
+    /// `Options.frequency` in Hz and `Options.decay` in seconds (resss05's `Ring(size, f, d)`, the `RewardFlight` ring and
+    /// `gk_motion.wobble`, bit for bit). Unlike a punch it does not fade to zero by itself: the motion stops at
+    /// `duration` and lands on `origin`, so give it a duration of about five decays or more. `Options.ease` and `curve`
+    /// do not apply.
+    pub fn ring(comptime T: type, origin: T, strength: T, opt: Options) Spec {
+        return make(T, .ring, origin, strength, opt);
     }
 
     /// Random offsets in `[-strength, strength]` per lane around `origin`, redrawn `frequency` times a second and fading
     /// to nothing. `Options.ease` and `curve` do not apply.
     pub fn shake(comptime T: type, origin: T, strength: T, opt: Options) Spec {
-        return .{ .kind = kindOf(T), .shape = .shake, .from = lanesOf(T, origin), .to = lanesOf(T, strength), .opt = opt };
+        return make(T, .shake, origin, strength, opt);
+    }
+
+    fn make(comptime T: type, shape: Shape, from: T, to: T, opt: Options) Spec {
+        var s: Spec = .{ .kind = kindOf(T), .shape = shape, .from = lanesOf(T, from), .to = lanesOf(T, to), .opt = opt };
+        if (T == f64 or T == i64) {
+            s.from64 = wide64(T, from);
+            s.to64 = wide64(T, to);
+        }
+        return s;
     }
 };
 
@@ -177,14 +262,19 @@ pub const Error = error{
 pub const Config = struct {
     /// Slots for motions and sequences together.
     capacity: u32 = 256,
-    /// Slots for sequences and for the motions that take the general path: the items of a sequence, punches, shakes,
-    /// tweens on a `Curve` and tweens with a duration of zero. A plain tween (a root tween without a curve and with a
-    /// duration above zero) does not take one. A general slot costs 97 bytes, a plain one about 180. `null` means a
-    /// quarter of `capacity`, rounded up. A larger value counts as `capacity`. When this pool is full, starting any of
-    /// those returns `error.CapacityExceeded` even if `capacity` has room, so raise it for a bank that runs many sequences.
+    /// Slots for sequences and for the motions that take the general path: the items of a sequence, punches, rings,
+    /// shakes, tweens on a `Curve`, tweens with a duration of zero, `flip` loops, a delay on every loop, the `f64` and
+    /// `i64` kinds, motions with callbacks, and a tween that was paused or given a speed. A plain tween (a root tween
+    /// without any of those) does not take one. A general slot costs 104 bytes, a plain one about 180. `null` means a
+    /// quarter of `capacity`, rounded up. A larger value counts as `capacity`. When this pool is full, starting any of those returns
+    /// `error.CapacityExceeded` even if `capacity` has room, so raise it for a bank that runs many sequences.
     general_capacity: ?u32 = null,
     /// Pending events that fit before new ones are dropped.
     event_capacity: u32 = 64,
+    /// Motions with callbacks (`Options.on_complete`, `on_loop`, `on_cancel`) that can run at once, at most 255 (a larger
+    /// value counts as 255). A start with callbacks when every entry is taken is `error.CapacityExceeded`. A motion with
+    /// callbacks takes a general slot too.
+    callback_capacity: u32 = 16,
     /// Seeds the bank's `Rng` (shake seeds drawn when `Options.seed` is 0).
     seed: u64 = 1,
 };
@@ -197,8 +287,34 @@ pub fn kindOf(comptime T: type) Kind {
         [4]f32 => .vec4,
         Rgba => .color,
         i32 => .int,
-        else => @compileError("motion value type must be f32, [2]f32, [3]f32, [4]f32, Rgba or i32, not " ++ @typeName(T)),
+        Quat => .quat,
+        f64 => .f64,
+        i64 => .i64,
+        else => switch (floatFields(T)) {
+            1 => .f32,
+            2 => .vec2,
+            3 => .vec3,
+            4 => .vec4,
+            else => unreachable,
+        },
     };
+}
+
+/// The number of fields of `T`, an extern struct of one to four f32 (a game's own vector type); a compile error for
+/// any other type.
+fn floatFields(comptime T: type) usize {
+    const bad = "motion value type must be f32, [2]f32, [3]f32, [4]f32, Rgba, i32, Quat, f64, i64 or an extern struct of one to four f32, not " ++ @typeName(T);
+    const info = @typeInfo(T);
+    if (info != .@"struct" or info.@"struct".layout != .@"extern") @compileError(bad);
+    const types = info.@"struct".field_types;
+    if (types.len < 1 or types.len > 4) @compileError(bad);
+    inline for (types) |ft| if (ft != f32) @compileError(bad);
+    return types.len;
+}
+
+/// `v` of the `f64` or `i64` kind in double precision.
+fn wide64(comptime T: type, v: T) f64 {
+    return if (T == i64) @floatFromInt(v) else v;
 }
 
 pub fn lanesOf(comptime T: type, v: T) [4]f32 {
@@ -209,16 +325,33 @@ pub fn lanesOf(comptime T: type, v: T) [4]f32 {
         [4]f32 => v,
         Rgba => .{ @floatFromInt(v.r), @floatFromInt(v.g), @floatFromInt(v.b), @floatFromInt(v.a) },
         i32 => .{ @floatFromInt(v), 0, 0, 0 },
-        else => @compileError("unsupported motion value type"),
+        Quat => .{ v.x, v.y, v.z, v.w },
+        // Rounded to f32 (and held to its range): `Spec.from64` and `to64` keep the full value.
+        f64, i64 => .{ @floatCast(std.math.clamp(wide64(T, v), -std.math.floatMax(f32), std.math.floatMax(f32))), 0, 0, 0 },
+        else => blk: {
+            _ = comptime floatFields(T);
+            var out: [4]f32 = @splat(0);
+            inline for (@typeInfo(T).@"struct".field_names, 0..) |name, l| out[l] = @field(v, name);
+            break :blk out;
+        },
     };
 }
 
+/// The value of four lanes as `T`. A `Quat` is normalised (identity for four zero lanes). `f64` and `i64` read the
+/// lane rounded to f32; `Motions.get` reads them in full precision.
 pub fn fromLanes(comptime T: type, l: [4]f32) T {
     return switch (T) {
         f32 => l[0],
         [2]f32 => .{ l[0], l[1] },
         [3]f32 => .{ l[0], l[1], l[2] },
         [4]f32 => l,
+        Quat => blk: {
+            const len = @sqrt(l[0] * l[0] + l[1] * l[1] + l[2] * l[2] + l[3] * l[3]);
+            if (!(len > 0)) break :blk .{};
+            break :blk .{ .x = l[0] / len, .y = l[1] / len, .z = l[2] / len, .w = l[3] / len };
+        },
+        f64 => l[0],
+        i64 => @intFromFloat(std.math.clamp(@round(l[0]), -9223372036854775808.0, 9223371487098961920.0)),
         Rgba => blk: {
             // One vector rounding for the four channels: `@round` on single lanes is a library call.
             const v: @Vector(4, f32) = .{ l[0], l[1], l[2], l[3] };
@@ -226,8 +359,18 @@ pub fn fromLanes(comptime T: type, l: [4]f32) T {
             break :blk .{ .r = ch[0], .g = ch[1], .b = ch[2], .a = ch[3] };
         },
         i32 => @intFromFloat(std.math.clamp(@round(l[0]), -2147483648.0, 2147483520.0)),
-        else => @compileError("unsupported motion value type"),
+        else => blk: {
+            _ = comptime floatFields(T);
+            var out: T = undefined;
+            inline for (@typeInfo(T).@"struct".field_names, 0..) |name, n| @field(out, name) = l[n];
+            break :blk out;
+        },
     };
+}
+
+/// An `f64` or `i64` value as `T`: an i64 is rounded and held to its range.
+fn fromWide64(comptime T: type, v: f64) T {
+    return if (T == i64) @intFromFloat(std.math.clamp(@round(v), -9223372036854775808.0, 9223372036854774784.0)) else v;
 }
 
 const State = enum(u2) { free, active, done };
@@ -242,8 +385,12 @@ inline fn isFast(mode: Mode) bool {
     return @backingInt(mode) >= @backingInt(Mode.fast);
 }
 
-/// `LoopType` in two bits.
-const LoopBits = enum(u2) { restart, yoyo, incremental };
+/// `LoopType` in two bits, in the same order.
+const LoopBits = enum(u2) { restart, yoyo, incremental, flip };
+
+inline fn loopTypeOf(bits: LoopBits) LoopType {
+    return @enumFromInt(@as(u8, @backingInt(bits)));
+}
 
 const Flags = packed struct(u8) {
     state: State = .free,
@@ -323,7 +470,7 @@ const Columns = struct {
 
     comptime {
         std.debug.assert(slot_bytes == 175);
-        std.debug.assert(general_slot_bytes == 97);
+        std.debug.assert(general_slot_bytes == 104);
     }
 
     fn take(comptime S: type, off: *usize, n: usize, base: ?[*]u8, comptime line: bool) S {
@@ -383,7 +530,11 @@ const Columns = struct {
         x.curve[g] = null;
         x.shape[g] = .tween;
         x.is_seq[g] = false;
-        x.wide[g] = false;
+        x.width[g] = .one;
+        x.every_loop[g] = false;
+        x.paused[g] = false;
+        x.speed[g] = 1;
+        x.callback[g] = no_callbacks;
         x.frequency[g] = 0;
         x.damping[g] = 0;
         x.parent[g] = none;
@@ -428,10 +579,25 @@ const Columns = struct {
         return if (c.isSeq(i)) c.g.length[c.gen_of[i]] else c.duration[i];
     }
 
-    /// Delay plus all loops, seconds; infinite for infinite loops.
+    fn everyLoop(noalias c: *const Columns, i: usize) bool {
+        const g = c.gen_of[i];
+        return g != none and c.g.every_loop[g];
+    }
+
+    /// Delay plus all loops, seconds (the delay once per loop with `delay_every_loop`); infinite for infinite loops and
+    /// for a sequence with an endless item.
     fn total(noalias c: *const Columns, i: usize) f64 {
         if (c.loops[i] == 0) return std.math.inf(f64);
-        return @as(f64, c.delay[i]) + @as(f64, @floatFromInt(c.loops[i])) * c.passLength(i);
+        const loops: f64 = @floatFromInt(c.loops[i]);
+        if (c.everyLoop(i)) return loops * (@as(f64, c.delay[i]) + c.passLength(i));
+        return @as(f64, c.delay[i]) + loops * c.passLength(i);
+    }
+
+    /// The pass of root or item `i` at its current `elapsed`, from its own timing.
+    fn passNow(noalias c: *const Columns, i: usize, elapsed: f64) Pass {
+        const len = c.passLength(i);
+        if (std.math.isInf(len)) return endlessPass(c.delay[i], elapsed);
+        return passOf(c.delay[i], len, c.loops[i], loopTypeOf(c.flags[i].loop_type), c.everyLoop(i), elapsed);
     }
 };
 
@@ -444,10 +610,18 @@ const General = struct {
     curve: []?Curve,
     shape: []Shape,
     is_seq: []bool,
-    /// Whether lanes 1 to 3 can be other than +0: a vector or colour kind, or a scalar whose spec has such lanes. When not,
-    /// evaluating lane 0 alone gives the same bits (`+0 + +0 * x` is `+0`).
-    wide: []bool,
+    width: []Width,
+    /// `Options.delay_every_loop` (with a delay above zero).
+    every_loop: []bool,
+    /// Roots: `pause`d.
+    paused: []bool,
+    /// Roots: the factor on the clock's dt (`setSpeed`); below zero plays backwards.
+    speed: []f32,
+    /// Roots: the entry of `Motions.callbacks`, `no_callbacks` for none. It stays set while the motion's last callback
+    /// waits to run, so a finished slot is not freed under it.
+    callback: []u8,
     frequency: []f32,
+    /// Punch and shake: `Options.damping`. Ring: `Options.decay`.
     damping: []f32,
     // Sequence tree: the item list of a sequence, and this slot's place in its parent's list (slots of the main arrays).
     parent: []u32,
@@ -469,18 +643,37 @@ const General = struct {
     reached: []bool,
 };
 
-const Pass = struct {
+/// Which lanes of a general slot move.
+const Width = enum(u8) {
+    /// Lane 0 only: lanes 1 to 3 are +0 and stay so (`+0 + +0 * x` is `+0`), so evaluating lane 0 alone gives the same bits.
+    one,
+    /// All four: a vector, colour or rotation kind, or a scalar whose spec has extra lanes.
+    four,
+    /// The `f64` and `i64` kinds: one value in f64, kept in lanes 2 and 3 (see `put64`).
+    f64,
+};
+
+/// Where a loop timeline is at a time: the result of `passOf`.
+pub const Pass = struct {
+    /// Past the first delay.
     started: bool,
+    /// Past the end of the last loop (never for endless loops).
     finished: bool,
+    /// The loop in progress, from 0 (the last one once finished).
     index: u32,
     /// Progress through the loop, 0..1, already reversed on a yoyo's odd loops.
     t: f64,
     /// `t` in seconds.
     time: f64,
+    /// An odd loop of `LoopType.flip`: the value is `1 - ease(t)`.
+    flipped: bool = false,
 };
 
-/// `loops` is 0 for endless.
-inline fn passOf(delay: f32, duration: f64, loops: u32, yoyo: bool, elapsed: f64) Pass {
+/// The loop arithmetic of every motion: where a timeline of `loops` loops of `duration` seconds (0 for endless), after
+/// `delay` (before every loop with `delay_every_loop`), is `elapsed` seconds after it started. A pure function of its
+/// arguments, shared with code that plays its own timelines, so they loop the same way as a bank motion.
+pub inline fn passOf(delay: f32, duration: f64, loops: u32, loop_type: LoopType, delay_every_loop: bool, elapsed: f64) Pass {
+    if (delay_every_loop and delay > 0) return passEveryLoop(delay, duration, loops, loop_type, elapsed);
     const local = elapsed - @as(f64, delay);
     if (local < 0) return .{ .started = false, .finished = false, .index = 0, .t = 0, .time = 0 };
     var index: f64 = 0;
@@ -502,8 +695,40 @@ inline fn passOf(delay: f32, duration: f64, loops: u32, yoyo: bool, elapsed: f64
     }
     const idx: u32 = @intFromFloat(@min(index, @as(f64, std.math.maxInt(u32))));
     var t = frac;
-    if (yoyo and idx & 1 == 1) t = 1 - t;
-    return .{ .started = true, .finished = finished, .index = idx, .t = t, .time = t * duration };
+    const odd = idx & 1 == 1;
+    if (loop_type == .yoyo and odd) t = 1 - t;
+    return .{ .started = true, .finished = finished, .index = idx, .t = t, .time = t * duration, .flipped = loop_type == .flip and odd };
+}
+
+/// `passOf` with a delay before every loop: loop `k` waits from `k * (delay + duration)` and runs after its delay. While a
+/// later loop waits, the pass is at its start (`t` 0, which a yoyo's odd loop shows as 1), as in LitMotion.
+fn passEveryLoop(delay: f32, duration: f64, loops: u32, loop_type: LoopType, elapsed: f64) Pass {
+    const wait: f64 = delay;
+    if (elapsed - wait < 0) return .{ .started = false, .finished = false, .index = 0, .t = 0, .time = 0 };
+    const period = wait + duration;
+    const x = elapsed / period;
+    var index = @floor(x);
+    var frac: f64 = 1;
+    var finished = false;
+    if (loops != 0 and x >= @as(f64, @floatFromInt(loops))) {
+        finished = true;
+        index = @floatFromInt(loops - 1);
+    } else {
+        const within = elapsed - index * period - wait;
+        frac = if (within < 0) 0 else if (duration > 0) @min(within / duration, 1) else 1;
+    }
+    const idx: u32 = @intFromFloat(@min(index, @as(f64, std.math.maxInt(u32))));
+    var t = frac;
+    const odd = idx & 1 == 1;
+    if (loop_type == .yoyo and odd) t = 1 - t;
+    return .{ .started = true, .finished = finished, .index = idx, .t = t, .time = t * duration, .flipped = loop_type == .flip and odd };
+}
+
+/// The pass of a sequence that holds an endless item: one pass that never ends, its time the time since the delay.
+fn endlessPass(delay: f32, elapsed: f64) Pass {
+    const local = elapsed - @as(f64, delay);
+    if (local < 0) return .{ .started = false, .finished = false, .index = 0, .t = 0, .time = 0 };
+    return .{ .started = true, .finished = false, .index = 0, .t = 0, .time = local };
 }
 
 inline fn easeProgress(ease: Ease, t: f32) f32 {
@@ -525,7 +750,8 @@ fn envelope(t: f32, damping: f32) f32 {
 /// slot is wide. `c` is `Columns` or `Dense`. The vector step in `passDense` does the same arithmetic for several slots at once and must give the
 /// same bits.
 inline fn evalFast(noalias c: anytype, i: usize, fl: Flags, elapsed: f64) Pass {
-    const p = passOf(c.delay[i], c.duration[i], c.loops[i], fl.loop_type == .yoyo, elapsed);
+    // A fast slot never flips nor waits before every loop.
+    const p = passOf(c.delay[i], c.duration[i], c.loops[i], if (fl.loop_type == .yoyo) .yoyo else .restart, false, elapsed);
     const wide = fl.mode == .fast_wide;
     if (!p.started) {
         c.value[0][i] = c.from[0][i];
@@ -545,7 +771,66 @@ inline fn evalFast(noalias c: anytype, i: usize, fl: Flags, elapsed: f64) Pass {
 
 /// `g` is the general slot of `i`.
 fn evalLeaf(noalias c: *const Columns, i: usize, g: usize, p: Pass) void {
-    if (c.g.wide[g]) evalLanes(4, c, i, g, p) else evalLanes(1, c, i, g, p);
+    switch (c.g.width[g]) {
+        .one => evalLanes(1, c, i, g, p),
+        .four => evalLanes(4, c, i, g, p),
+        .f64 => evalWide64(c, i, g, p),
+    }
+}
+
+/// The weight of a punch at `t` (0 to 1 through the loop).
+inline fn punchAt(c: *const Columns, g: usize, t: f32) f32 {
+    return dmath.sin(std.math.tau * c.g.frequency[g] * t) * envelope(t, c.g.damping[g]);
+}
+
+/// The weight of a ring in pass `p`: `wobble` at `p.time` seconds into the loop, and 0 once the pass is finished, so a
+/// ring ends at rest whatever its frequency (as a punch and a shake do by their fade).
+inline fn ringAt(c: *const Columns, g: usize, p: Pass) f32 {
+    if (p.finished) return 0;
+    return motion.wobble(@floatCast(p.time), c.g.frequency[g], c.g.damping[g]);
+}
+
+/// The ease progress of a tween in pass `p`, flipped on a flip loop's odd loops, plus the loop index of an incremental one.
+inline fn tweenAt(c: *const Columns, i: usize, g: usize, p: Pass) f32 {
+    const t: f32 = @floatCast(p.t);
+    var e = if (c.g.curve[g]) |cv| @call(.always_inline, Curve.evaluate, .{ cv, t }) else easeProgress(c.ease[i], t);
+    if (p.flipped) e = 1 - e;
+    const k: f32 = if (c.flags[i].loop_type == .incremental) @floatFromInt(p.index) else 0;
+    return e + k;
+}
+
+// The f64 of the `f64` and `i64` kinds lives in lanes 2 and 3 of `from`, `delta` and `value`, as two 32-bit halves read
+// and written as integers, so no float operation ever sees them. Lane 0 holds the value rounded to f32.
+
+fn put64(lanes: [4][]f32, i: usize, v: f64) void {
+    const bits: u64 = @bitCast(v);
+    @as([*]u32, @ptrCast(lanes[2].ptr))[i] = @truncate(bits);
+    @as([*]u32, @ptrCast(lanes[3].ptr))[i] = @truncate(bits >> 32);
+}
+
+fn get64(lanes: [4][]f32, i: usize) f64 {
+    const lo: u64 = @as([*]const u32, @ptrCast(lanes[2].ptr))[i];
+    const hi: u64 = @as([*]const u32, @ptrCast(lanes[3].ptr))[i];
+    return @bitCast(lo | hi << 32);
+}
+
+/// `evalLanes` for the `f64` and `i64` kinds: the same weights, applied in f64.
+fn evalWide64(noalias c: *const Columns, i: usize, g: usize, p: Pass) void {
+    const from = get64(c.from, i);
+    const delta = get64(c.delta, i);
+    const v = if (!p.started) from else switch (c.g.shape[g]) {
+        .tween => from + delta * @as(f64, tweenAt(c, i, g, p)),
+        .punch => from + delta * @as(f64, punchAt(c, g, @floatCast(p.t))),
+        .ring => from + delta * @as(f64, ringAt(c, g, p)),
+        .shake => blk: {
+            const sample: u64 = @intFromFloat(@min(@floor(p.time * @as(f64, c.g.frequency[g])), 1e18));
+            var rng = Rng.init(c.g.seed[g] ^ (sample *% 0x9e3779b97f4a7c15));
+            const noise = rng.float01() * 2 - 1;
+            break :blk from + delta * @as(f64, noise * envelope(@floatCast(p.t), c.g.damping[g]));
+        },
+    };
+    put64(c.value, i, v);
+    c.value[0][i] = @floatCast(std.math.clamp(v, -std.math.floatMax(f32), std.math.floatMax(f32)));
 }
 
 /// `lanes` is 4 or 1; one lane is enough while the other three are +0.
@@ -557,12 +842,15 @@ inline fn evalLanes(comptime lanes: usize, noalias c: *const Columns, i: usize, 
     const t: f32 = @floatCast(p.t);
     switch (c.g.shape[g]) {
         .tween => {
-            const e = if (c.g.curve[g]) |cv| @call(.always_inline, Curve.evaluate, .{ cv, t }) else easeProgress(c.ease[i], t);
-            const k: f32 = if (c.flags[i].loop_type == .incremental) @floatFromInt(p.index) else 0;
-            inline for (0..lanes) |l| c.value[l][i] = c.from[l][i] + c.delta[l][i] * (e + k);
+            const ek = tweenAt(c, i, g, p);
+            inline for (0..lanes) |l| c.value[l][i] = c.from[l][i] + c.delta[l][i] * ek;
         },
         .punch => {
-            const w = dmath.sin(std.math.tau * c.g.frequency[g] * t) * envelope(t, c.g.damping[g]);
+            const w = punchAt(c, g, t);
+            inline for (0..lanes) |l| c.value[l][i] = c.from[l][i] + c.delta[l][i] * w;
+        },
+        .ring => {
+            const w = ringAt(c, g, p);
             inline for (0..lanes) |l| c.value[l][i] = c.from[l][i] + c.delta[l][i] * w;
         },
         .shake => {
@@ -707,7 +995,10 @@ fn evalAt(noalias c: *const Columns, i: u32, elapsed: f64, later: bool, base: f6
     std.debug.assert(g != none);
     const x = &c.g;
     const seq = x.is_seq[g];
-    const p = passOf(c.delay[i], if (seq) x.length[g] else c.duration[i], c.loops[i], fl.loop_type == .yoyo, elapsed);
+    const len = if (seq) x.length[g] else c.duration[i];
+    // A sequence with an endless item has one pass that never ends.
+    const endless = seq and std.math.isInf(len);
+    const p = if (endless) endlessPass(c.delay[i], elapsed) else passOf(c.delay[i], len, c.loops[i], loopTypeOf(fl.loop_type), x.every_loop[g], elapsed);
     // A root that is not a sequence derives these from its delay and time, like a fast slot (`read`).
     if (seq or fl.mode == .item) {
         x.started[g] = p.started or later;
@@ -717,7 +1008,8 @@ fn evalAt(noalias c: *const Columns, i: u32, elapsed: f64, later: bool, base: f6
     if (seq) {
         var ch = x.first[g];
         const inner = later or (p.started and p.index > 0);
-        const origin = x.start[g] + @as(f64, @floatFromInt(p.index)) * x.length[g];
+        const loop: f64 = @floatFromInt(p.index);
+        const origin = if (endless) x.start[g] else if (x.every_loop[g]) x.start[g] + loop * (@as(f64, c.delay[i]) + x.length[g]) else x.start[g] + loop * x.length[g];
         // A sequence that has not started shows every item before its start.
         while (ch != none) : (ch = x.next[c.gen_of[ch]]) _ = evalAt(c, ch, if (p.started) p.time - x.offset[c.gen_of[ch]] else -1, inner, origin);
     } else evalLeaf(c, i, g, p);
@@ -733,9 +1025,31 @@ const Walk = struct {
     /// By general slot.
     is_seq: []bool,
     length: []f64,
+    paused: []bool,
+    speed: []f32,
     inline fn of(c: *const Columns) Walk {
-        return .{ .flags = c.flags, .elapsed = c.elapsed, .loops = c.loops, .loop_index = c.loop_index, .gen_of = c.gen_of, .is_seq = c.g.is_seq, .length = c.g.length };
+        return .{ .flags = c.flags, .elapsed = c.elapsed, .loops = c.loops, .loop_index = c.loop_index, .gen_of = c.gen_of, .is_seq = c.g.is_seq, .length = c.g.length, .paused = c.g.paused, .speed = c.g.speed };
     }
+};
+
+/// A motion with callbacks: one entry of `Motions.callbacks`.
+const CallbackEntry = struct {
+    /// The motion's slot, `none` for a free entry.
+    slot: u32 = none,
+    generation: u32 = 0,
+    on_complete: ?Callback = null,
+    on_loop: ?Callback = null,
+    on_cancel: ?Callback = null,
+    /// Its last event is queued in `due`: the entry is freed once that callback has run.
+    closing: bool = false,
+};
+
+/// A callback to run at the end of `step`.
+const Due = struct {
+    callback: Callback,
+    event: Event,
+    /// The entry to free after the call (its motion's last event), or `none`.
+    entry: u32,
 };
 
 inline fn denseLanes(d: *const Dense, k: usize) [4]f32 {
@@ -762,6 +1076,16 @@ pub const Motions = struct {
     event_head: u32 = 0,
     event_len: u32 = 0,
     events_dropped: u64 = 0,
+    /// Motions with callbacks; `callbacks_used` of them are taken.
+    callbacks: []CallbackEntry,
+    callbacks_used: u32 = 0,
+    /// Callbacks waiting for the end of `step`, a ring of `2 * callbacks.len`: at most one loop event per entry from one
+    /// step, plus one last event per entry, which keeps the entry until it has run.
+    due: []Due,
+    due_head: u32 = 0,
+    due_len: u32 = 0,
+    /// Set while callbacks run: `step` and `deinit` must not be called from a callback.
+    in_callbacks: bool = false,
     rng: Rng,
     /// Set by the first `hold`: the address the bank has been used at. Owners that keep a pointer to the bank (the UI
     /// binding) need it not to move; a later `hold` on a moved bank asserts.
@@ -779,6 +1103,11 @@ pub const Motions = struct {
         errdefer gpa.free(bits);
         @memset(bits, 0);
         const events = try gpa.alloc(Event, config.event_capacity);
+        errdefer gpa.free(events);
+        const callbacks = try gpa.alloc(CallbackEntry, @min(config.callback_capacity, no_callbacks));
+        errdefer gpa.free(callbacks);
+        @memset(callbacks, .{});
+        const due = try gpa.alloc(Due, 2 * callbacks.len);
         const col = Columns.carve(n, gn, mem.ptr).cols;
         @memset(col.generation, 1);
         for (0..n) |i| col.reset(i);
@@ -786,14 +1115,17 @@ pub const Motions = struct {
         // The lowest index is handed out first.
         for (free, 0..) |*f, i| f.* = @intCast(config.capacity - 1 - i);
         for (col.g.free, 0..) |*f, g| f.* = @intCast(gn - 1 - g);
-        return .{ .col = col, .mem = mem, .free = free, .free_len = config.capacity, .gfree_len = @intCast(gn), .bits = bits, .events = events, .rng = Rng.init(config.seed) };
+        return .{ .col = col, .mem = mem, .free = free, .free_len = config.capacity, .gfree_len = @intCast(gn), .bits = bits, .events = events, .callbacks = callbacks, .due = due, .rng = Rng.init(config.seed) };
     }
 
     pub fn deinit(m: *Motions, gpa: std.mem.Allocator) void {
+        std.debug.assert(!m.in_callbacks); // not from a callback
         gpa.free(m.mem);
         gpa.free(m.free);
         gpa.free(m.bits);
         gpa.free(m.events);
+        gpa.free(m.callbacks);
+        gpa.free(m.due);
         m.* = undefined;
     }
 
@@ -819,31 +1151,36 @@ pub const Motions = struct {
 
     // ---- starting ------------------------------------------------------------------------------------------------
 
-    /// Starts a motion; it first advances on the next `step`. `error.CapacityExceeded` when no slot is free.
+    /// Starts a motion; it first advances on the next `step`. `error.CapacityExceeded` when no slot is free (or no
+    /// callback entry, for a motion with callbacks).
     pub fn start(m: *Motions, spec: Spec) Error!Handle {
         try validate(spec, false);
+        if (spec.opt.hasCallbacks() and m.callbacks_used == m.callbacks.len) return error.CapacityExceeded;
         const s = try m.alloc(!plainTween(spec));
         m.arm(s, spec, false, false);
         return m.handleOf(s.i);
     }
 
     /// Starts an empty sequence. Fill it with `append`, `join` and `insert` before its first step. `Options.delay`,
-    /// `loops`, `loop_type` (not incremental), `clock`, `user` and `loop_events` apply to the whole timeline.
+    /// `delay_every_loop`, `loops`, `loop_type` (restart or yoyo), `clock`, `user`, `loop_events` and the callbacks
+    /// apply to the whole timeline.
     pub fn sequence(m: *Motions, opt: Options) Error!Handle {
         const spec: Spec = .{ .opt = opt };
         try validate(spec, true);
-        if (opt.loop_type == .incremental) return error.InvalidArgument;
+        if (opt.loop_type == .incremental or opt.loop_type == .flip) return error.InvalidArgument;
+        if (opt.hasCallbacks() and m.callbacks_used == m.callbacks.len) return error.CapacityExceeded;
         const s = try m.alloc(true);
         m.arm(s, spec, true, false);
         return m.handleOf(s.i);
     }
 
     /// Adds a motion to `seq` and returns its handle (read its value with `read` or `get`). An item takes its timing from
-    /// the sequence: its own `clock`, `user` and `loop_events`, and infinite loops, are `error.InvalidArgument`.
+    /// the sequence: its own `clock`, `user`, `loop_events` and callbacks are `error.InvalidArgument`. An item may loop
+    /// endlessly: the sequence then never ends (it can still be cancelled), and nothing can be appended after it.
     pub fn add(m: *Motions, seq: Handle, at: Placement, spec: Spec) Error!Handle {
         const parent = try m.openSequence(seq);
         try validate(spec, false);
-        if (spec.opt.loops == .infinite or !plainItem(spec.opt)) return error.InvalidArgument;
+        if (!plainItem(spec.opt)) return error.InvalidArgument;
         const start_time = try m.placement(parent, at);
         const s = try m.alloc(true);
         m.arm(s, spec, false, true);
@@ -863,6 +1200,18 @@ pub const Motions = struct {
         return m.add(seq, .{ .insert = at }, spec);
     }
 
+    /// Adds `seconds` of nothing at the end of `seq`: the next `append` starts after the gap, and a sequence that ends on
+    /// one waits it out before it completes or loops. Like an item, the gap is where the next `join` starts.
+    pub fn appendInterval(m: *Motions, seq: Handle, seconds: f32) Error!void {
+        const parent = try m.openSequence(seq);
+        if (!std.math.isFinite(seconds) or seconds < 0) return error.InvalidArgument;
+        const x = &m.col.g;
+        const g = m.col.gen_of[parent];
+        if (!std.math.isFinite(x.length[g])) return error.InvalidArgument;
+        x.cursor[g] = x.length[g];
+        x.length[g] += seconds;
+    }
+
     /// Nests a built sequence (`child`, from `sequence`) into `seq`. `child` must be a top-level sequence that has not
     /// started and has finite loops and the default `clock`, `user` and `loop_events` (the outer sequence owns them);
     /// `seq` takes over its control, and its handle then only reads.
@@ -873,7 +1222,7 @@ pub const Motions = struct {
         if (!c.isSeq(ci) or c.flags[ci].state != .active or c.parentOf(ci) != none or ci == parent) return error.InvalidHandle;
         if (c.g.started[c.gen_of[ci]] or c.elapsed[ci] != 0) return error.SequenceStarted;
         const fl = c.flags[ci];
-        if (c.loops[ci] == 0 or fl.real_clock or c.user[ci] != 0 or fl.loop_events) return error.InvalidArgument;
+        if (c.loops[ci] == 0 or fl.real_clock or c.user[ci] != 0 or fl.loop_events or m.callbackEntry(ci) != null) return error.InvalidArgument;
         var up: u32 = parent;
         while (up != none) : (up = c.parentOf(up)) if (up == ci) return error.InvalidArgument;
         const start_time = try m.placement(parent, at);
@@ -903,15 +1252,112 @@ pub const Motions = struct {
     }
 
     /// Jumps to the end (the value of the last loop's end) and queues `completed`. The handle stays readable until the
-    /// next step. Returns false for a stale or finished handle, an item inside a sequence, or infinite loops.
+    /// next step. Returns false for a stale or finished handle, an item inside a sequence, infinite loops, or a sequence
+    /// with an endless item.
     pub fn complete(m: *Motions, h: Handle) bool {
         const i = m.slotIndex(h) orelse return false;
         const c = &m.col;
-        if (c.flags[i].state != .active or c.parentOf(i) != none or c.loops[i] == 0) return false;
-        if (c.dense_of[i] != none) m.denseRemove(i, true);
-        c.elapsed[i] = c.total(i);
-        m.settle(i);
+        if (c.flags[i].state != .active or c.parentOf(i) != none or !std.math.isFinite(c.total(i))) return false;
+        m.finishAt(i, c.total(i));
         return true;
+    }
+
+    // ---- playback ------------------------------------------------------------------------------------------------
+    //
+    // On a root motion or sequence (a plain motion is its own root); an item of a sequence is `error.InvalidHandle`, as
+    // is a finished motion. A plain tween that is paused or given another speed moves to the general pool (it then
+    // takes a general slot, so this can be `error.CapacityExceeded`), which keeps the packed path of the others as it is.
+
+    /// Stops the motion where it is until `unpause`: `step` no longer advances it, and it stays `isActive`.
+    pub fn pause(m: *Motions, h: Handle) Error!void {
+        const i = try m.rootSlot(h);
+        const g = try m.generalOf(i);
+        m.col.g.paused[g] = true;
+    }
+
+    /// Lets a paused motion run again from where it stopped. A motion that is not paused is left as it is.
+    pub fn unpause(m: *Motions, h: Handle) Error!void {
+        const i = try m.rootSlot(h);
+        const g = m.col.gen_of[i];
+        if (g != none) m.col.g.paused[g] = false;
+    }
+
+    /// Whether the root motion or sequence of `h` is paused; false for a stale handle.
+    pub fn isPaused(m: *const Motions, h: Handle) bool {
+        const i = m.slotIndex(h) orelse return false;
+        const g = m.col.gen_of[m.rootOf(i)];
+        return g != none and m.col.g.paused[g];
+    }
+
+    /// Multiplies the dt the motion advances by on each `step`: 2 runs twice as fast, 0 holds it (like `pause`), a
+    /// negative factor plays it backwards. Played backwards, it shows its earlier values loop by loop, reports no `loop`
+    /// events, and once it reaches time zero it stops there (on its start value) and reports `completed`. Forwards again,
+    /// it reports `loop` events as it enters later loops.
+    pub fn setSpeed(m: *Motions, h: Handle, factor: f32) Error!void {
+        if (!std.math.isFinite(factor)) return error.InvalidArgument;
+        const i = try m.rootSlot(h);
+        const g = m.col.gen_of[i];
+        // A plain tween at the default speed stays where it is.
+        if (g == none and factor == 1) return;
+        m.col.g.speed[try m.generalOf(i)] = factor;
+    }
+
+    /// The factor of `setSpeed` (1 unless set); null for a stale handle or an item.
+    pub fn speed(m: *const Motions, h: Handle) ?f32 {
+        const i = m.rootOnly(h) orelse return null;
+        const g = m.col.gen_of[i];
+        return if (g == none) 1 else m.col.g.speed[g];
+    }
+
+    /// Moves the motion to `seconds` after its start (its delay included) and shows the values of that time at once.
+    /// Reports no events, except that a time at or past the end completes the motion (`completed`, as `complete` does).
+    /// The motion goes on from there at the next `step`, paused or not as it was. `error.InvalidArgument` for a negative
+    /// or non-finite time.
+    pub fn seek(m: *Motions, h: Handle, seconds: f64) Error!void {
+        if (!std.math.isFinite(seconds) or seconds < 0) return error.InvalidArgument;
+        const i = try m.rootSlot(h);
+        const c = &m.col;
+        const end = c.total(i);
+        if (seconds >= end) return m.finishAt(i, end);
+        const k = c.dense_of[i];
+        if (k != none) {
+            const d = &c.dn;
+            d.elapsed[k] = seconds;
+            d.loop_index[k] = evalFast(d, k, d.flags[k], seconds).index;
+        } else {
+            c.loop_index[i] = evalAt(c, i, seconds, false, 0).index;
+        }
+    }
+
+    /// Seconds since the motion started, its delay included: the time `seek` takes. Null for a stale handle or an item.
+    pub fn time(m: *const Motions, h: Handle) ?f64 {
+        const i = m.rootOnly(h) orelse return null;
+        const k = m.col.dense_of[i];
+        return if (k != none) m.col.dn.elapsed[k] else m.col.elapsed[i];
+    }
+
+    /// Seconds of one loop: the duration of a motion, the length of a sequence's timeline (infinite with an endless
+    /// item). Also for an item. Null for a stale handle.
+    pub fn duration(m: *const Motions, h: Handle) ?f64 {
+        const i = m.slotIndex(h) orelse return null;
+        return m.col.passLength(i);
+    }
+
+    /// Seconds from the start to the end: the delay (every loop's with `delay_every_loop`) and every loop. Infinite for
+    /// endless loops. Also for an item. Null for a stale handle.
+    pub fn totalDuration(m: *const Motions, h: Handle) ?f64 {
+        const i = m.slotIndex(h) orelse return null;
+        return m.col.total(i);
+    }
+
+    /// Loops finished so far: 0 during the first, the loop count once the motion has completed. Null for a stale handle
+    /// or an item.
+    pub fn completedLoops(m: *const Motions, h: Handle) ?u32 {
+        const i = m.rootOnly(h) orelse return null;
+        const t = m.time(h).?;
+        const p = m.col.passNow(i, t);
+        if (p.finished) return m.col.loops[i];
+        return if (p.started) p.index else 0;
     }
 
     /// Like `cancel`, for the whole timeline an item belongs to (a plain motion is its own timeline). Used when the owner
@@ -1002,11 +1448,19 @@ pub const Motions = struct {
             const elapsed = if (k != none) c.dn.elapsed[k] else c.elapsed[i];
             const reached = !(elapsed - delay < 0);
             const phase: Phase = if (fl.state == .done) .settled else if (!reached) .pending else .running;
-            return .{ .kind = c.kind[i], .phase = phase, .reached = reached, .start = 0.0 + delay, .lanes = if (k != none) denseLanes(&c.dn, k) else c.lanes(i) };
+            return .{ .kind = c.kind[i], .phase = phase, .reached = reached, .start = 0.0 + delay, .lanes = if (k != none) denseLanes(&c.dn, k) else m.valueLanes(i) };
         }
         const g = c.gen_of[i];
         const phase: Phase = if (c.flags[m.rootOf(i)].state == .done) .settled else if (!c.g.started[g]) .pending else .running;
-        return .{ .kind = c.kind[i], .phase = phase, .reached = c.g.reached[g], .start = c.g.start[g], .lanes = c.lanes(i) };
+        return .{ .kind = c.kind[i], .phase = phase, .reached = c.g.reached[g], .start = c.g.start[g], .lanes = m.valueLanes(i) };
+    }
+
+    /// The value lanes of slot `i`; for the `f64` and `i64` kinds the value rounded to f32 alone.
+    inline fn valueLanes(m: *const Motions, i: u32) [4]f32 {
+        const c = &m.col;
+        const g = c.gen_of[i];
+        if (g != none and c.g.width[g] == .f64) return .{ c.value[0][i], 0, 0, 0 };
+        return c.lanes(i);
     }
 
     /// The value a motion or an item of a sequence ends on, computed from its spec: a tween's value at the end of its last
@@ -1021,15 +1475,19 @@ pub const Motions = struct {
         const count = c.loops[i];
         var up = c.parentOf(i);
         while (up != none) : (up = c.parentOf(up)) if (c.loops[up] != 1) return null;
-        const from = [4]f32{ c.from[0][i], c.from[1][i], c.from[2][i], c.from[3][i] };
+        const g = c.gen_of[i];
+        const is64 = g != none and c.g.width[g] == .f64;
+        const from = if (is64) [4]f32{ c.from[0][i], 0, 0, 0 } else [4]f32{ c.from[0][i], c.from[1][i], c.from[2][i], c.from[3][i] };
         switch (c.shapeOf(i)) {
-            .punch, .shake => return from,
+            .punch, .shake, .ring => return from,
             .tween => {
                 const lt = c.flags[i].loop_type;
-                const odd_yoyo = lt == .yoyo and (count - 1) & 1 == 1;
-                const t: f32 = if (odd_yoyo) 0 else 1;
-                const e = if (c.curveOf(i)) |cv| cv.evaluate(t) else easeProgress(c.ease[i], t);
+                const odd = (count - 1) & 1 == 1;
+                const t: f32 = if (lt == .yoyo and odd) 0 else 1;
+                var e = if (c.curveOf(i)) |cv| cv.evaluate(t) else easeProgress(c.ease[i], t);
+                if (lt == .flip and odd) e = 1 - e;
                 const k: f32 = if (lt == .incremental) @floatFromInt(count - 1) else 0;
+                if (is64) return .{ @floatCast(std.math.clamp(get64(c.from, i) + get64(c.delta, i) * @as(f64, e + k), -std.math.floatMax(f32), std.math.floatMax(f32))), 0, 0, 0 };
                 var out: [4]f32 = undefined;
                 for (&out, 0..) |*v, l| v.* = c.from[l][i] + c.delta[l][i] * (e + k);
                 return out;
@@ -1042,13 +1500,22 @@ pub const Motions = struct {
     pub fn endTime(m: *const Motions, h: Handle) ?f64 {
         _ = m.endLanes(h) orelse return null;
         const i = m.slotIndex(h) orelse return null;
-        return (m.timelineStart(h) orelse return null) + @as(f64, @floatFromInt(m.col.loops[i])) * m.col.passLength(i);
+        const loops: f64 = @floatFromInt(m.col.loops[i]);
+        const end = (m.timelineStart(h) orelse return null) + loops * m.col.passLength(i);
+        // The delays of the later loops.
+        return if (m.col.everyLoop(i)) end + (loops - 1) * @as(f64, m.col.delay[i]) else end;
     }
 
-    /// The current value as `T` (see `Spec.tween`); null for a stale handle, a sequence or a different kind.
+    /// The current value as `T` (see `Spec.tween`); null for a stale handle, a sequence or a different kind. A `Quat`
+    /// comes normalised; `f64` and `i64` in full precision.
     pub fn get(m: *const Motions, comptime T: type, h: Handle) ?T {
         // A plain tween keeps its value in the arrays of its own: no need to build a full `Reading`.
         const c = &m.col;
+        if (T == f64 or T == i64) {
+            const i = m.slotIndex(h) orelse return null;
+            if (c.kind[i] != kindOf(T) or c.isSeq(i)) return null;
+            return fromWide64(T, get64(c.value, i));
+        }
         // A slot in `dn` is running, and its generation is that of the handle if the handle is not stale.
         if (h.index < c.flags.len and c.generation[h.index] == h.generation) {
             const k = c.dense_of[h.index];
@@ -1073,6 +1540,9 @@ pub const Motions = struct {
     /// walked in index order, so events and frees come out in slot order. A general root reads and writes only its own
     /// tree and a plain tween only itself, so doing the plain ones first changes no value.
     pub fn step(m: *Motions, dt_game: f32, dt_real: f32) u32 {
+        std.debug.assert(!m.in_callbacks); // not from a callback
+        // Callbacks of events raised since the last step (`complete`, `cancel`, `seek`), while their slots are readable.
+        if (m.due_len != 0) m.runCallbacks();
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
         var running = m.stepPlain(game, real);
@@ -1111,11 +1581,14 @@ pub const Motions = struct {
             }
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
+        if (m.due_len != 0) m.runCallbacks();
         return running;
     }
 
     /// `step` one slot at a time, the reference of the vector path (tests only).
     fn stepScalar(m: *Motions, dt_game: f32, dt_real: f32) u32 {
+        std.debug.assert(!m.in_callbacks); // not from a callback
+        if (m.due_len != 0) m.runCallbacks();
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
         var running: u32 = 0;
@@ -1131,6 +1604,7 @@ pub const Motions = struct {
             } else if (m.takeBit(loop_set, n)) m.push(.loop, @intCast(n));
         }
         while (m.high > 0 and m.col.flags[m.high - 1].state == .free) m.high -= 1;
+        if (m.due_len != 0) m.runCallbacks();
         return running;
     }
 
@@ -1197,8 +1671,18 @@ pub const Motions = struct {
             m.release(i);
             return 0;
         }
-        w.elapsed[n] += if (fl.real_clock) real else game;
-        const p = evalAt(c, i, w.elapsed[n], false, 0);
+        if (w.paused[g]) return 1;
+        const factor = w.speed[g];
+        // A factor of 1 leaves the dt as it is, bit for bit.
+        const dt = if (fl.real_clock) real else game;
+        const el = w.elapsed[n] + dt * factor;
+        if (factor < 0 and dt > 0 and !(el > 0)) {
+            // Played backwards to its start: it ends there.
+            m.finishAt(i, 0);
+            return 0;
+        }
+        w.elapsed[n] = el;
+        const p = evalAt(c, i, el, false, 0);
         if (p.finished) {
             // The values are already written by the evaluation above; the slot lingers until the next step.
             m.markDone(n);
@@ -1207,8 +1691,8 @@ pub const Motions = struct {
         }
         if (p.index > w.loop_index[n]) {
             w.loop_index[n] = p.index;
-            if (fl.loop_events) m.push(.loop, i);
-        }
+            if (fl.loop_events and factor >= 0) m.push(.loop, i);
+        } else if (p.index < w.loop_index[n]) w.loop_index[n] = p.index;
         return 1;
     }
 
@@ -1446,9 +1930,10 @@ pub const Motions = struct {
         return if (std.math.isFinite(dt) and dt > 0) dt else 0;
     }
 
-    /// Items take timing from their sequence: only the default clock, user and loop events are allowed on them.
+    /// Items take timing from their sequence: only the default clock, user, loop events and no callbacks are allowed on
+    /// them.
     fn plainItem(o: Options) bool {
-        return o.clock == .game and o.user == 0 and !o.loop_events;
+        return o.clock == .game and o.user == 0 and !o.loop_events and !o.hasCallbacks();
     }
 
     fn validate(spec: Spec, is_seq: bool) Error!void {
@@ -1462,19 +1947,39 @@ pub const Motions = struct {
             .infinite => {},
         }
         for (spec.from, spec.to) |a, b| if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.InvalidArgument;
+        switch (spec.kind) {
+            .f64, .i64 => if (!std.math.isFinite(spec.from64) or !std.math.isFinite(spec.to64) or !std.math.isFinite(spec.to64 - spec.from64))
+                return error.InvalidArgument,
+            // A rotation runs only as a tween, from and to a non-zero quaternion.
+            .quat => if (spec.shape != .tween or o.loop_type == .incremental or !(quatLength(spec.from) > 0) or !(quatLength(spec.to) > 0))
+                return error.InvalidArgument,
+            else => {},
+        }
         if (o.curve) |c| c.validate() catch return error.InvalidArgument;
         if (spec.shape != .tween) {
-            if (o.loop_type == .incremental) return error.InvalidArgument;
+            if (o.loop_type == .incremental or o.loop_type == .flip) return error.InvalidArgument;
             if (!std.math.isFinite(o.frequency) or o.frequency < 0 or !std.math.isFinite(o.damping) or o.damping < 0)
                 return error.InvalidArgument;
             if (spec.shape == .shake and !(o.frequency > 0)) return error.InvalidArgument;
+            if (spec.shape == .ring and !(o.decay > 0 and std.math.isFinite(o.decay))) return error.InvalidArgument;
         }
     }
 
-    /// A root tween without a curve and with a duration above zero: the only motion that runs among the packed tweens and
-    /// needs no general slot.
+    fn quatLength(l: [4]f32) f32 {
+        return @sqrt(l[0] * l[0] + l[1] * l[1] + l[2] * l[2] + l[3] * l[3]);
+    }
+
+    /// A root tween without a curve, with a duration above zero, a restart, yoyo or incremental loop, a delay only before
+    /// the first loop and f32 lanes: the only motion that runs among the packed tweens and needs no general slot.
     fn plainTween(spec: Spec) bool {
-        return spec.shape == .tween and spec.opt.curve == null and spec.opt.duration > 0;
+        return fastSpec(spec) and spec.opt.duration > 0 and !spec.opt.hasCallbacks();
+    }
+
+    /// `plainTween` whatever the duration: a root of this spec evaluates with `evalFast`.
+    fn fastSpec(spec: Spec) bool {
+        const o = spec.opt;
+        return spec.shape == .tween and o.curve == null and o.loop_type != .flip and !(o.delay_every_loop and o.delay > 0) and
+            spec.kind != .f64 and spec.kind != .i64;
     }
 
     /// A main slot and the slot in the general pool that goes with it (`none` for a plain tween).
@@ -1503,13 +2008,19 @@ pub const Motions = struct {
     /// Frees finished motions nobody has stepped past yet, to make room. Held ones stay.
     fn reap(m: *Motions) void {
         const c = &m.col;
-        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.parentOf(n) == none and c.holds[n] == 0) m.release(@intCast(n));
+        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.parentOf(n) == none and c.holds[n] == 0 and !m.callbackPending(n)) m.release(@intCast(n));
+    }
+
+    /// Whether finished slot `n` still waits for its last callback (a start from a callback must not free it first).
+    fn callbackPending(m: *const Motions, n: usize) bool {
+        const g = m.col.gen_of[n];
+        return g != none and m.col.g.callback[g] != no_callbacks;
     }
 
     /// `reap` for the finished roots that hold a general slot.
     fn reapGeneral(m: *Motions) void {
         const c = &m.col;
-        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.gen_of[n] != none and c.parentOf(n) == none and c.holds[n] == 0) m.release(@intCast(n));
+        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.gen_of[n] != none and c.parentOf(n) == none and c.holds[n] == 0 and !m.callbackPending(n)) m.release(@intCast(n));
     }
 
     fn arm(m: *Motions, s: Slots, spec: Spec, is_seq: bool, item: bool) void {
@@ -1517,19 +2028,44 @@ pub const Motions = struct {
         const o = spec.opt;
         const c = &m.col;
         const tween = spec.shape == .tween;
-        const fast = !item and !is_seq and tween and o.curve == null;
+        const fast = !item and !is_seq and fastSpec(spec);
         c.reset(i);
+        var from = spec.from;
+        var to = spec.to;
+        if (spec.kind == .quat) {
+            // Unit quaternions on the same side, so the lanes run the shorter way round.
+            const lf = quatLength(from);
+            const lt = quatLength(to);
+            var dot: f32 = 0;
+            for (&from, &to) |*a, *b| {
+                a.* /= lf;
+                b.* /= lt;
+                dot += a.* * b.*;
+            }
+            if (dot < 0) for (&to) |*b| {
+                b.* = -b.*;
+            };
+        }
         for (0..4) |l| {
-            c.from[l][i] = spec.from[l];
-            c.delta[l][i] = if (tween) spec.to[l] - spec.from[l] else spec.to[l];
+            c.from[l][i] = from[l];
+            c.delta[l][i] = if (tween) to[l] - from[l] else to[l];
         }
         // A scalar motion whose lanes 1 to 3 are all +0 keeps them at +0 for good (`+0 + +0 * x`), so evaluation skips them.
         const wide = switch (spec.kind) {
             .f32, .int => for (1..4) |l| {
                 if (@as(u32, @bitCast(c.from[l][i])) != 0 or @as(u32, @bitCast(c.delta[l][i])) != 0) break true;
             } else false,
+            .f64, .i64 => false,
             else => true,
         };
+        if (spec.kind == .f64 or spec.kind == .i64) {
+            for (1..4) |l| {
+                c.from[l][i] = 0;
+                c.delta[l][i] = 0;
+            }
+            put64(c.from, i, spec.from64);
+            put64(c.delta, i, if (tween) spec.to64 - spec.from64 else spec.to64);
+        }
         c.delay[i] = o.delay;
         c.duration[i] = o.duration;
         c.loops[i] = switch (o.loops) {
@@ -1540,34 +2076,37 @@ pub const Motions = struct {
             .state = .active,
             .mode = if (item) .item else if (fast) (if (wide) .fast_wide else .fast) else .general,
             .real_clock = o.clock == .real,
-            .loop_events = o.loop_events,
+            .loop_events = o.loop_events or o.on_loop != null,
             .loop_type = switch (o.loop_type) {
                 .restart => .restart,
                 .yoyo => .yoyo,
                 .incremental => .incremental,
+                .flip => .flip,
             },
         };
         c.kind[i] = spec.kind;
         c.ease[i] = o.ease;
         c.user[i] = o.user;
         // A plain tween (`plainTween`) has no general slot; every other motion has one.
-        std.debug.assert((s.g == none) == (fast and o.duration > 0));
+        std.debug.assert((s.g == none) == (fast and o.duration > 0 and !o.hasCallbacks()));
         if (s.g != none) {
             const g = s.g;
             c.resetGeneral(g);
             c.gen_of[i] = g;
             const x = &c.g;
-            x.wide[g] = wide;
+            x.width[g] = if (spec.kind == .f64 or spec.kind == .i64) .f64 else if (wide) .four else .one;
+            x.every_loop[g] = o.delay_every_loop and o.delay > 0;
             x.curve[g] = o.curve;
             x.shape[g] = spec.shape;
             x.is_seq[g] = is_seq;
             x.frequency[g] = o.frequency;
-            x.damping[g] = o.damping;
+            x.damping[g] = if (spec.shape == .ring) o.decay else o.damping;
             x.seed[g] = if (spec.shape == .shake) (if (o.seed != 0) o.seed else m.rng.next()) else 0;
         }
+        if (o.hasCallbacks()) m.takeCallbacks(i, s.g, o);
         if (!is_seq) _ = evalAt(&m.col, i, 0, false, 0);
         // A zero-length tween has no pass to vectorize (`passOf`): it steps as a general root and ends on its first step.
-        if (fast and o.duration > 0) m.denseInsert(i) else if (!item) m.setBit(gen_set, i);
+        if (s.g == none) m.denseInsert(i) else if (!item) m.setBit(gen_set, i);
     }
 
     fn handleOf(m: *const Motions, i: u32) Handle {
@@ -1612,21 +2151,125 @@ pub const Motions = struct {
     }
 
     noinline fn push(m: *Motions, kind: EventKind, i: u32) void {
+        const event: Event = .{ .kind = kind, .handle = m.handleOf(i), .user = m.col.user[i] };
+        if (m.callbacks_used != 0) m.queueCallback(event, i);
         if (m.event_len == m.events.len) {
             m.events_dropped += 1;
             return;
         }
         const tail = (m.event_head + m.event_len) % @as(u32, @intCast(m.events.len));
-        m.events[tail] = .{ .kind = kind, .handle = m.handleOf(i), .user = m.col.user[i] };
+        m.events[tail] = event;
         m.event_len += 1;
     }
 
-    /// Marks a root finished (`complete`): evaluates it at its `elapsed` and queues `completed`. The slot lingers until the
-    /// next step.
-    fn settle(m: *Motions, i: u32) void {
-        _ = evalAt(&m.col, i, m.col.elapsed[i], false, 0);
+    // ---- callbacks -----------------------------------------------------------------------------------------------
+
+    /// The callback entry of slot `i`, if it has one that is not closing: one look-up through its general slot.
+    fn callbackEntry(m: *const Motions, i: u32) ?u32 {
+        const g = m.col.gen_of[i];
+        if (g == none) return null;
+        const n = m.col.g.callback[g];
+        if (n == no_callbacks or m.callbacks[n].closing) return null;
+        return n;
+    }
+
+    /// Takes a free entry for slot `i`, whose general slot is `g` (`start` checked there is one).
+    fn takeCallbacks(m: *Motions, i: u32, g: u32, o: Options) void {
+        for (m.callbacks, 0..) |*e, n| if (e.slot == none) {
+            e.* = .{ .slot = i, .generation = m.col.generation[i], .on_complete = o.on_complete, .on_loop = o.on_loop, .on_cancel = o.on_cancel };
+            m.col.g.callback[g] = @intCast(n);
+            m.callbacks_used += 1;
+            return;
+        };
+        unreachable;
+    }
+
+    /// Frees entry `n`, and the mark on its motion's general slot if the motion still has it.
+    fn freeCallbacks(m: *Motions, n: u32) void {
+        const e = m.callbacks[n];
+        const c = &m.col;
+        if (c.flags[e.slot].state != .free and c.generation[e.slot] == e.generation) {
+            const g = c.gen_of[e.slot];
+            if (g != none and c.g.callback[g] == n) c.g.callback[g] = no_callbacks;
+        }
+        m.callbacks[n] = .{};
+        m.callbacks_used -= 1;
+    }
+
+    /// Queues the callback of `event` of slot `i`, if it has one. The last event of a motion frees its entry, at once
+    /// without a callback, else just before the callback runs.
+    fn queueCallback(m: *Motions, event: Event, i: u32) void {
+        const n = m.callbackEntry(i) orelse return;
+        const e = &m.callbacks[n];
+        const last = event.kind != .loop;
+        const cb = switch (event.kind) {
+            .completed => e.on_complete,
+            .loop => e.on_loop,
+            .cancelled => e.on_cancel,
+        } orelse {
+            if (last) m.freeCallbacks(n);
+            return;
+        };
+        // At most one loop event per entry from a step plus one last event per entry (see `due`), so it always fits.
+        std.debug.assert(m.due_len < m.due.len);
+        if (last) e.closing = true;
+        const tail = (m.due_head + m.due_len) % @as(u32, @intCast(m.due.len));
+        m.due[tail] = .{ .callback = cb, .event = event, .entry = if (last) n else none };
+        m.due_len += 1;
+    }
+
+    /// Runs the queued callbacks, oldest first, the ones they queue included. A last callback frees its entry, and with
+    /// it the hold on the motion's slot, before it runs, so it can start the next motion with callbacks in a full bank.
+    fn runCallbacks(m: *Motions) void {
+        m.in_callbacks = true;
+        defer m.in_callbacks = false;
+        while (m.due_len != 0) {
+            const d = m.due[m.due_head];
+            m.due_head = (m.due_head + 1) % @as(u32, @intCast(m.due.len));
+            m.due_len -= 1;
+            if (d.entry != none) m.freeCallbacks(d.entry);
+            d.callback.function(d.callback.context, d.event);
+        }
+    }
+
+    /// Finishes running root `i` at time `at` (its end, or zero played backwards): evaluates it there and queues
+    /// `completed`. The slot lingers until the next step.
+    fn finishAt(m: *Motions, i: u32, at: f64) void {
+        if (m.col.dense_of[i] != none) m.denseRemove(i, true);
+        m.col.elapsed[i] = at;
+        _ = evalAt(&m.col, i, at, false, 0);
         m.markDone(i);
         m.push(.completed, i);
+    }
+
+    /// The slot of a running root motion or sequence.
+    fn rootSlot(m: *const Motions, h: Handle) Error!u32 {
+        const i = m.slotIndex(h) orelse return error.InvalidHandle;
+        if (m.col.flags[i].state != .active or m.col.parentOf(i) != none) return error.InvalidHandle;
+        return i;
+    }
+
+    /// The slot of a root motion or sequence, running or finished; null for an item.
+    fn rootOnly(m: *const Motions, h: Handle) ?u32 {
+        const i = m.slotIndex(h) orelse return null;
+        return if (m.col.parentOf(i) == none) i else null;
+    }
+
+    /// The general slot of root `i`; a plain tween takes one first and leaves the packed tweens, keeping its fast mode
+    /// (`evalFast` on its own columns, the same bits).
+    fn generalOf(m: *Motions, i: u32) Error!u32 {
+        const c = &m.col;
+        if (c.gen_of[i] != none) return c.gen_of[i];
+        if (m.gfree_len == 0) m.reapGeneral();
+        if (m.gfree_len == 0) return error.CapacityExceeded;
+        m.gfree_len -= 1;
+        const g = c.g.free[m.gfree_len];
+        c.resetGeneral(g);
+        c.g.width[g] = if (c.flags[i].mode == .fast_wide) .four else .one;
+        m.denseRemove(i, true);
+        c.gen_of[i] = g;
+        m.setBit(gen_set, i);
+        return g;
     }
 
     fn openSequence(m: *Motions, seq: Handle) Error!u32 {
@@ -1641,7 +2284,8 @@ pub const Motions = struct {
         const x = &m.col.g;
         const g = m.col.gen_of[parent];
         return switch (at) {
-            .append => x.length[g],
+            // Nothing comes after an endless item.
+            .append => if (std.math.isFinite(x.length[g])) x.length[g] else error.InvalidArgument,
             .join => x.cursor[g],
             .insert => |t| if (std.math.isFinite(t) and t >= 0) t else error.InvalidArgument,
         };
@@ -1843,5 +2487,6 @@ fn equalSteps(eases: []const Ease, mixed: bool) !void {
 
 test {
     _ = @import("motions_test.zig");
+    _ = @import("playback_test.zig");
     _ = @import("golden_test.zig");
 }

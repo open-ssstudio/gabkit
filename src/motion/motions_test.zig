@@ -365,7 +365,9 @@ test "sequence: join runs in parallel and insert places by time" {
     // Bad placements.
     const s2 = try b.sequence(.{});
     try testing.expectError(error.InvalidArgument, b.insert(s2, -1, Spec.tween(f32, 0, 1, .{})));
-    try testing.expectError(error.InvalidArgument, b.append(s2, Spec.tween(f32, 0, 1, .{ .loops = .infinite })));
+    // An endless item is allowed, but nothing can be appended after it.
+    _ = try b.append(s2, Spec.tween(f32, 0, 1, .{ .loops = .infinite }));
+    try testing.expectError(error.InvalidArgument, b.append(s2, Spec.tween(f32, 0, 1, .{})));
 }
 
 test "sequence: nested sequences, loops and yoyo of the whole timeline, complete and cancel" {
